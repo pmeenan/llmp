@@ -273,9 +273,16 @@ class Exl3LinearTest : public ::testing::Test {
 
   exl3::Weights Linear(Placement placement, std::uint64_t seed, int k = kK, int n = kN,
                        int bits = kBits,
-                       llmp::format::Codebook codebook = llmp::format::Codebook::kMcg) {
-    exl3::Weights w{
-        .trellis = 0, .suh = 0, .svh = 0, .k = k, .n = n, .bits = bits, .codebook = codebook};
+                       llmp::format::Codebook codebook = llmp::format::Codebook::kMcg,
+                       bool half_bit = false) {
+    exl3::Weights w{.trellis = 0,
+                    .suh = 0,
+                    .svh = 0,
+                    .k = k,
+                    .n = n,
+                    .bits = bits,
+                    .codebook = codebook,
+                    .half_bit = half_bit};
     w.trellis = Upload(placement, Words(exl3::TrellisBytes(w) / 2, seed));
     w.suh = Upload(placement, Signs(static_cast<std::size_t>(k), seed + 1,
                                     1.0F / std::sqrt(static_cast<float>(k))));
@@ -1665,6 +1672,534 @@ TEST_F(Exl3LinearTest, MoeCoopFusedGuKsplitMatchesReference) {
       }
       EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
           << std::format("MoeCoop fused_gu ksplit bits={} tokens={}", bits, tokens);
+    }
+  }
+}
+
+// 5-bpw and 6-bpw mul1 non-coop PDL 128-column GEMV (M = 1, 2, 4, 8; single,
+// multi and sibling; F16 and F32 output) match cooperative M = 9 GEMM/MultiGEMM/
+// SiblingGEMM reference and leave locks_ zeroed.
+TEST_F(Exl3LinearTest, Gemv128PdlK5AndK6Mul1MatchReference) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+  const auto capacity = exl3::QueryPackedCapacity(0);
+  ASSERT_TRUE(capacity.has_value()) << capacity.error();
+
+  const auto to_f32 = [](std::uint16_t h) -> double {
+    const int sign = (h >> 15) & 1;
+    const int exp = (h >> 10) & 0x1f;
+    const int frac = h & 0x3ff;
+    double v = 0.0;
+    if (exp == 0) {
+      v = std::ldexp(static_cast<double>(frac), -24);
+    } else if (exp == 31) {
+      v = frac == 0 ? 1e30 : 0.0;
+    } else {
+      v = std::ldexp(static_cast<double>(1024 + frac), exp - 25);
+    }
+    return sign != 0 ? -v : v;
+  };
+
+  const auto check_nmse = [&](std::span<const std::byte> got, std::span<const std::byte> ref,
+                              Output output, std::string_view label) {
+    ASSERT_EQ(got.size(), ref.size()) << label;
+    double sum_sq_err = 0.0;
+    double sum_sq_ref = 0.0;
+    if (output == Output::kF32) {
+      for (std::size_t off = 0; off < got.size(); off += 4) {
+        float g = 0.0F;
+        float r = 0.0F;
+        std::memcpy(&g, got.data() + off, 4);
+        std::memcpy(&r, ref.data() + off, 4);
+        const double d = static_cast<double>(g) - static_cast<double>(r);
+        sum_sq_err += d * d;
+        sum_sq_ref += static_cast<double>(r) * static_cast<double>(r);
+      }
+    } else {
+      for (std::size_t off = 0; off < got.size(); off += 2) {
+        std::uint16_t gb = 0;
+        std::uint16_t rb = 0;
+        std::memcpy(&gb, got.data() + off, 2);
+        std::memcpy(&rb, ref.data() + off, 2);
+        const double d = to_f32(gb) - to_f32(rb);
+        const double r = to_f32(rb);
+        sum_sq_err += d * d;
+        sum_sq_ref += r * r;
+      }
+    }
+    EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-4) << label;
+  };
+
+  constexpr int kRefM = 9;
+  constexpr auto kCb = llmp::format::Codebook::kMul1;
+
+  for (const int bits : {5, 6}) {
+    for (const Output output : {Output::kF16, Output::kF32}) {
+      const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
+      for (const std::pair<int, int> shape : std::array<std::pair<int, int>, 3>{
+               {{2048, 512}, {1536, 4096}, {4096, 2048}}}) {
+        const int k = shape.first;
+        const int n = shape.second;
+        const auto w = Linear(Placement::kCudaMalloc,
+                              static_cast<std::uint64_t>(7100 + bits * 100 + k + n), k, n, bits,
+                              kCb);
+        const auto x9_vals =
+            Halves(static_cast<std::size_t>(kRefM * k), static_cast<std::uint64_t>(31 + bits), 0.5F);
+        const std::uint64_t x9 = Upload(Placement::kCudaMalloc, x9_vals);
+        const std::uint64_t y9 =
+            Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
+        const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(kRefM, k));
+        const int limit = launch->GemmCoresident(kCb, bits, 1, output).value();
+        const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
+        ASSERT_TRUE(launch->Gemm({w, x9, a_had, y9, output, kRefM}, plan).has_value());
+        Finish(stream_);
+        ASSERT_FALSE(launch->faulted());
+        const auto ref9 = Download(y9, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
+
+        for (const int m : {1, 2, 4, 8}) {
+          const std::uint64_t ym =
+              Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * n) * elem_bytes);
+          ASSERT_TRUE(launch->Gemm({w, x9, a_had, ym, output, m}, plan).has_value());
+          Finish(stream_);
+          ASSERT_FALSE(launch->faulted());
+          const auto got = Download(ym, static_cast<std::uint64_t>(m * n) * elem_bytes);
+          check_nmse(got, std::span<const std::byte>(ref9).first(got.size()), output,
+                     std::format("mul1 K={} single M={} K={} N={} f32={}", bits, m, k, n,
+                                 output == Output::kF32));
+        }
+      }
+
+      // Sibling (M = 1, 2, 4, 8, count = 3, K = 2048) vs M = 9 reference.
+      const std::array<int, 3> ns{1024, 512, 512};
+      const int k = 2048;
+      const auto x9_vals =
+          Halves(static_cast<std::size_t>(kRefM * k), static_cast<std::uint64_t>(41 + bits), 0.5F);
+      const std::uint64_t x9 = Upload(Placement::kCudaMalloc, x9_vals);
+      exl3::SiblingLinearOperands sib9{};
+      sib9.count = 3;
+      sib9.x = x9;
+      sib9.a_had = Allocate(Placement::kCudaMalloc, 3ULL * Bytes16(kRefM, k));
+      sib9.tables = Allocate(Placement::kCudaMalloc, exl3::kSiblingTablesBytes);
+      sib9.output = output;
+      sib9.m = kRefM;
+      for (std::size_t i = 0; i < 3; ++i) {
+        sib9.weights[i] = Linear(Placement::kCudaMalloc,
+                                 static_cast<std::uint64_t>(7500 + bits * 10) + i, k, ns[i], bits,
+                                 kCb);
+        sib9.y[i] =
+            Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * ns[i]) * elem_bytes);
+      }
+      const auto plan9 = exl3::DefaultSiblingPlan(kCb, *capacity, kRefM, k, ns, bits, output);
+      ASSERT_TRUE(plan9.has_value()) << plan9.error();
+      ASSERT_TRUE(launch->SiblingGemm(sib9, *plan9, /*prepare_tables=*/true).has_value());
+      Finish(stream_);
+      ASSERT_FALSE(launch->faulted());
+      std::array<std::vector<std::byte>, 3> ref_sibs;
+      for (std::size_t i = 0; i < 3; ++i) {
+        ref_sibs[i] = Download(sib9.y[i], static_cast<std::uint64_t>(kRefM * ns[i]) * elem_bytes);
+      }
+
+      for (const int m : {1, 2, 4, 8}) {
+        exl3::SiblingLinearOperands sibm = sib9;
+        sibm.m = m;
+        for (std::size_t i = 0; i < 3; ++i) {
+          sibm.y[i] =
+              Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * ns[i]) * elem_bytes);
+        }
+        const auto planm = exl3::DefaultSiblingPlan(kCb, *capacity, m, k, ns, bits, output);
+        ASSERT_TRUE(planm.has_value()) << planm.error();
+        ASSERT_TRUE(launch->SiblingGemm(sibm, *planm, /*prepare_tables=*/true).has_value());
+        Finish(stream_);
+        ASSERT_FALSE(launch->faulted());
+        for (std::size_t i = 0; i < 3; ++i) {
+          const auto got = Download(sibm.y[i], static_cast<std::uint64_t>(m * ns[i]) * elem_bytes);
+          check_nmse(got, std::span<const std::byte>(ref_sibs[i]).first(got.size()), output,
+                     std::format("mul1 K={} sibling {} M={} f32={}", bits, i, m,
+                                 output == Output::kF32));
+        }
+      }
+    }
+  }
+
+  const auto locks_after = Download(launch->locks(), 65536);
+  for (std::byte b : locks_after) {
+    ASSERT_EQ(b, std::byte{0}) << "locks_ must be restored to zero after K=5/6 PDL GEMV";
+  }
+}
+
+// 2.5-bpw mul1 MoE (MoeCoop decode and pure-fused MoeFused prefill; heavy-expert
+// tier is covered in exl3_selected_test.cc) with kSwiGluClamp (act = 6,
+// act_limit = 10.0) matches an exact per-expert FP32 reference
+// silu(min(gate, limit)) * clamp(up, -limit, limit), including large positive
+// (> 10) and negative (< -10) gate/up values to verify asymmetric clamping.
+TEST_F(Exl3LinearTest, MoeCoopAndFusedHalfBitSwiGluClampMatchReference) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+
+  constexpr auto kCb = llmp::format::Codebook::kMul1;
+  constexpr int kHalfBits = 2;
+  constexpr bool kHalfBit = true;
+  constexpr int kAct = 6;  // kSwiGluClamp
+  constexpr float kLimit = 10.0F;
+
+  // Verify PrepareMoeCoop instantiates 2.5-bpw mul1 cleanly at GLM-5.3-Flash
+  // dimensions (n_experts=288, top_k=8, hidden=2048, width=4096).
+  {
+    exl3::MoeCoopOperands prep_coop{};
+    prep_coop.codebook = kCb;
+    prep_coop.bits_gu = kHalfBits;
+    prep_coop.bits_d = kHalfBits;
+    prep_coop.half_gu = kHalfBit;
+    prep_coop.half_d = kHalfBit;
+    prep_coop.experts = 288;
+    prep_coop.used = 8;
+    prep_coop.tokens = 1;
+    prep_coop.width = 4096;
+    prep_coop.hidden = 2048;
+    prep_coop.slots_max = 64;
+    prep_coop.act = kAct;
+    prep_coop.act_limit = kLimit;
+    std::uint64_t addr = 1ULL << 32;
+    const auto take = [&](std::uint64_t bytes) {
+      addr = (addr + 255ULL) & ~255ULL;
+      const std::uint64_t out = addr;
+      addr += bytes;
+      return out;
+    };
+    const std::uint64_t t_bytes =
+        exl3::TrellisBytes({.k = 4096, .n = 2048, .bits = kHalfBits, .codebook = kCb, .half_bit = true});
+    const std::uint64_t t_pitch = (t_bytes + 255ULL) & ~255ULL;
+    for (int p = 0; p < 3; ++p) {
+      const std::uint64_t k_dim = p == 2 ? 2048ULL : 4096ULL;
+      const std::uint64_t n_dim = p == 2 ? 4096ULL : 2048ULL;
+      prep_coop.trellis_pitch[p] = t_pitch;
+      prep_coop.trellis[p] = take(t_pitch * 288ULL);
+      prep_coop.suh_pitch[p] = k_dim * 2ULL;
+      prep_coop.suh[p] = take(prep_coop.suh_pitch[p] * 288ULL);
+      prep_coop.svh_pitch[p] = n_dim * 2ULL;
+      prep_coop.svh[p] = take(prep_coop.svh_pitch[p] * 288ULL);
+    }
+    prep_coop.x = take(4096ULL * 2ULL);
+    prep_coop.ids = take(8ULL * 4ULL);
+    prep_coop.ids_stride = 8ULL * 4ULL;
+    prep_coop.weights = take(8ULL * 4ULL);
+    prep_coop.weights_stride = 8ULL * 4ULL;
+    prep_coop.y = take(4096ULL * 4ULL);
+    prep_coop.tables = take(12ULL * 288ULL * 8ULL);
+    prep_coop.sel = take(8ULL * 4ULL);
+    prep_coop.rw = take(8ULL * 4ULL);
+    prep_coop.had_g = take(64ULL * 4096ULL * 2ULL);
+    prep_coop.had_u = take(64ULL * 4096ULL * 2ULL);
+    prep_coop.gu_g = take(64ULL * 2048ULL * 4ULL);
+    prep_coop.gu_u = take(64ULL * 2048ULL * 4ULL);
+    prep_coop.act_out = take(64ULL * 2048ULL * 2ULL);
+    prep_coop.d_out = take(64ULL * 4096ULL * 4ULL);
+    prep_coop.ctr_bytes =
+        static_cast<std::uint64_t>(64 * (2048 / 128) + 1 * (4096 / 128) + 2 + 65 + 64) * 4ULL;
+    prep_coop.ctr = take(prep_coop.ctr_bytes);
+    const auto coop_prep = exl3::LaunchContext::PrepareMoeCoop(prep_coop);
+    ASSERT_TRUE(coop_prep.has_value()) << coop_prep.error().detail;
+  }
+
+  constexpr int kExperts = 10;
+  constexpr int kTopk = 8;
+  constexpr int kHi = 512;
+  constexpr int kI = 256;
+  constexpr int kSlotsMax = 64;
+
+  std::vector<exl3::Weights> g_w(static_cast<std::size_t>(kExperts));
+  std::vector<exl3::Weights> u_w(static_cast<std::size_t>(kExperts));
+  std::vector<exl3::Weights> d_w(static_cast<std::size_t>(kExperts));
+  for (int e = 0; e < kExperts; ++e) {
+    const auto ei = static_cast<std::size_t>(e);
+    g_w[ei] = Linear(Placement::kCudaMalloc, static_cast<std::uint64_t>(9800 + e * 3 + 0), kHi, kI,
+                     kHalfBits, kCb, kHalfBit);
+    u_w[ei] = Linear(Placement::kCudaMalloc, static_cast<std::uint64_t>(9800 + e * 3 + 1), kHi, kI,
+                     kHalfBits, kCb, kHalfBit);
+    d_w[ei] = Linear(Placement::kCudaMalloc, static_cast<std::uint64_t>(9800 + e * 3 + 2), kI, kHi,
+                     kHalfBits, kCb, kHalfBit);
+  }
+
+  const auto pack_strided = [&](const std::vector<exl3::Weights>& ws, int k_dim, int n_dim,
+                                std::uint64_t& t_base, std::uint64_t& t_pitch,
+                                std::uint64_t& suh_base, std::uint64_t& suh_pitch,
+                                std::uint64_t& svh_base, std::uint64_t& svh_pitch) {
+    const std::uint64_t t_bytes = exl3::TrellisBytes(ws[0]);
+    t_pitch = (t_bytes + 255ULL) & ~255ULL;
+    suh_pitch = ((static_cast<std::uint64_t>(k_dim) * 2ULL) + 255ULL) & ~255ULL;
+    svh_pitch = ((static_cast<std::uint64_t>(n_dim) * 2ULL) + 255ULL) & ~255ULL;
+    t_base = Allocate(Placement::kCudaMalloc, t_pitch * static_cast<std::uint64_t>(kExperts));
+    suh_base = Allocate(Placement::kCudaMalloc, suh_pitch * static_cast<std::uint64_t>(kExperts));
+    svh_base = Allocate(Placement::kCudaMalloc, svh_pitch * static_cast<std::uint64_t>(kExperts));
+    for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(t_base + e * t_pitch),      // NOLINT
+                           reinterpret_cast<const void*>(ws[e].trellis),       // NOLINT
+                           t_bytes, cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(suh_base + e * suh_pitch),  // NOLINT
+                           reinterpret_cast<const void*>(ws[e].suh),           // NOLINT
+                           static_cast<std::uint64_t>(k_dim) * 2ULL, cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(svh_base + e * svh_pitch),  // NOLINT
+                           reinterpret_cast<const void*>(ws[e].svh),           // NOLINT
+                           static_cast<std::uint64_t>(n_dim) * 2ULL, cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  };
+
+  std::array<std::uint64_t, 3> t_base{}, t_pitch{}, suh_base{}, suh_pitch{}, svh_base{},
+      svh_pitch{};
+  pack_strided(g_w, kHi, kI, t_base[0], t_pitch[0], suh_base[0], suh_pitch[0], svh_base[0],
+               svh_pitch[0]);
+  pack_strided(u_w, kHi, kI, t_base[1], t_pitch[1], suh_base[1], suh_pitch[1], svh_base[1],
+               svh_pitch[1]);
+  pack_strided(d_w, kI, kHi, t_base[2], t_pitch[2], suh_base[2], suh_pitch[2], svh_base[2],
+               svh_pitch[2]);
+
+  const int g_limit = launch->GemmCoresident(kCb, kHalfBits, 1, Output::kF32, kHalfBit).value();
+  const exl3::GemmPlan gplan{.shape = 1, .blocks = std::min(g_limit, 16)};
+  const std::uint64_t ref_ahad = Allocate(Placement::kCudaMalloc, Bytes16(1, kHi));
+  const std::uint64_t ref_g = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kI) * 4ULL);
+  const std::uint64_t ref_u = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kI) * 4ULL);
+  const std::uint64_t ref_d =
+      Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kHi) * 4ULL);
+
+  const auto compute_ref = [&](std::uint64_t x_dev, int tokens,
+                               const std::vector<std::int32_t>& sel, const std::vector<float>& rw,
+                               bool& saw_g_hi, bool& saw_g_lo, bool& saw_u_hi, bool& saw_u_lo) {
+    std::vector<float> ref(static_cast<std::size_t>(tokens * kHi), 0.0F);
+    for (int t = 0; t < tokens; ++t) {
+      const std::uint64_t xt = x_dev + static_cast<std::uint64_t>(t * kHi) * 2ULL;
+      for (int k = 0; k < kTopk; ++k) {
+        const auto ei = static_cast<std::size_t>(sel[static_cast<std::size_t>(t * kTopk + k)]);
+        const float w = rw[static_cast<std::size_t>(t * kTopk + k)];
+        EXPECT_TRUE(
+            launch->Gemm({g_w[ei], xt, ref_ahad, ref_g, Output::kF32, 1}, gplan).has_value());
+        EXPECT_TRUE(
+            launch->Gemm({u_w[ei], xt, ref_ahad, ref_u, Output::kF32, 1}, gplan).has_value());
+        Finish(stream_);
+        const auto gb = Download(ref_g, static_cast<std::uint64_t>(kI) * 4ULL);
+        const auto ub = Download(ref_u, static_cast<std::uint64_t>(kI) * 4ULL);
+        std::vector<__half> act_h(static_cast<std::size_t>(kI));
+        for (int i = 0; i < kI; ++i) {
+          float gv = 0.0F;
+          float uv = 0.0F;
+          std::memcpy(&gv, gb.data() + static_cast<std::size_t>(i) * 4U, 4);
+          std::memcpy(&uv, ub.data() + static_cast<std::size_t>(i) * 4U, 4);
+          if (gv > kLimit) saw_g_hi = true;
+          if (gv < -kLimit) saw_g_lo = true;
+          if (uv > kLimit) saw_u_hi = true;
+          if (uv < -kLimit) saw_u_lo = true;
+          const float gc = std::min(gv, kLimit);
+          const float uc = std::clamp(uv, -kLimit, kLimit);
+          const float silu = gc / (1.0F + std::exp(-gc));
+          act_h[static_cast<std::size_t>(i)] = __float2half_rn(silu * uc);
+        }
+        const std::uint64_t act_dev = Upload(Placement::kCudaMalloc, act_h);
+        EXPECT_TRUE(
+            launch->Gemm({d_w[ei], act_dev, ref_ahad, ref_d, Output::kF32, 1}, gplan).has_value());
+        Finish(stream_);
+        const auto db = Download(ref_d, static_cast<std::uint64_t>(kHi) * 4ULL);
+        for (int i = 0; i < kHi; ++i) {
+          float dv = 0.0F;
+          std::memcpy(&dv, db.data() + static_cast<std::size_t>(i) * 4U, 4);
+          ref[static_cast<std::size_t>(t * kHi + i)] += w * dv;
+        }
+      }
+    }
+    return ref;
+  };
+
+  // 1. MoeCoop (decode, tokens = 1 and 2) with large x so gate/up span < -10 and > +10.
+  for (const int tokens : {1, 2}) {
+    const auto x_vals = Halves(static_cast<std::size_t>(tokens * kHi),
+                               static_cast<std::uint64_t>(71 + tokens), 40.0F);
+    const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, x_vals);
+    std::vector<std::int32_t> sel(static_cast<std::size_t>(tokens * kTopk));
+    std::vector<float> rw(static_cast<std::size_t>(tokens * kTopk));
+    for (int t = 0; t < tokens; ++t) {
+      for (int k = 0; k < kTopk; ++k) {
+        sel[static_cast<std::size_t>(t * kTopk + k)] = (t == 0) ? k : (k < 6 ? k : k + 2);
+        rw[static_cast<std::size_t>(t * kTopk + k)] = 0.05F + 0.02F * static_cast<float>(k + t);
+      }
+    }
+    const std::uint64_t ids_dev = Upload(Placement::kCudaMalloc, sel);
+    const std::uint64_t weights_dev = Upload(Placement::kCudaMalloc, rw);
+    const std::uint64_t y_dev =
+        Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(tokens * kHi) * 4ULL);
+    const std::uint64_t ctr_bytes =
+        static_cast<std::uint64_t>(kSlotsMax * (kI / 128) + tokens * (kHi / 128) + 2 +
+                                   (kSlotsMax + 1) + kSlotsMax) *
+        4ULL;
+
+    exl3::MoeCoopOperands o{};
+    o.codebook = kCb;
+    o.bits_gu = kHalfBits;
+    o.bits_d = kHalfBits;
+    o.half_gu = kHalfBit;
+    o.half_d = kHalfBit;
+    o.experts = kExperts;
+    o.used = kTopk;
+    o.tokens = tokens;
+    o.width = kHi;
+    o.hidden = kI;
+    o.slots_max = kSlotsMax;
+    o.act = kAct;
+    o.act_limit = kLimit;
+    o.x = x_dev;
+    o.ids = ids_dev;
+    o.ids_stride = static_cast<std::uint64_t>(kTopk) * 4ULL;
+    o.weights = weights_dev;
+    o.weights_stride = static_cast<std::uint64_t>(kTopk) * 4ULL;
+    o.sel = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(tokens * kTopk) * 4ULL);
+    o.rw = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(tokens * kTopk) * 4ULL);
+    o.y = y_dev;
+    for (std::size_t p = 0; p < 3; ++p) {
+      o.trellis[p] = t_base[p];
+      o.trellis_pitch[p] = t_pitch[p];
+      o.suh[p] = suh_base[p];
+      o.suh_pitch[p] = suh_pitch[p];
+      o.svh[p] = svh_base[p];
+      o.svh_pitch[p] = svh_pitch[p];
+    }
+    o.tables =
+        Allocate(Placement::kCudaMalloc, 12ULL * static_cast<std::uint64_t>(kExperts) * 8ULL);
+    o.had_g = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kHi) * 2ULL);
+    o.had_u = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kHi) * 2ULL);
+    o.gu_g = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kI) * 4ULL);
+    o.gu_u = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kI) * 4ULL);
+    o.act_out = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kI) * 2ULL);
+    o.d_out = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kSlotsMax * kHi) * 4ULL);
+    o.ctr = Allocate(Placement::kCudaMalloc, ctr_bytes);
+    o.ctr_bytes = ctr_bytes;
+
+    ASSERT_TRUE(exl3::LaunchContext::PrepareMoeCoop(o).has_value());
+    const auto run_res = launch->MoeCoop(o);
+    ASSERT_TRUE(run_res.has_value()) << run_res.error().detail;
+    Finish(stream_);
+    ASSERT_FALSE(launch->faulted());
+    const auto got_bytes = Download(y_dev, static_cast<std::uint64_t>(tokens * kHi) * 4ULL);
+    std::vector<float> got(static_cast<std::size_t>(tokens * kHi));
+    std::memcpy(got.data(), got_bytes.data(), got_bytes.size());
+
+    bool saw_g_hi = false, saw_g_lo = false, saw_u_hi = false, saw_u_lo = false;
+    const auto ref = compute_ref(x_dev, tokens, sel, rw, saw_g_hi, saw_g_lo, saw_u_hi, saw_u_lo);
+    ASSERT_TRUE(saw_g_hi && saw_g_lo && saw_u_hi && saw_u_lo)
+        << "test inputs must exercise both > +limit and < -limit for gate and up";
+
+    double sum_sq_err = 0.0;
+    double sum_sq_ref = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+      sum_sq_err += d * d;
+      sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
+        << std::format("MoeCoop 2.5bpw mul1 kSwiGluClamp tokens={}", tokens);
+  }
+
+  // 2. MoeFused (prefill, tokens = 16, pure-fused heavy_rows = 0).
+  {
+    constexpr int kTokens = 16;
+    constexpr int kAssignments = kTokens * kTopk;
+    const auto x_vals =
+        Halves(static_cast<std::size_t>(kTokens * kHi), static_cast<std::uint64_t>(99), 40.0F);
+    const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, x_vals);
+    std::vector<std::int32_t> sel(static_cast<std::size_t>(kAssignments));
+    std::vector<float> rw(static_cast<std::size_t>(kAssignments));
+    for (int t = 0; t < kTokens; ++t) {
+      for (int k = 0; k < kTopk; ++k) {
+        sel[static_cast<std::size_t>(t * kTopk + k)] = (t + k) % kExperts;
+        rw[static_cast<std::size_t>(t * kTopk + k)] = 0.05F + 0.01F * static_cast<float>(k);
+      }
+    }
+    const std::uint64_t ids_dev = Upload(Placement::kCudaMalloc, sel);
+    const std::uint64_t weights_dev = Upload(Placement::kCudaMalloc, rw);
+
+    bool saw_g_hi = false, saw_g_lo = false, saw_u_hi = false, saw_u_lo = false;
+    const auto ref = compute_ref(x_dev, kTokens, sel, rw, saw_g_hi, saw_g_lo, saw_u_hi, saw_u_lo);
+    ASSERT_TRUE(saw_g_hi && saw_g_lo && saw_u_hi && saw_u_lo);
+
+    constexpr int groups = 2;
+    {
+      const std::uint64_t y_dev =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kTokens * kHi) * 4ULL);
+      exl3::MoeFusedOperands o{};
+      o.codebook = kCb;
+      o.bits_gu = kHalfBits;
+      o.bits_d = kHalfBits;
+      o.half_gu = kHalfBit;
+      o.half_d = kHalfBit;
+      o.experts = kExperts;
+      o.used = kTopk;
+      o.tokens = kTokens;
+      o.width = kHi;
+      o.hidden = kI;
+      o.act = kAct;
+      o.act_limit = kLimit;
+      o.x = x_dev;
+      o.ids = ids_dev;
+      o.ids_stride = static_cast<std::uint64_t>(kTopk) * 4ULL;
+      o.weights = weights_dev;
+      o.weights_stride = static_cast<std::uint64_t>(kTopk) * 4ULL;
+      o.y = y_dev;
+      for (std::size_t p = 0; p < 3; ++p) {
+        o.trellis[p] = t_base[p];
+        o.trellis_pitch[p] = t_pitch[p];
+        o.suh[p] = suh_base[p];
+        o.suh_pitch[p] = suh_pitch[p];
+        o.svh[p] = svh_base[p];
+        o.svh_pitch[p] = svh_pitch[p];
+      }
+      o.groups = groups;
+      o.rows_max = exl3::kMoeFusedRows;
+      o.heavy_rows = 0;
+      o.tables =
+          Allocate(Placement::kCudaMalloc, 9ULL * static_cast<std::uint64_t>(kExperts) * 8ULL);
+      o.count = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kExperts + 1) * 8ULL);
+      o.slot_base = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kExperts) * 8ULL);
+      o.token_sorted =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kAssignments) * 8ULL);
+      o.weight_sorted =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kAssignments) * 2ULL);
+      o.slot_of =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kAssignments) * 4ULL);
+      o.order = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kExperts) * 4ULL);
+      o.state_g = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(groups) * exl3::kMoeFusedRows * kHi * 2ULL);
+      o.state_u = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(groups) * exl3::kMoeFusedRows * kHi * 2ULL);
+      o.interm_g = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(groups) * exl3::kMoeFusedRows * kI * 2ULL);
+      o.interm_u = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(groups) * exl3::kMoeFusedRows * kI * 2ULL);
+      o.slots =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kAssignments) * kHi * 2ULL);
+
+      const auto prep_res = launch->PrepareMoeFused(o);
+      ASSERT_TRUE(prep_res.has_value()) << prep_res.error().detail;
+      const auto run_res = launch->MoeFused(o);
+      ASSERT_TRUE(run_res.has_value()) << run_res.error().detail;
+      Finish(stream_);
+      ASSERT_FALSE(launch->faulted());
+      const auto got_bytes = Download(y_dev, static_cast<std::uint64_t>(kTokens * kHi) * 4ULL);
+      std::vector<float> got(static_cast<std::size_t>(kTokens * kHi));
+      std::memcpy(got.data(), got_bytes.data(), got_bytes.size());
+
+      double sum_sq_err = 0.0;
+      double sum_sq_ref = 0.0;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        sum_sq_err += d * d;
+        sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+      }
+      EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
+          << "MoeFused 2.5bpw mul1 kSwiGluClamp";
     }
   }
 }

@@ -977,10 +977,11 @@ template <class O>
 std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
   MoeRanges r;
   auto& parts = r.parts;
-  if (o.act != 0 && o.act != 1 && o.act != 3)
-    return Rejected("the fused MoE has SiLU, tanh GELU and swiglu_oai only");
-  if (!std::isfinite(o.act_limit) || (o.act == 3 && o.act_limit <= 0.0F) ||
-      (o.act != 3 && o.act_limit != 0.0F))
+  if (o.act != 0 && o.act != 1 && o.act != 3 && o.act != 6)
+    return Rejected("the fused MoE has SiLU, tanh GELU, swiglu_oai and swiglu_clamp only");
+  const bool needs_limit = o.act == 3 || o.act == 6;
+  if (!std::isfinite(o.act_limit) || (needs_limit && o.act_limit <= 0.0F) ||
+      (!needs_limit && o.act_limit != 0.0F))
     return Rejected("the fused MoE activation limit is invalid");
   // Upstream's launch refusals (exl3_moe_coop_launch): whole 128-wide blocks.
   if (o.width < 128 || o.width % 128 != 0 || o.hidden < 128 || o.hidden % 128 != 0)

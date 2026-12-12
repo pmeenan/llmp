@@ -124,7 +124,7 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
 struct Operands {
   int experts = 0, width = 0, hidden = 0, used = 0, tokens = 0;
   int logical_width = 0, logical_hidden = 0;  // 0 means width / hidden
-  int act = 0;                                // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  int act = 0;                                // 0 SiLU, 1 tanh GELU, 3 swiglu_oai, 6 swiglu_clamp
   float act_limit = 0.0F;
   std::uint64_t g_bias = 0, u_bias = 0, d_bias = 0;  // F16/F32 [logical_dim, experts], or 0
   bool bias_f32 = false;

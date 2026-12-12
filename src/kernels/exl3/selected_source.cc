@@ -1434,6 +1434,8 @@ int CoopActivation(const ir::GluParams& glu) {
   if (glu.kind == ir::GluKind::kSwiGlu && glu.limit == 0.0F) return 0;
   if (glu.kind == ir::GluKind::kGeGluTanh && glu.limit == 0.0F) return 1;
   if (glu.kind == ir::GluKind::kSwiGluOai && std::isfinite(glu.limit) && glu.limit > 0.0F) return 3;
+  if (glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(glu.limit) && glu.limit > 0.0F)
+    return 6;
   return -1;
 }
 // The fused MoEs over ir::FusedKind::kRoutedExperts: the decode MoE (coop,

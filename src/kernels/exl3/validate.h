@@ -331,7 +331,7 @@ struct MoeCoopOperands {
   int logical_width = 0;   // W (<= width; 0 means width)
   int logical_hidden = 0;  // F (<= hidden; 0 means hidden)
   int used = 0, tokens = 0;
-  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai, 6 swiglu_clamp
   float act_limit = 0.0F;
   std::uint64_t x = 0;
   bool x_is_f32 = false;
@@ -382,7 +382,7 @@ struct MoeFusedOperands {
   int logical_width = 0;   // W (<= width; 0 means width)
   int logical_hidden = 0;  // F (<= hidden; 0 means hidden)
   int used = 0, tokens = 0;
-  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai, 6 swiglu_clamp
   float act_limit = 0.0F;
   std::uint64_t x = 0;
   bool x_is_f32 = false;

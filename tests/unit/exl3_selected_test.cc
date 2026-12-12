@@ -2518,4 +2518,341 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
+TEST(Exl3SelectedTest, RoutedExpertsAcceptsSwiGluClampAtHalfBitMul1) {
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto source = ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(source.has_value()) << source.error();
+  auto reg = llmp::execution::Registry::Create((*source)->Implementations());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  constexpr std::uint64_t kWidth = 4096;
+  constexpr std::uint64_t kHidden = 2048;
+  constexpr std::uint64_t kExperts = 288;
+  constexpr std::uint64_t kTopK = 8;
+
+  const auto query_names = [&](std::uint64_t rows, float limit) {
+    llmp::ir::MoeExpertsParams params{};
+    params.hidden = kHidden;
+    params.glu = llmp::ir::GluParams{.kind = llmp::ir::GluKind::kSwiGluClamp, .limit = limit};
+    std::vector<std::byte> raw(sizeof(params));
+    std::memcpy(raw.data(), &params, sizeof(params));
+    fmt::EncodingParams trellis_p{};
+    trellis_p.codebook = fmt::Codebook::kMul1;
+    trellis_p.k_bits = 2;
+    trellis_p.half_bit = true;
+    const std::array<llmp::execution::OperandFormat, 7> ops{
+        llmp::execution::OperandFormat{.operand = 0,
+                                       .encoding = Encoding::kExl3Trellis,
+                                       .layout = fmt::Layout::kExl3Tiles,
+                                       .params = trellis_p,
+                                       .ne = {kWidth, kHidden, kExperts, 1}},
+        llmp::execution::OperandFormat{.operand = 1,
+                                       .encoding = Encoding::kExl3Trellis,
+                                       .layout = fmt::Layout::kExl3Tiles,
+                                       .params = trellis_p,
+                                       .ne = {kWidth, kHidden, kExperts, 1}},
+        llmp::execution::OperandFormat{.operand = 2,
+                                       .encoding = Encoding::kExl3Trellis,
+                                       .layout = fmt::Layout::kExl3Tiles,
+                                       .params = trellis_p,
+                                       .ne = {kHidden, kWidth, kExperts, 1}},
+        llmp::execution::OperandFormat{.operand = 3,
+                                       .encoding = Encoding::kF16,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {kWidth, rows, 1, 1}},
+        llmp::execution::OperandFormat{.operand = 4,
+                                       .encoding = Encoding::kI32,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {kTopK, rows, 1, 1}},
+        llmp::execution::OperandFormat{.operand = 5,
+                                       .encoding = Encoding::kF32,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {kTopK, rows, 1, 1}},
+        llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                       .encoding = Encoding::kF32,
+                                       .layout = fmt::Layout::kDense,
+                                       .ne = {kWidth, rows, 1, 1}},
+    };
+    llmp::execution::CapabilityQuery q{};
+    q.op = llmp::ir::Fused(llmp::ir::FusedKind::kRoutedExperts);
+    q.arch = static_cast<std::uint32_t>(packed_cap->arch);
+    q.features = llmp::execution::FeaturesForArch(q.arch);
+    q.rows = rows;
+    q.n = kWidth;
+    q.operands = ops;
+    q.params = raw;
+    std::vector<std::string> names;
+    for (const auto id : llmp::execution::Candidates(*reg, q)) {
+      names.push_back(reg->at(id).name);
+    }
+    return names;
+  };
+
+  {
+    const auto names = query_names(1, 10.0F);
+    EXPECT_TRUE(std::ranges::contains(names, "exl3.device.moe.coop"));
+    EXPECT_FALSE(std::ranges::contains(names, "exl3.device.moe.fused"));
+  }
+  {
+    const auto names = query_names(16, 10.0F);
+    EXPECT_FALSE(std::ranges::contains(names, "exl3.device.moe.coop"));
+    EXPECT_TRUE(std::ranges::contains(names, "exl3.device.moe.fused"));
+  }
+  {
+    EXPECT_TRUE(query_names(1, 0.0F).empty());
+    EXPECT_TRUE(query_names(16, 0.0F).empty());
+  }
+}
+
+TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
+  // 1. heavy::Check validates act_limit for act = 6 (and act = 3, act = 0).
+  {
+    constexpr int kExperts = 10;
+    constexpr int kWidth = 512;
+    constexpr int kHidden = 256;
+    constexpr int kTopK = 8;
+    constexpr int kTokens = 16;
+    constexpr int kHeavyRows = 4;
+    const int batch = ex::heavy::BatchExperts(kExperts, kWidth, kHidden, 0);
+    const auto layout =
+        ex::heavy::ScratchLayout(kExperts, kTopK * kTokens, kWidth, kHidden, batch);
+    ex::heavy::Operands h{};
+    h.experts = kExperts;
+    h.width = kWidth;
+    h.hidden = kHidden;
+    h.used = kTopK;
+    h.tokens = kTokens;
+    h.act = 6;
+    h.act_limit = 10.0F;
+    h.rows = kHeavyRows;
+    h.batch = batch;
+    h.count = 4096;
+    h.slot_base = 8192;
+    h.token_sorted = 12288;
+    h.weight_sorted = 16384;
+    h.tables = 20480;
+    h.x_half = 24576;
+    h.slots = 28672;
+    h.scratch = 65536;
+    h.scratch_bytes = layout.total;
+    int dummy_kernel = 0;
+    h.reconstruct_gu = &dummy_kernel;
+    h.reconstruct_d = &dummy_kernel;
+
+    EXPECT_TRUE(ex::heavy::Check(h).empty()) << ex::heavy::Check(h);
+    for (const float bad : {0.0F, -2.0F, std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+      auto bad_h = h;
+      bad_h.act_limit = bad;
+      EXPECT_NE(ex::heavy::Check(bad_h).find("activation limit"), std::string::npos)
+          << "act=6 limit=" << bad;
+    }
+    {
+      auto bad_oai = h;
+      bad_oai.act = 3;
+      bad_oai.act_limit = std::numeric_limits<float>::quiet_NaN();
+      EXPECT_NE(ex::heavy::Check(bad_oai).find("activation limit"), std::string::npos);
+    }
+    {
+      auto bad_silu = h;
+      bad_silu.act = 0;
+      bad_silu.act_limit = 10.0F;
+      EXPECT_NE(ex::heavy::Check(bad_silu).find("activation limit"), std::string::npos);
+    }
+  }
+
+  // 2. End-to-end execution of heavy_moe.cu ActGlu for kSwiGluClamp (act = 6,
+  //    limit = 10.0) on 2.5-bpw mul1 weights vs pure-fused MoeFused.
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto source = ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(source.has_value()) << source.error();
+  const auto declarations = (*source)->Implementations();
+  const auto implementation = std::ranges::find(declarations, "exl3.device.moe.fused",
+                                                &llmp::execution::Implementation::name);
+  ASSERT_NE(implementation, declarations.end());
+
+  constexpr int kExperts = 10;
+  constexpr int kTopK = 8;
+  constexpr int kTokens = 16;
+  constexpr int kWidth = 512;
+  constexpr int kHidden = 256;
+  constexpr float kLimit = 10.0F;
+
+  auto arena = kg::TensorArena::Create(32).value();
+  auto make_trellis = [&](int k, int n) {
+    kg::SelectedOperand op;
+    op.desc.format = {.encoding = Encoding::kExl3Trellis,
+                      .params = {.k_bits = 2, .codebook = fmt::Codebook::kMul1, .half_bit = true},
+                      .layout = fmt::Layout::kExl3Tiles,
+                      .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n),
+                                            static_cast<unsigned>(kExperts)})};
+    const auto extents = fmt::PartsOf(op.desc.format);
+    for (const auto& extent : extents->parts()) {
+      auto* tensor =
+          ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8, static_cast<std::int64_t>(extent.readable));
+      op.parts.push_back({extent.role, kg::Ref(tensor)});
+    }
+    op.tensor = op.parts[0].tensor;
+    return op;
+  };
+  auto make_dense = [&](int d0, int d1, Encoding enc, ggml_type gtype) {
+    kg::SelectedOperand op;
+    op.desc.format =
+        ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+    op.desc.nb = ir::NaturalStrides(op.desc.format);
+    op.tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), gtype, d0, d1));
+    return op;
+  };
+
+  std::array<kg::SelectedOperand, 6> inputs{
+      make_trellis(kWidth, kHidden),
+      make_trellis(kWidth, kHidden),
+      make_trellis(kHidden, kWidth),
+      make_dense(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16),
+      make_dense(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32),
+      make_dense(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32),
+  };
+  kg::SelectedOperand output = make_dense(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32);
+  ir::Node node{};
+  node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+  node.nsrc = 6;
+  node.nout = 1;
+  ir::MoeExpertsParams params{};
+  params.hidden = kHidden;
+  params.glu = ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = kLimit};
+  node.SetParams(params);
+
+  auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free_dev)>> allocations;
+  const auto alloc = [&](std::uint64_t bytes) -> void* {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    allocations.emplace_back(p, free_dev);
+    return p;
+  };
+
+  // Fill deterministic non-zero trellis/suh/svh parts so outputs exercise clamping.
+  std::uint64_t rng = 0x51a7beef12345678ULL;
+  const auto next_u64 = [&]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 0x2545F4914F6CDD1DULL;
+  };
+  for (std::size_t wi = 0; wi < 3; ++wi) {
+    const int k_dim = wi == 2 ? kHidden : kWidth;
+    for (auto& part : inputs[wi].parts) {
+      const std::size_t nbytes = ggml_nbytes(kg::TensorOf(part.tensor));
+      void* dev = alloc(nbytes);
+      kg::TensorOf(part.tensor)->data = dev;
+      std::vector<std::uint16_t> host(nbytes / 2U);
+      if (part.role == fmt::PartRole::kCodes) {
+        for (auto& w : host) w = static_cast<std::uint16_t>(next_u64());
+      } else if (part.role == fmt::PartRole::kInputSigns ||
+                 part.role == fmt::PartRole::kOutputSigns) {
+        const float mag = part.role == fmt::PartRole::kInputSigns
+                              ? (1.0F / std::sqrt(static_cast<float>(k_dim)))
+                              : 1.0F;
+        for (auto& s : host) {
+          const float v = (next_u64() & 1ULL) != 0ULL ? mag : -mag;
+          s = ggml_fp32_to_fp16(v);
+        }
+      }
+      ASSERT_EQ(cudaMemcpy(dev, host.data(), nbytes, cudaMemcpyHostToDevice), cudaSuccess);
+    }
+  }
+  {
+    std::vector<ggml_fp16_t> x_host(static_cast<std::size_t>(kTokens * kWidth));
+    for (auto& v : x_host) {
+      const float f = (static_cast<float>(next_u64() & 0xffffULL) / 32768.0F - 1.0F) * 40.0F;
+      v = ggml_fp32_to_fp16(f);
+    }
+    void* x_dev = alloc(x_host.size() * sizeof(ggml_fp16_t));
+    ASSERT_EQ(cudaMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    kg::TensorOf(inputs[3].tensor)->data = x_dev;
+  }
+  {
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(kTokens * kTopK));
+    std::vector<float> rw(static_cast<std::size_t>(kTokens * kTopK));
+    for (int t = 0; t < kTokens; ++t) {
+      for (int k = 0; k < kTopK; ++k) {
+        ids[static_cast<std::size_t>(t * kTopK + k)] = (t + k) % kExperts;
+        rw[static_cast<std::size_t>(t * kTopK + k)] = 0.05F + 0.01F * static_cast<float>(k);
+      }
+    }
+    void* ids_dev = alloc(ids.size() * sizeof(std::int32_t));
+    void* rw_dev = alloc(rw.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(rw_dev, rw.data(), rw.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    kg::TensorOf(inputs[4].tensor)->data = ids_dev;
+    kg::TensorOf(inputs[5].tensor)->data = rw_dev;
+  }
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto submission = execution->Submission(stream).value();
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  void* persist_dev = alloc(persist_bytes);
+  auto launch =
+      (*source)->Launch(0, *execution, stream,
+                        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+                         .bytes = persist_bytes});
+  ASSERT_TRUE(launch);
+
+  struct HeavyOverrideGuard {
+    ~HeavyOverrideGuard() { ex::SetHeavyExpertRowsOverride(-1); }
+  } guard;
+
+  const auto run_with_heavy_rows = [&](int heavy_rows) -> std::vector<float> {
+    ex::SetHeavyExpertRowsOverride(heavy_rows);
+    void* out_dev = alloc(static_cast<std::uint64_t>(kTokens * kWidth) * sizeof(float));
+    kg::TensorOf(output.tensor)->data = out_dev;
+    auto call = (*source)->Lower(*implementation, node, inputs, output);
+    EXPECT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    if (!call) return {};
+    const auto needed = (*call)->scratch_bytes();
+    void* scratch_dev = alloc(needed);
+    auto bound = (*call)->Bind(
+        *implementation, **launch,
+        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(scratch_dev)),
+         .bytes = needed});
+    EXPECT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+    if (!bound) return {};
+    const auto ran = (*bound)->Run(submission);
+    EXPECT_TRUE(ran) << ran.error().detail;
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<float> host(static_cast<std::size_t>(kTokens * kWidth));
+    EXPECT_EQ(cudaMemcpy(host.data(), out_dev, host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host;
+  };
+
+  const auto pure_fused = run_with_heavy_rows(0);
+  const auto heavy_tier = run_with_heavy_rows(4);
+  ASSERT_EQ(pure_fused.size(), static_cast<std::size_t>(kTokens * kWidth));
+  ASSERT_EQ(heavy_tier.size(), pure_fused.size());
+
+  double sum_sq_err = 0.0;
+  double sum_sq_ref = 0.0;
+  for (std::size_t i = 0; i < pure_fused.size(); ++i) {
+    const double d = static_cast<double>(heavy_tier[i]) - static_cast<double>(pure_fused[i]);
+    sum_sq_err += d * d;
+    sum_sq_ref += static_cast<double>(pure_fused[i]) * static_cast<double>(pure_fused[i]);
+  }
+  EXPECT_GT(sum_sq_ref, 1.0);
+  EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3);
+}
+
 }  // namespace

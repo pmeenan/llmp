@@ -1071,6 +1071,29 @@ TEST(Exl3ValidateTest, MoeCoopPartsSpansAndScratchAreChecked) {
   auto odd_width = o;
   odd_width.width = 2816 + 64;
   refused(odd_width, "multiples of 128");
+  // kSwiGluClamp (act = 6) requires a positive finite limit; SiLU (act = 0) rejects a limit.
+  auto clamp_ok = o;
+  clamp_ok.act = 6;
+  clamp_ok.act_limit = 10.0F;
+  const auto clamp_checked = exl3::CheckMoeCoop(clamp_ok);
+  EXPECT_TRUE(clamp_checked.has_value())
+      << Failed(clamp_checked).value_or(exl3::KernelFailure{}).detail;
+  auto clamp_zero = clamp_ok;
+  clamp_zero.act_limit = 0.0F;
+  refused(clamp_zero, "activation limit");
+  auto clamp_neg = clamp_ok;
+  clamp_neg.act_limit = -2.0F;
+  refused(clamp_neg, "activation limit");
+  auto clamp_nan = clamp_ok;
+  clamp_nan.act_limit = std::numeric_limits<float>::quiet_NaN();
+  refused(clamp_nan, "activation limit");
+  auto clamp_inf = clamp_ok;
+  clamp_inf.act_limit = std::numeric_limits<float>::infinity();
+  refused(clamp_inf, "activation limit");
+  auto silu_with_limit = o;
+  silu_with_limit.act = 0;
+  silu_with_limit.act_limit = 10.0F;
+  refused(silu_with_limit, "activation limit");
 }
 
 // The routed pair bound is the int-indexed rows × k and rows × n of the

@@ -70,12 +70,12 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
   return {static_cast<void*>(&values)...};
 }
 
-// Eligibility for non-coop PDL 128-column GEMV (K = 6, 8; M = 1..8):
+// Eligibility for non-coop PDL 128-column GEMV (K = 5, 6, 8; M = 1..8):
 // covers all N where CTA-local sh_A fits within 32 KiB (sustaining >= 2 CTAs/SM
 // on 99+ KiB SMEM GPUs, and >= 3 CTAs/SM when ksplit > 1 compacts sh_A to each
 // CTA's K-slice).
 bool PdlGemv128Eligible(int m, int bits, bool half_bit, int k) {
-  if (half_bit || (bits != 8 && bits != 6) || m < 1 || m > 8) {
+  if (half_bit || (bits != 8 && bits != 6 && bits != 5) || m < 1 || m > 8) {
     return false;
   }
   const std::uint64_t sh_a_bytes =

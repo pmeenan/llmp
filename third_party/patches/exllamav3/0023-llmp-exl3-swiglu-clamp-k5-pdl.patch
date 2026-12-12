@@ -1,0 +1,269 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index abcee62..63a6c15 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -4,7 +4,7 @@
+ 
+ #pragma once
+ 
+-// Non-cooperative, PDL-enabled 128-column decode GEMV kernel for K = 6 and K = 8
++// Non-cooperative, PDL-enabled 128-column decode GEMV kernel for K = 5, 6 and 8
+ // single, multi, and sibling projections (M = 1..8, M * size_k * 2 <= 32 KiB):
+ //
+ // - Each CTA owns one full 128-column Hadamard block (WN = 4 warps x 2 tiles x
+@@ -54,6 +54,11 @@ struct StageSmem {
+     uint32_t dummy[1];
+ };
+ 
++template <>
++struct StageSmem<5> {
++    uint32_t data[kWk][80];  // 8 warps x 80 uint32 (2 tiles x 40 words) = 2.5 KiB
++};
++
+ template <>
+ struct StageSmem<6> {
+     uint32_t data[kWk][96];  // 8 warps x 96 uint32 (2 tiles x 48 words) = 3 KiB
+@@ -129,7 +134,8 @@ template <int bits, int cb, bool c_fp32, bool multi_row>
+ __global__ __launch_bounds__(kThreads, 2)
+ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ {
+-    static_assert(bits == 8 || bits == 6, "exl3_gemv_128_pdl_kernel supports K = 6 and K = 8");
++    static_assert(bits == 8 || bits == 6 || bits == 5,
++                  "exl3_gemv_128_pdl_kernel supports K = 5, 6 and 8");
+     constexpr int kMaxM = multi_row ? 8 : 1;
+ 
+     const int ks = blockIdx.x % p.ksplit;
+@@ -165,15 +171,16 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     const int myn = max(0, min(chunk, k_end - ks0));
+ 
+     const int ntiles = sib_n >> 4;
++    constexpr size_t kTileWords32 = static_cast<size_t>(bits) * 8u;  // 40 (K=5), 48 (K=6)
+     const size_t slice_stride2 = (size_t)ntiles * 32;   // K = 8: 32 uint2 per 16x16 tile
+-    const size_t slice_stride32 = (size_t)ntiles * 48;  // K = 6: 48 uint32 per 16x16 tile
++    const size_t slice_stride32 = (size_t)ntiles * kTileWords32;
+     const uint2* bp2 = reinterpret_cast<const uint2*>(sib_trellis)
+                      + (size_t)ks0 * slice_stride2
+                      + (size_t)(group * 8 + wn * kWnt) * 32
+                      + lane;
+     const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(sib_trellis)
+                          + (size_t)ks0 * slice_stride32
+-                         + (size_t)(group * 8 + wn * kWnt) * 48
++                         + (size_t)(group * 8 + wn * kWnt) * kTileWords32
+                          + lane;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -359,10 +366,14 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+             }
+         }
+     }
+-    else  // bits == 6
++    else  // bits == 5 or bits == 6
+     {
+         auto ld_b32 = [&](int i, int l) -> uint32_t
+         {
++            if constexpr (bits == 5)
++            {
++                if (l == 2 && lane >= 16) return 0u;
++            }
+             const uint32_t* ptr = bp32 + (size_t)i * slice_stride32 + l * 32;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+             uint32_t v;
+@@ -382,7 +393,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 for (int l = 0; l < 3; ++l)
+                     pf[d][l] = ld_b32(d, l);
+ 
+-        const DqLaneMeta<6, false> dq_meta(lane);
++        const DqLaneMeta<bits, false> dq_meta(lane);
+         uint32_t* stage = sh_stage_box.data[warp];
+ 
+         for (int ib = 0; ib < myn; ib += kPf)
+@@ -408,7 +419,14 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 __syncwarp();
+                 stage[lane] = bw[0];
+                 stage[lane + 32] = bw[1];
+-                stage[lane + 64] = bw[2];
++                if constexpr (bits == 6)
++                {
++                    stage[lane + 64] = bw[2];
++                }
++                else
++                {
++                    if (lane < 16) stage[lane + 64] = bw[2];
++                }
+                 __syncwarp();
+ 
+                 const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i - k_base) * 8 + (lane & 3));
+@@ -422,7 +440,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 for (int t = 0; t < kWnt; ++t)
+                 {
+                     FragB f0, f1;
+-                    dq_dispatch_pre<6, cb, false>(stage + t * 48, dq_meta, f0, f1);
++                    dq_dispatch_pre<bits, cb, false>(stage + t * kTileWords32, dq_meta, f0, f1);
+                     exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
+                     exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
+                 }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+index de79458..78fec40 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+@@ -9,6 +9,7 @@
+ #define MOE_ACT_RELU2_NOGATE 2  // non-gated relu2 (NemotronH): gate GEMM and staging skipped
+ #define MOE_ACT_SILU_OAI 3      // gpt-oss clamped SwiGLU (llmp patch 0013)
+ #define MOE_ACT_SOFTCAP 5       // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
++#define MOE_ACT_SILU_CLAMP 6    // kSwiGluClamp: silu(min(g, limit)) * clamp(u, -limit, limit) (llmp patch 0023)
+ 
+ #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
+ #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index 16f3667..701ff5c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -13,6 +13,7 @@
+ #define MOE_COOP_ACT_RELU2 2
+ #define MOE_COOP_ACT_SILU_OAI 3
+ #define MOE_COOP_ACT_SOFTCAP 4    // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
++#define MOE_COOP_ACT_SILU_CLAMP 6 // kSwiGluClamp: silu(min(g, limit)) * clamp(u, -limit, limit) (llmp patch 0023)
+ 
+ #define MOE_COOP_THREADS 512
+ #define MOE_COOP_WNT 2                  // adjacent 16-column tiles per warp (32-column groups per block)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index b1b991f..8b003ce 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -124,12 +124,24 @@ __device__ __forceinline__ float act_softcap_swiglu(float g, float u, float limi
+     return gc * (1.0f / (1.0f + __expf(-g))) * uc;
+ }
+ 
++// kSwiGluClamp: gate clamped from above only before silu, up symmetrically
++__device__ __forceinline__ float act_clamp_swiglu(float g, float u, float limit)
++{
++    if (limit != 0.0f)
++    {
++        g = fminf(g, limit);
++        u = fminf(fmaxf(u, -limit), limit);
++    }
++    return act_silu(g) * u;
++}
++
+ // Gated activation with the act_limit semantics of act_mul_kernel_*: gate lane activated, up lane
+ // clamped symmetrically and the activated gate from above when a limit is set. Gateless experts
+ // pass g = u, giving relu(u) * u = relu2(u) exactly
+ __device__ __forceinline__ float act_gate(int act, bool gated, float g, float u, float limit, float limit2)
+ {
+     if (act == MOE_COOP_ACT_SILU_OAI) return act_oai_swiglu(g, u, limit);
++    if (act == MOE_COOP_ACT_SILU_CLAMP) return act_clamp_swiglu(g, u, limit);
+     if (act == MOE_COOP_ACT_SOFTCAP) return act_softcap_swiglu(g, u, limit, limit2);
+     float x;
+     if (!gated) x = fmaxf(0.0f, u);
+diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+index 926d1eb..659c02b 100644
+--- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+@@ -10,6 +10,8 @@
+ // Inkling2 softcapped swiglu: softcap(g, act_limit) * sigmoid(g) * softcap(u, act_limit2) with
+ // softcap(x, c) = c * tanh(x / c); the limits are the softcaps, not clamps
+ #define ACT_SOFTCAP 5
++// kSwiGluClamp: silu(min(g, act_limit)) * clamp(u, -act_limit, act_limit) (llmp patch 0023)
++#define ACT_SILU_CLAMP 6
+ 
+ // Hadamard transform 128-element vector across one warp, with optional pre and post scales
+ 
+@@ -359,7 +361,8 @@ void had_hf_r_128_guad_inner
+     vu = had(vu);
+ 
+     int i = blockIdx.y * 32 + t;
+-    const bool llmp_ext = act_function == ACT_SILU_OAI || bias_g != nullptr || bias_u != nullptr ||
++    const bool llmp_ext = act_function == ACT_SILU_OAI || act_function == ACT_SILU_CLAMP ||
++                          bias_g != nullptr || bias_u != nullptr ||
+                           (logical_I > 0 && col_base + 128 > logical_I);
+     if (llmp_ext)
+     {
+@@ -408,6 +411,15 @@ void had_hf_r_128_guad_inner
+                 }
+                 a = (uv + 1.0f) * (gv * (1.0f / (1.0f + __expf(-1.702f * gv))));
+             }
++            else if (act_function == ACT_SILU_CLAMP)
++            {
++                if (act_limit != 0.0f)
++                {
++                    gv = fminf(gv, act_limit);
++                    uv = fminf(fmaxf(uv, -act_limit), act_limit);
++                }
++                a = (gv * (1.0f / (1.0f + __expf(-gv)))) * uv;
++            }
+             else if (act_function == ACT_SOFTCAP)
+             {
+                 float gc = act_limit * tanhf(gv / act_limit) / (1.0f + __expf(-gv));
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 4f0a1cf..6d5c8f8 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -225,6 +225,10 @@ const void* Gemv128PdlKernel(int bits, int codebook, bool fp32, bool multi_row)
+         return multi_row ? Gemv128PdlKernelInst<6, true>(codebook, fp32)
+                          : Gemv128PdlKernelInst<6, false>(codebook, fp32);
+     }
++    if (bits == 5) {
++        return multi_row ? Gemv128PdlKernelInst<5, true>(codebook, fp32)
++                         : Gemv128PdlKernelInst<5, false>(codebook, fp32);
++    }
+     return nullptr;
+ }
+ 
+@@ -292,7 +296,7 @@ bool KernelSupportsPdl(const void* kernel) {
+ }  // namespace
+ 
+ void Gemv128PdlPrepare() {
+-    for (const int bits : {6, 8}) {
++    for (const int bits : {5, 6, 8}) {
+         for (const int cb : {0, 1, 2}) {
+             for (const bool fp32 : {false, true}) {
+                 if (const void* k = Gemv128PdlKernel(bits, cb, fp32, true); k != nullptr) {
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index e6e8ca7..fe29911 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -121,7 +121,7 @@ struct MoeCoopArgs {
+   const std::int64_t* d_bias = nullptr;
+   bool bias_f32 = false;
+   int n_local = 0;  // entries in each table
+-  int act = 0;      // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
++  int act = 0;      // 0 SiLU, 1 tanh GELU, 3 swiglu_oai, 6 swiglu_clamp
+   float act_limit = 0.0f;
+   // Scratch, rows of slots_max (>= bsz * topk; the k-splits' partials take the rest).
+   void* had_g = nullptr;  // half (slots_max, Hi)
+@@ -166,7 +166,7 @@ struct MoeFusedArgs {
+   const std::int64_t* slot_base = nullptr;     // (experts) first slot of each expert's rows
+   const std::int64_t* tables = nullptr;  // 9 x experts pointers: g, u, d x trellis, suh, svh
+   int tokens = 0, topk = 0, experts = 0, H = 0, I = 0, H_logical = 0, I_logical = 0;
+-  int act = 0;  // 0 SiLU, 1 GELU, 3 swiglu_oai
++  int act = 0;  // 0 SiLU, 1 GELU, 3 swiglu_oai, 6 swiglu_clamp
+   float act_limit = 0.0f;
+   const void* g_bias = nullptr;
+   const void* u_bias = nullptr;
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index e212bbb..7bbb229 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -147,7 +147,8 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+       a.bsz > a.rows_max || a.Hi <= 0 || a.I <= 0 || a.Ho <= 0 || a.Hi % 128 != 0 ||
+       a.I % 128 != 0 || a.Ho % 128 != 0 || a.H_out < 1 || a.H_out > a.Ho || a.H_out % 4 != 0 ||
+       a.H < 1 || a.H > a.Hi || a.H % 4 != 0 || a.I_logical < 0 || a.I_logical > a.I ||
+-      (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU && a.act != MOE_COOP_ACT_SILU_OAI) ||
++      (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU &&
++       a.act != MOE_COOP_ACT_SILU_OAI && a.act != MOE_COOP_ACT_SILU_CLAMP) ||
+       sms < 1 || !a.x || !a.sel || !a.rw || !a.ctr || !a.out)
+     return 1;
+   MoeCoopParams p = {};
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 9771d64..c8dd0f5 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -245,7 +245,7 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+   if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, a.H, a.I) || a.tokens < 1 || a.topk < 1 ||
+       a.topk > kGatherMaxTopk || a.experts < 1 || a.groups < 1 ||
+       a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || a.count_max < 0 ||
+-      (a.act != 0 && a.act != 1 && a.act != MOE_ACT_SILU_OAI) ||
++      (a.act != 0 && a.act != 1 && a.act != MOE_ACT_SILU_OAI && a.act != MOE_ACT_SILU_CLAMP) ||
+       a.H_logical < 0 || a.H_logical > a.H || a.I_logical < 0 || a.I_logical > a.I ||
+       !a.x || !a.count || !a.token_sorted || !a.weight_sorted || !a.slot_base || !a.tables ||
+       !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)

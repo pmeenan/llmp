@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -334,6 +335,13 @@ __device__ __forceinline__ float ActGlu(float g, float u, int act, float limit) 
     }
     return (u + 1.0F) * (g * (1.0F / (1.0F + __expf(-1.702F * g))));
   }
+  if (act == 6) {
+    if (limit != 0.0F) {
+      g = fminf(g, limit);
+      u = fminf(fmaxf(u, -limit), limit);
+    }
+    return (g / (1.0F + __expf(-g))) * u;
+  }
   if (act == 0) return (g / (1.0F + __expf(-g))) * u;
   const float t = 0.7978845608028654F * (g + (0.044715F * g * g * g));
   return (0.5F * g * (1.0F + tanhf(t))) * u;
@@ -524,13 +532,17 @@ std::string Check(const Operands& o) {
       static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
   if (o.width < 128 || o.hidden < 128 || o.width % 128 != 0 || o.hidden % 128 != 0 ||
       o.experts < 1 || o.experts > 4096 || o.used < 1 || o.tokens < 1 || assignments > INT32_MAX ||
-      o.rows < 1 || (o.act != 0 && o.act != 1 && o.act != 3) ||
+      o.rows < 1 || (o.act != 0 && o.act != 1 && o.act != 3 && o.act != 6) ||
       o.batch != BatchExperts(o.experts, o.width, o.hidden, o.l2_bytes) ||
       Batches(o.experts, assignments, o.rows, o.batch) < 1 || o.reconstruct_gu == nullptr ||
       o.reconstruct_d == nullptr)
     return std::format(
         "heavy EXL3 MoE tier: width {} hidden {} experts {} used {} tokens {} rows {} batch {}",
         o.width, o.hidden, o.experts, o.used, o.tokens, o.rows, o.batch);
+  const bool needs_limit = o.act == 3 || o.act == 6;
+  if (!std::isfinite(o.act_limit) || (needs_limit && o.act_limit <= 0.0F) ||
+      (!needs_limit && o.act_limit != 0.0F))
+    return "heavy EXL3 MoE tier: activation limit is invalid";
   // CUTLASS's GemmCoord and the kernels' row indexing are int.
   if (static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.hidden) > INT32_MAX ||
       assignments * static_cast<std::uint64_t>(o.width) > INT32_MAX * 8ULL)
