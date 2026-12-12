@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@
 #include "platform/direct_io.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission_internal.h"
+#include "runtime/memory_guard.h"
 #include "runtime/numerical_evidence.h"
 #include "spec/image_family.h"
 #include "spec/stored.h"
@@ -1396,6 +1398,123 @@ std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
     }
   }
   return out;
+}
+
+ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
+                                     const ModelIndexEnvironment& env,
+                                     const ModelIndexFingerprint& fingerprint) {
+  ModelIndexEntry entry;
+  entry.key = ModelIndexCacheKey{
+      .artifact_id = artifact.id(),
+      .content_sha256 = artifact.content_digest(),
+      .build_id = env.build_id,
+      .profile = env.profile,
+      .platform_capabilities_digest = env.platform_capabilities_digest,
+  };
+  entry.architecture = artifact.model().architecture;
+  entry.container = artifact.model().container;
+  entry.resource_count = static_cast<std::uint32_t>(
+      std::min<std::size_t>(artifact.resources().size() + artifact.expert_arrays().size(),
+                            std::numeric_limits<std::uint32_t>::max()));
+  entry.group_count = static_cast<std::uint32_t>(
+      std::min<std::size_t>(artifact.groups().size(), std::numeric_limits<std::uint32_t>::max()));
+  entry.shard_count = static_cast<std::uint32_t>(
+      std::min<std::size_t>(artifact.shards().size(), std::numeric_limits<std::uint32_t>::max()));
+  entry.fingerprint = fingerprint;
+
+  std::uint64_t weight_bytes = 0;
+  std::uint64_t params = 0;
+  for (const auto& res : artifact.resources()) {
+    if (__builtin_add_overflow(weight_bytes, res.bytes.value(), &weight_bytes)) {
+      weight_bytes = std::numeric_limits<std::uint64_t>::max();
+    }
+    if (res.format && res.part == format::PartRole::kData) {
+      std::uint64_t elems = 1;
+      for (std::uint8_t d = 0; d < res.format->shape.rank; ++d) {
+        if (__builtin_mul_overflow(elems, res.format->shape.ne[d], &elems)) {
+          elems = 0;
+          break;
+        }
+      }
+      if (!__builtin_add_overflow(params, elems, &params)) {
+        // accumulated
+      }
+    }
+  }
+  for (const auto& arr : artifact.expert_arrays()) {
+    std::uint64_t arr_bytes = 0;
+    if (__builtin_mul_overflow(arr.slice_bytes.value(), static_cast<std::uint64_t>(arr.count),
+                               &arr_bytes) ||
+        __builtin_add_overflow(weight_bytes, arr_bytes, &weight_bytes)) {
+      weight_bytes = std::numeric_limits<std::uint64_t>::max();
+    }
+    if (arr.format && arr.part == format::PartRole::kData) {
+      std::uint64_t elems = arr.count;
+      for (std::uint8_t d = 0; d < arr.format->shape.rank; ++d) {
+        if (__builtin_mul_overflow(elems, arr.format->shape.ne[d], &elems)) {
+          elems = 0;
+          break;
+        }
+      }
+      if (!__builtin_add_overflow(params, elems, &params)) {
+        // accumulated
+      }
+    }
+  }
+  entry.weight_bytes = weight_bytes;
+  entry.parameter_count = params;
+
+  // Estimate detail reservation bytes from StartupArtifactBytes when available.
+  if (auto detail_bytes = StartupArtifactBytes(artifact); detail_bytes) {
+    entry.estimated_detail_bytes = *detail_bytes;
+  } else {
+    entry.estimated_detail_bytes =
+        (static_cast<std::uint64_t>(entry.resource_count) * 512ULL) +
+        (static_cast<std::uint64_t>(entry.group_count) * 256ULL) + (std::uint64_t{64} << 10U);
+  }
+
+  auto admitted = ReadComponentAdmission(artifact);
+  if (!admitted) {
+    entry.support_status = SupportStatus::kUnsupported;
+    entry.unsupported_reason = admitted.error();
+    entry.pipeline = "unknown";
+    entry.estimated_plan_bytes = std::uint64_t{256} << 10U;
+    return entry;
+  }
+
+  entry.support_status = SupportStatus::kSupported;
+  entry.pipeline = std::string(spec::PipelineName(admitted->model.pipeline));
+  switch (admitted->model.pipeline) {
+    case spec::PipelineKind::kLlm:
+    case spec::PipelineKind::kEmbedding:
+    case spec::PipelineKind::kDecision:
+      entry.modalities = {"text"};
+      break;
+    case spec::PipelineKind::kImage:
+      entry.modalities = {"image"};
+      break;
+    case spec::PipelineKind::kSpeech:
+      entry.modalities = {"audio"};
+      break;
+    case spec::PipelineKind::kVideo:
+      entry.modalities = {"video"};
+      break;
+  }
+
+  std::set<std::string> ops;
+  std::uint64_t total_layers = 0;
+  for (const auto& stage : admitted->model.stages) {
+    entry.context_length = std::max(entry.context_length, stage.context);
+    total_layers += stage.layers.size();
+    spec::EachComponent(stage, [&](const spec::ComponentRef& c, std::string_view) {
+      ops.emplace(c.kind);
+    });
+  }
+  entry.operations.assign(ops.begin(), ops.end());
+  // Conservative per-layer step-plan floor estimate (64 KiB/layer, min 256 KiB).
+  entry.estimated_plan_bytes =
+      std::max<std::uint64_t>(total_layers * (std::uint64_t{64} << 10U), std::uint64_t{256} << 10U);
+  return entry;
 }
 
 }  // namespace llmp::runtime

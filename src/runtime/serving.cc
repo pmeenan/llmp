@@ -632,6 +632,26 @@ Status Server::Start(bool snapshot) {
     Log(std::format("warning: the calibration directory {}/{}: {}; used as found",
                     roles_.state.string(), config::kCalibrationDirectory, note));
   }
+  lifecycle_env_ = CurrentModelIndexEnvironment("default");
+  std::vector<ModelLifecycleRegistry::ArtifactTarget> lifecycle_targets;
+  for (const config::ModelEntry& entry : config_.models) {
+    if (entry.artifact) {
+      lifecycle_targets.push_back(
+          ModelLifecycleRegistry::ArtifactTarget{.alias = entry.name, .artifact_id = *entry.artifact});
+    }
+  }
+  if (!lifecycle_targets.empty()) {
+    lifecycle_.ScanInstalled(roles_.installed, roles_.state, lifecycle_env_, lifecycle_targets);
+    const auto telem = lifecycle_.telemetry();
+    if (lifecycle_.cache_discarded_corrupt()) {
+      Log("model lifecycle: discarded corrupt or incompatible model-index-cache.json; rebuilding");
+    }
+    Log(std::format("model lifecycle: shallow scan of {} artifacts in {:.2f} ms "
+                    "({} cache hits, {} misses, {} shallow failures, {} pruned; {} compact bytes)",
+                    telem.total_artifacts, telem.startup_scan_ms, telem.cache_hits,
+                    telem.cache_misses, telem.shallow_failures, telem.pruned_entries,
+                    telem.compact_metadata_bytes));
+  }
   for (const config::ModelEntry& entry : config_.models) {
     auto opened = std::make_shared<OpenedModelArtifacts>();
     const StartupArtifactFunder funder = [this](const artifact::Artifact& target,
@@ -645,6 +665,14 @@ Status Server::Start(bool snapshot) {
     auto facts = ReadArtifactFacts(entry, roles_.installed, opened.get(), funder);
     if (!facts) {
       return Error(std::format("model {}: {}", entry.name, facts.error()));
+    }
+    if (entry.artifact && opened->target) {
+      ModelIndexFingerprint fp;
+      if (const auto shallow = lifecycle_.ShallowOf(entry.name); shallow) {
+        fp = shallow->fingerprint;
+      }
+      lifecycle_.RecordRegisteredEntry(
+          entry.name, BuildModelIndexEntry(*opened->target, lifecycle_env_, fp));
     }
     facts->diagnostic_unqualified_verify = options_.diagnostic_unqualified_history_rows;
     // Its calibration on this machine, if one is recorded for this device,
@@ -689,6 +717,12 @@ Status Server::Start(bool snapshot) {
     settings.push_back(std::move(*resolved));
     calibrations.push_back(std::move(record));
     opened_artifacts.push_back(std::move(opened));
+  }
+  if (!lifecycle_targets.empty()) {
+    if (auto saved = lifecycle_.SaveCache(); !saved) {
+      Log(std::format("model lifecycle: warning: could not save model index cache: {}",
+                      saved.error()));
+    }
   }
   if (!prepaid) {
     if (auto r = node_.Open(); !r) return r;
@@ -1692,6 +1726,8 @@ Status Server::TearDown() {
     return {};
   }
   if (started_) {
+    lifecycle_.Stop();
+    std::ignore = lifecycle_.SaveCache();
     RecordCalibrations();
     // What the incremental spills and swaps left unwritten, and the
     // reclaims that found too little to take, or ended short when a victim
@@ -1814,6 +1850,47 @@ Served* Server::Find(std::string_view name) {
     }
   }
   return nullptr;
+}
+
+ModelRegistrationState Server::RegistrationState(std::string_view name) const {
+  if (lifecycle_.Contains(name)) {
+    return lifecycle_.StateOf(name);
+  }
+  for (const auto& m : models_) {
+    if (m->name() == name) {
+      return ModelRegistrationState::kRegistered;
+    }
+  }
+  return ModelRegistrationState::kFailed;
+}
+
+std::optional<RegistrationRefusal> Server::CheckRegistrationReady(std::string_view name) const {
+  if (lifecycle_.Contains(name)) {
+    return lifecycle_.CheckRegistrationReady(name);
+  }
+  for (const auto& m : models_) {
+    if (m->name() == name) {
+      return std::nullopt;
+    }
+  }
+  return RegistrationRefusal{
+      .error = api::Error{.status = 404,
+                          .type = "invalid_request_error",
+                          .message = std::format("model '{}' not found", name),
+                          .param = "model",
+                          .code = "model_not_found"},
+      .retry_after_seconds = 0,
+  };
+}
+
+bool Server::DropIdleModelDetail(std::string_view name) {
+  Served* m = Find(name);
+  if (m == nullptr || m == resident_) {
+    return false;
+  }
+  m->DropPlans();
+  (void)lifecycle_.DropIdleDetail(name);
+  return true;
 }
 
 Status Server::InRequest(Served& m, const std::function<Status()>& body, bool* capacity_refused) {

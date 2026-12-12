@@ -1803,6 +1803,14 @@ target_link_libraries(component_admission_test PRIVATE llmp_runtime llmp_compone
 llmp_gtest(component_admission_test TEST_PREFIX unit. WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
              PROPERTIES LABELS unit ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
+# M5-10 model lifecycle: compact installed-model index cache, shallow startup
+# scan, deferred background registration (503 + Retry-After), and on-demand
+# detail/plan construction and idle drop inside F reservations.
+add_executable(model_lifecycle_test model_lifecycle_test.cc)
+target_link_libraries(model_lifecycle_test PRIVATE llmp_runtime llmp_catalog llmp_artifact
+                                                   llmp_format llmp_test_artifact_writer)
+llmp_gtest(model_lifecycle_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The model spec's canonical JSON, refusals and bound digest; the
 # architecture mappings as data and applied to the Gemma tensor tables with
 # their profiles' values (tests/support/families/gemma.h).

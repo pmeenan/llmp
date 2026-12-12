@@ -27,6 +27,7 @@
 #include "planner/policy.h"
 #include "planner/select.h"
 #include "runtime/approvals.h"
+#include "runtime/model_index_cache.h"
 #include "runtime/numerical_evidence.h"
 #include "spec/image_family.h"
 #include "spec/mapping.h"
@@ -331,6 +332,15 @@ std::expected<spec::PolicyRule, std::string> AdmittedPolicy(const spec::ModelSpe
 std::expected<spec::PolicyRule, std::string> ComponentAdmissionPolicy(
     const spec::ModelSpec& model, const spec::Source& source,
     std::span<const artifact::Source> origins, const spec::Envelope& envelope);
+
+// Derives a compact ModelIndexEntry from an opened v1 artifact during
+// registration, settling support status (via ReadComponentAdmission),
+// model summary (architecture, pipeline, modalities, context, parameter count,
+// weight bytes, operation set), and estimated first-use F reservation bytes
+// for detail + plans.
+ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
+                                     const ModelIndexEnvironment& env,
+                                     const ModelIndexFingerprint& fingerprint = {});
 
 }  // namespace llmp::runtime
 #endif  // LLMP_RUNTIME_COMPONENT_ADMISSION_H_

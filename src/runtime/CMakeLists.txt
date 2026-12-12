@@ -21,7 +21,7 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
-                                  kept_record.cc memory_guard.cc model_settings.cc stored_binding_bound.cc image_stage.cc
+                                  kept_record.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
                                   memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")

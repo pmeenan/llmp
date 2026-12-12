@@ -103,6 +103,7 @@
 #include "runtime/llm_build.h"
 #include "runtime/memory_guard.h"
 #include "runtime/memory_policy.h"
+#include "runtime/model_index_cache.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
 #include "runtime/prefix_key.h"
@@ -2636,6 +2637,15 @@ class Server {
   std::span<const std::unique_ptr<Served>> models() const { return models_; }
   Served* resident() const { return resident_; }
 
+  // Model lifecycle (M5-10): compact installed-model index cache, shallow
+  // startup scan, background registration state, and idle detail drop.
+  const ModelLifecycleRegistry& lifecycle() const { return lifecycle_; }
+  ModelLifecycleRegistry& lifecycle() { return lifecycle_; }
+  ModelLifecycleTelemetry lifecycle_telemetry() const { return lifecycle_.telemetry(); }
+  ModelRegistrationState RegistrationState(std::string_view name) const;
+  std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view name) const;
+  bool DropIdleModelDetail(std::string_view name);
+
   // Makes `m` the resident model (above); `parts` gets a swap's parts, or
   // with nothing resident the first load's (evict and restore 0).
   // `spill_state` false keeps the outgoing LLM's state resident (0
@@ -3045,6 +3055,8 @@ class Server {
   // (RelieveRefusedState): no shrink before its retry.
   std::optional<Clock::time_point> lent_at_;
   PressureTrim pressure_;  // when pressure from outside has it trim
+  ModelIndexEnvironment lifecycle_env_;
+  ModelLifecycleRegistry lifecycle_;
 };
 
 // The commands (commands.h), on a started server; the process's exit
