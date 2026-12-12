@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -143,6 +145,33 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
           std::format("cannot open {}/cgroup.procs: {}", cgroup.string(), Errno(error)));
     }
   }
+  std::array<int, 2> grant_req_pipe{-1, -1};
+  std::array<int, 2> grant_rep_pipe{-1, -1};
+  auto close_grant_pipes = [&]() {
+    for (int& fd : grant_req_pipe) {
+      if (fd >= 0) {
+        (void)::close(fd);
+        fd = -1;
+      }
+    }
+    for (int& fd : grant_rep_pipe) {
+      if (fd >= 0) {
+        (void)::close(fd);
+        fd = -1;
+      }
+    }
+  };
+  if (options.grant_channel) {
+    if (::pipe2(grant_req_pipe.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(grant_rep_pipe.data(), O_CLOEXEC) != 0) {
+      const int error = errno;
+      close_grant_pipes();
+      if (procs >= 0) (void)::close(procs);
+      (void)::close(lock);
+      cleanup_cgroup();
+      return std::unexpected("cannot create job grant pipes: " + Errno(error));
+    }
+  }
   // Everything the child needs, prepared before fork().
   std::vector<std::string> args(argv.begin(), argv.end());
   std::vector<char*> args_c;
@@ -152,10 +181,19 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
   }
   args_c.push_back(nullptr);
   std::vector<std::string> env = {std::format("{}={}", kJobLockFdVariable, lock)};
+  if (options.grant_channel) {
+    env.push_back(std::format("{}={}", kPublishGrantReqFdVariable, grant_req_pipe[1]));
+    env.push_back(std::format("{}={}", kPublishGrantRepFdVariable, grant_rep_pipe[0]));
+  }
+  const std::string lock_prefix = std::format("{}=", kJobLockFdVariable);
+  const std::string req_prefix = std::format("{}=", kPublishGrantReqFdVariable);
+  const std::string rep_prefix = std::format("{}=", kPublishGrantRepFdVariable);
   for (char** entry = environ; *entry != nullptr;
        ++entry) {  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-    if (!std::string_view(*entry).starts_with(std::format("{}=", kJobLockFdVariable))) {
-      env.emplace_back(*entry);
+    const std::string_view sv(*entry);
+    if (!sv.starts_with(lock_prefix) && !sv.starts_with(req_prefix) &&
+        !sv.starts_with(rep_prefix)) {
+      env.emplace_back(sv);
     }
   }
   std::vector<char*> env_c;
@@ -169,6 +207,7 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
   if (options.confinement) {
     auto prepared = PrepareConfinement(*options.confinement);
     if (!prepared) {
+      close_grant_pipes();
       if (procs >= 0) (void)::close(procs);
       (void)::close(lock);
       cleanup_cgroup();
@@ -183,6 +222,7 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
   std::array<int, 2> report{-1, -1};
   if (::pipe2(report.data(), O_CLOEXEC) != 0) {
     const int error = errno;
+    close_grant_pipes();
     if (procs >= 0) (void)::close(procs);
     (void)::close(lock);
     cleanup_cgroup();
@@ -193,6 +233,7 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     const int error = errno;
     (void)::close(report[0]);
     (void)::close(report[1]);
+    close_grant_pipes();
     if (procs >= 0) (void)::close(procs);
     (void)::close(lock);
     cleanup_cgroup();
@@ -233,6 +274,12 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
         stage = 'l';
         child_error = errno;
       }
+      if (stage == 'e' && grant_req_pipe[1] >= 0 &&
+          (::fcntl(grant_req_pipe[1], F_SETFD, 0) != 0 ||
+           ::fcntl(grant_rep_pipe[0], F_SETFD, 0) != 0)) {
+        stage = 'l';
+        child_error = errno;
+      }
       if (stage == 'e' && prepared_confinement) {
         if (const int err = prepared_confinement->ApplyInChild(); err != 0) {
           stage = 's';
@@ -258,12 +305,21 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
   }
   (void)::close(report[1]);
   if (output_pipe[1] >= 0) (void)::close(output_pipe[1]);
+  if (grant_req_pipe[1] >= 0) {
+    (void)::close(grant_req_pipe[1]);
+    grant_req_pipe[1] = -1;
+  }
+  if (grant_rep_pipe[0] >= 0) {
+    (void)::close(grant_rep_pipe[0]);
+    grant_rep_pipe[0] = -1;
+  }
   prepared_confinement.reset();
   if (procs >= 0) (void)::close(procs);
   (void)::close(lock);  // the job holds it now
   if (pid < 0) {
     (void)::close(report[0]);
     if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    close_grant_pipes();
     cleanup_cgroup();
     return std::unexpected("cannot start the job: " + Errno(fork_error));
   }
@@ -283,6 +339,7 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
     if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    close_grant_pipes();
     cleanup_cgroup();
     return std::unexpected("cannot learn whether the job started: " + Errno(read_error));
   }
@@ -294,6 +351,7 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     reaper_detail::ReleaseClaim(pid);
     (void)ReapExited();
     if (output_pipe[0] >= 0) (void)::close(output_pipe[0]);
+    close_grant_pipes();
     cleanup_cgroup();
     const char* what = "run";
     if (message[0] == 'c') {
@@ -312,13 +370,19 @@ std::expected<ManagedJob, std::string> StartManagedJob(const std::optional<fs::p
     return ManagedJob{.pid = pid,
                       .cgroup = std::move(cgroup),
                       .claim = ScopedChildClaim::AdoptClaimed(pid),
-                      .output_fd = output_pipe[0]};
+                      .output_fd = output_pipe[0],
+                      .grant_req_fd = grant_req_pipe[0],
+                      .grant_rep_fd = grant_rep_pipe[1]};
   }
   // The child has exec'd inside its cgroup: transfer reaping to ReapExited().
   reaper_detail::ReleaseClaim(pid);
   (void)ReapExited();
-  return ManagedJob{
-      .pid = pid, .cgroup = std::move(cgroup), .claim = {}, .output_fd = output_pipe[0]};
+  return ManagedJob{.pid = pid,
+                    .cgroup = std::move(cgroup),
+                    .claim = {},
+                    .output_fd = output_pipe[0],
+                    .grant_req_fd = grant_req_pipe[0],
+                    .grant_rep_fd = grant_rep_pipe[1]};
 }
 
 std::expected<StartedJob, std::string> StartJob(const fs::path& jobs_root, std::string_view id,
@@ -351,6 +415,28 @@ std::expected<bool, std::string> CgroupPopulated(const fs::path& cgroup) {
 
 std::expected<void, std::string> KillCgroup(const fs::path& cgroup) {
   return WriteFile(cgroup / "cgroup.kill", "1\n");
+}
+
+std::expected<void, std::string> RemoveCgroup(const fs::path& cgroup) {
+  if (cgroup.empty()) return {};
+  auto populated = CgroupPopulated(cgroup);
+  if (!populated) {
+    return std::unexpected(populated.error());
+  }
+  if (*populated) {
+    return std::unexpected(std::format("cgroup {} is still populated", cgroup.string()));
+  }
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    if (::rmdir(cgroup.c_str()) == 0 || errno == ENOENT) {
+      return {};
+    }
+    const int err = errno;
+    if (err != EBUSY) {
+      return std::unexpected(std::format("cannot remove cgroup {}: {}", cgroup.string(), Errno(err)));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return std::unexpected(std::format("cannot remove cgroup {}: {}", cgroup.string(), Errno(EBUSY)));
 }
 
 std::expected<bool, std::string> LockIsFree(const fs::path& lock_file) {

@@ -743,10 +743,12 @@ void ManagementServer::HandleConnection(int client_fd) {
         }
       }
       const auto dep = FindDependentArtifact(config_.installed_dir, id);
+      const std::string dep_json =
+          (dep && *dep) ? JsonEscape(**dep) : std::string("null");
       const std::string body = std::format(
           "{{\"active_leases\":{},\"bytes\":{},\"dependent\":{},\"id\":{},\"kind\":{},"
           "\"manifest\":{}}}\n",
-          leases_.ActiveLeases(id), bytes, dep ? JsonEscape(*dep) : std::string("null"),
+          leases_.ActiveLeases(id), bytes, dep_json,
           JsonEscape(id), is_comp ? "\"composition\"" : "\"artifact\"", manifest_raw);
       SendResponse(client_fd, 200, body);
       return;

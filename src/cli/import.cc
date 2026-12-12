@@ -146,7 +146,7 @@ void AppendArchiveVariantWeights(const import::ArchiveInput& archive,
 // then the codec (which the frames' codes feed, spec::PipelineStagesOf).
 int ImportSpeech(const std::filesystem::path& source, const std::filesystem::path& store,
                  const std::filesystem::path& codec, std::uint64_t metadata,
-                 std::string_view variant, std::FILE* out, std::FILE* err) {
+                 std::string_view variant, bool no_archive_event, std::FILE* out, std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string codec_text = codec.string();
@@ -295,7 +295,7 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   if (!Print(out, Outcome(*composition, err))) return kExitFailure;
   auto archive = import::FindArchiveInput(source);
   if (!archive) return Failure(err, archive.error());
-  if (*archive) {
+  if (*archive && !no_archive_event) {
     auto talker_source = import::SelectArchiveSource(**archive, source);
     if (!talker_source) return Failure(err, talker_source.error());
     auto talker_ckpt = import::ReadCheckpoint(*talker_source);
@@ -331,7 +331,8 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
 int ImportWhisper(const std::filesystem::path& source, const std::filesystem::path& store,
                   std::uint64_t metadata, std::string_view variant,
                   const std::optional<import::ArchiveInput>& archive,
-                  const import::Checkpoint& input, std::FILE* out, std::FILE* err) {
+                  const import::Checkpoint& input, bool no_archive_event, std::FILE* out,
+                  std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string mib = std::to_string(metadata >> 20U);
@@ -412,7 +413,7 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
   });
   if (!composition) return Failure(err, composition.error());
   if (!Print(out, Outcome(*composition, err))) return kExitFailure;
-  if (archive) {
+  if (archive && !no_archive_event) {
     import::Checkpoint catalog_source{};
     import::Checkpoint weights_part{};
     weights_part.files = input.files;
@@ -428,7 +429,8 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
 int ImportKokoro(const std::filesystem::path& source, const std::filesystem::path& store,
                  std::uint64_t metadata, std::string_view variant,
                  const std::optional<import::ArchiveInput>& archive,
-                 const import::Checkpoint& input, std::FILE* out, std::FILE* err) {
+                 const import::Checkpoint& input, bool no_archive_event, std::FILE* out,
+                 std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string mib = std::to_string(metadata >> 20U);
@@ -570,7 +572,7 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
   });
   if (!composition) return Failure(err, composition.error());
   if (!Print(out, Outcome(*composition, err))) return kExitFailure;
-  if (archive) {
+  if (archive && !no_archive_event) {
     import::Checkpoint catalog_source{};
     catalog_source.files = std::move(kept_files);
     import::Checkpoint weights_part{};
@@ -635,9 +637,15 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::uint64_t metadata = std::uint64_t{4} << 30U;
   bool limit_seen = false;
   bool strict_links = false;
+  bool no_archive_event = false;
   for (std::size_t i = 1; i < args.size();) {
     if (args[i] == "--strict-links") {
       strict_links = true;
+      ++i;
+      continue;
+    }
+    if (args[i] == "--no-archive-event") {
+      no_archive_event = true;
       ++i;
       continue;
     }
@@ -684,7 +692,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
         !reuse.empty() || !decision_backbone.empty())
       return usage();
-    return ImportSpeech(source, store, speech_codec, metadata, variant, out, err);
+    return ImportSpeech(source, store, speech_codec, metadata, variant, no_archive_event, out, err);
   }
   if (store.empty() || (!draft_head.empty() && component != "mtp") ||
       (!reuse.empty() && (!component.empty() || !target_id.empty() || !draft_head.empty())))
@@ -785,7 +793,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     });
     if (!composed) return Failure(err, composed.error());
     if (!Print(out, Outcome(*written, err) + Outcome(*composed, err))) return kExitFailure;
-    if (*archive) {
+    if (*archive && !no_archive_event) {
       import::Checkpoint catalog_source{};
       import::Checkpoint head_part{};
       head_part.files = head->files;
@@ -894,7 +902,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       Print(err, "llmp import: published; cannot write result to standard output\n");
       return kExitFailure;
     }
-    if (*archive) {
+    if (*archive && !no_archive_event) {
       std::expected<void, import::Error> recorded;
       if (composition) {
         auto opened = artifact::OpenComposition(result.path);
@@ -1058,11 +1066,13 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (target && (input->container == "safetensors" || input->container == "mlx")) return usage();
   if (input->container == "safetensors" && input->architecture == "whisper") {
     if (target || !reuse.empty()) return usage();
-    return ImportWhisper(source, store, metadata, variant, *archive, *input, out, err);
+    return ImportWhisper(source, store, metadata, variant, *archive, *input, no_archive_event, out,
+                         err);
   }
   if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
     if (target || !reuse.empty()) return usage();
-    return ImportKokoro(source, store, metadata, variant, *archive, *input, out, err);
+    return ImportKokoro(source, store, metadata, variant, *archive, *input, no_archive_event, out,
+                        err);
   }
   if (allow_auto_compose && input->container == "safetensors" && input->architecture == "breeze") {
     if (target || !reuse.empty()) return usage();
@@ -1078,7 +1088,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
           err, {.rule = import::Rule::kConfig,
                 .reason = "breeze checkpoint requires bundled audio_tokenizer/ or --speech-codec"});
     }
-    return ImportSpeech(source, store, codec_dir, metadata, variant, out, err);
+    return ImportSpeech(source, store, codec_dir, metadata, variant, no_archive_event, out, err);
   }
   if (import::IsImagePipeline(*input)) {
     if (target) return usage();

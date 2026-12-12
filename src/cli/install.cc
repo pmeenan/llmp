@@ -158,7 +158,9 @@ int Install(std::span<const std::string_view> args, std::FILE* out, std::FILE* e
   }
 
   // Invoke native importer with strict no-links confinement policy (D-063, D-114).
-  const std::string rev_str = archived->revision_dir.string();
+  const std::filesystem::path import_target =
+      archived->import_source.empty() ? archived->revision_dir : archived->import_source;
+  const std::string rev_str = import_target.string();
   const std::string store_str = store_dir.string();
   std::vector<std::string_view> import_args = {rev_str, "--store", store_str, "--strict-links"};
 

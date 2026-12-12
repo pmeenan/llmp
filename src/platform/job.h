@@ -40,6 +40,11 @@ namespace llmp::platform {
 // holds its lock.
 inline constexpr std::string_view kJobLockFdVariable = "LLMP_JOB_LOCK_FD";
 
+// Environment variables carrying the parent-child publication grant pipes
+// (docs/architecture.md#import-install-and-archive-jobs) when enabled.
+inline constexpr std::string_view kPublishGrantReqFdVariable = "LLMP_PUBLISH_GRANT_REQ_FD";
+inline constexpr std::string_view kPublishGrantRepFdVariable = "LLMP_PUBLISH_GRANT_REP_FD";
+
 // The cgroup v2 directory the calling process is in, under /sys/fs/cgroup.
 std::expected<std::filesystem::path, std::string> OwnCgroup();
 
@@ -67,6 +72,9 @@ struct StartJobOptions {
   bool capture_output = false;
   // Optional Landlock + seccomp confinement applied in the child before execve.
   std::optional<Confinement> confinement;
+  // Create a bidirectional pair of pipes for the publication grant protocol
+  // (child writes to LLMP_PUBLISH_GRANT_REQ_FD, reads from LLMP_PUBLISH_GRANT_REP_FD).
+  bool grant_channel = false;
 };
 
 struct ManagedJob {
@@ -74,6 +82,8 @@ struct ManagedJob {
   std::filesystem::path cgroup;
   ScopedChildClaim claim;
   int output_fd = -1;
+  int grant_req_fd = -1;
+  int grant_rep_fd = -1;
 };
 
 // Starts argv[0] (an absolute path) with argv as a job: a new cgroup
@@ -99,6 +109,10 @@ std::expected<bool, std::string> CgroupPopulated(const std::filesystem::path& cg
 
 // Kills every process in a job's cgroup (cgroup.kill), at once.
 std::expected<void, std::string> KillCgroup(const std::filesystem::path& cgroup);
+
+// Removes a drained job cgroup directory after verifying it is not populated.
+// Succeeds if the directory is already absent.
+std::expected<void, std::string> RemoveCgroup(const std::filesystem::path& cgroup);
 
 // Whether nobody holds a job's lock: taken and released at once through a
 // descriptor of its own. A missing lock file is free.

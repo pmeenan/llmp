@@ -34,8 +34,9 @@ llmp_gtest(cli_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 add_executable(management_install_test management_install_test.cc)
-target_link_libraries(management_install_test PRIVATE llmp_cli llmp_install llmp_management
-                                                      llmp_config llmp_base llmp_json llmp_openssl)
+target_link_libraries(management_install_test PRIVATE llmp_cli llmp_import llmp_install
+                                                      llmp_management llmp_config llmp_base
+                                                      llmp_json llmp_openssl)
 llmp_gtest(management_install_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 

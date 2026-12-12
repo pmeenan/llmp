@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,6 +58,12 @@ class StoreLock {
   std::filesystem::path store_;
   platform::LockFile lock_;
 };
+// Called after staging and verification, immediately before renaming into the
+// published namespace (docs/architecture.md#import-install-and-archive-jobs).
+// Returning an error aborts publication without renaming.
+using PublishGrantHook = std::function<std::expected<void, Error>(
+    std::string_view artifact_id, std::span<const std::string> referenced_artifacts)>;
+
 // NOLINTBEGIN(readability-redundant-member-init)
 struct CompositionWriteOptions {
   std::filesystem::path store{};
@@ -75,6 +83,8 @@ struct CompositionWriteOptions {
   // Pre-write statvfs free-space check (D-054).
   bool check_free_space = true;
   std::uint64_t space_reserve_bytes = kDefaultSpaceReserveBytes;
+  // Optional publication grant callback invoked immediately before rename.
+  PublishGrantHook publish_grant{};
 };
 struct WriteOptions {
   std::filesystem::path store{};
@@ -95,6 +105,8 @@ struct WriteOptions {
   // Pre-write statvfs free-space check (D-054).
   bool check_free_space = true;
   std::uint64_t space_reserve_bytes = kDefaultSpaceReserveBytes;
+  // Optional publication grant callback invoked immediately before rename.
+  PublishGrantHook publish_grant{};
 };
 struct WriteResult {
   // The stable ID (artifact/identity.h) and the content digest (hex).

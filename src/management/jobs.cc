@@ -12,19 +12,26 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <queue>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "artifact/artifact.h"
+#include "artifact/composition.h"
 #include "artifact/schema.h"
 #include "base/json.h"
+#include "import/archive_input.h"
+#include "import/checkpoint.h"
 #include "import/files.h"
+#include "import/reader.h"
 #include "platform/confine.h"
 #include "platform/files.h"
 #include "platform/job.h"
@@ -198,6 +205,78 @@ bool JsonValueReferencesArtifact(const base::json::Value& val, std::string_view 
   return false;
 }
 
+void ExtractCompositionComponentIds(const base::json::Value& root,
+                                    std::vector<std::string>& out) {
+  if (!root.is_object()) return;
+  auto collect_array = [&](std::string_view key) {
+    const auto arr = root.find(key);
+    if (!arr || !arr->is_array()) return;
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+      const auto item = arr->at(i);
+      if (!item.is_object()) continue;
+      for (const std::string_view field : {"artifact", "id"}) {
+        if (const auto val = item.find(field);
+            val && val->is_string() && IsValidArtifactId(val->string())) {
+          out.emplace_back(val->string());
+        }
+      }
+    }
+  };
+  collect_array("components");
+  collect_array("stages");
+}
+
+void RecordParentArchiveImportEvent(const std::filesystem::path& source_target,
+                                    const std::filesystem::path& installed_dir,
+                                    std::string_view artifact_id) {
+  if (artifact_id.empty()) return;
+  auto archive = import::FindArchiveInput(source_target);
+  if (!archive) {
+    std::fprintf(stderr, "llmp management: warning: archive lookup failed for '%s': %s\n",
+                 source_target.c_str(), archive.error().ToString().c_str());
+    return;
+  }
+  if (!*archive || (*archive)->root.empty()) return;
+
+  auto selected = import::SelectArchiveSource(**archive, source_target);
+  if (!selected) {
+    std::fprintf(stderr, "llmp management: warning: archive source selection failed for '%s': %s\n",
+                 source_target.c_str(), selected.error().ToString().c_str());
+    return;
+  }
+  std::filesystem::path ckpt_path = *selected;
+  if (ckpt_path.extension() == ".safetensors") {
+    ckpt_path = ckpt_path.parent_path();
+  }
+  auto checkpoint = import::ReadCheckpoint(ckpt_path);
+  if (!checkpoint) {
+    std::fprintf(stderr, "llmp management: warning: archive checkpoint read failed for '%s': %s\n",
+                 ckpt_path.c_str(), checkpoint.error().ToString().c_str());
+    return;
+  }
+
+  const std::filesystem::path art_path = installed_dir / artifact_id;
+  std::expected<void, import::Error> recorded;
+  if (auto opened = artifact::Artifact::Open(art_path); opened) {
+    recorded = import::RecordArchiveImport(**archive, *checkpoint, *opened);
+  } else if (auto comp = artifact::OpenComposition(art_path); comp) {
+    recorded = import::RecordArchiveImport(**archive, *checkpoint, *comp);
+  } else {
+    std::fprintf(
+        stderr,
+        "llmp management: warning: published artifact '%.*s' could not reopen for catalog event\n",
+        static_cast<int>(artifact_id.size()), artifact_id.data());
+    return;
+  }
+  if (!recorded) {
+    std::fprintf(
+        stderr,
+        "llmp management: warning: archive catalog import event failed for '%.*s': %s\n",
+        static_cast<int>(artifact_id.size()), artifact_id.data(),
+        recorded.error().ToString().c_str());
+  }
+}
+
 }  // namespace
 
 std::string_view ToString(JobStatus status) {
@@ -236,6 +315,7 @@ std::string SerializeJobRecord(const JobRecord& rec) {
       << ",\"progress\":{\"bytes_done\":" << rec.progress.bytes_done
       << ",\"bytes_total\":" << rec.progress.bytes_total
       << ",\"phase\":" << JsonEscape(rec.progress.phase) << "}"
+      << ",\"publication_granted\":" << (rec.publication_granted ? "true" : "false")
       << ",\"result_artifact_id\":" << JsonEscape(rec.result_artifact_id)
       << ",\"retries\":" << rec.retries << ",\"status\":" << JsonEscape(ToString(rec.status))
       << ",\"target\":" << JsonEscape(rec.target) << ",\"updated_at\":" << JsonEscape(rec.updated_at)
@@ -280,6 +360,9 @@ std::expected<JobRecord, std::string> ParseJobRecord(std::string_view json_text)
   rec.completed_at = get_str("completed_at");
   rec.error = get_str("error");
   rec.result_artifact_id = get_str("result_artifact_id");
+  if (const auto pg = root.find("publication_granted"); pg && pg->is_bool()) {
+    rec.publication_granted = pg->boolean();
+  }
   rec.cgroup_path = get_str("cgroup_path");
   rec.lock_file = get_str("lock_file");
 
@@ -385,31 +468,88 @@ std::size_t ArtifactLeaseTracker::ActiveLeases(std::string_view artifact_id) con
   return it == active_.end() ? 0 : it->second;
 }
 
-std::optional<std::string> FindDependentArtifact(const std::filesystem::path& installed_store,
-                                                 std::string_view artifact_id) {
-  std::error_code ec;
-  if (!std::filesystem::is_directory(installed_store, ec) || ec) {
-    return std::nullopt;
-  }
-  for (const auto& entry : std::filesystem::directory_iterator(installed_store, ec)) {
-    if (ec) break;
-    if (!entry.is_directory(ec) || ec) continue;
-    const std::string other_id = entry.path().filename().string();
-    if (other_id == artifact_id || other_id.starts_with('.')) continue;
+std::string CgroupAttemptName(std::string_view job_id, std::uint32_t retries) {
+  return std::format("{}-a{}", job_id, retries + 1);
+}
 
+std::expected<std::optional<std::string>, std::string> FindDependentArtifact(
+    const std::filesystem::path& installed_store, std::string_view artifact_id) {
+  std::error_code ec;
+  const auto store_st = std::filesystem::status(installed_store, ec);
+  if (ec == std::errc::no_such_file_or_directory) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  if (ec) {
+    return std::unexpected(std::format("cannot inspect installed store '{}': {}",
+                                       installed_store.string(), ec.message()));
+  }
+  if (!std::filesystem::is_directory(store_st)) {
+    return std::unexpected(
+        std::format("installed store '{}' is not a directory", installed_store.string()));
+  }
+
+  std::error_code iter_ec;
+  const std::filesystem::directory_iterator end;
+  for (std::filesystem::directory_iterator it(installed_store, iter_ec); !iter_ec && it != end;
+       it.increment(iter_ec)) {
+    const std::filesystem::path entry_path = it->path();
+    const std::string other_id = entry_path.filename().string();
+    if (other_id == artifact_id || other_id.starts_with('.')) continue;
+    std::error_code entry_ec;
+    const auto entry_st = std::filesystem::symlink_status(entry_path, entry_ec);
+    if (entry_ec) {
+      return std::unexpected(std::format("cannot stat store entry '{}': {}", entry_path.string(),
+                                         entry_ec.message()));
+    }
+    if (std::filesystem::is_symlink(entry_st)) {
+      return std::unexpected(
+          std::format("store entry '{}' is a symlink", entry_path.string()));
+    }
+    if (!std::filesystem::is_directory(entry_st)) {
+      continue;
+    }
+
+    bool found_manifest = false;
     for (const char* manifest_name : {"manifest.json", "composition.json"}) {
-      const std::filesystem::path mp = entry.path() / manifest_name;
-      if (!std::filesystem::is_regular_file(mp, ec) || ec) continue;
+      const std::filesystem::path mp = entry_path / manifest_name;
+      std::error_code probe_ec;
+      const auto mst = std::filesystem::symlink_status(mp, probe_ec);
+      if (probe_ec == std::errc::no_such_file_or_directory) {
+        continue;
+      }
+      if (probe_ec) {
+        return std::unexpected(
+            std::format("cannot inspect manifest '{}': {}", mp.string(), probe_ec.message()));
+      }
+      if (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst)) {
+        return std::unexpected(
+            std::format("manifest '{}' is not a regular file", mp.string()));
+      }
+      found_manifest = true;
       auto text = platform::ReadSmallFile(mp, std::size_t{4} << 20U);
-      if (!text) continue;
+      if (!text) {
+        return std::unexpected(std::format("cannot read manifest '{}': {}", mp.string(),
+                                           text.error().message()));
+      }
       auto doc = base::json::Parse(*text);
-      if (!doc) continue;
+      if (!doc) {
+        return std::unexpected(std::format("corrupt manifest '{}': {}", mp.string(),
+                                           doc.error().ToString()));
+      }
       if (JsonValueReferencesArtifact(doc->root(), artifact_id)) {
-        return other_id;
+        return std::optional<std::string>(other_id);
       }
     }
+    if (IsValidArtifactId(other_id) && !found_manifest) {
+      return std::unexpected(std::format(
+          "installed artifact '{}' is missing both manifest.json and composition.json", other_id));
+    }
   }
-  return std::nullopt;
+  if (iter_ec) {
+    return std::unexpected(std::format("failed scanning installed store '{}': {}",
+                                       installed_store.string(), iter_ec.message()));
+  }
+  return std::optional<std::string>{std::nullopt};
 }
 
 std::expected<void, std::string> RemoveArtifactQuiesced(
@@ -425,10 +565,16 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
     return std::unexpected(std::format("artifact '{}' not found in store", artifact_id));
   }
 
-  // 1. Refuse if another artifact or composition references this artifact.
-  if (auto dep = FindDependentArtifact(installed_store, artifact_id)) {
+  // 1. Refuse if another artifact or composition references this artifact, or
+  //    if dependency manifests cannot be checked.
+  auto dep1 = FindDependentArtifact(installed_store, artifact_id);
+  if (!dep1) {
+    return std::unexpected(std::format("cannot verify dependents of artifact '{}': {}",
+                                       artifact_id, dep1.error()));
+  }
+  if (*dep1) {
     return std::unexpected(std::format(
-        "cannot remove artifact '{}': referenced by dependent artifact '{}'", artifact_id, *dep));
+        "cannot remove artifact '{}': referenced by dependent artifact '{}'", artifact_id, **dep1));
   }
 
   // 2. Block new leases and wait for active leases/I/O to drain.
@@ -443,9 +589,14 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
   } guard{leases, std::string(artifact_id)};
 
   // Re-check dependents after acquiring exclusive removal gate.
-  if (auto dep = FindDependentArtifact(installed_store, artifact_id)) {
+  auto dep2 = FindDependentArtifact(installed_store, artifact_id);
+  if (!dep2) {
+    return std::unexpected(std::format("cannot verify dependents of artifact '{}': {}",
+                                       artifact_id, dep2.error()));
+  }
+  if (*dep2) {
     return std::unexpected(std::format(
-        "cannot remove artifact '{}': referenced by dependent artifact '{}'", artifact_id, *dep));
+        "cannot remove artifact '{}': referenced by dependent artifact '{}'", artifact_id, **dep2));
   }
 
   // 3. Atomically rename into `.staging/removed-*` and delete cleanly.
@@ -530,6 +681,11 @@ std::expected<std::size_t, std::string> JobManager::RecoverOnStartup() {
         }
       }
       if (ended) {
+        if (!rec.cgroup_path.empty() && config_.jobs_cgroup_root &&
+            PathWithinRoot(*config_.jobs_cgroup_root, rec.cgroup_path) &&
+            rec.cgroup_path != config_.jobs_cgroup_root->string()) {
+          (void)platform::RemoveCgroup(rec.cgroup_path);
+        }
         rec.status = JobStatus::kFailed;
         rec.error = "job process exited unexpectedly (settled on startup recovery)";
         rec.updated_at = UtcNowIso();
@@ -567,11 +723,18 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
     stored_source = canon;
   }
 
-  std::vector<std::thread> to_join;
+  struct JoinGuard {
+    std::vector<std::thread> threads;
+    ~JoinGuard() {
+      for (auto& t : threads) {
+        if (t.joinable()) t.join();
+      }
+    }
+  } to_join;
   JobRecord result;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    to_join.swap(finished_workers_);
+    to_join.threads.swap(finished_workers_);
     JobRecord rec;
     rec.id = "job-" + RandomHex12();
     rec.kind = "import";
@@ -596,10 +759,62 @@ std::expected<JobRecord, std::string> JobManager::SubmitImportJob(
       result = std::move(rec);
     }
   }
-  for (auto& t : to_join) {
-    if (t.joinable()) t.join();
-  }
   return result;
+}
+
+std::expected<void, std::string> JobManager::RequestPublishGrant(
+    const std::string& job_id, const std::shared_ptr<ActiveRun>& run,
+    std::string_view artifact_id, std::span<const std::string> referenced_artifacts) {
+  if (!IsValidArtifactId(artifact_id)) {
+    return std::unexpected(std::format("invalid artifact ID '{}' in publication grant", artifact_id));
+  }
+  std::set<std::string> lease_ids;
+  lease_ids.emplace(artifact_id);
+  for (const std::string& ref : referenced_artifacts) {
+    if (!IsValidArtifactId(ref)) {
+      return std::unexpected(
+          std::format("invalid referenced artifact ID '{}' in publication grant", ref));
+    }
+    lease_ids.insert(ref);
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = jobs_.find(job_id);
+  if (it == jobs_.end()) {
+    return std::unexpected(std::format("job '{}' not found", job_id));
+  }
+  JobRecord& rec = it->second;
+  if (rec.status != JobStatus::kRunning || run->cancel_requested.load()) {
+    return std::unexpected(std::format("job '{}' is not running or was cancelled", job_id));
+  }
+  if (rec.publication_granted) {
+    return std::unexpected(std::format("publication already granted for job '{}'", job_id));
+  }
+
+  std::vector<ArtifactLeaseTracker::Lease> held;
+  if (config_.leases != nullptr) {
+    held.reserve(lease_ids.size());
+    for (const std::string& lid : lease_ids) {
+      auto lease = config_.leases->Acquire(lid);
+      if (!lease) {
+        return std::unexpected(lease.error());
+      }
+      held.push_back(std::move(*lease));
+    }
+  }
+
+  const JobRecord prev = rec;
+  rec.install_generation = next_generation_++;
+  rec.publication_granted = true;
+  rec.result_artifact_id = std::string(artifact_id);
+  rec.progress.phase = "publishing";
+  rec.updated_at = UtcNowIso();
+  if (auto saved = PersistLocked(rec); !saved) {
+    rec = prev;
+    return std::unexpected(saved.error());
+  }
+  run->publish_leases = std::move(held);
+  return {};
 }
 
 void JobManager::LaunchLocked(const std::string& job_id) {
@@ -658,26 +873,38 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
                 (void)PersistLocked(it->second);
               }
             },
+        .request_publish_grant =
+            [this, job_id, run](std::string_view artifact_id,
+                                std::span<const std::string> referenced_artifacts) {
+              return RequestPublishGrant(job_id, run, artifact_id, referenced_artifacts);
+            },
     };
     outcome = executor_(ctx);
   } else {
-    // Default confined execution via `llmp import --strict-links`:
+    // Default confined execution via `llmp import --strict-links --no-archive-event`:
     // uses delegated cgroup if available, otherwise Landlock + seccomp
     // confinement (D-074) for non-systemd runs.
     auto exe = ResolveCliExecutable();
     if (!exe) {
       outcome = std::unexpected(exe.error());
     } else {
-      const std::vector<std::string> argv = {exe->string(), "import", snapshot.target, "--store",
-                                             config_.installed_dir.string(), "--strict-links"};
+      const std::vector<std::string> argv = {exe->string(),
+                                             "import",
+                                             snapshot.target,
+                                             "--store",
+                                             config_.installed_dir.string(),
+                                             "--strict-links",
+                                             "--no-archive-event"};
+      const std::string cgroup_name = CgroupAttemptName(snapshot.id, snapshot.retries);
       platform::StartJobOptions start_opts{
           .claim_pid = true,
           .capture_output = true,
           .confinement = std::nullopt,
+          .grant_channel = true,
       };
       std::expected<platform::ManagedJob, std::string> started;
       if (config_.jobs_cgroup_root) {
-        started = platform::StartManagedJob(*config_.jobs_cgroup_root, snapshot.id,
+        started = platform::StartManagedJob(*config_.jobs_cgroup_root, cgroup_name,
                                             snapshot.lock_file, argv, start_opts);
       } else {
         std::error_code ec;
@@ -710,7 +937,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             .write = write_roots,
             .allow_fd_reopen = true,
         };
-        started = platform::StartManagedJob(std::nullopt, snapshot.id, snapshot.lock_file, argv,
+        started = platform::StartManagedJob(std::nullopt, cgroup_name, snapshot.lock_file, argv,
                                             start_opts);
       }
       if (!started) {
@@ -727,10 +954,91 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
         constexpr std::size_t kMaxCapturedOutput = std::size_t{256} << 10U;
         std::string captured_output;
         int out_fd = started->output_fd;
+        int grant_req_fd = started->grant_req_fd;
+        int grant_rep_fd = started->grant_rep_fd;
+        std::string grant_buf;
         auto close_out = [&]() {
           if (out_fd >= 0) {
             (void)::close(out_fd);
             out_fd = -1;
+          }
+        };
+        auto close_grant = [&]() {
+          if (grant_req_fd >= 0) {
+            (void)::close(grant_req_fd);
+            grant_req_fd = -1;
+          }
+          if (grant_rep_fd >= 0) {
+            (void)::close(grant_rep_fd);
+            grant_rep_fd = -1;
+          }
+        };
+        auto write_grant_reply = [&](std::string_view reply) {
+          if (grant_rep_fd < 0) return;
+          std::size_t off = 0;
+          while (off < reply.size()) {
+            const ssize_t n = ::write(grant_rep_fd, reply.data() + off, reply.size() - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+          }
+        };
+        auto handle_grant_line = [&](std::string_view line) {
+          while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.remove_suffix(1);
+          }
+          if (!line.starts_with("GRANT ")) {
+            write_grant_reply("DENY malformed grant request\n");
+            return;
+          }
+          std::string_view rest = line.substr(6);
+          std::vector<std::string> tokens;
+          while (!rest.empty()) {
+            while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+            if (rest.empty()) break;
+            const std::size_t sp = rest.find(' ');
+            if (sp == std::string_view::npos) {
+              tokens.emplace_back(rest);
+              break;
+            }
+            tokens.emplace_back(rest.substr(0, sp));
+            rest.remove_prefix(sp + 1);
+          }
+          if (tokens.empty()) {
+            write_grant_reply("DENY missing artifact ID\n");
+            return;
+          }
+          std::span<const std::string> refs;
+          if (tokens.size() > 1) {
+            refs = std::span<const std::string>(tokens.data() + 1, tokens.size() - 1);
+          }
+          if (auto granted = RequestPublishGrant(job_id, run, tokens.front(), refs); granted) {
+            write_grant_reply("OK\n");
+          } else {
+            std::string reason = granted.error();
+            for (char& c : reason) {
+              if (c == '\n' || c == '\r') c = ' ';
+            }
+            write_grant_reply("DENY " + reason + "\n");
+          }
+        };
+        auto read_grant_available = [&]() {
+          if (grant_req_fd < 0) return;
+          std::array<char, 512> buf{};
+          const ssize_t n = ::read(grant_req_fd, buf.data(), buf.size());
+          if (n > 0) {
+            grant_buf.append(buf.data(), static_cast<std::size_t>(n));
+            for (auto nl = grant_buf.find('\n'); nl != std::string::npos;
+                 nl = grant_buf.find('\n')) {
+              handle_grant_line(std::string_view(grant_buf).substr(0, nl));
+              grant_buf.erase(0, nl + 1);
+            }
+            if (grant_buf.size() > 4096) {
+              write_grant_reply("DENY grant request too large\n");
+              close_grant();
+            }
+          } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+            close_grant();
           }
         };
         auto read_available = [&]() {
@@ -754,11 +1062,31 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
         int wstatus = 0;
         bool reaped = false;
         while (!run->cancel_requested.load()) {
+          std::array<struct pollfd, 2> pfds{};
+          nfds_t nfds = 0;
+          int out_idx = -1;
+          int grant_idx = -1;
           if (out_fd >= 0) {
-            struct pollfd pfd {.fd = out_fd, .events = POLLIN, .revents = 0};
-            const int pr = ::poll(&pfd, 1, 50);
-            if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
-              read_available();
+            out_idx = static_cast<int>(nfds);
+            pfds[nfds++] = {.fd = out_fd, .events = POLLIN, .revents = 0};
+          }
+          if (grant_req_fd >= 0) {
+            grant_idx = static_cast<int>(nfds);
+            pfds[nfds++] = {.fd = grant_req_fd, .events = POLLIN, .revents = 0};
+          }
+          if (nfds > 0) {
+            const int pr = ::poll(pfds.data(), nfds, 50);
+            if (pr > 0) {
+              if (grant_idx >= 0 &&
+                  (pfds[static_cast<std::size_t>(grant_idx)].revents &
+                   (POLLIN | POLLHUP | POLLERR))) {
+                read_grant_available();
+              }
+              if (out_idx >= 0 &&
+                  (pfds[static_cast<std::size_t>(out_idx)].revents &
+                   (POLLIN | POLLHUP | POLLERR))) {
+                read_available();
+              }
             }
           } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -776,6 +1104,7 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             break;
           }
         }
+        close_grant();
         if (run->cancel_requested.load()) {
           if (!started->cgroup.empty()) {
             (void)platform::KillCgroup(started->cgroup);
@@ -808,7 +1137,12 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
           }
           if (reaped && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
             const auto parsed_id = ParsePublishedArtifactId(captured_output);
-            outcome = JobExecutionResult{.result_artifact_id = parsed_id.value_or("")};
+            const std::string art_id = parsed_id.value_or("");
+            // Record the archive `import` catalog event from the unconfined
+            // parent process so read-only archive confinement in the child
+            // cannot fail an already-published import (Finding #12).
+            RecordParentArchiveImportEvent(snapshot.target, config_.installed_dir, art_id);
+            outcome = JobExecutionResult{.result_artifact_id = art_id};
           } else if (reaped && WIFEXITED(wstatus)) {
             std::string msg =
                 std::format("import job exited with status {}", WEXITSTATUS(wstatus));
@@ -829,47 +1163,62 @@ void JobManager::RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run) {
             outcome = std::unexpected("import job ended without a verified exit status");
           }
         }
+        if (!started->cgroup.empty()) {
+          for (int attempt = 0; attempt < 20; ++attempt) {
+            auto ended = platform::JobEnded(started->cgroup, snapshot.lock_file);
+            if (!ended || *ended) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          (void)platform::RemoveCgroup(started->cgroup);
+        }
         started->claim.Release();
       }
     }
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  const auto it = jobs_.find(job_id);
-  if (it != jobs_.end()) {
-    JobRecord& rec = it->second;
-    const std::string conflict_key = rec.conflict_key;
-    if (rec.status == JobStatus::kRunning) {
-      if (run->cancel_requested.load()) {
-        rec.status = JobStatus::kCancelled;
-        rec.error = "cancelled";
-        rec.progress.phase = "cancelled";
-      } else if (outcome) {
-        rec.status = JobStatus::kSucceeded;
-        rec.result_artifact_id = outcome->result_artifact_id;
-        rec.error.clear();
-        rec.progress.phase = "completed";
-      } else {
-        rec.status = JobStatus::kFailed;
-        rec.error = outcome.error();
-        rec.progress.phase = "failed";
+  std::vector<ArtifactLeaseTracker::Lease> leases_to_release;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = jobs_.find(job_id);
+    if (it != jobs_.end()) {
+      JobRecord& rec = it->second;
+      const std::string conflict_key = rec.conflict_key;
+      if (rec.status == JobStatus::kRunning) {
+        if (run->cancel_requested.load() && !rec.publication_granted) {
+          rec.status = JobStatus::kCancelled;
+          rec.error = "cancelled";
+          rec.progress.phase = "cancelled";
+        } else if (outcome) {
+          rec.status = JobStatus::kSucceeded;
+          if (!outcome->result_artifact_id.empty()) {
+            rec.result_artifact_id = outcome->result_artifact_id;
+          }
+          rec.error.clear();
+          rec.progress.phase = "completed";
+        } else {
+          rec.status = JobStatus::kFailed;
+          rec.error = outcome.error();
+          rec.progress.phase = "failed";
+        }
+        rec.updated_at = UtcNowIso();
+        rec.completed_at = rec.updated_at;
+        (void)PersistLocked(rec);
       }
-      rec.updated_at = UtcNowIso();
-      rec.completed_at = rec.updated_at;
-      (void)PersistLocked(rec);
-    }
 
-    if (const auto ait = active_by_key_.find(conflict_key);
-        ait != active_by_key_.end() && ait->second == job_id) {
-      active_by_key_.erase(ait);
+      if (const auto ait = active_by_key_.find(conflict_key);
+          ait != active_by_key_.end() && ait->second == job_id) {
+        active_by_key_.erase(ait);
+      }
+      if (const auto rit = runs_.find(job_id); rit != runs_.end()) {
+        leases_to_release = std::move(rit->second->publish_leases);
+        finished_workers_.push_back(std::move(rit->second->worker));
+        runs_.erase(rit);
+      }
+      ScheduleNextLocked(conflict_key);
     }
-    if (const auto rit = runs_.find(job_id); rit != runs_.end()) {
-      finished_workers_.push_back(std::move(rit->second->worker));
-      runs_.erase(rit);
-    }
-    ScheduleNextLocked(conflict_key);
+    cv_.notify_all();
   }
-  cv_.notify_all();
+  leases_to_release.clear();
 }
 
 std::vector<JobRecord> JobManager::ListJobs() const {
@@ -893,7 +1242,7 @@ std::optional<JobRecord> JobManager::GetJob(std::string_view job_id) const {
 }
 
 std::expected<JobRecord, std::string> JobManager::CancelJob(std::string_view job_id) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
   const auto it = jobs_.find(job_id);
   if (it == jobs_.end()) {
     return std::unexpected(std::format("job '{}' not found", job_id));
@@ -917,7 +1266,15 @@ std::expected<JobRecord, std::string> JobManager::CancelJob(std::string_view job
     return rec;
   }
 
-  // Running job: request cancellation and kill cgroup if present.
+  // Running job after publication grant: per docs/architecture.md:1213-1214,
+  // a cancel arriving after the grant takes the job's reaped outcome.
+  if (rec.publication_granted) {
+    const std::string id_copy = rec.id;
+    cv_.wait(lock, [&]() { return !runs_.contains(id_copy); });
+    return jobs_.at(id_copy);
+  }
+
+  // Running job before publication grant: request cancellation and kill cgroup if present.
   if (const auto rit = runs_.find(rec.id); rit != runs_.end()) {
     rit->second->cancel_requested.store(true);
   }
@@ -957,6 +1314,9 @@ std::expected<JobRecord, std::string> JobManager::RetryJob(std::string_view job_
   rec.status = JobStatus::kQueued;
   rec.error.clear();
   rec.completed_at.clear();
+  rec.cgroup_path.clear();
+  rec.result_artifact_id.clear();
+  rec.publication_granted = false;
   rec.progress = JobProgress{.bytes_done = 0, .bytes_total = 0, .phase = "queued"};
   rec.install_generation = next_generation_++;
   ++rec.retries;
@@ -1079,16 +1439,80 @@ std::optional<std::string> ParsePublishedArtifactId(std::string_view output) {
 
 std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>
 AcquireConfiguredArtifactLeases(std::span<const config::ModelEntry> models,
-                                ArtifactLeaseTracker& leases) {
+                                ArtifactLeaseTracker& leases,
+                                const std::filesystem::path& installed_store) {
   std::set<std::string> ids;
+  std::queue<std::string> pending_compositions;
+  std::set<std::string> visited_compositions;
   for (const config::ModelEntry& entry : models) {
     if (entry.artifact && !entry.artifact->empty()) ids.insert(*entry.artifact);
-    if (entry.composition && !entry.composition->empty()) ids.insert(*entry.composition);
+    if (entry.composition && !entry.composition->empty()) {
+      ids.insert(*entry.composition);
+      if (visited_compositions.insert(*entry.composition).second) {
+        pending_compositions.push(*entry.composition);
+      }
+    }
     if (entry.drafter && !entry.drafter->empty()) ids.insert(*entry.drafter);
     for (const std::string& enc : entry.encoders) {
       if (!enc.empty()) ids.insert(enc);
     }
   }
+
+  if (!installed_store.empty()) {
+    while (!pending_compositions.empty()) {
+      const std::string comp_id = std::move(pending_compositions.front());
+      pending_compositions.pop();
+      const std::filesystem::path comp_dir = installed_store / comp_id;
+      std::error_code dir_ec;
+      const auto dir_st = std::filesystem::symlink_status(comp_dir, dir_ec);
+      if (dir_ec == std::errc::no_such_file_or_directory) {
+        continue;
+      }
+      if (dir_ec) {
+        return std::unexpected(std::format("cannot inspect configured composition '{}': {}",
+                                           comp_dir.string(), dir_ec.message()));
+      }
+      if (std::filesystem::is_symlink(dir_st) || !std::filesystem::is_directory(dir_st)) {
+        return std::unexpected(std::format("configured composition '{}' is not a regular directory",
+                                           comp_dir.string()));
+      }
+      for (const char* manifest_name : {"manifest.json", "composition.json"}) {
+        const std::filesystem::path mp = comp_dir / manifest_name;
+        std::error_code probe_ec;
+        const auto mst = std::filesystem::symlink_status(mp, probe_ec);
+        if (probe_ec == std::errc::no_such_file_or_directory) {
+          continue;
+        }
+        if (probe_ec) {
+          return std::unexpected(std::format("cannot inspect composition manifest '{}': {}",
+                                             mp.string(), probe_ec.message()));
+        }
+        if (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst)) {
+          return std::unexpected(
+              std::format("composition manifest '{}' is not a regular file", mp.string()));
+        }
+        auto text = platform::ReadSmallFile(mp, std::size_t{4} << 20U);
+        if (!text) {
+          return std::unexpected(std::format("cannot read composition manifest '{}': {}",
+                                             mp.string(), text.error().message()));
+        }
+        auto doc = base::json::Parse(*text);
+        if (!doc) {
+          return std::unexpected(std::format("corrupt composition manifest '{}': {}", mp.string(),
+                                             doc.error().ToString()));
+        }
+        std::vector<std::string> refs;
+        ExtractCompositionComponentIds(doc->root(), refs);
+        for (const std::string& ref_id : refs) {
+          ids.insert(ref_id);
+          if (visited_compositions.insert(ref_id).second) {
+            pending_compositions.push(ref_id);
+          }
+        }
+      }
+    }
+  }
+
   std::vector<ArtifactLeaseTracker::Lease> held;
   held.reserve(ids.size());
   for (const std::string& id : ids) {

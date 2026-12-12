@@ -29,6 +29,7 @@
 #include "base/sha256.h"
 #include "cli/cli.h"
 #include "config/node_config.h"
+#include "import/archive_input.h"
 #include "install/archive_writer.h"
 #include "install/hf_client.h"
 #include "install/token.h"
@@ -507,8 +508,9 @@ TEST(QuiescenceRemovalTest, RefusesDependentWaitsForLeaseAndDeletesCleanly) {
             std::format("{{\"id\":\"{}\",\"components\":[{{\"id\":\"{}\",\"role\":\"lm\"}}]}}",
                         nested_comp_id, target_id));
   auto blocked_nested = llmp::management::FindDependentArtifact(store, target_id);
-  ASSERT_TRUE(blocked_nested.has_value());
-  EXPECT_EQ(*blocked_nested, nested_comp_id);
+  ASSERT_TRUE(blocked_nested.has_value()) << blocked_nested.error();
+  ASSERT_TRUE(blocked_nested->has_value());
+  EXPECT_EQ(**blocked_nested, nested_comp_id);
   fs::remove_all(store / nested_comp_id);
 
   // 2. Active lease held longer than timeout -> refuses without deleting.
@@ -1124,6 +1126,542 @@ TEST(ManagementInstallTest, ConfiguredArtifactLeasesBlockRemoval) {
     EXPECT_TRUE(removed.has_value()) << removed.error();
     EXPECT_FALSE(fs::exists(installed_dir / id));
   }
+}
+
+// -----------------------------------------------------------------------------
+// 6. External Review Regressions (#1, #2, #3, #9, #10, #11, #12)
+// -----------------------------------------------------------------------------
+
+TEST(QuiescenceRemovalTest, DependencyScanSurvivesInterveningArtifactsAndRefusesCorruptManifest) {
+  TempDir tmp("dep-scan-r1");
+  const fs::path store = tmp.path / "installed";
+  const std::string target_id(64, '1');
+  const std::string comp_id(64, '9');
+
+  WriteFile(store / target_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", target_id));
+  // Create several unrelated ordinary artifacts (manifest.json only, no composition.json)
+  // so regardless of directory iteration order, ENOENT on composition.json is encountered
+  // before the dependent composition.
+  for (char ch : {'2', '3', '4', '5', 'a', 'b', 'c', 'd'}) {
+    const std::string unrelated_id(64, ch);
+    WriteFile(store / unrelated_id / "manifest.json",
+              std::format("{{\"id\":\"{}\",\"format_version\":1}}", unrelated_id));
+  }
+  WriteFile(store / comp_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format\":\"llmp-composition\","
+                        "\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                        comp_id, target_id));
+
+  llmp::management::ArtifactLeaseTracker leases;
+  auto blocked = llmp::management::RemoveArtifactQuiesced(store, target_id, leases,
+                                                          std::chrono::milliseconds(50));
+  ASSERT_FALSE(blocked.has_value());
+  EXPECT_NE(blocked.error().find(comp_id), std::string::npos);
+  EXPECT_TRUE(fs::is_directory(store / target_id));
+
+  // Remove the composition, then corrupt one unrelated manifest: deletion must
+  // still be refused because dependency verification cannot complete.
+  ASSERT_TRUE(llmp::management::RemoveArtifactQuiesced(store, comp_id, leases,
+                                                       std::chrono::milliseconds(50))
+                  .has_value());
+  const std::string corrupt_id(64, 'e');
+  WriteFile(store / corrupt_id / "manifest.json", "{not valid json");
+  auto refused_corrupt = llmp::management::RemoveArtifactQuiesced(
+      store, target_id, leases, std::chrono::milliseconds(50));
+  ASSERT_FALSE(refused_corrupt.has_value());
+  EXPECT_NE(refused_corrupt.error().find("corrupt"), std::string::npos);
+  EXPECT_TRUE(fs::is_directory(store / target_id));
+  fs::remove_all(store / corrupt_id);
+
+  // A symlinked store entry must also fail closed rather than being skipped.
+  const std::string link_id(64, 'f');
+  const fs::path external_comp = tmp.path / "external-comp";
+  WriteFile(external_comp / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                        link_id, target_id));
+  fs::create_directory_symlink(external_comp, store / link_id);
+  auto refused_symlink = llmp::management::RemoveArtifactQuiesced(
+      store, target_id, leases, std::chrono::milliseconds(50));
+  ASSERT_FALSE(refused_symlink.has_value());
+  EXPECT_NE(refused_symlink.error().find("symlink"), std::string::npos);
+  EXPECT_TRUE(fs::is_directory(store / target_id));
+}
+
+TEST(ManagementInstallTest, ConfiguredCompositionLeasesComponentArtifacts) {
+  TempDir tmp("comp-leases-r1");
+  const fs::path installed_dir = tmp.path / "installed";
+  const std::string comp_id(64, 'a');
+  const std::string part_a(64, 'b');
+  const std::string part_b(64, 'c');
+
+  WriteFile(installed_dir / part_a / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", part_a));
+  WriteFile(installed_dir / part_b / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", part_b));
+  WriteFile(installed_dir / comp_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format\":\"llmp-composition\","
+                        "\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}},"
+                        "{{\"role\":\"vae\",\"artifact\":\"{}\"}}]}}",
+                        comp_id, part_a, part_b));
+
+  llmp::config::ModelEntry m;
+  m.name = "composed-model";
+  m.composition = comp_id;
+  std::vector<llmp::config::ModelEntry> models = {m};
+
+  llmp::management::ArtifactLeaseTracker leases;
+  auto held = llmp::management::AcquireConfiguredArtifactLeases(models, leases, installed_dir);
+  ASSERT_TRUE(held.has_value()) << held.error();
+  EXPECT_EQ(leases.ActiveLeases(comp_id), 1U);
+  EXPECT_EQ(leases.ActiveLeases(part_a), 1U);
+  EXPECT_EQ(leases.ActiveLeases(part_b), 1U);
+
+  auto rm_a = llmp::management::RemoveArtifactQuiesced(installed_dir, part_a, leases,
+                                                       std::chrono::milliseconds(40));
+  ASSERT_FALSE(rm_a.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / part_a));
+}
+
+TEST(JobManagerTest, PersistFailureWithFinishedWorkerDoesNotTerminate) {
+  TempDir tmp("persist-fail-r1");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "model-a");
+
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true},
+      [](llmp::management::JobExecutionContext&) {
+        return llmp::management::JobExecutionResult{.result_artifact_id = std::string(64, 'a')};
+      });
+
+  // Finish job 1 so its worker thread sits joinable in finished_workers_
+  // (do not call WaitAll, which drains finished_workers_).
+  auto j1 = mgr.SubmitImportJob(ckpt_dir / "model-a", "m1");
+  ASSERT_TRUE(j1.has_value()) << j1.error();
+  for (int i = 0; i < 100; ++i) {
+    auto rec = mgr.GetJob(j1->id);
+    if (rec && rec->status == llmp::management::JobStatus::kSucceeded) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Brief pause so RunWorker moves its thread into finished_workers_.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+  // Replace state/jobs with a regular file so the next PersistLocked fails.
+  const fs::path jobs_dir = state_dir / "jobs";
+  fs::remove_all(jobs_dir);
+  WriteFile(jobs_dir, "not-a-directory");
+
+  // Must return an error cleanly rather than calling std::terminate.
+  auto j2 = mgr.SubmitImportJob(ckpt_dir / "model-a", "m2");
+  EXPECT_FALSE(j2.has_value());
+}
+
+TEST(JobManagerTest, PublicationGrantSerializesCancelAndDelete) {
+  TempDir tmp("grant-barrier-r1");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(ckpt_dir / "src");
+
+  const std::string art_before(64, '1');
+  const std::string art_after(64, '2');
+  const std::string art_del(64, '3');
+
+  llmp::management::ArtifactLeaseTracker leases;
+  std::atomic<bool> worker_at_barrier{false};
+  std::atomic<bool> release_barrier{false};
+  std::atomic<bool> second_grant_denied{false};
+
+  llmp::management::JobManager mgr(
+      {.state_dir = state_dir,
+       .installed_dir = installed_dir,
+       .checkpoints_dir = ckpt_dir,
+       .long_term_dir = std::nullopt,
+       .jobs_cgroup_root = std::nullopt,
+       .enforce_source_confinement = true,
+       .leases = &leases},
+      [&](llmp::management::JobExecutionContext& ctx)
+          -> std::expected<llmp::management::JobExecutionResult, std::string> {
+        if (ctx.record.conflict_key == "cancel-before-grant") {
+          worker_at_barrier.store(true);
+          while (!release_barrier.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          auto granted = ctx.request_publish_grant(art_before, {});
+          if (!granted) {
+            return std::unexpected(granted.error());
+          }
+          WriteFile(installed_dir / art_before / "manifest.json",
+                    std::format("{{\"id\":\"{}\"}}", art_before));
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_before};
+        }
+        if (ctx.record.conflict_key == "cancel-after-grant") {
+          auto granted = ctx.request_publish_grant(art_after, {});
+          if (!granted) return std::unexpected(granted.error());
+          // Second grant for the same job must be denied (at most once per job).
+          auto second = ctx.request_publish_grant(art_after, {});
+          second_grant_denied.store(!second.has_value());
+          worker_at_barrier.store(true);
+          while (!release_barrier.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          WriteFile(installed_dir / art_after / "manifest.json",
+                    std::format("{{\"id\":\"{}\"}}", art_after));
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_after};
+        }
+        if (ctx.record.conflict_key == "delete-race") {
+          auto granted = ctx.request_publish_grant(art_del, {});
+          if (!granted) return std::unexpected(granted.error());
+          worker_at_barrier.store(true);
+          while (!release_barrier.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          WriteFile(installed_dir / art_del / "manifest.json",
+                    std::format("{{\"id\":\"{}\"}}", art_del));
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_del};
+        }
+        return std::unexpected("unexpected key");
+      });
+
+  // 1. Cancel BEFORE grant -> grant denied, job cancelled, no artifact published.
+  {
+    worker_at_barrier.store(false);
+    release_barrier.store(false);
+    auto j = mgr.SubmitImportJob(ckpt_dir / "src", "cancel-before-grant");
+    ASSERT_TRUE(j.has_value());
+    while (!worker_at_barrier.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    auto cancelled = mgr.CancelJob(j->id);
+    ASSERT_TRUE(cancelled.has_value());
+    EXPECT_EQ(cancelled->status, llmp::management::JobStatus::kCancelled);
+    release_barrier.store(true);
+    mgr.WaitAll();
+    auto final_rec = mgr.GetJob(j->id);
+    ASSERT_TRUE(final_rec.has_value());
+    EXPECT_EQ(final_rec->status, llmp::management::JobStatus::kCancelled);
+    EXPECT_FALSE(fs::exists(installed_dir / art_before));
+  }
+
+  // 2. Cancel AFTER grant -> CancelJob waits for reap and returns completed with artifact ID.
+  {
+    worker_at_barrier.store(false);
+    release_barrier.store(false);
+    second_grant_denied.store(false);
+    auto j = mgr.SubmitImportJob(ckpt_dir / "src", "cancel-after-grant");
+    ASSERT_TRUE(j.has_value());
+    while (!worker_at_barrier.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(second_grant_denied.load());
+
+    std::expected<llmp::management::JobRecord, std::string> cancel_result =
+        std::unexpected("not run");
+    std::thread canceller([&]() { cancel_result = mgr.CancelJob(j->id); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    release_barrier.store(true);
+    canceller.join();
+    mgr.WaitAll();
+
+    ASSERT_TRUE(cancel_result.has_value()) << cancel_result.error();
+    EXPECT_EQ(cancel_result->status, llmp::management::JobStatus::kSucceeded);
+    EXPECT_EQ(cancel_result->result_artifact_id, art_after);
+    EXPECT_TRUE(fs::is_directory(installed_dir / art_after));
+  }
+
+  // 3. DELETE cannot race with an in-flight publish of the same ID, and an
+  //    in-progress DELETE blocks a new publication grant for that ID.
+  {
+    WriteFile(installed_dir / art_del / "manifest.json",
+              std::format("{{\"id\":\"{}\"}}", art_del));
+    worker_at_barrier.store(false);
+    release_barrier.store(false);
+    auto j = mgr.SubmitImportJob(ckpt_dir / "src", "delete-race");
+    ASSERT_TRUE(j.has_value());
+    while (!worker_at_barrier.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // While publish is in flight after grant, DELETE must time out waiting on the publish lease.
+    auto rm_during = llmp::management::RemoveArtifactQuiesced(
+        installed_dir, art_del, leases, std::chrono::milliseconds(40));
+    EXPECT_FALSE(rm_during.has_value());
+    release_barrier.store(true);
+    mgr.WaitAll();
+
+    // Conversely, while removal holds the draining gate, a new import grant for art_del is denied.
+    ASSERT_TRUE(
+        leases.BeginRemovalAndWaitQuiescence(art_del, std::chrono::milliseconds(50)).has_value());
+    auto j2 = mgr.SubmitImportJob(ckpt_dir / "src", "delete-race");
+    ASSERT_TRUE(j2.has_value());
+    mgr.WaitAll();
+    auto j2_done = mgr.GetJob(j2->id);
+    ASSERT_TRUE(j2_done.has_value());
+    EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kFailed);
+    leases.FinishRemoval(art_del);
+  }
+}
+
+TEST(HfInstallTest, MultiQuantGgufInstallSelectsConcreteFile) {
+  TempDir tmp("multi-quant-r1");
+  const fs::path archive_root = tmp.path / "archive";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(archive_root);
+  fs::create_directories(installed_dir);
+
+  const std::string repo = "org/multi-quant";
+  const std::string commit(40, 'a');
+  const std::string cfg_bytes = "{\"model_type\":\"demo\"}\n";
+  const std::string q4_bytes(4096, '4');
+  const std::string q8_bytes(4096, '8');
+
+  MockHubServer hub(
+      repo, commit,
+      {{"config.json",
+        {.content = cfg_bytes, .lfs = false, .advertised_sha256 = {}, .send_corrupt_body = false}},
+       {"demo-Q4_K_M.gguf",
+        {.content = q4_bytes, .lfs = true, .advertised_sha256 = {}, .send_corrupt_body = false}},
+       {"demo-Q8_0.gguf",
+        {.content = q8_bytes, .lfs = true, .advertised_sha256 = {}, .send_corrupt_body = false}}});
+  const std::uint16_t port = hub.Start();
+
+  // 1. --quant Q4_K_M when Q8_0 is absent: resolves to demo-Q4_K_M.gguf.
+  llmp::install::ArchiveInstallRequest req;
+  req.repo = repo;
+  req.revision = "main";
+  req.archive_root = archive_root;
+  req.installed_store = installed_dir;
+  req.quant_filter = "Q4_K_M";
+  req.init_root = true;
+  req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+  auto res1 = llmp::install::InstallToArchive(req);
+  ASSERT_TRUE(res1.has_value()) << res1.error();
+  EXPECT_EQ(res1->import_source, res1->revision_dir / "demo-Q4_K_M.gguf");
+  auto arch1 = llmp::import::FindArchiveInput(res1->import_source);
+  ASSERT_TRUE(arch1.has_value() && arch1->has_value());
+  auto sel1 = llmp::import::SelectArchiveSource(**arch1, res1->import_source);
+  ASSERT_TRUE(sel1.has_value()) << sel1.error().ToString();
+  EXPECT_EQ(*sel1, res1->revision_dir / "demo-Q4_K_M.gguf");
+
+  // 2. Also download Q8_0 so BOTH variants are cached on disk, then re-run --quant Q4_K_M.
+  req.quant_filter = "Q8_0";
+  auto res_q8 = llmp::install::InstallToArchive(req);
+  ASSERT_TRUE(res_q8.has_value()) << res_q8.error();
+  EXPECT_EQ(res_q8->import_source, res_q8->revision_dir / "demo-Q8_0.gguf");
+
+  req.quant_filter = "Q4_K_M";
+  auto res2 = llmp::install::InstallToArchive(req);
+  ASSERT_TRUE(res2.has_value()) << res2.error();
+  EXPECT_EQ(res2->files_downloaded, 0U);
+  EXPECT_GE(res2->files_reused, 1U);
+  EXPECT_EQ(res2->import_source, res2->revision_dir / "demo-Q4_K_M.gguf");
+  auto arch2 = llmp::import::FindArchiveInput(res2->import_source);
+  ASSERT_TRUE(arch2.has_value() && arch2->has_value());
+  auto sel2 = llmp::import::SelectArchiveSource(**arch2, res2->import_source);
+  ASSERT_TRUE(sel2.has_value()) << sel2.error().ToString();
+  EXPECT_EQ(*sel2, res2->revision_dir / "demo-Q4_K_M.gguf");
+
+  hub.Stop();
+}
+
+TEST(HfInstallTest, ArchiveOnlyRerunPreservesProvenanceMetadata) {
+  TempDir tmp("provenance-r1");
+  const fs::path archive_root = tmp.path / "archive";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(archive_root);
+  fs::create_directories(installed_dir);
+
+  const std::string repo = "org/prov-model";
+  const std::string commit(40, 'd');
+  const std::string gguf_bytes(2048, 'P');
+  const std::string gguf_sha = Sha256Hex(gguf_bytes);
+
+  MockHubServer hub(
+      repo, commit,
+      {{"prov-Q4_K_M.gguf",
+        {.content = gguf_bytes,
+         .lfs = true,
+         .advertised_sha256 = gguf_sha,
+         .send_corrupt_body = false}}});
+  const std::uint16_t port = hub.Start();
+
+  // Seed archive root, downloaded file, and populated manifest with prior fetch
+  // host, hub.base_models, and variants[].detected.
+  WriteFile(archive_root / "llmp-archive-root.json",
+            "{\"format\":\"llmp-archive-root\",\"format_version\":1}\n");
+  const fs::path rev_dir = archive_root / "hf" / (repo + "@" + commit);
+  WriteFile(rev_dir / "prov-Q4_K_M.gguf", gguf_bytes);
+  const std::string seeded_manifest = std::format(
+      "{{\"archived\":\"2026-01-01T00:00:00Z\",\"commit\":\"{}\","
+      "\"files\":[{{\"fetched\":{{\"host\":\"original-host\",\"time\":\"2026-01-01T00:00:00Z\","
+      "\"tool\":\"llmp-archive/0\",\"via\":\"hub\"}},\"git_oid\":\"{}\",\"lfs\":true,"
+      "\"path\":\"prov-Q4_K_M.gguf\",\"present\":true,\"sha256\":\"{}\",\"size\":{}}}],"
+      "\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,"
+      "\"hub\":{{\"base_models\":[\"meta-llama/Llama-3-8B\"],\"gated\":false,"
+      "\"last_modified\":null,\"library_name\":null,\"license\":null,\"pipeline_tag\":null,"
+      "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
+      "\"origin\":\"hf\",\"repo\":\"{}\",\"updated\":\"2026-01-01T00:00:00Z\","
+      "\"variants\":[{{\"bytes\":{},\"detected\":{{\"arch\":\"llama\",\"quant\":\"Q4_K_M\"}},"
+      "\"files\":[\"prov-Q4_K_M.gguf\"],\"id\":\"prov-Q4_K_M\",\"present\":true,"
+      "\"role\":\"weights\"}}]}}\n",
+      commit, gguf_sha, gguf_sha, gguf_bytes.size(), repo, gguf_bytes.size());
+  WriteFile(rev_dir / "llmp-archive.json", seeded_manifest);
+
+  llmp::install::ArchiveInstallRequest req;
+  req.repo = repo;
+  req.revision = "main";
+  req.archive_root = archive_root;
+  req.installed_store = installed_dir;
+  req.client_options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+  auto res = llmp::install::InstallToArchive(req);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->files_downloaded, 0U);
+  EXPECT_EQ(res->files_reused, 1U);
+
+  const std::string updated = ReadFile(rev_dir / "llmp-archive.json");
+  auto doc = llmp::base::json::Parse(updated);
+  ASSERT_TRUE(doc.has_value());
+  const auto files = doc->root().find("files");
+  ASSERT_TRUE(files && files->is_array() && files->size() == 1);
+  const auto fetched = files->at(0).find("fetched");
+  ASSERT_TRUE(fetched && fetched->is_object());
+  ASSERT_TRUE(fetched->find("host") && fetched->find("host")->string() == "original-host");
+  ASSERT_TRUE(fetched->find("time") && fetched->find("time")->string() == "2026-01-01T00:00:00Z");
+
+  const auto hub_obj = doc->root().find("hub");
+  ASSERT_TRUE(hub_obj && hub_obj->is_object());
+  const auto bm = hub_obj->find("base_models");
+  ASSERT_TRUE(bm && bm->is_array() && bm->size() == 1);
+  EXPECT_EQ(bm->at(0).string(), "meta-llama/Llama-3-8B");
+
+  const auto vars = doc->root().find("variants");
+  ASSERT_TRUE(vars && vars->is_array() && vars->size() == 1);
+  const auto det = vars->at(0).find("detected");
+  ASSERT_TRUE(det && det->is_object());
+  ASSERT_TRUE(det->find("arch") && det->find("arch")->string() == "llama");
+  ASSERT_TRUE(det->find("quant") && det->find("quant")->string() == "Q4_K_M");
+
+  hub.Stop();
+}
+
+TEST(JobManagerTest, RetryUsesDistinctCgroupAttemptNamesAndRemovesDrainedCgroup) {
+  EXPECT_EQ(llmp::management::CgroupAttemptName("job-abcd1234", 0), "job-abcd1234-a1");
+  EXPECT_EQ(llmp::management::CgroupAttemptName("job-abcd1234", 1), "job-abcd1234-a2");
+  EXPECT_NE(llmp::management::CgroupAttemptName("job-abcd1234", 0),
+            llmp::management::CgroupAttemptName("job-abcd1234", 1));
+
+  TempDir tmp("cgroup-cleanup-r1");
+  const fs::path populated_cg = tmp.path / "job-1-a1";
+  WriteFile(populated_cg / "cgroup.events", "populated 1\nfrozen 0\n");
+  auto rm_pop = llmp::platform::RemoveCgroup(populated_cg);
+  EXPECT_FALSE(rm_pop.has_value());
+  EXPECT_TRUE(fs::is_directory(populated_cg));
+
+  const fs::path drained_cg = tmp.path / "job-1-a2";
+  fs::create_directories(drained_cg);
+  auto rm_drained = llmp::platform::RemoveCgroup(drained_cg);
+  EXPECT_TRUE(rm_drained.has_value()) << rm_drained.error();
+  EXPECT_FALSE(fs::exists(drained_cg));
+}
+
+TEST(ManagementInstallTest, NonSystemdArchiveImportPassesNoArchiveEventAndPreservesSuccess) {
+  TempDir tmp("ro-archive-r1");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path archive_root = tmp.path / "archive";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(archive_root);
+
+  WriteFile(archive_root / "llmp-archive-root.json",
+            "{\"format\":\"llmp-archive-root\",\"format_version\":1}\n");
+  const std::string commit(40, 'e');
+  const fs::path rev_dir = archive_root / "hf" / ("org/demo@" + commit);
+  const fs::path gguf_path = rev_dir / "demo-Q4_K_M.gguf";
+  const std::string gguf_bytes = "not-a-real-gguf";
+  WriteFile(gguf_path, gguf_bytes);
+  WriteFile(rev_dir / "llmp-archive.json",
+            std::format("{{\"archived\":\"2026-01-01T00:00:00Z\",\"commit\":\"{}\","
+                        "\"files\":[{{\"git_oid\":\"{}\",\"lfs\":true,\"path\":\"demo-Q4_K_M.gguf\","
+                        "\"present\":true,\"sha256\":\"{}\",\"size\":{}}}],"
+                        "\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,"
+                        "\"hub\":{{\"base_models\":[],\"gated\":false,\"last_modified\":null,"
+                        "\"library_name\":null,\"license\":null,\"pipeline_tag\":null,"
+                        "\"private\":false,\"requested\":\"main\",\"tags\":[]}},"
+                        "\"origin\":\"hf\",\"repo\":\"org/demo\",\"updated\":\"2026-01-01T00:00:00Z\","
+                        "\"variants\":[{{\"bytes\":{},\"files\":[\"demo-Q4_K_M.gguf\"],"
+                        "\"id\":\"demo-Q4_K_M\",\"present\":true,\"role\":\"weights\"}}]}}\n",
+                        commit, std::string(40, 'f'), Sha256Hex(gguf_bytes), gguf_bytes.size(),
+                        gguf_bytes.size()));
+
+  const std::string expected_id(64, '7');
+  const fs::path helper = tmp.path / "mock-llmp-archive";
+  // Verify --no-archive-event is passed and request publication grant over inherited pipes.
+  WriteFile(helper,
+            std::format(
+                "#!/bin/sh\n"
+                "case \" $* \" in\n"
+                "  *\" --no-archive-event \"*) ;;\n"
+                "  *) echo \"missing --no-archive-event\" >&2; exit 2 ;;\n"
+                "esac\n"
+                "if [ -n \"$LLMP_PUBLISH_GRANT_REQ_FD\" ] && [ -n \"$LLMP_PUBLISH_GRANT_REP_FD\" ]; then\n"
+                "  printf 'GRANT {}\\n' >&\"$LLMP_PUBLISH_GRANT_REQ_FD\"\n"
+                "  IFS= read -r reply <&\"$LLMP_PUBLISH_GRANT_REP_FD\"\n"
+                "  if [ \"$reply\" != \"OK\" ]; then echo \"grant denied: $reply\" >&2; exit 3; fi\n"
+                "fi\n"
+                "echo \"published {}\"\n"
+                "exit 0\n",
+                expected_id, expected_id));
+  ASSERT_EQ(::chmod(helper.c_str(), 0755), 0);
+
+  std::optional<std::string> prev_env;
+  if (const char* old = std::getenv("LLMP_CLI_PROGRAM")) prev_env = old;
+  ::setenv("LLMP_CLI_PROGRAM", helper.c_str(), 1);
+  struct RestoreEnv {
+    std::optional<std::string> prev;
+    ~RestoreEnv() {
+      if (prev) {
+        ::setenv("LLMP_CLI_PROGRAM", prev->c_str(), 1);
+      } else {
+        ::unsetenv("LLMP_CLI_PROGRAM");
+      }
+    }
+  } restore{prev_env};
+
+  // Make archive_root read-only so parent catalog event recording fails, and
+  // verify JobManager still preserves kSucceeded and result_artifact_id.
+  ASSERT_EQ(::chmod(archive_root.c_str(), 0555), 0);
+  struct RestoreMode {
+    fs::path p;
+    ~RestoreMode() { (void)::chmod(p.c_str(), 0755); }
+  } restore_mode{archive_root};
+
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::JobRunnerConfig cfg;
+  cfg.state_dir = state_dir;
+  cfg.installed_dir = installed_dir;
+  cfg.checkpoints_dir = archive_root;
+  cfg.jobs_cgroup_root = std::nullopt;
+  cfg.leases = &leases;
+
+  llmp::management::JobManager mgr(cfg);
+  auto submitted = mgr.SubmitImportJob(gguf_path);
+  ASSERT_TRUE(submitted.has_value()) << submitted.error();
+  mgr.WaitAll();
+
+  auto done = mgr.GetJob(submitted->id);
+  ASSERT_TRUE(done.has_value());
+  EXPECT_EQ(done->status, llmp::management::JobStatus::kSucceeded) << done->error;
+  EXPECT_EQ(done->result_artifact_id, expected_id);
+  EXPECT_TRUE(done->publication_granted);
 }
 
 }  // namespace

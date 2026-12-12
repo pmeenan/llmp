@@ -75,6 +75,9 @@ struct ArchiveInstallResult {
   std::string commit;
   std::filesystem::path revision_dir;
   std::filesystem::path manifest_path;
+  // Concrete import source for the selected variant (single GGUF file or first
+  // shard for a selected GGUF variant, otherwise `revision_dir`).
+  std::filesystem::path import_source;
   std::uint64_t files_downloaded = 0;
   std::uint64_t files_reused = 0;
   std::uint64_t bytes_downloaded = 0;

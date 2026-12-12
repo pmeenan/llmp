@@ -10,6 +10,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -37,6 +39,7 @@
 #include "import/space_check.h"
 #include "import/stream.h"
 #include "platform/files.h"
+#include "platform/job.h"
 #include "platform/lock_file.h"
 #include "platform/sockets.h"
 #include "spec/mapping.h"
@@ -188,6 +191,57 @@ struct Cleanup {
     if (!path.empty()) fs::remove_all(path, ignored);
   }
 };
+std::expected<void, Error> RequestEnvPublishGrant(std::string_view id,
+                                                  std::span<const std::string> refs) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read-only lookup of inherited job env
+  const char* req_env = std::getenv(std::string(platform::kPublishGrantReqFdVariable).c_str());
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read-only lookup of inherited job env
+  const char* rep_env = std::getenv(std::string(platform::kPublishGrantRepFdVariable).c_str());
+  if ((req_env == nullptr || req_env[0] == '\0') && (rep_env == nullptr || rep_env[0] == '\0')) {
+    return {};
+  }
+  if (req_env == nullptr || rep_env == nullptr) {
+    return Bad("incomplete publication grant channel environment", Rule::kConfig);
+  }
+  int req_fd = -1;
+  int rep_fd = -1;
+  const std::string_view req_sv(req_env);
+  const std::string_view rep_sv(rep_env);
+  const auto r1 = std::from_chars(req_sv.data(), req_sv.data() + req_sv.size(), req_fd);
+  const auto r2 = std::from_chars(rep_sv.data(), rep_sv.data() + rep_sv.size(), rep_fd);
+  if (r1.ec != std::errc{} || r1.ptr != req_sv.data() + req_sv.size() || req_fd < 0 ||
+      r2.ec != std::errc{} || r2.ptr != rep_sv.data() + rep_sv.size() || rep_fd < 0) {
+    return Bad("invalid publication grant channel descriptor", Rule::kConfig);
+  }
+  std::string line = "GRANT " + std::string(id);
+  for (const std::string& ref : refs) {
+    line.push_back(' ');
+    line.append(ref);
+  }
+  line.push_back('\n');
+  std::size_t off = 0;
+  while (off < line.size()) {
+    const ssize_t n = ::write(req_fd, line.data() + off, line.size() - off);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return Bad("publication grant request failed");
+    off += static_cast<std::size_t>(n);
+  }
+  std::string reply;
+  char ch = 0;
+  while (reply.size() < 512) {
+    const ssize_t n = ::read(rep_fd, &ch, 1);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    if (ch == '\n') break;
+    if (ch != '\r') reply.push_back(ch);
+  }
+  if (reply == "OK") return {};
+  return std::unexpected(
+      Error{.rule = Rule::kIo,
+            .reason = "publication grant denied",
+            .detail = reply.empty() ? ErrorDetail{} : ErrorDetail(reply)});
+}
+
 // Publishes the verified staged `job` as `store/id` (D-138), under the held
 // import lock. A new ID is renamed in. An existing directory of the ID that
 // `same` accepts (it opens as this ID with this content) is reused and the
@@ -200,7 +254,18 @@ template <typename Same>
 std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs::path& staging,
                                                 Cleanup& cleanup, const std::string& id,
                                                 const std::string& content, Same same,
-                                                std::string_view what) {
+                                                std::string_view what,
+                                                const PublishGrantHook& publish_grant = {},
+                                                std::span<const std::string> referenced = {}) {
+  if (publish_grant) {
+    if (auto granted = publish_grant(id, referenced); !granted) {
+      return std::unexpected(granted.error());
+    }
+  } else {
+    if (auto granted = RequestEnvPublishGrant(id, referenced); !granted) {
+      return std::unexpected(granted.error());
+    }
+  }
   const fs::path& job = cleanup.path;
   const auto destination = store / id;
   WriteResult result{.id = id, .path = destination, .content = content};
@@ -1725,7 +1790,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     return artifact::Artifact::Open(existing, {.expected_id = id, .expected_content = content})
         .has_value();
   };
-  return PublishStaged(options.store, staging, cleanup, id, content, same, "artifact");
+  return PublishStaged(options.store, staging, cleanup, id, content, same, "artifact",
+                       options.publish_grant);
 }
 }  // namespace
 
@@ -2003,6 +2069,12 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
   const auto same = [&](const fs::path& existing) {
     return artifact::OpenComposition(existing, id, content).has_value();
   };
-  return PublishStaged(options.store, staging, cleanup, id, content, same, "composition");
+  std::vector<std::string> referenced;
+  referenced.reserve(options.components.size());
+  for (const auto& c : options.components) {
+    referenced.push_back(c.artifact);
+  }
+  return PublishStaged(options.store, staging, cleanup, id, content, same, "composition",
+                       options.publish_grant, referenced);
 }
 }  // namespace llmp::import

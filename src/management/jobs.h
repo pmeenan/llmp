@@ -59,6 +59,7 @@ struct JobRecord {
   std::string completed_at;
   std::string error;
   std::string result_artifact_id;
+  bool publication_granted = false;
   std::string cgroup_path;
   std::string lock_file;
   std::uint32_t retries = 0;
@@ -114,9 +115,15 @@ class ArtifactLeaseTracker {
 };
 
 // Checks whether any other artifact or composition manifest in `installed_store`
-// references `artifact_id`. Returns the referencing artifact's ID if found.
-std::optional<std::string> FindDependentArtifact(const std::filesystem::path& installed_store,
-                                                 std::string_view artifact_id);
+// references `artifact_id`. Returns the referencing artifact's ID if found,
+// `std::nullopt` if none reference it, or an error if the store or any manifest
+// cannot be inspected.
+std::expected<std::optional<std::string>, std::string> FindDependentArtifact(
+    const std::filesystem::path& installed_store, std::string_view artifact_id);
+
+// Returns the attempt-specific delegated cgroup name for `job_id` at `retries`
+// (0 for the initial attempt, 1 for the first retry, ...).
+std::string CgroupAttemptName(std::string_view job_id, std::uint32_t retries);
 
 // Quiescence-gated artifact removal (D-054):
 // 1. Refuses if another artifact/composition in `installed_store` references `artifact_id`.
@@ -135,12 +142,18 @@ struct JobRunnerConfig {
   std::optional<std::filesystem::path> long_term_dir;  // optional storage.long_term
   std::optional<std::filesystem::path> jobs_cgroup_root;  // optional delegated cgroup root
   bool enforce_source_confinement = true;
+  ArtifactLeaseTracker* leases = nullptr;  // optional shared lease tracker for publication grants
 };
 
 struct JobExecutionContext {
   const JobRecord& record;
   std::atomic<bool>& cancel_requested;
   std::function<void(const JobProgress&)> report_progress;
+  // Requests the runtime's durable publication grant before renaming
+  // `artifact_id` into the installed store (docs/architecture.md:1206-1217).
+  std::function<std::expected<void, std::string>(
+      std::string_view artifact_id, std::span<const std::string> referenced_artifacts)>
+      request_publish_grant;
 };
 
 struct JobExecutionResult {
@@ -189,9 +202,13 @@ class JobManager {
   struct ActiveRun {
     std::atomic<bool> cancel_requested{false};
     std::thread worker;
+    std::vector<ArtifactLeaseTracker::Lease> publish_leases;
   };
 
   std::expected<void, std::string> PersistLocked(const JobRecord& rec);
+  std::expected<void, std::string> RequestPublishGrant(
+      const std::string& job_id, const std::shared_ptr<ActiveRun>& run,
+      std::string_view artifact_id, std::span<const std::string> referenced_artifacts);
   void ScheduleNextLocked(const std::string& conflict_key);
   void LaunchLocked(const std::string& job_id);
   void RunWorker(std::string job_id, std::shared_ptr<ActiveRun> run);
@@ -226,11 +243,14 @@ std::expected<std::filesystem::path, std::string> ResolveCliExecutable();
 std::optional<std::string> ParsePublishedArtifactId(std::string_view output);
 
 // Acquires active leases in `leases` for every artifact, composition, drafter,
-// and encoder ID referenced by `models` so `RemoveArtifactQuiesced` refuses or
-// waits while the runtime holds those artifacts open.
+// and encoder ID referenced by `models`, as well as every component artifact
+// referenced by configured compositions in `installed_store` (when provided),
+// so `RemoveArtifactQuiesced` refuses or waits while the runtime holds those
+// artifacts open.
 std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>
 AcquireConfiguredArtifactLeases(std::span<const config::ModelEntry> models,
-                                ArtifactLeaseTracker& leases);
+                                ArtifactLeaseTracker& leases,
+                                const std::filesystem::path& installed_store = {});
 
 }  // namespace llmp::management
 

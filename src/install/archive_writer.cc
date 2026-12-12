@@ -108,6 +108,48 @@ std::string JsonEscape(std::string_view s) {
   return out;
 }
 
+std::string SerializeJsonValue(const base::json::Value& val) {
+  switch (val.kind()) {
+    case base::json::Kind::kNull:
+      return "null";
+    case base::json::Kind::kFalse:
+      return "false";
+    case base::json::Kind::kTrue:
+      return "true";
+    case base::json::Kind::kNumber:
+      return std::string(val.number());
+    case base::json::Kind::kString:
+      return JsonEscape(val.string());
+    case base::json::Kind::kArray: {
+      std::string out = "[";
+      for (std::size_t i = 0; i < val.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.append(SerializeJsonValue(val.at(i)));
+      }
+      out.push_back(']');
+      return out;
+    }
+    case base::json::Kind::kObject: {
+      std::vector<std::size_t> order(val.size());
+      for (std::size_t i = 0; i < val.size(); ++i) order[i] = i;
+      std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
+        return val.key(a) < val.key(b);
+      });
+      std::string out = "{";
+      for (std::size_t idx = 0; idx < order.size(); ++idx) {
+        if (idx > 0) out.push_back(',');
+        const std::size_t i = order[idx];
+        out.append(JsonEscape(val.key(i)));
+        out.push_back(':');
+        out.append(SerializeJsonValue(val.member(i)));
+      }
+      out.push_back('}');
+      return out;
+    }
+  }
+  return "null";
+}
+
 std::expected<void, std::string> AtomicWriteFile(const std::filesystem::path& target,
                                                  std::string_view content,
                                                  std::string_view suffix) {
@@ -523,15 +565,36 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
   std::uint64_t missing_bytes = 0;
   std::vector<const HfFileEntry*> to_download;
   std::map<std::string, std::string> file_sha256;
+  std::map<std::string, std::string> existing_fetched;
+  std::map<std::string, std::string> existing_variant_detected;
+  std::string existing_base_models = "[]";
   std::set<std::string> present_files;
+  std::set<std::string> downloaded_this_run;
 
-  // Load any existing manifest to preserve previously verified files.
+  // Load any existing manifest to preserve previously verified files and
+  // provenance metadata (fetch records, hub.base_models, variants[].detected).
   const std::filesystem::path manifest_path = rev_dir / "llmp-archive.json";
   std::string archived_time = UtcTimestampIso();
   if (auto existing_text = platform::ReadSmallFile(manifest_path, std::size_t{16} << 20U)) {
     if (auto doc = base::json::Parse(*existing_text); doc && doc->root().is_object()) {
       if (const auto arch = doc->root().find("archived"); arch && arch->is_string()) {
         archived_time = std::string(arch->string());
+      }
+      if (const auto hub = doc->root().find("hub"); hub && hub->is_object()) {
+        if (const auto bm = hub->find("base_models"); bm && bm->is_array()) {
+          existing_base_models = SerializeJsonValue(*bm);
+        }
+      }
+      if (const auto vars = doc->root().find("variants"); vars && vars->is_array()) {
+        for (std::size_t i = 0; i < vars->size(); ++i) {
+          const auto item = vars->at(i);
+          if (!item.is_object()) continue;
+          const auto id = item.find("id");
+          const auto det = item.find("detected");
+          if (id && id->is_string() && det && !det->is_null()) {
+            existing_variant_detected[std::string(id->string())] = SerializeJsonValue(*det);
+          }
+        }
       }
       if (const auto files = doc->root().find("files"); files && files->is_array()) {
         for (std::size_t i = 0; i < files->size(); ++i) {
@@ -540,6 +603,7 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
           const auto p = item.find("path");
           const auto pres = item.find("present");
           const auto sha = item.find("sha256");
+          const auto fetched = item.find("fetched");
           if (p && p->is_string() && IsValidArchiveRelativePath(p->string()) && pres &&
               pres->is_bool() && pres->boolean()) {
             const std::filesystem::path disk_path = rev_dir / p->string();
@@ -548,9 +612,13 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
             const auto st = std::filesystem::symlink_status(disk_path, ec);
             if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st) &&
                 sz_val && std::filesystem::file_size(disk_path, ec) == *sz_val && !ec) {
-              present_files.insert(std::string(p->string()));
+              const std::string path_str(p->string());
+              present_files.insert(path_str);
               if (sha && sha->is_string()) {
-                file_sha256[std::string(p->string())] = std::string(sha->string());
+                file_sha256[path_str] = std::string(sha->string());
+              }
+              if (fetched && fetched->is_object()) {
+                existing_fetched[path_str] = SerializeJsonValue(*fetched);
               }
             }
           }
@@ -622,9 +690,39 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
       return std::unexpected(sha.error());
     }
     present_files.insert(f->path);
+    downloaded_this_run.insert(f->path);
     file_sha256[f->path] = *sha;
     ++result.files_downloaded;
     result.bytes_downloaded += f->size;
+  }
+
+  // Resolve the concrete import source for the selected variant so multi-quant
+  // GGUF revisions pass the chosen GGUF file (or first shard) to `llmp import`
+  // rather than the ambiguous revision directory (Finding #9).
+  {
+    std::map<std::string, std::vector<std::string>> sel_gguf_weights;
+    std::map<std::string, std::vector<std::string>> sel_gguf_projectors;
+    for (const HfFileEntry* f : selected) {
+      if (!EndsWithInsensitive(f->path, ".gguf")) continue;
+      const std::string vid = GgufVariantId(f->path);
+      const std::string fname = std::filesystem::path(f->path).filename().string();
+      if (LowerAscii(fname).starts_with("mmproj")) {
+        sel_gguf_projectors[vid].push_back(f->path);
+      } else {
+        sel_gguf_weights[vid].push_back(f->path);
+      }
+    }
+    if (sel_gguf_weights.size() == 1) {
+      auto& files = sel_gguf_weights.begin()->second;
+      std::ranges::sort(files);
+      result.import_source = rev_dir / files.front();
+    } else if (sel_gguf_weights.empty() && sel_gguf_projectors.size() == 1) {
+      auto& files = sel_gguf_projectors.begin()->second;
+      std::ranges::sort(files);
+      result.import_source = rev_dir / files.front();
+    } else {
+      result.import_source = rev_dir;
+    }
   }
 
   // Build variants list (GGUF per-variant, or safetensors root `*`).
@@ -677,15 +775,24 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
     }
     mj << "{";
     if (is_present) {
-      mj << "\"fetched\":{\"host\":" << JsonEscape(host) << ",\"time\":" << JsonEscape(now)
-         << ",\"tool\":\"llmp-install/1\",\"via\":\"hub\"},";
+      if (!downloaded_this_run.contains(f.path)) {
+        if (const auto fit = existing_fetched.find(f.path); fit != existing_fetched.end()) {
+          mj << "\"fetched\":" << fit->second << ",";
+        } else {
+          mj << "\"fetched\":{\"host\":" << JsonEscape(host) << ",\"time\":" << JsonEscape(now)
+             << ",\"tool\":\"llmp-install/1\",\"via\":\"hub\"},";
+        }
+      } else {
+        mj << "\"fetched\":{\"host\":" << JsonEscape(host) << ",\"time\":" << JsonEscape(now)
+           << ",\"tool\":\"llmp-install/1\",\"via\":\"hub\"},";
+      }
     }
     mj << "\"git_oid\":" << JsonEscape(f.git_oid) << ",\"lfs\":" << (f.lfs ? "true" : "false")
        << ",\"path\":" << JsonEscape(f.path) << ",\"present\":" << (is_present ? "true" : "false")
        << ",\"sha256\":" << sha_val << ",\"size\":" << f.size << "}";
   }
   mj << "],\"format\":\"llmp-archive-checkpoint\",\"format_version\":1,\"hub\":{"
-     << "\"base_models\":[],\"gated\":"
+     << "\"base_models\":" << existing_base_models << ",\"gated\":"
      << (rev->gated == "false" ? std::string("false") : JsonEscape(rev->gated))
      << ",\"last_modified\":"
      << (rev->last_modified.empty() ? std::string("null") : JsonEscape(rev->last_modified))
@@ -712,7 +819,12 @@ std::expected<ArchiveInstallResult, std::string> InstallToArchive(
     } else if (v.present_count > 0) {
       pres_json = "\"partial\"";
     }
-    mj << "{\"bytes\":" << v.bytes << ",\"files\":[";
+    mj << "{\"bytes\":" << v.bytes;
+    if (const auto dit = existing_variant_detected.find(v.id);
+        dit != existing_variant_detected.end()) {
+      mj << ",\"detected\":" << dit->second;
+    }
+    mj << ",\"files\":[";
     for (std::size_t i = 0; i < v.files.size(); ++i) {
       if (i > 0) mj << ',';
       mj << JsonEscape(v.files[i]);

@@ -529,7 +529,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       }
       if (started && !config.management.bind.empty()) {
         mgmt_leases.emplace();
-        if (auto leases = management::AcquireConfiguredArtifactLeases(config.models, *mgmt_leases);
+        if (auto leases = management::AcquireConfiguredArtifactLeases(config.models, *mgmt_leases,
+                                                                      roles.installed);
             !leases) {
           started = std::unexpected(
               std::format("management artifact lease setup failed: {}", leases.error()));
@@ -543,6 +544,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         job_cfg.installed_dir = roles.installed;
         job_cfg.checkpoints_dir = config.storage.checkpoints;
         job_cfg.long_term_dir = config.storage.long_term;
+        job_cfg.leases = &*mgmt_leases;
         if (auto cg = platform::JobsCgroupRoot(); cg) {
           job_cfg.jobs_cgroup_root = *cg;
         }
