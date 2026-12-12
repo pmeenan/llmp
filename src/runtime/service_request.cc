@@ -395,7 +395,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
     return std::unexpected(std::move(*refused));
   }
   if (request.enable_thinking.has_value()) {
-    conversation.enable_thinking = request.enable_thinking;
+    if (*request.enable_thinking && request.thinking_adaptive && !model.think_start().has_value()) {
+      conversation.enable_thinking = false;
+    } else {
+      conversation.enable_thinking = request.enable_thinking;
+    }
   }
   conversation.max_render_bytes = static_cast<std::size_t>(render.output);
   conversation.max_live_bytes = static_cast<std::size_t>(render.live);

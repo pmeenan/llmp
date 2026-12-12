@@ -217,6 +217,9 @@ struct ChatRequest {
   std::optional<std::uint32_t> chat_logprobs;
   std::optional<std::string> reasoning_effort;
   std::optional<bool> enable_thinking;
+  // True when Messages `thinking.type == "adaptive"` (degrades to disabled on
+  // models that do not advertise a served thought channel).
+  bool thinking_adaptive = false;
   // `chat_template_kwargs` as sent (chat::ParseTemplateKwargs checked its
   // types); null: none. Charged to the request's memory when parsed.
   std::shared_ptr<const base::json::Document> template_kwargs;

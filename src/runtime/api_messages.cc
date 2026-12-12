@@ -804,6 +804,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
         request.enable_thinking = false;
       } else if (ttype == "enabled" || ttype == "adaptive") {
         request.enable_thinking = true;
+        request.thinking_adaptive = (ttype == "adaptive");
         if (auto budget = v.find("budget_tokens"); budget && !budget->is_null()) {
           const auto bval = budget->int64();
           if (!budget->is_integer() || !bval || *bval < 1 ||
