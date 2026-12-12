@@ -175,8 +175,7 @@ std::expected<void, KernelFailure> FlashAttnVecCommon(LaunchContext& launch, ggm
 bool FlashAttnVec256Selected(const LaunchContext& launch, const ggml_tensor* node) {
   if (!CheckFlashAttnVec256(node)) return false;
   const int cc = ggml_cuda_info().devices[launch.device()].cc;
-  return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
-         cc >= GGML_CUDA_CC_ADA_LOVELACE && node->src[0]->ne[1] == 1;
+  return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && node->src[0]->ne[1] == 1;
 }
 
 }  // namespace llmp::kernels::ggml

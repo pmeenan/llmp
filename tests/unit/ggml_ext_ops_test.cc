@@ -306,8 +306,8 @@ class GgmlExtOpsTest : public ::testing::Test {
     return values;
   }
 
-  // GGML_CUDA_CC_ADA_LOVELACE: the vector D256 attention is selected from here.
-  static constexpr int kAdaLovelace = 890;
+  // GGML_CUDA_CC_TURING: the vector D256 attention is selected from here (turing_mma_available).
+  static constexpr int kTuring = 750;
 
   static int ComputeCapability() {
     int major = 0;
@@ -6907,12 +6907,12 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionPreservesIndependentRingMasksAndPlansS
         auto* node = Place(ggml_flash_attn_ext(ctx, tq, tk, tv, tm, 1, 0, 0));
         ggml_prec_set_acc(node, GGML_PREC_F32);
         const bool vector = rows == 1 && sequences == 1;
-        // The overall selector takes the vector kernel on Ada and newer only
+        // The overall selector takes the vector kernel on Turing and newer
         // (fattn.cu FlashAttnVec256Selected); the kernel itself runs, and is
         // checked below, wherever the test calls it.
         EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node),
-                  vector && ComputeCapability() >= kAdaLovelace);
-        const bool selects_vec = vector && ComputeCapability() >= kAdaLovelace;
+                  vector && ComputeCapability() >= kTuring);
+        const bool selects_vec = vector && ComputeCapability() >= kTuring;
         const kg::GraphPlan graph{
             .steps = {{.operation = ir::Primitive(ir::Op::kAttention),
                        .implementation =
@@ -7052,8 +7052,8 @@ TEST_F(GgmlExtOpsTest, Gemma2SoftcapUsesFundedSpecializationsAndMatchesFp64) {
       ASSERT_TRUE(kg::CheckFlashAttnMmaGqa2(node));
       const bool is_vec = rows == 1 && sequences == 1;
       EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node),
-                is_vec && ComputeCapability() >= kAdaLovelace);
-      const bool selects_vec = is_vec && ComputeCapability() >= kAdaLovelace;
+                is_vec && ComputeCapability() >= kTuring);
+      const bool selects_vec = is_vec && ComputeCapability() >= kTuring;
       const kg::GraphPlan selected_graph{
           .steps = {{.operation = ir::Primitive(ir::Op::kAttention),
                      .implementation =
@@ -15594,9 +15594,11 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
     std::int64_t n;
     std::int64_t rows;
   };
-  // Covers kOutRows=2 (M=1,2,8; N<2048; N=1 and odd N tail), kOutRows=4 (M=3,4; N>=2048;
-  // non-mult-4 N), and 128-bit fallback (K%16==8).
+  // Covers kOutRows=1/2/4 across kBlockSize=128/256, odd N tails, small-N
+  // cooperative dispatch on non-PDL GPUs (N=1024/2048, K=1024/4096, M=1..8),
+  // and 128-bit fallback (K%16==8).
   for (const Case tc : {Case{256, 1, 4}, Case{264, 129, 4}, Case{512, 257, 1}, Case{512, 257, 4},
+                        Case{1024, 1024, 4}, Case{1024, 1024, 8}, Case{4096, 2048, 8},
                         Case{5376, 2049, 3}, Case{5376, 2049, 4}, Case{512, 256, 8}}) {
     SCOPED_TRACE(std::format("BF16 K{} N{} M{}", tc.k, tc.n, tc.rows));
     const auto w_f32 = Normal(static_cast<std::uint64_t>(1700 + tc.rows + tc.n),
@@ -15625,8 +15627,8 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
     }
     ExpectNmse(got, want, 1e-10, "bf16 vec256 vs fp64");
 
-    // Verify bit-exact row invariance between M=1 (kOutRows=2) and M=rows (kOutRows=2 or 4).
-    if (tc.rows > 1 && tc.rows <= 4) {
+    // Verify bit-exact row invariance between M=1 and M=rows (D-092: C1..C8).
+    if (tc.rows > 1) {
       for (std::int64_t r = 0; r < tc.rows; ++r) {
         std::vector<float> x_single(x_f32.begin() + r * tc.k, x_f32.begin() + (r + 1) * tc.k);
         ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, 1), x_single);
@@ -17181,11 +17183,19 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
       {.k = 2304, .ns = {2304, 256, 256, 1152, 18, 2304}, .w_type = GGML_TYPE_BF16},
       // M = 6 F16 weights
       {.k = 2304, .ns = {512, 128, 128, 256, 18, 512}, .w_type = GGML_TYPE_F16},
-      // M = 3 all_large_n BF16 (exercises Float16Vec256WarpPdlSiblingsKernel + odd n boundaries)
+      // M = 3 all_large_n BF16 (exercises Float16Vec256WarpPdlSiblingsKernel kOutRows=1 + odd n)
       {.k = 1024, .ns = {257, 511, 512}, .w_type = GGML_TYPE_BF16},
       // M = 2 all_large_n F16 (exercises Float16Vec256WarpPdlSiblingsKernel with uneven F16 n)
       {.k = 2048, .ns = {259, 300}, .w_type = GGML_TYPE_F16},
+      // M = 3 large total_rows BF16 (exercises Float16Vec256WarpPdlSiblingsKernel kOutRows=2)
+      {.k = 1024, .ns = {3072, 3072, 4096}, .w_type = GGML_TYPE_BF16},
   };
+  int nsm = 1;
+  int major = 0;
+  const int dev = launch().device();
+  ASSERT_EQ(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), cudaSuccess);
+  const bool has_pdl = major >= 9;
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& sc = cases[ci];
     const std::size_t m = sc.ns.size();
@@ -17205,6 +17215,7 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
     }
     const std::vector<float> x_all =
         Normal(32000U + ci * 100U, static_cast<std::size_t>(sc.k * 8), 0.5f);
+    std::vector<std::vector<float>> row1_ref(m);
     for (const std::int64_t rows : {1, 2, 4, 7, 8}) {
       std::vector<float> xr(x_all.begin(), x_all.begin() + (sc.k * rows));
       ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sc.k, rows), xr);
@@ -17227,19 +17238,34 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
         view->nb[3] = view->nb[2];
         view->data = static_cast<char*>(blob->data) + view->view_offs;
         const auto got = Download(view);
+        if (rows == 1) {
+          row1_ref[i] = got;
+        } else {
+          // D-092: row 0 of multi-row siblings launch must be bit-exact to rows==1.
+          EXPECT_EQ(std::memcmp(got.data(), row1_ref[i].data(),
+                                static_cast<std::size_t>(sc.ns[i]) * sizeof(float)),
+                    0)
+              << "bf16_siblings row-invariance mismatch case=" << ci << " sibling=" << i
+              << " rows=" << rows;
+        }
         ggml_tensor* ref = Place(ggml_mul_mat(c(), ws[i], tx));
         ASSERT_TRUE(kg::CheckMulMatBf16Vec(ref).has_value());
         Launched(kg::MulMatBf16Vec(launch(), ref), "bf16_vec_ref");
         const auto want = Download(ref);
         ASSERT_EQ(got.size(), want.size());
-        // Standalone MulMatBf16Vec routes n >= 256, k >= 1024 to the 32-lane
-        // Float16Vec256WarpPdlKernel (Wave 26A). MulMatBf16Siblings uses the
-        // matching 32-lane Float16Vec256WarpPdlSiblingsKernel when every
-        // sibling has n >= 256 and k >= 1024 (bit-exact), and otherwise falls
-        // back to the 128/256-thread block kernel (different F32 reduction tree).
+        // Standalone MulMatBf16Vec routes k >= 1024, n >= 256 to the 32-lane
+        // warp kernel on PDL GPUs or when n >= 32 * nsm on non-PDL GPUs, and
+        // otherwise to the 128/256-thread block kernel. MulMatBf16Siblings uses
+        // the 32-lane warp kernel whenever every sibling has n >= 256 and
+        // k >= 1024. They are bit-exact whenever both pick the same reduction
+        // tree, and match within FP32 tolerance when their reduction trees
+        // differ.
         const bool all_large_n =
             sc.k >= 1024 && std::ranges::all_of(sc.ns, [](std::int64_t n) { return n >= 256; });
-        if (!all_large_n && sc.ns[i] >= 256 && sc.k >= 1024) {
+        const bool standalone_uses_warp =
+            sc.k >= 1024 && sc.ns[i] >= 256 &&
+            (has_pdl || sc.ns[i] >= static_cast<std::int64_t>(32) * nsm);
+        if (standalone_uses_warp != all_large_n) {
           for (std::size_t j = 0; j < got.size(); ++j) {
             ASSERT_TRUE(std::isfinite(got[j]) && std::isfinite(want[j]))
                 << "non-finite case=" << ci << " sibling=" << i << " j=" << j;

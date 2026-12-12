@@ -3340,13 +3340,11 @@ TEST(GgmlLowerTest, D64VectorSelectionKeepsItsPriorityWhileMmaReportsItsRealSupp
   }));
 }
 
-// Head size 128's decode and prefill choice between the vector and the tensor-core kernels follows
-// upstream's (ggml_cuda_get_best_fattn_kernel): the vector kernel for one row over short cells (or
-// at a ratio of 1) on an Ada-or-later device, the grouped tensor-core kernel for a ratio above 4
+// Head size 128's decode and prefill choice between the vector and the tensor-core kernels:
+// the vector kernel for one row over short cells (or at a ratio of 1) on any kInt8Mma device
+// (Turing/Ampere/Ada/Hopper/Blackwell), the grouped tensor-core kernel for a ratio above 4
 // once the cells reach 8,192 where its tile forms (a multiple of 8; otherwise the vector kernel
-// stays: F7a) and for several rows (F3: Muse Glimmer's 32 heads over 2). The
-// earlier-device rule (`arch < 89` takes the tensor-core kernel) is not built into the GB10-only
-// presets this runs on.
+// stays: F7a) and for several rows (F3: Muse Glimmer's 32 heads over 2).
 TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoes) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
@@ -3354,38 +3352,55 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
   struct Case {
     std::uint64_t rows, cells, heads, kv;
     std::uint32_t arch;
+    bool masked;
     bool vec, mma;
   };
   const ir::AttnParams params{.scale = .125F, .accumulate = ir::Accumulate::kF32};
+  std::size_t tested = 0;
   for (const Case c :
-       {Case{1, 2304, 32, 2, 121, true, false}, Case{1, 8448, 32, 2, 121, false, true},
-        Case{2, 2304, 32, 2, 121, false, true}, Case{1, 2304, 8, 8, 121, true, false},
-        Case{512, 2304, 32, 2, 121, false, true}, Case{1, 2304, 16, 4, 121, true, false},
+       {Case{1, 2304, 32, 2, 121, true, true, false},
+        Case{1, 8448, 32, 2, 121, true, false, true},
+        Case{2, 2304, 32, 2, 121, true, false, true},
+        Case{1, 2304, 8, 8, 121, true, true, false},
+        Case{512, 2304, 32, 2, 121, true, false, true},
+        Case{1, 2304, 16, 4, 121, true, true, false},
         // Ratios of 5 (Llama 4 Scout) and 12 form no grouped tile: the vector kernel past 8,192
         // cells.
-        Case{1, 8448, 40, 8, 121, true, false}, Case{1, 8448, 96, 8, 121, true, false}}) {
-    SCOPED_TRACE(std::format("{} rows, {} cells, {} over {} heads, arch {}", c.rows, c.cells,
-                             c.heads, c.kv, c.arch));
-    const std::array operands{ex::OperandFormat{.operand = 0,
-                                                .encoding = Encoding::kF32,
-                                                .layout = Layout::kDense,
-                                                .ne = {128, c.rows, c.heads, 1}},
-                              ex::OperandFormat{.operand = 1,
-                                                .encoding = Encoding::kF16,
-                                                .layout = Layout::kDense,
-                                                .ne = {128, c.cells, c.kv, 1}},
-                              ex::OperandFormat{.operand = 2,
-                                                .encoding = Encoding::kF16,
-                                                .layout = Layout::kDense,
-                                                .ne = {128, c.cells, c.kv, 1}},
-                              ex::OperandFormat{.operand = 3,
-                                                .encoding = Encoding::kF16,
-                                                .layout = Layout::kDense,
-                                                .ne = {c.cells, c.rows, 1, 1}},
-                              ex::OperandFormat{.operand = ex::kOutputOperand,
-                                                .encoding = Encoding::kF32,
-                                                .layout = Layout::kDense,
-                                                .ne = {128, c.heads, c.rows, 1}}};
+        Case{1, 8448, 40, 8, 121, true, true, false},
+        Case{1, 8448, 96, 8, 121, true, true, false},
+        // Unmasked 1-row D128 attention must stay on mma_common (vec_common requires a mask).
+        Case{1, 2304, 16, 4, 121, false, false, true},
+        // Ampere sm_86 (kInt8Mma without kHwFp8) inherits the same 1-row vector decode preference
+        // and keeps unmasked 1-row D128 on mma_common.
+        Case{1, 2304, 16, 8, 86, true, true, false},
+        Case{1, 8448, 32, 2, 86, true, false, true},
+        Case{1, 2304, 16, 8, 86, false, false, true}}) {
+    if (!kg::CompiledFor(c.arch)) continue;
+    ++tested;
+    SCOPED_TRACE(std::format("{} rows, {} cells, {} over {} heads, arch {}, masked {}", c.rows,
+                             c.cells, c.heads, c.kv, c.arch, c.masked));
+    std::vector<ex::OperandFormat> operands{ex::OperandFormat{.operand = 0,
+                                                              .encoding = Encoding::kF32,
+                                                              .layout = Layout::kDense,
+                                                              .ne = {128, c.rows, c.heads, 1}},
+                                            ex::OperandFormat{.operand = 1,
+                                                              .encoding = Encoding::kF16,
+                                                              .layout = Layout::kDense,
+                                                              .ne = {128, c.cells, c.kv, 1}},
+                                            ex::OperandFormat{.operand = 2,
+                                                              .encoding = Encoding::kF16,
+                                                              .layout = Layout::kDense,
+                                                              .ne = {128, c.cells, c.kv, 1}}};
+    if (c.masked) {
+      operands.push_back(ex::OperandFormat{.operand = 3,
+                                           .encoding = Encoding::kF16,
+                                           .layout = Layout::kDense,
+                                           .ne = {c.cells, c.rows, 1, 1}});
+    }
+    operands.push_back(ex::OperandFormat{.operand = ex::kOutputOperand,
+                                         .encoding = Encoding::kF32,
+                                         .layout = Layout::kDense,
+                                         .ne = {128, c.heads, c.rows, 1}});
     const auto found = ex::Candidates(registry, {.op = ir::Primitive(ir::Op::kAttention),
                                                  .operands = operands,
                                                  .rows = c.rows,
@@ -3400,6 +3415,7 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
     EXPECT_EQ(has("ggml.flash_attn_ext.vec_common"), c.vec);
     EXPECT_EQ(has("ggml.flash_attn_ext.mma_common"), c.mma);
   }
+  EXPECT_GT(tested, 0U);
 }
 
 // VEncFA: an encoder tower's maskless F32 attention (attention.spatial's Q,

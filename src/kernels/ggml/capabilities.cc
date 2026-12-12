@@ -2210,25 +2210,24 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
                     mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
                     (mask->ne[3] == 1 || (fa2_batched && mask->ne[3] == query->ne[3]))));
 }
-// Upstream's choice of the vector kernel over the tensor-core one at head
-// size 128 for F16 K/V on an Ada-or-later device (ggml_cuda_get_best_fattn_kernel,
-// fattn.cu:632-664; earlier devices take the tensor-core kernel): a single query
-// row over 256-padded cells, unless the GQA ratio is above 4 and the cells reach
-// 8,192 (the grouped MMA tile reads each K/V cell once for 8 query heads, the
-// vector kernel once per head). Every other row count takes the tensor-core
-// kernel. Upstream's sparse-decode branch is not modelled, and the grouped tile
-// here forms at ratios that are multiples of 8 where upstream's ncols2 reaches
-// ratios above 4, 2 and 1: the group-one tile covers the rest. So the
-// vector kernel stays preferred past 8,192 cells where the grouped tile
+// Choice of the vector kernel over the tensor-core one at head size 128 for
+// F16 K/V on any kInt8Mma device (Turing/Ampere/Ada/Hopper/Blackwell): a single
+// query row over 256-padded cells, unless the GQA ratio is above 4 and the
+// cells reach 8,192 (the grouped MMA tile reads each K/V cell once for 8 query
+// heads, the vector kernel once per head). Every other row count takes the
+// tensor-core kernel. Upstream's sparse-decode branch is not modelled, and the
+// grouped tile here forms at ratios that are multiples of 8 where upstream's
+// ncols2 reaches ratios above 4, 2 and 1: the group-one tile covers the rest.
+// So the vector kernel stays preferred past 8,192 cells where the grouped tile
 // cannot form (a ratio above 4 that is no multiple of 8: Llama 4 Scout's 5),
-// since the group-one tile reads each cell once per head too, at a query
-// row of a 16-wide tile: at 8,192 cells Scout's decode took 78.5 ms a token
-// over it against 54.0 ms at 6,144 over the vector kernel (F7a).
+// since the group-one tile reads each cell once per head too, at a query row of
+// a 16-wide tile: at 8,192 cells Scout's decode took 78.5 ms a token over it
+// against 54.0 ms at 6,144 over the vector kernel (F7a).
 bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
   const auto* query = Operand(q, 0);
   const auto* key = Operand(q, 1);
-  if ((q.features & ex::kHwFp8) == 0U || q.k != 128 || query == nullptr || key == nullptr ||
-      key->ne[2] == 0 ||
+  if (!Built(q) || (q.features & ex::kInt8Mma) == 0U || q.k != 128 || query == nullptr ||
+      key == nullptr || Operand(q, 3) == nullptr || query->ne[3] != 1 || key->ne[2] == 0 ||
       query->ne[2] % key->ne[2] != 0 || query->ne[1] != 1 || key->ne[1] % 256 != 0)
     return false;
   const std::uint64_t group = query->ne[2] / key->ne[2];
