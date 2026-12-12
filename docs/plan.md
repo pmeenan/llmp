@@ -1028,7 +1028,9 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
 - [ ] **Swap pipelining and load order** (owner, 2026-10-02): explore
       overlapping page-in with execution, so each layer runs once its
       extents are resident instead of after the whole closure (graphs wait
-      on per-layer load completion or split per layer), and order page-in
+      on per-layer load completion or split per layer; any layer-sliced
+      `StepProgram` mechanism designed here should be shared with M7's
+      layer-major prefill under paging pressure), and order page-in
       by first use: dense and attention weights and restored state before
       later layers, a drafter (DeepSeek's DSpark, Qwen3.8's MTP) after the
       first token. Measure time to first token after a swap at several
@@ -1053,7 +1055,14 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       continuation close and the context-compacted release, with their wire
       names fixed here.
 - [ ] **Warm jobs** (D-041): capacity-constrained, never an implicit
-      download.
+      download. *Lead (2026-12-12, measure first):* in single-node over-memory
+      A→B→A switching, once a turn ends (`finish_reason` `tool_calls` or
+      `stop`) and GPU/SSD are completely idle during the client/tool
+      round-trip, evaluate strictly idle-only, spare-headroom, preemptible
+      warm-back of the most recently suspended model's evicted extents
+      (yielding immediately on any incoming request; client-agnostic — no
+      client execution-graph inference, active-turn eviction, or cross-Spark
+      speculative prefill).
 - [ ] **Diagnostics:** status, the admission what-if query, Perfetto trace
       export and eviction explanations; management controls for priorities,
       residency policies and trace capture; Prometheus `/metrics` with
@@ -1314,6 +1323,19 @@ sustained-use schedule and duration.
 - [ ] Demand-paged EXL3 MoE only if claimed, with its own routed-expert
       closure, kernel, quality and performance baselines (D-052); resident
       EXL3 MoE arrives with M4's models.
+- [ ] **Layer-major prefill under paging pressure** (2026-12-12): when a
+      multi-chunk prompt runs on an MoE model whose active weight working set
+      exceeds the available residency budget (primary targets: discrete-GPU
+      host-RAM MoE overflow below and >100 GB MoEs on one Spark in M9; never
+      used when resident), reverse prefill from chunk-major to layer-major
+      order over a bounded group of `G` chunks in causal order so each cold
+      layer's experts load once per group rather than thrashing across chunks
+      ([M0 feasibility study](experiments/paging-feasibility/full-study.md#consequences-for-the-implementation-plan)).
+      Share the layer-sliced `StepProgram` design with M6's swap pipelining;
+      preserve exact causal attention, recurrent/SSM state and
+      `shared_in_stage` KV; charge the `[group_tokens, hidden_dim]`
+      inter-layer activation buffer to `R_i`/`E_i` and honor D-050/D-069
+      preemption at group boundaries.
 - [ ] **Discrete-GPU host-RAM MoE overflow (secondary; reopens D-082 host-RAM
       tier, owner 2026-12-03):** after M7's Spark demand-paged MoE lands,
       extend the routed-expert catalog and pager on discrete NVIDIA GPUs (e.g.
@@ -1541,6 +1563,32 @@ partial-retention benefit workload are pinned before acceptance runs
       (it lands with M3.5's calibration screen if DSpark's head is
       calibrated;
       [assessment](deepinfer-assessment.md#1-confidence-budgeted-verification)).
+      *Pre-M5 structural review leads (2026-12-12, measure first):*
+      - **Transformation-aware history drafting (2-tier):** (1) a `< 5 µs`
+        token-ID-only prefix-strip probe (` `, `+`, `-` after `\n`) on a
+        history miss with zero retokenization, staying inside M3.9's `27.8 µs`
+        host bubble; (2) a volatile, budgeted, `principal_scope`-isolated
+        raw-text ring invoked only on misses at line or JSON-string boundaries
+        to strip line numbers, escape/unescape short continuations, and bridge
+        models with different tokenizers (no 4× eager token indexes or
+        per-step hot-path `Decode`+`Encode`). Gate on paired GB10 end-to-end
+        A/B against M3.9's hybrid on both drafterless and neural-drafter
+        models across JSON tool-call edits and diffs.
+      - **Acceptance-profile polish:** thread already-computed
+        `HistoryMatch::agreeing` into history scoring; if raising
+        `AcceptanceProfile::kMaxDepth` from `7` to `15`, seed unwarmed depths
+        `8..15` from the deepest warmed depth rather than the `0.50` prior.
+        (Heterogeneous per-slot `Segment::rows` in `C >= 2` waves remains
+        excluded unless M9 adopts row-independent `PlanKey`s + varlen ragged
+        attention; 32–256 prefill-path verify is rejected.)
+- [ ] **Shared-prefix batched decode attention (Hydragen-style, post-M6 paged
+      KV, measure first)** (2026-12-12): for `C >= 2` concurrent sibling
+      branches sharing a long physical KV prefix (16K–128K tokens) on
+      global-attention and MLA layers (not GDN/SWA-majority layers), batch
+      queries over shared physical prefix blocks and merge private tails via
+      two-pass `(O, LSE)` online softmax. Gate on a standalone `C=2/4` kernel
+      microbenchmark measuring actual DRAM-byte and wall-time savings before
+      modifying the planner.
 - [ ] **Block diffusion** (D-068): DiffusionGemma-26B-A4B.
 - [ ] **Execution speed:** CUDA graphs beyond M3's decode graphs, further
       kernels and plans (D-053), and target-assisted import tuning as an
