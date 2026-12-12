@@ -442,24 +442,24 @@ TEST(GrammarEngineTest, ByteBoundedCompileCacheHitsEvictsAndCancels) {
     return sp;
   };
 
-  std::size_t one_entry_bytes = 0;
-  std::size_t second_entry_delta = 0;
+  std::size_t larger_entry_bytes = 0;
+  std::size_t smaller_entry_delta = 0;
   {
     GrammarCompiler probe;
-    auto c1 = probe.Compile(vocab, make_schema_spec(schema1));
-    ASSERT_TRUE(c1.has_value()) << c1.error().message;
-    one_entry_bytes = probe.Stats().bytes;
-    ASSERT_GT(one_entry_bytes, 0U);
     auto c2 = probe.Compile(vocab, make_schema_spec(schema2));
     ASSERT_TRUE(c2.has_value()) << c2.error().message;
-    ASSERT_GT(probe.Stats().bytes, one_entry_bytes);
-    second_entry_delta = probe.Stats().bytes - one_entry_bytes;
+    larger_entry_bytes = probe.Stats().bytes;
+    ASSERT_GT(larger_entry_bytes, 0U);
+    auto c1 = probe.Compile(vocab, make_schema_spec(schema1));
+    ASSERT_TRUE(c1.has_value()) << c1.error().message;
+    ASSERT_GT(probe.Stats().bytes, larger_entry_bytes);
+    smaller_entry_delta = probe.Stats().bytes - larger_entry_bytes;
   }
 
-  // Configure cache to hold 1 entry + shared vocab, but not 2 entries, so inserting a 2nd/3rd
-  // entry forces LRU eviction.
+  // Configure cache to hold the larger single entry + shared vocab, but not both entries
+  // together, so inserting a 2nd/3rd entry forces LRU eviction.
   CompilerConfig cfg;
-  cfg.max_cache_bytes = one_entry_bytes + (second_entry_delta / 2U);
+  cfg.max_cache_bytes = larger_entry_bytes + (smaller_entry_delta / 2U);
   cfg.worker_threads = 1;
   GrammarCompiler compiler(cfg);
 
@@ -1750,6 +1750,43 @@ TEST(GrammarEngineTest, BoundedStringCountsSurrogatePairsAsOneCharAndRejectsLone
   EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, compiled_2_2, two_char_doc));
   EXPECT_TRUE(
       ValidateJsonValueAgainstSchema(two_char_doc, schema_2_2, /*strict_mode=*/true).has_value());
+
+  // Unbounded strings (plain {"type":"string"} and {"type":"string","minLength":0}) use
+  // kBasicEscape and must likewise reject isolated surrogates and accept valid surrogate pairs
+  // and non-surrogate BMP escapes.
+  for (const std::string& unbounded_schema : {
+           std::string(
+               R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s"],"additionalProperties":false})"),
+           std::string(
+               R"({"type":"object","properties":{"s":{"type":"string","minLength":0}},"required":["s"],"additionalProperties":false})"),
+       }) {
+    const auto compiled_unbounded = compile_strict(unbounded_schema);
+    for (const std::string& lone_doc : {
+             std::string(R"({"s":"\uD83D"})"),
+             std::string(R"({"s":"\uDE00"})"),
+             std::string(R"({"s":"\ud83d"})"),
+             std::string(R"({"s":"\ude00"})"),
+         }) {
+      EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, compiled_unbounded, lone_doc))
+          << unbounded_schema << " " << lone_doc;
+      EXPECT_FALSE(ValidateJsonValueAgainstSchema(lone_doc, unbounded_schema, /*strict_mode=*/true)
+                       .has_value())
+          << unbounded_schema << " " << lone_doc;
+    }
+    for (const std::string& valid_doc : {
+             std::string(R"({"s":"\uD83D\uDE00"})"),
+             std::string(R"({"s":"\ud83d\ude00"})"),
+             std::string(R"({"s":"\u0041"})"),
+             std::string(R"({"s":"\uD7FF"})"),
+             std::string(R"({"s":"\uE000"})"),
+         }) {
+      EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, compiled_unbounded, valid_doc))
+          << unbounded_schema << " " << valid_doc;
+      EXPECT_TRUE(ValidateJsonValueAgainstSchema(valid_doc, unbounded_schema, /*strict_mode=*/true)
+                      .has_value())
+          << unbounded_schema << " " << valid_doc;
+    }
+  }
 }
 
 }  // namespace

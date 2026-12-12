@@ -198,13 +198,13 @@ status are recorded per entry below.
 - **Proposed action:** report with the PR history; ask Mistral to confirm the trained
   arithmetic, and the converter to honour `apply_scale`.
 
-## XGrammar: JSON string escaping for length-bounded strings and `pattern` regexes
+## XGrammar: JSON string escaping for basic strings, length-bounded strings, and `pattern` regexes
 
 - **Status:** patched locally (`third_party/patches/xgrammar/0002-llmp-json-string-escapes.patch`).
 - **Project:** [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar), pinned at `0.1-614ab01`.
-- **Found:** M5-R10 / M5-R14 (2026-12-12).
+- **Found:** M5-R10 / M5-R14 / M5-R16 (2026-12-12).
 - **Problem:**
-  1. `JSONSchemaConverter::GenerateString` for `minLength`/`maxLength` only excluded `"`, `\`, `\r`, and `\n`, allowing raw control characters (`0x00`-`0x1f`, e.g. `0x09` tab) that are invalid RFC 8259 JSON, while disallowing valid JSON escape sequences (`\t`, `\n`, `\"`, `\\`, `\uXXXX`). Using `kBasicEscape` also allowed lone UTF-16 surrogates (`\uD83D`) and counted a valid surrogate pair (`\uD83D\uDE00`) as 2 characters instead of 1.
+  1. `kBasicEscape` allowed any 4 hex digits after `\u` (`u[0-9a-fA-F]{4}`), accepting isolated UTF-16 surrogates (`\uD83D`, `\uDE00`) in plain/unbounded strings (`{"type":"string"}`, `{"type":"string","minLength":0}`), and `JSONSchemaConverter::GenerateString` for `minLength`/`maxLength` only excluded `"`, `\`, `\r`, and `\n`, allowing raw control characters (`0x00`-`0x1f`, e.g. `0x09` tab) that are invalid RFC 8259 JSON while disallowing valid JSON escape sequences (`\t`, `\n`, `\"`, `\\`, `\uXXXX`) and counting valid surrogate pairs (`\uD83D\uDE00`) as 2 characters instead of 1.
   2. `GrammarFSMBuilderImpl::Regex` / `BuildRegex` with `json_string=true` called `RegexFSMBuilder::BuildWithForbiddenChars`, which deleted all transitions for `0x00`-`0x1f`, `"`, and `\` instead of rewriting them to JSON escape sequences. Additionally, `ParseRegexToIR` emitted large bounded repetition subrules (`> 128`) without propagating `json_string=true`, so the inner repeated rule allowed raw quotes and control bytes.
-- **Llmpalooza's fix:** `0002-llmp-json-string-escapes.patch` updates `GenerateString`'s bounded-string character rule to forbid `0x00`-`0x1f`, `"`, and `\` while allowing valid simple escapes, non-surrogate BMP `\uXXXX` escapes, and valid UTF-16 surrogate pairs (counted as 1 decoded character), adds `RegexFSMBuilder::BuildForJsonString` to rewrite matched control characters, `"`, `\`, and `/` on FSM transitions into valid JSON escape sequences, and propagates `json_string=true` into repeat subrules created by `ParseRegexToIR`.
-- **Proposed action:** submit upstream PR with unit tests for bounded strings and escaped `pattern` values.
+- **Llmpalooza's fix:** `0002-llmp-json-string-escapes.patch` updates `kBasicEscape` to allow valid simple escapes, non-surrogate BMP `\uXXXX` escapes, and valid UTF-16 surrogate pairs (rejecting isolated surrogates), reuses `kBasicEscape` in `GenerateString`'s bounded-string character rule while forbidding raw `0x00`-`0x1f`, `"`, and `\` (so surrogate pairs count as 1 decoded character and plain, `minLength: 0`, and bounded strings share the same escape semantics), adds `RegexFSMBuilder::BuildForJsonString` to rewrite matched control characters, `"`, `\`, and `/` on FSM transitions into valid JSON escape sequences, and propagates `json_string=true` into repeat subrules created by `ParseRegexToIR`.
+- **Proposed action:** submit upstream PR with unit tests for basic/bounded strings and escaped `pattern` values.
