@@ -13,7 +13,7 @@ scope, ordering, and implementation changes do not (AGENTS.md rule 1).
 Check a box only when the item is done and verified; partially done items stay
 unchecked, optionally with a note. When a milestone exits, its section shrinks
 to a short summary and its task-by-task history moves to a record beside this
-file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md), [M3.9](m39-record.md)).
+file ([M0](m0-record.md), [M1](m1-record.md), [M2](m2-record.md), [M3](m3-record.md), [M3.5](m35-record.md), [M3.6](m36-record.md), [M3.8](m38-record.md), [M3.9](m39-record.md), [M3.10](m310-record.md)).
 
 **Status legend:** `pending` · `in progress` · `done` · `parked`
 
@@ -67,7 +67,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10, `sm_86`, and `sm_89` bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, quantized KV, adaptive speculative decoding, capability-gated dispatch, live self-tuning); `done` (2026-12-04, `6a670582`) | M3.5 |
 | M3.8 Qwen4-35B-A3B support & optimization | Full native support, quality verification, and GB10 roofline optimization for `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) across all checkpoint formats (GGUF, BF16, official FP8, RadixArk NVFP4, Kenwaylabs NVFP4+FP8-Attn, EXL3, MLX-4bit), 128-part `0 B`-VRAM SSD/page-cache n-gram PLE, ViT vision tower, native `1207` MTP and external DFlash2 drafters, and shared lossless optimizations across 5 waves + correctness hardening; `done` (2026-12-09, `353c8063`), see the [record](m38-record.md) | M3.7 |
 | M3.9 Hybrid drafter + history-copy adaptive speculation | Combine neural drafters (MTP / assistant / block) with adaptive history-copy speculation (`AdaptiveDraftController`) per slot: opportunistic history-first on strong exact n-gram hits and automatic fallback when drafter acceptance drops or $K$ shrinks, with bounded verify-row budgets, clean stateful-drafter catch-up, principal-isolated cross-conversation history pooling, canonical `H=15` buckets across all 7 qualified LLM/VLM formats & Whisper ASR, and verified throughput gains on code-editing and tool-calling workloads without regressing prose or exact verification; `done` (2026-12-10, `38ee23c5`), see the [record](m39-record.md) | M3.8 |
-| M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10 hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark, `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash` GGUF, `Gemma-4` remaining quants/MTPs, `Qwen4-35B-A3B` standing-store pins) — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144) | M3.9 |
+| M3.10 Text LLM & drafter fleet | Bring-up, drafter pairing, D-142 qualification (`>= 1.000×`), and GB10/`sm_86`/`sm_89` hardware-roofline optimization across the 37-checkpoint project-validated text LLM/drafter fleet (`LFM2.5-8B-A1B`, `MiniCPM5-2B`/`15B-A2.5B`, `Granite-4.2-8B`, `Mistral-Small-4-119B` NVFP4+EAGLE, `Nemotron-3.5-Bolt` GGUF+`LiLiCorr`, `Nemotron-3.5-Lightning` DSpark [owner-accepted isolated `c4 0.940×` tap-overhead exception], `Inkling-2-Mini` GGUF+DSpark, `Ternary-Bonsai-27B` DSpark, `Clef`/`Clef-Flash`/`clef-2`, `Gemma-4` 13/13, `Qwen4-35B-A3B` standing-store pins + `IQ3_XXS`), plus 6-model `ml-drift` roofline sweep and 9 external-review correctness fixes — universal modalities, 3D generation, Ideogram 4.6 dev, and FITQ moved to M9.5 (D-144); `done` (2026-12-12, `eb138093`), see the [record](m310-record.md) | M3.9 |
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output, TLS, service hardening, and unmodified Claude Code / Codex / OpenCode / Gemini CLI / FIM acceptance (moved ahead of M4, D-144) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
 | M3.11 Single-node CLI beta release | Beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
@@ -431,65 +431,23 @@ bit-identical SHA; 7/7 drafterless formats `1.022×–2.64×` wall; `VisionLlm`
 `3.93×` decode; Whisper ASR `2.12×–2.55×`). The [M3.9 record](m39-record.md)
 keeps the full slice history, GB10 numbers, and verification summary.
 
-## M3.10 — Text LLM & drafter fleet  `in progress`
+## M3.10 — Text LLM & drafter fleet  `done`
 
-Goal: deliver full native support, `approvals.cc` qualification (`>= 1.000×`
-D-142 ABBA vs fastest reference), speculative drafter pairing, and GB10
-hardware-roofline optimization across all 37 distinct project-validated text
-LLM and drafter checkpoint revisions (46 staged copies across `spark` and
-`spark-b`) ahead of the single-Spark beta. *(Owner direction, 2026-12-09,
-D-144: non-text universal modalities, 3D generation, Ideogram 4.6 dev,
-diffusion LLMs, and the FITQ audit moved to post-beta **M9.5** so the beta
-ships with the full daily-driver text LLM fleet without waiting on long-tail
-modalities.)*
-
-**Entry:** M3.9 exit. Checkpoints and licenses are audited at entry (D-002/D-009).
-
-**Completed & formally D-142 `QUALIFIED` (registered in `src/runtime/approvals.cc`, Waves 4A–4H, 2026-12-10..12-11):**
-
-- [x] **New model families (4/4 targets + 3/3 DSpark drafters `QUALIFIED`):**
-  - `LiquidAI/LFM2.5-8B-A1B-GGUF@49c14831` (`Q8_0`: `1.871×` pf8k, `1.334×` dec8k, `1.786×/1.451×/1.229×` C1/C2/C4) + `DSpark` (`F16`: `1.990×` pf8k, `1.834×` dec8k, `1.516×/1.520×/1.445×`)
-  - `openbmb/MiniCPM5-2B-GGUF@8ad02b78` (`Q8_0`: `1.252×` pf8k, `4.927×` dec8k, `4.144×/4.066×/1.646×`) + `DSpark` (`1.409×` pf8k, `2.873×` dec8k, `2.800×/2.479×/2.293×`)
-  - `openbmb/MiniCPM5-15B-A2.5B-GGUF@9f0e57b2` (`Q8_0`: `2.215×` pf8k, `1.353×` dec8k, `1.847×/1.816×/1.243×`) + `DSpark` (`2.302×` pf8k, `1.953×` dec8k, `1.696×/2.190×/1.338×`)
-  - `ibm-granite/granite-4.2-8b-GGUF@40810e10` (`Q8_0`: `1.452×` pf8k, `1.238×` dec8k, `2.224×/1.867×/1.438×`)
-- [x] **Gemma 4 fleet (13/13 `QUALIFIED`, including resolving `mtp-gemma-4-26b-a4b-it` `kUnresolved -> kQualified`):**
-  - `26b-nvfp4`, `31b-nvfp4`, `26b-q8_0`, `mtp-26b` (`5/5` blocks, `8/8` `faster`: `1.778×` pf8k, `1.067×` dec8k, `1.680×/1.564×/1.138×` C1/C2/C4), `31b-q8_0`, `mtp-31b`, `12b-qat-q4_0`, `12b-q8_0`, `mtp-12b`, `e4b-q8_0`, `mtp-e4b`, `e2b-q8_0`, `mtp-e2b`
-- [x] **Clef decision fleet (2/2 `QUALIFIED` on `/v1/systemone`):**
-  - `ggml-org/Clef-Flash-GGUF@4a192915` (`Q8_0`: `1.179×/1.115×/1.083×` C1/C2/C4) and `ggml-org/Clef-GGUF@63840a1a` (`Q8_0`: `n=5` ABBA `1.025×/1.093×/1.086×` after `RE-096` fix)
-- [x] **Ternary-Bonsai-27B (`Q2_0` + `PQ2_0 + DSpark Q4_1` `QUALIFIED`):**
-  - `Q2_0` (`1.191×` pf8k, `3.497×` dec8k, `7.019×/3.585×/1.887×`) and `PQ2_0 + DSpark Q4_1` (`1.185×` pf8k, `4.197×` dec8k, `7.336×/4.875×/2.284×`)
-- [x] **Qwen4-35B-A3B standing-store pins (`Q8_0` `h=15`, `Q8_0 + MTP`, `NVFP4`, `NVFP4 + DFlash2` `QUALIFIED`):**
-  - `Q8_0` (`h=15`: `3.454×` pf8k, `1.093×` dec8k, `1.215×/1.377×/1.169×`), `Q8_0 + MTP` (`3.556×` pf8k, `1.320×` dec8k, `1.132×/1.535×/1.830×`), `NVFP4` (`h=0`: `1.185×` pf8k, `1.246×` dec8k, `1.217×/1.071×/1.052×`), `NVFP4 + DFlash2` (`1.133×` pf8k, `1.572×` dec8k, `1.622×/1.280×/1.088×`)
-- [x] **Mistral-Small-4-119B `NVFP4` (`h=0`) & `NVFP4 + EAGLE` `QUALIFIED`:**
-  - `Mistral-Small-4-119B-2603-NVFP4` (`h=0`, `spark-b m310-abba-mistral4-h0-b5`, 5/5 blocks, `greedy_ok=true`): `1.190×` pf8k, `1.105×` dec8k, `1.109×/1.029×/1.002×` C1/C2/C4 (`222.7 GB/s`, C4 wall `1.003×`). Both `mistral-small-4-119b-nvfp4` and its already-qualified `eagle-mistral-small-4-119b` drafter (`1.145×` pf8k, `1.285×` dec8k, `1.400×/1.384×/1.176×`, C4 wall `1.041×`) are registered in `approvals.cc` (`MXFP4_MOE` retains `kQualified` vs `llama.cpp v1.0.0`, `RE-097`).
-  - Roofline checks on `Nemotron-3-Super-120B-NVFP4` (`2,469.9` pf8k / `41.0` C4) & `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` (`3,524.2` pf8k / `71.2` C4).
-- [x] **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF@5ad37d06` (`IQ3_XXS`) `QUALIFIED`:**
-  - `qwen4-35b-a3b-gsq-rco-iq3_xxs` (`spark-b m310-abba-iq3xxs2`, 8/8 `faster` vs `llama.cpp v1.0.0`): `2.444×` pf8k, `1.518×` dec8k, `1.730×/1.937×/1.210×` C1/C2/C4.
-- [x] **`Nemotron-3.5-Bolt-74B-A9B-24GB + LiLiCorr` `QUALIFIED`:**
-  - `lilicorr-nemotron-3.5-bolt-74b-a9b-24gb` (`spark-b m310-abba-bolt-q8-b5`, 5/5 blocks, `greedy_ok=true`): `1.074×` pf8k, `2.797×` dec8k, `3.601×/1.576×/1.084×` C1/C2/C4 (C4 wall `1.024×`).
-- [x] **`RE-097` GGUFs (`Inkling-2-Mini-GGUF` + `DSpark` `@8078d149` / `@ea0c79b2`, `Bolt-24GB-GGUF` + `LiLiCorr-GGUF`) `QUALIFIED` by default:**
-  - Registered as `kQualified` per owner direction (2026-12-11: `llama-server b13043` fails with `sm_120a` `NO_DEVICE_CODE` at `mmq.cuh:1496` with no out-of-the-box fix; GB10 throughput verified on `@ea0c79b2` plain `1,964.9` pf8k / `68.6` C4 and `+DSpark` `1,935.5` pf8k / `55.5` C4).
-- [x] **`Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df` (`clef-2`) `QUALIFIED` by default on `/v1/systemone`:**
-  - Verified on `spark` (`clef2-sys1-verify6`): 6/6 canonical requests sane, `377.8 ms` mean latency, `69.70 GiB` resident (PyTorch reference OOM-kills on Spark).
-- [x] **6-model `ml-drift` roofline sweep (`sm_86`, `sm_89`, `sm_121a`) & declarative dense `qwen3` mapping (`bdb32d84`):**
-  - Covered `gemma3:270m`, `gemma3:1b`, `gemma4:12b` (`unsloth Q4_0`), `qwen3:0.6b`, `qwen3:1.7b`, and `qwen3:8b` across RTX 3080 Ti (`sm_86`), RTX 4080 Super (`sm_89`), and GB10 (`sm_121a`), landing `Q40Q51Int8MmaKernel` (`f0f23a0b`, `1.84×–2.07×` vs `ml-drift` on `sm_86`, `113–117 TFLOPS` on `sm_89`), capability-gated `PrefersVectorDecode128` + `FlashAttnVec256Selected` & SM-scaled `Float16Vec256` (`998c483a`), and `kQ4_0` `kQ8VectorReduction` (`9c8f1519`, `+10.3%` on `qwen3-0.6b-q4_0` `sm_86`, `+6.5–7.8%` on GB10).
-- [x] **All 9 external-review correctness findings fixed (`dc777f17` [5 findings] + `27ef61a9` [4 findings]):**
-  - Paged untied embeddings, Mistral dual layout, LFM2 MoE HF, forced speculative mode, `VerifyWidthSelector` nearest-band fallback + multi-slot plain-first calibration + C2/C4 compact cold-start + `ResetProbeState` backoff preservation (`8b59720e`, `4b696ba2`), multi-owner absorbed MLA decode attention (`10ab77fb`), and NVFP4/FP8 `STACK:0` + 8-CTA/SM + all-zero row bitmask optimizations (`0d6b53bc`, `4e08256c`, `cde0c15a`, `804a1df7`, `fdb5da83`).
-
-**Open M3.10 tracked exception (registered honestly as `kSlower` in `src/runtime/approvals.cc`, Rule 11):**
-
-- [ ] **`Nemotron-3.5-Lightning-30B-A3B-NVFP4 + DSpark` (`dspark-nemotron-3.5-lightning-30b-a3b-nvfp4`):** `kSlower` on `c4_decode` (`spark-b m310-abba-lightning-q6-b5`, 5/5 blocks, `greedy_ok=true`): `prefill_8k 1.066× faster`, `decode_8k 1.083× faster`, `c1 1.549× faster`, `c2 1.049× faster`, **`c4 0.940× slower`** due to isolated `0.84 ms/step` `DSpark` target-feature tap injection on plain C4 waves. Plain `nemotron-3.5-lightning-30b-a3b-nvfp4` remains `kQualified`.
-
-**Exit criteria:**
-
-- Every M3.10 text LLM and drafter checkpoint imports cleanly as a prepared
-  artifact, passes independent reference quality gates, and meets D-142
-  `>= 1.000×` and GB10 hardware-roofline targets (including resolving
-  `mtp-gemma-4-26b-a4b-it`, `IQ3_XXS`, `Mistral-4-NVFP4` + EAGLE,
-  `Bolt + LiLiCorr`, `RE-097` GGUFs, and `Cloudflare/clef-2`; the single
-  remaining `kSlower` cell — `Lightning + DSpark` `c4 0.940×` from isolated
-  tap-injection overhead — is tracked honestly in `approvals.cc` and above per
-  Rule 11).
+Ran 2026-12-10 to 2026-12-12 and exited `done` on `main` at `eb138093` across
+59 commits (`81a15d35..eb138093`) with joint frontier-agent sign-off
+(`444aaeac`) and owner acceptance (2026-12-12) of the single isolated `kSlower`
+overhead exception (`dspark-nemotron-3.5-lightning-30b-a3b-nvfp4` `c4_decode 0.940×`
+from `0.84 ms/step` DSpark target-feature tap injection on plain C4 waves;
+plain `Lightning-30B-NVFP4` remains `kQualified`). M3.10 delivered native
+support, drafter pairing, D-142 ABBA qualification (`>= 1.000×`), and
+cross-GPU hardware-roofline optimization (`sm_121a` GB10, `sm_86` RTX 3080 Ti,
+`sm_89` RTX 4080 SUPER) across all 37 fleet checkpoints, `Qwen4-35B-A3B`
+`IQ3_XXS`, `Cloudflare/clef-2`, the 6-model `ml-drift` roofline sweep
+(`Q40Q51Int8MmaKernel`, capability-gated vec FA, `kQ4_0` `kQ8VectorReduction`,
+multi-owner absorbed MLA decode, NVFP4/FP8 `STACK:0` + 8-CTA/SM), and all 9
+external-review correctness fixes (`cpu` `4,990/4,990`, universal `spark-native`
+`6,066/6,066`). The [M3.10 record](m310-record.md) keeps the full qualification
+tables, roofline numbers, accepted exception, and verification summary.
 
 ## M3.11 — Single-node CLI beta release (Debian / Spark)  `pending`
 
