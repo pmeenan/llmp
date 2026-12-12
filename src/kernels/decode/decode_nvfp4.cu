@@ -1297,8 +1297,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
 
 template <int Cols, int Outs, int Warps, int Regions = 1>
 __global__ void __launch_bounds__(
-    Warps * 32, (Warps == 4 && Cols == 4 && Outs <= 2 && Regions == 1)
-                    ? 6
+    Warps * 32, (Warps == 4 && (Cols == 2 || Cols == 4) && Outs <= 2 && Regions == 1)
+                    ? 8
                     : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
     Nvfp4SplitOutsSafeKernel(const Args a) {
   static_assert(Outs >= 1 && Outs <= 4 && Cols > 1);
@@ -1390,9 +1390,9 @@ __global__ void __launch_bounds__(
       const std::uint32_t f4 = (local_seg * 4U) + static_cast<std::uint32_t>(q);
       return smem_x[(static_cast<std::uint32_t>(t) * kTileVec4) + SwizzleX4(f4)];
     } else {
-      return *(reinterpret_cast<const float4*>(a.x + (static_cast<std::uint64_t>(t) * a.x_stride) +
-                                               (s * kSegment)) +
-               q);
+      return __ldg(reinterpret_cast<const float4*>(
+                       a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (s * kSegment)) +
+                   q);
     }
   };
 
@@ -1445,49 +1445,91 @@ __global__ void __launch_bounds__(
       for (int o = 0; o < Outs; ++o) sc[r][o] = Ue4m3((cur_sp[r] >> (8 * o)) & 0xFFU);
     }
 #endif
+    constexpr bool kStreamX = (Regions == 1 && Outs <= 2 && (Cols == 2 || Cols == 4));
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      float4 xv[Cols];
-#pragma unroll
-      for (int t = 0; t < Cols; ++t) {
-        if (static_cast<std::uint32_t>(t) < a.rows) {
-          xv[t] = read_x4(t, seg, local_seg, q);
-          if constexpr (!kCoopX) {
-            max_x[t] = NvTrackMaxX4(max_x[t], xv[t]);
-          }
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < Regions; ++r) {
+      if constexpr (kStreamX) {
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          const std::uint32_t word = (q < 2) ? cur_c[r][o].x : cur_c[r][o].y;
+          const std::uint32_t word = (q < 2) ? cur_c[0][o].x : cur_c[0][o].y;
           const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
           const std::uint32_t b1 = (word >> ((16 * (q & 1)) + 8)) & 0xFFU;
 #if defined(LLMP_PRECISION_E2M1_CVT)
-          const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[r][o]));
-          const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[r][o]));
-          const float ts = rscale[r][o];
+          const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[0][o]));
+          const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[0][o]));
+          const float ts = rscale[0][o];
           const float w0 = __fmul_rn(f0.x, ts);
           const float w1 = __fmul_rn(f0.y, ts);
           const float w2 = __fmul_rn(f1.x, ts);
           const float w3 = __fmul_rn(f1.y, ts);
 #else
-          const float ts = rscale[r][o];
-          const float w0 = __fmul_rn(E2m1(b0 & 15U) * sc[r][o], ts);
-          const float w1 = __fmul_rn(E2m1(b0 >> 4U) * sc[r][o], ts);
-          const float w2 = __fmul_rn(E2m1(b1 & 15U) * sc[r][o], ts);
-          const float w3 = __fmul_rn(E2m1(b1 >> 4U) * sc[r][o], ts);
+          const float ts = rscale[0][o];
+          const float w0 = __fmul_rn(E2m1(b0 & 15U) * sc[0][o], ts);
+          const float w1 = __fmul_rn(E2m1(b0 >> 4U) * sc[0][o], ts);
+          const float w2 = __fmul_rn(E2m1(b1 & 15U) * sc[0][o], ts);
+          const float w3 = __fmul_rn(E2m1(b1 >> 4U) * sc[0][o], ts);
 #endif
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              float s = acc[r][o][t];
-              s = fmaf(w0, xv[t].x, s);
-              s = fmaf(w1, xv[t].y, s);
-              s = fmaf(w2, xv[t].z, s);
-              s = fmaf(w3, xv[t].w, s);
-              acc[r][o][t] = s;
+              const float4 xvt = read_x4(t, seg, local_seg, q);
+              if constexpr (!kCoopX) {
+                if (o == 0) {
+                  max_x[t] = NvTrackMaxX4(max_x[t], xvt);
+                }
+              }
+              float s = acc[0][o][t];
+              s = fmaf(w0, xvt.x, s);
+              s = fmaf(w1, xvt.y, s);
+              s = fmaf(w2, xvt.z, s);
+              s = fmaf(w3, xvt.w, s);
+              acc[0][o][t] = s;
+            }
+          }
+        }
+      } else {
+        float4 xv[Cols];
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          if (static_cast<std::uint32_t>(t) < a.rows) {
+            xv[t] = read_x4(t, seg, local_seg, q);
+            if constexpr (!kCoopX) {
+              max_x[t] = NvTrackMaxX4(max_x[t], xv[t]);
+            }
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t word = (q < 2) ? cur_c[r][o].x : cur_c[r][o].y;
+            const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
+            const std::uint32_t b1 = (word >> ((16 * (q & 1)) + 8)) & 0xFFU;
+#if defined(LLMP_PRECISION_E2M1_CVT)
+            const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[r][o]));
+            const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[r][o]));
+            const float ts = rscale[r][o];
+            const float w0 = __fmul_rn(f0.x, ts);
+            const float w1 = __fmul_rn(f0.y, ts);
+            const float w2 = __fmul_rn(f1.x, ts);
+            const float w3 = __fmul_rn(f1.y, ts);
+#else
+            const float ts = rscale[r][o];
+            const float w0 = __fmul_rn(E2m1(b0 & 15U) * sc[r][o], ts);
+            const float w1 = __fmul_rn(E2m1(b0 >> 4U) * sc[r][o], ts);
+            const float w2 = __fmul_rn(E2m1(b1 & 15U) * sc[r][o], ts);
+            const float w3 = __fmul_rn(E2m1(b1 >> 4U) * sc[r][o], ts);
+#endif
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                float s = acc[r][o][t];
+                s = fmaf(w0, xv[t].x, s);
+                s = fmaf(w1, xv[t].y, s);
+                s = fmaf(w2, xv[t].z, s);
+                s = fmaf(w3, xv[t].w, s);
+                acc[r][o][t] = s;
+              }
             }
           }
         }
@@ -2441,7 +2483,7 @@ Status LaunchNvfp4VectorSafeCols(const Args& a, Stream stream) {
              VectorOutsDevice();
     };
     const auto launch_outs = [&]<int Outs>() -> Status {
-      if constexpr (Cols == 4) {
+      if constexpr (Cols == 2 || Cols == 4) {
         if (VectorOutsWarps<Nvfp4Split, Cols>(a.outputs) == 2U) {
           return LaunchWithPdl(Nvfp4SplitOutsSafeKernel<Cols, Outs, 2>,
                                dim3(Blocks(a.outputs, 2U * Outs)), dim3(2U * 32U), 0, s, a,
