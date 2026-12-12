@@ -197,10 +197,16 @@ TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   EXPECT_FALSE(after.cold_start);
   EXPECT_LT(after.width, 7U);
 
-  // C=2 at 8K (band 2) also holds at max_depth (7) during cold start.
+  // C=2 at 8K (band 2) calibrates plain first before entering cold start, then
+  // holds at max_depth (7) during cold start when max_depth <= 7 and cost ratio
+  // is not high.
   AcceptanceProfile fresh_a;
   AcceptanceProfile fresh_b;
   const std::array<const AcceptanceProfile*, 2> c2{&fresh_a, &fresh_b};
+  const auto c2_plain_first = sel.Choose(c2, /*max_past_positions=*/8192U, 7U);
+  EXPECT_FALSE(c2_plain_first.cold_start);
+  EXPECT_EQ(c2_plain_first.width, 0U);
+  sel.ObserveCost(2U, 2U, 0U, 20.0);
   const auto c2_8k = sel.Choose(c2, /*max_past_positions=*/8192U, 7U);
   EXPECT_TRUE(c2_8k.cold_start);
   EXPECT_EQ(c2_8k.width, 7U);
@@ -211,10 +217,13 @@ TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   EXPECT_TRUE(c1_32k.cold_start);
   EXPECT_EQ(c1_32k.width, 3U);
 
-  // C=4 at short/8K (wave_width >= 3) caps cold-start width to 3.
+  // C=4 at short/8K (wave_width >= 3) calibrates plain first, then caps
+  // cold-start width to 3.
   AcceptanceProfile fresh_c;
   AcceptanceProfile fresh_d;
   const std::array<const AcceptanceProfile*, 4> c4{&fresh_a, &fresh_b, &fresh_c, &fresh_d};
+  EXPECT_EQ(sel.Choose(c4, /*max_past_positions=*/8192U, 7U).width, 0U);
+  sel.ObserveCost(4U, 2U, 0U, 30.0);
   const auto c4_8k = sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
   EXPECT_TRUE(c4_8k.cold_start);
   EXPECT_EQ(c4_8k.width, 3U);
@@ -287,7 +296,9 @@ TEST(VerifyWidthSelectorTest, C4CompactCapShrinksOnModerateAcceptance) {
   using llmp::execution::VerifyWidthSelector;
   VerifyWidthSelector sel(7);
 
-  // Moderate acceptance (AL ~ 2.5): C=4 must stay <= kCompactWaveCap (3).
+  // Moderate acceptance (AL ~ 2.5): once plain_ms is calibrated, C=4 stays
+  // <= kCompactWaveCap (3).
+  sel.ObserveCost(4U, 0U, 0U, 20.0);
   std::array<AcceptanceProfile, 4> profs;
   for (auto& p : profs) {
     for (int i = 0; i < 20; ++i) {
@@ -552,20 +563,21 @@ TEST(VerifyWidthSelectorTest, PlainCalibrationProbeAndC1HighAcceptanceUnregresse
   }
   const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
 
-  // Record 2 steady-state positive-width steps at w=2 (55 ms).
-  for (int step = 0; step < 2; ++step) {
-    const auto s = sel.Choose(c4, 256U, 7U);
-    EXPECT_GE(s.width, 1U) << step;
-    sel.ObserveStep(c4, 256U, s);
-    sel.ObserveCost(4U, 0U, 2U, 55.0);
-  }
-
-  // Next Choose() triggers the one-time plain calibration probe (w == 0, !probing).
+  // Multi-slot C=4 calibrates plain_ms FIRST (w == 0, !probing) before running
+  // speculative waves.
   const auto cal = sel.Choose(c4, 256U, 7U);
   EXPECT_EQ(cal.width, 0U);
   EXPECT_FALSE(cal.probing);
   sel.ObserveStep(c4, 256U, cal);
   sel.ObserveCost(4U, 0U, 0U, 30.0);
+
+  // Record 2 steady-state positive-width steps at w=2 (55 ms).
+  for (int step = 0; step < 2; ++step) {
+    const auto s = sel.Choose(c4, 256U, 7U);
+    if (step == 0) EXPECT_GE(s.width, 1U);
+    sel.ObserveStep(c4, 256U, s);
+    sel.ObserveCost(4U, 0U, 2U, 55.0);
+  }
 
   // Now plain_ms = 30 ms is calibrated against anchored w=2 = 55 ms: w == 0 wins.
   EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
@@ -942,35 +954,31 @@ TEST(VerifyWidthSelectorTest, BlockDepth15CanonicalBucketsProbesPlainAtC4AndDrop
   EXPECT_TRUE(sel.CostModel(1U, 0U).calibrated);
   EXPECT_EQ(sel.Choose(c1, 256U, 15U).width, 15U);
 
-  // Moderate-acceptance profile at C=4: uncalibrated plain_ms probes w = 0 early
-  // after positive-width observations (including w = 15), and switches to plain
-  // once measured plain_ms beats draft+verify.
+  // Moderate-acceptance profile at C=4: uncalibrated plain_ms probes w = 0 FIRST
+  // before running speculative waves, and switches to plain once measured
+  // plain_ms beats draft+verify.
   AcceptanceProfile mod_acc;
   for (int i = 0; i < 40; ++i) {
     mod_acc.Observe(ProposalSource::kLearnedDrafter, 7U, (i % 2 == 0) ? 1U : 0U);
   }
   const std::array<const AcceptanceProfile*, 4> c4{&mod_acc, &mod_acc, &mod_acc, &mod_acc};
   EXPECT_FALSE(sel.CostModel(4U, 0U).plain_calibrated);
+  const auto probe_plain = sel.Choose(c4, 256U, 15U);
+  EXPECT_EQ(probe_plain.width, 0U);
+  EXPECT_FALSE(probe_plain.probing);
+
+  // Record fast plain decode (12 ms) and positive-width timings (30 / 45 ms):
+  // selector stays at w == 0.
+  sel.ObserveCost(4U, 0U, 0U, 12.0);
+  sel.ObserveStep(c4, 256U, probe_plain);
+  EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
+
   const auto s1 = sel.Choose(c4, 256U, 15U);
   EXPECT_GT(s1.width, 0U);
   sel.ObserveCost(4U, 0U, s1.width, 30.0);
   sel.ObserveStep(c4, 256U, s1);
 
-  const auto s2 = sel.Choose(c4, 256U, 15U);
-  EXPECT_GT(s2.width, 0U);
   sel.ObserveCost(4U, 0U, 15U, 45.0);
-  sel.ObserveStep(c4, 256U, s2);
-
-  // Next choice probes w == 0 (drafter skipped) to calibrate plain_ms at C=4.
-  const auto probe_plain = sel.Choose(c4, 256U, 15U);
-  EXPECT_EQ(probe_plain.width, 0U);
-  EXPECT_FALSE(probe_plain.probing);
-
-  // Record fast plain decode (12 ms vs ~30 ms draft+verify for ~1.5 tok/step):
-  // selector stays at w == 0.
-  sel.ObserveCost(4U, 0U, 0U, 12.0);
-  sel.ObserveStep(c4, 256U, probe_plain);
-  EXPECT_TRUE(sel.CostModel(4U, 0U).plain_calibrated);
   EXPECT_EQ(sel.Choose(c4, 256U, 15U).width, 0U);
 }
 
@@ -1027,25 +1035,16 @@ TEST(VerifyWidthSelectorTest, MultiSlotC4PlainProbeAndObserveStepReEnablesWiderP
   const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
 
   // Observe moderate-low acceptance (~1.5 tok/step) across C=4 slots past cold
-  // start so the analytical prior initially prefers w > 0, then verify the
-  // one-time w == 0 plain calibration probe triggers once total_pos_obs >= 2.
+  // start so the analytical prior initially prefers w > 0.
   for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
     for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
   }
-  // Even when positive-width observations arrive at a non-canonical width (e.g.
-  // max_verified_rows - 1 == 5 from 1 slot history chaining), total_pos_obs >= 2
-  // must still trigger the one-time w == 0 plain calibration probe.
   sel.ObserveCost(4U, 0U, 5U, 32.0);
   sel.ObserveCost(4U, 0U, 5U, 32.0);
-  // Two warm steps advance last_best_width and steps_since_probe >= 1.
-  for (int i = 0; i < 2; ++i) {
-    const auto warm = sel.Choose(c4, 256U, 4U);
-    ASSERT_GT(warm.width, 0U);
-    sel.ObserveStep(c4, 256U, warm);
-  }
 
-  // Plain calibration probe fires and caps attempts at kMaxPlainProbeAttempts if
-  // plain_ms cannot be observed (e.g. unsteady waves).
+  // Multi-slot plain-first calibration probe fires immediately and caps
+  // attempts at kMaxPlainProbeAttempts if plain_ms cannot be observed (e.g.
+  // unsteady waves).
   for (std::uint8_t a = 0; a < VerifyWidthSelector::kMaxPlainProbeAttempts; ++a) {
     const auto probe = sel.Choose(c4, 256U, 4U);
     EXPECT_EQ(probe.width, 0U);
@@ -1085,21 +1084,19 @@ TEST(VerifyWidthSelectorTest,
   sel.ObserveCost(4U, 0U, 3U, 108.0);
   sel.ObserveCost(4U, 0U, 3U, 108.0);
 
-  // Fresh C=4 prose batch: exits cold-start after 2 steps (instead of 4) once
+  // Fresh C=4 prose batch: exits cold-start after 1 step (instead of 4) once
   // acceptance shows plain beats every positive bucket.
   std::array<AcceptanceProfile, 4> prose{};
   const std::array<const AcceptanceProfile*, 4> c4_prose{&prose[0], &prose[1], &prose[2],
                                                          &prose[3]};
-  for (int step = 0; step < 2; ++step) {
-    const auto s = sel.Choose(c4_prose, 256U, 4U);
-    EXPECT_TRUE(s.cold_start) << step;
-    EXPECT_EQ(s.width, 3U) << step;
-    for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
-  }
-  const auto after_two = sel.Choose(c4_prose, 256U, 4U);
-  EXPECT_FALSE(after_two.cold_start);
-  EXPECT_EQ(after_two.width, 0U);
-  EXPECT_FALSE(after_two.probing);
+  const auto first_cold = sel.Choose(c4_prose, 256U, 4U);
+  EXPECT_TRUE(first_cold.cold_start);
+  EXPECT_EQ(first_cold.width, 3U);
+  for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  const auto after_one = sel.Choose(c4_prose, 256U, 4U);
+  EXPECT_FALSE(after_one.cold_start);
+  EXPECT_EQ(after_one.width, 0U);
+  EXPECT_FALSE(after_one.probing);
 
   // Fresh C=4 80-85% code batch (2/3 accepted on both steps): despite the
   // weight-1 0.5 prior dragging posterior E(3) below 2.77, empirical acceptance
@@ -1213,6 +1210,116 @@ TEST(VerifyWidthSelectorTest, ForcedSpeculativeNeverSelectsPlainOrProbesPlain) {
   const std::array<const AcceptanceProfile*, 4> c4{&cold[0], &cold[1], &cold[2], &cold[3]};
   EXPECT_EQ(sel_c4.Choose(c4, 256U, 4U, /*allow_plain=*/true).width, 0U);
   EXPECT_GE(sel_c4.Choose(c4, 256U, 4U, /*allow_plain=*/false).width, 1U);
+}
+
+TEST(VerifyWidthSelectorTest, C2DeepDrafterCapsColdStartCalibratesPlainFirstAndExitsEarly) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  // Deep block drafter (max_depth = 15) at C=2:
+  // 1) Before plain_ms is observed, allow_plain=true calibrates plain first
+  //    (w == 0, !cold_start), while allow_plain=false stays speculative and
+  //    caps cold-start to <= 3 (never 15).
+  VerifyWidthSelector sel15(15U, /*autoregressive=*/false);
+  std::array<AcceptanceProfile, 2> profs{};
+  const std::array<const AcceptanceProfile*, 2> c2{&profs[0], &profs[1]};
+
+  const auto plain_first = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
+  EXPECT_EQ(plain_first.width, 0U);
+  EXPECT_FALSE(plain_first.cold_start);
+  EXPECT_FALSE(plain_first.probing);
+
+  const auto forced_cold = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/false);
+  EXPECT_TRUE(forced_cold.cold_start);
+  EXPECT_EQ(forced_cold.width, 3U);
+
+  // 2) Record plain_ms = 18 ms and a speculative w = 3 cost of 55 ms;
+  //    cold-start runs at w = 3 (capped <= 3). At C=2, early plain exit requires
+  //    min_profile_steps * wave_width >= 4 (2 steps), so step 1 stays in cold
+  //    start and step 2 exits early when allow_plain=true, while
+  //    allow_plain=false still stays >= 1.
+  sel15.ObserveStep(c2, 256U, plain_first);
+  sel15.ObserveCost(2U, 0U, 0U, 18.0);
+  const auto cold0 = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
+  EXPECT_TRUE(cold0.cold_start);
+  EXPECT_EQ(cold0.width, 3U);
+
+  sel15.ObserveCost(2U, 0U, 3U, 55.0);
+  for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+
+  const auto cold1 = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
+  EXPECT_TRUE(cold1.cold_start);
+  EXPECT_EQ(cold1.width, 3U);
+
+  for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+
+  const auto early_exit = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
+  EXPECT_FALSE(early_exit.cold_start);
+  EXPECT_EQ(early_exit.width, 0U);
+  EXPECT_FALSE(early_exit.probing);
+
+  const auto forced_after = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/false);
+  EXPECT_GE(forced_after.width, 1U);
+
+  // 3) Even with max_depth == 7, C=2 caps cold-start to <= 3 when C=1 or C=2
+  //    already shows c0 > 1.5 * plain_ms.
+  VerifyWidthSelector sel7(7U, /*autoregressive=*/false);
+  sel7.ObserveCost(1U, 0U, 0U, 12.0);
+  sel7.ObserveCost(1U, 0U, 1U, 24.0);
+  sel7.ObserveCost(1U, 0U, 3U, 28.0);
+  sel7.ObserveCost(1U, 0U, 7U, 36.0);  // c0 = 22.0 > 1.5 * 12.0 = 18.0
+  sel7.ObserveCost(2U, 0U, 0U, 18.0);
+  std::array<AcceptanceProfile, 2> fresh7{};
+  const std::array<const AcceptanceProfile*, 2> c2_fresh7{&fresh7[0], &fresh7[1]};
+  const auto c2_capped = sel7.Choose(c2_fresh7, 256U, 7U, /*allow_plain=*/true);
+  EXPECT_TRUE(c2_capped.cold_start);
+  EXPECT_EQ(c2_capped.width, 3U);
+}
+
+TEST(VerifyWidthSelectorTest, ResetProbeStatePreservesMultiSlotBackoffWhenPlainWon) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(15U, /*autoregressive=*/false);
+  // Plain = 20 ms (0.05 tok/ms), w >= 1 = 44 + 4*w ms (w=1: 48, w=2: 52, w=3: 56).
+  sel.ObserveCost(2U, 0U, 0U, 20.0);
+  sel.ObserveCost(2U, 0U, 1U, 48.0);
+  sel.ObserveCost(2U, 0U, 2U, 52.0);
+  sel.ObserveCost(2U, 0U, 3U, 56.0);
+
+  // Even after low-acceptance observations, IsHopeless(profiles, 0, wider)
+  // evaluates from current=0 (1 + wider) so plain decode never permanently
+  // blocks mid-request prose->code recovery; instead RepaymentInterval +
+  // exponential backoff cap probe overhead.
+  std::array<AcceptanceProfile, 2> low{};
+  for (auto& p : low) {
+    for (int i = 0; i < 10; ++i) p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
+  }
+  const std::array<const AcceptanceProfile*, 2> c2_low{&low[0], &low[1]};
+  EXPECT_FALSE(sel.IsHopeless(c2_low, 0U, 3U, 2U, 0U));
+
+  // ResetProbeState() preserves multi-slot backoff_interval when last_best_width == 0:
+  // run until first probe fires and fails (backing off interval past repayment),
+  // call ResetProbeState(), and verify no probe fires within the original interval.
+  int first_probe = -1;
+  for (int step = 0; step < 200; ++step) {
+    const auto s = sel.Choose(c2_low, 256U, 3U);
+    sel.ObserveStep(c2_low, 256U, s, /*ceiling_clipped=*/false);
+    if (s.probing) {
+      first_probe = step;
+      break;
+    }
+  }
+  ASSERT_GT(first_probe, 0);
+
+  sel.ResetProbeState();
+  for (int step = 0; step <= first_probe; ++step) {
+    const auto s = sel.Choose(c2_low, 256U, 3U);
+    EXPECT_FALSE(s.probing) << "reset wiped multi-slot backoff at step=" << step;
+    sel.ObserveStep(c2_low, 256U, s, /*ceiling_clipped=*/false);
+  }
 }
 
 }  // namespace

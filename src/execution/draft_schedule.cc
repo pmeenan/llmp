@@ -460,22 +460,49 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   }
   if (!has_profile) min_profile_steps = 0U;
 
-  // Cold-start guard: hold at full width through band <= 2 (< 32K) for C <= 2
-  // so 8K prompts observe true acceptance instead of collapsing on the 0.50
-  // prior; cap to <= 3 for wider waves (C >= 3) or >= 32K context (band >= 3).
+  const CostCell& cell = costs_[WaveIndex(wave_width)][band];
+  const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
+
+  // Multi-slot (C >= 2) plain-first calibration: measure 1 steady plain wave
+  // (w == 0) before running speculative cold-start or uncalibrated multi-slot
+  // waves, since plain C2/C4 is cheap and avoids burning speculative waves and
+  // graph captures before plain_ms is known.
+  if (allow_plain && wave_width >= 2U && !has_direct_plain &&
+      cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
+    return Selection{.width = 0U, .probing = false, .cold_start = false};
+  }
+
+  // Cold-start guard: hold at full width through band <= 2 (< 32K) for C == 1
+  // (and C == 2 when max_depth <= 7 and cost ratio is not already high) so 8K
+  // prompts observe true acceptance instead of collapsing on the 0.50 prior;
+  // cap to <= 3 for C == 2 with deep block drafters (max_depth > 7) or high
+  // measured draft/plain overhead (c0 > 1.5 * plain_ms), wider waves (C >= 3),
+  // or >= 32K context (band >= 3).
   if (has_profile && min_profile_steps < kColdStartSteps) {
-    const std::uint32_t cap = (wave_width <= 2U && band <= 2U)
-                                  ? std::min(max_depth_, max_allowed_width)
-                                  : std::min({max_depth_, max_allowed_width, 3U});
-    // When multi-slot (C >= 3) already has calibrated plain_ms and at least
-    // 2 cold-start steps have observed acceptance across all slots, exit
+    bool full_cold_start = (wave_width <= 2U && band <= 2U);
+    if (full_cold_start && wave_width == 2U) {
+      if (max_depth_ > 7U) {
+        full_cold_start = false;
+      } else {
+        const LinearCost c1_cost = CostModel(1U, band);
+        const LinearCost c2_cost = CostModel(2U, band);
+        if ((c1_cost.plain_ms > 0.0 && c1_cost.c0 > 1.5 * c1_cost.plain_ms) ||
+            (c2_cost.plain_ms > 0.0 && c2_cost.c0 > 1.5 * c2_cost.plain_ms)) {
+          full_cold_start = false;
+        }
+      }
+    }
+    const std::uint32_t cap = full_cold_start ? std::min(max_depth_, max_allowed_width)
+                                              : std::min({max_depth_, max_allowed_width, 3U});
+    // When multi-slot (C >= 2) already has calibrated plain_ms and at least
+    // 4 slot-steps (min_profile_steps * wave_width >= 4: 2 steps at C=2/3,
+    // 1 step at C>=4) have observed acceptance across all slots, exit
     // cold-start early only when plain (w == 0) beats every positive bucket
     // under both the shrunk posterior and unshrunk empirical acceptance (so
     // the weight-1 0.5 prior never prematurely kills an 80-85% code drafter).
-    const CostCell& cell = costs_[WaveIndex(wave_width)][band];
-    const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
     bool early_plain_exit = false;
-    if (allow_plain && wave_width >= 3U && min_profile_steps >= 2U && has_direct_plain &&
+    if (allow_plain && wave_width >= 2U && (min_profile_steps * wave_width) >= 4U &&
+        has_direct_plain &&
         BestBucket(profiles, wave_width, band, cap, /*allow_plain=*/true) == 0U) {
       const LinearCost cost = CostModel(wave_width, band);
       const double plain_rate = cost.plain_ms > 0.0 ? (1.0 / cost.plain_ms) : 0.0;
@@ -503,18 +530,16 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
 
-  // One-time plain-decode calibration probe: once positive-width timings are
-  // being recorded in this cell, sample w == 0 (drafter skipped) to measure
-  // true plain_ms so multi-slot or low-acceptance waves never rely on the
-  // prior plain/draft ratio (or verify-only derived plain_ms) when deciding
-  // whether drafting beats plain decode. Guarded on min_profile_steps >=
+  // One-time plain-decode calibration probe for C == 1: once positive-width
+  // timings are being recorded in this cell, sample w == 0 (drafter skipped)
+  // on low-acceptance waves to measure true plain_ms rather than relying on
+  // the prior plain/draft ratio (or verify-only derived plain_ms). Multi-slot
+  // (C >= 2) is calibrated plain-first above. Guarded on min_profile_steps >=
   // kColdStartSteps so it never fires before cold-start has observed the actual
   // acceptance profile. Skipped when allow_plain is false (forced speculative).
   if (allow_plain && best_w > 0U && state.steps_since_probe >= 1U &&
-      min_profile_steps >= kColdStartSteps &&
-      (wave_width >= 2U || AvgExpectedTokens(profiles, best_w) < 3.0)) {
-    const CostCell& cell = costs_[WaveIndex(wave_width)][band];
-    const bool has_direct_plain = cell.timings[0].count > 0U || cell.seeded_plain;
+      min_profile_steps >= kColdStartSteps && wave_width == 1U &&
+      AvgExpectedTokens(profiles, best_w) < 3.0) {
     if (!has_direct_plain && cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
       std::uint32_t total_pos_obs = 0;
       for (std::size_t w = 1; w < cell.timings.size(); ++w) {
@@ -733,7 +758,15 @@ void VerifyWidthSelector::SeedCosts(std::span<const PersistedCostCell> cells) no
 }
 
 void VerifyWidthSelector::ResetProbeState() noexcept {
-  for (ProbeState& s : probes_) s = ProbeState{};
+  probes_[0] = ProbeState{};
+  for (std::size_t i = 1; i < probes_.size(); ++i) {
+    if (probes_[i].last_best_width == 0U) {
+      probes_[i].steps_since_probe = 0U;
+      probes_[i].ceiling_hits = 0U;
+    } else {
+      probes_[i] = ProbeState{};
+    }
+  }
 }
 
 void VerifyBucketCosts::Observe(std::uint32_t wave_width, std::size_t context_band,

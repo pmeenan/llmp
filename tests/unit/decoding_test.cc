@@ -3790,8 +3790,9 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4HarmonizesToCompactWidth) {
   const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
   Prefill(prompts, &o);
 
-  // Moderate acceptance on C=4: all 4 slots draft full B=8 and harmonize to
-  // the same compact verify width <= kCompactWaveCap (3).
+  // Moderate acceptance on C=4: once plain_ms is calibrated, all 4 slots draft
+  // full B=8 and harmonize to the same compact verify width <= kCompactWaveCap (3).
+  o.ObserveVerifyCost(4U, 43U, 0U, 20.0);
   accept_ = {2U, 1U, 2U, 1U};
   for (int step = 0; step < 6; ++step) {
     const auto rep = Unit(o, {0, 1, 2, 3});
@@ -6305,28 +6306,9 @@ TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithou
     return work;
   };
 
-  // Cold-start steps observe moderate acceptance (~1.9 tok/step) and record
-  // positive-width C=4 timings so the prior initially prefers w > 0.
+  // Multi-slot C=4 calibrates plain_ms FIRST (before speculative cold start),
+  // so VerifyWidthPrefersPlain returns true immediately on an uncalibrated cell.
   for (std::uint32_t s = 0; s < 4U; ++s) accept_[s] = 1U;
-  for (std::uint64_t step = 0; step < llmp::execution::VerifyWidthSelector::kColdStartSteps; ++step) {
-    EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
-    const auto rep = Unit(o, {0, 1, 2, 3});
-    for (std::uint32_t s = 0; s < 4U; ++s) {
-      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
-    }
-    o.ObserveVerifyCost(4U, 40U, 3U, 30.0);
-  }
-  // Two post-cold-start warm steps advance last_best_width and steps_since_probe >= 1.
-  for (int i = 0; i < 2; ++i) {
-    EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
-    const auto rep = Unit(o, {0, 1, 2, 3});
-    for (std::uint32_t s = 0; s < 4U; ++s) {
-      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
-    }
-  }
-
-  // With >= 2 positive-width C=4 observations and cold-start complete,
-  // VerifyWidthPrefersPlain returns true for the one-time w == 0 plain probe.
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(make_work()));
 
   // Even with a 3-token history match available, Speculate must NOT let hybrid
@@ -6342,10 +6324,19 @@ TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithou
   }
 
   // Simulate RunPlain (Phase::kDecode) recording fast plain_ms (10 ms vs 30 ms
-  // draft+verify): VerifyWidthPrefersPlain stays true for calibrated fallback.
+  // draft+verify), run 1 cold-start step to observe low acceptance (~1.5 tok),
+  // and verify VerifyWidthPrefersPlain stays true for calibrated fallback.
+  history_len = 0;
   o.ObserveVerifyCost(4U, 40U, 0U, 10.0);
+  o.ObserveVerifyCost(4U, 40U, 3U, 30.0);
   auto work = make_work();
   o.ObserveVerifyPlainStep(work);
+  EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
+  const auto cold = Unit(o, {0, 1, 2, 3});
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(cold.outcomes[s].refusal) << cold.outcomes[s].refusal->what;
+  }
+  work = make_work();
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
 }
 
@@ -6382,20 +6373,6 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
   };
 
   for (std::uint32_t s = 0; s < 4U; ++s) accept_[s] = 1U;
-  for (std::uint64_t step = 0; step < llmp::execution::VerifyWidthSelector::kColdStartSteps; ++step) {
-    const auto rep = Unit(o, {0, 1, 2, 3});
-    for (std::uint32_t s = 0; s < 4U; ++s) {
-      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
-    }
-    o.ObserveVerifyCost(4U, 40U, 3U, 108.0);
-  }
-  for (int i = 0; i < 2; ++i) {
-    const auto rep = Unit(o, {0, 1, 2, 3});
-    for (std::uint32_t s = 0; s < 4U; ++s) {
-      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
-    }
-  }
-
   ASSERT_FALSE(o.verify_width().CostModel(4U, 0U).plain_calibrated);
   auto work = make_work();
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
@@ -6406,6 +6383,15 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
   const auto lc = o.verify_width().CostModel(4U, 0U);
   EXPECT_TRUE(lc.plain_calibrated);
   EXPECT_NEAR(lc.plain_ms, 39.0, 1e-6);
+
+  // After 1 cold-start step observes losing acceptance vs 108 ms draft+verify,
+  // VerifyWidthPrefersPlain returns true via early plain exit.
+  o.ObserveVerifyCost(4U, 40U, 3U, 108.0);
+  const auto cold = Unit(o, {0, 1, 2, 3});
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    ASSERT_FALSE(cold.outcomes[s].refusal) << cold.outcomes[s].refusal->what;
+  }
+  work = make_work();
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
 }
 

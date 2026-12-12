@@ -127,7 +127,7 @@ class VerifyWidthSelector {
   static constexpr std::uint32_t kMaxProbeInterval = 256;
   static constexpr std::uint32_t kCompactWaveCap = 3;
   static constexpr double kHighAcceptanceE3 = 3.4;
-  static constexpr std::uint8_t kMaxPlainProbeAttempts = 3;
+  static constexpr std::uint8_t kMaxPlainProbeAttempts = 5;
 
   struct LinearCost {
     double plain_ms = 0.85;         // w == 0 cost (drafter skipped, plain 1-row target decode)
@@ -200,6 +200,10 @@ class VerifyWidthSelector {
   std::vector<PersistedCostCell> ExportCosts() const;
   void SeedCosts(std::span<const PersistedCostCell> cells) noexcept;
 
+  // Resets C=1 probe state completely; for multi-slot waves (C >= 2) where
+  // plain decode already won (last_best_width == 0), resets steps_since_probe
+  // and ceiling_hits while preserving the learned backoff_interval across
+  // requests.
   void ResetProbeState() noexcept;
 
  private:
