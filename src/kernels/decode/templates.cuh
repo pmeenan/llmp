@@ -918,7 +918,7 @@ template <class D, int Cols, int Outs, int Depth, int Warps = kVectorWarps>
 __global__ void __launch_bounds__(
     Warps * 32,
     (std::is_same_v<D, Fp8ScaledSplit> && Warps == 4 && Outs <= 2 && (Cols == 2 || Cols == 4))
-        ? 8
+        ? 6
         : ((Cols >= 16) ? 4 : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2))))
     VectorOutsKernel(const Args a) {
   static_assert(Outs >= 1 && Cols > 1 && Depth >= 1);

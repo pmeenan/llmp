@@ -1297,9 +1297,11 @@ __global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4VectorSafeKernel(const
 
 template <int Cols, int Outs, int Warps, int Regions = 1>
 __global__ void __launch_bounds__(
-    Warps * 32, (Warps == 4 && (Cols == 2 || Cols == 4) && Outs <= 2 && Regions == 1)
+    Warps * 32, (Warps == 4 && Cols == 2 && Outs <= 2 && Regions == 1)
                     ? 8
-                    : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2)))
+                    : ((Warps == 4 && Cols == 4 && Outs <= 2 && Regions == 1)
+                           ? 6
+                           : (Warps == 4 ? 4 : (Warps == 2 ? 6 : 2))))
     Nvfp4SplitOutsSafeKernel(const Args a) {
   static_assert(Outs >= 1 && Outs <= 4 && Cols > 1);
   static_assert(Regions == 1 || Regions == 2);
