@@ -122,6 +122,8 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   EXPECT_FALSE(config.client.queue_wait_seconds.has_value());
   EXPECT_EQ(config.client.stall_seconds, 120U);
   EXPECT_EQ(config.client.stall_action, llmp::config::StallAction::kReport);
+  EXPECT_EQ(config.client.mid_conversation_system_policy,
+            llmp::config::MidConversationSystemPolicy::kRewrite);
   EXPECT_FALSE(config.client.deadline_cap_seconds.has_value());
   EXPECT_EQ(config.client.idle_seconds, 60U);
   EXPECT_EQ(config.client.request_inactivity_seconds, 60U);
@@ -147,7 +149,8 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
       "schema_version = 2\n[client]\nbind = [\"loopback\", \"[::]\", \"0.0.0.0:80\", "
       "\"[FD7A:115C:A1E0::1]:9\", \"192.168.1.5\"]\nport = 9100\nmax_connections = 1000000\n"
       "max_queued = 1\nstall_seconds = 7200\ndeadline_cap_seconds = 2592000\n"
-      "queue_wait_seconds = 1\nstall_action = \"fail\"\nidle_seconds = 5\n"
+      "queue_wait_seconds = 1\nstall_action = \"fail\"\n"
+      "mid_conversation_system_policy = \"refuse\"\nidle_seconds = 5\n"
       "request_inactivity_seconds = 600\nwrite_inactivity_seconds = 30\n"
       "max_body_bytes = 4294967295\nrequest_memory_bytes = 8589934592\n"
       "stream_buffer_bytes = 4096\nhang_seconds = 900\nmodel_turn_seconds = 120\n"
@@ -168,6 +171,8 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
   EXPECT_EQ(list.client.deadline_cap_seconds, 2592000U);
   EXPECT_EQ(list.client.queue_wait_seconds, 1U);
   EXPECT_EQ(list.client.stall_action, llmp::config::StallAction::kFail);
+  EXPECT_EQ(list.client.mid_conversation_system_policy,
+            llmp::config::MidConversationSystemPolicy::kRefuse);
   EXPECT_EQ(list.client.idle_seconds, 5U);
   EXPECT_EQ(list.client.request_inactivity_seconds, 600U);
   EXPECT_EQ(list.client.write_inactivity_seconds, 30U);
@@ -215,6 +220,13 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
               ElementsAre(HasSubstr("client.stall_seconds must be an integer, not a float")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nstall_action = \"restart\"\n"),
               ElementsAre(HasSubstr(R"(client.stall_action must be "report" or "fail")")));
+  EXPECT_EQ(Parsed("schema_version = 2\n[client]\nmid_conversation_system_policy = \"rewrite\"\n")
+                .client.mid_conversation_system_policy,
+            llmp::config::MidConversationSystemPolicy::kRewrite);
+  EXPECT_THAT(
+      Failures("schema_version = 2\n[client]\nmid_conversation_system_policy = \"drop\"\n"),
+      ElementsAre(
+          HasSubstr(R"(client.mid_conversation_system_policy must be "rewrite" or "refuse")")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nmax_body_bytes = 4294967296\n"),
               ElementsAre(HasSubstr("client.max_body_bytes must be from 1024 to 4294967295")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nstream_buffer_bytes = 4095\n"),

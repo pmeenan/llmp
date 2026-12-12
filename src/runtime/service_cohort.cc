@@ -107,7 +107,8 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
                           .output_charge = nullptr,
                           .validated_media = {}};
   } else {
-    rendered = PrepareChat(model, request.options, exchange, *memory_);
+    rendered = PrepareChat(model, request.options, exchange, *memory_,
+                           config_.client.mid_conversation_system_policy);
   }
   if (!rendered) {
     return std::unexpected(rendered.error());

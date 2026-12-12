@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "platform/sockets.h"
 #include "runtime/api.h"
 
 namespace llmp::runtime::api {
@@ -35,6 +37,25 @@ namespace json = base::json;
 bool IsTerminalVideoJobState(VideoJobState state) noexcept {
   return state == VideoJobState::kCompleted || state == VideoJobState::kFailed ||
          state == VideoJobState::kCancelled || state == VideoJobState::kExpired;
+}
+
+std::optional<std::string> GenerateVideoJobId() {
+  std::array<std::byte, 16> raw{};
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (platform::FillRandom(raw)) {
+      static constexpr std::string_view kHex = "0123456789abcdef";
+      std::string id;
+      id.reserve(6 + raw.size() * 2);
+      id.append("video_");
+      for (const std::byte b : raw) {
+        const auto v = static_cast<unsigned int>(std::to_integer<std::uint8_t>(b));
+        id.push_back(kHex[(v >> 4U) & 0x0FU]);
+        id.push_back(kHex[v & 0x0FU]);
+      }
+      return id;
+    }
+  }
+  return std::nullopt;
 }
 
 std::expected<std::filesystem::path, std::string> WriteSpillAtomic(
@@ -360,7 +381,28 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
               .code = "video_job_store_full"});
   }
   const std::int64_t effective_ttl = ttl_s > 0 ? ttl_s : retention_seconds_;
-  std::string id = std::format("video_{:016x}", next_id_++);
+  std::string id;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    auto candidate = GenerateVideoJobId();
+    if (!candidate) {
+      return std::unexpected(Error{.status = 500,
+                                   .type = "server_error",
+                                   .message = "failed to generate unpredictable video job id",
+                                   .param = {},
+                                   .code = "video_job_id_failed"});
+    }
+    if (IsValidVideoJobId(*candidate) && !jobs_.contains(*candidate)) {
+      id = std::move(*candidate);
+      break;
+    }
+  }
+  if (id.empty()) {
+    return std::unexpected(Error{.status = 500,
+                                 .type = "server_error",
+                                 .message = "failed to allocate a unique video job id",
+                                 .param = {},
+                                 .code = "video_job_id_collision"});
+  }
   VideoJobStatus status{
       .id = id,
       .model = req.model,
@@ -379,7 +421,6 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
   if (RequestMemory* pool = charge.pool(); pool != nullptr) {
     const std::uint64_t meta_bytes = sizeof(Entry) + (id.capacity() * 2) + status.model.capacity();
     if (!meta.Add(*pool, meta_bytes)) {
-      --next_id_;
       return std::unexpected(Error{.status = 503,
                                    .type = "server_error",
                                    .message = "the request memory cannot hold another video job",

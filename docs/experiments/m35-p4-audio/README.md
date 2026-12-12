@@ -25,8 +25,21 @@ requests are **P4b**, below. See "Not done" for what remains.
 | --- | --- |
 | Tower | `unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3`, `mmproj-BF16.gguf`, from the archive. It is imported here with `llmp import … --component audio` by the `clip_audio` mapping, giving artifact `7b534e8f…` (P4b, with its `transcribe` and `wrap` data: `3535dccb…`) |
 | Truth | `google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2` (`model.audio_tower.*`, `model.embed_audio.*`; `processor_config.json`'s feature extractor) |
-| Clips | [`inputs/`](inputs/), spoken by Kokoro-82M (`hexgrad/Kokoro-82M@f3ff3571…`, voice `af_heart`, Apache-2.0) from texts written for this slice. Their ground truth is [`transcripts.json`](inputs/transcripts.json). Each clip was synthesized at 24 kHz and resampled to 16 kHz by soxr VHQ as 16-bit PCM: `lights` (3.8 s), `library` (9.2 s), `forecast` (14.7 s), `garden` (26.3 s). `lights.24k.wav` and `library.24k.wav` are the 24 kHz originals. The long clip is garden, 0.5 s of silence and forecast (41.5 s, two windows), assembled by the generator and the tests rather than stored |
+| Clips | [`inputs/`](inputs/): 23 synthetic WAV clips and 2 transcript JSON files (complete inventory and origin below), all synthesized from original texts by Kokoro-82M (`hexgrad/Kokoro-82M@f3ff3571…`, Apache-2.0) |
 | Generator | [`tools/reference/audio_gemma4_golden.sh`](../../../tools/reference/audio_gemma4_golden.sh) and [`.py`](../../../tools/reference/audio_gemma4_golden.py) (`clips`, `resample`, `resample16`, `hf-encode`, `hf-encode-resampled`, `mtmd-encode`, `pack-*`), offline in `llmp-tts-reference:20261103`, `llmp-hf-reference:20261103` (transformers 5.22.1) and `llmp-llamacpp-reference:20261103` (llama.cpp `d8123504`, b11429) |
+
+### Input media provenance (`inputs/`, 25 files)
+
+Every audio clip under [`inputs/`](inputs/) (including [`inputs/spread/`](inputs/spread/)) is synthetically spoken by Kokoro-82M (`hexgrad/Kokoro-82M@f3ff3571…`, Apache-2.0) from original English sentences authored by llmpalooza contributors; no human recordings or third-party audio corpora are used. Each file carries a `.license` sidecar (`SPDX-FileCopyrightText: 2026 llmpalooza contributors`, `SPDX-License-Identifier: Apache-2.0`).
+
+| Files | Origin & generation method | License |
+| --- | --- | --- |
+| `lights.24k.wav`, `library.24k.wav` | 24 kHz 16-bit PCM originals synthesized by Kokoro-82M (voice `af_heart`) from original texts in `transcripts.json` via [`audio_gemma4_golden.py`](../../../tools/reference/audio_gemma4_golden.py) `clips` in `llmp-tts-reference:20261103` | Apache-2.0 (llmpalooza contributors; Kokoro-82M Apache-2.0) |
+| `lights.wav`, `library.wav`, `forecast.wav`, `garden.wav` | 16 kHz 16-bit PCM clips (`lights` 3.8 s, `library` 9.2 s, `forecast` 14.7 s, `garden` 26.3 s) synthesized at 24 kHz by Kokoro-82M (voice `af_heart`) and resampled to 16 kHz with `soxr` VHQ via `audio_gemma4_golden.py` | Apache-2.0 (llmpalooza contributors; Kokoro-82M Apache-2.0) |
+| `lights.44k.wav`, `lights.48k.wav`, `library.44k.wav`, `library.48k.wav` | 44.1 kHz and 48 kHz 16-bit PCM fixtures resampled from the 24 kHz Kokoro originals with `soxr` VHQ for P4b's multi-rate resampler gates (`audio_gemma4_golden.py`) | Apache-2.0 (llmpalooza contributors; Kokoro-82M Apache-2.0) |
+| `garden+forecast.wav` | 16 kHz 16-bit PCM two-window fixture (41.5 s: `garden.wav` + 0.5 s silence + `forecast.wav`), committed in P4b for multi-window audio tests | Apache-2.0 (llmpalooza contributors; Kokoro-82M Apache-2.0) |
+| `spread/sp01.wav`–`spread/sp12.wav` | Twelve 16 kHz 16-bit PCM clips (4–13 s) synthesized by Kokoro-82M across twelve voices (`af_bella`, etc.) from original texts in `spread/transcripts.json` via `audio_gemma4_golden.py` (slice AUDIO-G) | Apache-2.0 (llmpalooza contributors; Kokoro-82M Apache-2.0) |
+| `transcripts.json`, `spread/transcripts.json` | Original ground-truth transcript metadata authored by llmpalooza contributors | Apache-2.0 (llmpalooza contributors) |
 
 ## References (before any native run)
 

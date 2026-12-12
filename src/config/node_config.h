@@ -237,6 +237,11 @@ struct ModelEntry {
 //   stall_action     "report" (default: log, health, service status) or
 //                    "fail" (the stalled requests end, what is queued and
 //                    what arrives gets 503 until the backend moves)
+//   mid_conversation_system_policy  how to handle mid-conversation system
+//                    messages (index >= 1) when a model's chat template
+//                    rejects or drops them: "rewrite" (default: rewrite to
+//                    a `<system>...</system>` user turn) or "refuse" (return
+//                    400 invalid_request_error)
 //   deadline_cap_seconds  set, a non-streaming request's deadline: its
 //                    scaled work (watchdog.h), at most this; absent, none
 //   idle_seconds     a kept-alive connection idle between requests: 60
@@ -284,6 +289,7 @@ inline constexpr std::uint64_t kMaxBodyCeiling = 0xFFFF'FFFFULL;
 inline constexpr std::size_t kMaxBindEntries = 16;
 
 enum class StallAction : std::uint8_t { kReport, kFail };
+enum class MidConversationSystemPolicy : std::uint8_t { kRewrite, kRefuse };
 
 struct ClientEndpoint {
   std::string address;  // canonical text, as inet_ntop writes it ("127.0.0.1", "::1")
@@ -307,6 +313,8 @@ struct ClientConfig {
   std::optional<std::uint32_t> queue_wait_seconds;
   std::uint32_t stall_seconds = kDefaultStallSeconds;
   StallAction stall_action = StallAction::kReport;
+  MidConversationSystemPolicy mid_conversation_system_policy =
+      MidConversationSystemPolicy::kRewrite;
   std::optional<std::uint32_t> deadline_cap_seconds;
   std::uint32_t idle_seconds = kDefaultIdleSeconds;
   std::uint32_t request_inactivity_seconds = kDefaultRequestInactivitySeconds;

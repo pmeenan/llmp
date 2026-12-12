@@ -2105,6 +2105,7 @@ port = 8114                       # the port of "loopback", "tailscale" and a ba
 # Limits (D-102): every default permissive; set one to be stricter.
 stall_seconds = 120               # no progress this long is reported as a stall: 1 to 2,592,000
 stall_action = "report"           # "report" (log, health, service status) or "fail"
+mid_conversation_system_policy = "rewrite"  # "rewrite" (to <system> user turn) or "refuse" (400) when a template drops/rejects mid-conversation system turns
 idle_seconds = 60                 # a kept-alive connection idle between requests
 request_inactivity_seconds = 60   # a head or body with no byte arriving this long: 408
 # max_connections = 1024          # absent: the open-file hard limit less 256

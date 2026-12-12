@@ -150,8 +150,9 @@ enum class Kind : std::uint8_t {
   kProfile,
   kClientBind,          // a bind entry or an array of them (D-097)
   kClientPort,          // [client] port
-  kClientInteger,       // [client]'s counts, seconds and bytes (kClientIntegers)
-  kClientStallAction,   // [client] stall_action
+  kClientInteger,                      // [client]'s counts, seconds and bytes (kClientIntegers)
+  kClientStallAction,                  // [client] stall_action
+  kClientMidConversationSystemPolicy,  // [client] mid_conversation_system_policy
   kMemoryHours,         // [memory] retention_hours
   kMemoryGib,           // [memory] spill_budget_gib
   kMemoryKeep,          // [memory] keep_across_restart
@@ -254,6 +255,9 @@ const std::vector<KeySpec>& Schema() {
        .kind = Kind::kClientInteger,
        .member = false},
       {.path = {"client", "stall_action"}, .kind = Kind::kClientStallAction, .member = false},
+      {.path = {"client", "mid_conversation_system_policy"},
+       .kind = Kind::kClientMidConversationSystemPolicy,
+       .member = false},
       {.path = {"client", "deadline_cap_seconds"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "idle_seconds"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "request_inactivity_seconds"},
@@ -554,6 +558,8 @@ class Validator {
         return "an integer";
       case Kind::kClientStallAction:
         return R"("report" or "fail")";
+      case Kind::kClientMidConversationSystemPolicy:
+        return R"("rewrite" or "refuse")";
       case Kind::kMemoryHours:
         return "an integer of hours";
       case Kind::kMemoryGib:
@@ -706,6 +712,17 @@ class Validator {
           out_.At(leaf, std::format(R"({} must be "report" or "fail")", key));
         } else {
           stall_action_ = text->get() == "fail" ? StallAction::kFail : StallAction::kReport;
+        }
+        break;
+      }
+      case Kind::kClientMidConversationSystemPolicy: {
+        const auto* text = node.as_string();
+        if (text == nullptr || (text->get() != "rewrite" && text->get() != "refuse")) {
+          out_.At(leaf, std::format(R"({} must be "rewrite" or "refuse")", key));
+        } else {
+          mid_conversation_system_policy_ = text->get() == "refuse"
+                                                ? MidConversationSystemPolicy::kRefuse
+                                                : MidConversationSystemPolicy::kRewrite;
         }
         break;
       }
@@ -1283,6 +1300,7 @@ class Validator {
     client.starvation_bound_seconds =
         u32("starvation_bound_seconds").value_or(kDefaultStarvationBoundSeconds);
     client.stall_action = stall_action_;
+    client.mid_conversation_system_policy = mid_conversation_system_policy_;
     client.deadline_cap_seconds = u32("deadline_cap_seconds");
     client.idle_seconds = u32("idle_seconds").value_or(kDefaultIdleSeconds);
     client.request_inactivity_seconds =
@@ -1409,6 +1427,8 @@ class Validator {
   std::optional<std::uint16_t> client_port_;
   std::map<std::string, std::uint64_t> client_integers_;  // kClientIntegers' keys
   StallAction stall_action_ = StallAction::kReport;
+  MidConversationSystemPolicy mid_conversation_system_policy_ =
+      MidConversationSystemPolicy::kRewrite;
   std::optional<std::uint32_t> retention_hours_;
   std::optional<std::uint32_t> spill_budget_gib_;
   std::optional<bool> keep_across_restart_;

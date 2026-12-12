@@ -192,6 +192,11 @@ schema_version = 2
 # and refuses others (503) until the backend moves.
 # stall_seconds = 120
 # stall_action = "report"
+# How to handle mid-conversation system messages (at index >= 1) when a
+# model's chat template rejects or drops them: "rewrite" (default: rewrite to
+# a `<system>...</system>` user turn) or "refuse" (return 400). Templates that
+# natively render mid-conversation system turns always keep them as-is.
+# mid_conversation_system_policy = "rewrite"
 # A non-streaming request's deadline: its work at the floors above, three
 # times over, at most this; absent, none (a stream never has one).
 # deadline_cap_seconds = 14400

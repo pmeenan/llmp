@@ -1441,6 +1441,11 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     return std::unexpected(std::format("the event loop: {}", added.error().value()));
   }
   parser_ = std::jthread([this](const std::stop_token& stop) { ParseLoop(stop); });
+  const std::size_t pdf_workers = std::max<std::size_t>(1, options_.pdf_parse_workers);
+  pdf_parsers_.reserve(pdf_workers);
+  for (std::size_t i = 0; i < pdf_workers; ++i) {
+    pdf_parsers_.emplace_back([this](const std::stop_token& stop) { PdfParseLoop(stop); });
+  }
   io_ = std::jthread([this] { Loop(); });
   CooperativeBackend* const cooperative = backend_.cooperative();
   std::expected<void, std::string> result;
@@ -1554,6 +1559,16 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
   io_.join();
   parser_.request_stop();
   parser_.join();
+  for (std::jthread& worker : pdf_parsers_) {
+    worker.request_stop();
+  }
+  pdf_parse_ready_.notify_all();
+  for (std::jthread& worker : pdf_parsers_) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  pdf_parsers_.clear();
   return result;
 }
 

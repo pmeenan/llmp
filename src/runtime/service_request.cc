@@ -264,8 +264,9 @@ bool RewritesLaterSystemCached(const Llm& model) {
 }  // namespace
 
 // NOLINTNEXTLINE(readability-function-size)
-std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatRequest& request,
-                                                  api::Exchange& exchange, RequestMemory& memory) {
+std::expected<ChatPrompt, api::Error> PrepareChat(
+    Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
+    config::MidConversationSystemPolicy mid_conversation_system_policy) {
   const std::uint32_t usable = model.usable_context();
   std::uint64_t text = 0;
   std::uint64_t storage = request.messages.size() * sizeof(chat::Message);
@@ -410,6 +411,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     }
   }
   if (has_later_system && RewritesLaterSystemCached(model)) {
+    if (mid_conversation_system_policy == config::MidConversationSystemPolicy::kRefuse) {
+      return std::unexpected(
+          api::Error{.status = 400,
+                     .type = "invalid_request_error",
+                     .message = "mid-conversation system messages are not supported by this "
+                                "model's chat template (client.mid_conversation_system_policy = "
+                                "\"refuse\")",
+                     .param = "messages",
+                     .code = "unsupported_mid_conversation_system"});
+    }
     for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
       if (conversation.messages[i].role == chat::Role::kSystem) {
         std::string text_val;

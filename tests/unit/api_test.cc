@@ -3086,7 +3086,9 @@ class FakeBackend final : public api::Backend {
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
     ++chat_calls;
-    const std::string& text = request.messages.back().content.text().value();
+    const std::string text = request.messages.back().content.parts() != nullptr
+                                 ? std::string("parts")
+                                 : request.messages.back().content.text().value_or("");
     if (text == "fail") {
       return std::unexpected(api::Error{.status = 400,
                                         .type = "invalid_request_error",
@@ -9592,4 +9594,166 @@ TEST_F(ServerTest, SpilledVideoDownloadRunsOffEventLoopAndServesConcurrentTraffi
   EXPECT_THAT(content_resp, HasSubstr("Content-Type: video/mp4\r\n"));
   EXPECT_EQ(BodyOf(content_resp), std::string("\x4d\x50\x34\x00", 4));
   EXPECT_THAT(models_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST(ApiMediaRoutes, VideoJobIdsAreUnpredictableUniqueAndValid) {
+  api::VideoJobStore store(/*max_stored_jobs=*/0);
+  std::set<std::string> seen;
+  std::vector<std::string> ids;
+  ids.reserve(64);
+  for (int i = 0; i < 64; ++i) {
+    api::VideoJobRequest req;
+    req.model = "video";
+    req.prompt = "waves";
+    req.adjusted_width = 832;
+    req.adjusted_height = 480;
+    req.num_frames = 9;
+    req.fps = 24;
+    auto created = store.CreateJob(std::move(req), 1000);
+    ASSERT_TRUE(created.has_value()) << created.error().message;
+    const std::string& id = created->id;
+    EXPECT_TRUE(api::IsValidVideoJobId(id)) << id;
+    EXPECT_TRUE(id.starts_with("video_")) << id;
+    EXPECT_EQ(id.size(), 38U) << id;
+    for (std::size_t k = 6; k < id.size(); ++k) {
+      const char ch = id[k];
+      EXPECT_TRUE((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) << id;
+    }
+    EXPECT_NE(id, "video_0000000000000001");
+    EXPECT_TRUE(seen.insert(id).second) << "duplicate video job id: " << id;
+    ids.push_back(id);
+  }
+  // Verify IDs are not sequential (+1 increments).
+  int sequential_pairs = 0;
+  for (std::size_t i = 1; i < ids.size(); ++i) {
+    const std::uint64_t prev_lo = std::stoull(ids[i - 1].substr(22), nullptr, 16);
+    const std::uint64_t curr_lo = std::stoull(ids[i].substr(22), nullptr, 16);
+    if (curr_lo == prev_lo + 1) {
+      ++sequential_pairs;
+    }
+  }
+  EXPECT_EQ(sequential_pairs, 0);
+}
+
+TEST_F(ServerTest, BlockingPdfParseDoesNotStallCountTokensOrNonPdfParse) {
+  class BlockingPdfExtractor final : public llmp::chat::PdfExtractor {
+   public:
+    std::expected<llmp::chat::PdfRead, llmp::chat::PdfFailure> Extract(
+        std::span<const std::uint8_t> /*pdf*/,
+        const llmp::chat::PdfLimits& /*limits*/) const override {
+      entered.store(true);
+      while (!release.load()) {
+        if (llmp::chat::PdfCancelRequested()) {
+          return std::unexpected(
+              llmp::chat::PdfFailure{.kind = llmp::chat::PdfFailure::Kind::kCancelled,
+                                     .message = "cancelled"});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return llmp::chat::PdfRead{.pages = {"extracted page"}, .images = {}};
+    }
+    mutable std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+  };
+
+  const auto extractor = std::make_shared<BlockingPdfExtractor>();
+  const PdfExtractorScope scope(extractor);
+
+  // Send a /v1/messages request carrying a PDF document; it enters the
+  // dedicated PDF parse pool and blocks inside BlockingPdfExtractor::Extract.
+  const std::string pdf_body =
+      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}]})";
+  std::string pdf_resp;
+  std::jthread pdf_thread([&] { pdf_resp = Exchange(PostPath("/v1/messages", pdf_body)); });
+  struct ReleaseGuard {
+    std::shared_ptr<BlockingPdfExtractor> ext;
+    ~ReleaseGuard() { ext->release.store(true); }
+  } const release_guard{extractor};
+
+  ASSERT_TRUE(WaitFor([&] { return extractor->entered.load(); }));
+
+  // 1. /v1/messages/count_tokens runs on the general parse thread and must not
+  //    be stalled by the blocked PDF parse worker.
+  const std::string count_resp = Exchange(
+      PostCountTokens(R"({"model":"alpha","messages":[{"role":"user","content":"hello world"}]})"));
+  EXPECT_THAT(count_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(count_resp, HasSubstr(R"({"input_tokens":11})"));
+
+  // 2. A large non-PDF body (>= kParseOffThreadBytes) also runs on the general
+  //    parse thread and must complete while the PDF parse worker is still blocked.
+  std::string large_body = R"({"model":"alpha","messages":[{"role":"user","content":")";
+  large_body.append(70U * 1024U, 'a');
+  large_body += R"("}]})";
+  const std::string large_resp = Exchange(Post(large_body));
+  EXPECT_THAT(large_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Release the blocked PDF extraction and verify the PDF request completes cleanly.
+  extractor->release.store(true);
+  pdf_thread.join();
+  EXPECT_THAT(pdf_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+}
+
+TEST_F(ServerTest, PdfParseQueueFullReturns503AndRecovers) {
+  Stop();
+  api::ServerOptions options;
+  options.pdf_parse_workers = 1;
+  options.pdf_parse_queue_limit = 1;
+  Start(options);
+
+  class BlockingPdfExtractor final : public llmp::chat::PdfExtractor {
+   public:
+    std::expected<llmp::chat::PdfRead, llmp::chat::PdfFailure> Extract(
+        std::span<const std::uint8_t> /*pdf*/,
+        const llmp::chat::PdfLimits& /*limits*/) const override {
+      entered.fetch_add(1);
+      while (!release.load()) {
+        if (llmp::chat::PdfCancelRequested()) {
+          return std::unexpected(
+              llmp::chat::PdfFailure{.kind = llmp::chat::PdfFailure::Kind::kCancelled,
+                                     .message = "cancelled"});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return llmp::chat::PdfRead{.pages = {"extracted page"}, .images = {}};
+    }
+    mutable std::atomic<int> entered{0};
+    std::atomic<bool> release{false};
+  };
+
+  const auto extractor = std::make_shared<BlockingPdfExtractor>();
+  const PdfExtractorScope scope(extractor);
+  struct ReleaseGuard {
+    std::shared_ptr<BlockingPdfExtractor> ext;
+    ~ReleaseGuard() { ext->release.store(true); }
+  } const release_guard{extractor};
+
+  const std::string pdf_body =
+      R"({"model":"alpha","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}]})";
+
+  // 1. Occupy the single PDF parse worker.
+  std::string first_resp;
+  std::jthread first_thread([&] { first_resp = Exchange(PostPath("/v1/messages", pdf_body)); });
+  ASSERT_TRUE(WaitFor([&] { return extractor->entered.load() >= 1; }));
+
+  // 2. Fill the 1-slot PDF parse queue.
+  std::string second_resp;
+  std::jthread second_thread([&] { second_resp = Exchange(PostPath("/v1/messages", pdf_body)); });
+  // Give the I/O loop a moment to enqueue the second request before the third arrives.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // 3. A third PDF request exceeds pdf_parse_queue_limit=1 and gets 503 immediately.
+  const std::string busy_resp = Exchange(PostPath("/v1/messages", pdf_body));
+  EXPECT_THAT(busy_resp, StartsWith("HTTP/1.1 503 "));
+  const std::size_t first_ra = busy_resp.find("Retry-After:");
+  ASSERT_NE(first_ra, std::string::npos);
+  EXPECT_EQ(busy_resp.find("Retry-After:", first_ra + 1), std::string::npos)
+      << "duplicate Retry-After header: " << busy_resp;
+  EXPECT_THAT(busy_resp, HasSubstr("too many PDF documents are being parsed"));
+
+  // 4. Release the blocked worker; both earlier PDF requests complete cleanly.
+  extractor->release.store(true);
+  first_thread.join();
+  second_thread.join();
+  EXPECT_THAT(first_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(second_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
 }

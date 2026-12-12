@@ -582,7 +582,6 @@ class VideoJobStore {
 
   mutable std::mutex mutex_;
   std::unordered_map<std::string, Entry> jobs_;
-  std::uint64_t next_id_ = 1;
   std::size_t max_stored_jobs_ = kDefaultMaxStoredJobs;
   std::int64_t retention_seconds_ = kRetentionSeconds;
   std::filesystem::path spill_dir_;

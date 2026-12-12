@@ -228,6 +228,27 @@ if(LLMP_SANITIZE)
                       "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-sanitize-recover=all,-fno-omit-frame-pointer>")
 endif()
 
+# Compiler and linker hardening for untrusted media decoding (llmp-pdf and its
+# third-party decoders: PDFium, FreeType, OpenJPEG, libjpeg-turbo, lcms2,
+# dav1d, stb) and the serving runtime/CLI (llmp-runtime, llmp). Applied before
+# llmp_sources_add() so every C/C++ third-party and product target gets them.
+# _FORTIFY_SOURCE requires optimization (skipped in Debug) and is omitted under
+# sanitizers to avoid conflicts with sanitizer libc interceptors.
+add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-protector-strong>")
+if(NOT LLMP_SANITIZE)
+  add_compile_options(
+    "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<NOT:$<CONFIG:Debug>>>:SHELL:-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2>")
+endif()
+string(REGEX MATCH "^[^-]+" _llmp_harden_arch "${LLMP_TARGET_TRIPLE}")
+if(_llmp_harden_arch STREQUAL "x86_64")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fcf-protection=full>")
+elseif(_llmp_harden_arch STREQUAL "aarch64")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-mbranch-protection=standard>")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_link_options("LINKER:-z,relro,-z,now")
+endif()
+
 # The debug-build invariant pass (M3.5 V1, base/invariant.h): modules audit
 # their accounting at step boundaries. AUTO (the default) decides on every
 # configure, so adding a sanitizer or switching to Debug in an existing

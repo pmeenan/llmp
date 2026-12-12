@@ -3408,6 +3408,62 @@ TEST_F(LlmTools, ToolOutputMemoryFollowsGeneratedBytesNotMaxTokens) {
   EXPECT_LE(memory.used(), memory.capacity());
 }
 
+TEST_F(LlmTools, MidConversationSystemPolicyRewriteAndRefuse) {
+  score_width_ = 259;
+  StartScores(false, 1, 256, 32);
+  // Template that only renders a leading system message and drops any later
+  // system message, triggering RewritesLaterSystemCached(*llm_) == true.
+  ASSERT_TRUE(rt::LlmTestAccess::UseChat(
+      *llm_, ByteTokenizer(),
+      "{% if messages[0].role == 'system' %}SYS:{{ messages[0].content }}\n{% endif %}"
+      "{% for m in messages %}{% if m.role == 'user' %}U:{{ m.content }}\n{% endif %}{% endfor %}"));
+  rt::RequestMemory memory(std::uint64_t{32} << 20U);
+  ToolExchange exchange;
+  exchange.serial = true;
+
+  auto later_sys = rt::api::ParseChatRequest(
+      R"({"model":"m","messages":[
+          {"role":"system","content":"top"},
+          {"role":"user","content":"first"},
+          {"role":"system","content":"later rule"},
+          {"role":"user","content":"second"}]})",
+      &memory);
+  ASSERT_TRUE(later_sys.has_value()) << later_sys.error().message;
+
+  // Policy "rewrite" (default): rewrites mid-conversation system message into
+  // a <system>...</system> user turn so the template does not drop it.
+  auto rewritten = rt::service_detail::PrepareChat(
+      *llm_, *later_sys, exchange, memory, llmp::config::MidConversationSystemPolicy::kRewrite);
+  ASSERT_TRUE(rewritten.has_value()) << rewritten.error().message;
+  std::string rendered_text;
+  rendered_text.reserve(rewritten->tokens().size());
+  for (const std::int32_t tok : rewritten->tokens()) {
+    rendered_text.push_back(static_cast<char>(tok));
+  }
+  EXPECT_THAT(rendered_text, HasSubstr("U:<system>\nlater rule\n</system>\n"));
+
+  // Policy "refuse": returns 400 invalid_request_error with clear code/message.
+  auto refused = rt::service_detail::PrepareChat(
+      *llm_, *later_sys, exchange, memory, llmp::config::MidConversationSystemPolicy::kRefuse);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().status, 400);
+  EXPECT_EQ(refused.error().type, "invalid_request_error");
+  EXPECT_EQ(refused.error().param, "messages");
+  EXPECT_EQ(refused.error().code, "unsupported_mid_conversation_system");
+
+  // Leading system message alone (no mid-conversation system turn) still succeeds
+  // under policy "refuse".
+  auto leading_only = rt::api::ParseChatRequest(
+      R"({"model":"m","messages":[
+          {"role":"system","content":"top"},
+          {"role":"user","content":"hello"}]})",
+      &memory);
+  ASSERT_TRUE(leading_only.has_value()) << leading_only.error().message;
+  auto ok = rt::service_detail::PrepareChat(
+      *llm_, *leading_only, exchange, memory, llmp::config::MidConversationSystemPolicy::kRefuse);
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+}
+
 TEST_F(LlmTools, AcceptedCallPauseOwnsUnreadTokenBatchAcrossBothContinuationAdapters) {
   auto sampling = Constraint();
   const std::array<llmp::chat::ToolDefinition, 1> definitions{

@@ -125,7 +125,8 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::Chat
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
   auto& l = static_cast<Llm&>(*m);
-  auto rendered = PrepareChat(l, request, exchange, *memory_);
+  auto rendered =
+      PrepareChat(l, request, exchange, *memory_, config_.client.mid_conversation_system_policy);
   if (!rendered) {
     return std::unexpected(rendered.error());
   }
@@ -685,7 +686,8 @@ std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::Cha
   }
   auto& l = static_cast<Llm&>(*m);
   DummyExchange dummy;
-  auto rendered = PrepareChat(l, request, dummy, *memory_);
+  auto rendered =
+      PrepareChat(l, request, dummy, *memory_, config_.client.mid_conversation_system_policy);
   if (!rendered) {
     return std::unexpected(rendered.error());
   }

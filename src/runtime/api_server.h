@@ -634,6 +634,12 @@ struct ServerOptions {
   // head/body or parsing, so concurrent arrivals join one joined_prefill wave.
   // Never waits when no peer is in flight (zero C1 penalty).
   std::chrono::milliseconds coop_coalesce_window{5};
+  // Dedicated worker pool for requests that may hold PDF documents, so slow
+  // out-of-process llmp-pdf extractions never stall non-PDF off-thread parses
+  // or /v1/messages/count_tokens. `pdf_parse_workers` is clamped to at least 1;
+  // `pdf_parse_queue_limit` bounds queued PDF parses (0: unbounded).
+  std::size_t pdf_parse_workers = 2;
+  std::size_t pdf_parse_queue_limit = 32;
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this
@@ -776,6 +782,11 @@ class Server {
   void OnParsed(Connection& c, Parse& parse);
   // The parse thread: parses queued bodies, hands each result back.
   void ParseLoop(const std::stop_token& stop);
+  // Dedicated PDF parse pool workers: parse queued PDF-bearing bodies.
+  void PdfParseLoop(const std::stop_token& stop);
+  void ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
+                       std::condition_variable_any& in_ready,
+                       std::deque<std::unique_ptr<Parse>>& in_queue);
   void TakeParsed();
   // Grows a body's buffer by doubling (to hold `more` bytes more), charged
   // to the request memory as it grows: kWait when the memory cannot take it
@@ -937,6 +948,14 @@ class Server {
   std::deque<std::unique_ptr<Parse>> parse_in_;
   std::vector<std::unique_ptr<Parse>> parse_out_;
   std::jthread parser_;
+
+  // Dedicated PDF parse pool: bodies that may hold PDF documents (so
+  // out-of-process llmp-pdf extraction never stalls non-PDF off-thread parses
+  // or count_tokens). Results return via parse_out_ under parse_mutex_.
+  std::mutex pdf_parse_mutex_;
+  std::condition_variable_any pdf_parse_ready_;
+  std::deque<std::unique_ptr<Parse>> pdf_parse_in_;
+  std::vector<std::jthread> pdf_parsers_;
 
   VideoJobStore video_jobs_;
   mutable std::mutex sd_mutex_;

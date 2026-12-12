@@ -176,8 +176,10 @@ api::Error ContextExceeded(std::uint32_t usable);
 // rendering, the tokenization. The exchange is asked as it goes, so a client
 // that leaves, the runtime stopping or a configured deadline (set before
 // rendering) end a long rendering.
-std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatRequest& request,
-                                                  api::Exchange& exchange, RequestMemory& memory);
+std::expected<ChatPrompt, api::Error> PrepareChat(
+    Llm& model, const api::ChatRequest& request, api::Exchange& exchange, RequestMemory& memory,
+    config::MidConversationSystemPolicy mid_conversation_system_policy =
+        config::MidConversationSystemPolicy::kRewrite);
 
 // The exact scalar chat decoder and reasoning-boundary rules, with stable
 // ownership so an options callback can borrow it across completed units.

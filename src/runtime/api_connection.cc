@@ -823,7 +823,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->coop_inflight = std::move(coop_inflight);
   parse->cancelled = [this, channel] {
     std::unique_lock lock(mutex_, std::try_to_lock);
-    return lock.owns_lock() && channel->gone;
+    return lock.owns_lock() && (channel->gone || stopping_);
   };
   parse->takes_images = [this](std::string_view name) {
     const auto it = std::ranges::find(models_, name, &ModelInfo::name);
@@ -849,6 +849,29 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (route != Route::kCountTokens && !may_hold_pdf && parse->body.size() < kParseOffThreadBytes &&
       parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
+    return;
+  }
+  if (may_hold_pdf) {
+    bool full = false;
+    {
+      const std::scoped_lock lock(pdf_parse_mutex_);
+      if (options_.pdf_parse_queue_limit > 0 &&
+          pdf_parse_in_.size() >= options_.pdf_parse_queue_limit) {
+        full = true;
+      } else {
+        pdf_parse_in_.push_back(std::move(parse));
+      }
+    }
+    if (full) {
+      parse.reset();
+      Refuse(c, Error{.status = 503,
+                      .type = "server_error",
+                      .message = "too many PDF documents are being parsed; retry shortly",
+                      .param = {},
+                      .code = "pdf_parse_busy"});
+      return;
+    }
+    pdf_parse_ready_.notify_one();
     return;
   }
   {
@@ -881,6 +904,16 @@ void Server::TakeParsed() {
 }
 
 void Server::ParseLoop(const std::stop_token& stop) {
+  ParseWorkerLoop(stop, parse_mutex_, parse_ready_, parse_in_);
+}
+
+void Server::PdfParseLoop(const std::stop_token& stop) {
+  ParseWorkerLoop(stop, pdf_parse_mutex_, pdf_parse_ready_, pdf_parse_in_);
+}
+
+void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
+                             std::condition_variable_any& in_ready,
+                             std::deque<std::unique_ptr<Parse>>& in_queue) {
   if (auto stack = platform::InstallThreadSignalStack(); !stack) {
     Log("the chat route's parse thread has no signal stack: " + stack.error());
   }
@@ -941,21 +974,21 @@ void Server::ParseLoop(const std::stop_token& stop) {
   for (;;) {
     std::unique_ptr<Parse> parse;
     {
-      std::unique_lock lock(parse_mutex_);
-      const auto ready = [this] { return !parse_in_.empty(); };
+      std::unique_lock lock(in_mutex);
+      const auto ready = [&in_queue] { return !in_queue.empty(); };
       if (waiting.empty()) {
-        if (!parse_ready_.wait(lock, stop, ready)) {
+        if (!in_ready.wait(lock, stop, ready)) {
           return;  // stopping
         }
       } else {
-        (void)parse_ready_.wait_for(lock, stop, kParseRetryPoll, ready);
-        if (stop.stop_requested()) {
-          return;
-        }
+        (void)in_ready.wait_for(lock, stop, kParseRetryPoll, ready);
       }
-      if (!parse_in_.empty()) {
-        parse = std::move(parse_in_.front());
-        parse_in_.pop_front();
+      if (stop.stop_requested()) {
+        return;
+      }
+      if (!in_queue.empty()) {
+        parse = std::move(in_queue.front());
+        in_queue.pop_front();
       }
     }
     if (parse != nullptr) {

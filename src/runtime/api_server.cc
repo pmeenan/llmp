@@ -175,6 +175,10 @@ std::chrono::milliseconds DefaultHang(std::chrono::milliseconds stall) {
 }
 
 Server::~Server() {
+  {
+    const std::scoped_lock lock(mutex_);
+    stopping_ = true;
+  }
   if (io_.joinable()) {
     stop_.Signal();
     io_.join();
@@ -183,10 +187,21 @@ Server::~Server() {
     parser_.request_stop();
     parser_.join();
   }
+  for (std::jthread& worker : pdf_parsers_) {
+    worker.request_stop();
+  }
+  pdf_parse_ready_.notify_all();
+  for (std::jthread& worker : pdf_parsers_) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  pdf_parsers_.clear();
   // Destroy connections and pending parses while mutex_ and drained_ are still
   // alive, since Connection/Parse guards (HeadReadingGuard, SpeechInflightGuard,
   // CoopInflightGuard) lock mutex_ in their destructors (connections_ is
   // declared before mutex_).
+  pdf_parse_in_.clear();
   parse_in_.clear();
   parse_out_.clear();
   connections_.clear();
