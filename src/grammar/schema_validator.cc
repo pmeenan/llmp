@@ -758,6 +758,20 @@ class SchemaValidator {
         if (auto res = ValidateNode(*addl, path + "/additionalProperties", depth + 1); !res) {
           return res;
         }
+      } else if (!addl->boolean()) {
+        if (auto req = node.find("required"); req.has_value()) {
+          const auto props = node.find("properties");
+          for (std::size_t i = 0; i < req->size(); ++i) {
+            const std::string_view req_key = req->at(i).string();
+            const bool in_props = props.has_value() && props->find(req_key).has_value();
+            if (!in_props) {
+              return std::unexpected(MakeError(
+                  ErrorCode::kInvalidSchema,
+                  path + ": required property '" + std::string(req_key) +
+                      "' is not declared in 'properties' while 'additionalProperties' is false"));
+            }
+          }
+        }
       }
     }
 
@@ -1620,6 +1634,7 @@ class JsonValueValidator {
               MakeError(ErrorCode::kInvalidArgument, path + ": object exceeds maxProperties"));
         }
       }
+      std::unordered_set<std::string_view> required_keys;
       if (auto req = schema.find("required"); req.has_value()) {
         if (!req->is_array()) {
           return std::unexpected(
@@ -1631,6 +1646,7 @@ class JsonValueValidator {
             return std::unexpected(MakeError(ErrorCode::kInvalidSchema,
                                              path + ": 'required' elements must be strings"));
           }
+          required_keys.insert(req_item.string());
           if (!value.find(req_item.string()).has_value()) {
             return std::unexpected(
                 MakeError(ErrorCode::kInvalidArgument,
@@ -1674,7 +1690,7 @@ class JsonValueValidator {
               return res;
             }
           }
-        } else if (disallow_extra_by_strict) {
+        } else if (disallow_extra_by_strict && !required_keys.contains(key)) {
           return std::unexpected(MakeError(ErrorCode::kInvalidArgument,
                                            path + ": unexpected additional property '" +
                                                std::string(key) + "'"));
@@ -1877,23 +1893,108 @@ void AppendSchemaForXGrammar(Value node, bool is_schema_object, std::string& out
     AppendCanonicalJson(node, out);
     return;
   }
+
+  // XGrammar only enforces `required` property names that also appear in
+  // `properties`. Materialize any missing `required` names into `properties`
+  // using the `additionalProperties` schema (or `{}` when true/omitted).
+  const auto props_val = node.find("properties");
+  const auto req_val = node.find("required");
+  const auto addl_val = node.find("additionalProperties");
+  const bool addl_is_false = addl_val.has_value() && addl_val->is_bool() && !addl_val->boolean();
+  const bool addl_is_schema = addl_val.has_value() && addl_val->is_object();
+
+  std::vector<std::string_view> missing_required;
+  if (req_val.has_value() && req_val->is_array() && !addl_is_false) {
+    const bool has_props_obj = props_val.has_value() && props_val->is_object();
+    std::unordered_set<std::string_view> seen_missing;
+    for (std::size_t i = 0; i < req_val->size(); ++i) {
+      const Value item = req_val->at(i);
+      if (!item.is_string()) continue;
+      const std::string_view req_key = item.string();
+      if (has_props_obj && props_val->find(req_key).has_value()) continue;
+      if (seen_missing.insert(req_key).second) {
+        missing_required.push_back(req_key);
+      }
+    }
+    std::ranges::sort(missing_required);
+  }
+
+  auto emit_materialized_prop = [&]() {
+    if (addl_is_schema) {
+      AppendSchemaForXGrammar(*addl_val, /*is_schema_object=*/true, out);
+    } else {
+      out.append("{}");
+    }
+  };
+
+  auto emit_properties_object = [&](std::optional<Value> existing_props) {
+    struct PropEntry {
+      std::string_view key;
+      std::optional<Value> existing;
+    };
+    std::vector<PropEntry> entries;
+    const std::size_t existing_count =
+        (existing_props.has_value() && existing_props->is_object()) ? existing_props->size() : 0U;
+    entries.reserve(existing_count + missing_required.size());
+    for (std::size_t j = 0; j < existing_count; ++j) {
+      entries.push_back(
+          PropEntry{.key = existing_props->key(j), .existing = existing_props->member(j)});
+    }
+    for (std::string_view req_key : missing_required) {
+      entries.push_back(PropEntry{.key = req_key, .existing = std::nullopt});
+    }
+    std::ranges::sort(
+        entries, [](const PropEntry& a, const PropEntry& b) { return a.key < b.key; });
+    out.push_back('{');
+    for (std::size_t j = 0; j < entries.size(); ++j) {
+      if (j > 0) out.push_back(',');
+      AppendQuoted(entries[j].key, out);
+      out.push_back(':');
+      if (entries[j].existing.has_value()) {
+        AppendSchemaForXGrammar(*entries[j].existing, /*is_schema_object=*/true, out);
+      } else {
+        emit_materialized_prop();
+      }
+    }
+    out.push_back('}');
+  };
+
+  const bool synthesize_properties = !missing_required.empty() && !props_val.has_value();
   std::vector<std::size_t> order(node.size());
   for (std::size_t i = 0; i < node.size(); ++i) {
     order[i] = i;
   }
   std::ranges::sort(order, [&](std::size_t a, std::size_t b) { return node.key(a) < node.key(b); });
+
   out.push_back('{');
+  bool emitted_any = false;
+  bool emitted_synthesized_props = !synthesize_properties;
   for (std::size_t idx = 0; idx < order.size(); ++idx) {
-    if (idx > 0) out.push_back(',');
     const std::size_t member_i = order[idx];
     const std::string_view key = node.key(member_i);
+    if (!emitted_synthesized_props && std::string_view("properties") < key) {
+      if (emitted_any) out.push_back(',');
+      AppendQuoted("properties", out);
+      out.push_back(':');
+      emit_properties_object(std::nullopt);
+      emitted_any = true;
+      emitted_synthesized_props = true;
+    }
+    if (emitted_any) out.push_back(',');
+    emitted_any = true;
     const Value val = node.member(member_i);
     AppendQuoted(key, out);
     out.push_back(':');
     if (key == "pattern" && val.is_string()) {
       auto normalized = NormalizePatternForWholeStringMatch(val.string(), "#");
       AppendQuoted(normalized ? std::string_view(*normalized) : val.string(), out);
-    } else if (key == "properties" || key == "$defs" || key == "definitions") {
+    } else if (key == "properties") {
+      if (val.is_object()) {
+        emit_properties_object(val);
+      } else {
+        AppendCanonicalJson(val, out);
+      }
+    } else if (key == "$defs" || key == "definitions") {
       if (val.is_object()) {
         std::vector<std::size_t> sub_order(val.size());
         for (std::size_t j = 0; j < val.size(); ++j) sub_order[j] = j;
@@ -1928,13 +2029,20 @@ void AppendSchemaForXGrammar(Value node, bool is_schema_object, std::string& out
       AppendCanonicalJson(val, out);
     }
   }
+  if (!emitted_synthesized_props) {
+    if (emitted_any) out.push_back(',');
+    AppendQuoted("properties", out);
+    out.push_back(':');
+    emit_properties_object(std::nullopt);
+  }
   out.push_back('}');
 }
 
 }  // namespace
 
-std::string RewriteSchemaPatternsForXGrammar(std::string_view canonical_schema) {
-  if (canonical_schema.find("\"pattern\"") == std::string_view::npos) {
+std::string PrepareSchemaForXGrammar(std::string_view canonical_schema) {
+  if (canonical_schema.find("\"pattern\"") == std::string_view::npos &&
+      canonical_schema.find("\"required\"") == std::string_view::npos) {
     return std::string(canonical_schema);
   }
   Limits parse_limits;

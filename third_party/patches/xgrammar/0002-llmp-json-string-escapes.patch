@@ -1,0 +1,226 @@
+Fix RFC 8259 JSON string escaping in XGrammar for length-bounded strings and regex patterns (M5-R10):
+1. GenerateString minLength/maxLength now forbids raw control characters (0x00-0x1f), unescaped '"', and unescaped '\\', and allows valid JSON escape sequences via kBasicEscape (counting one decoded character per escape).
+2. Add RegexFSMBuilder::BuildForJsonString and use it for json_string=true regexes so matched control characters, '"', '\\', and '/' are rewritten to valid JSON escape sequences instead of being dropped.
+
+diff --git a/cpp/fsm_builder.cc b/cpp/fsm_builder.cc
+index 45869c2..080dc45 100644
+--- a/cpp/fsm_builder.cc
++++ b/cpp/fsm_builder.cc
+@@ -14,6 +14,7 @@
+ #include <cstring>
+ #include <optional>
+ #include <set>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+ #include <variant>
+@@ -1615,6 +1616,141 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
+   return ResultOk(FSMWithStartEnd(new_fsm, fsm_wse.GetStart(), fsm_wse.GetEnds()));
+ }
+ 
++Result<FSMWithStartEnd> RegexFSMBuilder::BuildForJsonString(
++    const std::string& regex, GrammarBuilder* builder, const std::string& rule_hint
++) {
++  auto build_result = Build(regex, builder, rule_hint);
++  if (build_result.IsErr()) {
++    return build_result;
++  }
++  auto fsm_wse = std::move(build_result).Unwrap();
++  const auto& fsm = fsm_wse.GetFsm();
++  const int orig_num_states = fsm_wse.NumStates();
++  FSM new_fsm(orig_num_states);
++
++  auto add_hex_nibble_edges = [&](int from, int to, uint16_t mask) {
++    auto emit_band = [&](int base_nibble, int count, int base_char) {
++      int range_start = -1;
++      for (int i = 0; i <= count; ++i) {
++        if (i < count && ((mask >> (base_nibble + i)) & 1U) != 0U) {
++          if (range_start == -1) {
++            range_start = base_char + i;
++          }
++        } else if (range_start != -1) {
++          new_fsm.AddEdge(from, to, range_start, base_char + i - 1);
++          range_start = -1;
++        }
++      }
++    };
++    emit_band(0, 10, '0');
++    emit_band(10, 6, 'a');
++    emit_band(10, 6, 'A');
++  };
++
++  for (int state = 0; state < orig_num_states; ++state) {
++    std::vector<int> targets;
++    std::unordered_map<int, std::bitset<256>> target_chars;
++    for (const auto& edge : fsm.GetEdges(state)) {
++      if (!edge.IsCharRange()) {
++        new_fsm.AddEdge(state, edge.target, edge.min, edge.max);
++        continue;
++      }
++      auto [it, inserted] = target_chars.emplace(edge.target, std::bitset<256>{});
++      if (inserted) {
++        targets.push_back(edge.target);
++      }
++      const int lo = std::max(0, edge.min);
++      const int hi = std::min(255, edge.max);
++      for (int c = lo; c <= hi; ++c) {
++        it->second.set(static_cast<size_t>(c));
++      }
++    }
++
++    for (int target : targets) {
++      const std::bitset<256>& chars = target_chars[target];
++
++      // Direct literal bytes: everything in chars except RFC 8259 raw-forbidden bytes.
++      int range_start = -1;
++      for (int c = 0; c <= 256; ++c) {
++        const bool forbidden = (c <= 0x1F) || (c == '"') || (c == '\\');
++        if (c < 256 && chars.test(static_cast<size_t>(c)) && !forbidden) {
++          if (range_start == -1) {
++            range_start = c;
++          }
++        } else if (range_start != -1) {
++          new_fsm.AddEdge(state, target, range_start, c - 1);
++          range_start = -1;
++        }
++      }
++
++      // JSON escape sequences for characters matched by chars.
++      static constexpr std::pair<unsigned char, char> kSimpleEscapes[] = {
++          {static_cast<unsigned char>('"'), '"'},
++          {static_cast<unsigned char>('\\'), '\\'},
++          {static_cast<unsigned char>('/'), '/'},
++          {static_cast<unsigned char>('\b'), 'b'},
++          {static_cast<unsigned char>('\f'), 'f'},
++          {static_cast<unsigned char>('\n'), 'n'},
++          {static_cast<unsigned char>('\r'), 'r'},
++          {static_cast<unsigned char>('\t'), 't'},
++      };
++      char simple_esc[8];
++      int simple_esc_cnt = 0;
++      for (const auto& [decoded, esc] : kSimpleEscapes) {
++        if (chars.test(static_cast<size_t>(decoded))) {
++          simple_esc[simple_esc_cnt++] = esc;
++        }
++      }
++
++      uint16_t low0_mask = 0;
++      uint16_t low1_mask = 0;
++      for (int i = 0; i < 16; ++i) {
++        if (chars.test(static_cast<size_t>(i))) {
++          low0_mask = static_cast<uint16_t>(low0_mask | (1U << i));
++        }
++        if (chars.test(static_cast<size_t>(0x10 + i))) {
++          low1_mask = static_cast<uint16_t>(low1_mask | (1U << i));
++        }
++      }
++
++      if (simple_esc_cnt > 0 || low0_mask != 0 || low1_mask != 0) {
++        const int bs_state = new_fsm.AddState();
++        new_fsm.AddEdge(state, bs_state, '\\', '\\');
++        for (int i = 0; i < simple_esc_cnt; ++i) {
++          const int esc = static_cast<unsigned char>(simple_esc[i]);
++          new_fsm.AddEdge(bs_state, target, esc, esc);
++        }
++        if (low0_mask != 0 || low1_mask != 0) {
++          const int u_state = new_fsm.AddState();
++          const int u0_state = new_fsm.AddState();
++          const int u00_state = new_fsm.AddState();
++          new_fsm.AddEdge(bs_state, u_state, 'u', 'u');
++          new_fsm.AddEdge(u_state, u0_state, '0', '0');
++          new_fsm.AddEdge(u0_state, u00_state, '0', '0');
++          if (low0_mask == low1_mask) {
++            const int n_state = new_fsm.AddState();
++            new_fsm.AddEdge(u00_state, n_state, '0', '1');
++            add_hex_nibble_edges(n_state, target, low0_mask);
++          } else {
++            if (low0_mask != 0) {
++              const int n0_state = new_fsm.AddState();
++              new_fsm.AddEdge(u00_state, n0_state, '0', '0');
++              add_hex_nibble_edges(n0_state, target, low0_mask);
++            }
++            if (low1_mask != 0) {
++              const int n1_state = new_fsm.AddState();
++              new_fsm.AddEdge(u00_state, n1_state, '1', '1');
++              add_hex_nibble_edges(n1_state, target, low1_mask);
++            }
++          }
++        }
++      }
++    }
++  }
++  new_fsm.SetEdgeAuxData(std::vector<int32_t>(fsm.GetEdgeAuxData()));
++  return ResultOk(FSMWithStartEnd(new_fsm, fsm_wse.GetStart(), fsm_wse.GetEnds()));
++}
++
+ class TrieFSMBuilderImpl {
+  public:
+   TrieFSMBuilderImpl() = default;
+diff --git a/cpp/fsm_builder.h b/cpp/fsm_builder.h
+index 1858668..169512e 100644
+--- a/cpp/fsm_builder.h
++++ b/cpp/fsm_builder.h
+@@ -80,6 +80,19 @@ class RegexFSMBuilder {
+       const std::string& rule_hint = ""
+   );
+ 
++  /*!
++   * \brief Converts a regex over decoded string characters into an FSM matching the body of an
++   * RFC 8259 JSON string literal. Characters forbidden raw in JSON strings (0x00-0x1f, '"', '\\')
++   * are rewritten to valid JSON escape sequences instead of being dropped.
++   * \param regex The regex string.
++   * \param builder See Build().
++   * \param rule_hint See Build().
++   * \return The FSM with start and end states.
++   */
++  static Result<FSMWithStartEnd> BuildForJsonString(
++      const std::string& regex, GrammarBuilder* builder = nullptr, const std::string& rule_hint = ""
++  );
++
+   /*!
+    * \brief Check whether the regex matches the empty string. Only parses the regex; no FSM is
+    * built, so this is cheap even for regexes with huge bounded repetitions.
+diff --git a/cpp/grammar_functor.cc b/cpp/grammar_functor.cc
+index b6459ff..e5a0270 100644
+--- a/cpp/grammar_functor.cc
++++ b/cpp/grammar_functor.cc
+@@ -1846,9 +1846,7 @@ void GrammarFSMBuilderImpl::BuildRegex(
+   const std::string rule_hint = rule_name_ != nullptr ? *rule_name_ : "";
+   auto build_result =
+       json_string
+-          ? RegexFSMBuilder::BuildWithForbiddenChars(
+-                regex, GrammarFSMBuilder::JSONStringForbiddenChars(), grammar_builder_, rule_hint
+-            )
++          ? RegexFSMBuilder::BuildForJsonString(regex, grammar_builder_, rule_hint)
+           : RegexFSMBuilder::Build(regex, grammar_builder_, rule_hint);
+   if (build_result.IsErr()) {
+     auto error = std::move(build_result).UnwrapErr();
+@@ -1978,10 +1976,8 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TagDispatch(
+ }
+ 
+ Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, bool json_string) {
+-  auto build_result = json_string ? RegexFSMBuilder::BuildWithForbiddenChars(
+-                                        regex, GrammarFSMBuilder::JSONStringForbiddenChars()
+-                                    )
+-                                  : RegexFSMBuilder::Build(regex);
++  auto build_result =
++      json_string ? RegexFSMBuilder::BuildForJsonString(regex) : RegexFSMBuilder::Build(regex);
+   if (build_result.IsErr()) {
+     return build_result;
+   }
+diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
+index 2dd5fe4..e3bcd39 100644
+--- a/cpp/json_schema_converter.cc
++++ b/cpp/json_schema_converter.cc
+@@ -2785,8 +2785,10 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
+     if (!excludes_.empty()) {
+       WarnDroppedLengthConstraints(spec, rule_name);
+     } else {
++      int32_t normal_character =
++          builder_.AddCharacterClass({{0, 0x1f}, {'"', '"'}, {'\\', '\\'}}, true);
+       int32_t character =
+-          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
++          Choice({normal_character, Sequence({ByteString("\\"), RuleRef(kBasicEscape)})});
+       int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
+       return Sequence({ByteString("\""), body, ByteString("\"")});
+     }

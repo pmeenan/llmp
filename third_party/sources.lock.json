@@ -2029,9 +2029,13 @@
         {
           "path": "patches/xgrammar/0001-llmp-no-exceptions-build.patch",
           "sha256": "31768dd5ac651ab3ab6d07ea5557e9baf03248c088e95c685a82a1b575688319"
+        },
+        {
+          "path": "patches/xgrammar/0002-llmp-json-string-escapes.patch",
+          "sha256": "d08f0823e37f4f0a2976da38d0dfa554c492feaaacc1f5e64fde623fdcf084c1"
         }
       ],
-      "tree_sha256": "9417c253214bd6d4e9d85364f9de6cc739f7ee8c360bf2eacacb014ca94fd525",
+      "tree_sha256": "69c29677fd4188d9aeb0216664100f3dd2ab22fd97c84c2554424c805c5c29f4",
       "depends": [
         "dlpack"
       ],

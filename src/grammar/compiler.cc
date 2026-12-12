@@ -397,7 +397,7 @@ struct GrammarCompiler::Impl {
     }
 
     const std::string xg_schema =
-        RewriteSchemaPatternsForXGrammar(job.key.canonical_schema_view());
+        PrepareSchemaForXGrammar(job.key.canonical_schema_view());
     auto maybe_grammar = xgrammar::Grammar::TryFromJSONSchema(
         xg_schema, job.key.any_whitespace, /*indent=*/std::nullopt,
         /*separators=*/std::nullopt, job.key.strict_mode);

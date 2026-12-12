@@ -1747,6 +1747,49 @@ TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
       EXPECT_FALSE(ValidateStrictToolArguments(
           *tool_compiled, R"({"url":"https://example.com","filename":"report.txt.bak"})"));
     }
+
+    // Strict tool calls with ^SELECT pattern must accept valid JSON-escaped newlines and quotes.
+    {
+      auto sql_req = api::ParseChatRequest(R"({
+        "model": "alpha",
+        "tool_choice": {"type": "function", "function": {"name": "run_sql"}},
+        "tools": [{
+          "type": "function",
+          "function": {
+            "name": "run_sql",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "sql": {"type": "string", "pattern": "^SELECT "}
+              },
+              "required": ["sql"],
+              "additionalProperties": false
+            }
+          }
+        }],
+        "messages": [{"role": "user", "content": "query"}]
+      })");
+      ASSERT_TRUE(sql_req.has_value()) << sql_req.error().message;
+      auto sql_spec = BuildGrammarSpec(*sql_req);
+      ASSERT_TRUE(sql_spec.has_value());
+      auto sql_compiled = SharedGrammarCompiler().Compile(*vocab, *sql_spec);
+      ASSERT_TRUE(sql_compiled.has_value()) << sql_compiled.error().message;
+
+      for (const std::string& ok_args : {
+               std::string(R"({"sql":"SELECT * FROM users"})"),
+               std::string(R"({"sql":"SELECT *\nFROM users"})"),
+               std::string(R"({"sql":"SELECT \"city\" FROM areas"})"),
+           }) {
+        EXPECT_TRUE(ValidateStrictToolArguments(*sql_compiled, ok_args)) << ok_args;
+        auto m = grammar::GrammarMatcher::Create(*sql_compiled);
+        ASSERT_TRUE(m.has_value());
+        EXPECT_TRUE(m->AcceptString(ok_args)) << ok_args;
+        EXPECT_TRUE(m->AcceptToken(0)) << ok_args;
+        EXPECT_TRUE(m->IsTerminated()) << ok_args;
+      }
+      EXPECT_FALSE(ValidateStrictToolArguments(*sql_compiled, R"({"sql":"DELETE FROM users"})"));
+    }
   }
 }
 

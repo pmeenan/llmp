@@ -1299,5 +1299,254 @@ TEST(GrammarSchemaValidatorTest, MultipleOfFloatSpelledIntegerUsesExactIntegerAr
   EXPECT_FALSE(ValidateJsonValueAgainstSchema("-9223372036854775808", schema_div3).has_value());
 }
 
+namespace {
+
+bool AcceptJsonTokenByTokenWithEos(const VocabularyAdapter& vocab,
+                                   const CompiledGrammarHandle& compiled,
+                                   std::string_view json_text) {
+  auto matcher = GrammarMatcher::Create(compiled);
+  if (!matcher) return false;
+  BitmaskBuffer bitmask(vocab.vocab_size());
+  for (std::size_t i = 0; i < json_text.size(); ++i) {
+    const std::int32_t tok = FindToken(vocab, json_text.substr(i, 1));
+    if (tok < 0) return false;
+    const bool needs_mask = matcher->FillNextTokenBitmask(bitmask);
+    if (needs_mask && !bitmask.IsTokenAllowed(tok)) {
+      return false;
+    }
+    if (!matcher->AcceptToken(tok)) return false;
+  }
+  const std::int32_t eos_id = vocab.stop_token_ids().front();
+  const bool needs_mask = matcher->FillNextTokenBitmask(bitmask);
+  if (needs_mask && !bitmask.IsTokenAllowed(eos_id)) {
+    return false;
+  }
+  return matcher->AcceptToken(eos_id) && matcher->IsTerminated();
+}
+
+}  // namespace
+
+TEST(GrammarEngineTest, BoundedStringForbidsRawControlBytesAndAllowsValidJsonEscapes) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  const std::string schema = R"({"type":"string","minLength":1,"maxLength":32})";
+  ASSERT_TRUE(ValidateJsonSchema(schema).has_value());
+
+  GrammarSpec spec;
+  spec.kind = GrammarKind::kJsonSchema;
+  spec.schema_json = schema;
+  auto compiled = compiler.Compile(vocab, spec);
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+  // Inside the opening quote, raw control-byte tokens (0x09 tab, 0x0a newline,
+  // and 0x01 control prefix) must be masked out.
+  {
+    auto matcher = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(matcher.has_value());
+    const std::int32_t quote_tok = FindToken(vocab, "\"");
+    const std::int32_t tab_tok = FindToken(vocab, "\t");
+    const std::int32_t nl_tok = FindToken(vocab, "\n");
+    const std::int32_t ctrl_tok = FindToken(vocab, "\x01INVALID");
+    const std::int32_t backslash_tok = FindToken(vocab, "\\");
+    ASSERT_GE(quote_tok, 0);
+    ASSERT_GE(tab_tok, 0);
+    ASSERT_GE(nl_tok, 0);
+    ASSERT_GE(ctrl_tok, 0);
+    ASSERT_GE(backslash_tok, 0);
+
+    ASSERT_TRUE(matcher->AcceptToken(quote_tok));
+    BitmaskBuffer bitmask(vocab.vocab_size());
+    ASSERT_TRUE(matcher->FillNextTokenBitmask(bitmask));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(tab_tok));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(nl_tok));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(ctrl_tok));
+    EXPECT_TRUE(bitmask.IsTokenAllowed(backslash_tok));
+  }
+
+  // Raw control bytes must also be rejected by AcceptString.
+  for (const std::string& invalid_json : {
+           std::string("\"foo\tbar\""),
+           std::string("\"foo\nbar\""),
+           std::string("\"foo\x01" "bar\""),
+           std::string("\"\""),
+           std::string("\"") + std::string(33, 'a') + "\"",
+           std::string("\"") + std::string(32, 'a') + R"(\t")",
+       }) {
+    auto matcher = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(matcher.has_value());
+    EXPECT_FALSE(matcher->AcceptString(invalid_json) && matcher->IsCompleted())
+        << "should reject invalid/out-of-bounds string: " << invalid_json;
+  }
+
+  // Valid escaped forms (and boundary lengths with escapes) must pass token
+  // masking + EOS acceptance.
+  for (const std::string& valid_json : {
+           std::string(R"("foo\tbar")"),
+           std::string(R"("foo\nbar")"),
+           std::string(R"("foo\"bar")"),
+           std::string(R"("foo\\bar")"),
+           std::string(R"("foo\u0001bar")"),
+           std::string("\"") + std::string(31, 'a') + R"(\t")",
+       }) {
+    EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, valid_json))
+        << "should accept valid escaped bounded string: " << valid_json;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema(valid_json, schema, /*strict_mode=*/true).has_value())
+        << "semantic validator rejected: " << valid_json;
+  }
+}
+
+TEST(GrammarEngineTest, RequiredPropertiesMissingFromPropertiesAreEnforcedOrRejected) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  // Unsatisfiable: required name absent from properties with additionalProperties: false.
+  for (const std::string_view unsat_schema : {
+           std::string_view(R"({"type":"object","required":["status"],"additionalProperties":false})"),
+           std::string_view(
+               R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"],"additionalProperties":false})"),
+       }) {
+    auto res = ValidateJsonSchema(unsat_schema);
+    ASSERT_FALSE(res.has_value()) << unsat_schema;
+    EXPECT_EQ(res.error().code, ErrorCode::kInvalidSchema) << unsat_schema;
+  }
+
+  struct Case {
+    std::string schema;
+    bool strict_mode;
+    std::vector<std::string> accept;
+    std::vector<std::string> reject;
+  };
+  const std::vector<Case> cases = {
+      // Absent properties + additionalProperties: true
+      {
+          .schema = R"({"type":"object","required":["status"],"additionalProperties":true})",
+          .strict_mode = true,
+          .accept = {R"({"status":"ok"})", R"({"status":1,"extra":true})"},
+          .reject = {R"({})", R"({"extra":1})"},
+      },
+      // Absent properties + omitted additionalProperties (strict_mode=true)
+      {
+          .schema = R"({"type":"object","required":["status"]})",
+          .strict_mode = true,
+          .accept = {R"({"status":"ok"})", R"({"status":42})"},
+          .reject = {R"({})", R"({"status":"ok","extra":1})"},
+      },
+      // Absent properties + omitted additionalProperties (strict_mode=false)
+      {
+          .schema = R"({"type":"object","required":["status"]})",
+          .strict_mode = false,
+          .accept = {R"({"status":"ok"})", R"({"status":"ok","extra":1})"},
+          .reject = {R"({})"},
+      },
+      // Absent properties + additionalProperties schema object
+      {
+          .schema =
+              R"({"type":"object","required":["status"],"additionalProperties":{"type":"integer"}})",
+          .strict_mode = true,
+          .accept = {R"({"status":200})", R"({"status":200,"extra":1})"},
+          .reject = {R"({})", R"({"status":"ok"})", R"({"status":200,"extra":"bad"})"},
+      },
+      // Nonempty properties + additionalProperties: true
+      {
+          .schema =
+              R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"],"additionalProperties":true})",
+          .strict_mode = true,
+          .accept = {R"({"s":"hi","status":"ok"})", R"({"s":"hi","status":1,"x":true})"},
+          .reject = {R"({})", R"({"s":"hi"})", R"({"status":"ok"})"},
+      },
+      // Nonempty properties + omitted additionalProperties (strict_mode=true)
+      {
+          .schema =
+              R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"]})",
+          .strict_mode = true,
+          .accept = {R"({"s":"hi","status":"ok"})"},
+          .reject = {R"({"s":"hi"})", R"({"s":"hi","status":"ok","x":1})"},
+      },
+      // Nonempty properties + additionalProperties schema object
+      {
+          .schema =
+              R"({"type":"object","properties":{"s":{"type":"string"}},"required":["s","status"],"additionalProperties":{"type":"integer"}})",
+          .strict_mode = true,
+          .accept = {R"({"s":"hi","status":200})", R"({"s":"hi","status":200,"x":3})"},
+          .reject = {R"({"s":"hi"})", R"({"s":"hi","status":"ok"})",
+                     R"({"s":"hi","status":200,"x":"bad"})"},
+      },
+  };
+
+  for (const auto& tc : cases) {
+    ASSERT_TRUE(ValidateJsonSchema(tc.schema).has_value()) << tc.schema;
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = tc.schema;
+    spec.strict_mode = tc.strict_mode;
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << tc.schema << ": " << compiled.error().message;
+
+    for (const auto& ok_doc : tc.accept) {
+      EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, ok_doc))
+          << "grammar rejected valid doc=" << ok_doc << " for schema=" << tc.schema;
+      EXPECT_TRUE(ValidateJsonValueAgainstSchema(ok_doc, tc.schema, tc.strict_mode).has_value())
+          << "validator rejected valid doc=" << ok_doc << " for schema=" << tc.schema;
+    }
+    for (const auto& bad_doc : tc.reject) {
+      EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, bad_doc))
+          << "grammar accepted invalid doc=" << bad_doc << " for schema=" << tc.schema;
+      EXPECT_FALSE(ValidateJsonValueAgainstSchema(bad_doc, tc.schema, tc.strict_mode).has_value())
+          << "validator accepted invalid doc=" << bad_doc << " for schema=" << tc.schema;
+    }
+  }
+}
+
+TEST(GrammarEngineTest, PatternAllowsValidJsonEscapedStringsInBothMaskAndValidator) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  const std::string schema = R"({"type":"string","pattern":"^SELECT "})";
+  ASSERT_TRUE(ValidateJsonSchema(schema).has_value());
+
+  GrammarSpec spec;
+  spec.kind = GrammarKind::kJsonSchema;
+  spec.schema_json = schema;
+  auto compiled = compiler.Compile(vocab, spec);
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+  for (const std::string& ok_json : {
+           std::string(R"("SELECT * FROM users")"),
+           std::string(R"("SELECT *\nFROM users")"),
+           std::string(R"("SELECT \"city\" FROM areas")"),
+           std::string(R"("SELECT *\tFROM users")"),
+           std::string(R"("SELECT \\x FROM users")"),
+       }) {
+    EXPECT_TRUE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, ok_json))
+        << "grammar rejected valid escaped pattern string: " << ok_json;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema(ok_json, schema, /*strict_mode=*/true).has_value())
+        << "validator rejected valid escaped pattern string: " << ok_json;
+  }
+
+  for (const std::string& bad_json : {
+           std::string(R"("DROP TABLE users")"),
+           std::string(R"(" SELECT * FROM users")"),
+       }) {
+    EXPECT_FALSE(AcceptJsonTokenByTokenWithEos(vocab, *compiled, bad_json))
+        << "grammar accepted non-matching string: " << bad_json;
+    EXPECT_FALSE(ValidateJsonValueAgainstSchema(bad_json, schema, /*strict_mode=*/true).has_value())
+        << "validator accepted non-matching string: " << bad_json;
+  }
+
+  // Raw unescaped control bytes after "SELECT " must still be rejected by the mask.
+  {
+    auto matcher = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(matcher.has_value());
+    ASSERT_TRUE(matcher->AcceptString("\"SELECT *"));
+    BitmaskBuffer bitmask(vocab.vocab_size());
+    ASSERT_TRUE(matcher->FillNextTokenBitmask(bitmask));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(FindToken(vocab, "\t")));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(FindToken(vocab, "\n")));
+    EXPECT_FALSE(bitmask.IsTokenAllowed(FindToken(vocab, "\x01INVALID")));
+    EXPECT_TRUE(bitmask.IsTokenAllowed(FindToken(vocab, "\\")));
+  }
+}
+
 }  // namespace
 }  // namespace llmp::grammar

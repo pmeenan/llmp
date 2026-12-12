@@ -21,9 +21,10 @@
 
 namespace llmp::grammar {
 
-// Rewrites JSON Schema `pattern` strings in `canonical_schema` into whole-string
-// regexes matching JSON Schema substring/anchor semantics for xgrammar.
-std::string RewriteSchemaPatternsForXGrammar(std::string_view canonical_schema);
+// Prepares a canonical JSON Schema for XGrammar: rewrites `pattern` strings
+// into whole-string regexes matching JSON Schema substring/anchor semantics and
+// materializes `required` property names absent from `properties`.
+std::string PrepareSchemaForXGrammar(std::string_view canonical_schema);
 
 struct VocabularyAdapter::Impl {
   xgrammar::TokenizerInfo tokenizer_info;

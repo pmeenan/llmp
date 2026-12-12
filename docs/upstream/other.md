@@ -197,3 +197,14 @@ status are recorded per entry below.
   release's perplexity does not support it.
 - **Proposed action:** report with the PR history; ask Mistral to confirm the trained
   arithmetic, and the converter to honour `apply_scale`.
+
+## XGrammar: JSON string escaping for length-bounded strings and `pattern` regexes
+
+- **Status:** patched locally (`third_party/patches/xgrammar/0002-llmp-json-string-escapes.patch`).
+- **Project:** [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar), pinned at `0.1-614ab01`.
+- **Found:** M5-R10 (2026-12-12).
+- **Problem:**
+  1. `JSONSchemaConverter::GenerateString` for `minLength`/`maxLength` only excluded `"`, `\`, `\r`, and `\n`, allowing raw control characters (`0x00`-`0x1f`, e.g. `0x09` tab) that are invalid RFC 8259 JSON, while disallowing valid JSON escape sequences (`\t`, `\n`, `\"`, `\\`, `\uXXXX`).
+  2. `GrammarFSMBuilderImpl::Regex` / `BuildRegex` with `json_string=true` called `RegexFSMBuilder::BuildWithForbiddenChars`, which deleted all transitions for `0x00`-`0x1f`, `"`, and `\` instead of rewriting them to JSON escape sequences. As a result, patterns like `^SELECT ` (with `[\s\S]*` tail) rejected valid JSON strings containing `\n` or `\"`.
+- **Llmpalooza's fix:** `0002-llmp-json-string-escapes.patch` updates `GenerateString`'s bounded-string character rule to forbid `0x00`-`0x1f`, `"`, and `\` while allowing `\` + `kBasicEscape`, and adds `RegexFSMBuilder::BuildForJsonString` to rewrite matched control characters, `"`, `\`, and `/` on FSM transitions into valid JSON escape sequences.
+- **Proposed action:** submit upstream PR with unit tests for bounded strings and escaped `pattern` values.
