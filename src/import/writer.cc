@@ -173,33 +173,54 @@ std::expected<void, Error> Sync(const fs::path& path) {
 // missing. Must run before `SweepOrphanedStagingJobs` under the store lock so
 // a crash or SIGKILL between `old -> backup` and `staged -> final` never
 // destroys a working installation.
-void RecoverInterruptedReplacements(const fs::path& store, const fs::path& staging) {
+std::expected<void, Error> RecoverInterruptedReplacements(const fs::path& store,
+                                                          const fs::path& staging) {
   std::error_code error;
   std::vector<std::pair<std::string, fs::path>> backups;
   for (fs::directory_iterator entry(staging, error), end; !error && entry != end;
        entry.increment(error)) {
+    const auto name = entry->path().filename().string();
+    auto id = ParseReplaceBackupId(name);
+    if (!id) continue;
     std::error_code st_err;
     const auto st = fs::symlink_status(entry->path(), st_err);
-    if (st_err || fs::is_symlink(st) || !fs::is_directory(st)) continue;
-    const auto name = entry->path().filename().string();
-    if (auto id = ParseReplaceBackupId(name); id) {
-      backups.emplace_back(std::move(*id), entry->path());
+    if (st_err) {
+      return Bad("cannot inspect replacement backup in staging directory");
     }
+    if (fs::is_symlink(st) || !fs::is_directory(st)) continue;
+    backups.emplace_back(std::move(*id), entry->path());
   }
-  if (backups.empty()) return;
+  if (error) {
+    return Bad("cannot scan staging directory for interrupted replacements");
+  }
+  if (backups.empty()) return {};
   std::ranges::sort(backups, [](const auto& a, const auto& b) {
     return a.second.filename().string() < b.second.filename().string();
   });
   for (const auto& [id, backup_path] : backups) {
     const fs::path dest = store / id;
     std::error_code dest_err;
-    (void)fs::symlink_status(dest, dest_err);
-    if (dest_err != std::errc::no_such_file_or_directory) continue;
-    if (platform::RenameNoReplace(backup_path, dest)) {
-      (void)Sync(store);
-      (void)Sync(staging);
+    const auto dest_st = fs::symlink_status(dest, dest_err);
+    if (!dest_err) {
+      if (!fs::is_symlink(dest_st) && fs::is_directory(dest_st)) continue;
+      return Bad("destination path is not a regular directory while restoring replacement backup");
     }
+    if (dest_err != std::errc::no_such_file_or_directory) {
+      return Bad("cannot inspect destination while restoring replacement backup");
+    }
+    if (auto moved = platform::RenameNoReplace(backup_path, dest); !moved) {
+      if (moved.error() == std::errc::file_exists ||
+          moved.error() == std::errc::directory_not_empty) {
+        std::error_code recheck_err;
+        const auto recheck_st = fs::symlink_status(dest, recheck_err);
+        if (!recheck_err && !fs::is_symlink(recheck_st) && fs::is_directory(recheck_st)) continue;
+      }
+      return Bad("cannot restore interrupted replacement backup");
+    }
+    if (auto ok = Sync(store); !ok) return std::unexpected(ok.error());
+    if (auto ok = Sync(staging); !ok) return std::unexpected(ok.error());
   }
+  return {};
 }
 
 // Abandoned jobs and replaced artifacts moved aside (D-138), unless a
@@ -219,11 +240,12 @@ void SweepOrphanedStagingJobs(const fs::path& store, const fs::path& staging) {
       candidates.push_back(entry->path());
     } else if (auto id = ParseReplaceBackupId(name); id) {
       // Only remove a replacement backup when the published destination
-      // already exists (meaning replacement succeeded and only backup cleanup
-      // was interrupted). Never delete a backup while `store/<id>` is absent.
+      // already exists as a real directory (meaning replacement succeeded and
+      // only backup cleanup was interrupted). Never delete a backup while
+      // `store/<id>` is absent or obstructed by a symlink/non-directory.
       std::error_code dest_err;
-      (void)fs::symlink_status(store / *id, dest_err);
-      if (!dest_err) {
+      const auto dest_st = fs::symlink_status(store / *id, dest_err);
+      if (!dest_err && !fs::is_symlink(dest_st) && fs::is_directory(dest_st)) {
         candidates.push_back(entry->path());
       }
     }
@@ -1905,7 +1927,9 @@ std::expected<StoreLock, Error> StoreLock::Acquire(const fs::path& store) {
   if (auto ok = CreateImportDirectory(staging, false); !ok) return std::unexpected(ok.error());
   auto lock = platform::LockFile::Acquire(staging / "native-import.lock");
   if (!lock) return Bad("another import owns this store or its lock cannot be opened");
-  RecoverInterruptedReplacements(store, staging);
+  if (auto recovered = RecoverInterruptedReplacements(store, staging); !recovered) {
+    return std::unexpected(recovered.error());
+  }
   SweepOrphanedStagingJobs(store, staging);
   return StoreLock(store, std::move(*lock));
 }

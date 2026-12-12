@@ -283,6 +283,13 @@ std::expected<std::filesystem::path, std::string> ResolveCliExecutable();
 // output and returns the 64-hex artifact ID, if present.
 std::optional<std::string> ParsePublishedArtifactId(std::string_view output);
 
+// Reconciles any interrupted fallback replacements (`replace-backup-*`) in
+// `<installed_store>/.staging` by acquiring and releasing `import::StoreLock`
+// without launching any queued jobs. Intended to run before opening configured
+// models at service startup.
+std::expected<void, std::string> ReconcileStoreBeforeStartup(
+    const std::filesystem::path& installed_store);
+
 // Acquires active leases in `leases` for every artifact, composition, drafter,
 // and encoder ID referenced by `models`, as well as every component artifact
 // referenced by configured compositions in `installed_store` (when provided),

@@ -212,7 +212,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     existence/dependency checks (`cpu`: `6/6` + `26/26` + `19/19`; `spark`
     `m5-r15-merge-check`: `56/56`, `llmp-runtime` curl-free, `rc=0`).
 - **Post-closeout external correctness review round 7 (all 3 findings fixed & verified):**
-  - M5-R17 (#1, #2 & #3): Reconciled interrupted backups at `RecoverOnStartup`
+  - `1da1cfce` (M5-R17, #1, #2 & #3): Reconciled interrupted backups at `RecoverOnStartup`
     before exposing the store, serialized `RemoveArtifactQuiesced` under
     `StoreLock` (sweeping orphaned `removed-*` tombstones in `SweepOrphanedStagingJobs`
     and removing the pre-reconcile HTTP 404 shortcut), rolled back both the
@@ -220,6 +220,15 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     cleanup reconciliation before clearing `active_by_key_` / calling
     `ScheduleNextLocked` (`cpu`: `60/60`; `spark` `m5-r17-merge-check`: `60/60`,
     `llmp-runtime` curl-free, `rc=0`).
+- **Post-closeout external correctness review round 8 (all 3 findings fixed & verified):**
+  - M5-R18 (#1, #2 & #3): Reconciled interrupted `replace-backup-*` entries via
+    `management::ReconcileStoreBeforeStartup(roles.installed)` in `RunService`
+    before `server.Start(false)`, propagated restore/stat/symlink errors from
+    `RecoverInterruptedReplacements` out of `StoreLock::Acquire` (refusing
+    `DELETE` when recovery cannot restore pending backups), and committed
+    `RecordRemovalDurable` under `RemovalGuard` + `StoreLock` before moving
+    `target` to `.staging/removed-*` (`cpu`: `64/64`; `spark` `m5-r18-merge-check`:
+    `64/64`, `llmp-runtime` curl-free, `rc=0`).
 
 ---
 

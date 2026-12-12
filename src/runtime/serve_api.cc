@@ -314,6 +314,10 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
           std::format("EXTEND_TIMEOUT_USEC={}", kStartExtension.count()));
     });
     running.store(&server);
+    if (auto reconciled = management::ReconcileStoreBeforeStartup(roles.installed); !reconciled) {
+      Say(log, std::format("warning: store startup reconciliation did not complete ({})",
+                           reconciled.error()));
+    }
     auto started = server.Start(false);
     // A cancellation drains only once nothing submitted before it is still
     // in flight (a read a drive holds does not end when cancelled).

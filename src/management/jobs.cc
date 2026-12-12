@@ -234,12 +234,7 @@ std::expected<void, std::string> LoadRemovalGenerationsFromFile(
 // `StoreLock`. Best-effort when another active import holds `StoreLock` (that
 // importer already reconciled orphaned backups on lock acquisition).
 void ReconcileInterruptedReplacementsIfPresent(const std::filesystem::path& installed_store) {
-  if (installed_store.empty()) return;
-  std::error_code ec;
-  const auto st = std::filesystem::symlink_status(installed_store / ".staging", ec);
-  if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st)) {
-    (void)import::StoreLock::Acquire(installed_store);
-  }
+  (void)ReconcileStoreBeforeStartup(installed_store);
 }
 
 std::filesystem::path StripTrailingEmpty(std::filesystem::path p) {
@@ -904,6 +899,22 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
       SyncDirectory(staging);
     }
   }
+  // 5. Linearization point: record and durably persist the removal generation
+  //    BEFORE moving `target` into `.staging/removed-*`, while still holding
+  //    both StoreLock and the exclusive removal gate so earlier-submitted
+  //    imports cannot undo this DELETE (even across restarts).
+  //    - If persisting fails, `target` is untouched (zero rollback needed and
+  //      zero stranded files in `.staging`).
+  //    - If persisting succeeds and moving `target` fails or crashes before
+  //      rename, `target` stays intact at `store/<id>` and DELETE can be
+  //      retried cleanly.
+  //    - Once `target` is moved to `.staging/removed-*`, the removal is already
+  //      durably committed, so sweeping `removed-*` on crash recovery is always
+  //      safe.
+  if (auto recorded = leases.RecordRemovalDurable(artifact_id); !recorded) {
+    return std::unexpected(std::format("failed to persist removal generation for artifact '{}': {}",
+                                       artifact_id, recorded.error()));
+  }
   const std::filesystem::path tomb =
       staging / ("removed-" + std::string(artifact_id) + "-" + RandomHex12());
   if (auto moved = platform::RenameNoReplace(target, tomb); !moved) {
@@ -911,23 +922,7 @@ std::expected<void, std::string> RemoveArtifactQuiesced(
                                        moved.error().message()));
   }
   SyncDirectory(installed_store);
-  // Linearization point: record and durably persist the removal generation
-  // while still holding both StoreLock and the exclusive removal gate so
-  // earlier-submitted imports cannot undo this DELETE (even across restarts).
-  // If persisting fails, roll back the directory move before releasing locks so
-  // the model stays online and no files are stranded in `.staging`.
-  if (auto recorded = leases.RecordRemovalDurable(artifact_id); !recorded) {
-    std::string rollback_note;
-    if (auto restored = platform::RenameNoReplace(tomb, target); !restored) {
-      rollback_note = std::format(" (rollback rename failed: {})", restored.error().message());
-    } else {
-      SyncDirectory(installed_store);
-      SyncDirectory(staging);
-    }
-    return std::unexpected(std::format(
-        "failed to persist removal generation for artifact '{}': {}{}", artifact_id,
-        recorded.error(), rollback_note));
-  }
+  SyncDirectory(staging);
   std::filesystem::remove_all(tomb, ec);
   if (ec) {
     return std::unexpected(
@@ -2117,6 +2112,27 @@ std::optional<std::string> ParsePublishedArtifactId(std::string_view output) {
     pos = nl + 1;
   }
   return found;
+}
+
+std::expected<void, std::string> ReconcileStoreBeforeStartup(
+    const std::filesystem::path& installed_store) {
+  if (installed_store.empty()) return {};
+  const std::filesystem::path staging = installed_store / ".staging";
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(staging, ec);
+  if (ec == std::errc::no_such_file_or_directory) return {};
+  if (ec) {
+    return std::unexpected(
+        std::format("cannot inspect staging dir '{}': {}", staging.string(), ec.message()));
+  }
+  if (std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) {
+    return std::unexpected(std::format("staging path '{}' is not a directory", staging.string()));
+  }
+  auto lock = import::StoreLock::Acquire(installed_store);
+  if (!lock) {
+    return std::unexpected(lock.error().ToString());
+  }
+  return {};
 }
 
 std::expected<std::vector<ArtifactLeaseTracker::Lease>, std::string>

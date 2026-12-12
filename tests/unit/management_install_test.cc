@@ -3433,4 +3433,204 @@ TEST(JobManagerTest, QueuedSuccessorNeverSeesBusyStoreLockFromPredecessorCleanup
   }
 }
 
+TEST(JobManagerTest, ReconcileStoreBeforeStartupRestoresInterruptedBackupBeforeOpeningModels) {
+  TempDir tmp("startup-reconcile-r18");
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  fs::create_directories(installed_dir);
+
+  // When `.staging` does not exist, startup reconciliation is a clean no-op
+  // and does not create `.staging`.
+  ASSERT_TRUE(llmp::management::ReconcileStoreBeforeStartup(installed_dir).has_value());
+  EXPECT_FALSE(fs::exists(staging));
+
+  // Simulate a configured composition whose only copy is in
+  // `.staging/replace-backup-<comp_id>-interrupted` referencing `dep_id`.
+  const std::string dep_id(64, 'a');
+  const std::string comp_id(64, 'b');
+  WriteFile(installed_dir / dep_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", dep_id));
+  const fs::path backup_dir = staging / ("replace-backup-" + comp_id + "-interrupted");
+  WriteFile(backup_dir / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id,
+                        dep_id));
+
+  ASSERT_FALSE(fs::exists(installed_dir / comp_id));
+  ASSERT_TRUE(fs::is_directory(backup_dir));
+
+  // Reconciling before opening configured models restores `comp_id` in place
+  // without starting any JobManager or queued jobs.
+  auto reconciled = llmp::management::ReconcileStoreBeforeStartup(installed_dir);
+  ASSERT_TRUE(reconciled.has_value()) << reconciled.error();
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_id));
+  EXPECT_FALSE(fs::exists(backup_dir));
+
+  // Configured model lease acquisition now sees the restored composition and
+  // its referenced component.
+  llmp::config::ModelEntry model;
+  model.name = "restored-comp";
+  model.composition = comp_id;
+  std::vector<llmp::config::ModelEntry> models = {model};
+  llmp::management::ArtifactLeaseTracker leases;
+  auto acquired =
+      llmp::management::AcquireConfiguredArtifactLeases(models, leases, installed_dir);
+  ASSERT_TRUE(acquired.has_value()) << acquired.error();
+  EXPECT_EQ(leases.ActiveLeases(comp_id), 1U);
+  EXPECT_EQ(leases.ActiveLeases(dep_id), 1U);
+}
+
+TEST(QuiescenceRemovalTest, FailedBackupRecoveryBlocksStoreLockAndComponentDelete) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "chmod 0555 does not block rename when running as root";
+  }
+  TempDir tmp("backup-recovery-error-r18");
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  fs::create_directories(staging);
+
+  const std::string dep_id(64, 'c');
+  const std::string comp_id(64, 'd');
+  WriteFile(installed_dir / dep_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", dep_id));
+  const fs::path backup_dir = staging / ("replace-backup-" + comp_id + "-interrupted");
+  WriteFile(backup_dir / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"artifact\":\"{}\"}}]}}\n", comp_id,
+                        dep_id));
+
+  struct ChmodGuard {
+    fs::path path;
+    ~ChmodGuard() { ::chmod(path.c_str(), 0755); }
+  } guard{installed_dir};
+
+  // Make `installed_dir` read-only while keeping `.staging` writable so
+  // `LockFile::Acquire` succeeds but `RecoverInterruptedReplacements`'s
+  // `RenameNoReplace(backup, installed_dir / comp_id)` fails with EACCES.
+  ASSERT_EQ(::chmod(installed_dir.c_str(), 0555), 0);
+
+  auto lock_fail = llmp::import::StoreLock::Acquire(installed_dir);
+  EXPECT_FALSE(lock_fail.has_value());
+
+  llmp::management::ArtifactLeaseTracker leases;
+  auto rm_fail = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_id, leases,
+                                                          std::chrono::milliseconds(50));
+  ASSERT_FALSE(rm_fail.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+  EXPECT_TRUE(fs::is_directory(backup_dir));
+
+  // Restore write permission and verify StoreLock restores the composition
+  // and keeps the referenced component protected from DELETE.
+  ASSERT_EQ(::chmod(installed_dir.c_str(), 0755), 0);
+  {
+    auto lock_ok = llmp::import::StoreLock::Acquire(installed_dir);
+    ASSERT_TRUE(lock_ok.has_value()) << lock_ok.error().ToString();
+  }
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_id));
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+  EXPECT_FALSE(fs::exists(backup_dir));
+
+  auto rm_blocked = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_id, leases,
+                                                             std::chrono::milliseconds(50));
+  ASSERT_FALSE(rm_blocked.has_value());
+  EXPECT_NE(rm_blocked.error().find(comp_id), std::string::npos) << rm_blocked.error();
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+}
+
+TEST(QuiescenceRemovalTest, UncommittedRemovalFailureNeverMovesTargetOrLeavesTombstone) {
+  TempDir tmp("uncommitted-remove-r18");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(staging);
+
+  const std::string art_id(64, 'e');
+  const std::string manifest_body =
+      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
+
+  llmp::management::ArtifactLeaseTracker leases;
+  const fs::path gen_file = jobs_dir / "removal_generations.json";
+  ASSERT_TRUE(leases.AttachRemovalGenerationFile(gen_file).has_value());
+
+  // Obstruct `removal_generations.json` so RecordRemovalDurable fails.
+  fs::create_directories(gen_file);
+
+  // Even if `installed_dir` is read-only (making any rollback rename
+  // impossible), RecordRemovalDurable runs before moving `target`, so the
+  // artifact stays untouched at `store/<id>` with zero tombstones in staging.
+  struct ChmodGuard {
+    fs::path path;
+    ~ChmodGuard() { ::chmod(path.c_str(), 0755); }
+  } guard{installed_dir};
+  if (::geteuid() != 0) {
+    ASSERT_EQ(::chmod(installed_dir.c_str(), 0555), 0);
+  }
+
+  auto failed_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_FALSE(failed_rm.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+  EXPECT_EQ(ReadFile(installed_dir / art_id / "manifest.json"), manifest_body);
+  EXPECT_EQ(leases.RemovalGeneration(art_id), 0U);
+  for (const auto& entry : fs::directory_iterator(staging)) {
+    const std::string name = entry.path().filename().string();
+    EXPECT_FALSE(name.starts_with("removed-")) << "unexpected tombstone: " << name;
+  }
+
+  // Restore permissions and remove the obstruction: DELETE succeeds cleanly.
+  ASSERT_EQ(::chmod(installed_dir.c_str(), 0755), 0);
+  fs::remove_all(gen_file);
+  auto ok_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                        std::chrono::milliseconds(50));
+  ASSERT_TRUE(ok_rm.has_value()) << ok_rm.error();
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+  const std::uint64_t gen1 = leases.RemovalGeneration(art_id);
+  EXPECT_GT(gen1, 0U);
+
+  // Reinstall the same ID with a leftover committed `removed-*` tombstone in
+  // `.staging`, then DELETE again: succeeds cleanly and sweeps the tombstone.
+  WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
+  const fs::path stale_tomb = staging / ("removed-" + art_id + "-stale1234567");
+  WriteFile(stale_tomb / "manifest.json", manifest_body);
+  ASSERT_TRUE(fs::is_directory(stale_tomb));
+
+  auto ok_rm2 = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                         std::chrono::milliseconds(50));
+  ASSERT_TRUE(ok_rm2.has_value()) << ok_rm2.error();
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+  EXPECT_FALSE(fs::exists(stale_tomb));
+  EXPECT_GT(leases.RemovalGeneration(art_id), gen1);
+}
+
+TEST(QuiescenceRemovalTest, BrokenSymlinkAtDestinationBlocksRecoveryAndPreservesBackup) {
+  TempDir tmp("broken-symlink-recovery-r18");
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  fs::create_directories(staging);
+
+  const std::string art_id(64, 'f');
+  const fs::path backup_dir = staging / ("replace-backup-" + art_id + "-interrupted");
+  WriteFile(backup_dir / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id));
+
+  // Obstruct `store/<art_id>` with a broken symlink: `StoreLock::Acquire` must
+  // fail rather than treating the symlink as a valid published directory and
+  // sweeping the backup.
+  fs::create_symlink(tmp.path / "nonexistent-target", installed_dir / art_id);
+
+  auto lock_fail = llmp::import::StoreLock::Acquire(installed_dir);
+  EXPECT_FALSE(lock_fail.has_value());
+  EXPECT_TRUE(fs::is_directory(backup_dir));
+
+  // Removing the obstruction allows `StoreLock::Acquire` to restore the backup.
+  fs::remove(installed_dir / art_id);
+  {
+    auto lock_ok = llmp::import::StoreLock::Acquire(installed_dir);
+    ASSERT_TRUE(lock_ok.has_value()) << lock_ok.error().ToString();
+  }
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+  EXPECT_FALSE(fs::exists(backup_dir));
+}
+
 }  // namespace
