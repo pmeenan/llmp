@@ -879,20 +879,27 @@ class LongResponsesBackend final : public api::Backend {
   explicit LongResponsesBackend(std::shared_ptr<RequestMemory> memory)
       : memory_(std::move(memory)) {}
 
-  void Configure(std::size_t chunks, std::size_t chunk_bytes) {
+  void Configure(std::size_t chunks, std::size_t chunk_bytes, bool reasoning = false,
+                 std::optional<chat::ToolUsePart> trailing_tool = std::nullopt) {
     chunks_ = chunks;
     chunk_bytes_ = chunk_bytes;
+    reasoning_ = reasoning;
+    trailing_tool_ = std::move(trailing_tool);
     chunks_sent_ = 0;
+    tool_returned_ = false;
     peak_used_ = 0;
   }
 
   std::size_t chunks_sent() const { return chunks_sent_; }
+  bool tool_returned() const { return tool_returned_; }
   std::uint64_t peak_used() const { return peak_used_; }
 
   std::vector<api::ModelInfo> Models() const override {
     api::ModelInfo m;
     m.name = "alpha";
     m.chat = true;
+    m.tools = true;
+    m.thinking = true;
     m.context = 65536;
     return {m};
   }
@@ -905,12 +912,22 @@ class LongResponsesBackend final : public api::Backend {
     }
     const std::string piece(chunk_bytes_, 'a');
     for (std::size_t i = 0; i < chunks_; ++i) {
-      if (!exchange.Content(piece)) {
+      const bool ok = reasoning_ ? exchange.Reasoning(piece) : exchange.Content(piece);
+      if (!ok) {
         peak_used_ = std::max(peak_used_, memory_->used());
-        return api::Completion{.completion_tokens = static_cast<std::uint32_t>(i), .stopped = false};
+        return api::Completion{.completion_tokens = static_cast<std::uint32_t>(i),
+                               .stopped = false};
       }
       ++chunks_sent_;
       peak_used_ = std::max(peak_used_, memory_->used());
+    }
+    if (trailing_tool_) {
+      tool_returned_ = exchange.ToolCall(*trailing_tool_);
+      peak_used_ = std::max(peak_used_, memory_->used());
+      if (!tool_returned_) {
+        return api::Completion{.completion_tokens = static_cast<std::uint32_t>(chunks_),
+                               .stopped = false};
+      }
     }
     return api::Completion{.completion_tokens = static_cast<std::uint32_t>(chunks_),
                            .stopped = true};
@@ -920,7 +937,10 @@ class LongResponsesBackend final : public api::Backend {
   std::shared_ptr<RequestMemory> memory_;
   std::size_t chunks_ = 0;
   std::size_t chunk_bytes_ = 0;
+  bool reasoning_ = false;
+  std::optional<chat::ToolUsePart> trailing_tool_;
   std::size_t chunks_sent_ = 0;
+  bool tool_returned_ = false;
   std::uint64_t peak_used_ = 0;
 };
 
@@ -983,6 +1003,44 @@ TEST(ResponsesServer, StreamingEnforcesRequestMemoryGrantWithFastReader) {
   EXPECT_THAT(small_resp, HasSubstr("HTTP/1.1 200 OK"));
   EXPECT_THAT(small_resp, HasSubstr("event: response.completed"));
   EXPECT_THAT(small_resp, Not(HasSubstr("event: response.failed")));
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  // 4. Text-to-tool peak enforcement: 16 KiB of text followed by a tool call must fail
+  //    cleanly with response.failed before emitting the tool call or exceeding 48 KiB.
+  const chat::ToolUsePart tiny_tool{.id = "t1", .name = "f", .input_json = "{}"};
+  backend.Configure(/*chunks=*/64, /*chunk_bytes=*/256, /*reasoning=*/false, tiny_tool);
+  const std::string text_to_tool_resp = post_stream();
+  EXPECT_THAT(text_to_tool_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(text_to_tool_resp, HasSubstr("event: response.output_text.delta"));
+  EXPECT_THAT(text_to_tool_resp, HasSubstr("event: response.failed"));
+  EXPECT_THAT(text_to_tool_resp, Not(HasSubstr("event: response.completed")));
+  EXPECT_THAT(text_to_tool_resp, Not(HasSubstr("function_call")));
+  EXPECT_EQ(backend.chunks_sent(), 64U);
+  EXPECT_FALSE(backend.tool_returned());
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  // 5. Reasoning-to-tool peak enforcement: 16 KiB of reasoning followed by a tool call
+  //    must also fail cleanly with response.failed before emitting the tool call.
+  backend.Configure(/*chunks=*/64, /*chunk_bytes=*/256, /*reasoning=*/true, tiny_tool);
+  const std::string reasoning_to_tool_resp = post_stream();
+  EXPECT_THAT(reasoning_to_tool_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(reasoning_to_tool_resp, HasSubstr("event: response.reasoning_summary_text.delta"));
+  EXPECT_THAT(reasoning_to_tool_resp, HasSubstr("event: response.failed"));
+  EXPECT_THAT(reasoning_to_tool_resp, Not(HasSubstr("event: response.completed")));
+  EXPECT_THAT(reasoning_to_tool_resp, Not(HasSubstr("function_call")));
+  EXPECT_EQ(backend.chunks_sent(), 64U);
+  EXPECT_FALSE(backend.tool_returned());
+  EXPECT_LE(backend.peak_used(), kGrant);
+
+  // 6. Small text-to-tool fits comfortably within the 48 KiB grant and completes normally.
+  backend.Configure(/*chunks=*/4, /*chunk_bytes=*/256, /*reasoning=*/false, tiny_tool);
+  const std::string small_tool_resp = post_stream();
+  EXPECT_THAT(small_tool_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(small_tool_resp, HasSubstr("event: response.output_text.done"));
+  EXPECT_THAT(small_tool_resp, HasSubstr("event: response.function_call_arguments.done"));
+  EXPECT_THAT(small_tool_resp, HasSubstr("event: response.completed"));
+  EXPECT_THAT(small_tool_resp, Not(HasSubstr("event: response.failed")));
+  EXPECT_TRUE(backend.tool_returned());
   EXPECT_LE(backend.peak_used(), kGrant);
 
   const std::uint64_t one = 1;

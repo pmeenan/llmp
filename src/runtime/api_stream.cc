@@ -134,19 +134,19 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
   if (payload > (maximum - framing) / 24 || identity > (maximum - framing - (payload * 24)) / 48)
     return false;
   const std::uint64_t wire = framing + (payload * 24) + (identity * 48);
-  MemoryCharge scratch;
-  const auto refuse = [&]() {
-    const auto error = MemoryRefusal(*server_.memory_, wire, "the tool-call response");
-    const std::scoped_lock lock(server_.mutex_);
-    channel_.encoding_error = error;
-    channel_.PutError(error);
-    Dirty();
-    server_.WakeIo();
-    return false;
-  };
-  if (!scratch.Add(*server_.memory_, wire, true)) return refuse();
   const std::string id = std::format("call_{}_{}", channel_.id, tool_count_);
   if (!pending_.request.stream) {
+    MemoryCharge scratch;
+    const auto refuse = [&]() {
+      const auto error = MemoryRefusal(*server_.memory_, wire, "the tool-call response");
+      const std::scoped_lock lock(server_.mutex_);
+      channel_.encoding_error = error;
+      channel_.PutError(error);
+      Dirty();
+      server_.WakeIo();
+      return false;
+    };
+    if (!scratch.Add(*server_.memory_, wire, true)) return refuse();
     const auto capacity = tool_calls_.size() == tool_calls_.capacity()
                               ? std::max<std::size_t>(1, tool_calls_.capacity() * 2)
                               : tool_calls_.capacity();
@@ -160,56 +160,121 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
     reply_.ToolCall(call.name, call.input_json);  // in the reply the client is handed
     ++tool_count_;
   } else {
-    const std::scoped_lock lock(server_.mutex_);
-    if (channel_.gone || channel_.stalled || channel_.ended) return false;
-    // Kept until the I/O thread consumes the channel. The extra capacity covers
-    // simultaneous old/new string allocations; no allocation is justified by
-    // an uncharged post-hoc size observation.
-    if (channel_.out.size() > maximum - wire) {
-      channel_.encoding_error = MemoryRefusal(*server_.memory_, wire, "the tool-call stream");
-      channel_.PutError(*channel_.encoding_error);
-      Dirty();
-      return false;
-    }
-    const auto needed = channel_.out.size() + wire;
-    if (needed > channel_.out.capacity()) {
-      const auto capacity = std::max(
-          needed, channel_.out.capacity() > maximum / 2 ? maximum : channel_.out.capacity() * 2);
-      MemoryCharge replacement;
-      if (!replacement.Add(*server_.memory_, capacity, true)) {
-        channel_.encoding_error = MemoryRefusal(*server_.memory_, capacity, "the tool-call stream");
+    const auto sat_add = [&](std::uint64_t a, std::uint64_t b) {
+      std::uint64_t s = 0;
+      return __builtin_add_overflow(a, b, &s) ? maximum : s;
+    };
+    const auto reconcile_unread = [&]() {
+      if (const std::uint64_t held = channel_.out.capacity(); held > channel_.unread.bytes()) {
+        const std::uint64_t more = held - channel_.unread.bytes();
+        if (!channel_.unread.Add(*server_.memory_, more, true)) {
+          channel_.unread.Force(*server_.memory_, more);
+        }
+      }
+    };
+    bool failed = false;
+    {
+      std::unique_lock<std::mutex> lock(server_.mutex_);
+      if (channel_.gone || channel_.stalled || channel_.ended) return false;
+      channel_.PutStart();
+      if (channel_.ended) return false;
+      MemoryCharge tool_scratch;
+      bool funded = false;
+      bool overflow = false;
+      std::uint64_t needed_out = 0;
+      std::uint64_t want = 0;
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto est = channel_.encoder.EstimateToolStartMemory(id, call.name);
+        const std::uint64_t out_bytes = sat_add(wire, est.output_bytes);
+        overflow = (wire > maximum - est.output_bytes) || (channel_.out.size() > maximum - out_bytes);
+        needed_out = overflow ? maximum : channel_.out.size() + out_bytes;
+        const std::uint64_t out_more =
+            needed_out > channel_.unread.bytes() ? needed_out - channel_.unread.bytes() : 0;
+        const std::uint64_t old_cap =
+            needed_out > channel_.out.capacity() ? channel_.out.capacity() : 0;
+        const std::uint64_t tool_retained =
+            pending_.route == Route::kResponses ? sat_add(payload * 6, sat_add(identity, 256)) : 0;
+        const std::uint64_t retained_delta = sat_add(est.retained_delta, tool_retained);
+        const std::uint64_t est_retained =
+            sat_add(channel_.encoder.RetainedBytes(), retained_delta);
+        const std::uint64_t retained_more = est_retained > channel_.encoder_charge.bytes()
+                                                ? est_retained - channel_.encoder_charge.bytes()
+                                                : 0;
+        const std::uint64_t scratch_a = sat_add(wire, est.scratch_bytes);
+        const std::uint64_t scratch_b = sat_add(retained_more, old_cap);
+        overflow = overflow || (wire > maximum - est.scratch_bytes) ||
+                   (retained_more > maximum - old_cap) || (scratch_a > maximum - scratch_b);
+        const std::uint64_t scratch_need = overflow ? maximum : scratch_a + scratch_b;
+        overflow = overflow || (out_more > maximum - scratch_need);
+        want = overflow ? maximum : out_more + scratch_need;
+        tool_scratch.Reset();
+        funded = !overflow &&
+                 (scratch_need == 0 || tool_scratch.Add(*server_.memory_, scratch_need, true)) &&
+                 (out_more == 0 || channel_.unread.Add(*server_.memory_, out_more, true));
+        if (funded || overflow || attempt != 0 || cooperative_ || !server_.memory_->grows()) {
+          break;
+        }
+        tool_scratch.Reset();
+        lock.unlock();
+        server_.memory_->Settle();
+        lock.lock();
+        if (channel_.gone || channel_.stalled || channel_.ended) return false;
+      }
+      if (!funded) {
+        tool_scratch.Reset();
+        channel_.encoding_error = MemoryRefusal(*server_.memory_, want, "the tool-call stream");
         channel_.PutError(*channel_.encoding_error);
+        reconcile_unread();
         Dirty();
-        return false;
+        failed = true;
+      } else {
+        if (needed_out > channel_.out.capacity()) {
+          channel_.out.reserve(needed_out);
+        }
+        channel_.Encoded(
+            channel_.encoder.ToolStart(channel_.identity(), id, call.name, channel_.sink()));
+        if (!channel_.ended) {
+          channel_.Encoded(
+              channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
+        }
+        if (!channel_.ended) {
+          channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
+        }
+        tool_scratch.Reset();
+        if (channel_.encoding_error) {
+          channel_.encoder_charge.Reset();
+          failed = true;
+        } else {
+          const std::uint64_t actual_retained = channel_.encoder.RetainedBytes();
+          if (actual_retained > channel_.encoder_charge.bytes()) {
+            const std::uint64_t more = actual_retained - channel_.encoder_charge.bytes();
+            if (!channel_.encoder_charge.Add(*server_.memory_, more, true)) {
+              channel_.encoder_charge.Force(*server_.memory_, more);
+            }
+          } else if (actual_retained < channel_.encoder_charge.bytes()) {
+            channel_.encoder_charge.Reset();
+            if (actual_retained > 0 &&
+                !channel_.encoder_charge.Add(*server_.memory_, actual_retained, true)) {
+              channel_.encoder_charge.Force(*server_.memory_, actual_retained);
+            }
+          }
+          // In the reply's digest only once encoded (a call that failed to encode
+          // never reached the client).
+          reply_.ToolCall(call.name, call.input_json);
+        }
+        reconcile_unread();
+        ++tool_count_;
+        if (channel_.out.size() > server_.options_.intake.stream_buffer && !channel_.paused) {
+          channel_.paused = true;
+          channel_.paused_at = Clock::now();
+          ++pauses_;
+        }
+        Dirty();
       }
-      channel_.out.reserve(capacity);
-      channel_.unread = std::move(replacement);
     }
-    channel_.PutStart();
-    channel_.Encoded(
-        channel_.encoder.ToolStart(channel_.identity(), id, call.name, channel_.sink()));
-    channel_.Encoded(
-        channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
-    channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
-    if (channel_.encoding_error) {
-      channel_.encoder_charge.Reset();
-    } else if (const std::uint64_t retained = channel_.encoder.RetainedBytes();
-               retained > channel_.encoder_charge.bytes()) {
-      const std::uint64_t more = retained - channel_.encoder_charge.bytes();
-      if (!channel_.encoder_charge.Add(*server_.memory_, more, true)) {
-        channel_.encoder_charge.Force(*server_.memory_, more);
-      }
-    }
-    // In the reply's digest only once encoded (a call that failed to encode
-    // never reached the client).
-    if (!channel_.encoding_error) reply_.ToolCall(call.name, call.input_json);
-    ++tool_count_;
-    if (channel_.out.size() > server_.options_.intake.stream_buffer && !channel_.paused) {
-      channel_.paused = true;
-      channel_.paused_at = Clock::now();
-      ++pauses_;
-    }
-    Dirty();
+    server_.WakeIo();
+    if (failed) return false;
+    return Backpressure() && Check(std::nullopt, 0);
   }
   server_.WakeIo();
   return Backpressure() && Check(std::nullopt, 0);

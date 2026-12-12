@@ -89,6 +89,9 @@ class StreamEncoder {
   // Upper bound on additional memory required for the next Text() call,
   // including any implicit CloseBlock() on a block-type switch.
   MemoryEstimate EstimateTextMemory(StreamText kind, std::string_view text) const;
+  // Upper bound on additional memory required for the next ToolStart() call,
+  // including any implicit CloseBlock() on a preceding text or reasoning block.
+  MemoryEstimate EstimateToolStartMemory(std::string_view id, std::string_view name) const;
   // Upper bound on memory required for End() (closing any open block plus
   // serializing the final summary event such as Responses response.completed).
   MemoryEstimate EstimateEndMemory(const StreamIdentity& identity, const Usage& usage) const;

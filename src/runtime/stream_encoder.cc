@@ -29,7 +29,8 @@ std::uint64_t SatMul(std::uint64_t a, std::uint64_t b) {
 }
 std::uint64_t QuotedBytes(std::string_view text) {
   std::uint64_t n = 2;
-  for (const unsigned char c : text) {
+  for (const char ch : text) {
+    const auto c = static_cast<unsigned char>(ch);
     if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
       n = SatAdd(n, 2);
     } else if (c < 0x20U) {
@@ -497,7 +498,10 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
     }();
     if (width == 0 || suffix.size() >= width ||
         !std::ranges::all_of(suffix.substr(1),
-                             [](unsigned char c) { return c >= 0x80 && c <= 0xbf; }) ||
+                             [](char ch) {
+                               const auto c = static_cast<unsigned char>(ch);
+                               return c >= 0x80 && c <= 0xbf;
+                             }) ||
         (suffix.size() >= 2 && ((lead == 0xe0 && static_cast<unsigned char>(suffix[1]) < 0xa0) ||
                                 (lead == 0xed && static_cast<unsigned char>(suffix[1]) >= 0xa0) ||
                                 (lead == 0xf0 && static_cast<unsigned char>(suffix[1]) < 0x90) ||
@@ -802,6 +806,53 @@ StreamEncoder::MemoryEstimate StreamEncoder::EstimateTextMemory(StreamText kind,
       est.retained_delta = new_cap - cur_cap;
     }
   }
+  return est;
+}
+
+StreamEncoder::MemoryEstimate StreamEncoder::EstimateToolStartMemory(std::string_view id,
+                                                                     std::string_view name) const {
+  MemoryEstimate est;
+  const std::uint64_t q_call_id = QuotedBytes(id);
+  const std::uint64_t q_name = QuotedBytes(name);
+  if (route_ == StreamRoute::kResponses) {
+    if ((block_ == Block::kText || block_ == Block::kThinking) && extra_) {
+      const std::uint64_t q_text = QuotedBytes(extra_->active_text);
+      const std::uint64_t q_id = QuotedBytes(extra_->active_item_id);
+      const std::uint64_t per_event = SatAdd(SatAdd(q_text, q_id), 280);
+      const std::uint64_t vec_growth =
+          extra_->completed_outputs.size() == extra_->completed_outputs.capacity()
+              ? SatMul(std::max<std::size_t>(1, extra_->completed_outputs.capacity()),
+                       sizeof(std::string))
+              : 0;
+      est.output_bytes = SatAdd(SatMul(3, per_event), 128);
+      est.retained_delta = SatAdd(SatAdd(per_event, vec_growth), 128);
+      est.scratch_bytes = SatAdd(SatMul(2, per_event), 256);
+    } else if (!extra_) {
+      est.retained_delta = sizeof(Extra);
+    }
+    const std::uint64_t resp_id_len = extra_ ? extra_->response_id.size() : 64;
+    const std::uint64_t q_item_id = SatAdd(SatMul(resp_id_len, 6), 32);
+    const std::uint64_t added_event = SatAdd(SatAdd(q_item_id, SatAdd(q_call_id, q_name)), 320);
+    est.output_bytes = SatAdd(est.output_bytes, added_event);
+    est.retained_delta =
+        SatAdd(est.retained_delta, SatAdd(SatAdd(id.size(), name.size()), SatAdd(resp_id_len, 64)));
+    est.scratch_bytes = SatAdd(est.scratch_bytes, SatAdd(added_event, 128));
+    return est;
+  }
+  if (route_ == StreamRoute::kMessages) {
+    const std::uint64_t base =
+        SatAdd(SatAdd(q_call_id, q_name), block_ == Block::kThinking ? 384 : 256);
+    est.output_bytes = base;
+    est.scratch_bytes = base;
+    return est;
+  }
+  if (route_ == StreamRoute::kGemini) {
+    est.retained_delta = SatAdd(extra_ ? 0 : sizeof(Extra), name.size());
+    return est;
+  }
+  const std::uint64_t base = SatAdd(SatAdd(q_call_id, q_name), 256);
+  est.output_bytes = base;
+  est.scratch_bytes = base;
   return est;
 }
 
