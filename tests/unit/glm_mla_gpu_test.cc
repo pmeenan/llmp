@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -33,6 +34,7 @@
 
 #include "base/bytes.h"
 #include "components/graph_io.h"
+#include "components/step.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "ggml.h"
@@ -78,6 +80,8 @@ class Gpu {
   providers::DeviceExecution& execution() { return *execution_; }
   kg::LaunchContext& launch() { return *launch_; }
   const ex::Registry& registry() const { return *registry_; }
+  std::uint32_t arch() const { return arch_; }
+  const std::string& device_class() const { return device_class_; }
   void Finish() {
     const auto fence = execution_->Record(stream_).value();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -106,6 +110,10 @@ class Gpu {
                                                   cublas_.get())
                             .value());
     registry_ = std::make_unique<ex::Registry>(ex::Registry::Create(kg::Implementations()).value());
+    cudaDeviceProp prop{};
+    EXPECT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+    arch_ = static_cast<std::uint32_t>((prop.major * 10) + prop.minor);
+    device_class_ = "sm_" + std::to_string(arch_);
   }
   std::unique_ptr<providers::DeviceExecution> execution_;
   providers::StreamId stream_{};
@@ -114,6 +122,8 @@ class Gpu {
   std::unique_ptr<kg::CublasHandle> cublas_;
   std::unique_ptr<kg::LaunchContext> launch_;
   std::unique_ptr<ex::Registry> registry_;
+  std::uint32_t arch_ = 0;
+  std::string device_class_;
 };
 
 struct Device {
@@ -149,8 +159,10 @@ struct Ran {
   std::set<std::string> implementations;
   std::vector<float> values;
 };
-std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings& bind,
-                                         pl::Policy policy = {}) {
+std::expected<Ran, std::string> RunOnGpu(
+    const ir::Graph& graph, const Bindings& bind, pl::Policy policy = {},
+    const pl::StepShape* shape = nullptr,
+    std::span<const components::StepInput> step_inputs = {}) {
   auto& gpu = Gpu::Instance();
   Device mem;
   // The staged bytes: the reference executor encodes each input as a
@@ -161,12 +173,21 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
     if (!exec->BindValues(id, values)) return std::unexpected("bind values");
   for (const auto& [id, ints] : bind.ints)
     if (!exec->BindInts(id, ints)) return std::unexpected("bind ints");
-  const std::vector<ir::TensorId> staged(graph.inputs().begin(), graph.inputs().end());
+  std::vector<ir::TensorId> staged;
+  if (!step_inputs.empty()) {
+    for (const components::StepInput& si : step_inputs) {
+      if (si.kind != components::InputKind::kCellPositions) staged.push_back(si.tensor);
+    }
+  } else {
+    staged.assign(graph.inputs().begin(), graph.inputs().end());
+  }
   auto plan =
-      pl::Plan(graph.Clone(), gpu.registry(), {.device_class = "sm_121", .arch = 121}, policy,
+      pl::Plan(graph.Clone(), gpu.registry(),
+               {.device_class = gpu.device_class(), .arch = gpu.arch()}, policy,
                {.staged = staged,
                 .written = kg::WrittenBytes,
                 .within = kg::WithinRoot,
+                .shape = shape,
                 .activation_alignment = 256,
                 .alignment_staged = staged});
   if (!plan) return std::unexpected("plan: " + plan.error().detail);
@@ -206,10 +227,14 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
   if (!cloned_step) return std::unexpected("clone: " + cloned_step.error().detail);
   components::StepGraph step_graph{std::move(*cloned_step), {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
                                    {}};
-  for (const ir::TensorId in_id : graph.inputs()) {
-    components::StepInput si{};
-    si.tensor = in_id;
-    step_graph.inputs.push_back(si);
+  if (!step_inputs.empty()) {
+    step_graph.inputs.assign(step_inputs.begin(), step_inputs.end());
+  } else {
+    for (const ir::TensorId in_id : graph.inputs()) {
+      components::StepInput si{};
+      si.tensor = in_id;
+      step_graph.inputs.push_back(si);
+    }
   }
   for (std::uint32_t i = 0; i < graph.tensor_count(); ++i) {
     const ir::TensorId st{i};
@@ -220,7 +245,7 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
     ss.ref = *sref;
     step_graph.state.push_back(ss);
   }
-  planner::StepShape step_shape{};
+  const planner::StepShape step_shape = shape != nullptr ? *shape : planner::StepShape{};
   const auto do_lower = [&]() {
     if (!state_addrs.empty()) {
       return kg::LowerStep({*plan, step_graph, step_shape, addresses, 16}, gpu.registry(), choices);
@@ -744,6 +769,178 @@ TEST(GlmMlaAttentionGpuTest, MlaKvPrepMatchesDecomposedReferenceOnGpu) {
     EXPECT_LE(Nmse(planned->values, want), 1e-5);
     std::printf("MlaKvPrep lora=%u rope=%u owners=%u: worst %.2e nmse %.2e\n", c.kv_lora, c.rope_dim,
                 c.owners, WorstGap(planned->values, want), Nmse(planned->values, want));
+  }
+}
+
+// Multi-owner absorbed MLA decode (`llmp.flash_attn.owner_roots.mla_decode`):
+// verifies that planner::Plan automatically rewrites per-owner absorbed MLA
+// decode (Op::kAttention + Op::kConcat) into FusedKind::kOwnerAttention and
+// that the single-launch multi-owner split-KV + combine kernels are 100%
+// bit-exact to calling single-owner `ggml.flash_attn_ext.mma_mla` per owner
+// across both D=320/256 (Mistral-4) and D=576/512 (GLM-4.7 / DeepSeek), with
+// heterogeneous per-owner KV lengths and split counts.
+TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeBitExactToSingleOwner) {
+  std::mt19937 random(42042);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+
+  struct Case {
+    std::uint64_t kd;
+    std::uint64_t vd;
+    std::uint64_t heads;
+    std::vector<std::uint64_t> kv_cells;
+    bool bit_exact_vs_single;  // single-owner mma_mla requires kv_cells % 256 == 0
+  };
+  const std::vector<Case> cases = {
+      // Mistral-Small-4 (D=320/256, H=32): 2, 3, and 4 owners, heterogeneous n_kv
+      {320, 256, 32, {256, 512}, true},
+      {320, 256, 32, {512, 256, 768}, true},
+      {320, 256, 32, {256, 512, 768, 1024}, true},
+      // GLM-4.7-Flash (D=576/512, H=20): 2 and 4 owners, heterogeneous n_kv
+      {576, 512, 20, {256, 512}, true},
+      {576, 512, 20, {256, 768, 512, 1024}, true},
+      // DeepSeek (D=576/512, H=64, kGroups=4): 2 and 4 owners, heterogeneous n_kv
+      {576, 512, 64, {256, 512}, true},
+      {576, 512, 64, {512, 256, 768, 256}, true},
+  };
+
+  for (const Case& c : cases) {
+    const std::uint64_t owners = c.kv_cells.size();
+    const float scale = 1.0F / std::sqrt(static_cast<float>(c.kd));
+    ir::Builder b;
+    std::vector<components::SegmentRows> segs;
+    std::vector<std::int64_t> query_positions;
+    std::uint64_t max_cap = 0;
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const std::uint64_t cells = c.kv_cells[o];
+      max_cap = std::max(max_cap, cells);
+      const std::uint32_t past = static_cast<std::uint32_t>(cells > 8 ? cells - 5 - (o % 3) : cells - 1);
+      segs.push_back({.first_row = static_cast<std::uint32_t>(o),
+                      .rows = 1,
+                      .past = past,
+                      .read_cells = static_cast<std::uint32_t>(cells),
+                      .outputs = 1});
+      query_positions.push_back(static_cast<std::int64_t>(past));
+    }
+    components::StepContext step_ctx(b, segs, /*greedy=*/true);
+    const ir::TensorId q_all =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.kd, c.heads, owners, 1})), "q");
+    const ir::TensorDesc qd = b.tensor(q_all);
+
+    // Build all masks before the attention layer, matching BuildStep's order.
+    std::vector<ir::TensorId> mask_ids(owners);
+    std::vector<ir::TensorId> cache_ids(owners);
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      b.SetOwner(static_cast<std::uint8_t>(o));
+      const std::uint64_t cells = c.kv_cells[o];
+      const ir::TensorId seg_pos = step_ctx.SegmentPositions(o);
+      const ir::TensorId held = step_ctx.HeldPositions(o, {.capacity = cells});
+      mask_ids[o] = b.MaskBuild(seg_pos, held, 32, {}, format::Encoding::kF16);
+      cache_ids[o] = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.kd, 1, cells, 1})),
+                             {.segment = static_cast<std::uint8_t>(o)},
+                             "kv_" + std::to_string(o));
+      b.SetJoined();
+    }
+
+    // Emit per-owner absorbed MLA attention + Reshape + Concat, matching mla.cc.
+    ir::TensorId joined{};
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      b.SetOwner(static_cast<std::uint8_t>(o));
+      const std::uint64_t cells = c.kv_cells[o];
+      const ir::TensorId q_seg = b.Permute(
+          b.View(q_all, ir::ShapeOf({c.kd, c.heads, 1, 1}),
+                 {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2]}, o * qd.nb[2]),
+          {0, 2, 1, 3});
+      const std::uint64_t cell_bytes = c.kd * 2;
+      const ir::TensorId k_seg = b.Permute(
+          b.View(cache_ids[o], ir::ShapeOf({c.kd, 1, cells, 1}),
+                 {2, c.kd * 2, cell_bytes, cell_bytes * cells}, 0),
+          {0, 2, 1, 3});
+      const ir::TensorId v_seg = b.Permute(
+          b.View(cache_ids[o], ir::ShapeOf({c.vd, 1, cells, 1}),
+                 {2, c.vd * 2, cell_bytes, cell_bytes * cells}, 0),
+          {0, 2, 1, 3});
+      const ir::TensorId att = b.Attention(q_seg, k_seg, v_seg, mask_ids[o], {},
+                                           {.scale = scale, .accumulate = ir::Accumulate::kF32});
+      const ir::TensorId rows = b.Reshape(att, ir::ShapeOf({c.vd * c.heads, 1}));
+      b.SetJoined();
+      joined = joined.valid() ? b.Concat(joined, rows, 1) : rows;
+    }
+    b.Output(joined);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    std::vector<components::StepInput> step_inputs = step_ctx.TakeInputs();
+    step_inputs.push_back({.tensor = q_all});
+
+    Bindings bind;
+    bind.values.emplace_back(q_all, values(c.kd * c.heads * owners, 0.35F));
+    for (const components::StepInput& si : step_inputs) {
+      if (si.kind == components::InputKind::kPositions) {
+        bind.ints.emplace_back(si.tensor, query_positions);
+      } else if (si.kind == components::InputKind::kCellPositions) {
+        const std::uint64_t cells = c.kv_cells[si.segment];
+        std::vector<std::int64_t> held(cells);
+        for (std::uint64_t i = 0; i < cells; ++i) held[i] = static_cast<std::int64_t>(i);
+        bind.ints.emplace_back(si.tensor, std::move(held));
+      }
+    }
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      bind.values.emplace_back(cache_ids[o], values(c.kd * c.kv_cells[o], 0.25F));
+    }
+
+    pl::StepShape shape{};
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      shape.segments.push_back({.rows = 1, .past = segs[o].past, .outputs = 1});
+    }
+
+    const auto multi = RunOnGpu(*graph, bind, {}, &shape, step_inputs);
+    ASSERT_TRUE(multi) << multi.error();
+    EXPECT_TRUE(multi->implementations.contains("llmp.flash_attn.owner_roots.mla_decode"))
+        << "D=" << c.kd << "/" << c.vd << " H=" << c.heads << " owners=" << owners;
+    EXPECT_FALSE(multi->implementations.contains("ggml.flash_attn_ext.mma_mla"));
+
+    if (c.bit_exact_vs_single) {
+      pl::Policy no_owner{};
+      no_owner.disabled.push_back("owner_attention");
+      const auto single = RunOnGpu(*graph, bind, no_owner, &shape, step_inputs);
+      ASSERT_TRUE(single) << single.error();
+      EXPECT_TRUE(single->implementations.contains("ggml.flash_attn_ext.mma_mla"));
+      ASSERT_EQ(multi->values.size(), single->values.size());
+      std::size_t mismatches = 0;
+      for (std::size_t i = 0; i < multi->values.size(); ++i) {
+        std::uint32_t a = 0;
+        std::uint32_t b_bits = 0;
+        std::memcpy(&a, &multi->values[i], sizeof(a));
+        std::memcpy(&b_bits, &single->values[i], sizeof(b_bits));
+        if (a != b_bits) ++mismatches;
+      }
+      EXPECT_EQ(mismatches, 0U)
+          << "D=" << c.kd << "/" << c.vd << " H=" << c.heads << " owners=" << owners;
+      std::printf("MultiOwnerMla D=%lu/%lu H=%lu owners=%lu: bit-exact (%zu mismatches / %zu)\n",
+                  static_cast<unsigned long>(c.kd), static_cast<unsigned long>(c.vd),
+                  static_cast<unsigned long>(c.heads), static_cast<unsigned long>(owners),
+                  mismatches, multi->values.size());
+    } else {
+      auto exec = kn::reference::Executor::Create(*graph);
+      ASSERT_TRUE(exec);
+      for (const auto& [id, vals] : bind.values) ASSERT_TRUE(exec->BindValues(id, vals));
+      for (const auto& [id, vals] : bind.ints) ASSERT_TRUE(exec->BindInts(id, vals));
+      ASSERT_TRUE(exec->Run());
+      const auto want_f = exec->Values(graph->outputs()[0]);
+      ASSERT_TRUE(want_f);
+      const std::vector<double> want(want_f->begin(), want_f->end());
+      EXPECT_LE(Nmse(multi->values, want), 5e-4)
+          << "D=" << c.kd << "/" << c.vd << " H=" << c.heads << " owners=" << owners;
+      std::printf("MultiOwnerMla D=%lu/%lu H=%lu owners=%lu (mixed/tail): worst %.2e nmse %.2e\n",
+                  static_cast<unsigned long>(c.kd), static_cast<unsigned long>(c.vd),
+                  static_cast<unsigned long>(c.heads), static_cast<unsigned long>(owners),
+                  WorstGap(multi->values, want), Nmse(multi->values, want));
+    }
   }
 }
 

@@ -2444,6 +2444,12 @@ LLMP_GGML_RECIPE(kDsv4LidTopKName, llmp::ir::Primitive(llmp::ir::Op::kIndexScore
                  1, ([](ConstNodes n) { return CheckDsv4LidTopK(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4LidTopK(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnOwnersMlaName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
+                 "multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512 and D=320/256, "
+                 "1..4 owners, bit-exact per-owner split count and arithmetic)",
+                 1, ([](ConstNodes n) { return CheckFlashAttnOwnersMlaNode(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnOwnersMla(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kFlashAttnOwnersCommonName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
                  "compiled group-one MMA tiles over explicit owner roots and actual GQA", 1,
                  ([](ConstNodes n) { return CheckFlashAttnOwnersCommonNode(n[0]); }),

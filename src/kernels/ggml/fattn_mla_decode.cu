@@ -31,6 +31,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -113,6 +114,44 @@ struct MlaCombineArgs {
   int splits;
 };
 
+constexpr int kMaxMlaOwners = 4;
+
+struct MlaOwnerDesc {
+  const char* k;
+  const char* mask;
+  std::size_t k_nb1;
+  std::size_t mask_nb1;
+  int n_kv;
+  int splits;
+  int cells_per_split;
+  std::uint32_t partial_slot_offset;
+};
+
+struct MlaOwnerSplitArgs {
+  const char* q;
+  float* dst;
+  half* partial_o;
+  float2* partial_ml;
+  std::size_t q_nb1;  // local row stride within owner (bytes)
+  std::size_t q_nb2;  // head stride (bytes)
+  std::size_t q_nb3;  // owner stride (bytes)
+  int n_heads;
+  int rows_per_owner;
+  int n_owners;
+  float scale;
+  MlaOwnerDesc owners[kMaxMlaOwners];
+};
+
+struct MlaOwnerCombineArgs {
+  const half* partial_o;
+  const float2* partial_ml;
+  float* dst;
+  int n_heads;
+  int rows_per_owner;
+  int splits[kMaxMlaOwners];
+  std::uint32_t partial_slot_offset[kMaxMlaOwners];
+};
+
 template <int kDk, int kDv, bool kFp8>
 __host__ __device__ constexpr int MlaDkPad() {
   constexpr int kRope = kDk - kDv;
@@ -127,9 +166,9 @@ struct MlaSplitSmem {
   float scores[kGroups][4][16][16];
 };
 
-template <int kDk, int kDv, int kGroups, bool kFp8>
+template <int kDk, int kDv, int kGroups, bool kFp8, typename ArgsT = MlaSplitArgs>
 __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
-    MlaMmaSplitKernel(const __grid_constant__ MlaSplitArgs args) {
+    MlaMmaSplitKernel(const __grid_constant__ ArgsT args) {
   ggml_cuda_pdl_sync();
 
   using KvElem = std::conditional_t<kFp8, std::uint8_t, half>;
@@ -153,6 +192,48 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   const int cta_group = static_cast<int>(blockIdx.y);
   const int row = static_cast<int>(blockIdx.z);
 
+  const char* k_ptr = nullptr;
+  const char* mask_ptr = nullptr;
+  const char* q_row_base = nullptr;
+  std::size_t k_nb1 = 0;
+  int n_kv = 0;
+  int splits = 0;
+  int cells_per_split = 0;
+  std::size_t partial_row_base_slot = 0;
+
+  if constexpr (std::is_same_v<ArgsT, MlaOwnerSplitArgs>) {
+    const int owner = row / args.rows_per_owner;
+    const int local_row = row - owner * args.rows_per_owner;
+    const MlaOwnerDesc& od = args.owners[owner];
+    if (split_id >= od.splits) {
+      ggml_cuda_pdl_lc();
+      return;
+    }
+    k_ptr = od.k;
+    mask_ptr = od.mask + static_cast<std::size_t>(local_row) * od.mask_nb1;
+    q_row_base = args.q + static_cast<std::size_t>(owner) * args.q_nb3 +
+                 static_cast<std::size_t>(local_row) * args.q_nb1;
+    k_nb1 = od.k_nb1;
+    n_kv = od.n_kv;
+    splits = od.splits;
+    cells_per_split = od.cells_per_split;
+    partial_row_base_slot =
+        static_cast<std::size_t>(od.partial_slot_offset) +
+        static_cast<std::size_t>(local_row) * static_cast<std::size_t>(args.n_heads) *
+            static_cast<std::size_t>(splits);
+  } else {
+    k_ptr = args.k;
+    mask_ptr = args.mask + static_cast<std::size_t>(row) * args.mask_nb1;
+    q_row_base = args.q + static_cast<std::size_t>(row) * args.q_nb1;
+    k_nb1 = args.k_nb1;
+    n_kv = args.n_kv;
+    splits = args.splits;
+    cells_per_split = args.cells_per_split;
+    partial_row_base_slot = static_cast<std::size_t>(row) *
+                            static_cast<std::size_t>(args.n_heads) *
+                            static_cast<std::size_t>(splits);
+  }
+
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -161,8 +242,8 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   const int gid = lane >> 2;               // 0 .. 7 (MMA row group)
   const int tig = lane & 3;                // 0 .. 3 (MMA lane in group)
 
-  const int kv_start = split_id * args.cells_per_split;
-  const int kv_end = min(kv_start + args.cells_per_split, args.n_kv);
+  const int kv_start = split_id * cells_per_split;
+  const int kv_end = min(kv_start + cells_per_split, n_kv);
 
   const int h_base = cta_group * kHeadsPerCta + grp * 16;
   const int h0 = h_base + gid;
@@ -172,7 +253,6 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
 
   // Load this warp's Q slice [16 heads, kDkPerWarp] into MMA A-fragments (F16, pre-scaled).
   std::uint32_t q_frag[kKSteps][4];
-  const char* q_row_base = args.q + static_cast<std::size_t>(row) * args.q_nb1;
   const float* q0_ptr =
       h0 < args.n_heads ? reinterpret_cast<const float*>(q_row_base + h0 * args.q_nb2) : nullptr;
   const float* q1_ptr =
@@ -218,8 +298,7 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   __shared__ float s_mask[2][kTileKv];
   __shared__ int s_valid[2];
 
-  const auto* mask_row =
-      reinterpret_cast<const half*>(args.mask + static_cast<std::size_t>(row) * args.mask_nb1);
+  const auto* mask_row = reinterpret_cast<const half*>(mask_ptr);
 
   const auto issue_tile = [&](int stage, int tile_kv) {
     if (tid < 32) {
@@ -235,12 +314,12 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
       const int c = chunk % kChunksPerCell;
       const int kv_idx = tile_kv + j;
       int src_bytes = 0;
-      const char* src = args.k;
+      const char* src = k_ptr;
       if (kv_idx < kv_end) {
         const float m = __half2float(mask_row[kv_idx]);
         if (!(isinf(m) && m < 0.0f)) {
           src_bytes = 16;
-          src = args.k + static_cast<std::size_t>(kv_idx) * args.k_nb1 +
+          src = k_ptr + static_cast<std::size_t>(kv_idx) * k_nb1 +
                 static_cast<std::size_t>(c) * 16U;
         }
       }
@@ -427,7 +506,7 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   const float inv_l0 = l0 > 0.0f ? (1.0f / l0) : 0.0f;
   const float inv_l1 = l1 > 0.0f ? (1.0f / l1) : 0.0f;
 
-  if (args.splits == 1) {
+  if (splits == 1) {
     if (h0 < args.n_heads) {
       float* out0 = args.dst +
                     (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
@@ -455,10 +534,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   } else {
     if (h0 < args.n_heads) {
       const std::size_t slot0 =
-          ((static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
-            static_cast<std::size_t>(h0)) *
-               static_cast<std::size_t>(args.splits) +
-           static_cast<std::size_t>(split_id));
+          partial_row_base_slot +
+          static_cast<std::size_t>(h0) * static_cast<std::size_t>(splits) +
+          static_cast<std::size_t>(split_id);
       half* po0 = args.partial_o + slot0 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
@@ -472,10 +550,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     }
     if (h1 < args.n_heads) {
       const std::size_t slot1 =
-          ((static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
-            static_cast<std::size_t>(h1)) *
-               static_cast<std::size_t>(args.splits) +
-           static_cast<std::size_t>(split_id));
+          partial_row_base_slot +
+          static_cast<std::size_t>(h1) * static_cast<std::size_t>(splits) +
+          static_cast<std::size_t>(split_id);
       half* po1 = args.partial_o + slot1 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
@@ -492,9 +569,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   ggml_cuda_pdl_lc();
 }
 
-template <int kDv>
+template <int kDv, typename ArgsT = MlaCombineArgs>
 __global__ void __launch_bounds__(256)
-    MlaDecodeCombineKernel(const __grid_constant__ MlaCombineArgs args) {
+    MlaDecodeCombineKernel(const __grid_constant__ ArgsT args) {
   ggml_cuda_pdl_sync();
 #if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
   asm volatile("" : : : "memory");
@@ -504,21 +581,37 @@ __global__ void __launch_bounds__(256)
   const int row = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
 
-  const std::size_t base_slot =
-      (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
-       static_cast<std::size_t>(head)) *
-      static_cast<std::size_t>(args.splits);
+  int splits = 0;
+  std::size_t base_slot = 0;
+  if constexpr (std::is_same_v<ArgsT, MlaOwnerCombineArgs>) {
+    const int owner = row / args.rows_per_owner;
+    const int local_row = row - owner * args.rows_per_owner;
+    splits = args.splits[owner];
+    if (splits <= 1) {
+      ggml_cuda_pdl_lc();
+      return;
+    }
+    base_slot = static_cast<std::size_t>(args.partial_slot_offset[owner]) +
+                (static_cast<std::size_t>(local_row) * static_cast<std::size_t>(args.n_heads) +
+                 static_cast<std::size_t>(head)) *
+                    static_cast<std::size_t>(splits);
+  } else {
+    splits = args.splits;
+    base_slot = (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+                 static_cast<std::size_t>(head)) *
+                static_cast<std::size_t>(splits);
+  }
 
   __shared__ float s_weights[kMaxSplits];
 
   if (tid == 0) {
     float m_max = -INFINITY;
-    for (int s = 0; s < args.splits; ++s) {
+    for (int s = 0; s < splits; ++s) {
       const float2 ml = args.partial_ml[base_slot + s];
       if (ml.y > 0.0f) m_max = fmaxf(m_max, ml.x);
     }
     float l_sum = 0.0f;
-    for (int s = 0; s < args.splits; ++s) {
+    for (int s = 0; s < splits; ++s) {
       const float2 ml = args.partial_ml[base_slot + s];
       if (ml.y > 0.0f) {
         const float w = ml.y * expf(ml.x - m_max);
@@ -529,7 +622,7 @@ __global__ void __launch_bounds__(256)
       }
     }
     const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
-    for (int s = 0; s < args.splits; ++s) {
+    for (int s = 0; s < splits; ++s) {
       s_weights[s] *= inv_l;
     }
   }
@@ -545,7 +638,7 @@ __global__ void __launch_bounds__(256)
   if constexpr (kDvH2Total <= 256) {
     float2 acc = make_float2(0.0f, 0.0f);
     if (tid < kDvH2Total) {
-      for (int s = 0; s < args.splits; ++s) {
+      for (int s = 0; s < splits; ++s) {
         const float w = s_weights[s];
         if (w > 0.0f) {
           const auto* po_h2 = reinterpret_cast<const half2*>(
@@ -563,7 +656,7 @@ __global__ void __launch_bounds__(256)
   } else {
     for (int d = tid; d < kDvH2Total; d += 256) {
       float2 acc = make_float2(0.0f, 0.0f);
-      for (int s = 0; s < args.splits; ++s) {
+      for (int s = 0; s < splits; ++s) {
         const float w = s_weights[s];
         if (w > 0.0f) {
           const auto* po_h2 = reinterpret_cast<const half2*>(
@@ -820,6 +913,185 @@ std::expected<void, KernelFailure> FlashAttnMlaFp8(LaunchContext& launch, ggml_t
       device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
       static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]), static_cast<int>(k->ne[1]));
   return LaunchFlashAttnMlaDecode<true>(launch, node, cfg);
+}
+
+namespace {
+
+struct MlaOwnerSplitConfig {
+  int groups = 2;
+  int head_groups = 1;
+  int max_splits = 1;
+  int n_owners = 1;
+  std::array<int, kMaxMlaOwners> splits{};
+  std::array<int, kMaxMlaOwners> cells_per_split{};
+  std::array<std::uint32_t, kMaxMlaOwners> partial_slot_offset{};
+  std::uint64_t scratch_o_bytes = 0;
+  std::uint64_t scratch_total = 0;
+};
+
+MlaOwnerSplitConfig ChooseMlaOwnerSplitConfig(int nsm, const FlashAttnOwners& in) {
+  MlaOwnerSplitConfig cfg{};
+  const int head_k = static_cast<int>(in.q->ne[0]);
+  const int head_v = static_cast<int>(in.v[0]->ne[0]);
+  const int n_heads = static_cast<int>(in.q->ne[2]);
+  const int rows_per_owner = static_cast<int>(in.q->ne[1]);
+  cfg.n_owners = static_cast<int>(in.owner_count);
+  std::uint64_t total_slots = 0;
+  for (std::size_t o = 0; o < static_cast<std::size_t>(cfg.n_owners); ++o) {
+    const int n_kv = static_cast<int>(in.k[o]->ne[1]);
+    const MlaSplitConfig ocfg =
+        ChooseMlaSplitConfig(nsm, head_k, head_v, n_heads, rows_per_owner, n_kv);
+    cfg.groups = ocfg.groups;
+    cfg.head_groups = ocfg.head_groups;
+    cfg.splits[o] = ocfg.splits;
+    cfg.cells_per_split[o] = ocfg.cells_per_split;
+    cfg.max_splits = std::max(cfg.max_splits, ocfg.splits);
+    if (ocfg.splits > 1) {
+      cfg.partial_slot_offset[o] = static_cast<std::uint32_t>(total_slots);
+      total_slots += static_cast<std::uint64_t>(rows_per_owner) *
+                     static_cast<std::uint64_t>(n_heads) * static_cast<std::uint64_t>(ocfg.splits);
+    }
+  }
+  if (total_slots > 0) {
+    cfg.scratch_o_bytes = RoundUp(total_slots * static_cast<std::uint64_t>(head_v) * sizeof(half));
+    cfg.scratch_total = cfg.scratch_o_bytes + RoundUp(total_slots * sizeof(float2));
+  }
+  return cfg;
+}
+
+}  // namespace
+
+std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnOwnersMla(const LaunchContext& launch,
+                                                                      const ggml_tensor* node) {
+  auto in = FlashAttnOwnersMlaFromNode(const_cast<ggml_tensor*>(node));
+  if (!in) return std::unexpected(in.error());
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+    return detail::Rejected(
+        "multi-owner split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+  }
+  const MlaOwnerSplitConfig cfg = ChooseMlaOwnerSplitConfig(device.nsm, *in);
+  const int total_rows = static_cast<int>(in->q->ne[1]) * static_cast<int>(in->owner_count);
+  FlashAttnMmaPlan plan{};
+  plan.head = static_cast<int>(in->q->ne[0]);
+  plan.group = cfg.groups * 16;
+  plan.columns = total_rows;
+  plan.blocks = cfg.max_splits * cfg.head_groups * total_rows;
+  plan.scratch = cfg.scratch_total;
+  return plan;
+}
+
+std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggml_tensor* node) {
+  auto in = FlashAttnOwnersMlaFromNode(node);
+  if (!in) return std::unexpected(in.error());
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+    return detail::Rejected(
+        "multi-owner split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+  }
+  const MlaOwnerSplitConfig cfg = ChooseMlaOwnerSplitConfig(device.nsm, *in);
+  const int head_k = static_cast<int>(in->q->ne[0]);
+  const int head_v = static_cast<int>(in->v[0]->ne[0]);
+  const int n_heads = static_cast<int>(in->q->ne[2]);
+  const int rows_per_owner = static_cast<int>(in->q->ne[1]);
+  const int n_owners = static_cast<int>(in->owner_count);
+  const int total_rows = rows_per_owner * n_owners;
+
+  return launch.Run(base::Bytes(cfg.scratch_total), [&](ggml_backend_cuda_context& context) {
+    std::size_t alloc_size = 0;
+    void* scratch =
+        cfg.scratch_total > 0 ? context.pool().alloc(cfg.scratch_total, &alloc_size) : nullptr;
+    half* partial_o = static_cast<half*>(scratch);
+    float2* partial_ml =
+        scratch != nullptr
+            ? reinterpret_cast<float2*>(static_cast<char*>(scratch) + cfg.scratch_o_bytes)
+            : nullptr;
+
+    MlaOwnerSplitArgs args{};
+    args.q = static_cast<const char*>(in->q->data);
+    args.dst = static_cast<float*>(in->output->data);
+    args.partial_o = partial_o;
+    args.partial_ml = partial_ml;
+    args.q_nb1 = in->q->nb[1];
+    args.q_nb2 = in->q->nb[2];
+    args.q_nb3 = in->q->nb[3];
+    args.n_heads = n_heads;
+    args.rows_per_owner = rows_per_owner;
+    args.n_owners = n_owners;
+    args.scale = in->scale;
+    for (std::size_t o = 0; o < static_cast<std::size_t>(n_owners); ++o) {
+      args.owners[o].k = static_cast<const char*>(in->k[o]->data);
+      args.owners[o].mask = static_cast<const char*>(in->mask->data) + o * in->mask->nb[3];
+      args.owners[o].k_nb1 = in->k[o]->nb[1];
+      args.owners[o].mask_nb1 = in->mask->nb[1];
+      args.owners[o].n_kv = static_cast<int>(in->k[o]->ne[1]);
+      args.owners[o].splits = cfg.splits[o];
+      args.owners[o].cells_per_split = cfg.cells_per_split[o];
+      args.owners[o].partial_slot_offset = cfg.partial_slot_offset[o];
+    }
+
+    const dim3 grid(static_cast<unsigned>(cfg.max_splits), static_cast<unsigned>(cfg.head_groups),
+                    static_cast<unsigned>(total_rows));
+    const dim3 block(static_cast<unsigned>(cfg.groups * 128));
+    const auto launch_split = [&]<int kDk, int kDv, int kGroups>() {
+      constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, false>);
+      if constexpr (kSmem > 48U * 1024U) {
+        static PerDeviceOnce raised;
+        (void)raised.Ensure(launch.device(), [] {
+          if (cudaFuncSetAttribute(MlaMmaSplitKernel<kDk, kDv, kGroups, false, MlaOwnerSplitArgs>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSmem)) == cudaSuccess) {
+            return true;
+          }
+          (void)cudaGetLastError();
+          return false;
+        });
+      }
+      const ggml_cuda_kernel_launch_params lp(grid, block, kSmem, context.stream());
+      ggml_cuda_kernel_launch(MlaMmaSplitKernel<kDk, kDv, kGroups, false, MlaOwnerSplitArgs>, lp,
+                              args);
+    };
+
+    if (head_k == 576) {
+      if (cfg.groups == 1) {
+        launch_split.template operator()<576, 512, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<576, 512, 2>();
+      } else {
+        launch_split.template operator()<576, 512, 4>();
+      }
+    } else {
+      if (cfg.groups == 1) {
+        launch_split.template operator()<320, 256, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<320, 256, 2>();
+      } else {
+        launch_split.template operator()<320, 256, 4>();
+      }
+    }
+
+    if (cfg.max_splits > 1) {
+      MlaOwnerCombineArgs cargs{};
+      cargs.partial_o = partial_o;
+      cargs.partial_ml = partial_ml;
+      cargs.dst = static_cast<float*>(in->output->data);
+      cargs.n_heads = n_heads;
+      cargs.rows_per_owner = rows_per_owner;
+      for (std::size_t o = 0; o < static_cast<std::size_t>(n_owners); ++o) {
+        cargs.splits[o] = cfg.splits[o];
+        cargs.partial_slot_offset[o] = cfg.partial_slot_offset[o];
+      }
+      const ggml_cuda_kernel_launch_params cp(
+          dim3(static_cast<unsigned>(n_heads), static_cast<unsigned>(total_rows)), dim3(256), 0,
+          context.stream());
+      if (head_v == 512) {
+        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<512, MlaOwnerCombineArgs>, cp, cargs);
+      } else {
+        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<256, MlaOwnerCombineArgs>, cp, cargs);
+      }
+      context.pool().free(scratch, alloc_size);
+    }
+  });
 }
 
 }  // namespace llmp::kernels::ggml

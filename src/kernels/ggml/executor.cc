@@ -27,6 +27,7 @@
 #include "ggml.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/implementations.h"
@@ -383,6 +384,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      }},
     {kDsv4OutAName, &First<&PlanDsv4OutA>},
     {kDsv4OutAFastPackName, &First<&PlanDsv4OutA>},
+    {kFlashAttnOwnersMlaName, &Attention<&PlanFlashAttnOwnersMla>},
     {kFlashAttnOwnersCommonName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto in = FlashAttnOwnersCommonFromNode(step.nodes.front());

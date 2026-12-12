@@ -40,6 +40,7 @@
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/conv2d_tiled.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/graph_read_index.h"
@@ -2514,10 +2515,10 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
     return Refused("an owner attention the owner-root kernel does not take");
   }
   // A score scale other than 1 (the dense layers' scale_scores): the common
-  // recipe only, without a softcap (CheckOwnerCommonShape).
+  // and MLA owner recipes only, without a softcap (CheckOwnerCommonShape).
   if (p.attn.scale != 1.0F &&
-      (Selected(id) != kFlashAttnOwnersCommonName || !std::isfinite(p.attn.scale) ||
-       p.attn.scale <= 0.0F || p.attn.softcap != 0.0F)) {
+      ((Selected(id) != kFlashAttnOwnersCommonName && Selected(id) != kFlashAttnOwnersMlaName) ||
+       !std::isfinite(p.attn.scale) || p.attn.scale <= 0.0F || p.attn.softcap != 0.0F)) {
     return Refused("an owner attention scale the selected owner recipe does not take");
   }
   const auto source = [&](std::size_t i) { return made_.at(n.src.at(i).v); };
@@ -12183,6 +12184,8 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kFlashAttnOwners:
             if (step.implementation == kFlashAttnOwnersCommonName) {
               valid = CheckFlashAttnOwnersCommonNode(node);
+            } else if (step.implementation == kFlashAttnOwnersMlaName) {
+              valid = CheckFlashAttnOwnersMlaNode(node);
             } else {
               valid = CheckFlashAttnOwnersNode(node);
             }

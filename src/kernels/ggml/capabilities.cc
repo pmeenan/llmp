@@ -30,6 +30,7 @@
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/fa2_prefill.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
 #include "kernels/ggml/hc_norm.h"
@@ -2429,6 +2430,77 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
     widest = std::max(widest, kv->ne[1]);
   }
   return !bounded || (rows == 1 && lone_pair && widest == cells);
+}
+
+// Multi-owner warp-grouped split-KV absorbed MLA decode (fattn_mla_decode.cu):
+// 1..4 owners, 1..4 rows/owner, D=576/512 or D=320/256, H_kv=1, F16 K with V
+// as K's prefix view, F16 mask, zero softcap, no sinks, finite positive scale.
+// Requires hardware FP16 MMA (Ampere+ cp.async + mma.m16n8k16).
+bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::OwnerAttnParams>(q);
+  if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !p || p->owners < 1 || p->owners > 4)
+    return false;
+  const std::int64_t cohort = p->cohort == 0 ? p->owners : p->cohort;
+  if (!OwnerCohortCarrierValid(cohort, p->owners, p->offset)) return false;
+  const auto& a = p->attn;
+  if (a.max_bias != 0 || a.sparse_any || a.n_kv_max != 0 || a.sinks || a.softcap != 0.0F ||
+      a.accumulate != ir::Accumulate::kF32 || !std::isfinite(a.scale) || a.scale <= 0.0F)
+    return false;
+
+  const auto* query = Operand(q, 0);
+  const auto* mask = Operand(q, 1);
+  const auto* key0 = Operand(q, 2);
+  const auto* val0 = Operand(q, static_cast<std::uint8_t>(2 + p->owners));
+  if (!query || !mask || !key0 || !val0) return false;
+
+  const auto sources = std::ranges::count_if(
+      q.operands, [](const ex::OperandFormat& o) { return o.operand < ex::kOutputOperand; });
+  if (sources != 2 + (2 * static_cast<std::ptrdiff_t>(p->owners))) return false;
+
+  const auto kd = static_cast<std::int64_t>(query->ne[0]);
+  const auto vd = static_cast<std::int64_t>(val0->ne[0]);
+  const bool shape_576 = kd == 576 && vd == 512;
+  const bool shape_320 = kd == 320 && vd == 256;
+  if (!shape_576 && !shape_320) return false;
+
+  const auto rows = static_cast<std::int64_t>(query->ne[1]);
+  const auto q_heads = static_cast<std::int64_t>(query->ne[2]);
+  const auto cells = static_cast<std::int64_t>(mask->ne[0]);
+  if (rows < 1 || rows > 4 || q_heads < 1 || cells <= 0 || query->ne[3] != p->owners ||
+      static_cast<std::int64_t>(mask->ne[1]) < rows || mask->ne[2] != 1 || mask->ne[3] != p->owners)
+    return false;
+
+  if (query->encoding != Encoding::kF32 || query->layout != Layout::kDense ||
+      mask->encoding != Encoding::kF16 || mask->layout != Layout::kDense)
+    return false;
+
+  if (const auto* out = Operand(q, ex::kOutputOperand)) {
+    if (out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+        (out->memory && out->memory->is_view != 0) ||
+        out->ne != std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(vd),
+                                                static_cast<std::uint64_t>(q_heads),
+                                                static_cast<std::uint64_t>(rows), p->owners})
+      return false;
+  }
+
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
+    const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
+    if (!k || !v || k->encoding != Encoding::kF16 || v->encoding != Encoding::kF16 ||
+        k->layout != Layout::kDense || v->layout != Layout::kDense ||
+        std::cmp_not_equal(k->ne[0], kd) || std::cmp_not_equal(v->ne[0], vd) || k->ne[2] != 1 ||
+        v->ne[2] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || k->ne[1] != v->ne[1] || k->ne[1] == 0 ||
+        std::cmp_greater(k->ne[1], cells))
+      return false;
+    // On real IR nodes (not synthetic OwnerNodesImplemented queries), V must
+    // be K's prefix view with identical cell stride and offset.
+    if (k->memory && v->memory && (k->memory->is_view || v->memory->is_view)) {
+      if (!k->memory->is_view || !v->memory->is_view || k->memory->nb[1] != v->memory->nb[1] ||
+          k->memory->nb[1] % 16 != 0 || k->memory->view_offset != v->memory->view_offset)
+        return false;
+    }
+  }
+  return true;
 }
 
 // Compiled owner MMA (group one, or eight at decode where it divides the ratio). The qualified
@@ -8166,6 +8238,12 @@ const std::array kEntries = {
     Entry{kFlashAttnMmaWideName,
           Cap(P(Op::kAttention), kF16Attention, &AcceptsWideAttention, false, kAttentionGroup, 1),
           "; a declared D512 sparse-any recipe over bounded F16 K/V and masks"},
+    Entry{kFlashAttnOwnersMlaName,
+          Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttentionMla, false, {},
+              2),
+          "; multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512 and D=320/256, "
+          "1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, bit-exact to single-owner "
+          "MLA decode)"},
     Entry{kFlashAttnOwnersName,
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false, {}, 1),
           "; selectable for the build's SASS architectures: CheckFlashAttnOwners' Gemma "

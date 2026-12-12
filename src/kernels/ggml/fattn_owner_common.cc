@@ -11,6 +11,7 @@
 #include <limits>
 #include <utility>
 
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -304,6 +305,112 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml
 
 std::expected<void, KernelFailure> CheckFlashAttnOwnersCommonNode(const ggml_tensor* node) {
   auto in = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(node));
+  if (!in) return std::unexpected(in.error());
+  return {};
+}
+
+std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_tensor* node) {
+  if (!node || LlmpOpOf(node) != LlmpOp::kFlashAttnOwners || node->view_src)
+    return Rejected("not a valid owner MLA carrier node");
+  for (int i = 6; i < 8; ++i)
+    if (LlmpOpInt(node, i) != 0) return Rejected("owner MLA decode has unknown parameters");
+  const float scale = LlmpOpInt(node, 5) == 0 ? 1.0F : LlmpOpFloat(node, 5);
+  const auto count = LlmpOpInt(node, 1);
+  if (count < 0 || count > 3) return Rejected("owner MLA decode has invalid root count");
+  const auto owners = count == 0 ? 4U : static_cast<std::uint32_t>(count);
+  const auto cohort = static_cast<std::uint32_t>(LlmpOpInt(node, 0));
+  const auto offset = static_cast<std::uint32_t>(LlmpOpInt(node, 2));
+  const float softcap = LlmpOpFloat(node, 3);
+  const auto bounded = LlmpOpInt(node, 4);
+  if (bounded != 0 && bounded != 1) return Rejected("owner MLA decode has invalid bounded flag");
+  if (!OwnerCohortCarrierValid(cohort == 0 ? owners : cohort, owners, offset))
+    return Rejected("owner MLA decode has invalid cohort partition");
+  if (softcap != 0.0F || !std::isfinite(scale) || scale <= 0.0F)
+    return Rejected("owner MLA decode requires zero softcap and finite positive scale");
+  if (node->src[10] != nullptr || node->src[11] != nullptr)
+    return Rejected("owner MLA decode does not support sinks or extra sources");
+
+  FlashAttnOwners in{
+      .q = node->src[0],
+      .mask = node->src[1],
+      .output = node,
+      .logical_cohort = cohort == 0 ? owners : cohort,
+      .owner_count = owners,
+      .owner_offset = offset,
+      .logit_softcap = softcap,
+      .bounded_roots = bounded != 0,
+      .scale = scale,
+  };
+  for (std::size_t o = 0; o < 4; ++o) {
+    in.k[o] = node->src[2 + o];
+    in.v[o] = node->src[6 + o];
+  }
+  if (!in.q || !in.mask || !in.k[0] || !in.v[0])
+    return Rejected("owner MLA decode requires valid Q, mask, and K/V operands");
+
+  const std::int64_t kd = in.q->ne[0];
+  const std::int64_t rows = in.q->ne[1];
+  const std::int64_t heads = in.q->ne[2];
+  const std::int64_t vd = in.v[0]->ne[0];
+  const std::int64_t cells = in.mask->ne[0];
+  const std::int64_t mask_rows = in.mask->ne[1];
+  const bool shape_576 = kd == 576 && vd == 512;
+  const bool shape_320 = kd == 320 && vd == 256;
+  if ((!shape_576 && !shape_320) || rows < 1 || rows > 4 || heads < 1 ||
+      in.q->ne[3] != static_cast<std::int64_t>(owners) || cells <= 0 || mask_rows < rows ||
+      in.mask->ne[2] != 1 || in.mask->ne[3] != static_cast<std::int64_t>(owners)) {
+    return Rejected("owner MLA decode shape is unsupported");
+  }
+  if (in.q->type != GGML_TYPE_F32 || in.mask->type != GGML_TYPE_F16 ||
+      in.output->type != GGML_TYPE_F32) {
+    return Rejected("owner MLA decode requires F32 Q/output and F16 mask");
+  }
+  if (!CurrentView(in.q, sizeof(float)) || in.q->nb[0] != sizeof(float) ||
+      in.q->nb[1] % sizeof(float) != 0 || in.q->nb[2] % sizeof(float) != 0 ||
+      in.q->nb[3] % sizeof(float) != 0) {
+    return Rejected("owner MLA decode Q view or alignment is invalid");
+  }
+  if (!CurrentView(in.mask, sizeof(ggml_fp16_t)) || in.mask->nb[0] != sizeof(ggml_fp16_t) ||
+      in.mask->nb[1] % sizeof(ggml_fp16_t) != 0 || in.mask->nb[3] % sizeof(ggml_fp16_t) != 0) {
+    return Rejected("owner MLA decode mask view or alignment is invalid");
+  }
+  const auto out_row_bytes = static_cast<std::uint64_t>(vd) * static_cast<std::uint64_t>(heads) * 4;
+  if (!Shape(in.output, GGML_TYPE_F32,
+             {static_cast<std::uint64_t>(vd), static_cast<std::uint64_t>(heads),
+              static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(owners)},
+             {4, static_cast<std::uint64_t>(vd) * 4, out_row_bytes,
+              out_row_bytes * static_cast<std::uint64_t>(rows)},
+             8)) {
+    return Rejected("owner MLA decode output must be contiguous 8-byte-aligned F32");
+  }
+  if (detail::Overlap(in.output, in.q) || detail::Overlap(in.output, in.mask)) {
+    return Rejected("owner MLA decode output overlaps Q or mask");
+  }
+  for (std::size_t o = 0; o < 4; ++o) {
+    if (o >= owners) {
+      if (in.k[o] != nullptr || in.v[o] != nullptr)
+        return Rejected("owner MLA decode has non-null inactive root");
+      continue;
+    }
+    const ggml_tensor* ko = in.k[o];
+    const ggml_tensor* vo = in.v[o];
+    if (!ko || !vo || ko->type != GGML_TYPE_F16 || vo->type != GGML_TYPE_F16 || ko->ne[0] != kd ||
+        vo->ne[0] != vd || ko->ne[1] <= 0 || ko->ne[1] > cells || vo->ne[1] != ko->ne[1] ||
+        ko->ne[2] != 1 || vo->ne[2] != 1 || ko->ne[3] != 1 || vo->ne[3] != 1 ||
+        ko->nb[0] != sizeof(ggml_fp16_t) || ko->nb[1] % 16 != 0 || vo->data != ko->data ||
+        vo->nb[0] != ko->nb[0] || vo->nb[1] != ko->nb[1] || !CurrentView(ko, 16) ||
+        !CurrentView(vo, 16)) {
+      return Rejected("owner MLA decode requires 16-byte-aligned F16 absorbed K/V prefix views");
+    }
+    if (detail::Overlap(in.output, ko) || detail::Overlap(in.output, vo)) {
+      return Rejected("owner MLA decode output overlaps an owner K/V cache");
+    }
+  }
+  return in;
+}
+
+std::expected<void, KernelFailure> CheckFlashAttnOwnersMlaNode(const ggml_tensor* node) {
+  auto in = FlashAttnOwnersMlaFromNode(const_cast<ggml_tensor*>(node));
   if (!in) return std::unexpected(in.error());
   return {};
 }
