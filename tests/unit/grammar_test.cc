@@ -125,7 +125,8 @@ TEST(GrammarSchemaValidatorTest, AcceptsDocumentedSubsetAndCanonicalizes) {
     "required": ["name", "role"],
     "additionalProperties": false,
     "properties": {
-      "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z ]+$" },
+      "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "handle": { "type": "string", "pattern": "^[A-Za-z ]+$" },
       "role": { "enum": ["admin", "user", "guest"] },
       "age": { "type": "integer", "minimum": 0, "maximum": 150 },
       "score": { "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 100.0 },
@@ -164,8 +165,9 @@ TEST(GrammarSchemaValidatorTest, AcceptsDocumentedSubsetAndCanonicalizes) {
       "active": {"type": "boolean"},
       "age": {"maximum": 150, "minimum": 0, "type": "integer"},
       "email": {"format": "email", "type": "string"},
+      "handle": {"pattern": "^[A-Za-z ]+$", "type": "string"},
       "meta": {"$ref": "#/$defs/Meta"},
-      "name": {"maxLength": 64, "minLength": 1, "pattern": "^[A-Za-z ]+$", "type": "string"},
+      "name": {"maxLength": 64, "minLength": 1, "type": "string"},
       "role": {"enum": ["admin", "user", "guest"]},
       "score": {"exclusiveMaximum": 100.0, "exclusiveMinimum": 0.0, "type": "number"},
       "tags": {"items": {"type": "string"}, "maxItems": 5, "minItems": 0, "type": "array"}
@@ -838,6 +840,16 @@ TEST(GrammarEngineTest, RejectsSiblingConstraintsAlongsideEnumConstCombinatorsAn
       R"({"type":"object","properties":{"n":{"type":"integer","const":"three"}},"required":["n"],"additionalProperties":false})",
       // format + pattern (xgrammar's GenerateString drops pattern).
       R"({"type":"object","properties":{"s":{"type":"string","format":"email","pattern":"^.*@example\\.com$"}},"required":["s"],"additionalProperties":false})",
+      // pattern/format + minLength/maxLength (xgrammar's GenerateString drops length bounds).
+      R"({"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$","minLength":3}},"required":["s"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$","maxLength":5}},"required":["s"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"s":{"type":"string","format":"email","minLength":10}},"required":["s"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"s":{"type":"string","format":"uuid","maxLength":16}},"required":["s"],"additionalProperties":false})",
+      // Overlapping / non-provably-disjoint oneOf (xgrammar silently falls back to anyOf).
+      R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":5}]}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer"},{"type":"number"}]}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"n":{"oneOf":[{"const":1},{"const":1.0}]}},"required":["n"],"additionalProperties":false})",
+      R"({"type":"object","properties":{"o":{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"integer"}}}]}},"required":["o"],"additionalProperties":false})",
       // Typeless value-constraining keywords (xgrammar falls back to AnySpec or drops mismatched keywords).
       R"({"type":"object","properties":{"s":{"minLength":2}},"required":["s"],"additionalProperties":false})",
       R"({"type":"object","properties":{"n":{"minimum":1}},"required":["n"],"additionalProperties":false})",
@@ -992,6 +1004,299 @@ TEST(GrammarSchemaValidatorTest, SemanticValueValidatorIsOrderIndependentAndEnfo
     deep_val = R"({"next":)" + deep_val + "}";
   }
   EXPECT_TRUE(ValidateJsonValueAgainstSchema(deep_val, rec_schema, /*strict_mode=*/true).has_value());
+}
+
+TEST(GrammarEngineTest, DisjointOneOfCompilesMasksAndAcceptsEos) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  // Disjoint type-based oneOf.
+  {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json =
+        R"({"type":"object","properties":{"v":{"oneOf":[{"type":"string"},{"type":"integer"}]}},"required":["v"],"additionalProperties":false})";
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    auto m_str = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_str.has_value());
+    BitmaskBuffer bitmask(vocab.vocab_size());
+    EXPECT_TRUE(m_str->AcceptString(R"({"v":)"));
+    EXPECT_TRUE(m_str->FillNextTokenBitmask(bitmask));
+    // EOS is masked out before the value is complete.
+    EXPECT_FALSE(bitmask.IsTokenAllowed(0));
+    EXPECT_TRUE(m_str->AcceptString(R"("ok"})"));
+    EXPECT_TRUE(m_str->FillNextTokenBitmask(bitmask));
+    // EOS is allowed once the JSON object is complete.
+    EXPECT_TRUE(bitmask.IsTokenAllowed(0));
+    EXPECT_TRUE(m_str->IsCompleted());
+    EXPECT_TRUE(m_str->AcceptToken(0));  // EOS
+    EXPECT_TRUE(m_str->IsTerminated());
+
+    auto m_int = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_int.has_value());
+    EXPECT_TRUE(m_int->AcceptString(R"({"v":42})"));
+    EXPECT_TRUE(m_int->AcceptToken(0));
+    EXPECT_TRUE(m_int->IsTerminated());
+
+    auto m_bad = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m_bad.has_value());
+    EXPECT_FALSE(m_bad->AcceptString(R"({"v":true})"));
+  }
+
+  // Disjoint const-based oneOf.
+  {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json =
+        R"({"type":"object","properties":{"v":{"oneOf":[{"const":"a"},{"const":"b"}]}},"required":["v"],"additionalProperties":false})";
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    auto m = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m.has_value());
+    EXPECT_TRUE(m->AcceptString(R"({"v":"a"})"));
+    EXPECT_TRUE(m->AcceptToken(0));
+    EXPECT_TRUE(m->IsTerminated());
+  }
+
+  // Discriminated object union oneOf.
+  {
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = R"({
+      "oneOf": [
+        {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind","x"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"b"},"y":{"type":"string"}},"required":["kind","y"],"additionalProperties":false}
+      ]
+    })";
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+
+    auto m = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m.has_value());
+    EXPECT_TRUE(m->AcceptString(R"({"kind":"b","y":"hi"})"));
+    EXPECT_TRUE(m->AcceptToken(0));
+    EXPECT_TRUE(m->IsTerminated());
+  }
+}
+
+TEST(GrammarEngineTest, CacheSharesSingleCanonicalSchemaCopyUnderTightBudget) {
+  auto vocab = MakeTestVocabulary();
+  const std::string pad_a(100'000U, 'a');
+  const std::string pad_b(100'000U, 'b');
+  const std::string schema_a =
+      R"({"type":"object","description":")" + pad_a +
+      R"(","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false})";
+  const std::string schema_b =
+      R"({"type":"object","description":")" + pad_b +
+      R"(","properties":{"y":{"type":"integer"}},"required":["y"],"additionalProperties":false})";
+
+  // Probe the exact single-entry size first.
+  GrammarSpec spec_a;
+  spec_a.kind = GrammarKind::kJsonSchema;
+  spec_a.schema_json = schema_a;
+  GrammarSpec spec_b;
+  spec_b.kind = GrammarKind::kJsonSchema;
+  spec_b.schema_json = schema_b;
+
+  std::size_t one_entry_bytes = 0;
+  std::size_t two_entries_bytes = 0;
+  {
+    GrammarCompiler probe;
+    auto ha = probe.Compile(vocab, spec_a);
+    ASSERT_TRUE(ha.has_value()) << ha.error().message;
+    one_entry_bytes = probe.Stats().bytes;
+    // A second compile of the same schema hits cache and shares the exact same buffer.
+    auto ha2 = probe.Compile(vocab, spec_a);
+    ASSERT_TRUE(ha2.has_value());
+    EXPECT_EQ(ha->canonical_schema().data(), ha2->canonical_schema().data());
+    EXPECT_EQ(probe.Stats().hits, 1U);
+
+    auto hb = probe.Compile(vocab, spec_b);
+    ASSERT_TRUE(hb.has_value()) << hb.error().message;
+    two_entries_bytes = probe.Stats().bytes;
+  }
+
+  // Delta for adding the second 100 KB schema must charge for ONE copy (~100 KB),
+  // not three copies (~300 KB).
+  ASSERT_GT(two_entries_bytes, one_entry_bytes);
+  const std::size_t second_entry_delta = two_entries_bytes - one_entry_bytes;
+  EXPECT_GE(second_entry_delta, 100'000U);
+  EXPECT_LT(second_entry_delta, 200'000U);
+
+  // With a budget that fits 1 large entry but not 2, the cache holds 1 entry and
+  // evicts the first when the second arrives without exceeding the budget.
+  CompilerConfig cfg;
+  cfg.max_cache_bytes = one_entry_bytes + (second_entry_delta / 2U);
+  GrammarCompiler bounded(cfg);
+
+  auto h1 = bounded.Compile(vocab, spec_a);
+  ASSERT_TRUE(h1.has_value());
+  EXPECT_EQ(bounded.Stats().entries, 1U);
+  EXPECT_LE(bounded.Stats().bytes, cfg.max_cache_bytes);
+
+  auto h2 = bounded.Compile(vocab, spec_b);
+  ASSERT_TRUE(h2.has_value());
+  EXPECT_EQ(bounded.Stats().entries, 1U);
+  EXPECT_GE(bounded.Stats().evictions, 1U);
+  EXPECT_LE(bounded.Stats().bytes, cfg.max_cache_bytes);
+}
+
+TEST(GrammarSchemaValidatorTest, PatternEnforcesJsonSchemaAnchorAndSubstringSemantics) {
+  auto vocab = MakeTestVocabulary();
+  GrammarCompiler compiler;
+
+  struct Case {
+    std::string pattern;
+    std::vector<std::string> accept;
+    std::vector<std::string> reject;
+  };
+  const std::vector<Case> cases = {
+      {
+          .pattern = "^https://",
+          .accept = {"https://example.com", "https://"},
+          .reject = {"http://https://", "xhttps://"},
+      },
+      {
+          .pattern = "[.]txt$",
+          .accept = {"report.txt", ".txt"},
+          .reject = {"report.txt.bak", "reporttxt"},
+      },
+      {
+          .pattern = "foo",
+          .accept = {"xxfooyy", "foo", "fooyy", "xxfoo"},
+          .reject = {"bar", "fo"},
+      },
+      {
+          .pattern = "^foo$",
+          .accept = {"foo"},
+          .reject = {"xfoo", "foox", "xfoox"},
+      },
+      {
+          .pattern = "^a|b$",
+          .accept = {"ax", "xb", "a", "b", "ab"},
+          .reject = {"xax", "xbx", "c"},
+      },
+  };
+
+  for (const auto& tc : cases) {
+    const std::string schema = R"({"type":"object","properties":{"s":{"type":"string","pattern":")" +
+                               tc.pattern + R"("}},"required":["s"],"additionalProperties":false})";
+    ASSERT_TRUE(ValidateJsonSchema(schema).has_value()) << tc.pattern;
+
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = schema;
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << tc.pattern << ": " << compiled.error().message;
+
+    for (const auto& ok_val : tc.accept) {
+      const std::string doc = R"({"s":")" + ok_val + R"("})";
+      EXPECT_TRUE(ValidateJsonValueAgainstSchema(doc, schema, /*strict_mode=*/true).has_value())
+          << "validator rejected pattern=" << tc.pattern << " value=" << ok_val;
+      auto m = GrammarMatcher::Create(*compiled);
+      ASSERT_TRUE(m.has_value());
+      EXPECT_TRUE(m->AcceptString(doc))
+          << "matcher rejected pattern=" << tc.pattern << " value=" << ok_val;
+      EXPECT_TRUE(m->AcceptToken(0))
+          << "matcher EOS rejected pattern=" << tc.pattern << " value=" << ok_val;
+      EXPECT_TRUE(m->IsTerminated());
+    }
+    for (const auto& bad_val : tc.reject) {
+      const std::string doc = R"({"s":")" + bad_val + R"("})";
+      EXPECT_FALSE(ValidateJsonValueAgainstSchema(doc, schema, /*strict_mode=*/true).has_value())
+          << "validator accepted pattern=" << tc.pattern << " value=" << bad_val;
+      auto m = GrammarMatcher::Create(*compiled);
+      ASSERT_TRUE(m.has_value());
+      EXPECT_FALSE(m->AcceptString(doc) && m->IsCompleted())
+          << "matcher accepted pattern=" << tc.pattern << " value=" << bad_val;
+    }
+  }
+
+  // Unsupported internal anchor placements must be rejected at admission.
+  for (const std::string& bad_pat : {"a^b", "a$b", "(^a|b$)", R"(\\\\^foo)"}) {
+    const std::string schema = R"({"type":"string","pattern":")" + bad_pat + R"("})";
+    auto res = ValidateJsonSchema(schema);
+    ASSERT_FALSE(res.has_value()) << "should reject internal anchor pattern: " << bad_pat;
+    EXPECT_EQ(res.error().code, ErrorCode::kUnsupportedSchema) << bad_pat;
+  }
+
+  // Character classes containing ^, $, | must not be misread as anchors/alternation,
+  // and a property literally named "pattern" must not be rewritten as a regex.
+  {
+    const std::string schema = R"({
+      "type": "object",
+      "properties": {
+        "pattern": {"type": "string", "pattern": "^ok"},
+        "cls": {"type": "string", "pattern": "[^a-z][a$b][a|b]"}
+      },
+      "required": ["pattern", "cls"],
+      "additionalProperties": false
+    })";
+    ASSERT_TRUE(ValidateJsonSchema(schema).has_value());
+    GrammarSpec spec;
+    spec.kind = GrammarKind::kJsonSchema;
+    spec.schema_json = schema;
+    auto compiled = compiler.Compile(vocab, spec);
+    ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
+    const std::string ok_doc = R"({"cls":"x1$ay","pattern":"okay"})";
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema(ok_doc, schema, /*strict_mode=*/true).has_value());
+    auto m = GrammarMatcher::Create(*compiled);
+    ASSERT_TRUE(m.has_value());
+    EXPECT_TRUE(m->AcceptString(ok_doc));
+    EXPECT_TRUE(m->AcceptToken(0));
+    EXPECT_TRUE(m->IsTerminated());
+    EXPECT_FALSE(
+        ValidateJsonValueAgainstSchema(R"({"pattern":"nope","cls":"x1$ay"})", schema, true)
+            .has_value());
+  }
+}
+
+TEST(GrammarSchemaValidatorTest, OneOfInvalidBranchReportsInvalidSchemaBeforeDisjointness) {
+  for (const std::string_view invalid_one_of : {
+           std::string_view(R"({"oneOf":[{"$ref":"#/$defs/missing"},{"type":"string"}]})"),
+           std::string_view(R"({"oneOf":[{"enum":[]},{"type":"string"}]})"),
+       }) {
+    auto res = ValidateJsonSchema(invalid_one_of);
+    ASSERT_FALSE(res.has_value()) << invalid_one_of;
+    EXPECT_EQ(res.error().code, ErrorCode::kInvalidSchema) << invalid_one_of;
+  }
+
+  // Subtle overlapping oneOf cases must be rejected as unsupported.
+  for (const std::string_view overlapping : {
+           std::string_view(R"({"oneOf":[{"enum":[1]},{"const":1.0}]})"),
+           std::string_view(R"({"oneOf":[{"type":["string","integer"]},{"type":"number"}]})"),
+           std::string_view(
+               R"({"oneOf":[{"type":"object","required":["k"],"properties":{"k":{"const":"a"}}},{"properties":{"k":{"const":"b"}},"required":["k"]}]})"),
+       }) {
+    auto res = ValidateJsonSchema(overlapping);
+    ASSERT_FALSE(res.has_value()) << overlapping;
+    EXPECT_EQ(res.error().code, ErrorCode::kUnsupportedSchema) << overlapping;
+  }
+}
+
+TEST(GrammarSchemaValidatorTest, MultipleOfFloatSpelledIntegerUsesExactIntegerArithmetic) {
+  const std::string schema_float_div = R"({"type":"integer","multipleOf":2.0})";
+  const std::string schema_int_div = R"({"type":"integer","multipleOf":2})";
+  const std::string schema_div3 = R"({"type":"integer","multipleOf":3})";
+
+  ASSERT_TRUE(ValidateJsonSchema(schema_float_div).has_value());
+  ASSERT_TRUE(ValidateJsonSchema(schema_int_div).has_value());
+  ASSERT_TRUE(ValidateJsonSchema(schema_div3).has_value());
+
+  for (const std::string& schema : {schema_float_div, schema_int_div}) {
+    EXPECT_FALSE(ValidateJsonValueAgainstSchema("1797093491", schema).has_value()) << schema;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema("1797093492", schema).has_value()) << schema;
+    EXPECT_FALSE(ValidateJsonValueAgainstSchema("-1797093491", schema).has_value()) << schema;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema("-1797093492", schema).has_value()) << schema;
+    EXPECT_FALSE(ValidateJsonValueAgainstSchema("9007199254740993", schema).has_value()) << schema;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema("9007199254740992", schema).has_value()) << schema;
+    EXPECT_TRUE(ValidateJsonValueAgainstSchema("-9223372036854775808", schema).has_value())
+        << schema;
+  }
+  EXPECT_FALSE(ValidateJsonValueAgainstSchema("-9223372036854775808", schema_div3).has_value());
 }
 
 }  // namespace

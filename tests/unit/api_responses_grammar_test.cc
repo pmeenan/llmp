@@ -1690,6 +1690,63 @@ TEST(ConstrainedOutput, StrictToolChoiceValidationAndArgumentCheck) {
       EXPECT_EQ(bad_json_compiled.error().code, grammar::ErrorCode::kUnsupportedSchema)
           << bad_params;
     }
+
+    // Strict structured responses must reject pattern+minLength and overlapping oneOf at admission.
+    for (const std::string_view bad_schema : {
+             std::string_view(
+                 R"({"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$","minLength":3}},"required":["s"],"additionalProperties":false})"),
+             std::string_view(
+                 R"({"type":"object","properties":{"n":{"oneOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":5}]}},"required":["n"],"additionalProperties":false})"),
+         }) {
+      const std::string body = std::format(R"({{
+        "model": "alpha",
+        "response_format": {{
+          "type": "json_schema",
+          "json_schema": {{"name": "strict_check", "strict": true, "schema": {}}}
+        }},
+        "messages": [{{"role": "user", "content": "hi"}}]
+      }})",
+                                           bad_schema);
+      auto bad_req = api::ParseChatRequest(body);
+      ASSERT_FALSE(bad_req.has_value()) << bad_schema;
+      EXPECT_EQ(bad_req.error().status, 400) << bad_schema;
+    }
+
+    // Strict tool calls with prefix/suffix patterns (^https:// and [.]txt$) accept valid values.
+    {
+      auto pat_req = api::ParseChatRequest(R"({
+        "model": "alpha",
+        "tool_choice": {"type": "function", "function": {"name": "fetch_doc"}},
+        "tools": [{
+          "type": "function",
+          "function": {
+            "name": "fetch_doc",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "url": {"type": "string", "pattern": "^https://"},
+                "filename": {"type": "string", "pattern": "[.]txt$"}
+              },
+              "required": ["url", "filename"],
+              "additionalProperties": false
+            }
+          }
+        }],
+        "messages": [{"role": "user", "content": "fetch"}]
+      })");
+      ASSERT_TRUE(pat_req.has_value()) << pat_req.error().message;
+      auto tool_spec = BuildGrammarSpec(*pat_req);
+      ASSERT_TRUE(tool_spec.has_value());
+      auto tool_compiled = SharedGrammarCompiler().Compile(*vocab, *tool_spec);
+      ASSERT_TRUE(tool_compiled.has_value()) << tool_compiled.error().message;
+      EXPECT_TRUE(ValidateStrictToolArguments(
+          *tool_compiled, R"({"url":"https://example.com","filename":"report.txt"})"));
+      EXPECT_FALSE(ValidateStrictToolArguments(
+          *tool_compiled, R"({"url":"http://example.com","filename":"report.txt"})"));
+      EXPECT_FALSE(ValidateStrictToolArguments(
+          *tool_compiled, R"({"url":"https://example.com","filename":"report.txt.bak"})"));
+    }
   }
 }
 

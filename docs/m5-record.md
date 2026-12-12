@@ -135,7 +135,7 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     grouping preserving sibling provenance, and confined Whisper/Kokoro speech
     imports without `std::tmpfile()` + `--no-archive-event`/`--strict-links`
     forwarding (`cpu` `45/45`; `spark` `45/45`, `llmp-runtime` curl-free).
-  - M5-R5 (#4 & #5): Order-independent semantic JSON Schema validation for
+  - `cee94a54` (M5-R5, #4 & #5): Order-independent semantic JSON Schema validation for
     strict tool calls (`ValidateJsonValueAgainstSchema` on `CompiledGrammarHandle`)
     and strict rejection of sibling constraints silently dropped by `xgrammar`
     (alongside `enum`/`const`/`allOf`/`anyOf`/`oneOf`/`$ref`, `format`+`pattern`,
@@ -145,6 +145,26 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `api_gemini_fim_test`, `management_install_test`, `import_hardening_test`,
     `cli_test`, `api_test`, `32/32` `unit.fake.LlmTools.*` passed, `llmp-runtime`
     curl-free, `rc=0`).
+- **Post-closeout external correctness review round 3 (all 7 findings fixed & verified):**
+  - `cd720451` (M5-R9, #3 & #7): Non-blocking post-grant `JobManager::CancelJob`
+    (`202 Accepted` while settling, denying subsequent component/composition
+    grants while preserving `granted_artifact_ids` and publish leases, updated
+    `docs/architecture.md`) and direct outermost composition ID propagation from
+    `llmp::cli::Import` to `llmp::cli::Install` (`cpu`: `47/47`; `spark`
+    `m5-r9-merge-check`: `47/47`, `llmp-runtime` curl-free, `rc=0`).
+  - `ae8bcd8c` (M5-R8, #2): Eliminated intermediate `http::Chunk` and
+    `StreamEncoder` Responses serialization copies and accounted for peak live
+    buffers including chunk framing and capacity growth (`cpu`: `18/18` +
+    `263/263`; `spark` `m5-r8-merge-check`: `18/18` + `263/263`, `rc=0`).
+  - M5-R7 (#1, #4, #5, #6): Rejected `pattern`/`format` + `minLength`/`maxLength`
+    and non-disjoint `oneOf` branches, shared a single `std::shared_ptr<const std::string>`
+    canonical schema across grammar cache and handle, added JSON Schema
+    unanchored/anchor `pattern` normalization for both grammar compilation and
+    strict tool validation, and normalized float-spelled integer `multipleOf`
+    divisors to exact 64-bit integer modulo (`cpu`: `grammar_test` `17/17`,
+    `api_responses_grammar_test` `18/18`, `tool_grammar_test` `19/19`,
+    `unit.fake.LlmTools.*` `32/32`; `spark` `m5-r7-merge-check`: `86/86`,
+    `llmp-runtime` curl-free, `rc=0`).
 
 ---
 

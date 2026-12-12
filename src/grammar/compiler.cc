@@ -60,14 +60,26 @@ struct VocabKeyHash {
 struct CacheKey {
   std::string vocab_digest;
   GrammarKind kind = GrammarKind::kJsonObject;
-  std::string canonical_schema;
+  std::shared_ptr<const std::string> canonical_schema;
   bool strict_mode = true;
   bool any_whitespace = true;
 
-  bool operator==(const CacheKey&) const = default;
+  std::string_view canonical_schema_view() const noexcept {
+    return canonical_schema ? std::string_view(*canonical_schema) : std::string_view{};
+  }
 
-  std::size_t KeyBytes() const {
-    return sizeof(CacheKey) + vocab_digest.capacity() + canonical_schema.capacity();
+  bool operator==(const CacheKey& other) const noexcept {
+    return vocab_digest == other.vocab_digest && kind == other.kind &&
+           strict_mode == other.strict_mode && any_whitespace == other.any_whitespace &&
+           canonical_schema_view() == other.canonical_schema_view();
+  }
+
+  std::size_t SchemaBytes() const noexcept {
+    return canonical_schema ? (sizeof(std::string) + canonical_schema->capacity()) : 0U;
+  }
+
+  std::size_t ShallowKeyBytes() const noexcept {
+    return sizeof(CacheKey) + vocab_digest.capacity();
   }
 };
 
@@ -78,7 +90,7 @@ struct CacheKeyHash {
       h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
     };
     mix(static_cast<std::size_t>(k.kind));
-    mix(std::hash<std::string>{}(k.canonical_schema));
+    mix(std::hash<std::string_view>{}(k.canonical_schema_view()));
     mix(k.strict_mode ? 1U : 0U);
     mix(k.any_whitespace ? 1U : 0U);
     return h;
@@ -106,7 +118,8 @@ std::size_t CompiledGrammarHandle::memory_bytes() const {
 }
 
 std::string_view CompiledGrammarHandle::canonical_schema() const {
-  return impl_ ? std::string_view(impl_->canonical_schema) : std::string_view{};
+  return (impl_ && impl_->canonical_schema) ? std::string_view(*impl_->canonical_schema)
+                                            : std::string_view{};
 }
 
 bool CompiledGrammarHandle::strict_mode() const {
@@ -299,14 +312,25 @@ struct GrammarCompiler::Impl {
 
   void CachePutLocked(const CacheKey& key, const VocabKey& vocab_key,
                       const std::shared_ptr<const CompiledGrammarHandle::Impl>& value) {
-    const std::size_t key_bytes = key.KeyBytes();
-    if (config.max_cache_bytes == 0 || value->memory_bytes > config.max_cache_bytes ||
-        key_bytes > config.max_cache_bytes - value->memory_bytes) {
+    // One immutable canonical_schema string is shared across the handle, LRU
+    // entry, and hash index; charge its heap allocation once plus the shallow
+    // key/index metadata.
+    const std::size_t schema_bytes = key.SchemaBytes();
+    const std::size_t shallow_key_bytes = key.ShallowKeyBytes();
+    const std::size_t vocab_key_bytes = vocab_key.KeyBytes();
+    if (config.max_cache_bytes == 0 || value->memory_bytes > config.max_cache_bytes) {
       return;
     }
-    const std::size_t entry_bytes = value->memory_bytes + key_bytes;
+    const std::size_t remaining_after_val = config.max_cache_bytes - value->memory_bytes;
+    if (schema_bytes > remaining_after_val) {
+      return;
+    }
+    const std::size_t key_overhead = 2U * shallow_key_bytes + vocab_key_bytes;
+    if (key_overhead > remaining_after_val - schema_bytes) {
+      return;
+    }
+    const std::size_t entry_bytes = value->memory_bytes + schema_bytes + key_overhead;
     const std::size_t vocab_mem = value->vocab ? value->vocab->memory_bytes : 0;
-    const std::size_t vocab_key_bytes = vocab_key.KeyBytes();
     if (vocab_mem > config.max_cache_bytes ||
         vocab_key_bytes > config.max_cache_bytes - vocab_mem) {
       return;
@@ -372,8 +396,10 @@ struct GrammarCompiler::Impl {
                                                                  mem);
     }
 
+    const std::string xg_schema =
+        RewriteSchemaPatternsForXGrammar(job.key.canonical_schema_view());
     auto maybe_grammar = xgrammar::Grammar::TryFromJSONSchema(
-        job.key.canonical_schema, job.key.any_whitespace, /*indent=*/std::nullopt,
+        xg_schema, job.key.any_whitespace, /*indent=*/std::nullopt,
         /*separators=*/std::nullopt, job.key.strict_mode);
     if (std::holds_alternative<std::string>(maybe_grammar)) {
       return std::unexpected(Error{
@@ -494,7 +520,9 @@ CompileHandle GrammarCompiler::CompileAsync(const VocabularyAdapter& vocab,
       state->ready = true;
       return CompileHandle(std::move(state));
     }
-    key.canonical_schema = std::move(validated->canonical_json);
+    validated->canonical_json.shrink_to_fit();
+    key.canonical_schema =
+        std::make_shared<const std::string>(std::move(validated->canonical_json));
   }
 
   VocabKey vocab_key;

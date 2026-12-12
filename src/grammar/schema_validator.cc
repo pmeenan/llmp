@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "grammar/internal.h"
 
 namespace llmp::grammar {
 namespace {
@@ -144,6 +145,145 @@ bool IsSupportedFormat(std::string_view format) { return IsInList(format, kSuppo
 
 Error MakeError(ErrorCode code, std::string message) {
   return Error{.code = code, .message = std::move(message)};
+}
+
+bool JsonValuesEqual(Value a, Value b, std::size_t depth, std::size_t max_depth);
+
+// Converts a JSON Schema `pattern` (ECMA-262 unanchored substring match) into a
+// whole-string regex for xgrammar (which treats regexes as whole-string matches
+// and ignores `^`/`$`). Rejects unescaped `^`/`$` anchors that do not sit at
+// top-level alternative boundaries.
+std::expected<std::string, Error> NormalizePatternForWholeStringMatch(std::string_view pattern,
+                                                                      std::string_view path) {
+  bool case_insensitive = false;
+  std::string_view body = pattern;
+  if (body.starts_with("(?i)")) {
+    case_insensitive = true;
+    body.remove_prefix(4);
+  }
+
+  // Split into top-level alternatives (unescaped '|' at paren depth 0 outside [...]).
+  std::vector<std::string_view> alts;
+  std::size_t alt_start = 0;
+  std::size_t paren_depth = 0;
+  bool in_class = false;
+  bool class_first = false;
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    const char ch = body[i];
+    if (ch == '\\') {
+      if (i + 1 < body.size()) {
+        ++i;
+      }
+      class_first = false;
+      continue;
+    }
+    if (in_class) {
+      if (ch == ']' && !class_first) {
+        in_class = false;
+      } else if (ch == '^' && class_first) {
+        // Negated class opening `[^` still allows literal `]` immediately after.
+        continue;
+      }
+      class_first = false;
+      continue;
+    }
+    if (ch == '[') {
+      in_class = true;
+      class_first = true;
+    } else if (ch == '(') {
+      ++paren_depth;
+    } else if (ch == ')' && paren_depth > 0) {
+      --paren_depth;
+    } else if (ch == '|' && paren_depth == 0) {
+      alts.push_back(body.substr(alt_start, i - alt_start));
+      alt_start = i + 1;
+    }
+  }
+  alts.push_back(body.substr(alt_start));
+
+  std::string out;
+  out.reserve(pattern.size() + alts.size() * 20U);
+  if (case_insensitive) {
+    out.append("(?i)");
+  }
+
+  for (std::size_t alt_idx = 0; alt_idx < alts.size(); ++alt_idx) {
+    if (alt_idx > 0) {
+      out.push_back('|');
+    }
+    const std::string_view alt = alts[alt_idx];
+    const bool anchored_start = !alt.empty() && alt.front() == '^';
+    const std::size_t scan_begin = anchored_start ? 1U : 0U;
+
+    // Scan the alternative to detect a trailing unescaped '$' and reject any
+    // non-boundary unescaped '^' or '$' outside character classes.
+    bool anchored_end = false;
+    bool alt_in_class = false;
+    bool alt_class_first = false;
+    for (std::size_t i = scan_begin; i < alt.size(); ++i) {
+      const char ch = alt[i];
+      if (ch == '\\') {
+        if (i + 1 < alt.size()) {
+          ++i;
+        }
+        alt_class_first = false;
+        continue;
+      }
+      if (alt_in_class) {
+        if (ch == ']' && !alt_class_first) {
+          alt_in_class = false;
+        } else if (ch == '^' && alt_class_first) {
+          continue;
+        }
+        alt_class_first = false;
+        continue;
+      }
+      if (ch == '[') {
+        alt_in_class = true;
+        alt_class_first = true;
+      } else if (ch == '^') {
+        return std::unexpected(MakeError(
+            ErrorCode::kUnsupportedSchema,
+            std::string(path) +
+                ": 'pattern' anchor '^' is only supported at the start of a top-level alternative"));
+      } else if (ch == '$') {
+        if (i + 1 == alt.size()) {
+          anchored_end = true;
+        } else {
+          return std::unexpected(MakeError(
+              ErrorCode::kUnsupportedSchema,
+              std::string(path) +
+                  ": 'pattern' anchor '$' is only supported at the end of a top-level alternative"));
+        }
+      }
+    }
+
+    const std::size_t core_end = anchored_end ? (alt.size() - 1U) : alt.size();
+    const std::string_view core = alt.substr(scan_begin, core_end - scan_begin);
+    if (core.empty()) {
+      if (anchored_start && anchored_end) {
+        if (alts.size() == 1U) {
+          out.append("^$");
+        }
+        // In multi-alternative regexes, an empty alternative matches the empty string.
+      } else {
+        out.append("[\\s\\S]*");
+      }
+    } else if (anchored_start && anchored_end) {
+      out.append(core);
+    } else {
+      if (!anchored_start) {
+        out.append("[\\s\\S]*");
+      }
+      out.append("(?:");
+      out.append(core);
+      out.push_back(')');
+      if (!anchored_end) {
+        out.append("[\\s\\S]*");
+      }
+    }
+  }
+  return out;
 }
 
 std::expected<std::string, Error> DecodeJsonPointerSegment(std::string_view segment) {
@@ -279,6 +419,184 @@ std::expected<std::uint64_t, Error> ParseNonNegativeCount(Value value, std::stri
                                          "' exceeds maximum allowed bound"));
   }
   return *u;
+}
+
+std::expected<Value, Error> ResolveJsonPointer(Value root, std::string_view ref);
+
+std::optional<Value> ResolveDirectRefChain(Value root, Value node, std::size_t max_ref_depth) {
+  std::unordered_set<std::string> seen;
+  Value cur = node;
+  std::size_t hops = 0;
+  while (cur.is_object()) {
+    auto ref = cur.find("$ref");
+    if (!ref.has_value()) {
+      return cur;
+    }
+    if (!ref->is_string() || hops >= max_ref_depth) {
+      return std::nullopt;
+    }
+    std::string uri(ref->string());
+    if (!seen.insert(uri).second) {
+      return std::nullopt;
+    }
+    auto target = ResolveJsonPointer(root, uri);
+    if (!target) {
+      return std::nullopt;
+    }
+    cur = *target;
+    ++hops;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<Value>> ExtractFiniteValues(Value node) {
+  if (!node.is_object()) return std::nullopt;
+  if (auto c = node.find("const"); c.has_value()) {
+    return std::vector<Value>{*c};
+  }
+  if (auto e = node.find("enum"); e.has_value() && e->is_array() && e->size() > 0) {
+    std::vector<Value> values;
+    values.reserve(e->size());
+    for (std::size_t i = 0; i < e->size(); ++i) {
+      values.push_back(e->at(i));
+    }
+    return values;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<std::string_view>> ExtractExplicitTypeSet(Value node) {
+  if (!node.is_object()) return std::nullopt;
+  auto t = node.find("type");
+  if (!t.has_value()) return std::nullopt;
+  if (t->is_string()) {
+    return std::vector<std::string_view>{t->string()};
+  }
+  if (t->is_array() && t->size() > 0) {
+    std::vector<std::string_view> types;
+    types.reserve(t->size());
+    for (std::size_t i = 0; i < t->size(); ++i) {
+      if (!t->at(i).is_string()) return std::nullopt;
+      types.push_back(t->at(i).string());
+    }
+    return types;
+  }
+  return std::nullopt;
+}
+
+bool TypeSetsOverlap(const std::vector<std::string_view>& lhs,
+                     const std::vector<std::string_view>& rhs) {
+  for (std::string_view a : lhs) {
+    for (std::string_view b : rhs) {
+      if (a == b) return true;
+      if ((a == "integer" || a == "number") && (b == "integer" || b == "number")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool AreDirectTypeOrFiniteDisjoint(Value a, Value b, const SchemaLimits& limits) {
+  const auto fa = ExtractFiniteValues(a);
+  const auto fb = ExtractFiniteValues(b);
+  const auto ta = ExtractExplicitTypeSet(a);
+  const auto tb = ExtractExplicitTypeSet(b);
+
+  if (fa && fb) {
+    for (const Value& va : *fa) {
+      for (const Value& vb : *fb) {
+        if (JsonValuesEqual(va, vb, /*depth=*/0, limits.max_depth)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (fa && tb) {
+    for (const Value& va : *fa) {
+      for (std::string_view t : *tb) {
+        if (ValueMatchesJsonSchemaType(va, t)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (fb && ta) {
+    for (const Value& vb : *fb) {
+      for (std::string_view t : *ta) {
+        if (ValueMatchesJsonSchemaType(vb, t)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (ta && tb) {
+    return !TypeSetsOverlap(*ta, *tb);
+  }
+  return false;
+}
+
+bool ObjectRequiresProperty(Value obj_schema, std::string_view key) {
+  auto req = obj_schema.find("required");
+  if (!req.has_value() || !req->is_array()) return false;
+  for (std::size_t i = 0; i < req->size(); ++i) {
+    if (req->at(i).is_string() && req->at(i).string() == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AreOneOfPairDisjoint(Value root, Value lhs_raw, Value rhs_raw, const SchemaLimits& limits) {
+  auto lhs = ResolveDirectRefChain(root, lhs_raw, limits.max_ref_depth);
+  auto rhs = ResolveDirectRefChain(root, rhs_raw, limits.max_ref_depth);
+  if (!lhs || !rhs) return false;
+
+  if (AreDirectTypeOrFiniteDisjoint(*lhs, *rhs, limits)) {
+    return true;
+  }
+
+  // Discriminated object union: both branches require type "object" and share
+  // a required property whose schemas are provably disjoint.
+  const auto ta = ExtractExplicitTypeSet(*lhs);
+  const auto tb = ExtractExplicitTypeSet(*rhs);
+  if (ta && tb && ta->size() == 1U && (*ta)[0] == "object" && tb->size() == 1U &&
+      (*tb)[0] == "object") {
+    auto req_a = lhs->find("required");
+    auto props_a = lhs->find("properties");
+    auto props_b = rhs->find("properties");
+    if (req_a.has_value() && req_a->is_array() && props_a.has_value() && props_a->is_object() &&
+        props_b.has_value() && props_b->is_object()) {
+      for (std::size_t i = 0; i < req_a->size(); ++i) {
+        if (!req_a->at(i).is_string()) continue;
+        const std::string_view disc_key = req_a->at(i).string();
+        if (!ObjectRequiresProperty(*rhs, disc_key)) continue;
+        auto pa = props_a->find(disc_key);
+        auto pb = props_b->find(disc_key);
+        if (!pa.has_value() || !pb.has_value()) continue;
+        auto pa_res = ResolveDirectRefChain(root, *pa, limits.max_ref_depth);
+        auto pb_res = ResolveDirectRefChain(root, *pb, limits.max_ref_depth);
+        if (pa_res && pb_res && AreDirectTypeOrFiniteDisjoint(*pa_res, *pb_res, limits)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool AreOneOfBranchesPairwiseDisjoint(Value root, Value one_of_arr, const SchemaLimits& limits) {
+  for (std::size_t i = 0; i < one_of_arr.size(); ++i) {
+    for (std::size_t j = i + 1; j < one_of_arr.size(); ++j) {
+      if (!AreOneOfPairDisjoint(root, one_of_arr.at(i), one_of_arr.at(j), limits)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 class SchemaValidator {
@@ -540,7 +858,15 @@ class SchemaValidator {
             path + ": 'pattern' must use printable ASCII regex syntax (use escape sequences for "
                    "control or non-ASCII characters)"));
       }
+      auto normalized = NormalizePatternForWholeStringMatch(p, path);
+      if (!normalized) {
+        return std::unexpected(std::move(normalized.error()));
+      }
       if (auto err = xgrammar::Grammar::ValidateRegexPattern(std::string(p)); err.has_value()) {
+        return std::unexpected(MakeError(ErrorCode::kInvalidSchema,
+                                         path + ": invalid 'pattern' regex: " + *err));
+      }
+      if (auto err = xgrammar::Grammar::ValidateRegexPattern(*normalized); err.has_value()) {
         return std::unexpected(MakeError(ErrorCode::kInvalidSchema,
                                          path + ": invalid 'pattern' regex: " + *err));
       }
@@ -719,6 +1045,13 @@ class SchemaValidator {
             return res;
           }
         }
+        if (comb == "oneOf" && arr->size() > 1 &&
+            !AreOneOfBranchesPairwiseDisjoint(root_, *arr, limits_)) {
+          return std::unexpected(MakeError(
+              ErrorCode::kUnsupportedSchema,
+              path +
+                  ": 'oneOf' with overlapping or non-provably-disjoint branches is not supported"));
+        }
       }
     }
 
@@ -812,12 +1145,18 @@ class SchemaValidator {
       }
     }
 
-    // XGrammar's GenerateString dispatches format before pattern, silently
-    // dropping pattern when both are present.
+    // XGrammar's GenerateString dispatches format before pattern, and both
+    // before length bounds, silently dropping sibling constraints.
     if (node.find("format").has_value() && node.find("pattern").has_value()) {
       return std::unexpected(MakeError(
           ErrorCode::kUnsupportedSchema,
           path + ": 'format' combined with sibling 'pattern' is not supported"));
+    }
+    if ((node.find("pattern").has_value() || node.find("format").has_value()) &&
+        (min_len.has_value() || max_len.has_value())) {
+      return std::unexpected(MakeError(
+          ErrorCode::kUnsupportedSchema,
+          path + ": 'pattern' or 'format' combined with 'minLength'/'maxLength' is not supported"));
     }
 
     // When none of the primary dispatch keywords ($ref, const, enum, anyOf,
@@ -1021,14 +1360,47 @@ bool JsonNumbersEqual(Value a, Value b) {
   return cmp.has_value() && *cmp == 0;
 }
 
-bool IsMultipleOf(Value val, Value divisor) {
-  if (auto vi = val.int64(), di = divisor.int64(); vi && di) {
-    if (*di <= 0) return false;
-    return (*vi % *di) == 0;
+std::optional<std::uint64_t> ExtractExactIntegerMagnitude(Value v) {
+  if (auto u = v.uint64(); u.has_value()) {
+    return *u;
   }
-  if (auto vu = val.uint64(), du = divisor.uint64(); vu && du) {
-    if (*du == 0) return false;
-    return (*vu % *du) == 0;
+  if (auto i = v.int64(); i.has_value()) {
+    if (*i >= 0) {
+      return static_cast<std::uint64_t>(*i);
+    }
+    return static_cast<std::uint64_t>(-(*i + 1)) + 1ULL;
+  }
+  if (auto d = v.float64(); d.has_value() && std::isfinite(*d) && std::trunc(*d) == *d) {
+    constexpr double kMaxUint64Plus1 = 18446744073709551616.0;  // 2^64 (exact)
+    const double abs_d = std::abs(*d);
+    if (abs_d < kMaxUint64Plus1) {
+      return static_cast<std::uint64_t>(abs_d);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t> ExtractExactPositiveInteger(Value v) {
+  if (auto u = v.uint64(); u.has_value()) {
+    return *u > 0U ? u : std::nullopt;
+  }
+  if (auto i = v.int64(); i.has_value()) {
+    return *i > 0 ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(*i)) : std::nullopt;
+  }
+  if (auto d = v.float64(); d.has_value() && std::isfinite(*d) && *d > 0.0 &&
+      std::trunc(*d) == *d) {
+    constexpr double kMaxUint64Plus1 = 18446744073709551616.0;  // 2^64 (exact)
+    if (*d < kMaxUint64Plus1) {
+      return static_cast<std::uint64_t>(*d);
+    }
+  }
+  return std::nullopt;
+}
+
+bool IsMultipleOf(Value val, Value divisor) {
+  if (auto mag = ExtractExactIntegerMagnitude(val), div = ExtractExactPositiveInteger(divisor);
+      mag && div) {
+    return (*mag % *div) == 0U;
   }
   auto vd = val.float64();
   auto dd = divisor.float64();
@@ -1078,6 +1450,7 @@ std::expected<bool, Error> MatchesXGrammarStringConstraint(std::string_view valu
                                                            std::string_view constraint_val,
                                                            std::string_view path,
                                                            const SchemaLimits& limits) {
+  std::string effective_constraint(constraint_val);
   if (keyword == "pattern") {
     if (constraint_val.size() > limits.max_pattern_bytes) {
       return std::unexpected(MakeError(
@@ -1092,11 +1465,20 @@ std::expected<bool, Error> MatchesXGrammarStringConstraint(std::string_view valu
           MakeError(ErrorCode::kUnsupportedSchema,
                     std::string(path) + ": 'pattern' must use printable ASCII regex syntax"));
     }
+    auto normalized = NormalizePatternForWholeStringMatch(constraint_val, path);
+    if (!normalized) {
+      return std::unexpected(std::move(normalized.error()));
+    }
     if (auto err = xgrammar::Grammar::ValidateRegexPattern(std::string(constraint_val));
         err.has_value()) {
       return std::unexpected(
           MakeError(ErrorCode::kInvalidSchema, std::string(path) + ": invalid 'pattern': " + *err));
     }
+    if (auto err = xgrammar::Grammar::ValidateRegexPattern(*normalized); err.has_value()) {
+      return std::unexpected(
+          MakeError(ErrorCode::kInvalidSchema, std::string(path) + ": invalid 'pattern': " + *err));
+    }
+    effective_constraint = std::move(*normalized);
   } else if (keyword == "format") {
     if (!IsSupportedFormat(constraint_val)) {
       return std::unexpected(MakeError(ErrorCode::kUnsupportedSchema,
@@ -1108,7 +1490,7 @@ std::expected<bool, Error> MatchesXGrammarStringConstraint(std::string_view valu
   std::string mini_schema = R"({"type":"string",")";
   mini_schema.append(keyword);
   mini_schema.append(R"(":)");
-  AppendQuoted(constraint_val, mini_schema);
+  AppendQuoted(effective_constraint, mini_schema);
   mini_schema.push_back('}');
 
   auto maybe_grammar = xgrammar::Grammar::TryFromJSONSchema(
@@ -1490,7 +1872,84 @@ class JsonValueValidator {
   SchemaLimits limits_;
 };
 
+void AppendSchemaForXGrammar(Value node, bool is_schema_object, std::string& out) {
+  if (!is_schema_object || !node.is_object()) {
+    AppendCanonicalJson(node, out);
+    return;
+  }
+  std::vector<std::size_t> order(node.size());
+  for (std::size_t i = 0; i < node.size(); ++i) {
+    order[i] = i;
+  }
+  std::ranges::sort(order, [&](std::size_t a, std::size_t b) { return node.key(a) < node.key(b); });
+  out.push_back('{');
+  for (std::size_t idx = 0; idx < order.size(); ++idx) {
+    if (idx > 0) out.push_back(',');
+    const std::size_t member_i = order[idx];
+    const std::string_view key = node.key(member_i);
+    const Value val = node.member(member_i);
+    AppendQuoted(key, out);
+    out.push_back(':');
+    if (key == "pattern" && val.is_string()) {
+      auto normalized = NormalizePatternForWholeStringMatch(val.string(), "#");
+      AppendQuoted(normalized ? std::string_view(*normalized) : val.string(), out);
+    } else if (key == "properties" || key == "$defs" || key == "definitions") {
+      if (val.is_object()) {
+        std::vector<std::size_t> sub_order(val.size());
+        for (std::size_t j = 0; j < val.size(); ++j) sub_order[j] = j;
+        std::ranges::sort(
+            sub_order, [&](std::size_t a, std::size_t b) { return val.key(a) < val.key(b); });
+        out.push_back('{');
+        for (std::size_t j = 0; j < sub_order.size(); ++j) {
+          if (j > 0) out.push_back(',');
+          const std::size_t m = sub_order[j];
+          AppendQuoted(val.key(m), out);
+          out.push_back(':');
+          AppendSchemaForXGrammar(val.member(m), /*is_schema_object=*/true, out);
+        }
+        out.push_back('}');
+      } else {
+        AppendCanonicalJson(val, out);
+      }
+    } else if (key == "items" || key == "additionalProperties") {
+      AppendSchemaForXGrammar(val, /*is_schema_object=*/val.is_object(), out);
+    } else if (key == "prefixItems" || key == "anyOf" || key == "oneOf" || key == "allOf") {
+      if (val.is_array()) {
+        out.push_back('[');
+        for (std::size_t j = 0; j < val.size(); ++j) {
+          if (j > 0) out.push_back(',');
+          AppendSchemaForXGrammar(val.at(j), /*is_schema_object=*/true, out);
+        }
+        out.push_back(']');
+      } else {
+        AppendCanonicalJson(val, out);
+      }
+    } else {
+      AppendCanonicalJson(val, out);
+    }
+  }
+  out.push_back('}');
+}
+
 }  // namespace
+
+std::string RewriteSchemaPatternsForXGrammar(std::string_view canonical_schema) {
+  if (canonical_schema.find("\"pattern\"") == std::string_view::npos) {
+    return std::string(canonical_schema);
+  }
+  Limits parse_limits;
+  parse_limits.max_bytes = std::max<std::size_t>(parse_limits.max_bytes, canonical_schema.size());
+  parse_limits.max_string_bytes =
+      std::max<std::size_t>(parse_limits.max_string_bytes, canonical_schema.size());
+  auto doc = Parse(canonical_schema, parse_limits);
+  if (!doc || !doc->root().is_object()) {
+    return std::string(canonical_schema);
+  }
+  std::string out;
+  out.reserve(canonical_schema.size() + 64U);
+  AppendSchemaForXGrammar(doc->root(), /*is_schema_object=*/true, out);
+  return out;
+}
 
 std::expected<ValidatedSchema, Error> ValidateJsonSchema(std::string_view schema_json,
                                                          const SchemaLimits& limits) {

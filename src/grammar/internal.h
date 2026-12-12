@@ -13,12 +13,17 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "grammar/compiler.h"
 #include "grammar/tokenizer_adapter.h"
 
 namespace llmp::grammar {
+
+// Rewrites JSON Schema `pattern` strings in `canonical_schema` into whole-string
+// regexes matching JSON Schema substring/anchor semantics for xgrammar.
+std::string RewriteSchemaPatternsForXGrammar(std::string_view canonical_schema);
 
 struct VocabularyAdapter::Impl {
   xgrammar::TokenizerInfo tokenizer_info;
@@ -40,11 +45,11 @@ struct CompiledGrammarHandle::Impl {
   xgrammar::CompiledGrammar compiled;
   std::shared_ptr<const VocabularyAdapter::Impl> vocab;
   std::size_t memory_bytes = 0;
-  std::string canonical_schema;
+  std::shared_ptr<const std::string> canonical_schema;
   bool strict_mode = true;
 
   Impl(xgrammar::CompiledGrammar cg, std::shared_ptr<const VocabularyAdapter::Impl> v,
-       std::size_t bytes, std::string schema = {}, bool strict = true)
+       std::size_t bytes, std::shared_ptr<const std::string> schema = {}, bool strict = true)
       : compiled(std::move(cg)),
         vocab(std::move(v)),
         memory_bytes(bytes),
