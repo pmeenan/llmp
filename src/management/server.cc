@@ -754,16 +754,11 @@ void ManagementServer::HandleConnection(int client_fd) {
       return;
     }
     if (req.method == "DELETE") {
-      const std::filesystem::path dir = config_.installed_dir / id;
-      std::error_code ec;
-      if (!std::filesystem::is_directory(dir, ec) || ec) {
-        SendError(client_fd, 404, "artifact not found");
-        return;
-      }
       auto removed =
           RemoveArtifactQuiesced(config_.installed_dir, id, leases_, config_.quiescence_timeout);
       if (!removed) {
-        SendError(client_fd, 409, removed.error());
+        const int status = removed.error().ends_with("not found in store") ? 404 : 409;
+        SendError(client_fd, status, removed.error());
         return;
       }
       SendResponse(client_fd, 200, std::format("{{\"removed\":{}}}\n", JsonEscape(id)));

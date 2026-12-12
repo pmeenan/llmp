@@ -3131,4 +3131,306 @@ TEST(ManagementInstallTest, InterruptedReplacementReconciledBeforeDeleteAndBefor
   EXPECT_FALSE(fs::exists(backup_c));
 }
 
+TEST(ManagementServerTest, StartupRecoveryReconcilesInterruptedReplacementForHttpGetAndDelete) {
+  TempDir tmp("startup-reconcile-http-r17");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir);
+
+  const std::string dep_id(64, '1');
+  const std::string comp_id(64, '2');
+  const std::string late_id(64, '3');
+  const std::string missing_id(64, '4');
+
+  WriteFile(installed_dir / dep_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_id));
+  WriteFile(staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
+            std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                        comp_id, dep_id));
+  ASSERT_FALSE(fs::exists(installed_dir / comp_id));
+
+  // Seed a crashed running job whose lock is already free.
+  const fs::path free_lock = tmp.path / "crashed-job.lock";
+  WriteFile(free_lock, "");
+  llmp::management::JobRecord crashed;
+  crashed.id = "job-r17crash01";
+  crashed.kind = "import";
+  crashed.status = llmp::management::JobStatus::kRunning;
+  crashed.target = (ckpt_dir / "src").string();
+  crashed.conflict_key = crashed.target;
+  crashed.submit_generation = 1;
+  crashed.install_generation = 1;
+  crashed.publication_granted = true;
+  crashed.lock_file = free_lock.string();
+  WriteFile(jobs_dir / (crashed.id + ".json"), llmp::management::SerializeJobRecord(crashed));
+
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::JobManager jobs({.state_dir = state_dir,
+                                     .installed_dir = installed_dir,
+                                     .checkpoints_dir = ckpt_dir,
+                                     .long_term_dir = std::nullopt,
+                                     .jobs_cgroup_root = std::nullopt,
+                                     .enforce_source_confinement = true,
+                                     .leases = &leases});
+  auto settled = jobs.RecoverOnStartup();
+  ASSERT_TRUE(settled.has_value()) << settled.error();
+  EXPECT_EQ(*settled, 1U);
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_id));
+
+  llmp::management::ManagementServer server(
+      {.bind_address = "127.0.0.1",
+       .port = 0,
+       .endpoints = {},
+       .installed_dir = installed_dir,
+       .bearer_token = std::nullopt,
+       .allowed_hosts = {},
+       .quiescence_timeout = std::chrono::seconds(1),
+       .health_provider = {}},
+      jobs, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+
+  // GET sees the restored composition (200, not 404).
+  const std::string get_comp = RawHttpExchange(
+      port, std::format("GET /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", comp_id,
+                        port));
+  EXPECT_EQ(ParseStatusCode(get_comp), 200) << get_comp;
+
+  // DELETE on the referenced component is refused with 409 because the restored
+  // composition depends on it.
+  const std::string del_dep = RawHttpExchange(
+      port,
+      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                  dep_id, port));
+  EXPECT_EQ(ParseStatusCode(del_dep), 409) << del_dep;
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+
+  // DELETE on the restored composition succeeds (200, not 404).
+  const std::string del_comp = RawHttpExchange(
+      port,
+      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                  comp_id, port));
+  EXPECT_EQ(ParseStatusCode(del_comp), 200) << del_comp;
+  EXPECT_FALSE(fs::exists(installed_dir / comp_id));
+
+  // Even without another startup recovery, HTTP DELETE reconciles an
+  // interrupted replace-backup-* instead of short-circuiting to 404.
+  WriteFile(staging / ("replace-backup-" + late_id + "-job-r17b") / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", late_id));
+  ASSERT_FALSE(fs::exists(installed_dir / late_id));
+  const std::string del_late = RawHttpExchange(
+      port,
+      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                  late_id, port));
+  EXPECT_EQ(ParseStatusCode(del_late), 200) << del_late;
+  EXPECT_FALSE(fs::exists(installed_dir / late_id));
+
+  // Genuinely absent artifact still returns 404.
+  const std::string del_missing = RawHttpExchange(
+      port,
+      std::format("DELETE /llmp/v1/models/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                  missing_id, port));
+  EXPECT_EQ(ParseStatusCode(del_missing), 404) << del_missing;
+
+  server.Stop();
+}
+
+TEST(QuiescenceRemovalTest, RefusesWhenStoreLockHeldDuringRestoration) {
+  TempDir tmp("store-lock-busy-r17");
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  fs::create_directories(installed_dir);
+
+  const std::string dep_id(64, 'a');
+  const std::string comp_id(64, 'b');
+  WriteFile(installed_dir / dep_id / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}", dep_id));
+
+  // Acquire StoreLock to simulate an active importer currently holding the
+  // store lock while its composition is temporarily in `.staging/replace-backup-*`.
+  {
+    auto held_lock = llmp::import::StoreLock::Acquire(installed_dir);
+    ASSERT_TRUE(held_lock.has_value()) << held_lock.error().ToString();
+    WriteFile(staging / ("replace-backup-" + comp_id + "-job-r17") / "composition.json",
+              std::format("{{\"id\":\"{}\",\"components\":[{{\"role\":\"lm\",\"artifact\":\"{}\"}}]}}",
+                          comp_id, dep_id));
+    ASSERT_FALSE(fs::exists(installed_dir / comp_id));
+
+    llmp::management::ArtifactLeaseTracker leases;
+    auto blocked = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_id, leases,
+                                                            std::chrono::milliseconds(50));
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_NE(blocked.error().find("store is busy"), std::string::npos) << blocked.error();
+    EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+  }
+
+  // Once StoreLock is released, RemoveArtifactQuiesced reconciles the backup
+  // under StoreLock and refuses deletion because comp_id references dep_id.
+  llmp::management::ArtifactLeaseTracker leases;
+  auto blocked_after = llmp::management::RemoveArtifactQuiesced(installed_dir, dep_id, leases,
+                                                                std::chrono::milliseconds(50));
+  ASSERT_FALSE(blocked_after.has_value());
+  EXPECT_NE(blocked_after.error().find(comp_id), std::string::npos) << blocked_after.error();
+  EXPECT_TRUE(fs::is_directory(installed_dir / comp_id));
+  EXPECT_TRUE(fs::is_directory(installed_dir / dep_id));
+}
+
+TEST(QuiescenceRemovalTest, FailedRemovalGenerationPersistRollsBackMoveAndMemory) {
+  TempDir tmp("removal-gen-rollback-r17");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path jobs_dir = state_dir / "jobs";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(jobs_dir);
+  fs::create_directories(installed_dir);
+
+  const std::string art_id(64, '6');
+  const std::string manifest_body =
+      std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", art_id);
+  WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
+
+  llmp::management::ArtifactLeaseTracker leases;
+  const fs::path gen_file = jobs_dir / "removal_generations.json";
+  ASSERT_TRUE(leases.AttachRemovalGenerationFile(gen_file).has_value());
+  EXPECT_EQ(leases.RemovalGeneration(art_id), 0U);
+
+  // Obstruct `removal_generations.json` with a directory so AtomicWriteFile's
+  // rename fails with EISDIR.
+  fs::create_directories(gen_file);
+
+  auto failed_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                            std::chrono::milliseconds(50));
+  ASSERT_FALSE(failed_rm.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+  EXPECT_EQ(ReadFile(installed_dir / art_id / "manifest.json"), manifest_body);
+  EXPECT_EQ(leases.RemovalGeneration(art_id), 0U);
+
+  // Verify no stranded `removed-*` directory remains in `.staging`.
+  const fs::path staging = installed_dir / ".staging";
+  if (fs::is_directory(staging)) {
+    for (const auto& entry : fs::directory_iterator(staging)) {
+      const std::string name = entry.path().filename().string();
+      EXPECT_FALSE(name.starts_with("removed-")) << "stranded tombstone: " << name;
+    }
+  }
+
+  // Remove the obstruction and verify DELETE now succeeds cleanly.
+  fs::remove_all(gen_file);
+  auto ok_rm = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                        std::chrono::milliseconds(50));
+  ASSERT_TRUE(ok_rm.has_value()) << ok_rm.error();
+  EXPECT_FALSE(fs::exists(installed_dir / art_id));
+  EXPECT_GT(leases.RemovalGeneration(art_id), 0U);
+
+  // Also test rollback when an artifact ALREADY had a prior removal generation.
+  const std::uint64_t prev_gen = leases.RemovalGeneration(art_id);
+  WriteFile(installed_dir / art_id / "manifest.json", manifest_body);
+  fs::remove(gen_file);
+  fs::create_directories(gen_file);
+
+  auto failed_rm2 = llmp::management::RemoveArtifactQuiesced(installed_dir, art_id, leases,
+                                                             std::chrono::milliseconds(50));
+  ASSERT_FALSE(failed_rm2.has_value());
+  EXPECT_TRUE(fs::is_directory(installed_dir / art_id));
+  EXPECT_EQ(leases.RemovalGeneration(art_id), prev_gen);
+
+  // Verify an orphaned `.staging/removed-*` tombstone (e.g. from a crash after
+  // RecordRemovalDurable succeeded and before remove_all finished) is swept by
+  // StoreLock::Acquire without resurrecting the deleted artifact.
+  const std::string swept_id(64, '7');
+  const fs::path orphan_tomb = staging / ("removed-" + swept_id + "-deadbeefcafe");
+  WriteFile(orphan_tomb / "manifest.json",
+            std::format("{{\"id\":\"{}\",\"format_version\":1}}\n", swept_id));
+  ASSERT_TRUE(fs::is_directory(orphan_tomb));
+  {
+    auto lock = llmp::import::StoreLock::Acquire(installed_dir);
+    ASSERT_TRUE(lock.has_value()) << lock.error().ToString();
+  }
+  EXPECT_FALSE(fs::exists(orphan_tomb));
+  EXPECT_FALSE(fs::exists(installed_dir / swept_id));
+}
+
+TEST(JobManagerTest, QueuedSuccessorNeverSeesBusyStoreLockFromPredecessorCleanup) {
+  TempDir tmp("queued-store-lock-order-r17");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  const fs::path staging = installed_dir / ".staging";
+  const fs::path ckpt_dir = tmp.path / "checkpoints";
+  fs::create_directories(installed_dir);
+  fs::create_directories(ckpt_dir / "src");
+
+  llmp::management::ArtifactLeaseTracker leases;
+  for (int iter = 0; iter < 10; ++iter) {
+    const char hex_digit = static_cast<char>('0' + (iter % 10));
+    const std::string art_id(64, hex_digit);
+    std::atomic<bool> j1_started{false};
+    std::atomic<bool> release_j1{false};
+    std::atomic<int> call_count{0};
+
+    llmp::management::JobManager mgr(
+        {.state_dir = state_dir,
+         .installed_dir = installed_dir,
+         .checkpoints_dir = ckpt_dir,
+         .long_term_dir = std::nullopt,
+         .jobs_cgroup_root = std::nullopt,
+         .enforce_source_confinement = true,
+         .leases = &leases},
+        [&](llmp::management::JobExecutionContext& ctx)
+            -> std::expected<llmp::management::JobExecutionResult, std::string> {
+          const int which = call_count.fetch_add(1);
+          if (which == 0) {
+            j1_started.store(true);
+            while (!release_j1.load()) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (auto g = ctx.request_publish_grant(art_id, {}); !g) {
+              return std::unexpected(g.error());
+            }
+            // Leave a replace-backup-* so j1's cleanup actually acquires
+            // StoreLock and performs reconciliation.
+            WriteFile(staging / ("replace-backup-" + art_id + "-job-r17") / "manifest.json",
+                      std::format("{{\"id\":\"{}\",\"format_version\":1}}", art_id));
+            return std::unexpected("simulated interrupted replacement");
+          }
+          // Successor job immediately acquires StoreLock as its very first action.
+          auto lock = llmp::import::StoreLock::Acquire(installed_dir);
+          if (!lock) {
+            return std::unexpected(
+                std::format("successor hit busy StoreLock: {}", lock.error().ToString()));
+          }
+          if (!fs::is_directory(installed_dir / art_id)) {
+            return std::unexpected("predecessor backup was not reconciled before successor ran");
+          }
+          return llmp::management::JobExecutionResult{.result_artifact_id = art_id};
+        });
+
+    auto j1 = mgr.SubmitImportJob(ckpt_dir / "src", "same-key-r17");
+    ASSERT_TRUE(j1.has_value()) << j1.error();
+    while (!j1_started.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    auto j2 = mgr.SubmitImportJob(ckpt_dir / "src", "same-key-r17");
+    ASSERT_TRUE(j2.has_value()) << j2.error();
+    EXPECT_EQ(j2->status, llmp::management::JobStatus::kQueued);
+
+    release_j1.store(true);
+    mgr.WaitAll();
+
+    auto j2_done = mgr.GetJob(j2->id);
+    ASSERT_TRUE(j2_done.has_value());
+    EXPECT_EQ(j2_done->status, llmp::management::JobStatus::kSucceeded)
+        << "iter " << iter << ": " << j2_done->error;
+    std::error_code ec;
+    fs::remove_all(installed_dir / art_id, ec);
+  }
+}
+
 }  // namespace

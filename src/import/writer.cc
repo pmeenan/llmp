@@ -215,7 +215,7 @@ void SweepOrphanedStagingJobs(const fs::path& store, const fs::path& staging) {
     const auto st = fs::symlink_status(entry->path(), kind_error);
     if (kind_error || fs::is_symlink(st) || !fs::is_directory(st)) continue;
     if (name.starts_with("job-") || name.starts_with("replaced-") ||
-        name.starts_with(kRetiredBackupPrefix)) {
+        name.starts_with("removed-") || name.starts_with(kRetiredBackupPrefix)) {
       candidates.push_back(entry->path());
     } else if (auto id = ParseReplaceBackupId(name); id) {
       // Only remove a replacement backup when the published destination

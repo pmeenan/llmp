@@ -205,12 +205,21 @@ were pinned from real `spark-b` measurements at `26918d1f`:
     `minLength: 0`, and bounded strings all reject isolated surrogates and
     accept valid surrogate pairs (`cpu`: `59/59`; `spark` `m5-r16-merge-check`:
     `59/59`, `sources.lock` valid, `llmp-runtime` curl-free, `rc=0`).
-  - M5-R15 (#1 & #2): Persisted per-artifact `removal_generations.json` across
+  - `322148ad` (M5-R15, #1 & #2): Persisted per-artifact `removal_generations.json` across
     restarts (reloaded in `RecoverOnStartup` before scheduling queued jobs) and
     reconciled interrupted `replace-backup-*` entries via non-blocking
     `StoreLock::Acquire` before releasing publish leases and before `DELETE`
     existence/dependency checks (`cpu`: `6/6` + `26/26` + `19/19`; `spark`
     `m5-r15-merge-check`: `56/56`, `llmp-runtime` curl-free, `rc=0`).
+- **Post-closeout external correctness review round 7 (all 3 findings fixed & verified):**
+  - M5-R17 (#1, #2 & #3): Reconciled interrupted backups at `RecoverOnStartup`
+    before exposing the store, serialized `RemoveArtifactQuiesced` under
+    `StoreLock` (sweeping orphaned `removed-*` tombstones in `SweepOrphanedStagingJobs`
+    and removing the pre-reconcile HTTP 404 shortcut), rolled back both the
+    directory move and `removal_generation_` on persistence failure, and ran
+    cleanup reconciliation before clearing `active_by_key_` / calling
+    `ScheduleNextLocked` (`cpu`: `60/60`; `spark` `m5-r17-merge-check`: `60/60`,
+    `llmp-runtime` curl-free, `rc=0`).
 
 ---
 
