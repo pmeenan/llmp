@@ -3594,20 +3594,26 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         tap_layer = static_cast<std::uint32_t>(layer);
       }
     }
-    // A single-width layer-out tap on a multi-stream hyper-connection target
-    // (e.g. DFlash2 on qwen4exp): when the following layer starts with
-    // `hc.mix`, tap that layer's collapsed single-width input stream
-    // (`TapPoint::kLayerMixed` at `tap_layer + 1`, matching Qwen4 DFlash2 /
-    // TensorFold `Mode.mixed`); otherwise collapse the layer's residual streams
-    // by mean (`TapPoint::kStreamMean`, matching DeepSeek V4 DSpark).
+    // A single-width layer-out tap on a multi-stream hyper-connection target:
+    //   - On a Sinkhorn mHC target (e.g. glm5_next, deepseek4) or when no
+    //     following layer starts with `hc.mix`, collapse the layer's residual
+    //     streams by unweighted mean (`TapPoint::kStreamMean` at `tap_layer`).
+    //   - On a sigmoid HC target (e.g. qwen4exp) where the following layer
+    //     starts with `hc.mix`, tap that layer's collapsed single-width input
+    //     stream (`TapPoint::kLayerMixed` at `tap_layer + 1`, matching Qwen4
+    //     DFlash2 / TensorFold `Mode.mixed`).
     const bool hc_streams = target_stage.stream.streams > 1 &&
                             target_stage.stream.mixing.has_value() &&
                             target_stage.stream.mixing->kind == "residual.hc";
     TapPoint point = r.point;
     if (r.point == TapPoint::kLayerOut && hc_streams) {
+      const Param* mix = target_stage.stream.mixing->Find("mix");
+      const bool sinkhorn_hc = mix != nullptr &&
+                               std::holds_alternative<std::string>(mix->value) &&
+                               std::get<std::string>(mix->value) == "sinkhorn";
       const std::uint32_t next_layer = tap_layer + 1;
       const bool next_has_hc_mix =
-          next_layer < target_stage.layers.size() &&
+          !sinkhorn_hc && next_layer < target_stage.layers.size() &&
           std::ranges::any_of(target_stage.layers[next_layer].components,
                               [](const ComponentRef& c) { return c.kind == "hc.mix"; });
       if (next_has_hc_mix) {

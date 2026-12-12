@@ -6536,5 +6536,125 @@ TEST(SpecTest, Glm5NextRealNasCheckpointNormalizes) {
   EXPECT_EQ(real_plan->spec().stages[0].layers.size(), 45U);
 }
 
+TEST(SpecTest, Glm5NextDflash2RealNasCheckpointComposesAndValidates) {
+  const std::array<std::filesystem::path, 2> kTargetCkpts = {
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "GLM-5.3-Flash-EXL3-2.5bpw@f286c77acef9b5bfe7db601b137a4c496afd6bd8",
+      "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+      "GLM-5.3-Flash-EXL3-v2-4bpw@d07468e7a82c6e9949cdb6c2a81eae530fa89d74",
+  };
+  const std::filesystem::path kDrafterCkpt =
+      "/mnt/llm/checkpoints/hf/incoai/"
+      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a";
+  if (!std::filesystem::exists(kDrafterCkpt)) {
+    GTEST_SKIP() << "NAS GLM-5.3-Flash-DFlash2 checkpoint not mounted";
+  }
+
+  const auto& dflash2_hf = mappings::Dflash2HfMapping();
+  ASSERT_NE(dflash2_hf.draft, nullptr);
+  EXPECT_TRUE(dflash2_hf.draft->SupportsTarget("glm5_next"));
+
+  constexpr import::NormalizationLimits kLimits{4ULL << 30U, 1ULL << 48U};
+  auto drafter_ckpt = import::ReadCheckpoint(kDrafterCkpt);
+  ASSERT_TRUE(drafter_ckpt.has_value()) << drafter_ckpt.error().ToString();
+
+  std::size_t tested = 0;
+  for (const auto& target_path : kTargetCkpts) {
+    if (!std::filesystem::exists(target_path)) continue;
+    SCOPED_TRACE(target_path.string());
+    ++tested;
+
+    auto target_ckpt = import::ReadCheckpoint(target_path);
+    ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
+    auto target_plan = import::Normalize(std::move(*target_ckpt), kLimits);
+    ASSERT_TRUE(target_plan.has_value()) << target_plan.error().ToString();
+    const auto* target_mapping =
+        FindMapping(target_plan->canonical().architecture, target_plan->canonical().container);
+    ASSERT_NE(target_mapping, nullptr);
+    EXPECT_EQ(target_mapping->architecture, "glm5_next");
+    const import::NormalizationTarget target{target_mapping, target_plan->spec(),
+                                             target_plan->canonical()};
+
+    auto composed = import::Normalize(*drafter_ckpt, kLimits, &target, {.component = "dflash2"});
+    ASSERT_TRUE(composed.has_value()) << composed.error().ToString();
+
+    const std::array<std::span<const SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                              composed->canonical().tensors};
+    auto validated = components::ValidateSpec(composed->spec(), tables,
+                                              components::ValidationPurpose::kImport);
+    ASSERT_TRUE(validated.has_value()) << validated.error();
+
+    ASSERT_EQ(composed->spec().stages.size(), 2U);
+    const Stage& tgt = composed->spec().stages[0];
+    const Stage& dft = composed->spec().stages[1];
+    EXPECT_EQ(tgt.role, StageRole::kTarget);
+    EXPECT_EQ(dft.role, StageRole::kDrafter);
+    EXPECT_EQ(dft.name, "dflash2");
+    EXPECT_EQ(dft.layers.size(), 5U);
+    EXPECT_EQ(dft.stream.width, 4096U);
+
+    // All 5 target taps must resolve to TapPoint::kStreamMean (unweighted mean
+    // across the 4 mHC streams) at 0-based target layers [5, 14, 24, 33, 42].
+    ASSERT_EQ(tgt.taps.size(), 5U);
+    const std::array<std::uint32_t, 5> want_layers{5, 14, 24, 33, 42};
+    for (std::size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(tgt.taps[i].point, TapPoint::kStreamMean);
+      EXPECT_EQ(tgt.taps[i].layer, want_layers[i]);
+    }
+
+    // Block draft parameters: block_size=8 (max_proposals=7 + anchor_row), mask_token_id=154856.
+    ASSERT_TRUE(dft.drafting.has_value());
+    const auto* block = std::get_if<BlockDraft>(&*dft.drafting);
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(block->max_proposals, 7U);
+    EXPECT_EQ(block->fill_token, 154856);
+    EXPECT_TRUE(block->anchor_row);
+
+    // Drafter attention config: sliding_window=2048, ring cells=2304, non-causal, eps=1e-5.
+    ASSERT_FALSE(dft.layers[0].components.empty());
+    const auto& attn = dft.layers[0].components[0];
+    EXPECT_EQ(attn.kind, "attention.dense");
+    ASSERT_NE(attn.Find("window"), nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(attn.Find("window")->value), 2048);
+    ASSERT_NE(attn.Find("cells"), nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(attn.Find("cells")->value), 2304);
+    ASSERT_NE(attn.Find("injected_causal"), nullptr);
+    EXPECT_FALSE(std::get<bool>(attn.Find("injected_causal")->value));
+    ASSERT_NE(attn.Find("eps"), nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(attn.Find("eps")->value), 1e-5);
+
+    // Target embedding & EXL3 6-bpw multi-part lm_head must be borrowed intact
+    // alongside the drafter's candidate selector weights.
+    ASSERT_TRUE(dft.embedding.has_value());
+    bool has_borrowed_embd = false;
+    for (const auto& w : dft.embedding->weights) {
+      if (w.role == "table" && w.stage == tgt.name && w.tensor == "token_embd.weight") {
+        has_borrowed_embd = true;
+      }
+    }
+    EXPECT_TRUE(has_borrowed_embd);
+
+    ASSERT_TRUE(dft.heads.output.has_value());
+    std::size_t borrowed_head_parts = 0;
+    bool has_codes = false;
+    bool has_selector_hidden = false;
+    for (const auto& w : dft.heads.output->weights) {
+      if (w.role == "weight" && w.stage == tgt.name) {
+        ++borrowed_head_parts;
+        if (w.part == format::PartRole::kCodes) has_codes = true;
+      }
+      if (w.role == "selector_hidden" && w.stage.empty()) {
+        has_selector_hidden = true;
+      }
+    }
+    EXPECT_EQ(borrowed_head_parts, 4U);  // trellis (codes), suh, svh, mul1
+    EXPECT_TRUE(has_codes);
+    EXPECT_TRUE(has_selector_hidden);
+  }
+  if (tested == 0) {
+    GTEST_SKIP() << "NAS GLM-5.3-Flash target checkpoints not mounted";
+  }
+}
+
 }  // namespace
 }  // namespace llmp::spec

@@ -706,7 +706,7 @@ constexpr std::array kDflash2Reads = {Dflash2Read("features_0", 0), Dflash2Read(
 // A block of dflash.block_size rows: the anchor, then rows of
 // tokenizer.ggml.mask_token_id, each of which proposes its own position's
 // token.
-constexpr std::array<std::string_view, 1> kDflash2ExtraTargets{"qwen4exp"};
+constexpr std::array<std::string_view, 2> kDflash2ExtraTargets{"qwen4exp", "glm5_next"};
 constexpr DraftRecipe kDflash2Draft{.shape = DraftRecipe::Shape::kBlock,
                                     .depth_key = "dflash.block_size",
                                     .fill_key = "tokenizer.ggml.mask_token_id",
