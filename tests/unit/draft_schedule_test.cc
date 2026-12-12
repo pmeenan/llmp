@@ -1071,4 +1071,99 @@ TEST(VerifyWidthSelectorTest, MultiSlotC4PlainProbeAndObserveStepReEnablesWiderP
   EXPECT_TRUE(saw_wider_probe);
 }
 
+TEST(VerifyWidthSelectorTest,
+     C4LosingSpeculativeExitsColdStartEarlyBacksOffFromRepaymentAndPreservesAcrossBands) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(15U, /*autoregressive=*/false);
+  // Calibrate C=4 band 0 with measured plain (39 ms) vs speculative w=3 (108 ms),
+  // matching a 2.77x draft+verify cost ratio where moderate acceptance (~1.9 tok/slot)
+  // loses to plain decode.
+  sel.ObserveCost(4U, 0U, 0U, 39.0);
+  sel.ObserveCost(4U, 0U, 3U, 108.0);
+  sel.ObserveCost(4U, 0U, 3U, 108.0);
+
+  // Fresh C=4 prose batch: exits cold-start after 2 steps (instead of 4) once
+  // acceptance shows plain beats every positive bucket.
+  std::array<AcceptanceProfile, 4> prose{};
+  const std::array<const AcceptanceProfile*, 4> c4_prose{&prose[0], &prose[1], &prose[2],
+                                                         &prose[3]};
+  for (int step = 0; step < 2; ++step) {
+    const auto s = sel.Choose(c4_prose, 256U, 4U);
+    EXPECT_TRUE(s.cold_start) << step;
+    EXPECT_EQ(s.width, 3U) << step;
+    for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  }
+  const auto after_two = sel.Choose(c4_prose, 256U, 4U);
+  EXPECT_FALSE(after_two.cold_start);
+  EXPECT_EQ(after_two.width, 0U);
+  EXPECT_FALSE(after_two.probing);
+
+  // Fresh C=4 80-85% code batch (2/3 accepted on both steps): despite the
+  // weight-1 0.5 prior dragging posterior E(3) below 2.77, empirical acceptance
+  // beats plain so it must NOT exit cold-start early.
+  std::array<AcceptanceProfile, 4> code{};
+  const std::array<const AcceptanceProfile*, 4> c4_code{&code[0], &code[1], &code[2], &code[3]};
+  for (int step = 0; step < 2; ++step) {
+    const auto s = sel.Choose(c4_code, 256U, 4U);
+    EXPECT_TRUE(s.cold_start) << step;
+    for (auto& p : code) p.Observe(ProposalSource::kLearnedDrafter, 3U, 2U);
+  }
+  const auto code_step2 = sel.Choose(c4_code, 256U, 4U);
+  EXPECT_TRUE(code_step2.cold_start);
+  EXPECT_EQ(code_step2.width, 3U);
+
+  // Sustained prose over 250 steps: failed probes back off from the actual
+  // repayment interval (~77 -> ~154 -> 256), burning at most 2 probes in 250 steps.
+  for (int i = 0; i < 20; ++i) {
+    for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  }
+  sel.ResetProbeState();
+  int probes = 0;
+  for (int step = 0; step < 250; ++step) {
+    const auto s = sel.Choose(c4_prose, 256U, 4U);
+    if (s.probing) {
+      ++probes;
+      EXPECT_GT(s.width, 0U);
+    } else {
+      EXPECT_EQ(s.width, 0U);
+    }
+    sel.ObserveStep(c4_prose, 256U, s, /*ceiling_clipped=*/false);
+  }
+  EXPECT_LE(probes, 2);
+
+  // Crossing from band 0 (< 2048) into band 1 (>= 2048) preserves the measured
+  // draft+verify vs plain ratio both before and after band 1 observes plain_ms,
+  // staying on w == 0 without flipping back to speculative, and ExportCosts()
+  // never exports an inherited band as calibrated.
+  sel.ResetProbeState();
+  EXPECT_EQ(sel.Choose(c4_prose, 2048U, 4U).width, 0U);
+  EXPECT_FALSE(sel.CostModel(4U, 1U).plain_calibrated);
+  EXPECT_FALSE(sel.CostModel(4U, 1U).calibrated);
+  const auto exported_before_band1 = sel.ExportCosts();
+  ASSERT_EQ(exported_before_band1.size(), 1U);
+  EXPECT_EQ(exported_before_band1[0].context_band, 0U);
+
+  sel.ObserveCost(4U, 1U, 0U, 40.0);
+  const auto band1_cost = sel.CostModel(4U, 1U);
+  EXPECT_TRUE(band1_cost.plain_calibrated);
+  EXPECT_FALSE(band1_cost.calibrated);
+  EXPECT_NEAR(band1_cost.plain_ms, 40.0, 1e-6);
+  EXPECT_GT(band1_cost.At(3U), 100.0);
+  EXPECT_EQ(sel.Choose(c4_prose, 2048U, 4U).width, 0U);
+  const auto exported_after_band1 = sel.ExportCosts();
+  ASSERT_EQ(exported_after_band1.size(), 2U);
+  for (const auto& cell : exported_after_band1) {
+    if (cell.context_band == 1U) {
+      EXPECT_TRUE(cell.plain_calibrated);
+      EXPECT_FALSE(cell.calibrated);
+      EXPECT_NEAR(cell.plain_ms, 40.0, 1e-6);
+      EXPECT_EQ(cell.c0, 0.0);
+      EXPECT_EQ(cell.c1, 0.0);
+    }
+  }
+}
+
 }  // namespace

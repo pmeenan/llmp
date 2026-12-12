@@ -532,8 +532,10 @@ class DecodingOrchestrator {
   bool VerifyWidthPrefersPlain(std::span<const DecodeWork> work) const;
   // Record completion of a plain Phase::kDecode wave dispatched via
   // VerifyWidthPrefersPlain so VerifyWidthSelector advances plain probe
-  // attempts and repayment-bound probe spacing.
-  void ObserveVerifyPlainStep(std::span<const DecodeWork> work);
+  // attempts and repayment-bound probe spacing. When plain_ms > 0, also
+  // records the measured steady plain-decode latency into VerifyWidthSelector
+  // (width == 0) before updating probe state.
+  void ObserveVerifyPlainStep(std::span<const DecodeWork> work, double plain_ms = 0.0);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:

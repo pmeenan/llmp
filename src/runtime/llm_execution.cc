@@ -3542,18 +3542,25 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     if (track_plain_cost && all_gen_ok) {
       std::uint32_t max_past = 0U;
       for (const auto& unit : generations) max_past = std::max(max_past, unit.step.position);
+      double plain_ms = 0.0;
       if (plain_steady_mark() == plain_steady_before) {
         const double step_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - plain_started)
                                    .count();
-        if (step_ms >= 0.5) {
-          speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(generations.size()), max_past,
-                                          0U, step_ms);
-        }
+        if (step_ms >= 0.5) plain_ms = step_ms;
       }
       if (verify_width_plain && verify_plain_count > 0) {
+        const bool all_verify_plain = verify_plain_count == generations.size();
         speculative_->ObserveVerifyPlainStep(
-            std::span<const en::DecodeWork>(verify_plain_work.data(), verify_plain_count));
+            std::span<const en::DecodeWork>(verify_plain_work.data(), verify_plain_count),
+            all_verify_plain ? plain_ms : 0.0);
+        if (!all_verify_plain && plain_ms > 0.0) {
+          speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(generations.size()), max_past,
+                                          0U, plain_ms);
+        }
+      } else if (plain_ms > 0.0) {
+        speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(generations.size()), max_past,
+                                        0U, plain_ms);
       }
     }
     if (plain && wave_mode_ && all_gen_ok)

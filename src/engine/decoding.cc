@@ -691,7 +691,8 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
   return sel.width == 0U;
 }
 
-void DecodingOrchestrator::ObserveVerifyPlainStep(std::span<const DecodeWork> work) {
+void DecodingOrchestrator::ObserveVerifyPlainStep(std::span<const DecodeWork> work,
+                                                  double plain_ms) {
   if (mode_.drafters.size() != 1U || !mode_.drafters[0].adaptive_verify || work.empty()) return;
   const auto& slots = runner_->slots();
   std::uint32_t max_past = 0U;
@@ -699,7 +700,10 @@ void DecodingOrchestrator::ObserveVerifyPlainStep(std::span<const DecodeWork> wo
   profiles.reserve(work.size());
   for (const DecodeWork& w : work) {
     if (w.slot >= slots.slots()) return;
-    const std::uint32_t pos = slots.positions(w.slot);
+    // Use pre-step past position from w.history when available so band lookup
+    // matches VerifyWidthPrefersPlain and RunPlain even across band boundaries.
+    const std::uint32_t pos = w.history.empty() ? slots.positions(w.slot)
+                                                : static_cast<std::uint32_t>(w.history.size() - 1U);
     const execution::AcceptanceProfile* prof =
         policy_.profile ? policy_.profile(w.slot, 0) : &adaptive_.at(At(w.slot, 0)).profile();
     if (prof == nullptr) prof = &adaptive_.at(At(w.slot, 0)).profile();
@@ -707,6 +711,10 @@ void DecodingOrchestrator::ObserveVerifyPlainStep(std::span<const DecodeWork> wo
     max_past = std::max(max_past, pos);
   }
   if (profiles.empty()) return;
+  if (plain_ms > 0.0) {
+    verify_width_.ObserveCost(static_cast<std::uint32_t>(profiles.size()),
+                              execution::VerifyWidthSelector::ContextBand(max_past), 0U, plain_ms);
+  }
   verify_width_.ObserveStep(
       profiles, max_past,
       execution::VerifyWidthSelector::Selection{.width = 0U, .probing = false, .cold_start = false},

@@ -6349,4 +6349,64 @@ TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithou
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
 }
 
+TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelector) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {block}},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts{40, 40, 40, 40};
+  Prefill(prompts, &o);
+
+  const auto make_work = [&]() {
+    std::array<en::DecodeWork, 4> work{};
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      work[s] = en::DecodeWork{.slot = s, .history = history_[s], .left = 200, .greedy = true};
+    }
+    return work;
+  };
+
+  for (std::uint32_t s = 0; s < 4U; ++s) accept_[s] = 1U;
+  for (std::uint64_t step = 0; step < llmp::execution::VerifyWidthSelector::kColdStartSteps; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    }
+    o.ObserveVerifyCost(4U, 40U, 3U, 108.0);
+  }
+  for (int i = 0; i < 2; ++i) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+    }
+  }
+
+  ASSERT_FALSE(o.verify_width().CostModel(4U, 0U).plain_calibrated);
+  auto work = make_work();
+  EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
+
+  // Passing steady plain_ms directly into ObserveVerifyPlainStep calibrates
+  // timings[0] (plain_calibrated == true) without a separate ObserveVerifyCost call.
+  o.ObserveVerifyPlainStep(work, /*plain_ms=*/39.0);
+  const auto lc = o.verify_width().CostModel(4U, 0U);
+  EXPECT_TRUE(lc.plain_calibrated);
+  EXPECT_NEAR(lc.plain_ms, 39.0, 1e-6);
+  EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
+}
+
 }  // namespace
