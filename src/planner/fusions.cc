@@ -4135,8 +4135,132 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
   }
 
   const TensorId normed_out = outputs[normed_idx];
+  const ir::TensorDesc& normed_f32_desc = c.tensor(normed_out);
+  const auto make_f16_desc = [](ir::TensorDesc td) {
+    td.format.encoding = Encoding::kF16;
+    td.nb = ir::NaturalStrides(td.format);
+    td.view_of = {};
+    td.view_offset = 0;
+    return td;
+  };
+  const ir::TensorDesc normed_f16_desc = make_f16_desc(normed_f32_desc);
+
+  enum class RebindKind : std::uint8_t { kReshape, kPad, kLeaf };
+  struct RebindAction {
+    NodeId node{};
+    RebindKind kind = RebindKind::kLeaf;
+    std::size_t x_slot = 0;
+    bool direct = false;
+    bool leaf_out = false;
+  };
+
   std::vector<NodeId> normed_convs;
-  bool has_other_readers = false;
+  std::vector<RebindAction> trellis_rebinds;
+  bool base_has_other_readers = false;
+
+  const auto is_trellis_rebind_leaf =
+      [&](NodeId qid, TensorId src_t, const ir::TensorDesc& f16_src) -> std::optional<std::size_t> {
+    if (!qid.valid() || qid < place || c.taken(qid)) return std::nullopt;
+    const ir::Node& q = c.node(qid);
+    if (q.batch != end_node.batch || q.nout != 1) return std::nullopt;
+    std::size_t x_slot = ir::kMaxSources;
+    if (q.key == Prim(Op::kMatMul)) {
+      const auto pp = q.Params<ir::ProductParams>();
+      if (q.nsrc == 2 && q.src[1] == src_t && pp.accumulate == ir::Accumulate::kDefault &&
+          pp.arithmetic == ir::ProductArithmetic::kImplementation && Weight(c, q.src[0]) &&
+          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
+        x_slot = 1;
+      }
+    } else if (q.key == Prim(Op::kMatMulId) || q.key == ir::Fused(FusedKind::kMatMulIdAdd) ||
+               q.key == ir::Fused(FusedKind::kMatMulIdCombine)) {
+      if (q.nsrc >= 3 && q.src[1] == src_t && Weight(c, q.src[0]) &&
+          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
+        if (q.key == Prim(Op::kMatMulId)) {
+          const auto pp = q.Params<ir::ProductParams>();
+          if (pp.accumulate != ir::Accumulate::kDefault ||
+              pp.arithmetic != ir::ProductArithmetic::kImplementation) {
+            return std::nullopt;
+          }
+        }
+        x_slot = 1;
+      }
+    } else if (q.key == ir::Fused(FusedKind::kMatMulGlu) ||
+               q.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+      if (q.nsrc >= 3 && q.src[2] == src_t && Weight(c, q.src[0]) &&
+          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
+        x_slot = 2;
+      }
+    } else if (q.key == ir::Fused(FusedKind::kRoutedExperts)) {
+      if (q.nsrc >= 6 && q.src[3] == src_t && Weight(c, q.src[0]) &&
+          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
+        x_slot = 3;
+      }
+    }
+    if (x_slot >= q.nsrc) return std::nullopt;
+    for (std::size_t i = 0; i < q.nsrc; ++i) {
+      if (i != x_slot && q.src[i] == src_t) return std::nullopt;
+    }
+    std::array<const ir::TensorDesc*, ir::kMaxSources> srcs{};
+    for (std::size_t i = 0; i < q.nsrc; ++i) {
+      if (i == x_slot) {
+        srcs[i] = &f16_src;
+      } else if (q.src[i].valid()) {
+        srcs[i] = &c.tensor(q.src[i]);
+      }
+    }
+    const std::array<const ir::TensorDesc*, 1> outs = {&c.tensor(q.out[0])};
+    if (!Has(c, q.key, std::span(srcs).first(q.nsrc), outs, q.params)) return std::nullopt;
+    return x_slot;
+  };
+
+  auto try_collect_chain = [&](NodeId first_node, std::vector<RebindAction>& out) -> bool {
+    if (!first_node.valid() || first_node < place || c.taken(first_node)) return false;
+    if (const auto slot = is_trellis_rebind_leaf(first_node, normed_out, normed_f16_desc)) {
+      out.push_back({.node = first_node,
+                     .kind = RebindKind::kLeaf,
+                     .x_slot = *slot,
+                     .direct = true,
+                     .leaf_out = true});
+      return true;
+    }
+    const auto try_reshape_or_pad = [&](auto& self, NodeId cur, TensorId parent_out,
+                                        const ir::TensorDesc& parent_f16, bool direct_child,
+                                        int depth) -> bool {
+      if (!cur.valid() || cur < place || c.taken(cur)) return false;
+      const ir::Node& cn = c.node(cur);
+      const bool is_rs = Is(c, cur, Op::kReshape);
+      const bool is_pd = Is(c, cur, Op::kPad);
+      if ((!is_rs && !is_pd) || cn.nsrc != 1 || cn.nout != 1 || cn.src[0] != parent_out ||
+          cn.batch != end_node.batch || depth > 2) {
+        return false;
+      }
+      const TensorId cur_out = cn.out[0];
+      if (c.external(cur_out) || c.kept(cur_out) || c.readers(cur_out).empty()) return false;
+      const ir::TensorDesc cur_f16 = make_f16_desc(c.tensor(cur_out));
+      const std::array<const ir::TensorDesc*, 1> s1 = {&parent_f16};
+      const std::array<const ir::TensorDesc*, 1> o1 = {&cur_f16};
+      if (!Has(c, cn.key, s1, o1, cn.params)) return false;
+      out.push_back({.node = cur,
+                     .kind = is_rs ? RebindKind::kReshape : RebindKind::kPad,
+                     .x_slot = 0,
+                     .direct = direct_child,
+                     .leaf_out = false});
+      for (const NodeId rr : c.readers(cur_out)) {
+        if (const auto slot = is_trellis_rebind_leaf(rr, cur_out, cur_f16)) {
+          out.push_back({.node = rr,
+                         .kind = RebindKind::kLeaf,
+                         .x_slot = *slot,
+                         .direct = false,
+                         .leaf_out = true});
+        } else if (!self(self, rr, cur_out, cur_f16, false, depth + 1)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    return try_reshape_or_pad(try_reshape_or_pad, first_node, normed_out, normed_f16_desc, true, 0);
+  };
+
   if (!c.external(normed_out) && !c.kept(normed_out) && !c.readers(normed_out).empty()) {
     for (const NodeId reader : c.readers(normed_out)) {
       if (!c.taken(reader) && Is(c, reader, Op::kConvert)) {
@@ -4145,146 +4269,226 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
         if (rn.nsrc == 1 && rn.nout == 1 && rn.src[0] == normed_out && rn.batch == end_node.batch &&
             out_d.format.encoding == Encoding::kF16 &&
             out_d.format.layout == format::Layout::kDense && ir::IsContiguous(out_d) &&
-            out_d.shape().ne == c.tensor(normed_out).shape().ne &&
-            out_d.segment == c.tensor(normed_out).segment) {
+            out_d.shape().ne == normed_f32_desc.shape().ne &&
+            out_d.segment == normed_f32_desc.segment) {
           normed_convs.push_back(reader);
           continue;
         }
       }
-      has_other_readers = true;
+      std::vector<RebindAction> chain;
+      if (try_collect_chain(reader, chain)) {
+        for (const RebindAction& act : chain) trellis_rebinds.push_back(act);
+      } else {
+        base_has_other_readers = true;
+      }
     }
+  }
+  if (!trellis_rebinds.empty()) {
+    std::ranges::sort(trellis_rebinds, {}, [](const RebindAction& a) { return a.node.v; });
+    trellis_rebinds.erase(
+        std::ranges::unique(trellis_rebinds, [](const RebindAction& a,
+                                                const RebindAction& b) { return a.node == b.node; })
+            .begin(),
+        trellis_rebinds.end());
   }
 
   enum class NormMode : std::uint8_t { kF32, kF16, kDual };
-  std::array<NormMode, 2> norm_modes{NormMode::kF32, NormMode::kF32};
-  std::size_t norm_mode_count = 1;
-  if (!normed_convs.empty()) {
-    norm_modes[0] = has_other_readers ? NormMode::kDual : NormMode::kF16;
-    norm_modes[1] = NormMode::kF32;
-    norm_mode_count = 2;
-  }
+  const std::array<bool, 2> rebind_choices{!trellis_rebinds.empty(), false};
+  for (const bool use_rebinds : rebind_choices) {
+    if (use_rebinds && trellis_rebinds.empty()) continue;
+    const bool has_other_readers =
+        use_rebinds ? base_has_other_readers : (base_has_other_readers || !trellis_rebinds.empty());
+    const bool any_f16_consumers =
+        !normed_convs.empty() || (use_rebinds && !trellis_rebinds.empty());
 
-  for (const int y_mode : {1, 2, 0}) {
-    if (y_mode == 1 && !y_raw.valid()) continue;
-    if (y_mode == 2 && (!want_post || !add_s0.valid() || !add_s1.valid())) continue;
-    for (std::size_t nm_idx = 0; nm_idx < norm_mode_count; ++nm_idx) {
-      const NormMode try_norm = norm_modes[nm_idx];
+    std::array<NormMode, 2> norm_modes{NormMode::kF32, NormMode::kF32};
+    std::size_t norm_mode_count = 1;
+    if (any_f16_consumers) {
+      norm_modes[0] = has_other_readers ? NormMode::kDual : NormMode::kF16;
+      norm_modes[1] = NormMode::kF32;
+      norm_mode_count = 2;
+    }
 
-      std::array<TensorId, 9> eff_sources_buf{};
-      std::copy(sources.begin(), sources.end(), eff_sources_buf.begin());
-      std::size_t src_count = kSources;
-      if (y_mode == 1) {
-        eff_sources_buf[0] = y_raw;
-      } else if (y_mode == 2) {
-        eff_sources_buf[0] = add_s0;
-        eff_sources_buf[8] = add_s1;
-        src_count = 9;
-      }
-      const std::span<const TensorId> eff_sources(eff_sources_buf.data(), src_count);
+    for (const int y_mode : {1, 2, 0}) {
+      if (y_mode == 1 && !y_raw.valid()) continue;
+      if (y_mode == 2 && (!want_post || !add_s0.valid() || !add_s1.valid())) continue;
+      for (std::size_t nm_idx = 0; nm_idx < norm_mode_count; ++nm_idx) {
+        const NormMode try_norm = norm_modes[nm_idx];
+        const bool apply_rebinds = use_rebinds && (try_norm != NormMode::kF32);
+        if (use_rebinds && !apply_rebinds) continue;
 
-      Building match(c);
-      bool added = true;
-      for (const NodeId nid : body_nodes) added = added && match.Add(nid);
-      if (y_mode == 1) {
-        for (const NodeId nid : conv_y_nodes) added = added && match.Add(nid);
-      } else if (y_mode == 2) {
-        for (const NodeId nid : add_y_nodes) added = added && match.Add(nid);
-      }
-      if (try_norm != NormMode::kF32) {
-        for (const NodeId cid : normed_convs) added = added && match.Add(cid);
-      }
-      if (!added) continue;
-      if (pull_weights &&
-          !match.Pull(
-              place,
-              std::span<const TensorId>(eff_sources_buf.data(), kSources).subspan(weight_start))) {
-        continue;
-      }
-
-      std::vector<TensorId> closed_outs;
-      closed_outs.reserve(outputs.size() + (try_norm != NormMode::kF32 ? normed_convs.size() : 0));
-      for (std::size_t i = 0; i < outputs.size(); ++i) {
-        if (try_norm == NormMode::kF16 && i == normed_idx) continue;
-        closed_outs.push_back(outputs[i]);
-      }
-      std::vector<TensorId> conv_outs;
-      if (try_norm != NormMode::kF32) {
-        conv_outs.reserve(normed_convs.size());
-        for (const NodeId cid : normed_convs) {
-          const TensorId co = c.node(cid).out[0];
-          conv_outs.push_back(co);
-          closed_outs.push_back(co);
+        std::array<TensorId, 9> eff_sources_buf{};
+        std::copy(sources.begin(), sources.end(), eff_sources_buf.begin());
+        std::size_t src_count = kSources;
+        if (y_mode == 1) {
+          eff_sources_buf[0] = y_raw;
+        } else if (y_mode == 2) {
+          eff_sources_buf[0] = add_s0;
+          eff_sources_buf[8] = add_s1;
+          src_count = 9;
         }
-      }
-      if (!match.Closed(closed_outs)) continue;
+        const std::span<const TensorId> eff_sources(eff_sources_buf.data(), src_count);
 
-      bool reader_before_place = false;
-      for (const TensorId out : closed_outs) {
-        for (const NodeId reader : c.readers(out)) {
-          if (reader < place && !match.Has(reader)) {
-            reader_before_place = true;
-            break;
+        Building match(c);
+        bool added = true;
+        for (const NodeId nid : body_nodes) added = added && match.Add(nid);
+        if (y_mode == 1) {
+          for (const NodeId nid : conv_y_nodes) added = added && match.Add(nid);
+        } else if (y_mode == 2) {
+          for (const NodeId nid : add_y_nodes) added = added && match.Add(nid);
+        }
+        if (try_norm != NormMode::kF32) {
+          for (const NodeId cid : normed_convs) added = added && match.Add(cid);
+          if (apply_rebinds) {
+            for (const RebindAction& act : trellis_rebinds) added = added && match.Add(act.node);
           }
         }
-        if (reader_before_place) break;
-      }
-      if (reader_before_place) continue;
+        if (!added) continue;
+        if (pull_weights &&
+            !match.Pull(place, std::span<const TensorId>(eff_sources_buf.data(), kSources)
+                                   .subspan(weight_start))) {
+          continue;
+        }
 
-      ir::SinkhornPreParams eff_params = params;
-      eff_params.dual_normed = (try_norm == NormMode::kDual);
-      ir::TensorDesc normed_f16_desc = c.tensor(normed_out);
-      if (try_norm != NormMode::kF32) {
-        normed_f16_desc.format.encoding = Encoding::kF16;
-        normed_f16_desc.nb = ir::NaturalStrides(normed_f16_desc.format);
-      }
-      std::array<const ir::TensorDesc*, kOutputs + 1> out_descs_buf{};
-      std::size_t out_count = kOutputs;
-      for (std::size_t i = 0; i < kOutputs; ++i) {
-        out_descs_buf[i] = (try_norm == NormMode::kF16 && i == normed_idx) ? &normed_f16_desc
-                                                                           : &c.tensor(outputs[i]);
-      }
-      if (try_norm == NormMode::kDual) {
-        out_descs_buf[kOutputs] = &normed_f16_desc;
-        out_count = kOutputs + 1;
-      }
-      if (!Has(c, ir::Fused(kind), Descs(c, eff_sources),
-               std::span<const ir::TensorDesc*>(out_descs_buf.data(), out_count),
-               ir::ToBytes(eff_params))) {
-        continue;
-      }
+        std::vector<TensorId> closed_outs;
+        closed_outs.reserve(outputs.size() + (try_norm != NormMode::kF32
+                                                  ? (normed_convs.size() +
+                                                     (apply_rebinds ? trellis_rebinds.size() : 0))
+                                                  : 0));
+        for (std::size_t i = 0; i < outputs.size(); ++i) {
+          if (try_norm == NormMode::kF16 && i == normed_idx) continue;
+          closed_outs.push_back(outputs[i]);
+        }
+        std::vector<TensorId> conv_outs;
+        if (try_norm != NormMode::kF32) {
+          conv_outs.reserve(normed_convs.size());
+          for (const NodeId cid : normed_convs) {
+            const TensorId co = c.node(cid).out[0];
+            conv_outs.push_back(co);
+            closed_outs.push_back(co);
+          }
+          if (apply_rebinds) {
+            for (const RebindAction& act : trellis_rebinds) {
+              if (act.leaf_out) closed_outs.push_back(c.node(act.node).out[0]);
+            }
+          }
+        }
+        if (!match.Closed(closed_outs)) continue;
 
-      auto pulled = match.TakePulled();
-      std::array<Encoding, kOutputs + 1> out_encodings_buf{};
-      for (std::size_t i = 0; i < kOutputs; ++i) {
-        out_encodings_buf[i] =
-            (try_norm == NormMode::kF16 && i == normed_idx) ? Encoding::kF16 : Encoding::kF32;
-      }
-      if (try_norm == NormMode::kDual) out_encodings_buf[kOutputs] = Encoding::kF16;
-      std::vector<Encoding> out_encodings(out_encodings_buf.begin(),
-                                          out_encodings_buf.begin() + out_count);
-      auto emit = [eff_sources_buf, src_count, outputs, eff_params, place, kind, normed_idx,
-                   try_norm, out_encodings = std::move(out_encodings),
-                   conv_outs = std::move(conv_outs),
-                   pulled = std::move(pulled)](RewriteContext& r, int) {
-        if (!pulled.empty()) PullLeaves(r, pulled);
-        ContextOf(r, r.original().node(place));
-        std::array<TensorId, 9> mapped_sources{};
-        for (std::size_t i = 0; i < src_count; ++i) mapped_sources[i] = r.Map(eff_sources_buf[i]);
-        const auto out = r.builder().FusedBytes(kind, std::span(mapped_sources).first(src_count),
-                                                ir::ToBytes(eff_params), out_encodings);
+        bool reader_before_place = false;
+        for (const TensorId out : closed_outs) {
+          for (const NodeId reader : c.readers(out)) {
+            if (reader < place && !match.Has(reader)) {
+              reader_before_place = true;
+              break;
+            }
+          }
+          if (reader_before_place) break;
+        }
+        if (reader_before_place) continue;
+
+        ir::SinkhornPreParams eff_params = params;
+        eff_params.dual_normed = (try_norm == NormMode::kDual);
+        std::array<const ir::TensorDesc*, kOutputs + 1> out_descs_buf{};
+        std::size_t out_count = kOutputs;
         for (std::size_t i = 0; i < kOutputs; ++i) {
-          if (try_norm == NormMode::kF16 && i == normed_idx) {
-            for (const TensorId co : conv_outs) r.Set(co, out[i]);
-          } else {
-            r.Set(outputs[i], out[i]);
-          }
+          out_descs_buf[i] = (try_norm == NormMode::kF16 && i == normed_idx)
+                                 ? &normed_f16_desc
+                                 : &c.tensor(outputs[i]);
         }
         if (try_norm == NormMode::kDual) {
-          for (const TensorId co : conv_outs) r.Set(co, out[kOutputs]);
+          out_descs_buf[kOutputs] = &normed_f16_desc;
+          out_count = kOutputs + 1;
         }
-      };
-      if (auto finished = match.Finish({{place, 0}}, std::move(emit), eff_sources)) {
-        return finished;
+        if (!Has(c, ir::Fused(kind), Descs(c, eff_sources),
+                 std::span<const ir::TensorDesc*>(out_descs_buf.data(), out_count),
+                 ir::ToBytes(eff_params))) {
+          continue;
+        }
+
+        auto pulled = match.TakePulled();
+        std::array<Encoding, kOutputs + 1> out_encodings_buf{};
+        for (std::size_t i = 0; i < kOutputs; ++i) {
+          out_encodings_buf[i] =
+              (try_norm == NormMode::kF16 && i == normed_idx) ? Encoding::kF16 : Encoding::kF32;
+        }
+        if (try_norm == NormMode::kDual) out_encodings_buf[kOutputs] = Encoding::kF16;
+        std::vector<Encoding> out_encodings(out_encodings_buf.begin(),
+                                            out_encodings_buf.begin() + out_count);
+
+        std::vector<std::pair<NodeId, int>> places;
+        std::vector<RebindAction> rebinds_for_emit;
+        std::vector<TensorId> finish_sources(eff_sources.begin(), eff_sources.end());
+        places.emplace_back(place, 0);
+        if (apply_rebinds) {
+          rebinds_for_emit = trellis_rebinds;
+          for (std::size_t i = 0; i < rebinds_for_emit.size(); ++i) {
+            places.emplace_back(rebinds_for_emit[i].node, static_cast<int>(i + 1));
+            for (const TensorId s : c.node(rebinds_for_emit[i].node).sources()) {
+              if (!s.valid() || s == normed_out || match.Has(Made(c, s))) continue;
+              if (!std::ranges::contains(finish_sources, s)) finish_sources.push_back(s);
+            }
+          }
+        }
+
+        auto emit = [eff_sources_buf, src_count, outputs, eff_params, place, kind, normed_idx,
+                     try_norm, out_encodings = std::move(out_encodings),
+                     conv_outs = std::move(conv_outs), pulled = std::move(pulled),
+                     rebinds = std::move(rebinds_for_emit)](RewriteContext& r, int id) {
+          if (id == 0) {
+            if (!pulled.empty()) PullLeaves(r, pulled);
+            ContextOf(r, r.original().node(place));
+            std::array<TensorId, 9> mapped_sources{};
+            for (std::size_t i = 0; i < src_count; ++i)
+              mapped_sources[i] = r.Map(eff_sources_buf[i]);
+            const auto out =
+                r.builder().FusedBytes(kind, std::span(mapped_sources).first(src_count),
+                                       ir::ToBytes(eff_params), out_encodings);
+            TensorId f16_normed{};
+            for (std::size_t i = 0; i < kOutputs; ++i) {
+              if (try_norm == NormMode::kF16 && i == normed_idx) {
+                f16_normed = out[i];
+                for (const TensorId co : conv_outs) r.Set(co, out[i]);
+              } else {
+                r.Set(outputs[i], out[i]);
+              }
+            }
+            if (try_norm == NormMode::kDual) {
+              f16_normed = out[kOutputs];
+              for (const TensorId co : conv_outs) r.Set(co, out[kOutputs]);
+            }
+            if (f16_normed.valid()) r.local().push_back(f16_normed);
+            return;
+          }
+          const RebindAction& act = rebinds.at(static_cast<std::size_t>(id - 1));
+          const ir::Graph& g = r.original();
+          const ir::Node& orig = g.node(act.node);
+          ContextOf(r, orig);
+          ir::Builder& bl = r.builder();
+          const TensorId in_src = act.direct ? r.local().at(0) : r.Map(orig.src[act.x_slot]);
+          if (act.kind == RebindKind::kReshape) {
+            r.Set(orig.out[0], bl.Reshape(in_src, g.tensor(orig.out[0]).shape()));
+            return;
+          }
+          if (act.kind == RebindKind::kPad) {
+            r.Set(orig.out[0], bl.Pad(in_src, orig.Params<ir::PadParams>()));
+            return;
+          }
+          std::array<TensorId, ir::kMaxSources> srcs{};
+          for (std::size_t i = 0; i < orig.nsrc; ++i) {
+            if (i == act.x_slot) {
+              srcs[i] = in_src;
+            } else if (orig.src[i].valid()) {
+              srcs[i] = r.Map(orig.src[i]);
+            }
+          }
+          const std::array<ir::TensorDesc, 1> req = {g.tensor(orig.out[0])};
+          r.Set(orig.out[0],
+                bl.Emit(orig.key, orig.params, std::span(srcs).first(orig.nsrc), req)[0]);
+        };
+        if (auto finished = match.Finish(places, std::move(emit), finish_sources)) {
+          return finished;
+        }
       }
     }
   }

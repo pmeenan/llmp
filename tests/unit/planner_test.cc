@@ -2207,6 +2207,132 @@ TEST(PlannerPatternTest, SinkhornHcCorridorDualNormedAndReshapedYUnwrap) {
   EXPECT_TRUE(saw_post_pre);
 }
 
+TEST(PlannerPatternTest, SinkhornHcCorridorRebindsTrellisMatMulIdWhileKeepingRouterF32) {
+  static constexpr std::array kF32Only = {Encoding::kF32};
+  static constexpr std::array kF16Only = {Encoding::kF16};
+  static constexpr std::array kI32Only = {Encoding::kI32};
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kTrellisMatMulIdRules = {
+      ex::OperandRule{.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      ex::OperandRule{.operand = 1, .encodings = kF16Only},
+      ex::OperandRule{.operand = 2, .encodings = kI32Only},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32Only}};
+  static constexpr std::array kTrellisRoutedRules = {
+      ex::OperandRule{.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      ex::OperandRule{.operand = 1, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      ex::OperandRule{.operand = 2, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      ex::OperandRule{.operand = 3, .encodings = kF16Only},
+      ex::OperandRule{.operand = 4, .encodings = kI32Only},
+      ex::OperandRule{.operand = 5, .encodings = kF32Only},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32Only}};
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  for (const Op op : {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd,
+                      Op::kScale, Op::kUnary, Op::kReshape, Op::kPad, Op::kView, Op::kRepeat,
+                      Op::kConcat, Op::kConvert, Op::kMatMul, Op::kRoute}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  implementations.push_back(
+      Fake("t.trellis.matmul_id",
+           ex::Capability{.op = ir::Primitive(Op::kMatMulId), .operands = kTrellisMatMulIdRules}));
+  implementations.push_back(Fake(
+      "t.trellis.routed",
+      ex::Capability{.op = ir::Fused(FusedKind::kRoutedExperts), .operands = kTrellisRoutedRules}));
+  const ex::Registry registry = Registry(std::move(implementations));
+
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 5};
+  auto W = [](std::uint16_t role) { return ir::WeightRef{.component = 1, .role = role}; };
+
+  format::TensorFormat w_trellis{.encoding = Encoding::kExl3Trellis,
+                                 .layout = format::Layout::kExl3Tiles,
+                                 .shape = ir::ShapeOf({kW, 256, 8})};
+  w_trellis.params.k_bits = 4;
+  w_trellis.params.codebook = format::Codebook::kMul1;
+
+  // Dual corridor with D-126 router_f32 (kF32 accumulate) on normed_f32 +
+  // Reshape -> MatMulId AND direct kRoutedExperts rebound to normed_f16.
+  {
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+    const auto w_router = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 8})), W(4));
+    const auto w_exp = b.Weight(w_trellis, W(5));
+    auto w_trellis_d = w_trellis;
+    w_trellis_d.shape = ir::ShapeOf({256, kW, 8});
+    const auto w_exp_d = b.Weight(w_trellis_d, W(6));
+    const auto h_out = b.HcPost(y, x, post_in, comb_in, {.streams = 4});
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                    std::array{h_out, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    const auto router_logits =
+        b.MatMul(w_router, out_span[0], {.accumulate = ir::Accumulate::kF32});
+    const auto routed = b.Route(router_logits, {}, {}, {}, {.experts = 8, .used = 2});
+    const auto x_exp = b.Reshape(out_span[0], ir::ShapeOf({kW, 1, 4}));
+    const auto mm_id = b.MatMulId(w_exp, x_exp, routed[0]);
+    const ir::MoeExpertsParams ep{.glu = {.kind = ir::GluKind::kSwiGlu}, .hidden = 256};
+    const auto fused_exp =
+        b.Fused(FusedKind::kRoutedExperts,
+                std::array{w_exp, w_exp, w_exp_d, out_span[0], routed[0], routed[1]}, ep);
+    b.Output(router_logits);
+    b.Output(mm_id);
+    b.Output(fused_exp[0]);
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto g = Finish(b);
+    Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    Canonicalize(policy);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    const auto rewritten = ApplyPatterns(g, view);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+
+    TensorId normed_f32_tid{};
+    TensorId normed_f16_tid{};
+    bool saw_post_pre = false;
+    bool saw_router = false;
+    bool saw_matmul_id = false;
+    bool saw_routed = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_post_pre = true;
+        EXPECT_TRUE(node.Params<ir::SinkhornPreParams>().dual_normed);
+        EXPECT_EQ(node.nout, 5U);
+        normed_f32_tid = node.out[1];
+        normed_f16_tid = node.out[4];
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(normed_f32_tid).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(normed_f16_tid).format.encoding, Encoding::kF16);
+      } else if (node.key == ir::Primitive(Op::kMatMul)) {
+        saw_router = true;
+        EXPECT_EQ(node.src[1], normed_f32_tid);
+        EXPECT_EQ(node.Params<ir::ProductParams>().accumulate, ir::Accumulate::kF32);
+      } else if (node.key == ir::Primitive(Op::kMatMulId)) {
+        saw_matmul_id = true;
+        EXPECT_EQ(rewritten->graph.tensor(node.src[1]).format.encoding, Encoding::kF16);
+      } else if (node.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        saw_routed = true;
+        EXPECT_EQ(node.src[3], normed_f16_tid);
+      }
+    }
+    EXPECT_TRUE(saw_post_pre && saw_router && saw_matmul_id && saw_routed);
+  }
+}
+
 TEST(PlannerPatternTest, SinkhornHcCorridorDoesNotUnwrapNonZeroOffsetViews) {
   std::vector<ex::Implementation> implementations;
   implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));

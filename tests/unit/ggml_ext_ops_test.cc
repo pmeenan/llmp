@@ -4026,6 +4026,86 @@ TEST_F(GgmlExtOpsTest, GroupedStoresF32AndI32IdsMatchSeparateBitExact) {
   EXPECT_EQ(std::memcmp(got_c.data(), want_c.data(), got_c.size() * sizeof(std::uint16_t)), 0);
 }
 
+TEST_F(GgmlExtOpsTest, GroupedStoresVectorizedAlignedAndUnalignedMatchSeparateBitExact) {
+  constexpr std::int64_t kRows = 3;
+  constexpr std::int64_t kCacheRows = 6;
+  const std::vector<std::int32_t> id_rows{4, 1, 5};
+  ggml_tensor* ids32 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kRows), id_rows);
+
+  auto make_f16 = [&](std::uint64_t seed, std::size_t count) {
+    const auto vals = Normal(seed, count);
+    std::vector<ggml_fp16_t> out(count);
+    for (std::size_t i = 0; i < count; ++i) out[i] = ggml_fp32_to_fp16(vals[i]);
+    return out;
+  };
+
+  // Exercise vec8 (128, 64), vec4 (F32->F16 8B-aligned width 68, F32->F32 width 68),
+  // vec2 (width 66), and scalar fallback (odd width 65 + 1-element shifted view).
+  constexpr std::int64_t kShiftBacking = 128;
+  ggml_tensor* shift_base = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kShiftBacking, kRows),
+                                  make_f16(301, static_cast<std::size_t>(kShiftBacking * kRows)));
+  ggml_tensor* src_unaligned = ggml_view_2d(c(), shift_base, 64, kRows, shift_base->nb[1], 2);
+
+  ggml_tensor* src_f32_128 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 128, kRows),
+                                   Normal(302, static_cast<std::size_t>(128 * kRows)));
+  ggml_tensor* src_f16_66 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, 66, kRows),
+                                  make_f16(303, static_cast<std::size_t>(66 * kRows)));
+  ggml_tensor* src_f32_65 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 65, kRows),
+                                  Normal(304, static_cast<std::size_t>(65 * kRows)));
+  ggml_tensor* src_f32_68 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 68, kRows),
+                                  Normal(305, static_cast<std::size_t>(68 * kRows)));
+
+  auto make_pair = [&](ggml_type dst_t, std::int64_t w, std::uint64_t seed) {
+    if (dst_t == GGML_TYPE_F16) {
+      const auto init = make_f16(seed, static_cast<std::size_t>(w * kCacheRows));
+      return std::pair{Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, w, kCacheRows), init),
+                       Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, w, kCacheRows), init)};
+    }
+    const auto init = Normal(seed, static_cast<std::size_t>(w * kCacheRows));
+    return std::pair{Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w, kCacheRows), init),
+                     Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w, kCacheRows), init)};
+  };
+  auto [d_128_g, d_128_s] = make_pair(GGML_TYPE_F16, 128, 310);
+  auto [d_68h_g, d_68h_s] = make_pair(GGML_TYPE_F16, 68, 311);
+  auto [d_68f_g, d_68f_s] = make_pair(GGML_TYPE_F32, 68, 312);
+  auto [d_66_g, d_66_s] = make_pair(GGML_TYPE_F16, 66, 313);
+  auto [d_65_g, d_65_s] = make_pair(GGML_TYPE_F16, 65, 314);
+  auto [d_sh_g, d_sh_s] = make_pair(GGML_TYPE_F16, 64, 315);
+
+  std::array<ggml_tensor*, 6> grouped{
+      ggml_set_rows(c(), d_128_g, src_f32_128, ids32),
+      ggml_set_rows(c(), d_68h_g, src_f32_68, ids32),
+      ggml_set_rows(c(), d_68f_g, src_f32_68, ids32),
+      ggml_set_rows(c(), d_66_g, src_f16_66, ids32),
+      ggml_set_rows(c(), d_65_g, src_f32_65, ids32),
+      ggml_set_rows(c(), d_sh_g, src_unaligned, ids32),
+  };
+  std::array<ggml_tensor*, 6> separate{
+      ggml_set_rows(c(), d_128_s, src_f32_128, ids32),
+      ggml_set_rows(c(), d_68h_s, src_f32_68, ids32),
+      ggml_set_rows(c(), d_68f_s, src_f32_68, ids32),
+      ggml_set_rows(c(), d_66_s, src_f16_66, ids32),
+      ggml_set_rows(c(), d_65_s, src_f32_65, ids32),
+      ggml_set_rows(c(), d_sh_s, src_unaligned, ids32),
+  };
+
+  Launched(kg::RunSetRowsGroup(launch(), grouped), "grouped vectorized/fallback stores");
+  for (ggml_tensor* node : separate) {
+    Launched(kg::SetRowsExt(launch(), node), "separate set_rows_ext");
+  }
+
+  for (const auto [grp, sep] :
+       {std::pair{d_128_g, d_128_s}, std::pair{d_68h_g, d_68h_s}, std::pair{d_66_g, d_66_s},
+        std::pair{d_65_g, d_65_s}, std::pair{d_sh_g, d_sh_s}}) {
+    const auto g = Download<std::uint16_t>(grp);
+    const auto w = Download<std::uint16_t>(sep);
+    EXPECT_EQ(std::memcmp(g.data(), w.data(), g.size() * sizeof(std::uint16_t)), 0);
+  }
+  const auto gf = Download<std::uint32_t>(d_68f_g);
+  const auto wf = Download<std::uint32_t>(d_68f_s);
+  EXPECT_EQ(std::memcmp(gf.data(), wf.data(), gf.size() * sizeof(std::uint32_t)), 0);
+}
+
 // ---- Qwen3.8's linear attention ----
 
 TEST_F(GgmlExtOpsTest, CausalConvolutionMatchesTheReference) {

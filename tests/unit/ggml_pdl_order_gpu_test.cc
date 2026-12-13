@@ -838,4 +838,50 @@ TEST_F(GgmlPdlOrderTest, KdaDecayGateReadsInputsOnlyAfterProducerFinishes) {
   }
 }
 
+TEST_F(GgmlPdlOrderTest, GdnConvReadsInputsOnlyAfterProducerFinishes) {
+  constexpr std::int64_t kHeadDim = 128;
+  constexpr std::int64_t kQkChannels = 4 * kHeadDim;
+  constexpr std::int64_t kChannels = kQkChannels + (4 * kHeadDim);
+  for (const std::int64_t tokens : {4, 40}) {
+    SCOPED_TRACE(std::format("GdnConv tokens={}", tokens));
+    const auto x_n = static_cast<std::size_t>(kChannels * tokens);
+    const auto h_n = static_cast<std::size_t>(3 * kChannels);
+    const auto w_n = static_cast<std::size_t>(4 * kChannels);
+    std::vector<float> x_data(x_n);
+    std::vector<float> h_data(h_n);
+    std::vector<float> w_data(w_n);
+    for (std::size_t i = 0; i < x_n; ++i) {
+      x_data[i] = static_cast<float>(static_cast<int>((i * 17) % 53) - 26) / 16.0f;
+    }
+    for (std::size_t i = 0; i < h_n; ++i) {
+      h_data[i] = static_cast<float>(static_cast<int>((i * 13) % 37) - 18) / 16.0f;
+    }
+    for (std::size_t i = 0; i < w_n; ++i) {
+      w_data[i] = static_cast<float>(static_cast<int>((i * 7) % 29) - 14) / 32.0f;
+    }
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tokens), x_data);
+    ggml_tensor* th = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kChannels, 1), h_data);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kChannels), w_data);
+    ggml_tensor* src_x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tokens), x_data);
+    ggml_tensor* conv =
+        Place<float>(kg::GdnConv(c(), tx, th, tw, kQkChannels, kHeadDim, 1e-6f, 1.0f));
+    ASSERT_NE(conv, nullptr);
+    ASSERT_TRUE(kg::CheckGdnConv(conv).has_value());
+    ASSERT_TRUE(kg::RunGdnConv(*launch_, conv).has_value());
+    const std::vector<float> want = Download(conv);
+
+    ASSERT_EQ(cudaMemset(tx->data, 0, ggml_nbytes(tx)), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, src_x, tx, kSpinCycles).has_value());
+    ASSERT_TRUE(kg::RunGdnConv(*launch_, conv).has_value());
+    const std::vector<float> after_producer = Download(conv);
+    ASSERT_EQ(after_producer.size(), want.size());
+    for (std::size_t i = 0; i < after_producer.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(after_producer[i]),
+                std::bit_cast<std::uint32_t>(want[i]))
+          << "mismatch at element " << i;
+    }
+  }
+}
+
 }  // namespace

@@ -632,6 +632,94 @@ TEST_F(HcSinkhornGpuTest, DecodeIsBitExactRowInvariantUpTo16Tokens) {
   }
 }
 
+TEST_F(HcSinkhornGpuTest, AutoScheduleVerifyWidthsUpTo32TokensRow0Deterministic) {
+  auto repeat_rows = [](const std::vector<float>& row0, std::int64_t tokens, std::uint64_t seed) {
+    const std::size_t row_len = row0.size();
+    std::vector<float> out = NormalF32(seed, row_len * static_cast<std::size_t>(tokens), 0.7F);
+    std::memcpy(out.data(), row0.data(), row_len * sizeof(float));
+    return out;
+  };
+
+  for (const std::int64_t width : {2048, 4096}) {
+    for (const bool has_post : {false, true}) {
+      const std::int64_t flat = width * 4;
+      const auto x0 = NormalF32(1501, static_cast<std::size_t>(flat), 0.7F);
+      const auto y0 =
+          has_post ? NormalF32(1502, static_cast<std::size_t>(width), 0.6F) : std::vector<float>{};
+      const auto p0 = has_post ? NormalF32(1503, 4, 0.5F) : std::vector<float>{};
+      const auto c0 = has_post ? NormalF32(1504, 16, 0.25F) : std::vector<float>{};
+      const auto fn_f32 = NormalF32(1505, static_cast<std::size_t>(flat * 24), 0.02F);
+      std::vector<ggml_bf16_t> bf(fn_f32.size());
+      for (std::size_t i = 0; i < fn_f32.size(); ++i) bf[i] = ggml_fp32_to_bf16(fn_f32[i]);
+      const std::vector<float> scale_h = {0.73F, 1.27F, 0.91F};
+      const auto base_h = NormalF32(1506, 24, 0.35F);
+      const auto norm_h = NormalF32(1507, static_cast<std::size_t>(width), 0.4F);
+      const SinkhornCorridorParams params{.rms_eps = 1e-5F,
+                                          .hc_eps = 1e-6F,
+                                          .streams = 4,
+                                          .iterations = 20,
+                                          .has_post = has_post ? 1U : 0U};
+
+      auto run_one = [&](std::int64_t tokens) -> std::vector<float> {
+        auto next_arena = TensorArena::Create(4096);
+        EXPECT_TRUE(next_arena.has_value());
+        arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+        std::vector<void*> temps;
+        auto* x_t =
+            Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, 4, tokens),
+                  repeat_rows(x0, tokens, 1601 + static_cast<std::uint64_t>(tokens)), &temps);
+        auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, flat, 24), bf, &temps);
+        auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), scale_h, &temps);
+        auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), base_h, &temps);
+        auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), norm_h, &temps);
+        ggml_tensor* node = nullptr;
+        if (has_post) {
+          auto* y_t =
+              Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, tokens),
+                    repeat_rows(y0, tokens, 1701 + static_cast<std::uint64_t>(tokens)), &temps);
+          auto* pin_t =
+              Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens),
+                    repeat_rows(p0, tokens, 1801 + static_cast<std::uint64_t>(tokens)), &temps);
+          auto* cin_t =
+              Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens),
+                    repeat_rows(c0, tokens, 1901 + static_cast<std::uint64_t>(tokens)), &temps);
+          node = Place(
+              kg::SinkhornCorridorPost(c(), y_t, x_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, params),
+              {}, &temps);
+        } else {
+          node = Place(kg::SinkhornCorridorInit(c(), x_t, fn_t, s_t, b_t, n_t, params), {}, &temps);
+        }
+        EXPECT_TRUE(
+            kg::RunSinkhornCorridorWithSchedule(launch(), node, SinkhornCorridorSchedule::kAuto)
+                .has_value());
+        auto out = Download(node);
+        FreeTemporary(temps);
+        return out;
+      };
+
+      const auto ref_layout =
+          kg::SinkhornCorridorShape(static_cast<std::uint64_t>(width), 4, 1, has_post).value();
+      const auto ref_blob = run_one(1);
+      for (const std::int64_t tokens : {4, 8, 16, 32}) {
+        SCOPED_TRACE(width);
+        SCOPED_TRACE(tokens);
+        const auto layout = kg::SinkhornCorridorShape(static_cast<std::uint64_t>(width), 4,
+                                                      static_cast<std::uint64_t>(tokens), has_post)
+                                .value();
+        const auto blob = run_one(tokens);
+        float max_abs_diff = 0.0F;
+        for (std::int64_t d = 0; d < width; ++d) {
+          const float a = blob[(layout.normed_off / sizeof(float)) + static_cast<std::size_t>(d)];
+          const float b =
+              ref_blob[(ref_layout.normed_off / sizeof(float)) + static_cast<std::size_t>(d)];
+          max_abs_diff = std::max(max_abs_diff, std::abs(a - b));
+        }
+        EXPECT_EQ(max_abs_diff, 0.0F);
+      }
+    }
+  }
+}
+
 TEST_F(HcSinkhornGpuTest, BenchmarkCorridorVsBaselineAndCrossover) {
   constexpr std::int64_t kW = 4096;
   constexpr int kIterations = 20;

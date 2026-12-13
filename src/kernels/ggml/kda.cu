@@ -454,7 +454,7 @@ __global__ void __launch_bounds__(256)
   float* state = od.state + (static_cast<std::int64_t>(h) * kD * kD);
 
   KdaHeadRecurrence<kD, kStateAligned16, kVecAligned16, /*kStreamState=*/true,
-                    /*kShareTokens=*/true, /*kTriggerAfterState=*/true>(
+                    /*kShareTokens=*/false, /*kTriggerAfterState=*/true>(
       od.conv + (static_cast<std::int64_t>(hq) * kD) + dk0,
       od.conv + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
       od.conv + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,

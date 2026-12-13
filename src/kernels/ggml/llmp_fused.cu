@@ -2937,30 +2937,60 @@ template <typename T>
 __global__ void __launch_bounds__(128)
     GdnConvKernel(const T* __restrict__ x, const float* __restrict__ history,
                   const float* __restrict__ weight, float* __restrict__ out, int channels,
-                  int qk_channels, float eps, float scale, float bias) {
+                  int qk_channels, int tokens, float eps, float scale, float bias) {
+  ggml_cuda_pdl_sync();
   __shared__ __align__(16) float shared[128];
-  const int c = (static_cast<int>(blockIdx.x) * 128) + static_cast<int>(threadIdx.x);
-  const int t = static_cast<int>(blockIdx.y);
+  __shared__ __align__(16) float sh_hist[128 * 3];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int c0 = static_cast<int>(blockIdx.x) * 128;
+  const int c = c0 + tid;
+  const int t0 = static_cast<int>(blockIdx.y) * 32;
+  const int t_end = min(tokens, t0 + 32);
+
+  // Coalesced load of the 3-tap history only for the first strip (t0 == 0).
+  if (t0 < 3) {
+    const float* hist_base = history + (static_cast<std::int64_t>(c0) * 3);
+    sh_hist[tid] = hist_base[tid];
+    sh_hist[128 + tid] = hist_base[128 + tid];
+    sh_hist[256 + tid] = hist_base[256 + tid];
+    __syncthreads();
+  }
+
+  float4 w4;
+  if ((reinterpret_cast<std::uintptr_t>(weight) & 15U) == 0U) {
+    w4 = __ldg(reinterpret_cast<const float4*>(weight + (c * 4)));
+  } else {
+    const float* w = weight + (c * 4);
+    w4 = make_float4(__ldg(w), __ldg(w + 1), __ldg(w + 2), __ldg(w + 3));
+  }
+
   float in[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int tau = t + j;  // time in the history-then-rows sequence
-    in[j] = tau < 3 ? history[(c * 3) + tau]
+  for (int j = 0; j < 3; ++j) {
+    const int tau = t0 + j;
+    in[j] = tau < 3 ? sh_hist[(tid * 3) + tau]
                     : Load(x + (static_cast<std::int64_t>(tau - 3) * channels) + c);
   }
-  const float* w = weight + (c * 4);
-  float sum = fmaf(in[0], w[0], 0.0f);
-  sum = fmaf(in[1], w[1], sum);
-  sum = fmaf(in[2], w[2], sum);
-  sum = fmaf(in[3], w[3], sum);
-  sum = sum + bias;
-  const float v = sum / (1.0f + expf(-sum));  // ggml_cuda_op_silu_single
-  float y = v;
-  if (static_cast<int>(blockIdx.x) * 128 < qk_channels) {  // a whole head: uniform
-    const float s = RowScale128(v, eps, shared);
-    y = Scale(s * v, scale, bias);
+
+  for (int t = t0; t < t_end; ++t) {
+    in[3] = Load(x + (static_cast<std::int64_t>(t) * channels) + c);
+    float sum = fmaf(in[0], w4.x, 0.0f);
+    sum = fmaf(in[1], w4.y, sum);
+    sum = fmaf(in[2], w4.z, sum);
+    sum = fmaf(in[3], w4.w, sum);
+    sum = sum + bias;
+    const float v = sum / (1.0f + expf(-sum));  // ggml_cuda_op_silu_single
+    float y = v;
+    if (c0 < qk_channels) {  // a whole head: uniform
+      const float s = RowScale128(v, eps, shared);
+      y = Scale(s * v, scale, bias);
+    }
+    out[(static_cast<std::int64_t>(t) * channels) + c] = y;
+    in[0] = in[1];
+    in[1] = in[2];
+    in[2] = in[3];
   }
-  out[(static_cast<std::int64_t>(t) * channels) + c] = y;
+  ggml_cuda_pdl_lc();
 }
 
 // llmp.gdn.owners_conv: an owner cohort's convolutions, a head of an owner
@@ -3152,8 +3182,8 @@ __global__ void __launch_bounds__(256)
 __global__ void __launch_bounds__(256)
     KdaDecayGateVec4Kernel(const float4* __restrict__ x, const void* __restrict__ dt_b_ptr,
                            const float* __restrict__ a_in, float4* __restrict__ dst, int d4,
-                           int heads, int tokens, bool dt_b_d1, bool dt_b_t1, bool a_d1, bool a_t1,
-                           float out_scale, float a_scale) {
+                           int heads, int tokens, int tok_chunk, bool dt_b_d1, bool dt_b_t1,
+                           bool a_d1, bool a_t1, float out_scale, float a_scale) {
   ggml_cuda_pdl_sync();
   const int d4_idx =
       (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)) + static_cast<int>(threadIdx.x);
@@ -3166,35 +3196,83 @@ __global__ void __launch_bounds__(256)
     const auto* dt4 = static_cast<const float4*>(dt_b_ptr);
     const auto* dt1 = static_cast<const float*>(dt_b_ptr);
     const auto* a4 = reinterpret_cast<const float4*>(a_in);
-    for (int t = static_cast<int>(blockIdx.z); t < tokens; t += static_cast<int>(gridDim.z)) {
-      const std::int64_t xt_base = static_cast<std::int64_t>(t) * tok_stride4;
-      for (int h = h0; h < heads; h += h_stride) {
-        const std::int64_t x_idx = xt_base + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
-        const float4 xv = x[x_idx];
-        float4 db{};
+    const int tok_step = static_cast<int>(gridDim.z) * tok_chunk;
+    for (int h = h0; h < heads; h += h_stride) {
+      float4 db_const{};
+      if (dt_b_t1) {
         if (dt_b_d1) {
-          const std::int64_t dt_idx = (dt_b_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h;
-          const float s = dt1[dt_idx];
-          db = make_float4(s, s, s, s);
+          const float s = __ldg(dt1 + h);
+          db_const = make_float4(s, s, s, s);
         } else {
-          const std::int64_t dt_idx =
-              (dt_b_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
-          db = dt4[dt_idx];
+          db_const = __ldg(dt4 + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx);
         }
-        float4 av{};
+      }
+      float4 av_const{};
+      if (a_t1) {
         if (a_d1) {
-          const std::int64_t a_idx = (a_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h;
-          const float a = a_in[a_idx] * a_scale;
-          av = make_float4(a, a, a, a);
+          const float a = __ldg(a_in + h) * a_scale;
+          av_const = make_float4(a, a, a, a);
         } else {
-          const std::int64_t a_idx =
-              (a_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
-          const float4 r = a4[a_idx];
-          av = make_float4(r.x * a_scale, r.y * a_scale, r.z * a_scale, r.w * a_scale);
+          const float4 r = __ldg(a4 + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx);
+          av_const = make_float4(r.x * a_scale, r.y * a_scale, r.z * a_scale, r.w * a_scale);
         }
-        dst[x_idx] = make_float4(
+      }
+      const auto load_db = [&](int t) __attribute__((always_inline)) -> float4 {
+        if (dt_b_t1) return db_const;
+        if (dt_b_d1) {
+          const float s = dt1[(static_cast<std::int64_t>(t) * heads) + h];
+          return make_float4(s, s, s, s);
+        }
+        return dt4[(static_cast<std::int64_t>(t) * tok_stride4) +
+                   (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx];
+      };
+      const auto load_av = [&](int t) __attribute__((always_inline)) -> float4 {
+        if (a_t1) return av_const;
+        if (a_d1) {
+          const float a = a_in[(static_cast<std::int64_t>(t) * heads) + h] * a_scale;
+          return make_float4(a, a, a, a);
+        }
+        const float4 r = a4[(static_cast<std::int64_t>(t) * tok_stride4) +
+                            (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx];
+        return make_float4(r.x * a_scale, r.y * a_scale, r.z * a_scale, r.w * a_scale);
+      };
+      const auto eval4 = [&](float4 xv, float4 db, float4 av)
+                             __attribute__((always_inline)) -> float4 {
+        return make_float4(
             out_scale * Sigmoid((xv.x + db.x) * av.x), out_scale * Sigmoid((xv.y + db.y) * av.y),
             out_scale * Sigmoid((xv.z + db.z) * av.z), out_scale * Sigmoid((xv.w + db.w) * av.w));
+      };
+
+      const std::int64_t hd_off = (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
+      for (int t0 = static_cast<int>(blockIdx.z) * tok_chunk; t0 < tokens; t0 += tok_step) {
+        const int t_end = min(tokens, t0 + tok_chunk);
+        int t = t0;
+        for (; t + 4 <= t_end; t += 4) {
+          const std::int64_t idx0 = (static_cast<std::int64_t>(t) * tok_stride4) + hd_off;
+          const std::int64_t idx1 = idx0 + tok_stride4;
+          const std::int64_t idx2 = idx1 + tok_stride4;
+          const std::int64_t idx3 = idx2 + tok_stride4;
+          const float4 xv0 = x[idx0];
+          const float4 xv1 = x[idx1];
+          const float4 xv2 = x[idx2];
+          const float4 xv3 = x[idx3];
+          const float4 db0 = load_db(t + 0);
+          const float4 db1 = load_db(t + 1);
+          const float4 db2 = load_db(t + 2);
+          const float4 db3 = load_db(t + 3);
+          const float4 av0 = load_av(t + 0);
+          const float4 av1 = load_av(t + 1);
+          const float4 av2 = load_av(t + 2);
+          const float4 av3 = load_av(t + 3);
+          dst[idx0] = eval4(xv0, db0, av0);
+          dst[idx1] = eval4(xv1, db1, av1);
+          dst[idx2] = eval4(xv2, db2, av2);
+          dst[idx3] = eval4(xv3, db3, av3);
+        }
+        for (; t < t_end; ++t) {
+          const std::int64_t idx = (static_cast<std::int64_t>(t) * tok_stride4) + hd_off;
+          dst[idx] = eval4(x[idx], load_db(t), load_av(t));
+        }
       }
     }
   }
@@ -3204,8 +3282,8 @@ __global__ void __launch_bounds__(256)
 __global__ void __launch_bounds__(256)
     KdaDecayGateScalarKernel(const float* __restrict__ x, const float* __restrict__ dt_b,
                              const float* __restrict__ a_in, float* __restrict__ dst, int d,
-                             int heads, int tokens, bool dt_b_d1, bool dt_b_t1, bool a_d1,
-                             bool a_t1, float out_scale, float a_scale) {
+                             int heads, int tokens, int tok_chunk, bool dt_b_d1, bool dt_b_t1,
+                             bool a_d1, bool a_t1, float out_scale, float a_scale) {
   ggml_cuda_pdl_sync();
   const int d_idx =
       (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)) + static_cast<int>(threadIdx.x);
@@ -3215,19 +3293,29 @@ __global__ void __launch_bounds__(256)
   if (d_idx < d) {
     const std::int64_t dh_stride = d;
     const std::int64_t tok_stride = dh_stride * heads;
-    for (int t = static_cast<int>(blockIdx.z); t < tokens; t += static_cast<int>(gridDim.z)) {
-      const std::int64_t xt_base = static_cast<std::int64_t>(t) * tok_stride;
-      for (int h = h0; h < heads; h += h_stride) {
-        const std::int64_t x_idx = xt_base + (static_cast<std::int64_t>(h) * dh_stride) + d_idx;
-        const std::int64_t dt_idx =
-            dt_b_d1
-                ? ((dt_b_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h)
-                : ((dt_b_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride) + d_idx);
-        const std::int64_t a_idx =
-            a_d1 ? ((a_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h)
-                 : ((a_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride) + d_idx);
-        const float z = (x[x_idx] + dt_b[dt_idx]) * (a_in[a_idx] * a_scale);
-        dst[x_idx] = out_scale * Sigmoid(z);
+    const int tok_step = static_cast<int>(gridDim.z) * tok_chunk;
+    for (int h = h0; h < heads; h += h_stride) {
+      const float db_const =
+          dt_b_t1 ? __ldg(dt_b + (dt_b_d1 ? static_cast<std::int64_t>(h)
+                                          : (static_cast<std::int64_t>(h) * dh_stride) + d_idx))
+                  : 0.0f;
+      const float av_const =
+          a_t1 ? __ldg(a_in + (a_d1 ? static_cast<std::int64_t>(h)
+                                    : (static_cast<std::int64_t>(h) * dh_stride) + d_idx)) *
+                     a_scale
+               : 0.0f;
+      for (int t0 = static_cast<int>(blockIdx.z) * tok_chunk; t0 < tokens; t0 += tok_step) {
+        const int t_end = min(tokens, t0 + tok_chunk);
+        for (int t = t0; t < t_end; ++t) {
+          const std::int64_t xt_base = static_cast<std::int64_t>(t) * tok_stride;
+          const std::int64_t x_idx = xt_base + (static_cast<std::int64_t>(h) * dh_stride) + d_idx;
+          const std::int64_t dt_idx =
+              dt_b_d1 ? ((static_cast<std::int64_t>(t) * heads) + h) : x_idx;
+          const std::int64_t a_idx = a_d1 ? ((static_cast<std::int64_t>(t) * heads) + h) : x_idx;
+          const float db = dt_b_t1 ? db_const : dt_b[dt_idx];
+          const float a = a_t1 ? av_const : (a_in[a_idx] * a_scale);
+          dst[x_idx] = out_scale * Sigmoid((x[x_idx] + db) * a);
+        }
       }
     }
   }
@@ -8894,12 +8982,17 @@ std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
-    const dim3 grid(static_cast<unsigned>(x->ne[0] / 128), static_cast<unsigned>(x->ne[1]));
+    const int tokens = static_cast<int>(x->ne[1]);
+    constexpr int kStripT = 32;
+    const dim3 grid(static_cast<unsigned>(x->ne[0] / 128),
+                    static_cast<unsigned>((tokens + kStripT - 1) / kStripT));
+    const ggml_cuda_kernel_launch_params params(grid, dim3(128), 0, context.stream());
     const auto launch_with = [&](const auto* rows) {
-      GdnConvKernel<<<grid, 128, 0, context.stream()>>>(
-          rows, static_cast<const float*>(node->src[1]->data),
+      using TRow = std::remove_cv_t<std::remove_pointer_t<decltype(rows)>>;
+      ggml_cuda_kernel_launch(
+          GdnConvKernel<TRow>, params, rows, static_cast<const float*>(node->src[1]->data),
           static_cast<const float*>(node->src[2]->data), static_cast<float*>(node->data),
-          static_cast<int>(x->ne[0]), LlmpOpInt(node, 0), LlmpOpFloat(node, 2),
+          static_cast<int>(x->ne[0]), LlmpOpInt(node, 0), tokens, LlmpOpFloat(node, 2),
           LlmpOpFloat(node, 3), 0.0f);
     };
     if (x->type == GGML_TYPE_F16) {
@@ -9452,7 +9545,8 @@ std::expected<void, KernelFailure> RunKdaDecayGate(LaunchContext& launch, ggml_t
   if (auto checked = CheckKdaDecayGate(node); !checked) {
     return checked;
   }
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  const int nsm = std::max(1, ggml_cuda_info().devices[launch.device()].nsm);
+  return launch.Run(base::Bytes(0), [node, nsm](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const ggml_tensor* dt_b = node->src[1];
     const ggml_tensor* a_in = node->src[2];
@@ -9471,24 +9565,33 @@ std::expected<void, KernelFailure> RunKdaDecayGate(LaunchContext& launch, ggml_t
                       (a_d1 || (reinterpret_cast<std::uintptr_t>(a_in->data) & 15U) == 0);
     const int cols = vec4 ? (d >> 2) : d;
     const unsigned bx = cols <= 32 ? 32U : (cols <= 64 ? 64U : (cols <= 128 ? 128U : 256U));
-    const unsigned by =
+    const unsigned gx =
+        static_cast<unsigned>((cols + static_cast<int>(bx) - 1) / static_cast<int>(bx));
+    const unsigned max_by =
         std::max<unsigned>(1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(h)));
+    unsigned by = max_by;
+    if (static_cast<int>(gx) * ((h + static_cast<int>(by) - 1) / static_cast<int>(by)) * t <
+        nsm * 2) {
+      by = 1U;
+    }
     const int gy = std::min((h + static_cast<int>(by) - 1) / static_cast<int>(by), 65535);
-    const int gz = std::min(t, 65535);
-    const dim3 grid(static_cast<unsigned>((cols + static_cast<int>(bx) - 1) / static_cast<int>(bx)),
-                    static_cast<unsigned>(gy), static_cast<unsigned>(gz));
+    const int xy_blocks = std::max(1, static_cast<int>(gx) * gy);
+    const int min_gz = std::max(1, (nsm * 8 + xy_blocks - 1) / xy_blocks);
+    const int tok_chunk = std::clamp(t / min_gz, 1, 32);
+    const int gz = std::min((t + tok_chunk - 1) / tok_chunk, 65535);
+    const dim3 grid(gx, static_cast<unsigned>(gy), static_cast<unsigned>(gz));
     const ggml_cuda_kernel_launch_params params(grid, dim3(bx, by), 0, context.stream());
     if (vec4) {
       ggml_cuda_kernel_launch(KdaDecayGateVec4Kernel, params, static_cast<const float4*>(x->data),
                               dt_b->data, static_cast<const float*>(a_in->data),
-                              static_cast<float4*>(node->data), d >> 2, h, t, dt_b_d1, dt_b_t1,
-                              a_d1, a_t1, out_scale, a_scale);
+                              static_cast<float4*>(node->data), d >> 2, h, t, tok_chunk, dt_b_d1,
+                              dt_b_t1, a_d1, a_t1, out_scale, a_scale);
     } else {
       ggml_cuda_kernel_launch(KdaDecayGateScalarKernel, params, static_cast<const float*>(x->data),
                               static_cast<const float*>(dt_b->data),
                               static_cast<const float*>(a_in->data),
-                              static_cast<float*>(node->data), d, h, t, dt_b_d1, dt_b_t1, a_d1,
-                              a_t1, out_scale, a_scale);
+                              static_cast<float*>(node->data), d, h, t, tok_chunk, dt_b_d1, dt_b_t1,
+                              a_d1, a_t1, out_scale, a_scale);
     }
   });
 }
@@ -12286,17 +12389,18 @@ template <typename TWeight, typename TX, int kNMax>
 __global__ void __launch_bounds__(128)
     MulMatTransposedWGemvPdlKernel(const TWeight* w, const TX* x, float* mul, int m, int n, int k,
                                    int lda, std::int64_t sma, std::int64_t x_col_stride,
-                                   std::int64_t smb) {
+                                   std::int64_t smb, int tile_k_cap) {
   ggml_cuda_pdl_sync();
 
   constexpr int kThreads = 128;
   constexpr int kBm = 64;
-  constexpr int kBk = 128;
 
-  __shared__ union {
-    float x[kNMax][kBk];
-    float red[4][kNMax][kBm];
-  } smem;
+  // Dynamic shared memory aliases x[kNMax][tile_k_cap] across the K pass and red[4][kNMax][kBm]
+  // during final block reduction, keeping smem <= 8 KiB when K <= 256 (12 CTAs/SM) and preloading
+  // up to K <= 512 in a single pass with zero in-loop barriers.
+  extern __shared__ float smem_raw[];
+  float* const smem_x = smem_raw;
+  auto* const smem_red = reinterpret_cast<float (*)[kNMax][kBm]>(smem_raw);
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane_m = tid & 7;
@@ -12311,18 +12415,20 @@ __global__ void __launch_bounds__(128)
 
   float acc[kNMax][8]{};
 
-  for (int k0 = 0; k0 < k; k0 += kBk) {
+  for (int k0 = 0; k0 < k; k0 += tile_k_cap) {
     if (k0 > 0) __syncthreads();
-    const int tile_k = min(kBk, k - k0);
-    if (tid < tile_k) {
-      if constexpr (kNMax == 1) {
-        smem.x[0][tid] = TransposedWToFloat(x_head[k0 + tid]);
-      } else {
-#pragma unroll
-        for (int c = 0; c < kNMax; ++c) {
-          if (c < n) {
-            smem.x[c][tid] = TransposedWToFloat(
-                x_head[(static_cast<std::int64_t>(c) * x_col_stride) + k0 + tid]);
+    const int tile_k = min(tile_k_cap, k - k0);
+    if constexpr (kNMax == 1) {
+      for (int kk = tid; kk < tile_k; kk += kThreads) {
+        smem_x[kk] = TransposedWToFloat(x_head[k0 + kk]);
+      }
+    } else {
+      for (int c = 0; c < kNMax; ++c) {
+        if (c < n) {
+          float* const dst_x = smem_x + (static_cast<std::int64_t>(c) * tile_k_cap);
+          const TX* const src_x = x_head + (static_cast<std::int64_t>(c) * x_col_stride) + k0;
+          for (int kk = tid; kk < tile_k; kk += kThreads) {
+            dst_x[kk] = TransposedWToFloat(src_x[kk]);
           }
         }
       }
@@ -12337,7 +12443,7 @@ __global__ void __launch_bounds__(128)
         float2 wf[4];
         TransposedWUnpack8<TWeight>(w_pack, wf);
         if constexpr (kNMax == 1) {
-          const float xv = smem.x[0][kk + k_slice];
+          const float xv = smem_x[kk + k_slice];
           acc[0][0] = fmaf(wf[0].x, xv, acc[0][0]);
           acc[0][1] = fmaf(wf[0].y, xv, acc[0][1]);
           acc[0][2] = fmaf(wf[1].x, xv, acc[0][2]);
@@ -12350,7 +12456,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
           for (int c = 0; c < kNMax; ++c) {
             if (c < n) {
-              const float xv = smem.x[c][kk + k_slice];
+              const float xv = smem_x[(c * tile_k_cap) + kk + k_slice];
               acc[c][0] = fmaf(wf[0].x, xv, acc[c][0]);
               acc[c][1] = fmaf(wf[0].y, xv, acc[c][1]);
               acc[c][2] = fmaf(wf[1].x, xv, acc[c][2]);
@@ -12364,17 +12470,13 @@ __global__ void __launch_bounds__(128)
         }
       };
 
-      if (tile_k == kBk) {
+      const int full_k = tile_k & ~15;
 #pragma unroll 4
-        for (int kk = 0; kk < kBk; kk += 16) {
-          accum_slice(kk);
-        }
-      } else {
-        for (int kk = 0; kk < tile_k; kk += 16) {
-          if (kk + k_slice < tile_k) {
-            accum_slice(kk);
-          }
-        }
+      for (int kk = 0; kk < full_k; kk += 16) {
+        accum_slice(kk);
+      }
+      if (full_k + k_slice < tile_k) {
+        accum_slice(full_k);
       }
     }
   }
@@ -12399,7 +12501,7 @@ __global__ void __launch_bounds__(128)
       if (c < n) {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          smem.red[warp][c][m_off + r] = acc[c][r];
+          smem_red[warp][c][m_off + r] = acc[c][r];
         }
       }
     }
@@ -12413,8 +12515,8 @@ __global__ void __launch_bounds__(128)
     const int c = idx / kBm;
     const int gm = m_base + m_off;
     if (gm < m) {
-      const float sum = smem.red[0][c][m_off] + smem.red[1][c][m_off] + smem.red[2][c][m_off] +
-                        smem.red[3][c][m_off];
+      const float sum = smem_red[0][c][m_off] + smem_red[1][c][m_off] + smem_red[2][c][m_off] +
+                        smem_red[3][c][m_off];
       mul_head[(static_cast<std::int64_t>(c) * m) + gm] = sum;
     }
   }
@@ -12426,19 +12528,24 @@ void LaunchMulMatTransposedWGemvPdl(cudaStream_t stream, const TWeight* w, const
                                     std::int64_t x_col_stride, std::int64_t smb) {
   const dim3 grid(static_cast<unsigned>((m + 63) / 64), static_cast<unsigned>(batch), 1U);
   const dim3 block(128U, 1U, 1U);
-  const auto lp = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+  const int tile_k_cap = (k <= 256) ? 256 : 512;
+  const int k_n_max = (n == 1) ? 1 : (n == 2) ? 2 : (n <= 4) ? 4 : 8;
+  const std::size_t smem_bytes =
+      std::max(static_cast<std::size_t>(4 * k_n_max * 64) * sizeof(float),
+               static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
+  const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
   if (n == 1) {
     ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb);
+                            lda, sma, x_col_stride, smb, tile_k_cap);
   } else if (n == 2) {
     ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb);
+                            lda, sma, x_col_stride, smb, tile_k_cap);
   } else if (n <= 4) {
     ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb);
+                            lda, sma, x_col_stride, smb, tile_k_cap);
   } else {
     ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb);
+                            lda, sma, x_col_stride, smb, tile_k_cap);
   }
   CUDA_CHECK(cudaGetLastError());
 }
