@@ -797,13 +797,14 @@ not a second time from the internet.
   since two agents can both see the host free. A queue is a `--steps`
   file, one command per line; a failed step is recorded and the queue
   moves on (`--stop-on-fail` to stop, `--step-timeout` for a stalled
-  rung). The child inherits its job's locks: a lost supervisor does not
-  admit overlapping work while that child survives. Admission also waits
-  for a lost job's surviving process group, even when a wrapper's
-  descendants close inherited descriptors: a lost exclusive job's group
-  keeps every job out, a lost shared job's group keeps its slot and keeps
-  exclusive jobs out. `busy` reports such orphaned work and waiting jobs;
-  `kill` retires a lost job's remaining process group.
+  rung). The supervisor holds the job's locks without passing those
+  descriptors to child commands (`close_fds=True`), so a detached daemon
+  never pins `.gpu.lock` or `.shared.<i>.lock` after a job finishes. When
+  a supervisor is lost, admission waits for the lost job's surviving
+  process group: a lost exclusive job's group keeps every job out, and a
+  lost shared job's group keeps its slot and keeps exclusive jobs out.
+  `busy` reports such orphaned work and waiting jobs; `kill` retires a lost
+  job's remaining process group.
 - **Installing a new `tools/spark-job`** on a host replaces
   `~/.local/bin/spark-job` atomically (copy to a temporary name beside it,
   then `mv`), so a `start` launching a supervisor never reads half a file.
@@ -814,14 +815,20 @@ not a second time from the internet.
   `tools/spark-job` may be older and ignore the queue (the exclusive job at
   the head still holds the gate against such a copy's shared jobs, but its
   jobs can overtake one another).
-- **Docker containers a job starts are labelled and retired (T7).** The
-  supervisor puts a `docker`/`sudo` shim first on the job's PATH, so every
-  `docker run`/`create` (including `sudo -n docker run`) carries
-  `--label llmp.spark-job=NAME`, and exports `LLMP_JOB_NAME` and
-  `LLMP_JOB_LABEL` for scripts that call docker by path. A timeout, step
-  timeout, `kill` or supervisor error force-removes the job's labelled
-  containers; a job that ends by itself is left alone. Deploy by the
-  install step above; jobs already running keep the old behaviour.
+- **Docker containers and Bazel daemons a job starts are retired (T7).** The
+  supervisor puts a `docker`/`sudo`/`bazel`/`bazelisk` shim first on the job's
+  PATH, so every `docker run`/`create` (including `sudo -n docker run`) carries
+  `--label llmp.spark-job=NAME` (and exports `LLMP_JOB_NAME` and
+  `LLMP_JOB_LABEL` for scripts that call docker by path) and every `bazel` or
+  `bazelisk` invocation that starts a server (ignoring `--batch`, `--version`,
+  `--help`, `help`, and `shutdown`) records its workspace, binary, and
+  server-selecting startup flags (`--output_base`, `--output_user_root`,
+  `--bazelrc`, `--no*_rc`) for `bazel shutdown` when the job ends. A timeout,
+  step timeout, `kill` or supervisor error force-removes the job's labelled
+  containers; a job that ends by itself leaves containers alone, while touched
+  Bazel daemons are shut down at job end to free unified memory (unless
+  another active job on the host is still using the same Bazel server). Deploy
+  by the install step above; jobs already running keep the old behaviour.
 - **Wait** with `~/.local/bin/spark-job wait NAME` run as a background task;
   it exits 0 only for success and prints the failed steps and the log's
   tail otherwise. `status`, `tail` and `kill` cover the rest.

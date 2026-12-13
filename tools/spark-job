@@ -37,6 +37,15 @@ through `sudo -n docker`, or $LLMP_JOB_DOCKER, a command line, when set;
 nothing happens where docker is not installed). A job that ends by itself,
 done or failed, is left alone.
 
+The same PATH shim intercepts `bazel` and `bazelisk` (ignoring `--batch`,
+`--version`, `--help`, `help`, and `shutdown`) to record each touched
+workspace, binary, server-selecting startup flags (`--output_base`,
+`--output_user_root`, `--bazelrc`, `--no*_rc`), and Bazelisk version/home env
+vars, and runs `shutdown` in every touched workspace when the job ends
+(cleanly, or on timeout, `kill`, or supervisor error) unless another active job
+on the host is still using the same Bazel server, so detached Bazel JVM
+daemons do not hold unified memory across jobs.
+
 With --steps, FILE holds one shell command per line (blank lines and `#`
 comments skipped), run in order by bash; each step's status is recorded and
 a failed step does not stop the rest unless --stop-on-fail. Job state lives
@@ -108,7 +117,8 @@ moment the head starts without backfill. A later --shared or
 --gpu-functional job is admitted ahead of it, into a free slot and the
 memory left, when its own bound, counted from now, plus the longest its
 supervisor may hold its locks after it (a poll, a second --grace for a
-group left behind, two 60s docker calls removing its containers), ends
+group left behind, two 60s docker calls removing its containers, and 15s for
+bazel shutdown), ends
 at least 5s before that moment, and no waiting job between the head and it is itself
 such a candidate (backfills keep their arrival order). So a backfilled
 job has ended, at the latest, when the head would have started at the
@@ -230,13 +240,14 @@ takes the lowest free one while fewer than its $LLMP_JOBS_SHARED are
 taken) and .gate.lock.
 They hold only on a local file system, and only while nobody removes the
 files: a job that opens a recreated file locks a different one. The
-supervisor and its child hold their locks for the job's whole life, so
-the kernel drops them once both have exited, however the job ends: a lost
-supervisor does not admit other work while its child survives. Admission
-also checks lost jobs' surviving process groups, since a wrapper's
-descendants may close the inherited descriptors: a lost exclusive job's
-group keeps out every job, a lost shared job's group keeps its slot and
-keeps out exclusive jobs. A waiting job shows as "waiting for the GPU"
+supervisor holds its locks for the job's whole life without passing
+those descriptors to child commands (`close_fds=True`), so detached
+daemons spawned by a child never hold `.gpu.lock` or `.shared.<i>.lock`
+after the job ends. When a supervisor is lost (`SIGKILL`), admission
+checks lost jobs' surviving process groups (`lock_orphans`, via
+`group_alive`): a lost exclusive job's group keeps out every job, and a
+lost shared job's group keeps its slot and keeps out exclusive jobs. A
+waiting job shows as "waiting for the GPU"
 (exclusive) or "waiting for a shared slot" in `status` and `busy`, with its
 ticket and place in the queue, logging what it waits for once a minute; its
 --timeout counts from its admission, and `kill` ends the wait. With
@@ -769,13 +780,14 @@ def end_bound(info: dict, admitted: float | None = None) -> float | None:
 
 def teardown_bound(info: dict) -> float:
     """How long a supervisor may still hold its locks past end_bound: a poll, a second
-    stop of a group left behind (--grace), and the removal of its containers (two docker calls)."""
+    stop of a group left behind (--grace), the removal of its containers (two docker calls),
+    and shutting down a touched Bazel server."""
     grace = info.get("grace")
     try:
         grace = float(GRACE_DEFAULT if grace is None else grace)
     except (TypeError, ValueError):
         grace = GRACE_DEFAULT
-    return POLL + grace + 2 * DOCKER_TIMEOUT
+    return POLL + grace + 2 * DOCKER_TIMEOUT + BAZEL_SHUTDOWN_TIMEOUT
 
 
 def head_bound(infos: list[dict], head: dict | None = None) -> tuple[float | None, str]:
@@ -1228,7 +1240,7 @@ class Admission:
         self.window = None  # an admitted exclusive job's timing window: start, count, jumped
 
     def fds(self) -> tuple[int, ...]:
-        """The descriptors the supervisor and its child inherit."""
+        """The descriptors the supervisor holds (inherited from `start --no-wait` when used)."""
         return tuple(fd for fd in (self.gpu_fd, self.slot_fd) if fd is not None)
 
     def try_admit(self) -> bool:
@@ -1351,8 +1363,8 @@ class Admission:
                 os.close(fd)
         if not try_flock(self.gpu_fd, fcntl.LOCK_EX):
             return False
-        # A wrapper may close descriptors in a subprocess before exiting.
-        # Its surviving group must still retire before another job starts.
+        # Child commands do not inherit lock descriptors; a lost supervisor's
+        # surviving process group must still retire before another job starts.
         if lock_orphans(self.root):
             fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
             return False
@@ -1587,21 +1599,106 @@ def stop_group(proc: subprocess.Popen | None, pgid: int, grace: float) -> None:
         proc.wait()
 
 
-# ---------------------------------------------------------------- docker containers (T7)
+# ---------------------------------------------------------------- docker containers (T7) & bazel daemons
 
 LABEL_KEY = "llmp.spark-job"
 DOCKER_TIMEOUT = 60  # one docker call while retiring a job's containers, seconds
+BAZEL_SHUTDOWN_TIMEOUT = 15  # one `bazel shutdown` call per workspace on job exit, seconds
 
-# The shim behind `docker` and `sudo` on a job's PATH: it adds the job's label to
-# `docker run` and `docker create`, then runs the real program (the shim directory
-# dropped from PATH, since sudo and docker are found there again).
+# The shim behind `docker`, `sudo`, `bazel` and `bazelisk` on a job's PATH:
+# for docker/sudo it adds the job's label to `docker run` and `docker create`;
+# for bazel/bazelisk it records the resolved binary, cwd, server-selecting
+# startup flags, and Bazelisk env overrides before exec so the supervisor can
+# shut down persistent Bazel JVM daemons on job exit. Both strip the shim
+# directory from PATH before execvp so the real binary runs.
 SHIM = r'''#!/usr/bin/env python3
-import os, sys
+import fcntl, json, os, shutil, sys
 me = os.path.basename(sys.argv[0])
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
-os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
-                                      if d and os.path.abspath(d) != here)
+try:
+    real_here = os.path.realpath(here)
+except OSError:
+    real_here = here
+def _keep_path(d):
+    if not d:
+        return False
+    try:
+        return os.path.abspath(d) != here and os.path.realpath(d) != real_here
+    except OSError:
+        return os.path.abspath(d) != here
+os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if _keep_path(d))
 argv = sys.argv[1:]
+if me in ("bazel", "bazelisk"):
+    VALUE_OPTS = (
+        "--output_base", "--output_user_root", "--bazelrc", "--blazerc",
+        "--max_idle_secs", "--connect_timeout_secs", "--local_startup_timeout_secs",
+        "--host_jvm_args", "--host_jvm_profile", "--host_javabase", "--server_javabase",
+        "--default_system_javabase", "--digest_function", "--io_nice_level",
+        "--macos_qos_class", "--unix_digest_hash_attribute_name", "--invocation_policy",
+        "--command_port", "--failure_detail_out",
+    )
+    PATH_OPTS = ("--output_base", "--output_user_root", "--bazelrc", "--blazerc")
+    RC_BOOL_OPTS = (
+        "--nohome_rc", "--home_rc", "--nosystem_rc", "--system_rc",
+        "--noworkspace_rc", "--workspace_rc", "--ignore_all_rc_files", "--noignore_all_rc_files",
+    )
+    flags = []
+    batch = False
+    no_server = False
+    subcmd = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            if i + 1 < len(argv):
+                subcmd = argv[i + 1]
+            break
+        if not arg.startswith("-"):
+            subcmd = arg
+            break
+        opt, has_eq, val = arg.partition("=")
+        if opt == "--batch":
+            batch = (not has_eq) or val.lower() in ("1", "true", "yes")
+        elif opt == "--nobatch":
+            batch = False
+        elif opt in ("--version", "--help", "-h"):
+            no_server = True
+        elif opt in RC_BOOL_OPTS:
+            flags.append(arg)
+        elif opt in VALUE_OPTS:
+            if not has_eq:
+                if i + 1 >= len(argv):
+                    break
+                val = argv[i + 1]
+                i += 1
+            if opt in PATH_OPTS:
+                if val:
+                    val = os.path.abspath(val)
+                flags.append(f"{opt}={val}")
+        i += 1
+    if subcmd and subcmd not in ("shutdown", "help") and not batch and not no_server:
+        real = shutil.which(me)
+        if real:
+            try:
+                entry = {"real": real, "cwd": os.getcwd()}
+                if flags:
+                    entry["flags"] = flags
+                env_keep = {k: os.environ[k] for k in ("USE_BAZEL_VERSION", "BAZELISK_HOME") if k in os.environ}
+                if env_keep:
+                    entry["env"] = env_keep
+                data = (json.dumps(entry) + "\n").encode()
+                fd = os.open(os.path.join(here, "bazel_workspaces"),
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(fd, view):]
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+    os.execvp(me, [me] + argv)
 label = os.environ.get("LLMP_JOB_LABEL")
 at = 0
 if me == "sudo":  # `sudo -n docker ...`: options, then the program
@@ -1658,14 +1755,170 @@ def retire_containers(name: str, note=None) -> list[str]:
     return ids
 
 
+def _parse_bazel_workspace_line(line: str) -> tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...]] | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            item = json.loads(stripped)
+        except ValueError:
+            return None
+        if isinstance(item, list) and len(item) in (2, 3) and isinstance(item[0], str) and isinstance(item[1], str):
+            if item[0] and item[1]:
+                raw_flags = item[2] if len(item) == 3 and isinstance(item[2], list) else ()
+                flags = tuple(x for x in raw_flags if isinstance(x, str) and x)
+                return item[0], item[1], flags, ()
+        if isinstance(item, dict) and isinstance(item.get("real"), str) and isinstance(item.get("cwd"), str):
+            if item["real"] and item["cwd"]:
+                raw_flags = item.get("flags")
+                flags = tuple(x for x in raw_flags if isinstance(x, str) and x) if isinstance(raw_flags, list) else ()
+                raw_env = item.get("env")
+                env = (tuple(sorted((k, v) for k, v in raw_env.items()
+                                    if isinstance(k, str) and isinstance(v, str)))
+                       if isinstance(raw_env, dict) else ())
+                return item["real"], item["cwd"], flags, env
+        return None
+    raw = line.rstrip("\r\n")
+    if "\t" in raw:
+        real, cwd = raw.split("\t", 1)
+        if real and cwd:
+            return real, cwd, (), ()
+    return None
+
+
+def _read_bazel_workspaces(job_dir: pathlib.Path) -> list[tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...]]]:
+    seen: set[tuple] = set()
+    entries = []
+    for path in (job_dir / "shim" / "bazel_workspaces", job_dir / "bazel_workspaces"):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            parsed = _parse_bazel_workspace_line(line)
+            if parsed and parsed not in seen:
+                seen.add(parsed)
+                entries.append(parsed)
+    return entries
+
+
+def _bazel_workspace_root(cwd: str) -> str:
+    try:
+        cur = pathlib.Path(os.path.realpath(cwd))
+    except OSError:
+        return cwd
+    for parent in (cur, *cur.parents):
+        for marker in ("MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"):
+            try:
+                if (parent / marker).exists():
+                    return str(parent)
+            except OSError:
+                continue
+    return str(cur)
+
+
+def _bazel_server_key(cwd: str, flags: tuple[str, ...]) -> tuple:
+    output_base = None
+    for flag in flags:
+        if flag.startswith("--output_base="):
+            output_base = flag.split("=", 1)[1]
+    if output_base:
+        try:
+            output_base = os.path.realpath(output_base)
+        except OSError:
+            pass
+        return ("output_base", output_base)
+    return ("ws", _bazel_workspace_root(cwd), flags)
+
+
+def retire_bazel(job_dir: pathlib.Path, note=None) -> list[tuple[str, str]]:
+    """Shuts down persistent Bazel servers started in any workspace touched by this job,
+    unless another active local job on this host is still using the same server."""
+    entries = _read_bazel_workspaces(job_dir)
+    if not entries:
+        return []
+    active_servers: dict[tuple, str] = {}
+    if (job_dir / "job.json").is_file():
+        root = job_dir.parent
+        lock_file = None
+        try:
+            lock_file = open(root / ".bazel.lock", "w")
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                (job_dir / "bazel_retired").write_text(f"{now()}\n")
+            except OSError:
+                pass
+            host = socket.gethostname()
+            for sibling in root.iterdir():
+                if sibling == job_dir or not sibling.is_dir():
+                    continue
+                if (sibling / "final.json").exists() or (sibling / "bazel_retired").exists():
+                    continue
+                sib_job = read_json(sibling / "job.json")
+                if not sib_job or "supervisor" not in sib_job or sib_job.get("host") != host:
+                    continue
+                if not supervisor_alive(sib_job["supervisor"]):
+                    continue
+                for _, sib_cwd, sib_flags, _ in _read_bazel_workspaces(sibling):
+                    active_servers.setdefault(
+                        _bazel_server_key(sib_cwd, sib_flags),
+                        sib_job.get("name") or sibling.name,
+                    )
+        except OSError:
+            pass
+        finally:
+            if lock_file is not None:
+                lock_file.close()
+    retired: list[tuple[str, str]] = []
+    for real, cwd, flags, env_items in entries:
+        if not os.path.isdir(cwd):
+            continue
+        key = _bazel_server_key(cwd, flags)
+        if key in active_servers:
+            if note:
+                note(f"leaving bazel server in {cwd} running for active job {active_servers[key]}")
+            continue
+        run_env = dict(os.environ, **dict(env_items)) if env_items else None
+        try:
+            proc = subprocess.run([real, *flags, "shutdown"], cwd=cwd, env=run_env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True,
+                                  close_fds=True, timeout=BAZEL_SHUTDOWN_TIMEOUT)
+            if proc.returncode == 0:
+                retired.append((real, cwd))
+                if note:
+                    note(f"shut down bazel server in {cwd} ({os.path.basename(real)})")
+            else:
+                detail = (proc.stderr or "").strip().splitlines()
+                suffix = f": {detail[-1][:200]}" if detail else ""
+                if note:
+                    note(f"could not shut down bazel server in {cwd}: rc {proc.returncode}{suffix}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            if note:
+                note(f"could not shut down bazel server in {cwd}: {e}")
+    return retired
+
+
 def install_shim(job_dir: pathlib.Path) -> pathlib.Path:
     shim = job_dir / "shim"
     shim.mkdir(exist_ok=True)
     body = shim / "docker"
-    body.write_text(SHIM)
-    body.chmod(0o755)
-    link = shim / "sudo"
-    if not link.exists():
+    if not body.exists() or body.read_text() != SHIM:
+        tmp = shim / f".docker.{os.getpid()}.tmp"
+        tmp.write_text(SHIM)
+        tmp.chmod(0o755)
+        os.replace(tmp, body)
+    else:
+        body.chmod(0o755)
+    for name in ("sudo", "bazel", "bazelisk"):
+        link = shim / name
+        if link.is_symlink():
+            if os.readlink(link) == "docker":
+                continue
+            link.unlink()
+        elif link.exists():
+            continue
         link.symlink_to("docker")
     return shim
 
@@ -1967,6 +2220,7 @@ class Supervisor:
         self.gpu_sampled = 0.0  # when the job's GPU memory was last read (monotonic)
         self.gpu_bytes = 0  # its processes' GPU memory at that read
         self.partial = None  # why job_peak may miss some of the job's memory, if it may
+        self.bazel_retired = False
 
     def start_clock(self) -> None:
         """The --timeout counts from the admission recorded in gpu.json (`start --no-wait` records it
@@ -2196,11 +2450,11 @@ class Supervisor:
         argv = self.memory_scope() + argv
         try:
             env["PATH"] = f"{install_shim(self.dir)}{os.pathsep}{env.get('PATH', '')}"
-        except OSError as e:  # no shim: containers stay unlabelled, the rest of the job runs
-            self.note(f"cannot install the docker shim: {e}")
+        except OSError as e:  # no shim: containers stay unlabelled and bazel workspaces untracked
+            self.note(f"cannot install the PATH shim: {e}")
         try:
             proc = subprocess.Popen(argv, cwd=self.job["cwd"], stdin=subprocess.DEVNULL, stdout=self.log,
-                                    stderr=self.log, start_new_session=True, pass_fds=self.lock_fds,
+                                    stderr=self.log, start_new_session=True, close_fds=True,
                                     umask=self.job.get("umask", 0o022), env=env)
         except OSError as e:
             self.note(f"cannot start {shlex.join(argv)}: {e}")
@@ -2250,39 +2504,49 @@ class Supervisor:
                 return killed
             self.drop_cache()
         self.start_clock()
-        if self.job["command"]:
-            self.note(f"start: {shlex.join(self.job['command'])}")
-            final = self.run_one(self.job["command"], None)
-            self.note(f"end: {describe(final)}")
+        try:
+            if self.job["command"]:
+                self.note(f"start: {shlex.join(self.job['command'])}")
+                final = self.run_one(self.job["command"], None)
+                retire_bazel(self.dir, self.note)
+                self.bazel_retired = True
+                self.note(f"end: {describe(final)}")
+                return final
+            steps = read_json(self.dir / "steps.json")["steps"]
+            stopped = None  # why the queue stopped early, if it did
+            for i, step in enumerate(steps, 1):
+                stopped = stopped or self.job_stop()
+                if stopped:
+                    step["state"] = "skipped"
+                    continue
+                self.note(f"step {i}/{len(steps)} start: {step['cmd']}")
+                step.update(state="running", start=now())
+                write_json(self.dir / "steps.json", {"steps": steps})
+                step.update(self.run_one(["bash", "-c", step["cmd"]], self.job["step_timeout"]), end=now())
+                self.note(f"step {i}/{len(steps)} end: {describe(step)}")
+                write_json(self.dir / "steps.json", {"steps": steps})
+                if step["state"] != "done" and self.job["stop_on_fail"]:
+                    stopped = {"state": "failed", "reason": f"--stop-on-fail after step {i}"}
+            write_json(self.dir / "steps.json", {"steps": steps})  # the skipped ones
+            failed = [i for i, s in enumerate(steps, 1) if s["state"] != "done"]
+            final = dict(stopped or {"state": "failed" if failed else "done"})
+            final["rc"] = 0 if final["state"] == "done" else 1
+            if failed:
+                final["reason"] = "; ".join(filter(None, [final.get("reason"),
+                                                          f"steps not done: {', '.join(map(str, failed))}"]))
+            retire_bazel(self.dir, self.note)
+            self.bazel_retired = True
+            self.note(f"queue end: {final['state']}; {len(steps) - len(failed)}/{len(steps)} steps done")
             return final
-        steps = read_json(self.dir / "steps.json")["steps"]
-        stopped = None  # why the queue stopped early, if it did
-        for i, step in enumerate(steps, 1):
-            stopped = stopped or self.job_stop()
-            if stopped:
-                step["state"] = "skipped"
-                continue
-            self.note(f"step {i}/{len(steps)} start: {step['cmd']}")
-            step.update(state="running", start=now())
-            write_json(self.dir / "steps.json", {"steps": steps})
-            step.update(self.run_one(["bash", "-c", step["cmd"]], self.job["step_timeout"]), end=now())
-            self.note(f"step {i}/{len(steps)} end: {describe(step)}")
-            write_json(self.dir / "steps.json", {"steps": steps})
-            if step["state"] != "done" and self.job["stop_on_fail"]:
-                stopped = {"state": "failed", "reason": f"--stop-on-fail after step {i}"}
-        write_json(self.dir / "steps.json", {"steps": steps})  # the skipped ones
-        failed =[i for i, s in enumerate(steps, 1) if s["state"] != "done"]
-        final = dict(stopped or {"state": "failed" if failed else "done"})
-        final["rc"] = 0 if final["state"] == "done" else 1
-        if failed:
-            final["reason"] = "; ".join(filter(None, [final.get("reason"),
-                                                      f"steps not done: {', '.join(map(str, failed))}"]))
-        self.note(f"queue end: {final['state']}; {len(steps) - len(failed)}/{len(steps)} steps done")
-        return final
+        finally:
+            if not self.bazel_retired:
+                retire_bazel(self.dir, self.note)
+                self.bazel_retired = True
 
 
 def cmd_supervise(args: argparse.Namespace) -> int:
     job_dir = pathlib.Path(args.job_dir)
+    sup = None
     try:
         sup = Supervisor(job_dir)
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -2295,6 +2559,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         if group_alive(child.get("pgid")):
             stop_group(None, child["pgid"], 10)
         retire_containers(job_dir.name)
+        if sup is None or not sup.bazel_retired:
+            retire_bazel(job_dir)
         final = {"state": "failed", "rc": None, "reason": f"supervisor error: {e!r}"}
     final.update(end=now(), supervisor_pid=os.getpid())
     write_json(job_dir / "final.json", final)
@@ -2451,6 +2717,7 @@ def cmd_kill(args: argparse.Namespace) -> int:
             write_json(job_dir / "final.json", {"state": "killed", "rc": None, "end": now(),
                                                 "reason": "killed before its supervisor set its handlers"})
             retire_containers(args.name)
+            retire_bazel(job_dir)
             info = job_state(job_dir)
     elif info["state"] == "lost" and info.get("orphans"):
         pgid = (read_json(job_dir / "child.json") or {})["pgid"]
@@ -2458,6 +2725,7 @@ def cmd_kill(args: argparse.Namespace) -> int:
         info = job_state(job_dir)
     if info["state"] == "lost":  # a supervisor that died cannot retire its job's containers
         retire_containers(args.name)
+        retire_bazel(job_dir)
     print(f"{args.name}: {describe(info)}")
     return 0 if info["state"] in FINAL_STATES + ("lost",) and not info.get("orphans") else 1
 

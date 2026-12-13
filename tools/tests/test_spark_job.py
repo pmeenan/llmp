@@ -413,9 +413,9 @@ class SparkJobTest(unittest.TestCase):
         self.assertEqual(self.wait("after")[0].returncode, 0)
 
     def test_gpu_admission_waits_for_a_lost_wrappers_descendants(self):
-        # Python's default close_fds removes the inherited GPU descriptor
-        # from the worker. Once its wrapper exits, only the group guard
-        # can keep a second GPU job from overlapping the worker.
+        # Child commands do not inherit lock descriptors (close_fds=True).
+        # Once the wrapper exits, only the group guard keeps a second GPU job
+        # from overlapping the worker.
         worker_file = self.tmp / "worker"
         release = self.tmp / "release"
         wrapper = ("import pathlib,subprocess,time; "
@@ -590,7 +590,7 @@ class SparkJobTest(unittest.TestCase):
         self.assertEqual(self.wait("after")[0].returncode, 0)
 
     def test_a_lost_shared_wrappers_descendants_keep_its_slot(self):
-        # The worker closes the inherited descriptors (Python's close_fds), so
+        # Child commands do not inherit lock descriptors (close_fds=True), so
         # once its wrapper exits only the recorded slot keeps it counted.
         self.env["LLMP_JOBS_SHARED"] = "2"
         worker_file = self.tmp / "worker"
@@ -2212,6 +2212,197 @@ class SparkJobTest(unittest.TestCase):
         final = json.loads((self.tmp / "jobs" / "ref" / "final.json").read_text())
         self.assertNotIn("job_peak", final)
         self.assertIn("docker containers", final["job_peak_partial"])
+
+    def test_detached_daemon_with_close_fds_false_does_not_hold_locks(self):
+        self.env["LLMP_JOBS_SHARED"] = "1"
+        daemon_file = self.tmp / "daemon_pid"
+        spawner = ("import pathlib, subprocess; "
+                   "p = subprocess.Popen(['sleep', '60'], start_new_session=True, close_fds=False); "
+                   f"pathlib.Path({str(daemon_file)!r}).write_text(str(p.pid))")
+        self.start("spawner", "--shared", "--", sys.executable, "-B", "-c", spawner)
+        res, _ = self.wait("spawner")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        daemon_pid = int(daemon_file.read_text())
+
+        def kill_daemon():
+            try:
+                os.kill(daemon_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(kill_daemon)
+        self.assertTrue(pid_alive(daemon_pid))
+        # The detached daemon must not hold .gpu.lock or .shared.0.lock.
+        next_shared = self.run_tool("start", "--name", "next-shared", "--shared", "--no-wait", "--", "true")
+        self.assertEqual(next_shared.returncode, 0, next_shared.stderr)
+        self.started.append("next-shared")
+        self.assertEqual(self.wait("next-shared")[0].returncode, 0)
+        next_gpu = self.run_tool("start", "--name", "measure", "--gpu", "--no-wait", "--", "true")
+        self.assertEqual(next_gpu.returncode, 0, next_gpu.stderr)
+        self.started.append("measure")
+        self.assertEqual(self.wait("measure")[0].returncode, 0)
+
+    def test_bazel_shim_shuts_down_touched_workspaces_on_exit_and_kill(self):
+        calls = self.tmp / "bazel-calls"
+        for tool_name in ("bazel", "bazelisk"):
+            script = self.tmp / "bin" / tool_name
+            script.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s|%s|%s\\n" "$(basename "$0")" "$PWD" "$*" >> {calls}\n'
+                "exit 0\n")
+            script.chmod(0o755)
+        ws1, ws2, ws3 = ((self.tmp / n) for n in ("ws1", "ws2", "ws3"))
+        for ws in (ws1, ws2, ws3):
+            ws.mkdir()
+        ws1, ws2, ws3 = ws1.resolve(), ws2.resolve(), ws3.resolve()
+        # Normal exit: bazel build (repeated in ws1) shuts down once; --batch and explicit shutdown are skipped.
+        self.start(
+            "bz-done", "--shared", "--", "bash", "-c",
+            f"cd {ws1} && bazel build //foo && bazel build //foo2 && "
+            f"cd {ws3} && bazel --batch info && bazel shutdown")
+        res, _ = self.wait("bz-done")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertEqual(calls.read_text().splitlines(), [
+            f"bazel|{ws1}|build //foo",
+            f"bazel|{ws1}|build //foo2",
+            f"bazel|{ws3}|--batch info",
+            f"bazel|{ws3}|shutdown",
+            f"bazel|{ws1}|shutdown",
+        ])
+        self.assertIn(f"shut down bazel server in {ws1}", pathlib.Path(self.state("bz-done")["log"]).read_text())
+        # Killed job: bazelisk test in ws2 still gets shut down on kill.
+        calls.write_text("")
+        ready = self.tmp / "bz-ready"
+        self.start(
+            "bz-kill", "--shared", "--", "bash", "-c",
+            f"cd {ws2} && bazelisk test //bar && touch {ready} && sleep 60")
+        self.wait_for(ready.exists)
+        killed = self.run_tool("kill", "bz-kill")
+        self.assertEqual(killed.returncode, 0, killed.stdout)
+        self.assertEqual(self.state("bz-kill")["state"], "killed")
+        self.assertEqual(calls.read_text().splitlines(), [
+            f"bazelisk|{ws2}|test //bar",
+            f"bazelisk|{ws2}|shutdown",
+        ])
+        self.assertIn(f"shut down bazel server in {ws2}", pathlib.Path(self.state("bz-kill")["log"]).read_text())
+        # Failed exit: also shuts down touched workspace.
+        calls.write_text("")
+        self.start("bz-fail", "--shared", "--", "bash", "-c", f"cd {ws1} && bazel build //bad && exit 2")
+        self.assertEqual(self.wait("bz-fail")[0].returncode, 1)
+        self.assertEqual(self.state("bz-fail")["state"], "failed")
+        self.assertEqual(calls.read_text().splitlines(), [
+            f"bazel|{ws1}|build //bad",
+            f"bazel|{ws1}|shutdown",
+        ])
+        # retire_bazel ignores missing cwd, missing binary, and timeouts.
+        retire = runpy.run_path(str(TOOL))["retire_bazel"]
+        manual = self.tmp / "manual-job"
+        manual.mkdir()
+        gone = self.tmp / "gone-ws"
+        (manual / "bazel_workspaces").write_text(
+            f"/no/such/bazel\t{ws1}\n{self.tmp / 'bin' / 'bazel'}\t{gone}\n")
+        notes = []
+        self.assertEqual(retire(manual, notes.append), [])
+        self.assertTrue(any("could not shut down bazel server" in n for n in notes), notes)
+        slow = self.tmp / "bin" / "slow-bazel"
+        slow.write_text("#!/bin/sh\nsleep 5\n")
+        slow.chmod(0o755)
+        (manual / "bazel_workspaces").write_text(f"{slow}\t{ws1}\n")
+        timeout_notes = []
+        with unittest.mock.patch.dict(retire.__globals__, {"BAZEL_SHUTDOWN_TIMEOUT": 0.2}):
+            self.assertEqual(retire(manual, timeout_notes.append), [])
+        self.assertTrue(any("could not shut down bazel server" in n for n in timeout_notes), timeout_notes)
+        # Non-zero shutdown exit code is logged as failure and not added to retired.
+        bad = self.tmp / "bin" / "bad-bazel"
+        bad.write_text("#!/bin/sh\necho 'shutdown error' >&2\nexit 2\n")
+        bad.chmod(0o755)
+        (manual / "bazel_workspaces").write_text(f"{bad}\t{ws1}\n")
+        fail_notes = []
+        self.assertEqual(retire(manual, fail_notes.append), [])
+        self.assertTrue(any("could not shut down bazel server" in n and "rc 2" in n for n in fail_notes), fail_notes)
+
+    def test_bazel_shim_preserves_startup_flags_and_parses_subcommands(self):
+        calls = self.tmp / "bazel-calls"
+        for tool_name in ("bazel", "bazelisk"):
+            script = self.tmp / "bin" / tool_name
+            script.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s|%s|%s|%s\\n" "$(basename "$0")" "$PWD" "${{USE_BAZEL_VERSION:-}}" "$*" >> {calls}\n'
+                "exit 0\n")
+            script.chmod(0o755)
+        ws1, ws2 = ((self.tmp / n) for n in ("ws-flags-1", "ws-flags-2"))
+        for ws in (ws1, ws2):
+            ws.mkdir()
+        ws1, ws2 = ws1.resolve(), ws2.resolve()
+        ob1 = (self.tmp / "ob1").resolve()
+        ob2 = (self.tmp / "ob2").resolve()
+        rc_file = (self.tmp / "custom.bazelrc").resolve()
+        rc_file.write_text("")
+        self.start(
+            "bz-flags", "--shared", "--", "bash", "-c",
+            f"cd {ws1} && "
+            f"bazel --output_base={ob1} build //a && "
+            f"bazel --max_idle_secs 10 --output_base ob2 --bazelrc={rc_file} --nohome_rc test //b && "
+            f"USE_BAZEL_VERSION=7.4.0 bazelisk run //tool -- shutdown && "
+            f"cd {ws2} && bazel --version && bazel --help && bazel help build && "
+            f"bazel test //c --test_arg=--batch")
+        res, _ = self.wait("bz-flags")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        lines = calls.read_text().splitlines()
+        self.assertEqual(lines, [
+            f"bazel|{ws1}||--output_base={ob1} build //a",
+            f"bazel|{ws1}||--max_idle_secs 10 --output_base ob2 --bazelrc={rc_file} --nohome_rc test //b",
+            f"bazelisk|{ws1}|7.4.0|run //tool -- shutdown",
+            f"bazel|{ws2}||--version",
+            f"bazel|{ws2}||--help",
+            f"bazel|{ws2}||help build",
+            f"bazel|{ws2}||test //c --test_arg=--batch",
+            f"bazel|{ws1}||--output_base={ob1} shutdown",
+            f"bazel|{ws1}||--output_base={ws1 / 'ob2'} --bazelrc={rc_file} --nohome_rc shutdown",
+            f"bazelisk|{ws1}|7.4.0|shutdown",
+            f"bazel|{ws2}||shutdown",
+        ])
+
+    def test_concurrent_jobs_in_same_bazel_workspace_defer_shutdown_to_last_job(self):
+        calls = self.tmp / "bazel-calls"
+        for tool_name in ("bazel", "bazelisk"):
+            script = self.tmp / "bin" / tool_name
+            script.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s|%s|%s\\n" "$(basename "$0")" "$PWD" "$*" >> {calls}\n'
+                "exit 0\n")
+            script.chmod(0o755)
+        ws = (self.tmp / "shared-ws")
+        sub = ws / "pkg"
+        sub.mkdir(parents=True)
+        (ws / "MODULE.bazel").write_text('module(name = "demo")\n')
+        ws, sub = ws.resolve(), sub.resolve()
+        b_touched = self.tmp / "b-touched"
+        release_b = self.tmp / "release-b"
+        # job-a touches ws with bazel; job-b touches ws/pkg with bazelisk and keeps running.
+        # Also test parallel bazel invocations inside job-a, plus an isolated --output_base.
+        iso_ob = (self.tmp / "iso-ob").resolve()
+        self.start(
+            "bz-b", "--shared", "--", "bash", "-c",
+            f"cd {sub} && bazelisk test //pkg:all && touch {b_touched} && {self.until(release_b)}")
+        self.wait_for(b_touched.exists)
+        self.start(
+            "bz-a", "--shared", "--", "bash", "-c",
+            f"cd {ws}; bazel build //a & bazel build //b & wait && bazel --output_base={iso_ob} build //c")
+        res_a, _ = self.wait("bz-a")
+        self.assertEqual(res_a.returncode, 0, res_a.stdout)
+        # bz-a must shut down its isolated --output_base immediately, while leaving the shared server running for bz-b.
+        calls_after_a = calls.read_text().splitlines()
+        self.assertIn(f"bazel|{ws}|--output_base={iso_ob} shutdown", calls_after_a)
+        self.assertNotIn(f"bazel|{ws}|shutdown", calls_after_a)
+        log_a = pathlib.Path(self.state("bz-a")["log"]).read_text()
+        self.assertIn("leaving bazel server in", log_a)
+        self.assertIn("bz-b", log_a)
+        # Once bz-b exits, bz-b shuts down the shared workspace server.
+        release_b.touch()
+        res_b, _ = self.wait("bz-b")
+        self.assertEqual(res_b.returncode, 0, res_b.stdout)
+        self.assertIn(f"bazelisk|{sub}|shutdown", calls.read_text().splitlines())
 
     def test_queue_cap_counts_fresh_jobs_behind_a_waiting_one_and_skips_no_wait(self):
         self.env.pop("LLMP_JOBS_QUEUE_CAP")
