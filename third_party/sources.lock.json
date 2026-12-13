@@ -501,9 +501,13 @@
         {
           "path": "patches/exllamav3/0024-llmp-exl3-s5f-roofline.patch",
           "sha256": "28371172a6b9463b5af1c3151bd64b24a42129c93c8cc41cd1f5e65d232360cb"
+        },
+        {
+          "path": "patches/exllamav3/0025-llmp-exl3-prompt-moe.patch",
+          "sha256": "aacd8aa0a66be7d3fbd2d9c5e9e66369adc8862420fd13a825749474e31bce4e"
         }
       ],
-      "tree_sha256": "7633023dda6e8c40364688313dca80922ac94769660483564aa8baf85087e500",
+      "tree_sha256": "d202e20086716fdaf3b9a7dc178b9b9072e3fc382ac7058a17d200ccd352029c",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

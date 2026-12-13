@@ -56,6 +56,7 @@
 #include "engine/paged_weights.h"
 #include "engine/plan_cache.h"
 #include "engine/support.h"
+#include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "ir/builder.h"
@@ -3608,13 +3609,13 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       ASSERT_TRUE(impl.capability.has_value());
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
-      EXPECT_EQ(impl.capability->shape.max_rows, 8U);
+      EXPECT_EQ(impl.capability->shape.max_rows, static_cast<std::uint64_t>(ex::kMoeCoopMaxTokens));
     }
     if (impl.name == "exl3.device.moe.fused") {
       declared_fused = true;
       ASSERT_TRUE(impl.capability.has_value());
       EXPECT_FALSE(impl.capability->row_invariant);
-      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_FALSE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, 9U);
     }
     preferred.push_back(impl.name);
@@ -3949,8 +3950,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
 
   for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
     const auto& cfg = cases[case_idx];
-    // The fused prefill MoE is offered on the GB10 only (AcceptsMoeFused).
-    if (cfg.tokens > 8 && packed_cap->arch != 121) {
+    const bool expect_coop =
+        cfg.tokens <= ex::kMoeCoopMaxTokens && (cfg.tokens * kU) <= ex::kMoeCoopMaxSlots;
+    // The fused prefill MoE requires F16 MMA (AcceptsMoeFused).
+    if (!expect_coop &&
+        (llmp::execution::FeaturesForArch(packed_cap->arch) & llmp::execution::kF16Mma) == 0U) {
       std::printf("[ NOTE     ] fused MoE case %zu: sm_%u offers no fused prefill MoE\n", case_idx,
                   packed_cap->arch);
       continue;
@@ -4125,21 +4129,22 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
     ASSERT_EQ(lowered->selected.size(), 1U);
     EXPECT_EQ(lowered->selected[0].implementation->name,
-              cfg.tokens <= 8 ? "exl3.device.moe.coop" : "exl3.device.moe.fused");
-    if (cfg.tokens > 8) {
+              expect_coop ? "exl3.device.moe.coop" : "exl3.device.moe.fused");
+    if (!expect_coop) {
       // The heavy tier engaged exactly where its bound says: lowering drops it
       // silently when a condition fails, which would leave the fused kernel
       // answering for every expert and these cases passing without the tier.
-      // A fused-only call queues 6 launches; the tier adds its plan, gather and
+      // A fused-only single-chunk call queues 7 launches (lazy zero + prepare +
+      // 4 PromptMoE kernels + gather); the heavy tier adds its plan, gather and
       // 9 a batch.
       const int bound =
           cfg.heavy >= 0 ? cfg.heavy : ex::HeavyExpertRowsForShape(cfg.codebook, kW, kF, 0);
       const bool expect_heavy = bound > 0 && cfg.tokens > static_cast<std::uint32_t>(bound);
       const auto launches = lowered->selected[0].call->launches();
       if (expect_heavy)
-        EXPECT_GE(launches, 6U + 1U + 9U) << "the heavy-expert tier did not engage";
+        EXPECT_GE(launches, 7U + 1U + 9U) << "the heavy-expert tier did not engage";
       else
-        EXPECT_EQ(launches, 6U) << "the heavy-expert tier engaged beyond its bound";
+        EXPECT_EQ(launches, 7U) << "the heavy-expert tier engaged beyond its bound";
     }
 
     const std::size_t x_bytes =
@@ -4246,7 +4251,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     // area; a captured run, replayed twice over a poisoned output and
     // scratch, repeats the eager output bit for bit (its prepare kernel
     // rebuilds the tables, routing and counters on every replay).
-    if (cfg.tokens <= 8) {
+    if (expect_coop) {
       ASSERT_TRUE(lowered->selected[0].call->capturable(**launch));
       const auto cuda_stream = static_cast<cudaStream_t>(native_stream->handle);
       cudaGraph_t graph = nullptr;
@@ -4291,12 +4296,15 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   }
 
   // Not row-invariant: a D-092 verify plan keeps the per-projection products;
-  // past 8 tokens the fused prefill MoE takes the node.
+  // past kMoeCoopMaxTokens (32, bounded by 256 slots) the fused prefill MoE takes the node.
   {
     const auto small_gu = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
     const auto small_d = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
+    const bool has_f16_mma =
+        (llmp::execution::FeaturesForArch(packed_cap->arch) & llmp::execution::kF16Mma) != 0U;
     for (const auto& [tokens, row_invariant] :
-         {std::pair{2U, true}, std::pair{9U, false}, std::pair{2U, false}}) {
+         {std::pair{2U, true}, std::pair{9U, false}, std::pair{32U, false}, std::pair{33U, false},
+          std::pair{2U, false}}) {
       SCOPED_TRACE(std::format("tokens={} row_invariant={}", tokens, row_invariant));
       auto built = build({&small_gu, &small_gu, &small_d}, Encoding::kF16, tokens, true,
                          ir::GluKind::kSwiGlu, false, false);
@@ -4307,8 +4315,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
         coop = coop || registry->at(selected.implementation).name == "exl3.device.moe.coop";
         fused = fused || registry->at(selected.implementation).name == "exl3.device.moe.fused";
       }
-      EXPECT_EQ(coop, tokens <= 8 && !row_invariant);
-      EXPECT_EQ(fused, tokens > 8 && !row_invariant && packed_cap->arch == 121);
+      const bool expect_coop_plan = tokens <= ex::kMoeCoopMaxTokens &&
+                                    (tokens * kU) <= ex::kMoeCoopMaxSlots && !row_invariant;
+      const bool expect_fused_plan = !expect_coop_plan && !row_invariant && has_f16_mma;
+      EXPECT_EQ(coop, expect_coop_plan);
+      EXPECT_EQ(fused, expect_fused_plan);
     }
     // Fed by GGML's pitched top-k route at 2 tokens, the node lowers onto
     // the route's pitched ids.

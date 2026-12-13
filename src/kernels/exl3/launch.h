@@ -224,7 +224,7 @@ class LaunchContext {
  private:
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,
                 providers::NativeStream native, std::uint64_t locks, int sm_count,
-                std::uint64_t l2_bytes, CcClass cc_class);
+                std::uint64_t l2_bytes, CcClass cc_class, std::uint32_t features);
 
   std::expected<void*, KernelFailure> Begin();
   // `launched` is the launch call's own result.
@@ -239,6 +239,7 @@ class LaunchContext {
   int sm_count_;
   std::uint64_t l2_bytes_;
   CcClass cc_class_;
+  std::uint32_t features_ = 0U;
   bool faulted_ = false;
   bool needs_zero_ = false;
   std::thread::id owner_thread_ = std::this_thread::get_id();

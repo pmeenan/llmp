@@ -486,7 +486,9 @@ CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden,
 struct FusedLayout {
   std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
                 slot_of = 0, order = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0,
-                interm_u = 0, slots = 0, total = 0;
+                interm_u = 0, slots = 0, prompt_xgu = 0, prompt_xd = 0, prompt_items = 0,
+                prompt_waves = 0, prompt_counts = 0, total = 0;
+  int prompt_item_cap = 0;
 };
 // The heavy-expert tier's bound override: -1 the policy, 0 no heavy tier, a
 // row count that bound for every codebook. LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS
@@ -543,6 +545,14 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
   l.interm_g = take(temp * f * 2ULL);
   l.interm_u = take(temp * f * 2ULL);
   l.slots = take(a * w * 2ULL);
+  if (experts <= kPromptMaxExperts) {
+    l.prompt_item_cap = MoeFusedPromptItemCap(tokens, used, experts);
+    l.prompt_xgu = take(a * 2ULL * w * 2ULL);
+    l.prompt_xd = take(a * f * 2ULL);
+    l.prompt_items = take(static_cast<std::uint64_t>(l.prompt_item_cap) * 16ULL);
+    l.prompt_waves = take(256ULL);
+    l.prompt_counts = take(256ULL);
+  }
   l.total = at;
   return l;
 }
@@ -621,17 +631,19 @@ class Call final : public SelectedCall {
   std::uint64_t launches() const override {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
     if (kind == Kind::kMoeFused) {
-      // lazy zero + per sub-chunk: prepare, up to 3 row tiers, gather; the heavy
-      // tier's plan, then up to 9 a batch.
+      // lazy zero + per sub-chunk: prepare, either PromptMoE (build, rot, gu, down = 4) when
+      // prompt scratch is allocated or up to 3 row tiers, then gather; the heavy tier's plan,
+      // then up to 9 a batch.
       const int sub = SubTokens();
       const std::uint64_t chunks =
           (static_cast<std::uint64_t>(tokens) + static_cast<std::uint64_t>(sub) - 1U) /
           static_cast<std::uint64_t>(sub);
       const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(sub);
+      const std::uint64_t base_launches = experts <= kPromptMaxExperts ? 6U : 5U;
       const std::uint64_t per_chunk =
-          5U + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
-                                                experts, a, heavy_rows, HeavyBatch())))
-                               : 0U);
+          base_launches + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
+                                                           experts, a, heavy_rows, HeavyBatch())))
+                                          : 0U);
       return 1U + (chunks * per_chunk);
     }
     if (kind == Kind::kGrouped) {
@@ -786,6 +798,12 @@ class Call final : public SelectedCall {
         o.interm_g = scratch.base + l.interm_g;
         o.interm_u = scratch.base + l.interm_u;
         o.slots = scratch.base + l.slots;
+        o.prompt_xgu = l.prompt_item_cap > 0 ? scratch.base + l.prompt_xgu : 0;
+        o.prompt_xd = l.prompt_item_cap > 0 ? scratch.base + l.prompt_xd : 0;
+        o.prompt_items = l.prompt_item_cap > 0 ? scratch.base + l.prompt_items : 0;
+        o.prompt_waves = l.prompt_item_cap > 0 ? scratch.base + l.prompt_waves : 0;
+        o.prompt_counts = l.prompt_item_cap > 0 ? scratch.base + l.prompt_counts : 0;
+        o.prompt_item_cap = l.prompt_item_cap;
         o.groups = groups;
         o.rows_max = kMoeFusedRows;
         if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)

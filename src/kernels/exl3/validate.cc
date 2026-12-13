@@ -1180,7 +1180,20 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   if (w * t > static_cast<std::uint64_t>(INT32_MAX) ||
       temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX))
     return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
-  const std::array<Range, 13> scratch{{
+  const bool has_any_prompt =
+      o.prompt_xgu != 0 || o.prompt_xd != 0 || o.prompt_items != 0 ||
+      o.prompt_waves != 0 || o.prompt_counts != 0 || o.prompt_item_cap != 0;
+  const bool has_all_prompt =
+      o.prompt_xgu != 0 && o.prompt_xd != 0 && o.prompt_items != 0 &&
+      o.prompt_waves != 0 && o.prompt_counts != 0 && o.prompt_item_cap > 0;
+  if (has_any_prompt && !has_all_prompt)
+    return Rejected("the fused MoE's single-wave prompt scratch is partial");
+  const auto item_cap = static_cast<std::uint64_t>(o.prompt_item_cap);
+  const auto min_items = (a + (63U * std::min(a, e))) / 64U;
+  if (has_all_prompt && item_cap < min_items)
+    return Rejected(
+        std::format("fused MoE prompt_item_cap {} is below minimum {}", item_cap, min_items));
+  const std::array<Range, 18> scratch{{
       {"the pointer tables", o.tables, 9U * e * 8U},
       {"the expert counts", o.count, (e + 1U) * 8U},
       {"the expert slots", o.slot_base, e * 8U},
@@ -1194,6 +1207,11 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
       {"interm_g", o.interm_g, temp * f * 2U},
       {"interm_u", o.interm_u, temp * f * 2U},
       {"the slots", o.slots, a * w * 2U},
+      {"prompt_xgu", o.prompt_xgu, has_all_prompt ? a * 2U * w * 2U : 0U},
+      {"prompt_xd", o.prompt_xd, has_all_prompt ? a * f * 2U : 0U},
+      {"prompt_items", o.prompt_items, has_all_prompt ? item_cap * 16U : 0U},
+      {"prompt_waves", o.prompt_waves, has_all_prompt ? 256U : 0U},
+      {"prompt_counts", o.prompt_counts, has_all_prompt ? 256U : 0U},
   }};
   for (const auto& piece : scratch) {
     if (piece.bytes == 0) continue;

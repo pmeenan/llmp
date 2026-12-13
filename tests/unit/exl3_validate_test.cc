@@ -1291,4 +1291,78 @@ TEST(Exl3ValidateTest, DefaultMultiGemmPlanMatchesCappedTile16Concurrency) {
   EXPECT_EQ(p->concurrency, 2);
   EXPECT_EQ(p->blocks, 24);
 }
+
+TEST(Exl3ValidateTest, MoeFusedPromptScratchValidatesCompletenessAndCap) {
+  exl3::MoeFusedOperands o{};
+  o.codebook = llmp::format::Codebook::kMul1;
+  o.bits_gu = 2;
+  o.half_gu = true;
+  o.bits_d = 2;
+  o.half_d = true;
+  o.experts = 8;
+  o.used = 4;
+  o.tokens = 64;
+  o.width = 512;
+  o.hidden = 256;
+  o.groups = 1;
+  o.rows_max = exl3::kMoeFusedRows;
+  const auto w = static_cast<std::uint64_t>(o.width);
+  const auto f = static_cast<std::uint64_t>(o.hidden);
+  const auto e = static_cast<std::uint64_t>(o.experts);
+  const auto t = static_cast<std::uint64_t>(o.tokens);
+  const auto u = static_cast<std::uint64_t>(o.used);
+  std::uint64_t cursor = 1ULL << 30;
+  auto take = [&](std::uint64_t bytes) {
+    const auto p = cursor;
+    cursor += ((bytes + 255ULL) / 256ULL) * 256ULL;
+    return p;
+  };
+  for (int i = 0; i < 3; ++i) {
+    const std::uint64_t k = i < 2 ? w : f;
+    const std::uint64_t n = i < 2 ? f : w;
+    o.trellis_pitch[i] = k * n;
+    o.trellis[i] = take(e * o.trellis_pitch[i]);
+    o.suh_pitch[i] = k * 2ULL;
+    o.suh[i] = take(e * o.suh_pitch[i]);
+    o.svh_pitch[i] = n * 2ULL;
+    o.svh[i] = take(e * o.svh_pitch[i]);
+  }
+  o.x = take(t * w * 2ULL);
+  o.ids_stride = u * 4ULL;
+  o.ids = take(t * o.ids_stride);
+  o.weights_stride = u * 4ULL;
+  o.weights = take(t * o.weights_stride);
+  o.y = take(t * w * 4ULL);
+  const std::uint64_t a = u * t;
+  const std::uint64_t temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
+  o.tables = take(9ULL * e * 8ULL);
+  o.count = take((e + 1ULL) * 8ULL);
+  o.slot_base = take(e * 8ULL);
+  o.token_sorted = take(a * 8ULL);
+  o.weight_sorted = take(a * 2ULL);
+  o.slot_of = take(a * 4ULL);
+  o.state_g = take(temp * w * 2ULL);
+  o.state_u = take(temp * w * 2ULL);
+  o.interm_g = take(temp * f * 2ULL);
+  o.interm_u = take(temp * f * 2ULL);
+  o.slots = take(a * w * 2ULL);
+
+  EXPECT_TRUE(exl3::CheckMoeFused(o, kLocks).has_value());
+
+  auto partial = o;
+  partial.prompt_xgu = take(a * 2ULL * w * 2ULL);
+  EXPECT_FALSE(exl3::CheckMoeFused(partial, kLocks).has_value());
+
+  auto complete = partial;
+  complete.prompt_item_cap = exl3::MoeFusedPromptItemCap(o.tokens, o.used, o.experts);
+  complete.prompt_xd = take(a * f * 2ULL);
+  complete.prompt_items = take(static_cast<std::uint64_t>(complete.prompt_item_cap) * 16ULL);
+  complete.prompt_waves = take(kMiB);
+  complete.prompt_counts = take(kMiB);
+  EXPECT_TRUE(exl3::CheckMoeFused(complete, kLocks).has_value());
+
+  auto small_cap = complete;
+  small_cap.prompt_item_cap = 1;
+  EXPECT_FALSE(exl3::CheckMoeFused(small_cap, kLocks).has_value());
+}
 }  // namespace

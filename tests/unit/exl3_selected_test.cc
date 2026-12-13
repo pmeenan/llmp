@@ -2449,9 +2449,14 @@ TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kGb10L2), 4096);
   //    Larger L2 (64 MiB): 8192 fits in one shot even for H=4096, I=2048.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kLargeL2), 8192);
-  //    Small chunks or unknown L2 never split.
+  //    Small chunks or unknown L2 never split below kMoeFusedMaxSubTokens.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(512, 8, 256, 2048, 512, 6, 256, kGb10L2), 512);
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, 0), 4096);
+  //    Long-context (32K-128K) prefill stays capped at kMoeFusedMaxSubTokens.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(32768, 8, 256, 2048, 512, 6, 256, kGb10L2),
+            ex::kMoeFusedMaxSubTokens);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(131072, 8, 256, 2048, 512, 6, 256, 0),
+            ex::kMoeFusedMaxSubTokens);
 
   // 2. HeavyExpertRowsForShape: MCG uses 512 rows, mul1 and 3INST stay off (0)
   //    regardless of slab/L2 size so mul1's fused 64-row tiles avoid heavy-tier
@@ -2469,6 +2474,80 @@ TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::kMul1, 4096, 2048, kGb10L2),
             ex::kMoeHeavyRowsMul1);
   EXPECT_EQ(ex::HeavyExpertRowsForShape(fmt::Codebook::k3Inst, 2048, 512, kGb10L2), 0);
+}
+
+TEST(Exl3SelectedTest, MoeFusedPromptScratchSkipsAboveMaxExperts) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& rate : output) rate.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (auto& rate : gemv.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows.fill(48);
+  const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
+  ASSERT_TRUE(source) << source.error();
+  const auto declarations = (*source)->Implementations();
+  const auto impl =
+      std::ranges::find(declarations, "exl3.device.moe.fused", &llmp::execution::Implementation::name);
+  ASSERT_NE(impl, declarations.end());
+
+  constexpr int kTopK = 8;
+  constexpr int kTokens = 64;
+  constexpr int kWidth = 512;
+  constexpr int kHidden = 256;
+  auto lower_for = [&](int experts) {
+    auto arena = kg::TensorArena::Create(32).value();
+    auto make_trellis = [&](int k, int n) {
+      kg::SelectedOperand op;
+      op.desc.format = {.encoding = Encoding::kExl3Trellis,
+                        .params = {.k_bits = 2, .codebook = fmt::Codebook::kMul1, .half_bit = true},
+                        .layout = fmt::Layout::kExl3Tiles,
+                        .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n),
+                                              static_cast<unsigned>(experts)})};
+      const auto extents = fmt::PartsOf(op.desc.format);
+      for (const auto& extent : extents->parts()) {
+        auto* tensor = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                          static_cast<std::int64_t>(extent.readable));
+        op.parts.push_back({extent.role, kg::Ref(tensor)});
+      }
+      op.tensor = op.parts[0].tensor;
+      return op;
+    };
+    auto make_dense = [&](int d0, int d1, Encoding enc, ggml_type gtype) {
+      kg::SelectedOperand op;
+      op.desc.format =
+          ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+      op.desc.nb = ir::NaturalStrides(op.desc.format);
+      op.tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), gtype, d0, d1));
+      return op;
+    };
+    std::array<kg::SelectedOperand, 6> inputs{
+        make_trellis(kWidth, kHidden),
+        make_trellis(kWidth, kHidden),
+        make_trellis(kHidden, kWidth),
+        make_dense(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16),
+        make_dense(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32),
+        make_dense(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32),
+    };
+    kg::SelectedOperand output = make_dense(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32);
+    ir::Node node{};
+    node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+    node.nsrc = 6;
+    node.nout = 1;
+    ir::MoeExpertsParams params{};
+    params.hidden = kHidden;
+    params.glu = ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 10.0F};
+    node.SetParams(params);
+    return (*source)->Lower(*impl, node, inputs, output);
+  };
+  const auto at_limit = lower_for(ex::kPromptMaxExperts);
+  ASSERT_TRUE(at_limit) << llmp::test_support::Failed(at_limit)->detail;
+  const auto above_limit = lower_for(ex::kPromptMaxExperts + 1);
+  ASSERT_TRUE(above_limit) << llmp::test_support::Failed(above_limit)->detail;
+  EXPECT_EQ((*at_limit)->launches(), 7U);
+  EXPECT_EQ((*above_limit)->launches(), 6U);
+  EXPECT_GT((*at_limit)->scratch_bytes(), (*above_limit)->scratch_bytes());
 }
 
 TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
@@ -2841,6 +2920,7 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
     auto call = (*source)->Lower(*implementation, node, inputs, output);
     EXPECT_TRUE(call) << llmp::test_support::Failed(call)->detail;
     if (!call) return {};
+    if (heavy_rows == 0) EXPECT_EQ((*call)->launches(), 7U);
     const auto needed = (*call)->scratch_bytes();
     void* scratch_dev = alloc(needed);
     auto bound = (*call)->Bind(

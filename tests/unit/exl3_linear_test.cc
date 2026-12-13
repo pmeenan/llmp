@@ -2199,7 +2199,34 @@ TEST_F(Exl3LinearTest, MoeCoopAndFusedHalfBitSwiGluClampMatchReference) {
         sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
       }
       EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
-          << "MoeFused 2.5bpw mul1 kSwiGluClamp";
+          << "MoeFused 2.5bpw mul1 kSwiGluClamp (fallback path)";
+
+      // Verify the single-wave 64-row PromptMoE path against the same reference.
+      o.prompt_item_cap = exl3::MoeFusedPromptItemCap(kTokens, kTopk, kExperts);
+      o.prompt_xgu = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(kAssignments) * 2ULL * static_cast<std::uint64_t>(kHi) * 2ULL);
+      o.prompt_xd = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(kAssignments) * static_cast<std::uint64_t>(kI) * 2ULL);
+      o.prompt_items = Allocate(
+          Placement::kCudaMalloc,
+          static_cast<std::uint64_t>(o.prompt_item_cap) * 16ULL);
+      o.prompt_waves = Allocate(Placement::kCudaMalloc, 256ULL);
+      o.prompt_counts = Allocate(Placement::kCudaMalloc, 256ULL);
+      ASSERT_TRUE(launch->PrepareMoeFused(o).has_value());
+      ASSERT_TRUE(launch->MoeFused(o).has_value());
+      Finish(stream_);
+      ASSERT_FALSE(launch->faulted());
+      const auto prompt_bytes = Download(y_dev, static_cast<std::uint64_t>(kTokens * kHi) * 4ULL);
+      std::memcpy(got.data(), prompt_bytes.data(), prompt_bytes.size());
+      sum_sq_err = 0.0;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        sum_sq_err += d * d;
+      }
+      EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
+          << "MoeFused 2.5bpw mul1 kSwiGluClamp (PromptMoE single-wave)";
     }
   }
 }
@@ -2484,6 +2511,269 @@ TEST_F(Exl3LinearTest, MoeCoop25BpwMul1SwiGluClamp288ExpertsUpTo32TokensMatchRef
       EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3)
           << std::format("MoeCoop 288e 2.5bpw tokens={} tok={}", tokens, t);
     }
+  }
+}
+
+TEST_F(Exl3LinearTest, MoeFusedPromptMultiItemBiasesAndLogicalDimsMatchReference) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+
+  struct Case {
+    const char* name;
+    llmp::format::Codebook cb;
+    int bits_gu;
+    bool half_gu;
+    int bits_d;
+    bool half_d;
+    int experts;
+    int topk;
+    int tokens;
+    int width;
+    int hidden;
+    int logical_width;
+    int logical_hidden;
+    int act;
+    float act_limit;
+    bool bias_f32;
+  };
+  const std::array<Case, 3> cases{{
+      {.name = "2.5bpw_mul1_h896_logical_f16bias_act6",
+       .cb = llmp::format::Codebook::kMul1,
+       .bits_gu = 2,
+       .half_gu = true,
+       .bits_d = 2,
+       .half_d = true,
+       .experts = 6,
+       .topk = 4,
+       .tokens = 120,  // >= 64 rows/expert on skewed route -> multi-item + 2nd epilogue pass
+       .width = 896,
+       .hidden = 256,
+       .logical_width = 700,
+       .logical_hidden = 200,
+       .act = 6,
+       .act_limit = 10.0F,
+       .bias_f32 = false},
+      {.name = "4bpw_mcg_h512_f32bias_act3",
+       .cb = llmp::format::Codebook::kMcg,
+       .bits_gu = 4,
+       .half_gu = false,
+       .bits_d = 4,
+       .half_d = false,
+       .experts = 6,
+       .topk = 4,
+       .tokens = 96,
+       .width = 512,
+       .hidden = 256,
+       .logical_width = 512,
+       .logical_hidden = 256,
+       .act = 3,
+       .act_limit = 7.0F,
+       .bias_f32 = true},
+      {.name = "mixed_2.5gu_4d_mul1_act0",
+       .cb = llmp::format::Codebook::kMul1,
+       .bits_gu = 2,
+       .half_gu = true,
+       .bits_d = 4,
+       .half_d = false,
+       .experts = 6,
+       .topk = 4,
+       .tokens = 80,
+       .width = 512,
+       .hidden = 256,
+       .logical_width = 512,
+       .logical_hidden = 256,
+       .act = 0,
+       .act_limit = 0.0F,
+       .bias_f32 = true},
+  }};
+
+  std::uint64_t seed = 0x51a9c37ULL;
+  auto next_bytes = [&](std::size_t bytes) {
+    std::vector<std::uint8_t> out(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      out[i] = static_cast<std::uint8_t>(seed >> 56U);
+    }
+    return out;
+  };
+  auto make_halves = [&](std::size_t count, float scale) {
+    std::vector<__half> out(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      const int v = static_cast<int>((seed >> 48U) & 0x1fU) - 16;
+      out[i] = __float2half_rn(static_cast<float>(v) * scale);
+    }
+    return out;
+  };
+  auto make_signs = [&](std::size_t count) {
+    std::vector<__half> out(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      out[i] = __float2half_rn((seed & 1ULL) != 0ULL ? 1.0F : -1.0F);
+    }
+    return out;
+  };
+  auto make_floats = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      const int v = static_cast<int>((seed >> 48U) & 0x1fU) - 16;
+      out[i] = static_cast<float>(v) * scale;
+    }
+    return out;
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto e = static_cast<std::uint64_t>(c.experts);
+    const auto w = static_cast<std::uint64_t>(c.width);
+    const auto f = static_cast<std::uint64_t>(c.hidden);
+    const auto lw = static_cast<std::uint64_t>(c.logical_width);
+    const auto lf = static_cast<std::uint64_t>(c.logical_hidden);
+    const auto tok = static_cast<std::uint64_t>(c.tokens);
+    const auto u = static_cast<std::uint64_t>(c.topk);
+    const std::size_t gu_t_bytes =
+        exl3::TrellisBytes({.k = c.width, .n = c.hidden, .bits = c.bits_gu, .codebook = c.cb, .half_bit = c.half_gu});
+    const std::size_t d_t_bytes =
+        exl3::TrellisBytes({.k = c.hidden, .n = c.width, .bits = c.bits_d, .codebook = c.cb, .half_bit = c.half_d});
+    const std::uint64_t t_dev[3] = {
+        Upload(Placement::kCudaMalloc, next_bytes(e * gu_t_bytes)),
+        Upload(Placement::kCudaMalloc, next_bytes(e * gu_t_bytes)),
+        Upload(Placement::kCudaMalloc, next_bytes(e * d_t_bytes)),
+    };
+    const std::uint64_t suh_dev[3] = {
+        Upload(Placement::kCudaMalloc, make_signs(e * w)),
+        Upload(Placement::kCudaMalloc, make_signs(e * w)),
+        Upload(Placement::kCudaMalloc, make_signs(e * f)),
+    };
+    const std::uint64_t svh_dev[3] = {
+        Upload(Placement::kCudaMalloc, make_signs(e * f)),
+        Upload(Placement::kCudaMalloc, make_signs(e * f)),
+        Upload(Placement::kCudaMalloc, make_signs(e * w)),
+    };
+    const std::uint64_t x_dev =
+        Upload(Placement::kCudaMalloc, make_halves(tok * lw, 0.03125F));
+    const std::uint64_t x_half_dev = Allocate(Placement::kCudaMalloc, tok * w * 2ULL);
+
+    const std::uint64_t assign = tok * u;
+    std::vector<std::int32_t> sel(assign);
+    std::vector<float> rw(assign);
+    for (int t = 0; t < c.tokens; ++t) {
+      for (int k = 0; k < c.topk; ++k) {
+        // Skew expert 0 onto ~90%+ rows when topk == 4 to force multi-64-row items + tails.
+        sel[static_cast<std::size_t>(t * c.topk + k)] =
+            (k == 0) ? 0 : ((t + k) % (c.experts - 1)) + 1;
+        rw[static_cast<std::size_t>(t * c.topk + k)] = 0.1F + 0.05F * static_cast<float>(k);
+      }
+    }
+    const std::uint64_t ids_dev = Upload(Placement::kCudaMalloc, sel);
+    const std::uint64_t weights_dev = Upload(Placement::kCudaMalloc, rw);
+    const std::uint64_t gb_dev =
+        c.bias_f32 ? Upload(Placement::kCudaMalloc, make_floats(e * lf, 0.015625F))
+                   : Upload(Placement::kCudaMalloc, make_halves(e * lf, 0.015625F));
+    const std::uint64_t ub_dev =
+        c.bias_f32 ? Upload(Placement::kCudaMalloc, make_floats(e * lf, 0.015625F))
+                   : Upload(Placement::kCudaMalloc, make_halves(e * lf, 0.015625F));
+    const std::uint64_t db_dev =
+        c.bias_f32 ? Upload(Placement::kCudaMalloc, make_floats(e * lw, 0.015625F))
+                   : Upload(Placement::kCudaMalloc, make_halves(e * lw, 0.015625F));
+
+    const int groups = 1;
+    const std::uint64_t temp_rows =
+        static_cast<std::uint64_t>(groups) * static_cast<std::uint64_t>(exl3::kMoeFusedRows);
+    const std::uint64_t y_ref_dev = Allocate(Placement::kCudaMalloc, tok * lw * 4ULL);
+    const std::uint64_t y_new_dev = Allocate(Placement::kCudaMalloc, tok * lw * 4ULL);
+
+    exl3::MoeFusedOperands o{};
+    o.codebook = c.cb;
+    o.bits_gu = c.bits_gu;
+    o.bits_d = c.bits_d;
+    o.half_gu = c.half_gu;
+    o.half_d = c.half_d;
+    o.experts = c.experts;
+    o.used = c.topk;
+    o.tokens = c.tokens;
+    o.width = c.width;
+    o.hidden = c.hidden;
+    o.logical_width = c.logical_width;
+    o.logical_hidden = c.logical_hidden;
+    o.act = c.act;
+    o.act_limit = c.act_limit;
+    o.x = x_dev;
+    o.x_half = c.logical_width < c.width ? x_half_dev : 0;
+    o.ids = ids_dev;
+    o.ids_stride = u * 4ULL;
+    o.weights = weights_dev;
+    o.weights_stride = u * 4ULL;
+    o.g_bias = gb_dev;
+    o.u_bias = ub_dev;
+    o.d_bias = db_dev;
+    o.bias_f32 = c.bias_f32;
+    o.trellis[0] = t_dev[0];
+    o.trellis[1] = t_dev[1];
+    o.trellis[2] = t_dev[2];
+    o.trellis_pitch[0] = gu_t_bytes;
+    o.trellis_pitch[1] = gu_t_bytes;
+    o.trellis_pitch[2] = d_t_bytes;
+    o.suh[0] = suh_dev[0];
+    o.suh[1] = suh_dev[1];
+    o.suh[2] = suh_dev[2];
+    o.suh_pitch[0] = w * 2ULL;
+    o.suh_pitch[1] = w * 2ULL;
+    o.suh_pitch[2] = f * 2ULL;
+    o.svh[0] = svh_dev[0];
+    o.svh[1] = svh_dev[1];
+    o.svh[2] = svh_dev[2];
+    o.svh_pitch[0] = f * 2ULL;
+    o.svh_pitch[1] = f * 2ULL;
+    o.svh_pitch[2] = w * 2ULL;
+    o.groups = groups;
+    o.rows_max = exl3::kMoeFusedRows;
+    o.tables = Allocate(Placement::kCudaMalloc, 9ULL * e * 8ULL);
+    o.count = Allocate(Placement::kCudaMalloc, (e + 1ULL) * 8ULL);
+    o.slot_base = Allocate(Placement::kCudaMalloc, e * 8ULL);
+    o.token_sorted = Allocate(Placement::kCudaMalloc, assign * 8ULL);
+    o.weight_sorted = Allocate(Placement::kCudaMalloc, assign * 2ULL);
+    o.slot_of = Allocate(Placement::kCudaMalloc, assign * 4ULL);
+    o.order = Allocate(Placement::kCudaMalloc, e * 4ULL);
+    o.state_g = Allocate(Placement::kCudaMalloc, temp_rows * w * 2ULL);
+    o.state_u = Allocate(Placement::kCudaMalloc, temp_rows * w * 2ULL);
+    o.interm_g = Allocate(Placement::kCudaMalloc, temp_rows * f * 2ULL);
+    o.interm_u = Allocate(Placement::kCudaMalloc, temp_rows * f * 2ULL);
+    o.slots = Allocate(Placement::kCudaMalloc, assign * w * 2ULL);
+
+    o.y = y_ref_dev;
+    ASSERT_TRUE(launch->PrepareMoeFused(o).has_value());
+    ASSERT_TRUE(launch->MoeFused(o).has_value());
+    Finish(stream_);
+
+    o.y = y_new_dev;
+    o.prompt_item_cap = exl3::MoeFusedPromptItemCap(c.tokens, c.topk, c.experts);
+    o.prompt_xgu = Allocate(Placement::kCudaMalloc, assign * 2ULL * w * 2ULL);
+    o.prompt_xd = Allocate(Placement::kCudaMalloc, assign * f * 2ULL);
+    o.prompt_items =
+        Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(o.prompt_item_cap) * 16ULL);
+    o.prompt_waves = Allocate(Placement::kCudaMalloc, 256ULL);
+    o.prompt_counts = Allocate(Placement::kCudaMalloc, 256ULL);
+    ASSERT_TRUE(launch->PrepareMoeFused(o).has_value());
+    ASSERT_TRUE(launch->MoeFused(o).has_value());
+    Finish(stream_);
+    ASSERT_FALSE(launch->faulted());
+
+    const std::size_t n_out = tok * lw;
+    const auto rb = Download(y_ref_dev, n_out * 4ULL);
+    const auto gb = Download(y_new_dev, n_out * 4ULL);
+    std::vector<float> ref(n_out), got(n_out);
+    std::memcpy(ref.data(), rb.data(), rb.size());
+    std::memcpy(got.data(), gb.data(), gb.size());
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < n_out; ++i) {
+      ASSERT_TRUE(std::isfinite(got[i]));
+      const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+      num += d * d;
+      den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    EXPECT_LT(std::sqrt(num / std::max(den, 1e-12)), 5e-3);
   }
 }
 

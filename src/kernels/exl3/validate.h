@@ -396,29 +396,47 @@ struct MoeFusedOperands {
   std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
                 slot_of = 0, order = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0,
                 interm_u = 0, slots = 0;
-  int groups = 0, rows_max = 0;
+  // Single-wave 64-row-item prompt scratch (Slice 5i): optional; when 0,
+  // LaunchContext::MoeFused falls back to upstream's tiled exl3_moe_kernel.
+  std::uint64_t prompt_xgu = 0, prompt_xd = 0, prompt_items = 0, prompt_waves = 0,
+                prompt_counts = 0;
+  int groups = 0, rows_max = 0, prompt_item_cap = 0;
   // Experts above this many rows are left to the heavy-expert tier
   // (heavy_moe.h, LaunchContext::MoeFused); 0, every expert fused.
   int heavy_rows = 0;
 };
+// Maximum experts supported by the single-wave 64-row-item prompt MoE kernels.
+inline constexpr int kPromptMaxExperts = 1024;
+// Maximum 64-row prompt items produced across all active experts for a call.
+constexpr int MoeFusedPromptItemCap(int tokens, int used, int experts) {
+  const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
+  const auto e = static_cast<std::uint64_t>(experts);
+  return static_cast<int>((a + (63ULL * std::min(a, e))) / 64ULL + 4ULL);
+}
 // The temp buffers' rows an expert group holds: upstream's FUSED_ROWS_WIDE
 // (256; block_sparse_mlp.py). Experts above it run in windows (patch 0011).
 inline constexpr int kMoeFusedRows = 256;
 // At most this many assignments (tokens x top-k) a call: the gather's and
 // the slots' int32 indexing.
 inline constexpr int kMoeFusedMaxAssignments = 1 << 20;
+// Per-chunk token ceiling so long-context (32K-128K) prefill keeps fused MoE
+// slots and prompt scratch bounded even on small hidden-dimension models.
+inline constexpr int kMoeFusedMaxSubTokens = 8192;
 // L2-budgeted token sub-chunk size for LaunchContext::MoeFused: keeps the
 // co-resident expert groups' active per-expert temp buffers (state_g, state_u,
 // interm_g, interm_u) within the device's L2 cache without unnecessarily
 // splitting chunks (and re-streaming all active expert weights from DRAM) just
 // for the once-read input hidden_state. Returns `tokens` when L2 is unknown or
-// the full chunk fits; otherwise the largest power-of-two sub-chunk (>= 512)
-// that fits.
+// the full chunk fits (capped at `kMoeFusedMaxSubTokens`); otherwise the largest
+// power-of-two sub-chunk (>= 512) that fits.
 constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int width, int hidden,
                                      int groups, int rows_max, std::uint64_t l2_bytes) {
-  if (tokens <= 512 || l2_bytes == 0 || width < 1 || hidden < 1 || groups < 1 || experts < 1 ||
-      used < 1 || rows_max < 1) {
-    return tokens;
+  if (tokens <= 512) return tokens;
+  const int assign_cap = used > 0 ? (kMoeFusedMaxAssignments / used) : tokens;
+  const int max_sub = std::max(512, std::min(kMoeFusedMaxSubTokens, assign_cap));
+  if (l2_bytes == 0 || width < 1 || hidden < 1 || groups < 1 || experts < 1 || used < 1 ||
+      rows_max < 1) {
+    return std::min(tokens, max_sub);
   }
   const auto temp_bytes = [&](int bt) -> std::uint64_t {
     const auto max_rows = static_cast<std::uint64_t>(rows_max);
@@ -432,9 +450,11 @@ constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int widt
             (2ULL * static_cast<std::uint64_t>(hidden))) *
            2ULL;
   };
-  if (temp_bytes(tokens) <= l2_bytes) return tokens;
+  if (tokens <= max_sub && temp_bytes(tokens) <= l2_bytes) return tokens;
   int candidate = 512;
-  while (static_cast<std::uint64_t>(candidate) * 2ULL < static_cast<std::uint64_t>(tokens) &&
+  const int limit = std::min(tokens, max_sub);
+  while (static_cast<std::uint64_t>(candidate) * 2ULL <= static_cast<std::uint64_t>(limit) &&
+         static_cast<std::uint64_t>(candidate) * 2ULL < static_cast<std::uint64_t>(tokens) &&
          temp_bytes(candidate * 2) <= l2_bytes) {
     candidate *= 2;
   }

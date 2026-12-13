@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/registry.h"
 #include "kernels/exl3/input_conversion.h"
 #include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/pointer_table.h"
@@ -172,9 +173,11 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     }
     areas.push_back(locks);
   }
+  const std::uint32_t features =
+      execution::FeaturesForArch(static_cast<std::uint32_t>(major * 10 + minor));
   auto result = std::unique_ptr<LaunchContext>(new LaunchContext(
       device, execution, stream, *native, locks, sm_count, static_cast<std::uint64_t>(l2_cache),
-      UpstreamCcClass(major, minor)));
+      UpstreamCcClass(major, minor), features));
   result->needs_zero_ = defer_zero;
   return result;
 }
@@ -182,7 +185,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
 LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
                              providers::StreamId stream, providers::NativeStream native,
                              std::uint64_t locks, int sm_count, std::uint64_t l2_bytes,
-                             CcClass cc_class)
+                             CcClass cc_class, std::uint32_t features)
     : device_(device),
       execution_(execution),
       stream_(stream),
@@ -190,7 +193,8 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
       locks_(locks),
       sm_count_(sm_count),
       l2_bytes_(l2_bytes),
-      cc_class_(cc_class) {}
+      cc_class_(cc_class),
+      features_(features) {}
 
 LaunchContext::~LaunchContext() {
   const std::scoped_lock lock(LockAreasMutex());
@@ -855,6 +859,12 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
   a.order = reinterpret_cast<const int*>(o.order);
   a.count_max = o.heavy_rows;
+  a.prompt_xgu = o.prompt_xgu != 0 ? Pointer(o.prompt_xgu) : nullptr;
+  a.prompt_xd = o.prompt_xd != 0 ? Pointer(o.prompt_xd) : nullptr;
+  a.prompt_items = o.prompt_items != 0 ? Pointer(o.prompt_items) : nullptr;
+  a.prompt_waves = o.prompt_waves != 0 ? Pointer(o.prompt_waves) : nullptr;
+  a.prompt_counts = o.prompt_counts != 0 ? static_cast<int*>(Pointer(o.prompt_counts)) : nullptr;
+  a.prompt_item_cap = o.prompt_item_cap;
   return a;
 }
 }  // namespace
@@ -924,8 +934,11 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
           !failed.empty())
         return AfterQueued(End(Fault(failed)));
     }
+    const bool has_pdl = (features_ & execution::kPdl) != 0U;
+    const bool has_f16_mma = (features_ & execution::kF16Mma) != 0U;
     int status = llmp_exl3::MoeFusedLaunch(FusedArgs(sub_o, locks_), gu, gu, d,
-                                           UpstreamCodebook(sub_o.codebook), sm_count_, *stream);
+                                           UpstreamCodebook(sub_o.codebook), sm_count_, *stream,
+                                           has_pdl, has_f16_mma);
     if (status == 0 && chunk_heavy) {
       bool queued = false;
       // The prepare and fused launches are queued: any failure here is a fault.
@@ -937,7 +950,8 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
       status = llmp_exl3::MoeFusedGather(
           static_cast<float*>(Pointer(sub_o.y)), Pointer(sub_o.slots),
           // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
-          reinterpret_cast<const int*>(sub_o.slot_of), bt, sub_o.used, sub_o.width, *stream, lw);
+          reinterpret_cast<const int*>(sub_o.slot_of), bt, sub_o.used, sub_o.width, *stream, lw,
+          has_pdl && !chunk_heavy);
     }
     if (status == 1)
       return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));

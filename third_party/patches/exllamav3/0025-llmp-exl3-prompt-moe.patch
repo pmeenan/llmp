@@ -1,0 +1,1706 @@
+Llmpalooza's single-wave 64-row-item fused prefill MoE kernels (Slice 5i):
+eliminates register spills (STACK=0), eliminates 3-tier re-streaming of
+weights across 64/32/16 passes, and fuses gate/up Hadamard, activation, and
+down-input rotation in shared memory over interleaved Xgu[slot, 2, H], while
+keeping the existing tiled exl3_moe_kernel fallback when prompt scratch is
+absent or unsupported.
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index 95bf1a4..908f9a5 100644
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -95,7 +95,11 @@ if(CMAKE_CUDA_COMPILER)
+       list(APPEND units "${ext}/quant/comp_units/exl3_moe_inst_${rate}_${kind}.cu")
+     endforeach()
+   endforeach()
+-  list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_moe_fused.cu")
++  list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_moe_fused.cu"
++                    "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_prompt_moe.cu")
++  foreach(rate IN ITEMS k1 k2 k3 k4 k5 k6 k7 k8 h1 h2 h3)
++    list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_prompt_moe_${rate}.cu")
++  endforeach()
+   set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
+   add_library(llmp_exl3_cuda STATIC ${units})
+   target_link_libraries(llmp_exl3_cuda PUBLIC llmp_exl3_headers)
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 5acdb4c..1619e8d 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -185,6 +185,14 @@ struct MoeFusedArgs {
+   // Experts above this many rows are left to the caller's heavy-expert tier (slice D2f-2e):
+   // every row tier's upper bound is clamped to it. 0: no bound (every expert fused).
+   int count_max = 0;
++  // Single-wave 64-row-item prompt scratch (Slice 5i): optional; when null, MoeFusedLaunch
++  // falls back to upstream's tiled exl3_moe_kernel.
++  void* prompt_xgu = nullptr;     // half (assignments, 2, H)
++  void* prompt_xd = nullptr;      // half (assignments, I)
++  void* prompt_items = nullptr;   // PromptItem[prompt_item_cap]
++  void* prompt_waves = nullptr;   // PromptWave[4]
++  int* prompt_counts = nullptr;   // int[4]
++  int prompt_item_cap = 0;
+ };
+ // Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
+ int MoeFusedGroups(int sms);
+@@ -197,13 +205,13 @@ int MoeFusedPrepare(int k2_g, int k2_u, int k2_d, int codebook, int H, int I);
+ // The fused launches on `stream`. 0 when queued; 1 when unsupported (nothing queued); 2 when a
+ // launch failed.
+ int MoeFusedLaunch(const MoeFusedArgs& args, int k2_g, int k2_u, int k2_d, int codebook,
+-                   int sms, void* stream);
++                   int sms, void* stream, bool pdl = false, bool f16_mma = true);
+ // out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
+ // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
+ // int32, -1 for a dropped assignment; scratch fp16 (assignments, H), accumulated in fp32;
+ // out fp32 (tokens, H), written, not accumulated.
+ int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream, int H_out = 0);
++                   int H, void* stream, int H_out = 0, bool pdl = false);
+ 
+ }  // namespace llmp_exl3
+ 
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index c8dd0f5..657b874 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -19,13 +19,16 @@
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <climits>
++#include <cstdint>
+ 
+ #include "../exllamav3/exllamav3_ext/util.h"
+ #include "../exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh"
+ #include "../exllamav3/exllamav3_ext/quant/exl3_devctx.cuh"
+ #include "../exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh"
+ #include "llmp_exl3_kernels.h"
++#include "llmp_exl3_prompt_moe.cuh"
+ 
+ namespace {
+ 
+@@ -128,8 +131,12 @@ int Tiers(int cb, Tier* out) {
+ // Upstream's exl3_moe_gather_kernel with every slot weighted by the fused
+ // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
+ constexpr int kGatherMaxTopk = 32;
+-__global__ void GatherKernel(float* __restrict__ out, const __half* __restrict__ scratch,
+-                             const int* __restrict__ slot_of, int topk, int H, int H_out) {
++__global__ void GatherKernel(float* __restrict__ out, const __half* scratch, const int* slot_of,
++                             int topk, int H, int H_out) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++  asm volatile("" ::: "memory");
++#endif
+   __shared__ int slots[kGatherMaxTopk];
+   __shared__ int nslots;
+   const int token = blockIdx.x;
+@@ -149,26 +156,53 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* __restrict__
+     const int h_vecs = H >> 3;
+     auto* out4 = reinterpret_cast<float4*>(out) + static_cast<long long>(token) * (vecs * 2);
+     const auto* scr8 = reinterpret_cast<const uint4*>(scratch);
+-    for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
+-      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+-      float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+-      for (int k = 0; k < n; ++k) {
+-        const uint4 raw = __ldcs(scr8 + static_cast<long long>(slots[k]) * h_vecs + v);
+-        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+-        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+-        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+-        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+-        s0 += f0.x;
+-        s1 += f0.y;
+-        s2 += f1.x;
+-        s3 += f1.y;
+-        s4 += f2.x;
+-        s5 += f2.y;
+-        s6 += f3.x;
+-        s7 += f3.y;
++    if (n == 8) {
++      const int sk[8] = {slots[0], slots[1], slots[2], slots[3],
++                         slots[4], slots[5], slots[6], slots[7]};
++      for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
++        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++          const uint4 raw = __ldcs(scr8 + static_cast<long long>(sk[k]) * h_vecs + v);
++          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
++          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
++          const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
++          const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
++          s0 += f0.x;
++          s1 += f0.y;
++          s2 += f1.x;
++          s3 += f1.y;
++          s4 += f2.x;
++          s5 += f2.y;
++          s6 += f3.x;
++          s7 += f3.y;
++        }
++        out4[2 * v] = make_float4(s0, s1, s2, s3);
++        out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
++      }
++    } else {
++      for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
++        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
++        for (int k = 0; k < n; ++k) {
++          const uint4 raw = __ldcs(scr8 + static_cast<long long>(slots[k]) * h_vecs + v);
++          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
++          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
++          const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
++          const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
++          s0 += f0.x;
++          s1 += f0.y;
++          s2 += f1.x;
++          s3 += f1.y;
++          s4 += f2.x;
++          s5 += f2.y;
++          s6 += f3.x;
++          s7 += f3.y;
++        }
++        out4[2 * v] = make_float4(s0, s1, s2, s3);
++        out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
+       }
+-      out4[2 * v] = make_float4(s0, s1, s2, s3);
+-      out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
+     }
+   } else if ((H & 3) == 0 && (H_out & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+              (reinterpret_cast<uintptr_t>(scratch) & 7) == 0) {
+@@ -197,6 +231,272 @@ __global__ void GatherKernel(float* __restrict__ out, const __half* __restrict__
+       out[static_cast<long long>(token) * H_out + col] = sum;
+     }
+   }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++cudaError_t LaunchWithPdlFlag(const void* fn, dim3 grid, dim3 block, std::size_t smem,
++                              cudaStream_t stream, void** args, bool use_pdl) {
++  if (use_pdl) {
++    cudaLaunchConfig_t cfg{};
++    cfg.gridDim = grid;
++    cfg.blockDim = block;
++    cfg.dynamicSmemBytes = smem;
++    cfg.stream = stream;
++    cudaLaunchAttribute attr{};
++    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
++    attr.val.programmaticStreamSerializationAllowed = 1;
++    cfg.attrs = &attr;
++    cfg.numAttrs = 1;
++    return cudaLaunchKernelExC(&cfg, fn, args);
++  }
++  return cudaLaunchKernel(fn, grid, block, args, smem, stream);
++}
++
++constexpr int kPromptCacheDevs = 16;
++constexpr int kPromptCacheRates = 11;  // 0..7: k1..k8, 8..10: h1..h3
++constexpr int kPromptCacheCbs = 2;     // cb 1..2 -> 0..1
++constexpr std::uint8_t kCacheInit = 1U;
++constexpr std::uint8_t kCacheOk = 2U;
++constexpr std::uint8_t kCachePdl = 4U;
++
++struct PromptKernelCache {
++  std::atomic<std::uint8_t> util[kPromptCacheDevs][3]{};  // 0: Build, 1: RotIn, 2: Gather
++  std::atomic<std::uint8_t> gemm[kPromptCacheDevs][2][kPromptCacheRates][kPromptCacheCbs]{};
++};
++PromptKernelCache g_prompt_cache;
++
++int PromptRateIdx(int k2, int cb, int* cb_idx) {
++  if (cb != 1 && cb != 2) return -1;
++  if (k2 < 2 || k2 > 16) return -1;
++  *cb_idx = cb - 1;
++  if ((k2 % 2) != 0) {
++    if (cb != 2 || k2 > 7) return -1;
++    return 8 + (k2 / 2 - 1);
++  }
++  return (k2 / 2) - 1;
++}
++
++std::uint8_t ProbePdlFlag(const void* fn) {
++  cudaFuncAttributes attrs{};
++  if (cudaFuncGetAttributes(&attrs, fn) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return 0U;
++  }
++  return (attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90) ? kCachePdl : 0U;
++}
++
++bool EnsureUtilPdl(int slot, const void* fn) {
++  int dev = -1;
++  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kPromptCacheDevs) {
++    (void)cudaGetLastError();
++    return ProbePdlFlag(fn) != 0U;
++  }
++  auto& cell = g_prompt_cache.util[dev][slot];
++  std::uint8_t v = cell.load(std::memory_order_acquire);
++  if ((v & kCacheInit) == 0U) {
++    v = kCacheInit | ProbePdlFlag(fn);
++    cell.store(v, std::memory_order_release);
++  }
++  return (v & kCachePdl) != 0U;
++}
++
++bool EnsurePromptGemm(int dev, int k2, int cb, bool is_down,
++                      const llmp_exl3::prompt_moe::PromptKernelSpec& spec, bool propagate_error,
++                      bool* out_pdl, cudaError_t* out_err) {
++  *out_pdl = false;
++  if (out_err) *out_err = cudaSuccess;
++  if (!spec.fn) return false;
++  int cb_idx = 0;
++  const int r_idx = PromptRateIdx(k2, cb, &cb_idx);
++  if (dev >= 0 && dev < kPromptCacheDevs && r_idx >= 0) {
++    const std::uint8_t cached =
++        g_prompt_cache.gemm[dev][is_down ? 1 : 0][r_idx][cb_idx].load(std::memory_order_acquire);
++    if ((cached & kCacheInit) != 0U) {
++      *out_pdl = (cached & kCachePdl) != 0U;
++      return (cached & kCacheOk) != 0U;
++    }
++  }
++  if (spec.smem >= 48 * 1024) {
++    const cudaError_t err =
++        cudaFuncSetAttribute(spec.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, spec.smem);
++    if (err != cudaSuccess) {
++      if (propagate_error) {
++        if (out_err) *out_err = err;
++        return false;
++      }
++      (void)cudaGetLastError();
++      if (dev >= 0 && dev < kPromptCacheDevs && r_idx >= 0) {
++        g_prompt_cache.gemm[dev][is_down ? 1 : 0][r_idx][cb_idx].store(kCacheInit,
++                                                                       std::memory_order_release);
++      }
++      return false;
++    }
++  }
++  int per_sm = 0;
++  const cudaError_t occ_err =
++      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, spec.fn, 256, spec.smem);
++  if (occ_err != cudaSuccess || per_sm < 1) {
++    if (occ_err != cudaSuccess && propagate_error) {
++      if (out_err) *out_err = occ_err;
++      return false;
++    }
++    if (occ_err != cudaSuccess) (void)cudaGetLastError();
++    if (dev >= 0 && dev < kPromptCacheDevs && r_idx >= 0) {
++      g_prompt_cache.gemm[dev][is_down ? 1 : 0][r_idx][cb_idx].store(kCacheInit,
++                                                                     std::memory_order_release);
++    }
++    return false;
++  }
++  const std::uint8_t pdl_bit = ProbePdlFlag(spec.fn);
++  *out_pdl = (pdl_bit != 0U);
++  if (dev >= 0 && dev < kPromptCacheDevs && r_idx >= 0) {
++    g_prompt_cache.gemm[dev][is_down ? 1 : 0][r_idx][cb_idx].store(kCacheInit | kCacheOk | pdl_bit,
++                                                                   std::memory_order_release);
++  }
++  return true;
++}
++
++using llmp_exl3::prompt_moe::PromptKernelSpec;
++
++PromptKernelSpec PickPromptGu(int k2, int cb) {
++  if (cb != 1 && cb != 2) return {nullptr, 0};
++  if (k2 < 2 || k2 > 16) return {nullptr, 0};
++  if ((k2 % 2) != 0) {
++    if (cb != 2) return {nullptr, 0};
++    switch (k2 / 2) {
++      case 1: return llmp_exl3::prompt_moe::llmp_prompt_gu_h1();
++      case 2: return llmp_exl3::prompt_moe::llmp_prompt_gu_h2();
++      case 3: return llmp_exl3::prompt_moe::llmp_prompt_gu_h3();
++      default: return {nullptr, 0};
++    }
++  }
++  switch (k2 / 2) {
++#define LLMP_PG_CASE(K) case K: return llmp_exl3::prompt_moe::llmp_prompt_gu_k##K(cb);
++    LLMP_PG_CASE(1)
++    LLMP_PG_CASE(2)
++    LLMP_PG_CASE(3)
++    LLMP_PG_CASE(4)
++    LLMP_PG_CASE(5)
++    LLMP_PG_CASE(6)
++    LLMP_PG_CASE(7)
++    LLMP_PG_CASE(8)
++#undef LLMP_PG_CASE
++    default: return {nullptr, 0};
++  }
++}
++
++PromptKernelSpec PickPromptDown(int k2, int cb) {
++  if (cb != 1 && cb != 2) return {nullptr, 0};
++  if (k2 < 2 || k2 > 16) return {nullptr, 0};
++  if ((k2 % 2) != 0) {
++    if (cb != 2) return {nullptr, 0};
++    switch (k2 / 2) {
++      case 1: return llmp_exl3::prompt_moe::llmp_prompt_down_h1();
++      case 2: return llmp_exl3::prompt_moe::llmp_prompt_down_h2();
++      case 3: return llmp_exl3::prompt_moe::llmp_prompt_down_h3();
++      default: return {nullptr, 0};
++    }
++  }
++  switch (k2 / 2) {
++#define LLMP_PD_CASE(K) case K: return llmp_exl3::prompt_moe::llmp_prompt_down_k##K(cb);
++    LLMP_PD_CASE(1)
++    LLMP_PD_CASE(2)
++    LLMP_PD_CASE(3)
++    LLMP_PD_CASE(4)
++    LLMP_PD_CASE(5)
++    LLMP_PD_CASE(6)
++    LLMP_PD_CASE(7)
++    LLMP_PD_CASE(8)
++#undef LLMP_PD_CASE
++    default: return {nullptr, 0};
++  }
++}
++
++int TryLaunchPromptMoe(const llmp_exl3::MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int codebook,
++                       cudaStream_t stream, bool pdl, bool f16_mma, bool* handled) {
++  *handled = false;
++  if (!f16_mma || k2_g != k2_u || a.experts > llmp_exl3::prompt_moe::kPromptMaxExperts ||
++      !a.prompt_xgu || !a.prompt_xd || !a.prompt_items || !a.prompt_waves || !a.prompt_counts)
++    return 0;
++  const long long a_slots = static_cast<long long>(a.tokens) * a.topk;
++  const long long active_bound = std::min<long long>(a_slots, a.experts);
++  const long long max_need =
++      (a_slots + 63LL * active_bound) / llmp_exl3::prompt_moe::kPromptItemM;
++  if (max_need < 1 || max_need > 65535 || static_cast<long long>(a.prompt_item_cap) < max_need)
++    return 0;
++  const PromptKernelSpec gu = PickPromptGu(k2_g, codebook);
++  const PromptKernelSpec dn = PickPromptDown(k2_d, codebook);
++  if (!gu.fn || !dn.fn) return 0;
++  int dev = -1;
++  if (cudaGetDevice(&dev) != cudaSuccess) (void)cudaGetLastError();
++  bool gu_pdl = false, dn_pdl = false;
++  if (!EnsurePromptGemm(dev, k2_g, codebook, false, gu, false, &gu_pdl, nullptr) ||
++      !EnsurePromptGemm(dev, k2_d, codebook, true, dn, false, &dn_pdl, nullptr)) {
++    return 0;
++  }
++  const bool build_pdl =
++      pdl && EnsureUtilPdl(0, reinterpret_cast<const void*>(
++                                  llmp_exl3::prompt_moe::BuildPromptItemsFastKernel));
++  const bool rot_pdl =
++      pdl && EnsureUtilPdl(1, reinterpret_cast<const void*>(
++                                  llmp_exl3::prompt_moe::PromptRotInItemKernel));
++
++  *handled = true;
++  const int max_items = static_cast<int>(max_need);
++  const std::int64_t* c_ptr = a.count;
++  const std::int64_t* sb_ptr = a.slot_base;
++  const int* ord_ptr = a.order;
++  int experts = a.experts;
++  int cmax = a.count_max;
++  auto* items_ptr = static_cast<llmp_exl3::prompt_moe::PromptItem*>(a.prompt_items);
++  auto* waves_ptr = static_cast<llmp_exl3::prompt_moe::PromptWave*>(a.prompt_waves);
++  int* cnt_ptr = a.prompt_counts;
++  void* b_args[] = {&c_ptr, &sb_ptr, &ord_ptr, &experts, &cmax, &items_ptr, &waves_ptr, &cnt_ptr};
++  if (LaunchWithPdlFlag(reinterpret_cast<const void*>(llmp_exl3::prompt_moe::BuildPromptItemsFastKernel),
++                        dim3(1), dim3(256), 0, stream, b_args, build_pdl) != cudaSuccess)
++    return 2;
++
++  const __half* x_ptr = static_cast<const __half*>(a.x);
++  const std::int64_t* tok_ptr = a.token_sorted;
++  const std::int64_t* tbl_ptr = a.tables;
++  __half* xgu_ptr = static_cast<__half*>(a.prompt_xgu);
++  int H = a.H;
++  void* rot_args[] = {&x_ptr,     &tok_ptr,   &tbl_ptr, &experts,
++                      &items_ptr, &waves_ptr, &xgu_ptr, &H};
++  if (LaunchWithPdlFlag(reinterpret_cast<const void*>(llmp_exl3::prompt_moe::PromptRotInItemKernel),
++                        dim3(static_cast<unsigned>(max_items), static_cast<unsigned>(H / 128)),
++                        dim3(256), 0, stream, rot_args, rot_pdl) != cudaSuccess)
++    return 2;
++
++  __half* xd_ptr = static_cast<__half*>(a.prompt_xd);
++  int I = a.I;
++  int logical_I = a.I_logical > 0 ? a.I_logical : a.I;
++  int act_fn = a.act;
++  float act_limit = a.act_limit;
++  const void* gb = a.g_bias;
++  const void* ub = a.u_bias;
++  bool bf32 = a.bias_f32;
++  void* gu_args[] = {&xgu_ptr,   &tbl_ptr,   &experts, &items_ptr, &waves_ptr, &xd_ptr, &H,
++                     &I,         &logical_I, &act_fn,  &act_limit, &gb,        &ub,     &bf32};
++  if (LaunchWithPdlFlag(gu.fn, dim3(static_cast<unsigned>(I / 128), static_cast<unsigned>(max_items)),
++                        dim3(256), static_cast<std::size_t>(gu.smem), stream, gu_args,
++                        pdl && gu_pdl) != cudaSuccess)
++    return 2;
++
++  const __half* wt_ptr = static_cast<const __half*>(a.weight_sorted);
++  __half* out_scr = static_cast<__half*>(a.scratch);
++  int logical_H = a.H_logical > 0 ? a.H_logical : a.H;
++  const void* db = a.d_bias;
++  void* dn_args[] = {&xd_ptr,    &wt_ptr, &tbl_ptr,   &experts, &items_ptr, &waves_ptr,
++                     &out_scr,   &I,      &H,         &logical_H, &db,      &bf32};
++  if (LaunchWithPdlFlag(dn.fn,
++                        dim3(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(max_items)),
++                        dim3(256), static_cast<std::size_t>(dn.smem), stream, dn_args,
++                        pdl && dn_pdl) != cudaSuccess)
++    return 2;
++  return 0;
+ }
+ 
+ }  // namespace
+@@ -231,16 +531,37 @@ int MoeFusedPrepare(int k2_g, int k2_u, int k2_d, int codebook, int H, int I) {
+   for (int t = 0; t < n; ++t) {
+     const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, H, I, tiers[t].m_tile);
+     const int smem = TierSmemBytes(k2_g, k2_u, k2_d, H, I, tiers[t].m_tile);
+-    if (smem > 48 * 1024 &&
++    if (smem >= 48 * 1024 &&
+         cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+       return 2;
+   }
++  int dev = -1;
++  if (cudaGetDevice(&dev) != cudaSuccess) (void)cudaGetLastError();
++  (void)EnsureUtilPdl(0, reinterpret_cast<const void*>(
++                             llmp_exl3::prompt_moe::BuildPromptItemsFastKernel));
++  (void)EnsureUtilPdl(1, reinterpret_cast<const void*>(
++                             llmp_exl3::prompt_moe::PromptRotInItemKernel));
++  (void)EnsureUtilPdl(2, reinterpret_cast<const void*>(GatherKernel));
++  if (k2_g == k2_u) {
++    const PromptKernelSpec gu = PickPromptGu(k2_g, codebook);
++    const PromptKernelSpec dn = PickPromptDown(k2_d, codebook);
++    bool gu_pdl = false, dn_pdl = false;
++    cudaError_t err = cudaSuccess;
++    if (gu.fn) {
++      EnsurePromptGemm(dev, k2_g, codebook, false, gu, true, &gu_pdl, &err);
++      if (err != cudaSuccess) return 2;
++    }
++    if (dn.fn) {
++      EnsurePromptGemm(dev, k2_d, codebook, true, dn, true, &dn_pdl, &err);
++      if (err != cudaSuccess) return 2;
++    }
++  }
+   return 0;
+ }
+ 
+ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int codebook, int sms,
+-                   void* stream_handle) {
++                   void* stream_handle, bool pdl, bool f16_mma) {
+   // Upstream's checks (exl3_moe), as refusals.
+   if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, a.H, a.I) || a.tokens < 1 || a.topk < 1 ||
+       a.topk > kGatherMaxTopk || a.experts < 1 || a.groups < 1 ||
+@@ -251,6 +572,10 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+       !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)
+     return 1;
+   const auto stream = static_cast<cudaStream_t>(stream_handle);
++  bool handled = false;
++  const int prompt_status =
++      TryLaunchPromptMoe(a, k2_g, k2_u, k2_d, codebook, stream, pdl, f16_mma, &handled);
++  if (handled) return prompt_status == 0 && cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+   const long long E = a.experts;
+   const void* hidden_state = a.x;
+   void* temp_state_g = a.state_g;
+@@ -333,14 +658,18 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+ }
+ 
+ int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream_handle, int H_out) {
+-  const int out_w = H_out > 0 ? H_out : H;
++                   int H, void* stream_handle, int H_out, bool pdl) {
++  int out_w = H_out > 0 ? H_out : H;
+   if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
+       out_w < 1 || out_w > H)
+     return 1;
+   const int threads = ((H & 3) == 0 && (out_w & 3) == 0) ? 256 : std::max(std::min(out_w, 1024), 32);
+-  GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(
+-      out, static_cast<const __half*>(scratch), slot_of, topk, H, out_w);
++  const auto* scr_h = static_cast<const __half*>(scratch);
++  void* g_args[] = {&out, &scr_h, &slot_of, &topk, &H, &out_w};
++  const bool gather_pdl = pdl && EnsureUtilPdl(2, reinterpret_cast<const void*>(GatherKernel));
++  if (LaunchWithPdlFlag(reinterpret_cast<const void*>(GatherKernel), dim3(tokens), dim3(threads), 0,
++                        static_cast<cudaStream_t>(stream_handle), g_args, gather_pdl) != cudaSuccess)
++    return 2;
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+ }
+ 
+diff --git a/b/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
+new file mode 100644
+index 0000000..e228166
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe.cu
+@@ -0,0 +1,157 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++
++__global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std::int64_t* slot_base,
++                                           const int* order, int experts, int count_max,
++                                           PromptItem* __restrict__ items,
++                                           PromptWave* __restrict__ waves,
++                                           int* __restrict__ out_counts) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++  asm volatile("" ::: "memory");
++#endif
++  __shared__ int s_e[kPromptMaxExperts];
++  __shared__ int s_cnt[kPromptMaxExperts];
++  __shared__ int s_base[kPromptMaxExperts];
++  __shared__ int s_nitems[kPromptMaxExperts];
++  __shared__ int s_item_off[kPromptMaxExperts];
++  __shared__ int s_warp_tot[8];
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++
++  for (int idx = tid; idx < experts; idx += 256) {
++    const int e = order ? order[idx] : idx;
++    const int c = static_cast<int>(count[e]);
++    const bool keep = (c > 0) && (count_max <= 0 || c <= count_max);
++    s_e[idx] = e;
++    s_cnt[idx] = keep ? c : 0;
++    s_base[idx] = keep ? static_cast<int>(slot_base[e]) : 0;
++    s_nitems[idx] = keep ? ((c + kPromptItemM - 1) / kPromptItemM) : 0;
++  }
++  __syncthreads();
++
++  if (tid < 256) {
++    const int per = (experts + 255) / 256;
++    const int i0 = tid * per;
++    const int i1 = min(experts, i0 + per);
++    int local_sum = 0;
++    for (int i = i0; i < i1; ++i) local_sum += s_nitems[i];
++    int w_val = local_sum;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int n = __shfl_up_sync(0xffffffffu, w_val, o);
++      if (lane >= o) w_val += n;
++    }
++    if (lane == 31) s_warp_tot[warp] = w_val;
++    __syncthreads();
++    if (warp == 0) {
++      int wt = (lane < 8) ? s_warp_tot[lane] : 0;
++#pragma unroll
++      for (int o = 1; o < 8; o <<= 1) {
++        const int n = __shfl_up_sync(0xffffffffu, wt, o);
++        if (lane >= o) wt += n;
++      }
++      if (lane < 8) s_warp_tot[lane] = wt;
++    }
++    __syncthreads();
++    const int w_prefix = (warp > 0) ? s_warp_tot[warp - 1] : 0;
++    int run = w_prefix + w_val - local_sum;
++    for (int i = i0; i < i1; ++i) {
++      s_item_off[i] = run;
++      run += s_nitems[i];
++    }
++    if (tid == 255) {
++      out_counts[0] = run;
++      out_counts[1] = 1;
++      waves[0] = {0, run, 0};
++    }
++  }
++  __syncthreads();
++
++  for (int idx = tid; idx < experts; idx += 256) {
++    const int ni = s_nitems[idx];
++    if (ni == 0) continue;
++    const int e = s_e[idx];
++    const int c = s_cnt[idx];
++    const int base = s_base[idx];
++    const int dst0 = s_item_off[idx];
++    for (int j = 0; j < ni; ++j) {
++      const int off = j * kPromptItemM;
++      const int icnt = min(kPromptItemM, c - off);
++      items[dst0 + j] = {e, base + off, base + off, icnt};
++    }
++  }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++__global__ void __launch_bounds__(256, 4) PromptRotInItemKernel(
++    const half* X, const std::int64_t* token_sorted, const std::int64_t* tables, int experts,
++    const PromptItem* items, const PromptWave* waves, half* __restrict__ Xgu, int H) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++  asm volatile("" ::: "memory");
++#endif
++  const int item_idx = static_cast<int>(blockIdx.x);
++  const int blk = static_cast<int>(blockIdx.y);
++  if (item_idx >= waves[0].n_items) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
++    return;
++  }
++  const PromptItem it = items[item_idx];
++  const int e = it.expert;
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int col = blk * 128 + lane * 4;
++
++  const half* const* g_suh_tbl = reinterpret_cast<const half* const*>(tables + 1 * experts);
++  const half* const* u_suh_tbl = reinterpret_cast<const half* const*>(tables + 4 * experts);
++  const uint2 sg2 = *reinterpret_cast<const uint2*>(g_suh_tbl[e] + col);
++  const uint2 su2 = *reinterpret_cast<const uint2*>(u_suh_tbl[e] + col);
++  const half2* sg_h = reinterpret_cast<const half2*>(&sg2);
++  const half2* su_h = reinterpret_cast<const half2*>(&su2);
++  const float sg[4] = {__low2float(sg_h[0]), __high2float(sg_h[0]), __low2float(sg_h[1]),
++                       __high2float(sg_h[1])};
++  const float su[4] = {__low2float(su_h[0]), __high2float(su_h[0]), __low2float(su_h[1]),
++                       __high2float(su_h[1])};
++
++  for (int r = warp; r < it.cnt; r += 8) {
++    const std::int64_t tok = token_sorted[it.slot0 + r];
++    const uint2 x2 = *reinterpret_cast<const uint2*>(X + tok * H + col);
++    const half2* xh = reinterpret_cast<const half2*>(&x2);
++    const float xv[4] = {__low2float(xh[0]), __high2float(xh[0]), __low2float(xh[1]),
++                         __high2float(xh[1])};
++    float vg[4], vu[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      vg[j] = xv[j] * sg[j];
++      vu[j] = xv[j] * su[j];
++    }
++    had128_f32(vg, lane);
++    had128_f32(vu, lane);
++    uint2 pg, pu;
++    half2* pg_h = reinterpret_cast<half2*>(&pg);
++    half2* pu_h = reinterpret_cast<half2*>(&pu);
++    pg_h[0] = __floats2half2_rn(vg[0] * kHadScale, vg[1] * kHadScale);
++    pg_h[1] = __floats2half2_rn(vg[2] * kHadScale, vg[3] * kHadScale);
++    pu_h[0] = __floats2half2_rn(vu[0] * kHadScale, vu[1] * kHadScale);
++    pu_h[1] = __floats2half2_rn(vu[2] * kHadScale, vu[3] * kHadScale);
++    const std::size_t base = static_cast<std::size_t>(it.local_row0 + r) * 2 * H + col;
++    st_global_cs_u2(Xgu + base, pg);
++    st_global_cs_u2(Xgu + base + H, pu);
++  }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
+new file mode 100644
+index 0000000..25ab04b
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe.cuh
+@@ -0,0 +1,858 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++// Single-wave 64-row-item prefill MoE kernels (Slice 5i):
++//   1. BuildPromptItemsFastKernel: parallel single-CTA scan building flattened
++//      64-row PromptItems across all experts under optional count_max cap.
++//   2. PromptRotInItemKernel: reads X once per item-row, applies g/u suh + WHT-128,
++//      writes interleaved Xgu[local_row, 2, H].
++//   3. PromptGuKernel<bits, cb, half_k>: fused gate + up GEMM (F32 accum,
++//      zero stack spills, 48 KiB SMEM) + fused Hadamard + bias + activation +
++//      down input rotation writing Xd[local_row, I].
++//   4. PromptDownKernel<bits, cb, half_k>: down GEMM (TBK=32, kk1 prefetch,
++//      zero stack spills) + Hadamard + routing weight + bias writing slots.
++
++#pragma once
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <type_traits>
++
++#include "../exllamav3/exllamav3_ext/util.h"
++#include "../exllamav3/exllamav3_ext/util.cuh"
++#include "../exllamav3/exllamav3_ext/ptx.cuh"
++#include "../exllamav3/exllamav3_ext/quant/exl3_dq.cuh"
++#include "../exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh"
++
++namespace llmp_exl3::prompt_moe {
++
++inline constexpr float kHadScale = 0.088388347648f;
++inline constexpr int kPromptItemM = 64;
++inline constexpr int kPromptTxs = 32;
++inline constexpr int kPromptMaxExperts = 1024;
++
++struct PromptItem {
++  int expert;
++  int slot0;
++  int local_row0;
++  int cnt;
++};
++
++struct PromptWave {
++  int item0;
++  int n_items;
++  int total_rows;
++};
++
++struct PromptKernelSpec {
++  const void* fn;
++  int smem;
++};
++
++__device__ __forceinline__ void had128_f32(float (&v)[4], int lane) {
++  float s0 = v[0] + v[1];
++  float d0 = v[0] - v[1];
++  float s1 = v[2] + v[3];
++  float d1 = v[2] - v[3];
++  float h0 = s0 + s1;
++  float h1 = d0 + d1;
++  float h2 = s0 - s1;
++  float h3 = d0 - d1;
++#pragma unroll
++  for (int m = 1; m <= 16; m <<= 1) {
++    float o0 = __shfl_xor_sync(0xffffffffu, h0, m);
++    float o1 = __shfl_xor_sync(0xffffffffu, h1, m);
++    float o2 = __shfl_xor_sync(0xffffffffu, h2, m);
++    float o3 = __shfl_xor_sync(0xffffffffu, h3, m);
++    const bool upper = (lane & m) != 0;
++    h0 = upper ? (o0 - h0) : (h0 + o0);
++    h1 = upper ? (o1 - h1) : (h1 + o1);
++    h2 = upper ? (o2 - h2) : (h2 + o2);
++    h3 = upper ? (o3 - h3) : (h3 + o3);
++  }
++  v[0] = h0;
++  v[1] = h1;
++  v[2] = h2;
++  v[3] = h3;
++}
++
++__device__ __forceinline__ void st_global_cs_u2(void* dst, uint2 v) {
++  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n" ::"l"(dst), "r"(v.x), "r"(v.y) : "memory");
++}
++
++__device__ __forceinline__ void cp_async_zero_or_load(void* smem_ptr, const void* glob_ptr,
++                                                      bool valid) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++  const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
++  if (valid) {
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem), "l"(glob_ptr));
++  } else {
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" ::"r"(smem), "l"(glob_ptr));
++  }
++#endif
++}
++
++template <int bits, bool half_k>
++constexpr int TileWordsU32() {
++  return 8 * bits + (half_k ? 4 : 0);
++}
++
++template <int bits, bool half_k>
++constexpr int GuSmemBytes() {
++  constexpr int tw = TileWordsU32<bits, half_k>();
++  constexpr int st = (tw <= 32) ? 4 : 3;
++  constexpr int stage_b = 2 * kPromptItemM * kPromptTxs * 2 + 2 * 16 * tw * 4;
++  constexpr int ep_b = 2 * 32 * 132 * 4;
++  return (st * stage_b > ep_b) ? (st * stage_b) : ep_b;
++}
++
++template <int bits, bool half_k>
++constexpr int DownSmemBytes() {
++  constexpr int tw = TileWordsU32<bits, half_k>();
++  constexpr int st = (tw <= 32) ? 4 : 3;
++  constexpr int stage_b = kPromptItemM * 32 * 2 + 2 * 16 * tw * 4;
++  constexpr int ep_b = 2 * 32 * 132 * 4;
++  return (st * stage_b > ep_b) ? (st * stage_b) : ep_b;
++}
++
++template <int bits, int cb, bool half_k>
++__global__ void __launch_bounds__(256, 2) PromptGuKernel(
++    const half* Xgu, const std::int64_t* tables, int experts, const PromptItem* items,
++    const PromptWave* waves, half* __restrict__ Xd, int H, int I, int logical_I, int act_fn,
++    float act_limit, const void* g_bias, const void* u_bias, bool bias_f32) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++  asm volatile("" ::: "memory");
++#endif
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++  const PromptWave wv = waves[0];
++  if (static_cast<int>(blockIdx.y) >= wv.n_items) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
++    return;
++  }
++  const int cb_n = static_cast<int>(blockIdx.x);
++  const PromptItem it = items[blockIdx.y];
++  const int e = it.expert;
++  const int cnt = it.cnt;
++  const int nblocks = (cnt + 15) >> 4;
++
++  constexpr int TW = TileWordsU32<bits, half_k>();
++  constexpr int PIECES = TW / 4;
++  constexpr int ST = (TW <= 32) ? 4 : 3;
++  constexpr int TBK = 32;
++  constexpr int TKT = 2;
++  constexpr int X_HALVES = 2 * kPromptItemM * kPromptTxs;
++  constexpr int STAGE_HALVES = X_HALVES + (TKT * 16 * TW * 4) / 2;
++  extern __shared__ __align__(16) unsigned char smem_raw[];
++  half* stage = reinterpret_cast<half*>(smem_raw);
++
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int mat = warp >> 2;
++  const int wn = warp & 3;
++  const int ntiles = I >> 4;
++  const int chunks = H / TBK;
++
++  const uint32_t* const* g_tr_tbl = reinterpret_cast<const uint32_t* const*>(tables + 0 * experts);
++  const uint32_t* const* u_tr_tbl = reinterpret_cast<const uint32_t* const*>(tables + 3 * experts);
++  const uint32_t* Tg = g_tr_tbl[e];
++  const uint32_t* Tu = u_tr_tbl[e];
++
++  FragC acc[2][4][2];
++#pragma unroll
++  for (int tmt = 0; tmt < 2; ++tmt)
++#pragma unroll
++    for (int jb = 0; jb < 4; ++jb)
++#pragma unroll
++      for (int b = 0; b < 2; ++b)
++#pragma unroll
++        for (int c = 0; c < 4; ++c) acc[tmt][jb][b][c] = 0.0f;
++
++  const half* x_src[2];
++  uint32_t x_dst[2];
++  bool x_valid[2], x_live[2];
++  const half* safe_x = Xgu + static_cast<std::size_t>(it.local_row0) * 2 * H;
++#pragma unroll
++  for (int u = 0; u < 2; ++u) {
++    const int idx = static_cast<int>(threadIdx.x) + u * 256;
++    const int m = idx >> 8;
++    const int rem = idx & 255;
++    const int r = rem >> 2;
++    const int j = rem & 3;
++    x_live[u] = (r < nblocks * 16);
++    x_valid[u] = (r < cnt);
++    x_src[u] = x_valid[u]
++                     ? (Xgu + (static_cast<std::size_t>(it.local_row0 + r) * 2 + m) * H + j * 8)
++                     : safe_x;
++    x_dst[u] = static_cast<uint32_t>((m * kPromptItemM + r) * kPromptTxs + (j ^ ((r >> 1) & 3)) * 8);
++  }
++
++  constexpr int W_CHUNKS = TKT * 16 * PIECES;
++  constexpr int W_ITERS = (W_CHUNKS + 255) / 256;
++  const uint32_t* w_src[W_ITERS];
++  uint32_t w_dst[W_ITERS];
++  bool w_live[W_ITERS];
++#pragma unroll
++  for (int u = 0; u < W_ITERS; ++u) {
++    const int idx = static_cast<int>(threadIdx.x) + u * 256;
++    w_live[u] = (idx < W_CHUNKS);
++    if (w_live[u]) {
++      const int kk = idx / (16 * PIECES);
++      const int rem = idx % (16 * PIECES);
++      const int q = rem / PIECES;
++      const int part = rem % PIECES;
++      const int wm = q >> 3;
++      const int nt = cb_n * 8 + (q & 7);
++      w_src[u] = (wm ? Tu : Tg) + (static_cast<std::size_t>(kk) * ntiles + nt) * TW + part * 4;
++      w_dst[u] = static_cast<uint32_t>((kk * 16 + q) * TW + part * 4);
++    } else {
++      w_src[u] = Tg;
++      w_dst[u] = 0;
++    }
++  }
++  const std::size_t w_chunk_stride = static_cast<std::size_t>(TKT) * ntiles * TW;
++
++  auto issue_load = [&](int chunk) {
++    half* dst = stage + static_cast<std::size_t>(chunk % ST) * STAGE_HALVES;
++    const int k0 = chunk * TBK;
++#pragma unroll
++    for (int u = 0; u < 2; ++u) {
++      if (x_live[u]) cp_async_zero_or_load(dst + x_dst[u], x_src[u] + k0, x_valid[u]);
++    }
++    uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + X_HALVES);
++#pragma unroll
++    for (int u = 0; u < W_ITERS; ++u) {
++      if (w_live[u]) cp_async(wdst + w_dst[u], w_src[u] + chunk * w_chunk_stride);
++    }
++  };
++
++  const DqLaneMeta<bits, half_k> dq_meta(lane);
++
++#pragma unroll
++  for (int c = 0; c < ST - 1; ++c) {
++    if (c < chunks) issue_load(c);
++    cp_async_fence();
++  }
++
++  auto run_loop = [&](auto tag) {
++    constexpr int NB = decltype(tag)::value;
++    for (int c = 0; c < chunks; ++c) {
++      cp_async_wait<ST - 2>();
++      __syncthreads();
++      if (c + ST - 1 < chunks) issue_load(c + ST - 1);
++      cp_async_fence();
++
++      const half* base = stage + static_cast<std::size_t>(c % ST) * STAGE_HALVES;
++      const half* xs = base + static_cast<std::size_t>(mat) * kPromptItemM * kPromptTxs;
++      const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + X_HALVES);
++
++      if constexpr (NB == 4 && !(bits >= 6 && cb == 1)) {
++        FragA rx[4];
++#pragma unroll
++        for (int jb = 0; jb < 4; ++jb) {
++          const int row = jb * 16 + (lane & 15);
++          const int ch = ((lane >> 4) & 1);
++          ldsm4(rx[jb], xs + row * kPromptTxs + (ch ^ ((row >> 1) & 3)) * 8);
++        }
++        FragB f0_a, f1_a, f0_b, f1_b;
++        dq_dispatch_pre<bits, cb, half_k>(ws + (mat * 8 + wn * 2 + 0) * TW, dq_meta, f0_a, f1_a);
++        ptx_mma_m16n8k16(rx[0], f0_a, acc[0][0][0]);
++        ptx_mma_m16n8k16(rx[0], f1_a, acc[0][0][1]);
++        ptx_mma_m16n8k16(rx[1], f0_a, acc[0][1][0]);
++        ptx_mma_m16n8k16(rx[1], f1_a, acc[0][1][1]);
++        dq_dispatch_pre<bits, cb, half_k>(ws + (mat * 8 + wn * 2 + 1) * TW, dq_meta, f0_b, f1_b);
++        ptx_mma_m16n8k16(rx[2], f0_a, acc[0][2][0]);
++        ptx_mma_m16n8k16(rx[2], f1_a, acc[0][2][1]);
++        ptx_mma_m16n8k16(rx[3], f0_a, acc[0][3][0]);
++        ptx_mma_m16n8k16(rx[3], f1_a, acc[0][3][1]);
++        dq_dispatch_pre<bits, cb, half_k>(ws + (16 + mat * 8 + wn * 2 + 0) * TW, dq_meta, f0_a,
++                                          f1_a);
++        ptx_mma_m16n8k16(rx[0], f0_b, acc[1][0][0]);
++        ptx_mma_m16n8k16(rx[0], f1_b, acc[1][0][1]);
++        {
++          const int row = 0 * 16 + (lane & 15);
++          const int nch = 2 + ((lane >> 4) & 1);
++          ldsm4(rx[0], xs + row * kPromptTxs + (nch ^ ((row >> 1) & 3)) * 8);
++        }
++        ptx_mma_m16n8k16(rx[1], f0_b, acc[1][1][0]);
++        ptx_mma_m16n8k16(rx[1], f1_b, acc[1][1][1]);
++        {
++          const int row = 1 * 16 + (lane & 15);
++          const int nch = 2 + ((lane >> 4) & 1);
++          ldsm4(rx[1], xs + row * kPromptTxs + (nch ^ ((row >> 1) & 3)) * 8);
++        }
++        ptx_mma_m16n8k16(rx[2], f0_b, acc[1][2][0]);
++        ptx_mma_m16n8k16(rx[2], f1_b, acc[1][2][1]);
++        {
++          const int row = 2 * 16 + (lane & 15);
++          const int nch = 2 + ((lane >> 4) & 1);
++          ldsm4(rx[2], xs + row * kPromptTxs + (nch ^ ((row >> 1) & 3)) * 8);
++        }
++        ptx_mma_m16n8k16(rx[3], f0_b, acc[1][3][0]);
++        ptx_mma_m16n8k16(rx[3], f1_b, acc[1][3][1]);
++        {
++          const int row = 3 * 16 + (lane & 15);
++          const int nch = 2 + ((lane >> 4) & 1);
++          ldsm4(rx[3], xs + row * kPromptTxs + (nch ^ ((row >> 1) & 3)) * 8);
++        }
++        ptx_mma_m16n8k16(rx[0], f0_a, acc[0][0][0]);
++        ptx_mma_m16n8k16(rx[0], f1_a, acc[0][0][1]);
++        ptx_mma_m16n8k16(rx[1], f0_a, acc[0][1][0]);
++        ptx_mma_m16n8k16(rx[1], f1_a, acc[0][1][1]);
++        dq_dispatch_pre<bits, cb, half_k>(ws + (16 + mat * 8 + wn * 2 + 1) * TW, dq_meta, f0_b,
++                                          f1_b);
++        ptx_mma_m16n8k16(rx[2], f0_a, acc[0][2][0]);
++        ptx_mma_m16n8k16(rx[2], f1_a, acc[0][2][1]);
++        ptx_mma_m16n8k16(rx[3], f0_a, acc[0][3][0]);
++        ptx_mma_m16n8k16(rx[3], f1_a, acc[0][3][1]);
++        ptx_mma_m16n8k16(rx[0], f0_b, acc[1][0][0]);
++        ptx_mma_m16n8k16(rx[0], f1_b, acc[1][0][1]);
++        ptx_mma_m16n8k16(rx[1], f0_b, acc[1][1][0]);
++        ptx_mma_m16n8k16(rx[1], f1_b, acc[1][1][1]);
++        ptx_mma_m16n8k16(rx[2], f0_b, acc[1][2][0]);
++        ptx_mma_m16n8k16(rx[2], f1_b, acc[1][2][1]);
++        ptx_mma_m16n8k16(rx[3], f0_b, acc[1][3][0]);
++        ptx_mma_m16n8k16(rx[3], f1_b, acc[1][3][1]);
++      } else {
++#pragma unroll
++        for (int kk = 0; kk < TKT; ++kk) {
++          FragA rx[NB];
++#pragma unroll
++          for (int jb = 0; jb < NB; ++jb) {
++            const int row = jb * 16 + (lane & 15);
++            const int ch = kk * 2 + ((lane >> 4) & 1);
++            ldsm4(rx[jb], xs + row * kPromptTxs + (ch ^ ((row >> 1) & 3)) * 8);
++          }
++          FragB f0_a, f1_a, f0_b, f1_b;
++          dq_dispatch_pre<bits, cb, half_k>(ws + (kk * 16 + mat * 8 + wn * 2 + 0) * TW, dq_meta,
++                                            f0_a, f1_a);
++#pragma unroll
++          for (int jb = 0; jb < NB; ++jb) {
++            ptx_mma_m16n8k16(rx[jb], f0_a, acc[0][jb][0]);
++            ptx_mma_m16n8k16(rx[jb], f1_a, acc[0][jb][1]);
++          }
++          dq_dispatch_pre<bits, cb, half_k>(ws + (kk * 16 + mat * 8 + wn * 2 + 1) * TW, dq_meta,
++                                            f0_b, f1_b);
++#pragma unroll
++          for (int jb = 0; jb < NB; ++jb) {
++            ptx_mma_m16n8k16(rx[jb], f0_b, acc[1][jb][0]);
++            ptx_mma_m16n8k16(rx[jb], f1_b, acc[1][jb][1]);
++          }
++        }
++      }
++    }
++  };
++
++  if (nblocks == 4)
++    run_loop(std::integral_constant<int, 4>{});
++  else if (nblocks == 3)
++    run_loop(std::integral_constant<int, 3>{});
++  else if (nblocks == 2)
++    run_loop(std::integral_constant<int, 2>{});
++  else
++    run_loop(std::integral_constant<int, 1>{});
++
++  cp_async_wait<0>();
++  __syncthreads();
++
++  constexpr int GU_ES = 132;
++  constexpr int TPH = 32;
++  float* Eg = reinterpret_cast<float*>(smem_raw);
++  const int g_row = lane >> 2;
++  const int g_col = (lane & 3) * 2;
++
++  const half* const* g_svh_tbl = reinterpret_cast<const half* const*>(tables + 2 * experts);
++  const half* const* u_svh_tbl = reinterpret_cast<const half* const*>(tables + 5 * experts);
++  const half* const* d_suh_tbl = reinterpret_cast<const half* const*>(tables + 7 * experts);
++  const int col_base = cb_n * 128;
++  const int col = col_base + lane * 4;
++  const uint2 sg2 = *reinterpret_cast<const uint2*>(g_svh_tbl[e] + col);
++  const uint2 su2 = *reinterpret_cast<const uint2*>(u_svh_tbl[e] + col);
++  const uint2 sd2 = *reinterpret_cast<const uint2*>(d_suh_tbl[e] + col);
++  const half2* sg_h = reinterpret_cast<const half2*>(&sg2);
++  const half2* su_h = reinterpret_cast<const half2*>(&su2);
++  const half2* sd_h = reinterpret_cast<const half2*>(&sd2);
++  const float fsg[4] = {__low2float(sg_h[0]), __high2float(sg_h[0]), __low2float(sg_h[1]),
++                        __high2float(sg_h[1])};
++  const float fsu[4] = {__low2float(su_h[0]), __high2float(su_h[0]), __low2float(su_h[1]),
++                        __high2float(su_h[1])};
++  const float fsd[4] = {__low2float(sd_h[0]), __high2float(sd_h[0]), __low2float(sd_h[1]),
++                        __high2float(sd_h[1])};
++  const int lim = logical_I > 0 ? logical_I : I;
++  const std::size_t b_stride = static_cast<std::size_t>(e) * lim;
++  float bg[4] = {0, 0, 0, 0}, bu[4] = {0, 0, 0, 0};
++  if (g_bias) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++      if (col + j < lim)
++        bg[j] = bias_f32 ? reinterpret_cast<const float*>(g_bias)[b_stride + col + j]
++                         : __half2float(reinterpret_cast<const half*>(g_bias)[b_stride + col + j]);
++  }
++  if (u_bias) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++      if (col + j < lim)
++        bu[j] = bias_f32 ? reinterpret_cast<const float*>(u_bias)[b_stride + col + j]
++                         : __half2float(reinterpret_cast<const half*>(u_bias)[b_stride + col + j]);
++  }
++
++  for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++    if (hf) __syncthreads();
++    const int pass_rows = min(TPH, cnt - hf * TPH);
++    float* E_mat = Eg + static_cast<std::size_t>(mat) * TPH * GU_ES;
++#pragma unroll
++    for (int jb2 = 0; jb2 < 2; ++jb2) {
++      const int jb = hf * 2 + jb2;
++      const int row0 = jb2 * 16 + g_row;
++#pragma unroll
++      for (int tmt = 0; tmt < 2; ++tmt) {
++#pragma unroll
++        for (int b = 0; b < 2; ++b) {
++          const int c0 = wn * 32 + tmt * 16 + b * 8 + g_col;
++          const FragC& fc = acc[tmt][jb][b];
++          *reinterpret_cast<float2*>(E_mat + row0 * GU_ES + c0) =
++              make_float2(fc.elems[0], fc.elems[1]);
++          *reinterpret_cast<float2*>(E_mat + (row0 + 8) * GU_ES + c0) =
++              make_float2(fc.elems[2], fc.elems[3]);
++        }
++      }
++    }
++    __syncthreads();
++    for (int r = warp; r < pass_rows; r += 8) {
++      const float4 g4 = *reinterpret_cast<const float4*>(Eg + r * GU_ES + lane * 4);
++      const float4 u4 = *reinterpret_cast<const float4*>(Eg + (TPH + r) * GU_ES + lane * 4);
++      float gv[4] = {g4.x, g4.y, g4.z, g4.w};
++      float uv[4] = {u4.x, u4.y, u4.z, u4.w};
++      had128_f32(gv, lane);
++      had128_f32(uv, lane);
++      float outv[4];
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        if (col + j >= lim) {
++          outv[j] = 0.0f;
++          continue;
++        }
++        float gg = gv[j] * (kHadScale * fsg[j]) + bg[j];
++        float uu = uv[j] * (kHadScale * fsu[j]) + bu[j];
++        float a;
++        if (act_fn == MOE_ACT_SILU_CLAMP) {
++          if (act_limit != 0.0f) {
++            gg = fminf(gg, act_limit);
++            uu = fminf(fmaxf(uu, -act_limit), act_limit);
++          }
++          a = (gg / (1.0f + __expf(-gg))) * uu;
++        } else if (act_fn == MOE_ACT_SILU_OAI) {
++          if (act_limit != 0.0f) {
++            gg = fminf(gg, act_limit);
++            uu = fminf(fmaxf(uu, -act_limit), act_limit);
++          }
++          a = (uu + 1.0f) * (gg / (1.0f + __expf(-1.702f * gg)));
++        } else if (act_fn == MOE_ACT_GELU) {
++          float g_act =
++              0.5f * gg * (1.0f + tanhf(0.797884560803f * (gg + 0.044715f * gg * gg * gg)));
++          if (act_limit != 0.0f) {
++            uu = fminf(fmaxf(uu, -act_limit), act_limit);
++            g_act = fminf(g_act, act_limit);
++          }
++          a = g_act * uu;
++        } else {
++          float g_act = gg / (1.0f + __expf(-gg));
++          if (act_limit != 0.0f) {
++            uu = fminf(fmaxf(uu, -act_limit), act_limit);
++            g_act = fminf(g_act, act_limit);
++          }
++          a = g_act * uu;
++        }
++        outv[j] = a * fsd[j];
++      }
++      had128_f32(outv, lane);
++      uint2 packed;
++      half2* ph = reinterpret_cast<half2*>(&packed);
++      ph[0] = __floats2half2_rn(outv[0] * kHadScale, outv[1] * kHadScale);
++      ph[1] = __floats2half2_rn(outv[2] * kHadScale, outv[3] * kHadScale);
++      st_global_cs_u2(
++          Xd + static_cast<std::size_t>(it.local_row0 + hf * TPH + r) * I + col, packed);
++    }
++  }
++#endif  // __CUDA_ARCH__ >= 800
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++template <int bits, int cb, bool half_k>
++__global__ void __launch_bounds__(256, 2) PromptDownKernel(
++    const half* Xd, const half* weight_sorted, const std::int64_t* tables, int experts,
++    const PromptItem* items, const PromptWave* waves, half* __restrict__ output_scratch, int I,
++    int H, int logical_H, const void* d_bias, bool bias_f32) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++  asm volatile("" ::: "memory");
++#endif
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++  const PromptWave wv = waves[0];
++  if (static_cast<int>(blockIdx.y) >= wv.n_items) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
++    return;
++  }
++  const int cb_h = static_cast<int>(blockIdx.x);
++  const PromptItem it = items[blockIdx.y];
++  const int e = it.expert;
++  const int cnt = it.cnt;
++  const int nblocks = (cnt + 15) >> 4;
++
++  constexpr int TW = TileWordsU32<bits, half_k>();
++  constexpr int PIECES = TW / 4;
++  constexpr int TBK_D = 32;
++  constexpr int TKT = 2;
++  constexpr int ST = (TW <= 32) ? 4 : 3;
++  constexpr int X_STRIDE = TBK_D;
++  constexpr int X_HALVES = kPromptItemM * X_STRIDE;
++  constexpr int STAGE_HALVES = X_HALVES + (TKT * 16 * TW * 4) / 2;
++  extern __shared__ __align__(16) unsigned char smem_raw[];
++  half* stage = reinterpret_cast<half*>(smem_raw);
++
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int mat = warp >> 2;
++  const int wn = warp & 3;
++  const int ntiles = H >> 4;
++  const int chunks = I / TBK_D;
++  const bool half1_valid = (cb_h * 256 + 128) < H;
++
++  const uint32_t* const* d_tr_tbl = reinterpret_cast<const uint32_t* const*>(tables + 6 * experts);
++  const uint32_t* Td = d_tr_tbl[e];
++
++  FragC acc[2][4][2];
++#pragma unroll
++  for (int tmt = 0; tmt < 2; ++tmt)
++#pragma unroll
++    for (int jb = 0; jb < 4; ++jb)
++#pragma unroll
++      for (int b = 0; b < 2; ++b)
++#pragma unroll
++        for (int c = 0; c < 4; ++c) acc[tmt][jb][b][c] = 0.0f;
++
++  const half* safe_x = Xd + static_cast<std::size_t>(it.local_row0) * I;
++  const int xr = static_cast<int>(threadIdx.x) >> 2;
++  const int xj = static_cast<int>(threadIdx.x) & 3;
++  const bool x_live = (xr < nblocks * 16);
++  const bool x_valid = (xr < cnt);
++  const half* x_src =
++      x_valid ? (Xd + static_cast<std::size_t>(it.local_row0 + xr) * I + xj * 8) : safe_x;
++  const uint32_t x_dst = static_cast<uint32_t>(xr * X_STRIDE + (xj ^ ((xr >> 1) & 3)) * 8);
++
++  constexpr int W_CHUNKS = TKT * 16 * PIECES;
++  constexpr int W_ITERS = (W_CHUNKS + 255) / 256;
++  const uint32_t* w_src[W_ITERS];
++  uint32_t w_dst[W_ITERS];
++  bool w_live[W_ITERS];
++#pragma unroll
++  for (int u = 0; u < W_ITERS; ++u) {
++    const int idx = static_cast<int>(threadIdx.x) + u * 256;
++    if (idx < W_CHUNKS) {
++      const int kk = idx / (16 * PIECES);
++      const int rem = idx % (16 * PIECES);
++      const int q = rem / PIECES;
++      const int part = rem % PIECES;
++      const int nt = cb_h * 16 + q;
++      w_live[u] = (nt < ntiles);
++      w_src[u] = w_live[u]
++                     ? (Td + (static_cast<std::size_t>(kk) * ntiles + nt) * TW + part * 4)
++                     : Td;
++      w_dst[u] = static_cast<uint32_t>((kk * 16 + q) * TW + part * 4);
++    } else {
++      w_live[u] = false;
++      w_src[u] = Td;
++      w_dst[u] = 0;
++    }
++  }
++  const std::size_t w_chunk_stride = static_cast<std::size_t>(TKT) * ntiles * TW;
++
++  auto issue_load = [&](int chunk) {
++    half* dst = stage + static_cast<std::size_t>(chunk % ST) * STAGE_HALVES;
++    const int k0 = chunk * TBK_D;
++    if (x_live) cp_async_zero_or_load(dst + x_dst, x_src + k0, x_valid);
++    uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + X_HALVES);
++#pragma unroll
++    for (int u = 0; u < W_ITERS; ++u) {
++      if (w_live[u]) cp_async(wdst + w_dst[u], w_src[u] + chunk * w_chunk_stride);
++    }
++  };
++
++  const DqLaneMeta<bits, half_k> dq_meta(lane);
++
++#pragma unroll
++  for (int c = 0; c < ST - 1; ++c) {
++    if (c < chunks) issue_load(c);
++    cp_async_fence();
++  }
++
++  auto run_loop = [&](auto tag) {
++    constexpr int NB = decltype(tag)::value;
++    for (int c = 0; c < chunks; ++c) {
++      cp_async_wait<ST - 2>();
++      __syncthreads();
++      if (c + ST - 1 < chunks) issue_load(c + ST - 1);
++      cp_async_fence();
++
++      const half* base = stage + static_cast<std::size_t>(c % ST) * STAGE_HALVES;
++      const half* xs = base;
++      const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + X_HALVES);
++
++      if constexpr (NB == 4 && !(bits >= 6 && cb == 1)) {
++        FragA rx[4];
++#pragma unroll
++        for (int jb = 0; jb < 4; ++jb) {
++          const int row = jb * 16 + (lane & 15);
++          const int ch = ((lane >> 4) & 1);
++          ldsm4(rx[jb], xs + row * X_STRIDE + (ch ^ ((row >> 1) & 3)) * 8);
++        }
++        if (mat == 0 || half1_valid) {
++          FragB f0_a, f1_a, f0_b, f1_b;
++          dq_dispatch_pre<bits, cb, half_k>(ws + (mat * 8 + wn * 2 + 0) * TW, dq_meta, f0_a, f1_a);
++          ptx_mma_m16n8k16(rx[0], f0_a, acc[0][0][0]);
++          ptx_mma_m16n8k16(rx[0], f1_a, acc[0][0][1]);
++          ptx_mma_m16n8k16(rx[1], f0_a, acc[0][1][0]);
++          ptx_mma_m16n8k16(rx[1], f1_a, acc[0][1][1]);
++          dq_dispatch_pre<bits, cb, half_k>(ws + (mat * 8 + wn * 2 + 1) * TW, dq_meta, f0_b, f1_b);
++          ptx_mma_m16n8k16(rx[2], f0_a, acc[0][2][0]);
++          ptx_mma_m16n8k16(rx[2], f1_a, acc[0][2][1]);
++          ptx_mma_m16n8k16(rx[3], f0_a, acc[0][3][0]);
++          ptx_mma_m16n8k16(rx[3], f1_a, acc[0][3][1]);
++          dq_dispatch_pre<bits, cb, half_k>(ws + (16 + mat * 8 + wn * 2 + 0) * TW, dq_meta, f0_a,
++                                            f1_a);
++          ptx_mma_m16n8k16(rx[0], f0_b, acc[1][0][0]);
++          ptx_mma_m16n8k16(rx[0], f1_b, acc[1][0][1]);
++          {
++            const int row = 0 * 16 + (lane & 15);
++            const int nch = 2 + ((lane >> 4) & 1);
++            ldsm4(rx[0], xs + row * X_STRIDE + (nch ^ ((row >> 1) & 3)) * 8);
++          }
++          ptx_mma_m16n8k16(rx[1], f0_b, acc[1][1][0]);
++          ptx_mma_m16n8k16(rx[1], f1_b, acc[1][1][1]);
++          {
++            const int row = 1 * 16 + (lane & 15);
++            const int nch = 2 + ((lane >> 4) & 1);
++            ldsm4(rx[1], xs + row * X_STRIDE + (nch ^ ((row >> 1) & 3)) * 8);
++          }
++          ptx_mma_m16n8k16(rx[2], f0_b, acc[1][2][0]);
++          ptx_mma_m16n8k16(rx[2], f1_b, acc[1][2][1]);
++          {
++            const int row = 2 * 16 + (lane & 15);
++            const int nch = 2 + ((lane >> 4) & 1);
++            ldsm4(rx[2], xs + row * X_STRIDE + (nch ^ ((row >> 1) & 3)) * 8);
++          }
++          ptx_mma_m16n8k16(rx[3], f0_b, acc[1][3][0]);
++          ptx_mma_m16n8k16(rx[3], f1_b, acc[1][3][1]);
++          {
++            const int row = 3 * 16 + (lane & 15);
++            const int nch = 2 + ((lane >> 4) & 1);
++            ldsm4(rx[3], xs + row * X_STRIDE + (nch ^ ((row >> 1) & 3)) * 8);
++          }
++          ptx_mma_m16n8k16(rx[0], f0_a, acc[0][0][0]);
++          ptx_mma_m16n8k16(rx[0], f1_a, acc[0][0][1]);
++          ptx_mma_m16n8k16(rx[1], f0_a, acc[0][1][0]);
++          ptx_mma_m16n8k16(rx[1], f1_a, acc[0][1][1]);
++          dq_dispatch_pre<bits, cb, half_k>(ws + (16 + mat * 8 + wn * 2 + 1) * TW, dq_meta, f0_b,
++                                            f1_b);
++          ptx_mma_m16n8k16(rx[2], f0_a, acc[0][2][0]);
++          ptx_mma_m16n8k16(rx[2], f1_a, acc[0][2][1]);
++          ptx_mma_m16n8k16(rx[3], f0_a, acc[0][3][0]);
++          ptx_mma_m16n8k16(rx[3], f1_a, acc[0][3][1]);
++          ptx_mma_m16n8k16(rx[0], f0_b, acc[1][0][0]);
++          ptx_mma_m16n8k16(rx[0], f1_b, acc[1][0][1]);
++          ptx_mma_m16n8k16(rx[1], f0_b, acc[1][1][0]);
++          ptx_mma_m16n8k16(rx[1], f1_b, acc[1][1][1]);
++          ptx_mma_m16n8k16(rx[2], f0_b, acc[1][2][0]);
++          ptx_mma_m16n8k16(rx[2], f1_b, acc[1][2][1]);
++          ptx_mma_m16n8k16(rx[3], f0_b, acc[1][3][0]);
++          ptx_mma_m16n8k16(rx[3], f1_b, acc[1][3][1]);
++        }
++      } else {
++#pragma unroll
++        for (int kk = 0; kk < TKT; ++kk) {
++          FragA rx[NB];
++#pragma unroll
++          for (int jb = 0; jb < NB; ++jb) {
++            const int row = jb * 16 + (lane & 15);
++            const int ch = kk * 2 + ((lane >> 4) & 1);
++            ldsm4(rx[jb], xs + row * X_STRIDE + (ch ^ ((row >> 1) & 3)) * 8);
++          }
++          if (mat == 0 || half1_valid) {
++            FragB f0_a, f1_a, f0_b, f1_b;
++            dq_dispatch_pre<bits, cb, half_k>(ws + (kk * 16 + mat * 8 + wn * 2 + 0) * TW, dq_meta,
++                                              f0_a, f1_a);
++#pragma unroll
++            for (int jb = 0; jb < NB; ++jb) {
++              ptx_mma_m16n8k16(rx[jb], f0_a, acc[0][jb][0]);
++              ptx_mma_m16n8k16(rx[jb], f1_a, acc[0][jb][1]);
++            }
++            dq_dispatch_pre<bits, cb, half_k>(ws + (kk * 16 + mat * 8 + wn * 2 + 1) * TW, dq_meta,
++                                              f0_b, f1_b);
++#pragma unroll
++            for (int jb = 0; jb < NB; ++jb) {
++              ptx_mma_m16n8k16(rx[jb], f0_b, acc[1][jb][0]);
++              ptx_mma_m16n8k16(rx[jb], f1_b, acc[1][jb][1]);
++            }
++          }
++        }
++      }
++    }
++  };
++
++  if (nblocks == 4)
++    run_loop(std::integral_constant<int, 4>{});
++  else if (nblocks == 3)
++    run_loop(std::integral_constant<int, 3>{});
++  else if (nblocks == 2)
++    run_loop(std::integral_constant<int, 2>{});
++  else
++    run_loop(std::integral_constant<int, 1>{});
++
++  cp_async_wait<0>();
++  __syncthreads();
++
++  constexpr int ED_ES = 132;
++  constexpr int TPH = 32;
++  float* Ed = reinterpret_cast<float*>(smem_raw);
++  const int g_row = lane >> 2;
++  const int g_col = (lane & 3) * 2;
++  const half* const* d_svh_tbl = reinterpret_cast<const half* const*>(tables + 8 * experts);
++  const half* svh_ptr = d_svh_tbl[e];
++  const int lim = logical_H > 0 ? logical_H : H;
++
++  for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++    if (hf) __syncthreads();
++    const int pass_rows = min(TPH, cnt - hf * TPH);
++    float* E_mat = Ed + static_cast<std::size_t>(mat) * TPH * ED_ES;
++#pragma unroll
++    for (int jb2 = 0; jb2 < 2; ++jb2) {
++      const int jb = hf * 2 + jb2;
++      const int row0 = jb2 * 16 + g_row;
++#pragma unroll
++      for (int tmt = 0; tmt < 2; ++tmt) {
++#pragma unroll
++        for (int b = 0; b < 2; ++b) {
++          const int c0 = wn * 32 + tmt * 16 + b * 8 + g_col;
++          const FragC& fc = acc[tmt][jb][b];
++          *reinterpret_cast<float2*>(E_mat + row0 * ED_ES + c0) =
++              make_float2(fc.elems[0], fc.elems[1]);
++          *reinterpret_cast<float2*>(E_mat + (row0 + 8) * ED_ES + c0) =
++              make_float2(fc.elems[2], fc.elems[3]);
++        }
++      }
++    }
++    __syncthreads();
++    const int n_chunks = pass_rows * 2;
++    for (int idx = warp; idx < n_chunks; idx += 8) {
++      const int r = idx >> 1;
++      const int hb = idx & 1;
++      if (hb && !half1_valid) continue;
++      const int abs_r = hf * TPH + r;
++      const float4 v4 = *reinterpret_cast<const float4*>(Ed + (hb * TPH + r) * ED_ES + lane * 4);
++      float vv[4] = {v4.x, v4.y, v4.z, v4.w};
++      had128_f32(vv, lane);
++      const float wt = __half2float(weight_sorted[it.slot0 + abs_r]);
++      const int c_off = cb_h * 256 + hb * 128 + lane * 4;
++      const uint2 s2 = *reinterpret_cast<const uint2*>(svh_ptr + c_off);
++      const half2* sh = reinterpret_cast<const half2*>(&s2);
++      const float svh4[4] = {__low2float(sh[0]), __high2float(sh[0]), __low2float(sh[1]),
++                             __high2float(sh[1])};
++      const std::size_t b_stride = static_cast<std::size_t>(e) * lim;
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        const int cj = c_off + j;
++        if (cj >= lim) {
++          vv[j] = 0.0f;
++        } else {
++          float val = vv[j] * (kHadScale * wt * svh4[j]);
++          if (d_bias) {
++            const float b =
++                bias_f32 ? reinterpret_cast<const float*>(d_bias)[b_stride + cj]
++                         : __half2float(reinterpret_cast<const half*>(d_bias)[b_stride + cj]);
++            val += wt * b;
++          }
++          vv[j] = val;
++        }
++      }
++      uint2 packed;
++      half2* ph = reinterpret_cast<half2*>(&packed);
++      ph[0] = __floats2half2_rn(vv[0], vv[1]);
++      ph[1] = __floats2half2_rn(vv[2], vv[3]);
++      st_global_cs_u2(output_scratch + static_cast<std::size_t>(it.slot0 + abs_r) * H + c_off,
++                       packed);
++    }
++  }
++#endif  // __CUDA_ARCH__ >= 800
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++__global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std::int64_t* slot_base,
++                                           const int* order, int experts, int count_max,
++                                           PromptItem* __restrict__ items,
++                                           PromptWave* __restrict__ waves,
++                                           int* __restrict__ out_counts);
++
++__global__ void __launch_bounds__(256, 4) PromptRotInItemKernel(
++    const half* X, const std::int64_t* token_sorted, const std::int64_t* tables, int experts,
++    const PromptItem* items, const PromptWave* waves, half* __restrict__ Xgu, int H);
++
++#define LLMP_PROMPT_MOE_DECL_K(K)                    \
++  PromptKernelSpec llmp_prompt_gu_k##K(int cb);      \
++  PromptKernelSpec llmp_prompt_down_k##K(int cb);
++
++#define LLMP_PROMPT_MOE_DECL_H(K)                    \
++  PromptKernelSpec llmp_prompt_gu_h##K();            \
++  PromptKernelSpec llmp_prompt_down_h##K();
++
++LLMP_PROMPT_MOE_DECL_K(1)
++LLMP_PROMPT_MOE_DECL_K(2)
++LLMP_PROMPT_MOE_DECL_K(3)
++LLMP_PROMPT_MOE_DECL_K(4)
++LLMP_PROMPT_MOE_DECL_K(5)
++LLMP_PROMPT_MOE_DECL_K(6)
++LLMP_PROMPT_MOE_DECL_K(7)
++LLMP_PROMPT_MOE_DECL_K(8)
++LLMP_PROMPT_MOE_DECL_H(1)
++LLMP_PROMPT_MOE_DECL_H(2)
++LLMP_PROMPT_MOE_DECL_H(3)
++
++#define LLMP_PROMPT_MOE_INST_K(K)                                                                \
++  PromptKernelSpec llmp_prompt_gu_k##K(int cb) {                                                 \
++    if (cb == 1)                                                                                 \
++      return {reinterpret_cast<const void*>(PromptGuKernel<K, 1, false>), GuSmemBytes<K, false>()}; \
++    if (cb == 2)                                                                                 \
++      return {reinterpret_cast<const void*>(PromptGuKernel<K, 2, false>), GuSmemBytes<K, false>()}; \
++    return {nullptr, 0};                                                                         \
++  }                                                                                              \
++  PromptKernelSpec llmp_prompt_down_k##K(int cb) {                                               \
++    if (cb == 1)                                                                                 \
++      return {reinterpret_cast<const void*>(PromptDownKernel<K, 1, false>),                      \
++              DownSmemBytes<K, false>()};                                                        \
++    if (cb == 2)                                                                                 \
++      return {reinterpret_cast<const void*>(PromptDownKernel<K, 2, false>),                      \
++              DownSmemBytes<K, false>()};                                                        \
++    return {nullptr, 0};                                                                         \
++  }
++
++#define LLMP_PROMPT_MOE_INST_H(K)                                                               \
++  PromptKernelSpec llmp_prompt_gu_h##K() {                                                      \
++    return {reinterpret_cast<const void*>(PromptGuKernel<K, 2, true>), GuSmemBytes<K, true>()}; \
++  }                                                                                             \
++  PromptKernelSpec llmp_prompt_down_h##K() {                                                    \
++    return {reinterpret_cast<const void*>(PromptDownKernel<K, 2, true>),                        \
++            DownSmemBytes<K, true>()};                                                          \
++  }
++
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_h1.cu b/llmp/llmp_exl3_prompt_moe_h1.cu
+new file mode 100644
+index 0000000..a6a14a5
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_h1.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_H(1)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_h2.cu b/llmp/llmp_exl3_prompt_moe_h2.cu
+new file mode 100644
+index 0000000..de41817
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_h2.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_H(2)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_h3.cu b/llmp/llmp_exl3_prompt_moe_h3.cu
+new file mode 100644
+index 0000000..75858bf
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_h3.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_H(3)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k1.cu b/llmp/llmp_exl3_prompt_moe_k1.cu
+new file mode 100644
+index 0000000..c1cdc03
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k1.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(1)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k2.cu b/llmp/llmp_exl3_prompt_moe_k2.cu
+new file mode 100644
+index 0000000..b2469ac
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k2.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(2)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k3.cu b/llmp/llmp_exl3_prompt_moe_k3.cu
+new file mode 100644
+index 0000000..62ff811
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k3.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(3)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k4.cu b/llmp/llmp_exl3_prompt_moe_k4.cu
+new file mode 100644
+index 0000000..cdcecb3
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k4.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(4)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k5.cu b/llmp/llmp_exl3_prompt_moe_k5.cu
+new file mode 100644
+index 0000000..be0c3fd
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k5.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(5)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k6.cu b/llmp/llmp_exl3_prompt_moe_k6.cu
+new file mode 100644
+index 0000000..73d8331
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k6.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(6)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k7.cu b/llmp/llmp_exl3_prompt_moe_k7.cu
+new file mode 100644
+index 0000000..96cd43d
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k7.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(7)
++}  // namespace llmp_exl3::prompt_moe
+diff --git a/b/llmp/llmp_exl3_prompt_moe_k8.cu b/llmp/llmp_exl3_prompt_moe_k8.cu
+new file mode 100644
+index 0000000..8a898d8
+--- /dev/null
++++ b/llmp/llmp_exl3_prompt_moe_k8.cu
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++#include "llmp_exl3_prompt_moe.cuh"
++
++namespace llmp_exl3::prompt_moe {
++LLMP_PROMPT_MOE_INST_K(8)
++}  // namespace llmp_exl3::prompt_moe
