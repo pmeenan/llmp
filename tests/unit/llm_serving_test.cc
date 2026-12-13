@@ -16,6 +16,7 @@
 #include "chat/chat.h"
 #include "execution/registry.h"
 #include "llm_fixture.h"
+#include "llm_test_access.h"
 #include "planner/policy.h"
 #include "planner/select.h"
 #include "runtime/api.h"
@@ -1054,6 +1055,218 @@ TEST(LlmServingStartupCapTest, SequentialAutotuneScratchAndMetadataNeverExceedCa
   node.UnchargeHost(kAutotuneBytes);
   (*metadata).reset();
   EXPECT_TRUE(node.TearDown({}).has_value());
+}
+
+TEST_F(LlmServingTest, ImmediateDoubledPrefillChunkOnGenerousFreeVramFirstLongPrompt) {
+  chunk_rows_ = 8192;
+  context_rows_ = 16384;
+  slot_count_ = 1;
+  rt::ModelSettings s = Settings(false);
+  s.prefill_chunk.value = 4096;
+  ASSERT_NE(s.prefill_chunk.source, rt::SettingSource::kOverride);
+
+  // Tight 4 GiB headroom keeps 2-sample baseline wait even for an 8,225-token telemetry prompt.
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, Build(false));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (std::uint64_t{4} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  ASSERT_TRUE(llm_->Prewarm());
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+  llm_->ObservePrefillTelemetry(8225, 0.40, /*full_prompt=*/true);
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+  Stop();
+
+  // Generous >= 8 GiB free VRAM immediately admits doubled 8,192 chunk on the first
+  // 8,225-token prefill (8192 + 33 = 2 chunks, not 4096 + 4096 + 33 = 3 chunks).
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed_generous =
+      node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, Build(false));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed_generous + (std::uint64_t{9} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  ASSERT_TRUE(llm_->Prewarm());
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(8225, 11);
+  rt::Llm::GenerationSession::Step step{};
+  step.all = prompt;
+  step.position = 0;
+  std::vector<float> logits;
+  const auto before_chunks = llm_->counts().prefill_chunks;
+  auto exec = rt::LlmTestAccess::ExecuteChunk(*llm_, branch, step, logits);
+  ASSERT_TRUE(exec) << Why(exec);
+  EXPECT_EQ(llm_->counts().prefill_chunks - before_chunks, 2U);
+  EXPECT_EQ(llm_->max_rows(), 8192U);
+  EXPECT_EQ(llm_->settings().prefill_chunk.value, 8192U);
+}
+
+TEST_F(LlmServingTest, BeginPromptAndPrefillImmediatelyDoubleFirstLongPromptAndRespectProbedMax) {
+  chunk_rows_ = 8192;
+  context_rows_ = 16384;
+  slot_count_ = 1;
+  rt::ModelSettings s = Settings(false);
+  s.prefill_chunk.value = 4096;
+  ASSERT_NE(s.prefill_chunk.source, rt::SettingSource::kOverride);
+
+  // 1) BeginPrompt -> NextUnit -> Advance (the HTTP serving path) doubles Chunk 0
+  //    upfront to 8192 on >= 5120 remaining tokens with >= 8 GiB free VRAM, completes
+  //    in 2 chunks, and keeps hit_launches_verified true even across telemetry updates.
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, Build(false));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (std::uint64_t{9} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  ASSERT_TRUE(llm_->Prewarm());
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+
+  {
+    auto& branch = BranchAt(0);
+    const auto prompt = Prompt(8225, 17);
+    auto begun = branch.BeginPrompt(prompt);
+    ASSERT_TRUE(begun) << (begun ? "" : begun.error());
+    auto session = std::move(*begun);
+    // Admitted before NextUnit() ever runs.
+    EXPECT_EQ(llm_->max_rows(), 8192U);
+
+    bool saw_chunk0 = false;
+    while (!session->done()) {
+      auto unit = session->NextUnit();
+      ASSERT_TRUE(unit) << (unit ? "" : unit.error());
+      if (unit->phase == rt::Llm::PromptSession::Phase::kChunk && !saw_chunk0) {
+        EXPECT_EQ(unit->rows, 8192U);
+        saw_chunk0 = true;
+      }
+      auto adv = session->Advance({});
+      ASSERT_TRUE(adv) << Why(adv);
+    }
+    EXPECT_TRUE(saw_chunk0);
+    EXPECT_EQ(session->run().chunks, 2U);
+    EXPECT_EQ(session->run().expected_chunks, 2U);
+    EXPECT_TRUE(session->run().hit_launches_verified);
+    ASSERT_TRUE(session->Finish());
+  }
+
+  // 2) If runtime telemetry already observed fast 4096 chunks and then evaluated
+  //    8192 as slower (reverting max_rows_ -> 4096 with prefill_chunk_probed_max = 8192),
+  //    a subsequent long BeginPrompt respects prefill_chunk_probed_max and stays at 4096.
+  Stop();
+  std::filesystem::remove_all(roles_.state);
+  std::filesystem::create_directories(roles_.state);
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed_revert = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, Build(false));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed_revert + (std::uint64_t{9} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  ASSERT_TRUE(llm_->Prewarm());
+  // Seed 4096 baseline at unrealistically high tok/s (2.048B tok/s) so the
+  // subsequent 8192 first-prompt probe reverts back to 4096 at prompt end.
+  llm_->ObservePrefillTelemetry(2048U, 1e-6, /*full_prompt=*/true);
+  EXPECT_EQ(llm_->max_rows(), 4096U);
+  {
+    auto& branch = BranchAt(0);
+    const auto prompt = Prompt(8225, 23);
+    auto begun = branch.BeginPrompt(prompt);
+    ASSERT_TRUE(begun) << (begun ? "" : begun.error());
+    auto session = std::move(*begun);
+    EXPECT_EQ(llm_->max_rows(), 8192U);
+    while (!session->done()) {
+      auto unit = session->NextUnit();
+      ASSERT_TRUE(unit) << (unit ? "" : unit.error());
+      auto adv = session->Advance({});
+      ASSERT_TRUE(adv) << Why(adv);
+    }
+    // End-of-prompt telemetry reverted max_rows_ back to 4096, yet the
+    // session's latched chunk_rows keeps hit_launches_verified true.
+    EXPECT_EQ(llm_->max_rows(), 4096U);
+    EXPECT_EQ(llm_->tuning_tracker().record().prefill_chunk_probed_max, 8192U);
+    EXPECT_EQ(session->run().chunks, 2U);
+    EXPECT_TRUE(session->run().hit_launches_verified);
+    ASSERT_TRUE(session->Finish());
+
+    // Next long BeginPrompt must NOT re-force 8192 (Chunk 0 stays 4096 -> 3 chunks).
+    ASSERT_TRUE(branch.Clear());
+    auto begun2 = branch.BeginPrompt(Prompt(8225, 25));
+    ASSERT_TRUE(begun2) << (begun2 ? "" : begun2.error());
+    auto session2 = std::move(*begun2);
+    EXPECT_EQ(llm_->max_rows(), 4096U);
+    auto unit2 = session2->NextUnit();
+    ASSERT_TRUE(unit2) << (unit2 ? "" : unit2.error());
+    EXPECT_EQ(unit2->phase, rt::Llm::PromptSession::Phase::kReuse);
+    ASSERT_TRUE(session2->Advance({}));
+    unit2 = session2->NextUnit();
+    ASSERT_TRUE(unit2) << (unit2 ? "" : unit2.error());
+    EXPECT_EQ(unit2->phase, rt::Llm::PromptSession::Phase::kChunk);
+    EXPECT_EQ(unit2->rows, 4096U);
+    while (!session2->done()) {
+      ASSERT_TRUE(session2->Advance({}));
+    }
+    EXPECT_EQ(session2->run().chunks, 3U);
+    EXPECT_TRUE(session2->run().hit_launches_verified);
+    ASSERT_TRUE(session2->Finish());
+  }
+  Stop();
+  std::filesystem::remove_all(roles_.state);
+  std::filesystem::create_directories(roles_.state);
+
+  // Verify Branch::Prefill path also doubles upfront from 4096 to 8192 on first 8K prompt.
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 1, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed2 = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, s, roles_, 0, Build(false));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed2 + (std::uint64_t{9} << 30U))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+  ASSERT_TRUE(llm_->Prewarm());
+  {
+    auto& branch = BranchAt(0);
+    const auto prompt = Prompt(8225, 29);
+    std::vector<float> last;
+    rt::PrefillRun run{};
+    const auto before_chunks = llm_->counts().prefill_chunks;
+    auto filled = branch.Prefill(prompt, last, {}, &run);
+    ASSERT_TRUE(filled) << Why(filled);
+    EXPECT_EQ(llm_->counts().prefill_chunks - before_chunks, 2U);
+    EXPECT_EQ(run.chunks, 2U);
+    EXPECT_EQ(run.end, 8225U);
+    EXPECT_FALSE(run.stopped);
+    EXPECT_EQ(llm_->max_rows(), 8192U);
+  }
 }
 
 }  // namespace

@@ -1362,6 +1362,10 @@ class Llm : public Served {
       return device_top_ != 0 && (std::size_t{at} + rows < tokens_.size() || !final_row_);
     }
     std::uint32_t prompt_rows() const { return static_cast<std::uint32_t>(tokens_.size()); }
+    std::uint32_t chunk_rows() const {
+      return scoring_ ? model_.ScoreChunkRowsFor(branch_)
+                      : (chunk_rows_ > 0 ? chunk_rows_ : model_.max_rows_);
+    }
     std::optional<std::uint32_t> continuation_rows() const { return continuation_rows_; }
     // Keep the schedule's chunk anchor, but first settle one compatible
     // peer's scalar reuse/checkpoint unit. A due decode is never replaced.
@@ -1450,6 +1454,7 @@ class Llm : public Served {
     // prefill, which measures the recompute cost (calibration.h).
     double chunk_seconds_ = 0;
     bool from_zero_ = false;
+    std::uint32_t chunk_rows_ = 0;
     Phase phase_ = Phase::kReuse;
     Status ran_;
     Status unit_result_;
@@ -2134,6 +2139,10 @@ class Llm : public Served {
                Conversation conversation = Conversation::kNew);
   Status ReleaseIdleState(Branch& branch);
   void Forget(Branch& branch, const PromptSession* prompt = nullptr);
+  // Immediately doubles max_rows_ when an un-overridden adaptive model sees a
+  // long remaining prompt (>= threshold) with >= 8 GiB free VRAM, provided the
+  // doubled chunk fits slot limits and has not already been probed-and-rejected.
+  std::uint32_t MaybeAdmitDoubledPrefillChunk(std::size_t remaining_tokens, bool scoring = false);
   Status Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::vector<float>& last,
                  const PrefillGoOn& go_on, PrefillRun* run);
   Status ScorePrompt(Branch& branch, std::span<const std::int32_t> tokens, std::vector<float>& last,

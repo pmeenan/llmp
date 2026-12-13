@@ -586,9 +586,10 @@ Status Llm::Prewarm() {
       // verify buckets (w=2,3 -> rows=3,4) are prewarmed before secondary C=1/C=2
       // buckets exhaust graph headroom.
       const auto buckets = speculative_->verify_width().buckets();
+      const auto compact_cap = speculative_->verify_width().compact_wave_cap();
       const auto add_bucket = [&](std::uint32_t w, std::uint32_t b) {
         if (std::ranges::find(buckets, b) == buckets.end()) return;
-        if (w >= 4U && b > speculative_->verify_width().compact_wave_cap()) return;
+        if (w >= 4U && b > compact_cap) return;
         const std::uint32_t rows = 1U + b;
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
@@ -596,15 +597,29 @@ Status Llm::Prewarm() {
       };
       // Tier 1: primary operating widths across C=1,2,4 (including b=0 plain
       // 1-row verify so the one-time plain calibration probe runs steady-state).
+      const std::uint32_t max_b = hi > 0U ? hi - 1U : 0U;
       for (const std::uint32_t w : kWidths) {
         add_bucket(w, 0U);
         if (w == 1U) {
-          add_bucket(w, hi > 0U ? hi - 1U : 0U);  // cold-start / high-acceptance code (w=max)
-          add_bucket(w, 3U);                      // prose/moderate sweet spot
+          add_bucket(w, max_b);  // cold-start / high-acceptance code (w=max)
+          if (compact_cap > 3U && compact_cap < max_b) {
+            add_bucket(w, compact_cap);
+          }
+          add_bucket(w, 3U);  // prose/moderate sweet spot
           add_bucket(w, 2U);
         } else {
-          add_bucket(w, 2U);                      // C>=2 initial / prose sweet spot
-          add_bucket(w, 3U);                      // C>=2 high-acceptance compact cap
+          // Include compact_wave_cap() (e.g. 7 on parallel block drafters) in
+          // Tier 1 for C>=2 so C=4 cold-start shapes prewarm alongside b=2,3
+          // before sampled plans consume graph headroom.
+          add_bucket(w, 2U);  // C>=2 initial / prose sweet spot
+          add_bucket(w, 3U);  // C>=2 high-acceptance autoregressive cap
+          if (compact_cap > 3U) {
+            const std::uint32_t w_cap = std::min(max_b, compact_cap);
+            add_bucket(w, w_cap);
+            for (std::uint32_t b = w_cap; b-- > 4U;) {
+              add_bucket(w, b);
+            }
+          }
         }
       }
       // Tier 2: remaining buckets (w=5, w=1, etc.).
@@ -837,8 +852,13 @@ Status Llm::Prewarm() {
                          invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
           };
           // Tier 1: primary 8K greedy verify buckets first.
+          const auto compact_cap = speculative_->verify_width().compact_wave_cap();
+          const std::uint32_t max_b = hi > 0U ? hi - 1U : 0U;
           add_long_bucket(0U);
-          add_long_bucket(hi > 0U ? hi - 1U : 0U);
+          add_long_bucket(max_b);
+          if (compact_cap > 3U && compact_cap < max_b) {
+            add_long_bucket(compact_cap);
+          }
           add_long_bucket(3U);
           add_long_bucket(2U);
           // Tier 2: remaining buckets (e.g., w=5, w=1).
@@ -873,11 +893,11 @@ Status Llm::Prewarm() {
       }
     }
   }
-  if (device_sampling_) {
-    add_verify_uniform(/*sampled=*/true);
-  }
+  // Prewarm all greedy mixed verify shapes before any sampled verify shape
+  // so temperature=0 decode/verify never misses capture under headroom limits.
   add_verify_mixed(/*sampled=*/false);
   if (device_sampling_) {
+    add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);
   }
   // Secondary lowering-only plans (doubled adaptive prefill chunk and headless
@@ -3106,14 +3126,15 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     if (prepared.size() == 1 && unit.session && !scoring && !unit.generation) {
       const auto prompt_rows = unit.session->prompt_rows();
       const auto current_end = unit.past + unit.rows;
+      const auto session_chunk = unit.session->chunk_rows();
       if (next.rows == 0 && current_end < prompt_rows) {
-        next.rows = unit.session->PlanRows(current_end, prompt_rows, max_rows_);
+        next.rows = unit.session->PlanRows(current_end, prompt_rows, session_chunk);
         next.want_head = current_end + next.rows == prompt_rows;
         unit.session->MediaShape(current_end, next.rows, next.embeds, next.spans);
       }
       const auto after = current_end + next.rows;
       if (next.rows != 0 && next.after_rows == 0 && after < prompt_rows) {
-        next.after_rows = unit.session->PlanRows(after, prompt_rows, max_rows_);
+        next.after_rows = unit.session->PlanRows(after, prompt_rows, session_chunk);
         next.after_want_head = after + next.after_rows == prompt_rows;
         unit.session->MediaShape(after, next.after_rows, next.after_embeds, next.after_spans);
       }
@@ -4138,6 +4159,52 @@ Status Llm::PreparePrefillStateFor(Branch& branch, std::uint32_t past, std::uint
   return runner_->slots().ReserveStateThrough(slot, past + rows);
 }
 
+namespace {
+
+std::uint32_t MaxAllowedPrefillChunk(std::uint32_t context, std::uint32_t max_rows,
+                                     const en::ModelRunner* runner,
+                                     std::uint32_t max_segment_rows) {
+  std::uint32_t max_allowed = context > 0 ? context : max_rows;
+  if (runner != nullptr) {
+    max_allowed = std::min(max_allowed, runner->slots().layout(0).max_rows);
+  }
+  if (max_segment_rows != 0) {
+    max_allowed = std::min(max_allowed, max_segment_rows);
+  }
+  return max_allowed;
+}
+
+std::uint64_t LongPromptDoubleThreshold(std::uint32_t active_chunk) {
+  return std::max<std::uint64_t>(std::uint64_t{active_chunk} + (active_chunk / 4U), 5120U);
+}
+
+constexpr std::uint64_t kImmediateDoubleHeadroomBytes = std::uint64_t{8} << 30U;
+
+}  // namespace
+
+std::uint32_t Llm::MaybeAdmitDoubledPrefillChunk(std::size_t remaining_tokens, bool scoring) {
+  if (scoring || settings_.prefill_chunk.source == SettingSource::kOverride || max_rows_ == 0) {
+    return max_rows_;
+  }
+  const std::uint32_t max_allowed =
+      MaxAllowedPrefillChunk(context_, max_rows_, runner_.get(), caps_.max_segment_rows);
+  if (max_allowed / 2U < max_rows_) {
+    return max_rows_;
+  }
+  const std::uint32_t doubled = max_rows_ * 2U;
+  if (doubled > tuning_tracker_.record().prefill_chunk_probed_max &&
+      remaining_tokens >= LongPromptDoubleThreshold(max_rows_)) {
+    const auto free_bytes = node_ref_.FreeBytes();
+    if (free_bytes.has_value() && *free_bytes >= kImmediateDoubleHeadroomBytes) {
+      max_rows_ = doubled;
+      prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);
+      settings_.prefill_chunk = {max_rows_, SettingSource::kCalibrated,
+                                 "live-observed adaptive prefill_chunk"};
+    }
+  }
+  return max_rows_;
+}
+
 Status Llm::RunChunkFor(Branch& branch, std::span<const std::int32_t> all, std::uint32_t past,
                         std::vector<float>& logits) {
   if (auto built = Built(); !built) return built;
@@ -4164,9 +4231,16 @@ Status Llm::RunChunkFor(Branch& branch, std::span<const std::int32_t> all, std::
     logits = std::move(unit.row);
     return {};
   }
+  // Admit a doubled prefill chunk immediately on the first long prompt that
+  // eliminates a second chunk when slot layout permits and >= 8 GiB VRAM is free.
+  const std::uint32_t previous_rows = max_rows_;
+  const std::uint32_t chunk_limit = MaybeAdmitDoubledPrefillChunk(all.size() - past);
+  const bool admitted_doubled = chunk_limit > previous_rows;
+  const auto chunk_start = Clock::now();
   // A longer chunk: prompt steps of the model's chunk, the last headed.
   for (std::uint32_t at = past; at < all.size();) {
-    const auto rows = static_cast<std::uint32_t>(std::min<std::size_t>(max_rows_, all.size() - at));
+    const auto rows =
+        static_cast<std::uint32_t>(std::min<std::size_t>(chunk_limit, all.size() - at));
     const bool last = std::size_t{at} + rows == all.size();
     PreparedPrefill unit{.session = nullptr,
                          .branch = &branch,
@@ -4180,6 +4254,21 @@ Status Llm::RunChunkFor(Branch& branch, std::span<const std::int32_t> all, std::
     if (auto ran = RunPrefill(std::span(&unit, 1)); !ran && unit.result) return ran;
     if (!unit.result) return unit.result;
     at += rows;
+  }
+  if (admitted_doubled) {
+    const double elapsed_seconds = serving_support::Seconds(Clock::now() - chunk_start);
+    const auto tokens_run = static_cast<std::uint32_t>(all.size() - past);
+    const std::uint32_t max_allowed =
+        MaxAllowedPrefillChunk(context_, max_rows_, runner_.get(), caps_.max_segment_rows);
+    if (const auto next_chunk = tuning_tracker_.ObservePrefillChunk(
+            chunk_limit, tokens_run, elapsed_seconds, max_allowed, /*free_vram_ok=*/false)) {
+      if (*next_chunk > 0 && *next_chunk <= max_allowed) {
+        max_rows_ = *next_chunk;
+        prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);
+        settings_.prefill_chunk = {max_rows_, SettingSource::kCalibrated,
+                                   "live-observed adaptive prefill_chunk"};
+      }
+    }
   }
   return {};
 }
@@ -4248,18 +4337,20 @@ void Llm::ObservePrefillTelemetry(std::uint32_t tokens, double elapsed_seconds, 
   }
   if (full_prompt && tokens >= RuntimeTuningTracker::kLongPrefillTokens &&
       settings_.prefill_chunk.source != SettingSource::kOverride) {
-    std::uint32_t max_allowed = context_ > 0 ? context_ : max_rows_;
-    if (runner_) {
-      max_allowed = std::min(max_allowed, runner_->slots().layout(0).max_rows);
-    }
-    if (caps_.max_segment_rows != 0) {
-      max_allowed = std::min(max_allowed, caps_.max_segment_rows);
-    }
+    const std::uint32_t max_allowed =
+        MaxAllowedPrefillChunk(context_, max_rows_, runner_.get(), caps_.max_segment_rows);
     constexpr std::uint64_t kSafeHeadroomBytes = std::uint64_t{2} << 30U;
     const auto free_bytes = node_ref_.FreeBytes();
-    const bool free_vram_ok = free_bytes.has_value() && *free_bytes >= kSafeHeadroomBytes;
+    const bool has_two_gib = free_bytes.has_value() && *free_bytes >= kSafeHeadroomBytes;
+    const bool has_generous_vram =
+        free_bytes.has_value() && *free_bytes >= kImmediateDoubleHeadroomBytes;
+    // Keep 2-sample calibration under tight (2-8 GiB) headroom, while allowing
+    // 1-sample immediate step-up only when >= 8 GiB free VRAM is available.
+    const bool allow_probe =
+        has_two_gib && (has_generous_vram || tuning_tracker_.record().prefill_chunk_samples >= 1 ||
+                        tokens < LongPromptDoubleThreshold(max_rows_));
     if (const auto next_chunk = tuning_tracker_.ObservePrefillChunk(
-            max_rows_, tokens, elapsed_seconds, max_allowed, free_vram_ok)) {
+            max_rows_, tokens, elapsed_seconds, max_allowed, allow_probe)) {
       if (*next_chunk > 0 && *next_chunk <= max_allowed) {
         max_rows_ = *next_chunk;
         prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);

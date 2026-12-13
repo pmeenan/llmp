@@ -311,5 +311,28 @@ TEST(RuntimeTuningStoreTest, VerifyBucketCostsRoundTrip) {
   fs::remove_all(state);
 }
 
+TEST(RuntimeTuningStoreTest, FirstLongPromptImmediateStepUpRequiresThresholdAndDoubledHeadroom) {
+  // First prompt >= 5,120 tokens with >= 2x max_allowed_chunk and free_vram_ok steps up on
+  // sample 1.
+  RuntimeTuningTracker immediate;
+  const auto first_long = immediate.ObservePrefillChunk(4096, 8225, 0.50, 8192, true);
+  ASSERT_TRUE(first_long.has_value());
+  EXPECT_EQ(*first_long, 8192U);
+  EXPECT_EQ(immediate.record().prefill_chunk, 4096U);
+  EXPECT_EQ(immediate.record().prefill_chunk_samples, 1U);
+
+  // A 4,096-token prompt fits in one active chunk and does not step up on sample 1.
+  RuntimeTuningTracker single_chunk;
+  EXPECT_FALSE(single_chunk.ObservePrefillChunk(4096, 4096, 0.25, 8192, true).has_value());
+  EXPECT_TRUE(single_chunk.ObservePrefillChunk(4096, 4096, 0.25, 8192, true).has_value());
+
+  // When max_allowed < 2 * active_chunk, wait for baseline confirmation (2 samples).
+  RuntimeTuningTracker partial_headroom;
+  EXPECT_FALSE(partial_headroom.ObservePrefillChunk(4096, 8225, 0.50, 6144, true).has_value());
+  const auto second = partial_headroom.ObservePrefillChunk(4096, 8225, 0.50, 6144, true);
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(*second, 6144U);
+}
+
 }  // namespace
 }  // namespace llmp::runtime

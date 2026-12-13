@@ -474,28 +474,36 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     return Selection{.width = 0U, .probing = false, .cold_start = false};
   }
 
-  // Cold-start guard: hold at full width through band <= 2 (< 32K) for C == 1
-  // (and C == 2 when max_depth <= 7 and cost ratio is not already high) so 8K
-  // prompts observe true acceptance instead of collapsing on the 0.50 prior;
-  // cap to <= 3 for C == 2 with deep block drafters (max_depth > 7) or high
-  // measured draft/plain overhead (c0 > 1.5 * plain_ms), wider waves (C >= 3),
-  // or >= 32K context (band >= 3).
+  // Cold-start guard: hold through band <= 2 (< 32K) for C == 1 (up to
+  // max_depth), C == 2 for autoregressive drafters with max_depth <= 7, and
+  // C <= 4 for parallel block drafters up to compact_wave_cap() (unless
+  // measured draft/plain overhead c0 > 1.5 * plain_ms indicates contention);
+  // cap to <= 3 for wider waves, autoregressive with max_depth > 7, or band >= 3.
   if (has_profile && min_profile_steps < kColdStartSteps) {
-    bool full_cold_start = (wave_width <= 2U && band <= 2U);
-    if (full_cold_start && wave_width == 2U) {
-      if (max_depth_ > 7U) {
+    // Parallel block drafters already paid the full draft cost for the block, so
+    // cold-start up to compact_wave_cap() remains profitable through C=4 unless
+    // verification baseline overhead (c0 > 1.5 * plain_ms) indicates contention.
+    const std::uint32_t cold_max_wave = autoregressive_ ? 2U : 4U;
+    bool full_cold_start = (wave_width <= cold_max_wave && band <= 2U);
+    if (full_cold_start && wave_width >= 2U) {
+      if (autoregressive_ && max_depth_ > 7U) {
         full_cold_start = false;
       } else {
         const LinearCost c1_cost = CostModel(1U, band);
         const LinearCost c2_cost = CostModel(2U, band);
+        const LinearCost cw_cost = CostModel(wave_width, band);
         if ((c1_cost.plain_ms > 0.0 && c1_cost.c0 > 1.5 * c1_cost.plain_ms) ||
-            (c2_cost.plain_ms > 0.0 && c2_cost.c0 > 1.5 * c2_cost.plain_ms)) {
+            (c2_cost.plain_ms > 0.0 && c2_cost.c0 > 1.5 * c2_cost.plain_ms) ||
+            (cw_cost.plain_ms > 0.0 && cw_cost.c0 > 1.5 * cw_cost.plain_ms)) {
           full_cold_start = false;
         }
       }
     }
-    const std::uint32_t cap = full_cold_start ? std::min(max_depth_, max_allowed_width)
-                                              : std::min({max_depth_, max_allowed_width, 3U});
+    const std::uint32_t cap =
+        full_cold_start ? (!autoregressive_ && wave_width >= 2U
+                               ? std::min({max_depth_, max_allowed_width, compact_wave_cap()})
+                               : std::min(max_depth_, max_allowed_width))
+                        : std::min({max_depth_, max_allowed_width, 3U});
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
     // 4 slot-steps (min_profile_steps * wave_width >= 4: 2 steps at C=2/3,
     // 1 step at C>=4) have observed acceptance across all slots, exit

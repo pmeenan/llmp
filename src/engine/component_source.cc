@@ -720,7 +720,10 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
       (shape.phase == planner::Phase::kDecode || shape.phase == planner::Phase::kVerify ||
        shape.phase == planner::Phase::kDraft)) {
     std::uint32_t region = 0;
-    std::uint16_t last_component = components::kFrameworkComponent;
+    std::vector<std::uint32_t> pending_owner_nodes;
+    std::uint16_t last_owner_component = components::kFrameworkComponent;
+    std::uint32_t current_owner_subspan = 0;
+    std::vector<std::uint32_t> pending_owner_subspans;
     bool in_branch_region = false;
     std::uint16_t last_branch_component = components::kFrameworkComponent;
     std::vector<std::uint32_t> pending_branch_nodes;
@@ -736,41 +739,90 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
               bnode.branch == 1
                   ? std::uint8_t{0}
                   : static_cast<std::uint8_t>(((bnode.branch - 2) % Backend().lanes.count) + 1);
-          lane_tags.emplace_back(ir::NodeId{idx},
-                                 planner::LaneTag{.lane = lane, .region = region});
+          lane_tags.emplace_back(ir::NodeId{idx}, planner::LaneTag{.lane = lane, .region = region});
         }
       }
       pending_branch_nodes.clear();
       in_branch_region = false;
     };
+    const auto flush_owner_region = [&] {
+      if (pending_owner_nodes.empty()) return;
+      std::uint8_t first_segment = ir::kJoinedSegment;
+      bool multiple_segments = false;
+      for (const std::uint32_t idx : pending_owner_nodes) {
+        const auto& onode = step->graph.nodes()[idx];
+        if (onode.nout == 0) continue;
+        const auto seg = step->graph.tensor(onode.out[0]).segment;
+        if (seg == ir::kJoinedSegment) continue;
+        if (first_segment == ir::kJoinedSegment) {
+          first_segment = seg;
+        } else if (seg != first_segment) {
+          multiple_segments = true;
+          break;
+        }
+      }
+      if (multiple_segments) {
+        const OwnerOverlapMetrics metrics =
+            EstimateOwnerRegionMetrics(step->graph, pending_owner_nodes, shape);
+        if (ShouldOverlapOwnerRegion(Backend().device, metrics)) {
+          std::uint32_t last_subspan = std::numeric_limits<std::uint32_t>::max();
+          for (std::size_t k = 0; k < pending_owner_nodes.size(); ++k) {
+            const std::uint32_t idx = pending_owner_nodes[k];
+            const std::uint32_t subspan = pending_owner_subspans[k];
+            if (subspan != last_subspan) {
+              ++region;
+              last_subspan = subspan;
+            }
+            const auto& onode = step->graph.nodes()[idx];
+            const auto segment = step->graph.tensor(onode.out[0]).segment;
+            lane_tags.emplace_back(
+                ir::NodeId{idx},
+                planner::LaneTag{
+                    .lane = static_cast<std::uint8_t>((segment % Backend().lanes.count) + 1),
+                    .region = region,
+                });
+          }
+        }
+      }
+      pending_owner_nodes.clear();
+      pending_owner_subspans.clear();
+      last_owner_component = components::kFrameworkComponent;
+      current_owner_subspan = 0;
+    };
     for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
       const auto& node = step->graph.nodes()[i];
-      if (node.component == components::kFrameworkComponent) continue;
+      if (node.component == components::kFrameworkComponent) {
+        // Keep per-owner framework ops (e.g. MaskBuild) from splitting an
+        // owner region; non-leaf kJoined framework ops act as barriers.
+        if (!ir::IsLeaf(node.key.op) && node.batch == ir::Batch::kJoined) {
+          flush_branch_region();
+          flush_owner_region();
+        }
+        continue;
+      }
       if (shape.segments.size() > 1 && node.batch == ir::Batch::kPerOwner && node.nout > 0) {
         const auto segment = step->graph.tensor(node.out[0]).segment;
         if (segment != ir::kJoinedSegment) {
           flush_branch_region();
-          if (node.component != last_component) {
-            ++region;
-            last_component = node.component;
+          if (node.component != last_owner_component) {
+            flush_owner_region();
+            last_owner_component = node.component;
+            current_owner_subspan = 0;
           }
-          lane_tags.emplace_back(
-              ir::NodeId{i},
-              planner::LaneTag{
-                  .lane = static_cast<std::uint8_t>((segment % Backend().lanes.count) + 1),
-                  .region = region,
-              });
+          pending_owner_nodes.push_back(i);
+          pending_owner_subspans.push_back(current_owner_subspan);
           continue;
         }
       }
-      const bool branch_eligible =
-          node.batch == ir::Batch::kJoined || shape.segments.size() == 1;
+      if (!ir::IsLeaf(node.key.op)) {
+        flush_owner_region();
+      }
+      const bool branch_eligible = node.batch == ir::Batch::kJoined || shape.segments.size() == 1;
       if (branch_eligible && node.branch != 0) {
         if (!in_branch_region || node.component != last_branch_component) {
           flush_branch_region();
           in_branch_region = true;
           last_branch_component = node.component;
-          last_component = components::kFrameworkComponent;
         }
         pending_branch_nodes.push_back(i);
       } else if (!ir::IsLeaf(node.key.op) && branch_eligible && node.branch == 0) {
@@ -778,6 +830,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
       }
     }
     flush_branch_region();
+    flush_owner_region();
   }
   const auto state_spans = StateSpans(shape, addresses);
   // The policy's own step rules (its mapping's data: a fast form taken
@@ -966,41 +1019,261 @@ std::uint64_t CeilDiv(std::uint64_t a, std::uint64_t b) {
   return b == 0 ? 0 : (a + b - 1) / b;
 }
 
+std::uint64_t ScaledFractionCeil(std::uint64_t total, std::uint64_t num, std::uint64_t den) {
+  if (total == 0 || num == 0) return 0;
+  if (den <= 1 || num >= den) return total;
+  return (total / den) * num + CeilDiv((total % den) * num, den);
+}
+
+ir::TensorId RootTensorId(const ir::Graph& graph, ir::TensorId id) {
+  for (int hop = 0; hop < 16 && id.valid() && id.v < graph.tensor_count(); ++hop) {
+    const auto next = graph.tensor(id).view_of;
+    if (!next.valid()) break;
+    id = next;
+  }
+  return id;
+}
+
+std::uint64_t EstimateTensorBytes(const ir::TensorDesc& t) {
+  if (const auto parts = format::PartsOf(t.format)) {
+    std::uint64_t total = 0;
+    for (const auto& part : parts->parts()) {
+      total += part.bytes;
+    }
+    return total;
+  }
+  const std::uint64_t elems = ir::Elements(t.shape());
+  if (elems == 0) return 0;
+  const auto& info = format::Info(t.format.encoding);
+  if (t.format.params.k_bits > 0 && info.block_bytes == 0) {
+    return CeilDiv(elems * t.format.params.k_bits, 8U);
+  }
+  if (info.block_bytes > 0 && info.block_elements > 0) {
+    return CeilDiv(elems, info.block_elements) * info.block_bytes;
+  }
+  if (info.element_bits > 0) {
+    return CeilDiv(elems * info.element_bits, 8U);
+  }
+  return elems * 2U;
+}
+
+bool IsMultiWeightProductKey(ir::OpKey key) {
+  return key == ir::Fused(ir::FusedKind::kPreparedProducts) ||
+         key == ir::Fused(ir::FusedKind::kBf16SiblingProducts) ||
+         key == ir::Fused(ir::FusedKind::kMxfp8SiblingProducts) ||
+         key == ir::Fused(ir::FusedKind::kMatMulGlu) ||
+         key == ir::Fused(ir::FusedKind::kPreparedI16ProductGlu);
+}
+
+bool IsRoutedMoeKey(ir::OpKey key) {
+  return key == ir::Primitive(ir::Op::kMatMulId) || key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+         key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
+         key == ir::Fused(ir::FusedKind::kMatMulIdCombine) ||
+         key == ir::Fused(ir::FusedKind::kMoeExperts) ||
+         key == ir::Fused(ir::FusedKind::kRoutedExperts);
+}
+
+std::uint8_t RoutedIdsSourceIndex(ir::OpKey key) {
+  if (key == ir::Fused(ir::FusedKind::kRoutedExperts)) return 4;
+  if (key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+      key == ir::Fused(ir::FusedKind::kMoeExperts)) {
+    return 3;
+  }
+  return 2;
+}
+
+std::uint64_t RoutedSlotsUsed(const ir::Graph& graph, const ir::Node& node) {
+  std::uint64_t slots = 8;
+  const std::uint8_t ids_src = RoutedIdsSourceIndex(node.key);
+  if (node.nsrc > ids_src && node.src[ids_src].valid()) {
+    const auto& ids = graph.tensor(node.src[ids_src]);
+    if (ids.ne(0) > 0) slots = ids.ne(0);
+  } else if (node.key == ir::Primitive(ir::Op::kMatMulId) && node.nsrc >= 2 &&
+             node.src[1].valid()) {
+    const auto& b = graph.tensor(node.src[1]);
+    if (b.ne(1) > 1) slots = b.ne(1);
+  }
+  return slots;
+}
+
+bool IsAttentionKey(ir::OpKey key) {
+  return key == ir::Primitive(ir::Op::kAttention) ||
+         key == ir::Fused(ir::FusedKind::kBiasedAttention) ||
+         key == ir::Fused(ir::FusedKind::kRelativeWindowAttention) ||
+         key == ir::Fused(ir::FusedKind::kStatelessAttention) ||
+         key == ir::Fused(ir::FusedKind::kStateBankAttention);
+}
+
+bool IsRecurrentScanKey(ir::OpKey key) {
+  return key == ir::Primitive(ir::Op::kGatedDeltaNet) ||
+         key == ir::Fused(ir::FusedKind::kGdnStep) || key == ir::Fused(ir::FusedKind::kSsmScan);
+}
+
 std::uint64_t EstimateNodeCtas(const ir::Graph& graph, const ir::Node& node, std::uint32_t rows) {
+  if (planner::LaunchesNothing(node.key)) return 0;
   const std::uint64_t r = std::max<std::uint64_t>(rows, 1U);
+  if (node.key == ir::Primitive(ir::Op::kGetRows) && node.nsrc >= 2 && node.src[0].valid() &&
+      node.src[1].valid()) {
+    const auto& table = graph.tensor(node.src[0]);
+    const auto& ids = graph.tensor(node.src[1]);
+    const std::uint64_t lookup_rows = std::max<std::uint64_t>(ir::Elements(ids.shape()), r);
+    const std::uint64_t col_tiles = std::max<std::uint64_t>(CeilDiv(table.ne(0), 64U), 1U);
+    return lookup_rows * col_tiles;
+  }
+  if (IsRecurrentScanKey(node.key) && node.nsrc >= 3 && node.src[2].valid()) {
+    const auto& v = graph.tensor(node.src[2]);
+    const std::uint64_t sv = std::max<std::uint64_t>(v.ne(0), 1U);
+    const std::uint64_t heads = std::max<std::uint64_t>(v.ne(1), 1U);
+    const std::uint64_t batch = std::max<std::uint64_t>(v.ne(3), 1U);
+    return heads * std::max<std::uint64_t>(CeilDiv(sv, 16U), 1U) * batch;
+  }
+  if (IsAttentionKey(node.key) && node.nsrc >= 1 && node.src[0].valid()) {
+    const auto& q = graph.tensor(node.src[0]);
+    if (node.key == ir::Fused(ir::FusedKind::kStatelessAttention)) {
+      const std::uint64_t dk = q.ne(0);
+      const std::uint64_t hq = std::max<std::uint64_t>(q.ne(1), 1U);
+      const std::uint64_t nq = std::max<std::uint64_t>(q.ne(2), r);
+      const std::uint64_t hk =
+          (node.nsrc >= 2 && node.src[1].valid() && graph.tensor(node.src[1]).ne(1) > 0)
+              ? graph.tensor(node.src[1]).ne(1)
+              : hq;
+      const std::uint64_t nk =
+          (node.nsrc >= 2 && node.src[1].valid()) ? graph.tensor(node.src[1]).ne(2) : 0U;
+      const std::uint64_t dv =
+          (node.nsrc >= 3 && node.src[2].valid() && graph.tensor(node.src[2]).ne(0) > 0)
+              ? graph.tensor(node.src[2]).ne(0)
+              : dk;
+      const std::uint64_t q_tiles = std::max<std::uint64_t>(CeilDiv(nq, 16U), 1U);
+      const std::uint64_t split_k =
+          nk > 512U ? std::min<std::uint64_t>(CeilDiv(nk, 512U), 16U) : 1U;
+      if (dk >= 256U || dv >= 256U) {
+        const std::uint64_t dv_tiles = std::max<std::uint64_t>(CeilDiv(dv, 256U), 1U);
+        return hq * dv_tiles * q_tiles * split_k;
+      }
+      const std::uint64_t head_groups = hk < hq ? std::max<std::uint64_t>(hk, CeilDiv(hq, 4U)) : hq;
+      return head_groups * q_tiles * split_k;
+    }
+    const bool state_bank = (node.key == ir::Fused(ir::FusedKind::kStateBankAttention));
+    const std::uint64_t dk = q.ne(0);
+    const std::uint64_t nq = std::max<std::uint64_t>(q.ne(1), r);
+    const std::uint64_t hq = std::max<std::uint64_t>(q.ne(2), 1U);
+    const std::uint64_t batch = std::max<std::uint64_t>(q.ne(3), 1U);
+    std::uint64_t hk = state_bank ? 1U : hq;
+    std::uint64_t nk = 0;
+    std::uint64_t dv = dk;
+    if (state_bank) {
+      if (node.nsrc >= 2 && node.src[1].valid()) nk += graph.tensor(node.src[1]).ne(2);
+      if (node.nsrc >= 3 && node.src[2].valid()) nk += graph.tensor(node.src[2]).ne(2);
+    } else {
+      if (node.nsrc >= 2 && node.src[1].valid()) {
+        const auto& k = graph.tensor(node.src[1]);
+        nk = k.ne(1);
+        if (k.ne(2) > 0) hk = k.ne(2);
+      }
+      if (node.nsrc >= 3 && node.src[2].valid() && graph.tensor(node.src[2]).ne(0) > 0) {
+        dv = graph.tensor(node.src[2]).ne(0);
+      }
+    }
+    const std::uint64_t q_tiles = std::max<std::uint64_t>(CeilDiv(nq, 16U), 1U);
+    const std::uint64_t split_k = nk > 512U ? std::min<std::uint64_t>(CeilDiv(nk, 512U), 16U) : 1U;
+    if (dk >= 256U || dv >= 256U) {
+      const std::uint64_t dv_tiles = std::max<std::uint64_t>(CeilDiv(dv, 256U), 1U);
+      return hq * dv_tiles * q_tiles * split_k * batch;
+    }
+    const std::uint64_t head_groups = hk < hq ? std::max<std::uint64_t>(hk, CeilDiv(hq, 4U)) : hq;
+    return head_groups * q_tiles * split_k * batch;
+  }
   const auto shape = planner::SelectionView::Shape(graph, node, node.key);
   if (shape.n > 0 && shape.k > 0) {
     // Product/projection op: ~64 output columns per CTA, 16-row tiles.
-    std::uint64_t eff_rows = r;
-    const bool routed = node.key == ir::Primitive(ir::Op::kMatMulId) ||
-                        node.key == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
-                        node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
-                        node.key == ir::Fused(ir::FusedKind::kMatMulIdCombine) ||
-                        node.key == ir::Fused(ir::FusedKind::kMoeExperts) ||
-                        node.key == ir::Fused(ir::FusedKind::kRoutedExperts);
-    if (routed) {
-      std::uint64_t slots = 8;
-      const std::uint8_t ids_src =
-          (node.key == ir::Primitive(ir::Op::kMatMulId) ||
-           node.key == ir::Fused(ir::FusedKind::kMatMulIdAdd) ||
-           node.key == ir::Fused(ir::FusedKind::kMatMulIdCombine))
-              ? std::uint8_t{2}
-              : std::uint8_t{3};
-      if (node.nsrc > ids_src && node.src[ids_src].valid()) {
-        const auto& ids = graph.tensor(node.src[ids_src]);
-        if (ids.ne(0) > 0) slots = ids.ne(0);
-      } else if (node.key == ir::Primitive(ir::Op::kMatMulId) && node.nsrc >= 2 &&
-                 node.src[1].valid()) {
-        const auto& b = graph.tensor(node.src[1]);
-        if (b.ne(1) > 1) slots = b.ne(1);
+    std::uint64_t out_cols = shape.n;
+    if (IsMultiWeightProductKey(node.key) && node.nsrc >= 2) {
+      std::uint64_t sum_cols = 0;
+      for (std::uint8_t s = 0; s + 1 < node.nsrc; ++s) {
+        if (!node.src[s].valid()) continue;
+        const auto& w = graph.tensor(node.src[s]);
+        if (w.ne(0) == shape.k && w.ne(1) > 0) sum_cols += w.ne(1);
       }
-      eff_rows = r * slots;
+      if (sum_cols > 0) out_cols = sum_cols;
     }
-    const std::uint64_t col_tiles = std::max<std::uint64_t>(CeilDiv(shape.n, 64U), 1U);
+    std::uint64_t eff_rows = r;
+    if (IsRoutedMoeKey(node.key)) {
+      eff_rows = r * RoutedSlotsUsed(graph, node);
+    }
+    const std::uint64_t col_tiles = std::max<std::uint64_t>(CeilDiv(out_cols, 64U), 1U);
     const std::uint64_t row_tiles = std::max<std::uint64_t>(CeilDiv(eff_rows, 16U), 1U);
     return col_tiles * row_tiles;
   }
   return r;
+}
+
+struct SeenWeightRoot {
+  ir::TensorId root;
+  std::uint64_t root_bytes = 0;
+  std::uint64_t accounted = 0;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> slices;
+};
+
+std::uint64_t EstimateNodeWeightBytes(const ir::Graph& graph, const ir::Node& node,
+                                      std::uint32_t rows,
+                                      std::vector<SeenWeightRoot>* seen_roots = nullptr) {
+  const std::uint64_t r = std::max<std::uint64_t>(rows, 1U);
+  const bool routed = IsRoutedMoeKey(node.key);
+  const std::uint64_t used = routed ? RoutedSlotsUsed(graph, node) : 0U;
+  std::uint64_t max_experts = 1U;
+  if (routed) {
+    for (std::uint8_t s = 0; s < node.nsrc; ++s) {
+      if (!node.src[s].valid()) continue;
+      const auto& t = graph.tensor(node.src[s]);
+      if (t.role != ir::Role::kWeight) continue;
+      max_experts = std::max<std::uint64_t>(max_experts, t.ne(2));
+    }
+  }
+  std::uint64_t bytes = 0;
+  for (std::uint8_t s = 0; s < node.nsrc; ++s) {
+    if (!node.src[s].valid()) continue;
+    const ir::TensorId src_id = node.src[s];
+    const auto& t = graph.tensor(src_id);
+    if (t.role != ir::Role::kWeight) continue;
+    const std::uint64_t total = EstimateTensorBytes(t);
+    std::uint64_t contrib = 0;
+    if (routed) {
+      const std::uint64_t experts =
+          t.ne(2) > 1 ? t.ne(2) : (max_experts > 1 && t.ne(1) == max_experts ? max_experts : 1U);
+      const std::uint64_t active = std::min<std::uint64_t>(used * r, experts);
+      contrib = ScaledFractionCeil(total, active, experts);
+    } else if (node.key == ir::Primitive(ir::Op::kGetRows) && s == 0 && node.nsrc >= 2 &&
+               node.src[1].valid()) {
+      const std::uint64_t vocab = std::max<std::uint64_t>(t.ne(1) * t.ne(2) * t.ne(3), 1U);
+      const std::uint64_t lookup_rows =
+          std::min<std::uint64_t>(ir::Elements(graph.tensor(node.src[1]).shape()), vocab);
+      contrib = ScaledFractionCeil(total, lookup_rows, vocab);
+    } else {
+      contrib = total;
+    }
+    if (seen_roots != nullptr) {
+      const ir::TensorId root =
+          src_id.v < graph.tensor_count() ? graph.root(src_id) : RootTensorId(graph, src_id);
+      auto it = std::ranges::find_if(*seen_roots,
+                                     [root](const SeenWeightRoot& e) { return e.root == root; });
+      if (it == seen_roots->end()) {
+        const std::uint64_t rb =
+            root.v < graph.tensor_count() ? EstimateTensorBytes(graph.tensor(root)) : total;
+        seen_roots->push_back(SeenWeightRoot{
+            .root = root, .root_bytes = std::max(rb, total), .accounted = 0U, .slices = {}});
+        it = std::prev(seen_roots->end());
+      }
+      const std::pair<std::uint64_t, std::uint64_t> slice{t.is_view() ? t.view_offset : 0U, total};
+      if (std::ranges::find(it->slices, slice) != it->slices.end()) continue;
+      it->slices.push_back(slice);
+      const std::uint64_t remaining =
+          it->root_bytes > it->accounted ? (it->root_bytes - it->accounted) : 0U;
+      contrib = std::min(contrib, remaining);
+      it->accounted += contrib;
+    }
+    bytes += contrib;
+  }
+  return bytes;
 }
 
 std::uint64_t EstimateNodeActivationBytes(const ir::Graph& graph, const ir::Node& node) {
@@ -1009,18 +1282,11 @@ std::uint64_t EstimateNodeActivationBytes(const ir::Graph& graph, const ir::Node
     if (!node.src[s].valid()) continue;
     const auto& t = graph.tensor(node.src[s]);
     if (t.role == ir::Role::kWeight) continue;
-    const std::uint64_t elems = ir::Elements(t.shape());
-    const std::uint64_t elem_bytes =
-        t.format.encoding == format::Encoding::kF32 ? 4U : 2U;
-    bytes += elems * elem_bytes;
+    bytes += EstimateTensorBytes(t);
   }
   for (std::uint8_t o = 0; o < node.nout; ++o) {
     if (!node.out[o].valid()) continue;
-    const auto& t = graph.tensor(node.out[o]);
-    const std::uint64_t elems = ir::Elements(t.shape());
-    const std::uint64_t elem_bytes =
-        t.format.encoding == format::Encoding::kF32 ? 4U : 2U;
-    bytes += elems * elem_bytes;
+    bytes += EstimateTensorBytes(graph.tensor(node.out[o]));
   }
   return bytes;
 }
@@ -1032,9 +1298,7 @@ bool ShouldOverlapBranchRegion(const planner::DeviceFacts& device,
   const std::uint64_t sm_count = device.multiprocessors > 0 ? device.multiprocessors : 48U;
   // Realistic co-resident compute CTAs per SM is capped at 2 for heavy branch kernels.
   const std::uint64_t blocks_per_sm =
-      device.max_blocks_per_sm > 0
-          ? std::min<std::uint64_t>(device.max_blocks_per_sm, 2U)
-          : 2U;
+      device.max_blocks_per_sm > 0 ? std::min<std::uint64_t>(device.max_blocks_per_sm, 2U) : 2U;
   const std::uint64_t wave_blocks = sm_count * blocks_per_sm;
   const std::uint64_t min_cta = std::min(metrics.cta_a, metrics.cta_b);
   const std::uint64_t max_cta = std::max(metrics.cta_a, metrics.cta_b);
@@ -1058,25 +1322,126 @@ BranchOverlapMetrics EstimateBranchRegionMetrics(const ir::Graph& graph,
                                                  std::span<const std::uint32_t> node_indices,
                                                  std::uint32_t rows) {
   BranchOverlapMetrics m{};
-  std::uint64_t ws_a = 0;
-  std::uint64_t ws_b = 0;
+  std::uint64_t act_a = 0;
+  std::uint64_t act_b = 0;
+  std::uint64_t wt_a = 0;
+  std::uint64_t wt_b = 0;
+  std::vector<SeenWeightRoot> seen_weights_a;
+  std::vector<SeenWeightRoot> seen_weights_b;
   for (const std::uint32_t idx : node_indices) {
     if (idx >= graph.nodes().size()) continue;
     const auto& node = graph.nodes()[idx];
     if (ir::IsLeaf(node.key.op) || node.branch == 0) continue;
     const std::uint64_t ctas = EstimateNodeCtas(graph, node, rows);
-    const std::uint64_t ws = EstimateNodeActivationBytes(graph, node);
+    const std::uint64_t act = EstimateNodeActivationBytes(graph, node);
     if (node.branch == 1) {
       m.cta_a = std::max(m.cta_a, ctas);
-      ws_a = std::max(ws_a, ws);
+      act_a = std::max(act_a, act);
+      wt_a += EstimateNodeWeightBytes(graph, node, rows, &seen_weights_a);
     } else {
       m.cta_b = std::max(m.cta_b, ctas);
-      ws_b = std::max(ws_b, ws);
+      act_b = std::max(act_b, act);
+      wt_b += EstimateNodeWeightBytes(graph, node, rows, &seen_weights_b);
     }
   }
   if (m.cta_a == 0) m.cta_a = std::max<std::uint64_t>(rows, 1U);
   if (m.cta_b == 0) m.cta_b = std::max<std::uint64_t>(rows, 1U);
-  m.working_set_bytes = ws_a + ws_b;
+  m.working_set_bytes = act_a + wt_a + act_b + wt_b;
+  return m;
+}
+
+bool ShouldOverlapOwnerRegion(const planner::DeviceFacts& device,
+                              const OwnerOverlapMetrics& metrics) {
+  if (metrics.segments <= 1) return false;
+  const std::uint64_t sm_count = device.multiprocessors;
+  if (sm_count == 0) return false;
+  const std::uint64_t blocks_per_sm = device.max_blocks_per_sm > 0 ? device.max_blocks_per_sm : 8U;
+  const std::uint64_t wave_blocks = sm_count * blocks_per_sm;
+  if (metrics.per_owner_cta >= sm_count) return false;
+  if (metrics.total_cta > wave_blocks) return false;
+  if (device.l2_cache_bytes > 0 && metrics.working_set_bytes > device.l2_cache_bytes) {
+    return false;
+  }
+  return true;
+}
+
+OwnerOverlapMetrics EstimateOwnerRegionMetrics(const ir::Graph& graph,
+                                               std::span<const std::uint32_t> node_indices,
+                                               const planner::StepShape& shape) {
+  OwnerOverlapMetrics m{};
+  m.segments = static_cast<std::uint32_t>(shape.segments.size());
+  if (m.segments == 0) return m;
+
+  struct SegmentStats {
+    bool active = false;
+    std::uint64_t max_cta = 0;
+    std::uint64_t max_act = 0;
+    std::uint64_t state_bytes = 0;
+    std::vector<ir::TensorId> seen_state_roots;
+  };
+  std::vector<SegmentStats> seg_stats(m.segments);
+  std::vector<SeenWeightRoot> seen_weight_roots;
+  std::uint64_t shared_weight_bytes = 0;
+
+  for (const std::uint32_t idx : node_indices) {
+    if (idx >= graph.nodes().size()) continue;
+    const auto& node = graph.nodes()[idx];
+    if (ir::IsLeaf(node.key.op) || node.nout == 0) continue;
+    const auto seg = graph.tensor(node.out[0]).segment;
+    if (seg == ir::kJoinedSegment || seg >= m.segments) continue;
+
+    const std::uint32_t seg_rows = shape.segments[seg].rows;
+    auto& st = seg_stats[seg];
+    st.active = true;
+    st.max_cta = std::max(st.max_cta, EstimateNodeCtas(graph, node, seg_rows));
+    shared_weight_bytes += EstimateNodeWeightBytes(graph, node, seg_rows, &seen_weight_roots);
+
+    std::uint64_t node_act = 0;
+    const auto accumulate_non_weight = [&](ir::TensorId tid) {
+      if (!tid.valid()) return;
+      const auto& t = graph.tensor(tid);
+      if (t.role == ir::Role::kWeight) return;
+      const std::uint64_t t_bytes = EstimateTensorBytes(t);
+      if (t.role == ir::Role::kState) {
+        const ir::TensorId root = RootTensorId(graph, tid);
+        if (std::ranges::find(st.seen_state_roots, root) == st.seen_state_roots.end()) {
+          st.seen_state_roots.push_back(root);
+          st.state_bytes += t_bytes;
+        }
+      } else {
+        node_act += t_bytes;
+      }
+    };
+    const bool cache_store = (node.key == ir::Primitive(ir::Op::kCacheStore));
+    const bool rope_store = (node.key == ir::Fused(ir::FusedKind::kRopeStore));
+    for (std::uint8_t s = 0; s < node.nsrc; ++s) {
+      // Cache/rope stores write selected rows without scanning the full cache allocation.
+      if ((cache_store && s == 0) || (rope_store && s == 2)) continue;
+      accumulate_non_weight(node.src[s]);
+    }
+    for (std::uint8_t o = 0; o < node.nout; ++o) {
+      if ((cache_store || rope_store) && o == 0) continue;
+      accumulate_non_weight(node.out[o]);
+    }
+    st.max_act = std::max(st.max_act, node_act);
+  }
+
+  std::uint32_t active_segments = 0;
+  std::uint64_t sum_cta = 0;
+  std::uint64_t sum_seg_ws = 0;
+  for (const auto& st : seg_stats) {
+    if (!st.active) continue;
+    ++active_segments;
+    m.per_owner_cta = std::max(m.per_owner_cta, st.max_cta);
+    sum_cta += st.max_cta;
+    sum_seg_ws += st.max_act + st.state_bytes;
+  }
+  if (active_segments == 0) return m;
+  m.total_cta = active_segments >= m.segments ? sum_cta : m.per_owner_cta * m.segments;
+  const std::uint64_t extrapolated_seg_ws =
+      active_segments >= m.segments ? sum_seg_ws
+                                    : ScaledFractionCeil(sum_seg_ws, m.segments, active_segments);
+  m.working_set_bytes = shared_weight_bytes + extrapolated_seg_ws;
   return m;
 }
 

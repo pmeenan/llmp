@@ -15,6 +15,7 @@
 
 #include "engine/component_source.h"
 #include "expected_error.h"
+#include "ir/builder.h"
 #include "ir/infer.h"
 
 namespace {
@@ -1116,6 +1117,387 @@ TEST(ExecutionMetadataAllowanceTest, RetainedConsumerRefundNeverBorrowsADeadCata
   owner->Release(1);
   EXPECT_EQ(owner->used(), 0U);
   owner.reset();
+}
+
+namespace {
+
+llmp::planner::DeviceFacts Gb10Facts() {
+  llmp::planner::DeviceFacts facts;
+  facts.multiprocessors = 48;
+  facts.max_blocks_per_sm = 32;
+  facts.l2_cache_bytes = 24ULL << 20;
+  return facts;
+}
+
+llmp::format::Shape Shape2(std::uint64_t n0, std::uint64_t n1) {
+  return {.ne = {n0, n1, 1, 1}, .rank = 2};
+}
+
+llmp::format::Shape Shape3(std::uint64_t n0, std::uint64_t n1, std::uint64_t n2) {
+  return {.ne = {n0, n1, n2, 1}, .rank = 3};
+}
+
+llmp::format::Shape Shape4(std::uint64_t n0, std::uint64_t n1, std::uint64_t n2, std::uint64_t n3) {
+  return {.ne = {n0, n1, n2, n3}, .rank = 4};
+}
+
+std::vector<std::uint32_t> NonLeafNodeIndices(const llmp::ir::Graph& graph) {
+  std::vector<std::uint32_t> indices;
+  for (std::uint32_t i = 0; i < graph.nodes().size(); ++i) {
+    if (!llmp::ir::IsLeaf(graph.nodes()[i].key.op)) {
+      indices.push_back(i);
+    }
+  }
+  return indices;
+}
+
+}  // namespace
+
+TEST(BranchOverlapMetricsTest,
+     WeightHeavyAndRoutedMoeBranchesSuppressOverlapWhileTinyBranchesOverlap) {
+  namespace ir = llmp::ir;
+  namespace fm = llmp::format;
+  const auto gb10 = Gb10Facts();
+
+  // Dense 30 MiB weight MatMul in branch 1 paired with tiny RMSNorm in branch 2:
+  // working set must include streamed weight bytes so L2 overflow suppresses overlap.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(ir::Dense(fm::Encoding::kF16, Shape2(4096, 1)), "x");
+    ir::WeightRef wr{};
+    wr.role = 0;
+    const auto w = b.Weight(ir::Dense(fm::Encoding::kF16, Shape2(4096, 3840)), wr, "big_w");
+    b.SetBranch(1);
+    const auto mm = b.MatMul(w, x);
+    b.SetBranch(2);
+    const auto norm = b.RmsNorm(x, 1e-6f);
+    (void)mm;
+    (void)norm;
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto metrics =
+        en::EstimateBranchRegionMetrics(*graph, NonLeafNodeIndices(*graph), /*rows=*/1);
+    EXPECT_GE(metrics.working_set_bytes, 30ULL << 20);
+    EXPECT_FALSE(en::ShouldOverlapBranchRegion(gb10, metrics));
+  }
+
+  // Routed MoE MatMulId counts min(used * rows, experts) active experts rather than
+  // zero or the entire unrouted table.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(ir::Dense(fm::Encoding::kF16, Shape3(2048, 8, 1)), "x");
+    const auto ids = b.Input(ir::Dense(fm::Encoding::kI32, Shape2(8, 1)), "ids");
+    // [2048, 2048, 256] F16 = 2 GiB total; at 8 active experts / 256 = 64 MiB active.
+    ir::WeightRef wr{};
+    wr.role = 0;
+    const auto w = b.Weight(ir::Dense(fm::Encoding::kF16, Shape3(2048, 2048, 256)), wr, "moe_w");
+    b.SetBranch(1);
+    const auto moe = b.MatMulId(w, x, ids);
+    b.SetBranch(2);
+    const auto norm =
+        b.RmsNorm(b.Input(ir::Dense(fm::Encoding::kF16, Shape2(2048, 1)), "y"), 1e-6f);
+    (void)moe;
+    (void)norm;
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto metrics =
+        en::EstimateBranchRegionMetrics(*graph, NonLeafNodeIndices(*graph), /*rows=*/1);
+    EXPECT_GE(metrics.working_set_bytes, 64ULL << 20);
+    EXPECT_LT(metrics.working_set_bytes, 128ULL << 20);
+    EXPECT_FALSE(en::ShouldOverlapBranchRegion(gb10, metrics));
+  }
+
+  // Truly L2-resident tiny routed MoE + small dense projection still overlaps.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(ir::Dense(fm::Encoding::kF16, Shape3(256, 4, 1)), "x");
+    const auto ids = b.Input(ir::Dense(fm::Encoding::kI32, Shape2(4, 1)), "ids");
+    // [256, 256, 64] F16 = 8 MiB total; 4 active / 64 = 512 KiB active.
+    ir::WeightRef wr_moe{};
+    wr_moe.role = 0;
+    const auto w_moe =
+        b.Weight(ir::Dense(fm::Encoding::kF16, Shape3(256, 256, 64)), wr_moe, "small_moe");
+    const auto x2 = b.Input(ir::Dense(fm::Encoding::kF16, Shape2(256, 1)), "x2");
+    ir::WeightRef wr_dense{};
+    wr_dense.role = 1;
+    const auto w_dense =
+        b.Weight(ir::Dense(fm::Encoding::kF16, Shape2(256, 256)), wr_dense, "small_dense");
+    b.SetBranch(1);
+    (void)b.MatMulId(w_moe, x, ids);
+    b.SetBranch(2);
+    (void)b.MatMul(w_dense, x2);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto metrics =
+        en::EstimateBranchRegionMetrics(*graph, NonLeafNodeIndices(*graph), /*rows=*/1);
+    EXPECT_LT(metrics.working_set_bytes, 2ULL << 20);
+    EXPECT_TRUE(en::ShouldOverlapBranchRegion(gb10, metrics));
+  }
+}
+
+TEST(OwnerOverlapMetricsTest, SuppressesSmSaturatingOrL2ExceedingAndPreservesTinyMultiOwner) {
+  namespace ir = llmp::ir;
+  namespace fm = llmp::format;
+  const auto gb10 = Gb10Facts();
+
+  const auto make_segments = [](std::uint32_t count, std::uint32_t read_cells) {
+    pl::StepShape shape{};
+    shape.phase = pl::Phase::kDecode;
+    for (std::uint32_t s = 0; s < count; ++s) {
+      decltype(shape.segments)::value_type seg{};
+      seg.slot = static_cast<std::uint8_t>(s);
+      seg.rows = 1;
+      seg.read_cells = read_cells;
+      shape.segments.push_back(seg);
+    }
+    return shape;
+  };
+
+  // 64-head KDA (512 CTAs/owner): saturates 48 SMs on a single segment -> lane 0 PDL.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      b.SetOwner(seg);
+      const auto q = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(128, 64, 1, 1)), "q");
+      const auto k = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(128, 64, 1, 1)), "k");
+      const auto v = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(128, 64, 1, 1)), "v");
+      const auto g = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(1, 64, 1, 1)), "g");
+      const auto beta = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(1, 64, 1, 1)), "beta");
+      ir::StateRef sr{};
+      sr.stage = 0;
+      sr.segment = seg;
+      const auto state = b.State(ir::Dense(fm::Encoding::kF32, Shape4(128, 128, 64, 1)), sr, "s");
+      (void)b.GatedDeltaNet(q, k, v, g, beta, state);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto shape = make_segments(4, 1);
+    const auto metrics = en::EstimateOwnerRegionMetrics(*graph, NonLeafNodeIndices(*graph), shape);
+    EXPECT_EQ(metrics.per_owner_cta, 512U);
+    EXPECT_EQ(metrics.total_cta, 2048U);
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(gb10, metrics));
+  }
+
+  // 64-head absorbed MLA (128+ CTAs/owner): saturates 48 SMs -> lane 0 PDL.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    ir::AttnParams attn{};
+    attn.scale = 1.0f;
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      b.SetOwner(seg);
+      const auto q = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(576, 1, 64, 1)), "q");
+      ir::StateRef sk{};
+      sk.layer = 0;
+      sk.segment = seg;
+      ir::StateRef sv{};
+      sv.layer = 1;
+      sv.segment = seg;
+      const auto k = b.State(ir::Dense(fm::Encoding::kF16, Shape4(576, 2048, 1, 1)), sk, "k");
+      const auto v = b.State(ir::Dense(fm::Encoding::kF16, Shape4(512, 2048, 1, 1)), sv, "v");
+      (void)b.Attention(q, k, v, {}, {}, attn);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto shape = make_segments(4, 2048);
+    const auto metrics = en::EstimateOwnerRegionMetrics(*graph, NonLeafNodeIndices(*graph), shape);
+    EXPECT_GE(metrics.per_owner_cta, 128U);
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(gb10, metrics));
+  }
+
+  // Tiny under-filling 4-head short-context attention across 4 owners still overlaps.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    ir::AttnParams attn{};
+    attn.scale = 1.0f;
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      b.SetOwner(seg);
+      const auto q = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(64, 1, 4, 1)), "q");
+      ir::StateRef sk{};
+      sk.layer = 0;
+      sk.segment = seg;
+      ir::StateRef sv{};
+      sv.layer = 1;
+      sv.segment = seg;
+      const auto k = b.State(ir::Dense(fm::Encoding::kF16, Shape4(64, 32, 4, 1)), sk, "k");
+      const auto v = b.State(ir::Dense(fm::Encoding::kF16, Shape4(64, 32, 4, 1)), sv, "v");
+      (void)b.Attention(q, k, v, {}, {}, attn);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto shape = make_segments(4, 32);
+    const auto metrics = en::EstimateOwnerRegionMetrics(*graph, NonLeafNodeIndices(*graph), shape);
+    EXPECT_EQ(metrics.per_owner_cta, 4U);
+    EXPECT_EQ(metrics.total_cta, 16U);
+    EXPECT_LT(metrics.working_set_bytes, gb10.l2_cache_bytes);
+    EXPECT_TRUE(en::ShouldOverlapOwnerRegion(gb10, metrics));
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(
+        gb10, {.per_owner_cta = 4, .total_cta = 4, .working_set_bytes = 1024, .segments = 1}));
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(
+        pl::DeviceFacts{},
+        {.per_owner_cta = 4, .total_cta = 16, .working_set_bytes = 1024, .segments = 4}));
+  }
+
+  // Under-filling 4-head attention whose combined KV working set exceeds 24 MiB L2 suppresses.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    ir::AttnParams attn{};
+    attn.scale = 1.0f;
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      b.SetOwner(seg);
+      const auto q = b.Input(ir::Dense(fm::Encoding::kF16, Shape4(128, 1, 4, 1)), "q");
+      ir::StateRef sk{};
+      sk.layer = 0;
+      sk.segment = seg;
+      ir::StateRef sv{};
+      sv.layer = 1;
+      sv.segment = seg;
+      const auto k = b.State(ir::Dense(fm::Encoding::kF16, Shape4(128, 16384, 4, 1)), sk, "k");
+      const auto v = b.State(ir::Dense(fm::Encoding::kF16, Shape4(128, 16384, 4, 1)), sv, "v");
+      (void)b.Attention(q, k, v, {}, {}, attn);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto shape = make_segments(4, 16384);
+    const auto metrics = en::EstimateOwnerRegionMetrics(*graph, NonLeafNodeIndices(*graph), shape);
+    EXPECT_GT(metrics.working_set_bytes, gb10.l2_cache_bytes);
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(gb10, metrics));
+  }
+
+  // Disjoint stacked weight views over one root, kCacheStore large KV capacity,
+  // kStatelessAttention/kStateBankAttention/kBf16SiblingProducts/kMxfp4, and kGetRows
+  // metrics behave accurately.
+  {
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto root_wt = b.Weight(ir::Dense(fm::Encoding::kF16, Shape2(2048, 2048)),
+                                  {.stage = 0, .component = 1, .role = 0, .layer = 0}, "stacked");
+    const std::uint64_t half_bytes = 2048ULL * 1024ULL * 2ULL;
+    const auto slice0 =
+        b.View(root_wt, fm::Shape{.ne = {2048, 1024, 1, 1}, .rank = 2}, {2, 4096, 0, 0}, 0U);
+    const auto slice1 = b.View(root_wt, fm::Shape{.ne = {2048, 1024, 1, 1}, .rank = 2},
+                               {2, 4096, 0, 0}, half_bytes);
+    b.SetBranch(1);
+    const auto x1 = b.Input(ir::Dense(fm::Encoding::kF32, Shape2(2048, 1)), "x1");
+    (void)b.MatMul(slice0, x1);
+    (void)b.MatMul(slice1, x1);
+    (void)b.MatMul(slice0, x1);  // duplicate slice0 view must deduplicate
+    b.SetBranch(2);
+    const auto w2_a = b.Weight(ir::Dense(fm::Encoding::kF16, Shape2(256, 256)),
+                               {.stage = 0, .component = 1, .role = 1, .layer = 0}, "w2_a");
+    const auto x2 = b.Input(ir::Dense(fm::Encoding::kF32, Shape2(256, 1)), "x2");
+    (void)b.MatMul(w2_a, x2);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto bm = en::EstimateBranchRegionMetrics(*graph, NonLeafNodeIndices(*graph), 1);
+    const std::uint64_t root_bytes = 2 * half_bytes;
+    const std::uint64_t w2_bytes = 256ULL * 256ULL * 2ULL;
+    EXPECT_GE(bm.working_set_bytes, root_bytes + w2_bytes);
+    EXPECT_LT(bm.working_set_bytes, root_bytes + w2_bytes + 65536ULL);
+
+    // kCacheStore over a huge (64 MiB/seg) KV cache only counts the written row slice,
+    // keeping tiny per-owner decode cache stores overlap-eligible.
+    ir::Builder csb;
+    csb.SetComponent(1);
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      csb.SetOwner(seg);
+      ir::StateRef st{};
+      st.layer = 0;
+      st.segment = seg;
+      const auto cache = csb.State(ir::Dense(fm::Encoding::kF16, Shape2(512, 65536)), st, "kv");
+      const auto src = csb.Input(ir::Dense(fm::Encoding::kF16, Shape2(512, 1)), "src");
+      const auto idx = csb.Input(ir::Dense(fm::Encoding::kI32, Shape2(1, 1)), "idx");
+      (void)csb.CacheStore(cache, src, idx);
+    }
+    auto cs_graph = std::move(csb).Finish();
+    ASSERT_TRUE(cs_graph);
+    const auto cs_shape = make_segments(4, 1);
+    const auto cs_metrics =
+        en::EstimateOwnerRegionMetrics(*cs_graph, NonLeafNodeIndices(*cs_graph), cs_shape);
+    EXPECT_LT(cs_metrics.working_set_bytes, 16384U);
+    EXPECT_TRUE(en::ShouldOverlapOwnerRegion(gb10, cs_metrics));
+
+    // kStateBankAttention (64 heads, large state bank) exceeds per-owner SM threshold
+    // and suppresses per-owner overlap.
+    ir::Builder sbb;
+    sbb.SetComponent(1);
+    ir::AttnParams sb_attn{};
+    sb_attn.scale = 1.0f;
+    for (std::uint8_t seg = 0; seg < 4; ++seg) {
+      sbb.SetOwner(seg);
+      const auto q = sbb.Input(ir::Dense(fm::Encoding::kF16, Shape4(64, 1, 64, 1)), "q");
+      ir::StateRef sr{};
+      sr.layer = 0;
+      sr.segment = seg;
+      ir::StateRef sc{};
+      sc.layer = 1;
+      sc.segment = seg;
+      const auto raw = sbb.State(ir::Dense(fm::Encoding::kF16, Shape4(64, 1, 1024, 1)), sr, "raw");
+      const auto comp =
+          sbb.State(ir::Dense(fm::Encoding::kF16, Shape4(64, 1, 1024, 1)), sc, "comp");
+      const std::array<ir::TensorId, 3> sb_srcs{q, raw, comp};
+      (void)sbb.Fused(ir::FusedKind::kStateBankAttention, sb_srcs, sb_attn);
+    }
+    auto sb_graph = std::move(sbb).Finish();
+    ASSERT_TRUE(sb_graph);
+    const auto sb_shape = make_segments(4, 1);
+    const auto sb_metrics =
+        en::EstimateOwnerRegionMetrics(*sb_graph, NonLeafNodeIndices(*sb_graph), sb_shape);
+    EXPECT_EQ(sb_metrics.per_owner_cta, 64U);
+    EXPECT_FALSE(en::ShouldOverlapOwnerRegion(gb10, sb_metrics));
+
+    // kGetRows on large 200K vocab counts only accessed rows (~1 row * hidden tiles), not 200K/64
+    // CTAs.
+    ir::Builder grb;
+    grb.SetComponent(1);
+    const auto emb = grb.Weight(ir::Dense(fm::Encoding::kF16, Shape2(128, 200000)),
+                                {.stage = 0, .component = 1, .role = 0, .layer = 0}, "emb");
+    const auto tok = grb.Input(ir::Dense(fm::Encoding::kI32, Shape2(1, 1)), "tok");
+    grb.SetBranch(1);
+    (void)grb.GetRows(emb, tok);
+    grb.SetBranch(2);
+    const auto w2 = grb.Weight(ir::Dense(fm::Encoding::kF16, Shape2(128, 128)),
+                               {.stage = 0, .component = 1, .role = 1, .layer = 0}, "w2");
+    const auto in2 = grb.Input(ir::Dense(fm::Encoding::kF32, Shape2(128, 1)), "in2");
+    (void)grb.MatMul(w2, in2);
+    auto gr_graph = std::move(grb).Finish();
+    ASSERT_TRUE(gr_graph);
+    const auto gr_bm = en::EstimateBranchRegionMetrics(*gr_graph, NonLeafNodeIndices(*gr_graph), 1);
+    EXPECT_LE(gr_bm.cta_a, 4U);
+    EXPECT_LT(gr_bm.working_set_bytes, gb10.l2_cache_bytes);
+    EXPECT_TRUE(en::ShouldOverlapBranchRegion(gb10, gr_bm));
+
+    // kBf16SiblingProducts sums CTAs across all sibling output weight matrices.
+    ir::Builder sib;
+    sib.SetComponent(1);
+    sib.SetBranch(1);
+    const auto sw0 = sib.Weight(ir::Dense(fm::Encoding::kBF16, Shape2(2048, 4096)),
+                                {.stage = 0, .component = 1, .role = 0, .layer = 0}, "sw0");
+    const auto sw1 = sib.Weight(ir::Dense(fm::Encoding::kBF16, Shape2(2048, 4096)),
+                                {.stage = 0, .component = 1, .role = 1, .layer = 0}, "sw1");
+    const auto sw2 = sib.Weight(ir::Dense(fm::Encoding::kBF16, Shape2(2048, 4096)),
+                                {.stage = 0, .component = 1, .role = 2, .layer = 0}, "sw2");
+    const auto sx = sib.Input(ir::Dense(fm::Encoding::kF32, Shape2(2048, 1)), "sx");
+    const std::array<ir::TensorId, 4> sib_srcs{sw0, sw1, sw2, sx};
+    (void)sib.Fused(ir::FusedKind::kBf16SiblingProducts, sib_srcs, ir::ProductParams{});
+    sib.SetBranch(2);
+    const auto small_w = sib.Weight(ir::Dense(fm::Encoding::kF16, Shape2(2048, 64)),
+                                    {.stage = 0, .component = 1, .role = 3, .layer = 0}, "small");
+    (void)sib.MatMul(small_w, sx);
+    auto sib_graph = std::move(sib).Finish();
+    ASSERT_TRUE(sib_graph);
+    const auto sib_bm =
+        en::EstimateBranchRegionMetrics(*sib_graph, NonLeafNodeIndices(*sib_graph), 1);
+    EXPECT_EQ(sib_bm.cta_a, 192U);
+    EXPECT_GT(sib_bm.working_set_bytes, gb10.l2_cache_bytes);
+    EXPECT_FALSE(en::ShouldOverlapBranchRegion(gb10, sib_bm));
+  }
 }
 
 }  // namespace

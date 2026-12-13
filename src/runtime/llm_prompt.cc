@@ -102,7 +102,8 @@ Llm::PromptSession::PromptSession(Llm& model, Branch& branch, std::uint32_t stab
       fresh_(fresh),
       resume_(resume),
       scoring_(scoring),
-      on_row_(std::move(on_row)) {}
+      on_row_(std::move(on_row)),
+      chunk_rows_(scoring_ ? 0U : model_.max_rows_) {}
 
 namespace {
 // Whether a hidden prompt's chunk [at, at + rows) publishes rows: every
@@ -233,11 +234,19 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   // it reuses (media rows' keys are never a token's), is placed by one.
   // BeginMediaPrompt sets its own map after this.
   branch.ReleaseRotary();
+  // Admit a doubled chunk before Chunk 0 PLE prefetch and PromptSession chunk
+  // planning so the very first 8K prompt runs with the doubled chunk immediately.
+  if (!scoring) {
+    const std::uint32_t reusable = ReusableFor(branch, tokens, fresh, resume);
+    const std::size_t remaining_tokens = tokens.size() > reusable ? tokens.size() - reusable : 0U;
+    session->chunk_rows_ = MaybeAdmitDoubledPrefillChunk(remaining_tokens, scoring);
+  }
   // Kick off Chunk 0's cold PLE row reads as soon as tokenization finishes so
   // NVMe I/O overlaps with KV slot setup, state admission, and plan lookup.
   if (runner_ && fresh && !resume && side.empty() && !scoring) {
-    const std::size_t chunk0_rows = std::min<std::size_t>(
-        prefill_.chunk_rows > 0 ? prefill_.chunk_rows : max_rows_, session->tokens_.size());
+    const std::size_t chunk0_rows =
+        std::min<std::size_t>(prefill_.chunk_rows > 0 ? prefill_.chunk_rows : session->chunk_rows_,
+                              session->tokens_.size());
     engine::StepTransaction::StartUpcomingPlePrefetch(*runner_, 0, session->tokens_, 0,
                                                       chunk0_rows);
   }
@@ -307,7 +316,7 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
       end = stable_boundary_;
     }
     base::Check(at < end, "a prompt chunk has no rows");
-    unit.rows = PlanRows(at, end, scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
+    unit.rows = PlanRows(at, end, chunk_rows());
     // A device-scored prompt's last row, whose logits the continuation
     // chooses from, is a host-scored chunk of its own (ScoreOnDevice).
     if (scoring_ && device_top_ != 0 && final_row_ && std::size_t{at} + 1 < tokens_.size() &&
@@ -345,13 +354,13 @@ void Llm::PromptSession::NextPhase() {
     phase_ = Phase::kChunk;
   } else {
     complete_ = true;
-    run_.expected_chunks =
-        PredictPrefillLaunches(reused_, static_cast<std::uint32_t>(tokens_.size()),
-                               scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
+    const std::uint32_t expected_chunk_rows = chunk_rows();
+    run_.expected_chunks = PredictPrefillLaunches(
+        reused_, static_cast<std::uint32_t>(tokens_.size()), expected_chunk_rows);
     run_.hit_launches_verified =
         !scoring_ && !run_.stopped &&
         VerifyPrefillHitLaunches(static_cast<std::uint32_t>(tokens_.size()), reused_,
-                                 model_.max_rows_, run_.chunks)
+                                 expected_chunk_rows, run_.chunks)
             .matched;
   }
 }
@@ -412,7 +421,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
       }
       return static_cast<std::uint32_t>(peer->tokens_.size());
     }();
-    const auto rows = peer->PlanRows(at, end, peer->model_.max_rows_);
+    const auto rows = peer->PlanRows(at, end, peer->chunk_rows());
     const bool want_head = at + rows == peer->tokens_.size();
     if (anchor.model_.CompatiblePrefill(static_cast<std::uint32_t>(anchor.branch_.history_.size()),
                                         unit->rows, at, rows, unit->want_head, want_head))
@@ -431,11 +440,11 @@ PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const
   }
   if (scoring_) return hint;  // Paid scoring batches admit their next capacity on demand.
   if (current_end < boundary) {
-    hint.rows = scoring_ ? 1U : PlanRows(current_end, boundary, model_.max_rows_);
+    hint.rows = scoring_ ? 1U : PlanRows(current_end, boundary, chunk_rows());
     hint.want_head = HeadAt(current_end, hint.rows);
     MediaShape(current_end, hint.rows, hint.embeds, hint.spans);
     if (const auto after = current_end + hint.rows; after < boundary) {
-      hint.after_rows = scoring_ ? 1U : PlanRows(after, boundary, model_.max_rows_);
+      hint.after_rows = scoring_ ? 1U : PlanRows(after, boundary, chunk_rows());
       hint.after_want_head = HeadAt(after, hint.after_rows);
       MediaShape(after, hint.after_rows, hint.after_embeds, hint.after_spans);
     }
@@ -861,16 +870,17 @@ Status Llm::Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::v
         std::format("{} tokens do not fit {}'s context of {}", all.size(), name_, context_));
   }
   last.clear();
+  const std::uint32_t active_chunk = MaybeAdmitDoubledPrefillChunk(tokens.size());
   auto completed = static_cast<std::uint32_t>(branch.history_.size());
   const bool from_zero = branch.history_.empty();
   double chunk_seconds = 0;
   auto ran = RunPrefillChunks(
       static_cast<std::uint32_t>(branch.history_.size()), static_cast<std::uint32_t>(all.size()),
-      max_rows_,
+      active_chunk,
       [&](std::uint32_t at, std::uint32_t n) {
         const auto remaining = static_cast<std::uint32_t>(all.size()) - at - n;
-        const auto next_rows = PrefillRows(remaining, max_rows_);
-        const auto after_rows = PrefillRows(remaining - next_rows, max_rows_);
+        const auto next_rows = PrefillRows(remaining, active_chunk);
+        const auto after_rows = PrefillRows(remaining - next_rows, active_chunk);
         const PrefillHint hint{next_rows, next_rows == remaining, after_rows,
                                after_rows == remaining - next_rows};
         auto started = Clock::now();

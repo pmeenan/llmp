@@ -5650,4 +5650,153 @@ TEST_F(EngineLlmTest, WidthZeroSpeculativeSamplingKeyAndRefusalPrefixConsistency
   }
 }
 
+TEST_F(EngineLlmTest, PrewarmOrdersAllGreedyVerifyPlansBeforeSampledAndIncludesBlockCompactCap) {
+  slot_count_ = 4;
+  native_outputs_ = true;
+  retained_rows_ = true;
+  device_sampling_ = true;
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 4, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+
+  auto build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    for (auto& d : parts->mode.drafters) {
+      d.shape = en::DrafterSpec::Shape::kBlock;
+      d.adaptive_verify = true;
+      d.max_depth = 7;
+    }
+    return parts;
+  };
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(true), roles_, 0, std::move(build));
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  const std::size_t built_before = source_->built().size();
+  ASSERT_TRUE(llm_->Prewarm());
+  const auto prewarm_built = std::span(source_->built()).subspan(built_before);
+
+  std::optional<std::size_t> first_sampled_verify_idx;
+  bool saw_c2_cap_rows8 = false;
+  bool saw_c4_cap_rows8 = false;
+  for (std::size_t i = 0; i < prewarm_built.size(); ++i) {
+    const auto& shape = prewarm_built[i].shape;
+    if (shape.phase != pl::Phase::kVerify || shape.segments.empty()) continue;
+    const bool any_sampled =
+        std::ranges::any_of(shape.segments, [](const auto& seg) { return seg.sampled; });
+    if (any_sampled) {
+      if (!first_sampled_verify_idx.has_value()) {
+        first_sampled_verify_idx = i;
+      }
+    } else {
+      // Every greedy kVerify shape must appear before ANY sampled kVerify shape.
+      EXPECT_FALSE(first_sampled_verify_idx.has_value())
+          << "greedy kVerify built at index " << i << " after sampled kVerify at "
+          << *first_sampled_verify_idx;
+      const bool uniform_rows8 =
+          std::ranges::all_of(shape.segments, [](const auto& seg) { return seg.rows == 8U; });
+      if (uniform_rows8 && shape.segments.size() == 2U) saw_c2_cap_rows8 = true;
+      if (uniform_rows8 && shape.segments.size() == 4U) saw_c4_cap_rows8 = true;
+    }
+  }
+  EXPECT_TRUE(first_sampled_verify_idx.has_value());
+  EXPECT_TRUE(saw_c2_cap_rows8);
+  EXPECT_TRUE(saw_c4_cap_rows8);
+}
+
+TEST_F(EngineLlmTest, PrewarmDeepBlockDrafterIncludesCompactCapAcrossWavesAndLongContext) {
+  slot_count_ = 4;
+  context_rows_ = 16384;
+  native_outputs_ = true;
+  retained_rows_ = true;
+  device_sampling_ = true;
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 4, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+
+  auto build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    parts->config.max_verify_rows = 16;
+    for (auto& shape : parts->config.setup_shapes) {
+      if (shape.phase == pl::Phase::kVerify && shape.stage == 0U && !shape.segments.empty()) {
+        const bool g = shape.segments.front().greedy;
+        const bool samp = shape.segments.front().sampled;
+        shape = Wide(0, pl::Phase::kVerify, 16, 256, context_rows_, slot_count_);
+        for (auto& seg : shape.segments) {
+          seg.greedy = g;
+          seg.sampled = samp;
+        }
+      }
+    }
+    for (auto& d : parts->mode.drafters) {
+      d.shape = en::DrafterSpec::Shape::kBlock;
+      d.adaptive = false;
+      d.adaptive_verify = true;
+      d.max_depth = 15;
+    }
+    return parts;
+  };
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(true), roles_, 0, std::move(build));
+  auto setup = llm_->Setup();
+  ASSERT_TRUE(setup) << Why(setup);
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  const std::size_t built_before = source_->built().size();
+  ASSERT_TRUE(llm_->Prewarm());
+  const auto prewarm_built = std::span(source_->built()).subspan(built_before);
+
+  std::optional<std::size_t> first_sampled_verify_idx;
+  bool saw_c1_rows16 = false;
+  bool saw_c1_rows8 = false;
+  bool saw_c2_rows8 = false;
+  bool saw_c4_rows8 = false;
+  bool saw_8k_rows8 = false;
+  for (std::size_t i = 0; i < prewarm_built.size(); ++i) {
+    const auto& shape = prewarm_built[i].shape;
+    if (shape.phase != pl::Phase::kVerify || shape.segments.empty()) continue;
+    const bool any_sampled =
+        std::ranges::any_of(shape.segments, [](const auto& seg) { return seg.sampled; });
+    if (any_sampled) {
+      if (!first_sampled_verify_idx.has_value()) {
+        first_sampled_verify_idx = i;
+      }
+      continue;
+    }
+    EXPECT_FALSE(first_sampled_verify_idx.has_value());
+    const bool uniform_rows8 =
+        std::ranges::all_of(shape.segments, [](const auto& seg) { return seg.rows == 8U; });
+    if (shape.segments.size() == 1U && shape.segments[0].rows == 16U) saw_c1_rows16 = true;
+    if (shape.segments.size() == 1U && shape.segments[0].rows == 8U) {
+      saw_c1_rows8 = true;
+      if (shape.segments[0].past >= 8192U) saw_8k_rows8 = true;
+    }
+    if (uniform_rows8 && shape.segments.size() == 2U) saw_c2_rows8 = true;
+    if (uniform_rows8 && shape.segments.size() == 4U) saw_c4_rows8 = true;
+  }
+  EXPECT_TRUE(first_sampled_verify_idx.has_value());
+  EXPECT_TRUE(saw_c1_rows16);
+  EXPECT_TRUE(saw_c1_rows8);
+  EXPECT_TRUE(saw_c2_rows8);
+  EXPECT_TRUE(saw_c4_rows8);
+  EXPECT_TRUE(saw_8k_rows8);
+}
+
 }  // namespace

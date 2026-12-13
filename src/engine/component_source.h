@@ -293,6 +293,29 @@ BranchOverlapMetrics EstimateBranchRegionMetrics(const ir::Graph& graph,
                                                  std::span<const std::uint32_t> node_indices,
                                                  std::uint32_t rows);
 
+// Estimated CTA and L2 working-set metrics for a multi-owner (kPerOwner) region.
+struct OwnerOverlapMetrics {
+  std::uint64_t per_owner_cta = 0;
+  std::uint64_t total_cta = 0;
+  std::uint64_t working_set_bytes = 0;
+  std::uint32_t segments = 0;
+};
+
+// Decides whether kPerOwner nodes across multiple active segments should overlap
+// on separate lanes given the device's SM count, per-SM occupancy ceiling, and
+// L2 cache size: overlap only when multiple segments exist, a single owner
+// under-fills the device (per_owner_cta < sm_count), combined multi-owner CTAs
+// fit within one occupancy wave (total_cta <= wave_blocks), and the combined
+// working set fits in L2 (when L2 size is known).
+bool ShouldOverlapOwnerRegion(const planner::DeviceFacts& device,
+                              const OwnerOverlapMetrics& metrics);
+
+// Estimates OwnerOverlapMetrics for a span of kPerOwner nodes in `graph` for
+// `shape`.
+OwnerOverlapMetrics EstimateOwnerRegionMetrics(const ir::Graph& graph,
+                                               std::span<const std::uint32_t> node_indices,
+                                               const planner::StepShape& shape);
+
 }  // namespace llmp::engine
 
 #endif  // LLMP_ENGINE_COMPONENT_SOURCE_H_

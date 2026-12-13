@@ -217,8 +217,8 @@ TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   EXPECT_TRUE(c1_32k.cold_start);
   EXPECT_EQ(c1_32k.width, 3U);
 
-  // C=4 at short/8K (wave_width >= 3) calibrates plain first, then caps
-  // cold-start width to 3.
+  // C=4 at short/8K on a parallel block drafter (!autoregressive_) calibrates plain
+  // first, then explores up to compact_wave_cap() (7), while C=8 and 32K cap at 3.
   AcceptanceProfile fresh_c;
   AcceptanceProfile fresh_d;
   const std::array<const AcceptanceProfile*, 4> c4{&fresh_a, &fresh_b, &fresh_c, &fresh_d};
@@ -226,7 +226,24 @@ TEST(VerifyWidthSelectorTest, ColdStartGuardCoversThrough8KAndCapsWideOr32K) {
   sel.ObserveCost(4U, 2U, 0U, 30.0);
   const auto c4_8k = sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
   EXPECT_TRUE(c4_8k.cold_start);
-  EXPECT_EQ(c4_8k.width, 3U);
+  EXPECT_EQ(c4_8k.width, 7U);
+
+  // Calibrated baseline overhead (c0 > 1.5 * plain_ms) still guards C=4 block drafter at 3.
+  VerifyWidthSelector guarded_sel(7U);
+  guarded_sel.ObserveCost(4U, 2U, 0U, 30.0);
+  guarded_sel.ObserveCost(4U, 2U, 1U, 52.0);
+  guarded_sel.ObserveCost(4U, 2U, 2U, 54.0);
+  guarded_sel.ObserveCost(4U, 2U, 3U, 56.0);
+  const auto c4_guarded = guarded_sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
+  EXPECT_TRUE(c4_guarded.cold_start);
+  EXPECT_EQ(c4_guarded.width, 3U);
+
+  // An autoregressive drafter at C=4 still caps cold-start to 3.
+  VerifyWidthSelector ar_sel(7U, /*autoregressive=*/true);
+  ar_sel.ObserveCost(4U, 2U, 0U, 30.0);
+  const auto c4_ar = ar_sel.Choose(c4, /*max_past_positions=*/8192U, 7U);
+  EXPECT_TRUE(c4_ar.cold_start);
+  EXPECT_EQ(c4_ar.width, 3U);
 }
 
 TEST(VerifyWidthSelectorTest, PlainCalibrationProbeWaitsForColdStartSteps) {
@@ -1217,13 +1234,15 @@ TEST(VerifyWidthSelectorTest, C2DeepDrafterCapsColdStartCalibratesPlainFirstAndE
   using llmp::execution::ProposalSource;
   using llmp::execution::VerifyWidthSelector;
 
-  // Deep block drafter (max_depth = 15) at C=2:
-  // 1) Before plain_ms is observed, allow_plain=true calibrates plain first
-  //    (w == 0, !cold_start), while allow_plain=false stays speculative and
-  //    caps cold-start to <= 3 (never 15).
+  // Deep autoregressive drafter (max_depth = 15) at C=2 caps cold-start to <= 3,
+  // while deep parallel block drafter (max_depth = 15, !autoregressive) holds
+  // at compact_wave_cap() == 7 unless c0 > 1.5 * plain_ms indicates contention.
+  VerifyWidthSelector ar15(15U, /*autoregressive=*/true);
   VerifyWidthSelector sel15(15U, /*autoregressive=*/false);
   std::array<AcceptanceProfile, 2> profs{};
   const std::array<const AcceptanceProfile*, 2> c2{&profs[0], &profs[1]};
+
+  EXPECT_EQ(ar15.Choose(c2, 256U, 15U, /*allow_plain=*/false).width, 3U);
 
   const auto plain_first = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
   EXPECT_EQ(plain_first.width, 0U);
@@ -1232,21 +1251,20 @@ TEST(VerifyWidthSelectorTest, C2DeepDrafterCapsColdStartCalibratesPlainFirstAndE
 
   const auto forced_cold = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/false);
   EXPECT_TRUE(forced_cold.cold_start);
-  EXPECT_EQ(forced_cold.width, 3U);
+  EXPECT_EQ(forced_cold.width, 7U);
 
-  // 2) Record plain_ms = 18 ms and a speculative w = 3 cost of 55 ms;
-  //    cold-start runs at w = 3 (capped <= 3). At C=2, early plain exit requires
-  //    min_profile_steps * wave_width >= 4 (2 steps), so step 1 stays in cold
-  //    start and step 2 exits early when allow_plain=true, while
-  //    allow_plain=false still stays >= 1.
+  // 2) Record plain_ms = 18 ms: before high overhead is observed, C=2 cold-start
+  //    starts at compact_wave_cap() == 7. Once w = 7 cost (70 ms -> c0 > 1.5 * 18)
+  //    shows contention, cold-start drops back to w = 3, and at 4 slot-steps
+  //    exits early to plain decode when allow_plain=true.
   sel15.ObserveStep(c2, 256U, plain_first);
   sel15.ObserveCost(2U, 0U, 0U, 18.0);
   const auto cold0 = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
   EXPECT_TRUE(cold0.cold_start);
-  EXPECT_EQ(cold0.width, 3U);
+  EXPECT_EQ(cold0.width, 7U);
 
-  sel15.ObserveCost(2U, 0U, 3U, 55.0);
-  for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  sel15.ObserveCost(2U, 0U, 7U, 70.0);
+  for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 7U, 1U);
 
   const auto cold1 = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
   EXPECT_TRUE(cold1.cold_start);
@@ -1275,6 +1293,49 @@ TEST(VerifyWidthSelectorTest, C2DeepDrafterCapsColdStartCalibratesPlainFirstAndE
   const auto c2_capped = sel7.Choose(c2_fresh7, 256U, 7U, /*allow_plain=*/true);
   EXPECT_TRUE(c2_capped.cold_start);
   EXPECT_EQ(c2_capped.width, 3U);
+}
+
+TEST(VerifyWidthSelectorTest, DeepParallelBlockDrafterColdStartByWaveWidthAndBand) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel15(15U, /*autoregressive=*/false);
+  sel15.ObserveCost(2U, 0U, 0U, 18.0);
+  sel15.ObserveCost(2U, 1U, 0U, 20.0);
+  sel15.ObserveCost(2U, 2U, 0U, 24.0);
+  sel15.ObserveCost(2U, 3U, 0U, 32.0);
+  sel15.ObserveCost(4U, 0U, 0U, 22.0);
+  sel15.ObserveCost(4U, 1U, 0U, 24.0);
+  sel15.ObserveCost(4U, 2U, 0U, 28.0);
+  sel15.ObserveCost(4U, 3U, 0U, 38.0);
+
+  std::array<AcceptanceProfile, 5> profs{};
+  const std::array<const AcceptanceProfile*, 1> c1{&profs[0]};
+  const std::array<const AcceptanceProfile*, 2> c2{&profs[0], &profs[1]};
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+  const std::array<const AcceptanceProfile*, 5> c5{&profs[0], &profs[1], &profs[2], &profs[3],
+                                                   &profs[4]};
+
+  // Bands 0..2 (< 32K): C=1 holds at full 15, C=2/C=4 hold at compact_wave_cap() == 7.
+  for (const std::uint32_t past : {256U, 4096U, 16384U}) {
+    const auto s1 = sel15.Choose(c1, past, 15U);
+    EXPECT_TRUE(s1.cold_start);
+    EXPECT_EQ(s1.width, 15U);
+
+    const auto s2 = sel15.Choose(c2, past, 15U);
+    EXPECT_TRUE(s2.cold_start);
+    EXPECT_EQ(s2.width, 7U);
+
+    const auto s4 = sel15.Choose(c4, past, 15U);
+    EXPECT_TRUE(s4.cold_start);
+    EXPECT_EQ(s4.width, 7U);
+  }
+
+  // Band 3 (>= 32K) and C >= 5 fall back to <= 3 cold-start cap.
+  EXPECT_EQ(sel15.Choose(c1, 32768U, 15U).width, 3U);
+  EXPECT_EQ(sel15.Choose(c2, 32768U, 15U).width, 3U);
+  EXPECT_EQ(sel15.Choose(c4, 32768U, 15U).width, 3U);
+  EXPECT_EQ(sel15.Choose(c5, 256U, 15U, /*allow_plain=*/false).width, 3U);
 }
 
 TEST(VerifyWidthSelectorTest, ResetProbeStatePreservesMultiSlotBackoffWhenPlainWon) {

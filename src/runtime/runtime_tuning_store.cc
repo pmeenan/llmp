@@ -428,8 +428,15 @@ std::optional<std::uint32_t> RuntimeTuningTracker::ObservePrefillChunk(
           (kEmaAlpha * tok_s) + ((1.0 - kEmaAlpha) * record_.prefill_chunk_tok_s);
     }
     record_.prefill_chunk_probed_max = std::max(record_.prefill_chunk_probed_max, active_chunk);
-    // After at least 2 baseline observations, probe stepping up when free VRAM allows.
-    if (free_vram_ok && record_.prefill_chunk_samples >= 2 && active_chunk < max_allowed_chunk) {
+    const std::uint32_t immediate_threshold =
+        std::max<std::uint32_t>(active_chunk + (active_chunk / 4U), 5120U);
+    const bool immediate_long_prompt = record_.prefill_chunk_samples >= 1 &&
+                                       prompt_tokens >= immediate_threshold &&
+                                       max_allowed_chunk >= active_chunk * 2U;
+    // After >= 2 baseline observations, or on the first long prompt that
+    // eliminates an extra chunk when doubled capacity fits, probe stepping up.
+    if (free_vram_ok && (record_.prefill_chunk_samples >= 2 || immediate_long_prompt) &&
+        active_chunk < max_allowed_chunk) {
       const std::uint32_t doubled =
           active_chunk <= (kMaxPrefillChunk / 2) ? (active_chunk * 2) : kMaxPrefillChunk;
       const std::uint32_t next = std::min(doubled, max_allowed_chunk);
