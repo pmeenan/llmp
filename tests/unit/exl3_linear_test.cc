@@ -2287,6 +2287,132 @@ TEST_F(Exl3LinearTest, Gemv128PdlL2StreamedLargeKAndM32MatchReference) {
   }
 }
 
+// 5-bpw Gemv128Pdl uses kLocalPf = 3 (M_MODE = 0, M = 1), 4 (M_MODE = 1, M = 2..8), and
+// 2 (M_MODE = 3, M = 17..32) with kFold = 4; folding must fire at (i + 1) % kFold == 0 across
+// all three codebooks and stay bit-identical on row 0 when ksplit == 1, plus accurate on split-K.
+TEST_F(Exl3LinearTest, Gemv128PdlK5FoldAndRowInvarianceMatchReference) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+  const auto capacity = exl3::QueryPackedCapacity(0);
+  ASSERT_TRUE(capacity.has_value()) << capacity.error();
+
+  constexpr int kFiveBits = 5;
+  constexpr int kRefM = 21;
+  const int kSplit1Cols = 128 * 2 * std::max(1, capacity->sms);
+
+  for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::kMul1,
+                        llmp::format::Codebook::k3Inst}) {
+    const int limit = launch->GemmCoresident(cb, kFiveBits, 1, Output::kF32).value();
+    const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
+
+    // 1) ksplit == 1 (total_groups == 2 * sms): bit-identical row 0 across M = 1, 2, 20.
+    for (const Output output : {Output::kF16, Output::kF32}) {
+      const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
+      const int k = 4096;
+      const int n = kSplit1Cols;
+      const auto w = Linear(Placement::kCudaMalloc,
+                            static_cast<std::uint64_t>(9300 + static_cast<int>(cb) * 100 +
+                                                       (output == Output::kF32 ? 10 : 0)),
+                            k, n, kFiveBits, cb);
+      const auto x_vals = Halves(static_cast<std::size_t>(kRefM * k),
+                                 static_cast<std::uint64_t>(77 + kFiveBits), 0.5F);
+      const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, x_vals);
+      const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(kRefM, k));
+      const std::uint64_t y_ref =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
+      ASSERT_TRUE(launch->Gemm({w, x_dev, a_had, y_ref, output, kRefM}, plan).has_value());
+      Finish(stream_);
+      ASSERT_FALSE(launch->faulted());
+      const auto ref_bytes = Download(y_ref, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
+
+      std::vector<std::byte> row0_m1;
+      for (const int m : {1, 2, 20}) {
+        const std::uint64_t ym =
+            Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * n) * elem_bytes);
+        ASSERT_TRUE(launch->Gemm({w, x_dev, a_had, ym, output, m}, plan).has_value());
+        Finish(stream_);
+        ASSERT_FALSE(launch->faulted());
+        const auto got_bytes = Download(ym, static_cast<std::uint64_t>(m * n) * elem_bytes);
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (std::size_t off = 0; off < got_bytes.size(); off += elem_bytes) {
+          float g = 0.0F;
+          float r = 0.0F;
+          if (output == Output::kF32) {
+            std::memcpy(&g, got_bytes.data() + off, 4);
+            std::memcpy(&r, ref_bytes.data() + off, 4);
+          } else {
+            __half gh{}, rh{};
+            std::memcpy(&gh, got_bytes.data() + off, 2);
+            std::memcpy(&rh, ref_bytes.data() + off, 2);
+            g = __half2float(gh);
+            r = __half2float(rh);
+          }
+          const double d = static_cast<double>(g) - static_cast<double>(r);
+          sum_sq_err += d * d;
+          sum_sq_ref += static_cast<double>(r) * static_cast<double>(r);
+        }
+        EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-4)
+            << std::format("Gemv128Pdl K=5 fold cb={} M={} f32={}", static_cast<int>(cb), m,
+                           output == Output::kF32);
+        const std::size_t row_bytes = static_cast<std::size_t>(n) * elem_bytes;
+        if (m == 1) {
+          row0_m1.assign(got_bytes.begin(),
+                         got_bytes.begin() + static_cast<std::ptrdiff_t>(row_bytes));
+        } else {
+          EXPECT_EQ(std::memcmp(row0_m1.data(), got_bytes.data(), row_bytes), 0)
+              << std::format("Gemv128Pdl K=5 row0 bit-identity failed cb={} M={} f32={}",
+                             static_cast<int>(cb), m, output == Output::kF32);
+        }
+      }
+    }
+
+    // 2) ksplit > 1 exercise at K=8192, N=512 across M = 1, 2, 20.
+    {
+      constexpr int k = 8192;
+      constexpr int n = 512;
+      const auto w =
+          Linear(Placement::kCudaMalloc, static_cast<std::uint64_t>(9700 + static_cast<int>(cb)), k,
+                 n, kFiveBits, cb);
+      const auto x_vals = Halves(static_cast<std::size_t>(kRefM * k),
+                                 static_cast<std::uint64_t>(89 + kFiveBits), 0.25F);
+      const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, x_vals);
+      const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(kRefM, k));
+      const std::uint64_t y_ref =
+          Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * n) * 4ULL);
+      ASSERT_TRUE(launch->Gemm({w, x_dev, a_had, y_ref, Output::kF32, kRefM}, plan).has_value());
+      Finish(stream_);
+      ASSERT_FALSE(launch->faulted());
+      const auto ref_bytes = Download(y_ref, static_cast<std::uint64_t>(kRefM * n) * 4ULL);
+      for (const int m : {1, 2, 20}) {
+        const std::uint64_t ym =
+            Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * n) * 4ULL);
+        ASSERT_TRUE(launch->Gemm({w, x_dev, a_had, ym, Output::kF32, m}, plan).has_value());
+        Finish(stream_);
+        ASSERT_FALSE(launch->faulted());
+        const auto got_bytes = Download(ym, static_cast<std::uint64_t>(m * n) * 4ULL);
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (std::size_t off = 0; off < got_bytes.size(); off += 4) {
+          float g = 0.0F;
+          float r = 0.0F;
+          std::memcpy(&g, got_bytes.data() + off, 4);
+          std::memcpy(&r, ref_bytes.data() + off, 4);
+          const double d = static_cast<double>(g) - static_cast<double>(r);
+          sum_sq_err += d * d;
+          sum_sq_ref += static_cast<double>(r) * static_cast<double>(r);
+        }
+        EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-4)
+            << std::format("Gemv128Pdl K=5 split-K cb={} M={}", static_cast<int>(cb), m);
+      }
+    }
+  }
+  const auto locks_after = Download(launch->locks(), 65536);
+  for (std::byte b : locks_after) {
+    ASSERT_EQ(b, std::byte{0}) << "locks_ must be zeroed after K=5 split-K M=1/2/20 GEMV";
+  }
+}
+
 // 2.5 bpw mul1 MoeCoop (dq8_regs_half register-shuffle path) at 288 experts,
 // 4096x2048, top_k=8, kSwiGluClamp for tokens = 1, 8, 16, 32 vs exact FP32 reference.
 TEST_F(Exl3LinearTest, MoeCoop25BpwMul1SwiGluClamp288ExpertsUpTo32TokensMatchReference) {

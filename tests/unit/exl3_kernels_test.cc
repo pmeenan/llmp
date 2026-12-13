@@ -31,10 +31,11 @@ using llmp::tests::exl3::RateTables;
 // 13.4.92's, which this build matched; NVCC 13.5.37 (D-131) and patch
 // 0014-llmp-decode-l2-stream-and-barrier.patch (64-bit L2::evict_first policy
 // register on TILEBLOCKS_M == 1 shapes 2 and 4) shift five decode kernels by
-// +1..2 regs; all shape-2 kernels stay at most 128, so a 512-thread shape-2
-// block still fits the SM's 64K registers. The record names
-// exl3_gemm_kernel<bits, false, fp32, 1, SHAPE>, e.g.
-// <4, false, false, 1, 16, 32, 128, 4, 3> is K=4, FP16, shape 2.
+// +1..2 regs, and patch 0026-llmp-exl3-w3-roofline.patch's downward reduction
+// in exl3_gemm_inner.cuh trims K=4 and K=5 FP16 shape 4 by 2 regs; all shape-2
+// kernels stay at most 128, so a 512-thread shape-2 block still fits the SM's
+// 64K registers. The record names exl3_gemm_kernel<bits, false, fp32, 1, SHAPE>,
+// e.g. <4, false, false, 1, 16, 32, 128, 4, 3> is K=4, FP16, shape 2.
 struct RecordedKernel {
   int bits;
   bool fp32;
@@ -46,11 +47,11 @@ constexpr std::array<RecordedKernel, 14> kRecorded{{
     {4, false, 1, 128},
     {4, false, 2, 128},
     {4, false, 3, 128},
-    {4, false, 4, 168},
+    {4, false, 4, 166},
     {4, true, 2, 128},
     {4, true, 3, 128},
     {5, false, 3, 128},
-    {5, false, 4, 170},
+    {5, false, 4, 168},
     {5, true, 2, 128},
     {6, false, 2, 128},
     {6, false, 3, 128},

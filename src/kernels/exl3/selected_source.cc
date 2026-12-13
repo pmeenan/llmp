@@ -1257,6 +1257,8 @@ bool Runtime::capturable(const kernels::SelectedCall& call) const {
     case Kind::kBias:
     case Kind::kCoop:
       return true;
+    case Kind::kMoeFused:
+      return static_cast<const Call&>(call).heavy_rows == 0;
     default:
       return false;
   }

@@ -99,7 +99,7 @@ std::uint32_t OperandAlignment(std::uint64_t address) {
 
 // Picks the top valid heuristic candidate within workspace_bytes, preferring
 // Blackwell TMA (algo ID 67) over Ampere cutlass_80 fallbacks.
-std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult_t, 16>& results,
+std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult_t, 64>& results,
                                   std::size_t count, std::uint64_t max_workspace) {
   std::size_t pick = results.size();
   for (std::size_t i = 0; i < count; ++i) {
@@ -255,7 +255,7 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
       status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
                                                     &align_d, sizeof(align_d));
     }
-    std::array<cublasLtMatmulHeuristicResult_t, 16> heuristics{};
+    std::array<cublasLtMatmulHeuristicResult_t, 64> heuristics{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmulAlgoGetHeuristic(

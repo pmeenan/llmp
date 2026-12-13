@@ -855,6 +855,7 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.interm_g = Pointer(o.interm_g);
   a.interm_u = Pointer(o.interm_u);
   a.scratch = Pointer(o.slots);
+  a.out = o.heavy_rows == 0 ? Pointer(o.y) : nullptr;
   a.locks = static_cast<int*>(Pointer(locks));
   // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
   a.order = reinterpret_cast<const int*>(o.order);
@@ -936,9 +937,10 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
     }
     const bool has_pdl = (features_ & execution::kPdl) != 0U;
     const bool has_f16_mma = (features_ & execution::kF16Mma) != 0U;
+    bool direct_out = false;
     int status = llmp_exl3::MoeFusedLaunch(FusedArgs(sub_o, locks_), gu, gu, d,
                                            UpstreamCodebook(sub_o.codebook), sm_count_, *stream,
-                                           has_pdl, has_f16_mma);
+                                           has_pdl, has_f16_mma, &direct_out);
     if (status == 0 && chunk_heavy) {
       bool queued = false;
       // The prepare and fused launches are queued: any failure here is a fault.
@@ -946,7 +948,7 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
           !failed.empty())
         return AfterQueued(End(Fault(failed)));
     }
-    if (status == 0) {
+    if (status == 0 && !direct_out) {
       status = llmp_exl3::MoeFusedGather(
           static_cast<float*>(Pointer(sub_o.y)), Pointer(sub_o.slots),
           // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.

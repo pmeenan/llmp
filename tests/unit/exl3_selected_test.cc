@@ -2954,4 +2954,220 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
   EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-3);
 }
 
+TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
+  const auto hardware = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(hardware);
+  if (hardware->architecture < 800)
+    GTEST_SKIP() << "requires Ampere or newer GPU for EXL3 PromptMoE";
+  const auto gemv_cap = ex::QueryGemvCapacity(0);
+  const auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto source = ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(source.has_value()) << source.error();
+  const auto declarations = (*source)->Implementations();
+  const auto implementation = std::ranges::find(declarations, "exl3.device.moe.fused",
+                                                &llmp::execution::Implementation::name);
+  ASSERT_NE(implementation, declarations.end());
+
+  constexpr int kExperts = 10;
+  constexpr int kTopK = 8;
+  constexpr int kTokens = 36;
+  constexpr int kWidth = 512;
+  constexpr int kHidden = 256;
+  constexpr float kLimit = 10.0F;
+
+  auto arena = kg::TensorArena::Create(32).value();
+  auto make_trellis = [&](int k, int n) {
+    kg::SelectedOperand op;
+    op.desc.format = {.encoding = Encoding::kExl3Trellis,
+                      .params = {.k_bits = 2, .codebook = fmt::Codebook::kMul1, .half_bit = true},
+                      .layout = fmt::Layout::kExl3Tiles,
+                      .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n),
+                                            static_cast<unsigned>(kExperts)})};
+    const auto extents = fmt::PartsOf(op.desc.format);
+    for (const auto& extent : extents->parts()) {
+      auto* tensor =
+          ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8, static_cast<std::int64_t>(extent.readable));
+      op.parts.push_back({extent.role, kg::Ref(tensor)});
+    }
+    op.tensor = op.parts[0].tensor;
+    return op;
+  };
+  auto make_dense = [&](int d0, int d1, Encoding enc, ggml_type gtype) {
+    kg::SelectedOperand op;
+    op.desc.format =
+        ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+    op.desc.nb = ir::NaturalStrides(op.desc.format);
+    op.tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), gtype, d0, d1));
+    return op;
+  };
+
+  std::array<kg::SelectedOperand, 6> inputs{
+      make_trellis(kWidth, kHidden),
+      make_trellis(kWidth, kHidden),
+      make_trellis(kHidden, kWidth),
+      make_dense(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16),
+      make_dense(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32),
+      make_dense(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32),
+  };
+  kg::SelectedOperand output = make_dense(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32);
+  ir::Node node{};
+  node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+  node.nsrc = 6;
+  node.nout = 1;
+  ir::MoeExpertsParams params{};
+  params.hidden = kHidden;
+  params.glu = ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = kLimit};
+  node.SetParams(params);
+
+  auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free_dev)>> allocations;
+  const auto alloc = [&](std::uint64_t bytes) -> void* {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    allocations.emplace_back(p, free_dev);
+    return p;
+  };
+
+  std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  const auto next_u64 = [&]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 0x2545F4914F6CDD1DULL;
+  };
+  for (std::size_t wi = 0; wi < 3; ++wi) {
+    const int k_dim = wi == 2 ? kHidden : kWidth;
+    for (auto& part : inputs[wi].parts) {
+      const std::size_t nbytes = ggml_nbytes(kg::TensorOf(part.tensor));
+      void* dev = alloc(nbytes);
+      kg::TensorOf(part.tensor)->data = dev;
+      std::vector<std::uint16_t> host(nbytes / 2U);
+      if (part.role == fmt::PartRole::kCodes) {
+        for (auto& w : host) w = static_cast<std::uint16_t>(next_u64());
+      } else if (part.role == fmt::PartRole::kInputSigns ||
+                 part.role == fmt::PartRole::kOutputSigns) {
+        const float mag = part.role == fmt::PartRole::kInputSigns
+                              ? (1.0F / std::sqrt(static_cast<float>(k_dim)))
+                              : 1.0F;
+        for (auto& s : host) {
+          const float v = (next_u64() & 1ULL) != 0ULL ? mag : -mag;
+          s = ggml_fp32_to_fp16(v);
+        }
+      }
+      ASSERT_EQ(cudaMemcpy(dev, host.data(), nbytes, cudaMemcpyHostToDevice), cudaSuccess);
+    }
+  }
+  {
+    std::vector<ggml_fp16_t> x_host(static_cast<std::size_t>(kTokens * kWidth));
+    for (auto& v : x_host) {
+      const float f = (static_cast<float>(next_u64() & 0xffffULL) / 32768.0F - 1.0F) * 20.0F;
+      v = ggml_fp32_to_fp16(f);
+    }
+    void* x_dev = alloc(x_host.size() * sizeof(ggml_fp16_t));
+    ASSERT_EQ(cudaMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    kg::TensorOf(inputs[3].tensor)->data = x_dev;
+  }
+  {
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(kTokens * kTopK));
+    std::vector<float> rw(static_cast<std::size_t>(kTokens * kTopK));
+    for (int t = 0; t < kTokens; ++t) {
+      for (int k = 0; k < kTopK; ++k) {
+        ids[static_cast<std::size_t>(t * kTopK + k)] = (t + k) % kExperts;
+        rw[static_cast<std::size_t>(t * kTopK + k)] = 0.05F + 0.01F * static_cast<float>(k);
+      }
+    }
+    void* ids_dev = alloc(ids.size() * sizeof(std::int32_t));
+    void* rw_dev = alloc(rw.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(rw_dev, rw.data(), rw.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    kg::TensorOf(inputs[4].tensor)->data = ids_dev;
+    kg::TensorOf(inputs[5].tensor)->data = rw_dev;
+  }
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto submission = execution->Submission(stream).value();
+  const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  void* persist_dev = alloc(persist_bytes);
+  auto launch =
+      (*source)->Launch(0, *execution, stream,
+                        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+                         .bytes = persist_bytes});
+  ASSERT_TRUE(launch);
+
+  struct HeavyOverrideGuard {
+    ~HeavyOverrideGuard() { ex::SetHeavyExpertRowsOverride(-1); }
+  } guard;
+
+  const std::size_t out_bytes = static_cast<std::size_t>(kTokens * kWidth) * sizeof(float);
+  void* out_dev = alloc(out_bytes);
+  kg::TensorOf(output.tensor)->data = out_dev;
+
+  // Bind pure PromptMoE first so Runtime initializes its launch context.
+  ex::SetHeavyExpertRowsOverride(0);
+  auto call = (*source)->Lower(*implementation, node, inputs, output);
+  ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+
+  const auto needed = (*call)->scratch_bytes();
+  void* scratch_dev = alloc(needed);
+  auto bound = (*call)->Bind(
+      *implementation, **launch,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(scratch_dev)),
+       .bytes = needed});
+  ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+  EXPECT_TRUE((*call)->capturable(**launch));
+
+  // Heavy-tier mode must remain uncapturable even after launch initialization.
+  {
+    ex::SetHeavyExpertRowsOverride(4);
+    auto heavy_call = (*source)->Lower(*implementation, node, inputs, output);
+    ASSERT_TRUE(heavy_call) << llmp::test_support::Failed(heavy_call)->detail;
+    EXPECT_FALSE((*heavy_call)->capturable(**launch));
+  }
+
+  // First run executes eagerly (lazily zeroing locks), then capture and replay.
+  ASSERT_TRUE((*bound)->Run(submission));
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  std::vector<float> eager(static_cast<std::size_t>(kTokens * kWidth));
+  ASSERT_EQ(cudaMemcpy(eager.data(), out_dev, out_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+  auto cap_run = (*bound)->Run(submission);
+  ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+  ASSERT_TRUE(cap_run) << cap_run.error().detail;
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  for (int replay = 0; replay < 2; ++replay) {
+    ASSERT_EQ(cudaMemsetAsync(out_dev, 0x7F, out_bytes, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(scratch_dev, 0x5A, needed, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    std::vector<float> replayed(eager.size());
+    ASSERT_EQ(cudaMemcpy(replayed.data(), out_dev, out_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+    double sum_sq_err = 0.0;
+    double sum_sq_ref = 0.0;
+    for (std::size_t i = 0; i < replayed.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(replayed[i]));
+      const double d = static_cast<double>(replayed[i]) - static_cast<double>(eager[i]);
+      sum_sq_err += d * d;
+      sum_sq_ref += static_cast<double>(eager[i]) * static_cast<double>(eager[i]);
+    }
+    EXPECT_GT(sum_sq_ref, 1.0);
+    EXPECT_LT(std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12)), 1e-4);
+  }
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+}
+
 }  // namespace

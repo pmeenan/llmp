@@ -132,16 +132,19 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
         lane_scratch_(lane_scratch),
         owner_(std::move(owner)) {
     for (const PlanStep& step : lowered_.plan.steps) {
-      if (const auto at = registry_.Find(step.implementation)) {
-        if (const auto& capability = registry_.at(*at).capability) {
-          capturable_ = capturable_ && capability->capturable;
-        }
-      }
       nodes_ += step.nodes.size();
       const auto selected =
           step.nodes.size() == 1
               ? std::ranges::find(lowered_.selected, step.nodes[0], &SelectedNode::tensor)
               : lowered_.selected.end();
+      // Selected calls decide capture safety at bind/launch time via SelectedCall::capturable.
+      if (selected == lowered_.selected.end()) {
+        if (const auto at = registry_.Find(step.implementation)) {
+          if (const auto& capability = registry_.at(*at).capability) {
+            capturable_ = capturable_ && capability->capturable;
+          }
+        }
+      }
       if (step.implementation == kAttentionF32) {
         launches_ += AttentionF32Plan::kLaunchBound;
       } else if (step.implementation == kConv2dTiledF32) {
