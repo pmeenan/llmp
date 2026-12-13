@@ -6,11 +6,13 @@
 //   - llmp.kda.chunk / llmp.kda.fused_chunk (32-token WY/UT chunked prefill on BF16-pair MMA)
 //   - llmp.kda.chunk_norm_gate (fused chunked prefill + RMSNorm * sigmoid/SiLU epilogue)
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,6 +22,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -238,6 +241,43 @@ class KdaGpuTest : public ::testing::Test {
     }
     EXPECT_EQ(bf16.size() * sizeof(std::uint16_t), ggml_nbytes(tensor));
     EXPECT_EQ(cudaMemcpy(tensor->data, bf16.data(), ggml_nbytes(tensor), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    return tensor;
+  }
+
+  static std::uint16_t FloatToF16(float f) {
+    const __half h = __float2half_rn(f);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  }
+
+  static float F16ToFloat(std::uint16_t bits) {
+    __half h{};
+    std::memcpy(&h, &bits, sizeof(h));
+    return __half2float(h);
+  }
+
+  ggml_tensor* LeafF16(ggml_tensor* tensor, const std::vector<float>& data) {
+    const std::uint64_t address = Allocate(ggml_nbytes(tensor));
+    TensorArena::Bind(tensor, address);
+    std::vector<std::uint16_t> f16(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i) {
+      f16[i] = FloatToF16(data[i]);
+    }
+    EXPECT_EQ(f16.size() * sizeof(std::uint16_t), ggml_nbytes(tensor));
+    EXPECT_EQ(cudaMemcpy(tensor->data, f16.data(), ggml_nbytes(tensor), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    return tensor;
+  }
+
+  ggml_tensor* LeafI32(ggml_tensor* tensor, const std::vector<std::int32_t>& data) {
+    const std::uint64_t address = Allocate(ggml_nbytes(tensor));
+    TensorArena::Bind(tensor, address);
+    EXPECT_EQ(data.size() * sizeof(std::int32_t), ggml_nbytes(tensor));
+    EXPECT_EQ(cudaMemcpy(tensor->data, data.data(), ggml_nbytes(tensor), cudaMemcpyHostToDevice),
               cudaSuccess);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     return tensor;
@@ -869,6 +909,915 @@ TEST_F(KdaGpuTest, ChunkNormGateMatchesFp64Reference) {
           }
         }
       }
+    }
+  }
+}
+
+TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  if (!facts || !facts->bf16_mma) {
+    GTEST_SKIP() << "Requires BF16 MMA";
+  }
+
+  auto make_inputs = [](std::size_t d, std::size_t heads, std::size_t qk_heads, std::size_t tokens,
+                        std::uint32_t seed, auto&& fill_g) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::uniform_real_distribution<float> b_dist(0.05f, 0.95f);
+    CaseData cd;
+    cd.q.resize(d * qk_heads * tokens);
+    cd.k.resize(d * qk_heads * tokens);
+    cd.v.resize(d * heads * tokens);
+    cd.g.resize(d * heads * tokens);
+    cd.beta.resize(heads * tokens);
+    cd.s.resize(d * d * heads);
+    for (std::size_t i = 0; i < cd.q.size(); i += d) {
+      float sq = 0.0f, sk = 0.0f;
+      for (std::size_t j = 0; j < d; ++j) {
+        cd.q[i + j] = norm(rng);
+        cd.k[i + j] = norm(rng);
+        sq += cd.q[i + j] * cd.q[i + j];
+        sk += cd.k[i + j] * cd.k[i + j];
+      }
+      const float iq = 1.0f / std::sqrt(sq + 1e-6f);
+      const float ik = 1.0f / std::sqrt(sk + 1e-6f);
+      for (std::size_t j = 0; j < d; ++j) {
+        cd.q[i + j] *= iq;
+        cd.k[i + j] *= ik;
+      }
+    }
+    for (float& x : cd.v) x = norm(rng) * 0.5f;
+    for (float& x : cd.beta) x = b_dist(rng);
+    for (float& x : cd.s) x = norm(rng) * 0.25f;
+    fill_g(rng, cd.g);
+    return cd;
+  };
+
+  auto check_case = [&](std::size_t d, std::size_t heads, std::size_t qk_heads, std::size_t tokens,
+                        std::uint32_t seed, const std::string& label, auto&& fill_g) {
+    const CaseData cd = make_inputs(d, heads, qk_heads, tokens, seed, fill_g);
+    const auto ref =
+        ReferenceKda(d, heads, qk_heads, tokens, 1, 1, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
+
+    // 1. Standalone llmp.kda.chunk.
+    {
+      arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+      ggml_context* ctx = arena_->context();
+      const auto sd = static_cast<std::int64_t>(d);
+      const auto sh = static_cast<std::int64_t>(heads);
+      const auto sqk = static_cast<std::int64_t>(qk_heads);
+      const auto st = static_cast<std::int64_t>(tokens);
+      ggml_tensor* tq = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sqk, st, 1), cd.q);
+      ggml_tensor* tk = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sqk, st, 1), cd.k);
+      ggml_tensor* tv = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), cd.v);
+      ggml_tensor* tg = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), cd.g);
+      ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, sh, st, 1), cd.beta);
+      ggml_tensor* ts = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sd, sh, 1), cd.s);
+      ggml_tensor* node = Place(
+          ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg, tb, ts, nullptr, nullptr, nullptr, nullptr,
+                                   false));
+      ASSERT_TRUE(kg::RunKdaChunk(*launch_, node).has_value()) << label;
+      VerifyOutput(Download(node), ref, 2e-7, label);
+    }
+
+    // 2. Fused KdaChunkNormGate (D == 128 only; F32 & BF16 output, write_state = true & false).
+    if (d == 128) {
+      std::mt19937 nrng(seed + 10001U);
+      std::normal_distribution<float> norm(0.0f, 1.0f);
+      std::vector<float> nw(d);
+      std::vector<float> z(d * heads * tokens);
+      for (float& x : nw) x = 0.5f + 0.3f * norm(nrng);
+      for (float& x : z) x = norm(nrng);
+      for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (const bool write_state : {true, false}) {
+          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          ggml_context* ctx = arena_->context();
+          const auto sd = static_cast<std::int64_t>(d);
+          const auto sh = static_cast<std::int64_t>(heads);
+          const auto sqk = static_cast<std::int64_t>(qk_heads);
+          const auto st = static_cast<std::int64_t>(tokens);
+          ggml_tensor* tq = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sqk, st, 1), cd.q);
+          ggml_tensor* tk = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sqk, st, 1), cd.k);
+          ggml_tensor* tv = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), cd.v);
+          ggml_tensor* tg = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), cd.g);
+          ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, sh, st, 1), cd.beta);
+          ggml_tensor* ts = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sd, sh, 1), cd.s);
+          ggml_tensor* chunk =
+              Place(kg::KdaFusedStep(ctx, tq, tk, tv, tg, tb, ts, write_state, false));
+          ggml_tensor* t_nw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, sd), nw);
+          ggml_tensor* t_z = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sd * sh, st), z);
+          ggml_tensor* ng = Place(kg::GdnNormGate(ctx, chunk, t_nw, t_z, 1e-5f, dst_type, 1));
+          ASSERT_TRUE(kg::RunKdaChunkNormGate(*launch_, chunk, ng).has_value()) << label;
+          const auto want = ReferenceNormGate(ref.attn, nw, z, d, heads * tokens, 1e-5f, true);
+          const double bound = (dst_type == GGML_TYPE_BF16) ? 1e-4 : 2e-7;
+          EXPECT_LE(Nmse(DownloadAsFloat(ng), want), bound) << label;
+          const std::vector<float> got_s = Download(ts);
+          if (write_state) {
+            EXPECT_LE(Nmse(got_s, ref.state), 1e-7) << label;
+          } else {
+            EXPECT_EQ(got_s, cd.s) << label;
+          }
+        }
+      }
+    }
+  };
+
+  std::uint32_t seed = 4100U;
+  for (const auto [d, h, qk_h] :
+       {std::tuple{std::size_t{64}, std::size_t{8}, std::size_t{4}},
+        std::tuple{std::size_t{128}, std::size_t{16}, std::size_t{4}}}) {
+    for (const std::size_t tokens : {std::size_t{64}, std::size_t{128}, std::size_t{177},
+                                     std::size_t{512}}) {
+      check_case(d, h, qk_h, tokens, seed++,
+                 "uniform_g=-5.0 D=" + std::to_string(d) + " T=" + std::to_string(tokens),
+                 [](std::mt19937&, std::vector<float>& g) { std::ranges::fill(g, -5.0f); });
+
+      check_case(d, h, qk_h, tokens, seed++,
+                 "random_g[-5,0] D=" + std::to_string(d) + " T=" + std::to_string(tokens),
+                 [](std::mt19937& rng, std::vector<float>& g) {
+                   std::uniform_real_distribution<float> dist(-5.0f, 0.0f);
+                   for (float& x : g) x = dist(rng);
+                 });
+
+      check_case(d, h, qk_h, tokens, seed++,
+                 "step_g D=" + std::to_string(d) + " T=" + std::to_string(tokens),
+                 [d, h](std::mt19937&, std::vector<float>& g) {
+                   const std::size_t stride = d * h;
+                   for (std::size_t tok = 0; tok * stride < g.size(); ++tok) {
+                     for (std::size_t ch = 0; ch < stride; ++ch) {
+                       const bool half0 = (tok % 32U) < 16U;
+                       const bool flip = (ch & 1U) != 0U;
+                       g[(tok * stride) + ch] = (half0 != flip) ? -5.0f : -0.01f;
+                     }
+                   }
+                 });
+    }
+  }
+
+  // Partial tail n <= 16 (T = 41 -> n = 9, T = 79 -> n = 15) and fast -> !fast -> fast across
+  // chunks.
+  for (const std::size_t tokens : {std::size_t{41}, std::size_t{79}}) {
+    check_case(64, 8, 4, tokens, seed++, "tail<=16 uniform_g=-5.0 D=64 T=" + std::to_string(tokens),
+               [](std::mt19937&, std::vector<float>& g) { std::ranges::fill(g, -5.0f); });
+    check_case(128, 8, 4, tokens, seed++,
+               "tail<=16 random_g[-5,0] D=128 T=" + std::to_string(tokens),
+               [](std::mt19937& rng, std::vector<float>& g) {
+                 std::uniform_real_distribution<float> dist(-5.0f, 0.0f);
+                 for (float& x : g) x = dist(rng);
+               });
+  }
+  check_case(128, 8, 4, 79, seed++, "fast_to_slow_to_fast_tail15 D=128 T=79",
+             [](std::mt19937& rng, std::vector<float>& g) {
+               const std::size_t stride = 128U * 8U;
+               std::uniform_real_distribution<float> fast_dist(-5.0f, 0.0f);
+               for (std::size_t tok = 0; tok < 79U; ++tok) {
+                 const bool slow_chunk = tok >= 32U && tok < 64U;
+                 for (std::size_t ch = 0; ch < stride; ++ch) {
+                   g[(tok * stride) + ch] = slow_chunk ? -5.5f : fast_dist(rng);
+                 }
+               }
+             });
+  check_case(128, 8, 4, 79, seed++, "fast_to_slow_tail15 D=128 T=79",
+             [](std::mt19937& rng, std::vector<float>& g) {
+               const std::size_t stride = 128U * 8U;
+               std::uniform_real_distribution<float> fast_dist(-5.0f, 0.0f);
+               for (std::size_t tok = 0; tok < 79U; ++tok) {
+                 const bool slow_chunk = tok >= 64U;
+                 for (std::size_t ch = 0; ch < stride; ++ch) {
+                   g[(tok * stride) + ch] = slow_chunk ? -5.5f : fast_dist(rng);
+                 }
+               }
+             });
+
+  // Fallback checks beyond -g_last <= 160 or half-chunk drop <= 76.
+  check_case(128, 8, 4, 64, seed++, "fallback_g=-5.5",
+             [](std::mt19937&, std::vector<float>& g) { std::ranges::fill(g, -5.5f); });
+  check_case(128, 8, 4, 64, seed++, "fallback_half0_drop>76",
+             [](std::mt19937&, std::vector<float>& g) {
+               const std::size_t stride = 128U * 8U;
+               for (std::size_t tok = 0; tok < 64U; ++tok) {
+                 const std::size_t tloc = tok % 32U;
+                 const float gv = (tloc >= 1U && tloc <= 15U) ? -5.2f : 0.0f;
+                 std::fill_n(g.data() + (tok * stride), stride, gv);
+               }
+             });
+  check_case(128, 8, 4, 64, seed++, "fallback_half1_drop>76",
+             [](std::mt19937&, std::vector<float>& g) {
+               const std::size_t stride = 128U * 8U;
+               for (std::size_t tok = 0; tok < 64U; ++tok) {
+                 const std::size_t tloc = tok % 32U;
+                 const float gv = (tloc >= 17U && tloc <= 31U) ? -5.2f : 0.0f;
+                 std::fill_n(g.data() + (tok * stride), stride, gv);
+               }
+             });
+}
+
+TEST_F(KdaGpuTest, StrongDecayPrefillBenchH64D128) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  if (!facts || !facts->bf16_mma) {
+    GTEST_SKIP() << "Requires BF16 MMA";
+  }
+
+  constexpr std::size_t kD = 128;
+  constexpr std::size_t kH = 64;
+  constexpr std::size_t kT = 4096;
+  arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+
+  std::mt19937 rng(7001U);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::uniform_real_distribution<float> b_dist(0.05f, 0.95f);
+  std::vector<float> q(kD * kH * kT), k(kD * kH * kT), v(kD * kH * kT), beta(kH * kT),
+      s_init(kD * kD * kH);
+  for (std::size_t i = 0; i < q.size(); i += kD) {
+    float sq = 0.0f, sk = 0.0f;
+    for (std::size_t j = 0; j < kD; ++j) {
+      q[i + j] = norm(rng);
+      k[i + j] = norm(rng);
+      sq += q[i + j] * q[i + j];
+      sk += k[i + j] * k[i + j];
+    }
+    const float iq = 1.0f / std::sqrt(sq + 1e-6f);
+    const float ik = 1.0f / std::sqrt(sk + 1e-6f);
+    for (std::size_t j = 0; j < kD; ++j) {
+      q[i + j] *= iq;
+      k[i + j] *= ik;
+    }
+  }
+  for (float& x : v) x = norm(rng) * 0.5f;
+  for (float& x : beta) x = b_dist(rng);
+  for (float& x : s_init) x = norm(rng) * 0.25f;
+  std::vector<float> g_fast(kD * kH * kT, -3.5f);
+  std::vector<float> g_slow(kD * kH * kT, -5.5f);
+
+  ggml_context* ctx = arena_->context();
+  const auto sd = static_cast<std::int64_t>(kD);
+  const auto sh = static_cast<std::int64_t>(kH);
+  const auto st = static_cast<std::int64_t>(kT);
+  ggml_tensor* tq = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), q);
+  ggml_tensor* tk = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), k);
+  ggml_tensor* tv = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), v);
+  ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, sh, st, 1), beta);
+  ggml_tensor* tg_fast = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), g_fast);
+  ggml_tensor* tg_slow = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sh, st, 1), g_slow);
+  ggml_tensor* ts_step = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sd, sh, 1), s_init);
+  ggml_tensor* ts_fast = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sd, sh, 1), s_init);
+  ggml_tensor* ts_slow = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, sd, sd, sh, 1), s_init);
+
+  ggml_tensor* n_step = Place(
+      ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg_fast, tb, ts_step, nullptr, nullptr, nullptr,
+                               nullptr, false));
+  ggml_tensor* n_fast = Place(
+      ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg_fast, tb, ts_fast, nullptr, nullptr, nullptr,
+                               nullptr, false));
+  ggml_tensor* n_slow = Place(
+      ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg_slow, tb, ts_slow, nullptr, nullptr, nullptr,
+                               nullptr, false));
+
+  ASSERT_TRUE(kg::RunKdaStep(*launch_, n_step).has_value());
+  ASSERT_TRUE(kg::RunKdaChunk(*launch_, n_fast).has_value());
+  const std::vector<float> got_step = Download(n_step);
+  const std::vector<float> got_fast = Download(n_fast);
+  std::vector<double> step_fp64(got_step.begin(), got_step.end());
+  EXPECT_LE(Nmse(got_fast, step_fp64), 1e-7);
+
+  cudaEvent_t ev0{}, ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  auto bench_ms = [&](ggml_tensor* node) -> float {
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_TRUE(kg::RunKdaChunk(*launch_, node).has_value());
+    }
+    Finish();
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+    std::vector<float> ms(5);
+    for (float& m : ms) {
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (int b = 0; b < 3; ++b) {
+        EXPECT_TRUE(kg::RunKdaChunk(*launch_, node).has_value());
+      }
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      EXPECT_EQ(cudaEventElapsedTime(&m, ev0, ev1), cudaSuccess);
+      m /= 3.0f;
+    }
+    std::ranges::sort(ms);
+    return ms[ms.size() / 2];
+  };
+
+  const float fast_ms = bench_ms(n_fast);
+  const float slow_ms = bench_ms(n_slow);
+  EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+
+  const float speedup = slow_ms / fast_ms;
+  std::cout << std::fixed << std::setprecision(3) << "[BENCH] KdaChunkKernel H=64 D=128 T=4096"
+            << " g=-3.5 (fast) = " << fast_ms << " ms vs g=-5.5 (!fast) = " << slow_ms
+            << " ms (speedup = " << std::setprecision(2) << speedup << "x)\n";
+  EXPECT_GT(speedup, 2.0f);
+}
+
+TEST_F(KdaGpuTest, GdnConvAndHistoryAcceptF16Qkv) {
+  auto reg = llmp::execution::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(reg.has_value());
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  const std::uint32_t arch = (facts && facts->architecture > 0) ? (facts->architecture / 10U) : 80U;
+  const std::uint32_t features =
+      (facts && facts->bf16_mma) ? llmp::execution::Feature::kBf16Mma : 0U;
+
+  // 1. Registry capability checks for Encoding::kF16 qkv input.
+  {
+    constexpr std::uint64_t kC = 256;
+    constexpr std::uint64_t kT = 16;
+    std::array<llmp::execution::OperandFormat, 4> ops{};
+    ops[0] = {.operand = 0,
+              .encoding = llmp::format::Encoding::kF16,
+              .layout = llmp::format::Layout::kDense,
+              .ne = {kC, kT, 1, 1}};
+    ops[1] = {.operand = 1,
+              .encoding = llmp::format::Encoding::kF32,
+              .layout = llmp::format::Layout::kDense,
+              .ne = {3 * kC, 1, 1, 1}};
+    ops[2] = {.operand = 2,
+              .encoding = llmp::format::Encoding::kF32,
+              .layout = llmp::format::Layout::kDense,
+              .ne = {4, kC, 1, 1}};
+    ops[3] = {.operand = llmp::execution::kOutputOperand,
+              .encoding = llmp::format::Encoding::kF32,
+              .layout = llmp::format::Layout::kDense,
+              .ne = {kC, kT, 1, 1}};
+    const ir::GdnConvParams conv_p{.eps = 1e-6f, .scale = 1.0f, .qk_channels = kC, .head = 128};
+    llmp::execution::CapabilityQuery q{};
+    q.op = ir::Fused(ir::FusedKind::kGdnConv);
+    q.arch = arch;
+    q.features = features;
+    q.operands = ops;
+    q.params = std::as_bytes(std::span(&conv_p, 1));
+    const auto best = llmp::execution::BestCandidate(*reg, q);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(reg->at(*best).name, kg::kGdnConvName);
+
+    std::array<llmp::execution::OperandFormat, 3> hops{
+        ops[0],
+        ops[1],
+        {.operand = llmp::execution::kOutputOperand,
+         .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {3 * kC, 1, 1, 1}},
+    };
+    const ir::GdnHistoryParams hist_p{.taps = 3};
+    llmp::execution::CapabilityQuery hq{};
+    hq.op = ir::Fused(ir::FusedKind::kGdnHistory);
+    hq.arch = arch;
+    hq.features = features;
+    hq.operands = hops;
+    hq.params = std::as_bytes(std::span(&hist_p, 1));
+    const auto hbest = llmp::execution::BestCandidate(*reg, hq);
+    ASSERT_TRUE(hbest.has_value());
+    EXPECT_EQ(reg->at(*hbest).name, kg::kGdnHistoryName);
+
+    std::vector<llmp::execution::OperandFormat> oops;
+    oops.push_back(ops[0]);
+    oops.push_back({.operand = 1,
+                    .encoding = llmp::format::Encoding::kF32,
+                    .layout = llmp::format::Layout::kDense,
+                    .ne = {4, kC, 1, 1}});
+    oops.push_back({.operand = 2,
+                    .encoding = llmp::format::Encoding::kI32,
+                    .layout = llmp::format::Layout::kDense,
+                    .ne = {1, 1, 1, 1}});
+    oops.push_back({.operand = 3,
+                    .encoding = llmp::format::Encoding::kF32,
+                    .layout = llmp::format::Layout::kDense,
+                    .ne = {3 * kC, 1, 1, 1}});
+    oops.push_back({.operand = 4,
+                    .encoding = llmp::format::Encoding::kF32,
+                    .layout = llmp::format::Layout::kDense,
+                    .ne = {3 * kC, 1, 1, 1}});
+    oops.push_back(ops[3]);
+    const ir::GdnOwnersConvParams oconv_p{
+        .conv = {.eps = 1e-6f, .scale = 0.5f, .qk_channels = kC, .head = 128},
+        .owners = 2,
+        .read_only = false};
+    llmp::execution::CapabilityQuery oq{};
+    oq.op = ir::Fused(ir::FusedKind::kGdnOwnersConv);
+    oq.arch = arch;
+    oq.features = features;
+    oq.operands = oops;
+    oq.params = std::as_bytes(std::span(&oconv_p, 1));
+    const auto obest = llmp::execution::BestCandidate(*reg, oq);
+    ASSERT_TRUE(obest.has_value());
+    EXPECT_EQ(reg->at(*obest).name, kg::kGdnOwnersConvName);
+  }
+
+  // 2. GdnConv & GdnHistory on F16 qkv match F32(F16ToFloat(qkv)) bit-for-bit and CPU reference.
+  std::mt19937 rng(8100U);
+  std::normal_distribution<float> norm(0.0f, 0.5f);
+  constexpr std::int64_t kHead = 128;
+  constexpr std::int64_t kQkCh = 2 * kHead;
+  constexpr std::int64_t kCh = 4 * kHead;
+  constexpr float kEps = 1e-6f;
+  constexpr float kScale = 1.0f / 11.3137085f;
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{6}, std::int64_t{37}}) {
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+    std::vector<float> x_raw(static_cast<std::size_t>(kCh * t));
+    std::vector<float> x_q(static_cast<std::size_t>(kCh * t));
+    std::vector<float> hist(static_cast<std::size_t>(3 * kCh));
+    std::vector<float> w(static_cast<std::size_t>(4 * kCh));
+    for (std::size_t i = 0; i < x_raw.size(); ++i) {
+      x_raw[i] = norm(rng);
+      x_q[i] = F16ToFloat(FloatToF16(x_raw[i]));
+    }
+    for (float& v : hist) v = norm(rng);
+    for (float& v : w) v = norm(rng);
+
+    ggml_tensor* tx_f16 = LeafF16(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kCh, t), x_raw);
+    ggml_tensor* tx_f32 = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kCh, t), x_q);
+    ggml_tensor* th = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kCh), hist);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, kCh), w);
+
+    ggml_tensor* c_f16 = Place(kg::GdnConv(ctx, tx_f16, th, tw, kQkCh, kHead, kEps, kScale));
+    ggml_tensor* c_f32 = Place(kg::GdnConv(ctx, tx_f32, th, tw, kQkCh, kHead, kEps, kScale));
+    ASSERT_TRUE(kg::RunGdnConv(*launch_, c_f16).has_value());
+    ASSERT_TRUE(kg::RunGdnConv(*launch_, c_f32).has_value());
+    const auto got_f16 = Download(c_f16);
+    const auto got_f32 = Download(c_f32);
+    EXPECT_EQ(got_f16, got_f32) << "GdnConv F16 T=" << t;
+
+    // CPU reference on F16-rounded values.
+    std::vector<double> ref_out(static_cast<std::size_t>(kCh * t), 0.0);
+    for (std::size_t row = 0; row < static_cast<std::size_t>(t); ++row) {
+      for (std::size_t h = 0; h < static_cast<std::size_t>(kCh / kHead); ++h) {
+        std::array<double, kHead> silu{};
+        double ss = 0.0;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kHead); ++i) {
+          const std::size_t c = (h * static_cast<std::size_t>(kHead)) + i;
+          double sum = 0.0;
+          for (std::size_t j = 0; j < 4; ++j) {
+            const std::size_t tau = row + j;
+            const double val =
+                (tau < 3) ? hist[(c * 3) + tau]
+                          : x_q[((tau - 3) * static_cast<std::size_t>(kCh)) + c];
+            sum += val * static_cast<double>(w[(c * 4) + j]);
+          }
+          const double v = sum / (1.0 + std::exp(-sum));
+          silu[i] = v;
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt((ss / static_cast<double>(kHead)) + kEps);
+        const bool is_qk =
+            (h * static_cast<std::size_t>(kHead)) < static_cast<std::size_t>(kQkCh);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kHead); ++i) {
+          const std::size_t c = (h * static_cast<std::size_t>(kHead)) + i;
+          const double v = silu[i];
+          ref_out[(row * static_cast<std::size_t>(kCh)) + c] =
+              is_qk ? (v * inv * static_cast<double>(kScale)) : v;
+        }
+      }
+    }
+    EXPECT_LE(MaxAbs(got_f16, ref_out), 1e-5) << "GdnConv CPU ref T=" << t;
+
+    ggml_tensor* h_f16 = Place(kg::GdnHistory(ctx, tx_f16, 3, th));
+    ggml_tensor* h_f32 = Place(kg::GdnHistory(ctx, tx_f32, 3, th));
+    ASSERT_TRUE(kg::RunGdnHistory(*launch_, h_f16).has_value());
+    ASSERT_TRUE(kg::RunGdnHistory(*launch_, h_f32).has_value());
+    EXPECT_EQ(Download(h_f16), Download(h_f32)) << "GdnHistory F16 T=" << t;
+  }
+
+  // 3. GdnOwnersConv (owners=3, n=4, write=true & false) on F16 qkv matches F32 bit-for-bit.
+  for (const bool write : {true, false}) {
+    constexpr std::int64_t kOwners = 3;
+    constexpr std::int64_t kN = 4;
+    constexpr std::int64_t kTotal = kOwners * kN;
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+    std::vector<float> x_raw(static_cast<std::size_t>(kCh * kTotal));
+    std::vector<float> x_q(static_cast<std::size_t>(kCh * kTotal));
+    std::vector<float> w(static_cast<std::size_t>(4 * kCh));
+    for (std::size_t i = 0; i < x_raw.size(); ++i) {
+      x_raw[i] = norm(rng);
+      x_q[i] = F16ToFloat(FloatToF16(x_raw[i]));
+    }
+    for (float& v : w) v = norm(rng);
+    ggml_tensor* tx_f16 = LeafF16(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kCh, kTotal), x_raw);
+    ggml_tensor* tx_f32 = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kCh, kTotal), x_q);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, kCh), w);
+
+    std::array<std::vector<float>, kOwners> h_init;
+    std::array<ggml_tensor*, kOwners> h_f16{};
+    std::array<ggml_tensor*, kOwners> h_f32{};
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      h_init[o].resize(static_cast<std::size_t>(3 * kCh));
+      for (float& v : h_init[o]) v = norm(rng);
+      h_f16[o] = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kCh), h_init[o]);
+      h_f32[o] = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kCh), h_init[o]);
+    }
+    ggml_tensor* oc_f16 =
+        Place(kg::GdnOwnersConv(ctx, tx_f16, tw, h_f16, kQkCh, kHead, kEps, kScale, write));
+    ggml_tensor* oc_f32 =
+        Place(kg::GdnOwnersConv(ctx, tx_f32, tw, h_f32, kQkCh, kHead, kEps, kScale, write));
+    ASSERT_TRUE(kg::RunGdnOwnersConv(*launch_, oc_f16).has_value());
+    ASSERT_TRUE(kg::RunGdnOwnersConv(*launch_, oc_f32).has_value());
+    EXPECT_EQ(Download(oc_f16), Download(oc_f32)) << "GdnOwnersConv write=" << write;
+    for (std::size_t o = 0; o < kOwners; ++o) {
+      const auto got_h16 = Download(h_f16[o]);
+      EXPECT_EQ(got_h16, Download(h_f32[o])) << "GdnOwnersConv hist write=" << write;
+      if (!write) {
+        EXPECT_EQ(got_h16, h_init[o]) << "read-only GdnOwnersConv mutated history";
+      }
+    }
+  }
+}
+
+TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
+  auto reg = llmp::execution::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(reg.has_value());
+  ASSERT_TRUE(reg->Find(kg::kKdaOwnersStepName).has_value());
+  ASSERT_TRUE(reg->Find(kg::kKdaOwnersCommitStepName).has_value());
+
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  const std::uint32_t arch = (facts && facts->architecture > 0) ? (facts->architecture / 10U) : 80U;
+  const std::uint32_t features =
+      (facts && facts->bf16_mma) ? llmp::execution::Feature::kBf16Mma : 0U;
+
+  // 1. Registry selection checks for vector-gate KdaOwnersStep and KdaOwnersCommitStep.
+  {
+    constexpr std::uint64_t kD = 128;
+    constexpr std::uint64_t kHeads = 8;
+    constexpr std::uint64_t kKHeads = 4;
+    constexpr std::uint64_t kOwners = 3;
+    constexpr std::uint64_t kN = 4;
+    constexpr std::uint64_t kCh = ((2 * kKHeads) + kHeads) * kD;
+    std::vector<llmp::execution::OperandFormat> sops{
+        {.operand = 0,
+         .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {kCh, kOwners * kN, 1, 1}},
+        {.operand = 1,
+         .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {kD, kHeads, kOwners * kN, 1}},
+        {.operand = 2,
+         .encoding = llmp::format::Encoding::kF32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {1, kHeads, kOwners * kN, 1}},
+        {.operand = 3,
+         .encoding = llmp::format::Encoding::kI32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {1, 1, 1, 1}},
+    };
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      sops.push_back({.operand = static_cast<std::uint8_t>(4 + o),
+                      .encoding = llmp::format::Encoding::kF32,
+                      .layout = llmp::format::Layout::kDense,
+                      .ne = {kD, kD, kHeads, 1}});
+    }
+    sops.push_back({.operand = llmp::execution::kOutputOperand,
+                    .encoding = llmp::format::Encoding::kF32,
+                    .layout = llmp::format::Layout::kDense,
+                    .ne = {kD, kHeads, kOwners * kN, 1}});
+    const ir::GdnOwnersStepParams sp{
+        .owners = kOwners, .k_heads = kKHeads, .head = kD, .grouped = false, .read_only = false};
+    llmp::execution::CapabilityQuery sq{};
+    sq.op = ir::Fused(ir::FusedKind::kGdnOwnersStep);
+    sq.arch = arch;
+    sq.features = features;
+    sq.operands = sops;
+    sq.params = std::as_bytes(std::span(&sp, 1));
+    const auto sbest = llmp::execution::BestCandidate(*reg, sq);
+    ASSERT_TRUE(sbest.has_value());
+    EXPECT_EQ(reg->at(*sbest).name, kg::kKdaOwnersStepName);
+
+    std::vector<llmp::execution::OperandFormat> cops{
+        {.operand = 0,
+         .encoding = llmp::format::Encoding::kI32,
+         .layout = llmp::format::Layout::kDense,
+         .ne = {kOwners * kN, 1, 1, 1}},
+    };
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      cops.push_back({.operand = static_cast<std::uint8_t>(1 + (4 * o)),
+                      .encoding = llmp::format::Encoding::kF32,
+                      .layout = llmp::format::Layout::kDense,
+                      .ne = {kD, kD, kHeads, 1}});
+      cops.push_back({.operand = static_cast<std::uint8_t>(2 + (4 * o)),
+                      .encoding = llmp::format::Encoding::kF32,
+                      .layout = llmp::format::Layout::kDense,
+                      .ne = {kCh, kN, 1, 1}});
+      cops.push_back({.operand = static_cast<std::uint8_t>(3 + (4 * o)),
+                      .encoding = llmp::format::Encoding::kF32,
+                      .layout = llmp::format::Layout::kDense,
+                      .ne = {kD * kHeads, kN, 1, 1}});
+      cops.push_back({.operand = static_cast<std::uint8_t>(4 + (4 * o)),
+                      .encoding = llmp::format::Encoding::kF32,
+                      .layout = llmp::format::Layout::kDense,
+                      .ne = {kHeads, kN, 1, 1}});
+    }
+    const ir::GdnOwnersCommitStepParams cp{.owners = kOwners,
+                                           .k_heads = kKHeads,
+                                           .head = kD,
+                                           .max_rows = kN,
+                                           .first_owner = 0,
+                                           .grouped = false};
+    llmp::execution::CapabilityQuery cq{};
+    cq.op = ir::Fused(ir::FusedKind::kGdnOwnersCommitStep);
+    cq.arch = arch;
+    cq.features = features;
+    cq.operands = cops;
+    cq.params = std::as_bytes(std::span(&cp, 1));
+    const auto cbest = llmp::execution::BestCandidate(*reg, cq);
+    ASSERT_TRUE(cbest.has_value());
+    EXPECT_EQ(reg->at(*cbest).name, kg::kKdaOwnersCommitStepName);
+  }
+
+  constexpr std::int64_t kD = 128;
+  constexpr std::int64_t kHeads = 8;
+  std::mt19937 rng(9300U);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::uniform_real_distribution<float> g_dist(-3.0f, -0.02f);
+  std::uniform_real_distribution<float> b_dist(0.05f, 0.95f);
+
+  // 2. KdaOwnersStep across owners = 1..4, n = 1..5, k_heads = {4, 8}, grouped & write = {false, true}.
+  for (const std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
+    for (const std::int64_t n : {std::int64_t{1}, std::int64_t{3}, std::int64_t{5}}) {
+      for (const std::int64_t k_heads : {std::int64_t{4}, std::int64_t{8}}) {
+        for (const bool grouped : {false, true}) {
+          if (k_heads == kHeads && grouped) continue;
+          for (const bool write : {true, false}) {
+            arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+            ggml_context* ctx = arena_->context();
+            const std::int64_t total = static_cast<std::int64_t>(owners) * n;
+            const std::int64_t ch = ((2 * k_heads) + kHeads) * kD;
+            std::vector<float> conv_h(static_cast<std::size_t>(ch * total));
+            std::vector<float> g_h(static_cast<std::size_t>(kD * kHeads * total));
+            std::vector<float> b_h(static_cast<std::size_t>(kHeads * total));
+            for (float& x : conv_h) x = norm(rng);
+            for (float& x : g_h) x = g_dist(rng);
+            for (float& x : b_h) x = b_dist(rng);
+
+            ggml_tensor* t_conv = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, total), conv_h);
+            ggml_tensor* t_g = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kHeads, total), g_h);
+            ggml_tensor* t_b = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kHeads, total), b_h);
+
+            std::vector<std::vector<float>> s_init(owners);
+            std::vector<ggml_tensor*> st_ptrs(owners);
+            for (std::size_t o = 0; o < owners; ++o) {
+              s_init[o].resize(static_cast<std::size_t>(kD * kD * kHeads));
+              for (float& x : s_init[o]) x = norm(rng) * 0.2f;
+              st_ptrs[o] = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), s_init[o]);
+            }
+
+            ggml_tensor* step =
+                Place(kg::KdaOwnersStep(ctx, t_conv, t_g, t_b, st_ptrs, k_heads, grouped, write));
+            ASSERT_TRUE(kg::RunKdaOwnersStep(*launch_, step).has_value());
+            const std::vector<float> got_all = Download(step);
+
+            const std::size_t owner_out = static_cast<std::size_t>(kD * kHeads * n);
+            for (std::size_t o = 0; o < owners; ++o) {
+              const std::size_t r0 = o * static_cast<std::size_t>(n);
+              std::vector<float> q_o(static_cast<std::size_t>(kD * kHeads * n));
+              std::vector<float> k_o(static_cast<std::size_t>(kD * kHeads * n));
+              std::vector<float> v_o(static_cast<std::size_t>(kD * kHeads * n));
+              for (std::int64_t r = 0; r < n; ++r) {
+                const float* row_c = conv_h.data() +
+                    ((r0 + static_cast<std::size_t>(r)) * static_cast<std::size_t>(ch));
+                for (std::int64_t h = 0; h < kHeads; ++h) {
+                  const std::int64_t hq = grouped ? (h / (kHeads / k_heads)) : (h % k_heads);
+                  const std::size_t dst_off =
+                      (static_cast<std::size_t>(r) * kHeads + static_cast<std::size_t>(h)) * kD;
+                  std::copy_n(row_c + (hq * kD), kD, q_o.data() + dst_off);
+                  std::copy_n(row_c + ((k_heads + hq) * kD), kD, k_o.data() + dst_off);
+                  std::copy_n(row_c + (((2 * k_heads) + h) * kD), kD, v_o.data() + dst_off);
+                }
+              }
+              std::vector<float> g_o(
+                  g_h.begin() +
+                      static_cast<std::ptrdiff_t>((r0 + static_cast<std::size_t>(0)) * kD * kHeads),
+                  g_h.begin() +
+                      static_cast<std::ptrdiff_t>((r0 + static_cast<std::size_t>(n)) * kD * kHeads));
+              std::vector<float> b_o(
+                  b_h.begin() + static_cast<std::ptrdiff_t>(r0 * kHeads),
+                  b_h.begin() +
+                      static_cast<std::ptrdiff_t>((r0 + static_cast<std::size_t>(n)) * kHeads));
+              const auto ref =
+                  ReferenceKda(kD, kHeads, kHeads, static_cast<std::size_t>(n), 1, 1, q_o, k_o,
+                               v_o, g_o, b_o, s_init[o]);
+              std::vector<float> got_o(
+                  got_all.begin() + static_cast<std::ptrdiff_t>(o * owner_out),
+                  got_all.begin() + static_cast<std::ptrdiff_t>((o + 1) * owner_out));
+              EXPECT_LE(Nmse(got_o, ref.attn), 1e-10);
+              const std::vector<float> got_s = Download(st_ptrs[o]);
+              if (write) {
+                EXPECT_LE(Nmse(got_s, ref.state), 1e-10);
+              } else {
+                EXPECT_EQ(got_s, s_init[o]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Multi-owner runtime-keep verify -> commit: GdnOwnersCommitHist + KdaOwnersCommitStep
+  // across owners = 1..4, max_rows = 4..5, keep = 1..5, first_owner = 0/1, aligned & unaligned16.
+  struct CommitCase {
+    std::size_t owners;
+    std::int64_t k_heads;
+    bool grouped;
+    std::int64_t max_rows;
+    std::int64_t first_owner;
+    std::vector<std::int32_t> keeps;
+    bool misalign16;
+  };
+  const std::vector<CommitCase> commit_cases{
+      {.owners = 1,
+       .k_heads = 8,
+       .grouped = false,
+       .max_rows = 4,
+       .first_owner = 0,
+       .keeps = {2},
+       .misalign16 = false},
+      {.owners = 4,
+       .k_heads = 8,
+       .grouped = false,
+       .max_rows = 5,
+       .first_owner = 0,
+       .keeps = {1, 5, 2, 4},
+       .misalign16 = false},
+      {.owners = 3,
+       .k_heads = 4,
+       .grouped = true,
+       .max_rows = 5,
+       .first_owner = 1,
+       .keeps = {3, 1, 5},
+       .misalign16 = true},
+  };
+  for (const CommitCase& cc : commit_cases) {
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(256).value());
+    ggml_context* ctx = arena_->context();
+    const std::int64_t ch = ((2 * cc.k_heads) + kHeads) * kD;
+    const std::int64_t total_slots = cc.first_owner + static_cast<std::int64_t>(cc.owners);
+    std::vector<std::int32_t> pos_h(static_cast<std::size_t>(total_slots * cc.max_rows), 99);
+    for (std::size_t o = 0; o < cc.owners; ++o) {
+      for (std::int64_t r = 0; r < cc.max_rows; ++r) {
+        pos_h[static_cast<std::size_t>(
+            ((cc.first_owner + static_cast<std::int64_t>(o)) * cc.max_rows) + r)] =
+            cc.keeps[o] + static_cast<std::int32_t>(r);
+      }
+    }
+    ggml_tensor* t_pos = LeafI32(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_slots * cc.max_rows),
+                                 pos_h);
+
+    auto make_aligned_or_shifted = [&](ggml_tensor* base, const std::vector<float>& vals) {
+      if (!cc.misalign16) {
+        return Leaf(base, vals);
+      }
+      // Allocate base + 1 float and view at +4B offset so data pointer % 16 == 4 (kAligned16=false).
+      std::vector<float> padded(vals.size() + 1, 0.0f);
+      std::copy(vals.begin(), vals.end(), padded.begin() + 1);
+      ggml_tensor* backing =
+          Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(padded.size())),
+               padded);
+      return ggml_view_4d(ctx, backing, base->ne[0], base->ne[1], base->ne[2], base->ne[3],
+                          base->nb[1], base->nb[2], base->nb[3], sizeof(float));
+    };
+
+    std::vector<ggml_tensor*> hist_pairs(2 * cc.owners);
+    std::vector<ggml_tensor*> step_quads(4 * cc.owners);
+    std::vector<ggml_tensor*> got_hist(cc.owners);
+    std::vector<ggml_tensor*> got_st(cc.owners);
+    std::vector<ggml_tensor*> ref_hist(cc.owners);
+    std::vector<ggml_tensor*> ref_st(cc.owners);
+    std::vector<KdaRefOut> fp64_refs(cc.owners);
+
+    for (std::size_t o = 0; o < cc.owners; ++o) {
+      std::vector<float> h_init(static_cast<std::size_t>(3 * ch));
+      std::vector<float> s_init(static_cast<std::size_t>(kD * kD * kHeads));
+      std::vector<float> qkv_o(static_cast<std::size_t>(ch * cc.max_rows));
+      std::vector<float> conv_o(static_cast<std::size_t>(ch * cc.max_rows));
+      std::vector<float> g_o(static_cast<std::size_t>(kD * kHeads * cc.max_rows));
+      std::vector<float> b_o(static_cast<std::size_t>(kHeads * cc.max_rows));
+      for (float& x : h_init) x = norm(rng);
+      for (float& x : s_init) x = norm(rng) * 0.2f;
+      for (float& x : qkv_o) x = norm(rng);
+      for (float& x : conv_o) x = norm(rng);
+      for (float& x : g_o) x = g_dist(rng);
+      for (float& x : b_o) x = b_dist(rng);
+
+      got_hist[o] = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * ch), h_init);
+      got_st[o] = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), s_init);
+      hist_pairs[2 * o] = got_hist[o];
+      hist_pairs[(2 * o) + 1] = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, cc.max_rows), qkv_o);
+      step_quads[4 * o] = got_st[o];
+      step_quads[(4 * o) + 1] = make_aligned_or_shifted(
+          ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, cc.max_rows), conv_o);
+      step_quads[(4 * o) + 2] = make_aligned_or_shifted(
+          ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kD * kHeads, cc.max_rows), g_o);
+      step_quads[(4 * o) + 3] =
+          Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kHeads, cc.max_rows), b_o);
+
+      const std::int64_t k = cc.keeps[o];
+      std::vector<float> qkv_k(qkv_o.begin(), qkv_o.begin() + static_cast<std::ptrdiff_t>(k * ch));
+      std::vector<float> conv_k(conv_o.begin(), conv_o.begin() + static_cast<std::ptrdiff_t>(k * ch));
+      std::vector<float> g_k(g_o.begin(),
+                             g_o.begin() + static_cast<std::ptrdiff_t>(k * kD * kHeads));
+      std::vector<float> b_k(b_o.begin(), b_o.begin() + static_cast<std::ptrdiff_t>(k * kHeads));
+
+      ggml_tensor* h_in = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * ch), h_init);
+      ggml_tensor* qkv_kt = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, k), qkv_k);
+      ref_hist[o] = Place(kg::GdnHistory(ctx, qkv_kt, 3, k < 3 ? h_in : nullptr));
+      ASSERT_TRUE(kg::RunGdnHistory(*launch_, ref_hist[o]).has_value());
+
+      ref_st[o] = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), s_init);
+      ggml_tensor* conv_kt = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, k), conv_k);
+      ggml_tensor* g_kt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kHeads, k), g_k);
+      ggml_tensor* b_kt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kHeads, k), b_k);
+      ggml_tensor* ref_step = Place(
+          kg::KdaOwnersStep(ctx, conv_kt, g_kt, b_kt, std::span(&ref_st[o], 1), cc.k_heads,
+                            cc.grouped, true));
+      ASSERT_TRUE(kg::RunKdaOwnersStep(*launch_, ref_step).has_value());
+
+      std::vector<float> q_ref(static_cast<std::size_t>(kD * kHeads * k));
+      std::vector<float> k_ref(static_cast<std::size_t>(kD * kHeads * k));
+      std::vector<float> v_ref(static_cast<std::size_t>(kD * kHeads * k));
+      for (std::int64_t r = 0; r < k; ++r) {
+        const float* row_c = conv_k.data() + (r * ch);
+        for (std::int64_t h = 0; h < kHeads; ++h) {
+          const std::int64_t hq = cc.grouped ? (h / (kHeads / cc.k_heads)) : (h % cc.k_heads);
+          const std::size_t dst_off =
+              (static_cast<std::size_t>(r) * kHeads + static_cast<std::size_t>(h)) * kD;
+          std::copy_n(row_c + (hq * kD), kD, q_ref.data() + dst_off);
+          std::copy_n(row_c + ((cc.k_heads + hq) * kD), kD, k_ref.data() + dst_off);
+          std::copy_n(row_c + (((2 * cc.k_heads) + h) * kD), kD, v_ref.data() + dst_off);
+        }
+      }
+      fp64_refs[o] = ReferenceKda(kD, kHeads, kHeads, static_cast<std::size_t>(k), 1, 1, q_ref,
+                                  k_ref, v_ref, g_k, b_k, s_init);
+    }
+
+    ggml_tensor* chist = Place(
+        kg::GdnOwnersCommitHist(ctx, t_pos, hist_pairs, cc.max_rows, cc.first_owner, 3));
+    ggml_tensor* cstep = Place(kg::KdaOwnersCommitStep(
+        ctx, t_pos, step_quads, cc.k_heads, cc.max_rows, cc.first_owner, cc.grouped));
+    ASSERT_TRUE(kg::RunGdnOwnersCommitHist(*launch_, chist).has_value());
+    ASSERT_TRUE(kg::RunKdaOwnersCommitStep(*launch_, cstep).has_value());
+
+    for (std::size_t o = 0; o < cc.owners; ++o) {
+      EXPECT_EQ(Download(got_hist[o]), Download(ref_hist[o]));
+      const std::vector<float> got_so = Download(got_st[o]);
+      EXPECT_EQ(got_so, Download(ref_st[o]));
+      EXPECT_LE(Nmse(got_so, fp64_refs[o].state), 1e-10);
+    }
+
+    // 4. Reject sub-4B (2-byte shifted) views on positions / commit buffers and check keep=0 clamp.
+    if (cc.owners == 1 && !cc.misalign16) {
+      ggml_tensor* pos_pad = LeafI32(
+          ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (total_slots * cc.max_rows) + 1),
+          std::vector<std::int32_t>(static_cast<std::size_t>(total_slots * cc.max_rows) + 1, 0));
+      ggml_tensor* pos_mis = ggml_view_1d(ctx, pos_pad, total_slots * cc.max_rows, 2);
+      ggml_tensor* chist_mis =
+          Place(kg::GdnOwnersCommitHist(ctx, pos_mis, hist_pairs, cc.max_rows, cc.first_owner, 3));
+      ggml_tensor* cstep_mis = Place(kg::KdaOwnersCommitStep(
+          ctx, pos_mis, step_quads, cc.k_heads, cc.max_rows, cc.first_owner, cc.grouped));
+      EXPECT_FALSE(kg::CheckGdnOwnersCommitHist(chist_mis).has_value());
+      EXPECT_FALSE(kg::CheckKdaOwnersCommitStep(cstep_mis).has_value());
+
+      std::vector<ggml_tensor*> bad_quads = step_quads;
+      ggml_tensor* conv_pad =
+          Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (ch * cc.max_rows) + 1),
+               std::vector<float>(static_cast<std::size_t>((ch * cc.max_rows) + 1), 0.0f));
+      bad_quads[1] =
+          ggml_view_2d(ctx, conv_pad, ch, cc.max_rows, static_cast<std::size_t>(ch) * 4U, 2);
+      ggml_tensor* cstep_conv_mis = Place(kg::KdaOwnersCommitStep(
+          ctx, t_pos, bad_quads, cc.k_heads, cc.max_rows, cc.first_owner, cc.grouped));
+      EXPECT_FALSE(kg::CheckKdaOwnersCommitStep(cstep_conv_mis).has_value());
+
+      // keep = 0 clamps identically to keep = 1 across GdnOwnersCommitHist & KdaOwnersCommitStep.
+      ggml_tensor* pos_zero = LeafI32(
+          ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_slots * cc.max_rows),
+          std::vector<std::int32_t>(static_cast<std::size_t>(total_slots * cc.max_rows), 0));
+      ggml_tensor* pos_one = LeafI32(
+          ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_slots * cc.max_rows),
+          std::vector<std::int32_t>(static_cast<std::size_t>(total_slots * cc.max_rows), 1));
+      const auto h0_vals = Download(got_hist[0]);
+      const auto s0_vals = Download(got_st[0]);
+      auto run_keep_check = [&](ggml_tensor* p) {
+        ggml_tensor* h_cur = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * ch), h0_vals);
+        ggml_tensor* s_cur = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), s0_vals);
+        std::array<ggml_tensor*, 2> hp{h_cur, hist_pairs[1]};
+        std::array<ggml_tensor*, 4> sq{s_cur, step_quads[1], step_quads[2], step_quads[3]};
+        ggml_tensor* hc =
+            Place(kg::GdnOwnersCommitHist(ctx, p, hp, cc.max_rows, cc.first_owner, 3));
+        ggml_tensor* sc = Place(kg::KdaOwnersCommitStep(ctx, p, sq, cc.k_heads, cc.max_rows,
+                                                        cc.first_owner, cc.grouped));
+        EXPECT_TRUE(kg::RunGdnOwnersCommitHist(*launch_, hc).has_value());
+        EXPECT_TRUE(kg::RunKdaOwnersCommitStep(*launch_, sc).has_value());
+        return std::pair{Download(h_cur), Download(s_cur)};
+      };
+      const auto [h_zero, s_zero] = run_keep_check(pos_zero);
+      const auto [h_one, s_one] = run_keep_check(pos_one);
+      EXPECT_EQ(h_zero, h_one);
+      EXPECT_EQ(s_zero, s_one);
     }
   }
 }

@@ -14,21 +14,29 @@
 // 2. llmp.kda.chunk (KdaChunkKernel):
 //    Chunked WY/UT prefill (C=32) on BF16-pair Tensor Core mma.sync (m16n8k16,
 //    F32 accumulation, gated on execution::Feature::kBf16Mma). Within each
-//    chunk with per-channel cumulative log-decay gc[t, d] = sum_{tau<=t} g[tau, d]:
-//      K_tilde[t, d] = k[t, d] * exp(gc[t, d])
-//      Q_tilde[t, d] = q[t, d] * exp(gc[t, d])
-//      K_inv[t, d]   = k[t, d] * exp(-gc[t, d])   (when |gc| < 35)
-//      Y = S^T K_tilde^T,  R = V^T - Y,  O_inter = scale * (S^T Q_tilde^T)
-//      A[i, j] = beta[i] * sum_d k[i, d] * exp(gc[i, d] - gc[j, d]) * k[j, d]  (j < i)
-//      P[i, j] = scale   * sum_d q[i, d] * exp(gc[i, d] - gc[j, d]) * k[j, d]  (j <= i)
+//    chunk with per-channel cumulative log-decay gc[t, d] = sum_{tau<=t} g[tau, d]
+//    and channel midpoint shift c_d = 0.5 * gc[C-1, d]:
+//      K_shift[t, d]     = k[t, d] * exp(gc[t, d] - c_d)
+//      Q_shift[t, d]     = q[t, d] * exp(gc[t, d] - c_d)
+//      K_inv_shift[t, d] = k[t, d] * exp(c_d - gc[t, d])
+//      Y = (S * diag(exp(c_d)))^T K_shift^T,  R = V^T - Y
+//      O_inter = scale * ((S * diag(exp(c_d)))^T Q_shift^T)
+//      A[i, j] = beta[i] * sum_d K_shift[i, d] * K_inv_shift[j, d]  (j < i)
+//      P[i, j] = scale   * sum_d Q_shift[i, d] * K_inv_shift[j, d]  (j <= i)
 //      T = (I + A)^-1  (exact FP32 2x16 Schur-complement block inverse)
 //      Tu = T diag(beta),  D^T = R Tu^T,  O^T = O_inter + D^T P^T
-//      S^T <- (S^T + D^T K_inv) diag(exp(gc[C-1]))  [= S^T diag(exp(gc[C-1])) + D^T K_last]
-//    When |gc[t, d]| < 35 for the chunk (standard regime), k and q are loaded
-//    once, exp(gc) is computed once, all 6 lower tiles of A and P run in
-//    parallel across warps 0..5, and K_inv is reused for the state update.
-//    Under extreme decay (|gc| >= 35), falls back to exact per-pair FP32
-//    expf(gc[i, d] - gc[j, d]) and direct K_last without overflow.
+//      K_last[t, d] = k[t, d] * exp(gc[C-1, d] - gc[t, d])  (<= 1 when raw <= 0)
+//      S^T <- S^T diag(exp(gc[C-1])) + D^T K_last
+//    Fast Tensor-Core path admits any monotonic non-positive chunk (raw <= 0)
+//    with -gc[C-1, d] <= 160 (|gc - c_d| <= 80 -> [1.8e-35, 5.5e34], inside
+//    normal BF16-pair Split() range) and 16-token half-chunk drops <= 76 so
+//    discarded upper-triangle entries inside diagonal MMA tiles never overflow.
+//    Under positive or even stronger decay, falls back to exact per-pair FP32
+//    expf(gc[i, d] - gc[j, d]).
+//
+// 3. llmp.kda.owners_step & llmp.kda.owners_commit_step:
+//    Multi-owner decode/verify recurrence (1..7 owners, 1..16 rows) and
+//    runtime-keep speculative commit state update (1..4 owners).
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -134,49 +142,37 @@ struct KdaStepArgs {
   float scale;
 };
 
-// 4 warps/block = 128 threads, 4 dv rows/warp = 16 dv rows/block.
-// Grid: (heads, kD / 16, seqs). Zero __syncthreads() in the entire kernel.
-template <int kD, bool kAligned16>
-__global__ void __launch_bounds__(128) KdaStepKernel(const KdaStepArgs a) {
+// Shared per-head, per-4-dv-row F32 state recurrence for KdaStep, KdaOwnersStep, and
+// KdaOwnersCommitStep. Callers must issue ggml_cuda_pdl_sync() before entry.
+template <int kD, bool kAligned16, bool kTriggerAfterState>
+__device__ __forceinline__ void KdaHeadRecurrence(
+    const float* q_base, const float* k_base, const float* v_base, const float* g_base,
+    const float* beta_base, const float* state_in, float* dst_out, float* state_out, int tokens,
+    std::int64_t qk_step, std::int64_t v_step, std::int64_t gb_step, std::int64_t out_step,
+    float scale, int lane, int dv0) {
   constexpr int kElems = kD / 32;
-  constexpr int kWarps = 4;
   static_assert(kD == 32 || kD == 64 || kD == 128);
-
-  const int lane = static_cast<int>(threadIdx.x);
-  const int warp = static_cast<int>(threadIdx.y);
-  const int h = static_cast<int>(blockIdx.x);
-  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
-  const int b = static_cast<int>(blockIdx.z);
-  const int hq = h % a.qk_heads;
-  const int bq = b / a.rq3;
   const int dk0 = lane * kElems;
 
-  const std::int64_t sbase = ((static_cast<std::int64_t>(b) * a.heads) + h) * kD * kD;
   float s[4][kElems];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     LoadElems<kElems, kAligned16>(
-        s[j], a.state_in + sbase + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0);
+        s[j], state_in + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0);
   }
 
-  const std::int64_t q_base = (static_cast<std::int64_t>(bq) * a.sq3) + (hq * a.sq1) + dk0;
-  const std::int64_t v_base = (static_cast<std::int64_t>(b) * a.sv3) + (h * a.sv1) + dv0;
-  const std::int64_t gb_head = (static_cast<std::int64_t>(b) * a.tokens * a.heads) + h;
-  const std::int64_t out_head = (gb_head * kD) + dv0;
-  const std::int64_t out_step = static_cast<std::int64_t>(a.heads) * kD;
-
-  for (int t = 0; t < a.tokens; ++t) {
-    const std::int64_t qt_off = q_base + (static_cast<std::int64_t>(t) * a.sq2);
-    const std::int64_t vt_off = v_base + (static_cast<std::int64_t>(t) * a.sv2);
-    const std::int64_t gb_off = gb_head + (static_cast<std::int64_t>(t) * a.heads);
-    const std::int64_t gt_off = (gb_off * kD) + dk0;
+  for (int t = 0; t < tokens; ++t) {
+    const std::int64_t qt_off = static_cast<std::int64_t>(t) * qk_step;
+    const std::int64_t vt_off = static_cast<std::int64_t>(t) * v_step;
+    const std::int64_t gb_off = static_cast<std::int64_t>(t) * gb_step;
+    const std::int64_t gt_off = gb_off * kD;
 
     float kk[kElems], qq[kElems], gg[kElems], vv[4];
-    LoadElems<kElems, kAligned16>(kk, a.k + qt_off);
-    LoadElems<kElems, kAligned16>(qq, a.q + qt_off);
-    LoadElems<kElems, kAligned16>(gg, a.g + gt_off);
-    LoadElems<4, kAligned16>(vv, a.v + vt_off);
-    const float beta_t = __ldg(a.beta + gb_off);
+    LoadElems<kElems, kAligned16>(kk, k_base + qt_off);
+    LoadElems<kElems, kAligned16>(qq, q_base + qt_off);
+    LoadElems<kElems, kAligned16>(gg, g_base + gt_off);
+    LoadElems<4, kAligned16>(vv, v_base + vt_off);
+    const float beta_t = __ldg(beta_base + gb_off);
 
 #pragma unroll
     for (int i = 0; i < kElems; ++i) {
@@ -210,20 +206,162 @@ __global__ void __launch_bounds__(128) KdaStepKernel(const KdaStepArgs a) {
       part_o[j] = o;
     }
     const float o_mine = WarpSum4(part_o, lane);
-    if (a.dst != nullptr && (lane & 7) == 0) {
+    if (dst_out != nullptr && (lane & 7) == 0) {
       const int j = lane >> 3;
-      a.dst[out_head + (static_cast<std::int64_t>(t) * out_step) + j] = o_mine * a.scale;
+      dst_out[(static_cast<std::int64_t>(t) * out_step) + j] = o_mine * scale;
     }
   }
 
-  ggml_cuda_pdl_lc();
-  if (a.state_out != nullptr) {
+  if constexpr (!kTriggerAfterState) {
+    ggml_cuda_pdl_lc();
+  }
+  if (state_out != nullptr) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       StoreElems<kElems, kAligned16>(
-          a.state_out + sbase + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0, s[j]);
+          state_out + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0, s[j]);
     }
   }
+  if constexpr (kTriggerAfterState) {
+    ggml_cuda_pdl_lc();
+  }
+}
+
+// 4 warps/block = 128 threads, 4 dv rows/warp = 16 dv rows/block.
+// Grid: (heads, kD / 16, seqs). Zero __syncthreads() in the entire kernel.
+template <int kD, bool kAligned16>
+__global__ void __launch_bounds__(128) KdaStepKernel(const KdaStepArgs a) {
+  constexpr int kWarps = 4;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int h = static_cast<int>(blockIdx.x);
+  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
+  const int b = static_cast<int>(blockIdx.z);
+  const int hq = h % a.qk_heads;
+  const int bq = b / a.rq3;
+  const int dk0 = lane * (kD / 32);
+
+  const std::int64_t sbase = ((static_cast<std::int64_t>(b) * a.heads) + h) * kD * kD;
+  const std::int64_t q_base = (static_cast<std::int64_t>(bq) * a.sq3) + (hq * a.sq1) + dk0;
+  const std::int64_t v_base = (static_cast<std::int64_t>(b) * a.sv3) + (h * a.sv1) + dv0;
+  const std::int64_t gb_head = (static_cast<std::int64_t>(b) * a.tokens * a.heads) + h;
+  const std::int64_t out_head = (gb_head * kD) + dv0;
+  const std::int64_t out_step = static_cast<std::int64_t>(a.heads) * kD;
+
+  ggml_cuda_pdl_sync();
+  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/false>(
+      a.q + q_base, a.k + q_base, a.v + v_base, a.g + (gb_head * kD) + dk0, a.beta + gb_head,
+      a.state_in + sbase, a.dst != nullptr ? a.dst + out_head : nullptr,
+      a.state_out != nullptr ? a.state_out + sbase : nullptr, a.tokens, a.sq2, a.sv2, a.heads,
+      out_step, a.scale, lane, dv0);
+}
+
+template <typename T>
+struct KdaOwnerPointers {
+  T* p[kGdnOwnersMax];
+};
+
+template <typename T>
+struct KdaCommitPointers {
+  T* p[kGdnOwnersCommitStepMax];
+};
+
+// Switch-based constant-memory selection avoids local stack frames (matching PickOwner).
+template <typename T>
+__device__ __forceinline__ T* PickKdaOwner(const KdaOwnerPointers<T>& ptrs, int o) {
+  switch (o) {
+    case 0:
+      return ptrs.p[0];
+    case 1:
+      return ptrs.p[1];
+    case 2:
+      return ptrs.p[2];
+    case 3:
+      return ptrs.p[3];
+    case 4:
+      return ptrs.p[4];
+    case 5:
+      return ptrs.p[5];
+    default:
+      return ptrs.p[6];
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ T* PickKdaCommitOwner(const KdaCommitPointers<T>& ptrs, int o) {
+  switch (o) {
+    case 0:
+      return ptrs.p[0];
+    case 1:
+      return ptrs.p[1];
+    case 2:
+      return ptrs.p[2];
+    default:
+      return ptrs.p[3];
+  }
+}
+
+template <int kD, bool kAligned16, bool kWrite>
+__global__ void __launch_bounds__(128)
+    KdaOwnersStepKernel(const float* conv, const float* g, const float* beta,
+                        KdaOwnerPointers<float> states, float* dst, int heads, int k_heads,
+                        bool grouped, int n, int channels, float scale) {
+  constexpr int kWarps = 4;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int h = static_cast<int>(blockIdx.x);
+  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
+  const int o = static_cast<int>(blockIdx.z);
+  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+  const int dk0 = lane * (kD / 32);
+
+  const std::int64_t row0 = static_cast<std::int64_t>(o) * n;
+  const float* conv_o = conv + (row0 * channels);
+  const std::int64_t gb_head = (row0 * heads) + h;
+  float* state = PickKdaOwner(states, o) + (static_cast<std::int64_t>(h) * kD * kD);
+
+  ggml_cuda_pdl_sync();
+  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/false>(
+      conv_o + (static_cast<std::int64_t>(hq) * kD) + dk0,
+      conv_o + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
+      conv_o + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,
+      g + (gb_head * kD) + dk0, beta + gb_head, state, dst + (gb_head * kD) + dv0,
+      kWrite ? state : nullptr, n, channels, channels, heads, static_cast<std::int64_t>(heads) * kD,
+      scale, lane, dv0);
+}
+
+template <int kD, bool kAligned16>
+__global__ void __launch_bounds__(128)
+    KdaOwnersCommitStepKernel(const std::int32_t* positions, KdaCommitPointers<float> states,
+                              KdaCommitPointers<const float> convs,
+                              KdaCommitPointers<const float> gates,
+                              KdaCommitPointers<const float> betas, int heads, int k_heads,
+                              bool grouped, int max_rows, int first_owner, int channels) {
+  constexpr int kWarps = 4;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int h = static_cast<int>(blockIdx.x);
+  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
+  const int o = static_cast<int>(blockIdx.z);
+  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+  const int dk0 = lane * (kD / 32);
+
+  ggml_cuda_pdl_sync();
+  int keep = positions[(first_owner + o) * max_rows];
+  if (keep < 1) keep = 1;
+  if (keep > max_rows) keep = max_rows;
+
+  const float* conv_o = PickKdaCommitOwner(convs, o);
+  const float* gate_o = PickKdaCommitOwner(gates, o);
+  const float* beta_o = PickKdaCommitOwner(betas, o);
+  float* state = PickKdaCommitOwner(states, o) + (static_cast<std::int64_t>(h) * kD * kD);
+
+  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/true>(
+      conv_o + (static_cast<std::int64_t>(hq) * kD) + dk0,
+      conv_o + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
+      conv_o + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,
+      gate_o + (static_cast<std::int64_t>(h) * kD) + dk0, beta_o + h, state, nullptr, state, keep,
+      channels, channels, heads, 0, 0.0f, lane, dv0);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +371,8 @@ __global__ void __launch_bounds__(128) KdaStepKernel(const KdaStepArgs a) {
 constexpr int kC = 32;
 constexpr int kTP = kC + 8;
 constexpr int kAP = kC + 4;
-constexpr float kFastExpLimit = 35.0f;
+constexpr float kMaxTotalDecay = 160.0f;
+constexpr float kMaxHalfChunkDrop = 76.0f;
 
 template <int kD>
 struct KdaPair {
@@ -247,12 +386,14 @@ struct KdaTilePair {
   __nv_bfloat16 lo[kC][kTP];
 };
 
-// Dynamic shared memory (72.75 KiB for kD=128, 43.63 KiB for kD=64):
-//   k:     K_tilde (or K_last in slow fallback)
-//   k_inv: K_inv (fast path)
-//   w.q:   Q_tilde through state products, then {t, p}
-//   gc:    per-channel cumulative log-decay (stride kD+1 -> bank-conflict-free)
-//   u:     A, then Tu = T diag(beta)
+// Dynamic shared memory (73.25 KiB for kD=128, 43.88 KiB for kD=64):
+//   k:         K_shift through Step 3b, then K_last for Step 6 state update
+//   k_inv:     K_inv_shift (fast path intra-chunk A & P)
+//   w.q:       Q_shift through state products, then {t, p}
+//   gc:        per-channel cumulative log-decay (stride kD+1 -> bank-conflict-free)
+//   u:         A, then Tu = T diag(beta)
+//   glast_exp: exp(gc[C-1, d])
+//   gmid_exp:  exp(0.5 * gc[C-1, d]) (incoming-state midpoint shift)
 template <int kD>
 struct alignas(16) KdaChunkSmem {
   static constexpr int kGP = kD + 1;
@@ -271,6 +412,7 @@ struct alignas(16) KdaChunkSmem {
     KdaTilePair tu;
   } u;
   float glast_exp[kD];
+  float gmid_exp[kD];
   float beta[kC];
   int fast_chunk;
 };
@@ -508,21 +650,20 @@ __device__ __forceinline__ void KdaStep5Output(const KdaStepArgs& a, const KdaTi
 template <int kD>
 __device__ __forceinline__ void KdaStateUpdate(float (&hs)[kD / 8][4], const KdaPair<kD>& k_upd,
                                                const float (&vn)[kC / 8][4],
-                                               const float (&glast_exp)[kD], bool fast, int lane,
-                                               int ti) {
+                                               const float (&glast_exp)[kD], int lane, int ti) {
   constexpr int kHS = kD / 8;
   constexpr int kKS = kD / 16;
-  if (!fast) {
+  // Scale unshifted hs by exp(g_last) BEFORE accumulating vn * K_last^T so that
+  // strong intra-chunk decay cannot lose precision against small decayed hs.
 #pragma unroll
-    for (int nt = 0; nt < kHS; ++nt) {
-      const int kk = (8 * nt) + (2 * ti);
-      const float d0 = glast_exp[kk];
-      const float d1 = glast_exp[kk + 1];
-      hs[nt][0] *= d0;
-      hs[nt][1] *= d1;
-      hs[nt][2] *= d0;
-      hs[nt][3] *= d1;
-    }
+  for (int nt = 0; nt < kHS; ++nt) {
+    const int kk = (8 * nt) + (2 * ti);
+    const float d0 = glast_exp[kk];
+    const float d1 = glast_exp[kk + 1];
+    hs[nt][0] *= d0;
+    hs[nt][1] *= d1;
+    hs[nt][2] *= d0;
+    hs[nt][3] *= d1;
   }
 #pragma unroll
   for (int ks = 0; ks < kC / 16; ++ks) {
@@ -540,18 +681,6 @@ __device__ __forceinline__ void KdaStateUpdate(float (&hs)[kD / 8][4], const Kda
       Ldsm4T(bl, &k_upd.lo[row][col]);
       Mma3(hs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
       Mma3(hs[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-    }
-  }
-  if (fast) {
-#pragma unroll
-    for (int nt = 0; nt < kHS; ++nt) {
-      const int kk = (8 * nt) + (2 * ti);
-      const float d0 = glast_exp[kk];
-      const float d1 = glast_exp[kk + 1];
-      hs[nt][0] *= d0;
-      hs[nt][1] *= d1;
-      hs[nt][2] *= d0;
-      hs[nt][3] *= d1;
     }
   }
 }
@@ -584,6 +713,7 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
   const int vw = 16 * warp;
 
   const std::int64_t sbase = ((static_cast<std::int64_t>(b) * a.heads) + h) * kD * kD;
+  ggml_cuda_pdl_sync();
   float hs[kHS][4];
   {
     const float* s0 = a.state_in + sbase;
@@ -655,9 +785,17 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
           if (lane >= o) val += up;
         }
         s.gc[lane][d] = val;
-        if (!(raw <= 0.0f && val > -kFastExpLimit)) ok_chunk = false;
+        const float g0 = __shfl_sync(0xffffffffu, val, 0);
+        const float g15 = __shfl_sync(0xffffffffu, val, 15);
+        const float g16 = __shfl_sync(0xffffffffu, val, 16);
+        const float g_last = __shfl_sync(0xffffffffu, val, 31);
+        if (!(raw <= 0.0f && -g_last <= kMaxTotalDecay && (g0 - g15) <= kMaxHalfChunkDrop &&
+              (g16 - g_last) <= kMaxHalfChunkDrop)) {
+          ok_chunk = false;
+        }
         if (lane == 31) {
           s.glast_exp[d] = __expf(val);
+          s.gmid_exp[d] = __expf(0.5f * val);
         }
       }
       if (!__all_sync(0xffffffffu, ok_chunk) && lane == 0) {
@@ -668,7 +806,8 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
 
     const bool fast = s.fast_chunk != 0;
 
-    // 2. Single load of k and q: form K_tilde, Q_tilde, and K_inv (fast path) in one pass.
+    // 2. Single load of k and q: form midpoint-shifted K_shift, Q_shift, and
+    //    K_inv_shift (fast path) or unshifted K_tilde, Q_tilde (fallback) in one pass.
     for (int i = tid; i < kGVecs; i += kThreads) {
       const int tok = i / (kD / 4);
       const int c4 = i % (kD / 4);
@@ -679,15 +818,30 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
         const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
         const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
         const float4 qr = __ldg(reinterpret_cast<const float4*>(a.q + at));
-        const float e0 = __expf(s.gc[tok][(4 * c4) + 0]);
-        const float e1 = __expf(s.gc[tok][(4 * c4) + 1]);
-        const float e2 = __expf(s.gc[tok][(4 * c4) + 2]);
-        const float e3 = __expf(s.gc[tok][(4 * c4) + 3]);
-        kv = make_float4(kr.x * e0, kr.y * e1, kr.z * e2, kr.w * e3);
-        qv = make_float4(qr.x * e0, qr.y * e1, qr.z * e2, qr.w * e3);
+        const float g0 = s.gc[tok][(4 * c4) + 0];
+        const float g1 = s.gc[tok][(4 * c4) + 1];
+        const float g2 = s.gc[tok][(4 * c4) + 2];
+        const float g3 = s.gc[tok][(4 * c4) + 3];
         if (fast) {
-          ki = make_float4(kr.x * __frcp_rn(e0), kr.y * __frcp_rn(e1), kr.z * __frcp_rn(e2),
-                           kr.w * __frcp_rn(e3));
+          const float c0 = 0.5f * s.gc[kC - 1][(4 * c4) + 0];
+          const float c1 = 0.5f * s.gc[kC - 1][(4 * c4) + 1];
+          const float c2 = 0.5f * s.gc[kC - 1][(4 * c4) + 2];
+          const float c3 = 0.5f * s.gc[kC - 1][(4 * c4) + 3];
+          const float e0 = __expf(g0 - c0);
+          const float e1 = __expf(g1 - c1);
+          const float e2 = __expf(g2 - c2);
+          const float e3 = __expf(g3 - c3);
+          kv = make_float4(kr.x * e0, kr.y * e1, kr.z * e2, kr.w * e3);
+          qv = make_float4(qr.x * e0, qr.y * e1, qr.z * e2, qr.w * e3);
+          ki = make_float4(kr.x * __expf(c0 - g0), kr.y * __expf(c1 - g1),
+                           kr.z * __expf(c2 - g2), kr.w * __expf(c3 - g3));
+        } else {
+          const float e0 = __expf(g0);
+          const float e1 = __expf(g1);
+          const float e2 = __expf(g2);
+          const float e3 = __expf(g3);
+          kv = make_float4(kr.x * e0, kr.y * e1, kr.z * e2, kr.w * e3);
+          qv = make_float4(qr.x * e0, qr.y * e1, qr.z * e2, qr.w * e3);
         }
       }
       std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
@@ -796,16 +950,23 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
     }
 
     // 3b. Fused state products: Y = S^T K_tilde^T and O = scale * (S^T Q_tilde^T),
-    //     splitting hs ONCE!
+    //     scaling temporary copies of hs by s.gmid_exp on the midpoint-shifted fast path
+    //     while leaving unshifted hs intact in registers.
     float y[kNT][4] = {};
     float o[kNT][4] = {};
 #pragma unroll
     for (int ks = 0; ks < kKS; ++ks) {
+      const int kk0 = (16 * ks) + (2 * ti);
+      const int kk1 = kk0 + 8;
+      const float m00 = fast ? s.gmid_exp[kk0] : 1.0f;
+      const float m01 = fast ? s.gmid_exp[kk0 + 1] : 1.0f;
+      const float m10 = fast ? s.gmid_exp[kk1] : 1.0f;
+      const float m11 = fast ? s.gmid_exp[kk1 + 1] : 1.0f;
       std::uint32_t ah[4], al[4];
-      Split(hs[2 * ks][0], hs[2 * ks][1], ah[0], al[0]);
-      Split(hs[2 * ks][2], hs[2 * ks][3], ah[1], al[1]);
-      Split(hs[(2 * ks) + 1][0], hs[(2 * ks) + 1][1], ah[2], al[2]);
-      Split(hs[(2 * ks) + 1][2], hs[(2 * ks) + 1][3], ah[3], al[3]);
+      Split(hs[2 * ks][0] * m00, hs[2 * ks][1] * m01, ah[0], al[0]);
+      Split(hs[2 * ks][2] * m00, hs[2 * ks][3] * m01, ah[1], al[1]);
+      Split(hs[(2 * ks) + 1][0] * m10, hs[(2 * ks) + 1][1] * m11, ah[2], al[2]);
+      Split(hs[(2 * ks) + 1][2] * m10, hs[(2 * ks) + 1][3] * m11, ah[3], al[3]);
 #pragma unroll
       for (int np = 0; np < kC / 16; ++np) {
         const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
@@ -912,26 +1073,29 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
 
     // 4a-4c. Schur inverse T = (I + A)^-1 and Tu = T diag(beta).
     KdaSchurAndTu<kThreads>(s.u.a, s.w.tp.t, s.u.tu, s.beta, tid, warp, lane);
-    // In slow fallback, also overwrite s.k with K_last = k * exp(gc[31] - gc[tok]).
-    if (!fast) {
-      for (int i = tid; i < kGVecs; i += kThreads) {
-        const int tok = i / (kD / 4);
-        const int c4 = i % (kD / 4);
-        float4 kl = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (tok < n) {
-          const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
-          const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
-          kl.x = kr.x * expf(s.gc[kC - 1][(4 * c4) + 0] - s.gc[tok][(4 * c4) + 0]);
-          kl.y = kr.y * expf(s.gc[kC - 1][(4 * c4) + 1] - s.gc[tok][(4 * c4) + 1]);
-          kl.z = kr.z * expf(s.gc[kC - 1][(4 * c4) + 2] - s.gc[tok][(4 * c4) + 2]);
-          kl.w = kr.w * expf(s.gc[kC - 1][(4 * c4) + 3] - s.gc[tok][(4 * c4) + 3]);
-        }
-        std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
-        Split(kl.x, kl.y, h0, l0);
-        Split(kl.z, kl.w, h1, l1);
-        *reinterpret_cast<uint2*>(&s.k.hi[tok][4 * c4]) = make_uint2(h0, h1);
-        *reinterpret_cast<uint2*>(&s.k.lo[tok][4 * c4]) = make_uint2(l0, l1);
+    // Refill dead s.k with exact K_last = k * exp(g_last - gc[tok]) for both fast and fallback
+    // paths (<= 0 exponent -> factors in (0, 1], zero overflow and zero subnormal state loss).
+    for (int i = tid; i < kGVecs; i += kThreads) {
+      const int tok = i / (kD / 4);
+      const int c4 = i % (kD / 4);
+      float4 kl = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (tok < n) {
+        const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
+        const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
+        const float d0 = s.gc[kC - 1][(4 * c4) + 0] - s.gc[tok][(4 * c4) + 0];
+        const float d1 = s.gc[kC - 1][(4 * c4) + 1] - s.gc[tok][(4 * c4) + 1];
+        const float d2 = s.gc[kC - 1][(4 * c4) + 2] - s.gc[tok][(4 * c4) + 2];
+        const float d3 = s.gc[kC - 1][(4 * c4) + 3] - s.gc[tok][(4 * c4) + 3];
+        kl.x = kr.x * (fast ? __expf(d0) : expf(d0));
+        kl.y = kr.y * (fast ? __expf(d1) : expf(d1));
+        kl.z = kr.z * (fast ? __expf(d2) : expf(d2));
+        kl.w = kr.w * (fast ? __expf(d3) : expf(d3));
       }
+      std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+      Split(kl.x, kl.y, h0, l0);
+      Split(kl.z, kl.w, h1, l1);
+      *reinterpret_cast<uint2*>(&s.k.hi[tok][4 * c4]) = make_uint2(h0, h1);
+      *reinterpret_cast<uint2*>(&s.k.lo[tok][4 * c4]) = make_uint2(l0, l1);
     }
     __syncthreads();
 
@@ -941,10 +1105,11 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
                                                  out_step, t0, n, vw, warp, lane, gi, ti);
 
     // 6. State update.
-    KdaStateUpdate<kD>(hs, fast ? s.k_inv : s.k, vn, s.glast_exp, fast, lane, ti);
+    KdaStateUpdate<kD>(hs, s.k, vn, s.glast_exp, lane, ti);
     __syncthreads();
   }
 
+  ggml_cuda_pdl_lc();
   if (a.state_out != nullptr) {
     float* s1 = a.state_out + sbase;
 #pragma unroll
@@ -1050,20 +1215,21 @@ std::expected<void, KernelFailure> LaunchKdaStep(LaunchContext& launch, ggml_ten
                       const dim3 block(32, 4);
                       const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(d / 16),
                                       static_cast<unsigned>(seqs));
+                      const ggml_cuda_kernel_launch_params lp(grid, block, 0, context.stream());
                       if (d == 128) {
                         if (aligned16) {
-                          KdaStepKernel<128, true><<<grid, block, 0, context.stream()>>>(args);
+                          ggml_cuda_kernel_launch(KdaStepKernel<128, true>, lp, args);
                         } else {
-                          KdaStepKernel<128, false><<<grid, block, 0, context.stream()>>>(args);
+                          ggml_cuda_kernel_launch(KdaStepKernel<128, false>, lp, args);
                         }
                       } else if (d == 64) {
                         if (aligned16) {
-                          KdaStepKernel<64, true><<<grid, block, 0, context.stream()>>>(args);
+                          ggml_cuda_kernel_launch(KdaStepKernel<64, true>, lp, args);
                         } else {
-                          KdaStepKernel<64, false><<<grid, block, 0, context.stream()>>>(args);
+                          ggml_cuda_kernel_launch(KdaStepKernel<64, false>, lp, args);
                         }
                       } else {
-                        KdaStepKernel<32, false><<<grid, block, 0, context.stream()>>>(args);
+                        ggml_cuda_kernel_launch(KdaStepKernel<32, false>, lp, args);
                       }
                     });
 }
@@ -1104,11 +1270,13 @@ std::expected<void, KernelFailure> LaunchKdaChunk(LaunchContext& launch, ggml_te
   return launch.Run(base::Bytes(0), [args, d, heads, seqs](ggml_backend_cuda_context& context) {
     const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
     if (d == 128) {
-      KdaChunkKernel<128, false>
-          <<<grid, 256, sizeof(KdaChunkSmem<128>), context.stream()>>>(args);
+      const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
+                                              context.stream());
+      ggml_cuda_kernel_launch(KdaChunkKernel<128, false>, lp, args);
     } else {
-      KdaChunkKernel<64, false>
-          <<<grid, 128, sizeof(KdaChunkSmem<64>), context.stream()>>>(args);
+      const ggml_cuda_kernel_launch_params lp(grid, dim3(128), sizeof(KdaChunkSmem<64>),
+                                              context.stream());
+      ggml_cuda_kernel_launch(KdaChunkKernel<64, false>, lp, args);
     }
   });
 }
@@ -1180,25 +1348,124 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
   return launch.Run(
       base::Bytes(0), [args, heads, seqs, dst_bf16, z_bf16](ggml_backend_cuda_context& context) {
         const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
-        constexpr std::size_t kSmem = sizeof(KdaChunkSmem<128>);
+        const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
+                                                context.stream());
         if (dst_bf16) {
           if (z_bf16) {
-            KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16>
-                <<<grid, 256, kSmem, context.stream()>>>(args);
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16>, lp,
+                                    args);
           } else {
-            KdaChunkKernel<128, true, __nv_bfloat16, float>
-                <<<grid, 256, kSmem, context.stream()>>>(args);
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, float>, lp, args);
           }
         } else {
           if (z_bf16) {
-            KdaChunkKernel<128, true, float, __nv_bfloat16>
-                <<<grid, 256, kSmem, context.stream()>>>(args);
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, __nv_bfloat16>, lp, args);
           } else {
-            KdaChunkKernel<128, true, float, float>
-                <<<grid, 256, kSmem, context.stream()>>>(args);
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, float>, lp, args);
           }
         }
       });
+}
+
+std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckKdaOwnersStep(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    constexpr int kD = 128;
+    const int owners = LlmpOpInt(node, 0);
+    const int k_heads = LlmpOpInt(node, 1);
+    const bool grouped = LlmpOpInt(node, 2) == 1;
+    const bool write = LlmpOpInt(node, 3) != 0;
+    const ggml_tensor* conv = node->src[0];
+    const ggml_tensor* g = node->src[1];
+    const ggml_tensor* beta = node->src[2];
+    const int heads = static_cast<int>(g->ne[1]);
+    const int n = static_cast<int>(conv->ne[1]) / owners;
+    const int channels = static_cast<int>(conv->ne[0]);
+    const float scale = 1.0f / sqrtf(static_cast<float>(kD));
+
+    KdaOwnerPointers<float> states{};
+    bool aligned16 = IsAligned16(conv) && IsAligned16(g) && IsAligned16(node);
+    for (int o = 0; o < owners; ++o) {
+      aligned16 = aligned16 && IsAligned16(node->src[3 + o]);
+      states.p[o] = static_cast<float*>(node->src[3 + o]->data);
+    }
+
+    const ggml_cuda_kernel_launch_params lp(
+        dim3(static_cast<unsigned>(heads), static_cast<unsigned>(kD / 16),
+             static_cast<unsigned>(owners)),
+        dim3(32, 4), 0, context.stream());
+    const auto launch_with = [&]<bool kA, bool kW>() {
+      ggml_cuda_kernel_launch(KdaOwnersStepKernel<kD, kA, kW>, lp,
+                              static_cast<const float*>(conv->data),
+                              static_cast<const float*>(g->data),
+                              static_cast<const float*>(beta->data), states,
+                              static_cast<float*>(node->data), heads, k_heads, grouped, n,
+                              channels, scale);
+    };
+    if (write) {
+      if (aligned16) {
+        launch_with.template operator()<true, true>();
+      } else {
+        launch_with.template operator()<false, true>();
+      }
+    } else {
+      if (aligned16) {
+        launch_with.template operator()<true, false>();
+      } else {
+        launch_with.template operator()<false, false>();
+      }
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunKdaOwnersCommitStep(LaunchContext& launch,
+                                                          ggml_tensor* node) {
+  if (auto checked = CheckKdaOwnersCommitStep(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    constexpr int kD = 128;
+    const int owners = LlmpOpInt(node, 0);
+    const int k_heads = LlmpOpInt(node, 1);
+    const int max_rows = LlmpOpInt(node, 2);
+    const int first_owner = LlmpOpInt(node, 3);
+    const bool grouped = LlmpOpInt(node, 4) == 1;
+    const ggml_tensor* gb = node->src[1 + (2 * owners)];
+    const int heads = static_cast<int>(gb->src[1]->ne[0]);
+    const int channels = static_cast<int>(node->src[1 + owners]->ne[0]);
+
+    KdaCommitPointers<float> states{};
+    KdaCommitPointers<const float> convs{};
+    KdaCommitPointers<const float> gates{};
+    KdaCommitPointers<const float> betas{};
+    bool aligned16 = true;
+    for (int o = 0; o < owners; ++o) {
+      const ggml_tensor* st = node->src[1 + o];
+      const ggml_tensor* cv = node->src[1 + owners + o];
+      const ggml_tensor* gt = gb->src[2 * o];
+      const ggml_tensor* bt = gb->src[(2 * o) + 1];
+      aligned16 = aligned16 && IsAligned16(st) && IsAligned16(cv) && IsAligned16(gt);
+      states.p[o] = static_cast<float*>(st->data);
+      convs.p[o] = static_cast<const float*>(cv->data);
+      gates.p[o] = static_cast<const float*>(gt->data);
+      betas.p[o] = static_cast<const float*>(bt->data);
+    }
+
+    const ggml_cuda_kernel_launch_params lp(
+        dim3(static_cast<unsigned>(heads), static_cast<unsigned>(kD / 16),
+             static_cast<unsigned>(owners)),
+        dim3(32, 4), 0, context.stream());
+    const auto* pos = static_cast<const std::int32_t*>(node->src[0]->data);
+    if (aligned16) {
+      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, true>, lp, pos, states, convs, gates,
+                              betas, heads, k_heads, grouped, max_rows, first_owner, channels);
+    } else {
+      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, false>, lp, pos, states, convs, gates,
+                              betas, heads, k_heads, grouped, max_rows, first_owner, channels);
+    }
+  });
 }
 
 }  // namespace llmp::kernels::ggml

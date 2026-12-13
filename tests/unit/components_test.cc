@@ -4094,9 +4094,10 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
   EXPECT_EQ(experts, 4U);  // a MoE's gate, up, down and source-stacked gate_up
   // conv.short's weight, conv.gated_short's conv, conv.depthwise's kernel,
   // embedding.position's table, spatial.token's token, attention's k_conv and
-  // v_conv (attention.dense's roles, which attention.borrowed shares), and
-  // mamba2's ssm_a and ssm_d among them
-  EXPECT_EQ(squeezed, 19U);
+  // v_conv (attention.dense's roles, which attention.borrowed shares),
+  // mamba2's ssm_a and ssm_d, and attention.kda's q_conv, k_conv, v_conv, a
+  // and conv among them
+  EXPECT_EQ(squeezed, 20U);
   EXPECT_GE(tables, 5U);
   EXPECT_EQ(ImportTransformOf("ffn.moe", 1, "no-such-role"), nullptr);
   EXPECT_EQ(ImportTransformOf("no.such", 1, "table"), nullptr);
@@ -7587,6 +7588,96 @@ TEST(ComponentsTest, MlaDsaKpoolIndexerShortAndLongSparseMatchReference) {
   };
   const std::array<std::uint64_t, 4> cells{64, 32, 32, 32};
   Compare(*in, formats, cells, steps, 2e-3);
+}
+
+TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
+  auto make_spec = [](std::int64_t head_dim, bool fused_qkv) {
+    std::vector<Param> params{P("conv", I(4)),   P("eps", R(1e-6)),   P("f_rank", I(8)),
+                              P("g_rank", I(8)), P("head_dim", I(head_dim)), P("heads", I(4))};
+    if (fused_qkv) {
+      params.push_back(P("fused_qkv", ParamValue(true)));
+    }
+    const ComponentRef comp = C("attention.kda", std::move(params));
+    return spec::ModelSpec{.stages = {{.name = "target",
+                                       .embedding = C("embedding.token", {}),
+                                       .stream = {.streams = 1, .width = kWidth},
+                                       .layers = {{.components = {comp}}},
+                                       .folds = {"ssm.a_neg_exp"}}}};
+  };
+
+  {
+    const auto spec = make_spec(/*head_dim=*/128, /*fused_qkv=*/true);
+    const auto layout = StageLayout(spec, 0, 64, 8);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const planner::StepShape kept{
+        .phase = planner::Phase::kCommit,
+        .segments = {Seg(0, 5, 1, 0, 0), Seg(1, 5, 1, 0, 0), Seg(2, 5, 1, 0, 0),
+                     Seg(3, 5, 1, 0, 0)},
+        .row_invariant = true,
+    };
+    auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+    ASSERT_TRUE(commit.has_value()) << commit.error();
+    ASSERT_EQ(commit->state.size(), 8U);
+    for (const StepState& st : commit->state) {
+      EXPECT_TRUE(st.written);
+    }
+
+    bool saw_hist = false;
+    bool saw_step = false;
+    for (const ir::Node& node : commit->graph.nodes()) {
+      if (node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitHist)) {
+        saw_hist = true;
+        const auto p = node.Params<ir::GdnOwnersCommitHistParams>();
+        EXPECT_EQ(p.owners, 4U);
+        EXPECT_EQ(p.max_rows, 5U);
+        EXPECT_EQ(p.first_owner, 0U);
+        EXPECT_EQ(p.taps, 3U);
+        ASSERT_EQ(node.nsrc, 9U);
+      } else if (node.key == ir::Fused(ir::FusedKind::kGdnOwnersCommitStep)) {
+        saw_step = true;
+        const auto p = node.Params<ir::GdnOwnersCommitStepParams>();
+        EXPECT_EQ(p.owners, 4U);
+        EXPECT_EQ(p.k_heads, 4U);
+        EXPECT_EQ(p.head, 128U);
+        EXPECT_EQ(p.max_rows, 5U);
+        EXPECT_EQ(p.first_owner, 0U);
+        EXPECT_FALSE(p.grouped);
+        ASSERT_EQ(node.nsrc, 17U);
+        for (std::uint32_t o = 0; o < p.owners; ++o) {
+          const auto& st_t = commit->graph.tensor(node.src[1 + (4 * o)]);
+          const auto& conv_t = commit->graph.tensor(node.src[2 + (4 * o)]);
+          const auto& gate_t = commit->graph.tensor(node.src[3 + (4 * o)]);
+          const auto& beta_t = commit->graph.tensor(node.src[4 + (4 * o)]);
+          EXPECT_EQ(st_t.format.encoding, Encoding::kF32);
+          EXPECT_EQ(conv_t.ne(0), 3U * 4U * 128U);
+          EXPECT_EQ(conv_t.ne(1), 5U);
+          EXPECT_EQ(gate_t.ne(0), 4U * 128U);
+          EXPECT_EQ(gate_t.ne(1), 5U);
+          EXPECT_EQ(beta_t.ne(0), 4U);
+          EXPECT_EQ(beta_t.ne(1), 5U);
+        }
+      }
+    }
+    EXPECT_TRUE(saw_hist);
+    EXPECT_TRUE(saw_step);
+  }
+
+  for (const auto [hd, fqkv] : {std::pair{128, false}, std::pair{64, true}}) {
+    const auto spec = make_spec(hd, fqkv);
+    const auto layout = StageLayout(spec, 0, 64, 8);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const planner::StepShape kept{
+        .phase = planner::Phase::kCommit,
+        .segments = {Seg(0, 5, 1, 0, 0), Seg(1, 5, 1, 0, 0)},
+        .row_invariant = true,
+    };
+    auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+    ASSERT_TRUE(commit.has_value()) << commit.error();
+    for (const ir::Node& node : commit->graph.nodes()) {
+      EXPECT_NE(node.key, ir::Fused(ir::FusedKind::kGdnOwnersCommitHist));
+      EXPECT_NE(node.key, ir::Fused(ir::FusedKind::kGdnOwnersCommitStep));
+    }
+  }
 }
 
 }  // namespace

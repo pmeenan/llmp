@@ -407,6 +407,7 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
       backend.device.arch != 0) {
     const bool has_hist = backend.registry->Find("llmp.gdn.owners_commit_hist").has_value();
     const bool has_step = backend.registry->Find("llmp.gdn.owners_commit_step").has_value();
+    const bool has_kda_step = backend.registry->Find("llmp.kda.owners_commit_step").has_value();
     if (has_hist) {
       if (auto instances = components::InstancesOf(*o_.spec, stage); instances) {
         bool any_commit = false;
@@ -423,6 +424,9 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
             any_commit = true;
             const bool gdn_ok = has_step && in.def->kind == "attention.gdn" &&
                                 in.params.Int("head_dim") == 128 && in.params.Int("conv") == 4;
+            const bool kda_ok = has_kda_step && in.def->kind == "attention.kda" &&
+                                in.params.Flag("fused_qkv") && in.params.Int("head_dim") == 128 &&
+                                in.params.Int("conv") == 4;
             const std::int64_t ple_hist =
                 in.def->kind == "residual.ple"
                     ? (in.params.Int("conv") - 1) * in.params.Int("dilation")
@@ -434,7 +438,7 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
             const std::int64_t sc_hist = short_conv_kind ? (in.params.Int("kernel") - 1) : 0;
             const bool short_conv_ok =
                 short_conv_kind && sc_hist >= 1 && sc_hist <= 16 && (in.stage.width % 128 == 0);
-            if (!gdn_ok && !ple_ok && !short_conv_ok) {
+            if (!gdn_ok && !kda_ok && !ple_ok && !short_conv_ok) {
               all_runtime_keep_ok = false;
               break;
             }

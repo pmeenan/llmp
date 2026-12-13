@@ -2024,14 +2024,15 @@ Out InferGdnOwnersCommitStep(const Ctx& c) {
     const TensorDesc& conv = *c.src(2 + (4 * o));
     const TensorDesc& gate = *c.src(3 + (4 * o));
     const TensorDesc& beta = *c.src(4 + (4 * o));
-    const std::uint64_t hv = gate.ne(0);
+    const std::uint64_t hv = beta.ne(0);
     if (conv.format.encoding != format::Encoding::kF32 ||
         gate.format.encoding != format::Encoding::kF32 ||
         beta.format.encoding != format::Encoding::kF32 || hv == 0 || hv % p.k_heads != 0 ||
         conv.ne(0) != ((2 * std::uint64_t{p.k_heads}) + hv) * p.head ||
         conv.ne(1) != p.max_rows || conv.ne(2) != 1 || conv.ne(3) != 1 ||
+        (gate.ne(0) != hv && gate.ne(0) != std::uint64_t{p.head} * hv) ||
         gate.ne(1) != p.max_rows || gate.ne(2) != 1 || gate.ne(3) != 1 ||
-        beta.shape().ne != gate.shape().ne) {
+        beta.ne(1) != p.max_rows || beta.ne(2) != 1 || beta.ne(3) != 1) {
       return Fail(GraphError::kShape, c, "matching F32 conv, gate and beta commit rows");
     }
   }

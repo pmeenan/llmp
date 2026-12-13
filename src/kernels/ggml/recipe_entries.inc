@@ -1765,7 +1765,7 @@ LLMP_GGML_RECIPE("llmp.gdn.gate_products", llmp::ir::Fused(llmp::ir::FusedKind::
                  ([](LaunchContext& launch, Nodes n) { return RunGdnGateProducts(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.conv", llmp::ir::Primitive(llmp::ir::Op::kSsmConv),
-                 "GdnConvKernel<F32 or BF16 rows>: a head of a token a 128-thread block; "
+                 "GdnConvKernel<F32, BF16, or F16 rows>: a head of a token a 128-thread block; "
                  "ssm_conv, silu, and rms_norm_f32<256>'s reduction for the query and key heads",
                  1, ([](ConstNodes n) { return CheckGdnConv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnConv(launch, n[0]); }))
@@ -2039,7 +2039,7 @@ LLMP_GGML_RECIPE("llmp.moe.router", llmp::ir::Primitive(llmp::ir::Op::kArgsort),
                  ([](LaunchContext& launch, Nodes n) { return RunMoeRouter(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.history", llmp::ir::Primitive(llmp::ir::Op::kCont),
-                 "GdnHistoryKernel<F32 or BF16>: a channel a thread, the last rows transposed, "
+                 "GdnHistoryKernel<F32, BF16, or F16>: a channel a thread, the last rows transposed, "
                  "after the old history's last taps where the rows are fewer",
                  1, ([](ConstNodes n) { return CheckGdnHistory(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnHistory(launch, n[0]); }))
@@ -2057,7 +2057,7 @@ LLMP_GGML_RECIPE("llmp.gdn.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaN
                  ([](LaunchContext& launch, Nodes n) { return RunGdnStep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.owners_conv", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersConv),
-                 "GdnOwnersConvKernel<F32 or BF16 rows>: a head of an owner a 128-thread block "
+                 "GdnOwnersConvKernel<F32, BF16, or F16 rows>: a head of an owner a 128-thread block "
                  "over the owner's rows, GdnConvKernel's arithmetic, its next history in place",
                  1, ([](ConstNodes n) { return CheckGdnOwnersConv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersConv(launch, n[0]); }))
@@ -2067,6 +2067,12 @@ LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kG
                  "q, k and v read from the joined convolution, each owner's state in place",
                  1, ([](ConstNodes n) { return CheckGdnOwnersStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersStep(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kKdaOwnersStepName, llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersStep),
+                 "KdaOwnersStepKernel<128>: vector-gate KDA recurrence over 1..7 owners of 1..16 "
+                 "rows, reading joined conv and writing each owner's F32 state in place",
+                 1, ([](ConstNodes n) { return CheckKdaOwnersStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaOwnersStep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.owners_commit_hist",
                  llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersCommitHist),
@@ -2084,6 +2090,15 @@ LLMP_GGML_RECIPE("llmp.gdn.owners_commit_step",
                  1, ([](ConstNodes n) { return CheckGdnOwnersCommitStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunGdnOwnersCommitStep(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE(kKdaOwnersCommitStepName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersCommitStep),
+                 "KdaOwnersCommitStepKernel<128>: multi-owner vector-gate KDA commit state-only "
+                 "recurrence with runtime per-owner keep count",
+                 1, ([](ConstNodes n) { return CheckKdaOwnersCommitStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunKdaOwnersCommitStep(launch, n[0]);
                  }))
 
 LLMP_GGML_RECIPE(kGdnOwnersStepNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),

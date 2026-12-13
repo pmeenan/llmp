@@ -10240,8 +10240,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       std::array<ggml_tensor*, ir::kGdnOwnersMax> states{};
       if (owners == 0 || owners > states.size()) return Refused("an owner cohort of 1 to 7");
       for (std::size_t o = 0; o < owners; ++o) states[o] = src(4 + o);
-      ggml_tensor* t = GdnOwnersStep(c_, src(0), src(1), src(2), std::span(states).first(owners),
-                                     p.k_heads, p.grouped, !p.read_only);
+      const bool kda = Selected(id) == kKdaOwnersStepName;
+      ggml_tensor* t =
+          kda ? KdaOwnersStep(c_, src(0), src(1), src(2), std::span(states).first(owners),
+                              p.k_heads, p.grouped, !p.read_only)
+              : GdnOwnersStep(c_, src(0), src(1), src(2), std::span(states).first(owners),
+                              p.k_heads, p.grouped, !p.read_only);
       if (!t) return Refused("an owner cohort's recurrence beyond its node");
       Node(t, id);
       set(0, t);
@@ -10275,10 +10279,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       std::array<ggml_tensor*, 4 * ir::kGdnOwnersCommitStepMax> quads{};
       for (std::size_t i = 0; i < 4 * owners; ++i) quads[i] = src(1 + i);
+      const bool kda = Selected(id) == kKdaOwnersCommitStepName;
       ggml_tensor* t =
-          GdnOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
-                              p.max_rows, p.first_owner, p.grouped);
-      if (!t) return Refused("gdn_owners_commit_step node creation failed");
+          kda ? KdaOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
+                                    p.max_rows, p.first_owner, p.grouped)
+              : GdnOwnersCommitStep(c_, src(0), std::span(quads).first(4 * owners), p.k_heads,
+                                    p.max_rows, p.first_owner, p.grouped);
+      if (!t) return Refused("owners_commit_step node creation failed");
       Node(t, id);
       set(0, t);
       for (std::size_t o = 0; o < owners; ++o) stores_[quads[4 * o]] = t;
@@ -12173,11 +12180,17 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kGdnOwnersStep:
             valid = CheckGdnOwnersStep(node);
             break;
+          case LlmpOp::kKdaOwnersStep:
+            valid = CheckKdaOwnersStep(node);
+            break;
           case LlmpOp::kGdnOwnersCommitHist:
             valid = CheckGdnOwnersCommitHist(node);
             break;
           case LlmpOp::kGdnOwnersCommitStep:
             valid = CheckGdnOwnersCommitStep(node);
+            break;
+          case LlmpOp::kKdaOwnersCommitStep:
+            valid = CheckKdaOwnersCommitStep(node);
             break;
           case LlmpOp::kQ16_0Decode:
             valid = CheckQ16_0Decode(node);

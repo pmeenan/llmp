@@ -227,6 +227,8 @@ enum class LlmpOp : std::uint8_t {
   kQ16_0Store,
   kMlaKvPrep,
   kKdaFusedStep,
+  kKdaOwnersStep,
+  kKdaOwnersCommitStep,
   kSinkhornCorridor,
 };
 
@@ -1092,6 +1094,18 @@ ggml_tensor* GdnOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
                                  std::int64_t max_rows, std::int64_t first_owner, bool grouped);
 std::expected<void, KernelFailure> CheckGdnOwnersCommitStep(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnOwnersCommitStep(LaunchContext& launch, ggml_tensor* node);
+// Vector-gate KDA owner-cohort recurrence (ir kGdnOwnersStep with g[128, H, owners * n, 1])
+// and runtime-keep commit recurrence (ir kGdnOwnersCommitStep with gate[128 * H, max_rows]).
+ggml_tensor* KdaOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
+                           ggml_tensor* beta, std::span<ggml_tensor* const> states,
+                           std::int64_t k_heads, bool grouped, bool write = true);
+std::expected<void, KernelFailure> CheckKdaOwnersStep(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* KdaOwnersCommitStep(ggml_context* context, ggml_tensor* positions,
+                                 std::span<ggml_tensor* const> quads, std::int64_t k_heads,
+                                 std::int64_t max_rows, std::int64_t first_owner, bool grouped);
+std::expected<void, KernelFailure> CheckKdaOwnersCommitStep(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaOwnersCommitStep(LaunchContext& launch, ggml_tensor* node);
 // Fused multi-owner GDN recurrence + gated output RMSNorm (F32, BF16,
 // or MXFP8), paired by lowering when llmp.gdn.owners_step feeds llmp.gdn.norm_gate
 // exclusively with 1..16 rows per owner.

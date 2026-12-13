@@ -2462,8 +2462,8 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     root = joined;
     const ir::TensorDesc& jd = c.tensor(joined);
     const ir::TensorDesc& td = c.tensor(t);
-    return jd.ne(0) == 1 && jd.ne(2) == owners * n && jd.ne(3) == 1 &&
-           td.shape().ne == ir::ShapeOf({1, jd.ne(1), n, 1}).ne && td.nb[0] == jd.nb[0] &&
+    return (jd.ne(0) == 1 || jd.ne(0) == head) && jd.ne(2) == owners * n && jd.ne(3) == 1 &&
+           td.shape().ne == ir::ShapeOf({jd.ne(0), jd.ne(1), n, 1}).ne && td.nb[0] == jd.nb[0] &&
            td.nb[1] == jd.nb[1] && td.nb[2] == jd.nb[2] && td.view_offset == o * n * jd.nb[2];
   };
   for (std::uint64_t o = 0; o < owners; ++o) {
@@ -2604,8 +2604,10 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     }
     own.attn = st.out[0];
   }
-  if (grouped < 0 || c.tensor(gate).shape().ne != ir::ShapeOf({1, hv, owners * n, 1}).ne ||
-      c.tensor(beta).shape().ne != c.tensor(gate).shape().ne)
+  const std::uint64_t g_dim = gate.valid() ? c.tensor(gate).ne(0) : 0;
+  if (grouped < 0 || (g_dim != 1 && g_dim != head) ||
+      c.tensor(gate).shape().ne != ir::ShapeOf({g_dim, hv, owners * n, 1}).ne ||
+      c.tensor(beta).shape().ne != ir::ShapeOf({1, hv, owners * n, 1}).ne)
     return std::nullopt;
   // Every owner's own state and history.
   std::set<TensorId> roots;
@@ -2648,7 +2650,8 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
   const auto query = [&](std::uint32_t count) {
     const ir::TensorDesc rows_d = DenseDesc(xd.format.encoding, {ch, count * n});
     const ir::TensorDesc conv_d = DenseDesc(Encoding::kF32, {ch, count * n});
-    const ir::TensorDesc gate_d = DenseDesc(Encoding::kF32, {1, hv, count * n, 1});
+    const ir::TensorDesc gate_d = DenseDesc(Encoding::kF32, {g_dim, hv, count * n, 1});
+    const ir::TensorDesc beta_d = DenseDesc(Encoding::kF32, {1, hv, count * n, 1});
     const ir::TensorDesc attn_d = DenseDesc(Encoding::kF32, {head, hv, count * n, 1});
     DescPointers s;
     s.size = 3 + count;
@@ -2665,7 +2668,7 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     t.size = 4 + count;
     t[0] = &conv_d;
     t[1] = &gate_d;
-    t[2] = &gate_d;
+    t[2] = &beta_d;
     t[3] = cohort_write ? &c.tensor(idx) : nullptr;
     for (std::uint32_t o = 0; o < count; ++o) t[4 + o] = &c.tensor(chain[o].state);
     const std::array<const ir::TensorDesc*, 1> o2 = {&attn_d};
@@ -6423,6 +6426,7 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
         frontier.push_back(q.out[0]);
       } else if (q.key == ir::Fused(FusedKind::kGdnConv) ||
                  q.key == ir::Fused(FusedKind::kGdnHistory) ||
+                 q.key == ir::Fused(FusedKind::kGdnOwnersConv) ||
                  (q.key == ir::Fused(FusedKind::kNormGate) && q.src[2] == t)) {
         any = true;
       } else if (q.key == ir::Fused(FusedKind::kGdnChunk) &&
@@ -7015,7 +7019,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
            std::array<const ir::TensorDesc*, 1>{&x_f16}, {})) {
     return std::nullopt;
   }
-  enum class Kind : std::uint8_t { kF32Out, kF16Widen, kBiasedF16 };
+  enum class Kind : std::uint8_t { kF32Out, kF16Widen, kBiasedF16, kGdnRowsF16 };
   // NOLINTBEGIN(readability-redundant-member-init)
   // Explicit {} member initializer stays: removing it broke
   // -Werror=missing-designated-field-initializers below.
@@ -7114,7 +7118,90 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
             std::array<const ir::TensorDesc*, 1>{&out_f16}, q.params) &&
         Has(c, Prim(Op::kConvert), std::array<const ir::TensorDesc*, 1>{&out_f16},
             std::array<const ir::TensorDesc*, 1>{&out_f32}, {});
-    if (can_f32 && (!c.external(q.out[0]) || !can_f16)) {
+    // When every reader of the projection through reshapes/views feeds GDN/KDA
+    // convolution/history kernels directly (not scalar-gate GdnChunk when F32
+    // matmul output is available), keep F16 directly into GdnConv/GdnHistory to
+    // avoid standalone [C, T] F16->F32 convert_unary launches.
+    std::vector<NodeId> gdn_shaped;
+    bool gdn_f16 = false;
+    bool gdn_scalar_chunk = false;
+    if (Has(c, Prim(Op::kMatMul), std::array<const ir::TensorDesc*, 2>{&wd, &x_f16},
+            std::array<const ir::TensorDesc*, 1>{&out_f16}, q.params)) {
+      std::vector<TensorId> frontier;
+      frontier.push_back(q.out[0]);
+      bool valid = true;
+      bool any = false;
+      while (!frontier.empty() && valid) {
+        const TensorId t = frontier.back();
+        frontier.pop_back();
+        if (c.external(t) || c.kept(t)) {
+          valid = false;
+          break;
+        }
+        for (const NodeId nr : c.readers(t)) {
+          if (c.taken(nr)) {
+            valid = false;
+            break;
+          }
+          const ir::Node& nq = c.node(nr);
+          if (nq.key == Prim(Op::kReshape) || nq.key == Prim(Op::kView)) {
+            const auto& nqd = c.tensor(nq.out[0]);
+            const auto& nqs = c.tensor(nq.src[0]);
+            const std::uint64_t base = nqs.is_view() ? nqs.view_offset : 0;
+            if (nq.key == Prim(Op::kView) &&
+                (nqd.nb[0] % 2 != 0 || nqd.nb[1] % 2 != 0 || nqd.nb[2] % 2 != 0 ||
+                 nqd.nb[3] % 2 != 0 || nqd.view_offset % 4 != 0 || nqd.view_offset < base)) {
+              valid = false;
+              break;
+            }
+            if (!std::ranges::contains(gdn_shaped, nr)) gdn_shaped.push_back(nr);
+            frontier.push_back(nq.out[0]);
+          } else if ((nq.key == ir::Fused(FusedKind::kGdnConv) ||
+                      nq.key == ir::Fused(FusedKind::kGdnHistory) ||
+                      nq.key == ir::Fused(FusedKind::kGdnOwnersConv)) &&
+                     nq.src[0] == t) {
+            ir::TensorDesc td = c.tensor(t);
+            td.format.encoding = Encoding::kF16;
+            for (auto& stride : td.nb) stride /= 2;
+            td.view_offset /= 2;
+            std::array<const ir::TensorDesc*, ir::kMaxSources> qs{};
+            for (std::size_t i = 0; i < nq.nsrc; ++i) {
+              qs[i] = (i == 0) ? &td : &c.tensor(nq.src[i]);
+            }
+            std::array<const ir::TensorDesc*, ir::kMaxOutputs> qo{};
+            for (std::size_t i = 0; i < nq.nout; ++i) {
+              qo[i] = &c.tensor(nq.out[i]);
+            }
+            if (!c.view().HasCandidate(nq.key, std::span(qs).first(nq.nsrc),
+                                       std::span(qo).first(nq.nout), nq.params)) {
+              valid = false;
+              break;
+            }
+            if (nq.key == ir::Fused(FusedKind::kGdnConv) && td.ne(1) >= 64) {
+              for (const NodeId vr : c.readers(nq.out[0])) {
+                if (!Is(c, vr, Op::kView)) continue;
+                for (const NodeId cr : c.readers(c.node(vr).out[0])) {
+                  const ir::Node& gn = c.node(cr);
+                  if (gn.key == Prim(Op::kGatedDeltaNet) && c.tensor(gn.src[3]).ne(0) == 1) {
+                    gdn_scalar_chunk = true;
+                  }
+                }
+              }
+            }
+            any = true;
+          } else {
+            valid = false;
+            break;
+          }
+        }
+      }
+      gdn_f16 = valid && any;
+    }
+    if (gdn_f16 && (!can_f32 || !gdn_scalar_chunk)) {
+      std::ranges::sort(gdn_shaped);
+      items.push_back(
+          {.matmul = r, .kind = Kind::kGdnRowsF16, .shaped = std::move(gdn_shaped)});
+    } else if (can_f32 && (!c.external(q.out[0]) || !can_f16)) {
       items.push_back({.matmul = r, .kind = Kind::kF32Out});
     } else if (can_f16) {
       items.push_back({.matmul = r, .kind = Kind::kF16Widen});
@@ -7146,6 +7233,12 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
       actions.push_back({.node = it.matmul, .kind = ActKind::kMatMulF32});
     } else if (it.kind == Kind::kF16Widen) {
       actions.push_back({.node = it.matmul, .kind = ActKind::kMatMulF16Widen});
+    } else if (it.kind == Kind::kGdnRowsF16) {
+      actions.push_back({.node = it.matmul, .kind = ActKind::kMatMulF16ForBias});
+      for (const NodeId s : it.shaped) {
+        if (!b.Add(s)) return std::nullopt;
+        actions.push_back({.node = s, .kind = ActKind::kShapedF16});
+      }
     } else {
       if (!b.Add(it.add)) return std::nullopt;
       sources.push_back(c.node(it.add).src[1]);

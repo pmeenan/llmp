@@ -2927,6 +2927,7 @@ __device__ float RowScale128(float v, float eps, float* shared) {
 // (rms_norm with eps, then scale_f32's scale).
 __device__ __forceinline__ float Load(const float* p) { return *p; }
 __device__ __forceinline__ float Load(const nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ float Load(const __half* p) { return __half2float(*p); }
 
 template <typename T>
 __global__ void __launch_bounds__(128)
@@ -8812,7 +8813,9 @@ std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor
           static_cast<int>(x->ne[0]), LlmpOpInt(node, 0), LlmpOpFloat(node, 2),
           LlmpOpFloat(node, 3), 0.0f);
     };
-    if (x->type == GGML_TYPE_BF16) {
+    if (x->type == GGML_TYPE_F16) {
+      launch_with(static_cast<const __half*>(x->data));
+    } else if (x->type == GGML_TYPE_BF16) {
       launch_with(static_cast<const nv_bfloat16*>(x->data));
     } else {
       launch_with(static_cast<const float*>(x->data));
@@ -8849,7 +8852,9 @@ std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_
                                 LlmpOpFloat(node, 2), LlmpOpFloat(node, 3), 0.0f);
       }
     };
-    if (x->type == GGML_TYPE_BF16) {
+    if (x->type == GGML_TYPE_F16) {
+      launch_with(static_cast<const __half*>(x->data));
+    } else if (x->type == GGML_TYPE_BF16) {
       launch_with(static_cast<const nv_bfloat16*>(x->data));
     } else {
       launch_with(static_cast<const float*>(x->data));
@@ -9279,7 +9284,9 @@ std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_ten
                                                                         channels, rows, taps);
       }
     };
-    if (x->type == GGML_TYPE_BF16)
+    if (x->type == GGML_TYPE_F16)
+      run(static_cast<const __half*>(x->data));
+    else if (x->type == GGML_TYPE_BF16)
       run(static_cast<const nv_bfloat16*>(x->data));
     else
       run(static_cast<const float*>(x->data));

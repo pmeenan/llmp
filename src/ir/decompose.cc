@@ -3566,10 +3566,12 @@ Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
   const std::uint64_t heads = gt.ne(1);
   const std::uint64_t hk = p.k_heads;
   const std::uint64_t dh = p.head;
+  const std::uint64_t g_dim = gt.ne(0);
   if (!d.check(ct.format.encoding == format::Encoding::kF32 && total % owners == 0 &&
                    ct.ne(2) == 1 && ct.ne(3) == 1 && heads % hk == 0 &&
-                   c == ((2 * hk) + heads) * dh && gt.shape().ne == S(1, heads, total).ne &&
-                   d.t(beta).shape().ne == gt.shape().ne,
+                   c == ((2 * hk) + heads) * dh && (g_dim == 1 || g_dim == dh) &&
+                   gt.shape().ne == S(g_dim, heads, total).ne &&
+                   d.t(beta).shape().ne == S(1, heads, total).ne,
                GraphError::kShape, "F32 q, k and v channels of every owner's rows")) {
     return {};
   }
@@ -3593,7 +3595,7 @@ Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
     const auto rows = [&](TensorId t) {
       if (owners == 1) return t;
       const TensorDesc td = d.t(t);
-      return b.View(t, S(1, heads, n, 1), Nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * n},
+      return b.View(t, S(td.ne(0), heads, n, 1), Nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * n},
                     o * n * td.nb[2]);
     };
     const TensorId attn =

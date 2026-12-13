@@ -6583,6 +6583,173 @@ TEST(PlannerPatternCoverageTest, TrellisProductsRequireContiguousInputAndAvailab
   }
 }
 
+TEST(PlannerPatternCoverageTest, TrellisProductsGdnRowsF16HandlesConvHistoryOwnersAndRefusals) {
+  auto f16_src0_cap = [](ir::OpKey op) {
+    ex::Capability cap = Any(op);
+    cap.accepts = [](const ex::CapabilityQuery& q) {
+      return !q.operands.empty() &&
+             (q.operands[0].encoding == Encoding::kF32 || q.operands[0].encoding == Encoding::kF16);
+    };
+    return cap;
+  };
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.product", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("test.convert", Any(ir::Primitive(Op::kConvert))));
+  implementations.push_back(Fake("test.gdn_conv", f16_src0_cap(ir::Fused(FusedKind::kGdnConv))));
+  implementations.push_back(Fake("test.gdn_hist", f16_src0_cap(ir::Fused(FusedKind::kGdnHistory))));
+  implementations.push_back(
+      Fake("test.gdn_owners_conv", f16_src0_cap(ir::Fused(FusedKind::kGdnOwnersConv))));
+  implementations.push_back(
+      Fake("test.gdn_owners_step", Any(ir::Fused(FusedKind::kGdnOwnersStep))));
+  implementations.push_back(Fake("test.gdn_step", Any(ir::Fused(FusedKind::kGdnStep))));
+  implementations.push_back(Fake("test.gdn", Any(ir::Primitive(Op::kGatedDeltaNet))));
+  const auto registry = Registry(std::move(implementations));
+
+  format::TensorFormat encoded{.encoding = Encoding::kExl3Trellis,
+                               .layout = Layout::kExl3Tiles,
+                               .shape = ir::ShapeOf({256, 3 * 128})};
+  encoded.params.k_bits = 4;
+  encoded.params.codebook = format::Codebook::kMcg;
+  constexpr std::uint64_t kCh = 3 * 128;
+
+  // 1. Single-owner kGdnConv + kGdnHistory ingest F16 directly without F16->F32 Convert.
+  //    Also verifies KDA prefill (vector gate ne[0]==128, rows>=64) keeps F16 rows, whereas
+  //    scalar GDN prefill (gate ne[0]==1, rows>=64) falls back to F32 for gdn_chunk.
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{64}}) {
+    for (const bool scalar_gdn : {false, true}) {
+      if (rows < 64 && scalar_gdn) continue;
+      ir::Builder b;
+      const auto x = b.Input(F32({256, rows}));
+      const auto mm = b.MatMul(b.Weight(encoded, W(0)), x);
+      const auto qkv = b.Reshape(mm, ir::ShapeOf({kCh, rows, 1}));
+      const auto rs = b.Reshape(qkv, ir::ShapeOf({kCh, rows}));
+      const auto hist = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+      const auto cw = b.Weight(F32({4, kCh}), W(1));
+      const auto conv = b.Fused(
+          FusedKind::kGdnConv, std::array{rs, hist, cw},
+          ir::GdnConvParams{.eps = 1e-6F, .scale = 0.5F, .qk_channels = 256, .head = 128})[0];
+      const std::array<ir::TensorId, 2> hist_srcs{rs, hist};
+      const auto next_h =
+          b.Fused(FusedKind::kGdnHistory, std::span(hist_srcs).first(rows < 3 ? 2U : 1U),
+                  ir::GdnHistoryParams{.taps = 3})[0];
+      const auto q = b.View(conv, ir::ShapeOf({128, 1, rows, 1}), {4, 128 * 4, kCh * 4, 0}, 0);
+      const auto k =
+          b.View(conv, ir::ShapeOf({128, 1, rows, 1}), {4, 128 * 4, kCh * 4, 0}, 128 * 4);
+      const auto v =
+          b.View(conv, ir::ShapeOf({128, 1, rows, 1}), {4, 128 * 4, kCh * 4, 0}, 256 * 4);
+      const auto g = b.Input(F32({scalar_gdn ? 1U : 128U, 1, rows, 1}));
+      const auto beta = b.Input(F32({1, 1, rows, 1}));
+      const auto st = b.State(F32({128, 128, 1, 1}), ir::StateRef{.tensor = 1});
+      const auto gdn = b.GatedDeltaNet(q, k, v, g, beta, st);
+      b.Output(gdn[0]);
+      b.Output(next_h);
+      const auto plan = PlanOf(Finish(b), registry);
+      const bool expect_f16 = !(rows >= 64 && scalar_gdn);
+      bool saw_conv = false;
+      bool saw_hist = false;
+      std::size_t converts = 0;
+      for (const ir::Node& node : plan.graph.nodes()) {
+        if (node.key == ir::Fused(FusedKind::kGdnConv)) {
+          saw_conv = true;
+          EXPECT_EQ(plan.graph.tensor(node.src[0]).format.encoding,
+                    expect_f16 ? Encoding::kF16 : Encoding::kF32);
+        } else if (node.key == ir::Fused(FusedKind::kGdnHistory)) {
+          saw_hist = true;
+          EXPECT_EQ(plan.graph.tensor(node.src[0]).format.encoding,
+                    expect_f16 ? Encoding::kF16 : Encoding::kF32);
+        } else if (node.key == ir::Primitive(Op::kConvert)) {
+          ++converts;
+          EXPECT_EQ(plan.graph.tensor(node.out[0]).format.encoding, Encoding::kF16);
+          EXPECT_EQ(plan.graph.tensor(node.src[0]).ne(0), 256U);
+        }
+      }
+      EXPECT_TRUE(saw_conv);
+      EXPECT_TRUE(saw_hist);
+      EXPECT_EQ(converts, 1U);
+    }
+  }
+
+  // 2. External saved qkv (verify path) refuses kGdnRowsF16 and keeps F32 qkv.
+  {
+    ir::Builder b;
+    const auto x = b.Input(F32({256, 4}));
+    const auto mm = b.MatMul(b.Weight(encoded, W(0)), x);
+    const auto qkv = b.Reshape(mm, ir::ShapeOf({kCh, 4, 1}));
+    const auto rs = b.Reshape(qkv, ir::ShapeOf({kCh, 4}));
+    const auto hist = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+    const auto cw = b.Weight(F32({4, kCh}), W(1));
+    const auto conv =
+        b.Fused(FusedKind::kGdnConv, std::array{rs, hist, cw},
+                ir::GdnConvParams{.eps = 1e-6F, .scale = 0.5F, .qk_channels = 256, .head = 128})[0];
+    b.Output(conv);
+    b.Output(b.Reshape(qkv, ir::ShapeOf({kCh, 4})));
+    const auto plan = PlanOf(Finish(b), registry);
+    for (const ir::Node& node : plan.graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kGdnConv)) {
+        EXPECT_EQ(plan.graph.tensor(node.src[0]).format.encoding, Encoding::kF32);
+      }
+    }
+  }
+
+  // 3. Multi-owner round-0 trellis_products (kGdnRowsF16) + round-1 gdn_owners -> F16
+  // GdnOwnersConv.
+  {
+    ir::Builder b;
+    const auto x = b.Input(F32({256, 2}));
+    const auto mm = b.MatMul(b.Weight(encoded, W(0)), x);
+    const auto qkv = b.Reshape(mm, ir::ShapeOf({kCh, 2, 1}));
+    const auto cw = b.Weight(F32({4, kCh}), W(1));
+    const auto gate = b.Input(F32({128, 1, 2, 1}));
+    const auto beta = b.Input(F32({1, 1, 2, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    std::array<ir::TensorId, 2> attns{};
+    for (std::uint8_t o = 0; o < 2; ++o) {
+      const auto v_rows = b.View(qkv, ir::ShapeOf({kCh, 1, 1}), {4, kCh * 4, kCh * 4, kCh * 4},
+                                 std::uint64_t{o} * kCh * 4);
+      const auto rs = b.Reshape(v_rows, ir::ShapeOf({kCh, 1}));
+      const auto hist = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0, .segment = o});
+      const auto conv = b.Fused(
+          FusedKind::kGdnConv, std::array{rs, hist, cw},
+          ir::GdnConvParams{.eps = 1e-6F, .scale = 0.5F, .qk_channels = 256, .head = 128})[0];
+      const auto next_h =
+          b.Fused(FusedKind::kGdnHistory, std::array{rs, hist}, ir::GdnHistoryParams{.taps = 3})[0];
+      b.CacheStore(hist, next_h, idx);
+      const auto q = b.View(conv, ir::ShapeOf({128, 1, 1, 1}), {4, 128 * 4, kCh * 4, kCh * 4}, 0);
+      const auto k =
+          b.View(conv, ir::ShapeOf({128, 1, 1, 1}), {4, 128 * 4, kCh * 4, kCh * 4}, 128 * 4);
+      const auto v =
+          b.View(conv, ir::ShapeOf({128, 1, 1, 1}), {4, 128 * 4, kCh * 4, kCh * 4}, 256 * 4);
+      const auto go = b.View(gate, ir::ShapeOf({128, 1, 1, 1}), {4, 128 * 4, 128 * 4, 256 * 4},
+                             std::uint64_t{o} * 128 * 4);
+      const auto bo = b.View(beta, ir::ShapeOf({1, 1, 1, 1}), {4, 4, 4, 8}, std::uint64_t{o} * 4);
+      const auto st = b.State(F32({128 * 128, 1}), ir::StateRef{.tensor = 1, .segment = o});
+      const auto step = b.Fused(FusedKind::kGdnStep, std::array{q, k, v, go, bo, st, idx},
+                                ir::GdnStepParams{.write = true});
+      attns[o] = step[0];
+    }
+    b.Output(b.Concat(attns[0], attns[1], 2));
+    const auto plan = PlanOf(Finish(b), registry);
+    bool saw_owners_conv = false;
+    bool saw_owners_step = false;
+    std::size_t converts = 0;
+    for (const ir::Node& node : plan.graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kGdnOwnersConv)) {
+        saw_owners_conv = true;
+        EXPECT_EQ(plan.graph.tensor(node.src[0]).format.encoding, Encoding::kF16);
+      } else if (node.key == ir::Fused(FusedKind::kGdnOwnersStep)) {
+        saw_owners_step = true;
+      } else if (node.key == ir::Primitive(Op::kConvert)) {
+        ++converts;
+        EXPECT_EQ(plan.graph.tensor(node.out[0]).format.encoding, Encoding::kF16);
+        EXPECT_EQ(plan.graph.tensor(node.src[0]).ne(0), 256U);
+      }
+    }
+    EXPECT_TRUE(saw_owners_conv);
+    EXPECT_TRUE(saw_owners_step);
+    EXPECT_EQ(converts, 1U);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, FloatProductAddPreservesExplicitArithmeticAndShape) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.fused_add", Any(ir::Fused(FusedKind::kMatMulAdd))));
