@@ -5495,7 +5495,7 @@ TEST_F(EngineLlmTest, PrewarmLongContextCoversDecode8kReadBucketAndVerifyWidths)
   ASSERT_TRUE(llm_->Setup());
   ASSERT_TRUE(
       node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
-  ASSERT_TRUE(node_->Start(Bytes(fixed + (256 * kExtent))));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (512 * kExtent))));
   ASSERT_TRUE(llm_->Register());
   node_->Run();
   ASSERT_TRUE(llm_->Bind());
@@ -5678,7 +5678,7 @@ TEST_F(EngineLlmTest, PrewarmOrdersAllGreedyVerifyPlansBeforeSampledAndIncludesB
   ASSERT_TRUE(llm_->Setup());
   ASSERT_TRUE(
       node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
-  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (512 * kExtent))));
   ASSERT_TRUE(llm_->Register());
   node_->Run();
   ASSERT_TRUE(llm_->Bind());
@@ -5756,7 +5756,7 @@ TEST_F(EngineLlmTest, PrewarmDeepBlockDrafterIncludesCompactCapAcrossWavesAndLon
   ASSERT_TRUE(setup) << Why(setup);
   ASSERT_TRUE(
       node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
-  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (512 * kExtent))));
   ASSERT_TRUE(llm_->Register());
   node_->Run();
   ASSERT_TRUE(llm_->Bind());

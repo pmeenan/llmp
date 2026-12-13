@@ -1920,6 +1920,37 @@ ir::TensorId TapOfStreams(ir::Builder& b, ir::TensorId x, spec::TapPoint point) 
   return b.Scale(sum, 1.0F / static_cast<float>(d.ne(1)));
 }
 
+// Slice the last min(seg.rows, cells) rows of each segment from a 2D
+// [width, rows] or 3D [width, streams, rows] tensor. When `materialize` is
+// true and a single-segment view was taken, copy into a contiguous tensor so
+// the full-chunk source buffer can return immediately to the planner's pool.
+ir::TensorId SliceTailRows(ir::Builder& b, ir::TensorId x, std::span<const SegmentRows> segments,
+                           std::uint64_t cells, bool materialize) {
+  if (cells == 0 ||
+      std::ranges::all_of(segments, [&](const SegmentRows& seg) { return seg.rows <= cells; })) {
+    return x;
+  }
+  const ir::TensorDesc d = b.tensor(x);
+  const bool is_3d = d.shape().rank == 3;
+  const std::uint8_t row_dim = is_3d ? 2U : 1U;
+  ir::TensorId out{};
+  for (const SegmentRows& seg : segments) {
+    const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, cells);
+    const std::uint64_t offset = (std::uint64_t{seg.first_row} + seg.rows - kept) * d.nb[row_dim];
+    const format::Shape shape =
+        is_3d ? ir::ShapeOf({d.ne(0), d.ne(1), kept}) : ir::ShapeOf({d.ne(0), kept});
+    const std::array<std::uint64_t, 4> nb =
+        is_3d ? std::array<std::uint64_t, 4>{d.nb[0], d.nb[1], d.nb[2], d.nb[2] * kept}
+              : std::array<std::uint64_t, 4>{d.nb[0], d.nb[1], d.nb[1] * kept, d.nb[1] * kept};
+    const ir::TensorId one = b.View(x, shape, nb, offset);
+    out = out.valid() ? b.Concat(out, one, row_dim) : one;
+  }
+  if (materialize && segments.size() == 1) {
+    out = b.Cont(out);
+  }
+  return out;
+}
+
 // The taps of `stage` other stages read: (reader, its tensor, the tap).
 struct TapWrite {
   std::uint16_t drafter = 0;
@@ -2418,6 +2449,28 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // A tapped layer's streams or stream, by tap name (TapPoint), kept until
   // the injection reads them; a stream mean is made when first read.
   std::map<std::string, ir::TensorId, std::less<>> captured;
+  // When every injection reading a tap is an `embedding.inject` with the same
+  // positive ring `cells` (and no `rnn_features`), only the last
+  // min(seg.rows, cells) rows per segment are ever consumed. Slicing at
+  // capture time (before TapOfStreams) lets full-chunk streams/residuals
+  // return immediately to the planner's ping-pong pool.
+  std::map<std::string, std::uint64_t, std::less<>> tap_tail_cells;
+  for (const Injection& inj : *injections) {
+    std::uint64_t cells = 0;
+    if (inj.instances.embedding && inj.instances.embedding->def->kind == "embedding.inject" &&
+        !inj.instances.embedding->params.Flag("rnn_features")) {
+      const std::int64_t c = inj.instances.embedding->params.Int("cells");
+      if (c > 0) cells = static_cast<std::uint64_t>(c);
+    }
+    for (const spec::FeatureTap& tap : inj.taps) {
+      auto [it, inserted] = tap_tail_cells.emplace(tap.name, cells);
+      if (!inserted && it->second != cells) it->second = 0;
+    }
+  }
+  const auto tail_cells_of = [&](std::string_view name) -> std::uint64_t {
+    const auto it = tap_tail_cells.find(name);
+    return it != tap_tail_cells.end() ? it->second : 0;
+  };
 
   Flow flow;
   std::vector<ir::TensorId> emb_state;
@@ -2664,7 +2717,16 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                 captured.contains(tap.name))
               continue;
             if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
-            captured.emplace(tap.name, flow.stream);
+            const std::uint64_t tail = tail_cells_of(tap.name);
+            ir::TensorId value = flow.stream;
+            if (tail != 0) {
+              ir::Builder& b = sb.b();
+              const ir::Builder::Context caller = b.context();
+              b.SetComponent(kFrameworkComponent);
+              value = SliceTailRows(b, flow.stream, ctx.segments(), tail, /*materialize=*/true);
+              b.SetContext(caller);
+            }
+            captured.emplace(tap.name, value);
           }
         }
       }
@@ -2707,23 +2769,32 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
           continue;
         if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
         const bool streams = tap.point != spec::TapPoint::kLayerOut;
+        const std::uint64_t tail = tail_cells_of(tap.name);
         ir::TensorId value = flow.stream;
         if (streams) {
           if (!flow.residual.valid()) {
             return Refused("a streams tap of a stage of one stream");
           }
-          // Reduce multi-stream residuals (e.g. TapPoint::kStreamMean) at
-          // capture time so only the tapped single-stream rows stay live
-          // across later layers rather than retaining every 4-stream state.
-          if (tap.point == spec::TapPoint::kStreamMean) {
-            ir::Builder& b = sb.b();
-            const ir::Builder::Context caller = b.context();
-            b.SetComponent(kFrameworkComponent);
-            value = TapOfStreams(b, flow.residual, tap.point);
-            b.SetContext(caller);
-          } else {
-            value = flow.residual;
+          // Reduce/reshape multi-stream residuals eagerly at capture time
+          // (and slice to the drafter's ring tail when bounded) so full-chunk
+          // multi-stream buffers return immediately to the ping-pong pool.
+          ir::Builder& b = sb.b();
+          const ir::Builder::Context caller = b.context();
+          b.SetComponent(kFrameworkComponent);
+          const ir::TensorId sliced =
+              SliceTailRows(b, flow.residual, ctx.segments(), tail, /*materialize=*/false);
+          value = TapOfStreams(b, sliced, tap.point);
+          if (tap.point == spec::TapPoint::kStreams && sliced != flow.residual &&
+              ctx.segments().size() == 1) {
+            value = b.Cont(value);
           }
+          b.SetContext(caller);
+        } else if (tail != 0) {
+          ir::Builder& b = sb.b();
+          const ir::Builder::Context caller = b.context();
+          b.SetComponent(kFrameworkComponent);
+          value = SliceTailRows(b, flow.stream, ctx.segments(), tail, /*materialize=*/true);
+          b.SetContext(caller);
         }
         captured.emplace(tap.name, value);
       }
@@ -2760,7 +2831,16 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     for (const Injection& inj : *injections) {
       for (const spec::FeatureTap& tap : inj.taps) {
         if (tap.point != spec::TapPoint::kPostFinalNorm || captured.contains(tap.name)) continue;
-        captured.emplace(tap.name, flow.stream);
+        const std::uint64_t tail = tail_cells_of(tap.name);
+        ir::TensorId value = flow.stream;
+        if (tail != 0) {
+          ir::Builder& b = sb.b();
+          const ir::Builder::Context caller = b.context();
+          b.SetComponent(kFrameworkComponent);
+          value = SliceTailRows(b, flow.stream, ctx.segments(), tail, /*materialize=*/true);
+          b.SetContext(caller);
+        }
+        captured.emplace(tap.name, value);
       }
     }
   }
@@ -2871,15 +2951,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         failure = std::format("an injection's tap {} was not kept", name);
         return {};
       }
-      // The tap's mean is the framework's; the injection that asked for it
-      // keeps its own component (its products' numerical authority).
-      ir::Builder& b = sb.b();
-      const ir::Builder::Context caller = b.context();
-      b.SetComponent(kFrameworkComponent);
-      const ir::TensorId value = tap->point == spec::TapPoint::kStreams
-                                     ? TapOfStreams(b, kept->second, tap->point)
-                                     : kept->second;
-      b.SetContext(caller);
+      // Streams taps (both kStreamMean and kStreams) are already reduced/reshaped
+      // eagerly at capture time.
+      const ir::TensorId value = kept->second;
       values.emplace(std::string(name), value);
       return value;
     };

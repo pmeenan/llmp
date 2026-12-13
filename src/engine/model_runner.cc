@@ -827,7 +827,11 @@ Status ModelRunner::Setup() {
     return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
   };
   if (slots_.slots() >= 4 && config_.max_verify_rows >= 3) {
-    const std::uint64_t c4_verify_mixed_floor = config_.max_verify_rows > 8U ? 26U : 12U;
+    // Block-diffusion drafters (e.g. DFlash2) run uniform wave-wide verify
+    // widths via VerifyWidthSelector rather than 26 mixed per-slot AR tuples.
+    const std::uint64_t ar_verify_mixed_floor = config_.max_verify_rows > 8U ? 26U : 12U;
+    const std::uint64_t c4_verify_mixed_floor =
+        block_draft_plan_bytes != 0 ? 6U : ar_verify_mixed_floor;
     const std::uint64_t ar_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
     const std::uint64_t c4_draft_mixed_floor =
         block_draft_plan_bytes != 0 ? 16U : ar_draft_mixed_floor;
@@ -845,7 +849,7 @@ Status ModelRunner::Setup() {
         add_sat(working_set_plan_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_plan_bytes));
   }
   if (block_draft_plan_bytes != 0) {
-    constexpr std::uint64_t kBlockDraftFloor = 20U;
+    constexpr std::uint64_t kBlockDraftFloor = 6U;
     working_set_plan_bytes_ =
         add_sat(working_set_plan_bytes_, mul_sat(kBlockDraftFloor, block_draft_plan_bytes));
   }
@@ -1786,7 +1790,9 @@ Status ModelRunner::PrepareBatchedCommit(std::uint16_t stage, std::span<const Co
                               .read_cells = slots_.context(stage),
                               .want_head = false});
   }
-  std::ranges::sort(shape.segments, {}, &pl::Segment::slot);
+  if (!std::ranges::is_sorted(shape.segments, {}, &pl::Segment::slot)) {
+    std::ranges::sort(shape.segments, {}, &pl::Segment::slot);
+  }
   auto entry = Planned(shape);
   if (!entry) return Error(entry.error());
   const std::size_t at = (std::size_t{slots_.slots()} * slots_.stages()) + stage;

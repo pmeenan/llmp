@@ -29,11 +29,10 @@
 namespace llmp::engine {
 
 // What a captured graph holds outside the catalog (the driver's host and
-// device memory) for each node its plan launches: an allowance over the
-// largest measured on GB10, a 4-slot DeepSeek decode wave graph's
-// MemAvailable drop of up to 56 MiB at 4,912 launched nodes (11.7 KiB a
-// node; the same report), with about 37% headroom.
-inline constexpr std::uint64_t kGraphNodeHostBytes = 16384;
+// device memory) for each node its plan launches: calibrated from GB10
+// measurements across 86 captured graphs (642.2 MiB actual vs 1,872 MiB at
+// 16 KiB/node = ~5,620 B/node), with ~18% headroom (6,656 B = 6.5 KiB/node).
+inline constexpr std::uint64_t kGraphNodeHostBytes = 6656;
 
 // A model's planned shapes, by key (a shape and what the model computes
 // beside it), each with its runs: `Variants` of them where one plan runs

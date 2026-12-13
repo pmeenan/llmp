@@ -1485,6 +1485,7 @@ en::DecodingPolicy Llm::Policy() {
         (*b)->draft_logits_scratch_.clear();
       }
       const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
+      slot_proposals.reserve(slot_proposals.size() + tokens.size());
       for (const auto tok : tokens) {
         slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
                                                    .token = tok,
@@ -1721,7 +1722,15 @@ en::DecodingPolicy Llm::Policy() {
            .judged = static_cast<std::uint32_t>(rows)});
     };
     if (verify_tokens_.at(slot)) {
-      std::vector<std::int32_t> tokens(verified.size());
+      std::array<std::int32_t, 64> stack_tokens{};
+      std::vector<std::int32_t> heap_tokens;
+      std::span<std::int32_t> tokens;
+      if (verified.size() <= stack_tokens.size()) {
+        tokens = std::span<std::int32_t>(stack_tokens).first(verified.size());
+      } else {
+        heap_tokens.resize(verified.size());
+        tokens = heap_tokens;
+      }
       std::vector<execution::TokenScores> row_scores;
       const bool scored = verify_score_top_.at(slot) != 0;
       if (verify_sampled_.at(slot)) {

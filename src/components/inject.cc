@@ -315,7 +315,18 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
   const Instance& in = f.instance;
   const std::vector<std::string> taps = Reads(in);
   const auto segments = f.step.segments();
-  // The features: each tap as it is made, joined per row.
+  // The features: each tap as it is made, sliced to the ring tail before
+  // joining per row so Concat never allocates unused rows.
+  const std::uint64_t cells = Rows(in);
+  const bool needs_slice = cells != 0 && std::ranges::any_of(segments, [&](const SegmentRows& seg) {
+                             return seg.rows > cells;
+                           });
+  std::uint64_t total_kept = 0;
+  if (needs_slice) {
+    for (const SegmentRows& seg : segments) {
+      total_kept += std::min<std::uint64_t>(seg.rows, cells);
+    }
+  }
   std::vector<ir::TensorId> tap_tensors;
   tap_tensors.reserve(taps.size());
   ir::TensorId features{};
@@ -324,23 +335,27 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     if (!tap.valid())
       return std::unexpected(std::format("the injection's tap {} is not made", name));
     tap_tensors.push_back(tap);
-    features = features.valid() ? b.Concat(features, tap, 0) : tap;
-  }
-  const std::uint64_t cells = Rows(in);
-  ir::TensorId x{};
-  if (cells == 0 ||
-      std::ranges::all_of(segments, [&](const SegmentRows& seg) { return seg.rows <= cells; })) {
-    x = features;
-  } else {
-    const ir::TensorDesc fd = Desc(b, features);
-    for (const SegmentRows& seg : segments) {
-      const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, cells);
-      const format::Shape shape = Shape({fd.ne(0), kept});
-      const ir::TensorId one = b.View(features, shape, ViewStrides(fd.nb[0], fd.nb[1], 0, shape),
-                                      (std::uint64_t{seg.first_row} + seg.rows - kept) * fd.nb[1]);
-      x = x.valid() ? b.Concat(x, one, 1) : one;
+    ir::TensorId part = tap;
+    if (needs_slice) {
+      const ir::TensorDesc td = Desc(b, tap);
+      // If step.cc already tail-sliced this tap at capture time, `td.ne(1)`
+      // already equals `total_kept`; otherwise slice before Concat.
+      if (td.ne(1) != total_kept) {
+        ir::TensorId sliced{};
+        for (const SegmentRows& seg : segments) {
+          const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, cells);
+          const format::Shape shape = Shape({td.ne(0), kept});
+          const ir::TensorId one =
+              b.View(tap, shape, ViewStrides(td.nb[0], td.nb[1], 0, shape),
+                     (std::uint64_t{seg.first_row} + seg.rows - kept) * td.nb[1]);
+          sliced = sliced.valid() ? b.Concat(sliced, one, 1) : one;
+        }
+        part = sliced;
+      }
     }
+    features = features.valid() ? b.Concat(features, part, 0) : part;
   }
+  const ir::TensorId x = features;
   const float eps = F32(in.params.Real("eps"));
   if (!in.params.Flag("raw_taps")) {
     // The norm's weight as F32 (a transformers checkpoint's is BF16).

@@ -2403,6 +2403,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     std::vector<std::uint32_t> admit_slots;
     std::vector<std::uint32_t> keep;
     std::vector<std::size_t> admit_of;
+    admit_slots.reserve(work.size());
+    keep.reserve(work.size());
+    admit_of.reserve(work.size());
     for (std::size_t i = 0; i < work.size(); ++i) {
       if (!units[i].live || units[i].proposed.empty()) continue;
       admit_slots.push_back(work[i].slot);
@@ -2521,10 +2524,38 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const double chain_rate = e_total / c_chain;
       return (chain_rate > 1.03 * base_rate) ? chain_rate : 0.0;
     };
+    const auto prefix_survival = [&](std::uint32_t slot, std::size_t base_k) -> double {
+      const execution::AcceptanceProfile* prof = nullptr;
+      if (drafters == 1) {
+        prof = policy_.profile ? policy_.profile(slot, 0) : &adaptive_.at(At(slot, 0)).profile();
+        if (prof == nullptr) prof = &adaptive_.at(At(slot, 0)).profile();
+      }
+      double surv = 1.0;
+      if (prof != nullptr && prof->Steps(execution::ProposalSource::kLearnedDrafter) >= 1U) {
+        for (std::size_t d = 1U; d <= base_k; ++d) {
+          surv *= prof->Conditional(execution::ProposalSource::kLearnedDrafter,
+                                    std::min(d, execution::AcceptanceProfile::kMaxDepth));
+        }
+      } else {
+        constexpr double kDrafterPriorP = 0.75;
+        for (std::size_t d = 1U; d <= base_k; ++d) surv *= kDrafterPriorP;
+      }
+      return surv;
+    };
+    const auto all_history_sources_cold = [&](std::uint32_t slot) -> bool {
+      if (!mode_.adaptive_history || slot >= history_profile_.size()) return false;
+      const auto& hp = history_profile_[slot];
+      const bool own_cold = hp.Steps(execution::ProposalSource::kHistoryCopy) >= 2U &&
+                            hp.Conditional(execution::ProposalSource::kHistoryCopy, 1U) < 0.50;
+      const bool cross_cold = hp.Steps(execution::ProposalSource::kCrossHistory) >= 2U &&
+                              hp.Conditional(execution::ProposalSource::kCrossHistory, 1U) < 0.50;
+      return own_cold && cross_cold;
+    };
     for (std::size_t i = 0; i < work.size(); ++i) {
       Unit& u = units[i];
       if (!u.live || u.history_used || u.proposed.empty()) continue;
       const DecodeWork& w = work[i];
+      if (all_history_sources_cold(w.slot)) continue;
       std::uint32_t limit = mode_.history_depth;
       if (mode_.adaptive_history) {
         limit = ema_history_.at(w.slot).Choose();
@@ -2539,7 +2570,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const std::uint32_t verify_budget =
           room > 1U ? static_cast<std::uint32_t>(room - 1U) : 0U;
       bool chained_applied = false;
-      if (u.proposed.size() < verify_budget) {
+      if (u.proposed.size() < verify_budget && prefix_survival(w.slot, u.proposed.size()) >= 0.40) {
         const std::uint32_t remaining = std::min<std::uint32_t>(
             verify_budget - static_cast<std::uint32_t>(u.proposed.size()), limit);
         if (remaining > 0U) {
@@ -2586,7 +2617,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       constexpr std::size_t kPrefix = 3U;
       constexpr std::size_t kRollbackTargetTotal = 15U;
       if (!chained_applied && u.proposed.size() >= 4U && w.greedy && w.sample.empty() &&
-          verify_budget >= kRollbackTargetTotal && verify_budget > u.proposed.size()) {
+          verify_budget >= kRollbackTargetTotal && verify_budget > u.proposed.size() &&
+          prefix_survival(w.slot, kPrefix) >= 0.40) {
         const std::size_t orig_k = u.proposed.size();
         const std::uint32_t prefix_remaining =
             std::min<std::uint32_t>(verify_budget - static_cast<std::uint32_t>(kPrefix), limit);
@@ -2667,8 +2699,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<std::vector<std::int32_t>> sample_rows;
   std::vector<std::span<const std::int32_t>> histories;
   std::vector<std::size_t> of;
+  pending.reserve(work.size());
   verified.reserve(work.size());
   sample_rows.reserve(work.size());
+  histories.reserve(work.size());
+  of.reserve(work.size());
   const bool full_block_verify = drafters == 1 && mode_.drafters[0].draft_before_limit;
   for (std::size_t i = 0; i < work.size(); ++i) {
     Unit& u = units[i];
