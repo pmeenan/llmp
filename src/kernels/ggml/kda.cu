@@ -119,6 +119,48 @@ __device__ __forceinline__ void StoreElems(float* ptr, const float (&src)[kElems
   }
 }
 
+template <int kElems, bool kAligned, bool kStream>
+__device__ __forceinline__ void LoadStateElems(float (&dst)[kElems], const float* ptr) {
+  if constexpr (kStream && kElems == 4 && kAligned) {
+    const float4 v = __ldcs(reinterpret_cast<const float4*>(ptr));
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = v.w;
+  } else {
+    LoadElems<kElems, kAligned>(dst, ptr);
+  }
+}
+
+template <int kElems, bool kAligned, bool kStream>
+__device__ __forceinline__ void StoreStateElems(float* ptr, const float (&src)[kElems]) {
+  if constexpr (kStream && kElems == 4 && kAligned) {
+    __stcs(reinterpret_cast<float4*>(ptr), make_float4(src[0], src[1], src[2], src[3]));
+  } else {
+    StoreElems<kElems, kAligned>(ptr, src);
+  }
+}
+
+template <int kElems>
+__device__ __forceinline__ void LoadSmemElems(float (&dst)[kElems], const float* smem_ptr) {
+  if constexpr (kElems == 4) {
+    const float4 v = *reinterpret_cast<const float4*>(smem_ptr);
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = v.w;
+  } else if constexpr (kElems == 2) {
+    const float2 v = *reinterpret_cast<const float2*>(smem_ptr);
+    dst[0] = v.x;
+    dst[1] = v.y;
+  } else {
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      dst[i] = smem_ptr[i];
+    }
+  }
+}
+
 struct KdaStepArgs {
   const float* q;
   const float* k;
@@ -144,39 +186,82 @@ struct KdaStepArgs {
 
 // Shared per-head, per-4-dv-row F32 state recurrence for KdaStep, KdaOwnersStep, and
 // KdaOwnersCommitStep. Callers must issue ggml_cuda_pdl_sync() before entry.
-template <int kD, bool kAligned16, bool kTriggerAfterState>
+template <int kD, bool kStateAligned16, bool kVecAligned16, bool kStreamState, bool kShareTokens,
+          bool kTriggerAfterState, int kFixedTokens = 0>
 __device__ __forceinline__ void KdaHeadRecurrence(
-    const float* q_base, const float* k_base, const float* v_base, const float* g_base,
-    const float* beta_base, const float* state_in, float* dst_out, float* state_out, int tokens,
-    std::int64_t qk_step, std::int64_t v_step, std::int64_t gb_step, std::int64_t out_step,
-    float scale, int lane, int dv0) {
+    const float* __restrict__ q_base, const float* __restrict__ k_base,
+    const float* __restrict__ v_base, const float* __restrict__ g_base,
+    const float* __restrict__ beta_base, const float* state_in, float* __restrict__ dst_out,
+    float* state_out, int tokens, std::int64_t qk_step, std::int64_t v_step, std::int64_t gb_step,
+    std::int64_t out_step, float scale, int lane, int warp, int dv0) {
   constexpr int kElems = kD / 32;
   static_assert(kD == 32 || kD == 64 || kD == 128);
   const int dk0 = lane * kElems;
+  const int n_tokens = (kFixedTokens > 0) ? kFixedTokens : tokens;
+
+  __shared__ alignas(16) float s_q[kShareTokens ? kD : 1];
+  __shared__ alignas(16) float s_k[kShareTokens ? kD : 1];
+  __shared__ alignas(16) float s_ge[kShareTokens ? kD : 1];
+  __shared__ float s_beta;
 
   float s[4][kElems];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    LoadElems<kElems, kAligned16>(
+    LoadStateElems<kElems, kStateAligned16, kStreamState>(
         s[j], state_in + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0);
   }
 
-  for (int t = 0; t < tokens; ++t) {
+  for (int t = 0; t < n_tokens; ++t) {
     const std::int64_t qt_off = static_cast<std::int64_t>(t) * qk_step;
     const std::int64_t vt_off = static_cast<std::int64_t>(t) * v_step;
     const std::int64_t gb_off = static_cast<std::int64_t>(t) * gb_step;
     const std::int64_t gt_off = gb_off * kD;
 
     float kk[kElems], qq[kElems], gg[kElems], vv[4];
-    LoadElems<kElems, kAligned16>(kk, k_base + qt_off);
-    LoadElems<kElems, kAligned16>(qq, q_base + qt_off);
-    LoadElems<kElems, kAligned16>(gg, g_base + gt_off);
-    LoadElems<4, kAligned16>(vv, v_base + vt_off);
-    const float beta_t = __ldg(beta_base + gb_off);
-
+    float beta_t;
+    if constexpr (kShareTokens) {
+      if (n_tokens > 1) {
+        if (warp == 0) {
+          float kk0[kElems], qq0[kElems], gg0[kElems];
+          LoadElems<kElems, kVecAligned16>(kk0, k_base + qt_off);
+          LoadElems<kElems, kVecAligned16>(qq0, q_base + qt_off);
+          LoadElems<kElems, kVecAligned16>(gg0, g_base + gt_off);
 #pragma unroll
-    for (int i = 0; i < kElems; ++i) {
-      gg[i] = expf(gg[i]);
+          for (int i = 0; i < kElems; ++i) {
+            gg0[i] = expf(gg0[i]);
+          }
+          StoreElems<kElems, true>(s_k + dk0, kk0);
+          StoreElems<kElems, true>(s_q + dk0, qq0);
+          StoreElems<kElems, true>(s_ge + dk0, gg0);
+          if (lane == 0) s_beta = __ldg(beta_base + gb_off);
+        }
+        __syncthreads();
+        LoadSmemElems<kElems>(kk, s_k + dk0);
+        LoadSmemElems<kElems>(qq, s_q + dk0);
+        LoadSmemElems<kElems>(gg, s_ge + dk0);
+        beta_t = s_beta;
+        LoadElems<4, kVecAligned16>(vv, v_base + vt_off);
+      } else {
+        LoadElems<kElems, kVecAligned16>(kk, k_base + qt_off);
+        LoadElems<kElems, kVecAligned16>(qq, q_base + qt_off);
+        LoadElems<kElems, kVecAligned16>(gg, g_base + gt_off);
+        LoadElems<4, kVecAligned16>(vv, v_base + vt_off);
+        beta_t = __ldg(beta_base + gb_off);
+#pragma unroll
+        for (int i = 0; i < kElems; ++i) {
+          gg[i] = expf(gg[i]);
+        }
+      }
+    } else {
+      LoadElems<kElems, kVecAligned16>(kk, k_base + qt_off);
+      LoadElems<kElems, kVecAligned16>(qq, q_base + qt_off);
+      LoadElems<kElems, kVecAligned16>(gg, g_base + gt_off);
+      LoadElems<4, kVecAligned16>(vv, v_base + vt_off);
+      beta_t = __ldg(beta_base + gb_off);
+#pragma unroll
+      for (int i = 0; i < kElems; ++i) {
+        gg[i] = expf(gg[i]);
+      }
     }
 
     float part_kv[4];
@@ -210,6 +295,11 @@ __device__ __forceinline__ void KdaHeadRecurrence(
       const int j = lane >> 3;
       dst_out[(static_cast<std::int64_t>(t) * out_step) + j] = o_mine * scale;
     }
+    if constexpr (kShareTokens) {
+      if (n_tokens > 1 && (t + 1) < n_tokens) {
+        __syncthreads();
+      }
+    }
   }
 
   if constexpr (!kTriggerAfterState) {
@@ -218,7 +308,7 @@ __device__ __forceinline__ void KdaHeadRecurrence(
   if (state_out != nullptr) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      StoreElems<kElems, kAligned16>(
+      StoreStateElems<kElems, kStateAligned16, kStreamState>(
           state_out + (static_cast<std::int64_t>(dv0 + j) * kD) + dk0, s[j]);
     }
   }
@@ -249,11 +339,12 @@ __global__ void __launch_bounds__(128) KdaStepKernel(const KdaStepArgs a) {
   const std::int64_t out_step = static_cast<std::int64_t>(a.heads) * kD;
 
   ggml_cuda_pdl_sync();
-  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/false>(
+  KdaHeadRecurrence<kD, kAligned16, kAligned16, /*kStreamState=*/false, /*kShareTokens=*/false,
+                    /*kTriggerAfterState=*/false>(
       a.q + q_base, a.k + q_base, a.v + v_base, a.g + (gb_head * kD) + dk0, a.beta + gb_head,
       a.state_in + sbase, a.dst != nullptr ? a.dst + out_head : nullptr,
       a.state_out != nullptr ? a.state_out + sbase : nullptr, a.tokens, a.sq2, a.sv2, a.heads,
-      out_step, a.scale, lane, dv0);
+      out_step, a.scale, lane, warp, dv0);
 }
 
 template <typename T>
@@ -261,9 +352,15 @@ struct KdaOwnerPointers {
   T* p[kGdnOwnersMax];
 };
 
-template <typename T>
-struct KdaCommitPointers {
-  T* p[kGdnOwnersCommitStepMax];
+struct KdaCommitOwnerDesc {
+  float* state;
+  const float* conv;
+  const float* g;
+  const float* beta;
+};
+
+struct KdaCommitDescs {
+  KdaCommitOwnerDesc d[kGdnOwnersCommitStepMax];
 };
 
 // Switch-based constant-memory selection avoids local stack frames (matching PickOwner).
@@ -287,63 +384,64 @@ __device__ __forceinline__ T* PickKdaOwner(const KdaOwnerPointers<T>& ptrs, int 
   }
 }
 
-template <typename T>
-__device__ __forceinline__ T* PickKdaCommitOwner(const KdaCommitPointers<T>& ptrs, int o) {
+__device__ __forceinline__ KdaCommitOwnerDesc PickKdaCommitDesc(const KdaCommitDescs& descs,
+                                                                int o) {
   switch (o) {
     case 0:
-      return ptrs.p[0];
+      return descs.d[0];
     case 1:
-      return ptrs.p[1];
+      return descs.d[1];
     case 2:
-      return ptrs.p[2];
+      return descs.d[2];
     default:
-      return ptrs.p[3];
+      return descs.d[3];
   }
 }
 
-template <int kD, bool kAligned16, bool kWrite>
-__global__ void __launch_bounds__(128)
-    KdaOwnersStepKernel(const float* conv, const float* g, const float* beta,
-                        KdaOwnerPointers<float> states, float* dst, int heads, int k_heads,
-                        bool grouped, int n, int channels, float scale) {
-  constexpr int kWarps = 4;
+template <int kD, bool kStateAligned16, bool kVecAligned16, bool kWrite, bool kSingleToken>
+__global__ void __launch_bounds__(256)
+    KdaOwnersStepKernel(const float* __restrict__ conv, const float* __restrict__ g,
+                        const float* __restrict__ beta, KdaOwnerPointers<float> states,
+                        float* __restrict__ dst, int heads, int k_heads, bool grouped, int n,
+                        int channels, float scale) {
+  constexpr int kWarps = 8;
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
-  const int h = static_cast<int>(blockIdx.x);
-  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
+  const int dv0 = ((static_cast<int>(blockIdx.x) * kWarps) + warp) * 4;
+  const int h = static_cast<int>(blockIdx.y);
   const int o = static_cast<int>(blockIdx.z);
-  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+  const int hq = (k_heads == heads) ? h : (grouped ? h / (heads / k_heads) : h % k_heads);
   const int dk0 = lane * (kD / 32);
 
-  const std::int64_t row0 = static_cast<std::int64_t>(o) * n;
+  const int n_eff = kSingleToken ? 1 : n;
+  const std::int64_t row0 = static_cast<std::int64_t>(o) * n_eff;
   const float* conv_o = conv + (row0 * channels);
   const std::int64_t gb_head = (row0 * heads) + h;
   float* state = PickKdaOwner(states, o) + (static_cast<std::int64_t>(h) * kD * kD);
 
   ggml_cuda_pdl_sync();
-  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/false>(
+  KdaHeadRecurrence<kD, kStateAligned16, kVecAligned16, /*kStreamState=*/true,
+                    /*kShareTokens=*/!kSingleToken, /*kTriggerAfterState=*/false,
+                    kSingleToken ? 1 : 0>(
       conv_o + (static_cast<std::int64_t>(hq) * kD) + dk0,
       conv_o + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
-      conv_o + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,
-      g + (gb_head * kD) + dk0, beta + gb_head, state, dst + (gb_head * kD) + dv0,
-      kWrite ? state : nullptr, n, channels, channels, heads, static_cast<std::int64_t>(heads) * kD,
-      scale, lane, dv0);
+      conv_o + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0, g + (gb_head * kD) + dk0,
+      beta + gb_head, state, dst + (gb_head * kD) + dv0, kWrite ? state : nullptr, n_eff, channels,
+      channels, heads, static_cast<std::int64_t>(heads) * kD, scale, lane, warp, dv0);
 }
 
-template <int kD, bool kAligned16>
-__global__ void __launch_bounds__(128)
-    KdaOwnersCommitStepKernel(const std::int32_t* positions, KdaCommitPointers<float> states,
-                              KdaCommitPointers<const float> convs,
-                              KdaCommitPointers<const float> gates,
-                              KdaCommitPointers<const float> betas, int heads, int k_heads,
-                              bool grouped, int max_rows, int first_owner, int channels) {
-  constexpr int kWarps = 4;
+template <int kD, bool kStateAligned16, bool kVecAligned16>
+__global__ void __launch_bounds__(256)
+    KdaOwnersCommitStepKernel(const std::int32_t* __restrict__ positions, KdaCommitDescs descs,
+                              int heads, int k_heads, bool grouped, int max_rows, int first_owner,
+                              int channels) {
+  constexpr int kWarps = 8;
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
-  const int h = static_cast<int>(blockIdx.x);
-  const int dv0 = ((static_cast<int>(blockIdx.y) * kWarps) + warp) * 4;
+  const int dv0 = ((static_cast<int>(blockIdx.x) * kWarps) + warp) * 4;
+  const int h = static_cast<int>(blockIdx.y);
   const int o = static_cast<int>(blockIdx.z);
-  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+  const int hq = (k_heads == heads) ? h : (grouped ? h / (heads / k_heads) : h % k_heads);
   const int dk0 = lane * (kD / 32);
 
   ggml_cuda_pdl_sync();
@@ -351,17 +449,16 @@ __global__ void __launch_bounds__(128)
   if (keep < 1) keep = 1;
   if (keep > max_rows) keep = max_rows;
 
-  const float* conv_o = PickKdaCommitOwner(convs, o);
-  const float* gate_o = PickKdaCommitOwner(gates, o);
-  const float* beta_o = PickKdaCommitOwner(betas, o);
-  float* state = PickKdaCommitOwner(states, o) + (static_cast<std::int64_t>(h) * kD * kD);
+  const KdaCommitOwnerDesc od = PickKdaCommitDesc(descs, o);
+  float* state = od.state + (static_cast<std::int64_t>(h) * kD * kD);
 
-  KdaHeadRecurrence<kD, kAligned16, /*kTriggerAfterState=*/true>(
-      conv_o + (static_cast<std::int64_t>(hq) * kD) + dk0,
-      conv_o + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
-      conv_o + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,
-      gate_o + (static_cast<std::int64_t>(h) * kD) + dk0, beta_o + h, state, nullptr, state, keep,
-      channels, channels, heads, 0, 0.0f, lane, dv0);
+  KdaHeadRecurrence<kD, kStateAligned16, kVecAligned16, /*kStreamState=*/true,
+                    /*kShareTokens=*/true, /*kTriggerAfterState=*/true>(
+      od.conv + (static_cast<std::int64_t>(hq) * kD) + dk0,
+      od.conv + (static_cast<std::int64_t>(k_heads + hq) * kD) + dk0,
+      od.conv + (static_cast<std::int64_t>((2 * k_heads) + h) * kD) + dv0,
+      od.g + (static_cast<std::int64_t>(h) * kD) + dk0, od.beta + h, state, nullptr, state, keep,
+      channels, channels, heads, 0, 0.0f, lane, warp, dv0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,35 +1483,44 @@ std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_
     const float scale = 1.0f / sqrtf(static_cast<float>(kD));
 
     KdaOwnerPointers<float> states{};
-    bool aligned16 = IsAligned16(conv) && IsAligned16(g) && IsAligned16(node);
+    bool state_aligned16 = true;
     for (int o = 0; o < owners; ++o) {
-      aligned16 = aligned16 && IsAligned16(node->src[3 + o]);
+      state_aligned16 = state_aligned16 && IsAligned16(node->src[3 + o]);
       states.p[o] = static_cast<float*>(node->src[3 + o]->data);
     }
+    const bool vec_aligned16 = IsAligned16(conv) && IsAligned16(g) && IsAligned16(node);
 
     const ggml_cuda_kernel_launch_params lp(
-        dim3(static_cast<unsigned>(heads), static_cast<unsigned>(kD / 16),
+        dim3(static_cast<unsigned>(kD / 32), static_cast<unsigned>(heads),
              static_cast<unsigned>(owners)),
-        dim3(32, 4), 0, context.stream());
-    const auto launch_with = [&]<bool kA, bool kW>() {
-      ggml_cuda_kernel_launch(KdaOwnersStepKernel<kD, kA, kW>, lp,
-                              static_cast<const float*>(conv->data),
-                              static_cast<const float*>(g->data),
-                              static_cast<const float*>(beta->data), states,
-                              static_cast<float*>(node->data), heads, k_heads, grouped, n,
-                              channels, scale);
+        dim3(32, 8), 0, context.stream());
+    const auto launch_with = [&]<bool kSA, bool kVA, bool kW, bool kSingle>() {
+      ggml_cuda_kernel_launch(
+          KdaOwnersStepKernel<kD, kSA, kVA, kW, kSingle>, lp, static_cast<const float*>(conv->data),
+          static_cast<const float*>(g->data), static_cast<const float*>(beta->data), states,
+          static_cast<float*>(node->data), heads, k_heads, grouped, n, channels, scale);
     };
-    if (write) {
-      if (aligned16) {
-        launch_with.template operator()<true, true>();
+    const auto launch_write = [&]<bool kW, bool kSingle>() {
+      if (state_aligned16 && vec_aligned16) {
+        launch_with.template operator()<true, true, kW, kSingle>();
+      } else if (state_aligned16) {
+        launch_with.template operator()<true, false, kW, kSingle>();
       } else {
-        launch_with.template operator()<false, true>();
+        launch_with.template operator()<false, false, kW, kSingle>();
+      }
+    };
+    const bool single_token = (n == 1);
+    if (write) {
+      if (single_token) {
+        launch_write.template operator()<true, true>();
+      } else {
+        launch_write.template operator()<true, false>();
       }
     } else {
-      if (aligned16) {
-        launch_with.template operator()<true, false>();
+      if (single_token) {
+        launch_write.template operator()<false, true>();
       } else {
-        launch_with.template operator()<false, false>();
+        launch_write.template operator()<false, false>();
       }
     }
   });
@@ -1436,34 +1542,38 @@ std::expected<void, KernelFailure> RunKdaOwnersCommitStep(LaunchContext& launch,
     const int heads = static_cast<int>(gb->src[1]->ne[0]);
     const int channels = static_cast<int>(node->src[1 + owners]->ne[0]);
 
-    KdaCommitPointers<float> states{};
-    KdaCommitPointers<const float> convs{};
-    KdaCommitPointers<const float> gates{};
-    KdaCommitPointers<const float> betas{};
-    bool aligned16 = true;
+    KdaCommitDescs descs{};
+    bool state_aligned16 = true;
+    bool vec_aligned16 = true;
     for (int o = 0; o < owners; ++o) {
       const ggml_tensor* st = node->src[1 + o];
       const ggml_tensor* cv = node->src[1 + owners + o];
       const ggml_tensor* gt = gb->src[2 * o];
       const ggml_tensor* bt = gb->src[(2 * o) + 1];
-      aligned16 = aligned16 && IsAligned16(st) && IsAligned16(cv) && IsAligned16(gt);
-      states.p[o] = static_cast<float*>(st->data);
-      convs.p[o] = static_cast<const float*>(cv->data);
-      gates.p[o] = static_cast<const float*>(gt->data);
-      betas.p[o] = static_cast<const float*>(bt->data);
+      state_aligned16 = state_aligned16 && IsAligned16(st);
+      vec_aligned16 = vec_aligned16 && IsAligned16(cv) && IsAligned16(gt);
+      descs.d[o] = KdaCommitOwnerDesc{
+          .state = static_cast<float*>(st->data),
+          .conv = static_cast<const float*>(cv->data),
+          .g = static_cast<const float*>(gt->data),
+          .beta = static_cast<const float*>(bt->data),
+      };
     }
 
     const ggml_cuda_kernel_launch_params lp(
-        dim3(static_cast<unsigned>(heads), static_cast<unsigned>(kD / 16),
+        dim3(static_cast<unsigned>(kD / 32), static_cast<unsigned>(heads),
              static_cast<unsigned>(owners)),
-        dim3(32, 4), 0, context.stream());
+        dim3(32, 8), 0, context.stream());
     const auto* pos = static_cast<const std::int32_t*>(node->src[0]->data);
-    if (aligned16) {
-      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, true>, lp, pos, states, convs, gates,
-                              betas, heads, k_heads, grouped, max_rows, first_owner, channels);
+    if (state_aligned16 && vec_aligned16) {
+      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, true, true>, lp, pos, descs, heads,
+                              k_heads, grouped, max_rows, first_owner, channels);
+    } else if (state_aligned16) {
+      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, true, false>, lp, pos, descs, heads,
+                              k_heads, grouped, max_rows, first_owner, channels);
     } else {
-      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, false>, lp, pos, states, convs, gates,
-                              betas, heads, k_heads, grouped, max_rows, first_owner, channels);
+      ggml_cuda_kernel_launch(KdaOwnersCommitStepKernel<kD, false, false>, lp, pos, descs, heads,
+                              k_heads, grouped, max_rows, first_owner, channels);
     }
   });
 }

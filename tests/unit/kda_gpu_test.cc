@@ -1618,6 +1618,99 @@ TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
     }
   }
 
+  // 2b. Unaligned-16 coverage for KdaOwnersStep: vec-only unaligned (kStateAligned16=true,
+  //     kVecAligned16=false) and state+vec unaligned (kStateAligned16=false, kVecAligned16=false)
+  //     across single-token (n=1) and multi-token (n=3), write={false, true}.
+  for (const bool misalign_state : {false, true}) {
+    for (const std::int64_t n : {std::int64_t{1}, std::int64_t{3}}) {
+      for (const bool write : {true, false}) {
+        constexpr std::size_t kOwners = 2;
+        constexpr std::int64_t kKHeads = 4;
+        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        ggml_context* ctx = arena_->context();
+        const std::int64_t total = static_cast<std::int64_t>(kOwners) * n;
+        const std::int64_t ch = ((2 * kKHeads) + kHeads) * kD;
+        std::vector<float> conv_h(static_cast<std::size_t>(ch * total));
+        std::vector<float> g_h(static_cast<std::size_t>(kD * kHeads * total));
+        std::vector<float> b_h(static_cast<std::size_t>(kHeads * total));
+        for (float& x : conv_h) x = norm(rng);
+        for (float& x : g_h) x = g_dist(rng);
+        for (float& x : b_h) x = b_dist(rng);
+
+        auto shift_view = [&](ggml_tensor* tmpl, const std::vector<float>& vals) {
+          std::vector<float> padded(vals.size() + 1, 0.0f);
+          std::copy(vals.begin(), vals.end(), padded.begin() + 1);
+          ggml_tensor* backing =
+              Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(padded.size())),
+                   padded);
+          return ggml_view_4d(ctx, backing, tmpl->ne[0], tmpl->ne[1], tmpl->ne[2], tmpl->ne[3],
+                              tmpl->nb[1], tmpl->nb[2], tmpl->nb[3], sizeof(float));
+        };
+
+        ggml_tensor* t_conv = shift_view(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, total), conv_h);
+        ggml_tensor* t_g =
+            shift_view(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kHeads, total), g_h);
+        ggml_tensor* t_b =
+            shift_view(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kHeads, total), b_h);
+
+        std::vector<std::vector<float>> s_init(kOwners);
+        std::vector<ggml_tensor*> st_ptrs(kOwners);
+        for (std::size_t o = 0; o < kOwners; ++o) {
+          s_init[o].resize(static_cast<std::size_t>(kD * kD * kHeads));
+          for (float& x : s_init[o]) x = norm(rng) * 0.2f;
+          ggml_tensor* st_tmpl = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads);
+          st_ptrs[o] = misalign_state ? shift_view(st_tmpl, s_init[o]) : Leaf(st_tmpl, s_init[o]);
+        }
+
+        ggml_tensor* step = kg::KdaOwnersStep(ctx, t_conv, t_g, t_b, st_ptrs, kKHeads,
+                                              /*grouped=*/true, write);
+        const std::uint64_t step_addr = Allocate(ggml_nbytes(step) + sizeof(float)) + sizeof(float);
+        TensorArena::Bind(step, step_addr);
+        ASSERT_TRUE(kg::RunKdaOwnersStep(*launch_, step).has_value());
+        const std::vector<float> got_all = Download(step);
+
+        const std::size_t owner_out = static_cast<std::size_t>(kD * kHeads * n);
+        for (std::size_t o = 0; o < kOwners; ++o) {
+          const std::size_t r0 = o * static_cast<std::size_t>(n);
+          std::vector<float> q_o(static_cast<std::size_t>(kD * kHeads * n));
+          std::vector<float> k_o(static_cast<std::size_t>(kD * kHeads * n));
+          std::vector<float> v_o(static_cast<std::size_t>(kD * kHeads * n));
+          for (std::int64_t r = 0; r < n; ++r) {
+            const float* row_c =
+                conv_h.data() + ((r0 + static_cast<std::size_t>(r)) * static_cast<std::size_t>(ch));
+            for (std::int64_t h = 0; h < kHeads; ++h) {
+              const std::int64_t hq = h / (kHeads / kKHeads);
+              const std::size_t dst_off =
+                  (static_cast<std::size_t>(r) * kHeads + static_cast<std::size_t>(h)) * kD;
+              std::copy_n(row_c + (hq * kD), kD, q_o.data() + dst_off);
+              std::copy_n(row_c + ((kKHeads + hq) * kD), kD, k_o.data() + dst_off);
+              std::copy_n(row_c + (((2 * kKHeads) + h) * kD), kD, v_o.data() + dst_off);
+            }
+          }
+          std::vector<float> g_o(
+              g_h.begin() + static_cast<std::ptrdiff_t>(r0 * kD * kHeads),
+              g_h.begin() +
+                  static_cast<std::ptrdiff_t>((r0 + static_cast<std::size_t>(n)) * kD * kHeads));
+          std::vector<float> b_o(b_h.begin() + static_cast<std::ptrdiff_t>(r0 * kHeads),
+                                 b_h.begin() + static_cast<std::ptrdiff_t>(
+                                                   (r0 + static_cast<std::size_t>(n)) * kHeads));
+          const auto ref = ReferenceKda(kD, kHeads, kHeads, static_cast<std::size_t>(n), 1, 1, q_o,
+                                        k_o, v_o, g_o, b_o, s_init[o]);
+          std::vector<float> got_o(
+              got_all.begin() + static_cast<std::ptrdiff_t>(o * owner_out),
+              got_all.begin() + static_cast<std::ptrdiff_t>((o + 1) * owner_out));
+          EXPECT_LE(Nmse(got_o, ref.attn), 1e-10);
+          const std::vector<float> got_s = Download(st_ptrs[o]);
+          if (write) {
+            EXPECT_LE(Nmse(got_s, ref.state), 1e-10);
+          } else {
+            EXPECT_EQ(got_s, s_init[o]);
+          }
+        }
+      }
+    }
+  }
+
   // 3. Multi-owner runtime-keep verify -> commit: GdnOwnersCommitHist + KdaOwnersCommitStep
   // across owners = 1..4, max_rows = 4..5, keep = 1..5, first_owner = 0/1, aligned & unaligned16.
   struct CommitCase {
@@ -1820,6 +1913,156 @@ TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
       EXPECT_EQ(s_zero, s_one);
     }
   }
+}
+
+TEST_F(KdaGpuTest, OwnersStepAndCommitMicrobenchH64D128) {
+  constexpr std::int64_t kD = 128;
+  constexpr std::int64_t kHeads = 64;
+  constexpr std::int64_t kKHeads = 64;
+  constexpr bool kGrouped = false;
+  constexpr std::size_t kRing = 16;
+
+  cudaEvent_t ev0{}, ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  std::mt19937 rng(777);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> norm(0.0f, 0.2f);
+  auto rand_vec = [&](std::size_t n) {
+    std::vector<float> out(n);
+    for (float& x : out) x = norm(rng);
+    return out;
+  };
+
+  const std::int64_t ch = ((2 * kKHeads) + kHeads) * kD;
+  const std::vector<float> state_one = rand_vec(static_cast<std::size_t>(kD * kD * kHeads));
+  const std::size_t base_ptrs = device_.size();
+  auto release_iter_ptrs = [&]() {
+    Finish();
+    arena_.reset();
+    for (std::size_t i = base_ptrs; i < device_.size(); ++i) {
+      ASSERT_EQ(cudaFree(device_[i]), cudaSuccess);
+    }
+    device_.resize(base_ptrs);
+  };
+
+  auto measure = [&](const std::vector<ggml_tensor*>& nodes,
+                     auto&& launch_one) -> std::pair<float, float> {
+    for (std::size_t r = 0; r < nodes.size(); ++r) {
+      auto res = launch_one(nodes[r]);
+      EXPECT_TRUE(res.has_value()) << (res ? "" : res.error().detail);
+    }
+    Finish();
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+    std::vector<float> ms(5);
+    for (std::size_t it = 0; it < ms.size(); ++it) {
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (std::size_t r = 0; r < nodes.size(); ++r) {
+        auto res = launch_one(nodes[r]);
+        EXPECT_TRUE(res.has_value()) << (res ? "" : res.error().detail);
+      }
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      EXPECT_EQ(cudaEventElapsedTime(&ms[it], ev0, ev1), cudaSuccess);
+      ms[it] /= static_cast<float>(nodes.size());
+    }
+    std::sort(ms.begin(), ms.end());
+    const float cold_us = ms[ms.size() / 2] * 1000.0f;
+
+    for (int it = 0; it < 3; ++it) {
+      EXPECT_TRUE(launch_one(nodes[0]).has_value());
+    }
+    Finish();
+    std::vector<float> warm_ms(5);
+    for (std::size_t it = 0; it < warm_ms.size(); ++it) {
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (int b = 0; b < 8; ++b) {
+        EXPECT_TRUE(launch_one(nodes[0]).has_value());
+      }
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      EXPECT_EQ(cudaEventElapsedTime(&warm_ms[it], ev0, ev1), cudaSuccess);
+      warm_ms[it] /= 8.0f;
+    }
+    std::sort(warm_ms.begin(), warm_ms.end());
+    return {cold_us, warm_ms[warm_ms.size() / 2] * 1000.0f};
+  };
+
+  std::printf(
+      "\n=== KDA Owners Cold-HBM Microbench (H=64, D=128, 16x(C*4MB) rotated states) ===\n");
+  for (const std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
+    for (const std::int64_t n : {std::int64_t{1}, std::int64_t{4}}) {
+      arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+      ggml_context* ctx = arena_->context();
+      const std::int64_t total = static_cast<std::int64_t>(owners) * n;
+      ggml_tensor* t_conv = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, total),
+                                 rand_vec(static_cast<std::size_t>(ch * total)));
+      ggml_tensor* t_g = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kHeads, total),
+                              rand_vec(static_cast<std::size_t>(kD * kHeads * total)));
+      ggml_tensor* t_b = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kHeads, total),
+                              rand_vec(static_cast<std::size_t>(kHeads * total)));
+
+      std::vector<ggml_tensor*> ring_nodes(kRing);
+      for (std::size_t r = 0; r < kRing; ++r) {
+        std::vector<ggml_tensor*> sts(owners);
+        for (std::size_t o = 0; o < owners; ++o) {
+          sts[o] = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), state_one);
+        }
+        ring_nodes[r] =
+            Place(kg::KdaOwnersStep(ctx, t_conv, t_g, t_b, sts, kKHeads, kGrouped, true));
+      }
+
+      const auto [cold_us, warm_us] =
+          measure(ring_nodes, [&](ggml_tensor* nd) { return kg::RunKdaOwnersStep(*launch_, nd); });
+      const double state_gb = 2.0 * static_cast<double>(owners) *
+                              static_cast<double>(kHeads * kD * kD) * sizeof(float) / 1e9;
+      std::printf("KdaOwnersStep       C=%zu n=%2lld: cold=%6.1f us (%5.1f GB/s) | warm=%6.1f us\n",
+                  owners, static_cast<long long>(n), cold_us, state_gb / (cold_us * 1e-6), warm_us);
+      release_iter_ptrs();
+    }
+
+    constexpr std::int64_t kMaxRows = 8;
+    for (const std::int32_t keep : {1, 4, 8}) {
+      arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+      ggml_context* ctx = arena_->context();
+      ggml_tensor* t_pos = LeafI32(
+          ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<std::int64_t>(owners) * kMaxRows),
+          std::vector<std::int32_t>(owners * static_cast<std::size_t>(kMaxRows), keep));
+      std::vector<ggml_tensor*> cv(owners), gt(owners), bt(owners);
+      for (std::size_t o = 0; o < owners; ++o) {
+        cv[o] = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, kMaxRows),
+                     rand_vec(static_cast<std::size_t>(ch * kMaxRows)));
+        gt[o] = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kD * kHeads, kMaxRows),
+                     rand_vec(static_cast<std::size_t>(kD * kHeads * kMaxRows)));
+        bt[o] = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kHeads, kMaxRows),
+                     rand_vec(static_cast<std::size_t>(kHeads * kMaxRows)));
+      }
+      std::vector<ggml_tensor*> ring_nodes(kRing);
+      for (std::size_t r = 0; r < kRing; ++r) {
+        std::vector<ggml_tensor*> quads(owners * 4);
+        for (std::size_t o = 0; o < owners; ++o) {
+          quads[(o * 4) + 0] =
+              Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kD, kHeads), state_one);
+          quads[(o * 4) + 1] = cv[o];
+          quads[(o * 4) + 2] = gt[o];
+          quads[(o * 4) + 3] = bt[o];
+        }
+        ring_nodes[r] =
+            Place(kg::KdaOwnersCommitStep(ctx, t_pos, quads, kKHeads, kMaxRows, 0, kGrouped));
+      }
+
+      const auto [cold_us, warm_us] = measure(
+          ring_nodes, [&](ggml_tensor* nd) { return kg::RunKdaOwnersCommitStep(*launch_, nd); });
+      const double state_gb = 2.0 * static_cast<double>(owners) *
+                              static_cast<double>(kHeads * kD * kD) * sizeof(float) / 1e9;
+      std::printf("KdaOwnersCommitStep C=%zu keep=%d: cold=%6.1f us (%5.1f GB/s) | warm=%6.1f us\n",
+                  owners, keep, cold_us, state_gb / (cold_us * 1e-6), warm_us);
+      release_iter_ptrs();
+    }
+  }
+
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
 }
 
 }  // namespace

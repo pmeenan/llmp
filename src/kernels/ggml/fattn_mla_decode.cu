@@ -25,8 +25,6 @@
 //   - Clean PDL ordering (ggml_cuda_pdl_sync at entry, ggml_cuda_pdl_lc at exit, 0 pdl_audit
 //     findings).
 
-#include "kernels/ggml/fattn_mla_decode.h"
-
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -38,13 +36,18 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <limits>
 #include <string>
 #include <type_traits>
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "execution/registry.h"
+#include "kernels/ggml/fa2_prefill.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -92,7 +95,7 @@ struct MlaSplitArgs {
   const char* k;
   const char* mask;
   float* dst;
-  half* partial_o;
+  float* partial_o;
   float2* partial_ml;
   std::size_t q_nb1;     // row stride (bytes)
   std::size_t q_nb2;     // head stride (bytes)
@@ -107,7 +110,7 @@ struct MlaSplitArgs {
 };
 
 struct MlaCombineArgs {
-  const half* partial_o;
+  const float* partial_o;
   const float2* partial_ml;
   float* dst;
   int n_heads;
@@ -131,7 +134,7 @@ struct MlaOwnerDesc {
 struct MlaOwnerSplitArgs {
   const char* q;
   float* dst;
-  half* partial_o;
+  float* partial_o;
   float2* partial_ml;
   std::size_t q_nb1;  // local row stride within owner (bytes)
   std::size_t q_nb2;  // head stride (bytes)
@@ -144,7 +147,7 @@ struct MlaOwnerSplitArgs {
 };
 
 struct MlaOwnerCombineArgs {
-  const half* partial_o;
+  const float* partial_o;
   const float2* partial_ml;
   float* dst;
   int n_heads;
@@ -690,12 +693,12 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
           partial_row_base_slot +
           static_cast<std::size_t>(h0) * static_cast<std::size_t>(splits) +
           static_cast<std::size_t>(split_id);
-      half* po0 = args.partial_o + slot0 * static_cast<std::size_t>(kDv);
+      float* po0 = args.partial_o + slot0 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
         const int d = dv_warp_base + dt * 8 + 2 * tig;
-        *reinterpret_cast<half2*>(po0 + d) =
-            __floats2half2_rn(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+        *reinterpret_cast<float2*>(po0 + d) =
+            make_float2(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
       }
       if (w_in_grp == 0 && tig == 0) {
         args.partial_ml[slot0] = make_float2(m0, l0);
@@ -706,12 +709,12 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
           partial_row_base_slot +
           static_cast<std::size_t>(h1) * static_cast<std::size_t>(splits) +
           static_cast<std::size_t>(split_id);
-      half* po1 = args.partial_o + slot1 * static_cast<std::size_t>(kDv);
+      float* po1 = args.partial_o + slot1 * static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
         const int d = dv_warp_base + dt * 8 + 2 * tig;
-        *reinterpret_cast<half2*>(po1 + d) =
-            __floats2half2_rn(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+        *reinterpret_cast<float2*>(po1 + d) =
+            make_float2(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
       }
       if (w_in_grp == 0 && tig == 0) {
         args.partial_ml[slot1] = make_float2(m1, l1);
@@ -787,34 +790,34 @@ __global__ void __launch_bounds__(256)
        static_cast<std::size_t>(head)) *
           static_cast<std::size_t>(kDv));
 
-  constexpr int kDvH2Total = kDv / 2;
-  if constexpr (kDvH2Total <= 256) {
+  constexpr int kDvF2Total = kDv / 2;
+  if constexpr (kDvF2Total <= 256) {
     float2 acc = make_float2(0.0f, 0.0f);
-    if (tid < kDvH2Total) {
+    if (tid < kDvF2Total) {
       for (int s = 0; s < splits; ++s) {
         const float w = s_weights[s];
         if (w > 0.0f) {
-          const auto* po_h2 = reinterpret_cast<const half2*>(
+          const auto* po_f2 = reinterpret_cast<const float2*>(
               args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
-          const float2 v = __half22float2(po_h2[tid]);
+          const float2 v = po_f2[tid];
           acc.x = fmaf(w, v.x, acc.x);
           acc.y = fmaf(w, v.y, acc.y);
         }
       }
     }
     ggml_cuda_pdl_lc();
-    if (tid < kDvH2Total) {
+    if (tid < kDvF2Total) {
       out_f2[tid] = acc;
     }
   } else {
-    for (int d = tid; d < kDvH2Total; d += 256) {
+    for (int d = tid; d < kDvF2Total; d += 256) {
       float2 acc = make_float2(0.0f, 0.0f);
       for (int s = 0; s < splits; ++s) {
         const float w = s_weights[s];
         if (w > 0.0f) {
-          const auto* po_h2 = reinterpret_cast<const half2*>(
+          const auto* po_f2 = reinterpret_cast<const float2*>(
               args.partial_o + (base_slot + s) * static_cast<std::size_t>(kDv));
-          const float2 v = __half22float2(po_h2[d]);
+          const float2 v = po_f2[d];
           acc.x = fmaf(w, v.x, acc.x);
           acc.y = fmaf(w, v.y, acc.y);
         }
@@ -823,6 +826,157 @@ __global__ void __launch_bounds__(256)
     }
     ggml_cuda_pdl_lc();
   }
+}
+
+// Dequantizes a [512, n_kv] split-precision FP8 E4M3 NoPE latent KV cache
+// slice (512 FP8 values + 4x F32 block-128 scales per cell) once into F16
+// [512, n_kv] scratch for multi-row FA2 Tensor-Core prefill.
+__global__ void __launch_bounds__(128)
+    DequantMlaNope512Fp8ToF16Kernel(const char* __restrict__ src, std::size_t src_nb1,
+                                    half* __restrict__ dst, int n_kv) {
+  ggml_cuda_pdl_sync();
+  const int cell = (static_cast<int>(blockIdx.x) * 4) + static_cast<int>(threadIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  if (cell < n_kv) {
+    const char* cell_ptr = src + (static_cast<std::size_t>(cell) * src_nb1);
+    const uint4 raw_vec = *reinterpret_cast<const uint4*>(cell_ptr + (lane * 16));
+    const float sc_lane = (lane < 4) ? reinterpret_cast<const float*>(cell_ptr + 512)[lane] : 0.0f;
+    const float sc = __shfl_sync(0xffffffffU, sc_lane, lane >> 3);
+
+    const auto* words = reinterpret_cast<const std::uint32_t*>(&raw_vec);
+    std::uint32_t out_h2[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint16_t lo = static_cast<std::uint16_t>(words[i] & 0xffffU);
+      const std::uint16_t hi = static_cast<std::uint16_t>(words[i] >> 16U);
+      const __half2_raw cvt_lo = __nv_cvt_fp8x2_to_halfraw2(lo, __NV_E4M3);
+      const __half2_raw cvt_hi = __nv_cvt_fp8x2_to_halfraw2(hi, __NV_E4M3);
+      const float2 f_lo = __half22float2(*reinterpret_cast<const __half2*>(&cvt_lo));
+      const float2 f_hi = __half22float2(*reinterpret_cast<const __half2*>(&cvt_hi));
+      out_h2[i * 2 + 0] = PackHalf2(__floats2half2_rn(f_lo.x * sc, f_lo.y * sc));
+      out_h2[i * 2 + 1] = PackHalf2(__floats2half2_rn(f_hi.x * sc, f_hi.y * sc));
+    }
+    uint4 out0;
+    uint4 out1;
+    std::memcpy(&out0, &out_h2[0], sizeof(out0));
+    std::memcpy(&out1, &out_h2[4], sizeof(out1));
+    auto* dst_u4 = reinterpret_cast<uint4*>(dst + (static_cast<std::size_t>(cell) * 512ULL));
+    dst_u4[lane * 2 + 0] = out0;
+    dst_u4[lane * 2 + 1] = out1;
+  } else {
+    const uint4 zero = make_uint4(0U, 0U, 0U, 0U);
+    auto* dst_u4 = reinterpret_cast<uint4*>(dst + (static_cast<std::size_t>(cell) * 512ULL));
+    dst_u4[lane * 2 + 0] = zero;
+    dst_u4[lane * 2 + 1] = zero;
+  }
+  ggml_cuda_pdl_lc();
+}
+
+// Copies and aligns an unaligned F16 mask [n_kv, n_rows] to 8-half (16B) stride
+// for FA2 ClassifyTiles uint4 inspection, padding tail columns with -inf.
+__global__ void __launch_bounds__(256)
+    PadMaskF16Kernel(const char* __restrict__ src, std::size_t src_nb1, half* __restrict__ dst,
+                     int n_rows, int n_kv, int n_kv_pad8) {
+  ggml_cuda_pdl_sync();
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr std::uint16_t kNegInfHalfBits = 0xfc00U;
+  if (row < n_rows) {
+    const auto* in_row =
+        reinterpret_cast<const half*>(src + (static_cast<std::size_t>(row) * src_nb1));
+    half* out_row = dst + (static_cast<std::size_t>(row) * static_cast<std::size_t>(n_kv_pad8));
+    half neg_inf;
+    std::memcpy(&neg_inf, &kNegInfHalfBits, sizeof(neg_inf));
+    for (int c = tid; c < n_kv_pad8; c += 256) {
+      out_row[c] = (c < n_kv) ? in_row[c] : neg_inf;
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+struct Fa2Nope512Plan {
+  bool eligible = false;
+  int cc = 0;
+  int cells = 0;
+  bool pad_mask = false;
+  std::uint64_t kv_bytes = 0;
+  std::uint64_t mask_pad_bytes = 0;
+  std::uint64_t tile_class_bytes = 0;
+  std::uint64_t scratch_total = 0;
+  fa2::Tile tile{};
+};
+
+Fa2Nope512Plan ChooseFa2Nope512Plan(int device_cc, int nsm, const ggml_tensor* node, bool fp8_kv) {
+  Fa2Nope512Plan plan{};
+  if (!FlashAttnCausalMask(node) || node->op_params[kFlashAttnSparseParam] != 0) return plan;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  const int head_k = static_cast<int>(q->ne[0]);
+  const int head_v = static_cast<int>(v->ne[0]);
+  const int n_rows = static_cast<int>(q->ne[1]);
+  const int n_heads = static_cast<int>(q->ne[2]);
+  const int n_kv = static_cast<int>(k->ne[1]);
+  constexpr int kFa2Nope512MinRows = 64;
+  if (head_k != 512 || head_v != 512 || n_rows < kFa2Nope512MinRows || n_kv <= 0) {
+    return plan;
+  }
+  if (q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || v->ne[2] != 1 || v->ne[3] != 1 ||
+      mask->ne[2] != 1 || mask->ne[3] != 1) {
+    return plan;
+  }
+  if (mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32 ||
+      (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
+      q->nb[0] != ggml_type_size(q->type)) {
+    return plan;
+  }
+  if (!detail::Aligned(q, 16) || (q->nb[1] % 16U) != 0U || (q->nb[2] % 16U) != 0U ||
+      !detail::Aligned(node, 16) || (node->nb[1] % 16U) != 0U || (node->nb[2] % 16U) != 0U) {
+    return plan;
+  }
+  if (fp8_kv) {
+    // CheckFlashAttnMlaFp8 stores E4M3 split-precision KV cells in GGML_TYPE_I8.
+    if (k->type != GGML_TYPE_I8 || v->data != k->data || v->nb[1] != k->nb[1] ||
+        !detail::Aligned(k, 16) || (k->nb[1] % 16U) != 0U) {
+      return plan;
+    }
+  } else {
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || !detail::Aligned(k, 16) ||
+        (k->nb[1] % 16U) != 0U || !detail::Aligned(v, 16) || (v->nb[1] % 16U) != 0U) {
+      return plan;
+    }
+  }
+  if (!GGML_CUDA_CC_IS_NVIDIA(device_cc)) return plan;
+  const int cc = device_cc / 10;
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(cc));
+  if ((features & execution::kF16Mma) == 0U) return plan;
+  const fa2::Tile tile = fa2::TileFor(512, cc, nsm, n_rows, n_heads, /*masked=*/true);
+  if (tile.block_m == 0 || tile.block_n <= 0) return plan;
+  if (!fp8_kv && (n_kv % tile.block_n) != 0) return plan;
+
+  const std::int64_t cells_aligned_64 =
+      ((static_cast<std::int64_t>(n_kv) + tile.block_n - 1) / tile.block_n) * tile.block_n;
+  if (cells_aligned_64 > std::numeric_limits<int>::max()) return plan;
+  const int cells_aligned = static_cast<int>(cells_aligned_64);
+  plan.eligible = true;
+  plan.cc = cc;
+  plan.cells = cells_aligned;
+  plan.tile = tile;
+  if (fp8_kv) {
+    plan.kv_bytes = RoundUp(static_cast<std::uint64_t>(cells_aligned) * 512ULL * sizeof(half));
+  }
+  plan.pad_mask = (cells_aligned != n_kv) || !detail::Aligned(mask, 16) ||
+                  (mask->nb[1] % 16U) != 0U ||
+                  mask->ne[0] < static_cast<std::int64_t>(cells_aligned);
+  if (plan.pad_mask) {
+    plan.mask_pad_bytes = RoundUp(static_cast<std::uint64_t>(n_rows) *
+                                  static_cast<std::uint64_t>(cells_aligned) * sizeof(half));
+  }
+  plan.tile_class_bytes = RoundUp(
+      static_cast<std::uint64_t>(fa2::TileClassBytes(tile, n_rows, cells_aligned, /*images=*/1)));
+  plan.scratch_total = plan.kv_bytes + plan.mask_pad_bytes + plan.tile_class_bytes;
+  return plan;
 }
 
 struct MlaSplitConfig {
@@ -859,10 +1013,120 @@ MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads
     const std::uint64_t slots = static_cast<std::uint64_t>(n_rows) *
                                 static_cast<std::uint64_t>(n_heads) *
                                 static_cast<std::uint64_t>(splits);
-    cfg.scratch_o_bytes = RoundUp(slots * static_cast<std::uint64_t>(head_v) * sizeof(half));
+    cfg.scratch_o_bytes = RoundUp(slots * static_cast<std::uint64_t>(head_v) * sizeof(float));
     cfg.scratch_total = cfg.scratch_o_bytes + RoundUp(slots * sizeof(float2));
   }
   return cfg;
+}
+
+template <bool kFp8>
+std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launch,
+                                                            ggml_tensor* node,
+                                                            const MlaSplitConfig& cfg);
+
+template <bool kFp8>
+std::expected<void, KernelFailure> LaunchFa2Nope512Prefill(LaunchContext& launch, ggml_tensor* node,
+                                                           int nsm,
+                                                           const Fa2Nope512Plan& fa2_plan) {
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  const int n_heads = static_cast<int>(q->ne[2]);
+  const int n_rows = static_cast<int>(q->ne[1]);
+  const int n_kv = static_cast<int>(k->ne[1]);
+  float scale = 1.0f;
+  std::memcpy(&scale, node->op_params, sizeof(scale));
+
+  bool prepared_ok = true;
+  bool launched_ok = true;
+  auto status =
+      launch.Run(base::Bytes(fa2_plan.scratch_total), [&](ggml_backend_cuda_context& context) {
+        static PerDeviceOnce prepared;
+        prepared_ok =
+            prepared.Ensure(launch.device(), [&] { return fa2::Prepare(512, fa2_plan.cc); });
+        if (!prepared_ok) return;
+
+        std::size_t alloc_size = 0;
+        void* scratch = context.pool().alloc(fa2_plan.scratch_total, &alloc_size);
+
+        auto* base_ptr = static_cast<char*>(scratch);
+        std::size_t off = 0;
+
+        half* kv_f16 = nullptr;
+        if constexpr (kFp8) {
+          kv_f16 = reinterpret_cast<half*>(base_ptr + off);
+          off += fa2_plan.kv_bytes;
+          const int blocks = fa2_plan.cells / 4;
+          const ggml_cuda_kernel_launch_params dp(dim3(static_cast<unsigned>(blocks)), dim3(32, 4),
+                                                  0, context.stream());
+          ggml_cuda_kernel_launch(DequantMlaNope512Fp8ToF16Kernel, dp,
+                                  static_cast<const char*>(k->data), k->nb[1], kv_f16, n_kv);
+        }
+
+        const half* mask_ptr = static_cast<const half*>(mask->data);
+        int mask_row_halves = static_cast<int>(mask->nb[1] / sizeof(half));
+        if (fa2_plan.pad_mask) {
+          auto* mask_pad = reinterpret_cast<half*>(base_ptr + off);
+          off += fa2_plan.mask_pad_bytes;
+          const ggml_cuda_kernel_launch_params mp(dim3(static_cast<unsigned>(n_rows)), dim3(256), 0,
+                                                  context.stream());
+          ggml_cuda_kernel_launch(PadMaskF16Kernel, mp, static_cast<const char*>(mask->data),
+                                  mask->nb[1], mask_pad, n_rows, n_kv, fa2_plan.cells);
+          mask_ptr = mask_pad;
+          mask_row_halves = fa2_plan.cells;
+        }
+
+        auto* classes_ptr = reinterpret_cast<std::uint32_t*>(base_ptr + off);
+        fa2::Args fa_args{};
+        fa_args.q = q->data;
+        fa_args.q_is_f16 = (q->type == GGML_TYPE_F16);
+        fa_args.q_row = static_cast<std::int64_t>(q->nb[1] / ggml_type_size(q->type));
+        fa_args.q_head = static_cast<std::int64_t>(q->nb[2] / ggml_type_size(q->type));
+        fa_args.q_image = static_cast<std::int64_t>(q->nb[3] / ggml_type_size(q->type));
+        if constexpr (kFp8) {
+          fa_args.k = kv_f16;
+          fa_args.v = kv_f16;
+          fa_args.k_row = 512;
+          fa_args.v_row = 512;
+        } else {
+          fa_args.k = k->data;
+          fa_args.v = v->data;
+          fa_args.k_row = static_cast<std::int64_t>(k->nb[1] / sizeof(half));
+          fa_args.v_row = static_cast<std::int64_t>(v->nb[1] / sizeof(half));
+        }
+        fa_args.k_head = 0;
+        fa_args.v_head = 0;
+        fa_args.k_image = 0;
+        fa_args.v_image = 0;
+        fa_args.mask = mask_ptr;
+        fa_args.mask_row = mask_row_halves;
+        fa_args.mask_image = 0;
+        fa_args.o = node->data;
+        fa_args.o_type = fa2::OutputType::kF32;
+        fa_args.o_head = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
+        fa_args.o_row = static_cast<std::int64_t>(node->nb[2] / sizeof(float));
+        fa_args.o_image = static_cast<std::int64_t>(node->nb[3] / sizeof(float));
+        fa_args.classes = classes_ptr;
+        fa_args.classes_ready = false;
+        fa_args.images = 1;
+        fa_args.rows = n_rows;
+        fa_args.cells = fa2_plan.cells;
+        fa_args.heads = n_heads;
+        fa_args.kv_heads = 1;
+        fa_args.scale = scale;
+        fa_args.softcap = 0.0f;
+        launched_ok = fa2::Launch(fa_args, 512, fa2_plan.cc, nsm, context.stream());
+        context.pool().free(scratch, alloc_size);
+      });
+  if (!status) return status;
+  if (!prepared_ok) {
+    return detail::Rejected("FA2 prefill shared memory limit");
+  }
+  if (!launched_ok) {
+    return detail::Rejected("FA2 D=512 multi-row prefill rejected by launcher");
+  }
+  return {};
 }
 
 template <bool kFp8>
@@ -885,7 +1149,7 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
     std::size_t alloc_size = 0;
     void* scratch =
         cfg.scratch_total > 0 ? context.pool().alloc(cfg.scratch_total, &alloc_size) : nullptr;
-    half* partial_o = static_cast<half*>(scratch);
+    float* partial_o = static_cast<float*>(scratch);
     float2* partial_ml =
         scratch != nullptr
             ? reinterpret_cast<float2*>(static_cast<char*>(scratch) + cfg.scratch_o_bytes)
@@ -1035,6 +1299,20 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMlaDecode(const Laun
     return detail::Rejected("node is not eligible for warp-grouped split-KV MLA decode");
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  const Fa2Nope512Plan fa2_plan =
+      ChooseFa2Nope512Plan(device.cc, device.nsm, node, /*fp8_kv=*/false);
+  if (fa2_plan.eligible) {
+    const int n_rows = static_cast<int>(node->src[0]->ne[1]);
+    const int n_heads = static_cast<int>(node->src[0]->ne[2]);
+    const int row_blocks = (n_rows + fa2_plan.tile.block_m - 1) / fa2_plan.tile.block_m;
+    FlashAttnMmaPlan plan{};
+    plan.head = 512;
+    plan.group = fa2_plan.tile.block_m;
+    plan.columns = n_rows;
+    plan.blocks = row_blocks * n_heads;
+    plan.scratch = fa2_plan.scratch_total;
+    return plan;
+  }
   if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
     return detail::Rejected("split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
   }
@@ -1058,6 +1336,11 @@ std::expected<void, KernelFailure> FlashAttnMlaDecode(LaunchContext& launch, ggm
   auto plan = PlanFlashAttnMlaDecode(launch, node);
   if (!plan) return std::unexpected(plan.error());
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (const Fa2Nope512Plan fa2_plan =
+          ChooseFa2Nope512Plan(device.cc, device.nsm, node, /*fp8_kv=*/false);
+      fa2_plan.eligible) {
+    return LaunchFa2Nope512Prefill<false>(launch, node, device.nsm, fa2_plan);
+  }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -1073,6 +1356,16 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnMlaFp8(const LaunchCont
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  const Fa2Nope512Plan fa2_plan =
+      ChooseFa2Nope512Plan(device.cc, device.nsm, node, /*fp8_kv=*/true);
+  if (fa2_plan.eligible) {
+    const int n_rows = static_cast<int>(node->src[0]->ne[1]);
+    const int n_heads = static_cast<int>(node->src[0]->ne[2]);
+    const int row_blocks = (n_rows + fa2_plan.tile.block_m - 1) / fa2_plan.tile.block_m;
+    return FlashAttnPlan{.columns_per_block = fa2_plan.tile.block_m,
+                         .parallel_blocks = row_blocks * n_heads,
+                         .scratch = fa2_plan.scratch_total};
+  }
   if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
     return detail::Rejected(
         "FP8 split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
@@ -1092,6 +1385,11 @@ std::expected<void, KernelFailure> FlashAttnMlaFp8(LaunchContext& launch, ggml_t
   auto plan = PlanFlashAttnMlaFp8(launch, node);
   if (!plan) return std::unexpected(plan.error());
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (const Fa2Nope512Plan fa2_plan =
+          ChooseFa2Nope512Plan(device.cc, device.nsm, node, /*fp8_kv=*/true);
+      fa2_plan.eligible) {
+    return LaunchFa2Nope512Prefill<true>(launch, node, device.nsm, fa2_plan);
+  }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -1139,7 +1437,7 @@ MlaOwnerSplitConfig ChooseMlaOwnerSplitConfig(int nsm, const FlashAttnOwners& in
     }
   }
   if (total_slots > 0) {
-    cfg.scratch_o_bytes = RoundUp(total_slots * static_cast<std::uint64_t>(head_v) * sizeof(half));
+    cfg.scratch_o_bytes = RoundUp(total_slots * static_cast<std::uint64_t>(head_v) * sizeof(float));
     cfg.scratch_total = cfg.scratch_o_bytes + RoundUp(total_slots * sizeof(float2));
   }
   return cfg;
@@ -1187,7 +1485,7 @@ std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggm
     std::size_t alloc_size = 0;
     void* scratch =
         cfg.scratch_total > 0 ? context.pool().alloc(cfg.scratch_total, &alloc_size) : nullptr;
-    half* partial_o = static_cast<half*>(scratch);
+    float* partial_o = static_cast<float*>(scratch);
     float2* partial_ml =
         scratch != nullptr
             ? reinterpret_cast<float2*>(static_cast<char*>(scratch) + cfg.scratch_o_bytes)

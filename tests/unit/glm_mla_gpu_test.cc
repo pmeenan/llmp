@@ -46,9 +46,11 @@
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/reference/exec.h"
@@ -161,11 +163,13 @@ std::vector<float> Read(const ggml_tensor* t) {
 struct Ran {
   std::set<std::string> implementations;
   std::vector<float> values;
+  std::uint64_t plan_scratch = 0;
 };
-std::expected<Ran, std::string> RunOnGpu(
-    const ir::Graph& graph, const Bindings& bind, pl::Policy policy = {},
-    const pl::StepShape* shape = nullptr,
-    std::span<const components::StepInput> step_inputs = {}) {
+std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings& bind,
+                                         pl::Policy policy = {},
+                                         const pl::StepShape* shape = nullptr,
+                                         std::span<const components::StepInput> step_inputs = {},
+                                         std::uint32_t step_context = 16) {
   auto& gpu = Gpu::Instance();
   Device mem;
   // The staged bytes: the reference executor encodes each input as a
@@ -268,7 +272,8 @@ std::expected<Ran, std::string> RunOnGpu(
   const planner::StepShape step_shape = shape != nullptr ? *shape : planner::StepShape{};
   const auto do_lower = [&]() {
     if (!state_addrs.empty()) {
-      return kg::LowerStep({*plan, step_graph, step_shape, addresses, 16}, gpu.registry(), choices);
+      return kg::LowerStep({*plan, step_graph, step_shape, addresses, step_context}, gpu.registry(),
+                           choices);
     }
     return kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
   };
@@ -280,6 +285,9 @@ std::expected<Ran, std::string> RunOnGpu(
   addresses.activation_bytes = bytes;
   auto lowered = do_lower();
   if (!lowered) return std::unexpected("lower: " + lowered.error().detail);
+  const auto scratch = kg::PlanScratch(gpu.launch(), lowered->plan);
+  if (!scratch) return std::unexpected("scratch: " + scratch.error().detail);
+  ran.plan_scratch = *scratch;
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto staged_bytes = exec->Bytes(slot.tensor);
     if (staged_bytes.size() != slot.bytes) return std::unexpected("an input slot's size differs");
@@ -2590,6 +2598,627 @@ TEST(GlmMlaAttentionGpuTest, Fa2F16QCapabilityMatchesCheckFlashAttnFa2) {
     ops[1].memory->root_alignment = 4;
     q.operands = ops;
     EXPECT_FALSE(cap->accepts(q));
+  }
+}
+
+struct DirectNopeFp8Result {
+  kg::FlashAttnPlan plan{};
+  std::vector<float> values;
+};
+
+struct DirectNopeF16Result {
+  kg::FlashAttnMmaPlan plan{};
+  std::vector<float> values;
+};
+
+template <typename T>
+ggml_tensor* PlaceDirectTensor(Device& mem, ggml_tensor* t, const std::vector<T>& host = {}) {
+  const std::size_t nbytes = ggml_nbytes(t);
+  const std::uint64_t addr = mem.Allocate(std::max<std::size_t>(nbytes, 256));
+  kg::TensorArena::Bind(t, addr);
+  if (!host.empty()) {
+    EXPECT_EQ(host.size() * sizeof(T), nbytes);
+    EXPECT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(addr), host.data(), nbytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+  return t;
+}
+
+std::vector<double> CheckNope512SampledRows(const std::vector<float>& q_f32,
+                                            const std::vector<float>& kv_deq,
+                                            const std::vector<float>& mask_f32,
+                                            const std::vector<float>& got, std::uint64_t d,
+                                            std::uint64_t rows, std::uint64_t heads,
+                                            std::uint64_t cells, float scale,
+                                            std::span<const std::uint64_t> sample_rows) {
+  double max_nmse = 0.0;
+  double max_worst = 0.0;
+  for (const std::uint64_t r : sample_rows) {
+    std::vector<float> q_row(static_cast<std::size_t>(d * heads));
+    for (std::uint64_t h = 0; h < heads; ++h) {
+      const std::size_t src_off = static_cast<std::size_t>(((h * rows) + r) * d);
+      std::copy_n(q_f32.data() + src_off, d, q_row.data() + (h * d));
+    }
+    const std::vector<float> mask_row(
+        mask_f32.begin() + static_cast<std::ptrdiff_t>(r * cells),
+        mask_f32.begin() + static_cast<std::ptrdiff_t>((r + 1) * cells));
+    const std::vector<double> want =
+        RefNope512Attention(q_row, kv_deq, mask_row, d, 1, heads, cells, scale);
+    const std::vector<float> got_row(
+        got.begin() + static_cast<std::ptrdiff_t>(r * d * heads),
+        got.begin() + static_cast<std::ptrdiff_t>((r + 1) * d * heads));
+    max_nmse = std::max(max_nmse, Nmse(got_row, want));
+    max_worst = std::max(max_worst, WorstGap(got_row, want));
+  }
+  return {max_worst, max_nmse};
+}
+
+ggml_tensor* PlaceMaskTensor(Device& mem, ggml_context* ctx, std::uint64_t rows,
+                             std::uint64_t cells, const std::vector<float>& mask_f32,
+                             bool misalign_mask) {
+  if (!misalign_mask) {
+    std::vector<ggml_fp16_t> mask_f16(mask_f32.size());
+    for (std::size_t i = 0; i < mask_f32.size(); ++i) mask_f16[i] = ggml_fp32_to_fp16(mask_f32[i]);
+    return PlaceDirectTensor(
+        mem,
+        ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(cells),
+                           static_cast<std::int64_t>(rows)),
+        mask_f16);
+  }
+  // View a contiguous mask buffer at a +2B offset so data % 16 == 2 triggers PadMaskF16Kernel.
+  std::vector<ggml_fp16_t> padded(mask_f32.size() + 1, ggml_fp32_to_fp16(0.0F));
+  for (std::size_t i = 0; i < mask_f32.size(); ++i) padded[1 + i] = ggml_fp32_to_fp16(mask_f32[i]);
+  auto* backing = PlaceDirectTensor(
+      mem, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(padded.size())),
+      padded);
+  return ggml_view_2d(ctx, backing, static_cast<std::int64_t>(cells),
+                      static_cast<std::int64_t>(rows), cells * sizeof(ggml_fp16_t),
+                      sizeof(ggml_fp16_t));
+}
+
+std::expected<DirectNopeF16Result, std::string> RunDirectNope512F16(
+    std::uint64_t rows, std::uint64_t heads, std::uint64_t cells, const std::vector<float>& q_f32,
+    const std::vector<float>& mask_f32, const std::vector<ggml_fp16_t>& kv_f16, bool causal_mask,
+    bool misalign_mask = false, bool cold_cuda_graph_capture = false) {
+  constexpr std::uint64_t kD = 512;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+
+  auto& gpu = Gpu::Instance();
+  Device mem;
+  auto arena = kg::TensorArena::Create(32);
+  if (!arena) return std::unexpected(arena.error().detail);
+  ggml_context* ctx = arena->context();
+
+  auto* q = PlaceDirectTensor(
+      mem,
+      ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                         static_cast<std::int64_t>(rows), static_cast<std::int64_t>(heads)),
+      q_f32);
+  auto* k_cache =
+      PlaceDirectTensor(mem,
+                        ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kD),
+                                           static_cast<std::int64_t>(cells)),
+                        kv_f16);
+  auto* k_3d =
+      ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD), static_cast<std::int64_t>(cells), 1,
+                   k_cache->nb[1], k_cache->nb[1] * static_cast<std::size_t>(cells), 0);
+  auto* v_3d =
+      ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD), static_cast<std::int64_t>(cells), 1,
+                   k_cache->nb[1], k_cache->nb[1] * static_cast<std::size_t>(cells), 0);
+  kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+  kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+  auto* mask_dev = PlaceMaskTensor(mem, ctx, rows, cells, mask_f32, misalign_mask);
+  auto* out = PlaceDirectTensor<float>(
+      mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  if (causal_mask) kg::SetFlashAttnCausalMask(out);
+
+  auto plan = kg::PlanFlashAttnMlaDecode(gpu.launch(), out);
+  if (!plan) return std::unexpected(plan.error().detail);
+
+  if (cold_cuda_graph_capture) {
+    auto cap = gpu.launch().Capture(
+        [&](kg::LaunchContext& lc) { return kg::FlashAttnMlaDecode(lc, out); });
+    if (!cap) return std::unexpected("cold cuda graph capture: " + cap.error().detail);
+    if (auto replay = gpu.launch().Launch(*cap); !replay) {
+      return std::unexpected("cold cuda graph launch: " + replay.error().detail);
+    }
+    gpu.Finish();
+  } else {
+    if (auto run = kg::FlashAttnMlaDecode(gpu.launch(), out); !run) {
+      return std::unexpected(run.error().detail);
+    }
+    gpu.Finish();
+  }
+
+  DirectNopeF16Result res{};
+  res.plan = *plan;
+  res.values = Read(out);
+  return res;
+}
+
+std::expected<DirectNopeFp8Result, std::string> RunDirectNope512Fp8(
+    std::uint64_t rows, std::uint64_t heads, std::uint64_t cells, const std::vector<float>& q_f32,
+    const std::vector<float>& mask_f32, const std::vector<std::uint8_t>& raw_fp8, bool causal_mask,
+    bool sparse_any = false, bool test_cuda_graph_capture = false) {
+  constexpr std::uint64_t kD = 512;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+
+  auto& gpu = Gpu::Instance();
+  Device mem;
+  auto arena = kg::TensorArena::Create(32);
+  if (!arena) return std::unexpected(arena.error().detail);
+  ggml_context* ctx = arena->context();
+
+  auto* q = PlaceDirectTensor(
+      mem,
+      ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                         static_cast<std::int64_t>(rows), static_cast<std::int64_t>(heads)),
+      q_f32);
+  auto* k_cache =
+      PlaceDirectTensor(mem,
+                        ggml_new_tensor_2d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(kCellBytes),
+                                           static_cast<std::int64_t>(cells)),
+                        raw_fp8);
+  auto* k_3d =
+      ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD), static_cast<std::int64_t>(cells), 1,
+                   k_cache->nb[1], k_cache->nb[1] * static_cast<std::size_t>(cells), 0);
+  auto* v_3d =
+      ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD), static_cast<std::int64_t>(cells), 1,
+                   k_cache->nb[1], k_cache->nb[1] * static_cast<std::size_t>(cells), 0);
+  kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+  kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+
+  auto* mask_dev = PlaceMaskTensor(mem, ctx, rows, cells, mask_f32, /*misalign_mask=*/false);
+  auto* out = PlaceDirectTensor<float>(
+      mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  kg::SetMlaFp8Split(out);
+  if (causal_mask) kg::SetFlashAttnCausalMask(out);
+  if (sparse_any) kg::SetFlashAttnSparseAny(out);
+
+  if (auto chk = kg::CheckFlashAttnMlaFp8(out); !chk) return std::unexpected(chk.error().detail);
+  auto plan = kg::PlanFlashAttnMlaFp8(gpu.launch(), out);
+  if (!plan) return std::unexpected(plan.error().detail);
+
+  // Run eagerly once (ensures any PerDeviceOnce shared-mem setup runs before optional capture).
+  if (auto run = kg::FlashAttnMlaFp8(gpu.launch(), out); !run) {
+    return std::unexpected(run.error().detail);
+  }
+  gpu.Finish();
+
+  if (test_cuda_graph_capture) {
+    EXPECT_EQ(cudaMemset(out->data, 0, ggml_nbytes(out)), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto cap =
+        gpu.launch().Capture([&](kg::LaunchContext& lc) { return kg::FlashAttnMlaFp8(lc, out); });
+    if (!cap) return std::unexpected("cuda graph capture: " + cap.error().detail);
+    if (auto replay = gpu.launch().Launch(*cap); !replay) {
+      return std::unexpected("cuda graph launch: " + replay.error().detail);
+    }
+    gpu.Finish();
+  }
+
+  DirectNopeFp8Result res{};
+  res.plan = *plan;
+  res.values = Read(out);
+  return res;
+}
+
+TEST(GlmMlaAttentionGpuTest, Nope512Fp8MultiRowPrefillMatchesReferenceAndSplitInvariance) {
+  constexpr std::uint64_t kD = 512;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+  constexpr double kMaxNmse = 5e-4;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+  std::uint32_t rng_state = 5124080U;
+  const auto values = [&](std::size_t count, float s) {
+    std::vector<float> out(count);
+    for (float& v : out) {
+      rng_state = (rng_state * 1664525U) + 1013904223U;
+      v = ((static_cast<float>(rng_state >> 8U) * (2.0F / 16777216.0F)) - 1.0F) * s;
+    }
+    return out;
+  };
+
+  auto run_fp8 = [&](std::uint64_t rows, std::uint64_t cells, const std::vector<float>& q_f32,
+                     const std::vector<float>& mask, const std::vector<std::uint8_t>& raw_fp8,
+                     bool use_causal_mask_build = false) {
+    ir::Builder b;
+    std::vector<components::SegmentRows> segs;
+    std::vector<std::int64_t> query_positions;
+    if (use_causal_mask_build) {
+      const std::uint32_t past = static_cast<std::uint32_t>(cells - rows);
+      segs.push_back({.first_row = 0,
+                      .rows = static_cast<std::uint32_t>(rows),
+                      .past = past,
+                      .read_cells = static_cast<std::uint32_t>(cells),
+                      .outputs = static_cast<std::uint32_t>(rows)});
+      query_positions.resize(static_cast<std::size_t>(rows));
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        query_positions[static_cast<std::size_t>(r)] = static_cast<std::int64_t>(past + r);
+      }
+    }
+    components::StepContext step_ctx(b, segs, /*greedy=*/true);
+    b.SetOwner(0);
+    const auto q = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kD, rows, kHeads})), "q");
+    format::TensorFormat state_fmt =
+        ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, cells, 1, 1}));
+    state_fmt.params.mla_fp8_split = true;
+    const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+    const ir::TensorId m =
+        use_causal_mask_build
+            ? b.MaskBuild(step_ctx.SegmentPositions(0),
+                          step_ctx.HeldPositions(0, {.capacity = cells}), rows, {},
+                          format::Encoding::kF16)
+            : b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
+    const auto k = b.Permute(
+        b.View(cache, ir::ShapeOf({kD, 1, cells, 1}), {1, kD, kCellBytes, kCellBytes * cells}, 0),
+        {0, 2, 1, 3});
+    const auto v = b.Permute(
+        b.View(cache, ir::ShapeOf({kD, 1, cells, 1}), {1, kD, kCellBytes, kCellBytes * cells}, 0),
+        {0, 2, 1, 3});
+    b.Output(b.Attention(q, k, v, m, {}, {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph) << (graph ? "" : graph.error().detail);
+
+    Bindings bind;
+    bind.values.emplace_back(q, q_f32);
+    bind.raw_state.emplace_back(cache, raw_fp8);
+    std::vector<components::StepInput> step_inputs;
+    pl::StepShape shape{};
+    if (use_causal_mask_build) {
+      step_inputs = step_ctx.TakeInputs();
+      step_inputs.push_back({.tensor = q});
+      for (const components::StepInput& si : step_inputs) {
+        if (si.kind == components::InputKind::kPositions) {
+          bind.ints.emplace_back(si.tensor, query_positions);
+        } else if (si.kind == components::InputKind::kCellPositions) {
+          std::vector<std::int64_t> held(static_cast<std::size_t>(cells));
+          for (std::uint64_t i = 0; i < cells; ++i) held[i] = static_cast<std::int64_t>(i);
+          bind.ints.emplace_back(si.tensor, std::move(held));
+        }
+      }
+      shape.segments.push_back({.rows = static_cast<std::uint32_t>(rows),
+                                .past = static_cast<std::uint32_t>(cells - rows),
+                                .read_cells = static_cast<std::uint32_t>(cells),
+                                .outputs = static_cast<std::uint32_t>(rows)});
+    } else {
+      bind.values.emplace_back(m, mask);
+    }
+    auto ran = RunOnGpu(*graph, bind, {}, use_causal_mask_build ? &shape : nullptr, step_inputs,
+                        use_causal_mask_build ? static_cast<std::uint32_t>(cells) : 16U);
+    EXPECT_TRUE(ran) << (ran ? "" : ran.error());
+    if (ran) {
+      EXPECT_TRUE(ran->implementations.contains("llmp.flash_attn_ext.mla_fp8"));
+    }
+    return ran;
+  };
+
+  // 1. Multi-row FP8 prefill on unaligned and chunk-2 shapes:
+  //    - Causal (lower.cc SetFlashAttnCausalMask / direct SetFlashAttnCausalMask) routes via FA2
+  //      with zero stream syncs (verified with CUDA graph capture) and non-zero FA2 scratch.
+  //    - Sparse-2048 (FlashAttnCausalMask unset or SetFlashAttnSparseAny) reserves 0 bytes FA2
+  //      scratch and routes via compacted MlaMmaSplitKernel.
+  const std::array<std::uint64_t, 4> sample64{0, 15, 31, 63};
+  const std::array<std::uint64_t, 4> sample512{0, 63, 64, 511};
+  const auto check_rows = [&](const std::vector<float>& q_f32, const std::vector<float>& kv_deq,
+                              const std::vector<float>& mask, const std::vector<float>& got,
+                              std::uint64_t rows, std::uint64_t cells) {
+    const std::span<const std::uint64_t> sample = (rows <= 64) ? std::span(sample64) : sample512;
+    return CheckNope512SampledRows(q_f32, kv_deq, mask, got, kD, rows, kHeads, cells, scale,
+                                   sample);
+  };
+
+  for (const auto& [rows, cells] : {std::pair<std::uint64_t, std::uint64_t>{64, 1003},
+                                    std::pair<std::uint64_t, std::uint64_t>{512, 2561}}) {
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * cells), 0.35F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, cells, raw_fp8, deq_fp8);
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * rows * kHeads), 0.35F);
+    for (const bool sparse : {false, true}) {
+      const std::vector<float> mask = MakeNopeMask(rows, cells, sparse);
+
+      // Lowered IR graph without CausalMaskBuild falls back cleanly to MlaMmaSplit (0 FA2 scratch).
+      const auto ran = run_fp8(rows, cells, q_f32, mask, raw_fp8, /*use_causal_mask_build=*/false);
+      ASSERT_TRUE(ran);
+      EXPECT_EQ(ran->plan_scratch, 0ULL);
+      const auto ir_err = check_rows(q_f32, deq_fp8, mask, ran->values, rows, cells);
+      EXPECT_LE(ir_err[0], 2e-2);
+      EXPECT_LE(ir_err[1], kMaxNmse);
+
+      // Direct GGML node check: verify exact routing plan, 0-scratch fallback, and CUDA graph
+      // capture safety.
+      const auto direct =
+          RunDirectNope512Fp8(rows, kHeads, cells, q_f32, mask, raw_fp8, /*causal_mask=*/!sparse,
+                              /*sparse_any=*/false, /*test_cuda_graph_capture=*/rows == 64);
+      ASSERT_TRUE(direct) << direct.error();
+      const std::uint64_t fa2_blocks = ((rows + 63ULL) / 64ULL) * kHeads;
+      if (!sparse) {
+        EXPECT_EQ(direct->plan.columns_per_block, 64);
+        EXPECT_EQ(direct->plan.parallel_blocks, static_cast<int>(fa2_blocks));
+        EXPECT_GE(direct->plan.scratch, cells * kD * sizeof(ggml_fp16_t));
+      } else {
+        EXPECT_EQ(direct->plan.columns_per_block, static_cast<int>(rows));
+        EXPECT_EQ(direct->plan.parallel_blocks, static_cast<int>(rows));
+        EXPECT_EQ(direct->plan.scratch, 0ULL);
+      }
+      const auto dir_err = check_rows(q_f32, deq_fp8, mask, direct->values, rows, cells);
+      std::printf("Nope512 FP8 Prefill %s T=%4lu KV=%4lu: worst %.2e nmse %.2e (scratch=%lu)\n",
+                  sparse ? "sparse" : "causal", static_cast<unsigned long>(rows),
+                  static_cast<unsigned long>(cells), dir_err[0], dir_err[1],
+                  static_cast<unsigned long>(direct->plan.scratch));
+      EXPECT_LE(dir_err[0], 2e-2);
+      EXPECT_LE(dir_err[1], kMaxNmse);
+    }
+
+    // Even if FlashAttnCausalMask is set, sparse_any suppresses FA2 at plan time (0 FA2 scratch).
+    if (rows == 64) {
+      const std::vector<float> mask = MakeNopeMask(rows, cells, /*sparse=*/true);
+      const auto forced_sparse = RunDirectNope512Fp8(rows, kHeads, cells, q_f32, mask, raw_fp8,
+                                                     /*causal_mask=*/true, /*sparse_any=*/true);
+      ASSERT_TRUE(forced_sparse) << forced_sparse.error();
+      EXPECT_EQ(forced_sparse->plan.scratch, 0ULL);
+    }
+  }
+
+  // 1b. End-to-end lowered IR path via StepContext MaskBuild (lower.cc:2313 SetFlashAttnCausalMask)
+  //     routes through FA2 D=512 (non-zero FA2 scratch) and matches exact FP64 reference.
+  for (const auto& [rows, cells] : {std::pair<std::uint64_t, std::uint64_t>{64, 1024},
+                                    std::pair<std::uint64_t, std::uint64_t>{512, 2560}}) {
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * cells), 0.35F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, cells, raw_fp8, deq_fp8);
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * rows * kHeads), 0.35F);
+    const std::vector<float> mask = MakeNopeMask(rows, cells, /*sparse=*/false);
+
+    const auto ran = run_fp8(rows, cells, q_f32, mask, raw_fp8, /*use_causal_mask_build=*/true);
+    ASSERT_TRUE(ran);
+    EXPECT_GE(ran->plan_scratch, cells * kD * sizeof(ggml_fp16_t));
+    const auto err = check_rows(q_f32, deq_fp8, mask, ran->values, rows, cells);
+    EXPECT_LE(err[0], 2e-2);
+    EXPECT_LE(err[1], kMaxNmse);
+  }
+
+  // 1c. F16 K/V (GGML_TYPE_F16) FA2 D=512 coverage via FlashAttnMlaDecode:
+  //     - Cold CUDA-Graph capture (Capture + Launch before any eager
+  //     LaunchFa2Nope512Prefill<false>)
+  //       with misaligned mask (+2B view -> PadMaskF16Kernel) on T=128, KV=1024.
+  //     - (n_kv % 32) != 0 fallback on T=64, KV=1003 (scratch == 0, even with causal hint set).
+  //     - Sparse mask fallback on T=64, KV=1024 (FlashAttnCausalMask unset -> scratch == 0).
+  {
+    const auto make_f16_kv = [&](std::uint64_t cells) {
+      const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * cells), 0.35F);
+      std::vector<ggml_fp16_t> kv_f16(kv_f32.size());
+      std::vector<float> deq_f16(kv_f32.size());
+      for (std::size_t i = 0; i < kv_f32.size(); ++i) {
+        kv_f16[i] = ggml_fp32_to_fp16(kv_f32[i]);
+        deq_f16[i] = ggml_fp16_to_fp32(kv_f16[i]);
+      }
+      return std::pair{std::move(kv_f16), std::move(deq_f16)};
+    };
+
+    // Cold capture with unaligned mask on T=128, KV=1024 (first <false> FA2 call in process).
+    {
+      constexpr std::uint64_t kRows = 128;
+      constexpr std::uint64_t kCells = 1024;
+      const auto [kv_f16, deq_f16] = make_f16_kv(kCells);
+      const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * kRows * kHeads), 0.35F);
+      const std::vector<float> mask = MakeNopeMask(kRows, kCells, /*sparse=*/false);
+      const auto cold = RunDirectNope512F16(kRows, kHeads, kCells, q_f32, mask, kv_f16,
+                                            /*causal_mask=*/true, /*misalign_mask=*/true,
+                                            /*cold_cuda_graph_capture=*/true);
+      ASSERT_TRUE(cold) << cold.error();
+      EXPECT_EQ(cold->plan.group, 64);
+      EXPECT_EQ(cold->plan.blocks, static_cast<int>(((kRows + 63ULL) / 64ULL) * kHeads));
+      EXPECT_GT(cold->plan.scratch, 0ULL);
+      const std::array<std::uint64_t, 4> sample128{0, 63, 64, 127};
+      const auto err = CheckNope512SampledRows(q_f32, deq_f16, mask, cold->values, kD, kRows,
+                                               kHeads, kCells, scale, sample128);
+      std::printf(
+          "Nope512 F16 FA2 cold-graph T=128 KV=1024 (unaligned mask): worst %.2e nmse %.2e\n",
+          err[0], err[1]);
+      EXPECT_LE(err[0], 2e-2);
+      EXPECT_LE(err[1], kMaxNmse);
+    }
+
+    // Fallback check: (n_kv % 32) != 0 (KV=1003, causal_mask=true) and sparse (KV=1024, unset).
+    for (const auto& [cells, causal_mask] : {std::pair<std::uint64_t, bool>{1003, true},
+                                             std::pair<std::uint64_t, bool>{1024, false}}) {
+      constexpr std::uint64_t kRows = 64;
+      const auto [kv_f16, deq_f16] = make_f16_kv(cells);
+      const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * kRows * kHeads), 0.35F);
+      const std::vector<float> mask = MakeNopeMask(kRows, cells, /*sparse=*/!causal_mask);
+      const auto fb = RunDirectNope512F16(kRows, kHeads, cells, q_f32, mask, kv_f16, causal_mask);
+      ASSERT_TRUE(fb) << fb.error();
+      EXPECT_EQ(fb->plan.scratch, 0ULL);
+      const auto err = check_rows(q_f32, deq_f16, mask, fb->values, kRows, cells);
+      EXPECT_LE(err[0], 2e-2);
+      EXPECT_LE(err[1], kMaxNmse);
+    }
+  }
+
+  // 2. Chunk 2 large prefill shape (T=4080, KV=8192): both causal (FA2) and sparse2048
+  //    (compacted MlaMmaSplitKernel with 0 FA2 scratch and zero stream syncs).
+  {
+    constexpr std::uint64_t kRows = 4080;
+    constexpr std::uint64_t kCells = 8192;
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kCells), 0.35F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * kRows * kHeads), 0.35F);
+    const std::array<std::uint64_t, 4> sample4080{0, 63, 64, 4079};
+    for (const bool sparse : {false, true}) {
+      const std::vector<float> mask = MakeNopeMask(kRows, kCells, sparse);
+      const auto direct =
+          RunDirectNope512Fp8(kRows, kHeads, kCells, q_f32, mask, raw_fp8, /*causal_mask=*/!sparse,
+                              /*sparse_any=*/false, /*test_cuda_graph_capture=*/true);
+      ASSERT_TRUE(direct) << direct.error();
+      if (!sparse) {
+        EXPECT_EQ(direct->plan.columns_per_block, 64);
+        EXPECT_EQ(direct->plan.parallel_blocks,
+                  static_cast<int>(((kRows + 63ULL) / 64ULL) * kHeads));
+        EXPECT_GE(direct->plan.scratch, kCells * kD * sizeof(ggml_fp16_t));
+      } else {
+        EXPECT_EQ(direct->plan.columns_per_block, static_cast<int>(kRows));
+        EXPECT_EQ(direct->plan.parallel_blocks, static_cast<int>(kRows));
+        EXPECT_EQ(direct->plan.scratch, 0ULL);
+      }
+
+      const auto err = CheckNope512SampledRows(q_f32, deq_fp8, mask, direct->values, kD, kRows,
+                                               kHeads, kCells, scale, sample4080);
+      std::printf("Nope512 FP8 Prefill %s T=4080 KV=8192 (sampled rows): worst %.2e nmse %.2e\n",
+                  sparse ? "sparse" : "causal", err[0], err[1]);
+      EXPECT_LE(err[0], 2e-2);
+      EXPECT_LE(err[1], kMaxNmse);
+    }
+  }
+
+  // 3. D-092 split invariance at n_kv=2561 (Arm A n_rows=1 vs Arm B n_rows=8).
+  {
+    constexpr std::uint64_t kCells = 2561;
+    constexpr std::uint64_t kRowsB = 8;
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kCells), 0.35F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+    const std::vector<float> q_b = values(static_cast<std::size_t>(kD * kRowsB * kHeads), 0.35F);
+    const std::vector<float> mask_b = MakeNopeMask(kRowsB, kCells, /*sparse=*/false);
+    const auto ran_b = run_fp8(kRowsB, kCells, q_b, mask_b, raw_fp8);
+    ASSERT_TRUE(ran_b);
+
+    double worst_row_abs = 0.0;
+    double worst_row_cos = 1.0;
+    for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{3}, std::uint64_t{7}}) {
+      std::vector<float> q_a(static_cast<std::size_t>(kD * kHeads));
+      for (std::uint64_t h = 0; h < kHeads; ++h) {
+        const std::size_t src_off = static_cast<std::size_t>(((h * kRowsB) + r) * kD);
+        std::copy_n(q_b.data() + src_off, kD, q_a.data() + (h * kD));
+      }
+      const std::vector<float> mask_a(
+          mask_b.begin() + static_cast<std::ptrdiff_t>(r * kCells),
+          mask_b.begin() + static_cast<std::ptrdiff_t>((r + 1) * kCells));
+      const auto ran_a = run_fp8(1, kCells, q_a, mask_a, raw_fp8);
+      ASSERT_TRUE(ran_a);
+
+      double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+      const std::size_t row_elems = static_cast<std::size_t>(kD * kHeads);
+      const std::size_t b_off = static_cast<std::size_t>(r) * row_elems;
+      for (std::size_t i = 0; i < row_elems; ++i) {
+        const double va = static_cast<double>(ran_a->values[i]);
+        const double vb = static_cast<double>(ran_b->values[b_off + i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+        max_abs = std::max(max_abs, std::abs(va - vb));
+      }
+      const double cos = dot / std::sqrt(na * nb);
+      worst_row_abs = std::max(worst_row_abs, max_abs);
+      worst_row_cos = std::min(worst_row_cos, cos);
+    }
+    std::printf("Nope512 FP8 Split Invariance KV=2561 (R=1 vs R=8): max_abs=%.3e cos=%.10f\n",
+                worst_row_abs, worst_row_cos);
+    EXPECT_LE(worst_row_abs, 1e-4);
+    EXPECT_GE(worst_row_cos, 0.999999);
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, Nope512Fp8Prefill4080x8192Benchmark) {
+  constexpr std::uint64_t kD = 512;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kCells = 8192;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+  std::mt19937 random(40808192);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float s) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * s;
+    return out;
+  };
+  const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kCells), 0.35F);
+  std::vector<std::uint8_t> raw_fp8;
+  std::vector<float> deq_fp8;
+  EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+
+  auto& gpu = Gpu::Instance();
+  for (const std::uint64_t rows : {std::uint64_t{64}, std::uint64_t{128}, std::uint64_t{256},
+                                   std::uint64_t{512}, std::uint64_t{4080}}) {
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * rows * kHeads), 0.35F);
+    for (const bool sparse : {false, true}) {
+      const std::vector<float> mask = MakeNopeMask(rows, kCells, sparse);
+      Device mem;
+      auto arena = kg::TensorArena::Create(32);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+
+      auto* q = PlaceDirectTensor(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                             static_cast<std::int64_t>(rows), static_cast<std::int64_t>(kHeads)),
+          q_f32);
+      auto* k_cache = PlaceDirectTensor(
+          mem,
+          ggml_new_tensor_2d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(kCellBytes),
+                             static_cast<std::int64_t>(kCells)),
+          raw_fp8);
+      auto* k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      auto* v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      auto* mask_dev = PlaceMaskTensor(mem, ctx, rows, kCells, mask, /*misalign_mask=*/false);
+      auto* out = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      kg::SetMlaFp8Split(out);
+      if (!sparse) kg::SetFlashAttnCausalMask(out);
+
+      ASSERT_TRUE(kg::CheckFlashAttnMlaFp8(out).has_value());
+      const auto plan = kg::PlanFlashAttnMlaFp8(gpu.launch(), out);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      if (!sparse) {
+        EXPECT_EQ(plan->columns_per_block, 64);
+        EXPECT_GE(plan->scratch, kCells * kD * sizeof(ggml_fp16_t));
+      } else {
+        EXPECT_EQ(plan->columns_per_block, static_cast<int>(rows));
+        EXPECT_EQ(plan->scratch, 0ULL);
+      }
+
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(kg::FlashAttnMlaFp8(gpu.launch(), out).has_value());
+      }
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      constexpr int kSamples = 5;
+      constexpr int kIters = 5;
+      std::vector<double> times_ms;
+      times_ms.reserve(kSamples);
+      for (int s = 0; s < kSamples; ++s) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) {
+          ASSERT_TRUE(kg::FlashAttnMlaFp8(gpu.launch(), out).has_value());
+        }
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto t1 = std::chrono::steady_clock::now();
+        times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                           static_cast<double>(kIters));
+      }
+      gpu.Finish();
+      std::sort(times_ms.begin(), times_ms.end());
+      std::printf("Bench Absorbed D512/512 FP8 T=%4lu KV=%lu %s (scratch=%lu): %.3f ms\n",
+                  static_cast<unsigned long>(rows), static_cast<unsigned long>(kCells),
+                  sparse ? "sparse2048" : "causal    ", static_cast<unsigned long>(plan->scratch),
+                  times_ms[times_ms.size() / 2]);
+    }
   }
 }
 
