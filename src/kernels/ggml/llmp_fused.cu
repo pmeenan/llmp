@@ -604,6 +604,10 @@ template <>
 __device__ __forceinline__ nv_bfloat16 Store<nv_bfloat16>(float v) {
   return __float2bfloat16(v);
 }
+template <>
+__device__ __forceinline__ __half Store<__half>(float v) {
+  return __float2half_rn(v);
+}
 
 // Vectorized BF16-input HC RMSNorm (full F32 arithmetic, float4 output).
 template <typename T>
@@ -3143,6 +3147,91 @@ __global__ void __launch_bounds__(256)
       scales[moe::SfOffset(pr, bk, blocks_per_row)] = 0;
     }
   }
+}
+
+__global__ void __launch_bounds__(256)
+    KdaDecayGateVec4Kernel(const float4* __restrict__ x, const void* __restrict__ dt_b_ptr,
+                           const float* __restrict__ a_in, float4* __restrict__ dst, int d4,
+                           int heads, int tokens, bool dt_b_d1, bool dt_b_t1, bool a_d1, bool a_t1,
+                           float out_scale, float a_scale) {
+  ggml_cuda_pdl_sync();
+  const int d4_idx =
+      (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)) + static_cast<int>(threadIdx.x);
+  const int h0 =
+      (static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y)) + static_cast<int>(threadIdx.y);
+  const int h_stride = static_cast<int>(gridDim.y) * static_cast<int>(blockDim.y);
+  if (d4_idx < d4) {
+    const std::int64_t dh_stride4 = d4;
+    const std::int64_t tok_stride4 = dh_stride4 * heads;
+    const auto* dt4 = static_cast<const float4*>(dt_b_ptr);
+    const auto* dt1 = static_cast<const float*>(dt_b_ptr);
+    const auto* a4 = reinterpret_cast<const float4*>(a_in);
+    for (int t = static_cast<int>(blockIdx.z); t < tokens; t += static_cast<int>(gridDim.z)) {
+      const std::int64_t xt_base = static_cast<std::int64_t>(t) * tok_stride4;
+      for (int h = h0; h < heads; h += h_stride) {
+        const std::int64_t x_idx = xt_base + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
+        const float4 xv = x[x_idx];
+        float4 db{};
+        if (dt_b_d1) {
+          const std::int64_t dt_idx = (dt_b_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h;
+          const float s = dt1[dt_idx];
+          db = make_float4(s, s, s, s);
+        } else {
+          const std::int64_t dt_idx =
+              (dt_b_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
+          db = dt4[dt_idx];
+        }
+        float4 av{};
+        if (a_d1) {
+          const std::int64_t a_idx = (a_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h;
+          const float a = a_in[a_idx] * a_scale;
+          av = make_float4(a, a, a, a);
+        } else {
+          const std::int64_t a_idx =
+              (a_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride4) + d4_idx;
+          const float4 r = a4[a_idx];
+          av = make_float4(r.x * a_scale, r.y * a_scale, r.z * a_scale, r.w * a_scale);
+        }
+        dst[x_idx] = make_float4(
+            out_scale * Sigmoid((xv.x + db.x) * av.x), out_scale * Sigmoid((xv.y + db.y) * av.y),
+            out_scale * Sigmoid((xv.z + db.z) * av.z), out_scale * Sigmoid((xv.w + db.w) * av.w));
+      }
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+__global__ void __launch_bounds__(256)
+    KdaDecayGateScalarKernel(const float* __restrict__ x, const float* __restrict__ dt_b,
+                             const float* __restrict__ a_in, float* __restrict__ dst, int d,
+                             int heads, int tokens, bool dt_b_d1, bool dt_b_t1, bool a_d1,
+                             bool a_t1, float out_scale, float a_scale) {
+  ggml_cuda_pdl_sync();
+  const int d_idx =
+      (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)) + static_cast<int>(threadIdx.x);
+  const int h0 =
+      (static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y)) + static_cast<int>(threadIdx.y);
+  const int h_stride = static_cast<int>(gridDim.y) * static_cast<int>(blockDim.y);
+  if (d_idx < d) {
+    const std::int64_t dh_stride = d;
+    const std::int64_t tok_stride = dh_stride * heads;
+    for (int t = static_cast<int>(blockIdx.z); t < tokens; t += static_cast<int>(gridDim.z)) {
+      const std::int64_t xt_base = static_cast<std::int64_t>(t) * tok_stride;
+      for (int h = h0; h < heads; h += h_stride) {
+        const std::int64_t x_idx = xt_base + (static_cast<std::int64_t>(h) * dh_stride) + d_idx;
+        const std::int64_t dt_idx =
+            dt_b_d1
+                ? ((dt_b_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h)
+                : ((dt_b_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride) + d_idx);
+        const std::int64_t a_idx =
+            a_d1 ? ((a_t1 ? 0LL : (static_cast<std::int64_t>(t) * heads)) + h)
+                 : ((a_t1 ? 0LL : xt_base) + (static_cast<std::int64_t>(h) * dh_stride) + d_idx);
+        const float z = (x[x_idx] + dt_b[dt_idx]) * (a_in[a_idx] * a_scale);
+        dst[x_idx] = out_scale * Sigmoid(z);
+      }
+    }
+  }
+  ggml_cuda_pdl_lc();
 }
 
 // A head of a token a warp (dimension lane + 32 j in the lane's slot j): its
@@ -9044,6 +9133,12 @@ std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launc
                 static_cast<nv_bfloat16*>(norm_gate->data), static_cast<std::uint8_t*>(nullptr),
                 heads, k_heads, owners, owners, grouped, channels, sb1, sb2, scale, norm_eps, silu,
                 vec);
+          } else if (norm_gate->type == GGML_TYPE_F16) {
+            ggml_cuda_kernel_launch(
+                GdnOwnersStepNormGateKernel<TState, __half, false, kWrite>, params, conv_ptr, g_ptr,
+                beta_ptr, states, w_ptr, z_ptr, z_bf16, static_cast<__half*>(norm_gate->data),
+                static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners, owners, grouped,
+                channels, sb1, sb2, scale, norm_eps, silu, vec);
           } else {
             ggml_cuda_kernel_launch(GdnOwnersStepNormGateKernel<TState, float, false, kWrite>,
                                     params, conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
@@ -9070,6 +9165,13 @@ std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launc
                 static_cast<nv_bfloat16*>(norm_gate->data), static_cast<std::uint8_t*>(nullptr),
                 heads, k_heads, owners, n_per_owner, total_rows, total_rows, grouped, channels, sb1,
                 sb2, scale, norm_eps, silu, vec);
+          } else if (norm_gate->type == GGML_TYPE_F16) {
+            ggml_cuda_kernel_launch(GdnOwnersStepNormGateMultiKernel<TState, __half, false, kWrite>,
+                                    params, conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
+                                    static_cast<__half*>(norm_gate->data),
+                                    static_cast<std::uint8_t*>(nullptr), heads, k_heads, owners,
+                                    n_per_owner, total_rows, total_rows, grouped, channels, sb1,
+                                    sb2, scale, norm_eps, silu, vec);
           } else {
             ggml_cuda_kernel_launch(GdnOwnersStepNormGateMultiKernel<TState, float, false, kWrite>,
                                     params, conv_ptr, g_ptr, beta_ptr, states, w_ptr, z_ptr, z_bf16,
@@ -9153,6 +9255,12 @@ std::expected<void, KernelFailure> RunGdnStepNormGate(LaunchContext& launch, ggm
         ggml_cuda_kernel_launch(GdnStepNormGateKernel<TState, nv_bfloat16, false, kWrite>, params,
                                 q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, w_ptr, z_ptr,
                                 z_bf16, static_cast<nv_bfloat16*>(norm_gate->data),
+                                static_cast<std::uint8_t*>(nullptr), heads, k_heads, tokens, tokens,
+                                grouped, qb1, qb2, vb1, vb2, sb1, sb2, scale, norm_eps, silu, vec);
+      } else if (norm_gate->type == GGML_TYPE_F16) {
+        ggml_cuda_kernel_launch(GdnStepNormGateKernel<TState, __half, false, kWrite>, params, q_ptr,
+                                k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, w_ptr, z_ptr, z_bf16,
+                                static_cast<__half*>(norm_gate->data),
                                 static_cast<std::uint8_t*>(nullptr), heads, k_heads, tokens, tokens,
                                 grouped, qb1, qb2, vb1, vb2, sb1, sb2, scale, norm_eps, silu, vec);
       } else {
@@ -9324,6 +9432,9 @@ std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_te
       } else if (node->type == GGML_TYPE_BF16) {
         ggml_cuda_kernel_launch(GdnNormGateKernel<nv_bfloat16, Z>, params, x, w, z,
                                 static_cast<nv_bfloat16*>(node->data), rows, eps, silu, vec);
+      } else if (node->type == GGML_TYPE_F16) {
+        ggml_cuda_kernel_launch(GdnNormGateKernel<__half, Z>, params, x, w, z,
+                                static_cast<__half*>(node->data), rows, eps, silu, vec);
       } else {
         ggml_cuda_kernel_launch(GdnNormGateKernel<float, Z>, params, x, w, z,
                                 static_cast<float*>(node->data), rows, eps, silu, vec);
@@ -9333,6 +9444,51 @@ std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_te
       launch_with(static_cast<const nv_bfloat16*>(node->src[2]->data));
     } else {
       launch_with(static_cast<const float*>(node->src[2]->data));
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunKdaDecayGate(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckKdaDecayGate(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* dt_b = node->src[1];
+    const ggml_tensor* a_in = node->src[2];
+    const int d = static_cast<int>(x->ne[0]);
+    const int h = static_cast<int>(x->ne[1]);
+    const int t = static_cast<int>(x->ne[2]);
+    const float out_scale = LlmpOpFloat(node, 0);
+    const float a_scale = LlmpOpFloat(node, 1);
+    const bool dt_b_d1 = dt_b->ne[0] == 1;
+    const bool dt_b_t1 = dt_b->ne[2] == 1;
+    const bool a_d1 = a_in->ne[0] == 1;
+    const bool a_t1 = a_in->ne[2] == 1;
+    const bool vec4 = (d % 4 == 0) && (reinterpret_cast<std::uintptr_t>(x->data) & 15U) == 0 &&
+                      (reinterpret_cast<std::uintptr_t>(node->data) & 15U) == 0 &&
+                      (dt_b_d1 || (reinterpret_cast<std::uintptr_t>(dt_b->data) & 15U) == 0) &&
+                      (a_d1 || (reinterpret_cast<std::uintptr_t>(a_in->data) & 15U) == 0);
+    const int cols = vec4 ? (d >> 2) : d;
+    const unsigned bx = cols <= 32 ? 32U : (cols <= 64 ? 64U : (cols <= 128 ? 128U : 256U));
+    const unsigned by =
+        std::max<unsigned>(1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(h)));
+    const int gy = std::min((h + static_cast<int>(by) - 1) / static_cast<int>(by), 65535);
+    const int gz = std::min(t, 65535);
+    const dim3 grid(static_cast<unsigned>((cols + static_cast<int>(bx) - 1) / static_cast<int>(bx)),
+                    static_cast<unsigned>(gy), static_cast<unsigned>(gz));
+    const ggml_cuda_kernel_launch_params params(grid, dim3(bx, by), 0, context.stream());
+    if (vec4) {
+      ggml_cuda_kernel_launch(KdaDecayGateVec4Kernel, params, static_cast<const float4*>(x->data),
+                              dt_b->data, static_cast<const float*>(a_in->data),
+                              static_cast<float4*>(node->data), d >> 2, h, t, dt_b_d1, dt_b_t1,
+                              a_d1, a_t1, out_scale, a_scale);
+    } else {
+      ggml_cuda_kernel_launch(KdaDecayGateScalarKernel, params, static_cast<const float*>(x->data),
+                              static_cast<const float*>(dt_b->data),
+                              static_cast<const float*>(a_in->data),
+                              static_cast<float*>(node->data), d, h, t, dt_b_d1, dt_b_t1, a_d1,
+                              a_t1, out_scale, a_scale);
     }
   });
 }

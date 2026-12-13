@@ -230,6 +230,7 @@ enum class LlmpOp : std::uint8_t {
   kKdaOwnersStep,
   kKdaOwnersCommitStep,
   kSinkhornCorridor,
+  kKdaDecayGate,
 };
 
 class LaunchContext;
@@ -1039,6 +1040,13 @@ constexpr bool GdnGatesShapeFits(std::uint64_t heads, std::uint64_t rows) {
 ggml_tensor* GdnGates(ggml_context* context, ggml_tensor* alpha, ggml_tensor* beta,
                       ggml_tensor* dt_bias, ggml_tensor* ssm_a);
 std::expected<void, KernelFailure> CheckGdnGates(const ggml_tensor* node);
+
+// llmp.kda.decay_gate (ir kKdaDecayGate): F32 [D, H, T] out_scale * sigmoid((x + dt_b) *
+// (a_scale * a_in)), with broadcast along D and/or T for dt_b and a_in.
+ggml_tensor* KdaDecayGate(ggml_context* context, ggml_tensor* x, ggml_tensor* dt_b,
+                          ggml_tensor* a_in, float out_scale, float a_scale);
+std::expected<void, KernelFailure> CheckKdaDecayGate(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaDecayGate(LaunchContext& launch, ggml_tensor* node);
 //   llmp.gdn.step      the fast graph's decode form of the gated delta rule
 //                        (up to kGatedDeltaNetLanesTokens tokens): the
 //                        llmp.gated_delta_net.columns recurrence, the same

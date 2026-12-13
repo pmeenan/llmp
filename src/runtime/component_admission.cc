@@ -1060,6 +1060,99 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
               }
             }
           }
+          std::optional<format::Encoding> primary_encoding;
+          bool consistent_primary = true;
+          const auto is_product_role = [&](std::string_view role) {
+            return std::ranges::any_of(instance.def->numerical, [&](const auto& declared) {
+              return !declared.roles.empty() && std::ranges::contains(declared.roles, role);
+            });
+          };
+          bool has_declared_product_roles = false;
+          for (const auto& binding : instance.ref->weights) {
+            if (!binding.stage.empty()) continue;
+            if (is_product_role(binding.role)) has_declared_product_roles = true;
+          }
+          for (const auto& binding : instance.ref->weights) {
+            if (!binding.stage.empty()) continue;
+            const auto tensor =
+                std::ranges::find(source.tensors, binding.tensor, &spec::SourceTensor::name);
+            if (tensor == source.tensors.end()) continue;
+            if (has_declared_product_roles ? !is_product_role(binding.role)
+                                           : tensor->format.shape.rank != 2)
+              continue;
+            if (!primary_encoding)
+              primary_encoding = tensor->format.encoding;
+            else if (*primary_encoding != tensor->format.encoding)
+              consistent_primary = false;
+          }
+          if (primary_encoding && consistent_primary) {
+            for (const auto& site : instance.def->numerical) {
+              if (!site.roles.empty()) continue;
+              for (const auto anchor : site.anchors) {
+                if (!components::NumericalSiteApplies(site, instance, anchor, "",
+                                                      *primary_encoding))
+                  continue;
+                for (const auto& evidence : ComponentNumericalEvidenceTable()) {
+                  if (!EvidenceJoinsSite(evidence, NumericalPipeline::kLlm, site,
+                                         instance.def->kind, "", *primary_encoding, device))
+                    continue;
+                  if (evidence.rows.empty() &&
+                      (envelope.slots == 0 || evidence.owners == 0 || evidence.rows_per_owner == 0))
+                    continue;
+                  auto digest = NumericalDigest(evidence.digest);
+                  if (!digest) {
+                    invalid = true;
+                    continue;
+                  }
+                  if (evidence.rows.empty() && !evidence.row_parameter.empty() &&
+                      instance.params.Int(evidence.row_parameter) <= 0) {
+                    invalid = true;
+                    continue;
+                  }
+                  if (anchor != ir::Primitive(ir::Op::kGlu)) continue;
+                  const std::int64_t hidden = instance.params.Int("hidden");
+                  if (hidden <= 0) {
+                    invalid = true;
+                    continue;
+                  }
+                  const auto k = static_cast<std::uint64_t>(hidden);
+                  constexpr std::uint64_t n = 0;
+                  if (!evidence.excluded_weight_shapes.empty() &&
+                      std::ranges::any_of(
+                          evidence.excluded_weight_shapes,
+                          [&](const auto& excluded) { return excluded.k == k && excluded.n == n; }))
+                    continue;
+                  if (!evidence.weight_shapes.empty() &&
+                      std::ranges::none_of(evidence.weight_shapes, [&](const auto& measured) {
+                        return measured.k == k && measured.n == n;
+                      }))
+                    continue;
+                  const auto emit = [&](std::uint64_t low, std::uint64_t high) {
+                    record(planner::NumericalQualification{
+                        .change = site.change,
+                        .evidence = *digest,
+                        .source = identity,
+                        .semantic = admitted_semantic,
+                        .stage = active_stage,
+                        .component = instance.index,
+                        .anchor = anchor,
+                        .arch = device.arch,
+                        .min_rows = low,
+                        .max_rows = high,
+                        .max_k = k,
+                        .max_n = n,
+                        .exact_dimensions = true,
+                        .incumbent_recipe = evidence.incumbent_recipe,
+                        .weight_role = UINT16_MAX});
+                  };
+                  if (evidence.rows.empty())
+                    emit(1, std::numeric_limits<std::uint64_t>::max());
+                  else
+                    for (const auto row : evidence.rows) emit(row, row);
+                }
+              }
+            }
+          }
         });
         if (invalid) return Refused("numerical component binding or evidence domain is invalid");
         return {};

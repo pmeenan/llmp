@@ -1776,6 +1776,12 @@ LLMP_GGML_RECIPE("llmp.gdn.norm_gate", llmp::ir::Fused(llmp::ir::FusedKind::kNor
                  1, ([](ConstNodes n) { return CheckGdnNormGate(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnNormGate(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kKdaDecayGateName, llmp::ir::Fused(llmp::ir::FusedKind::kKdaDecayGate),
+                 "KdaDecayGateKernel: out_scale * sigmoid((x + dt_b) * (a_scale * a_in)) in "
+                 "vectorized float4/scalar F32 with broadcast along D and T",
+                 1, ([](ConstNodes n) { return CheckKdaDecayGate(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaDecayGate(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.moe.route", llmp::ir::Primitive(llmp::ir::Op::kExpertSort),
                  "RouteCount, RouteScan, RouteAssign: 64-token chunks, slots in token order", 1,
                  ([](ConstNodes n) { return CheckMoeRoute(n[0]); }),

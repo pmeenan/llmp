@@ -100,6 +100,12 @@ constexpr std::string_view kHcBf16ResidualReport =
     "docs/experiments/m37-roofline/hc-bf16-residual-qgate.md";
 constexpr std::string_view kHcBf16ResidualDigest =
     "30867b91a0031b6eaab263e460ad81c834a354292754f593a3fc87c883d5620a";
+// Wave 4B: BF16 SwiGLU intermediates (silu(gate) * up -> BF16) at rows <= 32
+// for DFlash2 / multi-row BF16 FFN on sm_121
+// (docs/experiments/glm53-w4b-bf16-swiglu-qgate.md).
+constexpr std::string_view kW4bBf16SwiGluReport = "docs/experiments/glm53-w4b-bf16-swiglu-qgate.md";
+constexpr std::string_view kW4bBf16SwiGluDigest =
+    "dc3e84f26593deb9b3b693247d239dd2b244112ad6f074dab712fe80f1434295";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -336,6 +342,7 @@ constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDensePro
                                         Scope{"ffn.glu", Roles(kGlu)},
                                         Scope{"projection.spatial", Roles(kProjection)}};
 constexpr std::array kImageGluScope{Scope{"ffn.glu"}};
+constexpr std::array kLlmBf16SwiGluScope{Scope{"ffn.glu"}};
 constexpr std::array kImageAttentionScope{Scope{"attention.dense"}};
 constexpr std::array kImageSpatialAttentionScope{Scope{"attention.spatial"}};
 constexpr std::array kImageCarryScope{Scope{"norm.adaptive"}};
@@ -882,6 +889,20 @@ constexpr std::array kEvidence{
                                .encodings = kF32,
                                .scope = kImageGluScope,
                                .pipeline = NumericalPipeline::kImage},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16SwiGluIntermediates,
+                               .semantic = "glu.silu_bf16_intermediates",
+                               .report = kW4bBf16SwiGluReport,
+                               .digest = kW4bBf16SwiGluDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kBf16,
+                               .scope = kLlmBf16SwiGluScope,
+                               .rows_per_owner = 8,
+                               .owners = 4,
+                               .pipeline = NumericalPipeline::kLlm,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16AttentionIntermediates,
                                .semantic = "attention.stateless_bf16_intermediates",
                                .report = kImageReport,

@@ -60,6 +60,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "kernels/ggml/attention_f32.h"
+#include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_mma.h"
@@ -19939,6 +19940,247 @@ TEST_F(GgmlExtOpsTest, CheckMulMatQAddRejectsOverflowingElementSpan) {
   res->nb[2] = res->nb[1];
   res->nb[3] = res->nb[1];
   EXPECT_FALSE(kg::CheckMulMatQAdd(prod, add).has_value());
+}
+
+TEST_F(GgmlExtOpsTest, MulMatBf16VecMixedInputEncodingsMatchReferenceAndAreRowInvariant) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+  };
+  const std::array cases{Case{128, 512, 1},  Case{128, 512, 4}, Case{264, 129, 4},
+                         Case{4096, 128, 1}, Case{4096, 32, 1}, Case{4096, 288, 1},
+                         Case{4096, 288, 4}, Case{4096, 288, 8}};
+  for (const ggml_type w_type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+    for (const ggml_type x_type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+      for (const Case& tc : cases) {
+        if ((w_type == GGML_TYPE_F16 || w_type == GGML_TYPE_BF16) && tc.n > 512) continue;
+        SCOPED_TRACE(std::format("W={} X={} K={} N={} M={}", static_cast<int>(w_type),
+                                 static_cast<int>(x_type), tc.k, tc.n, tc.rows));
+        const auto w_f32 = Normal(static_cast<std::uint64_t>(7100 + tc.rows + tc.n),
+                                  static_cast<std::size_t>(tc.k * tc.n), 0.25f);
+        const auto x_f32 = Normal(static_cast<std::uint64_t>(7200 + tc.rows + tc.n),
+                                  static_cast<std::size_t>(tc.k * tc.rows), 0.5f);
+
+        ggml_tensor* tw = nullptr;
+        std::vector<double> w_ref(w_f32.size());
+        if (w_type == GGML_TYPE_F32) {
+          tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.n), w_f32);
+          for (std::size_t i = 0; i < w_f32.size(); ++i) w_ref[i] = w_f32[i];
+        } else if (w_type == GGML_TYPE_F16) {
+          const auto w_h = Halves(w_f32);
+          tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.k, tc.n), w_h);
+          for (std::size_t i = 0; i < w_h.size(); ++i) w_ref[i] = ggml_fp16_to_fp32(w_h[i]);
+        } else {
+          std::vector<ggml_bf16_t> w_b(w_f32.size());
+          for (std::size_t i = 0; i < w_f32.size(); ++i) {
+            w_b[i] = ggml_fp32_to_bf16(w_f32[i]);
+            w_ref[i] = ggml_bf16_to_fp32(w_b[i]);
+          }
+          tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.n), w_b);
+        }
+
+        ggml_tensor* tx = nullptr;
+        std::vector<double> x_ref(x_f32.size());
+        std::vector<ggml_fp16_t> x_h;
+        std::vector<ggml_bf16_t> x_b;
+        if (x_type == GGML_TYPE_F16) {
+          x_h = Halves(x_f32);
+          tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.k, tc.rows), x_h);
+          for (std::size_t i = 0; i < x_h.size(); ++i) x_ref[i] = ggml_fp16_to_fp32(x_h[i]);
+        } else {
+          x_b.resize(x_f32.size());
+          for (std::size_t i = 0; i < x_f32.size(); ++i) {
+            x_b[i] = ggml_fp32_to_bf16(x_f32[i]);
+            x_ref[i] = ggml_bf16_to_fp32(x_b[i]);
+          }
+          tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.rows), x_b);
+        }
+
+        ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+        ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+        Launched(kg::MulMatBf16Vec(launch(), dst), "mixed input bf16_vec");
+        const auto got = Download(dst);
+
+        std::vector<double> want(static_cast<std::size_t>(tc.n * tc.rows), 0.0);
+        for (std::int64_t r = 0; r < tc.rows; ++r) {
+          for (std::int64_t col = 0; col < tc.n; ++col) {
+            double acc = 0.0;
+            for (std::int64_t i = 0; i < tc.k; ++i) {
+              acc += w_ref[static_cast<std::size_t>((col * tc.k) + i)] *
+                     x_ref[static_cast<std::size_t>((r * tc.k) + i)];
+            }
+            want[static_cast<std::size_t>((r * tc.n) + col)] = acc;
+          }
+        }
+        ExpectNmse(got, want, 1e-10, "mixed input bf16_vec vs fp64");
+
+        // Verify bit-exact row invariance between M=1 and M=rows (D-092).
+        if (tc.rows > 1) {
+          for (std::int64_t r = 0; r < tc.rows; ++r) {
+            ggml_tensor* tx1 = nullptr;
+            if (x_type == GGML_TYPE_F16) {
+              std::vector<ggml_fp16_t> s(x_h.begin() + r * tc.k, x_h.begin() + (r + 1) * tc.k);
+              tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.k, 1), s);
+            } else {
+              std::vector<ggml_bf16_t> s(x_b.begin() + r * tc.k, x_b.begin() + (r + 1) * tc.k);
+              tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, 1), s);
+            }
+            ggml_tensor* dst1 = Place(ggml_mul_mat(c(), tw, tx1));
+            ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst1).has_value());
+            Launched(kg::MulMatBf16Vec(launch(), dst1), "mixed input single");
+            const auto got1 = Download(dst1);
+            ASSERT_EQ(got1.size(), static_cast<std::size_t>(tc.n));
+            for (std::int64_t col = 0; col < tc.n; ++col) {
+              EXPECT_EQ(got[static_cast<std::size_t>((r * tc.n) + col)],
+                        got1[static_cast<std::size_t>(col)])
+                  << "bit mismatch at row=" << r << " col=" << col;
+            }
+          }
+        }
+
+        // Also exercise fused bias (MulMatAddBf16Vec) with broadcast bias on F16/BF16 inputs.
+        if (tc.n == 288 && (tc.rows == 1 || tc.rows == 4)) {
+          const auto bias_f32 = Normal(static_cast<std::uint64_t>(7300 + tc.rows),
+                                       static_cast<std::size_t>(tc.n), 0.1f);
+          ggml_tensor* tbias = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.n, 1), bias_f32);
+          ggml_tensor* mm = Place(ggml_mul_mat(c(), tw, tx));
+          ggml_tensor* add = Place(ggml_add(c(), mm, tbias));
+          ASSERT_TRUE(kg::CheckMulMatAddBf16Vec(mm, add).has_value());
+          Launched(kg::MulMatAddBf16Vec(launch(), mm, add), "mixed input mul_mat_add");
+          const auto got_add = Download(add);
+          std::vector<double> want_add(want.size());
+          for (std::int64_t r = 0; r < tc.rows; ++r) {
+            for (std::int64_t col = 0; col < tc.n; ++col) {
+              want_add[static_cast<std::size_t>((r * tc.n) + col)] =
+                  want[static_cast<std::size_t>((r * tc.n) + col)] +
+                  static_cast<double>(bias_f32[static_cast<std::size_t>(col)]);
+            }
+          }
+          ExpectNmse(got_add, want_add, 1e-10, "mixed input mul_mat_add vs fp64");
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, DFlash2Bf16SwiGluIntermediatesRows32AccuracyMatchesFp64) {
+  constexpr std::int64_t kRows = 32;
+  constexpr std::int64_t kWidth = 4096;
+  constexpr std::int64_t kHidden = 12288;
+  const int cc = ComputeCapability();
+  const Bytes cb_bytes = kg::CublasHandle::UpstreamWorkspace(cc);
+  const std::uint64_t cb_ws = Allocate(cb_bytes.value());
+  auto handle =
+      kg::CublasHandle::Create(0, *execution_, stream_, {.base = cb_ws, .size = cb_bytes});
+  ASSERT_TRUE(handle.has_value()) << handle.error().detail;
+  const std::uint64_t scratch_ws = Allocate(kWorkspace);
+  auto cb_launch = LaunchContext::Create(
+      0, *execution_, stream_, {.base = scratch_ws, .size = Bytes(kWorkspace)}, handle->get());
+  ASSERT_TRUE(cb_launch.has_value()) << cb_launch.error().detail;
+
+  const auto x_f32 = Normal(8101, static_cast<std::size_t>(kWidth * kRows),
+                            1.0f / std::sqrt(static_cast<float>(kWidth)));
+  const auto wg_f32 = Normal(8102, static_cast<std::size_t>(kWidth * kHidden),
+                             1.0f / std::sqrt(static_cast<float>(kWidth)));
+  const auto wu_f32 = Normal(8103, static_cast<std::size_t>(kWidth * kHidden),
+                             1.0f / std::sqrt(static_cast<float>(kWidth)));
+  const auto wd_f32 = Normal(8104, static_cast<std::size_t>(kHidden * kWidth),
+                             1.0f / std::sqrt(static_cast<float>(kHidden)));
+
+  auto to_bf16 = [](const std::vector<float>& src) {
+    std::vector<ggml_bf16_t> out(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) out[i] = ggml_fp32_to_bf16(src[i]);
+    return out;
+  };
+  const auto wg_b = to_bf16(wg_f32);
+  const auto wu_b = to_bf16(wu_f32);
+  const auto wd_b = to_bf16(wd_f32);
+
+  ggml_tensor* tx_f32 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kRows), x_f32);
+  ggml_tensor* twg = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWidth, kHidden), wg_b);
+  ggml_tensor* twu = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kWidth, kHidden), wu_b);
+  ggml_tensor* twd = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kHidden, kWidth), wd_b);
+
+  auto& cbl = **cb_launch;
+  ggml_tensor* tx_bf16 = Place(kg::ToBf16(c(), tx_f32));
+  Launched(kg::RunBf16(cbl, tx_bf16), "to_bf16");
+
+  ggml_tensor* tgate = Place(kg::GemmBf16(c(), twg, tx_bf16, GGML_TYPE_BF16));
+  ggml_tensor* tup = Place(kg::GemmBf16(c(), twu, tx_bf16, GGML_TYPE_BF16));
+  Launched(kg::RunGemmBf16(cbl, tgate), "gate bf16");
+  Launched(kg::RunGemmBf16(cbl, tup), "up bf16");
+
+  ggml_tensor* tglu = Place(kg::SwiGluBf16(c(), tgate, tup));
+  Launched(kg::RunSwiGluBf16(cbl, tglu), "swiglu bf16");
+
+  ggml_tensor* tdown = Place(kg::GemmBf16(c(), twd, tglu, GGML_TYPE_F32));
+  Launched(kg::RunGemmBf16(cbl, tdown), "down bf16");
+
+  const auto got_bf16_path = Download(tdown);
+
+  // Release borrowing launch and cuBLAS handle before fixture TearDown.
+  Finish();
+  cb_launch->reset();
+  handle->reset();
+
+  // Independent FP64 host reference over the quantized BF16 weights and BF16-rounded input.
+  // Decode BF16 operands once so each dot product is pure FP64 without per-step helper calls.
+  auto decode_bf16 = [](const std::vector<ggml_bf16_t>& src) {
+    std::vector<float> out(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) out[i] = ggml_bf16_to_fp32(src[i]);
+    return out;
+  };
+  const auto wg_q = decode_bf16(wg_b);
+  const auto wu_q = decode_bf16(wu_b);
+  const auto wd_q = decode_bf16(wd_b);
+  std::vector<double> want(static_cast<std::size_t>(kWidth * kRows), 0.0);
+  std::vector<double> ref_glu(static_cast<std::size_t>(kHidden));
+  for (std::int64_t r = 0; r < kRows; ++r) {
+    const float* x_row = x_f32.data() + static_cast<std::size_t>(r * kWidth);
+    for (std::int64_t h = 0; h < kHidden; ++h) {
+      const float* gw = wg_q.data() + static_cast<std::size_t>(h * kWidth);
+      const float* uw = wu_q.data() + static_cast<std::size_t>(h * kWidth);
+      double g_acc = 0.0;
+      double u_acc = 0.0;
+      for (std::int64_t w = 0; w < kWidth; ++w) {
+        const auto xv = static_cast<double>(x_row[w]);
+        g_acc += xv * static_cast<double>(gw[w]);
+        u_acc += xv * static_cast<double>(uw[w]);
+      }
+      const double silu_g = g_acc / (1.0 + std::exp(-g_acc));
+      ref_glu[static_cast<std::size_t>(h)] = silu_g * u_acc;
+    }
+    for (std::int64_t w = 0; w < kWidth; ++w) {
+      const float* dw = wd_q.data() + static_cast<std::size_t>(w * kHidden);
+      double d_acc = 0.0;
+      for (std::int64_t h = 0; h < kHidden; ++h) {
+        d_acc += ref_glu[static_cast<std::size_t>(h)] * static_cast<double>(dw[h]);
+      }
+      want[static_cast<std::size_t>((r * kWidth) + w)] = d_acc;
+    }
+  }
+
+  double dot = 0.0;
+  double got_norm2 = 0.0;
+  double want_norm2 = 0.0;
+  double max_abs = 0.0;
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    const auto g = static_cast<double>(got_bf16_path[i]);
+    const double w = want[i];
+    dot += g * w;
+    got_norm2 += g * g;
+    want_norm2 += w * w;
+    max_abs = std::max(max_abs, std::abs(g - w));
+  }
+  const double cos_sim = dot / (std::sqrt(got_norm2) * std::sqrt(want_norm2));
+  const double nmse = Nmse(got_bf16_path, want);
+  std::cout << std::format(
+      "DFlash2 BF16 SwiGLU intermediates (rows=32, K=4096, H=12288): "
+      "NMSE={:.3e} cos={:.8f} max_abs={:.4e}\n",
+      nmse, cos_sim, max_abs);
+  EXPECT_LE(nmse, 1e-4);
+  EXPECT_GE(cos_sim, 0.9999);
 }
 
 }  // namespace

@@ -6636,4 +6636,476 @@ TEST(GgmlLowerTest, MulMatAddBf16VecAndSinkhornF16IoSelectAndLowerCleanly) {
   }
 }
 
+TEST(GgmlLowerTest, MulMatBf16VecF16InputAndWithinRootSubOutputLowering) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+
+  // 1. F16/BF16/F32 weights with F16 and BF16 inputs across KDA g_b [128, 8192],
+  // MLA indexer [4096, 128] / [4096, 32], and MoE router [4096, 288] select and
+  // lower cleanly to llmp.mul_mat.bf16_vec.
+  struct ShapeCase {
+    std::uint64_t k;
+    std::uint64_t n;
+    std::uint64_t rows;
+  };
+  for (const auto& sc :
+       {ShapeCase{128, 8192, 1}, ShapeCase{128, 8192, 4}, ShapeCase{4096, 128, 1},
+        ShapeCase{4096, 32, 1}, ShapeCase{4096, 288, 1}, ShapeCase{4096, 288, 4}}) {
+    for (const Encoding w_enc : {Encoding::kF16, Encoding::kBF16}) {
+      for (const Encoding x_enc : {Encoding::kF16, Encoding::kBF16}) {
+        SCOPED_TRACE(std::format("k={} n={} rows={} w={} x={}", sc.k, sc.n, sc.rows,
+                                 static_cast<int>(w_enc), static_cast<int>(x_enc)));
+        ir::Builder b;
+        const ir::WeightRef w_ref{.component = 1, .role = 1};
+        const auto w = b.Weight(ir::Dense(w_enc, ir::ShapeOf({sc.k, sc.n})), w_ref);
+        const auto x = b.Input(ir::Dense(x_enc, ir::ShapeOf({sc.k, sc.rows})));
+        b.Output(b.MatMul(w, x));
+        auto built = std::move(b).Finish();
+        ASSERT_TRUE(built);
+        const co::StepGraph step{
+            .graph = std::move(*built),
+            .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures}},
+            .weights = {{.tensor = w,
+                         .ref = w_ref,
+                         .parts = {{"w", llmp::format::PartRole::kData}}}},
+            .state = {},
+        };
+        const pl::StepShape shape{
+            .phase = pl::Phase::kDecode,
+            .segments = {{.rows = static_cast<std::uint32_t>(sc.rows),
+                          .outputs = static_cast<std::uint32_t>(sc.rows)}},
+        };
+        const pl::PlanOptions opts{
+            .staged = std::vector<ir::TensorId>{x},
+            .written = &kg::WrittenBytes,
+            .within = &kg::WithinRoot,
+            .shape = &shape,
+            .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; },
+        };
+        const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {}, opts);
+        ASSERT_TRUE(plan) << plan.error().detail;
+        const std::string_view expected_impl =
+            (w_enc == Encoding::kBF16 && x_enc == Encoding::kBF16) ? kg::kGemmBf16Name
+                                                                   : kg::kMulMatBf16Vec;
+        std::string selected_names;
+        for (const auto& s : plan->steps) {
+          if (!selected_names.empty()) selected_names += ",";
+          selected_names += registry.at(s.implementation).name;
+        }
+        EXPECT_TRUE(std::ranges::any_of(
+            plan->steps,
+            [&](const auto& s) { return registry.at(s.implementation).name == expected_impl; }))
+            << "missing " << expected_impl << " for k=" << sc.k << " n=" << sc.n
+            << " rows=" << sc.rows << " w=" << static_cast<int>(w_enc)
+            << " x=" << static_cast<int>(x_enc) << " picked=" << selected_names;
+        kn::Addresses addr{};
+        addr.activations = 0x10000000ULL;
+        addr.activation_bytes = 1ULL << 26U;
+        addr.activation_alignment = 256;
+        addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+          return 0x60000000ULL;
+        };
+        auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+        ASSERT_TRUE(lowered) << lowered.error().detail;
+        EXPECT_TRUE(std::ranges::any_of(
+            lowered->plan.steps, [&](const auto& s) { return s.implementation == expected_impl; }));
+      }
+    }
+  }
+
+  // 2. Multi-output fused op (kSinkhornHcPostPre) whose sub-output has WithinRoot != root
+  // (root_alignment == 0) still selects kMulMatBf16Vec for both router_f32 [4096, 288]
+  // and Convert(F32->F16) [4096, 128], while an unaligned weight (root_alignment == 0) rejects it.
+  {
+    constexpr std::uint64_t kW = 4096;
+    constexpr std::uint64_t kHc = 4;
+    constexpr std::uint64_t kM = (2 + kHc) * kHc;
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 1})));
+    const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 1})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 1})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 1})));
+    const ir::WeightRef fn_ref{.component = 1, .role = 1};
+    const ir::WeightRef scale_ref{.component = 1, .role = 2};
+    const ir::WeightRef base_ref{.component = 1, .role = 3};
+    const ir::WeightRef norm_ref{.component = 1, .role = 4};
+    const ir::WeightRef router_ref{.component = 2, .role = 1};
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), fn_ref);
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), scale_ref);
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), base_ref);
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), norm_ref);
+    const auto router_w = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 288})), router_ref);
+    const auto post = b.HcPost(y, residual, post_in, comb_in, {.streams = 4});
+    const ir::SinkhornPreParams params{
+        .streams = 4, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 20};
+    const auto outs =
+        ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                      std::array{post, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    b.Output(out_span[0]);
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    b.Output(b.MatMul(router_w, out_span[0]));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = y, .kind = co::InputKind::kFeatures},
+                   {.tensor = residual, .kind = co::InputKind::kFeatures},
+                   {.tensor = post_in, .kind = co::InputKind::kFeatures},
+                   {.tensor = comb_in, .kind = co::InputKind::kFeatures}},
+        .weights =
+            {{.tensor = fn, .ref = fn_ref, .parts = {{"fn", llmp::format::PartRole::kData}}},
+             {.tensor = scale,
+              .ref = scale_ref,
+              .parts = {{"scale", llmp::format::PartRole::kData}}},
+             {.tensor = base, .ref = base_ref, .parts = {{"base", llmp::format::PartRole::kData}}},
+             {.tensor = norm, .ref = norm_ref, .parts = {{"norm", llmp::format::PartRole::kData}}},
+             {.tensor = router_w,
+              .ref = router_ref,
+              .parts = {{"router", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{.phase = pl::Phase::kDecode,
+                              .segments = {{.rows = 1U, .outputs = 1U}}};
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{y, residual, post_in, comb_in},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& s) {
+      return registry.at(s.implementation).name == kg::kMulMatBf16Vec;
+    }));
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(
+        lowered->plan.steps, [](const auto& s) { return s.implementation == kg::kMulMatBf16Vec; }));
+  }
+
+  // Unaligned weight (root_alignment == 0 on Op::kWeight) must still reject kMulMatBf16Vec.
+  {
+    ir::Builder b;
+    const auto w = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({256, 128})),
+                            ir::WeightRef{.component = 3, .role = 1});
+    const auto x = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({256, 1})));
+    b.Output(b.MatMul(w, x));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const pl::PlanOptions unaligned_opts{
+        .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 0; }};
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, unaligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& s) {
+      return registry.at(s.implementation).name == kg::kMulMatBf16Vec;
+    }));
+  }
+}
+
+TEST(GgmlLowerTest, SinkhornDualNormedCorridorLowersAndFeedsRouterAndF16Consumers) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kW = 4096;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+  ir::Builder b;
+  const auto y_f16 = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 1})));
+  const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 1})));
+  const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 1})));
+  const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 1})));
+  const auto fn = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW * kHc, kM})),
+                           ir::WeightRef{.component = 1, .role = 0});
+  const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})),
+                              ir::WeightRef{.component = 1, .role = 1});
+  const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})),
+                             ir::WeightRef{.component = 1, .role = 2});
+  const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})),
+                             ir::WeightRef{.component = 1, .role = 3});
+  const auto w_router = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 288})),
+                                 ir::WeightRef{.component = 1, .role = 4});
+  const auto w_f16 = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 128})),
+                              ir::WeightRef{.component = 1, .role = 5});
+
+  const auto y_f32 = b.Convert(b.Reshape(y_f16, ir::ShapeOf({kW, 1})), Encoding::kF32);
+  const auto h_out = b.HcPost(y_f32, residual, post_in, comb_in, {.streams = 4});
+  const auto pre_outs =
+      ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                    std::array{h_out, fn, scale, base, norm}, {});
+  ASSERT_EQ(pre_outs.n, 3U);
+  const auto normed = pre_outs[0];
+  const auto router_out = b.MatMul(w_router, normed);
+  const auto f16_prod_out = b.MatMul(w_f16, b.Convert(normed, Encoding::kF16));
+  b.Output(h_out);
+  b.Output(router_out);
+  b.Output(f16_prod_out);
+  b.Output(pre_outs[1]);
+  b.Output(pre_outs[2]);
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built);
+
+  const co::StepGraph step{
+      .graph = std::move(*built),
+      .inputs =
+          {
+              {.tensor = y_f16, .kind = co::InputKind::kFeatures},
+              {.tensor = residual, .kind = co::InputKind::kFeatures},
+              {.tensor = post_in, .kind = co::InputKind::kFeatures},
+              {.tensor = comb_in, .kind = co::InputKind::kFeatures},
+          },
+      .weights =
+          {
+              {.tensor = fn,
+               .ref = {.component = 1, .role = 0},
+               .parts = {{"fn", PartRole::kData}}},
+              {.tensor = scale,
+               .ref = {.component = 1, .role = 1},
+               .parts = {{"sc", PartRole::kData}}},
+              {.tensor = base,
+               .ref = {.component = 1, .role = 2},
+               .parts = {{"ba", PartRole::kData}}},
+              {.tensor = norm,
+               .ref = {.component = 1, .role = 3},
+               .parts = {{"nm", PartRole::kData}}},
+              {.tensor = w_router,
+               .ref = {.component = 1, .role = 4},
+               .parts = {{"r", PartRole::kData}}},
+              {.tensor = w_f16,
+               .ref = {.component = 1, .role = 5},
+               .parts = {{"p", PartRole::kData}}},
+          },
+      .state = {},
+  };
+  const pl::StepShape shape{
+      .phase = pl::Phase::kDecode,
+      .segments = {{.rows = 1, .outputs = 1}},
+  };
+  const pl::PlanOptions opts{
+      .staged = std::vector<ir::TensorId>{y_f16, residual, post_in, comb_in},
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .shape = &shape,
+      .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+        return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+      },
+      .activation_alignment = 256,
+  };
+  pl::Policy policy;
+  policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+  pl::Canonicalize(policy);
+  const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  kn::Addresses addr{};
+  addr.activations = 0x10000000ULL;
+  addr.activation_bytes = 1ULL << 28U;
+  addr.activation_alignment = 256;
+  addr.weight = [](const ir::WeightRef& ref, PartRole) -> std::uint64_t {
+    return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL);
+  };
+  auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  int corridors = 0;
+  int bf16_vecs = 0;
+  int bf16_vec_f32_in = 0;
+  int bf16_vec_f16_in = 0;
+  int converts = 0;
+  for (const auto& s : lowered->plan.steps) {
+    if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+      ++corridors;
+      ASSERT_EQ(s.nodes.size(), 1U);
+      const auto cp = kg::SinkhornCorridorParamsOf(s.nodes[0]);
+      EXPECT_EQ(cp.f16_normed, 2U);
+    } else if (s.implementation == kg::kMulMatBf16Vec) {
+      ++bf16_vecs;
+      ASSERT_EQ(s.nodes.size(), 1U);
+      const ggml_tensor* x_in = s.nodes[0]->src[1];
+      EXPECT_EQ(reinterpret_cast<std::uintptr_t>(x_in->data) % 256U, 0U);
+      if (x_in->type == GGML_TYPE_F32) ++bf16_vec_f32_in;
+      if (x_in->type == GGML_TYPE_F16) ++bf16_vec_f16_in;
+    } else if (s.implementation == "ggml.convert") {
+      ++converts;
+    }
+  }
+  EXPECT_EQ(corridors, 1);
+  EXPECT_EQ(bf16_vecs, 2);
+  EXPECT_EQ(bf16_vec_f32_in, 1);
+  EXPECT_EQ(bf16_vec_f16_in, 1);
+  EXPECT_EQ(converts, 0);
+}
+
+TEST(GgmlLowerTest, Task4FusesKdaDecayGateNormGateF16OutAndSinkhornYAdd) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kW = 4096;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+  ir::Builder b;
+  const auto y_shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 1})));
+  const auto y_routed = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 1})));
+  const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 1})));
+  const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 1})));
+  const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 1})));
+  const auto fn = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW * kHc, kM})),
+                           ir::WeightRef{.component = 1, .role = 0});
+  const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})),
+                              ir::WeightRef{.component = 1, .role = 1});
+  const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})),
+                             ir::WeightRef{.component = 1, .role = 2});
+  const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})),
+                             ir::WeightRef{.component = 1, .role = 3});
+  const auto h_out =
+      b.HcPost(b.Add(y_shared, y_routed), residual, post_in, comb_in, {.streams = 4});
+  const auto pre_outs =
+      ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                    std::array{h_out, fn, scale, base, norm}, {});
+  ASSERT_EQ(pre_outs.n, 3U);
+
+  // KDA decay gate chain on 32 heads x 128 head_dim (4096 total)
+  const auto alpha = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 32, 1})));
+  const auto dt_b = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 32, 1})),
+                             ir::WeightRef{.component = 1, .role = 4});
+  const auto a_h = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 32, 1})),
+                            ir::WeightRef{.component = 1, .role = 5});
+  const auto gate = b.Scale(
+      b.Unary(b.Mul(b.Add(alpha, dt_b), b.Scale(a_h, -1.0F)), ir::UnaryFn::kSigmoid), -5.0F);
+
+  // KDA NormGate -> Reshape -> Convert(F16)
+  const auto ng_o = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 32, 1})));
+  const auto ng_w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({128})),
+                             ir::WeightRef{.component = 1, .role = 6});
+  const auto ng_z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 32, 1})));
+  const auto ng = b.Fused(ir::FusedKind::kNormGate, std::array{ng_o, ng_w, ng_z},
+                          ir::NormGateParams{.eps = 1e-5F, .gate = ir::NormGateFn::kSigmoid});
+  const auto ng_f16 = b.Convert(b.Reshape(ng[0], ir::ShapeOf({4096, 1})), Encoding::kF16);
+
+  b.Output(h_out);
+  b.Output(pre_outs[0]);
+  b.Output(pre_outs[1]);
+  b.Output(pre_outs[2]);
+  b.Output(gate);
+  b.Output(ng_f16);
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built);
+
+  const co::StepGraph step{
+      .graph = std::move(*built),
+      .inputs =
+          {
+              {.tensor = y_shared, .kind = co::InputKind::kFeatures},
+              {.tensor = y_routed, .kind = co::InputKind::kFeatures},
+              {.tensor = residual, .kind = co::InputKind::kFeatures},
+              {.tensor = post_in, .kind = co::InputKind::kFeatures},
+              {.tensor = comb_in, .kind = co::InputKind::kFeatures},
+              {.tensor = alpha, .kind = co::InputKind::kFeatures},
+              {.tensor = ng_o, .kind = co::InputKind::kFeatures},
+              {.tensor = ng_z, .kind = co::InputKind::kFeatures},
+          },
+      .weights =
+          {
+              {.tensor = fn,
+               .ref = {.component = 1, .role = 0},
+               .parts = {{"fn", PartRole::kData}}},
+              {.tensor = scale,
+               .ref = {.component = 1, .role = 1},
+               .parts = {{"sc", PartRole::kData}}},
+              {.tensor = base,
+               .ref = {.component = 1, .role = 2},
+               .parts = {{"ba", PartRole::kData}}},
+              {.tensor = norm,
+               .ref = {.component = 1, .role = 3},
+               .parts = {{"nm", PartRole::kData}}},
+              {.tensor = dt_b,
+               .ref = {.component = 1, .role = 4},
+               .parts = {{"dt", PartRole::kData}}},
+              {.tensor = a_h,
+               .ref = {.component = 1, .role = 5},
+               .parts = {{"ah", PartRole::kData}}},
+              {.tensor = ng_w,
+               .ref = {.component = 1, .role = 6},
+               .parts = {{"nw", PartRole::kData}}},
+          },
+      .state = {},
+  };
+  const pl::StepShape shape{
+      .phase = pl::Phase::kDecode,
+      .segments = {{.rows = 1, .outputs = 1}},
+  };
+  const pl::PlanOptions opts{
+      .staged = std::vector<ir::TensorId>{y_shared, y_routed, residual, post_in, comb_in, alpha,
+                                          ng_o, ng_z},
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .shape = &shape,
+      .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+        return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+      },
+      .activation_alignment = 256,
+  };
+  pl::Policy policy;
+  policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor", "norm_gate_f16_out",
+                    "kda_decay_gate"};
+  pl::Canonicalize(policy);
+  const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  kn::Addresses addr{};
+  addr.activations = 0x10000000ULL;
+  addr.activation_bytes = 1ULL << 28U;
+  addr.activation_alignment = 256;
+  addr.weight = [](const ir::WeightRef& ref, PartRole) -> std::uint64_t {
+    return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL);
+  };
+  auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  int corridors_with_y_add = 0;
+  int decay_gates = 0;
+  int norm_gates_f16 = 0;
+  int converts = 0;
+  int adds = 0;
+  for (const auto& s : lowered->plan.steps) {
+    if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+      if (s.nodes[0]->src[8] != nullptr) ++corridors_with_y_add;
+    } else if (s.implementation == kg::kKdaDecayGateName) {
+      ++decay_gates;
+    } else if (s.implementation == kg::kGdnNormGateName) {
+      if (s.nodes[0]->type == GGML_TYPE_F16) ++norm_gates_f16;
+    } else if (s.implementation == "ggml.convert") {
+      ++converts;
+    } else if (s.implementation == "llmp.add_vec4" || s.implementation == "ggml.add") {
+      ++adds;
+    }
+  }
+  EXPECT_EQ(corridors_with_y_add, 1);
+  EXPECT_EQ(decay_gates, 1);
+  EXPECT_EQ(norm_gates_f16, 1);
+  EXPECT_EQ(converts, 0);
+  EXPECT_EQ(adds, 0);
+}
+
 }  // namespace

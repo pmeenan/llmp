@@ -345,6 +345,10 @@ LLMP_FUSED(kMxfp8SiblingProducts, "mxfp8_sibling_products", sizeof(ProductParams
 // (x, w, z): NormGateParams: rms_norm(x) · w · sigmoid(z) or SiLU(z)
 LLMP_FUSED(kNormGate, "norm_gate", sizeof(NormGateParams), 3, 3, InferFused, ValidateNone, kFixed,
            kWhole, true, DecomposeNormGate, kDecomposition, 0, -1, -1)
+// (x [D, H, T], dt_b [D|1, H, T|1], a_in [1|D, H, T|1]): KdaDecayGateParams:
+// out_scale * sigmoid((x + dt_b) * (a_scale * a_in)), dense F32 [D, H, T].
+LLMP_FUSED(kKdaDecayGate, "kda_decay_gate", sizeof(KdaDecayGateParams), 3, 3, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposeKdaDecayGate, kDecomposition, 0, -1, -1)
 
 // (x [2W, 2H, Co], shortcut [W, H, Ci]): DupUpParams: x plus Qwen-Image's
 // DupUp3D of the shortcut at its last kept frame (kernels/ggml/ops_ext.h
@@ -534,11 +538,13 @@ LLMP_FUSED(kSinkhornHcPre, "sinkhorn_hc_pre", sizeof(SinkhornPreParams), 5, 5, I
 LLMP_FUSED(kSinkhornHcInit, "sinkhorn_hc_init", sizeof(SinkhornPreParams), 5, 5, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPre, kDecomposition, 0, -1, -1)
 // (y [W, T], x [W, hc, T], post_in [hc, T], comb_in [hc, hc, T],
-//  fn [W * hc, (2 + hc) * hc], scale [3], base [(2 + hc) * hc], norm [W]):
-// SinkhornPreParams: fused HcPost + full-carry Sinkhorn block mix. Outputs
-// are updated streams [W, hc, T], folded stream's weighted RMSNorm [W, T],
-// post [hc, T], and combination [hc, hc, T], all packed F32.
-LLMP_FUSED(kSinkhornHcPostPre, "sinkhorn_hc_post_pre", sizeof(SinkhornPreParams), 8, 8, InferFused,
+//  fn [W * hc, (2 + hc) * hc], scale [3], base [(2 + hc) * hc], norm [W],
+//  y_add? [W, T]):
+// SinkhornPreParams: fused HcPost (on y [+ y_add]) + full-carry Sinkhorn block
+// mix. Outputs are updated streams [W, hc, T], folded stream's weighted RMSNorm
+// [W, T], post [hc, T], and combination [hc, hc, T], all packed F32 (plus
+// optional F16 normed).
+LLMP_FUSED(kSinkhornHcPostPre, "sinkhorn_hc_post_pre", sizeof(SinkhornPreParams), 8, 9, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPostPre, kDecomposition, 0, -1,
            -1)
 // (q [D, T, H], raw [D, 1, A], compressed [D, 1, B], mask?, sinks?):

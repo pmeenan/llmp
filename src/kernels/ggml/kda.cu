@@ -39,6 +39,7 @@
 //    runtime-keep speculative commit state update (1..4 owners).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -691,6 +692,8 @@ __device__ __forceinline__ void KdaStep5Output(const KdaStepArgs& a, const KdaTi
     auto store_dst = [&](std::int64_t idx, float val) {
       if constexpr (std::is_same_v<DstT, __nv_bfloat16>) {
         dst_ptr[idx] = __float2bfloat16_rn(val);
+      } else if constexpr (std::is_same_v<DstT, __half>) {
+        dst_ptr[idx] = __float2half_rn(val);
       } else {
         dst_ptr[idx] = val;
       }
@@ -1420,13 +1423,17 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
         .detail = "llmp.kda.chunk_norm_gate requires kBf16Mma",
     });
   }
-  const bool dst_bf16 = norm_gate->type == GGML_TYPE_BF16;
+  const ggml_type dst_type = norm_gate->type;
   const bool z_bf16 = norm_gate->src[2]->type == GGML_TYPE_BF16;
   const bool raised =
-      dst_bf16 ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16>(device)
-                         : RaisedSmemChunk<128, true, __nv_bfloat16, float>(device))
-               : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16>(device)
-                         : RaisedSmemChunk<128, true, float, float>(device));
+      dst_type == GGML_TYPE_F16
+          ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16>(device)
+                    : RaisedSmemChunk<128, true, __half, float>(device))
+          : (dst_type == GGML_TYPE_BF16
+                 ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16>(device)
+                           : RaisedSmemChunk<128, true, __nv_bfloat16, float>(device))
+                 : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16>(device)
+                           : RaisedSmemChunk<128, true, float, float>(device)));
   if (!raised) {
     return std::unexpected(KernelFailure{
         .error = KernelError::kRejected,
@@ -1443,11 +1450,17 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
   args.norm_eps = LlmpOpEps(norm_gate);
   args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
   return launch.Run(
-      base::Bytes(0), [args, heads, seqs, dst_bf16, z_bf16](ggml_backend_cuda_context& context) {
+      base::Bytes(0), [args, heads, seqs, dst_type, z_bf16](ggml_backend_cuda_context& context) {
         const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
         const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
                                                 context.stream());
-        if (dst_bf16) {
+        if (dst_type == GGML_TYPE_F16) {
+          if (z_bf16) {
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16>, lp, args);
+          } else {
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, float>, lp, args);
+          }
+        } else if (dst_type == GGML_TYPE_BF16) {
           if (z_bf16) {
             ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16>, lp,
                                     args);

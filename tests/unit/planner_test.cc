@@ -2138,6 +2138,324 @@ TEST(PlannerPatternTest, SinkhornHcCorridorFusesF16IoAndAbsorbsConverts) {
   }
 }
 
+TEST(PlannerPatternTest, SinkhornHcCorridorDualNormedAndReshapedYUnwrap) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  for (const Op op :
+       {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd, Op::kScale,
+        Op::kUnary, Op::kReshape, Op::kView, Op::kRepeat, Op::kConcat, Op::kConvert, Op::kMatMul}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 5};
+
+  auto W = [](std::uint16_t role) { return ir::WeightRef{.component = 1, .role = role}; };
+
+  // Mixed readers on normed_out: an internal F32 MatMul + Convert(F32->F16), plus wrapped y_raw
+  // Reshape -> Convert(F16->F32) -> Reshape into HcPost.
+  ir::Builder b;
+  const auto y_raw = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
+  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+  const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+  const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+  const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+  const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+  const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+  const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+  const auto w_router = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 16})), W(4));
+  const auto y_mid_f16 = b.Reshape(y_raw, ir::ShapeOf({kW, 4}));
+  const auto y_conv = b.Convert(y_mid_f16, Encoding::kF32);
+  const auto y_f32 = b.Reshape(y_conv, ir::ShapeOf({kW, 4}));
+  const auto h_out = b.HcPost(y_f32, x, post_in, comb_in, {.streams = 4});
+  const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                  std::array{h_out, fn, scale, base, norm}, {});
+  const auto out_span = outs.span();
+  b.Output(h_out);
+  b.Output(b.MatMul(w_router, out_span[0]));
+  b.Output(b.Convert(out_span[0], Encoding::kF16));
+  b.Output(out_span[1]);
+  b.Output(out_span[2]);
+  auto g = Finish(b);
+  Policy policy;
+  policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+  Canonicalize(policy);
+  const SelectionView view(registry, kDevice, policy, false, false);
+  const auto rewritten = ApplyPatterns(g, view);
+  ASSERT_TRUE(rewritten) << rewritten.error().detail;
+  bool saw_post_pre = false;
+  for (const auto& node : rewritten->graph.nodes()) {
+    EXPECT_NE(node.key, ir::Primitive(Op::kConvert));
+    if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+      saw_post_pre = true;
+      EXPECT_EQ(node.nout, 5U);
+      const auto sp = node.Params<ir::SinkhornPreParams>();
+      EXPECT_TRUE(sp.dual_normed);
+      EXPECT_EQ(rewritten->graph.tensor(node.src[0]).format.encoding, Encoding::kF16);
+      EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kF32);
+      EXPECT_EQ(rewritten->graph.tensor(node.out[1]).format.encoding, Encoding::kF32);
+      EXPECT_EQ(rewritten->graph.tensor(node.out[4]).format.encoding, Encoding::kF16);
+    }
+  }
+  EXPECT_TRUE(saw_post_pre);
+}
+
+TEST(PlannerPatternTest, SinkhornHcCorridorDoesNotUnwrapNonZeroOffsetViews) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  for (const Op op :
+       {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd, Op::kScale,
+        Op::kUnary, Op::kReshape, Op::kView, Op::kRepeat, Op::kConcat, Op::kConvert, Op::kMatMul}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 5};
+
+  auto W = [](std::uint16_t role) { return ir::WeightRef{.component = 1, .role = role}; };
+
+  for (const bool view_before_convert : {true, false}) {
+    SCOPED_TRACE(view_before_convert);
+    ir::Builder b;
+    const auto y_base = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 8})));
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+
+    TensorId y_in{};
+    if (view_before_convert) {
+      const auto f16_nb = ir::NaturalStrides(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
+      const auto y_view =
+          b.View(y_base, ir::ShapeOf({kW, 4}), f16_nb, kW * 4ULL * sizeof(std::uint16_t));
+      y_in = b.Convert(y_view, Encoding::kF32);
+    } else {
+      const auto y_f32 = b.Convert(y_base, Encoding::kF32);
+      const auto f32_nb = ir::NaturalStrides(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 4})));
+      y_in = b.View(y_f32, ir::ShapeOf({kW, 4}), f32_nb, kW * 4ULL * sizeof(float));
+    }
+    const auto h_out = b.HcPost(y_in, x, post_in, comb_in, {.streams = 4});
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                    std::array{h_out, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    b.Output(h_out);
+    b.Output(out_span[0]);
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto g = Finish(b);
+    Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    Canonicalize(policy);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    const auto rewritten = ApplyPatterns(g, view);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+
+    bool saw_view = false;
+    bool saw_convert = false;
+    bool saw_post_pre = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Primitive(Op::kView)) saw_view = true;
+      if (node.key == ir::Primitive(Op::kConvert)) saw_convert = true;
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_post_pre = true;
+        EXPECT_EQ(rewritten->graph.tensor(node.src[0]).format.encoding, Encoding::kF32);
+        if (!view_before_convert) {
+          EXPECT_EQ(rewritten->graph.node(rewritten->graph.producer(node.src[0])).key,
+                    ir::Primitive(Op::kView));
+        }
+      }
+    }
+    EXPECT_TRUE(saw_post_pre);
+    EXPECT_TRUE(saw_view);
+    EXPECT_TRUE(saw_convert);
+  }
+}
+
+TEST(PlannerPatternTest, NormGateF16OutEliminatesReshapeConvertChain) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.norm_gate", Any(ir::Fused(FusedKind::kNormGate))));
+  for (const Op op : {Op::kReshape, Op::kView, Op::kConvert}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+  auto build_positive = [&]() {
+    ir::Builder b;
+    const auto o = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 8, 16})));
+    const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({128})),
+                            ir::WeightRef{.component = 1, .role = 0});
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 8, 16})));
+    const auto ng = b.Fused(FusedKind::kNormGate, std::array{o, w, z},
+                            ir::NormGateParams{.eps = 1e-5F, .gate = ir::NormGateFn::kSigmoid});
+    const auto flat = b.Reshape(ng[0], ir::ShapeOf({1024, 16}));
+    b.Output(b.Convert(flat, Encoding::kF16));
+    return Finish(b);
+  };
+  const ir::Graph good = build_positive();
+  CheckMatcherRewrites("norm_gate_f16_out", good, registry);
+  const StepPlan plan = PlanOf(build_positive(), registry);
+  EXPECT_EQ(std::ranges::count(Patterns(plan), "norm_gate_f16_out"), 1);
+  bool saw_norm_gate = false;
+  for (const ir::Node& n : plan.graph.nodes()) {
+    EXPECT_NE(n.key, ir::Primitive(Op::kConvert));
+    if (n.key == ir::Fused(FusedKind::kNormGate)) {
+      saw_norm_gate = true;
+      EXPECT_EQ(plan.graph.tensor(n.out[0]).format.encoding, Encoding::kF16);
+    }
+  }
+  EXPECT_TRUE(saw_norm_gate);
+
+  // Refusal: extra reader on the F32 Reshape prevents F16 rewrite.
+  ir::Builder b;
+  const auto o = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 8, 16})));
+  const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({128})),
+                          ir::WeightRef{.component = 1, .role = 0});
+  const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 8, 16})));
+  const auto ng = b.Fused(FusedKind::kNormGate, std::array{o, w, z},
+                          ir::NormGateParams{.eps = 1e-5F, .gate = ir::NormGateFn::kSigmoid});
+  const auto flat = b.Reshape(ng[0], ir::ShapeOf({1024, 16}));
+  b.Output(b.Convert(flat, Encoding::kF16));
+  b.Output(flat);
+  CheckRegisteredRewrite("norm_gate_f16_out", Finish(b), registry, false);
+}
+
+TEST(PlannerPatternTest, KdaDecayGateFusesAddMulSigmoidWithBroadcastAndScales) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.kda_decay_gate", Any(ir::Fused(FusedKind::kKdaDecayGate))));
+  for (const Op op : {Op::kAdd, Op::kMul, Op::kScale, Op::kUnary}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+  auto build = [&](float tail_bias, bool extra_add_reader) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 64, 16})));
+    const auto dt_b = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 64, 1})),
+                               ir::WeightRef{.component = 1, .role = 0});
+    const auto a_h = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 64, 1})),
+                              ir::WeightRef{.component = 1, .role = 1});
+    const auto added = b.Add(x, dt_b);
+    const auto scaled_a = b.Scale(a_h, -1.0F);
+    const auto mul = b.Mul(added, scaled_a);
+    const auto sig = b.Unary(mul, ir::UnaryFn::kSigmoid);
+    const auto out = b.Scale(sig, -5.0F, tail_bias);
+    b.Output(out);
+    if (extra_add_reader) b.Output(added);
+    return Finish(b);
+  };
+  const ir::Graph good = build(0.0F, false);
+  CheckRegisteredRewrite("kda_decay_gate", good, registry, true);
+  CheckMatcherRewrites("kda_decay_gate", good, registry);
+  const StepPlan plan = PlanOf(build(0.0F, false), registry);
+  EXPECT_EQ(std::ranges::count(Patterns(plan), "kda_decay_gate"), 1);
+  bool saw_fused = false;
+  for (const ir::Node& n : plan.graph.nodes()) {
+    EXPECT_NE(n.key, ir::Primitive(Op::kAdd));
+    EXPECT_NE(n.key, ir::Primitive(Op::kMul));
+    EXPECT_NE(n.key, ir::Primitive(Op::kUnary));
+    if (n.key == ir::Fused(FusedKind::kKdaDecayGate)) {
+      saw_fused = true;
+      const auto p = n.Params<ir::KdaDecayGateParams>();
+      EXPECT_FLOAT_EQ(p.out_scale, -5.0F);
+      EXPECT_FLOAT_EQ(p.a_scale, -1.0F);
+    }
+  }
+  EXPECT_TRUE(saw_fused);
+
+  // Refusals: extra reader on intermediate Add, and non-zero bias on trailing Scale (elides tail
+  // only cleanly -> biased tail must remain explicit).
+  CheckRegisteredRewrite("kda_decay_gate", build(0.0F, true), registry, false);
+  const ir::Graph biased = build(0.25F, false);
+  const StepPlan biased_plan = PlanOf(build(0.25F, false), registry);
+  bool saw_scale_bias = false;
+  for (const ir::Node& n : biased_plan.graph.nodes()) {
+    if (n.key == ir::Primitive(Op::kScale) && n.Params<ir::ScaleParams>().bias == 0.25F) {
+      saw_scale_bias = true;
+    }
+  }
+  EXPECT_TRUE(saw_scale_bias);
+}
+
+TEST(PlannerPatternTest, SinkhornHcCorridorAbsorbsMoEResidualAddIntoNinthSource) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  for (const Op op :
+       {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd, Op::kScale,
+        Op::kUnary, Op::kReshape, Op::kView, Op::kRepeat, Op::kConcat, Op::kConvert, Op::kMatMul}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 5};
+
+  auto W = [](std::uint16_t role) { return ir::WeightRef{.component = 1, .role = role}; };
+
+  ir::Builder b;
+  const auto y_shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 4})));
+  const auto y_routed = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 4})));
+  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+  const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+  const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+  const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+  const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+  const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+  const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+  const auto w_router = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 16})), W(4));
+  const auto y_sum = b.Add(y_shared, y_routed);
+  const auto h_out = b.HcPost(y_sum, x, post_in, comb_in, {.streams = 4});
+  const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                  std::array{h_out, fn, scale, base, norm}, {});
+  const auto out_span = outs.span();
+  b.Output(h_out);
+  b.Output(b.MatMul(w_router, out_span[0]));
+  b.Output(b.Convert(out_span[0], Encoding::kF16));
+  b.Output(out_span[1]);
+  b.Output(out_span[2]);
+  auto g = Finish(b);
+
+  const Policy policy{.enabled = {"sinkhorn_hc_corridor", "sinkhorn_hc_init_corridor"}};
+  const SelectionView selection(registry, kDevice, policy, false, false);
+  const auto rewritten = ApplyPatterns(g, selection);
+  ASSERT_TRUE(rewritten.has_value()) << rewritten.error().detail;
+  bool saw_post_pre = false;
+  for (const ir::Node& node : rewritten->graph.nodes()) {
+    EXPECT_NE(node.key, ir::Primitive(Op::kAdd));
+    EXPECT_NE(node.key, ir::Primitive(Op::kConvert));
+    if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+      saw_post_pre = true;
+      EXPECT_EQ(node.nsrc, 9U);
+      EXPECT_EQ(node.nout, 5U);
+      EXPECT_TRUE(node.Params<ir::SinkhornPreParams>().dual_normed);
+      EXPECT_TRUE(node.src[8].valid());
+    }
+  }
+  EXPECT_TRUE(saw_post_pre);
+}
+
 TEST(PlannerPatternTest, Dsv4CompressorDefinitionRejectsMalformedTypedOperands) {
   for (int mutation = 0; mutation <= 7; ++mutation) {
     SCOPED_TRACE(mutation);
@@ -11130,6 +11448,10 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
       {"gdn_norm_gate", "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
+      {"norm_gate_f16_out", "PlannerPatternTest.NormGateF16OutEliminatesReshapeConvertChain",
+       "PlannerPatternTest.NormGateF16OutEliminatesReshapeConvertChain"},
+      {"kda_decay_gate", "PlannerPatternTest.KdaDecayGateFusesAddMulSigmoidWithBroadcastAndScales",
+       "PlannerPatternTest.KdaDecayGateFusesAddMulSigmoidWithBroadcastAndScales"},
       {"interleaved_norm_rope",
        "PlannerPatternCoverageTest.InterleavedNormRopeCannotElideAnObservedNorm",
        "PlannerPatternCoverageTest.InterleavedNormRopeCannotElideAnObservedNorm"},
@@ -11324,6 +11646,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"gdn_gate_products", "PlannerPatternCoverageTest.GdnGateProductsTakeBothProductsOfOneInput"},
       {"gdn_norm_gate",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
+      {"norm_gate_f16_out", "PlannerPatternTest.NormGateF16OutEliminatesReshapeConvertChain"},
+      {"kda_decay_gate", "PlannerPatternTest.KdaDecayGateFusesAddMulSigmoidWithBroadcastAndScales"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
       {"gdn_chunk", "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence"},
       {"gdn_chunk_gate",

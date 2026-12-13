@@ -147,7 +147,7 @@ namespace {
 // itself, or with fusion the node the launcher writes instead, which has
 // the product's shape (ggml_can_fuse_ext, ggml-impl.h:681-706).
 std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, const ggml_tensor* out,
-                                                   bool cublas = false) {
+                                                   bool cublas = false, bool bf16_vec = false) {
   if (node == nullptr || node->op != GGML_OP_MUL_MAT || !Bound(out) || !Bound(node->src[0]) ||
       !Bound(node->src[1])) {
     return Rejected("not a bound mul_mat node");
@@ -155,9 +155,13 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
   if (!cublas && Tf32Product(node)) return Rejected("only cuBLAS computes a TF32 product");
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* input = node->src[1];
-  // cuBLAS alone also reads F16 activations of F16 weights directly.
-  const bool input_type = IsF32(input) || (cublas && input->type == GGML_TYPE_F16 &&
-                                           weights != nullptr && weights->type == GGML_TYPE_F16);
+  // cuBLAS alone also reads F16 activations of F16 weights directly; bf16_vec
+  // unpacks F16/BF16/F32 activations in registers for F32 accumulation.
+  const bool mixed_vec_input =
+      bf16_vec && (input->type == GGML_TYPE_F16 || input->type == GGML_TYPE_BF16);
+  const bool input_type = IsF32(input) || mixed_vec_input ||
+                          (cublas && input->type == GGML_TYPE_F16 && weights != nullptr &&
+                           weights->type == GGML_TYPE_F16);
   if (!input_type || !IsF32(node) || !IsF32(out) ||
       (weights->type != GGML_TYPE_F16 && weights->type != GGML_TYPE_F32 &&
        weights->type != GGML_TYPE_BF16)) {
@@ -279,7 +283,7 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
 }
 
 std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
-  if (auto checked = CheckMulMatInto(node, node, /*cublas=*/true); !checked) {
+  if (auto checked = CheckMulMatInto(node, node, /*cublas=*/true, /*bf16_vec=*/true); !checked) {
     return checked;
   }
   if (Tf32Product(node)) {
@@ -289,8 +293,10 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
   const ggml_tensor* input = node->src[1];
   if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16 &&
        weights->type != GGML_TYPE_F32) ||
-      input->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
-    return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
+      (input->type != GGML_TYPE_F32 && input->type != GGML_TYPE_F16 &&
+       input->type != GGML_TYPE_BF16) ||
+      node->type != GGML_TYPE_F32) {
+    return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights/activations and F32 output");
   }
   const bool is_3d = weights->ne[2] > 1;
   const bool k_ok = is_3d ? (weights->ne[0] >= 64 && (weights->ne[0] % 16) == 0)
@@ -303,7 +309,8 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
         "llmp.mul_mat.bf16_vec requires 2D/3D tensors with matching ne[2], contiguous output, "
         "K%8==0 (K>=64 && K%16==0 for 3D) and 1..32 rows");
   }
-  if (weights->nb[0] != ggml_type_size(weights->type) || input->nb[0] != sizeof(float) ||
+  if (weights->nb[0] != ggml_type_size(weights->type) ||
+      input->nb[0] != ggml_type_size(input->type) ||
       (reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0 || (weights->nb[1] % 16) != 0 ||
       (input->nb[1] % 16) != 0 ||
@@ -328,7 +335,7 @@ std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* mul_
   if (bias == nullptr || bias == mul_mat) {
     return Rejected("llmp.mul_mat_add.bf16_vec add must take the product once");
   }
-  if (auto checked = CheckMulMatInto(mul_mat, add, /*cublas=*/true); !checked) {
+  if (auto checked = CheckMulMatInto(mul_mat, add, /*cublas=*/true, /*bf16_vec=*/true); !checked) {
     return checked;
   }
   if (Tf32Product(mul_mat) || Tf32Product(add)) {
@@ -338,9 +345,11 @@ std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* mul_
   const ggml_tensor* input = mul_mat->src[1];
   if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16 &&
        weights->type != GGML_TYPE_F32) ||
-      input->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+      (input->type != GGML_TYPE_F32 && input->type != GGML_TYPE_F16 &&
+       input->type != GGML_TYPE_BF16) ||
+      add->type != GGML_TYPE_F32) {
     return Rejected(
-        "llmp.mul_mat_add.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
+        "llmp.mul_mat_add.bf16_vec takes BF16/F16/F32 weights/activations and F32 output");
   }
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || (weights->ne[0] % 8) != 0 ||
       weights->ne[0] < 8 || weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 ||
@@ -348,7 +357,8 @@ std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* mul_
     return Rejected(
         "llmp.mul_mat_add.bf16_vec requires 2D tensors, contiguous output, K%8==0 and 1..32 rows");
   }
-  if (weights->nb[0] != ggml_type_size(weights->type) || input->nb[0] != sizeof(float) ||
+  if (weights->nb[0] != ggml_type_size(weights->type) ||
+      input->nb[0] != ggml_type_size(input->type) ||
       (reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0 || (weights->nb[1] % 16) != 0 ||
       (input->nb[1] % 16) != 0) {

@@ -128,6 +128,27 @@ __device__ __forceinline__ void StoreOutScalar<__half>(__half* dst, float v) {
   *dst = __float2half_rn(v);
 }
 
+template <int kNormMode>
+__device__ __forceinline__ void StoreNormOut4(float* f32_dst, __half* f16_dst, float4 v,
+                                              bool streaming) {
+  if constexpr (kNormMode != 1) {
+    StoreOut4<float>(f32_dst, v, streaming);
+  }
+  if constexpr (kNormMode != 0) {
+    StoreOut4<__half>(f16_dst, v, streaming);
+  }
+}
+
+template <int kNormMode>
+__device__ __forceinline__ void StoreNormOutScalar(float* f32_dst, __half* f16_dst, float v) {
+  if constexpr (kNormMode != 1) {
+    StoreOutScalar<float>(f32_dst, v);
+  }
+  if constexpr (kNormMode != 0) {
+    StoreOutScalar<__half>(f16_dst, v);
+  }
+}
+
 bool AlignedPtr(const void* ptr, std::uintptr_t alignment) {
   return (reinterpret_cast<std::uintptr_t>(ptr) % alignment) == 0;
 }
@@ -261,15 +282,17 @@ __device__ __forceinline__ void LoadScaleAndBase(const float* scale, const float
 
 // One CTA processes a strip of kStrip tokens across tiles of 128 or 256 features.
 // Shared staging ho[4][kStrip][4][kTileW4] keeps SMEM banks conflict-free.
-template <typename WeightT, typename YT, typename NormOutT, bool kHasPost, int kStrip>
+template <typename WeightT, typename YT, int kNormMode, bool kHasPost, int kStrip>
 __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
-    const YT* y_ptr, const float* residual_ptr, const float* post_in_ptr, const float* comb_in_ptr,
-    const WeightT* fn_ptr, const float* scale_ptr, const float* base_ptr, const float* norm_ptr,
-    float* h_out_ptr, NormOutT* stream_normed_ptr, float* post_out_ptr, float* comb_out_ptr,
-    int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2,
-    float rms_eps, float hc_eps, int iterations, bool stream_norm_st) {
+    const YT* y_ptr, const void* y_add_ptr, bool y_add_f16, const float* residual_ptr,
+    const float* post_in_ptr, const float* comb_in_ptr, const WeightT* fn_ptr,
+    const float* scale_ptr, const float* base_ptr, const float* norm_ptr, float* h_out_ptr,
+    float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, float* post_out_ptr,
+    float* comb_out_ptr, int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2, float rms_eps, float hc_eps, int iterations, bool stream_norm_st) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
+  const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
   const float* GGML_CUDA_RESTRICT residual = residual_ptr;
   const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
   const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
@@ -278,7 +301,8 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
   const float* GGML_CUDA_RESTRICT base = base_ptr;
   const float* GGML_CUDA_RESTRICT norm = norm_ptr;
   float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
-  NormOutT* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
+  __half* GGML_CUDA_RESTRICT stream_normed_f16 = stream_normed_f16_ptr;
   float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
   float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
   constexpr int kTileW4 = (kStrip == 4) ? 64 : 32;  // 16 KiB (kStrip=4,8) or 32 KiB (kStrip=16)
@@ -360,8 +384,17 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
         if (d4 >= width4) return;
         const float4* r_tok = res4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64) + d4;
         if constexpr (kHasPost) {
-          const float4 yv = LoadY4Stream(y + static_cast<std::int64_t>(t_base + b) * w64 +
-                                         static_cast<std::int64_t>(d4) * 4);
+          const std::int64_t y_off =
+              static_cast<std::int64_t>(t_base + b) * w64 + static_cast<std::int64_t>(d4) * 4;
+          float4 yv = LoadY4Stream(y + y_off);
+          if (y_add != nullptr) {
+            const float4 y2 = y_add_f16 ? LoadY4Stream(static_cast<const __half*>(y_add) + y_off)
+                                        : LoadY4Stream(static_cast<const float*>(y_add) + y_off);
+            yv.x += y2.x;
+            yv.y += y2.y;
+            yv.z += y2.z;
+            yv.w += y2.w;
+          }
           const float4 h0 = __ldcs(&r_tok[0]);
           const float4 h1 = __ldcs(&r_tok[w4_64]);
           const float4 h2 = __ldcs(&r_tok[2 * w4_64]);
@@ -529,7 +562,12 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     __syncthreads();
 
     // Step D: float4 vectorized HcPre + RmsNorm(W) * norm with single multi-token BlockReduce.
-    auto store_out4 = [&](NormOutT* dst, float4 v) { StoreOut4(dst, v, stream_norm_st); };
+    auto store_out4 = [&](std::int64_t tok, int d4, float4 v) {
+      const std::int64_t elem_off = tok * w64 + static_cast<std::int64_t>(d4) * 4;
+      float* f32_dst = (kNormMode != 1) ? (stream_normed_f32 + elem_off) : nullptr;
+      __half* f16_dst = (kNormMode != 0) ? (stream_normed_f16 + elem_off) : nullptr;
+      StoreNormOut4<kNormMode>(f32_dst, f16_dst, v, stream_norm_st);
+    };
     auto reduce_multi_ss = [&](float* ss_f) {
       for (int b = 0; b < m; ++b) {
         const float ws = WarpReduceSum(ss_f[b]);
@@ -559,7 +597,9 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
         const float p2 = pre_s[b][2];
         const float p3 = pre_s[b][3];
         const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
-        NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t_base + b) * w64;
+        float* out_f32 = (kNormMode != 1)
+                             ? (stream_normed_f32 + static_cast<std::int64_t>(t_base + b) * w64)
+                             : nullptr;
         for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
           const float4 h0 = __ldcs(&h_tok[d4]);
           const float4 h1 = __ldcs(&h_tok[d4 + w4_64]);
@@ -569,8 +609,8 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
                                        fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
                                        fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
                                        fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
-          if constexpr (std::is_same_v<NormOutT, float>) {
-            reinterpret_cast<float4*>(out_tok)[d4] = v;
+          if constexpr (kNormMode != 1) {
+            reinterpret_cast<float4*>(out_f32)[d4] = v;
           }
           ss_f[b] += SumSq4(v);
         }
@@ -579,15 +619,17 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
       for (int b = 0; b < m; ++b) {
         const float inv_rms_f = inv_rms_s[b];
         const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
-        NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t_base + b) * w64;
+        float* out_f32 = (kNormMode != 1)
+                             ? (stream_normed_f32 + static_cast<std::int64_t>(t_base + b) * w64)
+                             : nullptr;
         const float p0 = pre_s[b][0];
         const float p1 = pre_s[b][1];
         const float p2 = pre_s[b][2];
         const float p3 = pre_s[b][3];
         for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
           float4 fv{};
-          if constexpr (std::is_same_v<NormOutT, float>) {
-            fv = reinterpret_cast<float4*>(out_tok)[d4];
+          if constexpr (kNormMode != 1) {
+            fv = reinterpret_cast<float4*>(out_f32)[d4];
           } else {
             const float4 h0 = h_tok[d4];
             const float4 h1 = h_tok[d4 + w4_64];
@@ -599,7 +641,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
                              fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
           }
           const float4 nv = norm4[d4];
-          store_out4(out_tok + static_cast<std::int64_t>(d4) * 4,
+          store_out4(static_cast<std::int64_t>(t_base + b), d4,
                      make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
                                  fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
         }
@@ -637,14 +679,13 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
         reduce_multi_ss(ss_f);
         for (int b = 0; b < m; ++b) {
           const float inv_rms_f = inv_rms_s[b];
-          NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t_base + b) * w64;
 #pragma unroll
           for (int it = 0; it < 4; ++it) {
             const int d4 = tid + it * kPrefillThreads;
             if (d4 < width4) {
               const float4 fv = f_reg[b][it];
               const float4 nv = n_reg[it];
-              store_out4(out_tok + static_cast<std::int64_t>(d4) * 4,
+              store_out4(static_cast<std::int64_t>(t_base + b), d4,
                          make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
                                      fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
             }
@@ -663,15 +704,17 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
 
 // ---------------------------------------------------------------- Scalar Fallback Prefill Kernel
 
-template <typename WeightT, typename YT, typename NormOutT, bool kHasPost, int kStrip>
+template <typename WeightT, typename YT, int kNormMode, bool kHasPost, int kStrip>
 __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
-    const YT* y_ptr, const float* residual_ptr, const float* post_in_ptr, const float* comb_in_ptr,
-    const WeightT* fn_ptr, const float* scale_ptr, const float* base_ptr, const float* norm_ptr,
-    float* h_out_ptr, NormOutT* stream_normed_ptr, float* post_out_ptr, float* comb_out_ptr,
-    int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2,
-    float rms_eps, float hc_eps, int iterations) {
+    const YT* y_ptr, const void* y_add_ptr, bool y_add_f16, const float* residual_ptr,
+    const float* post_in_ptr, const float* comb_in_ptr, const WeightT* fn_ptr,
+    const float* scale_ptr, const float* base_ptr, const float* norm_ptr, float* h_out_ptr,
+    float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, float* post_out_ptr,
+    float* comb_out_ptr, int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2, float rms_eps, float hc_eps, int iterations) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
+  const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
   const float* GGML_CUDA_RESTRICT residual = residual_ptr;
   const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
   const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
@@ -680,7 +723,8 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
   const float* GGML_CUDA_RESTRICT base = base_ptr;
   const float* GGML_CUDA_RESTRICT norm = norm_ptr;
   float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
-  NormOutT* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
+  __half* GGML_CUDA_RESTRICT stream_normed_f16 = stream_normed_f16_ptr;
   float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
   float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
   constexpr int kTileW = 128;
@@ -746,7 +790,12 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
           const int d = lane + u * 32;
           if (d < tile_len) {
             if constexpr (kHasPost) {
-              const float yv = ToFloat(y_tok[d]);
+              float yv = ToFloat(y_tok[d]);
+              if (y_add != nullptr) {
+                const std::int64_t y_off = static_cast<std::int64_t>(t_base + b) * w64 + d_base + d;
+                yv += y_add_f16 ? __half2float(static_cast<const __half*>(y_add)[y_off])
+                                : static_cast<const float*>(y_add)[y_off];
+              }
               const float h0 = r_tok[d];
               const float h1 = r_tok[d + w64];
               const float h2 = r_tok[d + 2 * w64];
@@ -851,13 +900,18 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
       const float p2 = pre_s[b][2];
       const float p3 = pre_s[b][3];
       const float* h_tok = h_src + static_cast<std::int64_t>(t_base + b) * (4 * w64);
-      NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t_base + b) * w64;
+      float* out_f32 = (kNormMode != 1)
+                           ? (stream_normed_f32 + static_cast<std::int64_t>(t_base + b) * w64)
+                           : nullptr;
+      __half* out_f16 = (kNormMode != 0)
+                            ? (stream_normed_f16 + static_cast<std::int64_t>(t_base + b) * w64)
+                            : nullptr;
       float ss_f = 0.0F;
       for (int d = tid; d < width; d += kPrefillThreads) {
         const float v =
             p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
-        if constexpr (std::is_same_v<NormOutT, float>) {
-          out_tok[d] = v;
+        if constexpr (kNormMode != 1) {
+          out_f32[d] = v;
         }
         ss_f += v * v;
       }
@@ -865,13 +919,14 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
       const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
       for (int d = tid; d < width; d += kPrefillThreads) {
         float v = 0.0F;
-        if constexpr (std::is_same_v<NormOutT, float>) {
-          v = out_tok[d];
+        if constexpr (kNormMode != 1) {
+          v = out_f32[d];
         } else {
           v = p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] +
               p3 * h_tok[d + 3 * w64];
         }
-        StoreOutScalar(&out_tok[d], v * inv_rms_f * norm[d]);
+        StoreNormOutScalar<kNormMode>(out_f32 ? &out_f32[d] : nullptr,
+                                      out_f16 ? &out_f16[d] : nullptr, v * inv_rms_f * norm[d]);
       }
     }
     __syncthreads();
@@ -883,11 +938,13 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
 
 template <typename WeightT, typename YT, bool kHasPost>
 __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixVec4Kernel(
-    const YT* y_ptr, const float* residual_ptr, const float* post_in_ptr, const float* comb_in_ptr,
-    const WeightT* fn_ptr, float* h_out_ptr, float* partials_ptr, int width, int tokens,
-    int chunk_w, int chunks, std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2) {
+    const YT* y_ptr, const void* y_add_ptr, bool y_add_f16, const float* residual_ptr,
+    const float* post_in_ptr, const float* comb_in_ptr, const WeightT* fn_ptr, float* h_out_ptr,
+    float* partials_ptr, int width, int tokens, int chunk_w, int chunks, std::int64_t post_nb1,
+    std::int64_t comb_nb1, std::int64_t comb_nb2) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
+  const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
   const float* GGML_CUDA_RESTRICT residual = residual_ptr;
   const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
   const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
@@ -951,8 +1008,17 @@ __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixVec4Kernel
         if (b < m && active_col) {
           const float4* r_tok = res4 + static_cast<std::int64_t>(t0 + b) * (4 * w4_64) + d4;
           if constexpr (kHasPost) {
-            const float4 yv = LoadY4(y + static_cast<std::int64_t>(t0 + b) * w64 +
-                                     static_cast<std::int64_t>(d4) * 4);
+            const std::int64_t y_off =
+                static_cast<std::int64_t>(t0 + b) * w64 + static_cast<std::int64_t>(d4) * 4;
+            float4 yv = LoadY4(y + y_off);
+            if (y_add != nullptr) {
+              const float4 y2 = y_add_f16 ? LoadY4(static_cast<const __half*>(y_add) + y_off)
+                                          : LoadY4(static_cast<const float*>(y_add) + y_off);
+              yv.x += y2.x;
+              yv.y += y2.y;
+              yv.z += y2.z;
+              yv.w += y2.w;
+            }
             const float4 h0 = r_tok[0];
             const float4 h1 = r_tok[w4_64];
             const float4 h2 = r_tok[2 * w4_64];
@@ -1069,11 +1135,13 @@ __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixVec4Kernel
 
 template <typename WeightT, typename YT, bool kHasPost>
 __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixScalarKernel(
-    const YT* y_ptr, const float* residual_ptr, const float* post_in_ptr, const float* comb_in_ptr,
-    const WeightT* fn_ptr, float* h_out_ptr, float* partials_ptr, int width, int tokens,
-    int chunk_w, int chunks, std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2) {
+    const YT* y_ptr, const void* y_add_ptr, bool y_add_f16, const float* residual_ptr,
+    const float* post_in_ptr, const float* comb_in_ptr, const WeightT* fn_ptr, float* h_out_ptr,
+    float* partials_ptr, int width, int tokens, int chunk_w, int chunks, std::int64_t post_nb1,
+    std::int64_t comb_nb1, std::int64_t comb_nb2) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
+  const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
   const float* GGML_CUDA_RESTRICT residual = residual_ptr;
   const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
   const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
@@ -1134,7 +1202,12 @@ __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixScalarKern
             const int d = lane + u * 32;
             if (d < tile_len) {
               if constexpr (kHasPost) {
-                const float yv = ToFloat(y_tok[d]);
+                float yv = ToFloat(y_tok[d]);
+                if (y_add != nullptr) {
+                  const std::int64_t y_off = static_cast<std::int64_t>(t0 + b) * w64 + d_base + d;
+                  yv += y_add_f16 ? __half2float(static_cast<const __half*>(y_add)[y_off])
+                                  : static_cast<const float*>(y_add)[y_off];
+                }
                 const float h0 = r_tok[d];
                 const float h1 = r_tok[d + w64];
                 const float h2 = r_tok[d + 2 * w64];
@@ -1221,18 +1294,20 @@ __global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixScalarKern
   ggml_cuda_pdl_lc();
 }
 
-template <int kFinishThreads, bool kVec4, typename NormOutT>
+template <int kFinishThreads, bool kVec4, int kNormMode>
 __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKernel(
     const float* partials_ptr, const float* h_src_ptr, const float* scale_ptr,
-    const float* base_ptr, const float* norm_ptr, NormOutT* stream_normed_ptr, float* post_out_ptr,
-    float* comb_out_ptr, int width, int chunks, float rms_eps, float hc_eps, int iterations) {
+    const float* base_ptr, const float* norm_ptr, float* stream_normed_f32_ptr,
+    __half* stream_normed_f16_ptr, float* post_out_ptr, float* comb_out_ptr, int width, int chunks,
+    float rms_eps, float hc_eps, int iterations) {
   ggml_cuda_pdl_sync();
   const float* GGML_CUDA_RESTRICT partials = partials_ptr;
   const float* GGML_CUDA_RESTRICT h_src = h_src_ptr;
   const float* GGML_CUDA_RESTRICT scale = scale_ptr;
   const float* GGML_CUDA_RESTRICT base = base_ptr;
   const float* GGML_CUDA_RESTRICT norm = norm_ptr;
-  NormOutT* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
+  __half* GGML_CUDA_RESTRICT stream_normed_f16 = stream_normed_f16_ptr;
   float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
   float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
   const int t = static_cast<int>(blockIdx.x);
@@ -1277,7 +1352,10 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
     const float4* h_tok4 =
         reinterpret_cast<const float4*>(h_src) + static_cast<std::int64_t>(t) * (4 * w4_64);
     const auto* norm4 = reinterpret_cast<const float4*>(norm);
-    NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t) * width;
+    float* out_f32 =
+        (kNormMode != 1) ? (stream_normed_f32 + static_cast<std::int64_t>(t) * width) : nullptr;
+    __half* out_f16 =
+        (kNormMode != 0) ? (stream_normed_f16 + static_cast<std::int64_t>(t) * width) : nullptr;
     if (width4 <= kFinishThreads * 4) {
       float4 f_reg[4];
       float ss_f = 0.0F;
@@ -1305,10 +1383,12 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
         if (d4 < width4) {
           const float4 fv = f_reg[it];
           const float4 nv = norm4[d4];
-          StoreOut4(out_tok + static_cast<std::int64_t>(d4) * 4,
-                    make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
-                                fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w),
-                    false);
+          const std::int64_t off = static_cast<std::int64_t>(d4) * 4;
+          StoreNormOut4<kNormMode>(out_f32 ? (out_f32 + off) : nullptr,
+                                   out_f16 ? (out_f16 + off) : nullptr,
+                                   make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                               fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w),
+                                   false);
         }
       }
     } else {
@@ -1322,8 +1402,8 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
                                      fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
                                      fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
                                      fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
-        if constexpr (std::is_same_v<NormOutT, float>) {
-          reinterpret_cast<float4*>(out_tok)[d4] = v;
+        if constexpr (kNormMode != 1) {
+          reinterpret_cast<float4*>(out_f32)[d4] = v;
         }
         ss_f += SumSq4(v);
       }
@@ -1331,8 +1411,8 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
       const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
       for (int d4 = tid; d4 < width4; d4 += kFinishThreads) {
         float4 fv{};
-        if constexpr (std::is_same_v<NormOutT, float>) {
-          fv = reinterpret_cast<float4*>(out_tok)[d4];
+        if constexpr (kNormMode != 1) {
+          fv = reinterpret_cast<float4*>(out_f32)[d4];
         } else {
           const float4 h0 = h_tok4[d4];
           const float4 h1 = h_tok4[d4 + w4_64];
@@ -1344,22 +1424,27 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
                            fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
         }
         const float4 nv = norm4[d4];
-        StoreOut4(out_tok + static_cast<std::int64_t>(d4) * 4,
-                  make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
-                              fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w),
-                  false);
+        const std::int64_t off = static_cast<std::int64_t>(d4) * 4;
+        StoreNormOut4<kNormMode>(out_f32 ? (out_f32 + off) : nullptr,
+                                 out_f16 ? (out_f16 + off) : nullptr,
+                                 make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                             fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w),
+                                 false);
       }
     }
   } else {
     const std::int64_t w64 = width;
     const float* h_tok = h_src + static_cast<std::int64_t>(t) * (4 * w64);
-    NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t) * w64;
+    float* out_f32 =
+        (kNormMode != 1) ? (stream_normed_f32 + static_cast<std::int64_t>(t) * w64) : nullptr;
+    __half* out_f16 =
+        (kNormMode != 0) ? (stream_normed_f16 + static_cast<std::int64_t>(t) * w64) : nullptr;
     float ss_f = 0.0F;
     for (int d = tid; d < width; d += kFinishThreads) {
       const float v =
           p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
-      if constexpr (std::is_same_v<NormOutT, float>) {
-        out_tok[d] = v;
+      if constexpr (kNormMode != 1) {
+        out_f32[d] = v;
       }
       ss_f += v * v;
     }
@@ -1367,12 +1452,13 @@ __global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKern
     const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
     for (int d = tid; d < width; d += kFinishThreads) {
       float v = 0.0F;
-      if constexpr (std::is_same_v<NormOutT, float>) {
-        v = out_tok[d];
+      if constexpr (kNormMode != 1) {
+        v = out_f32[d];
       } else {
         v = p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
       }
-      StoreOutScalar(&out_tok[d], v * inv_rms_f * norm[d]);
+      StoreNormOutScalar<kNormMode>(out_f32 ? &out_f32[d] : nullptr,
+                                    out_f16 ? &out_f16[d] : nullptr, v * inv_rms_f * norm[d]);
     }
   }
   ggml_cuda_pdl_lc();
@@ -1420,14 +1506,14 @@ __global__ __launch_bounds__(128) void CorridorDecodeSinkhornKernel(
   ggml_cuda_pdl_lc();
 }
 
-template <bool kVec4, typename NormOutT>
+template <bool kVec4, int kNormMode>
 __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
-    const float* h_src_ptr, const float* pre_scratch_ptr, NormOutT* stream_normed_ptr,
+    const float* h_src_ptr, const float* pre_scratch_ptr, float* stream_normed_f32_ptr,
     float* ss_partial_ptr, int width, int chunk_pre_w, int chunks_pre) {
   ggml_cuda_pdl_sync();
   const float* GGML_CUDA_RESTRICT h_src = h_src_ptr;
   const float* GGML_CUDA_RESTRICT pre_scratch = pre_scratch_ptr;
-  NormOutT* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
   float* GGML_CUDA_RESTRICT ss_partial = ss_partial_ptr;
   const int c = static_cast<int>(blockIdx.x);
   const int t = static_cast<int>(blockIdx.y);
@@ -1449,7 +1535,9 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
     const float4* h_tok4 =
         reinterpret_cast<const float4*>(h_src) + static_cast<std::int64_t>(t) * (4 * w4_64);
     float4* out_tok4 =
-        reinterpret_cast<float4*>(stream_normed) + static_cast<std::int64_t>(t) * w4_64;
+        (kNormMode != 1)
+            ? (reinterpret_cast<float4*>(stream_normed_f32) + static_cast<std::int64_t>(t) * w4_64)
+            : nullptr;
     for (int d4 = (d_begin >> 2) + tid; d4 < (d_end >> 2); d4 += kDecodePreThreads) {
       const float4 h0 = h_tok4[d4];
       const float4 h1 = h_tok4[d4 + w4_64];
@@ -1459,7 +1547,7 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
                                    fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
                                    fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
                                    fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
-      if constexpr (std::is_same_v<NormOutT, float>) {
+      if constexpr (kNormMode != 1) {
         out_tok4[d4] = v;
       }
       ss_f += SumSq4(v);
@@ -1467,11 +1555,12 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
   } else {
     const std::int64_t w64 = width;
     const float* h_tok = h_src + static_cast<std::int64_t>(t) * (4 * w64);
-    NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t) * w64;
+    float* out_tok =
+        (kNormMode != 1) ? (stream_normed_f32 + static_cast<std::int64_t>(t) * w64) : nullptr;
     for (int d = d_begin + tid; d < d_end; d += kDecodePreThreads) {
       const float v =
           p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
-      if constexpr (std::is_same_v<NormOutT, float>) {
+      if constexpr (kNormMode != 1) {
         out_tok[d] = v;
       }
       ss_f += v * v;
@@ -1482,17 +1571,18 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
   ggml_cuda_pdl_lc();
 }
 
-template <bool kVec4, typename NormOutT>
+template <bool kVec4, int kNormMode>
 __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeNormKernel(
     const float* h_src_ptr, const float* pre_scratch_ptr, const float* ss_partial_ptr,
-    const float* norm_ptr, NormOutT* stream_normed_ptr, int width, int chunk_pre_w, int chunks_pre,
-    float rms_eps) {
+    const float* norm_ptr, float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, int width,
+    int chunk_pre_w, int chunks_pre, float rms_eps) {
   ggml_cuda_pdl_sync();
   const float* GGML_CUDA_RESTRICT h_src = h_src_ptr;
   const float* GGML_CUDA_RESTRICT pre_scratch = pre_scratch_ptr;
   const float* GGML_CUDA_RESTRICT ss_partial = ss_partial_ptr;
   const float* GGML_CUDA_RESTRICT norm = norm_ptr;
-  NormOutT* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
+  __half* GGML_CUDA_RESTRICT stream_normed_f16 = stream_normed_f16_ptr;
   const int c = static_cast<int>(blockIdx.x);
   const int t = static_cast<int>(blockIdx.y);
   const int d_begin = c * chunk_pre_w;
@@ -1508,15 +1598,19 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeNormKernel(
     const int width4 = width >> 2;
     const std::int64_t w4_64 = width4;
     const auto* norm4 = reinterpret_cast<const float4*>(norm);
-    NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t) * width;
-    if constexpr (std::is_same_v<NormOutT, float>) {
+    float* out_f32 =
+        (kNormMode != 1) ? (stream_normed_f32 + static_cast<std::int64_t>(t) * width) : nullptr;
+    __half* out_f16 =
+        (kNormMode != 0) ? (stream_normed_f16 + static_cast<std::int64_t>(t) * width) : nullptr;
+    if constexpr (kNormMode != 1) {
       for (int d4 = (d_begin >> 2) + tid; d4 < (d_end >> 2); d4 += kDecodePreThreads) {
-        const float4 fv = reinterpret_cast<float4*>(out_tok)[d4];
+        const float4 fv = reinterpret_cast<float4*>(out_f32)[d4];
         const float4 nv = norm4[d4];
-        StoreOut4(out_tok + static_cast<std::int64_t>(d4) * 4,
-                  make_float4(fv.x * inv_rms * nv.x, fv.y * inv_rms * nv.y, fv.z * inv_rms * nv.z,
-                              fv.w * inv_rms * nv.w),
-                  false);
+        const std::int64_t off = static_cast<std::int64_t>(d4) * 4;
+        StoreNormOut4<kNormMode>(out_f32 + off, out_f16 ? (out_f16 + off) : nullptr,
+                                 make_float4(fv.x * inv_rms * nv.x, fv.y * inv_rms * nv.y,
+                                             fv.z * inv_rms * nv.z, fv.w * inv_rms * nv.w),
+                                 false);
       }
     } else {
       const float* p = pre_scratch + static_cast<std::int64_t>(t) * 4;
@@ -1536,18 +1630,23 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeNormKernel(
                                       fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
                                       fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
         const float4 nv = norm4[d4];
-        StoreOut4(out_tok + static_cast<std::int64_t>(d4) * 4,
-                  make_float4(fv.x * inv_rms * nv.x, fv.y * inv_rms * nv.y, fv.z * inv_rms * nv.z,
-                              fv.w * inv_rms * nv.w),
-                  false);
+        const std::int64_t off = static_cast<std::int64_t>(d4) * 4;
+        StoreNormOut4<kNormMode>(nullptr, out_f16 + off,
+                                 make_float4(fv.x * inv_rms * nv.x, fv.y * inv_rms * nv.y,
+                                             fv.z * inv_rms * nv.z, fv.w * inv_rms * nv.w),
+                                 false);
       }
     }
   } else {
     const std::int64_t w64 = width;
-    NormOutT* out_tok = stream_normed + static_cast<std::int64_t>(t) * w64;
-    if constexpr (std::is_same_v<NormOutT, float>) {
+    float* out_f32 =
+        (kNormMode != 1) ? (stream_normed_f32 + static_cast<std::int64_t>(t) * w64) : nullptr;
+    __half* out_f16 =
+        (kNormMode != 0) ? (stream_normed_f16 + static_cast<std::int64_t>(t) * w64) : nullptr;
+    if constexpr (kNormMode != 1) {
       for (int d = d_begin + tid; d < d_end; d += kDecodePreThreads) {
-        StoreOutScalar(&out_tok[d], out_tok[d] * inv_rms * norm[d]);
+        StoreNormOutScalar<kNormMode>(&out_f32[d], out_f16 ? &out_f16[d] : nullptr,
+                                      out_f32[d] * inv_rms * norm[d]);
       }
     } else {
       const float* p = pre_scratch + static_cast<std::int64_t>(t) * 4;
@@ -1559,7 +1658,7 @@ __global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeNormKernel(
       for (int d = d_begin + tid; d < d_end; d += kDecodePreThreads) {
         const float fv =
             p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
-        StoreOutScalar(&out_tok[d], fv * inv_rms * norm[d]);
+        StoreNormOutScalar<kNormMode>(nullptr, &out_f16[d], fv * inv_rms * norm[d]);
       }
     }
   }
@@ -1609,11 +1708,14 @@ SplitKGeometry ComputeSplitKGeometry(int nsm, int width, int tokens) {
   return g;
 }
 
-template <typename WeightT, typename YT, typename NormOutT, bool kHasPost>
+template <typename WeightT, typename YT, int kNormMode, bool kHasPost>
 void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorParams& params,
                    SinkhornCorridorSchedule sched, int nsm, int l2_bytes, const ggml_tensor* node,
                    std::byte* scratch_base, cudaStream_t stream) {
   const YT* y = kHasPost ? static_cast<const YT*>(node->src[0]->data) : nullptr;
+  const ggml_tensor* y_add_t = kHasPost ? node->src[8] : nullptr;
+  const void* y_add_ptr = y_add_t != nullptr ? y_add_t->data : nullptr;
+  const bool y_add_f16 = y_add_t != nullptr && y_add_t->type == GGML_TYPE_F16;
   const float* residual = static_cast<const float*>((kHasPost ? node->src[1] : node->src[0])->data);
   const float* post_in = kHasPost ? static_cast<const float*>(node->src[2]->data) : nullptr;
   const float* comb_in = kHasPost ? static_cast<const float*>(node->src[3]->data) : nullptr;
@@ -1631,7 +1733,13 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
 
   auto* out_bytes = static_cast<std::byte*>(node->data);
   float* h_out = kHasPost ? reinterpret_cast<float*>(out_bytes + layout.h_off) : nullptr;
-  NormOutT* stream_normed = reinterpret_cast<NormOutT*>(out_bytes + layout.normed_off);
+  float* stream_normed_f32 =
+      (kNormMode != 1) ? reinterpret_cast<float*>(out_bytes + layout.normed_off) : nullptr;
+  __half* stream_normed_f16 =
+      (kNormMode == 1)
+          ? reinterpret_cast<__half*>(out_bytes + layout.normed_off)
+          : ((kNormMode == 2) ? reinterpret_cast<__half*>(out_bytes + layout.normed_f16_off)
+                              : nullptr);
   float* post_out = reinterpret_cast<float*>(out_bytes + layout.post_off);
   float* comb_out = reinterpret_cast<float*>(out_bytes + layout.comb_off);
 
@@ -1641,18 +1749,22 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
 
   const std::uintptr_t fn_align = sizeof(WeightT) * 4;
   const std::uintptr_t y_align = sizeof(YT) * 4;
-  const std::uintptr_t norm_out_align = sizeof(NormOutT) * 4;
+  const std::uintptr_t y_add_align = y_add_f16 ? 8 : 16;
+  const bool norm_f32_aligned = (kNormMode == 1) || AlignedPtr(stream_normed_f32, 16);
+  const bool norm_f16_aligned = (kNormMode == 0) || AlignedPtr(stream_normed_f16, 8);
+  const bool y_add_aligned =
+      !kHasPost || y_add_ptr == nullptr || AlignedPtr(y_add_ptr, y_add_align);
   const bool vec4 = ((width & 3) == 0) && AlignedPtr(residual, 16) && AlignedPtr(fn, fn_align) &&
-                    AlignedPtr(norm, 16) && AlignedPtr(stream_normed, norm_out_align) &&
+                    AlignedPtr(norm, 16) && norm_f32_aligned && norm_f16_aligned && y_add_aligned &&
                     (!kHasPost || (AlignedPtr(y, y_align) && AlignedPtr(h_out, 16)));
 
   if (sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip8 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip16) {
+    const std::int64_t norm_bytes_per_elem = (kNormMode == 2) ? 6LL : (kNormMode == 1 ? 2LL : 4LL);
     const bool stream_norm_st =
-        l2_bytes > 0 &&
-        static_cast<std::int64_t>(tokens) * width * static_cast<std::int64_t>(sizeof(NormOutT)) >
-            (static_cast<std::int64_t>(l2_bytes) / 2);
+        l2_bytes > 0 && static_cast<std::int64_t>(tokens) * width * norm_bytes_per_elem >
+                            (static_cast<std::int64_t>(l2_bytes) / 2);
     auto launch_prefill = [&](auto strip_tag) {
       constexpr int kStrip = decltype(strip_tag)::value;
       const int total_strips = std::max(1, (tokens + kStrip - 1) / kStrip);
@@ -1669,16 +1781,17 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
       const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(grid_strips)),
                                               dim3(kPrefillThreads), 0, stream);
       if (vec4) {
-        ggml_cuda_kernel_launch(CorridorPrefillVec4Kernel<WeightT, YT, NormOutT, kHasPost, kStrip>,
-                                lp, y, residual, post_in, comb_in, fn, scale, base, norm, h_out,
-                                stream_normed, post_out, comb_out, width, tokens, post_nb1,
-                                comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters,
-                                stream_norm_st);
+        ggml_cuda_kernel_launch(CorridorPrefillVec4Kernel<WeightT, YT, kNormMode, kHasPost, kStrip>,
+                                lp, y, y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, scale,
+                                base, norm, h_out, stream_normed_f32, stream_normed_f16, post_out,
+                                comb_out, width, tokens, post_nb1, comb_nb1, comb_nb2,
+                                params.rms_eps, params.hc_eps, iters, stream_norm_st);
       } else {
         ggml_cuda_kernel_launch(
-            CorridorPrefillScalarKernel<WeightT, YT, NormOutT, kHasPost, kStrip>, lp, y, residual,
-            post_in, comb_in, fn, scale, base, norm, h_out, stream_normed, post_out, comb_out,
-            width, tokens, post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters);
+            CorridorPrefillScalarKernel<WeightT, YT, kNormMode, kHasPost, kStrip>, lp, y, y_add_ptr,
+            y_add_f16, residual, post_in, comb_in, fn, scale, base, norm, h_out, stream_normed_f32,
+            stream_normed_f16, post_out, comb_out, width, tokens, post_nb1, comb_nb1, comb_nb2,
+            params.rms_eps, params.hc_eps, iters);
       }
     };
     if (sched == SinkhornCorridorSchedule::kPrefillStrip16) {
@@ -1700,13 +1813,13 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
   const ggml_cuda_kernel_launch_params mix_lp(dim3(static_cast<unsigned>(geom.chunks)),
                                               dim3(kDecodeMixThreads), 0, stream);
   if (vec4) {
-    ggml_cuda_kernel_launch(CorridorDecodeMixVec4Kernel<WeightT, YT, kHasPost>, mix_lp, y, residual,
-                            post_in, comb_in, fn, h_out, partials, width, tokens, geom.chunk_w,
-                            geom.chunks, post_nb1, comb_nb1, comb_nb2);
+    ggml_cuda_kernel_launch(CorridorDecodeMixVec4Kernel<WeightT, YT, kHasPost>, mix_lp, y,
+                            y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out, partials,
+                            width, tokens, geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
   } else {
     ggml_cuda_kernel_launch(CorridorDecodeMixScalarKernel<WeightT, YT, kHasPost>, mix_lp, y,
-                            residual, post_in, comb_in, fn, h_out, partials, width, tokens,
-                            geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
+                            y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out, partials,
+                            width, tokens, geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
   }
 
   if (sched == SinkhornCorridorSchedule::kSplitKSingleFinish) {
@@ -1714,22 +1827,25 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
       if (width <= 4096) {
         const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(256), 0,
                                                 stream);
-        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<256, true, NormOutT>, lp, partials,
-                                h_src, scale, base, norm, stream_normed, post_out, comb_out, width,
-                                geom.chunks, params.rms_eps, params.hc_eps, iters);
+        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<256, true, kNormMode>, lp,
+                                partials, h_src, scale, base, norm, stream_normed_f32,
+                                stream_normed_f16, post_out, comb_out, width, geom.chunks,
+                                params.rms_eps, params.hc_eps, iters);
       } else {
         const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
                                                 stream);
-        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, true, NormOutT>, lp,
-                                partials, h_src, scale, base, norm, stream_normed, post_out,
-                                comb_out, width, geom.chunks, params.rms_eps, params.hc_eps, iters);
+        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, true, kNormMode>, lp,
+                                partials, h_src, scale, base, norm, stream_normed_f32,
+                                stream_normed_f16, post_out, comb_out, width, geom.chunks,
+                                params.rms_eps, params.hc_eps, iters);
       }
     } else {
       const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
                                               stream);
-      ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, false, NormOutT>, lp, partials,
-                              h_src, scale, base, norm, stream_normed, post_out, comb_out, width,
-                              geom.chunks, params.rms_eps, params.hc_eps, iters);
+      ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, false, kNormMode>, lp,
+                              partials, h_src, scale, base, norm, stream_normed_f32,
+                              stream_normed_f16, post_out, comb_out, width, geom.chunks,
+                              params.rms_eps, params.hc_eps, iters);
     }
     return;
   }
@@ -1743,17 +1859,19 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
       dim3(static_cast<unsigned>(geom.chunks_pre), static_cast<unsigned>(tokens)),
       dim3(kDecodePreThreads), 0, stream);
   if (vec4) {
-    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<true, NormOutT>, pre_lp, h_src, pre_scratch,
-                            stream_normed, ss_partial, width, geom.chunk_pre_w, geom.chunks_pre);
-    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<true, NormOutT>, pre_lp, h_src, pre_scratch,
-                            ss_partial, norm, stream_normed, width, geom.chunk_pre_w,
-                            geom.chunks_pre, params.rms_eps);
+    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<true, kNormMode>, pre_lp, h_src, pre_scratch,
+                            stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
+                            geom.chunks_pre);
+    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<true, kNormMode>, pre_lp, h_src, pre_scratch,
+                            ss_partial, norm, stream_normed_f32, stream_normed_f16, width,
+                            geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
   } else {
-    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<false, NormOutT>, pre_lp, h_src, pre_scratch,
-                            stream_normed, ss_partial, width, geom.chunk_pre_w, geom.chunks_pre);
-    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<false, NormOutT>, pre_lp, h_src, pre_scratch,
-                            ss_partial, norm, stream_normed, width, geom.chunk_pre_w,
-                            geom.chunks_pre, params.rms_eps);
+    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<false, kNormMode>, pre_lp, h_src, pre_scratch,
+                            stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
+                            geom.chunks_pre);
+    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<false, kNormMode>, pre_lp, h_src, pre_scratch,
+                            ss_partial, norm, stream_normed_f32, stream_normed_f16, width,
+                            geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
   }
 }
 
@@ -1793,13 +1911,14 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
   }
   const auto params = SinkhornCorridorParamsOf(node);
   const bool has_post = params.has_post != 0U;
-  const bool f16_normed = params.f16_normed != 0U;
+  const bool f16_normed = params.f16_normed == 1U;
+  const bool dual_normed = params.f16_normed == 2U;
   const bool y_f16 = has_post && node->src[0]->type == GGML_TYPE_F16;
   const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
   const ggml_tensor* fn = has_post ? node->src[4] : node->src[1];
-  const auto layout =
-      *SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
-                             static_cast<std::uint64_t>(x->ne[2]), has_post, f16_normed);
+  const auto layout = *SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
+                                             static_cast<std::uint64_t>(x->ne[2]), has_post,
+                                             f16_normed, dual_normed);
   const int width = static_cast<int>(layout.width);
   const int tokens = static_cast<int>(layout.rows);
   const int nsm = Device(launch).nsm;
@@ -1824,12 +1943,15 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
       using WeightT = decltype(weight_tag);
       using YT = decltype(y_tag);
       constexpr bool kPost = decltype(has_post_tag)::value;
-      if (f16_normed) {
-        DispatchTyped<WeightT, YT, __half, kPost>(layout, params, resolved, nsm, l2_bytes, node,
-                                                  scratch_ptr, stream);
+      if (dual_normed) {
+        DispatchTyped<WeightT, YT, 2, kPost>(layout, params, resolved, nsm, l2_bytes, node,
+                                             scratch_ptr, stream);
+      } else if (f16_normed) {
+        DispatchTyped<WeightT, YT, 1, kPost>(layout, params, resolved, nsm, l2_bytes, node,
+                                             scratch_ptr, stream);
       } else {
-        DispatchTyped<WeightT, YT, float, kPost>(layout, params, resolved, nsm, l2_bytes, node,
-                                                 scratch_ptr, stream);
+        DispatchTyped<WeightT, YT, 0, kPost>(layout, params, resolved, nsm, l2_bytes, node,
+                                             scratch_ptr, stream);
       }
     };
     auto launch_fn = [&](auto weight_tag) {

@@ -103,6 +103,7 @@ constinit std::array kTagGdnConv = std::to_array("llmp.gdn.conv");
 constinit std::array kTagGdnChunk = std::to_array("llmp.gdn.chunk");
 constinit std::array kTagGdnGateProducts = std::to_array("llmp.gdn.gate_products");
 constinit std::array kTagGdnNormGate = std::to_array("llmp.gdn.norm_gate");
+constinit std::array kTagKdaDecayGate = std::to_array("llmp.kda.decay_gate");
 constinit std::array kTagMxfp8Quantize = std::to_array("llmp.mxfp8.quantize");
 constinit std::array kTagMxfp8Swizzle = std::to_array("llmp.mxfp8.swizzle");
 constinit std::array kTagMxfp8Gemm = std::to_array("llmp.mxfp8.gemm");
@@ -429,6 +430,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4HcPre.data(), LlmpOp::kDsv4HcPre},
       {kTagGdnConv.data(), LlmpOp::kGdnConv},
       {kTagGdnNormGate.data(), LlmpOp::kGdnNormGate},
+      {kTagKdaDecayGate.data(), LlmpOp::kKdaDecayGate},
       {kTagHcCombine.data(), LlmpOp::kHcCombine},
       {kTagPleMix.data(), LlmpOp::kPleMix},
       {kTagHcNorm.data(), LlmpOp::kHcNorm},
@@ -998,6 +1000,34 @@ ggml_tensor* GdnGates(ggml_context* context, ggml_tensor* alpha, ggml_tensor* be
   if (!GdnGatesOperands(alpha, beta, dt_bias, ssm_a)) return nullptr;
   return Custom(context, GGML_TYPE_F32, {alpha->ne[0], alpha->ne[1], 2, 1},
                 {alpha, beta, dt_bias, ssm_a}, kTagGdnGates.data());
+}
+
+ggml_tensor* KdaDecayGate(ggml_context* context, ggml_tensor* x, ggml_tensor* dt_b,
+                          ggml_tensor* a_in, float out_scale, float a_scale) {
+  if (!context || !x || !dt_b || !a_in || !IsF32(x) || !IsF32(dt_b) || !IsF32(a_in) ||
+      x->ne[0] <= 0 || x->ne[1] <= 0 || x->ne[2] <= 0 || x->ne[3] != 1 ||
+      !std::isfinite(out_scale) || !std::isfinite(a_scale)) {
+    return nullptr;
+  }
+  const auto d = x->ne[0];
+  const auto h = x->ne[1];
+  const auto t = x->ne[2];
+  const auto ud = static_cast<std::uint64_t>(d);
+  const auto uh = static_cast<std::uint64_t>(h);
+  const auto ut = static_cast<std::uint64_t>(t);
+  const auto limit = static_cast<std::uint64_t>(kInt32Max);
+  if (ud > limit || uh > limit || ut > limit || dt_b->ne[1] != h || dt_b->ne[3] != 1 ||
+      (dt_b->ne[0] != d && dt_b->ne[0] != 1) || (dt_b->ne[2] != t && dt_b->ne[2] != 1) ||
+      a_in->ne[1] != h || a_in->ne[3] != 1 || (a_in->ne[0] != 1 && a_in->ne[0] != d) ||
+      (a_in->ne[2] != 1 && a_in->ne[2] != t) || ud > limit / uh || (ud * uh) > limit / ut) {
+    return nullptr;
+  }
+  ggml_tensor* node =
+      Custom(context, GGML_TYPE_F32, {d, h, t, 1}, {x, dt_b, a_in}, kTagKdaDecayGate.data());
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &out_scale, sizeof(out_scale));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + sizeof(out_scale), &a_scale,
+              sizeof(a_scale));
+  return node;
 }
 
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
@@ -3878,6 +3908,41 @@ std::expected<void, KernelFailure> CheckGdnHistory(const ggml_tensor* node) {
   return history ? CheckDense(node, {x, history}) : CheckDense(node, {x});
 }
 
+std::expected<void, KernelFailure> CheckKdaDecayGate(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kKdaDecayGate, 3); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* dt_b = node->src[1];
+  const ggml_tensor* a_in = node->src[2];
+  const float out_scale = LlmpOpFloat(node, 0);
+  const float a_scale = LlmpOpFloat(node, 1);
+  if (!IsF32(node) || !IsF32(x) || !IsF32(dt_b) || !IsF32(a_in) || x->ne[0] <= 0 || x->ne[1] <= 0 ||
+      x->ne[2] <= 0 || x->ne[3] != 1 || !Shaped(node, x->ne[0], x->ne[1], x->ne[2]) ||
+      !std::isfinite(out_scale) || !std::isfinite(a_scale)) {
+    return Rejected("llmp.kda.decay_gate expects finite scales and F32 [D, H, T] operands");
+  }
+  const std::int64_t d = x->ne[0];
+  const std::int64_t h = x->ne[1];
+  const std::int64_t t = x->ne[2];
+  const auto ud = static_cast<std::uint64_t>(d);
+  const auto uh = static_cast<std::uint64_t>(h);
+  const auto ut = static_cast<std::uint64_t>(t);
+  const auto limit = static_cast<std::uint64_t>(kInt32Max);
+  if (ud > limit || uh > limit || ut > limit || ud > limit / uh || (ud * uh) > limit / ut ||
+      dt_b->ne[1] != h || dt_b->ne[3] != 1 || (dt_b->ne[0] != d && dt_b->ne[0] != 1) ||
+      (dt_b->ne[2] != t && dt_b->ne[2] != 1) || a_in->ne[1] != h || a_in->ne[3] != 1 ||
+      (a_in->ne[0] != 1 && a_in->ne[0] != d) || (a_in->ne[2] != 1 && a_in->ne[2] != t)) {
+    return Rejected("llmp.kda.decay_gate broadcast dimensions or extent invalid");
+  }
+  for (const ggml_tensor* tensor : {x, dt_b, a_in, node}) {
+    if (!Aligned(tensor, sizeof(float))) {
+      return Rejected("llmp.kda.decay_gate aligned operands");
+    }
+  }
+  return CheckDense(node, {x, dt_b, a_in});
+}
+
 std::expected<void, KernelFailure> CheckGdnNormGate(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kGdnNormGate, 3); !checked) {
     return checked;
@@ -3895,7 +3960,8 @@ std::expected<void, KernelFailure> CheckGdnNormGate(const ggml_tensor* node) {
   const auto gate = LlmpOpInt(node, 1);
   if ((gate != 0 && gate != 1) || !IsF32(o) || d != 128 || o->ne[3] != 1 || !Vector(weight, d) ||
       (!IsF32(z) && z->type != GGML_TYPE_BF16) || !Shaped(z, d * heads, t, 1) ||
-      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16 && !quantized) ||
+      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16 && node->type != GGML_TYPE_F16 &&
+       !quantized) ||
       (quantized ? !Shaped(node, static_cast<std::int64_t>(rows.bytes()), 1, 1)
                  : !Shaped(node, d * heads, t, 1)) ||
       !std::isfinite(eps) || eps < 0.0f || std::cmp_greater(heads * t, kInt32Max)) {
@@ -4324,7 +4390,8 @@ bool KdaChunkNormGatePairs(const ggml_tensor* chunk, const ggml_tensor* norm_gat
       LlmpOpOf(norm_gate) != LlmpOp::kGdnNormGate || norm_gate->src[0] != chunk) {
     return false;
   }
-  if (norm_gate->type != GGML_TYPE_F32 && norm_gate->type != GGML_TYPE_BF16) {
+  if (norm_gate->type != GGML_TYPE_F32 && norm_gate->type != GGML_TYPE_BF16 &&
+      norm_gate->type != GGML_TYPE_F16) {
     return false;
   }
   const bool write = LlmpOpInt(chunk, 0) != 1;
@@ -4341,7 +4408,7 @@ std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chun
   if (!KdaChunkNormGatePairs(chunk, norm_gate)) {
     return Rejected(
         "llmp.kda.chunk_norm_gate requires paired non-state-only kda.fused_chunk (d=128) and "
-        "F32/BF16 norm_gate");
+        "F32/BF16/F16 norm_gate");
   }
   const ggml_tensor* q = chunk->src[0];
   const ggml_tensor* k = chunk->src[1];
@@ -9522,19 +9589,20 @@ std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node) {
 ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
                                   ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
                                   const SinkhornCorridorParams& params) {
-  if (!context || !x || !fn || !scale || !base || !norm || x->ne[0] <= 0 ||
-      x->ne[1] != kSinkhornCorridorStreams || x->ne[2] <= 0 || x->ne[3] != 1 ||
-      fn->ne[0] != x->ne[0] * kSinkhornCorridorStreams || fn->ne[1] != kSinkhornCorridorMixes ||
-      scale->ne[0] != 3 || base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != x->ne[0] ||
+  constexpr auto kStreams = static_cast<std::int64_t>(kSinkhornCorridorStreams);
+  constexpr auto kMixes = static_cast<std::int64_t>(kSinkhornCorridorMixes);
+  if (!context || !x || !fn || !scale || !base || !norm || x->ne[0] <= 0 || x->ne[1] != kStreams ||
+      x->ne[2] <= 0 || x->ne[3] != 1 || fn->ne[0] != x->ne[0] * kStreams || fn->ne[1] != kMixes ||
+      scale->ne[0] != 3 || base->ne[0] != kMixes || norm->ne[0] != x->ne[0] ||
       params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
-      params.f16_normed > 1U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
+      params.f16_normed > 2U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
       !std::isfinite(params.hc_eps) || params.hc_eps < 0.0F ||
       !SinkhornCorridorWeightType(fn->type)) {
     return nullptr;
   }
-  const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
-                                            static_cast<std::uint64_t>(x->ne[2]),
-                                            /*has_post=*/false, params.f16_normed != 0U);
+  const auto layout = SinkhornCorridorShape(
+      static_cast<std::uint64_t>(x->ne[0]), params.streams, static_cast<std::uint64_t>(x->ne[2]),
+      /*has_post=*/false, params.f16_normed == 1U, params.f16_normed == 2U);
   if (!layout) return nullptr;
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
   static_assert(sizeof(LlmpCustomParams) <= offset);
@@ -9550,34 +9618,44 @@ ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_te
 ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_tensor* residual,
                                   ggml_tensor* post_in, ggml_tensor* comb_in, ggml_tensor* fn,
                                   ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
-                                  const SinkhornCorridorParams& params) {
+                                  const SinkhornCorridorParams& params, ggml_tensor* y_add) {
+  constexpr auto kStreams = static_cast<std::int64_t>(kSinkhornCorridorStreams);
+  constexpr auto kMixes = static_cast<std::int64_t>(kSinkhornCorridorMixes);
   if (!context || !y || !residual || !post_in || !comb_in || !fn || !scale || !base || !norm ||
-      residual->ne[0] <= 0 || residual->ne[1] != kSinkhornCorridorStreams || residual->ne[2] <= 0 ||
+      residual->ne[0] <= 0 || residual->ne[1] != kStreams || residual->ne[2] <= 0 ||
       residual->ne[3] != 1 || y->ne[0] != residual->ne[0] || y->ne[1] != residual->ne[2] ||
       (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_F16) ||
-      post_in->ne[0] != kSinkhornCorridorStreams || post_in->ne[1] != residual->ne[2] ||
-      comb_in->ne[0] != kSinkhornCorridorStreams || comb_in->ne[1] != kSinkhornCorridorStreams ||
-      comb_in->ne[2] != residual->ne[2] ||
-      fn->ne[0] != residual->ne[0] * kSinkhornCorridorStreams ||
-      fn->ne[1] != kSinkhornCorridorMixes || scale->ne[0] != 3 ||
-      base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != residual->ne[0] ||
-      params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
-      params.f16_normed > 1U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
-      !std::isfinite(params.hc_eps) || params.hc_eps < 0.0F ||
-      !SinkhornCorridorWeightType(fn->type)) {
+      (y_add != nullptr &&
+       (y_add->ne[0] != residual->ne[0] || y_add->ne[1] != residual->ne[2] || y_add->ne[2] != 1 ||
+        y_add->ne[3] != 1 || (y_add->type != GGML_TYPE_F32 && y_add->type != GGML_TYPE_F16))) ||
+      post_in->ne[0] != kStreams || post_in->ne[1] != residual->ne[2] ||
+      comb_in->ne[0] != kStreams || comb_in->ne[1] != kStreams ||
+      comb_in->ne[2] != residual->ne[2] || fn->ne[0] != residual->ne[0] * kStreams ||
+      fn->ne[1] != kMixes || scale->ne[0] != 3 || base->ne[0] != kMixes ||
+      norm->ne[0] != residual->ne[0] || params.iterations == 0 ||
+      params.streams != kSinkhornCorridorStreams || params.f16_normed > 2U ||
+      !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
+      params.hc_eps < 0.0F || !SinkhornCorridorWeightType(fn->type)) {
     return nullptr;
   }
-  const auto layout = SinkhornCorridorShape(
-      static_cast<std::uint64_t>(residual->ne[0]), params.streams,
-      static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true, params.f16_normed != 0U);
+  const auto layout =
+      SinkhornCorridorShape(static_cast<std::uint64_t>(residual->ne[0]), params.streams,
+                            static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true,
+                            params.f16_normed == 1U, params.f16_normed == 2U);
   if (!layout) return nullptr;
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
   static_assert(sizeof(LlmpCustomParams) <= offset);
   SinkhornCorridorParams stored = params;
   stored.has_post = 1;
-  ggml_tensor* node =
-      Custom(context, GGML_TYPE_F32, {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
-             {y, residual, post_in, comb_in, fn, scale, base, norm}, kTagSinkhornCorridor.data());
+  ggml_tensor* node = y_add != nullptr
+                          ? Custom(context, GGML_TYPE_F32,
+                                   {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
+                                   {y, residual, post_in, comb_in, fn, scale, base, norm, y_add},
+                                   kTagSinkhornCorridor.data())
+                          : Custom(context, GGML_TYPE_F32,
+                                   {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
+                                   {y, residual, post_in, comb_in, fn, scale, base, norm},
+                                   kTagSinkhornCorridor.data());
   std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &stored, sizeof(stored));
   return node;
 }

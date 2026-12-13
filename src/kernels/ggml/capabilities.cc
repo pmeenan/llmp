@@ -366,7 +366,7 @@ constexpr std::array kBf16OrF16 = {Encoding::kBF16, Encoding::kF16};
 constexpr std::array kBf16OrF16OrF32 = {Encoding::kBF16, Encoding::kF16, Encoding::kF32};
 constexpr std::array<Rule, 3> kFloat16VectorProduct = {
     {{.operand = 0, .encodings = kBf16OrF16OrF32, .layouts = kDense},
-     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16OrF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kQ8Prepare = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -597,6 +597,11 @@ constexpr std::array<Rule, 3> kNormGateRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32Bf16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kKdaDecayGateRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kHeadGateRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1213,16 +1218,23 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
       p->reserved[0] || p->reserved[1])
     return false;
   const auto* w = Operand(q, 0);
-  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
-             w->encoding != Encoding::kF32))
+  const auto* x = Operand(q, 1);
+  if (!w ||
+      (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
+       w->encoding != Encoding::kF32) ||
+      !x ||
+      (x->encoding != Encoding::kBF16 && x->encoding != Encoding::kF16 &&
+       x->encoding != Encoding::kF32))
     return false;
   const std::uint64_t batches = w->ne[2];
   if (batches < 1 || batches > 65535 || w->ne[3] != 1) return false;
   if (batches == 1 && q.k < 128) return false;
   if (batches > 1 && (q.k % 16) != 0) return false;
-  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
+  if (!q.row_invariant && (w->encoding != Encoding::kF32 || x->encoding != Encoding::kF32) &&
+      q.rows > 8)
+    return false;
   if (!q.row_invariant && batches == 1 && w->encoding == Encoding::kBF16 &&
-      std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
+      x->encoding == Encoding::kF32 && std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
         return t.implementation == kMulMatVecFRows && t.rows == q.rows && t.k == q.k &&
                t.n == q.n && t.output_encoding == Encoding::kF32;
       })) {
@@ -1238,11 +1250,14 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
     std::uint64_t pitch = 0;
     if (__builtin_mul_overflow(columns, element, &pitch)) return false;
     const auto& m = *op->memory;
+    const bool align_ok =
+        (m.root_alignment >= align && (m.root_alignment % align) == 0) ||
+        (m.root_alignment == 0 && (op->binding.source == ex::OperandSource::kOther ||
+                                   op->binding.source == ex::OperandSource::kUnknown));
     // Do not require nb[2] >= rows * nb[1]: Permute(q_nope, {0, 2, 1, 3}) has
     // nb[1] (token stride) larger than nb[2] (head stride).
     return m.nb[0] == element && m.nb[1] >= pitch && (m.nb[1] % align) == 0 &&
-           (batch == 1 || (m.nb[2] % align) == 0) && m.root_alignment >= align &&
-           (m.root_alignment % align) == 0 && (m.view_offset % align) == 0;
+           (batch == 1 || (m.nb[2] % align) == 0) && align_ok && (m.view_offset % align) == 0;
   };
   const auto packed_out = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
                               std::uint64_t rows, std::uint64_t batch, std::uint64_t element,
@@ -1259,13 +1274,17 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
         __builtin_mul_overflow(plane, batch, &bytes))
       return false;
     const auto& m = *op->memory;
-    return m.nb == std::array<std::uint64_t, 4>{element, pitch, plane, bytes} &&
-           m.root_alignment >= align && (m.root_alignment % align) == 0 &&
+    const bool align_ok =
+        (m.root_alignment >= align && (m.root_alignment % align) == 0) ||
+        (m.root_alignment == 0 && (op->binding.source == ex::OperandSource::kOther ||
+                                   op->binding.source == ex::OperandSource::kUnknown));
+    return m.nb == std::array<std::uint64_t, 4>{element, pitch, plane, bytes} && align_ok &&
            (m.view_offset % align) == 0;
   };
   const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
+  const std::uint64_t x_elem = x->encoding == Encoding::kF32 ? 4 : 2;
   return strided3d(0, w->encoding, q.k, q.n, batches, w_elem, 16) &&
-         strided3d(1, Encoding::kF32, q.k, q.rows, batches, 4, 16) &&
+         strided3d(1, x->encoding, q.k, q.rows, batches, x_elem, 16) &&
          packed_out(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, batches, 4, 4);
 }
 
@@ -1286,11 +1305,17 @@ bool AcceptsBf16VecAdd(const ex::CapabilityQuery& q) {
   const auto* x = Operand(q, 1);
   const auto* bias = Operand(q, 2);
   const auto* out = Operand(q, ex::kOutputOperand);
-  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
-             w->encoding != Encoding::kF32))
+  if (!w ||
+      (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
+       w->encoding != Encoding::kF32) ||
+      !x ||
+      (x->encoding != Encoding::kBF16 && x->encoding != Encoding::kF16 &&
+       x->encoding != Encoding::kF32))
     return false;
   if (w->ne[2] != 1 || w->ne[3] != 1) return false;
-  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
+  if (!q.row_invariant && (w->encoding != Encoding::kF32 || x->encoding != Encoding::kF32) &&
+      q.rows > 8)
+    return false;
   const auto strided2d = [&](const ex::OperandFormat* op, Encoding encoding, std::uint64_t columns,
                              std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
     if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
@@ -1299,7 +1324,7 @@ bool AcceptsBf16VecAdd(const ex::CapabilityQuery& q) {
     std::uint64_t pitch = 0;
     if (__builtin_mul_overflow(columns, element, &pitch)) return false;
     const auto& m = *op->memory;
-    return m.nb[0] == element && (rows == 1 || (m.nb[1] >= pitch && (m.nb[1] % align) == 0)) &&
+    return m.nb[0] == element && (rows == 1 || m.nb[1] >= pitch) && (m.nb[1] % align) == 0 &&
            (m.root_alignment == 0 ||
             (m.root_alignment >= align && (m.root_alignment % align) == 0)) &&
            (m.view_offset % align) == 0;
@@ -1319,8 +1344,9 @@ bool AcceptsBf16VecAdd(const ex::CapabilityQuery& q) {
       return false;
   }
   const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
+  const std::uint64_t x_elem = x->encoding == Encoding::kF32 ? 4 : 2;
   if (!strided2d(w, w->encoding, q.k, q.n, w_elem, 16) ||
-      !strided2d(x, Encoding::kF32, q.k, q.rows, 4, 16))
+      !strided2d(x, x->encoding, q.k, q.rows, x_elem, 16))
     return false;
   if (!bias || (bias->ne[1] != 1 && bias->ne[1] != q.rows)) return false;
   return strided2d(bias, Encoding::kF32, q.n, bias->ne[1], 4, 4);
@@ -4113,11 +4139,19 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
     return false;
   }
   const std::uint64_t normed_op = kHasPost ? (kOut + 1ULL) : kOut;
+  const std::uint64_t dual_op = kHasPost ? (kOut + 4ULL) : (kOut + 3ULL);
   const auto* normed_desc = Operand(q, normed_op);
-  const bool f16_normed = normed_desc != nullptr && normed_desc->encoding == Encoding::kF16;
-  const auto layout = SinkhornCorridorShape(width, p->streams, tokens, kHasPost, f16_normed);
+  const auto* dual_desc = p->dual_normed ? Operand(q, dual_op) : nullptr;
+  const bool f16_normed =
+      !p->dual_normed && normed_desc != nullptr && normed_desc->encoding == Encoding::kF16;
+  const auto layout =
+      SinkhornCorridorShape(width, p->streams, tokens, kHasPost, f16_normed, p->dual_normed);
   const auto* weights = Operand(q, fn_op);
-  if (!layout || !weights) return false;
+  if (!layout || !weights || p->reserved[0] || p->reserved[1] || p->reserved[2]) return false;
+  if (p->dual_normed && (!normed_desc || normed_desc->encoding != Encoding::kF32 || !dual_desc ||
+                         dual_desc->encoding != Encoding::kF16)) {
+    return false;
+  }
   const std::uint64_t fn_bytes = weights->encoding == Encoding::kF32 ? 4ULL : 2ULL;
   if (weights->encoding != Encoding::kF32 && weights->encoding != Encoding::kF16 &&
       weights->encoding != Encoding::kBF16) {
@@ -4127,50 +4161,61 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
     return false;
 
   if constexpr (kHasPost) {
-    if (q.operands.size() != 12 || !ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
+    const bool has_y_add = Has(q, 8);
+    const std::uint64_t expected_ops =
+        12ULL + (p->dual_normed ? 1ULL : 0ULL) + (has_y_add ? 1ULL : 0ULL);
+    if (q.operands.size() != expected_ops || !ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
         !ShapedOperand(q, 1, {width, layout->streams, tokens, 1}) ||
         !ShapedOperand(q, 2, {layout->streams, tokens, 1, 1}) ||
         !ShapedOperand(q, 3, {layout->streams, layout->streams, tokens, 1}) ||
         !ShapedOperand(q, 4, {width * layout->streams, layout->mixes, 1, 1}) ||
         !ShapedOperand(q, 5, {3, 1, 1, 1}) || !ShapedOperand(q, 6, {layout->mixes, 1, 1, 1}) ||
         !ShapedOperand(q, 7, {width, 1, 1, 1}) ||
+        (has_y_add && !ShapedOperand(q, 8, {width, tokens, 1, 1})) ||
         !ShapedOperand(q, kOut, {width, layout->streams, tokens, 1}) ||
         !ShapedOperand(q, kOut + 1, {width, tokens, 1, 1}) ||
         !ShapedOperand(q, kOut + 2, {layout->streams, tokens, 1, 1}) ||
-        !ShapedOperand(q, kOut + 3, {layout->streams, layout->streams, tokens, 1})) {
+        !ShapedOperand(q, kOut + 3, {layout->streams, layout->streams, tokens, 1}) ||
+        (p->dual_normed && !ShapedOperand(q, dual_op, {width, tokens, 1, 1}))) {
       return false;
     }
   } else {
-    if (q.operands.size() != 8 || !ShapedOperand(q, 0, {width, layout->streams, tokens, 1}) ||
+    if (q.operands.size() != (p->dual_normed ? 9ULL : 8ULL) ||
+        !ShapedOperand(q, 0, {width, layout->streams, tokens, 1}) ||
         !ShapedOperand(q, 1, {width * layout->streams, layout->mixes, 1, 1}) ||
         !ShapedOperand(q, 2, {3, 1, 1, 1}) || !ShapedOperand(q, 3, {layout->mixes, 1, 1, 1}) ||
         !ShapedOperand(q, 4, {width, 1, 1, 1}) || !ShapedOperand(q, kOut, {width, tokens, 1, 1}) ||
         !ShapedOperand(q, kOut + 1, {layout->streams, tokens, 1, 1}) ||
-        !ShapedOperand(q, kOut + 2, {layout->streams, layout->streams, tokens, 1})) {
+        !ShapedOperand(q, kOut + 2, {layout->streams, layout->streams, tokens, 1}) ||
+        (p->dual_normed && !ShapedOperand(q, dual_op, {width, tokens, 1, 1}))) {
       return false;
     }
   }
 
-  for (const auto& operand : q.operands) {
+  const bool has_y_add = kHasPost && Has(q, 8);
+  return std::ranges::all_of(q.operands, [&](const ex::OperandFormat& operand) {
     if (operand.layout != Layout::kDense) return false;
     if (kHasPost && (operand.operand == 2 || operand.operand == 3)) {
-      if (operand.encoding != Encoding::kF32 || !StridedF32ExtentFits(operand)) return false;
-      continue;
+      return operand.encoding == Encoding::kF32 && StridedF32ExtentFits(operand);
     }
-    const bool allow_f16_io = (kHasPost && operand.operand == 0) || operand.operand == normed_op;
+    const bool allow_f16_io =
+        (kHasPost && (operand.operand == 0 || (has_y_add && operand.operand == 8))) ||
+        (!p->dual_normed && operand.operand == normed_op) ||
+        (p->dual_normed && operand.operand == dual_op);
     if (allow_f16_io && operand.encoding != Encoding::kF32 && operand.encoding != Encoding::kF16) {
       return false;
     }
     if (!allow_f16_io && operand.operand != fn_op && operand.encoding != Encoding::kF32) {
       return false;
     }
-    const std::uint64_t elem_bytes =
-        operand.operand == fn_op
-            ? fn_bytes
-            : (operand.encoding == Encoding::kF16 ? sizeof(std::uint16_t) : sizeof(float));
-    if (!KnownAligned(operand, elem_bytes) || !NativePacked(operand, elem_bytes)) return false;
-  }
-  return true;
+    std::uint64_t elem_bytes = sizeof(float);
+    if (operand.operand == fn_op) {
+      elem_bytes = fn_bytes;
+    } else if (operand.encoding == Encoding::kF16) {
+      elem_bytes = sizeof(std::uint16_t);
+    }
+    return KnownAligned(operand, elem_bytes) && NativePacked(operand, elem_bytes);
+  });
 }
 bool NativeRows(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 0);
@@ -4838,6 +4883,7 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
   }
   return true;
 }
+
 bool PackedQ16_0(const ex::OperandFormat* op) {
   if (!op || op->ne[0] == 0 || op->ne[0] % 128 != 0) return false;
   if (!op->memory) return true;
@@ -5413,13 +5459,14 @@ bool AcceptsGdnNormGate(const ex::CapabilityQuery& q) {
       (!ShapedOperand(q, 2, {128, heads, t, 1}) && !ShapedOperand(q, 2, {k, t, 1, 1}))) {
     return false;
   }
-  if ((out->encoding != Encoding::kF32 && out->encoding != Encoding::kBF16) ||
+  if ((out->encoding != Encoding::kF32 && out->encoding != Encoding::kBF16 &&
+       out->encoding != Encoding::kF16) ||
       out->layout != Layout::kDense || !ShapedOperand(q, kOut, {128, heads, t, 1})) {
     return false;
   }
   for (const auto* op : {o, weight, z, out}) {
     if (!op->memory) continue;
-    const auto elem = op->encoding == Encoding::kBF16 ? 2U : 4U;
+    const auto elem = (op->encoding == Encoding::kBF16 || op->encoding == Encoding::kF16) ? 2U : 4U;
     const auto& m = *op->memory;
     if (m.nb[0] != elem) return false;
     std::uint64_t stride = elem;
@@ -5433,6 +5480,37 @@ bool AcceptsGdnNormGate(const ex::CapabilityQuery& q) {
     }
   }
   return true;
+}
+
+bool AcceptsKdaDecayGate(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::KdaDecayGateParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* dt_b = Operand(q, 1);
+  const auto* a_in = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !std::isfinite(p->out_scale) || !std::isfinite(p->a_scale) || !x || !dt_b || !a_in ||
+      !out || Has(q, 3) || Has(q, kOut + 1)) {
+    return false;
+  }
+  const std::uint64_t d = x->ne[0];
+  const std::uint64_t h = x->ne[1];
+  const std::uint64_t t = x->ne[2];
+  if (d == 0 || h == 0 || t == 0 || x->ne[3] != 1 || d > static_cast<std::uint64_t>(INT32_MAX) ||
+      h > static_cast<std::uint64_t>(INT32_MAX) || t > static_cast<std::uint64_t>(INT32_MAX) ||
+      d > static_cast<std::uint64_t>(INT32_MAX) / h ||
+      d * h > static_cast<std::uint64_t>(INT32_MAX) / t || !ShapedOperand(q, kOut, {d, h, t, 1})) {
+    return false;
+  }
+  const bool dt_ok = ShapedOperand(q, 1, {d, h, 1, 1}) || ShapedOperand(q, 1, {d, h, t, 1}) ||
+                     ShapedOperand(q, 1, {1, h, 1, 1}) || ShapedOperand(q, 1, {1, h, t, 1});
+  const bool a_ok = ShapedOperand(q, 2, {1, h, 1, 1}) || ShapedOperand(q, 2, {1, h, t, 1}) ||
+                    ShapedOperand(q, 2, {d, h, 1, 1}) || ShapedOperand(q, 2, {d, h, t, 1});
+  if (!dt_ok || !a_ok) return false;
+  return std::ranges::all_of(std::array{x, dt_b, a_in, out}, [](const ex::OperandFormat* op) {
+    return op->encoding == Encoding::kF32 && op->layout == Layout::kDense &&
+           (!op->memory || (NativePacked(*op, 4) && KnownAligned(*op, 4)));
+  });
 }
 
 bool AcceptsGatedDelta(const ex::CapabilityQuery& q) {
@@ -8133,7 +8211,8 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
         (accepts == &AcceptsFloatProduct || accepts == &AcceptsCublasProduct ||
          accepts == &AcceptsFloatRows))
       result.product_arithmetic = &Bf16ProductArithmetic;
-    if (std::ranges::any_of(rules, [](const Rule& rule) {
+    if (accepts != &AcceptsBf16Vec128 && accepts != &AcceptsBf16VecAdd &&
+        std::ranges::any_of(rules, [](const Rule& rule) {
           return rule.operand == 1 && std::ranges::contains(rule.encodings, Encoding::kBF16);
         }))
       result.product_arithmetic = &Bf16ProductArithmetic;
@@ -8194,7 +8273,7 @@ constexpr ex::Capability Bf16VectorProduct() {
 
 constexpr std::array<Rule, 4> kBf16VecAddRules = {
     {{.operand = 0, .encodings = kBf16OrF16OrF32, .layouts = kDense},
-     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16OrF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 
@@ -8215,6 +8294,13 @@ constexpr ex::Capability Bf16Vec128Product() {
                   .max_rows = static_cast<std::uint32_t>(kRowInvariantColumns),
                   .k_multiple = 8,
                   .n_multiple = 1});
+  cap.priority_for = +[](const ex::CapabilityQuery& q) -> std::uint16_t {
+    const auto* w = Operand(q, 0);
+    const auto* x = Operand(q, 1);
+    const std::uint16_t boost =
+        (w && x && (w->encoding != Encoding::kBF16 || x->encoding != Encoding::kBF16)) ? 1U : 0U;
+    return static_cast<std::uint16_t>(kNativeProductPriority + 4U + boost);
+  };
   cap.needs_tuning = false;
   return cap;
 }
@@ -8955,6 +9041,10 @@ const std::array kEntries = {
           "planes"},
     Entry{kGdnNormGateName, Cap(F(FusedKind::kNormGate), kNormGateRules, &AcceptsGdnNormGate, true),
           "; selectable for the build's SASS architectures: heads of 128"},
+    Entry{kKdaDecayGateName,
+          Cap(F(FusedKind::kKdaDecayGate), kKdaDecayGateRules, &AcceptsKdaDecayGate, true),
+          "; selectable for the build's SASS architectures: fused F32 KDA decay gate "
+          "(x + dt_b) * (a_scale * a_in) -> out_scale * sigmoid"},
     Entry{kGatedDeltaNetName,
           Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDelta, false),
           "; selectable for the build's SASS architectures: one sequence, heads of 16, 32, 64 or "

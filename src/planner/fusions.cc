@@ -3296,6 +3296,135 @@ std::optional<Match> GdnNormGateMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{gmn, 0}}, std::move(emit));
 }
 
+// kda_decay_gate: Add(x, dt_b) -> [optional Scale(a_in)] -> Mul -> Unary(Sigmoid) ->
+// [optional Scale(out_scale)] into FusedKind::kKdaDecayGate (`llmp.kda.decay_gate`).
+std::optional<Match> KdaDecayGateMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kUnary) || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& sig = c.node(anchor);
+  if (sig.Params<ir::UnaryParams>().fn != ir::UnaryFn::kSigmoid || sig.nsrc != 1 || sig.nout != 1) {
+    return std::nullopt;
+  }
+  NodeId end_id = anchor;
+  float out_scale = 1.0F;
+  if (!c.external(sig.out[0]) && !c.kept(sig.out[0])) {
+    if (const auto r = Only(c, sig.out[0]);
+        r && r->valid() && !c.taken(*r) && Is(c, *r, Op::kScale)) {
+      const ir::Node& sn = c.node(*r);
+      const auto sp = sn.Params<ir::ScaleParams>();
+      if (sn.nsrc == 1 && sn.nout == 1 && sn.src[0] == sig.out[0] && sn.batch == sig.batch &&
+          sp.bias == 0.0F) {
+        out_scale = sp.scale;
+        end_id = *r;
+      }
+    }
+  }
+  if (!sig.src[0].valid() || c.external(sig.src[0]) || c.kept(sig.src[0]) ||
+      Only(c, sig.src[0]) != anchor) {
+    return std::nullopt;
+  }
+  const NodeId mul_id = Made(c, sig.src[0]);
+  if (!Is(c, mul_id, Op::kMul) || c.taken(mul_id)) {
+    return std::nullopt;
+  }
+  const ir::Node& mul = c.node(mul_id);
+  if (mul.nsrc != 2 || mul.nout != 1 || mul.batch != sig.batch) {
+    return std::nullopt;
+  }
+  const TensorId end_out = c.node(end_id).out[0];
+  const ir::TensorDesc& od = c.tensor(end_out);
+  if (od.format.encoding != Encoding::kF32 || od.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(od) || od.ne(3) != 1 || od.ne(0) == 0 || od.ne(1) == 0 || od.ne(2) == 0 ||
+      !std::isfinite(out_scale)) {
+    return std::nullopt;
+  }
+  const auto is_f32_dense = [&](const ir::TensorDesc& td) {
+    return td.format.encoding == Encoding::kF32 && td.format.layout == format::Layout::kDense &&
+           ir::IsContiguous(td) && td.segment == od.segment;
+  };
+  const std::uint64_t d = od.ne(0);
+  const std::uint64_t h = od.ne(1);
+  const std::uint64_t t = od.ne(2);
+  for (std::size_t side = 0; side < 2; ++side) {
+    const TensorId add_t = mul.src[side];
+    const TensorId a_t = mul.src[1U - side];
+    if (!add_t.valid() || !a_t.valid() || c.external(add_t) || c.kept(add_t) ||
+        Only(c, add_t) != mul_id) {
+      continue;
+    }
+    const NodeId add_id = Made(c, add_t);
+    if (!Is(c, add_id, Op::kAdd) || c.taken(add_id)) continue;
+    const ir::Node& add = c.node(add_id);
+    if (add.nsrc != 2 || add.nout != 1 || add.batch != sig.batch || !add.src[0].valid() ||
+        !add.src[1].valid()) {
+      continue;
+    }
+    TensorId x{};
+    TensorId dt_b{};
+    const auto& ad0 = c.tensor(add.src[0]);
+    const auto& ad1 = c.tensor(add.src[1]);
+    const auto dt_shape_ok = [&](const ir::TensorDesc& td) {
+      return is_f32_dense(td) && td.ne(3) == 1 && td.ne(1) == h &&
+             (td.ne(0) == d || td.ne(0) == 1) && (td.ne(2) == 1 || td.ne(2) == t);
+    };
+    if (is_f32_dense(ad0) && ad0.shape().ne == od.shape().ne && dt_shape_ok(ad1)) {
+      x = add.src[0];
+      dt_b = add.src[1];
+    } else if (is_f32_dense(ad1) && ad1.shape().ne == od.shape().ne && dt_shape_ok(ad0)) {
+      x = add.src[1];
+      dt_b = add.src[0];
+    } else {
+      continue;
+    }
+
+    float a_scale = 1.0F;
+    TensorId a_in = a_t;
+    std::optional<NodeId> a_scale_id{};
+    if (!c.external(a_t) && !c.kept(a_t) && Only(c, a_t) == mul_id) {
+      const NodeId ap = Made(c, a_t);
+      if (Is(c, ap, Op::kScale) && !c.taken(ap)) {
+        const ir::Node& asn = c.node(ap);
+        const auto asp = asn.Params<ir::ScaleParams>();
+        if (asn.nsrc == 1 && asn.nout == 1 && asn.src[0].valid() && asn.batch == sig.batch &&
+            asp.bias == 0.0F) {
+          a_scale = asp.scale;
+          a_in = asn.src[0];
+          a_scale_id = ap;
+        }
+      }
+    }
+    if (!std::isfinite(a_scale)) continue;
+    const ir::TensorDesc& aid = c.tensor(a_in);
+    if (!is_f32_dense(aid) || aid.ne(3) != 1 || aid.ne(1) != h ||
+        (aid.ne(0) != 1 && aid.ne(0) != d) || (aid.ne(2) != 1 && aid.ne(2) != t)) {
+      continue;
+    }
+
+    const ir::KdaDecayGateParams params{.out_scale = out_scale, .a_scale = a_scale};
+    const std::array<TensorId, 3> sources{x, dt_b, a_in};
+    const std::array<const ir::TensorDesc*, 1> outs{&od};
+    if (!Has(c, ir::Fused(FusedKind::kKdaDecayGate), Descs(c, sources), outs,
+             ir::ToBytes(params))) {
+      continue;
+    }
+    Building b(c);
+    if (!b.Add({add_id, mul_id, anchor})) continue;
+    if (a_scale_id && !b.Add(*a_scale_id)) continue;
+    if (end_id != anchor && !b.Add(end_id)) continue;
+    auto emit = [sources, end_id, end_out, params](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(end_id));
+      const std::array<TensorId, 3> src{r.Map(sources[0]), r.Map(sources[1]), r.Map(sources[2])};
+      r.Set(end_out, r.builder().Fused(FusedKind::kKdaDecayGate, src, params)[0]);
+    };
+    if (auto finished = b.Finish({{end_id, 0}}, std::move(emit), sources)) {
+      return finished;
+    }
+  }
+  return std::nullopt;
+}
+
 // --------------------------------------------------------------------- QSA
 
 // interleaved_norm_rope: a head's norm, weight and rotation (llmp.qsa.prep), reading a
@@ -3892,22 +4021,114 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
   const std::size_t normed_idx = want_post ? 1 : 0;
   const std::size_t weight_start = want_post ? 4 : 1;
 
-  NodeId conv_y{};
+  std::vector<NodeId> conv_y_nodes;
   TensorId y_raw{};
+  std::vector<NodeId> add_y_nodes;
+  TensorId add_s0{};
+  TensorId add_s1{};
   if constexpr (kSources == 8) {
     const TensorId y = sources[0];
-    if (c.tensor(y).format.encoding == Encoding::kF32) {
-      const NodeId maybe_conv = Made(c, y);
-      if (Is(c, maybe_conv, Op::kConvert) && !c.taken(maybe_conv)) {
-        const ir::Node& cv = c.node(maybe_conv);
-        const TensorId raw = cv.nsrc == 1 ? cv.src[0] : TensorId{};
-        if (raw.valid() && cv.batch == end_node.batch && !c.external(y) && !c.kept(y) &&
-            Only(c, y) == place && c.tensor(raw).format.encoding == Encoding::kF16 &&
-            c.tensor(raw).format.layout == format::Layout::kDense &&
-            ir::IsContiguous(c.tensor(raw)) && c.tensor(raw).shape().ne == c.tensor(y).shape().ne &&
-            c.tensor(raw).segment == c.tensor(y).segment && Unwritten(c, maybe_conv, place, raw)) {
-          conv_y = maybe_conv;
-          y_raw = raw;
+    const ir::TensorDesc& yd = c.tensor(y);
+    if (yd.format.encoding == Encoding::kF32 || yd.format.encoding == Encoding::kF16) {
+      std::vector<NodeId> post_cv;
+      TensorId cur = y;
+      NodeId reader = place;
+      auto step_chain = [&](Encoding enc) -> bool {
+        for (;;) {
+          if (c.external(cur) || c.kept(cur) || Only(c, cur) != reader ||
+              c.tensor(cur).view_offset != 0)
+            return false;
+          const NodeId nid = Made(c, cur);
+          if (!nid.valid() || c.taken(nid)) return false;
+          const ir::Node& node = c.node(nid);
+          if (node.key != Prim(Op::kReshape) && node.key != Prim(Op::kView)) break;
+          if (node.nsrc != 1 || node.nout != 1 || node.batch != end_node.batch) return false;
+          const TensorId src = node.src[0];
+          if (!src.valid()) return false;
+          const ir::TensorDesc& sd = c.tensor(src);
+          if (sd.format.encoding != enc || sd.format.layout != format::Layout::kDense ||
+              !ir::IsContiguous(sd) || sd.view_offset != 0 || sd.shape().ne != yd.shape().ne ||
+              sd.segment != yd.segment) {
+            return false;
+          }
+          post_cv.push_back(nid);
+          reader = nid;
+          cur = src;
+        }
+        return true;
+      };
+      if (step_chain(yd.format.encoding)) {
+        const NodeId maybe_conv = Made(c, cur);
+        if (yd.format.encoding == Encoding::kF32 && Is(c, maybe_conv, Op::kConvert) &&
+            !c.taken(maybe_conv) && !c.external(cur) && !c.kept(cur) && Only(c, cur) == reader) {
+          const ir::Node& cv = c.node(maybe_conv);
+          const TensorId raw = cv.nsrc == 1 ? cv.src[0] : TensorId{};
+          if (raw.valid() && cv.batch == end_node.batch &&
+              c.tensor(raw).format.encoding == Encoding::kF16 &&
+              c.tensor(raw).format.layout == format::Layout::kDense &&
+              ir::IsContiguous(c.tensor(raw)) && c.tensor(raw).view_offset == 0 &&
+              c.tensor(raw).shape().ne == yd.shape().ne && c.tensor(raw).segment == yd.segment &&
+              Unwritten(c, maybe_conv, place, raw)) {
+            conv_y_nodes = post_cv;
+            conv_y_nodes.push_back(maybe_conv);
+            y_raw = raw;
+            reader = maybe_conv;
+            while (!c.external(y_raw) && !c.kept(y_raw) && Only(c, y_raw) == reader &&
+                   c.tensor(y_raw).view_offset == 0) {
+              const NodeId up = Made(c, y_raw);
+              if (!up.valid() || c.taken(up)) break;
+              const ir::Node& un = c.node(up);
+              if ((un.key != Prim(Op::kReshape) && un.key != Prim(Op::kView)) || un.nsrc != 1 ||
+                  un.nout != 1 || un.batch != end_node.batch) {
+                break;
+              }
+              const TensorId earlier = un.src[0];
+              if (!earlier.valid()) break;
+              const ir::TensorDesc& ed = c.tensor(earlier);
+              if (ed.format.encoding != Encoding::kF16 ||
+                  ed.format.layout != format::Layout::kDense || !ir::IsContiguous(ed) ||
+                  ed.view_offset != 0 || ed.shape().ne != yd.shape().ne ||
+                  ed.segment != yd.segment || !Unwritten(c, up, place, earlier)) {
+                break;
+              }
+              conv_y_nodes.push_back(up);
+              reader = up;
+              y_raw = earlier;
+            }
+          }
+        }
+        if (!y_raw.valid() && want_post && !c.external(cur) && !c.kept(cur) &&
+            Only(c, cur) == reader) {
+          const NodeId maybe_add = Made(c, cur);
+          if (Is(c, maybe_add, Op::kAdd) && !c.taken(maybe_add)) {
+            const ir::Node& an = c.node(maybe_add);
+            if (an.nsrc == 2 && an.nout == 1 && an.batch == end_node.batch && an.src[0].valid() &&
+                an.src[1].valid()) {
+              const ir::TensorDesc& d0 = c.tensor(an.src[0]);
+              const ir::TensorDesc& d1 = c.tensor(an.src[1]);
+              const auto add_ok = [&](const ir::TensorDesc& td) {
+                return (td.format.encoding == Encoding::kF32 ||
+                        td.format.encoding == Encoding::kF16) &&
+                       td.format.layout == format::Layout::kDense && ir::IsContiguous(td) &&
+                       td.shape().ne == yd.shape().ne && td.segment == yd.segment;
+              };
+              bool chain_unwritten = true;
+              for (const NodeId up : post_cv) {
+                if (!Unwritten(c, up, place, c.node(up).src[0])) {
+                  chain_unwritten = false;
+                  break;
+                }
+              }
+              if (chain_unwritten && add_ok(d0) && add_ok(d1) &&
+                  Unwritten(c, maybe_add, place, an.src[0]) &&
+                  Unwritten(c, maybe_add, place, an.src[1])) {
+                add_y_nodes = std::move(post_cv);
+                add_y_nodes.push_back(maybe_add);
+                add_s0 = an.src[0];
+                add_s1 = an.src[1];
+              }
+            }
+          }
         }
       }
     }
@@ -3915,60 +4136,79 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
 
   const TensorId normed_out = outputs[normed_idx];
   std::vector<NodeId> normed_convs;
+  bool has_other_readers = false;
   if (!c.external(normed_out) && !c.kept(normed_out) && !c.readers(normed_out).empty()) {
-    bool all_f16_conv = true;
     for (const NodeId reader : c.readers(normed_out)) {
-      if (c.taken(reader) || !Is(c, reader, Op::kConvert)) {
-        all_f16_conv = false;
-        break;
+      if (!c.taken(reader) && Is(c, reader, Op::kConvert)) {
+        const ir::Node& rn = c.node(reader);
+        const ir::TensorDesc& out_d = rn.nout == 1 ? c.tensor(rn.out[0]) : ir::TensorDesc{};
+        if (rn.nsrc == 1 && rn.nout == 1 && rn.src[0] == normed_out && rn.batch == end_node.batch &&
+            out_d.format.encoding == Encoding::kF16 &&
+            out_d.format.layout == format::Layout::kDense && ir::IsContiguous(out_d) &&
+            out_d.shape().ne == c.tensor(normed_out).shape().ne &&
+            out_d.segment == c.tensor(normed_out).segment) {
+          normed_convs.push_back(reader);
+          continue;
+        }
       }
-      const ir::Node& rn = c.node(reader);
-      if (rn.nsrc != 1 || rn.nout != 1 || rn.src[0] != normed_out || rn.batch != end_node.batch) {
-        all_f16_conv = false;
-        break;
-      }
-      const ir::TensorDesc& out_d = c.tensor(rn.out[0]);
-      if (out_d.format.encoding != Encoding::kF16 ||
-          out_d.format.layout != format::Layout::kDense || !ir::IsContiguous(out_d) ||
-          out_d.shape().ne != c.tensor(normed_out).shape().ne ||
-          out_d.segment != c.tensor(normed_out).segment) {
-        all_f16_conv = false;
-        break;
-      }
-      normed_convs.push_back(reader);
+      has_other_readers = true;
     }
-    if (!all_f16_conv) normed_convs.clear();
   }
 
-  for (const bool try_conv_y : {true, false}) {
-    if (try_conv_y && !conv_y.valid()) continue;
-    for (const bool try_norm_f16 : {true, false}) {
-      if (try_norm_f16 && normed_convs.empty()) continue;
+  enum class NormMode : std::uint8_t { kF32, kF16, kDual };
+  std::array<NormMode, 2> norm_modes{NormMode::kF32, NormMode::kF32};
+  std::size_t norm_mode_count = 1;
+  if (!normed_convs.empty()) {
+    norm_modes[0] = has_other_readers ? NormMode::kDual : NormMode::kF16;
+    norm_modes[1] = NormMode::kF32;
+    norm_mode_count = 2;
+  }
 
-      std::array<TensorId, kSources> eff_sources = sources;
-      if (try_conv_y) eff_sources[0] = y_raw;
+  for (const int y_mode : {1, 2, 0}) {
+    if (y_mode == 1 && !y_raw.valid()) continue;
+    if (y_mode == 2 && (!want_post || !add_s0.valid() || !add_s1.valid())) continue;
+    for (std::size_t nm_idx = 0; nm_idx < norm_mode_count; ++nm_idx) {
+      const NormMode try_norm = norm_modes[nm_idx];
+
+      std::array<TensorId, 9> eff_sources_buf{};
+      std::copy(sources.begin(), sources.end(), eff_sources_buf.begin());
+      std::size_t src_count = kSources;
+      if (y_mode == 1) {
+        eff_sources_buf[0] = y_raw;
+      } else if (y_mode == 2) {
+        eff_sources_buf[0] = add_s0;
+        eff_sources_buf[8] = add_s1;
+        src_count = 9;
+      }
+      const std::span<const TensorId> eff_sources(eff_sources_buf.data(), src_count);
 
       Building match(c);
       bool added = true;
       for (const NodeId nid : body_nodes) added = added && match.Add(nid);
-      if (try_conv_y) added = added && match.Add(conv_y);
-      if (try_norm_f16) {
+      if (y_mode == 1) {
+        for (const NodeId nid : conv_y_nodes) added = added && match.Add(nid);
+      } else if (y_mode == 2) {
+        for (const NodeId nid : add_y_nodes) added = added && match.Add(nid);
+      }
+      if (try_norm != NormMode::kF32) {
         for (const NodeId cid : normed_convs) added = added && match.Add(cid);
       }
       if (!added) continue;
       if (pull_weights &&
-          !match.Pull(place, std::span<const TensorId>(eff_sources).subspan(weight_start))) {
+          !match.Pull(
+              place,
+              std::span<const TensorId>(eff_sources_buf.data(), kSources).subspan(weight_start))) {
         continue;
       }
 
       std::vector<TensorId> closed_outs;
-      closed_outs.reserve(outputs.size() + (try_norm_f16 ? normed_convs.size() : 0));
+      closed_outs.reserve(outputs.size() + (try_norm != NormMode::kF32 ? normed_convs.size() : 0));
       for (std::size_t i = 0; i < outputs.size(); ++i) {
-        if (try_norm_f16 && i == normed_idx) continue;
+        if (try_norm == NormMode::kF16 && i == normed_idx) continue;
         closed_outs.push_back(outputs[i]);
       }
       std::vector<TensorId> conv_outs;
-      if (try_norm_f16) {
+      if (try_norm != NormMode::kF32) {
         conv_outs.reserve(normed_convs.size());
         for (const NodeId cid : normed_convs) {
           const TensorId co = c.node(cid).out[0];
@@ -3990,39 +4230,57 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
       }
       if (reader_before_place) continue;
 
+      ir::SinkhornPreParams eff_params = params;
+      eff_params.dual_normed = (try_norm == NormMode::kDual);
       ir::TensorDesc normed_f16_desc = c.tensor(normed_out);
-      if (try_norm_f16) {
+      if (try_norm != NormMode::kF32) {
         normed_f16_desc.format.encoding = Encoding::kF16;
         normed_f16_desc.nb = ir::NaturalStrides(normed_f16_desc.format);
       }
-      std::array<const ir::TensorDesc*, kOutputs> out_descs{};
+      std::array<const ir::TensorDesc*, kOutputs + 1> out_descs_buf{};
+      std::size_t out_count = kOutputs;
       for (std::size_t i = 0; i < kOutputs; ++i) {
-        out_descs[i] = (try_norm_f16 && i == normed_idx) ? &normed_f16_desc : &c.tensor(outputs[i]);
+        out_descs_buf[i] = (try_norm == NormMode::kF16 && i == normed_idx) ? &normed_f16_desc
+                                                                           : &c.tensor(outputs[i]);
       }
-      if (!Has(c, ir::Fused(kind), Descs(c, eff_sources), out_descs, ir::ToBytes(params))) {
+      if (try_norm == NormMode::kDual) {
+        out_descs_buf[kOutputs] = &normed_f16_desc;
+        out_count = kOutputs + 1;
+      }
+      if (!Has(c, ir::Fused(kind), Descs(c, eff_sources),
+               std::span<const ir::TensorDesc*>(out_descs_buf.data(), out_count),
+               ir::ToBytes(eff_params))) {
         continue;
       }
 
       auto pulled = match.TakePulled();
-      std::array<Encoding, kOutputs> out_encodings{};
+      std::array<Encoding, kOutputs + 1> out_encodings_buf{};
       for (std::size_t i = 0; i < kOutputs; ++i) {
-        out_encodings[i] = (try_norm_f16 && i == normed_idx) ? Encoding::kF16 : Encoding::kF32;
+        out_encodings_buf[i] =
+            (try_norm == NormMode::kF16 && i == normed_idx) ? Encoding::kF16 : Encoding::kF32;
       }
-      auto emit = [eff_sources, outputs, params, place, kind, normed_idx, try_norm_f16,
-                   out_encodings, conv_outs = std::move(conv_outs),
+      if (try_norm == NormMode::kDual) out_encodings_buf[kOutputs] = Encoding::kF16;
+      std::vector<Encoding> out_encodings(out_encodings_buf.begin(),
+                                          out_encodings_buf.begin() + out_count);
+      auto emit = [eff_sources_buf, src_count, outputs, eff_params, place, kind, normed_idx,
+                   try_norm, out_encodings = std::move(out_encodings),
+                   conv_outs = std::move(conv_outs),
                    pulled = std::move(pulled)](RewriteContext& r, int) {
         if (!pulled.empty()) PullLeaves(r, pulled);
         ContextOf(r, r.original().node(place));
-        std::array<TensorId, kSources> mapped_sources{};
-        for (std::size_t i = 0; i < kSources; ++i) mapped_sources[i] = r.Map(eff_sources[i]);
-        const auto out =
-            r.builder().FusedBytes(kind, mapped_sources, ir::ToBytes(params), out_encodings);
+        std::array<TensorId, 9> mapped_sources{};
+        for (std::size_t i = 0; i < src_count; ++i) mapped_sources[i] = r.Map(eff_sources_buf[i]);
+        const auto out = r.builder().FusedBytes(kind, std::span(mapped_sources).first(src_count),
+                                                ir::ToBytes(eff_params), out_encodings);
         for (std::size_t i = 0; i < kOutputs; ++i) {
-          if (try_norm_f16 && i == normed_idx) {
+          if (try_norm == NormMode::kF16 && i == normed_idx) {
             for (const TensorId co : conv_outs) r.Set(co, out[i]);
           } else {
             r.Set(outputs[i], out[i]);
           }
+        }
+        if (try_norm == NormMode::kDual) {
+          for (const TensorId co : conv_outs) r.Set(co, out[kOutputs]);
         }
       };
       if (auto finished = match.Finish({{place, 0}}, std::move(emit), eff_sources)) {

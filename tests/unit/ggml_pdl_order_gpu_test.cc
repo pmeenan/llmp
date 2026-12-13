@@ -50,6 +50,7 @@
 #include "kernels/decode/products.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/tensors.h"
@@ -769,6 +770,63 @@ TEST_F(GgmlPdlOrderTest, MulMatF32VecReadsInputsOnlyAfterProducerFinishes) {
       const std::vector<float> after_producer = Download(dst);
 
       ASSERT_TRUE(kg::MulMatBf16Vec(*launch_, dst).has_value());
+      const std::vector<float> want = Download(dst);
+      ASSERT_EQ(after_producer.size(), want.size());
+      for (std::size_t i = 0; i < after_producer.size(); ++i) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(after_producer[i]),
+                  std::bit_cast<std::uint32_t>(want[i]))
+            << "mismatch at element " << i;
+      }
+    }
+  }
+}
+
+TEST_F(GgmlPdlOrderTest, KdaDecayGateReadsInputsOnlyAfterProducerFinishes) {
+  struct Case {
+    std::int64_t d;
+    std::int64_t h;
+    std::int64_t t;
+  };
+  for (const Case tc : {Case{128, 8, 4}, Case{6, 4, 3}}) {
+    for (const bool produce_dt : {false, true}) {
+      SCOPED_TRACE(
+          std::format("KdaDecayGate {}x{}x{} produce_dt={}", tc.d, tc.h, tc.t, produce_dt));
+      const auto n = static_cast<std::size_t>(tc.d * tc.h * tc.t);
+      const auto dt_n = static_cast<std::size_t>(tc.d * tc.h);
+      std::vector<float> x_data(n);
+      std::vector<float> dt_data(dt_n);
+      std::vector<float> a_data(static_cast<std::size_t>(tc.h));
+      for (std::size_t i = 0; i < n; ++i) {
+        x_data[i] = static_cast<float>(static_cast<int>((i * 19) % 79) - 39) / 16.0f;
+      }
+      for (std::size_t i = 0; i < dt_n; ++i) {
+        dt_data[i] = static_cast<float>(static_cast<int>((i * 11) % 31) - 15) / 16.0f;
+      }
+      for (std::size_t i = 0; i < a_data.size(); ++i) {
+        a_data[i] = 0.25f + (static_cast<float>(i % 5) * 0.1f);
+      }
+      ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.h, tc.t),
+                              produce_dt ? x_data : std::vector<float>{});
+      ggml_tensor* tdt = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.h, 1),
+                               produce_dt ? std::vector<float>{} : dt_data);
+      ggml_tensor* ta = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, tc.h, 1), a_data);
+      ggml_tensor* src =
+          produce_dt ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.h, 1), dt_data)
+                     : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.h, tc.t), x_data);
+      ggml_tensor* dst = Place<float>(kg::KdaDecayGate(c(), tx, tdt, ta, -5.0f, -1.0f));
+      ASSERT_NE(dst, nullptr);
+      ASSERT_TRUE(kg::CheckKdaDecayGate(dst).has_value());
+      ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, dst).has_value());
+      Finish();
+
+      ggml_tensor* target = produce_dt ? tdt : tx;
+      ASSERT_EQ(cudaMemset(target->data, 0, ggml_nbytes(target)), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, src, target, kSpinCycles).has_value());
+      ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, dst).has_value());
+      const std::vector<float> after_producer = Download(dst);
+
+      ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, dst).has_value());
       const std::vector<float> want = Download(dst);
       ASSERT_EQ(after_producer.size(), want.size());
       for (std::size_t i = 0; i < after_producer.size(); ++i) {

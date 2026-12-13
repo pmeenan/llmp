@@ -803,6 +803,8 @@ struct SinkhornPreParams {
   float eps = 0.0F;
   float hc_eps = 0.0F;
   std::uint32_t iterations = 0;
+  bool dual_normed = false;
+  std::array<std::uint8_t, 3> reserved{};
 };
 
 struct DupUpParams {
@@ -856,6 +858,11 @@ struct ScaledUnaryParams {
   float scale = 1.0f;
   UnaryFn fn = UnaryFn::kSilu;
   std::array<std::uint8_t, 3> reserved{};
+};
+
+struct KdaDecayGateParams {
+  float out_scale = 1.0f;
+  float a_scale = 1.0f;
 };
 
 struct HcFoldParams {
@@ -1204,36 +1211,35 @@ static_assert(
     kIsParams<UpsampleParams> && kIsParams<PoolParams> && kIsParams<SampleParams> &&
     kIsParams<CollectiveParams> && kIsParams<NormRopeParams> && kIsParams<OwnerAttnParams> &&
     kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<RelativeWindowAttnParams> &&
-    kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<PleMixParams> &&
-    kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
-    kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
+    kIsParams<ScaledUnaryParams> && kIsParams<KdaDecayGateParams> && kIsParams<HcFoldParams> &&
+    kIsParams<PleMixParams> && kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> &&
+    kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
     kIsParams<GdnOwnersCommitHistParams> && kIsParams<GdnOwnersCommitStepParams> &&
-    kIsParams<GdnChunkParams> &&
-    kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> &&
-    kIsParams<MoeExpertsParams> && kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
-    kIsParams<SpatialNormParams> && kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> &&
-    kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
-    kIsParams<InputParams> && kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> &&
-    kIsParams<PadParams> && kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> &&
-    kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> &&
-    kIsParams<L2ClipParams> && kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> &&
-    kIsParams<SsmScanParams> && kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> &&
-    kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
-    kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
+    kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> &&
+    kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
+    kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
+    kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> &&
+    kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> && kIsParams<InputParams> &&
+    kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
+    kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
+    kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
+    kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> && kIsParams<SsmScanParams> &&
+    kIsParams<SsmDtParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
+    kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
-              sizeof(HcFoldParams) == 12 && sizeof(PleMixParams) == 16 &&
-              sizeof(GdnConvParams) == 16 && sizeof(GdnStepParams) == 4 &&
-              sizeof(GdnOwnersConvParams) == 24 && sizeof(GdnOwnersStepParams) == 16 &&
-              sizeof(GdnOwnersCommitHistParams) == 16 && sizeof(GdnOwnersCommitStepParams) == 24 &&
-              sizeof(GdnChunkParams) == 24 && sizeof(SsmScanParams) == 4 &&
-              sizeof(SsmDtParams) == 12 && sizeof(SsmGateNormParams) == 8 &&
-              sizeof(SsmChunkParams) == 32 && sizeof(SsmOwnersConvParams) == 8 &&
-              sizeof(SsmOwnersScanParams) == 32 &&
+              sizeof(KdaDecayGateParams) == 8 && sizeof(HcFoldParams) == 12 &&
+              sizeof(PleMixParams) == 16 && sizeof(GdnConvParams) == 16 &&
+              sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 24 &&
+              sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnOwnersCommitHistParams) == 16 &&
+              sizeof(GdnOwnersCommitStepParams) == 24 && sizeof(GdnChunkParams) == 24 &&
+              sizeof(SsmScanParams) == 4 && sizeof(SsmDtParams) == 12 &&
+              sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 32 &&
+              sizeof(SsmOwnersConvParams) == 8 && sizeof(SsmOwnersScanParams) == 32 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);
-static_assert(sizeof(SinkhornPreParams) == 16 && sizeof(SpatialNormParams) == 12 &&
+static_assert(sizeof(SinkhornPreParams) == 20 && sizeof(SpatialNormParams) == 12 &&
               sizeof(GroupNormParams) == 12 && sizeof(RopeSectionsParams) == 24 &&
               sizeof(MaskPackParams) == 8 && sizeof(QkAttentionParams) == 8 &&
               sizeof(SplitModulateParams) == 8);

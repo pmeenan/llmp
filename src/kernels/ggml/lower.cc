@@ -7668,9 +7668,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (n.key != ir::Primitive(Op::kMatMul) ||
             (params.accumulate != ir::Accumulate::kDefault &&
              params.accumulate != ir::Accumulate::kF32) ||
-            params.hint != ir::ProductHint::kNone || params.reserved[0] || params.reserved[1] ||
-            !CheckMulMatBf16Vec(node))
+            params.hint != ir::ProductHint::kNone || params.reserved[0] || params.reserved[1])
           return Refused("a selected BF16 128-bit vector product left its physical domain");
+        if (auto checked = CheckMulMatBf16Vec(node); !checked)
+          return std::unexpected(checked.error());
       }
       if (impl.name == kMulMatAddBf16Vec) {
         if (s.nodes.size() != 1 || want.size() != 2)
@@ -8967,6 +8968,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnGates:
     case FusedKind::kGdnGateProducts:
     case FusedKind::kNormGate:
+    case FusedKind::kKdaDecayGate:
     case FusedKind::kHeadGate:
     case FusedKind::kMeanPoolNormRopeStore:
     case FusedKind::kBlockSparseAttention:
@@ -9394,7 +9396,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (!imported_atoms) Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
         return {};
       }
-      if (impl != "ggml.mul_mat.cublas" &&
+      if ((impl == kGemmBf16Name || impl == kGemmBf16LtName || impl == kGemvBf16InvariantName) &&
           ((w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) ||
            (w.format.encoding == Encoding::kF16 && x.format.encoding == Encoding::kF16))) {
         // The hyper-connections' products (their normed streams' and
@@ -9886,21 +9888,29 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto hc = static_cast<std::int64_t>(p.streams);
       const auto tokens = x_t->ne[2];
       const std::size_t normed_ir_idx = has_post ? 1 : 0;
-      const bool f16_normed = n.nout > normed_ir_idx &&
+      const bool dual_normed = p.dual_normed && n.nout == (has_post ? 5U : 4U);
+      const bool f16_normed = !dual_normed && n.nout > normed_ir_idx &&
                               p_.tensor(n.out[normed_ir_idx]).format.encoding == Encoding::kF16;
-      const auto layout =
-          SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
-                                static_cast<std::uint64_t>(tokens), has_post, f16_normed);
+      std::uint32_t norm_mode = 0U;
+      if (dual_normed) {
+        norm_mode = 2U;
+      } else if (f16_normed) {
+        norm_mode = 1U;
+      }
+      const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
+                                                static_cast<std::uint64_t>(tokens), has_post,
+                                                f16_normed, dual_normed);
       if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
       const SinkhornCorridorParams cp{.rms_eps = p.eps,
                                       .hc_eps = p.hc_eps,
                                       .streams = p.streams,
                                       .iterations = p.iterations,
                                       .has_post = has_post ? 1U : 0U,
-                                      .f16_normed = f16_normed ? 1U : 0U};
+                                      .f16_normed = norm_mode};
+      ggml_tensor* y_add = (has_post && n.nsrc > 8 && n.src[8].valid()) ? src(8) : nullptr;
       ggml_tensor* blob =
           has_post ? SinkhornCorridorPost(c_, src(0), src(1), src(2), src(3), src(4), src(5),
-                                          src(6), src(7), cp)
+                                          src(6), src(7), cp, y_add)
                    : SinkhornCorridorInit(c_, src(0), src(1), src(2), src(3), src(4), cp);
       if (!blob) return Refused("Sinkhorn corridor descriptors");
       Node(blob, id);
@@ -9924,6 +9934,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(out_idx++, normed);
       set(out_idx++, post);
       set(out_idx++, comb);
+      if (dual_normed) {
+        ggml_tensor* normed_f16 = TypedView(c_, blob, GGML_TYPE_F16, width, tokens,
+                                            static_cast<std::size_t>(layout->normed_f16_off));
+        Node(normed_f16, id);
+        set(out_idx++, normed_f16);
+      }
       return {};
     }
     case FusedKind::kHcNormPost: {
@@ -10459,12 +10475,27 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       for (const auto& [prepare, producer] : folded_) {
         if (producer == id) into = NodeId{prepare};
       }
-      const ggml_type type = into.valid() ? GGML_TYPE_I8 : GGML_TYPE_F32;
+      const format::Encoding out_enc = p_.tensor(n.out[0]).format.encoding;
+      ggml_type out_type = GGML_TYPE_F32;
+      if (out_enc == format::Encoding::kBF16) {
+        out_type = GGML_TYPE_BF16;
+      } else if (out_enc == format::Encoding::kF16) {
+        out_type = GGML_TYPE_F16;
+      }
+      const ggml_type type = into.valid() ? GGML_TYPE_I8 : out_type;
       ggml_tensor* t =
           GdnNormGate(c_, src(0), src(1), z, p.eps, type, static_cast<std::int32_t>(p.gate));
       Node(t, id);
       set(0, t);
       if (into.valid()) made_.at(p_.node(into).out[0].v) = t;
+      return {};
+    }
+    case FusedKind::kKdaDecayGate: {
+      const auto p = n.Params<ir::KdaDecayGateParams>();
+      ggml_tensor* t = KdaDecayGate(c_, src(0), src(1), src(2), p.out_scale, p.a_scale);
+      if (!t) return Refused("KDA decay gate operands or extents exceed native bounds");
+      Node(t, id);
+      set(0, t);
       return {};
     }
     case FusedKind::kHeadGate: {
@@ -12256,6 +12287,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kGdnNormGate:
             valid = CheckGdnNormGate(node);
             break;
+          case LlmpOp::kKdaDecayGate:
+            valid = CheckKdaDecayGate(node);
+            break;
           case LlmpOp::kSelect:
             valid = CheckSelect(node);
             break;
@@ -12461,6 +12495,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kNormGate)) {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kGdnNormGateName;
+      }
+      if (n.key == ir::Fused(FusedKind::kKdaDecayGate)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kKdaDecayGateName;
       }
       if (n.key == ir::Fused(FusedKind::kAddId)) {
         if (&graph == &g_) return true;
@@ -13466,11 +13504,14 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     if (made.key == ir::Fused(FusedKind::kSinkhornHcInit) ||
         made.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
       const bool has_post = made.key.fused == FusedKind::kSinkhornHcPostPre;
+      const auto p = made.Params<ir::SinkhornPreParams>();
       const auto x = rows(has_post ? 1 : 0);
       const std::size_t normed_idx = has_post ? 1 : 0;
-      const bool f16_normed = made.nout > normed_idx &&
+      const bool dual_normed = p.dual_normed && made.nout == (has_post ? 5U : 4U);
+      const bool f16_normed = !dual_normed && made.nout > normed_idx &&
                               graph.tensor(made.out[normed_idx]).format.encoding == Encoding::kF16;
-      const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed);
+      const auto layout =
+          SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed, dual_normed);
       return layout ? layout->output_bytes : UINT64_MAX;
     }
     if (made.key == ir::Fused(FusedKind::kHcPrep)) {

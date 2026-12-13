@@ -59,10 +59,11 @@ bool StridedF32MatrixOr3D(const ggml_tensor* t, std::int64_t ne0, std::int64_t n
 std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
                                                             std::uint64_t streams,
                                                             std::uint64_t rows, bool has_post,
-                                                            bool f16_normed) {
+                                                            bool f16_normed, bool dual_normed) {
   constexpr std::uint64_t kMaxF32Elems =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
   if (width == 0 || streams != kSinkhornCorridorStreams || rows == 0 ||
+      (f16_normed && dual_normed) ||
       width > static_cast<std::uint64_t>(detail::kInt32Max) / streams ||
       rows > static_cast<std::uint64_t>(detail::kInt32Max)) {
     return std::nullopt;
@@ -83,17 +84,31 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
   }
   const std::uint64_t norm_elem_bytes = f16_normed ? sizeof(std::uint16_t) : sizeof(float);
   const auto normed_aligned = Round256(norm_elems * norm_elem_bytes);
+  const auto normed_f16_aligned =
+      dual_normed ? Round256(norm_elems * sizeof(std::uint16_t)) : std::optional<std::uint64_t>{0};
   const auto post_aligned = Round256(streams * rows * sizeof(float));
   const auto comb_aligned = Round256(streams * streams * rows * sizeof(float));
-  if (!normed_aligned || !post_aligned || !comb_aligned) {
+  if (!normed_aligned || !normed_f16_aligned || !post_aligned || !comb_aligned) {
     return std::nullopt;
   }
   std::uint64_t normed_off = h_aligned;
+  std::uint64_t normed_f16_off = 0;
+  std::uint64_t after_norm = 0;
   std::uint64_t post_off = 0;
   std::uint64_t comb_off = 0;
   std::uint64_t total = 0;
-  if (__builtin_add_overflow(normed_off, *normed_aligned, &post_off) ||
-      __builtin_add_overflow(post_off, *post_aligned, &comb_off) ||
+  if (__builtin_add_overflow(normed_off, *normed_aligned, &after_norm)) {
+    return std::nullopt;
+  }
+  if (dual_normed) {
+    normed_f16_off = after_norm;
+    if (__builtin_add_overflow(normed_f16_off, *normed_f16_aligned, &post_off)) {
+      return std::nullopt;
+    }
+  } else {
+    post_off = after_norm;
+  }
+  if (__builtin_add_overflow(post_off, *post_aligned, &comb_off) ||
       __builtin_add_overflow(comb_off, *comb_aligned, &total) ||
       total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
       total / sizeof(float) > static_cast<std::uint64_t>(detail::kInt32Max)) {
@@ -105,8 +120,10 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
                                 .rows = rows,
                                 .has_post = has_post,
                                 .f16_normed = f16_normed,
+                                .dual_normed = dual_normed,
                                 .h_off = 0,
                                 .normed_off = normed_off,
+                                .normed_f16_off = normed_f16_off,
                                 .post_off = post_off,
                                 .comb_off = comb_off,
                                 .output_bytes = total};
@@ -121,8 +138,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
     return detail::Rejected("not a bound Sinkhorn corridor node");
   }
   const auto params = SinkhornCorridorParamsOf(node);
-  if ((params.has_post != 0U && params.has_post != 1U) ||
-      (params.f16_normed != 0U && params.f16_normed != 1U) ||
+  if ((params.has_post != 0U && params.has_post != 1U) || params.f16_normed > 2U ||
       params.streams != kSinkhornCorridorStreams || params.iterations == 0 ||
       params.iterations > static_cast<std::uint32_t>(detail::kInt32Max) ||
       !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
@@ -131,8 +147,15 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
         "Sinkhorn corridor parameters require 4 streams and finite positive eps");
   }
   const bool has_post = params.has_post != 0U;
-  const bool f16_normed = params.f16_normed != 0U;
-  const int expected_src = has_post ? 8 : 5;
+  const bool f16_normed = params.f16_normed == 1U;
+  const bool dual_normed = params.f16_normed == 2U;
+  const bool has_y_add = has_post && node->src[8] != nullptr;
+  int expected_src = 5;
+  if (has_y_add) {
+    expected_src = 9;
+  } else if (has_post) {
+    expected_src = 8;
+  }
   for (int i = 0; i < expected_src; ++i) {
     if (!detail::Bound(node->src[i])) {
       return detail::Rejected("unbound Sinkhorn corridor source operand");
@@ -155,7 +178,8 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   }
   const auto width = static_cast<std::uint64_t>(x->ne[0]);
   const auto rows = static_cast<std::uint64_t>(x->ne[2]);
-  const auto layout = SinkhornCorridorShape(width, params.streams, rows, has_post, f16_normed);
+  const auto layout =
+      SinkhornCorridorShape(width, params.streams, rows, has_post, f16_normed, dual_normed);
   if (!layout) {
     return detail::Rejected("Sinkhorn corridor extents exceed addressable bounds");
   }
@@ -195,9 +219,12 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
     const ggml_tensor* y = node->src[0];
     const ggml_tensor* post_in = node->src[2];
     const ggml_tensor* comb_in = node->src[3];
-    const bool y_ok = (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_F16) && y->ne[0] == w_i64 &&
-                      y->ne[1] == r_i64 && y->ne[2] == 1 && y->ne[3] == 1 && detail::Packed(y) &&
-                      detail::Aligned(y, ggml_type_size(y->type)) && Backed(y);
+    const auto y_shape_ok = [&](const ggml_tensor* t) {
+      return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->ne[0] == w_i64 &&
+             t->ne[1] == r_i64 && t->ne[2] == 1 && t->ne[3] == 1 && detail::Packed(t) &&
+             detail::Aligned(t, ggml_type_size(t->type)) && Backed(t);
+    };
+    const bool y_ok = y_shape_ok(y) && (!has_y_add || y_shape_ok(node->src[8]));
     if (!y_ok || !StridedF32MatrixOr3D(post_in, 4, r_i64, 1) ||
         !StridedF32MatrixOr3D(comb_in, 4, 4, r_i64) || !detail::Aligned(post_in, sizeof(float)) ||
         !detail::Aligned(comb_in, sizeof(float)) || !Backed(post_in) || !Backed(comb_in)) {

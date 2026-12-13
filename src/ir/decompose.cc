@@ -3138,8 +3138,9 @@ bool ValidSinkhornPreParams(D& d, const SinkhornPreParams& p, std::uint64_t widt
                             std::uint64_t tokens) {
   const std::uint64_t hc = p.streams;
   constexpr std::uint64_t max = INT64_MAX / sizeof(float);
-  return d.check(hc > 0 && p.iterations > 0 && hc <= max / (hc + 2) && width > 0 && tokens > 0 &&
-                     width <= max / hc && width * hc <= max / tokens,
+  return d.check(hc > 0 && p.iterations > 0 && !p.reserved[0] && !p.reserved[1] && !p.reserved[2] &&
+                     hc <= max / (hc + 2) && width > 0 && tokens > 0 && width <= max / hc &&
+                     width * hc <= max / tokens,
                  GraphError::kParams, "positive Sinkhorn parameters with representable storage");
 }
 
@@ -3162,12 +3163,15 @@ Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
                    d.t(d.s(1)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
                GraphError::kShape, "Sinkhorn streams, mixing weights, scales, bases and norm"))
     return {};
-  return DecomposeSinkhornHcPreBody(d, x, d.s(1), d.s(2), d.s(3), d.s(4), p);
+  const Outputs body = DecomposeSinkhornHcPreBody(d, x, d.s(1), d.s(2), d.s(3), d.s(4), p);
+  if (!d.b().ok() || body.n != 3 || !p.dual_normed) return body;
+  const TensorId normed_f16 = d.b().Convert(body.ids[0], format::Encoding::kF16);
+  return Many({body.ids[0], body.ids[1], body.ids[2], normed_f16});
 }
 
 Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(8, 8)) return {};
+  if (!d.need(8, 9)) return {};
   const auto p = Get<SinkhornPreParams>(params);
   const TensorId y = d.s(0);
   const TensorId x = d.s(1);
@@ -3179,8 +3183,16 @@ Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
   const bool y_ok =
       yd.shape().ne == S(width, tokens).ne && (yd.format.encoding == format::Encoding::kF32 ||
                                                yd.format.encoding == format::Encoding::kF16);
+  const TensorId y_add = d.s(8);
+  bool y_add_ok = true;
+  if (y_add.valid()) {
+    const TensorDesc yad = d.t(y_add);
+    y_add_ok =
+        yad.shape().ne == S(width, tokens).ne && (yad.format.encoding == format::Encoding::kF32 ||
+                                                  yad.format.encoding == format::Encoding::kF16);
+  }
   if (!ValidSinkhornPreParams(d, p, width, tokens) ||
-      !d.check(y_ok && HasF32Shape(d, x, S(width, hc, tokens)) &&
+      !d.check(y_ok && y_add_ok && HasF32Shape(d, x, S(width, hc, tokens)) &&
                    HasF32Shape(d, d.s(2), S(hc, tokens)) &&
                    HasF32Shape(d, d.s(3), S(hc, hc, tokens)) && HasF32Shape(d, d.s(5), S(3)) &&
                    HasF32Shape(d, d.s(6), S((2 + hc) * hc)) && HasF32Shape(d, d.s(7), S(width)) &&
@@ -3188,11 +3200,21 @@ Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
                GraphError::kShape,
                "Sinkhorn post residual, streams, carries, mixing weights, scales, bases and norm"))
     return {};
-  const TensorId y_f32 =
+  TensorId y_f32 =
       yd.format.encoding == format::Encoding::kF32 ? y : b.Convert(y, format::Encoding::kF32);
+  if (y_add.valid()) {
+    const TensorId y_add_f32 = d.t(y_add).format.encoding == format::Encoding::kF32
+                                   ? y_add
+                                   : b.Convert(y_add, format::Encoding::kF32);
+    y_f32 = b.Add(y_f32, y_add_f32);
+  }
   const TensorId h_out = b.HcPost(y_f32, x, d.s(2), d.s(3), {.streams = p.streams});
   const Outputs body = DecomposeSinkhornHcPreBody(d, h_out, d.s(4), d.s(5), d.s(6), d.s(7), p);
   if (!b.ok() || body.n != 3) return {};
+  if (p.dual_normed) {
+    const TensorId normed_f16 = b.Convert(body.ids[0], format::Encoding::kF16);
+    return Many({h_out, body.ids[0], body.ids[1], body.ids[2], normed_f16});
+  }
   return Many({h_out, body.ids[0], body.ids[1], body.ids[2]});
 }
 
@@ -3230,6 +3252,22 @@ Outputs DecomposeScaledUnary(D& d, const ParamBytes& params) {
   }
   const auto p = Get<ScaledUnaryParams>(params);
   return One(b.Unary(b.Scale(d.s(0), p.scale), p.fn));
+}
+
+Outputs DecomposeKdaDecayGate(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, 3)) {
+    return {};
+  }
+  const auto p = Get<KdaDecayGateParams>(params);
+  if (!d.check(std::isfinite(p.out_scale) && std::isfinite(p.a_scale), GraphError::kParams,
+               "finite KDA decay gate scales")) {
+    return {};
+  }
+  const TensorId g_raw = b.Add(d.s(0), d.s(1));
+  const TensorId a_term = p.a_scale == 1.0F ? d.s(2) : b.Scale(d.s(2), p.a_scale);
+  const TensorId sig = b.Unary(b.Mul(g_raw, a_term), UnaryFn::kSigmoid);
+  return One(p.out_scale == 1.0F ? sig : b.Scale(sig, p.out_scale));
 }
 
 Outputs DecomposeHcFold(D& d, const ParamBytes& params) {

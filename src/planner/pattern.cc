@@ -3444,6 +3444,93 @@ std::optional<Match> GluF16OutMatch(const MatchContext& c, NodeId anchor) {
   return m;
 }
 
+// norm_gate_f16_out (round 2): a gated RMSNorm (kNormGate) whose only reader
+// chain (through dense contiguous Reshapes / zero-offset Views) is
+// Convert(F32 -> F16) emits F16 directly, preserving exact RNE F16 bits while
+// eliminating the F32->F16 intermediate buffer and Convert kernel.
+struct NormGateOutDetail final : MatchDetail {
+  NodeId ng_id{};
+  std::vector<NodeId> reshapes;
+  NodeId conv_id{};
+};
+
+std::optional<Match> NormGateF16OutMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& ng = c.node(anchor);
+  if (ng.key != ir::Fused(FusedKind::kNormGate) || c.taken(anchor) || ng.nsrc != 3 ||
+      ng.nout != 1 || c.external(ng.out[0])) {
+    return std::nullopt;
+  }
+  const ir::TensorDesc& ngo = c.tensor(ng.out[0]);
+  if (ngo.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(ngo)) {
+    return std::nullopt;
+  }
+  std::vector<NodeId> reshapes;
+  TensorId cur = ng.out[0];
+  NodeId conv_id{};
+  for (int depth = 0; depth < 4; ++depth) {
+    const auto reader = c.OnlyReader(cur);
+    if (!reader || !reader->valid() || c.taken(*reader)) return std::nullopt;
+    const ir::Node& node = c.node(*reader);
+    if ((node.key == Prim(Op::kReshape) ||
+         (node.key == Prim(Op::kView) && ir::IsContiguous(c.tensor(node.out[0])) &&
+          c.tensor(node.out[0]).view_offset == 0 &&
+          ir::Elements(c.tensor(node.out[0]).shape()) == ir::Elements(c.tensor(cur).shape()))) &&
+        node.nsrc == 1 && node.src[0] == cur && !c.external(node.out[0])) {
+      reshapes.push_back(*reader);
+      cur = node.out[0];
+      continue;
+    }
+    if (node.key == Prim(Op::kConvert) && node.nsrc == 1 && node.src[0] == cur) {
+      conv_id = *reader;
+      break;
+    }
+    return std::nullopt;
+  }
+  if (!conv_id.valid()) return std::nullopt;
+  const ir::Node& conv = c.node(conv_id);
+  const ir::TensorDesc& co = c.tensor(conv.out[0]);
+  if (co.format.encoding != format::Encoding::kF16 || !ir::IsContiguous(co)) return std::nullopt;
+  ir::TensorDesc ng_f16 = ngo;
+  ng_f16.format.encoding = format::Encoding::kF16;
+  ng_f16.nb = ir::NaturalStrides(ng_f16.format);
+  const std::array<const ir::TensorDesc*, 3> src{&c.tensor(ng.src[0]), &c.tensor(ng.src[1]),
+                                                 &c.tensor(ng.src[2])};
+  const std::array<const ir::TensorDesc*, 1> out{&ng_f16};
+  if (!HasCandidateNoAllocation(c, ng.key, src, out, ng.params)) return std::nullopt;
+  auto detail = std::make_shared<NormGateOutDetail>();
+  detail->ng_id = anchor;
+  detail->reshapes = reshapes;
+  detail->conv_id = conv_id;
+  Match matched;
+  matched.nodes.push_back(anchor);
+  for (NodeId r : reshapes) matched.nodes.push_back(r);
+  matched.nodes.push_back(conv_id);
+  std::ranges::sort(matched.nodes);
+  matched.detail = std::move(detail);
+  if (!KeepsOrder(c, matched)) return std::nullopt;
+  return matched;
+}
+
+void NormGateF16OutRewrite(RewriteContext& c, const Match& matched, std::size_t index) {
+  const auto& detail = static_cast<const NormGateOutDetail&>(*matched.detail);
+  if (matched.nodes.at(index) != detail.ng_id) return;
+  const ir::Graph& g = c.original();
+  const ir::Node& ng = g.node(detail.ng_id);
+  const ir::Node& conv = g.node(detail.conv_id);
+  ContextOf(c, ng);
+  ir::TensorDesc ng_out = g.tensor(ng.out[0]);
+  ng_out.format.encoding = g.tensor(conv.out[0]).format.encoding;
+  ng_out.nb = ir::NaturalStrides(ng_out.format);
+  const std::array<ir::TensorDesc, 1> req{ng_out};
+  const std::array<TensorId, 3> src{c.Map(ng.src[0]), c.Map(ng.src[1]), c.Map(ng.src[2])};
+  TensorId out = c.builder().Emit(ng.key, ng.params, src, req)[0];
+  for (NodeId r : detail.reshapes) {
+    const ir::Node& view_node = g.node(r);
+    out = c.builder().Reshape(out, g.tensor(view_node.out[0]).shape());
+  }
+  c.Set(conv.out[0], out);
+}
+
 // f16_trellis_glu (round 3): when an F16-output split SwiGLU/GeGLU-tanh (from
 // round-2 glu_f16_out) reads F32 dense outputs of EXL3-trellis MatMuls (decode
 // or prefill) that only it reads, record gate and up directly in F16 (matching
@@ -5255,6 +5342,12 @@ constexpr std::array kPatterns = {
             .match = &fusions::GdnNormGateMatch,
             .own_checks = true,
             .rewrite = &fusions::Rewrite},
+    Pattern{.name = "kda_decay_gate",
+            .result = ir::Fused(FusedKind::kKdaDecayGate),
+            .anchors = kUnaryAnchors,
+            .match = &fusions::KdaDecayGateMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite},
     // Round 1: a Gated DeltaNet layer's per-owner decode chains (gdn_conv's
     // and gdn_step's) as the owner cohort's two kernels.
     Pattern{.name = "gdn_owners",
@@ -5743,6 +5836,13 @@ constexpr std::array kPatterns = {
             .match = &GluF16OutMatch,
             .own_checks = true,
             .rewrite = &GluBf16OutRewrite,
+            .round = 2},
+    Pattern{.name = "norm_gate_f16_out",
+            .result = ir::Fused(FusedKind::kNormGate),
+            .anchors = kFusedAnchors,
+            .match = &NormGateF16OutMatch,
+            .own_checks = true,
+            .rewrite = &NormGateF16OutRewrite,
             .round = 2},
     Pattern{.name = "trellis_sibling_products",
             .result = ir::Fused(FusedKind::kPreparedProducts),

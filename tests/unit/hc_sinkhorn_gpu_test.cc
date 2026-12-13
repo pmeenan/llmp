@@ -837,6 +837,7 @@ TEST_F(HcSinkhornGpuTest, F16IoMatchesFp64AcrossDecodeAndPrefill) {
           ASSERT_EQ(cudaMemcpy(y_t->data, y_f16.data(), y_f16.size() * sizeof(ggml_fp16_t),
                                cudaMemcpyHostToDevice),
                     cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
           pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens), pin_h, &temps);
           cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens), cin_h, &temps);
         }
@@ -966,11 +967,12 @@ TEST_F(HcSinkhornGpuTest, F16IoDecodeGraphReplayAndBitExactC1ToC4) {
         std::vector<float> pin_tok(pin_all.begin(), pin_all.begin() + (4 * tokens));
         std::vector<float> cin_tok(cin_all.begin(), cin_all.begin() + (16 * tokens));
         ggml_tensor* y_t = nullptr;
+        auto* const raw_stream = static_cast<cudaStream_t>(launch().native_stream().handle);
         if (f16_normed) {
           y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, width, tokens), {}, &temps);
-          ASSERT_EQ(cudaMemcpy(y_t->data, y_f16.data(),
-                               static_cast<std::size_t>(width * tokens) * sizeof(ggml_fp16_t),
-                               cudaMemcpyHostToDevice),
+          ASSERT_EQ(cudaMemcpyAsync(y_t->data, y_f16.data(),
+                                    static_cast<std::size_t>(width * tokens) * sizeof(ggml_fp16_t),
+                                    cudaMemcpyHostToDevice, raw_stream),
                     cudaSuccess);
         } else {
           std::vector<float> y_tok(y_all.begin(), y_all.begin() + (width * tokens));
@@ -1003,7 +1005,8 @@ TEST_F(HcSinkhornGpuTest, F16IoDecodeGraphReplayAndBitExactC1ToC4) {
 
         std::vector<std::uint8_t> replay0;
         for (int replay = 0; replay < 3; ++replay) {
-          ASSERT_EQ(cudaMemset(node_graph->data, 0xA5, ggml_nbytes(node_graph)), cudaSuccess);
+          ASSERT_EQ(cudaMemsetAsync(node_graph->data, 0xA5, ggml_nbytes(node_graph), raw_stream),
+                    cudaSuccess);
           ASSERT_TRUE(launch().Launch(*cap).has_value());
           const auto got = Download<std::uint8_t>(node_graph);
           if (replay == 0) {
@@ -1016,7 +1019,8 @@ TEST_F(HcSinkhornGpuTest, F16IoDecodeGraphReplayAndBitExactC1ToC4) {
         }
 
         // Bit-exact against eager execution of the same kAuto path.
-        ASSERT_EQ(cudaMemset(node_eager->data, 0xA5, ggml_nbytes(node_eager)), cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(node_eager->data, 0xA5, ggml_nbytes(node_eager), raw_stream),
+                  cudaSuccess);
         ASSERT_TRUE(kg::RunSinkhornCorridor(launch(), node_eager).has_value());
         const auto ref_eager = Download<std::uint8_t>(node_eager);
         EXPECT_EQ(std::memcmp(replay0.data(), ref_eager.data(), replay0.size()), 0)
@@ -1159,8 +1163,8 @@ TEST_F(HcSinkhornGpuTest, BenchmarkW3EF16IoDecodeAndPrefill) {
 
     auto* yf32_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, tokens), y_f32, &temps);
     auto* yf16_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, tokens), {}, &temps);
-    ASSERT_EQ(cudaMemcpy(yf16_t->data, y_f16.data(), y_f16.size() * sizeof(ggml_fp16_t),
-                         cudaMemcpyHostToDevice),
+    ASSERT_EQ(cudaMemcpyAsync(yf16_t->data, y_f16.data(), y_f16.size() * sizeof(ggml_fp16_t),
+                              cudaMemcpyHostToDevice, raw_stream),
               cudaSuccess);
     auto* x_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 4, tokens), x_h, &temps);
     auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens), pin_h, &temps);
@@ -1206,6 +1210,225 @@ TEST_F(HcSinkhornGpuTest, BenchmarkW3EF16IoDecodeAndPrefill) {
   EXPECT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
   std::printf("=========================================================\n");
+}
+
+TEST_F(HcSinkhornGpuTest, DualNormedMatchesF32AndF16BitExactAcrossDecodeAndPrefill) {
+  constexpr float kRmsEps = 1e-5F;
+  constexpr float kHcEps = 1e-6F;
+  constexpr int kIters = 10;
+
+  for (const std::int64_t width : {386, 4096}) {
+    for (const std::int64_t tokens : {1, 4, 65}) {
+      for (const bool has_post : {false, true}) {
+        SCOPED_TRACE(std::format("width={} tokens={} has_post={}", width, tokens, has_post));
+        std::vector<void*> temps;
+        const auto x_h = NormalF32(961, static_cast<std::size_t>(width * 4 * tokens), 0.5F);
+        const auto fn_h = NormalF32(962, static_cast<std::size_t>(width * 4 * 24), 0.05F);
+        const auto sc_h = NormalF32(963, 3, 0.2F);
+        const auto ba_h = NormalF32(964, 24, 0.1F);
+        const auto nm_h = NormalF32(965, static_cast<std::size_t>(width), 0.8F);
+        auto* x_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, 4, tokens), x_h, &temps);
+        auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width * 4, 24), fn_h, &temps);
+        auto* sc_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), sc_h, &temps);
+        auto* ba_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), ba_h, &temps);
+        auto* nm_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), nm_h, &temps);
+
+        ggml_tensor* y_t = nullptr;
+        ggml_tensor* pin_t = nullptr;
+        ggml_tensor* cin_t = nullptr;
+        if (has_post) {
+          const auto y_f32 = NormalF32(966, static_cast<std::size_t>(width * tokens), 0.5F);
+          std::vector<ggml_fp16_t> y_f16(y_f32.size());
+          for (std::size_t i = 0; i < y_f32.size(); ++i) y_f16[i] = ggml_fp32_to_fp16(y_f32[i]);
+          y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, width, tokens), {}, &temps);
+          ASSERT_EQ(cudaMemcpyAsync(y_t->data, y_f16.data(), y_f16.size() * sizeof(ggml_fp16_t),
+                                    cudaMemcpyHostToDevice,
+                                    static_cast<cudaStream_t>(launch().native_stream().handle)),
+                    cudaSuccess);
+          pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens),
+                        NormalF32(967, static_cast<std::size_t>(4 * tokens), 0.3F), &temps);
+          cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens),
+                        NormalF32(968, static_cast<std::size_t>(16 * tokens), 0.3F), &temps);
+        }
+
+        const auto make_node = [&](std::uint32_t mode) {
+          const SinkhornCorridorParams p{.rms_eps = kRmsEps,
+                                         .hc_eps = kHcEps,
+                                         .streams = 4,
+                                         .iterations = kIters,
+                                         .f16_normed = mode};
+          return Place(has_post ? kg::SinkhornCorridorPost(c(), y_t, x_t, pin_t, cin_t, fn_t, sc_t,
+                                                           ba_t, nm_t, p)
+                                : kg::SinkhornCorridorInit(c(), x_t, fn_t, sc_t, ba_t, nm_t, p),
+                       {}, &temps);
+        };
+        ggml_tensor* node_f32 = make_node(0U);
+        ggml_tensor* node_f16 = make_node(1U);
+        ggml_tensor* node_dual = make_node(2U);
+        ASSERT_NE(node_f32, nullptr);
+        ASSERT_NE(node_f16, nullptr);
+        ASSERT_NE(node_dual, nullptr);
+
+        for (ggml_tensor* n : {node_f32, node_f16, node_dual}) {
+          ASSERT_TRUE(kg::CheckSinkhornCorridor(n).has_value());
+          ASSERT_TRUE(kg::PlanSinkhornCorridor(launch(), n).has_value());
+          ASSERT_TRUE(kg::RunSinkhornCorridor(launch(), n).has_value());
+        }
+
+        const auto ref_f32 = Download<std::uint8_t>(node_f32);
+        const auto ref_f16 = Download<std::uint8_t>(node_f16);
+        const auto got_dual = Download<std::uint8_t>(node_dual);
+
+        const auto l_f32_opt =
+            kg::SinkhornCorridorShape(static_cast<std::uint64_t>(width), 4,
+                                      static_cast<std::uint64_t>(tokens), has_post, false, false);
+        const auto l_f16_opt =
+            kg::SinkhornCorridorShape(static_cast<std::uint64_t>(width), 4,
+                                      static_cast<std::uint64_t>(tokens), has_post, true, false);
+        const auto l_dual_opt =
+            kg::SinkhornCorridorShape(static_cast<std::uint64_t>(width), 4,
+                                      static_cast<std::uint64_t>(tokens), has_post, false, true);
+        if (!l_f32_opt.has_value() || !l_f16_opt.has_value() || !l_dual_opt.has_value()) {
+          ADD_FAILURE() << "missing SinkhornCorridorShape";
+          return;
+        }
+        const auto& l_f32 = *l_f32_opt;
+        const auto& l_f16 = *l_f16_opt;
+        const auto& l_dual = *l_dual_opt;
+        const auto elems = static_cast<std::size_t>(width * tokens);
+        if (has_post) {
+          EXPECT_EQ(std::memcmp(got_dual.data() + l_dual.h_off, ref_f32.data() + l_f32.h_off,
+                                elems * 4 * sizeof(float)),
+                    0);
+        }
+        EXPECT_EQ(std::memcmp(got_dual.data() + l_dual.normed_off,
+                              ref_f32.data() + l_f32.normed_off, elems * sizeof(float)),
+                  0);
+        EXPECT_EQ(std::memcmp(got_dual.data() + l_dual.normed_f16_off,
+                              ref_f16.data() + l_f16.normed_off, elems * sizeof(ggml_fp16_t)),
+                  0);
+        EXPECT_EQ(std::memcmp(got_dual.data() + l_dual.post_off, ref_f32.data() + l_f32.post_off,
+                              static_cast<std::size_t>(4 * tokens) * sizeof(float)),
+                  0);
+        EXPECT_EQ(std::memcmp(got_dual.data() + l_dual.comb_off, ref_f32.data() + l_f32.comb_off,
+                              static_cast<std::size_t>(16 * tokens) * sizeof(float)),
+                  0);
+        FreeTemporary(temps);
+      }
+    }
+  }
+}
+
+TEST_F(HcSinkhornGpuTest, PostCorridorNinthSourceYAddMatchesSummedYReference) {
+  constexpr float kRmsEps = 1e-5F;
+  constexpr float kHcEps = 1e-6F;
+  constexpr int kIters = 10;
+
+  for (const std::int64_t kW : {386, 4096}) {
+    for (const std::int64_t tokens : {1, 65}) {
+      for (const bool y0_f16 : {false, true}) {
+        for (const bool y1_f16 : {false, true}) {
+          SCOPED_TRACE(
+              std::format("kW={} tokens={} y0_f16={} y1_f16={}", kW, tokens, y0_f16, y1_f16));
+          std::vector<void*> temps;
+          const auto y0_h = NormalF32(1011, static_cast<std::size_t>(kW * tokens), 0.5F);
+          const auto y1_h = NormalF32(1012, static_cast<std::size_t>(kW * tokens), 0.5F);
+          const auto x_h = NormalF32(1013, static_cast<std::size_t>(kW * 4 * tokens), 0.5F);
+          const auto fn_h = NormalF32(1014, static_cast<std::size_t>(kW * 4 * 24), 0.05F);
+          const auto sc_h = NormalF32(1015, 3, 0.2F);
+          const auto ba_h = NormalF32(1016, 24, 0.1F);
+          const auto nm_h = NormalF32(1017, static_cast<std::size_t>(kW), 0.8F);
+          const auto pin_h = NormalF32(1018, static_cast<std::size_t>(4 * tokens), 0.3F);
+          const auto cin_h = NormalF32(1019, static_cast<std::size_t>(16 * tokens), 0.3F);
+
+          auto upload_y = [&](const std::vector<float>& vals, bool as_f16) -> ggml_tensor* {
+            if (!as_f16)
+              return Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, tokens), vals, &temps);
+            std::vector<ggml_fp16_t> h16(vals.size());
+            for (std::size_t i = 0; i < vals.size(); ++i) h16[i] = ggml_fp32_to_fp16(vals[i]);
+            ggml_tensor* t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kW, tokens), {}, &temps);
+            EXPECT_EQ(cudaMemcpyAsync(t->data, h16.data(), h16.size() * sizeof(ggml_fp16_t),
+                                      cudaMemcpyHostToDevice,
+                                      static_cast<cudaStream_t>(launch().native_stream().handle)),
+                      cudaSuccess);
+            return t;
+          };
+
+          std::vector<float> y_sum_h(y0_h.size());
+          for (std::size_t i = 0; i < y0_h.size(); ++i) {
+            const float a = y0_f16 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(y0_h[i])) : y0_h[i];
+            const float b_val = y1_f16 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(y1_h[i])) : y1_h[i];
+            y_sum_h[i] = a + b_val;
+          }
+          ggml_tensor* y0_t = upload_y(y0_h, y0_f16);
+          ggml_tensor* y1_t = upload_y(y1_h, y1_f16);
+          ggml_tensor* y_sum_t =
+              Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, tokens), y_sum_h, &temps);
+          ggml_tensor* x_t =
+              Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, tokens), x_h, &temps);
+          ggml_tensor* pin_t =
+              Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens), pin_h, &temps);
+          ggml_tensor* cin_t =
+              Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens), cin_h, &temps);
+          ggml_tensor* fn_t =
+              Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW * 4, 24), fn_h, &temps);
+          ggml_tensor* sc_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), sc_h, &temps);
+          ggml_tensor* ba_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), ba_h, &temps);
+          ggml_tensor* nm_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), nm_h, &temps);
+
+          const SinkhornCorridorParams p{.rms_eps = kRmsEps,
+                                         .hc_eps = kHcEps,
+                                         .streams = 4,
+                                         .iterations = kIters,
+                                         .f16_normed = 2U};
+          ggml_tensor* ref = Place(
+              kg::SinkhornCorridorPost(c(), y_sum_t, x_t, pin_t, cin_t, fn_t, sc_t, ba_t, nm_t, p),
+              {}, &temps);
+          ggml_tensor* got = Place(kg::SinkhornCorridorPost(c(), y0_t, x_t, pin_t, cin_t, fn_t,
+                                                            sc_t, ba_t, nm_t, p, y1_t),
+                                   {}, &temps);
+          ASSERT_NE(ref, nullptr);
+          ASSERT_NE(got, nullptr);
+          ASSERT_TRUE(kg::CheckSinkhornCorridor(ref).has_value());
+          ASSERT_TRUE(kg::CheckSinkhornCorridor(got).has_value());
+          ASSERT_TRUE(kg::RunSinkhornCorridor(launch(), ref).has_value());
+          ASSERT_TRUE(kg::RunSinkhornCorridor(launch(), got).has_value());
+
+          const auto ref_bytes = Download<std::uint8_t>(ref);
+          const auto got_bytes = Download<std::uint8_t>(got);
+          ASSERT_EQ(ref_bytes.size(), got_bytes.size());
+          const auto layout_opt =
+              kg::SinkhornCorridorShape(static_cast<std::uint64_t>(kW), 4,
+                                        static_cast<std::uint64_t>(tokens), true, false, true);
+          if (!layout_opt.has_value()) {
+            ADD_FAILURE() << "missing SinkhornCorridorShape";
+            return;
+          }
+          const auto& layout = *layout_opt;
+          const auto elems = static_cast<std::size_t>(kW * tokens);
+          EXPECT_EQ(std::memcmp(got_bytes.data() + layout.h_off, ref_bytes.data() + layout.h_off,
+                                elems * 4 * sizeof(float)),
+                    0);
+          EXPECT_EQ(std::memcmp(got_bytes.data() + layout.normed_off,
+                                ref_bytes.data() + layout.normed_off, elems * sizeof(float)),
+                    0);
+          EXPECT_EQ(
+              std::memcmp(got_bytes.data() + layout.normed_f16_off,
+                          ref_bytes.data() + layout.normed_f16_off, elems * sizeof(ggml_fp16_t)),
+              0);
+          EXPECT_EQ(
+              std::memcmp(got_bytes.data() + layout.post_off, ref_bytes.data() + layout.post_off,
+                          static_cast<std::size_t>(4 * tokens) * sizeof(float)),
+              0);
+          EXPECT_EQ(
+              std::memcmp(got_bytes.data() + layout.comb_off, ref_bytes.data() + layout.comb_off,
+                          static_cast<std::size_t>(16 * tokens) * sizeof(float)),
+              0);
+          FreeTemporary(temps);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

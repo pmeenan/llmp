@@ -39,10 +39,17 @@
 
 #include "artifact_writer.h"
 #include "components/spatial.h"
+#include "components/step.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/lower.h"
+#include "kernels/ggml/measured_ranks.h"
 #include "llm_fixture.h"
 #include "providers/fake/fake_device_execution.h"
+#include "runtime/component_admission.h"
 #include "runtime/voice.h"
+#include "spec/mappings/drafters.h"
+#include "spec/mappings/glm5.h"
+#include "spec/spec.h"
 
 namespace {
 using namespace llmp::test_support::llm_fixture;
@@ -849,4 +856,308 @@ TEST(EnginePipelineTypedTest, MultiPartQuantizedWeightsResolveAllParts) {
   EXPECT_EQ(prog.addresses.weight(ref, fm::PartRole::kData), 0ULL);
 }
 
+TEST(EnginePipelineTypedTest, DFlash2Bf16DraftHasNoMissingNumericalQualificationsUpTo32Rows) {
+  namespace pl = llmp::planner;
+  namespace kg = llmp::kernels::ggml;
+  namespace rt = llmp::runtime;
+  namespace ex = llmp::execution;
+  namespace md = llmp::model;
+  namespace kn = llmp::kernels;
+
+  const auto registry =
+      ex::Registry::Create(kg::PlanningImplementations(), kg::MeasuredRanks()).value();
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::FeaturesForArch(121),
+      .device_model = "NVIDIA GB10",
+      .multiprocessors = 48,
+      .max_blocks_per_sm = 32,
+      .l2_cache_bytes = 24ULL << 20U,
+      .peak_bw_gbps = 273.0,
+      .peak_bf16_tops = 1000.0,
+      .peak_fp8_tops = 1000.0,
+      .peak_int8_tops = 1000.0,
+      .peak_fp4_tops = 1000.0,
+  };
+
+  // Construct minimal glm5_next EXL3 (1 KDA+Dense layer, 1 MLA+MoE layer, W=4096, KDA 64x128)
+  // and 5-layer BF16 dflash2 drafter.
+  constexpr std::uint64_t kWidth = 4096;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kHcMixes = (2 + kHc) * kHc;
+  constexpr std::uint64_t kVocab = 154880;
+  constexpr std::uint64_t kKdaHeads = 64;
+  constexpr std::uint64_t kKdaDim = 128;
+  constexpr std::uint64_t kKdaHd = kKdaHeads * kKdaDim;  // 8192
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kMlaHeads = 20;
+  constexpr std::uint64_t kQLora = 2048;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kQkNope = 192;
+  constexpr std::uint64_t kVDim = 256;
+  constexpr std::uint64_t kIdxHeads = 32;
+  constexpr std::uint64_t kIdxDim = 128;
+  constexpr std::uint64_t kIdxKpool = 4;
+  constexpr std::uint64_t kDenseHidden = 10240;
+  constexpr std::uint64_t kMoeHidden = 1024;
+  constexpr std::uint64_t kExperts = 288;
+
+  sp::Source tgt_src{.architecture = "glm5_next", .container = "exl3"};
+  std::vector<sp::SourceValue> tgt_vals{
+      {"block_count", std::int64_t{6}},
+      {"context_length", std::int64_t{262144}},
+      {"embedding_length", static_cast<std::int64_t>(kWidth)},
+      {"hyper_connection.count", static_cast<std::int64_t>(kHc)},
+      {"attention.layer_norm_rms_epsilon", 1e-5},
+      {"hyper_connection.epsilon", 1e-6},
+      {"hyper_connection.sinkhorn_iterations", std::int64_t{20}},
+      {"layer_types", std::string("kmkkkk")},
+      {"leading_dense_block_count", std::int64_t{1}},
+      {"kda.head_count", static_cast<std::int64_t>(kKdaHeads)},
+      {"kda.head_dim", static_cast<std::int64_t>(kKdaDim)},
+      {"ssm.conv_kernel", static_cast<std::int64_t>(kConv)},
+      {"kda.gate_lower_bound", -5.0},
+      {"attention.head_count", static_cast<std::int64_t>(kMlaHeads)},
+      {"attention.q_lora_rank", static_cast<std::int64_t>(kQLora)},
+      {"attention.kv_lora_rank", static_cast<std::int64_t>(kKvLora)},
+      {"attention.qk_nope_length", static_cast<std::int64_t>(kQkNope)},
+      {"rope.dimension_count", std::int64_t{0}},
+      {"attention.value_length_mla", static_cast<std::int64_t>(kVDim)},
+      {"attention.mla_use_nope", true},
+      {"attention.indexer.head_count", static_cast<std::int64_t>(kIdxHeads)},
+      {"attention.indexer.key_length", static_cast<std::int64_t>(kIdxDim)},
+      {"attention.indexer.top_k", std::int64_t{2048}},
+      {"attention.indexer.kpool", static_cast<std::int64_t>(kIdxKpool)},
+      {"attention.indexer.select_tail", true},
+      {"feed_forward_length", static_cast<std::int64_t>(kDenseHidden)},
+      {"expert_feed_forward_length", static_cast<std::int64_t>(kMoeHidden)},
+      {"expert_count", static_cast<std::int64_t>(kExperts)},
+      {"expert_used_count", std::int64_t{8}},
+      {"expert_weights_norm", true},
+      {"expert_weights_scale", 2.5},
+      {"swiglu_limit", 10.0},
+      {"hidden_act", std::string("silu")},
+      {"scoring_func", std::string("sigmoid")},
+      {"topk_method", std::string("noaux_tc")},
+      {"moe_router_dtype", std::string("float32")},
+      {"n_group", std::int64_t{1}},
+      {"topk_group", std::int64_t{1}},
+      {"n_shared_experts", std::int64_t{1}},
+      {"num_nextn_predict_layers", std::int64_t{0}},
+      {"attention_bias", false},
+      {"tie_word_embeddings", false},
+      {"mhc", true},
+      {"index_kpool_compress", true},
+  };
+  auto add_dense = [&](sp::Source& s, std::string name, fm::Encoding enc,
+                       std::vector<std::uint64_t> ne, bool experts = false) {
+    fm::Shape sh{};
+    sh.rank = static_cast<std::uint8_t>(ne.size());
+    for (std::size_t i = 0; i < ne.size(); ++i) sh.ne[i] = ne[i];
+    s.tensors.push_back({.name = std::move(name),
+                         .format = fm::TensorFormat{.encoding = enc, .shape = sh},
+                         .part = fm::PartRole::kData,
+                         .experts = experts});
+  };
+  auto add_exl3 = [&](sp::Source& s, const std::string& prefix, std::uint64_t k, std::uint64_t n,
+                      std::uint8_t k_bits, bool half_bit, std::uint64_t exps = 0) {
+    fm::Shape sh{.ne = {k, n, exps == 0 ? 1 : exps, 1},
+                 .rank = static_cast<std::uint8_t>(exps == 0 ? 2 : 3)};
+    fm::TensorFormat f{
+        .encoding = fm::Encoding::kExl3Trellis,
+        .params = {.k_bits = k_bits, .codebook = fm::Codebook::kMul1, .half_bit = half_bit},
+        .layout = fm::Layout::kExl3Tiles,
+        .shape = sh};
+    for (auto role : {fm::PartRole::kCodes, fm::PartRole::kInputSigns, fm::PartRole::kOutputSigns,
+                      fm::PartRole::kCodebookMarker}) {
+      s.tensors.push_back(
+          {.name = prefix + ".weight", .format = f, .part = role, .experts = exps > 0});
+    }
+  };
+  add_dense(tgt_src, "token_embd.weight", fm::Encoding::kBF16, {kWidth, kVocab});
+  add_dense(tgt_src, "output_norm.weight", fm::Encoding::kBF16, {kWidth});
+  add_dense(tgt_src, "output.weight", fm::Encoding::kBF16, {kWidth, kVocab});
+  for (int l = 0; l < 6; ++l) {
+    const std::string p = std::format("blk.{}.", l);
+    add_dense(tgt_src, p + "hc_attn_fn.weight", fm::Encoding::kF32, {kWidth * kHc, kHcMixes});
+    add_dense(tgt_src, p + "hc_attn_base.weight", fm::Encoding::kF32, {kHcMixes});
+    add_dense(tgt_src, p + "hc_attn_scale.weight", fm::Encoding::kF32, {3});
+    add_dense(tgt_src, p + "attn_norm.weight", fm::Encoding::kBF16, {kWidth});
+    add_dense(tgt_src, p + "hc_ffn_fn.weight", fm::Encoding::kF32, {kWidth * kHc, kHcMixes});
+    add_dense(tgt_src, p + "hc_ffn_base.weight", fm::Encoding::kF32, {kHcMixes});
+    add_dense(tgt_src, p + "hc_ffn_scale.weight", fm::Encoding::kF32, {3});
+    add_dense(tgt_src, p + "ffn_norm.weight", fm::Encoding::kBF16, {kWidth});
+    if (l != 1) {
+      add_exl3(tgt_src, p + "attn_qkv", kWidth, 3 * kKdaHd, 5, false);
+      add_dense(tgt_src, p + "ssm_conv1d.weight", fm::Encoding::kBF16, {kConv, 1, 3 * kKdaHd});
+      add_dense(tgt_src, p + "ssm_f_a.weight", fm::Encoding::kF16, {kWidth, kKdaDim});
+      add_dense(tgt_src, p + "ssm_f_b.weight", fm::Encoding::kF16, {kKdaDim, kKdaHd});
+      add_dense(tgt_src, p + "ssm_dt.bias", fm::Encoding::kF32, {kKdaHd});
+      add_dense(tgt_src, p + "ssm_a", fm::Encoding::kF32, {kKdaHeads});
+      add_dense(tgt_src, p + "ssm_beta.weight", fm::Encoding::kF16, {kWidth, kKdaHeads});
+      add_dense(tgt_src, p + "ssm_g_a.weight", fm::Encoding::kF16, {kWidth, kKdaDim});
+      add_dense(tgt_src, p + "ssm_g_b.weight", fm::Encoding::kF16, {kKdaDim, kKdaHd});
+      add_dense(tgt_src, p + "ssm_norm.weight", fm::Encoding::kBF16, {kKdaDim});
+      add_exl3(tgt_src, p + "attn_output", kKdaHd, kWidth, 5, false);
+    } else {
+      add_exl3(tgt_src, p + "attn_q_a", kWidth, kQLora, 5, false);
+      add_dense(tgt_src, p + "attn_q_a_norm.weight", fm::Encoding::kBF16, {kQLora});
+      add_exl3(tgt_src, p + "attn_q_b", kQLora, kMlaHeads * kQkNope, 5, false);
+      add_exl3(tgt_src, p + "attn_kv_a_mqa", kWidth, kKvLora, 5, false);
+      add_dense(tgt_src, p + "attn_kv_a_norm.weight", fm::Encoding::kBF16, {kKvLora});
+      add_dense(tgt_src, p + "attn_kv_b.weight", fm::Encoding::kF16,
+                {kKvLora, kMlaHeads * (kQkNope + kVDim)});
+      add_exl3(tgt_src, p + "attn_output", kMlaHeads * kVDim, kWidth, 5, false);
+      add_exl3(tgt_src, p + "indexer.wq_b", kQLora, kIdxHeads * kIdxDim, 6, false);
+      add_dense(tgt_src, p + "indexer.wk.weight", fm::Encoding::kF16, {kWidth, kIdxDim});
+      add_dense(tgt_src, p + "indexer.k_norm.weight", fm::Encoding::kF16, {kIdxDim});
+      add_dense(tgt_src, p + "indexer.k_norm.bias", fm::Encoding::kF16, {kIdxDim});
+      add_dense(tgt_src, p + "indexer.weights_proj.weight", fm::Encoding::kF16,
+                {kWidth, kIdxHeads});
+      add_dense(tgt_src, p + "indexer.kpool_gate.weight", fm::Encoding::kF16, {kWidth, kIdxDim});
+      add_dense(tgt_src, p + "indexer.kpool_ape.weight", fm::Encoding::kF32, {kIdxDim, kIdxKpool});
+    }
+    if (l == 0) {
+      add_exl3(tgt_src, p + "ffn_gate", kWidth, kDenseHidden, 5, false);
+      add_exl3(tgt_src, p + "ffn_up", kWidth, kDenseHidden, 5, false);
+      add_exl3(tgt_src, p + "ffn_down", kDenseHidden, kWidth, 5, false);
+    } else {
+      add_dense(tgt_src, p + "ffn_gate_inp.weight", fm::Encoding::kF16, {kWidth, kExperts});
+      add_dense(tgt_src, p + "exp_probs_b.bias", fm::Encoding::kF32, {kExperts});
+      add_exl3(tgt_src, p + "ffn_gate_shexp", kWidth, kMoeHidden, 5, false);
+      add_exl3(tgt_src, p + "ffn_up_shexp", kWidth, kMoeHidden, 5, false);
+      add_exl3(tgt_src, p + "ffn_down_shexp", kMoeHidden, kWidth, 5, false);
+      add_exl3(tgt_src, p + "ffn_gate_exps", kWidth, kMoeHidden, 2, true, kExperts);
+      add_exl3(tgt_src, p + "ffn_up_exps", kWidth, kMoeHidden, 2, true, kExperts);
+      add_exl3(tgt_src, p + "ffn_down_exps", kMoeHidden, kWidth, 2, true, kExperts);
+    }
+  }
+  const auto& glm5_map = sp::mappings::Glm5NextMapping();
+  auto tgt_spec = sp::Synthesize(glm5_map, tgt_src, tgt_vals);
+  ASSERT_TRUE(tgt_spec) << tgt_spec.error();
+
+  // Build 5-layer BF16 dflash2 drafter over tgt_spec.
+  sp::Source dft_src{.architecture = "dflash2", .container = "safetensors"};
+  add_dense(dft_src, "fc.weight", fm::Encoding::kBF16, {5 * kWidth, kWidth});
+  add_dense(dft_src, "enc.output_norm.weight", fm::Encoding::kBF16, {kWidth});
+  add_dense(dft_src, "output_norm.weight", fm::Encoding::kBF16, {kWidth});
+  for (int l = 0; l < 5; ++l) {
+    const std::string p = std::format("blk.{}.", l);
+    add_dense(dft_src, p + "attn_norm.weight", fm::Encoding::kBF16, {kWidth});
+    add_dense(dft_src, p + "attn_q.weight", fm::Encoding::kBF16, {kWidth, 32ULL * 128ULL});
+    add_dense(dft_src, p + "attn_k.weight", fm::Encoding::kBF16, {kWidth, 4ULL * 128ULL});
+    add_dense(dft_src, p + "attn_v.weight", fm::Encoding::kBF16, {kWidth, 4ULL * 128ULL});
+    add_dense(dft_src, p + "attn_output.weight", fm::Encoding::kBF16, {32ULL * 128ULL, kWidth});
+    add_dense(dft_src, p + "attn_q_norm.weight", fm::Encoding::kBF16, {128});
+    add_dense(dft_src, p + "attn_k_norm.weight", fm::Encoding::kBF16, {128});
+    add_dense(dft_src, p + "attn_conv_base", fm::Encoding::kF32, {kWidth, 2, 2});
+    add_dense(dft_src, p + "attn_conv_proj.weight", fm::Encoding::kBF16,
+              {kWidth, 2ULL * 2ULL * (kWidth / 16ULL)});
+    add_dense(dft_src, p + "ffn_norm.weight", fm::Encoding::kBF16, {kWidth});
+    add_dense(dft_src, p + "ffn_gate.weight", fm::Encoding::kBF16, {kWidth, 12288});
+    add_dense(dft_src, p + "ffn_up.weight", fm::Encoding::kBF16, {kWidth, 12288});
+    add_dense(dft_src, p + "ffn_down.weight", fm::Encoding::kBF16, {12288, kWidth});
+    add_dense(dft_src, p + "ffn_conv_base", fm::Encoding::kF32, {kWidth, 2, 2});
+    add_dense(dft_src, p + "ffn_conv_proj.weight", fm::Encoding::kBF16,
+              {kWidth, 2ULL * 2ULL * (kWidth / 16ULL)});
+  }
+  add_dense(dft_src, "selector_hidden.weight", fm::Encoding::kBF16, {kWidth, 8});
+  add_dense(dft_src, "selector_predecessor.weight", fm::Encoding::kBF16, {8, kVocab});
+  add_dense(dft_src, "selector_successor.weight", fm::Encoding::kBF16, {8, kVocab});
+  const std::vector<sp::SourceValue> dft_vals{
+      {"block_count", std::int64_t{5}},
+      {"context_length", std::int64_t{262144}},
+      {"embedding_length", static_cast<std::int64_t>(kWidth)},
+      {"feed_forward_length", std::int64_t{12288}},
+      {"attention.head_count", std::int64_t{32}},
+      {"attention.head_count_kv", std::int64_t{4}},
+      {"attention.key_length", std::int64_t{128}},
+      {"attention.layer_norm_rms_epsilon", 1e-5},
+      {"rope.freq_base", 10000000.0},
+      {"rope.scaling.type", std::string("default")},
+      {"attention.causal", true},
+      {"use_sliding_window", true},
+      {"tie_word_embeddings", false},
+      {"attention_bias", false},
+      {"hidden_act", std::string("silu")},
+      {"layer_types", std::vector<std::int64_t>{1, 1, 1, 1, 1}},
+      {"dflash.block_size", std::int64_t{8}},
+      {"conv_kernel_size", std::int64_t{2}},
+      {"conv_group_size", std::int64_t{16}},
+      {"selector_top_k", std::int64_t{16}},
+      {"target_layers", std::vector<std::int64_t>{0, 1, 2, 3, 4}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{154856}},
+      {"attention.sliding_window", std::int64_t{2048}},
+  };
+  const auto& dft_map = sp::mappings::Dflash2HfMapping();
+  auto composed = sp::ComposeDrafter(*tgt_spec, glm5_map, dft_map, dft_src, dft_vals);
+  ASSERT_TRUE(composed) << composed.error();
+
+  auto t_layout = co::StageLayout(*composed, 0, 16384, 4);
+  auto d_layout = co::StageLayout(*composed, 1, 16384, 4);
+  ASSERT_TRUE(t_layout && d_layout);
+  const std::array<const md::StateLayoutDerived*, 2> layouts{&*t_layout, &*d_layout};
+  const std::array<std::span<const sp::SourceTensor>, 2> tables{tgt_src.tensors, dft_src.tensors};
+  auto funder = std::make_shared<const kn::ConstructionFunder>([](std::uint64_t) { return true; },
+                                                               [](std::uint64_t) {});
+
+  // 1. Inspect DFlash2 BF16 at rows=8, 16, 32.
+  {
+    auto dft_pol_str = sp::DefaultPolicy(dft_map, dft_vals, {.context = 16384, .slots = 4}, {});
+    ASSERT_TRUE(dft_pol_str) << dft_pol_str.error();
+    pl::Policy pol = dft_pol_str->empty() ? pl::Policy{} : pl::ParsePolicy(*dft_pol_str).value();
+    const std::array<llmp::artifact::Source, 1> orig{llmp::artifact::Source{
+        .name = "model.safetensors", .bytes = llmp::base::Bytes(1000000ULL)}};
+    auto num = rt::AdmittedNumerics(*composed, dft_src, orig, composed->Digest(),
+                                    {.context = 16384, .slots = 4}, 1, gb10, funder);
+    ASSERT_TRUE(num) << num.error();
+    pol.numerical = std::move(*num);
+    pol.active_stage = 1;
+    const co::Bindings bindings{
+        .tensors = dft_src.tensors, .state = &*d_layout, .stages = layouts, .artifacts = tables};
+    const auto instances = co::InstancesOf(*composed, 1).value();
+    const auto kind_of = [&](std::uint16_t comp) -> std::string_view {
+      for (const auto& layer : instances.layers)
+        for (const auto& inst : layer)
+          if (inst.index == comp) return inst.def->kind;
+      if (instances.embedding && instances.embedding->index == comp)
+        return instances.embedding->def->kind;
+      if (instances.output && instances.output->index == comp) return instances.output->def->kind;
+      return "?";
+    };
+    for (const std::uint32_t rows : {8U, 16U, 24U, 32U}) {
+      const pl::StepShape shape{
+          .stage = 1,
+          .phase = pl::Phase::kDraft,
+          .segments = {{.rows = rows, .past = 64, .read_cells = 16384, .outputs = rows}}};
+      auto step = co::BuildStep(*composed, 1, shape, bindings);
+      ASSERT_TRUE(step) << step.error();
+      std::vector<ir::TensorId> staged;
+      for (const auto& inp : step->inputs) {
+        if (inp.kind != co::InputKind::kCellPositions) staged.push_back(inp.tensor);
+      }
+      auto plan =
+          pl::Plan(step->graph.Clone(), registry, gb10, pol,
+                   {.staged = staged,
+                    .written = &kg::WrittenBytes,
+                    .within = &kg::WithinRoot,
+                    .shape = &shape,
+                    .root_alignment =
+                        [](const ir::Graph& g, ir::TensorId r) {
+                          const auto op = g.node(g.producer(r)).key.op;
+                          return (op == ir::Op::kWeight || op == ir::Op::kState) ? 256ULL : 0ULL;
+                        },
+                    .activation_alignment = 256});
+      ASSERT_TRUE(plan) << plan.error().detail;
+      for (const auto& m : plan->missing_numerical) {
+        ADD_FAILURE() << "rows=" << rows << " missing: change=" << static_cast<int>(m.change)
+                      << " arch=" << m.device_arch << " comp=" << m.component << " ("
+                      << kind_of(m.component) << ") anchor=" << ir::OpKeyName(m.anchor);
+      }
+      EXPECT_TRUE(plan->missing_numerical.empty())
+          << "rows=" << rows << " unexpected missing_numerical=" << plan->missing_numerical.size();
+    }
+  }
+}
 }  // namespace

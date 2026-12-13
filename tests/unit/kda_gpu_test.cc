@@ -285,14 +285,15 @@ class KdaGpuTest : public ::testing::Test {
 
   std::vector<float> DownloadAsFloat(const ggml_tensor* tensor) {
     if (tensor->type == GGML_TYPE_F32) return Download(tensor);
-    EXPECT_EQ(tensor->type, GGML_TYPE_BF16);
+    const bool f16 = tensor->type == GGML_TYPE_F16;
+    EXPECT_TRUE(f16 || tensor->type == GGML_TYPE_BF16);
     Finish();
     std::vector<std::uint16_t> raw(static_cast<std::size_t>(ggml_nelements(tensor)));
     EXPECT_EQ(cudaMemcpy(raw.data(), tensor->data, ggml_nbytes(tensor), cudaMemcpyDeviceToHost),
               cudaSuccess);
     std::vector<float> out(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
-      out[i] = Bf16ToFloat(raw[i]);
+      out[i] = f16 ? F16ToFloat(raw[i]) : Bf16ToFloat(raw[i]);
     }
     return out;
   }
@@ -852,7 +853,7 @@ TEST_F(KdaGpuTest, ChunkNormGateMatchesFp64Reference) {
   constexpr std::size_t kH = 8;
   constexpr std::size_t kT = 48;
   std::uint32_t seed = 5600;
-  for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+  for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {
     for (const ggml_type z_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
       for (const std::int32_t gate : {0, 1}) {
         for (const bool write_state : {true, false}) {
@@ -894,7 +895,12 @@ TEST_F(KdaGpuTest, ChunkNormGateMatchesFp64Reference) {
             const std::vector<double> want_out =
                 ReferenceNormGate(ref.attn, nw, z_eff, kD, kH * kT, 1e-5f, gate == 1);
             const std::vector<float> got_out = DownloadAsFloat(ng);
-            const double out_bound = (dst_type == GGML_TYPE_BF16) ? 1e-4 : 1e-7;
+            double out_bound = 1e-7;
+            if (dst_type == GGML_TYPE_BF16) {
+              out_bound = 1e-4;
+            } else if (dst_type == GGML_TYPE_F16) {
+              out_bound = 1e-5;
+            }
             EXPECT_LE(Nmse(got_out, want_out), out_bound)
                 << "dst=" << (dst_type == GGML_TYPE_BF16 ? "BF16" : "F32")
                 << " z=" << (z_type == GGML_TYPE_BF16 ? "BF16" : "F32") << " gate=" << gate
@@ -986,9 +992,9 @@ TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
       std::normal_distribution<float> norm(0.0f, 1.0f);
       std::vector<float> nw(d);
       std::vector<float> z(d * heads * tokens);
-      for (float& x : nw) x = 0.5f + 0.3f * norm(nrng);
+      for (float& x : nw) x = 0.5f + (0.3f * norm(nrng));
       for (float& x : z) x = norm(nrng);
-      for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+      for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {
         for (const bool write_state : {true, false}) {
           arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
           ggml_context* ctx = arena_->context();
@@ -1009,7 +1015,12 @@ TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
           ggml_tensor* ng = Place(kg::GdnNormGate(ctx, chunk, t_nw, t_z, 1e-5f, dst_type, 1));
           ASSERT_TRUE(kg::RunKdaChunkNormGate(*launch_, chunk, ng).has_value()) << label;
           const auto want = ReferenceNormGate(ref.attn, nw, z, d, heads * tokens, 1e-5f, true);
-          const double bound = (dst_type == GGML_TYPE_BF16) ? 1e-4 : 2e-7;
+          double bound = 2e-7;
+          if (dst_type == GGML_TYPE_BF16) {
+            bound = 1e-4;
+          } else if (dst_type == GGML_TYPE_F16) {
+            bound = 1e-5;
+          }
           EXPECT_LE(Nmse(DownloadAsFloat(ng), want), bound) << label;
           const std::vector<float> got_s = Download(ts);
           if (write_state) {
@@ -2063,6 +2074,109 @@ TEST_F(KdaGpuTest, OwnersStepAndCommitMicrobenchH64D128) {
 
   ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
   ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
+TEST_F(KdaGpuTest, DecayGateMatchesFp64ReferenceAcrossVec4AndScalar) {
+  struct Case {
+    std::int64_t d;
+    std::int64_t h;
+    std::int64_t t;
+    bool dt_b_full;
+    bool a_full;
+    float a_scale;
+    float out_scale;
+  };
+  std::uint32_t seed = 9200U;
+  for (const Case& tc :
+       {Case{128, 64, 64, false, false, -1.0f, -5.0f}, Case{128, 64, 1, false, false, -1.0f, -5.0f},
+        Case{6, 4, 3, false, false, -1.0f, -5.0f}, Case{12, 8, 5, true, true, 0.5f, 1.0f}}) {
+    SCOPED_TRACE(std::to_string(tc.d) + "x" + std::to_string(tc.h) + "x" + std::to_string(tc.t));
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(32).value());
+    ggml_context* ctx = arena_->context();
+    std::mt19937 rng(seed++);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    const auto x_n = static_cast<std::size_t>(tc.d * tc.h * tc.t);
+    const auto dt_n = static_cast<std::size_t>(tc.d * tc.h * (tc.dt_b_full ? tc.t : 1));
+    const auto a_n =
+        static_cast<std::size_t>((tc.a_full ? tc.d : 1) * tc.h * (tc.a_full ? tc.t : 1));
+    std::vector<float> xv(x_n);
+    std::vector<float> dtv(dt_n);
+    std::vector<float> av(a_n);
+    for (float& v : xv) v = dist(rng);
+    for (float& v : dtv) v = 0.25f * dist(rng);
+    for (float& v : av) v = 0.2f + std::abs(dist(rng));
+
+    ggml_tensor* x_t = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.d, tc.h, tc.t), xv);
+    ggml_tensor* dt_t =
+        Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.d, tc.h, tc.dt_b_full ? tc.t : 1), dtv);
+    ggml_tensor* a_t = Leaf(
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.a_full ? tc.d : 1, tc.h, tc.a_full ? tc.t : 1),
+        av);
+    ggml_tensor* out_t = Place(kg::KdaDecayGate(ctx, x_t, dt_t, a_t, tc.out_scale, tc.a_scale));
+    ASSERT_NE(out_t, nullptr);
+    ASSERT_TRUE(kg::CheckKdaDecayGate(out_t).has_value());
+    ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, out_t).has_value());
+
+    const std::vector<float> got = Download(out_t);
+    std::vector<double> want(x_n);
+    for (std::int64_t t = 0; t < tc.t; ++t) {
+      for (std::int64_t h = 0; h < tc.h; ++h) {
+        for (std::int64_t d = 0; d < tc.d; ++d) {
+          const auto x_i = static_cast<std::size_t>((((t * tc.h) + h) * tc.d) + d);
+          const auto dt_i =
+              static_cast<std::size_t>(((((tc.dt_b_full ? t : 0) * tc.h) + h) * tc.d) + d);
+          const std::size_t a_i = tc.a_full ? x_i : static_cast<std::size_t>(h);
+          const double z = (static_cast<double>(xv[x_i]) + static_cast<double>(dtv[dt_i])) *
+                           (static_cast<double>(av[a_i]) * static_cast<double>(tc.a_scale));
+          want[x_i] = static_cast<double>(tc.out_scale) / (1.0 + std::exp(-z));
+        }
+      }
+    }
+    EXPECT_LE(Nmse(got, want), 1e-12);
+    EXPECT_LE(MaxAbs(got, want), 1e-6);
+  }
+}
+
+TEST_F(KdaGpuTest, GdnNormGateF16OutMatchesF32ConvertedBits) {
+  constexpr std::int64_t kD = 128;
+  constexpr std::int64_t kH = 16;
+  constexpr std::int64_t kT = 4;
+  std::mt19937 rng(9300U);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> ov(kD * kH * kT);
+  std::vector<float> wv(kD);
+  std::vector<float> zv(kD * kH * kT);
+  for (float& v : ov) v = dist(rng);
+  for (float& v : wv) v = 0.5f + (0.25f * dist(rng));
+  for (float& v : zv) v = dist(rng);
+
+  for (const ggml_type z_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+    for (const std::int32_t gate : {0, 1}) {
+      arena_ = std::make_unique<TensorArena>(TensorArena::Create(32).value());
+      ggml_context* ctx = arena_->context();
+      ggml_tensor* to = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, kT), ov);
+      ggml_tensor* tw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), wv);
+      ggml_tensor* raw_z = ggml_new_tensor_2d(ctx, z_type, kD * kH, kT);
+      ggml_tensor* tz = z_type == GGML_TYPE_BF16 ? LeafBf16(raw_z, zv) : Leaf(raw_z, zv);
+      ggml_tensor* ref = Place(kg::GdnNormGate(ctx, to, tw, tz, 1e-5f, GGML_TYPE_F32, gate));
+      ggml_tensor* got = Place(kg::GdnNormGate(ctx, to, tw, tz, 1e-5f, GGML_TYPE_F16, gate));
+      ASSERT_NE(ref, nullptr);
+      ASSERT_NE(got, nullptr);
+      ASSERT_TRUE(kg::CheckGdnNormGate(got).has_value());
+      ASSERT_TRUE(kg::RunGdnNormGate(*launch_, ref).has_value());
+      ASSERT_TRUE(kg::RunGdnNormGate(*launch_, got).has_value());
+
+      const std::vector<float> ref_f32 = Download(ref);
+      Finish();
+      std::vector<std::uint16_t> got_bits(ref_f32.size());
+      ASSERT_EQ(cudaMemcpy(got_bits.data(), got->data, ggml_nbytes(got), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (std::size_t i = 0; i < ref_f32.size(); ++i) {
+        ASSERT_EQ(got_bits[i], FloatToF16(ref_f32[i])) << "mismatch at element " << i;
+      }
+    }
+  }
 }
 
 }  // namespace
