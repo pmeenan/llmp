@@ -405,10 +405,12 @@ std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfil
                                                 std::uint32_t wave_width,
                                                 std::uint32_t max_allowed_width) const noexcept {
   std::uint32_t cap = std::min(max_depth_, max_allowed_width);
-  if (wave_width >= 4U && cap > kCompactWaveCap) {
-    const std::uint32_t ref_w = std::min(kCompactWaveCap, max_depth_);
-    if (AvgExpectedTokens(profiles, ref_w) < kHighAcceptanceE3) {
-      cap = kCompactWaveCap;
+  const std::uint32_t compact_cap = compact_wave_cap();
+  if (wave_width >= 4U && cap > compact_cap) {
+    const std::uint32_t ref_w = std::min(compact_cap, max_depth_);
+    const double high_acc = 1.0 + (kHighAcceptanceRate * static_cast<double>(ref_w));
+    if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
+      cap = compact_cap;
     }
   }
   return cap;

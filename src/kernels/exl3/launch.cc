@@ -70,17 +70,11 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
   return {static_cast<void*>(&values)...};
 }
 
-// Eligibility for non-coop PDL 128-column GEMV (K = 5, 6, 8; M = 1..8):
-// covers all N where CTA-local sh_A fits within 32 KiB (sustaining >= 2 CTAs/SM
-// on 99+ KiB SMEM GPUs, and >= 3 CTAs/SM when ksplit > 1 compacts sh_A to each
-// CTA's K-slice).
-bool PdlGemv128Eligible(int m, int bits, bool half_bit, int k) {
-  if (half_bit || (bits != 8 && bits != 6 && bits != 5) || m < 1 || m > 8) {
-    return false;
-  }
-  const std::uint64_t sh_a_bytes =
-      static_cast<std::uint64_t>(m) * static_cast<std::uint64_t>(k) * 2ULL;
-  return sh_a_bytes <= 32768ULL;
+// Eligibility for non-coop PDL 128-column GEMV (K = 5, 6, 8; M = 1..32):
+// uses CTA-local sh_A for small M=1 and L2-streamed pre-rotated a_had (0 B sh_A
+// SMEM) for M > 1 or large K, eliminating the 32 KiB SMEM cliff.
+bool PdlGemv128Eligible(int m, int bits, bool half_bit) {
+  return !half_bit && (bits == 8 || bits == 6 || bits == 5) && m >= 1 && m <= 32;
 }
 
 }  // namespace
@@ -372,13 +366,14 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, o.weights.k)) {
+  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
     }
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
+    args.a_had = Pointer(o.a_had);
     args.locks = Pointer(locks_);
     args.size_m = o.m;
     args.size_k = o.weights.k;
@@ -478,7 +473,7 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, o.first.k)) {
+  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -488,6 +483,7 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
                                        static_cast<std::uint64_t>(OutputBytes(o.output));
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
+    args.a_had = Pointer(o.a_had);
     args.locks = Pointer(locks_);
     args.size_m = o.m;
     args.size_k = o.first.k;
@@ -580,13 +576,14 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   if (auto checked = CheckSiblingGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (o.count >= 1 && o.count <= 4 && PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, w0.k)) {
+  if (o.count >= 1 && o.count <= 4 && PdlGemv128Eligible(o.m, w0.bits, w0.half_bit)) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
     }
     llmp_exl3::Gemv128PdlArgs args{};
     args.x = Pointer(o.x);
+    args.a_had = Pointer(o.a_had);
     args.locks = Pointer(locks_);
     args.size_m = o.m;
     args.size_k = w0.k;

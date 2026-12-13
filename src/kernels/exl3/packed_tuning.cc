@@ -317,7 +317,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
   const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
   if ((execution::FeaturesForArch(capacity.arch) & execution::kF16Mma) == 0U || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
-      rows > 16 || k < kHadamardBlock || k > kMaxDimension || (k % kHadamardBlock) != 0 ||
+      rows > 32 || k < kHadamardBlock || k > kMaxDimension || (k % kHadamardBlock) != 0 ||
       (ns.size() != 2 && ns.size() != 3)) {
     return std::unexpected("sibling EXL3 plan arguments out of bounds");
   }

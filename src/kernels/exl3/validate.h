@@ -347,9 +347,9 @@ struct MoeCoopOperands {
   std::uint64_t ctr_bytes = 0;  // the counters' bytes (MoeCoopCounterInts * 4)
   int slots_max = 0;
 };
-// Slots the coop scratch holds for `used` experts a token: upstream's
-// MAX_BSZN (8) times top-k, so its k-split has room at fewer tokens.
-inline constexpr int kMoeCoopMaxTokens = 8;
+// Slots the coop scratch holds for `used` experts a token: up to 32 tokens
+// (guarded by used * tokens <= kMoeCoopMaxSlots = 256).
+inline constexpr int kMoeCoopMaxTokens = 32;
 inline constexpr int kMoeCoopMaxSlots = 256;
 std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& operands);
 

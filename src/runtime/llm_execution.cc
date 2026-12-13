@@ -588,7 +588,7 @@ Status Llm::Prewarm() {
       const auto buckets = speculative_->verify_width().buckets();
       const auto add_bucket = [&](std::uint32_t w, std::uint32_t b) {
         if (std::ranges::find(buckets, b) == buckets.end()) return;
-        if (w >= 4U && b > execution::VerifyWidthSelector::kCompactWaveCap) return;
+        if (w >= 4U && b > speculative_->verify_width().compact_wave_cap()) return;
         const std::uint32_t rows = 1U + b;
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,

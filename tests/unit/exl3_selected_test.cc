@@ -1619,7 +1619,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 1);
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
-      EXPECT_EQ(impl.capability->shape.max_rows, 8U);
+      EXPECT_EQ(impl.capability->shape.max_rows, 32U);
     } else if (native_name == "exl3.device.moe.matmul_id.grouped") {
       // The grouped prefill product (D2f-2b): above the per-pair product where
       // GroupedRouted puts it, not row-invariant, uncaptured (Runtime::capturable() == false).
@@ -1640,7 +1640,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 2);
       EXPECT_TRUE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
-      EXPECT_EQ(impl.capability->shape.max_rows, 16U);
+      EXPECT_EQ(impl.capability->shape.max_rows, 32U);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }
@@ -2607,12 +2607,22 @@ TEST(Exl3SelectedTest, RoutedExpertsAcceptsSwiGluClampAtHalfBitMul1) {
   }
   {
     const auto names = query_names(16, 10.0F);
+    EXPECT_TRUE(std::ranges::contains(names, "exl3.device.moe.coop"));
+    EXPECT_FALSE(std::ranges::contains(names, "exl3.device.moe.fused"));
+  }
+  {
+    const auto names = query_names(32, 10.0F);
+    EXPECT_TRUE(std::ranges::contains(names, "exl3.device.moe.coop"));
+    EXPECT_FALSE(std::ranges::contains(names, "exl3.device.moe.fused"));
+  }
+  {
+    const auto names = query_names(33, 10.0F);
     EXPECT_FALSE(std::ranges::contains(names, "exl3.device.moe.coop"));
     EXPECT_TRUE(std::ranges::contains(names, "exl3.device.moe.fused"));
   }
   {
     EXPECT_TRUE(query_names(1, 0.0F).empty());
-    EXPECT_TRUE(query_names(16, 0.0F).empty());
+    EXPECT_TRUE(query_names(33, 0.0F).empty());
   }
 }
 
@@ -2688,7 +2698,7 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
 
   constexpr int kExperts = 10;
   constexpr int kTopK = 8;
-  constexpr int kTokens = 16;
+  constexpr int kTokens = 33;
   constexpr int kWidth = 512;
   constexpr int kHidden = 256;
   constexpr float kLimit = 10.0F;

@@ -1,0 +1,1193 @@
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
+index f6b7a41..c18d589 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh
+@@ -42,17 +42,15 @@ EXL3_MOE_COOP_INST_DECL_H(3)
+     MoeCoopKernel exl3_moe_coop_kernel_a_h##K(int Hi, bool wide) \
+     { \
+         using namespace exl3_moe_coop_ns; \
+-        const int smem = smem_a_bytes<K, true>(Hi); \
+-        if (wide) return { (void*) exl3_moe_coop_a_kernel<K, 2, true, true>, smem, MOE_COOP_THREADS }; \
+-        return { (void*) exl3_moe_coop_a_kernel<K, 2, false, true>, smem, MOE_COOP_THREADS }; \
++        if (wide) return { (void*) exl3_moe_coop_a_kernel<K, 2, true, true, 8>, smem_a_bytes<K, true, 8>(Hi), 256 }; \
++        return { (void*) exl3_moe_coop_a_kernel<K, 2, false, true, WK>, smem_a_bytes<K, true, WK>(Hi), MOE_COOP_THREADS }; \
+     } \
+     MoeCoopKernel exl3_moe_coop_kernel_b_h##K(bool wide, bool short_k) \
+     { \
+         using namespace exl3_moe_coop_ns; \
+         if (short_k && wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true, 4>, smem_b_bytes<K, true, 4>(), 128 }; \
+-        const int smem = smem_b_bytes<K, true>(); \
+-        if (wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true>, smem, MOE_COOP_THREADS }; \
+-        return { (void*) exl3_moe_coop_b_kernel<K, 2, false, true>, smem, MOE_COOP_THREADS }; \
++        if (wide) return { (void*) exl3_moe_coop_b_kernel<K, 2, true, true, 8>, smem_b_bytes<K, true, 8>(), 256 }; \
++        return { (void*) exl3_moe_coop_b_kernel<K, 2, false, true, WK>, smem_b_bytes<K, true, WK>(), MOE_COOP_THREADS }; \
+     }
+ 
+ // Body of an instance file
+@@ -60,18 +58,22 @@ EXL3_MOE_COOP_INST_DECL_H(3)
+     MoeCoopKernel exl3_moe_coop_kernel_a_k##K(int cb, int Hi, bool wide) \
+     { \
+         using namespace exl3_moe_coop_ns; \
+-        const int smem = smem_a_bytes<K>(Hi); \
+-        if (wide) switch (cb) \
++        if (wide) \
+         { \
+-            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, true>, smem, MOE_COOP_THREADS }; \
+-            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, true>, smem, MOE_COOP_THREADS }; \
+-            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, true>, smem, MOE_COOP_THREADS }; \
++            const int smem_w = smem_a_bytes<K, false, 8>(Hi); \
++            switch (cb) \
++            { \
++                case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, true, false, 8>, smem_w, 256 }; \
++                case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, true, false, 8>, smem_w, 256 }; \
++                default: return { (void*) exl3_moe_coop_a_kernel<K, 2, true, false, 8>, smem_w, 256 }; \
++            } \
+         } \
++        const int smem = smem_a_bytes<K, false, WK>(Hi); \
+         switch (cb) \
+         { \
+-            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, false>, smem, MOE_COOP_THREADS }; \
+-            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, false>, smem, MOE_COOP_THREADS }; \
+-            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, false>, smem, MOE_COOP_THREADS }; \
++            case 0: return { (void*) exl3_moe_coop_a_kernel<K, 0, false, false, WK>, smem, MOE_COOP_THREADS }; \
++            case 1: return { (void*) exl3_moe_coop_a_kernel<K, 1, false, false, WK>, smem, MOE_COOP_THREADS }; \
++            default: return { (void*) exl3_moe_coop_a_kernel<K, 2, false, false, WK>, smem, MOE_COOP_THREADS }; \
+         } \
+     } \
+     MoeCoopKernel exl3_moe_coop_kernel_b_k##K(int cb, bool wide, bool short_k) \
+@@ -87,17 +89,21 @@ EXL3_MOE_COOP_INST_DECL_H(3)
+                 default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true, false, 4>, smem_s, 128 }; \
+             } \
+         } \
+-        const int smem = smem_b_bytes<K>(); \
+-        if (wide) switch (cb) \
++        if (wide) \
+         { \
+-            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, true>, smem, MOE_COOP_THREADS }; \
+-            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, true>, smem, MOE_COOP_THREADS }; \
+-            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true>, smem, MOE_COOP_THREADS }; \
++            const int smem_w = smem_b_bytes<K, false, 8>(); \
++            switch (cb) \
++            { \
++                case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, true, false, 8>, smem_w, 256 }; \
++                case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, true, false, 8>, smem_w, 256 }; \
++                default: return { (void*) exl3_moe_coop_b_kernel<K, 2, true, false, 8>, smem_w, 256 }; \
++            } \
+         } \
++        const int smem = smem_b_bytes<K, false, WK>(); \
+         switch (cb) \
+         { \
+-            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, false>, smem, MOE_COOP_THREADS }; \
+-            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, false>, smem, MOE_COOP_THREADS }; \
+-            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, false>, smem, MOE_COOP_THREADS }; \
++            case 0: return { (void*) exl3_moe_coop_b_kernel<K, 0, false, false, WK>, smem, MOE_COOP_THREADS }; \
++            case 1: return { (void*) exl3_moe_coop_b_kernel<K, 1, false, false, WK>, smem, MOE_COOP_THREADS }; \
++            default: return { (void*) exl3_moe_coop_b_kernel<K, 2, false, false, WK>, smem, MOE_COOP_THREADS }; \
+         } \
+     }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index 63a6c15..ccdcd21 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -5,24 +5,23 @@
+ #pragma once
+ 
+ // Non-cooperative, PDL-enabled 128-column decode GEMV kernel for K = 5, 6 and 8
+-// single, multi, and sibling projections (M = 1..8, M * size_k * 2 <= 32 KiB):
++// single, multi, and sibling projections (M = 1..32):
+ //
+ // - Each CTA owns one full 128-column Hadamard block (WN = 4 warps x 2 tiles x
+ //   16 cols = 128 cols; WKK = 2 warps along K -> 256 threads/CTA).
+ // - K = 8 (zero SMEM weight staging): each lane issues one coalesced 64-bit
+ //   evict-first load (uint2 = {u1, u2}) and obtains u0 via a 1-instruction warp
+ //   shuffle from lane (lane + 31) & 31.
+-// - K = 6 (3 KiB warp-private SMEM staging): 2 adjacent 16x16 tiles = 96 uint32
+-//   = exactly 3 coalesced 32-bit loads per lane (0 idle lanes), decoded via
+-//   hoisted DqLaneMeta<6>.
+-// - M = 1..8 executes a single m16n8k16 MMA per 16x16 weight tile with 1x weight
+-//   load across all M tokens (rows 0..M-1 live in lane >> 2, matching the native
+-//   MMA operand layout with zero extra instructions or registers).
+-// - PDL-enabled (SM90+): prefetches initial weight cache lines via
+-//   prefetch.global.L2 before cudaGridDependencySynchronize() (zero LDG before
+-//   ACQBULK, RE-069 clean), rotates A into CTA-local sh_A (zero A_had DRAM
+-//   traffic), triggers cudaTriggerProgrammaticLaunchCompletion() before the
+-//   register had128 + svh epilogue.
++// - K = 5/6 (2.5/3 KiB warp-private SMEM staging): 2 adjacent 16x16 tiles
++//   decoded via hoisted DqLaneMeta<bits>.
++// - M_MODE 0 (M=1) and M_MODE 1 (M=2..8) use the top 8 rows of m16n8k16;
++//   M_MODE 2 (M=9..16) fills all 16 rows of the SAME m16n8k16 MMA (0 extra MMAs);
++//   M_MODE 3 (M=17..32) runs two m16n8k16 tiles per 16x16 weight tile (1x weight
++//   load & dequant across all M <= 32 rows).
++// - When a_global is true, a tiny PDL rotation pre-kernel writes rotated A_had
++//   once into L2 and every GEMV CTA streams A2 directly from L1/L2 (0 B sh_A
++//   SMEM, zero redundant Hadamard compute across N/128 CTAs). When a_global is
++//   false (small M=1), each CTA rotates A into CTA-local sh_A in one launch.
+ // - Up to 4 siblings passed by value in Gemv128PdlArgs (zero
+ //   PrepareSiblingTablesKernel launches).
+ // - Dynamic split-K (ksplit >= 1): ksplit == 1 applies had128 + svh in parallel
+@@ -130,13 +129,53 @@ __device__ __forceinline__ void store_h4(half* p, float v0, float v1, float v2,
+     *reinterpret_cast<uint2*>(p) = u;
+ }
+ 
+-template <int bits, int cb, bool c_fp32, bool multi_row>
++// PDL pre-rotation kernel for L2-streamed A2 (a_global == true): one warp per
++// (sibling, row, 128-element K-chunk) computes had128(x * suh) -> a_had.
++__global__ __launch_bounds__(kThreads, 2)
++void exl3_gemv_128_pdl_rot_kernel(const llmp_exl3::Gemv128PdlArgs p)
++{
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaGridDependencySynchronize();
++#endif
++    const int chunks = p.size_k >> 7;
++    const int total_warps = p.count * p.size_m * chunks;
++    const int w = static_cast<int>(blockIdx.x) * kWk + static_cast<int>(threadIdx.x >> 5);
++    if (w < total_warps)
++    {
++        const int lane = static_cast<int>(threadIdx.x & 31);
++        const int per_sib = p.size_m * chunks;
++        const int sib = w / per_sib;
++        const int rem = w % per_sib;
++        const int m = rem / chunks;
++        const int c = rem % chunks;
++        const int col = c * 128 + lane * 4;
++        const half* x_ptr = reinterpret_cast<const half*>(p.x) +
++                            static_cast<size_t>(m) * static_cast<size_t>(p.size_k) + col;
++        const half* suh_ptr = reinterpret_cast<const half*>(p.suh[sib]) + col;
++        half* dst = reinterpret_cast<half*>(p.a_had) +
++                    static_cast<size_t>(sib * p.size_m + m) * static_cast<size_t>(p.size_k) + col;
++        float v0, v1, v2, v3;
++        load_h4(x_ptr, v0, v1, v2, v3);
++        scale_h4(suh_ptr, v0, v1, v2, v3);
++        had128(v0, v1, v2, v3, lane);
++        store_h4(dst, v0, v1, v2, v3);
++    }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++
++// M_MODE: 0 -> M=1, 1 -> M=2..8, 2 -> M=9..16 (1x m16), 3 -> M=17..32 (2x m16).
++template <int bits, int cb, bool c_fp32, int M_MODE>
+ __global__ __launch_bounds__(kThreads, 2)
+ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ {
+     static_assert(bits == 8 || bits == 6 || bits == 5,
+                   "exl3_gemv_128_pdl_kernel supports K = 5, 6 and 8");
+-    constexpr int kMaxM = multi_row ? 8 : 1;
++    static_assert(M_MODE >= 0 && M_MODE <= 3, "M_MODE must be 0..3");
++    constexpr bool kMultiRow = (M_MODE >= 1);
++    constexpr bool kUseR1 = (M_MODE >= 2);
++    constexpr int kMTiles = (M_MODE == 3) ? 2 : 1;
+ 
+     const int ks = blockIdx.x % p.ksplit;
+     const int global_group = blockIdx.x / p.ksplit;
+@@ -225,7 +264,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     __shared__ StageSmem<bits> sh_stage_box;
+     __shared__ int sh_is_last;
+ 
+-    const int m_rows = multi_row ? p.size_m : 1;
++    const int m_rows = kMultiRow ? p.size_m : 1;
+ 
+     const int c_begin = k_begin >> 3;
+     const int c_end = (k_end + 7) >> 3;
+@@ -233,11 +272,14 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     const int my_k = my_chunks << 7;
+     const int k_base = c_begin << 3;
+ 
+-    // Rotate A[0..m_rows-1] for this CTA's [c_begin, c_end) K-slice into compact CTA-local sh_A.
++    // When a_global is false, rotate A[0..m_rows-1] for this CTA's [c_begin, c_end)
++    // K-slice into CTA-local sh_A. When a_global is true, exl3_gemv_128_pdl_rot_kernel
++    // already wrote rotated A into L2-resident p.a_had (0 B sh_A SMEM).
++    if (!p.a_global)
+     {
+         const half* x_ptr = reinterpret_cast<const half*>(p.x);
+         const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);
+-        if constexpr (multi_row)
++        if constexpr (kMultiRow)
+         {
+             const int total_chunks = m_rows * my_chunks;
+             for (int idx = warp; idx < total_chunks; idx += kWk)
+@@ -270,22 +312,50 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 store_h4(sh_A + sh_col, v0, v1, v2, v3);
+             }
+         }
++        __syncthreads();
+     }
+-    __syncthreads();
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+     uint64_t l2_evict_policy = 0;
+     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
+ #endif
+ 
+-    const half2* sh_A2 = reinterpret_cast<const half2*>(sh_A);
++    const half2* A2 = p.a_global
++        ? (reinterpret_cast<const half2*>(p.a_had) +
++           static_cast<size_t>(sib) * static_cast<size_t>(m_rows) * static_cast<size_t>(p.size_k >> 1))
++        : reinterpret_cast<const half2*>(sh_A);
++    const size_t a_stride2 = p.a_global ? static_cast<size_t>(p.size_k >> 1)
++                                        : static_cast<size_t>(my_k >> 1);
++    const int a_k_base = p.a_global ? 0 : k_base;
++
+     const half2 hzero = __half2half2(__ushort_as_half(0));
+-    const int r0 = multi_row ? (lane >> 2) : 0;
+-    const bool r0_ok = multi_row ? (r0 < m_rows) : (lane < 4);
+-    const size_t a_row0 = multi_row ? static_cast<size_t>(r0) * static_cast<size_t>(my_k >> 1) : 0;
++    const int r_base = kMultiRow ? (lane >> 2) : 0;
++    bool r0_ok[kMTiles];
++    size_t a_row0[kMTiles];
++    [[maybe_unused]] bool r1_ok[kMTiles];
++    [[maybe_unused]] size_t a_row1[kMTiles];
++    #pragma unroll
++    for (int mt = 0; mt < kMTiles; ++mt)
++    {
++        const int r0 = mt * 16 + r_base;
++        r0_ok[mt] = kMultiRow ? (r0 < m_rows) : (lane < 4);
++        a_row0[mt] = kMultiRow ? (static_cast<size_t>(r0) * a_stride2) : 0;
++        if constexpr (kUseR1)
++        {
++            const int r1 = r0 + 8;
++            r1_ok[mt] = (r1 < m_rows);
++            a_row1[mt] = static_cast<size_t>(r1) * a_stride2;
++        }
++        else
++        {
++            r1_ok[mt] = false;
++            a_row1[mt] = 0;
++        }
++    }
+ 
+-    FragC_h ch[kWnt][2] = {};
+-    float2 acc0[kWnt][2] = {};
++    FragC_h ch[kMTiles][kWnt][2] = {};
++    float2 acc0[kMTiles][kWnt][2] = {};
++    [[maybe_unused]] float2 acc1[kMTiles][kWnt][2] = {};
+ 
+     if constexpr (bits == 8)
+     {
+@@ -332,12 +402,24 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                         pf[d][t] = ld_b2(i + kPf, t);
+                 }
+ 
+-                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i - k_base) * 8 + (lane & 3));
+-                FragB a01, a23;
+-                a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+-                a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+-                a01[1] = hzero;
+-                a23[1] = hzero;
++                const size_t k_off = static_cast<size_t>((ks0 + i - a_k_base) * 8 + (lane & 3));
++                FragB a01[kMTiles], a23[kMTiles];
++                #pragma unroll
++                for (int mt = 0; mt < kMTiles; ++mt)
++                {
++                    a01[mt][0] = r0_ok[mt] ? A2[a_row0[mt] + k_off] : hzero;
++                    a23[mt][0] = r0_ok[mt] ? A2[a_row0[mt] + k_off + 4] : hzero;
++                    if constexpr (kUseR1)
++                    {
++                        a01[mt][1] = r1_ok[mt] ? A2[a_row1[mt] + k_off] : hzero;
++                        a23[mt][1] = r1_ok[mt] ? A2[a_row1[mt] + k_off + 4] : hzero;
++                    }
++                    else
++                    {
++                        a01[mt][1] = hzero;
++                        a23[mt][1] = hzero;
++                    }
++                }
+ 
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
+@@ -347,21 +429,33 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                     const uint32_t u0 = __shfl_sync(0xffffffffu, u2, prev_lane);
+                     FragB f0, f1;
+                     dq8_regs_8bits<cb>(u0, u1, u2, f0, f1);
+-                    exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
+-                    exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
++                    #pragma unroll
++                    for (int mt = 0; mt < kMTiles; ++mt)
++                    {
++                        exl3_gemv_ns::mma_ab_h(a01[mt], a23[mt], f0, ch[mt][t][0]);
++                        exl3_gemv_ns::mma_ab_h(a01[mt], a23[mt], f1, ch[mt][t][1]);
++                    }
+                 }
+ 
+                 if ((d + 1) % kFold == 0 || i + 1 == myn)
+                 {
+                     #pragma unroll
+-                    for (int t = 0; t < kWnt; ++t)
++                    for (int mt = 0; mt < kMTiles; ++mt)
+                         #pragma unroll
+-                        for (int f = 0; f < 2; ++f)
+-                        {
+-                            acc0[t][f].x += __low2float(ch[t][f][0]);
+-                            acc0[t][f].y += __high2float(ch[t][f][0]);
+-                            ch[t][f][0] = hzero;
+-                        }
++                        for (int t = 0; t < kWnt; ++t)
++                            #pragma unroll
++                            for (int f = 0; f < 2; ++f)
++                            {
++                                acc0[mt][t][f].x += __low2float(ch[mt][t][f][0]);
++                                acc0[mt][t][f].y += __high2float(ch[mt][t][f][0]);
++                                ch[mt][t][f][0] = hzero;
++                                if constexpr (kUseR1)
++                                {
++                                    acc1[mt][t][f].x += __low2float(ch[mt][t][f][1]);
++                                    acc1[mt][t][f].y += __high2float(ch[mt][t][f][1]);
++                                    ch[mt][t][f][1] = hzero;
++                                }
++                            }
+                 }
+             }
+         }
+@@ -429,57 +523,104 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 }
+                 __syncwarp();
+ 
+-                const size_t a_col = a_row0 + static_cast<size_t>((ks0 + i - k_base) * 8 + (lane & 3));
+-                FragB a01, a23;
+-                a01[0] = r0_ok ? sh_A2[a_col] : hzero;
+-                a23[0] = r0_ok ? sh_A2[a_col + 4] : hzero;
+-                a01[1] = hzero;
+-                a23[1] = hzero;
++                const size_t k_off = static_cast<size_t>((ks0 + i - a_k_base) * 8 + (lane & 3));
++                FragB a01[kMTiles], a23[kMTiles];
++                #pragma unroll
++                for (int mt = 0; mt < kMTiles; ++mt)
++                {
++                    a01[mt][0] = r0_ok[mt] ? A2[a_row0[mt] + k_off] : hzero;
++                    a23[mt][0] = r0_ok[mt] ? A2[a_row0[mt] + k_off + 4] : hzero;
++                    if constexpr (kUseR1)
++                    {
++                        a01[mt][1] = r1_ok[mt] ? A2[a_row1[mt] + k_off] : hzero;
++                        a23[mt][1] = r1_ok[mt] ? A2[a_row1[mt] + k_off + 4] : hzero;
++                    }
++                    else
++                    {
++                        a01[mt][1] = hzero;
++                        a23[mt][1] = hzero;
++                    }
++                }
+ 
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
+                 {
+                     FragB f0, f1;
+                     dq_dispatch_pre<bits, cb, false>(stage + t * kTileWords32, dq_meta, f0, f1);
+-                    exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
+-                    exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
++                    #pragma unroll
++                    for (int mt = 0; mt < kMTiles; ++mt)
++                    {
++                        exl3_gemv_ns::mma_ab_h(a01[mt], a23[mt], f0, ch[mt][t][0]);
++                        exl3_gemv_ns::mma_ab_h(a01[mt], a23[mt], f1, ch[mt][t][1]);
++                    }
+                 }
+ 
+                 if ((d + 1) % kFold == 0 || i + 1 == myn)
+                 {
+                     #pragma unroll
+-                    for (int t = 0; t < kWnt; ++t)
++                    for (int mt = 0; mt < kMTiles; ++mt)
+                         #pragma unroll
+-                        for (int f = 0; f < 2; ++f)
+-                        {
+-                            acc0[t][f].x += __low2float(ch[t][f][0]);
+-                            acc0[t][f].y += __high2float(ch[t][f][0]);
+-                            ch[t][f][0] = hzero;
+-                        }
++                        for (int t = 0; t < kWnt; ++t)
++                            #pragma unroll
++                            for (int f = 0; f < 2; ++f)
++                            {
++                                acc0[mt][t][f].x += __low2float(ch[mt][t][f][0]);
++                                acc0[mt][t][f].y += __high2float(ch[mt][t][f][0]);
++                                ch[mt][t][f][0] = hzero;
++                                if constexpr (kUseR1)
++                                {
++                                    acc1[mt][t][f].x += __low2float(ch[mt][t][f][1]);
++                                    acc1[mt][t][f].y += __high2float(ch[mt][t][f][1]);
++                                    ch[mt][t][f][1] = hzero;
++                                }
++                            }
+                 }
+             }
+         }
+     }
+ 
+-    // sh_A is dead after the K-loop; alias sh_red onto smem_dyn to save 8 KiB SMEM
+-    // for multi_row (sustaining 2 CTAs/SM on 100 KiB SMEM GPUs up to M*K*2 = 32 KiB).
+-    __syncthreads();
++    // sh_A is dead after the K-loop; alias sh_red onto smem_dyn.
++    if (!p.a_global) __syncthreads();
+     float* sh_red = reinterpret_cast<float*>(smem_dyn);
+ 
+-    // Store per-row accumulators to sh_red[(wk * m_rows + r0) * 128 + col].
+-    if (r0_ok)
++    // Store per-row accumulators to sh_red[(wk * m_rows + row) * 128 + col].
+     {
+         const int c0 = 2 * (lane & 3);
+-        float* red = sh_red + (wk * m_rows + r0) * 128 + wn * 32;
+         #pragma unroll
+-        for (int t = 0; t < kWnt; ++t)
+-            #pragma unroll
+-            for (int f = 0; f < 2; ++f)
++        for (int mt = 0; mt < kMTiles; ++mt)
++        {
++            if (r0_ok[mt])
++            {
++                const int row0 = mt * 16 + r_base;
++                float* red = sh_red + (wk * m_rows + row0) * 128 + wn * 32;
++                #pragma unroll
++                for (int t = 0; t < kWnt; ++t)
++                    #pragma unroll
++                    for (int f = 0; f < 2; ++f)
++                    {
++                        const int col = t * 16 + f * 8 + c0;
++                        red[col + 0] = acc0[mt][t][f].x;
++                        red[col + 1] = acc0[mt][t][f].y;
++                    }
++            }
++            if constexpr (kUseR1)
+             {
+-                const int col = t * 16 + f * 8 + c0;
+-                red[col + 0] = acc0[t][f].x;
+-                red[col + 1] = acc0[t][f].y;
++                if (r1_ok[mt])
++                {
++                    const int row1 = mt * 16 + r_base + 8;
++                    float* red = sh_red + (wk * m_rows + row1) * 128 + wn * 32;
++                    #pragma unroll
++                    for (int t = 0; t < kWnt; ++t)
++                        #pragma unroll
++                        for (int f = 0; f < 2; ++f)
++                        {
++                            const int col = t * 16 + f * 8 + c0;
++                            red[col + 0] = acc1[mt][t][f].x;
++                            red[col + 1] = acc1[mt][t][f].y;
++                        }
++                }
+             }
++        }
+     }
+     __syncthreads();
+ 
+@@ -487,7 +628,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ 
+-    if constexpr (!multi_row)
++    if constexpr (!kMultiRow)
+     {
+         if (warp == 0)
+         {
+@@ -544,25 +685,46 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     else
+     {
+         const int c4 = lane * 4;
+-        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+-        if (warp < m_rows)
++        const int out_col = group * 128 + c4;
++        if (p.ksplit == 1)
+         {
+-            const float* r0_ptr = sh_red + warp * 128 + c4;
+-            const float* r1_ptr = sh_red + (m_rows + warp) * 128 + c4;
+-            v0 = r0_ptr[0] + r1_ptr[0];
+-            v1 = r0_ptr[1] + r1_ptr[1];
+-            v2 = r0_ptr[2] + r1_ptr[2];
+-            v3 = r0_ptr[3] + r1_ptr[3];
++            for (int m = warp; m < m_rows; m += kWk)
++            {
++                const float* r0_ptr = sh_red + m * 128 + c4;
++                const float* r1_ptr = sh_red + (m_rows + m) * 128 + c4;
++                float v0 = r0_ptr[0] + r1_ptr[0];
++                float v1 = r0_ptr[1] + r1_ptr[1];
++                float v2 = r0_ptr[2] + r1_ptr[2];
++                float v3 = r0_ptr[3] + r1_ptr[3];
++                had128(v0, v1, v2, v3, lane);
++                scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
++                const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(sib_n);
++                if constexpr (c_fp32)
++                {
++                    float* dst = reinterpret_cast<float*>(sib_y) + row_off + out_col;
++                    *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++                }
++                else
++                {
++                    half* dst = reinterpret_cast<half*>(sib_y) + row_off + out_col;
++                    store_h4(dst, v0, v1, v2, v3);
++                }
++            }
+         }
+-
+-        if (p.ksplit > 1)
++        else
+         {
+             const size_t ctr_bytes = (((size_t)p.total_groups * 4u) + 255u) & ~size_t(255);
+             int* counters = reinterpret_cast<int*>(p.locks);
+             float4* partials = reinterpret_cast<float4*>(reinterpret_cast<char*>(p.locks) + ctr_bytes);
+-            if (warp < m_rows)
++            for (int m = warp; m < m_rows; m += kWk)
+             {
+-                partials[(((size_t)ks * p.total_groups + global_group) * m_rows + warp) * 32 + lane] =
++                const float* r0_ptr = sh_red + m * 128 + c4;
++                const float* r1_ptr = sh_red + (m_rows + m) * 128 + c4;
++                const float v0 = r0_ptr[0] + r1_ptr[0];
++                const float v1 = r0_ptr[1] + r1_ptr[1];
++                const float v2 = r0_ptr[2] + r1_ptr[2];
++                const float v3 = r0_ptr[3] + r1_ptr[3];
++                partials[(((size_t)ks * p.total_groups + global_group) * m_rows + m) * 32 + lane] =
+                     make_float4(v0, v1, v2, v3);
+             }
+             __threadfence();
+@@ -575,13 +737,13 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+             if (!sh_is_last) return;
+             __threadfence();
+ 
+-            if (warp < m_rows)
++            for (int m = warp; m < m_rows; m += kWk)
+             {
+-                v0 = v1 = v2 = v3 = 0.0f;
++                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                 for (int q = 0; q < p.ksplit; ++q)
+                 {
+                     float4* pp = partials +
+-                        (((size_t)q * p.total_groups + global_group) * m_rows + warp) * 32 + lane;
++                        (((size_t)q * p.total_groups + global_group) * m_rows + m) * 32 + lane;
+                     const float4 t = __ldcg(pp);
+                     v0 += t.x;
+                     v1 += t.y;
+@@ -590,27 +752,22 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                     // Restore locks_ partial slot to zero for launch_contract.h compliance.
+                     *pp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                 }
++                had128(v0, v1, v2, v3, lane);
++                scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
++                const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(sib_n);
++                if constexpr (c_fp32)
++                {
++                    float* dst = reinterpret_cast<float*>(sib_y) + row_off + out_col;
++                    *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++                }
++                else
++                {
++                    half* dst = reinterpret_cast<half*>(sib_y) + row_off + out_col;
++                    store_h4(dst, v0, v1, v2, v3);
++                }
+             }
+             if (threadIdx.x == 0) counters[global_group] = 0;
+         }
+-
+-        if (warp < m_rows)
+-        {
+-            const int out_col = group * 128 + c4;
+-            had128(v0, v1, v2, v3, lane);
+-            scale_h4(reinterpret_cast<const half*>(sib_svh) + out_col, v0, v1, v2, v3);
+-            const size_t row_off = static_cast<size_t>(warp) * static_cast<size_t>(sib_n);
+-            if constexpr (c_fp32)
+-            {
+-                float* dst = reinterpret_cast<float*>(sib_y) + row_off + out_col;
+-                *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+-            }
+-            else
+-            {
+-                half* dst = reinterpret_cast<half*>(sib_y) + row_off + out_col;
+-                store_h4(dst, v0, v1, v2, v3);
+-            }
+-        }
+     }
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 8b003ce..b9c28b8 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -60,24 +60,25 @@ constexpr bool tile_reg() { return bits == 2 || bits == 3 || bits == 4; }
+ #endif
+ // Shared-memory layout is sized on the host, which doesn't know the device arch: reserve the
+ // staging area for every width some arch stages (unused on the others).
+-// HALF: half-integer rate bits + 0.5 (mul1 only), kept on the coalesced 32-lane staged path
+-// (LSTRIDE=32 instead of unaligned 20/28-lane loads).
++// HALF: half-integer rate bits + 0.5 (bits in {1, 2, 3}, mul1 only) uses register-shuffle
++// dequant (dq8_regs_half) with 0 B staging SMEM and 0 __syncwarp() barriers.
+ template <int bits, bool HALF = false>
+-constexpr bool tile_may_stage() { return HALF || !(bits == 2 || bits == 4); }
++constexpr bool tile_may_stage() { return HALF ? false : !(bits == 2 || bits == 4); }
+ 
+ // Dynamic shared memory layout (bytes)
+ template <int bits, bool HALF = false, int CTA_WK = WK>
+ __host__ __device__ constexpr int smem_stage_bytes() { return tile_may_stage<bits, HALF>() ? CTA_WK * STAGE_WORDS * 4 : 0; }
+-constexpr int smem_red_bytes() { return WK * ROWS * COLS * 4; }   // same for both geometries: wk x ROWS x cols
++template <int CTA_WK = WK>
++__host__ __device__ constexpr int smem_red_bytes() { return CTA_WK * ROWS * COLS * 4; }   // same for both geometries: wkk x ROWS x tcols
+ constexpr int smem_fused_gate_bytes() { return ROWS * 128 * 4; }  // fused gate+up SMEM buffer (4 KiB)
+ template <int CTA_WK = WK>
+ __host__ __device__ constexpr int smem_part_bytes() { return CTA_WK * 128 * 4; }
+-template <int bits, bool HALF = false>
+-__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes() + smem_stage_bytes<bits, HALF>() + smem_fused_gate_bytes(); }
++template <int bits, bool HALF = false, int CTA_WK = WK>
++__host__ __device__ constexpr int smem_a_bytes(int Hi) { return Hi * 2 + smem_red_bytes<CTA_WK>() + smem_stage_bytes<bits, HALF, CTA_WK>() + smem_fused_gate_bytes(); }
+ template <int bits, bool HALF = false, int CTA_WK = WK>
+ __host__ __device__ constexpr int smem_b_bytes()
+ {
+-    constexpr int red = (CTA_WK > 4) ? smem_red_bytes() : 0;
++    constexpr int red = (CTA_WK > 4) ? smem_red_bytes<CTA_WK>() : 0;
+     return red + smem_stage_bytes<bits, HALF, CTA_WK>() + smem_part_bytes<CTA_WK>();
+ }
+ 
+@@ -410,11 +411,15 @@ __device__ __forceinline__ void gemv_tile
+     float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
+ )
+ {
+-    constexpr bool REG = HALF ? false : tile_reg<bits>();
++    constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits>();
+     constexpr int TWORDS = HALF ? 4 * (2 * bits + 1) : 8 * bits;              // uint32 per 16x16 tile
+     constexpr int GWORDS = WNT * TWORDS;                                        // uint32 per warp per k-slice
+-    constexpr int LOADS = REG ? (bits == 2 ? WNT / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);
+-    constexpr int LSTRIDE = (REG && bits == 3) ? 24 : 32;
++    constexpr bool TWO_PER_LOAD = REG && (HALF ? (bits == 1) : (bits == 2));
++    // Coalesced 64-bit (v2.b32) single-LDG load for 2.5 / 3.0 / 3.5 bpw (TWORDS in {20, 24, 28}):
++    // lanes < TWORDS load 2 * TWORDS uint32 = 5/6/7 exact 32-byte sectors in one instruction.
++    constexpr bool VEC2_LOAD = REG && (WNT == 2) && (TWORDS % 2 == 0) && (TWORDS > 16) && (TWORDS < 32);
++    constexpr int LOADS = REG ? (TWO_PER_LOAD ? WNT / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);
++    constexpr int LSTRIDE = REG ? (TWO_PER_LOAD ? 2 * TWORDS : (TWORDS < 32 ? TWORDS : 32)) : 32;
+     constexpr int WN = tile_wn<WIDE>();
+     constexpr int WKK = CTA_WK / WN;
+     constexpr int CTA_THREADS = CTA_WK * 32;
+@@ -439,13 +444,31 @@ __device__ __forceinline__ void gemv_tile
+ 
+     [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
+     [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
+-    if constexpr (bits == 2)
++    // Half-integer rates: word indices (< TWORDS <= 28) and funnel shifts (< 32) of both window
++    // groups packed as six 5-bit fields in one register (matching exl3_gemv_kernel.cuh).
++    [[maybe_unused]] uint32_t x_pack = 0;
++    if constexpr (HALF && REG)
++    {
++        constexpr int bits2 = 2 * bits + 1;
++        constexpr int gspan = 18 + 3 * bits;
++        const int t_offset = lane << 3;
++        const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
++        const int e3 = e7 - 2 * bits2;
++        const uint32_t hi7 = ((e7 - 1) / 32) % TWORDS;
++        const uint32_t lo7 = ((e7 - gspan) / 32) % TWORDS;
++        const uint32_t s7 = ((e7 - 1) / 32 + 1) * 32 - e7;
++        const uint32_t hi3 = ((e3 - 1) / 32) % TWORDS;
++        const uint32_t lo3 = ((e3 - gspan) / 32) % TWORDS;
++        const uint32_t s3 = ((e3 - 1) / 32 + 1) * 32 - e3;
++        x_pack = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
++    }
++    else if constexpr (bits == 2)
+     {
+         int i1 = lane >> 1;
+         x_src_b = i1;
+         x_src_a = (i1 + 15) & 15;
+     }
+-    if constexpr (bits == 3)
++    else if constexpr (bits == 3)
+     {
+         int t_offset = lane << 3;
+         int b1 = (t_offset + 257) * 3;
+@@ -458,6 +481,8 @@ __device__ __forceinline__ void gemv_tile
+     }
+ 
+     const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
++    const uint2* bp2 = reinterpret_cast<const uint2*>(B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS) + lane;
++    const size_t slice_stride2 = slice_stride >> 1;
+     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+@@ -465,6 +490,20 @@ __device__ __forceinline__ void gemv_tile
+     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
+ #endif
+ 
++    auto ld_b2 = [&] (int i) -> uint2
++    {
++        if (lane >= TWORDS) return make_uint2(0u, 0u);
++        const uint2* ptr = bp2 + (size_t) i * slice_stride2;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++        uint2 v;
++        asm volatile("ld.global.cs.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;\n"
++                     : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_evict_policy));
++        return v;
++#else
++        return __ldcs(ptr);
++#endif
++    };
++
+     auto ld_b = [&] (int i, int l) -> uint32_t
+     {
+         auto load_u32 = [&] (const uint32_t* ptr) -> uint32_t
+@@ -477,21 +516,32 @@ __device__ __forceinline__ void gemv_tile
+             return __ldcs(ptr);
+ #endif
+         };
+-        if constexpr (REG && bits == 3)
+-            return lane < 24 ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
++        if constexpr (REG && LSTRIDE < 32)
++            return lane < LSTRIDE ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+         else if constexpr (!REG)
+             return (l * 32 + lane < GWORDS) ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+         else
+             return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
+     };
+ 
+-    uint32_t pf[PF][LOADS];
++    uint32_t pf[PF][VEC2_LOAD ? 2 : LOADS];
+     #pragma unroll
+     for (int d = 0; d < PF; ++d)
+         if (d < myn)
+-            #pragma unroll
+-            for (int l = 0; l < LOADS; ++l)
+-                pf[d][l] = ld_b(d, l);
++        {
++            if constexpr (VEC2_LOAD)
++            {
++                const uint2 v = ld_b2(d);
++                pf[d][0] = v.x;
++                pf[d][1] = v.y;
++            }
++            else
++            {
++                #pragma unroll
++                for (int l = 0; l < LOADS; ++l)
++                    pf[d][l] = ld_b(d, l);
++            }
++        }
+ 
+     FragC_h ch[WNT][2] = {};
+     float2 acc0[WNT][2] = {};
+@@ -504,16 +554,33 @@ __device__ __forceinline__ void gemv_tile
+             const int i = ib + d;
+             if (i >= myn) break;
+ 
+-            uint32_t bw[LOADS];
+-            #pragma unroll
+-            for (int l = 0; l < LOADS; ++l)
+-                bw[l] = pf[d][l];
+-
+-            if (i + PF < myn)
++            uint32_t bw[VEC2_LOAD ? 2 : LOADS];
++            if constexpr (VEC2_LOAD)
++            {
++                bw[0] = pf[d][0];
++                bw[1] = pf[d][1];
++            }
++            else
+             {
+                 #pragma unroll
+                 for (int l = 0; l < LOADS; ++l)
+-                    pf[d][l] = ld_b(i + PF, l);
++                    bw[l] = pf[d][l];
++            }
++
++            if (i + PF < myn)
++            {
++                if constexpr (VEC2_LOAD)
++                {
++                    const uint2 v = ld_b2(i + PF);
++                    pf[d][0] = v.x;
++                    pf[d][1] = v.y;
++                }
++                else
++                {
++                    #pragma unroll
++                    for (int l = 0; l < LOADS; ++l)
++                        pf[d][l] = ld_b(i + PF, l);
++                }
+             }
+ 
+             if constexpr (!REG)
+@@ -542,6 +609,39 @@ __device__ __forceinline__ void gemv_tile
+                 {
+                     dq_dispatch_pre<bits, cb, HALF>(stage + t * TWORDS, dq_meta, f0, f1);
+                 }
++                else if constexpr (VEC2_LOAD)
++                {
++                    const int src = t * (TWORDS / 2) + (lane >> 1);
++                    const uint32_t ux = __shfl_sync(0xffffffffu, bw[0], src);
++                    const uint32_t uy = __shfl_sync(0xffffffffu, bw[1], src);
++                    const uint32_t w = (lane & 1) ? uy : ux;
++                    if constexpr (HALF)
++                    {
++                        uint32_t a7 = __shfl_sync(0xffffffffu, w, x_pack & 31u);
++                        uint32_t b7 = __shfl_sync(0xffffffffu, w, (x_pack >> 5) & 31u);
++                        uint32_t a3 = __shfl_sync(0xffffffffu, w, (x_pack >> 15) & 31u);
++                        uint32_t b3 = __shfl_sync(0xffffffffu, w, (x_pack >> 20) & 31u);
++                        exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                            a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
++                    }
++                    else  // bits == 3
++                    {
++                        uint32_t awv = __shfl_sync(0xffffffffu, w, x_src_a);
++                        uint32_t bwv = __shfl_sync(0xffffffffu, w, x_src_b);
++                        exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1);
++                    }
++                }
++                else if constexpr (HALF)
++                {
++                    const uint32_t w = TWO_PER_LOAD ? bw[t >> 1] : bw[t];
++                    const int base = TWO_PER_LOAD ? (t & 1) * TWORDS : 0;
++                    uint32_t a7 = __shfl_sync(0xffffffffu, w, base + (x_pack & 31u));
++                    uint32_t b7 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 5) & 31u));
++                    uint32_t a3 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 15) & 31u));
++                    uint32_t b3 = __shfl_sync(0xffffffffu, w, base + ((x_pack >> 20) & 31u));
++                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                        a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
++                }
+                 else if constexpr (bits == 4)
+                 {
+                     uint32_t aw = __shfl_sync(0xffffffffu, bw[t], (lane + 31) & 31);
+@@ -824,18 +924,19 @@ __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
+ // Kernel A: gate/up GEMV per (expert run, group, projection) with the chunk epilogue (rotation,
+ // bias, activation, down-input rotation) by the last arrival per (slot, chunk)
+ 
+-template <int bits, int cb, bool WIDE, bool HALF = false>
+-__global__ __launch_bounds__(THREADS)
++template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
++__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 8 ? 3 : (HALF ? 2 : 1))
+ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ {
++    constexpr int CTA_THREADS = CTA_WK * 32;
+     constexpr int TCOLS = tile_cols<WIDE>();
+     constexpr int GPC = tile_gpc<WIDE>();
+     constexpr int CPB = tile_cpb<WIDE>();
+     extern __shared__ uint32_t smem_dyn[];
+     half* sh_A = (half*) smem_dyn;
+     float* sh_red = (float*) (smem_dyn + p.Hi / 2);
+-    uint32_t* sh_stage = smem_dyn + p.Hi / 2 + WK * ROWS * COLS;
+-    float* sh_gate = (float*) (sh_stage + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
++    uint32_t* sh_stage = smem_dyn + p.Hi / 2 + CTA_WK * ROWS * COLS;
++    float* sh_gate = (float*) (sh_stage + (tile_may_stage<bits, HALF>() ? CTA_WK * STAGE_WORDS : 0));
+     __shared__ int sh_flag;
+     __shared__ int sh_res[4];
+     __shared__ int sh_rows[ROWS];
+@@ -849,7 +950,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     cudaGridDependencySynchronize();
+ #endif
+     // Reset the down stage's counters for this call (its previous use finished in stream order)
+-    for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
++    for (int i = blockIdx.x * CTA_THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * CTA_THREADS)
+         p.ctr_b[i] = 0;
+ 
+     if constexpr (WIDE)
+@@ -868,7 +969,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 {
+                     const int row = run_idx / p.topk;
+                     if (token_active_slots(p, row) == 0)
+-                        for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
++                        for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * CTA_WK)
+                             write_empty_row_chunk(p, row, oc, lane);
+                 }
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -898,7 +999,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 {
+                     const SlotInfo si = slot_info(p, sh_rows[0]);
+                     const half* suh = (const half*) p.g_suh[local];
+-                    for (int c = c_begin + warp; c < c_end; c += WK)
++                    for (int c = c_begin + warp; c < c_end; c += CTA_WK)
+                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
+                     __syncthreads();
+                     A2 = (const half2*) sh_A;
+@@ -906,7 +1007,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 }
+                 const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
+                 void* C_g = (void*) (((char*) p.gu_g) + part);
+-                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
++                gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
+                                                       k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+                                                       ksplit_multi ? nullptr : sh_gate);
+                 __syncthreads();
+@@ -925,7 +1026,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 {
+                     const SlotInfo si = slot_info(p, sh_rows[0]);
+                     const half* suh = (const half*) p.u_suh[local];
+-                    for (int c = c_begin + warp; c < c_end; c += WK)
++                    for (int c = c_begin + warp; c < c_end; c += CTA_WK)
+                         rotate_chunk(p, si.row, suh, c, sh_A, lane);
+                     __syncthreads();
+                     A2 = (const half2*) sh_A;
+@@ -933,7 +1034,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 }
+                 const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
+                 void* C_u = (void*) (((char*) p.gu_u) + part);
+-                gemv_tile<bits, cb, WIDE, HALF, true>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
++                gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
+                                                       k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+                                                       ksplit_multi ? nullptr : sh_red);
+                 if (!ksplit_multi) __syncthreads();
+@@ -1029,7 +1130,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         {
+             const int row = run_idx / p.topk;
+             if (token_active_slots(p, row) == 0)
+-                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WK)
++                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * CTA_WK)
+                     write_empty_row_chunk(p, row, oc, lane);
+         }
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -1057,7 +1158,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         const SlotInfo si = slot_info(p, sh_rows[0]);
+         const int c_begin = k_begin >> 3;
+         const int c_end = (k_end + 7) >> 3;
+-        for (int c = c_begin + warp; c < c_end; c += WK)
++        for (int c = c_begin + warp; c < c_end; c += CTA_WK)
+             rotate_chunk(p, si.row, suh, c, sh_A, lane);
+         __syncthreads();
+         A2 = (const half2*) sh_A;
+@@ -1069,7 +1170,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
+         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
+         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
+-        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
++        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
+     }
+ 
+     for (int r = 0; r < nrows; ++r)
+@@ -1142,8 +1243,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ // token's slots (rotation * svh, down bias, routing weight) in a fixed order, merges the shared
+ // expert and stores the trimmed row
+ 
+-template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = WK>
+-__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 8 : 2)
++template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
++__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 8 : (CTA_WK == 8 ? 3 : 2))
+ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+ {
+     constexpr int CTA_THREADS = CTA_WK * 32;
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 6d5c8f8..4711434 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -197,38 +197,40 @@ int GemvMaxRows() { return EXL3_GEMV_MAX_M; }
+ 
+ namespace {
+ 
+-template <int bits, bool multi_row>
++template <int bits, int M_MODE>
+ const void* Gemv128PdlKernelInst(int codebook, bool fp32) {
+     using namespace exl3_gemv_128_pdl_ns;
+     if (fp32) {
+         switch (codebook) {
+-            case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, true, multi_row>;
+-            case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, true, multi_row>;
+-            case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, true, multi_row>;
++            case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, true, M_MODE>;
++            case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, true, M_MODE>;
++            case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, true, M_MODE>;
+             default: return nullptr;
+         }
+     }
+     switch (codebook) {
+-        case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, false, multi_row>;
+-        case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, false, multi_row>;
+-        case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, false, multi_row>;
++        case 0: return (const void*)exl3_gemv_128_pdl_kernel<bits, 0, false, M_MODE>;
++        case 1: return (const void*)exl3_gemv_128_pdl_kernel<bits, 1, false, M_MODE>;
++        case 2: return (const void*)exl3_gemv_128_pdl_kernel<bits, 2, false, M_MODE>;
+         default: return nullptr;
+     }
+ }
+ 
+-const void* Gemv128PdlKernel(int bits, int codebook, bool fp32, bool multi_row) {
+-    if (bits == 8) {
+-        return multi_row ? Gemv128PdlKernelInst<8, true>(codebook, fp32)
+-                         : Gemv128PdlKernelInst<8, false>(codebook, fp32);
+-    }
+-    if (bits == 6) {
+-        return multi_row ? Gemv128PdlKernelInst<6, true>(codebook, fp32)
+-                         : Gemv128PdlKernelInst<6, false>(codebook, fp32);
+-    }
+-    if (bits == 5) {
+-        return multi_row ? Gemv128PdlKernelInst<5, true>(codebook, fp32)
+-                         : Gemv128PdlKernelInst<5, false>(codebook, fp32);
++template <int bits>
++const void* Gemv128PdlKernelByM(int codebook, bool fp32, int m_mode) {
++    switch (m_mode) {
++        case 0: return Gemv128PdlKernelInst<bits, 0>(codebook, fp32);
++        case 1: return Gemv128PdlKernelInst<bits, 1>(codebook, fp32);
++        case 2: return Gemv128PdlKernelInst<bits, 2>(codebook, fp32);
++        case 3: return Gemv128PdlKernelInst<bits, 3>(codebook, fp32);
++        default: return nullptr;
+     }
++}
++
++const void* Gemv128PdlKernel(int bits, int codebook, bool fp32, int m_mode) {
++    if (bits == 8) return Gemv128PdlKernelByM<8>(codebook, fp32, m_mode);
++    if (bits == 6) return Gemv128PdlKernelByM<6>(codebook, fp32, m_mode);
++    if (bits == 5) return Gemv128PdlKernelByM<5>(codebook, fp32, m_mode);
+     return nullptr;
+ }
+ 
+@@ -299,9 +301,11 @@ void Gemv128PdlPrepare() {
+     for (const int bits : {5, 6, 8}) {
+         for (const int cb : {0, 1, 2}) {
+             for (const bool fp32 : {false, true}) {
+-                if (const void* k = Gemv128PdlKernel(bits, cb, fp32, true); k != nullptr) {
+-                    (void)cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
+-                                               cudaSharedmemCarveoutMaxShared);
++                for (const int m_mode : {1, 2, 3}) {
++                    if (const void* k = Gemv128PdlKernel(bits, cb, fp32, m_mode); k != nullptr) {
++                        (void)cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
++                                                   cudaSharedmemCarveoutMaxShared);
++                    }
+                 }
+             }
+         }
+@@ -311,16 +315,16 @@ void Gemv128PdlPrepare() {
+ 
+ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool fp32, int sms,
+                      std::uint64_t lock_bytes, void* stream_handle) {
+-    if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 8 ||
++    if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 32 ||
+         in_args.size_k < 128 || (in_args.size_k % 128) != 0 ||
+-        static_cast<std::uint64_t>(in_args.size_m) * static_cast<std::uint64_t>(in_args.size_k) *
+-                2ULL >
+-            32768ULL ||
+         in_args.count < 1 || in_args.count > 4 || sms < 1) {
+         return 1;
+     }
+-    const bool multi_row = in_args.size_m > 1;
+-    const void* kernel = Gemv128PdlKernel(bits, codebook, fp32, multi_row);
++    const int m_mode = in_args.size_m == 1 ? 0
++                     : in_args.size_m <= 8 ? 1
++                     : in_args.size_m <= 16 ? 2
++                     : 3;
++    const void* kernel = Gemv128PdlKernel(bits, codebook, fp32, m_mode);
+     if (kernel == nullptr) {
+         return 1;
+     }
+@@ -364,26 +368,46 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool
+         static_cast<size_t>(p.size_m) * static_cast<size_t>(max_my_chunks) * 128u * 2u;
+     const size_t smem_red = static_cast<size_t>(exl3_gemv_128_pdl_ns::kWkk) *
+                             static_cast<size_t>(p.size_m) * 128u * sizeof(float);
+-    const size_t smem = std::max(smem_a, smem_red);
++    // Use L2-streamed pre-rotated A2 whenever a_had is provided and either M > 1
++    // (avoiding N/128x redundant Hadamard compute) or sh_A would exceed 16 KiB.
++    p.a_global = (p.a_had != nullptr) && (p.size_m > 1 || smem_a > 16384u);
++    if (!p.a_global && smem_a > 32768u) {
++        return 1;
++    }
++    const size_t smem = p.a_global ? smem_red : std::max(smem_a, smem_red);
+     const auto stream = static_cast<cudaStream_t>(stream_handle);
+     void* kargs[] = {static_cast<void*>(&p)};
+-    cudaError_t err = cudaSuccess;
+-    if (KernelSupportsPdl(kernel)) {
+-        cudaLaunchConfig_t cfg{};
+-        cfg.gridDim = dim3(grid);
+-        cfg.blockDim = dim3(exl3_gemv_128_pdl_ns::kThreads);
+-        cfg.dynamicSmemBytes = smem;
+-        cfg.stream = stream;
+-        cudaLaunchAttribute attr{};
+-        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+-        attr.val.programmaticStreamSerializationAllowed = 1;
+-        cfg.attrs = &attr;
+-        cfg.numAttrs = 1;
+-        err = cudaLaunchKernelExC(&cfg, kernel, kargs);
+-    } else {
+-        err = cudaLaunchKernel(kernel, dim3(grid), dim3(exl3_gemv_128_pdl_ns::kThreads), kargs,
+-                               smem, stream);
++    const bool use_pdl = KernelSupportsPdl(kernel);
++    auto launch = [&](const void* fn, unsigned fn_grid, size_t fn_smem) -> cudaError_t {
++        if (use_pdl) {
++            cudaLaunchConfig_t cfg{};
++            cfg.gridDim = dim3(fn_grid);
++            cfg.blockDim = dim3(exl3_gemv_128_pdl_ns::kThreads);
++            cfg.dynamicSmemBytes = fn_smem;
++            cfg.stream = stream;
++            cudaLaunchAttribute attr{};
++            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
++            attr.val.programmaticStreamSerializationAllowed = 1;
++            cfg.attrs = &attr;
++            cfg.numAttrs = 1;
++            return cudaLaunchKernelExC(&cfg, fn, kargs);
++        }
++        return cudaLaunchKernel(fn, dim3(fn_grid), dim3(exl3_gemv_128_pdl_ns::kThreads), kargs,
++                                fn_smem, stream);
++    };
++    if (p.a_global) {
++        const unsigned total_warps =
++            static_cast<unsigned>(p.count) * static_cast<unsigned>(p.size_m) *
++            static_cast<unsigned>(p.size_k >> 7);
++        const unsigned rot_grid =
++            (total_warps + static_cast<unsigned>(exl3_gemv_128_pdl_ns::kWk) - 1u) /
++            static_cast<unsigned>(exl3_gemv_128_pdl_ns::kWk);
++        const cudaError_t rot_err = launch(
++            reinterpret_cast<const void*>(&exl3_gemv_128_pdl_ns::exl3_gemv_128_pdl_rot_kernel),
++            rot_grid, 0u);
++        if (rot_err != cudaSuccess) return 2;
+     }
++    const cudaError_t err = launch(kernel, grid, smem);
+     return (err == cudaSuccess && cudaPeekAtLastError() == cudaSuccess) ? 0 : 2;
+ }
+ 
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index fe29911..5acdb4c 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -66,17 +66,19 @@ int GemmShapeSharedMemory(int shape, int bits, bool half_bit = false, bool shmem
+ // (quant/exl3_gemv_kernel.cuh).
+ int GemvMaxRows();
+ 
+-// Non-cooperative, PDL-enabled 128-column K = 6 and K = 8 decode GEMV kernel
+-// (quant/exl3_gemv_128_pdl.cuh) for M = 1..8 (M * size_k * 2 <= 32768), 1..4 siblings
+-// passed by value (zero PrepareSiblingTablesKernel, zero A_had DRAM traffic).
++// Non-cooperative, PDL-enabled 128-column K = 5, 6 and 8 decode GEMV kernel
++// (quant/exl3_gemv_128_pdl.cuh) for M = 1..32, 1..4 siblings passed by value
++// (zero PrepareSiblingTablesKernel; L2-streamed a_had when a_global is set).
+ struct Gemv128PdlArgs {
+   const void* x = nullptr;
++  void* a_had = nullptr;  // count * size_m * size_k F16 scratch when a_global is set
+   void* locks = nullptr;
+   int size_m = 1;
+   int size_k = 0;
+   int count = 0;
+   int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
+   int total_groups = 0;  // computed by launcher if <= 0
++  bool a_global = false; // true: pre-rotated A2 in a_had (0 B sh_A SMEM, L2-streamed)
+   const void* trellis[4] = {};
+   const void* suh[4] = {};
+   const void* svh[4] = {};
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index 7bbb229..7f7f2be 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -109,10 +109,12 @@ int PickKsplit(int base, int kslices, int max_split, int sms, int min_kslices =
+ }
+ 
+ // Wide 128-column tile (WIDE=1, GPC=1, WKK=4) on non-Blackwell, or on Blackwell
+-// whenever upstream's rule triggers or the wide grid already fills >= 1 wave of SMs.
+-bool PickWide(int kslices, int slots, int base_wide, int sms, bool blackwell) {
++// whenever upstream's rule triggers, kslices >= 128 with N >= 2048, or the wide
++// grid already fills >= 1 wave of SMs.
++bool PickWide(int kslices, int slots, int base_wide, int n, int sms, bool blackwell) {
+   if (!blackwell) return true;
+-  return kslices >= 256 || (kslices >= 128 && slots >= 32) || (base_wide >= sms && kslices >= 32);
++  return kslices >= 256 || (kslices >= 128 && (slots >= 32 || n >= 2048)) ||
++         (base_wide >= sms && kslices >= 32);
+ }
+ 
+ int OptIn(const MoeCoopKernel& kernel) {
+@@ -207,8 +209,8 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const int kslices_b = p.I / 16;
+   const int base_wide_a = slots * nproj * (p.I / 128);
+   const int base_wide_b = slots * (p.Ho / 128);
+-  const bool wide_a = PickWide(kslices_a, slots, base_wide_a, sms, blackwell);
+-  const bool wide_b = PickWide(kslices_b, slots, base_wide_b, sms, blackwell);
++  const bool wide_a = PickWide(kslices_a, slots, base_wide_a, p.I, sms, blackwell);
++  const bool wide_b = PickWide(kslices_b, slots, base_wide_b, p.Ho, sms, blackwell);
+   // Short-K down specialization (WK=4, WKK=1, 128 threads, zero sh_red SMEM, zero barriers)
+   // avoids WKK=4 starvation and 512-thread wave cliffs when kslices_b <= 64 (I <= 1024).
+   const bool short_k_b = wide_b && (kslices_b <= 64);
+@@ -217,9 +219,11 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const int base_a_fused = slots * (p.I / 128);
+   p.fused_gu = wide_a && p.gated && (base_a_fused > sms);
+   const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));
+-  p.ksplit_a = PickKsplit(base_a, kslices_a, max_split, sms, 32);
++  // Keep ksplit_a = 1 whenever fused_gu already saturates >= 1 wave of SMs so
++  // gate+up stay in zero-DRAM SMEM without global partial/atomic overhead.
++  p.ksplit_a = p.fused_gu ? 1 : PickKsplit(base_a, kslices_a, max_split, sms, wide_a ? 64 : 32);
+   const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
+-  p.ksplit_b = PickKsplit(base_b, kslices_b, max_split, sms, short_k_b ? 10 : 32);
++  p.ksplit_b = PickKsplit(base_b, kslices_b, max_split, sms, short_k_b ? 16 : (wide_b ? 96 : 32));
+   const MoeCoopKernel ka = KernelA(k_gu, codebook, p.Hi, wide_a);
+   const MoeCoopKernel kb = KernelB(k_d, codebook, wide_b, short_k_b);
+   if (ka.kernel == nullptr || kb.kernel == nullptr) return 1;

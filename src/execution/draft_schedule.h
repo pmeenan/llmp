@@ -126,6 +126,10 @@ class VerifyWidthSelector {
   static constexpr std::uint32_t kBaseProbeInterval = 16;
   static constexpr std::uint32_t kMaxProbeInterval = 256;
   static constexpr std::uint32_t kCompactWaveCap = 3;
+  static constexpr std::uint32_t kBlockCompactWaveCap = 7;
+  // Minimum mean per-position acceptance rate at ref_w to lift the C>=4 compact
+  // cap (1.0 + 0.80 * ref_w -> 3.4 at ref_w=3, 6.6 at ref_w=7).
+  static constexpr double kHighAcceptanceRate = 0.80;
   static constexpr double kHighAcceptanceE3 = 3.4;
   static constexpr std::uint8_t kMaxPlainProbeAttempts = 5;
 
@@ -161,6 +165,9 @@ class VerifyWidthSelector {
 
   std::span<const std::uint32_t> buckets() const noexcept { return buckets_; }
   std::uint32_t max_depth() const noexcept { return max_depth_; }
+  std::uint32_t compact_wave_cap() const noexcept {
+    return autoregressive_ ? kCompactWaveCap : kBlockCompactWaveCap;
+  }
 
   static std::size_t ContextBand(std::uint32_t past_positions) noexcept;
 

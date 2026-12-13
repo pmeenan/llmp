@@ -1175,6 +1175,13 @@ TEST(Exl3ValidateTest, SiblingPlanCoversRepresentativeQkvAndGateUpShapes) {
   const auto p_mlp = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMcg, capacity, 4, 2816,
                                               shared_mlp, 3, Output::kF32);
   ASSERT_TRUE(p_mlp.has_value()) << p_mlp.error();
+  // Sibling fusion lifts to M = 32 (C4 parallel block verify) and rejects M = 33.
+  const auto p_mlp32 = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMul1, capacity, 32, 4096,
+                                                mimo_swa, 5, Output::kF16);
+  ASSERT_TRUE(p_mlp32.has_value()) << p_mlp32.error();
+  const auto p_mlp33 = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMul1, capacity, 33, 4096,
+                                                mimo_swa, 5, Output::kF16);
+  EXPECT_FALSE(p_mlp33.has_value());
   EXPECT_EQ(p_mlp->slices, 2);
   EXPECT_EQ(p_mlp->blocks, 24);
 

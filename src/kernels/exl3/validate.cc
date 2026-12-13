@@ -431,8 +431,8 @@ std::expected<void, KernelFailure> CheckSiblingGemm(const SiblingLinearOperands&
   if (o.count < 2 || o.count > kMaxSiblings) {
     return Rejected(std::format("sibling EXL3 GEMM takes 2 or 3 weights, not {}", o.count));
   }
-  if (o.m < 1 || o.m > 16) {
-    return Rejected(std::format("sibling EXL3 GEMM takes 1 to 16 rows, not {}", o.m));
+  if (o.m < 1 || o.m > 32) {
+    return Rejected(std::format("sibling EXL3 GEMM takes 1 to 32 rows, not {}", o.m));
   }
   if (o.output != Output::kF16 && o.output != Output::kF32) {
     return Rejected("output type is not F16 or F32");

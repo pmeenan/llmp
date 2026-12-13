@@ -1322,4 +1322,45 @@ TEST(VerifyWidthSelectorTest, ResetProbeStatePreservesMultiSlotBackoffWhenPlainW
   }
 }
 
+TEST(VerifyWidthSelectorTest, CompactWaveCapLiftsForParallelBlockDraftersOnly) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector ar_sel(15U, /*autoregressive=*/true);
+  VerifyWidthSelector blk_sel(15U, /*autoregressive=*/false);
+  EXPECT_EQ(ar_sel.compact_wave_cap(), VerifyWidthSelector::kCompactWaveCap);
+  EXPECT_EQ(blk_sel.compact_wave_cap(), VerifyWidthSelector::kBlockCompactWaveCap);
+  EXPECT_EQ(VerifyWidthSelector::kCompactWaveCap, 3U);
+  EXPECT_EQ(VerifyWidthSelector::kBlockCompactWaveCap, 7U);
+
+  // Calibrate flat per-row verify slope at C=4 so w=7 beats w=3 on tok/ms when
+  // acceptance reaches ~3.1 (< kHighAcceptanceE3 = 3.4) over depths 1..7.
+  for (VerifyWidthSelector* sel : {&ar_sel, &blk_sel}) {
+    sel->ObserveCost(4U, 0U, 0U, 20.0);
+    sel->ObserveCost(4U, 0U, 1U, 21.0);
+    sel->ObserveCost(4U, 0U, 3U, 22.0);
+    sel->ObserveCost(4U, 0U, 7U, 24.0);
+  }
+
+  std::array<AcceptanceProfile, 4> profs{};
+  for (auto& p : profs) {
+    // 50% of steps accept 7 drafts, 50% accept 0 -> E(3) ~ 2.4 < 3.4, E(7) ~ 4.5 < 6.6
+    // (scaled threshold 1.0 + 0.80 * 7 = 6.6 prevents lifting to w=15 on 50% acceptance).
+    for (int i = 0; i < 20; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 7U, (i % 2 == 0) ? 7U : 0U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&profs[0], &profs[1], &profs[2], &profs[3]};
+
+  // Autoregressive drafter stays capped at kCompactWaveCap (3).
+  const auto ar_choice = ar_sel.Choose(c4, 256U, 15U);
+  EXPECT_LE(ar_choice.width, 3U);
+
+  // Parallel block drafter lifts the C>=4 compact cap to 7 (allowing w=7, while
+  // still capping max_depth=15 to <= 7 when E(7) < 1.0 + 0.80 * 7 = 6.6).
+  const auto blk_choice = blk_sel.Choose(c4, 256U, 15U);
+  EXPECT_EQ(blk_choice.width, 7U);
+}
+
 }  // namespace

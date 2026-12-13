@@ -444,13 +444,16 @@ struct CoopLayout {
   std::uint64_t tables = 0, sel = 0, rw = 0, x_half = 0, had_g = 0, had_u = 0, gu_g = 0, gu_u = 0,
                 act_out = 0, d_out = 0, ctr = 0, ctr_bytes = 0, total = 0;
 };
-// Upstream's slot capacity: MAX_BSZN (8) rows of top-k, so the k-split has
-// room at fewer tokens, at most the kernel's 256.
-int CoopSlots(int used) { return std::min(kMoeCoopMaxSlots, kMoeCoopMaxTokens * used); }
+// Slot capacity: at least 8 rows of top-k (preserving split-K headroom at small
+// token counts) and scaling up to tokens * used for verify batches up to 32 tokens,
+// bounded by the kernel's kMoeCoopMaxSlots (256).
+int CoopSlots(int used, int tokens) {
+  return std::min(kMoeCoopMaxSlots, std::max(8, tokens) * used);
+}
 CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden, int logical_width,
                        bool f32, bool has_bias) {
   const auto slots = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
-  const auto rows = static_cast<std::uint64_t>(CoopSlots(used));
+  const auto rows = static_cast<std::uint64_t>(CoopSlots(used, tokens));
   const auto w = static_cast<std::uint64_t>(width);
   const auto f = static_cast<std::uint64_t>(hidden);
   const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
@@ -637,10 +640,15 @@ class Call final : public SelectedCall {
       const int batch = grouped::BatchExperts(experts, k, n, l2_cache_bytes);
       return 4U + (3U * static_cast<unsigned>((experts + batch - 1) / batch));
     }
+    const bool pdl_rot =
+        !half_bit && (bits == 8 || bits == 6 || bits == 5) && rows >= 1 && rows <= 32 &&
+        (rows > 1 ||
+         static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k) * 2ULL > 16384ULL);
     if (kind == Kind::kMulti || kind == Kind::kSibling || kind == Kind::kRouted)
-      return 3;  // lazy zero, table/input prep, cooperative product
+      return 3U + ((kind == Kind::kMulti && pdl_rot) ? 1U : 0U);
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
-      return 2 + (convert_input ? 1U : 0U);  // includes lazy lock zeroing
+      return 2U + (convert_input ? 1U : 0U) +
+             ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
     return 1U + (convert_input ? 1U : 0U) +
            (2U *
             static_cast<unsigned>((n + kReconstructSliceColumns - 1) / kReconstructSliceColumns)) +
@@ -859,7 +867,7 @@ class Call final : public SelectedCall {
       o.d_out = scratch.base + l.d_out;
       o.ctr = scratch.base + l.ctr;
       o.ctr_bytes = l.ctr_bytes;
-      o.slots_max = CoopSlots(used);
+      o.slots_max = CoopSlots(used, tokens);
       if (auto prepared = LaunchContext::PrepareMoeCoop(o); !prepared)
         return std::unexpected(Convert(prepared.error()));
       return bound;
@@ -1450,7 +1458,7 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   ir::MoeExpertsParams params{};
   std::memcpy(&params, query.params.data(), sizeof(params));
   if (prefill && (query.features & execution::kF16Mma) == 0U) return false;
-  const std::uint64_t min_tokens = prefill ? kMoeCoopMaxTokens + 1U : 1U;
+  const std::uint64_t min_tokens = prefill ? 9U : 1U;
   const std::uint64_t max_tokens = prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
                                            : static_cast<std::uint64_t>(kMoeCoopMaxTokens);
   if (CoopActivation(params.glu) < 0 || query.rows < min_tokens || query.rows > max_tokens)
@@ -1522,9 +1530,12 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
       experts < 1 || experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || g->ne[3] != 1 ||
       u->ne != g->ne || d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
       tokens < min_tokens || tokens > max_tokens ||
-      used * tokens > (prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
-                               : static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
-      (prefill && used > 32) || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      (!prefill && used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
+      (prefill &&
+       ((tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) &&
+         used * tokens <= static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
+        used > 32 || used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
+      ids->ne[2] != 1 || ids->ne[3] != 1 ||
       x->ne != std::array{logical_width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
       w->ne != ids->ne || !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2))
     return false;
@@ -1737,7 +1748,7 @@ bool AcceptsSibling(const execution::CapabilityQuery& q) {
   static_assert(Count == 2 || Count == 3);
   if ((q.features & execution::kF16Mma) == 0U ||
       q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
-      q.rows > 16) {
+      q.rows > 32) {
     return false;
   }
   if (!q.params.empty()) {
@@ -2164,7 +2175,7 @@ class Source final : public kernels::SelectedSource {
           coop_decl.operation = ir::Fused(ir::FusedKind::kRoutedExperts);
           coop_decl.variant +=
               "; fused decode MoE (exl3_moe_coop): rotation, gate/up, GLU, down and the slot sum "
-              "for 1 to 8 tokens";
+              "for 1 to 32 tokens";
           coop_decl.capability = execution::Capability{
               .op = ir::Fused(ir::FusedKind::kRoutedExperts),
               .operands = kCoopRules,
@@ -2228,8 +2239,7 @@ class Source final : public kernels::SelectedSource {
                   "llmp_reconstruct_live_kernel to F16 (rotated basis) and CUTLASS {} GemmGrouped "
                   "64/128x128x32x3 sm80 (gate/up and down F16 into F16 slots)",
                   kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
-          fused_decl.capability->shape.min_rows =
-              static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
+          fused_decl.capability->shape.min_rows = 9U;
           fused_decl.capability->shape.max_rows =
               static_cast<std::uint64_t>(kMoeFusedMaxAssignments);
           fused_decl.capability->capturable = false;
@@ -2267,7 +2277,7 @@ class Source final : public kernels::SelectedSource {
                 .operands = rules,
                 .device = {.min_arch = defaults_->arch, .max_arch = defaults_->arch},
                 .shape = {.min_rows = 1,
-                          .max_rows = 16,
+                          .max_rows = 32,
                           .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
                           .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
                 .rung = execution::Rung::kOnChipDecode,
@@ -2850,7 +2860,9 @@ class Source final : public kernels::SelectedSource {
         used < 1 || tokens < 1 ||
         (!prefill && (tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
                       used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots))) ||
-        (prefill && (tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) || used > 32 ||
+        (prefill && ((tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) &&
+                      used * tokens <= static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
+                     used > 32 ||
                      used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
         x.desc.ne(1) != tokens || weights.desc.ne(0) != used || weights.desc.ne(1) != tokens ||
         out.desc.ne(0) != logical_width || out.desc.ne(1) != tokens)
@@ -3022,7 +3034,7 @@ class Source final : public kernels::SelectedSource {
     const auto out_enc = outputs[0].desc.format.encoding;
     if (!Dense(x, format::Encoding::kF16) ||
         (out_enc != format::Encoding::kF16 && out_enc != format::Encoding::kF32) ||
-        x.desc.ne(1) < 1 || x.desc.ne(1) > 16) {
+        x.desc.ne(1) < 1 || x.desc.ne(1) > 32) {
       return Reject("sibling EXL3 input/output encoding or rows out of bounds");
     }
     const auto& w0 = inputs[0];
