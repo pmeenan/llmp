@@ -23,6 +23,7 @@
 #include "ir/graph.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/plan_step.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
 #include "spec/mapping.h"
@@ -304,7 +305,7 @@ TEST(ComponentsQwen2, Fp16FloatFusionsAreSelectedOnlyForOneColumn) {
       ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
       std::size_t adds = 0, glus = 0;
       for (const auto& selected : lowered->plan.steps) {
-        adds += selected.implementation == "ggml.mul_mat_add.mmvf_fused";
+        adds += selected.implementation == kg::kMulMatAddBf16Vec;
         glus += selected.implementation == "ggml.mul_mat_glu.mmvf_fused";
       }
       EXPECT_EQ(adds, rows == 1 ? 119U : 0U);

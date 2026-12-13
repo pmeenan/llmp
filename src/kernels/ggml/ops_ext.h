@@ -288,6 +288,8 @@ std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_te
 // three F32 ones): its columns' sums are independent of their count.
 std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> MulMatAddBf16Vec(LaunchContext& launch, ggml_tensor* mul_mat,
+                                                    ggml_tensor* add);
 std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggml_tensor* node);
 
 // A ggml_mul_mat node with GGML_HINT_SRC0_IS_HADAMARD, as upstream runs it:

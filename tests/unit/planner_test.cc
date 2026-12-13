@@ -1996,6 +1996,148 @@ TEST(PlannerPatternTest, SinkhornHcInitCorridorFusesInitAcrossPrefillAndRefusesE
   }
 }
 
+TEST(PlannerPatternTest, SinkhornHcCorridorFusesF16IoAndAbsorbsConverts) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  for (const Op op :
+       {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd, Op::kScale,
+        Op::kUnary, Op::kReshape, Op::kView, Op::kRepeat, Op::kConcat, Op::kConvert}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+
+  constexpr std::uint64_t kW = 64;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = static_cast<std::uint32_t>(kHc), .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 20};
+
+  const auto run_post_pre = [&](bool y_via_convert, bool normed_via_convert,
+                                bool extra_sibling_convert, bool extra_f32_reader,
+                                bool observe_y_conv) {
+    ir::Builder b;
+    const auto y_raw = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
+    const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+    const TensorId y = y_via_convert ? b.Convert(y_raw, Encoding::kF32) : y_raw;
+    if (observe_y_conv && y_via_convert) b.Output(y);
+    const TensorId post =
+        b.HcPost(y, residual, post_in, comb_in, {.streams = static_cast<std::uint32_t>(kHc)});
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                    std::array{post, fn, scale, base, norm}, {});
+    b.Output(post);
+    const auto out_span = outs.span();
+    if (normed_via_convert) {
+      b.Output(b.Convert(out_span[0], Encoding::kF16));
+      if (extra_sibling_convert) b.Output(b.Convert(out_span[0], Encoding::kF16));
+      if (extra_f32_reader) b.Output(out_span[0]);
+    } else {
+      b.Output(out_span[0]);
+    }
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto g = Finish(b);
+    Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    Canonicalize(policy);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    return ApplyPatterns(g, view);
+  };
+
+  // Direct F16 y + single Convert(normed, F16).
+  {
+    const auto rewritten = run_post_pre(false, true, false, false, false);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    EXPECT_TRUE(
+        std::ranges::contains(rewritten->applied, "sinkhorn_hc_corridor", &Applied::pattern));
+    for (const auto& node : rewritten->graph.nodes()) {
+      EXPECT_NE(node.key, ir::Primitive(Op::kConvert));
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        EXPECT_EQ(rewritten->graph.tensor(node.src[0]).format.encoding, Encoding::kF16);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[1]).format.encoding, Encoding::kF16);
+      }
+    }
+  }
+
+  // Upstream Convert(y_f16, F32) + two sibling Convert(normed, F16) readers absorbed.
+  {
+    const auto rewritten = run_post_pre(true, true, true, false, false);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    EXPECT_TRUE(
+        std::ranges::contains(rewritten->applied, "sinkhorn_hc_corridor", &Applied::pattern));
+    for (const auto& node : rewritten->graph.nodes()) {
+      EXPECT_NE(node.key, ir::Primitive(Op::kConvert));
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        EXPECT_EQ(rewritten->graph.tensor(node.src[0]).format.encoding, Encoding::kF16);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[1]).format.encoding, Encoding::kF16);
+      }
+    }
+  }
+
+  // External F32 readers on y and normed keep both ends of kSinkhornHcPostPre in F32.
+  {
+    const auto rewritten = run_post_pre(true, true, false, true, true);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    EXPECT_TRUE(
+        std::ranges::contains(rewritten->applied, "sinkhorn_hc_corridor", &Applied::pattern));
+    bool saw_post_pre = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_post_pre = true;
+        EXPECT_EQ(rewritten->graph.tensor(node.src[0]).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kF32);
+        EXPECT_EQ(rewritten->graph.tensor(node.out[1]).format.encoding, Encoding::kF32);
+      }
+    }
+    EXPECT_TRUE(saw_post_pre);
+  }
+
+  // Init corridor absorbs trailing Convert(normed, F16) when exclusive, keeps F32 if observed.
+  for (const bool extra_f32_reader : {false, true}) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                    std::array{x, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    b.Output(b.Convert(out_span[0], Encoding::kF16));
+    if (extra_f32_reader) b.Output(out_span[0]);
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto g = Finish(b);
+    Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_init_corridor"};
+    Canonicalize(policy);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    const auto rewritten = ApplyPatterns(g, view);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    bool saw_init = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (!extra_f32_reader) EXPECT_NE(node.key, ir::Primitive(Op::kConvert));
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcInit)) {
+        saw_init = true;
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding,
+                  extra_f32_reader ? Encoding::kF32 : Encoding::kF16);
+      }
+    }
+    EXPECT_TRUE(saw_init);
+  }
+}
+
 TEST(PlannerPatternTest, Dsv4CompressorDefinitionRejectsMalformedTypedOperands) {
   for (int mutation = 0; mutation <= 7; ++mutation) {
     SCOPED_TRACE(mutation);
@@ -6819,6 +6961,31 @@ TEST(PlannerPatternCoverageTest, ProductAddTakesASoleSameShapeResidual) {
   }
 }
 
+TEST(PlannerPatternCoverageTest, ProductBiasFusesBroadcastBiasAtMultiRow) {
+  std::vector<ex::Implementation> implementations = Everything();
+  implementations.push_back(Fake("test.product_bias", Any(ir::Fused(FusedKind::kMatMulAdd))));
+  const auto registry = Registry(std::move(implementations));
+
+  for (int mutation = 0; mutation <= 5; ++mutation) {
+    ir::Builder b;
+    const std::uint64_t rows = mutation == 1 ? 1 : 4;
+    const TensorId w = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({64, 32})), W(0));
+    const TensorId x = b.Input(F32({64, rows}));
+    const TensorId bias = b.Input(mutation == 3 ? F32({1, rows}) : F32({32, 1}));
+    const TensorId product = b.MatMul(
+        w, x, {.accumulate = mutation == 2 ? ir::Accumulate::kF32 : ir::Accumulate::kDefault});
+    if (mutation == 4) b.Output(product);
+    b.Output(b.Add(product, bias));
+    const ir::Graph graph = Finish(b);
+    if (mutation == 5) {
+      CheckRegisteredRewrite("product_bias", graph, Registry(), false);
+    } else {
+      CheckRegisteredRewrite("product_bias", graph, registry, mutation == 0);
+      if (mutation == 0) CheckMatcherRewrites("product_bias", graph, registry);
+    }
+  }
+}
+
 // Round 1: a prepared MXFP8 product (produced by round 0's mxfp8_inputs) fused
 // with its sole same-shape residual add in either operand order.
 TEST(PlannerPatternCoverageTest, PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual) {
@@ -11056,6 +11223,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
       {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual",
        "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
+      {"product_bias", "PlannerPatternCoverageTest.ProductBiasFusesBroadcastBiasAtMultiRow",
+       "PlannerPatternCoverageTest.ProductBiasFusesBroadcastBiasAtMultiRow"},
       {"prepared_product_add",
        "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual",
        "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual"},
@@ -11082,7 +11251,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains",
        "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
-      {"ssm_scan_state", "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved",
+      {"ssm_scan_state",
+       "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved",
        "PlannerPatternCoverageTest.SsmScanStateFoldsPackedStateAndRefusesObserved"},
       {"ssm_dt", "PlannerPatternCoverageTest.SsmDtFusesBiasSoftplusClampAndRefusesObserved",
        "PlannerPatternCoverageTest.SsmDtFusesBiasSoftplusClampAndRefusesObserved"},
@@ -11146,6 +11316,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.PairedAndFloatingGluPreserveSharedInputAndVisibleProducts"},
       {"glu_product", "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
       {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
+      {"product_bias", "PlannerPatternCoverageTest.ProductBiasFusesBroadcastBiasAtMultiRow"},
       {"prepared_product_add",
        "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual"},
       {"gdn_conv", "PlannerPatternTest.GdnHistoryChecksStandaloneCommitTail"},

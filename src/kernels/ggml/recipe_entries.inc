@@ -1834,6 +1834,14 @@ LLMP_GGML_RECIPE("llmp.mul_mat.bf16_vec", llmp::ir::Primitive(llmp::ir::Op::kMat
                  1, ([](ConstNodes n) { return CheckMulMatBf16Vec(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatBf16Vec(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.mul_mat_add.bf16_vec", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+                 "Float{16,32}Vec256PdlKernel + epilogue add: dense F16/BF16/F32 weight + F32 "
+                 "activation vector product with fused [N, 1] or [N, rows] F32 add",
+                 2, ([](ConstNodes n) { return CheckMulMatAddBf16Vec(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatAddBf16Vec(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.mul_mat.bf16_siblings",
                  llmp::ir::Fused(llmp::ir::FusedKind::kBf16SiblingProducts),
                  "Float16Vec256PdlSiblingsKernel: horizontal sibling BF16/F16 256-bit streaming "

@@ -1257,12 +1257,12 @@ __device__ __forceinline__ float2 UnpackFloat16Pair<half>(uint32_t bits) {
   return __half22float2(*reinterpret_cast<const half2*>(&bits));
 }
 
-template <typename WeightT, int kRows, int kBlockSize>
+template <typename WeightT, int kRows, int kBlockSize, bool kHasAdd>
 __global__ void Float16Vec128OneRowKernel(const WeightT* __restrict__ weights,
                                           const float* __restrict__ input, float* __restrict__ dst,
-                                          int k, int n, std::size_t w_nb1, std::size_t w_nb2,
-                                          std::size_t in_nb1, std::size_t in_nb2,
-                                          std::int64_t dst_stride_b) {
+                                          const float* add_ptr, int k, int n, std::size_t w_nb1,
+                                          std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                          std::int64_t dst_stride_b, std::int64_t add_nb1) {
   const int row = static_cast<int>(blockIdx.x);
   const int b = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -1316,17 +1316,22 @@ __global__ void Float16Vec128OneRowKernel(const WeightT* __restrict__ weights,
       for (int off = kBlockSize / 64; off > 0; off >>= 1) {
         v += __shfl_xor_sync(0xffffffffU, v, off);
       }
-      if (lane == 0) dst_b[static_cast<std::int64_t>(j) * n + row] = v;
+      if (lane == 0) {
+        if constexpr (kHasAdd) {
+          v += add_ptr[static_cast<std::int64_t>(j) * add_nb1 + row];
+        }
+        dst_b[static_cast<std::int64_t>(j) * n + row] = v;
+      }
     }
   }
 }
 
-template <typename WeightT, int kRows, int kBlockSize>
+template <typename WeightT, int kRows, int kBlockSize, bool kHasAdd>
 __global__ void Float16Vec128TwoRowKernel(const WeightT* __restrict__ weights,
                                           const float* __restrict__ input, float* __restrict__ dst,
-                                          int k, int n, std::size_t w_nb1, std::size_t w_nb2,
-                                          std::size_t in_nb1, std::size_t in_nb2,
-                                          std::int64_t dst_stride_b) {
+                                          const float* add_ptr, int k, int n, std::size_t w_nb1,
+                                          std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                          std::int64_t dst_stride_b, std::int64_t add_nb1) {
   const int row0 = static_cast<int>(blockIdx.x) * 2;
   const int b = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -1411,6 +1416,11 @@ __global__ void Float16Vec128TwoRowKernel(const WeightT* __restrict__ weights,
         v1 += __shfl_xor_sync(0xffffffffU, v1, off);
       }
       if (lane == 0) {
+        if constexpr (kHasAdd) {
+          const std::int64_t col_off = static_cast<std::int64_t>(j) * add_nb1;
+          v0 += add_ptr[col_off + row0];
+          v1 += add_ptr[col_off + row0 + 1];
+        }
         dst_b[static_cast<std::int64_t>(j) * n + row0] = v0;
         dst_b[static_cast<std::int64_t>(j) * n + row0 + 1] = v1;
       }
@@ -1421,12 +1431,13 @@ __global__ void Float16Vec128TwoRowKernel(const WeightT* __restrict__ weights,
 // Zero-shared-memory, zero-__syncthreads() warp-per-2-rows F16/BF16 GEMV for
 // large-N wide-K projections (e.g. lm_head): 4 warps/block = 8 output rows/block,
 // 128-bit coalesced weight loads, pure warp-shuffle reduction.
-template <typename WeightT, int kRows>
+template <typename WeightT, int kRows, bool kHasAdd>
 __global__ void __launch_bounds__(128)
     Float16Vec128WarpTwoRowKernel(const WeightT* __restrict__ weights,
-                                  const float* __restrict__ input, float* __restrict__ dst, int k,
-                                  int n, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                                  std::size_t in_nb2, std::int64_t dst_stride_b) {
+                                  const float* __restrict__ input, float* __restrict__ dst,
+                                  const float* add_ptr, int k, int n, std::size_t w_nb1,
+                                  std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                  std::int64_t dst_stride_b, std::int64_t add_nb1) {
   const int warp = static_cast<int>(threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
   const int row0 = (static_cast<int>(blockIdx.x) * 8) + (warp * 2);
@@ -1499,6 +1510,11 @@ __global__ void __launch_bounds__(128)
       v1 += __shfl_xor_sync(0xffffffffU, v1, off);
     }
     if (lane == 0) {
+      if constexpr (kHasAdd) {
+        const std::int64_t col_off = static_cast<std::int64_t>(j) * add_nb1;
+        v0 += add_ptr[col_off + row0];
+        v1 += add_ptr[col_off + row0 + 1];
+      }
       dst_b[static_cast<std::int64_t>(j) * n + row0] = v0;
       dst_b[static_cast<std::int64_t>(j) * n + row0 + 1] = v1;
     }
@@ -1614,11 +1630,12 @@ __device__ __forceinline__ void AccumulateVec256Chunk(const Float16Vec256 (&u)[k
 // loads after RE-069 memory barrier).
 // Every kOutRows (2 or 4) and kRows (1..8) uses the identical K-partition
 // (col16 = tid + m * kBlockSize) and reduction tree, keeping C1..C4 bit-exact.
-template <typename WeightT, int kRows, int kOutRows, int kBlockSize>
+template <typename WeightT, int kRows, int kOutRows, int kBlockSize, bool kHasAdd>
 __global__ void __launch_bounds__(kBlockSize)
     Float16Vec256PdlKernel(const WeightT* weights, const float* input, float* __restrict__ dst,
-                           int k, int n, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                           std::size_t in_nb2, std::int64_t dst_stride_b) {
+                           const float* add_ptr, int k, int n, std::size_t w_nb1, std::size_t w_nb2,
+                           std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
+                           std::int64_t add_nb1) {
   const int row0 = static_cast<int>(blockIdx.x) * kOutRows;
   const int b = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -1715,7 +1732,12 @@ __global__ void __launch_bounds__(kBlockSize)
           for (int off = kBlockSize / 64; off > 0; off >>= 1) {
             v += __shfl_xor_sync(0xffffffffU, v, off);
           }
-          if (lane == 0) dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+          if (lane == 0) {
+            if constexpr (kHasAdd) {
+              v += add_ptr[static_cast<std::int64_t>(j) * add_nb1 + row0 + r];
+            }
+            dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+          }
         }
       }
     }
@@ -1729,11 +1751,12 @@ __global__ void __launch_bounds__(kBlockSize)
 // K-iterations per warp with 1-stage software pipelining (u_nxt) for kRows <= 4.
 // Dispatch depends strictly on (k, n, ne2), never on kRows, so C1..C32 share
 // the exact same 32-lane K-reduction tree.
-template <typename WeightT, int kRows, int kOutRows, int kWarps>
+template <typename WeightT, int kRows, int kOutRows, int kWarps, bool kHasAdd>
 __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16 / kWarps)))
     Float16Vec256WarpPdlKernel(const WeightT* weights, const float* input, float* __restrict__ dst,
-                               int k, int n, std::size_t w_nb1, std::size_t w_nb2,
-                               std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b) {
+                               const float* add_ptr, int k, int n, std::size_t w_nb1,
+                               std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                               std::int64_t dst_stride_b, std::int64_t add_nb1) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1812,7 +1835,12 @@ __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16
         float v = sum[r][j];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
-        if (lane == 0) dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+        if (lane == 0) {
+          if constexpr (kHasAdd) {
+            v += add_ptr[static_cast<std::int64_t>(j) * add_nb1 + row0 + r];
+          }
+          dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+        }
       }
     }
   }
@@ -1825,12 +1853,13 @@ __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16
 // w_vb [256, 128, 32] with permuted q_nope/out_4d). Every kRows uses the
 // identical sub-warp K-partition and xor-shuffle reduction tree, keeping
 // C1..C32 bit-exact.
-template <typename WeightT, int kRows, int kSubWarpLanes, int kWarps>
+template <typename WeightT, int kRows, int kSubWarpLanes, int kWarps, bool kHasAdd>
 __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16 / kWarps)))
     Float16Vec256SubWarpPdlKernel(const WeightT* weights, const float* input,
-                                  float* __restrict__ dst, int k, int n, std::size_t w_nb1,
-                                  std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
-                                  std::int64_t dst_stride_b) {
+                                  float* __restrict__ dst, const float* add_ptr, int k, int n,
+                                  std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
+                                  std::size_t in_nb2, std::int64_t dst_stride_b,
+                                  std::int64_t add_nb1) {
   static_assert(kSubWarpLanes == 4 || kSubWarpLanes == 8 || kSubWarpLanes == 16);
   constexpr int kRowsPerWarp = 32 / kSubWarpLanes;
   constexpr int kShift = (kSubWarpLanes == 4) ? 2 : ((kSubWarpLanes == 8) ? 3 : 4);
@@ -1881,6 +1910,9 @@ __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? (24 / kWarps) : (16
       v += __shfl_xor_sync(0xffffffffU, v, off);
     }
     if (col16 == 0 && row < n) {
+      if constexpr (kHasAdd) {
+        v += add_ptr[static_cast<std::int64_t>(j) * add_nb1 + row];
+      }
       dst_b[static_cast<std::int64_t>(j) * n + row] = v;
     }
   }
@@ -1950,9 +1982,9 @@ DeviceGemvProps GetDeviceGemvProps(int device) {
 template <typename KernelFn>
 void LaunchFloat16Vec256Pdl(KernelFn fn, dim3 grid, unsigned int threads, int device,
                             cudaStream_t stream, bool allow_pdl, const auto* weights,
-                            const float* input, float* dst, int k, int n, std::size_t w_nb1,
-                            std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
-                            std::int64_t dst_stride_b) {
+                            const float* input, float* dst, const float* add_ptr, int k, int n,
+                            std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
+                            std::size_t in_nb2, std::int64_t dst_stride_b, std::int64_t add_nb1) {
   bool pdl = false;
   if (allow_pdl && device >= 0) {
     static std::array<std::atomic<int>, 16> cache{};
@@ -1980,47 +2012,49 @@ void LaunchFloat16Vec256Pdl(KernelFn fn, dim3 grid, unsigned int threads, int de
     cfg.stream = stream;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
-    if (cudaLaunchKernelEx(&cfg, fn, weights, input, dst, k, n, w_nb1, w_nb2, in_nb1, in_nb2,
-                           dst_stride_b) == cudaSuccess) {
+    if (cudaLaunchKernelEx(&cfg, fn, weights, input, dst, add_ptr, k, n, w_nb1, w_nb2, in_nb1,
+                           in_nb2, dst_stride_b, add_nb1) == cudaSuccess) {
       return;
     }
     (void)cudaGetLastError();
   }
-  fn<<<grid, threads, 0, stream>>>(weights, input, dst, k, n, w_nb1, w_nb2, in_nb1, in_nb2,
-                                   dst_stride_b);
+  fn<<<grid, threads, 0, stream>>>(weights, input, dst, add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2,
+                                   dst_stride_b, add_nb1);
 }
 
-template <typename WeightT, int kRows, int kBlockSize>
-void LaunchFloat16Vec256ForBlock(const WeightT* weights, const float* input, float* dst, int k,
-                                 int n, int ne2, std::size_t w_nb1, std::size_t w_nb2,
-                                 std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
-                                 int device, int nsm, cudaStream_t stream, bool allow_pdl) {
+template <typename WeightT, int kRows, int kBlockSize, bool kHasAdd>
+void LaunchFloat16Vec256ForBlock(const WeightT* weights, const float* input, float* dst,
+                                 const float* add_ptr, int k, int n, int ne2, std::size_t w_nb1,
+                                 std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                 std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
+                                 int nsm, cudaStream_t stream, bool allow_pdl) {
   // kOutRows depends strictly on (n, nsm) — never on kRows — so C1..C8 use the
   // exact same K-reduction tree (D-092).
   if (n >= 32 * nsm) {
     const dim3 grid(static_cast<unsigned int>((n + 3) / 4), static_cast<unsigned int>(ne2));
-    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>, grid, kBlockSize,
-                           device, stream, allow_pdl, weights, input, dst, k, n, w_nb1, w_nb2,
-                           in_nb1, in_nb2, dst_stride_b);
+    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize, kHasAdd>, grid,
+                           kBlockSize, device, stream, allow_pdl, weights, input, dst, add_ptr, k,
+                           n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
     return;
   }
   if (n >= 16 * nsm) {
     const dim3 grid(static_cast<unsigned int>((n + 1) / 2), static_cast<unsigned int>(ne2));
-    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>, grid, kBlockSize,
-                           device, stream, allow_pdl, weights, input, dst, k, n, w_nb1, w_nb2,
-                           in_nb1, in_nb2, dst_stride_b);
+    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize, kHasAdd>, grid,
+                           kBlockSize, device, stream, allow_pdl, weights, input, dst, add_ptr, k,
+                           n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
     return;
   }
   const dim3 grid(static_cast<unsigned int>(n), static_cast<unsigned int>(ne2));
-  LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 1, kBlockSize>, grid, kBlockSize,
-                         device, stream, allow_pdl, weights, input, dst, k, n, w_nb1, w_nb2, in_nb1,
-                         in_nb2, dst_stride_b);
+  LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 1, kBlockSize, kHasAdd>, grid,
+                         kBlockSize, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n,
+                         w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
 }
 
-template <typename WeightT, int kRows>
-void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                         int ne2, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                         std::size_t in_nb2, std::int64_t dst_stride_b, int device,
+template <typename WeightT, int kRows, bool kHasAdd>
+void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
+                         const float* add_ptr, int k, int n, int ne2, std::size_t w_nb1,
+                         std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                         std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
                          cudaStream_t stream, bool allow_pdl) {
   constexpr int kBlockSize = 256;
   const bool w_aligned32 = (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U &&
@@ -2032,9 +2066,10 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
       constexpr int kRowsPerBlock = kWarps * (32 / kSubWarpLanes);
       const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                       static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps>,
-                             grid, kWarps * 32, device, stream, allow_pdl, weights, input, dst, k,
-                             n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(
+          Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps, kHasAdd>, grid,
+          kWarps * 32, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n, w_nb1, w_nb2,
+          in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
     if (k == 128) {
@@ -2043,9 +2078,10 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
       constexpr int kRowsPerBlock = kWarps * (32 / kSubWarpLanes);
       const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                       static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps>,
-                             grid, kWarps * 32, device, stream, allow_pdl, weights, input, dst, k,
-                             n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(
+          Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps, kHasAdd>, grid,
+          kWarps * 32, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n, w_nb1, w_nb2,
+          in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
     if (k == 256) {
@@ -2054,9 +2090,10 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
       constexpr int kRowsPerBlock = kWarps * (32 / kSubWarpLanes);
       const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                       static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps>,
-                             grid, kWarps * 32, device, stream, allow_pdl, weights, input, dst, k,
-                             n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(
+          Float16Vec256SubWarpPdlKernel<WeightT, kRows, kSubWarpLanes, kWarps, kHasAdd>, grid,
+          kWarps * 32, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n, w_nb1, w_nb2,
+          in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
     const DeviceGemvProps props = GetDeviceGemvProps(device);
@@ -2074,9 +2111,10 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
         constexpr int kRowsPerBlock = kOutRows * kWarps;
         const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                         static_cast<unsigned int>(ne2));
-        LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>, grid,
-                               kWarps * 32, device, stream, allow_pdl, weights, input, dst, k, n,
-                               w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+        LaunchFloat16Vec256Pdl(
+            Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps, kHasAdd>, grid,
+            kWarps * 32, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n, w_nb1,
+            w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
         return;
       }
       if (ne2 == 1 && n >= 16 * props.nsm && n < 128 * props.nsm) {
@@ -2085,9 +2123,10 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
         constexpr int kRowsPerBlock = kOutRows * kWarps;
         const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                         static_cast<unsigned int>(ne2));
-        LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>, grid,
-                               kWarps * 32, device, stream, allow_pdl, weights, input, dst, k, n,
-                               w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+        LaunchFloat16Vec256Pdl(
+            Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps, kHasAdd>, grid,
+            kWarps * 32, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n, w_nb1,
+            w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
         return;
       }
       constexpr int kOutRows = 2;
@@ -2095,83 +2134,94 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
       constexpr int kRowsPerBlock = kOutRows * kWarps;
       const dim3 grid(static_cast<unsigned int>((n + kRowsPerBlock - 1) / kRowsPerBlock),
                       static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps>, grid,
-                             kWarps * 32, device, stream, allow_pdl, weights, input, dst, k, n,
-                             w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(Float16Vec256WarpPdlKernel<WeightT, kRows, kOutRows, kWarps, kHasAdd>,
+                             grid, kWarps * 32, device, stream, allow_pdl, weights, input, dst,
+                             add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
     // kBlockSize depends strictly on k (not kRows/kOutRows) so C1..C8 share the
     // exact same K-reduction tree. A 256-thread block covers 256 * 16 = 4096
     // elements per pass; below 4096, 128 threads eliminate dead lanes.
     if (k < 4096) {
-      LaunchFloat16Vec256ForBlock<WeightT, kRows, 128>(weights, input, dst, k, n, ne2, w_nb1, w_nb2,
-                                                       in_nb1, in_nb2, dst_stride_b, device,
-                                                       props.nsm, stream, allow_pdl);
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 128, kHasAdd>(
+          weights, input, dst, add_ptr, k, n, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+          add_nb1, device, props.nsm, stream, allow_pdl);
     } else {
-      LaunchFloat16Vec256ForBlock<WeightT, kRows, 256>(weights, input, dst, k, n, ne2, w_nb1, w_nb2,
-                                                       in_nb1, in_nb2, dst_stride_b, device,
-                                                       props.nsm, stream, allow_pdl);
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 256, kHasAdd>(
+          weights, input, dst, add_ptr, k, n, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+          add_nb1, device, props.nsm, stream, allow_pdl);
     }
     return;
   }
   if ((n & 7) == 0 && n >= 32768 && k >= 4096) {
     const dim3 grid(static_cast<unsigned int>(n / 8), static_cast<unsigned int>(ne2));
-    Float16Vec128WarpTwoRowKernel<WeightT, kRows><<<grid, 128, 0, stream>>>(
-        weights, input, dst, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+    Float16Vec128WarpTwoRowKernel<WeightT, kRows, kHasAdd><<<grid, 128, 0, stream>>>(
+        weights, input, dst, add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
   } else if ((n & 1) == 0 && k > 4096) {
     const dim3 grid(static_cast<unsigned int>(n / 2), static_cast<unsigned int>(ne2));
-    Float16Vec128TwoRowKernel<WeightT, kRows, kBlockSize><<<grid, kBlockSize, 0, stream>>>(
-        weights, input, dst, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+    Float16Vec128TwoRowKernel<WeightT, kRows, kBlockSize, kHasAdd><<<grid, kBlockSize, 0, stream>>>(
+        weights, input, dst, add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
   } else {
     const dim3 grid(static_cast<unsigned int>(n), static_cast<unsigned int>(ne2));
-    Float16Vec128OneRowKernel<WeightT, kRows, kBlockSize><<<grid, kBlockSize, 0, stream>>>(
-        weights, input, dst, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+    Float16Vec128OneRowKernel<WeightT, kRows, kBlockSize, kHasAdd><<<grid, kBlockSize, 0, stream>>>(
+        weights, input, dst, add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
   }
 }
 
-template <typename WeightT>
-void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                           int rows, int ne2, std::size_t w_nb1, std::size_t w_nb2,
-                           std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
-                           int device, cudaStream_t stream, bool allow_pdl) {
+template <typename WeightT, bool kHasAdd>
+void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
+                           const float* add_ptr, int k, int n, int rows, int ne2, std::size_t w_nb1,
+                           std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                           std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
+                           cudaStream_t stream, bool allow_pdl) {
   constexpr int kChunk = 8;
   for (int col = 0; col < rows; col += kChunk) {
     const int chunk = std::min(kChunk, rows - col);
     const auto* chunk_in = reinterpret_cast<const float*>(reinterpret_cast<const char*>(input) +
                                                           static_cast<std::size_t>(col) * in_nb1);
     float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
+    const float* chunk_add =
+        kHasAdd ? (add_ptr + static_cast<std::int64_t>(col) * add_nb1) : nullptr;
     switch (chunk) {
       case 1:
-        LaunchFloat16Vec128<WeightT, 1>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 1, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 2:
-        LaunchFloat16Vec128<WeightT, 2>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 2, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 3:
-        LaunchFloat16Vec128<WeightT, 3>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 3, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 4:
-        LaunchFloat16Vec128<WeightT, 4>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 4, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 5:
-        LaunchFloat16Vec128<WeightT, 5>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 5, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 6:
-        LaunchFloat16Vec128<WeightT, 6>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 6, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       case 7:
-        LaunchFloat16Vec128<WeightT, 7>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 7, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
       default:
-        LaunchFloat16Vec128<WeightT, 8>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2,
-                                        in_nb1, in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat16Vec128<WeightT, 8, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2,
+                                                 w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                 add_nb1, device, stream, allow_pdl);
         break;
     }
   }
@@ -2259,11 +2309,12 @@ __device__ __forceinline__ void AccumulateFloat32Vec256Chunk(const Float16Vec256
 // kBlockSize depends strictly on k (not kRows or kOutRows), so every kRows
 // (1..8) and kOutRows (1, 2, 4) shares the exact same K-partition and
 // reduction tree, keeping C1..C8 bit-exact.
-template <int kRows, int kOutRows, int kBlockSize, bool kAligned32>
+template <int kRows, int kOutRows, int kBlockSize, bool kAligned32, bool kHasAdd>
 __global__ void __launch_bounds__(kBlockSize, kBlockSize == 256 ? 2 : 4)
-    Float32Vec256PdlKernel(const float* weights, const float* input, float* __restrict__ dst, int k,
-                           int n, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                           std::size_t in_nb2, std::int64_t dst_stride_b) {
+    Float32Vec256PdlKernel(const float* weights, const float* input, float* __restrict__ dst,
+                           const float* add_ptr, int k, int n, std::size_t w_nb1, std::size_t w_nb2,
+                           std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
+                           std::int64_t add_nb1) {
   const int row0 = static_cast<int>(blockIdx.x) * kOutRows;
   const int b = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -2363,118 +2414,139 @@ __global__ void __launch_bounds__(kBlockSize, kBlockSize == 256 ? 2 : 4)
           for (int off = kBlockSize / 64; off > 0; off >>= 1) {
             v += __shfl_xor_sync(0xffffffffU, v, off);
           }
-          if (lane == 0) dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+          if (lane == 0) {
+            if constexpr (kHasAdd) {
+              v += add_ptr[static_cast<std::int64_t>(j) * add_nb1 + row0 + r];
+            }
+            dst_b[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+          }
         }
       }
     }
   }
 }
 
-template <int kRows, int kBlockSize, bool kAligned32>
-void LaunchFloat32Vec256ForBlock(const float* weights, const float* input, float* dst, int k, int n,
-                                 int ne2, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                                 std::size_t in_nb2, std::int64_t dst_stride_b, int device,
+template <int kRows, int kBlockSize, bool kAligned32, bool kHasAdd>
+void LaunchFloat32Vec256ForBlock(const float* weights, const float* input, float* dst,
+                                 const float* add_ptr, int k, int n, int ne2, std::size_t w_nb1,
+                                 std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                 std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
                                  cudaStream_t stream, bool allow_pdl) {
   if constexpr (kRows >= 1 && kRows <= 4) {
     if (n >= 2048) {
       const dim3 grid(static_cast<unsigned int>((n + 3) / 4), static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 4, kBlockSize, kAligned32>, grid,
-                             kBlockSize, device, stream, allow_pdl, weights, input, dst, k, n,
-                             w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 4, kBlockSize, kAligned32, kHasAdd>,
+                             grid, kBlockSize, device, stream, allow_pdl, weights, input, dst,
+                             add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
     if (n >= 512) {
       const dim3 grid(static_cast<unsigned int>((n + 1) / 2), static_cast<unsigned int>(ne2));
-      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 2, kBlockSize, kAligned32>, grid,
-                             kBlockSize, device, stream, allow_pdl, weights, input, dst, k, n,
-                             w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b);
+      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 2, kBlockSize, kAligned32, kHasAdd>,
+                             grid, kBlockSize, device, stream, allow_pdl, weights, input, dst,
+                             add_ptr, k, n, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
       return;
     }
   }
   const dim3 grid(static_cast<unsigned int>(n), static_cast<unsigned int>(ne2));
-  LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 1, kBlockSize, kAligned32>, grid, kBlockSize,
-                         device, stream, allow_pdl, weights, input, dst, k, n, w_nb1, w_nb2, in_nb1,
-                         in_nb2, dst_stride_b);
+  LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 1, kBlockSize, kAligned32, kHasAdd>, grid,
+                         kBlockSize, device, stream, allow_pdl, weights, input, dst, add_ptr, k, n,
+                         w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1);
 }
 
-template <int kRows, bool kAligned32>
-void LaunchFloat32Vec256Aligned(const float* weights, const float* input, float* dst, int k, int n,
-                                int ne2, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                                std::size_t in_nb2, std::int64_t dst_stride_b, int device,
+template <int kRows, bool kAligned32, bool kHasAdd>
+void LaunchFloat32Vec256Aligned(const float* weights, const float* input, float* dst,
+                                const float* add_ptr, int k, int n, int ne2, std::size_t w_nb1,
+                                std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                                std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
                                 cudaStream_t stream, bool allow_pdl) {
   if (k < 1024) {
-    LaunchFloat32Vec256ForBlock<kRows, 64, kAligned32>(weights, input, dst, k, n, ne2, w_nb1, w_nb2,
-                                                       in_nb1, in_nb2, dst_stride_b, device, stream,
-                                                       allow_pdl);
+    LaunchFloat32Vec256ForBlock<kRows, 64, kAligned32, kHasAdd>(
+        weights, input, dst, add_ptr, k, n, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+        add_nb1, device, stream, allow_pdl);
   } else if (k < 4096) {
-    LaunchFloat32Vec256ForBlock<kRows, 128, kAligned32>(weights, input, dst, k, n, ne2, w_nb1,
-                                                        w_nb2, in_nb1, in_nb2, dst_stride_b, device,
-                                                        stream, allow_pdl);
+    LaunchFloat32Vec256ForBlock<kRows, 128, kAligned32, kHasAdd>(
+        weights, input, dst, add_ptr, k, n, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+        add_nb1, device, stream, allow_pdl);
   } else {
-    LaunchFloat32Vec256ForBlock<kRows, 256, kAligned32>(weights, input, dst, k, n, ne2, w_nb1,
-                                                        w_nb2, in_nb1, in_nb2, dst_stride_b, device,
-                                                        stream, allow_pdl);
+    LaunchFloat32Vec256ForBlock<kRows, 256, kAligned32, kHasAdd>(
+        weights, input, dst, add_ptr, k, n, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+        add_nb1, device, stream, allow_pdl);
   }
 }
 
-template <int kRows>
-void LaunchFloat32Vec256(const float* weights, const float* input, float* dst, int k, int n,
-                         int ne2, std::size_t w_nb1, std::size_t w_nb2, std::size_t in_nb1,
-                         std::size_t in_nb2, std::int64_t dst_stride_b, int device,
-                         cudaStream_t stream, bool allow_pdl) {
+template <int kRows, bool kHasAdd>
+void LaunchFloat32Vec256(const float* weights, const float* input, float* dst, const float* add_ptr,
+                         int k, int n, int ne2, std::size_t w_nb1, std::size_t w_nb2,
+                         std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
+                         std::int64_t add_nb1, int device, cudaStream_t stream, bool allow_pdl) {
   const bool w_aligned32 = (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U &&
                            (w_nb1 % 32U) == 0U && (ne2 == 1 || (w_nb2 % 32U) == 0U);
   if (w_aligned32) {
-    LaunchFloat32Vec256Aligned<kRows, true>(weights, input, dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                                            in_nb2, dst_stride_b, device, stream, allow_pdl);
+    LaunchFloat32Vec256Aligned<kRows, true, kHasAdd>(weights, input, dst, add_ptr, k, n, ne2, w_nb1,
+                                                     w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1,
+                                                     device, stream, allow_pdl);
   } else {
-    LaunchFloat32Vec256Aligned<kRows, false>(weights, input, dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                                             in_nb2, dst_stride_b, device, stream, allow_pdl);
+    LaunchFloat32Vec256Aligned<kRows, false, kHasAdd>(weights, input, dst, add_ptr, k, n, ne2,
+                                                      w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                                      add_nb1, device, stream, allow_pdl);
   }
 }
 
-void DispatchFloat32Vec256(const float* weights, const float* input, float* dst, int k, int n,
-                           int rows, int ne2, std::size_t w_nb1, std::size_t w_nb2,
-                           std::size_t in_nb1, std::size_t in_nb2, std::int64_t dst_stride_b,
-                           int device, cudaStream_t stream, bool allow_pdl) {
+template <bool kHasAdd>
+void DispatchFloat32Vec256(const float* weights, const float* input, float* dst,
+                           const float* add_ptr, int k, int n, int rows, int ne2, std::size_t w_nb1,
+                           std::size_t w_nb2, std::size_t in_nb1, std::size_t in_nb2,
+                           std::int64_t dst_stride_b, std::int64_t add_nb1, int device,
+                           cudaStream_t stream, bool allow_pdl) {
   constexpr int kChunk = 8;
   for (int col = 0; col < rows; col += kChunk) {
     const int chunk = std::min(kChunk, rows - col);
     const auto* chunk_in = reinterpret_cast<const float*>(reinterpret_cast<const char*>(input) +
                                                           static_cast<std::size_t>(col) * in_nb1);
     float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
+    const float* chunk_add =
+        kHasAdd ? (add_ptr + static_cast<std::int64_t>(col) * add_nb1) : nullptr;
     switch (chunk) {
       case 1:
-        LaunchFloat32Vec256<1>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<1, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 2:
-        LaunchFloat32Vec256<2>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<2, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 3:
-        LaunchFloat32Vec256<3>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<3, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 4:
-        LaunchFloat32Vec256<4>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<4, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 5:
-        LaunchFloat32Vec256<5>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<5, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 6:
-        LaunchFloat32Vec256<6>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<6, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       case 7:
-        LaunchFloat32Vec256<7>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<7, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
       default:
-        LaunchFloat32Vec256<8>(weights, chunk_in, chunk_dst, k, n, ne2, w_nb1, w_nb2, in_nb1,
-                               in_nb2, dst_stride_b, device, stream, allow_pdl);
+        LaunchFloat32Vec256<8, kHasAdd>(weights, chunk_in, chunk_dst, chunk_add, k, n, ne2, w_nb1,
+                                        w_nb2, in_nb1, in_nb2, dst_stride_b, add_nb1, device,
+                                        stream, allow_pdl);
         break;
     }
   }
@@ -2501,15 +2573,53 @@ std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_ten
     const bool allow_pdl = IsWeightDerived(w);
     cudaStream_t stream = context.stream();
     if (w->type == GGML_TYPE_F32) {
-      DispatchFloat32Vec256(static_cast<const float*>(w->data), input, dst, k, n, rows, ne2, w_nb1,
-                            w_nb2, in_nb1, in_nb2, dst_stride_b, context.device, stream, allow_pdl);
+      DispatchFloat32Vec256<false>(static_cast<const float*>(w->data), input, dst, nullptr, k, n,
+                                   rows, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, 0,
+                                   context.device, stream, allow_pdl);
     } else if (w->type == GGML_TYPE_F16) {
-      DispatchFloat16Vec128(static_cast<const half*>(w->data), input, dst, k, n, rows, ne2, w_nb1,
-                            w_nb2, in_nb1, in_nb2, dst_stride_b, context.device, stream, allow_pdl);
+      DispatchFloat16Vec128<half, false>(static_cast<const half*>(w->data), input, dst, nullptr, k,
+                                         n, rows, ne2, w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b,
+                                         0, context.device, stream, allow_pdl);
     } else {
-      DispatchFloat16Vec128(static_cast<const nv_bfloat16*>(w->data), input, dst, k, n, rows, ne2,
-                            w_nb1, w_nb2, in_nb1, in_nb2, dst_stride_b, context.device, stream,
-                            allow_pdl);
+      DispatchFloat16Vec128<nv_bfloat16, false>(
+          static_cast<const nv_bfloat16*>(w->data), input, dst, nullptr, k, n, rows, ne2, w_nb1,
+          w_nb2, in_nb1, in_nb2, dst_stride_b, 0, context.device, stream, allow_pdl);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> MulMatAddBf16Vec(LaunchContext& launch, ggml_tensor* mul_mat,
+                                                    ggml_tensor* add) {
+  if (auto checked = CheckMulMatAddBf16Vec(mul_mat, add); !checked) return checked;
+  const ggml_tensor* bias = add->src[0] == mul_mat ? add->src[1] : add->src[0];
+  return launch.Run(base::Bytes(0), [mul_mat, add, bias](ggml_backend_cuda_context& context) {
+    const ggml_tensor* w = mul_mat->src[0];
+    const ggml_tensor* x = mul_mat->src[1];
+    const auto* input = static_cast<const float*>(x->data);
+    auto* dst = static_cast<float*>(add->data);
+    const auto* add_ptr = static_cast<const float*>(bias->data);
+    const std::int64_t add_nb1 =
+        bias->ne[1] == 1 ? 0 : static_cast<std::int64_t>(bias->nb[1] / sizeof(float));
+    const int k = static_cast<int>(w->ne[0]);
+    const int n = static_cast<int>(w->ne[1]);
+    const int rows = static_cast<int>(x->ne[1]);
+    const std::size_t w_nb1 = w->nb[1];
+    const std::size_t in_nb1 = x->nb[1];
+    const std::int64_t dst_stride_b = static_cast<std::int64_t>(add->nb[2] / sizeof(float));
+    const bool allow_pdl = IsWeightDerived(w);
+    cudaStream_t stream = context.stream();
+    if (w->type == GGML_TYPE_F32) {
+      DispatchFloat32Vec256<true>(static_cast<const float*>(w->data), input, dst, add_ptr, k, n,
+                                  rows, 1, w_nb1, w->nb[2], in_nb1, x->nb[2], dst_stride_b, add_nb1,
+                                  context.device, stream, allow_pdl);
+    } else if (w->type == GGML_TYPE_F16) {
+      DispatchFloat16Vec128<half, true>(static_cast<const half*>(w->data), input, dst, add_ptr, k,
+                                        n, rows, 1, w_nb1, w->nb[2], in_nb1, x->nb[2], dst_stride_b,
+                                        add_nb1, context.device, stream, allow_pdl);
+    } else {
+      DispatchFloat16Vec128<nv_bfloat16, true>(
+          static_cast<const nv_bfloat16*>(w->data), input, dst, add_ptr, k, n, rows, 1, w_nb1,
+          w->nb[2], in_nb1, x->nb[2], dst_stride_b, add_nb1, context.device, stream, allow_pdl);
     }
   });
 }

@@ -3881,6 +3881,158 @@ std::optional<Match> HcPostFlatNormMatch(const MatchContext& c, NodeId anchor) {
 
 namespace {
 
+template <std::size_t kSources, std::size_t kOutputs>
+std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Node& end_node,
+                                            bool want_post, NodeId place, bool pull_weights,
+                                            std::span<const NodeId> body_nodes,
+                                            const std::array<TensorId, kSources>& sources,
+                                            const std::array<TensorId, kOutputs>& outputs,
+                                            const ir::SinkhornPreParams& params) {
+  const FusedKind kind = want_post ? FusedKind::kSinkhornHcPostPre : FusedKind::kSinkhornHcInit;
+  const std::size_t normed_idx = want_post ? 1 : 0;
+  const std::size_t weight_start = want_post ? 4 : 1;
+
+  NodeId conv_y{};
+  TensorId y_raw{};
+  if constexpr (kSources == 8) {
+    const TensorId y = sources[0];
+    if (c.tensor(y).format.encoding == Encoding::kF32) {
+      const NodeId maybe_conv = Made(c, y);
+      if (Is(c, maybe_conv, Op::kConvert) && !c.taken(maybe_conv)) {
+        const ir::Node& cv = c.node(maybe_conv);
+        const TensorId raw = cv.nsrc == 1 ? cv.src[0] : TensorId{};
+        if (raw.valid() && cv.batch == end_node.batch && !c.external(y) && !c.kept(y) &&
+            Only(c, y) == place && c.tensor(raw).format.encoding == Encoding::kF16 &&
+            c.tensor(raw).format.layout == format::Layout::kDense &&
+            ir::IsContiguous(c.tensor(raw)) && c.tensor(raw).shape().ne == c.tensor(y).shape().ne &&
+            c.tensor(raw).segment == c.tensor(y).segment && Unwritten(c, maybe_conv, place, raw)) {
+          conv_y = maybe_conv;
+          y_raw = raw;
+        }
+      }
+    }
+  }
+
+  const TensorId normed_out = outputs[normed_idx];
+  std::vector<NodeId> normed_convs;
+  if (!c.external(normed_out) && !c.kept(normed_out) && !c.readers(normed_out).empty()) {
+    bool all_f16_conv = true;
+    for (const NodeId reader : c.readers(normed_out)) {
+      if (c.taken(reader) || !Is(c, reader, Op::kConvert)) {
+        all_f16_conv = false;
+        break;
+      }
+      const ir::Node& rn = c.node(reader);
+      if (rn.nsrc != 1 || rn.nout != 1 || rn.src[0] != normed_out || rn.batch != end_node.batch) {
+        all_f16_conv = false;
+        break;
+      }
+      const ir::TensorDesc& out_d = c.tensor(rn.out[0]);
+      if (out_d.format.encoding != Encoding::kF16 ||
+          out_d.format.layout != format::Layout::kDense || !ir::IsContiguous(out_d) ||
+          out_d.shape().ne != c.tensor(normed_out).shape().ne ||
+          out_d.segment != c.tensor(normed_out).segment) {
+        all_f16_conv = false;
+        break;
+      }
+      normed_convs.push_back(reader);
+    }
+    if (!all_f16_conv) normed_convs.clear();
+  }
+
+  for (const bool try_conv_y : {true, false}) {
+    if (try_conv_y && !conv_y.valid()) continue;
+    for (const bool try_norm_f16 : {true, false}) {
+      if (try_norm_f16 && normed_convs.empty()) continue;
+
+      std::array<TensorId, kSources> eff_sources = sources;
+      if (try_conv_y) eff_sources[0] = y_raw;
+
+      Building match(c);
+      bool added = true;
+      for (const NodeId nid : body_nodes) added = added && match.Add(nid);
+      if (try_conv_y) added = added && match.Add(conv_y);
+      if (try_norm_f16) {
+        for (const NodeId cid : normed_convs) added = added && match.Add(cid);
+      }
+      if (!added) continue;
+      if (pull_weights &&
+          !match.Pull(place, std::span<const TensorId>(eff_sources).subspan(weight_start))) {
+        continue;
+      }
+
+      std::vector<TensorId> closed_outs;
+      closed_outs.reserve(outputs.size() + (try_norm_f16 ? normed_convs.size() : 0));
+      for (std::size_t i = 0; i < outputs.size(); ++i) {
+        if (try_norm_f16 && i == normed_idx) continue;
+        closed_outs.push_back(outputs[i]);
+      }
+      std::vector<TensorId> conv_outs;
+      if (try_norm_f16) {
+        conv_outs.reserve(normed_convs.size());
+        for (const NodeId cid : normed_convs) {
+          const TensorId co = c.node(cid).out[0];
+          conv_outs.push_back(co);
+          closed_outs.push_back(co);
+        }
+      }
+      if (!match.Closed(closed_outs)) continue;
+
+      bool reader_before_place = false;
+      for (const TensorId out : closed_outs) {
+        for (const NodeId reader : c.readers(out)) {
+          if (reader < place && !match.Has(reader)) {
+            reader_before_place = true;
+            break;
+          }
+        }
+        if (reader_before_place) break;
+      }
+      if (reader_before_place) continue;
+
+      ir::TensorDesc normed_f16_desc = c.tensor(normed_out);
+      if (try_norm_f16) {
+        normed_f16_desc.format.encoding = Encoding::kF16;
+        normed_f16_desc.nb = ir::NaturalStrides(normed_f16_desc.format);
+      }
+      std::array<const ir::TensorDesc*, kOutputs> out_descs{};
+      for (std::size_t i = 0; i < kOutputs; ++i) {
+        out_descs[i] = (try_norm_f16 && i == normed_idx) ? &normed_f16_desc : &c.tensor(outputs[i]);
+      }
+      if (!Has(c, ir::Fused(kind), Descs(c, eff_sources), out_descs, ir::ToBytes(params))) {
+        continue;
+      }
+
+      auto pulled = match.TakePulled();
+      std::array<Encoding, kOutputs> out_encodings{};
+      for (std::size_t i = 0; i < kOutputs; ++i) {
+        out_encodings[i] = (try_norm_f16 && i == normed_idx) ? Encoding::kF16 : Encoding::kF32;
+      }
+      auto emit = [eff_sources, outputs, params, place, kind, normed_idx, try_norm_f16,
+                   out_encodings, conv_outs = std::move(conv_outs),
+                   pulled = std::move(pulled)](RewriteContext& r, int) {
+        if (!pulled.empty()) PullLeaves(r, pulled);
+        ContextOf(r, r.original().node(place));
+        std::array<TensorId, kSources> mapped_sources{};
+        for (std::size_t i = 0; i < kSources; ++i) mapped_sources[i] = r.Map(eff_sources[i]);
+        const auto out =
+            r.builder().FusedBytes(kind, mapped_sources, ir::ToBytes(params), out_encodings);
+        for (std::size_t i = 0; i < kOutputs; ++i) {
+          if (try_norm_f16 && i == normed_idx) {
+            for (const TensorId co : conv_outs) r.Set(co, out[i]);
+          } else {
+            r.Set(outputs[i], out[i]);
+          }
+        }
+      };
+      if (auto finished = match.Finish({{place, 0}}, std::move(emit), eff_sources)) {
+        return finished;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anchor,
                                                bool want_post) {
   if (c.taken(anchor)) return std::nullopt;
@@ -3919,31 +4071,9 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
       return std::nullopt;
     }
     const NodeId place = post_id;
-    Building match(c);
-    if (!match.Add({post_id, anchor})) return std::nullopt;
-    if (!match.Pull(place, std::span<const TensorId>(sources).subspan(4)) ||
-        !match.Closed(outputs)) {
-      return std::nullopt;
-    }
-    for (const TensorId out : outputs) {
-      for (const NodeId reader : c.readers(out)) {
-        if (reader < place && !match.Has(reader)) return std::nullopt;
-      }
-    }
-    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcPostPre), Descs(c, sources), Descs(c, outputs),
-             ir::ToBytes(sp))) {
-      return std::nullopt;
-    }
-    auto pulled = match.TakePulled();
-    auto emit = [sources, outputs, sp, place, pulled = std::move(pulled)](RewriteContext& r, int) {
-      PullLeaves(r, pulled);
-      ContextOf(r, r.original().node(place));
-      std::array<TensorId, 8> mapped_sources{};
-      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
-      const auto out = r.builder().Fused(FusedKind::kSinkhornHcPostPre, mapped_sources, sp);
-      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
-    };
-    return match.Finish({{place, 0}}, std::move(emit), sources);
+    const std::array<NodeId, 2> body_nodes{post_id, anchor};
+    return FinishSinkhornCorridor(c, end_node, /*want_post=*/true, place, /*pull_weights=*/true,
+                                  body_nodes, sources, outputs, sp);
   }
 
   // Round-1 upgrade over decode Round-0 FusedKind::kSinkhornHcPre when not fed by a fusable
@@ -3973,20 +4103,9 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
       if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
     }
     const std::array<TensorId, 3> outputs{end_node.out[0], end_node.out[1], end_node.out[2]};
-    Building match(c);
-    if (!match.Add(anchor) || !match.Closed(outputs)) return std::nullopt;
-    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcInit), Descs(c, sources), Descs(c, outputs),
-             ir::ToBytes(sp))) {
-      return std::nullopt;
-    }
-    auto emit = [=](RewriteContext& r, int) {
-      ContextOf(r, r.original().node(anchor));
-      std::array<TensorId, 5> mapped_sources{};
-      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
-      const auto out = r.builder().Fused(FusedKind::kSinkhornHcInit, mapped_sources, sp);
-      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
-    };
-    return match.Finish({{anchor, 0}}, std::move(emit), sources);
+    const std::array<NodeId, 1> body_nodes{anchor};
+    return FinishSinkhornCorridor(c, end_node, /*want_post=*/false, anchor, /*pull_weights=*/false,
+                                  body_nodes, sources, outputs, sp);
   }
 
   // Unfused primitive chain / Round-0 (kHcNormPost + kRmsNormMul) form.
@@ -4224,32 +4343,8 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
     const std::array<TensorId, 8> sources{y, residual, post_in, comb_in, fn, scale, base, norm};
     const std::array<TensorId, 4> outputs{h_src, normed_out, c.node(post_scale_id).out[0],
                                           c.node(comb_id).out[0]};
-    Building match(c);
-    const bool added = std::ranges::all_of(body_nodes, [&](NodeId nid) { return match.Add(nid); });
-    if (!added || !match.Pull(place, std::span<const TensorId>(sources).subspan(4)) ||
-        !match.Closed(outputs)) {
-      return std::nullopt;
-    }
-    for (const TensorId out : outputs) {
-      for (const NodeId reader : c.readers(out)) {
-        if (reader < place && !match.Has(reader)) return std::nullopt;
-      }
-    }
-    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcPostPre), Descs(c, sources), Descs(c, outputs),
-             ir::ToBytes(params))) {
-      return std::nullopt;
-    }
-    auto pulled = match.TakePulled();
-    auto emit = [sources, outputs, params, place, pulled = std::move(pulled)](RewriteContext& r,
-                                                                              int) {
-      PullLeaves(r, pulled);
-      ContextOf(r, r.original().node(place));
-      std::array<TensorId, 8> mapped_sources{};
-      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
-      const auto out = r.builder().Fused(FusedKind::kSinkhornHcPostPre, mapped_sources, params);
-      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
-    };
-    return match.Finish({{place, 0}}, std::move(emit), sources);
+    return FinishSinkhornCorridor(c, end_node, /*want_post=*/true, place, /*pull_weights=*/true,
+                                  body_nodes, sources, outputs, params);
   }
 
   // !want_post: Init site (Reshape(h_src) -> RmsNorm -> ... -> kRmsNormMul/Mul).
@@ -4270,26 +4365,8 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
   const std::array<TensorId, 5> sources{h_src, fn, scale, base, norm};
   const std::array<TensorId, 3> outputs{normed_out, c.node(post_scale_id).out[0],
                                         c.node(comb_id).out[0]};
-  Building match(c);
-  const bool added = std::ranges::all_of(body_nodes, [&](NodeId nid) { return match.Add(nid); });
-  if (!added || !match.Closed(outputs)) return std::nullopt;
-  for (const TensorId out : outputs) {
-    for (const NodeId reader : c.readers(out)) {
-      if (reader < anchor && !match.Has(reader)) return std::nullopt;
-    }
-  }
-  if (!Has(c, ir::Fused(FusedKind::kSinkhornHcInit), Descs(c, sources), Descs(c, outputs),
-           ir::ToBytes(params))) {
-    return std::nullopt;
-  }
-  auto emit = [=](RewriteContext& r, int) {
-    ContextOf(r, r.original().node(anchor));
-    std::array<TensorId, 5> mapped_sources{};
-    for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
-    const auto out = r.builder().Fused(FusedKind::kSinkhornHcInit, mapped_sources, params);
-    for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
-  };
-  return match.Finish({{anchor, 0}}, std::move(emit), sources);
+  return FinishSinkhornCorridor(c, end_node, /*want_post=*/false, anchor, /*pull_weights=*/false,
+                                body_nodes, sources, outputs, params);
 }
 
 }  // namespace

@@ -58,7 +58,8 @@ bool StridedF32MatrixOr3D(const ggml_tensor* t, std::int64_t ne0, std::int64_t n
 
 std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
                                                             std::uint64_t streams,
-                                                            std::uint64_t rows, bool has_post) {
+                                                            std::uint64_t rows, bool has_post,
+                                                            bool f16_normed) {
   constexpr std::uint64_t kMaxF32Elems =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
   if (width == 0 || streams != kSinkhornCorridorStreams || rows == 0 ||
@@ -80,7 +81,8 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
     if (!rounded) return std::nullopt;
     h_aligned = *rounded;
   }
-  const auto normed_aligned = Round256(norm_elems * sizeof(float));
+  const std::uint64_t norm_elem_bytes = f16_normed ? sizeof(std::uint16_t) : sizeof(float);
+  const auto normed_aligned = Round256(norm_elems * norm_elem_bytes);
   const auto post_aligned = Round256(streams * rows * sizeof(float));
   const auto comb_aligned = Round256(streams * streams * rows * sizeof(float));
   if (!normed_aligned || !post_aligned || !comb_aligned) {
@@ -102,6 +104,7 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
                                 .mixes = mixes,
                                 .rows = rows,
                                 .has_post = has_post,
+                                .f16_normed = f16_normed,
                                 .h_off = 0,
                                 .normed_off = normed_off,
                                 .post_off = post_off,
@@ -119,6 +122,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   }
   const auto params = SinkhornCorridorParamsOf(node);
   if ((params.has_post != 0U && params.has_post != 1U) ||
+      (params.f16_normed != 0U && params.f16_normed != 1U) ||
       params.streams != kSinkhornCorridorStreams || params.iterations == 0 ||
       params.iterations > static_cast<std::uint32_t>(detail::kInt32Max) ||
       !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
@@ -127,6 +131,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
         "Sinkhorn corridor parameters require 4 streams and finite positive eps");
   }
   const bool has_post = params.has_post != 0U;
+  const bool f16_normed = params.f16_normed != 0U;
   const int expected_src = has_post ? 8 : 5;
   for (int i = 0; i < expected_src; ++i) {
     if (!detail::Bound(node->src[i])) {
@@ -150,7 +155,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   }
   const auto width = static_cast<std::uint64_t>(x->ne[0]);
   const auto rows = static_cast<std::uint64_t>(x->ne[2]);
-  const auto layout = SinkhornCorridorShape(width, params.streams, rows, has_post);
+  const auto layout = SinkhornCorridorShape(width, params.streams, rows, has_post, f16_normed);
   if (!layout) {
     return detail::Rejected("Sinkhorn corridor extents exceed addressable bounds");
   }
@@ -190,7 +195,10 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
     const ggml_tensor* y = node->src[0];
     const ggml_tensor* post_in = node->src[2];
     const ggml_tensor* comb_in = node->src[3];
-    if (!check_packed_f32(y, w_i64, r_i64, 1) || !StridedF32MatrixOr3D(post_in, 4, r_i64, 1) ||
+    const bool y_ok = (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_F16) && y->ne[0] == w_i64 &&
+                      y->ne[1] == r_i64 && y->ne[2] == 1 && y->ne[3] == 1 && detail::Packed(y) &&
+                      detail::Aligned(y, ggml_type_size(y->type)) && Backed(y);
+    if (!y_ok || !StridedF32MatrixOr3D(post_in, 4, r_i64, 1) ||
         !StridedF32MatrixOr3D(comb_in, 4, 4, r_i64) || !detail::Aligned(post_in, sizeof(float)) ||
         !detail::Aligned(comb_in, sizeof(float)) || !Backed(post_in) || !Backed(comb_in)) {
       return detail::Rejected("Sinkhorn corridor post operands do not match shape/stride contract");

@@ -3175,8 +3175,12 @@ Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
   const std::uint64_t width = xd.ne(0);
   const std::uint64_t hc = p.streams;
   const std::uint64_t tokens = xd.ne(2);
+  const TensorDesc yd = d.t(y);
+  const bool y_ok =
+      yd.shape().ne == S(width, tokens).ne && (yd.format.encoding == format::Encoding::kF32 ||
+                                               yd.format.encoding == format::Encoding::kF16);
   if (!ValidSinkhornPreParams(d, p, width, tokens) ||
-      !d.check(HasF32Shape(d, y, S(width, tokens)) && HasF32Shape(d, x, S(width, hc, tokens)) &&
+      !d.check(y_ok && HasF32Shape(d, x, S(width, hc, tokens)) &&
                    HasF32Shape(d, d.s(2), S(hc, tokens)) &&
                    HasF32Shape(d, d.s(3), S(hc, hc, tokens)) && HasF32Shape(d, d.s(5), S(3)) &&
                    HasF32Shape(d, d.s(6), S((2 + hc) * hc)) && HasF32Shape(d, d.s(7), S(width)) &&
@@ -3184,7 +3188,9 @@ Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
                GraphError::kShape,
                "Sinkhorn post residual, streams, carries, mixing weights, scales, bases and norm"))
     return {};
-  const TensorId h_out = b.HcPost(y, x, d.s(2), d.s(3), {.streams = p.streams});
+  const TensorId y_f32 =
+      yd.format.encoding == format::Encoding::kF32 ? y : b.Convert(y, format::Encoding::kF32);
+  const TensorId h_out = b.HcPost(y_f32, x, d.s(2), d.s(3), {.streams = p.streams});
   const Outputs body = DecomposeSinkhornHcPreBody(d, h_out, d.s(4), d.s(5), d.s(6), d.s(7), p);
   if (!b.ok() || body.n != 3) return {};
   return Many({h_out, body.ids[0], body.ids[1], body.ids[2]});

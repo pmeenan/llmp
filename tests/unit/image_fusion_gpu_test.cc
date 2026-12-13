@@ -963,8 +963,14 @@ TEST_F(ImageFusionGpu, LlmFusionsAndTheirDecompositionsMatchTheOracle) {
       },
       kProductBound);
   ASSERT_FALSE(HasFatalFailure());
+  const auto owned_backend = backend->Backend();
+  const std::string_view float_mul_mat_add_expected =
+      (owned_backend.owner != nullptr && owned_backend.owner->Ready() &&
+       (owned_backend.owner->backend().device.features & llmp::execution::Feature::kBf16Mma) != 0U)
+          ? kg::kMulMatAddBf16Vec
+          : kg::kMulMatAddFused;
   LlmFusion(
-      "float_mul_mat_add", "float_mul_mat_add", kg::kMulMatAddFused,
+      "float_mul_mat_add", "float_mul_mat_add", float_mul_mat_add_expected,
       [](ir::Builder& b, std::vector<co::StepWeight>& weights) {
         const auto x = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({256, 1})));
         const auto bias = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({512, 1})));

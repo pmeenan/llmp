@@ -314,6 +314,61 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
   return {};
 }
 
+std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* mul_mat,
+                                                         const ggml_tensor* add) {
+  if (mul_mat == nullptr || add == nullptr || add->op != GGML_OP_ADD) {
+    return Rejected("llmp.mul_mat_add.bf16_vec requires a product and add pair");
+  }
+  const ggml_tensor* bias = nullptr;
+  if (add->src[0] == mul_mat) {
+    bias = add->src[1];
+  } else if (add->src[1] == mul_mat) {
+    bias = add->src[0];
+  }
+  if (bias == nullptr || bias == mul_mat) {
+    return Rejected("llmp.mul_mat_add.bf16_vec add must take the product once");
+  }
+  if (auto checked = CheckMulMatInto(mul_mat, add, /*cublas=*/true); !checked) {
+    return checked;
+  }
+  if (Tf32Product(mul_mat) || Tf32Product(add)) {
+    return Rejected("llmp.mul_mat_add.bf16_vec does not accept TF32 accumulation");
+  }
+  const ggml_tensor* weights = mul_mat->src[0];
+  const ggml_tensor* input = mul_mat->src[1];
+  if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16 &&
+       weights->type != GGML_TYPE_F32) ||
+      input->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+    return Rejected(
+        "llmp.mul_mat_add.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
+  }
+  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || (weights->ne[0] % 8) != 0 ||
+      weights->ne[0] < 8 || weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 ||
+      input->ne[3] != 1 || add->ne[2] != 1 || add->ne[3] != 1 || !ggml_is_contiguous(add)) {
+    return Rejected(
+        "llmp.mul_mat_add.bf16_vec requires 2D tensors, contiguous output, K%8==0 and 1..32 rows");
+  }
+  if (weights->nb[0] != ggml_type_size(weights->type) || input->nb[0] != sizeof(float) ||
+      (reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0 || (weights->nb[1] % 16) != 0 ||
+      (input->nb[1] % 16) != 0) {
+    return Rejected(
+        "llmp.mul_mat_add.bf16_vec requires 16-byte aligned weights/input data and strides");
+  }
+  if (!IsF32(bias) || !Bound(bias) || ggml_is_empty(bias) || !Extent(bias) ||
+      !ElementStrides(bias) || bias->ne[0] != add->ne[0] ||
+      (bias->ne[1] != 1 && (bias->ne[1] != add->ne[1] ||
+                            bias->nb[1] < static_cast<std::size_t>(bias->ne[0]) * sizeof(float))) ||
+      bias->ne[2] != 1 || bias->ne[3] != 1 || bias->nb[0] != sizeof(float) ||
+      !AlignedEverywhere(bias, sizeof(float))) {
+    return Rejected("llmp.mul_mat_add.bf16_vec requires aligned F32 [N, 1] or [N, rows] bias");
+  }
+  if (!AllCurrent({mul_mat, add, bias}) || !Disjoint(add, bias, /*in_place=*/true)) {
+    return Rejected("llmp.mul_mat_add.bf16_vec stale operand or invalid overlap");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckMulMatCublasOperands(const ggml_tensor* node) {
   return CheckMulMatInto(node, node, /*cublas=*/true);
 }

@@ -50,6 +50,7 @@
 #include "format/layout.h"
 #include "ggml.h"
 #include "ir/builder.h"
+#include "ir/decompose.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/common/lower.h"
@@ -61,6 +62,7 @@
 #include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "model/state_contract.h"
@@ -6438,6 +6440,200 @@ TEST(GgmlLowerTest, MulMatTransposedWRespectsRowInvarianceAndLaneConstraint) {
   // Cross-lane (cont on lane = 1, cuBLAS matmul kept on lane = 0) must NOT fuse either.
   EXPECT_EQ(run_case(false, pl::Phase::kPrefill, true, true),
             (std::pair<std::size_t, std::size_t>{0U, 1U}));
+}
+
+TEST(GgmlLowerTest, MulMatAddBf16VecAndSinkhornF16IoSelectAndLowerCleanly) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+
+  for (const Encoding w_enc : {Encoding::kF16, Encoding::kBF16, Encoding::kF32}) {
+    for (const bool broadcast_bias : {true, false}) {
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}}) {
+        ir::Builder b;
+        const ir::WeightRef w_ref{.component = 1, .role = 1};
+        const auto w = b.Weight(ir::Dense(w_enc, ir::ShapeOf({256, 128})), w_ref);
+        const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+        const auto bias =
+            b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, broadcast_bias ? 1 : rows})));
+        b.Output(b.Add(b.MatMul(w, x), bias));
+        auto built = std::move(b).Finish();
+        ASSERT_TRUE(built);
+
+        const co::StepGraph step{
+            .graph = std::move(*built),
+            .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                       {.tensor = bias, .kind = co::InputKind::kFeatures}},
+            .weights = {{.tensor = w,
+                         .ref = w_ref,
+                         .parts = {{"w", llmp::format::PartRole::kData}}}},
+            .state = {},
+        };
+        const pl::StepShape shape{
+            .phase = rows <= 4 ? pl::Phase::kDecode : pl::Phase::kPrefill,
+            .segments = {{.rows = static_cast<std::uint32_t>(rows),
+                          .outputs = static_cast<std::uint32_t>(rows)}},
+        };
+        const pl::PlanOptions opts{
+            .staged = std::vector<ir::TensorId>{x, bias},
+            .written = &kg::WrittenBytes,
+            .within = &kg::WithinRoot,
+            .shape = &shape,
+            .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; },
+        };
+        const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {}, opts);
+        ASSERT_TRUE(plan) << plan.error().detail;
+        EXPECT_TRUE(std::ranges::any_of(plan->steps,
+                                        [&](const auto& s) {
+                                          return registry.at(s.implementation).name ==
+                                                 kg::kMulMatAddBf16Vec;
+                                        }))
+            << "missing kMulMatAddBf16Vec for enc=" << static_cast<int>(w_enc)
+            << " broadcast=" << broadcast_bias << " rows=" << rows;
+
+        kn::Addresses addr{};
+        addr.activations = 0x10000000ULL;
+        addr.activation_bytes = 1ULL << 26U;
+        addr.activation_alignment = 256;
+        addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+          return 0x60000000ULL;
+        };
+        auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+        ASSERT_TRUE(lowered) << lowered.error().detail;
+        EXPECT_TRUE(std::ranges::any_of(lowered->plan.steps, [](const auto& s) {
+          return s.implementation == kg::kMulMatAddBf16Vec;
+        }));
+      }
+    }
+  }
+
+  // F16 I/O kSinkhornHcPostPre lowers cleanly to llmp.hc.sinkhorn_post_pre_corridor.
+  {
+    constexpr std::uint64_t kW = 256;
+    constexpr std::uint64_t kHc = 4;
+    constexpr std::uint64_t kM = (2 + kHc) * kHc;
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
+    const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
+    const ir::WeightRef fn_ref{.component = 1, .role = 1};
+    const ir::WeightRef scale_ref{.component = 1, .role = 2};
+    const ir::WeightRef base_ref{.component = 1, .role = 3};
+    const ir::WeightRef norm_ref{.component = 1, .role = 4};
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), fn_ref);
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), scale_ref);
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), base_ref);
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), norm_ref);
+    const ir::TensorId post =
+        b.HcPost(y, residual, post_in, comb_in, {.streams = static_cast<std::uint32_t>(kHc)});
+    const ir::SinkhornPreParams params{.streams = static_cast<std::uint32_t>(kHc),
+                                       .eps = 1e-6F,
+                                       .hc_eps = 1e-6F,
+                                       .iterations = 20};
+    const auto outs =
+        ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                      std::array{post, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    b.Output(post);
+    b.Output(b.Convert(out_span[0], Encoding::kF16));
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = y, .kind = co::InputKind::kFeatures},
+                   {.tensor = residual, .kind = co::InputKind::kFeatures},
+                   {.tensor = post_in, .kind = co::InputKind::kFeatures},
+                   {.tensor = comb_in, .kind = co::InputKind::kFeatures}},
+        .weights =
+            {{.tensor = fn, .ref = fn_ref, .parts = {{"fn", llmp::format::PartRole::kData}}},
+             {.tensor = scale,
+              .ref = scale_ref,
+              .parts = {{"scale", llmp::format::PartRole::kData}}},
+             {.tensor = base, .ref = base_ref, .parts = {{"base", llmp::format::PartRole::kData}}},
+             {.tensor = norm, .ref = norm_ref, .parts = {{"norm", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{.phase = pl::Phase::kDecode,
+                              .segments = {{.rows = 4U, .outputs = 4U}}};
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{y, residual, post_in, comb_in},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; },
+    };
+    pl::Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kSinkhornPostPreCorridorName;
+    }));
+  }
+
+  // Quantized MatMul + [N, 1] broadcast bias at rows > 1 must NOT match ggml.mul_mat_add.mmq
+  // (which requires a same-shape residual) and must stay an unfused MatMul + Add.
+  for (const std::uint32_t q_rows : {4U, 12U}) {
+    ir::Builder b;
+    const ir::WeightRef w_ref{.component = 2, .role = 1};
+    const auto w = b.Weight({.encoding = Encoding::kQ8_0,
+                             .layout = llmp::format::Layout::kGgmlBlocks,
+                             .shape = ir::ShapeOf({256, 128})},
+                            w_ref);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, q_rows})));
+    const auto bias = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 1})));
+    b.Output(b.Add(b.MatMul(w, x), bias));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                   {.tensor = bias, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w, .ref = w_ref, .parts = {{"w", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = q_rows <= 4U ? pl::Phase::kDecode : pl::Phase::kPrefill,
+        .segments = {{.rows = q_rows, .outputs = q_rows}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x, bias},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; },
+    };
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& s) {
+      return registry.at(s.implementation).name == kg::kMulMatAddMmq;
+    }));
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    EXPECT_FALSE(std::ranges::any_of(
+        lowered->plan.steps, [](const auto& s) { return s.implementation == kg::kMulMatAddMmq; }));
+  }
 }
 
 }  // namespace

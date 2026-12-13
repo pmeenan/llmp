@@ -4182,6 +4182,31 @@ std::optional<Match> ProductAddMatch(const MatchContext& c, NodeId anchor) {
   return m;
 }
 
+// product_bias: a product and the sole broadcast [n, 1] bias add reading it
+// at rows > 1, as w * x + bias when an implementation takes kMatMulAdd.
+std::optional<Match> ProductBiasMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p)) return std::nullopt;
+  const auto next = Next(c, p.out[0]);
+  if (!next) return std::nullopt;
+  const ir::Node& a = c.node(*next);
+  if (a.key != Prim(Op::kAdd) || a.nsrc != 2 || a.src[0] != p.out[0] ||
+      c.OnlyReader(p.out[0]) != next)
+    return std::nullopt;
+  const ir::TensorDesc& pd = c.tensor(p.out[0]);
+  const ir::TensorDesc& bd = c.tensor(a.src[1]);
+  const ir::TensorDesc& ad = c.tensor(a.out[0]);
+  if (pd.ne(1) <= 1 || pd.ne(2) != 1 || pd.ne(3) != 1 || bd.ne(0) != pd.ne(0) || bd.ne(1) != 1 ||
+      bd.ne(2) != 1 || bd.ne(3) != 1 || !SameShape(ad, pd))
+    return std::nullopt;
+  const std::array nodes{anchor, *next};
+  const std::array sources{p.src[0], p.src[1], a.src[1]};
+  auto m = Fusion(c, nodes, sources, ir::ProductParams{});
+  if (!m || !Implemented(c, ir::Fused(FusedKind::kMatMulAdd), m->sources, a.outputs(), m->params))
+    return std::nullopt;
+  return m;
+}
+
 // A rotation [D, H, T] read only as its rows [D · H, T] (a reshape and a
 // view of the whole, in either order or alone), which one cache store
 // stores.
@@ -5838,6 +5863,11 @@ constexpr std::array kPatterns = {
             .result = ir::Fused(FusedKind::kMatMulAdd),
             .anchors = kProductAnchors,
             .match = &ProductAddMatch,
+            .rewrite = &Fused<FusedKind::kMatMulAdd>},
+    Pattern{.name = "product_bias",
+            .result = ir::Fused(FusedKind::kMatMulAdd),
+            .anchors = kProductAnchors,
+            .match = &ProductBiasMatch,
             .rewrite = &Fused<FusedKind::kMatMulAdd>},
     // Round 1: prepared MXFP8 products produced by round 0's mxfp8_inputs
     // fused with their trailing same-shape residual add into CUTLASS's

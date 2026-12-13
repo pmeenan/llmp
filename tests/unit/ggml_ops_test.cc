@@ -1428,7 +1428,7 @@ TEST_F(GgmlOpsTest, TheRegistryDeclaresBindsAndRunsEveryNewImplementation) {
   const std::vector<llmp::execution::Implementation> declared =
       llmp::kernels::ggml::Implementations();
   const auto registry = llmp::execution::Registry::Create(declared).value();
-  const std::array<std::pair<const char*, llmp::ir::OpKey>, 9> expected = {{
+  const std::array<std::pair<const char*, llmp::ir::OpKey>, 10> expected = {{
       {"ggml.get_rows", llmp::ir::Primitive(llmp::ir::Op::kGetRows)},
       {"ggml.set_rows", llmp::ir::Primitive(llmp::ir::Op::kCacheStore)},
       {"ggml.rope.neox", llmp::ir::Primitive(llmp::ir::Op::kRope)},
@@ -1437,6 +1437,7 @@ TEST_F(GgmlOpsTest, TheRegistryDeclaresBindsAndRunsEveryNewImplementation) {
       {"ggml.cont", llmp::ir::Primitive(llmp::ir::Op::kCont)},
       {"ggml.swiglu", llmp::ir::Primitive(llmp::ir::Op::kGlu)},
       {"ggml.mul_mat_add.mmvf_fused", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd)},
+      {"llmp.mul_mat_add.bf16_vec", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd)},
       {"ggml.mul_mat_glu.mmvf_fused", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu)},
   }};
   for (const auto& [name, operation] : expected) {
@@ -3026,6 +3027,116 @@ TEST_F(GgmlOpsTest, MulMatTransposedWMatchesReference) {
       }
     }
     ExpectClose(got, want, tc.tol, tc.name);
+  }
+}
+
+TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
+  auto launch = Launcher();
+
+  const auto run_case = [&](ggml_type w_type, std::int64_t k, std::int64_t n, bool broadcast_bias) {
+    auto arena = TensorArena::Create(32).value();
+    auto* ctx = arena.context();
+    const std::size_t w_elems = static_cast<std::size_t>(k * n);
+    const std::vector<float> wf = Values(910 + static_cast<std::uint64_t>(k + n), w_elems, 0.1f);
+    std::vector<double> w_ref(w_elems);
+    ggml_tensor* tw = ggml_new_tensor_2d(ctx, w_type, k, n);
+    if (w_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> wh(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        wh[i] = ggml_fp32_to_fp16(wf[i]);
+        w_ref[i] = static_cast<double>(ggml_fp16_to_fp32(wh[i]));
+      }
+      Place(Memory::kCudaMalloc, tw, wh);
+    } else if (w_type == GGML_TYPE_BF16) {
+      std::vector<ggml_bf16_t> wb(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        wb[i] = ggml_fp32_to_bf16(wf[i]);
+        w_ref[i] = static_cast<double>(ggml_bf16_to_fp32(wb[i]));
+      }
+      Place(Memory::kCudaMalloc, tw, wb);
+    } else {
+      for (std::size_t i = 0; i < w_elems; ++i) w_ref[i] = static_cast<double>(wf[i]);
+      Place(Memory::kCudaMalloc, tw, wf);
+    }
+
+    const std::vector<float> x_all =
+        Values(920 + static_cast<std::uint64_t>(k + n), static_cast<std::size_t>(k * 12), 0.25f);
+    const std::vector<float> b_all =
+        Values(930 + static_cast<std::uint64_t>(k + n), static_cast<std::size_t>(n * 12), 0.3f);
+
+    std::vector<float> c1_out;
+    for (const std::int64_t rows : {1, 2, 4, 8, 12}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (k * rows));
+      const std::int64_t b_rows = broadcast_bias ? 1 : rows;
+      std::vector<float> br(b_all.begin(), b_all.begin() + (n * b_rows));
+      ggml_tensor* tx =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows), xr);
+      ggml_tensor* tb =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, b_rows), br);
+      ggml_tensor* mm = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx));
+      ggml_tensor* add = Place(Memory::kCudaMalloc, ggml_add(ctx, mm, tb));
+      ASSERT_TRUE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mm, add).has_value());
+      Launched(llmp::kernels::ggml::MulMatAddBf16Vec(*launch, mm, add), "mul_mat_add_bf16_vec");
+      Finish();
+
+      const std::vector<float> got = Download(add);
+      std::vector<double> want(static_cast<std::size_t>(n * rows), 0.0);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        const std::int64_t br_row = broadcast_bias ? 0 : r;
+        for (std::int64_t o = 0; o < n; ++o) {
+          double acc = 0.0;
+          for (std::int64_t j = 0; j < k; ++j) {
+            acc += w_ref[static_cast<std::size_t>(o * k + j)] *
+                   static_cast<double>(xr[static_cast<std::size_t>(r * k + j)]);
+          }
+          want[static_cast<std::size_t>(r * n + o)] =
+              acc + static_cast<double>(br[static_cast<std::size_t>(br_row * n + o)]);
+        }
+      }
+      const double tol = (w_type == GGML_TYPE_F32) ? 5e-4 : 2e-3;
+      ExpectClose(got, want, tol, "mul_mat_add_bf16_vec");
+      if (rows == 1) {
+        c1_out = got;
+      } else {
+        EXPECT_EQ(
+            std::memcmp(got.data(), c1_out.data(), static_cast<std::size_t>(n) * sizeof(float)), 0)
+            << "D-092 C1..C12 bit-exact mismatch k=" << k << " n=" << n << " rows=" << rows
+            << " broadcast=" << broadcast_bias;
+      }
+    }
+  };
+
+  for (const ggml_type w_type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+    for (const bool broadcast_bias : {true, false}) {
+      run_case(w_type, 128, 64, broadcast_bias);
+      run_case(w_type, 2048, 256, broadcast_bias);
+      if (w_type != GGML_TYPE_F32) run_case(w_type, 4096, 512, broadcast_bias);
+    }
+  }
+
+  // Fallback / unaligned path check (`k % 16 != 0` falls back to 64-bit / non-128 path or refuses):
+  // Test valid K=80 (16B aligned, non-32-aligned) and invalid rejection cases.
+  run_case(GGML_TYPE_F16, 80, 64, true);
+
+  {
+    auto neg_arena = TensorArena::Create(16).value();
+    auto* ctx = neg_arena.context();
+    auto* tw = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 64));
+    auto* tx = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 4));
+    auto* mm = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx));
+    auto* bad_bias = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 2));
+    auto* bad_add = Place(Memory::kCudaMalloc, ggml_add(ctx, mm, bad_bias));
+    EXPECT_FALSE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mm, bad_add).has_value());
+
+    // Swapped / mismatched op and over-max rows rejected.
+    auto* bad_op = Place(Memory::kCudaMalloc, ggml_scale(ctx, mm, 1.0f));
+    EXPECT_FALSE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mm, bad_op).has_value());
+
+    auto* tx_too_many = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 33));
+    auto* mm_too_many = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx_too_many));
+    auto* b1 = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1));
+    auto* add_too_many = Place(Memory::kCudaMalloc, ggml_add(ctx, mm_too_many, b1));
+    EXPECT_FALSE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mm_too_many, add_too_many).has_value());
   }
 }
 

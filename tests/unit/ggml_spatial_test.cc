@@ -604,9 +604,14 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
         ++sibling_steps;
         products += static_cast<std::size_t>(kg::LlmpOpInt(step.nodes.front(), 0));
       }
+      if (step.implementation == kg::kMulMatTransposedWName) {
+        ASSERT_EQ(step.nodes.size(), 2U);
+        if (!measuring) EXPECT_TRUE(kg::CheckMulMatTransposedW(step.nodes[0], step.nodes[1]));
+      }
       products += step.implementation == "ggml.mul_mat.cublas" ||
                   step.implementation == kg::kMulMatVecFRows ||
-                  step.implementation == kg::kMulMatBf16Vec;
+                  step.implementation == kg::kMulMatBf16Vec ||
+                  step.implementation == kg::kMulMatTransposedWName;
       softmax += step.implementation == "ggml.soft_max";
     }
     EXPECT_EQ(norms, 2U);
@@ -1021,9 +1026,14 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
         ++sibling_steps;
         products += static_cast<std::size_t>(kg::LlmpOpInt(step.nodes.front(), 0));
       }
+      if (step.implementation == kg::kMulMatTransposedWName) {
+        ASSERT_EQ(step.nodes.size(), 2U);
+        if (!measuring) EXPECT_TRUE(kg::CheckMulMatTransposedW(step.nodes[0], step.nodes[1]));
+      }
       products += step.implementation == "ggml.mul_mat.cublas" ||
                   step.implementation == kg::kMulMatVecFRows ||
-                  step.implementation == kg::kMulMatBf16Vec;
+                  step.implementation == kg::kMulMatBf16Vec ||
+                  step.implementation == kg::kMulMatTransposedWName;
       softmax += step.implementation == "ggml.soft_max";
     }
     EXPECT_EQ(norms, 65U);

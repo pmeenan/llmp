@@ -9527,13 +9527,14 @@ ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_te
       fn->ne[0] != x->ne[0] * kSinkhornCorridorStreams || fn->ne[1] != kSinkhornCorridorMixes ||
       scale->ne[0] != 3 || base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != x->ne[0] ||
       params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
-      !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
-      params.hc_eps < 0.0F || !SinkhornCorridorWeightType(fn->type)) {
+      params.f16_normed > 1U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
+      !std::isfinite(params.hc_eps) || params.hc_eps < 0.0F ||
+      !SinkhornCorridorWeightType(fn->type)) {
     return nullptr;
   }
-  const auto layout =
-      SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
-                            static_cast<std::uint64_t>(x->ne[2]), /*has_post=*/false);
+  const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
+                                            static_cast<std::uint64_t>(x->ne[2]),
+                                            /*has_post=*/false, params.f16_normed != 0U);
   if (!layout) return nullptr;
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
   static_assert(sizeof(LlmpCustomParams) <= offset);
@@ -9553,6 +9554,7 @@ ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_te
   if (!context || !y || !residual || !post_in || !comb_in || !fn || !scale || !base || !norm ||
       residual->ne[0] <= 0 || residual->ne[1] != kSinkhornCorridorStreams || residual->ne[2] <= 0 ||
       residual->ne[3] != 1 || y->ne[0] != residual->ne[0] || y->ne[1] != residual->ne[2] ||
+      (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_F16) ||
       post_in->ne[0] != kSinkhornCorridorStreams || post_in->ne[1] != residual->ne[2] ||
       comb_in->ne[0] != kSinkhornCorridorStreams || comb_in->ne[1] != kSinkhornCorridorStreams ||
       comb_in->ne[2] != residual->ne[2] ||
@@ -9560,13 +9562,14 @@ ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_te
       fn->ne[1] != kSinkhornCorridorMixes || scale->ne[0] != 3 ||
       base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != residual->ne[0] ||
       params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
-      !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
-      params.hc_eps < 0.0F || !SinkhornCorridorWeightType(fn->type)) {
+      params.f16_normed > 1U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
+      !std::isfinite(params.hc_eps) || params.hc_eps < 0.0F ||
+      !SinkhornCorridorWeightType(fn->type)) {
     return nullptr;
   }
-  const auto layout =
-      SinkhornCorridorShape(static_cast<std::uint64_t>(residual->ne[0]), params.streams,
-                            static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true);
+  const auto layout = SinkhornCorridorShape(
+      static_cast<std::uint64_t>(residual->ne[0]), params.streams,
+      static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true, params.f16_normed != 0U);
   if (!layout) return nullptr;
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
   static_assert(sizeof(LlmpCustomParams) <= offset);

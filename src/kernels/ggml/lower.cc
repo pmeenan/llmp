@@ -7672,6 +7672,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             !CheckMulMatBf16Vec(node))
           return Refused("a selected BF16 128-bit vector product left its physical domain");
       }
+      if (impl.name == kMulMatAddBf16Vec) {
+        if (s.nodes.size() != 1 || want.size() != 2)
+          return Refused("a selected BF16 vector product-add has unexpected node count");
+        const auto& n = p_.node(s.nodes.front());
+        const auto params = n.Params<ir::ProductParams>();
+        if (n.key != ir::Fused(FusedKind::kMatMulAdd) ||
+            (params.accumulate != ir::Accumulate::kDefault &&
+             params.accumulate != ir::Accumulate::kF32) ||
+            params.hint != ir::ProductHint::kNone || params.reserved[0] || params.reserved[1] ||
+            !CheckMulMatAddBf16Vec(want[0], want[1]))
+          return Refused("a selected BF16 128-bit vector product-add left its physical domain");
+      }
       if (impl.name == kMulMatVecFRows) {
         if (s.nodes.size() != 1 || want.size() != 1)
           return Refused("a selected vector product has several nodes");
@@ -9873,14 +9885,19 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto width = x_t->ne[0];
       const auto hc = static_cast<std::int64_t>(p.streams);
       const auto tokens = x_t->ne[2];
-      const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
-                                                static_cast<std::uint64_t>(tokens), has_post);
+      const std::size_t normed_ir_idx = has_post ? 1 : 0;
+      const bool f16_normed = n.nout > normed_ir_idx &&
+                              p_.tensor(n.out[normed_ir_idx]).format.encoding == Encoding::kF16;
+      const auto layout =
+          SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
+                                static_cast<std::uint64_t>(tokens), has_post, f16_normed);
       if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
       const SinkhornCorridorParams cp{.rms_eps = p.eps,
                                       .hc_eps = p.hc_eps,
                                       .streams = p.streams,
                                       .iterations = p.iterations,
-                                      .has_post = has_post ? 1U : 0U};
+                                      .has_post = has_post ? 1U : 0U,
+                                      .f16_normed = f16_normed ? 1U : 0U};
       ggml_tensor* blob =
           has_post ? SinkhornCorridorPost(c_, src(0), src(1), src(2), src(3), src(4), src(5),
                                           src(6), src(7), cp)
@@ -9895,8 +9912,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(h_out, id);
         set(out_idx++, h_out);
       }
-      ggml_tensor* normed = TypedView(c_, blob, GGML_TYPE_F32, width, tokens,
-                                      static_cast<std::size_t>(layout->normed_off));
+      ggml_tensor* normed = TypedView(c_, blob, f16_normed ? GGML_TYPE_F16 : GGML_TYPE_F32, width,
+                                      tokens, static_cast<std::size_t>(layout->normed_off));
       ggml_tensor* post = TypedView(c_, blob, GGML_TYPE_F32, hc, tokens,
                                     static_cast<std::size_t>(layout->post_off));
       ggml_tensor* comb = TypedView3D(c_, blob, GGML_TYPE_F32, hc, hc, tokens,
@@ -12461,8 +12478,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kMatMulAdd) || n.key == ir::Fused(FusedKind::kGluMatMul)) {
         const auto selected = planned_implementation(graph, n);
         if (n.key == ir::Fused(FusedKind::kMatMulAdd) &&
-            (selected == kMulMatAddFused || selected == kMulMatAddMmq ||
-             selected == kMxfp8GemmAddName))
+            (selected == kMulMatAddFused || selected == kMulMatAddBf16Vec ||
+             selected == kMulMatAddMmq || selected == kMxfp8GemmAddName))
           return true;
         if (n.key == ir::Fused(FusedKind::kGluMatMul) &&
             (selected == kGluMulMatMmq || selected == kGluMulMatAddMmq))
@@ -13450,7 +13467,10 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
       const bool has_post = made.key.fused == FusedKind::kSinkhornHcPostPre;
       const auto x = rows(has_post ? 1 : 0);
-      const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post);
+      const std::size_t normed_idx = has_post ? 1 : 0;
+      const bool f16_normed = made.nout > normed_idx &&
+                              graph.tensor(made.out[normed_idx]).format.encoding == Encoding::kF16;
+      const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed);
       return layout ? layout->output_bytes : UINT64_MAX;
     }
     if (made.key == ir::Fused(FusedKind::kHcPrep)) {

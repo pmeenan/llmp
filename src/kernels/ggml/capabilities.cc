@@ -828,8 +828,17 @@ constexpr std::array<Rule, 8> kDsv4HcPreRules = {
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 2, .encodings = kF32, .layouts = kDense}}};
-constexpr std::array<Rule, 12> kSinkhornPostPreCorridorRules = {
+constexpr std::array<Rule, 8> kSinkhornInitCorridorRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kFloats, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32F16, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 12> kSinkhornPostPreCorridorRules = {
+    {{.operand = 0, .encodings = kF32F16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
@@ -838,7 +847,7 @@ constexpr std::array<Rule, 12> kSinkhornPostPreCorridorRules = {
      {.operand = 6, .encodings = kF32, .layouts = kDense},
      {.operand = 7, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut + 2, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 3, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 5> kHcPostRules = {
@@ -1260,6 +1269,63 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
          packed_out(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, batches, 4, 4);
 }
 
+bool AcceptsBf16VecAdd(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  const std::uint64_t max_rows =
+      q.row_invariant ? static_cast<std::uint64_t>(kRowInvariantColumns) : 8ULL;
+  if (!Built(q) || !p || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 || q.rows > max_rows ||
+      q.k < 128 || (q.k < 256 && (q.k % 16) != 0) || (q.k % 8) != 0 || q.n == 0 ||
+      q.params.size() > ir::kMaxParamBytes ||
+      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                           [](std::byte value) { return value == std::byte{0}; }) ||
+      (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
+      p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
+      p->reserved[0] || p->reserved[1])
+    return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* bias = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
+             w->encoding != Encoding::kF32))
+    return false;
+  if (w->ne[2] != 1 || w->ne[3] != 1) return false;
+  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 8) return false;
+  const auto strided2d = [&](const ex::OperandFormat* op, Encoding encoding, std::uint64_t columns,
+                             std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1})
+      return false;
+    std::uint64_t pitch = 0;
+    if (__builtin_mul_overflow(columns, element, &pitch)) return false;
+    const auto& m = *op->memory;
+    return m.nb[0] == element && (rows == 1 || (m.nb[1] >= pitch && (m.nb[1] % align) == 0)) &&
+           (m.root_alignment == 0 ||
+            (m.root_alignment >= align && (m.root_alignment % align) == 0)) &&
+           (m.view_offset % align) == 0;
+  };
+  if (!out || out->encoding != Encoding::kF32 || out->layout != Layout::kDense || !out->memory ||
+      out->ne != std::array<std::uint64_t, 4>{q.n, q.rows, 1, 1})
+    return false;
+  {
+    std::uint64_t pitch = 0;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(q.n, 4ULL, &pitch) || __builtin_mul_overflow(pitch, q.rows, &bytes))
+      return false;
+    const auto& om = *out->memory;
+    if (om.nb != std::array<std::uint64_t, 4>{4, pitch, bytes, bytes} ||
+        (om.root_alignment != 0 && (om.root_alignment < 4 || (om.root_alignment % 4) != 0)) ||
+        (om.view_offset % 4) != 0)
+      return false;
+  }
+  const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
+  if (!strided2d(w, w->encoding, q.k, q.n, w_elem, 16) ||
+      !strided2d(x, Encoding::kF32, q.k, q.rows, 4, 16))
+    return false;
+  if (!bias || (bias->ne[1] != 1 && bias->ne[1] != q.rows)) return false;
+  return strided2d(bias, Encoding::kF32, q.n, bias->ne[1], 4, 4);
+}
+
 bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   if (!Built(q) || !p || q.row_invariant || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 ||
@@ -1480,7 +1546,14 @@ bool AcceptsQuantMmqSwiGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kSwiGlu);
 }
 bool AcceptsMmqAdd(const ex::CapabilityQuery& q) {
-  return Built(q) && !q.row_invariant && q.rows > 1 && !Routed(q);
+  const auto* residual = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  return Built(q) && !q.row_invariant && q.rows > 1 && q.n > 0 && !Routed(q) &&
+         residual != nullptr && residual->encoding == Encoding::kF32 &&
+         residual->layout == Layout::kDense &&
+         residual->ne == std::array<std::uint64_t, 4>{q.n, q.rows, 1, 1} && out != nullptr &&
+         out->encoding == Encoding::kF32 && out->layout == Layout::kDense &&
+         out->ne == std::array<std::uint64_t, 4>{q.n, q.rows, 1, 1};
 }
 bool MmqGluProduct(const ex::CapabilityQuery& q, bool with_add) {
   const auto g = ParamsOf<ir::GluParams>(q);
@@ -4039,7 +4112,10 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
       tokens > static_cast<std::uint64_t>(INT32_MAX) || (q.row_invariant && tokens > 16)) {
     return false;
   }
-  const auto layout = SinkhornCorridorShape(width, p->streams, tokens, kHasPost);
+  const std::uint64_t normed_op = kHasPost ? (kOut + 1ULL) : kOut;
+  const auto* normed_desc = Operand(q, normed_op);
+  const bool f16_normed = normed_desc != nullptr && normed_desc->encoding == Encoding::kF16;
+  const auto layout = SinkhornCorridorShape(width, p->streams, tokens, kHasPost, f16_normed);
   const auto* weights = Operand(q, fn_op);
   if (!layout || !weights) return false;
   const std::uint64_t fn_bytes = weights->encoding == Encoding::kF32 ? 4ULL : 2ULL;
@@ -4081,8 +4157,17 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
       if (operand.encoding != Encoding::kF32 || !StridedF32ExtentFits(operand)) return false;
       continue;
     }
-    const std::uint64_t elem_bytes = operand.operand == fn_op ? fn_bytes : sizeof(float);
-    if (operand.operand != fn_op && operand.encoding != Encoding::kF32) return false;
+    const bool allow_f16_io = (kHasPost && operand.operand == 0) || operand.operand == normed_op;
+    if (allow_f16_io && operand.encoding != Encoding::kF32 && operand.encoding != Encoding::kF16) {
+      return false;
+    }
+    if (!allow_f16_io && operand.operand != fn_op && operand.encoding != Encoding::kF32) {
+      return false;
+    }
+    const std::uint64_t elem_bytes =
+        operand.operand == fn_op
+            ? fn_bytes
+            : (operand.encoding == Encoding::kF16 ? sizeof(std::uint16_t) : sizeof(float));
     if (!KnownAligned(operand, elem_bytes) || !NativePacked(operand, elem_bytes)) return false;
   }
   return true;
@@ -8107,6 +8192,23 @@ constexpr ex::Capability Bf16VectorProduct() {
   return cap;
 }
 
+constexpr std::array<Rule, 4> kBf16VecAddRules = {
+    {{.operand = 0, .encodings = kBf16OrF16OrF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+
+constexpr ex::Capability Bf16Vec128Add() {
+  auto cap =
+      Cap(ir::Fused(FusedKind::kMatMulAdd), kBf16VecAddRules, &AcceptsBf16VecAdd, true, {}, 12,
+          {.min_rows = 1,
+           .max_rows = static_cast<std::uint32_t>(kRowInvariantColumns),
+           .k_multiple = 8,
+           .n_multiple = 1});
+  cap.needs_tuning = false;
+  return cap;
+}
+
 constexpr ex::Capability Bf16Vec128Product() {
   auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, true, {}, 4,
                  {.min_rows = 1,
@@ -8369,6 +8471,8 @@ const std::array kEntries = {
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
           "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..8 rows"},
+    Entry{kMulMatAddBf16Vec, Bf16Vec128Add(),
+          "; 256-bit PDL BF16/F16/F32 vector product + fused F32 [N, 1] or [N, rows] add"},
     Entry{kMulMatBf16Siblings, Bf16SiblingsProduct(),
           "; horizontal sibling BF16/F16 256-bit streaming multi-projection GEMV with PDL, 2..8 "
           "siblings, 1..8 rows"},
@@ -8672,10 +8776,10 @@ const std::array kEntries = {
     Entry{kDsv4HcPostNormF16Name,
           Cap(F(FusedKind::kHcNormPost), kDsv4HcPostRules, &AcceptsDsv4HcPost, true),
           "; checked F32 streams, post and flat norm"},
-    Entry{
-        kSinkhornPreCorridorName,
-        Cap(F(FusedKind::kSinkhornHcInit), kDsv4HcPreRules, &AcceptsSinkhornCorridor<false>, true),
-        "; fused 4-stream Sinkhorn Init corridor: packed normed, post, and comb"},
+    Entry{kSinkhornPreCorridorName,
+          Cap(F(FusedKind::kSinkhornHcInit), kSinkhornInitCorridorRules,
+              &AcceptsSinkhornCorridor<false>, true),
+          "; fused 4-stream Sinkhorn Init corridor: packed normed, post, and comb"},
     Entry{kSinkhornPostPreCorridorName,
           Cap(F(FusedKind::kSinkhornHcPostPre), kSinkhornPostPreCorridorRules,
               &AcceptsSinkhornCorridor<true>, true),
