@@ -1,0 +1,1673 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <string>
+
+#include "base/bytes.h"
+#include "common.cuh"
+#include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
+
+namespace llmp::kernels::ggml {
+namespace {
+
+constexpr int kCorridorMixes = static_cast<int>(kSinkhornCorridorMixes);
+constexpr int kPartialsStride = kCorridorMixes + 1;  // [0..23]=mixes, [24]=ss_h
+constexpr int kPrefillThreads = 256;
+constexpr int kDecodeMixThreads = 256;
+constexpr int kDecodePreThreads = 256;
+constexpr int kDecodeMaxBatch = 8;
+constexpr int kDecodeTileW = 128;
+
+const ggml_cuda_device_info::cuda_device_info& Device(const LaunchContext& launch) {
+  return ggml_cuda_info().devices[launch.device()];
+}
+
+int QueryL2CacheBytes(int device) {
+  static std::atomic<int> cache[64]{};
+  if (device >= 0 && device < 64) {
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
+  }
+  int l2_bytes = 0;
+  if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device) != cudaSuccess ||
+      l2_bytes <= 0) {
+    l2_bytes = 0;
+  }
+  if (device >= 0 && device < 64 && l2_bytes > 0) {
+    cache[device].store(l2_bytes, std::memory_order_relaxed);
+  }
+  return l2_bytes;
+}
+
+bool AlignedPtr(const void* ptr, std::uintptr_t alignment) {
+  return (reinterpret_cast<std::uintptr_t>(ptr) % alignment) == 0;
+}
+
+__device__ __forceinline__ float ToFloat(float v) { return v; }
+__device__ __forceinline__ float ToFloat(__half v) { return __half2float(v); }
+__device__ __forceinline__ float ToFloat(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template <typename WeightT>
+__device__ __forceinline__ float4 LoadWeight4(const WeightT* ptr);
+
+template <>
+__device__ __forceinline__ float4 LoadWeight4<float>(const float* ptr) {
+  return *reinterpret_cast<const float4*>(ptr);
+}
+
+template <>
+__device__ __forceinline__ float4 LoadWeight4<__half>(const __half* ptr) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+  const __half2 h0 = *reinterpret_cast<const __half2*>(&raw.x);
+  const __half2 h1 = *reinterpret_cast<const __half2*>(&raw.y);
+  const float2 f0 = __half22float2(h0);
+  const float2 f1 = __half22float2(h1);
+  return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+template <>
+__device__ __forceinline__ float4 LoadWeight4<__nv_bfloat16>(const __nv_bfloat16* ptr) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+  const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+  const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+  const float2 f0 = __bfloat1622float2(b0);
+  const float2 f1 = __bfloat1622float2(b1);
+  return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+__device__ __forceinline__ float Dot4(float4 a, float x0, float x1, float x2, float x3) {
+  return fmaf(a.x, x0, fmaf(a.y, x1, fmaf(a.z, x2, a.w * x3)));
+}
+
+__device__ __forceinline__ float SumSq4(float4 v) {
+  return fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+}
+
+__device__ __forceinline__ float WarpReduceSum(float val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xFFFFFFFFU, val, offset);
+  }
+  return val;
+}
+
+template <int kThreads>
+__device__ __forceinline__ float BlockReduceSum(float val, float* warp_smem) {
+  constexpr int kWarps = kThreads / 32;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  val = WarpReduceSum(val);
+  if (lane == 0) {
+    warp_smem[warp_id] = val;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    float s = (lane < kWarps) ? warp_smem[lane] : 0.0F;
+    s = WarpReduceSum(s);
+    if (lane == 0) {
+      warp_smem[0] = s;
+    }
+  }
+  __syncthreads();
+  return warp_smem[0];
+}
+
+__device__ __forceinline__ void SinkhornWarp(const float* mixes, float inv_rms, const float* scale,
+                                             const float* base, float hc_eps, int iterations,
+                                             float* pre_out, float* post_out, float* comb_out) {
+  const int lane = threadIdx.x & 31;
+  const float scale_pre = scale[0];
+  const float scale_post = scale[1];
+  const float scale_comb = scale[2];
+
+  if (lane < 4) {
+    const float z = mixes[lane] * inv_rms * scale_pre + base[lane];
+    pre_out[lane] = (1.0F / (1.0F + expf(-z))) + hc_eps;
+  } else if (lane < 8) {
+    const int s = lane - 4;
+    const float z = mixes[4 + s] * inv_rms * scale_post + base[4 + s];
+    post_out[s] = 2.0F / (1.0F + expf(-z));
+  }
+
+  const float v = (lane < 16) ? (mixes[8 + lane] * inv_rms * scale_comb + base[8 + lane]) : 0.0F;
+  float mx = v;
+  mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFU, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFU, mx, 2));
+  const float e = (lane < 16) ? expf(v - mx) : 0.0F;
+  float sum = e;
+  sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 1);
+  sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 2);
+  float c = (lane < 16) ? ((isfinite(mx) && sum > 0.0F ? (e / sum) : 0.0F) + hc_eps) : 0.0F;
+
+  auto norm_cols = [&]() {
+    float cs = c;
+    cs += __shfl_xor_sync(0xFFFFFFFFU, cs, 4);
+    cs += __shfl_xor_sync(0xFFFFFFFFU, cs, 8);
+    c = (lane < 16) ? (c / (cs + hc_eps)) : 0.0F;
+  };
+  auto norm_rows = [&]() {
+    float rs = c;
+    rs += __shfl_xor_sync(0xFFFFFFFFU, rs, 1);
+    rs += __shfl_xor_sync(0xFFFFFFFFU, rs, 2);
+    c = (lane < 16) ? (c / (rs + hc_eps)) : 0.0F;
+  };
+
+  norm_cols();
+  for (int iter = 1; iter < iterations; ++iter) {
+    norm_rows();
+    norm_cols();
+  }
+  if (lane < 16) {
+    comb_out[lane] = c;
+  }
+}
+
+__device__ __forceinline__ void LoadScaleAndBase(const float* scale, const float* base,
+                                                 float* scale_smem, float* base_smem) {
+  if (threadIdx.x < 3) scale_smem[threadIdx.x] = scale[threadIdx.x];
+  if (threadIdx.x < kCorridorMixes) base_smem[threadIdx.x] = base[threadIdx.x];
+}
+
+// ---------------------------------------------------------------- Vectorized float4 Prefill Kernel
+
+// One CTA processes a strip of kStrip tokens across tiles of 128 or 256 features.
+// Shared staging ho[4][kStrip][4][kTileW4] keeps SMEM banks conflict-free.
+template <typename WeightT, bool kHasPost, int kStrip>
+__global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
+    const float* y_ptr, const float* residual_ptr, const float* post_in_ptr,
+    const float* comb_in_ptr, const WeightT* fn_ptr, const float* scale_ptr, const float* base_ptr,
+    const float* norm_ptr, float* h_out_ptr, float* stream_normed_ptr, float* post_out_ptr,
+    float* comb_out_ptr, int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2, float rms_eps, float hc_eps, int iterations, bool stream_norm_st) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT y = y_ptr;
+  const float* GGML_CUDA_RESTRICT residual = residual_ptr;
+  const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
+  const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
+  const WeightT* GGML_CUDA_RESTRICT fn = fn_ptr;
+  const float* GGML_CUDA_RESTRICT scale = scale_ptr;
+  const float* GGML_CUDA_RESTRICT base = base_ptr;
+  const float* GGML_CUDA_RESTRICT norm = norm_ptr;
+  float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
+  float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
+  constexpr int kTileW4 = (kStrip == 4) ? 64 : 32;  // 16 KiB (kStrip=4,8) or 32 KiB (kStrip=16)
+  constexpr int kSubTiles = kTileW4 / 32;
+  static_assert(kStrip == 4 || kStrip == 8 || kStrip == 16);
+  static_assert(kPrefillThreads == 256);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int width4 = width >> 2;
+  const std::int64_t w64 = width;
+  const std::int64_t w4_64 = width4;
+
+  __shared__ float ho[4][kStrip][4][kTileW4];
+  __shared__ float mixes[kStrip][kCorridorMixes];
+  __shared__ float ss_h[kStrip];
+  __shared__ float tok_ss_half[kStrip][2];
+  __shared__ float pre_s[kStrip][4];
+  __shared__ float post_in_s[kStrip][4];
+  __shared__ float comb_in_s[kStrip][16];
+  __shared__ float scale_s[3];
+  __shared__ float base_s[kCorridorMixes];
+  __shared__ float warp_ss_multi[kStrip][8];
+  __shared__ float inv_rms_s[kStrip];
+
+  LoadScaleAndBase(scale, base, scale_s, base_s);
+  const float4* h_src4 = reinterpret_cast<const float4*>(kHasPost ? h_out : residual);
+  const auto* norm4 = reinterpret_cast<const float4*>(norm);
+  auto* out4 = reinterpret_cast<float4*>(stream_normed);
+  float4 n_reg[4];
+  if (width4 <= kPrefillThreads * 4) {
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int d4 = tid + it * kPrefillThreads;
+      n_reg[it] = (d4 < width4) ? norm4[d4] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    }
+  }
+  __syncthreads();
+
+  const int t_stride = static_cast<int>(gridDim.x) * kStrip;
+  for (int t_base = static_cast<int>(blockIdx.x) * kStrip; t_base < tokens; t_base += t_stride) {
+    const int m = min(kStrip, tokens - t_base);
+    if constexpr (kHasPost) {
+      if (tid < m * 4) {
+        const int b = tid >> 2;
+        const int s = tid & 3;
+        post_in_s[b][s] = post_in[static_cast<std::int64_t>(t_base + b) * post_nb1 + s];
+      }
+      if (tid < m * 16) {
+        const int b = tid >> 4;
+        const int idx = tid & 15;
+        comb_in_s[b][idx] = comb_in[static_cast<std::int64_t>(t_base + b) * comb_nb2 +
+                                    (idx >> 2) * comb_nb1 + (idx & 3)];
+      }
+    }
+    if (tid < kStrip) {
+      ss_h[tid] = 0.0F;
+      tok_ss_half[tid][0] = 0.0F;
+      tok_ss_half[tid][1] = 0.0F;
+    }
+    __syncthreads();
+
+    float acc[3][kStrip];
+#pragma unroll
+    for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+      for (int b = 0; b < kStrip; ++b) acc[fi][b] = 0.0F;
+    }
+    float tok_ss0 = 0.0F;
+    float tok_ss1 = 0.0F;
+
+    const auto* y4 = reinterpret_cast<const float4*>(y);
+    const auto* res4 = reinterpret_cast<const float4*>(residual);
+    auto* hout4 = reinterpret_cast<float4*>(h_out);
+    const int j0 = warp_id * 3;
+
+    for (int d4_base = 0; d4_base < width4; d4_base += kTileW4) {
+      // Step A: warps load/compute H_out (for kStrip==4, 2 warps per token across 64 float4s).
+      const auto load_stage = [&](int b, int col4, int d4, float& ss_acc) {
+        if (d4 >= width4) return;
+        const float4* r_tok = res4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64) + d4;
+        if constexpr (kHasPost) {
+          const float4 yv = __ldcs(&y4[static_cast<std::int64_t>(t_base + b) * w4_64 + d4]);
+          const float4 h0 = __ldcs(&r_tok[0]);
+          const float4 h1 = __ldcs(&r_tok[w4_64]);
+          const float4 h2 = __ldcs(&r_tok[2 * w4_64]);
+          const float4 h3 = __ldcs(&r_tok[3 * w4_64]);
+          float4* o_tok = hout4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64) + d4;
+          auto mix4 = [&](int dst) {
+            const float p = post_in_s[b][dst];
+            const float c0 = comb_in_s[b][dst];
+            const float c1 = comb_in_s[b][dst + 4];
+            const float c2 = comb_in_s[b][dst + 8];
+            const float c3 = comb_in_s[b][dst + 12];
+            return make_float4(
+                fmaf(yv.x, p, fmaf(h0.x, c0, fmaf(h1.x, c1, fmaf(h2.x, c2, h3.x * c3)))),
+                fmaf(yv.y, p, fmaf(h0.y, c0, fmaf(h1.y, c1, fmaf(h2.y, c2, h3.y * c3)))),
+                fmaf(yv.z, p, fmaf(h0.z, c0, fmaf(h1.z, c1, fmaf(h2.z, c2, h3.z * c3)))),
+                fmaf(yv.w, p, fmaf(h0.w, c0, fmaf(h1.w, c1, fmaf(h2.w, c2, h3.w * c3)))));
+          };
+          const float4 o0 = mix4(0);
+          const float4 o1 = mix4(1);
+          const float4 o2 = mix4(2);
+          const float4 o3 = mix4(3);
+          o_tok[0] = o0;
+          o_tok[w4_64] = o1;
+          o_tok[2 * w4_64] = o2;
+          o_tok[3 * w4_64] = o3;
+          ho[0][b][0][col4] = o0.x;
+          ho[0][b][1][col4] = o0.y;
+          ho[0][b][2][col4] = o0.z;
+          ho[0][b][3][col4] = o0.w;
+          ho[1][b][0][col4] = o1.x;
+          ho[1][b][1][col4] = o1.y;
+          ho[1][b][2][col4] = o1.z;
+          ho[1][b][3][col4] = o1.w;
+          ho[2][b][0][col4] = o2.x;
+          ho[2][b][1][col4] = o2.y;
+          ho[2][b][2][col4] = o2.z;
+          ho[2][b][3][col4] = o2.w;
+          ho[3][b][0][col4] = o3.x;
+          ho[3][b][1][col4] = o3.y;
+          ho[3][b][2][col4] = o3.z;
+          ho[3][b][3][col4] = o3.w;
+          ss_acc += SumSq4(o0) + SumSq4(o1) + SumSq4(o2) + SumSq4(o3);
+        } else {
+          const float4 h0 = r_tok[0];
+          const float4 h1 = r_tok[w4_64];
+          const float4 h2 = r_tok[2 * w4_64];
+          const float4 h3 = r_tok[3 * w4_64];
+          ho[0][b][0][col4] = h0.x;
+          ho[0][b][1][col4] = h0.y;
+          ho[0][b][2][col4] = h0.z;
+          ho[0][b][3][col4] = h0.w;
+          ho[1][b][0][col4] = h1.x;
+          ho[1][b][1][col4] = h1.y;
+          ho[1][b][2][col4] = h1.z;
+          ho[1][b][3][col4] = h1.w;
+          ho[2][b][0][col4] = h2.x;
+          ho[2][b][1][col4] = h2.y;
+          ho[2][b][2][col4] = h2.z;
+          ho[2][b][3][col4] = h2.w;
+          ho[3][b][0][col4] = h3.x;
+          ho[3][b][1][col4] = h3.y;
+          ho[3][b][2][col4] = h3.z;
+          ho[3][b][3][col4] = h3.w;
+          ss_acc += SumSq4(h0) + SumSq4(h1) + SumSq4(h2) + SumSq4(h3);
+        }
+      };
+
+      if constexpr (kStrip == 4) {
+        const int tok = warp_id >> 1;
+        const int col4 = ((warp_id & 1) * 32) + lane;
+        if (tok < m) load_stage(tok, col4, d4_base + col4, tok_ss0);
+      } else {
+        const int d4 = d4_base + lane;
+        if (warp_id < m) load_stage(warp_id, lane, d4, tok_ss0);
+        if constexpr (kStrip == 16) {
+          if (warp_id + 8 < m) load_stage(warp_id + 8, lane, d4, tok_ss1);
+        }
+      }
+      __syncthreads();
+
+      // Step B: 8 warps x 3 filters each, single 128-bit weight load per stream across kStrip
+      // tokens.
+      for (int sub = 0; sub < kSubTiles; ++sub) {
+        const int col4 = sub * 32 + lane;
+        const int d4 = d4_base + col4;
+        if (d4 < width4) {
+          const std::int64_t col = static_cast<std::int64_t>(d4) * 4;
+          const WeightT* fn0 = fn + static_cast<std::int64_t>(j0) * (4 * w64) + col;
+          const WeightT* fn1 = fn0 + 4 * w64;
+          const WeightT* fn2 = fn1 + 4 * w64;
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float4 w0 = LoadWeight4<WeightT>(fn0 + s * w64);
+            const float4 w1 = LoadWeight4<WeightT>(fn1 + s * w64);
+            const float4 w2 = LoadWeight4<WeightT>(fn2 + s * w64);
+            if (m == kStrip) {
+#pragma unroll
+              for (int b = 0; b < kStrip; ++b) {
+                const float x0 = ho[s][b][0][col4];
+                const float x1 = ho[s][b][1][col4];
+                const float x2 = ho[s][b][2][col4];
+                const float x3 = ho[s][b][3][col4];
+                acc[0][b] += Dot4(w0, x0, x1, x2, x3);
+                acc[1][b] += Dot4(w1, x0, x1, x2, x3);
+                acc[2][b] += Dot4(w2, x0, x1, x2, x3);
+              }
+            } else {
+              for (int b = 0; b < m; ++b) {
+                const float x0 = ho[s][b][0][col4];
+                const float x1 = ho[s][b][1][col4];
+                const float x2 = ho[s][b][2][col4];
+                const float x3 = ho[s][b][3][col4];
+                acc[0][b] += Dot4(w0, x0, x1, x2, x3);
+                acc[1][b] += Dot4(w1, x0, x1, x2, x3);
+                acc[2][b] += Dot4(w2, x0, x1, x2, x3);
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    tok_ss0 = WarpReduceSum(tok_ss0);
+    if constexpr (kStrip == 4) {
+      if (lane == 0 && (warp_id >> 1) < m) tok_ss_half[warp_id >> 1][warp_id & 1] = tok_ss0;
+    } else {
+      if (lane == 0 && warp_id < m) ss_h[warp_id] = tok_ss0;
+      if constexpr (kStrip == 16) {
+        tok_ss1 = WarpReduceSum(tok_ss1);
+        if (lane == 0 && warp_id + 8 < m) ss_h[warp_id + 8] = tok_ss1;
+      }
+    }
+
+#pragma unroll
+    for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+      for (int b = 0; b < kStrip; ++b) {
+        const float red = WarpReduceSum(acc[fi][b]);
+        if (lane == 0 && b < m) {
+          mixes[b][j0 + fi] = red;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Step C: Sinkhorn (up to 8 warps in parallel; 2 rounds for kStrip==16).
+    if (warp_id < m) {
+      const int b = warp_id;
+      const float ss_tok = (kStrip == 4) ? (tok_ss_half[b][0] + tok_ss_half[b][1]) : ss_h[b];
+      const float inv_rms = rsqrtf(ss_tok / static_cast<float>(4 * w64) + rms_eps);
+      SinkhornWarp(mixes[b], inv_rms, scale_s, base_s, hc_eps, iterations, pre_s[b],
+                   post_out + static_cast<std::int64_t>(t_base + b) * 4,
+                   comb_out + static_cast<std::int64_t>(t_base + b) * 16);
+    }
+    if constexpr (kStrip == 16) {
+      if (warp_id + 8 < m) {
+        const int b = warp_id + 8;
+        const float inv_rms = rsqrtf(ss_h[b] / static_cast<float>(4 * w64) + rms_eps);
+        SinkhornWarp(mixes[b], inv_rms, scale_s, base_s, hc_eps, iterations, pre_s[b],
+                     post_out + static_cast<std::int64_t>(t_base + b) * 4,
+                     comb_out + static_cast<std::int64_t>(t_base + b) * 16);
+      }
+    }
+    __syncthreads();
+
+    // Step D: float4 vectorized HcPre + RmsNorm(W) * norm with single multi-token BlockReduce.
+    auto store_out4 = [&](float4* dst, float4 v) {
+      if (stream_norm_st) {
+        __stcs(dst, v);
+      } else {
+        *dst = v;
+      }
+    };
+    auto reduce_multi_ss = [&](float* ss_f) {
+      for (int b = 0; b < m; ++b) {
+        const float ws = WarpReduceSum(ss_f[b]);
+        if (lane == 0) warp_ss_multi[b][warp_id] = ws;
+      }
+      __syncthreads();
+      if (warp_id < m) {
+        float s = (lane < 8) ? warp_ss_multi[warp_id][lane] : 0.0F;
+        s = WarpReduceSum(s);
+        if (lane == 0) inv_rms_s[warp_id] = rsqrtf(s / static_cast<float>(width) + rms_eps);
+      }
+      if constexpr (kStrip == 16) {
+        if (warp_id + 8 < m) {
+          float s = (lane < 8) ? warp_ss_multi[warp_id + 8][lane] : 0.0F;
+          s = WarpReduceSum(s);
+          if (lane == 0) inv_rms_s[warp_id + 8] = rsqrtf(s / static_cast<float>(width) + rms_eps);
+        }
+      }
+      __syncthreads();
+    };
+
+    auto run_two_pass_d = [&]() {
+      float ss_f[kStrip]{};
+      for (int b = 0; b < m; ++b) {
+        const float p0 = pre_s[b][0];
+        const float p1 = pre_s[b][1];
+        const float p2 = pre_s[b][2];
+        const float p3 = pre_s[b][3];
+        const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
+        float4* out_tok = out4 + static_cast<std::int64_t>(t_base + b) * w4_64;
+        for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
+          const float4 h0 = __ldcs(&h_tok[d4]);
+          const float4 h1 = __ldcs(&h_tok[d4 + w4_64]);
+          const float4 h2 = __ldcs(&h_tok[d4 + 2 * w4_64]);
+          const float4 h3 = __ldcs(&h_tok[d4 + 3 * w4_64]);
+          const float4 v = make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                                       fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                                       fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                                       fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+          out_tok[d4] = v;
+          ss_f[b] += SumSq4(v);
+        }
+      }
+      reduce_multi_ss(ss_f);
+      for (int b = 0; b < m; ++b) {
+        const float inv_rms_f = inv_rms_s[b];
+        float4* out_tok = out4 + static_cast<std::int64_t>(t_base + b) * w4_64;
+        for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
+          const float4 fv = out_tok[d4];
+          const float4 nv = norm4[d4];
+          store_out4(out_tok + d4, make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                               fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
+        }
+      }
+    };
+
+    if constexpr (kStrip <= 4) {
+      if (width4 <= kPrefillThreads * 4) {
+        float4 f_reg[kStrip][4];
+        float ss_f[kStrip]{};
+        for (int b = 0; b < m; ++b) {
+          const float p0 = pre_s[b][0];
+          const float p1 = pre_s[b][1];
+          const float p2 = pre_s[b][2];
+          const float p3 = pre_s[b][3];
+          const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
+#pragma unroll
+          for (int it = 0; it < 4; ++it) {
+            const int d4 = tid + it * kPrefillThreads;
+            if (d4 < width4) {
+              const float4 h0 = __ldcs(&h_tok[d4]);
+              const float4 h1 = __ldcs(&h_tok[d4 + w4_64]);
+              const float4 h2 = __ldcs(&h_tok[d4 + 2 * w4_64]);
+              const float4 h3 = __ldcs(&h_tok[d4 + 3 * w4_64]);
+              const float4 v =
+                  make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                              fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                              fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                              fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+              f_reg[b][it] = v;
+              ss_f[b] += SumSq4(v);
+            }
+          }
+        }
+        reduce_multi_ss(ss_f);
+        for (int b = 0; b < m; ++b) {
+          const float inv_rms_f = inv_rms_s[b];
+          float4* out_tok = out4 + static_cast<std::int64_t>(t_base + b) * w4_64;
+#pragma unroll
+          for (int it = 0; it < 4; ++it) {
+            const int d4 = tid + it * kPrefillThreads;
+            if (d4 < width4) {
+              const float4 fv = f_reg[b][it];
+              const float4 nv = n_reg[it];
+              store_out4(out_tok + d4,
+                         make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                     fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
+            }
+          }
+        }
+      } else {
+        run_two_pass_d();
+      }
+    } else {
+      run_two_pass_d();
+    }
+    __syncthreads();
+  }
+  ggml_cuda_pdl_lc();
+}
+
+// ---------------------------------------------------------------- Scalar Fallback Prefill Kernel
+
+template <typename WeightT, bool kHasPost, int kStrip>
+__global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillScalarKernel(
+    const float* y_ptr, const float* residual_ptr, const float* post_in_ptr,
+    const float* comb_in_ptr, const WeightT* fn_ptr, const float* scale_ptr, const float* base_ptr,
+    const float* norm_ptr, float* h_out_ptr, float* stream_normed_ptr, float* post_out_ptr,
+    float* comb_out_ptr, int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2, float rms_eps, float hc_eps, int iterations) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT y = y_ptr;
+  const float* GGML_CUDA_RESTRICT residual = residual_ptr;
+  const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
+  const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
+  const WeightT* GGML_CUDA_RESTRICT fn = fn_ptr;
+  const float* GGML_CUDA_RESTRICT scale = scale_ptr;
+  const float* GGML_CUDA_RESTRICT base = base_ptr;
+  const float* GGML_CUDA_RESTRICT norm = norm_ptr;
+  float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
+  float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
+  constexpr int kTileW = 128;
+  static_assert(kStrip == 4 || kStrip == 8 || kStrip == 16);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float ho[4][kStrip][kTileW];
+  __shared__ float mixes[kStrip][kCorridorMixes];
+  __shared__ float ss_h[kStrip];
+  __shared__ float pre_s[kStrip][4];
+  __shared__ float post_in_s[kStrip][4];
+  __shared__ float comb_in_s[kStrip][16];
+  __shared__ float scale_s[3];
+  __shared__ float base_s[kCorridorMixes];
+  __shared__ float warp_scratch[8];
+
+  LoadScaleAndBase(scale, base, scale_s, base_s);
+  __syncthreads();
+
+  const int t_stride = static_cast<int>(gridDim.x) * kStrip;
+  for (int t_base = static_cast<int>(blockIdx.x) * kStrip; t_base < tokens; t_base += t_stride) {
+    const int m = min(kStrip, tokens - t_base);
+    if constexpr (kHasPost) {
+      if (tid < m * 4) {
+        const int b = tid >> 2;
+        const int s = tid & 3;
+        post_in_s[b][s] = post_in[static_cast<std::int64_t>(t_base + b) * post_nb1 + s];
+      }
+      if (tid < m * 16) {
+        const int b = tid >> 4;
+        const int idx = tid & 15;
+        comb_in_s[b][idx] = comb_in[static_cast<std::int64_t>(t_base + b) * comb_nb2 +
+                                    (idx >> 2) * comb_nb1 + (idx & 3)];
+      }
+    }
+    if (tid < kStrip) ss_h[tid] = 0.0F;
+    __syncthreads();
+
+    float acc[3][kStrip];
+#pragma unroll
+    for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+      for (int b = 0; b < kStrip; ++b) acc[fi][b] = 0.0F;
+    }
+    float tok_ss0 = 0.0F;
+    float tok_ss1 = 0.0F;
+    const std::int64_t w64 = width;
+    const int j0 = warp_id * 3;
+
+    for (int d_base = 0; d_base < width; d_base += kTileW) {
+      const int tile_len = min(kTileW, width - d_base);
+      auto load_tok = [&](int b, float& tok_ss) {
+        const float* y_tok =
+            kHasPost ? (y + static_cast<std::int64_t>(t_base + b) * w64 + d_base) : nullptr;
+        const float* r_tok = residual + static_cast<std::int64_t>(t_base + b) * (4 * w64) + d_base;
+        float* o_tok = kHasPost
+                           ? (h_out + static_cast<std::int64_t>(t_base + b) * (4 * w64) + d_base)
+                           : nullptr;
+        for (int u = 0; u < 4; ++u) {
+          const int d = lane + u * 32;
+          if (d < tile_len) {
+            if constexpr (kHasPost) {
+              const float yv = y_tok[d];
+              const float h0 = r_tok[d];
+              const float h1 = r_tok[d + w64];
+              const float h2 = r_tok[d + 2 * w64];
+              const float h3 = r_tok[d + 3 * w64];
+              const float o0 = yv * post_in_s[b][0] + h0 * comb_in_s[b][0] + h1 * comb_in_s[b][4] +
+                               h2 * comb_in_s[b][8] + h3 * comb_in_s[b][12];
+              const float o1 = yv * post_in_s[b][1] + h0 * comb_in_s[b][1] + h1 * comb_in_s[b][5] +
+                               h2 * comb_in_s[b][9] + h3 * comb_in_s[b][13];
+              const float o2 = yv * post_in_s[b][2] + h0 * comb_in_s[b][2] + h1 * comb_in_s[b][6] +
+                               h2 * comb_in_s[b][10] + h3 * comb_in_s[b][14];
+              const float o3 = yv * post_in_s[b][3] + h0 * comb_in_s[b][3] + h1 * comb_in_s[b][7] +
+                               h2 * comb_in_s[b][11] + h3 * comb_in_s[b][15];
+              o_tok[d] = o0;
+              o_tok[d + w64] = o1;
+              o_tok[d + 2 * w64] = o2;
+              o_tok[d + 3 * w64] = o3;
+              ho[0][b][d] = o0;
+              ho[1][b][d] = o1;
+              ho[2][b][d] = o2;
+              ho[3][b][d] = o3;
+              tok_ss += o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+            } else {
+              const float h0 = r_tok[d];
+              const float h1 = r_tok[d + w64];
+              const float h2 = r_tok[d + 2 * w64];
+              const float h3 = r_tok[d + 3 * w64];
+              ho[0][b][d] = h0;
+              ho[1][b][d] = h1;
+              ho[2][b][d] = h2;
+              ho[3][b][d] = h3;
+              tok_ss += h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3;
+            }
+          }
+        }
+      };
+      if (warp_id < m) load_tok(warp_id, tok_ss0);
+      if constexpr (kStrip == 16) {
+        if (warp_id + 8 < m) load_tok(warp_id + 8, tok_ss1);
+      }
+      __syncthreads();
+
+      const WeightT* fn0 = fn + static_cast<std::int64_t>(j0) * (4 * w64) + d_base;
+      const WeightT* fn1 = fn0 + 4 * w64;
+      const WeightT* fn2 = fn1 + 4 * w64;
+      for (int u = 0; u < 4; ++u) {
+        const int d = lane + u * 32;
+        if (d < tile_len) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float w0 = ToFloat(fn0[s * w64 + d]);
+            const float w1 = ToFloat(fn1[s * w64 + d]);
+            const float w2 = ToFloat(fn2[s * w64 + d]);
+            for (int b = 0; b < m; ++b) {
+              const float hv = ho[s][b][d];
+              acc[0][b] = fmaf(w0, hv, acc[0][b]);
+              acc[1][b] = fmaf(w1, hv, acc[1][b]);
+              acc[2][b] = fmaf(w2, hv, acc[2][b]);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    tok_ss0 = WarpReduceSum(tok_ss0);
+    if (lane == 0 && warp_id < m) ss_h[warp_id] = tok_ss0;
+    if constexpr (kStrip == 16) {
+      tok_ss1 = WarpReduceSum(tok_ss1);
+      if (lane == 0 && warp_id + 8 < m) ss_h[warp_id + 8] = tok_ss1;
+    }
+#pragma unroll
+    for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+      for (int b = 0; b < kStrip; ++b) {
+        const float red = WarpReduceSum(acc[fi][b]);
+        if (lane == 0 && b < m) mixes[b][j0 + fi] = red;
+      }
+    }
+    __syncthreads();
+
+    if (warp_id < m) {
+      const float inv_rms = rsqrtf(ss_h[warp_id] / static_cast<float>(4 * w64) + rms_eps);
+      SinkhornWarp(mixes[warp_id], inv_rms, scale_s, base_s, hc_eps, iterations, pre_s[warp_id],
+                   post_out + static_cast<std::int64_t>(t_base + warp_id) * 4,
+                   comb_out + static_cast<std::int64_t>(t_base + warp_id) * 16);
+    }
+    if constexpr (kStrip == 16) {
+      if (warp_id + 8 < m) {
+        const int b = warp_id + 8;
+        const float inv_rms = rsqrtf(ss_h[b] / static_cast<float>(4 * w64) + rms_eps);
+        SinkhornWarp(mixes[b], inv_rms, scale_s, base_s, hc_eps, iterations, pre_s[b],
+                     post_out + static_cast<std::int64_t>(t_base + b) * 4,
+                     comb_out + static_cast<std::int64_t>(t_base + b) * 16);
+      }
+    }
+    __syncthreads();
+
+    const float* h_src = kHasPost ? h_out : residual;
+    for (int b = 0; b < m; ++b) {
+      const float p0 = pre_s[b][0];
+      const float p1 = pre_s[b][1];
+      const float p2 = pre_s[b][2];
+      const float p3 = pre_s[b][3];
+      const float* h_tok = h_src + static_cast<std::int64_t>(t_base + b) * (4 * w64);
+      float* out_tok = stream_normed + static_cast<std::int64_t>(t_base + b) * w64;
+      float ss_f = 0.0F;
+      for (int d = tid; d < width; d += kPrefillThreads) {
+        const float v =
+            p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
+        out_tok[d] = v;
+        ss_f += v * v;
+      }
+      const float total_ss = BlockReduceSum<kPrefillThreads>(ss_f, warp_scratch);
+      const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
+      for (int d = tid; d < width; d += kPrefillThreads) {
+        out_tok[d] = out_tok[d] * inv_rms_f * norm[d];
+      }
+    }
+    __syncthreads();
+  }
+  ggml_cuda_pdl_lc();
+}
+
+// ---------------------------------------------------------------- Vectorized float4 Decode Split-K
+
+template <typename WeightT, bool kHasPost>
+__global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixVec4Kernel(
+    const float* y_ptr, const float* residual_ptr, const float* post_in_ptr,
+    const float* comb_in_ptr, const WeightT* fn_ptr, float* h_out_ptr, float* partials_ptr,
+    int width, int tokens, int chunk_w, int chunks, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT y = y_ptr;
+  const float* GGML_CUDA_RESTRICT residual = residual_ptr;
+  const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
+  const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
+  const WeightT* GGML_CUDA_RESTRICT fn = fn_ptr;
+  float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
+  float* GGML_CUDA_RESTRICT partials = partials_ptr;
+  const int c = static_cast<int>(blockIdx.x);
+  const int d_begin = c * chunk_w;
+  const int d_end = min(d_begin + chunk_w, width);
+  if (d_begin < d_end) {
+    const int d4_begin = d_begin >> 2;
+    const int d4_end = d_end >> 2;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const std::int64_t w64 = width;
+    const std::int64_t w4_64 = width >> 2;
+    const int j0 = warp_id * 3;
+    constexpr int kTileW4 = 32;  // 128 floats
+
+    __shared__ float ho[4][kDecodeMaxBatch][4][kTileW4];
+    __shared__ float post_in_s[kDecodeMaxBatch][4];
+    __shared__ float comb_in_s[kDecodeMaxBatch][16];
+    __shared__ float ss_tok_s[kDecodeMaxBatch];
+
+    const auto* y4 = reinterpret_cast<const float4*>(y);
+    const auto* res4 = reinterpret_cast<const float4*>(residual);
+    auto* hout4 = reinterpret_cast<float4*>(h_out);
+
+    for (int t0 = 0; t0 < tokens; t0 += kDecodeMaxBatch) {
+      const int m = min(kDecodeMaxBatch, tokens - t0);
+      if constexpr (kHasPost) {
+        if (tid < m * 4) {
+          const int b = tid >> 2;
+          const int s = tid & 3;
+          post_in_s[b][s] = post_in[static_cast<std::int64_t>(t0 + b) * post_nb1 + s];
+        }
+        if (tid < m * 16) {
+          const int b = tid >> 4;
+          const int idx = tid & 15;
+          comb_in_s[b][idx] = comb_in[static_cast<std::int64_t>(t0 + b) * comb_nb2 +
+                                      (idx >> 2) * comb_nb1 + (idx & 3)];
+        }
+      }
+      if (tid < kDecodeMaxBatch) ss_tok_s[tid] = 0.0F;
+      __syncthreads();
+
+      float acc[3][kDecodeMaxBatch];
+#pragma unroll
+      for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+        for (int b = 0; b < kDecodeMaxBatch; ++b) acc[fi][b] = 0.0F;
+      }
+      float tok_ss = 0.0F;
+
+      for (int d4_base = d4_begin; d4_base < d4_end; d4_base += kTileW4) {
+        const int tile_len4 = min(kTileW4, d4_end - d4_base);
+        const bool active_col = (lane < tile_len4);
+        const int d4 = d4_base + lane;
+        const int b = warp_id;
+        if (b < m && active_col) {
+          const float4* r_tok = res4 + static_cast<std::int64_t>(t0 + b) * (4 * w4_64) + d4;
+          if constexpr (kHasPost) {
+            const float4 yv = y4[static_cast<std::int64_t>(t0 + b) * w4_64 + d4];
+            const float4 h0 = r_tok[0];
+            const float4 h1 = r_tok[w4_64];
+            const float4 h2 = r_tok[2 * w4_64];
+            const float4 h3 = r_tok[3 * w4_64];
+            float4* o_tok = hout4 + static_cast<std::int64_t>(t0 + b) * (4 * w4_64) + d4;
+            auto mix4 = [&](int dst) {
+              const float p = post_in_s[b][dst];
+              const float c0 = comb_in_s[b][dst];
+              const float c1 = comb_in_s[b][dst + 4];
+              const float c2 = comb_in_s[b][dst + 8];
+              const float c3 = comb_in_s[b][dst + 12];
+              return make_float4(
+                  fmaf(yv.x, p, fmaf(h0.x, c0, fmaf(h1.x, c1, fmaf(h2.x, c2, h3.x * c3)))),
+                  fmaf(yv.y, p, fmaf(h0.y, c0, fmaf(h1.y, c1, fmaf(h2.y, c2, h3.y * c3)))),
+                  fmaf(yv.z, p, fmaf(h0.z, c0, fmaf(h1.z, c1, fmaf(h2.z, c2, h3.z * c3)))),
+                  fmaf(yv.w, p, fmaf(h0.w, c0, fmaf(h1.w, c1, fmaf(h2.w, c2, h3.w * c3)))));
+            };
+            const float4 o0 = mix4(0);
+            const float4 o1 = mix4(1);
+            const float4 o2 = mix4(2);
+            const float4 o3 = mix4(3);
+            o_tok[0] = o0;
+            o_tok[w4_64] = o1;
+            o_tok[2 * w4_64] = o2;
+            o_tok[3 * w4_64] = o3;
+            ho[0][b][0][lane] = o0.x;
+            ho[0][b][1][lane] = o0.y;
+            ho[0][b][2][lane] = o0.z;
+            ho[0][b][3][lane] = o0.w;
+            ho[1][b][0][lane] = o1.x;
+            ho[1][b][1][lane] = o1.y;
+            ho[1][b][2][lane] = o1.z;
+            ho[1][b][3][lane] = o1.w;
+            ho[2][b][0][lane] = o2.x;
+            ho[2][b][1][lane] = o2.y;
+            ho[2][b][2][lane] = o2.z;
+            ho[2][b][3][lane] = o2.w;
+            ho[3][b][0][lane] = o3.x;
+            ho[3][b][1][lane] = o3.y;
+            ho[3][b][2][lane] = o3.z;
+            ho[3][b][3][lane] = o3.w;
+            tok_ss += SumSq4(o0) + SumSq4(o1) + SumSq4(o2) + SumSq4(o3);
+          } else {
+            const float4 h0 = r_tok[0];
+            const float4 h1 = r_tok[w4_64];
+            const float4 h2 = r_tok[2 * w4_64];
+            const float4 h3 = r_tok[3 * w4_64];
+            ho[0][b][0][lane] = h0.x;
+            ho[0][b][1][lane] = h0.y;
+            ho[0][b][2][lane] = h0.z;
+            ho[0][b][3][lane] = h0.w;
+            ho[1][b][0][lane] = h1.x;
+            ho[1][b][1][lane] = h1.y;
+            ho[1][b][2][lane] = h1.z;
+            ho[1][b][3][lane] = h1.w;
+            ho[2][b][0][lane] = h2.x;
+            ho[2][b][1][lane] = h2.y;
+            ho[2][b][2][lane] = h2.z;
+            ho[2][b][3][lane] = h2.w;
+            ho[3][b][0][lane] = h3.x;
+            ho[3][b][1][lane] = h3.y;
+            ho[3][b][2][lane] = h3.z;
+            ho[3][b][3][lane] = h3.w;
+            tok_ss += SumSq4(h0) + SumSq4(h1) + SumSq4(h2) + SumSq4(h3);
+          }
+        }
+        __syncthreads();
+
+        if (active_col) {
+          const std::int64_t col = static_cast<std::int64_t>(d4) * 4;
+          const WeightT* fn0 = fn + static_cast<std::int64_t>(j0) * (4 * w64) + col;
+          const WeightT* fn1 = fn0 + 4 * w64;
+          const WeightT* fn2 = fn1 + 4 * w64;
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float4 w0 = LoadWeight4<WeightT>(fn0 + s * w64);
+            const float4 w1 = LoadWeight4<WeightT>(fn1 + s * w64);
+            const float4 w2 = LoadWeight4<WeightT>(fn2 + s * w64);
+            for (int b_tok = 0; b_tok < m; ++b_tok) {
+              const float x0 = ho[s][b_tok][0][lane];
+              const float x1 = ho[s][b_tok][1][lane];
+              const float x2 = ho[s][b_tok][2][lane];
+              const float x3 = ho[s][b_tok][3][lane];
+              acc[0][b_tok] += Dot4(w0, x0, x1, x2, x3);
+              acc[1][b_tok] += Dot4(w1, x0, x1, x2, x3);
+              acc[2][b_tok] += Dot4(w2, x0, x1, x2, x3);
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      tok_ss = WarpReduceSum(tok_ss);
+      if (lane == 0 && warp_id < m) ss_tok_s[warp_id] = tok_ss;
+      __syncthreads();
+      if (warp_id == 0 && lane < m) {
+        partials[(static_cast<std::int64_t>(t0 + lane) * chunks + c) * kPartialsStride +
+                 kCorridorMixes] = ss_tok_s[lane];
+      }
+#pragma unroll
+      for (int fi = 0; fi < 3; ++fi) {
+        for (int b = 0; b < m; ++b) {
+          const float red = WarpReduceSum(acc[fi][b]);
+          if (lane == 0) {
+            partials[(static_cast<std::int64_t>(t0 + b) * chunks + c) * kPartialsStride + j0 + fi] =
+                red;
+          }
+        }
+      }
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+template <typename WeightT, bool kHasPost>
+__global__ __launch_bounds__(kDecodeMixThreads) void CorridorDecodeMixScalarKernel(
+    const float* y_ptr, const float* residual_ptr, const float* post_in_ptr,
+    const float* comb_in_ptr, const WeightT* fn_ptr, float* h_out_ptr, float* partials_ptr,
+    int width, int tokens, int chunk_w, int chunks, std::int64_t post_nb1, std::int64_t comb_nb1,
+    std::int64_t comb_nb2) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT y = y_ptr;
+  const float* GGML_CUDA_RESTRICT residual = residual_ptr;
+  const float* GGML_CUDA_RESTRICT post_in = post_in_ptr;
+  const float* GGML_CUDA_RESTRICT comb_in = comb_in_ptr;
+  const WeightT* GGML_CUDA_RESTRICT fn = fn_ptr;
+  float* GGML_CUDA_RESTRICT h_out = h_out_ptr;
+  float* GGML_CUDA_RESTRICT partials = partials_ptr;
+  const int c = static_cast<int>(blockIdx.x);
+  const int d_begin = c * chunk_w;
+  const int d_end = min(d_begin + chunk_w, width);
+  if (d_begin < d_end) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const std::int64_t w64 = width;
+    const int j0 = warp_id * 3;
+
+    __shared__ float ho[4][kDecodeMaxBatch][kDecodeTileW];
+    __shared__ float post_in_s[kDecodeMaxBatch][4];
+    __shared__ float comb_in_s[kDecodeMaxBatch][16];
+    __shared__ float ss_tok_s[kDecodeMaxBatch];
+
+    for (int t0 = 0; t0 < tokens; t0 += kDecodeMaxBatch) {
+      const int m = min(kDecodeMaxBatch, tokens - t0);
+      if constexpr (kHasPost) {
+        if (tid < m * 4) {
+          const int b = tid >> 2;
+          const int s = tid & 3;
+          post_in_s[b][s] = post_in[static_cast<std::int64_t>(t0 + b) * post_nb1 + s];
+        }
+        if (tid < m * 16) {
+          const int b = tid >> 4;
+          const int idx = tid & 15;
+          comb_in_s[b][idx] = comb_in[static_cast<std::int64_t>(t0 + b) * comb_nb2 +
+                                      (idx >> 2) * comb_nb1 + (idx & 3)];
+        }
+      }
+      if (tid < kDecodeMaxBatch) ss_tok_s[tid] = 0.0F;
+      __syncthreads();
+
+      float acc[3][kDecodeMaxBatch];
+#pragma unroll
+      for (int fi = 0; fi < 3; ++fi) {
+#pragma unroll
+        for (int b = 0; b < kDecodeMaxBatch; ++b) acc[fi][b] = 0.0F;
+      }
+      float tok_ss = 0.0F;
+
+      for (int d_base = d_begin; d_base < d_end; d_base += kDecodeTileW) {
+        const int tile_len = min(kDecodeTileW, d_end - d_base);
+        const int b = warp_id;
+        if (b < m) {
+          const float* y_tok =
+              kHasPost ? (y + static_cast<std::int64_t>(t0 + b) * w64 + d_base) : nullptr;
+          const float* r_tok = residual + static_cast<std::int64_t>(t0 + b) * (4 * w64) + d_base;
+          float* o_tok =
+              kHasPost ? (h_out + static_cast<std::int64_t>(t0 + b) * (4 * w64) + d_base) : nullptr;
+          for (int u = 0; u < 4; ++u) {
+            const int d = lane + u * 32;
+            if (d < tile_len) {
+              if constexpr (kHasPost) {
+                const float yv = y_tok[d];
+                const float h0 = r_tok[d];
+                const float h1 = r_tok[d + w64];
+                const float h2 = r_tok[d + 2 * w64];
+                const float h3 = r_tok[d + 3 * w64];
+                const float o0 = yv * post_in_s[b][0] + h0 * comb_in_s[b][0] +
+                                 h1 * comb_in_s[b][4] + h2 * comb_in_s[b][8] +
+                                 h3 * comb_in_s[b][12];
+                const float o1 = yv * post_in_s[b][1] + h0 * comb_in_s[b][1] +
+                                 h1 * comb_in_s[b][5] + h2 * comb_in_s[b][9] +
+                                 h3 * comb_in_s[b][13];
+                const float o2 = yv * post_in_s[b][2] + h0 * comb_in_s[b][2] +
+                                 h1 * comb_in_s[b][6] + h2 * comb_in_s[b][10] +
+                                 h3 * comb_in_s[b][14];
+                const float o3 = yv * post_in_s[b][3] + h0 * comb_in_s[b][3] +
+                                 h1 * comb_in_s[b][7] + h2 * comb_in_s[b][11] +
+                                 h3 * comb_in_s[b][15];
+                o_tok[d] = o0;
+                o_tok[d + w64] = o1;
+                o_tok[d + 2 * w64] = o2;
+                o_tok[d + 3 * w64] = o3;
+                ho[0][b][d] = o0;
+                ho[1][b][d] = o1;
+                ho[2][b][d] = o2;
+                ho[3][b][d] = o3;
+                tok_ss += o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+              } else {
+                const float h0 = r_tok[d];
+                const float h1 = r_tok[d + w64];
+                const float h2 = r_tok[d + 2 * w64];
+                const float h3 = r_tok[d + 3 * w64];
+                ho[0][b][d] = h0;
+                ho[1][b][d] = h1;
+                ho[2][b][d] = h2;
+                ho[3][b][d] = h3;
+                tok_ss += h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3;
+              }
+            }
+          }
+        }
+        __syncthreads();
+
+        const WeightT* fn0 = fn + static_cast<std::int64_t>(j0) * (4 * w64) + d_base;
+        const WeightT* fn1 = fn0 + 4 * w64;
+        const WeightT* fn2 = fn1 + 4 * w64;
+        for (int u = 0; u < 4; ++u) {
+          const int d = lane + u * 32;
+          if (d < tile_len) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+              const float w0 = ToFloat(fn0[s * w64 + d]);
+              const float w1 = ToFloat(fn1[s * w64 + d]);
+              const float w2 = ToFloat(fn2[s * w64 + d]);
+              for (int b_tok = 0; b_tok < m; ++b_tok) {
+                const float hv = ho[s][b_tok][d];
+                acc[0][b_tok] = fmaf(w0, hv, acc[0][b_tok]);
+                acc[1][b_tok] = fmaf(w1, hv, acc[1][b_tok]);
+                acc[2][b_tok] = fmaf(w2, hv, acc[2][b_tok]);
+              }
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      tok_ss = WarpReduceSum(tok_ss);
+      if (lane == 0 && warp_id < m) ss_tok_s[warp_id] = tok_ss;
+      __syncthreads();
+      if (warp_id == 0 && lane < m) {
+        partials[(static_cast<std::int64_t>(t0 + lane) * chunks + c) * kPartialsStride +
+                 kCorridorMixes] = ss_tok_s[lane];
+      }
+#pragma unroll
+      for (int fi = 0; fi < 3; ++fi) {
+        for (int b = 0; b < m; ++b) {
+          const float red = WarpReduceSum(acc[fi][b]);
+          if (lane == 0) {
+            partials[(static_cast<std::int64_t>(t0 + b) * chunks + c) * kPartialsStride + j0 + fi] =
+                red;
+          }
+        }
+      }
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+template <int kFinishThreads, bool kVec4>
+__global__ __launch_bounds__(kFinishThreads) void CorridorDecodeFinishSingleKernel(
+    const float* partials_ptr, const float* h_src_ptr, const float* scale_ptr,
+    const float* base_ptr, const float* norm_ptr, float* stream_normed_ptr, float* post_out_ptr,
+    float* comb_out_ptr, int width, int chunks, float rms_eps, float hc_eps, int iterations) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT partials = partials_ptr;
+  const float* GGML_CUDA_RESTRICT h_src = h_src_ptr;
+  const float* GGML_CUDA_RESTRICT scale = scale_ptr;
+  const float* GGML_CUDA_RESTRICT base = base_ptr;
+  const float* GGML_CUDA_RESTRICT norm = norm_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
+  float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+
+  __shared__ float mixes[kCorridorMixes];
+  __shared__ float ss_h;
+  __shared__ float pre_s[4];
+  __shared__ float warp_scratch[32];
+
+  if (tid < kPartialsStride) {
+    float s = 0.0F;
+    const float* base_p = partials + static_cast<std::int64_t>(t) * chunks * kPartialsStride + tid;
+    for (int c = 0; c < chunks; ++c) {
+      s += base_p[c * kPartialsStride];
+    }
+    if (tid < kCorridorMixes) {
+      mixes[tid] = s;
+    } else {
+      ss_h = s;
+    }
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    const float inv_rms = rsqrtf(ss_h / (4.0F * static_cast<float>(width)) + rms_eps);
+    SinkhornWarp(mixes, inv_rms, scale, base, hc_eps, iterations, pre_s,
+                 post_out + static_cast<std::int64_t>(t) * 4,
+                 comb_out + static_cast<std::int64_t>(t) * 16);
+  }
+  __syncthreads();
+
+  const float p0 = pre_s[0];
+  const float p1 = pre_s[1];
+  const float p2 = pre_s[2];
+  const float p3 = pre_s[3];
+
+  if constexpr (kVec4) {
+    const int width4 = width >> 2;
+    const std::int64_t w4_64 = width4;
+    const float4* h_tok4 =
+        reinterpret_cast<const float4*>(h_src) + static_cast<std::int64_t>(t) * (4 * w4_64);
+    const auto* norm4 = reinterpret_cast<const float4*>(norm);
+    float4* out_tok4 =
+        reinterpret_cast<float4*>(stream_normed) + static_cast<std::int64_t>(t) * w4_64;
+    if (width4 <= kFinishThreads * 4) {
+      float4 f_reg[4];
+      float ss_f = 0.0F;
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int d4 = tid + it * kFinishThreads;
+        if (d4 < width4) {
+          const float4 h0 = h_tok4[d4];
+          const float4 h1 = h_tok4[d4 + w4_64];
+          const float4 h2 = h_tok4[d4 + 2 * w4_64];
+          const float4 h3 = h_tok4[d4 + 3 * w4_64];
+          const float4 v = make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                                       fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                                       fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                                       fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+          f_reg[it] = v;
+          ss_f += SumSq4(v);
+        }
+      }
+      const float total_ss = BlockReduceSum<kFinishThreads>(ss_f, warp_scratch);
+      const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int d4 = tid + it * kFinishThreads;
+        if (d4 < width4) {
+          const float4 fv = f_reg[it];
+          const float4 nv = norm4[d4];
+          out_tok4[d4] = make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                     fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w);
+        }
+      }
+    } else {
+      float ss_f = 0.0F;
+      for (int d4 = tid; d4 < width4; d4 += kFinishThreads) {
+        const float4 h0 = h_tok4[d4];
+        const float4 h1 = h_tok4[d4 + w4_64];
+        const float4 h2 = h_tok4[d4 + 2 * w4_64];
+        const float4 h3 = h_tok4[d4 + 3 * w4_64];
+        const float4 v = make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                                     fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                                     fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                                     fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+        out_tok4[d4] = v;
+        ss_f += SumSq4(v);
+      }
+      const float total_ss = BlockReduceSum<kFinishThreads>(ss_f, warp_scratch);
+      const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
+      for (int d4 = tid; d4 < width4; d4 += kFinishThreads) {
+        const float4 fv = out_tok4[d4];
+        const float4 nv = norm4[d4];
+        out_tok4[d4] = make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                   fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w);
+      }
+    }
+  } else {
+    const std::int64_t w64 = width;
+    const float* h_tok = h_src + static_cast<std::int64_t>(t) * (4 * w64);
+    float* out_tok = stream_normed + static_cast<std::int64_t>(t) * w64;
+    float ss_f = 0.0F;
+    for (int d = tid; d < width; d += kFinishThreads) {
+      const float v =
+          p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
+      out_tok[d] = v;
+      ss_f += v * v;
+    }
+    const float total_ss = BlockReduceSum<kFinishThreads>(ss_f, warp_scratch);
+    const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
+    for (int d = tid; d < width; d += kFinishThreads) {
+      out_tok[d] = out_tok[d] * inv_rms_f * norm[d];
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+__global__ __launch_bounds__(128) void CorridorDecodeSinkhornKernel(
+    const float* partials_ptr, const float* scale_ptr, const float* base_ptr,
+    float* pre_scratch_ptr, float* post_out_ptr, float* comb_out_ptr, int width, int chunks,
+    float rms_eps, float hc_eps, int iterations) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT partials = partials_ptr;
+  const float* GGML_CUDA_RESTRICT scale = scale_ptr;
+  const float* GGML_CUDA_RESTRICT base = base_ptr;
+  float* GGML_CUDA_RESTRICT pre_scratch = pre_scratch_ptr;
+  float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
+  float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+
+  __shared__ float mixes[kCorridorMixes];
+  __shared__ float ss_h;
+
+  if (tid < kPartialsStride) {
+    float s = 0.0F;
+    const float* base_p = partials + static_cast<std::int64_t>(t) * chunks * kPartialsStride + tid;
+    for (int c = 0; c < chunks; ++c) {
+      s += base_p[c * kPartialsStride];
+    }
+    if (tid < kCorridorMixes) {
+      mixes[tid] = s;
+    } else {
+      ss_h = s;
+    }
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    const float inv_rms = rsqrtf(ss_h / (4.0F * static_cast<float>(width)) + rms_eps);
+    SinkhornWarp(mixes, inv_rms, scale, base, hc_eps, iterations,
+                 pre_scratch + static_cast<std::int64_t>(t) * 4,
+                 post_out + static_cast<std::int64_t>(t) * 4,
+                 comb_out + static_cast<std::int64_t>(t) * 16);
+  }
+  ggml_cuda_pdl_lc();
+}
+
+template <bool kVec4>
+__global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeFoldKernel(
+    const float* h_src_ptr, const float* pre_scratch_ptr, float* stream_normed_ptr,
+    float* ss_partial_ptr, int width, int chunk_pre_w, int chunks_pre) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT h_src = h_src_ptr;
+  const float* GGML_CUDA_RESTRICT pre_scratch = pre_scratch_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  float* GGML_CUDA_RESTRICT ss_partial = ss_partial_ptr;
+  const int c = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int d_begin = c * chunk_pre_w;
+  const int d_end = min(d_begin + chunk_pre_w, width);
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float warp_scratch[8];
+
+  const float* p = pre_scratch + static_cast<std::int64_t>(t) * 4;
+  const float p0 = p[0];
+  const float p1 = p[1];
+  const float p2 = p[2];
+  const float p3 = p[3];
+
+  float ss_f = 0.0F;
+  if constexpr (kVec4) {
+    const int width4 = width >> 2;
+    const std::int64_t w4_64 = width4;
+    const float4* h_tok4 =
+        reinterpret_cast<const float4*>(h_src) + static_cast<std::int64_t>(t) * (4 * w4_64);
+    float4* out_tok4 =
+        reinterpret_cast<float4*>(stream_normed) + static_cast<std::int64_t>(t) * w4_64;
+    for (int d4 = (d_begin >> 2) + tid; d4 < (d_end >> 2); d4 += kDecodePreThreads) {
+      const float4 h0 = h_tok4[d4];
+      const float4 h1 = h_tok4[d4 + w4_64];
+      const float4 h2 = h_tok4[d4 + 2 * w4_64];
+      const float4 h3 = h_tok4[d4 + 3 * w4_64];
+      const float4 v = make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                                   fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                                   fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                                   fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+      out_tok4[d4] = v;
+      ss_f += SumSq4(v);
+    }
+  } else {
+    const std::int64_t w64 = width;
+    const float* h_tok = h_src + static_cast<std::int64_t>(t) * (4 * w64);
+    float* out_tok = stream_normed + static_cast<std::int64_t>(t) * w64;
+    for (int d = d_begin + tid; d < d_end; d += kDecodePreThreads) {
+      const float v =
+          p0 * h_tok[d] + p1 * h_tok[d + w64] + p2 * h_tok[d + 2 * w64] + p3 * h_tok[d + 3 * w64];
+      out_tok[d] = v;
+      ss_f += v * v;
+    }
+  }
+  const float total = BlockReduceSum<kDecodePreThreads>(ss_f, warp_scratch);
+  if (tid == 0) ss_partial[static_cast<std::int64_t>(t) * chunks_pre + c] = total;
+  ggml_cuda_pdl_lc();
+}
+
+template <bool kVec4>
+__global__ __launch_bounds__(kDecodePreThreads) void CorridorDecodeNormKernel(
+    const float* ss_partial_ptr, const float* norm_ptr, float* stream_normed_ptr, int width,
+    int chunk_pre_w, int chunks_pre, float rms_eps) {
+  ggml_cuda_pdl_sync();
+  const float* GGML_CUDA_RESTRICT ss_partial = ss_partial_ptr;
+  const float* GGML_CUDA_RESTRICT norm = norm_ptr;
+  float* GGML_CUDA_RESTRICT stream_normed = stream_normed_ptr;
+  const int c = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int d_begin = c * chunk_pre_w;
+  const int d_end = min(d_begin + chunk_pre_w, width);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  float ss_tot = 0.0F;
+  const float* sp = ss_partial + static_cast<std::int64_t>(t) * chunks_pre;
+  for (int i = 0; i < chunks_pre; ++i) ss_tot += sp[i];
+  const float inv_rms = rsqrtf(ss_tot / static_cast<float>(width) + rms_eps);
+
+  if constexpr (kVec4) {
+    const int width4 = width >> 2;
+    const auto* norm4 = reinterpret_cast<const float4*>(norm);
+    float4* out_tok4 =
+        reinterpret_cast<float4*>(stream_normed) + static_cast<std::int64_t>(t) * width4;
+    for (int d4 = (d_begin >> 2) + tid; d4 < (d_end >> 2); d4 += kDecodePreThreads) {
+      const float4 fv = out_tok4[d4];
+      const float4 nv = norm4[d4];
+      out_tok4[d4] = make_float4(fv.x * inv_rms * nv.x, fv.y * inv_rms * nv.y,
+                                 fv.z * inv_rms * nv.z, fv.w * inv_rms * nv.w);
+    }
+  } else {
+    float* out_tok = stream_normed + static_cast<std::int64_t>(t) * width;
+    for (int d = d_begin + tid; d < d_end; d += kDecodePreThreads) {
+      out_tok[d] = out_tok[d] * inv_rms * norm[d];
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+// ---------------------------------------------------------------- Launch Helpers
+
+struct SplitKGeometry {
+  int chunk_w = 0;
+  int chunks = 0;
+  int chunk_pre_w = 0;
+  int chunks_pre = 0;
+  std::uint64_t partials_off = 0;
+  std::uint64_t pre_off = 0;
+  std::uint64_t ss_partial_off = 0;
+  std::uint64_t total_bytes = 0;
+};
+
+SplitKGeometry ComputeSplitKGeometry(int nsm, int width, int tokens) {
+  SplitKGeometry g{};
+  const int safe_nsm = std::max(1, nsm);
+  int chunk_w = std::max(32, (width + safe_nsm - 1) / safe_nsm);
+  const int align_w = width >= 2048 ? 128 : 8;
+  chunk_w = ((chunk_w + align_w - 1) / align_w) * align_w;
+  g.chunk_w = chunk_w;
+  g.chunks = (width + chunk_w - 1) / chunk_w;
+
+  const int target_pre = std::max(1, (safe_nsm + tokens - 1) / tokens);
+  int chunk_pre_w = std::max(kDecodePreThreads, (width + target_pre - 1) / target_pre);
+  chunk_pre_w = ((chunk_pre_w + 31) / 32) * 32;
+  g.chunk_pre_w = chunk_pre_w;
+  g.chunks_pre = (width + chunk_pre_w - 1) / chunk_pre_w;
+
+  auto round256 = [](std::uint64_t b) { return ((b + 255ULL) / 256ULL) * 256ULL; };
+  const std::uint64_t p_bytes = static_cast<std::uint64_t>(tokens) *
+                                static_cast<std::uint64_t>(g.chunks) *
+                                static_cast<std::uint64_t>(kPartialsStride) * sizeof(float);
+  const std::uint64_t pre_bytes = static_cast<std::uint64_t>(tokens) * 4ULL * sizeof(float);
+  const std::uint64_t ss_bytes =
+      static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(g.chunks_pre) * sizeof(float);
+
+  g.partials_off = 0;
+  g.pre_off = round256(p_bytes);
+  g.ss_partial_off = g.pre_off + round256(pre_bytes);
+  g.total_bytes = g.ss_partial_off + round256(ss_bytes);
+  return g;
+}
+
+template <typename WeightT, bool kHasPost>
+void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorParams& params,
+                   SinkhornCorridorSchedule sched, int nsm, int l2_bytes, const ggml_tensor* node,
+                   std::byte* scratch_base, cudaStream_t stream) {
+  const float* y = kHasPost ? static_cast<const float*>(node->src[0]->data) : nullptr;
+  const float* residual = static_cast<const float*>((kHasPost ? node->src[1] : node->src[0])->data);
+  const float* post_in = kHasPost ? static_cast<const float*>(node->src[2]->data) : nullptr;
+  const float* comb_in = kHasPost ? static_cast<const float*>(node->src[3]->data) : nullptr;
+  const WeightT* fn = static_cast<const WeightT*>((kHasPost ? node->src[4] : node->src[1])->data);
+  const float* scale = static_cast<const float*>((kHasPost ? node->src[5] : node->src[2])->data);
+  const float* base = static_cast<const float*>((kHasPost ? node->src[6] : node->src[3])->data);
+  const float* norm = static_cast<const float*>((kHasPost ? node->src[7] : node->src[4])->data);
+
+  const std::int64_t post_nb1 =
+      kHasPost ? static_cast<std::int64_t>(node->src[2]->nb[1] / sizeof(float)) : 0;
+  const std::int64_t comb_nb1 =
+      kHasPost ? static_cast<std::int64_t>(node->src[3]->nb[1] / sizeof(float)) : 0;
+  const std::int64_t comb_nb2 =
+      kHasPost ? static_cast<std::int64_t>(node->src[3]->nb[2] / sizeof(float)) : 0;
+
+  auto* out_bytes = static_cast<std::byte*>(node->data);
+  float* h_out = kHasPost ? reinterpret_cast<float*>(out_bytes + layout.h_off) : nullptr;
+  float* stream_normed = reinterpret_cast<float*>(out_bytes + layout.normed_off);
+  float* post_out = reinterpret_cast<float*>(out_bytes + layout.post_off);
+  float* comb_out = reinterpret_cast<float*>(out_bytes + layout.comb_off);
+
+  const int width = static_cast<int>(layout.width);
+  const int tokens = static_cast<int>(layout.rows);
+  const int iters = static_cast<int>(params.iterations);
+
+  const std::uintptr_t fn_align = sizeof(WeightT) * 4;
+  const bool vec4 = ((width & 3) == 0) && AlignedPtr(residual, 16) && AlignedPtr(fn, fn_align) &&
+                    AlignedPtr(norm, 16) && AlignedPtr(stream_normed, 16) &&
+                    (!kHasPost || (AlignedPtr(y, 16) && AlignedPtr(h_out, 16)));
+
+  if (sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
+      sched == SinkhornCorridorSchedule::kPrefillStrip8 ||
+      sched == SinkhornCorridorSchedule::kPrefillStrip16) {
+    const bool stream_norm_st = l2_bytes > 0 && static_cast<std::int64_t>(tokens) * width *
+                                                        static_cast<std::int64_t>(sizeof(float)) >
+                                                    (static_cast<std::int64_t>(l2_bytes) / 2);
+    auto launch_prefill = [&](auto strip_tag) {
+      constexpr int kStrip = decltype(strip_tag)::value;
+      const int total_strips = std::max(1, (tokens + kStrip - 1) / kStrip);
+      const std::int64_t strip_h_bytes =
+          static_cast<std::int64_t>(kStrip) * width * 4 * static_cast<std::int64_t>(sizeof(float));
+      int grid_strips = total_strips;
+      if (kHasPost && l2_bytes > 0 && strip_h_bytes > 0) {
+        const int l2_cta_cap = static_cast<int>(
+            std::max<std::int64_t>(1, static_cast<std::int64_t>(l2_bytes) / (2 * strip_h_bytes)));
+        grid_strips = std::min(grid_strips, std::min(std::max(1, nsm), l2_cta_cap));
+      } else if (!kHasPost) {
+        grid_strips = std::min(grid_strips, std::max(1, nsm * 2));
+      }
+      const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(grid_strips)),
+                                              dim3(kPrefillThreads), 0, stream);
+      if (vec4) {
+        ggml_cuda_kernel_launch(
+            CorridorPrefillVec4Kernel<WeightT, kHasPost, kStrip>, lp, y, residual, post_in, comb_in,
+            fn, scale, base, norm, h_out, stream_normed, post_out, comb_out, width, tokens,
+            post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters, stream_norm_st);
+      } else {
+        ggml_cuda_kernel_launch(CorridorPrefillScalarKernel<WeightT, kHasPost, kStrip>, lp, y,
+                                residual, post_in, comb_in, fn, scale, base, norm, h_out,
+                                stream_normed, post_out, comb_out, width, tokens, post_nb1,
+                                comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters);
+      }
+    };
+    if (sched == SinkhornCorridorSchedule::kPrefillStrip16) {
+      launch_prefill(std::integral_constant<int, 16>{});
+    } else if (sched == SinkhornCorridorSchedule::kPrefillStrip8) {
+      launch_prefill(std::integral_constant<int, 8>{});
+    } else {
+      launch_prefill(std::integral_constant<int, 4>{});
+    }
+    return;
+  }
+
+  const SplitKGeometry geom = ComputeSplitKGeometry(nsm, width, tokens);
+  float* partials = reinterpret_cast<float*>(scratch_base + geom.partials_off);
+  float* pre_scratch = reinterpret_cast<float*>(scratch_base + geom.pre_off);
+  float* ss_partial = reinterpret_cast<float*>(scratch_base + geom.ss_partial_off);
+  const float* h_src = kHasPost ? h_out : residual;
+
+  const ggml_cuda_kernel_launch_params mix_lp(dim3(static_cast<unsigned>(geom.chunks)),
+                                              dim3(kDecodeMixThreads), 0, stream);
+  if (vec4) {
+    ggml_cuda_kernel_launch(CorridorDecodeMixVec4Kernel<WeightT, kHasPost>, mix_lp, y, residual,
+                            post_in, comb_in, fn, h_out, partials, width, tokens, geom.chunk_w,
+                            geom.chunks, post_nb1, comb_nb1, comb_nb2);
+  } else {
+    ggml_cuda_kernel_launch(CorridorDecodeMixScalarKernel<WeightT, kHasPost>, mix_lp, y, residual,
+                            post_in, comb_in, fn, h_out, partials, width, tokens, geom.chunk_w,
+                            geom.chunks, post_nb1, comb_nb1, comb_nb2);
+  }
+
+  if (sched == SinkhornCorridorSchedule::kSplitKSingleFinish) {
+    if (vec4) {
+      if (width <= 1024) {
+        const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(256), 0,
+                                                stream);
+        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<256, true>, lp, partials, h_src,
+                                scale, base, norm, stream_normed, post_out, comb_out, width,
+                                geom.chunks, params.rms_eps, params.hc_eps, iters);
+      } else {
+        const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
+                                                stream);
+        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, true>, lp, partials, h_src,
+                                scale, base, norm, stream_normed, post_out, comb_out, width,
+                                geom.chunks, params.rms_eps, params.hc_eps, iters);
+      }
+    } else {
+      const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
+                                              stream);
+      ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<1024, false>, lp, partials, h_src,
+                              scale, base, norm, stream_normed, post_out, comb_out, width,
+                              geom.chunks, params.rms_eps, params.hc_eps, iters);
+    }
+    return;
+  }
+
+  ggml_cuda_kernel_launch(
+      CorridorDecodeSinkhornKernel,
+      ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(tokens)), dim3(128), 0, stream),
+      partials, scale, base, pre_scratch, post_out, comb_out, width, geom.chunks, params.rms_eps,
+      params.hc_eps, iters);
+  const ggml_cuda_kernel_launch_params pre_lp(
+      dim3(static_cast<unsigned>(geom.chunks_pre), static_cast<unsigned>(tokens)),
+      dim3(kDecodePreThreads), 0, stream);
+  if (vec4) {
+    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<true>, pre_lp, h_src, pre_scratch,
+                            stream_normed, ss_partial, width, geom.chunk_pre_w, geom.chunks_pre);
+    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<true>, pre_lp, ss_partial, norm, stream_normed,
+                            width, geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
+  } else {
+    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<false>, pre_lp, h_src, pre_scratch,
+                            stream_normed, ss_partial, width, geom.chunk_pre_w, geom.chunks_pre);
+    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<false>, pre_lp, ss_partial, norm,
+                            stream_normed, width, geom.chunk_pre_w, geom.chunks_pre,
+                            params.rms_eps);
+  }
+}
+
+SinkhornCorridorSchedule ResolveAutoSchedule(int nsm, int tokens) {
+  const int safe_nsm = std::max(1, nsm);
+  if (tokens <= std::max(16, safe_nsm)) return SinkhornCorridorSchedule::kSplitKSingleFinish;
+  if (tokens <= 2 * safe_nsm) return SinkhornCorridorSchedule::kSplitKMultiSmFinish;
+  return SinkhornCorridorSchedule::kPrefillStrip4;
+}
+
+}  // namespace
+
+std::expected<std::uint64_t, KernelFailure> PlanSinkhornCorridor(const LaunchContext& launch,
+                                                                 const ggml_tensor* node) {
+  if (auto checked = CheckSinkhornCorridor(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto params = SinkhornCorridorParamsOf(node);
+  const bool has_post = params.has_post != 0U;
+  const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
+  const int width = static_cast<int>(x->ne[0]);
+  const int tokens = static_cast<int>(x->ne[2]);
+  const int nsm = Device(launch).nsm;
+  const auto sched = ResolveAutoSchedule(nsm, tokens);
+  if (sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
+      sched == SinkhornCorridorSchedule::kPrefillStrip8 ||
+      sched == SinkhornCorridorSchedule::kPrefillStrip16) {
+    return std::uint64_t{0};
+  }
+  return ComputeSplitKGeometry(nsm, width, tokens).total_bytes;
+}
+
+std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
+    LaunchContext& launch, ggml_tensor* node, SinkhornCorridorSchedule schedule) {
+  if (auto checked = CheckSinkhornCorridor(node); !checked) {
+    return checked;
+  }
+  const auto params = SinkhornCorridorParamsOf(node);
+  const bool has_post = params.has_post != 0U;
+  const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
+  const ggml_tensor* fn = has_post ? node->src[4] : node->src[1];
+  const auto layout = *SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
+                                             static_cast<std::uint64_t>(x->ne[2]), has_post);
+  const int width = static_cast<int>(layout.width);
+  const int tokens = static_cast<int>(layout.rows);
+  const int nsm = Device(launch).nsm;
+  const int l2_bytes = QueryL2CacheBytes(launch.device());
+
+  const SinkhornCorridorSchedule resolved =
+      schedule == SinkhornCorridorSchedule::kAuto ? ResolveAutoSchedule(nsm, tokens) : schedule;
+
+  const std::uint64_t scratch_bytes = (resolved == SinkhornCorridorSchedule::kSplitKSingleFinish ||
+                                       resolved == SinkhornCorridorSchedule::kSplitKMultiSmFinish)
+                                          ? ComputeSplitKGeometry(nsm, width, tokens).total_bytes
+                                          : 0ULL;
+
+  return launch.Run(base::Bytes(scratch_bytes), [&](ggml_backend_cuda_context& context) {
+    std::size_t alloc_size = 0;
+    std::byte* scratch_ptr =
+        scratch_bytes > 0
+            ? static_cast<std::byte*>(context.pool().alloc(scratch_bytes, &alloc_size))
+            : nullptr;
+    const cudaStream_t stream = context.stream();
+    auto launch_fn = [&](auto weight_tag) {
+      using WeightT = decltype(weight_tag);
+      if (has_post) {
+        DispatchTyped<WeightT, true>(layout, params, resolved, nsm, l2_bytes, node, scratch_ptr,
+                                     stream);
+      } else {
+        DispatchTyped<WeightT, false>(layout, params, resolved, nsm, l2_bytes, node, scratch_ptr,
+                                      stream);
+      }
+    };
+    switch (fn->type) {
+      case GGML_TYPE_F16:
+        launch_fn(__half{});
+        break;
+      case GGML_TYPE_BF16:
+        launch_fn(__nv_bfloat16{});
+        break;
+      default:
+        launch_fn(float{});
+        break;
+    }
+    if (scratch_ptr != nullptr) {
+      context.pool().free(scratch_ptr, alloc_size);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunSinkhornCorridor(LaunchContext& launch, ggml_tensor* node) {
+  return RunSinkhornCorridorWithSchedule(launch, node, SinkhornCorridorSchedule::kAuto);
+}
+
+}  // namespace llmp::kernels::ggml

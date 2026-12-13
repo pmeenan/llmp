@@ -39,6 +39,7 @@
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
 
 namespace llmp::kernels::ggml {
@@ -165,6 +166,8 @@ Planned Attention(const LaunchContext& launch, const PlanStep& step) {
 const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kConv2dTiledF32, &First<&PlanConv2dTiledF32>},
     {kConv1x1Name, &First<&PlanConv1x1>},
+    {kSinkhornPreCorridorName, &First<&PlanSinkhornCorridor>},
+    {kSinkhornPostPreCorridorName, &First<&PlanSinkhornCorridor>},
     {kGroupNormName, &First<&PlanGroupNorm>},
     {kMulMatCublas,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {

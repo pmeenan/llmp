@@ -38,6 +38,7 @@
 #include "execution/registry.h"
 #include "families/dsv4.h"
 #include "ir/builder.h"
+#include "ir/decompose.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
@@ -50,6 +51,7 @@
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
@@ -4983,6 +4985,186 @@ TEST_F(GgmlLowerDsv4Gpu, SigmoidRoute512ExpertsAccuracyTieBreakAndRefuses1025) {
   auto* big_bias = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 1025));
   auto* big_route = Place(kg::RouteSigmoidTopK(c, big_logits, big_bias, 22, true, 5.0F));
   EXPECT_FALSE(kg::CheckDsv4Route(big_route).has_value());
+}
+
+TEST_F(GgmlLowerDsv4Gpu, FusedSinkhornCorridorInitAndPostPreMatchReferenceAcrossDecodeAndPrefill) {
+  constexpr std::uint64_t width = 1024, hc = 4, mixes = 24;
+  constexpr std::uint32_t iterations = 20;
+  constexpr float rms_eps = 1e-5F, hc_eps = 1e-6F;
+
+  for (const std::uint32_t rows : {8U, 512U}) {
+    SCOPED_TRACE(rows);
+    ir::Builder b;
+    b.SetJoined();
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto pin_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hc, rows})));
+    const auto cin_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hc, hc, rows})));
+
+    const auto make_weight = [&](std::uint16_t role, Encoding enc,
+                                 std::initializer_list<std::uint64_t> dims) {
+      return b.Weight(ir::Dense(enc, ir::ShapeOf(dims)), {.role = role});
+    };
+    const auto fn0 = make_weight(0, Encoding::kBF16, {width * hc, mixes});
+    const auto sc0 = make_weight(1, Encoding::kF32, {3});
+    const auto bs0 = make_weight(2, Encoding::kF32, {mixes});
+    const auto n0 = make_weight(3, Encoding::kF32, {width});
+    const auto fn1 = make_weight(4, Encoding::kF32, {width * hc, mixes});
+    const auto sc1 = make_weight(5, Encoding::kF32, {3});
+    const auto bs1 = make_weight(6, Encoding::kF32, {mixes});
+    const auto n1 = make_weight(7, Encoding::kF32, {width});
+
+    const ir::SinkhornPreParams params{.streams = static_cast<std::uint32_t>(hc),
+                                       .eps = rms_eps,
+                                       .hc_eps = hc_eps,
+                                       .iterations = iterations};
+    const auto init_outs =
+        ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                      std::array{x0, fn0, sc0, bs0, n0}, {});
+    ASSERT_EQ(init_outs.n, 3U);
+
+    // Next layer branch -> Site 1 Post+Mix+Pre using HcPost(y, x0, pin_in, cin_in).
+    b.SetComponent(1);
+    const auto y1 = b.Scale(init_outs.ids[0], 0.5F);
+    const auto h1 = b.HcPost(y1, x0, pin_in, cin_in, {.streams = static_cast<std::uint32_t>(hc)});
+    b.SetComponent(2);
+    const auto post_outs =
+        ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                      std::array{h1, fn1, sc1, bs1, n1}, {});
+    ASSERT_EQ(post_outs.n, 3U);
+
+    b.Output(init_outs.ids[0]);
+    b.Output(h1);
+    b.Output(post_outs.ids[0]);
+    b.Output(post_outs.ids[1]);
+    b.Output(post_outs.ids[2]);
+
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+
+    auto reference = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(reference) << (reference ? "" : reference.error().detail);
+
+    const std::array<ir::TensorId, 8> w_ids{fn0, sc0, bs0, n0, fn1, sc1, bs1, n1};
+    auto cloned_graph = graph->Clone();
+    ASSERT_TRUE(cloned_graph) << cloned_graph.error().detail;
+    co::StepGraph step{.graph = std::move(*cloned_graph),
+                       .inputs = {{.tensor = x0, .kind = co::InputKind::kFeatures},
+                                  {.tensor = pin_in, .kind = co::InputKind::kFeatures},
+                                  {.tensor = cin_in, .kind = co::InputKind::kFeatures}},
+                       .weights = {},
+                       .state = {}};
+    std::vector<std::uint64_t> w_addrs(w_ids.size(), 0);
+    for (std::uint16_t i = 0; i < w_ids.size(); ++i) {
+      const auto& td = graph->tensor(w_ids[i]);
+      const std::uint64_t elem_b = td.format.encoding == Encoding::kBF16 ? 2ULL : 4ULL;
+      const std::uint64_t bytes = td.ne(0) * td.ne(1) * elem_b;
+      w_addrs[i] = Allocate(bytes);
+      step.weights.push_back({.tensor = w_ids[i],
+                              .ref = {.role = i},
+                              .parts = {{"weight", llmp::format::PartRole::kData}}});
+    }
+
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = 0, .want_head = false}}};
+    pl::Policy policy;
+    policy.max_decode_rows = 16;
+    pl::Canonicalize(policy);
+    auto plan =
+        pl::Plan(step.graph.Clone(), *registry, {.device_class = "sm_121", .arch = 121}, policy,
+                 {.staged = std::vector<ir::TensorId>{x0, pin_in, cin_in},
+                  .written = kg::WrittenBytes,
+                  .within = kg::WithinRoot,
+                  .shape = &shape});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+
+    const auto count_impl = [&](std::string_view name) {
+      return std::ranges::count_if(plan->steps, [&](const auto& ps) {
+        return registry->at(ps.implementation).name == name;
+      });
+    };
+    EXPECT_EQ(count_impl(kg::kSinkhornPostPreCorridorName), 1);
+    if (rows > 16U) {
+      EXPECT_EQ(count_impl(kg::kSinkhornPreCorridorName), 1);
+    }
+
+    const kn::Addresses addresses{
+        .weight = [&](const ir::WeightRef& ref, llmp::format::PartRole role) -> std::uint64_t {
+          return role == llmp::format::PartRole::kData && ref.role < w_addrs.size()
+                     ? w_addrs[ref.role]
+                     : 0ULL;
+        },
+        .weight_rows = {},
+        .state = {},
+        .save = {},
+        .activations = Allocate(plan->placement.extent),
+        .activation_bytes = plan->placement.extent};
+    auto lowered_res = kg::LowerStep({*plan, step, shape, addresses, 65536}, *registry,
+                                     kg::DeviceChoicesOf(*launch));
+    ASSERT_TRUE(lowered_res) << (lowered_res ? "" : lowered_res.error().detail);
+    lowered.push_back(std::make_unique<kg::LoweredStep>(std::move(*lowered_res)));
+    auto* lowered_step = lowered.back().get();
+
+    // Populate weights (fn0 in BF16, others F32) for both GPU & reference.
+    auto fn0_f32 = Values(width * hc * mixes, 0.015F);
+    std::vector<ggml_bf16_t> fn0_bf16(fn0_f32.size());
+    ggml_fp32_to_bf16_row(fn0_f32.data(), fn0_bf16.data(),
+                          static_cast<std::int64_t>(fn0_f32.size()));
+    for (std::size_t i = 0; i < fn0_f32.size(); ++i) fn0_f32[i] = ggml_bf16_to_fp32(fn0_bf16[i]);
+
+    const auto fn1_f32 = Values(width * hc * mixes, 0.013F);
+    const std::vector<float> sc_vals{0.6F, 0.7F, 0.8F};
+    const auto bs0_vals = Values(mixes, 0.09F);
+    const auto bs1_vals = Values(mixes, -0.07F);
+    const auto n0_vals = Values(width, 0.75F);
+    const auto n1_vals = Values(width, 0.85F);
+
+    Upload(Leaf(*lowered_step, fn0), fn0_bf16);
+    Upload(Leaf(*lowered_step, sc0), sc_vals);
+    Upload(Leaf(*lowered_step, bs0), bs0_vals);
+    Upload(Leaf(*lowered_step, n0), n0_vals);
+    Upload(Leaf(*lowered_step, fn1), fn1_f32);
+    Upload(Leaf(*lowered_step, sc1), sc_vals);
+    Upload(Leaf(*lowered_step, bs1), bs1_vals);
+    Upload(Leaf(*lowered_step, n1), n1_vals);
+
+    ASSERT_TRUE(reference->BindValues(fn0, fn0_f32));
+    ASSERT_TRUE(reference->BindValues(sc0, sc_vals));
+    ASSERT_TRUE(reference->BindValues(bs0, bs0_vals));
+    ASSERT_TRUE(reference->BindValues(n0, n0_vals));
+    ASSERT_TRUE(reference->BindValues(fn1, fn1_f32));
+    ASSERT_TRUE(reference->BindValues(sc1, sc_vals));
+    ASSERT_TRUE(reference->BindValues(bs1, bs1_vals));
+    ASSERT_TRUE(reference->BindValues(n1, n1_vals));
+
+    const auto x_vals = Values(width * hc * rows, 0.25F);
+    const auto pin_vals = Values(hc * rows, 0.35F);
+    const auto cin_vals = Values(hc * hc * rows, 0.2F);
+    Upload(Leaf(*lowered_step, x0), x_vals);
+    Upload(Leaf(*lowered_step, pin_in), pin_vals);
+    Upload(Leaf(*lowered_step, cin_in), cin_vals);
+    ASSERT_TRUE(reference->BindValues(x0, x_vals));
+    ASSERT_TRUE(reference->BindValues(pin_in, pin_vals));
+    ASSERT_TRUE(reference->BindValues(cin_in, cin_vals));
+
+    ASSERT_TRUE(reference->Run());
+    RunAndReplay(*lowered_step);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(lowered_step->keep.size(), graph->outputs().size());
+    for (std::size_t i = 0; i < lowered_step->keep.size(); ++i) {
+      const auto want = reference->Values(graph->outputs()[i]);
+      ASSERT_TRUE(want);
+      const auto got = Read(lowered_step->keep[i]);
+      ASSERT_EQ(got.size(), want->size());
+      double err = 0.0, norm = 0.0;
+      for (std::size_t j = 0; j < got.size(); ++j) {
+        ASSERT_TRUE(std::isfinite(got[j]));
+        const double d = static_cast<double>(got[j]) - static_cast<double>((*want)[j]);
+        const double w = static_cast<double>((*want)[j]);
+        err += d * d;
+        norm += w * w;
+      }
+      EXPECT_LE(err / std::max(norm, 1e-12), 1e-8) << "output=" << i << " rows=" << rows;
+    }
+  }
 }
 
 }  // namespace

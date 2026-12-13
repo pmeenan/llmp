@@ -594,6 +594,24 @@ LLMP_GGML_RECIPE(kDsv4HcPostNormF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kH
                    return RunDsv4HcPostNormF16(launch, n[0], n[1]);
                  }))
 
+LLMP_GGML_RECIPE(kSinkhornPreCorridorName, llmp::ir::Fused(llmp::ir::FusedKind::kSinkhornHcInit),
+                 "SinkhornCorridorInit: fused RmsNorm(4W) + fn Split-K/Prefill + Sinkhorn + "
+                 "HcPre + RmsNorm(W)*norm producing packed normed, post, and comb outputs",
+                 1, ([](ConstNodes n) { return CheckSinkhornCorridor(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunSinkhornCorridor(launch, n[0]);
+                 }))
+
+LLMP_GGML_RECIPE(kSinkhornPostPreCorridorName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kSinkhornHcPostPre),
+                 "SinkhornCorridorPost: fused HcPost + RmsNorm(4W) + fn Split-K/Prefill + "
+                 "Sinkhorn + HcPre + RmsNorm(W)*norm producing packed streams, normed, post, "
+                 "and comb outputs",
+                 1, ([](ConstNodes n) { return CheckSinkhornCorridor(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunSinkhornCorridor(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4OutAName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "paid raw-Q8 packing, inverse tail64 RoPE, staged F16/HMMA grouped output-A "
                  "into canonical F32 output; borrowed ds4 numerical core",

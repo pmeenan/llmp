@@ -470,6 +470,20 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
                                          .k = x->ne(0) * x->ne(1),
                                          .n = s0 == nullptr ? 0 : s0->ne(1) * s0->ne(2)};
       }
+      case FusedKind::kSinkhornHcPostPre: {
+        const ir::TensorDesc* fn = At(sources, 4);
+        return s0 == nullptr ? QueryShape{}
+                             : QueryShape{.rows = s0->ne(1),
+                                          .k = fn == nullptr ? s0->ne(0) : fn->ne(0),
+                                          .n = fn == nullptr ? 0 : fn->ne(1)};
+      }
+      case FusedKind::kSinkhornHcInit: {
+        const ir::TensorDesc* fn = At(sources, 1);
+        return s0 == nullptr ? QueryShape{}
+                             : QueryShape{.rows = s0->ne(2),
+                                          .k = fn == nullptr ? s0->ne(0) : fn->ne(0),
+                                          .n = fn == nullptr ? 0 : fn->ne(1)};
+      }
       default:
         break;
     }

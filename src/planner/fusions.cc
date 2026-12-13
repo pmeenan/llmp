@@ -3876,6 +3876,429 @@ std::optional<Match> HcPostFlatNormMatch(const MatchContext& c, NodeId anchor) {
   return match.Finish({{post_id, 0}}, std::move(emit), sources);
 }
 
+namespace {
+
+std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anchor,
+                                               bool want_post) {
+  if (c.taken(anchor)) return std::nullopt;
+  const ir::Node& end_node = c.node(anchor);
+
+  // Round-1 upgrade over decode Round-0 FusedKind::kSinkhornHcPre + upstream Op::kHcPost.
+  if (want_post && end_node.key == ir::Fused(FusedKind::kSinkhornHcPre)) {
+    if (end_node.nsrc != 5 || end_node.nout != 3) return std::nullopt;
+    const NodeId post_id = Made(c, end_node.src[0]);
+    if (!Is(c, post_id, Op::kHcPost) || c.taken(post_id)) return std::nullopt;
+    const ir::Node& post = c.node(post_id);
+    if (post.nsrc != 4 || !post.src[3].valid()) return std::nullopt;
+    const auto sp = end_node.Params<ir::SinkhornPreParams>();
+    if (sp.streams != 4 || post.params != ir::ToBytes(ir::HcParams{.streams = sp.streams})) {
+      return std::nullopt;
+    }
+    if (post.batch != end_node.batch ||
+        c.tensor(post.out[0]).segment != c.tensor(end_node.out[0]).segment) {
+      return std::nullopt;
+    }
+    const std::array<TensorId, 8> sources{post.src[0],     post.src[1],     post.src[2],
+                                          post.src[3],     end_node.src[1], end_node.src[2],
+                                          end_node.src[3], end_node.src[4]};
+    const std::array<TensorId, 4> outputs{post.out[0], end_node.out[0], end_node.out[1],
+                                          end_node.out[2]};
+    if (!ir::IsContiguous(c.tensor(sources[0])) || !ir::IsContiguous(c.tensor(sources[1]))) {
+      return std::nullopt;
+    }
+    for (std::size_t i = 4; i < sources.size(); ++i) {
+      if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
+    }
+    if (c.tensor(sources[2]).format.layout != format::Layout::kDense ||
+        c.tensor(sources[2]).nb[0] != sizeof(float) ||
+        c.tensor(sources[3]).format.layout != format::Layout::kDense ||
+        c.tensor(sources[3]).nb[0] != sizeof(float)) {
+      return std::nullopt;
+    }
+    const NodeId place = post_id;
+    Building match(c);
+    if (!match.Add({post_id, anchor})) return std::nullopt;
+    if (!match.Pull(place, std::span<const TensorId>(sources).subspan(4)) ||
+        !match.Closed(outputs)) {
+      return std::nullopt;
+    }
+    for (const TensorId out : outputs) {
+      for (const NodeId reader : c.readers(out)) {
+        if (reader < place && !match.Has(reader)) return std::nullopt;
+      }
+    }
+    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcPostPre), Descs(c, sources), Descs(c, outputs),
+             ir::ToBytes(sp))) {
+      return std::nullopt;
+    }
+    auto pulled = match.TakePulled();
+    auto emit = [sources, outputs, sp, place, pulled = std::move(pulled)](RewriteContext& r, int) {
+      PullLeaves(r, pulled);
+      ContextOf(r, r.original().node(place));
+      std::array<TensorId, 8> mapped_sources{};
+      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
+      const auto out = r.builder().Fused(FusedKind::kSinkhornHcPostPre, mapped_sources, sp);
+      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
+    };
+    return match.Finish({{place, 0}}, std::move(emit), sources);
+  }
+
+  // Round-1 upgrade over decode Round-0 FusedKind::kSinkhornHcPre when not fed by a fusable
+  // 4-source Op::kHcPost (e.g., Layer 0 Init site).
+  if (!want_post && end_node.key == ir::Fused(FusedKind::kSinkhornHcPre)) {
+    if (end_node.nsrc != 5 || end_node.nout != 3) return std::nullopt;
+    const auto sp = end_node.Params<ir::SinkhornPreParams>();
+    const TensorId h_src = end_node.src[0];
+    if (sp.streams != 4 || !ir::IsContiguous(c.tensor(h_src))) return std::nullopt;
+    const NodeId maybe_post = Made(c, h_src);
+    const bool fusable_hc_post =
+        Is(c, maybe_post, Op::kHcPost) && !c.taken(maybe_post) && c.node(maybe_post).nsrc == 4 &&
+        c.node(maybe_post).src[3].valid() &&
+        c.node(maybe_post).params == ir::ToBytes(ir::HcParams{.streams = 4}) &&
+        c.node(maybe_post).batch == end_node.batch &&
+        c.tensor(c.node(maybe_post).out[0]).segment == c.tensor(end_node.out[0]).segment &&
+        ir::IsContiguous(c.tensor(c.node(maybe_post).src[0])) &&
+        ir::IsContiguous(c.tensor(c.node(maybe_post).src[1])) &&
+        c.tensor(c.node(maybe_post).src[2]).format.layout == format::Layout::kDense &&
+        c.tensor(c.node(maybe_post).src[2]).nb[0] == sizeof(float) &&
+        c.tensor(c.node(maybe_post).src[3]).format.layout == format::Layout::kDense &&
+        c.tensor(c.node(maybe_post).src[3]).nb[0] == sizeof(float);
+    if (fusable_hc_post) return std::nullopt;
+    const std::array<TensorId, 5> sources{end_node.src[0], end_node.src[1], end_node.src[2],
+                                          end_node.src[3], end_node.src[4]};
+    for (std::size_t i = 1; i < sources.size(); ++i) {
+      if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
+    }
+    const std::array<TensorId, 3> outputs{end_node.out[0], end_node.out[1], end_node.out[2]};
+    Building match(c);
+    if (!match.Add(anchor) || !match.Closed(outputs)) return std::nullopt;
+    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcInit), Descs(c, sources), Descs(c, outputs),
+             ir::ToBytes(sp))) {
+      return std::nullopt;
+    }
+    auto emit = [=](RewriteContext& r, int) {
+      ContextOf(r, r.original().node(anchor));
+      std::array<TensorId, 5> mapped_sources{};
+      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
+      const auto out = r.builder().Fused(FusedKind::kSinkhornHcInit, mapped_sources, sp);
+      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
+    };
+    return match.Finish({{anchor, 0}}, std::move(emit), sources);
+  }
+
+  // Unfused primitive chain / Round-0 (kHcNormPost + kRmsNormMul) form.
+  TensorId folded{};
+  TensorId norm{};
+  TensorId normed_out{};
+  float rms_eps = 0.0F;
+  std::vector<NodeId> body_nodes;
+  if (end_node.key == ir::Fused(FusedKind::kRmsNormMul)) {
+    if (end_node.nsrc != 2 || end_node.nout != 1) return std::nullopt;
+    folded = end_node.src[0];
+    norm = end_node.src[1];
+    normed_out = end_node.out[0];
+    rms_eps = end_node.Params<ir::NormParams>().eps;
+    body_nodes.push_back(anchor);
+  } else if (Is(c, anchor, Op::kMul)) {
+    const NodeId norm_id = Made(c, end_node.src[0]);
+    if (!Is(c, norm_id, Op::kRmsNorm) || c.taken(norm_id)) return std::nullopt;
+    folded = c.node(norm_id).src[0];
+    norm = end_node.src[1];
+    normed_out = end_node.out[0];
+    rms_eps = c.node(norm_id).Params<ir::NormParams>().eps;
+    body_nodes.push_back(norm_id);
+    body_nodes.push_back(anchor);
+  } else {
+    return std::nullopt;
+  }
+  if (!Weight(c, norm) || !ir::IsContiguous(c.tensor(norm))) return std::nullopt;
+
+  const NodeId fold_id = Made(c, folded);
+  if (!Is(c, fold_id, Op::kHcPre) || c.taken(fold_id)) return std::nullopt;
+  if (c.node(fold_id).params !=
+      ir::ToBytes(ir::HcParams{.fold = ir::HcFold::kWeights, .streams = 4})) {
+    return std::nullopt;
+  }
+  const TensorId h_src = c.node(fold_id).src[0];
+  const TensorId pre_t = c.node(fold_id).src[1];
+  if (!ir::IsContiguous(c.tensor(h_src))) return std::nullopt;
+  const std::uint64_t width = c.tensor(h_src).ne(0);
+  const std::uint64_t tokens = c.tensor(h_src).ne(2);
+  if (width == 0 || tokens == 0 || c.tensor(h_src).ne(1) != 4) return std::nullopt;
+
+  const NodeId pre_scale_id = Made(c, pre_t);
+  if (!Is(c, pre_scale_id, Op::kScale) || c.taken(pre_scale_id)) return std::nullopt;
+  const auto pre_sp = c.node(pre_scale_id).Params<ir::ScaleParams>();
+  if (pre_sp.scale != 1.0F) return std::nullopt;
+  const float hc_eps = pre_sp.bias;
+
+  const NodeId pre_sig_id = Made(c, c.node(pre_scale_id).src[0]);
+  const NodeId pre_add_id = IsUnary(c, pre_sig_id, ir::UnaryFn::kSigmoid) && !c.taken(pre_sig_id)
+                                ? Made(c, c.node(pre_sig_id).src[0])
+                                : NodeId{};
+  const NodeId pre_mul_id = Is(c, pre_add_id, Op::kAdd) && !c.taken(pre_add_id)
+                                ? Made(c, c.node(pre_add_id).src[0])
+                                : NodeId{};
+  if (!Is(c, pre_mul_id, Op::kMul) || c.taken(pre_mul_id)) return std::nullopt;
+
+  const NodeId pre_run_v = Made(c, c.node(pre_mul_id).src[0]);
+  const NodeId pre_scale_v = Made(c, c.node(pre_mul_id).src[1]);
+  const NodeId pre_base_v = Made(c, c.node(pre_add_id).src[1]);
+  if (!Is(c, pre_run_v, Op::kView) || c.taken(pre_run_v) || !Is(c, pre_scale_v, Op::kView) ||
+      c.taken(pre_scale_v) || !Is(c, pre_base_v, Op::kView) || c.taken(pre_base_v)) {
+    return std::nullopt;
+  }
+
+  const TensorId mixes = c.node(pre_run_v).src[0];
+  const TensorId scale = c.node(pre_scale_v).src[0];
+  const TensorId base = c.node(pre_base_v).src[0];
+  if (!Weight(c, scale) || !Weight(c, base) || !ir::IsContiguous(c.tensor(scale)) ||
+      !ir::IsContiguous(c.tensor(base))) {
+    return std::nullopt;
+  }
+  const auto& pre_run_td = c.tensor(c.node(pre_run_v).out[0]);
+  const auto& pre_scale_td = c.tensor(c.node(pre_scale_v).out[0]);
+  const auto& pre_base_td = c.tensor(c.node(pre_base_v).out[0]);
+  const auto& mixes_td = c.tensor(c.node(pre_run_v).src[0]);
+  if (pre_run_td.view_offset != 0 || pre_run_td.ne(0) != 4 || pre_run_td.ne(1) != tokens ||
+      pre_run_td.ne(2) != 1 || pre_run_td.ne(3) != 1 || pre_run_td.nb[0] != mixes_td.nb[0] ||
+      pre_run_td.nb[1] != mixes_td.nb[1] || pre_scale_td.view_offset != 0 ||
+      pre_scale_td.ne(0) != 1 || pre_scale_td.ne(1) != 1 || pre_scale_td.ne(2) != 1 ||
+      pre_scale_td.ne(3) != 1 || pre_base_td.view_offset != 0 || pre_base_td.ne(0) != 4 ||
+      pre_base_td.ne(1) != 1 || pre_base_td.ne(2) != 1 || pre_base_td.ne(3) != 1 ||
+      pre_base_td.nb[0] != sizeof(float)) {
+    return std::nullopt;
+  }
+
+  const NodeId mix_prod_id = Made(c, mixes);
+  if (!Is(c, mix_prod_id, Op::kMatMul) || c.taken(mix_prod_id) ||
+      c.node(mix_prod_id).params != ir::ToBytes(ir::ProductParams{})) {
+    return std::nullopt;
+  }
+  const TensorId fn = c.node(mix_prod_id).src[0];
+  const TensorId flat_norm = c.node(mix_prod_id).src[1];
+  if (!Weight(c, fn) || !ir::IsContiguous(c.tensor(fn))) return std::nullopt;
+
+  // Locate comb (Op::kHcMix kSinkhorn) and post tail reading `mixes`.
+  NodeId comb_id{};
+  NodeId post_run_v{};
+  NodeId post_mul_id{};
+  NodeId post_scale_v{};
+  NodeId post_add_id{};
+  NodeId post_base_v{};
+  NodeId post_sig_id{};
+  NodeId post_scale_id{};
+  for (const NodeId r : c.readers(mixes)) {
+    if (c.taken(r)) continue;
+    if (Is(c, r, Op::kHcMix)) {
+      const auto& rn = c.node(r);
+      const auto hp = rn.Params<ir::HcParams>();
+      if (rn.src[0] == mixes && rn.src[1] == scale && rn.src[2] == base &&
+          hp.mix == ir::HcMixKind::kSinkhorn && hp.streams == 4 && hp.iterations >= 1 &&
+          hp.mix_offset == 0 && hp.scale_index == 0 && hp.eps == hc_eps &&
+          rn.params == ir::ToBytes(ir::HcParams{.mix = ir::HcMixKind::kSinkhorn,
+                                                .streams = 4,
+                                                .iterations = hp.iterations,
+                                                .eps = hc_eps})) {
+        comb_id = r;
+      }
+      continue;
+    }
+    if (Is(c, r, Op::kView) && r != pre_run_v) {
+      const auto& vtd = c.tensor(c.node(r).out[0]);
+      if (vtd.view_offset != 4 * mixes_td.nb[0] || vtd.ne(0) != 4 || vtd.ne(1) != tokens ||
+          vtd.ne(2) != 1 || vtd.ne(3) != 1 || vtd.nb[0] != mixes_td.nb[0] ||
+          vtd.nb[1] != mixes_td.nb[1]) {
+        continue;
+      }
+      const NodeId m = OnlyOf(c, c.node(r).out[0], Op::kMul).value_or(NodeId{});
+      const NodeId a =
+          m.valid() ? OnlyOf(c, c.node(m).out[0], Op::kAdd).value_or(NodeId{}) : NodeId{};
+      const NodeId s =
+          a.valid() ? OnlyOf(c, c.node(a).out[0], Op::kUnary).value_or(NodeId{}) : NodeId{};
+      const NodeId sc =
+          s.valid() ? OnlyOf(c, c.node(s).out[0], Op::kScale).value_or(NodeId{}) : NodeId{};
+      if (!m.valid() || !a.valid() || !s.valid() || !sc.valid() || c.taken(m) || c.taken(a) ||
+          c.taken(s) || c.taken(sc) || !IsUnary(c, s, ir::UnaryFn::kSigmoid)) {
+        continue;
+      }
+      const auto psp = c.node(sc).Params<ir::ScaleParams>();
+      if (psp.scale != 2.0F || psp.bias != 0.0F) continue;
+      const NodeId sv = Made(c, c.node(m).src[1]);
+      const NodeId bv = Made(c, c.node(a).src[1]);
+      if (!Is(c, sv, Op::kView) || c.taken(sv) || !Is(c, bv, Op::kView) || c.taken(bv)) continue;
+      const auto& svd = c.tensor(c.node(sv).out[0]);
+      const auto& bvd = c.tensor(c.node(bv).out[0]);
+      if (c.node(sv).src[0] != scale || svd.view_offset != sizeof(float) || svd.ne(0) != 1 ||
+          svd.ne(1) != 1 || svd.ne(2) != 1 || svd.ne(3) != 1 || c.node(bv).src[0] != base ||
+          bvd.view_offset != 4 * sizeof(float) || bvd.ne(0) != 4 || bvd.ne(1) != 1 ||
+          bvd.ne(2) != 1 || bvd.ne(3) != 1 || bvd.nb[0] != sizeof(float)) {
+        continue;
+      }
+      post_run_v = r;
+      post_mul_id = m;
+      post_scale_v = sv;
+      post_add_id = a;
+      post_base_v = bv;
+      post_sig_id = s;
+      post_scale_id = sc;
+    }
+  }
+  if (!comb_id.valid() || !post_scale_id.valid()) return std::nullopt;
+
+  const ir::SinkhornPreParams params{
+      .streams = 4,
+      .eps = rms_eps,
+      .hc_eps = hc_eps,
+      .iterations = c.node(comb_id).Params<ir::HcParams>().iterations,
+  };
+
+  body_nodes.insert(body_nodes.end(),
+                    {fold_id, pre_scale_id, pre_sig_id, pre_add_id, pre_mul_id, pre_run_v,
+                     pre_scale_v, pre_base_v, mix_prod_id, comb_id, post_run_v, post_mul_id,
+                     post_scale_v, post_add_id, post_base_v, post_sig_id, post_scale_id});
+
+  const NodeId top_id = Made(c, flat_norm);
+  if (!top_id.valid() || c.taken(top_id)) return std::nullopt;
+  const ir::Node& top = c.node(top_id);
+
+  if (want_post) {
+    TensorId y{}, residual{}, post_in{}, comb_in{};
+    NodeId place{};
+    if (top.key == ir::Fused(FusedKind::kHcNormPost)) {
+      if (top.nsrc != 4 || top.nout != 2 || top.out[1] != flat_norm || top.out[0] != h_src) {
+        return std::nullopt;
+      }
+      const auto np = top.Params<ir::HcNormPostParams>();
+      if (np.streams != 4 || np.eps != rms_eps || top.batch != end_node.batch ||
+          c.tensor(h_src).segment != c.tensor(normed_out).segment) {
+        return std::nullopt;
+      }
+      y = top.src[0];
+      residual = top.src[1];
+      post_in = top.src[2];
+      comb_in = top.src[3];
+      place = top_id;
+      body_nodes.push_back(top_id);
+    } else if (Is(c, top_id, Op::kRmsNorm) && top.Params<ir::NormParams>().eps == rms_eps) {
+      const NodeId flat_id = Made(c, top.src[0]);
+      const NodeId post_id = Is(c, flat_id, Op::kReshape) && !c.taken(flat_id)
+                                 ? Made(c, c.node(flat_id).src[0])
+                                 : NodeId{};
+      if (!Is(c, post_id, Op::kHcPost) || c.taken(post_id) ||
+          Only(c, top.src[0]).value_or(NodeId{}) != top_id) {
+        return std::nullopt;
+      }
+      const ir::Node& post_node = c.node(post_id);
+      if (post_node.nsrc != 4 || !post_node.src[3].valid() || post_node.out[0] != h_src ||
+          post_node.params != ir::ToBytes(ir::HcParams{.streams = 4}) ||
+          post_node.batch != end_node.batch || c.node(flat_id).batch != end_node.batch ||
+          top.batch != end_node.batch ||
+          c.tensor(h_src).segment != c.tensor(normed_out).segment ||
+          c.tensor(top.src[0]).segment != c.tensor(normed_out).segment ||
+          c.tensor(top.out[0]).segment != c.tensor(normed_out).segment) {
+        return std::nullopt;
+      }
+      y = post_node.src[0];
+      residual = post_node.src[1];
+      post_in = post_node.src[2];
+      comb_in = post_node.src[3];
+      place = post_id;
+      body_nodes.push_back(post_id);
+      body_nodes.push_back(flat_id);
+      body_nodes.push_back(top_id);
+    } else {
+      return std::nullopt;
+    }
+
+    if (!ir::IsContiguous(c.tensor(y)) || !ir::IsContiguous(c.tensor(residual)) ||
+        c.tensor(post_in).format.layout != format::Layout::kDense ||
+        c.tensor(post_in).nb[0] != sizeof(float) ||
+        c.tensor(comb_in).format.layout != format::Layout::kDense ||
+        c.tensor(comb_in).nb[0] != sizeof(float)) {
+      return std::nullopt;
+    }
+    const std::array<TensorId, 8> sources{y, residual, post_in, comb_in, fn, scale, base, norm};
+    const std::array<TensorId, 4> outputs{h_src, normed_out, c.node(post_scale_id).out[0],
+                                          c.node(comb_id).out[0]};
+    Building match(c);
+    const bool added = std::ranges::all_of(body_nodes, [&](NodeId nid) { return match.Add(nid); });
+    if (!added || !match.Pull(place, std::span<const TensorId>(sources).subspan(4)) ||
+        !match.Closed(outputs)) {
+      return std::nullopt;
+    }
+    for (const TensorId out : outputs) {
+      for (const NodeId reader : c.readers(out)) {
+        if (reader < place && !match.Has(reader)) return std::nullopt;
+      }
+    }
+    if (!Has(c, ir::Fused(FusedKind::kSinkhornHcPostPre), Descs(c, sources), Descs(c, outputs),
+             ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+    auto pulled = match.TakePulled();
+    auto emit = [sources, outputs, params, place, pulled = std::move(pulled)](RewriteContext& r,
+                                                                              int) {
+      PullLeaves(r, pulled);
+      ContextOf(r, r.original().node(place));
+      std::array<TensorId, 8> mapped_sources{};
+      for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
+      const auto out = r.builder().Fused(FusedKind::kSinkhornHcPostPre, mapped_sources, params);
+      for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
+    };
+    return match.Finish({{place, 0}}, std::move(emit), sources);
+  }
+
+  // !want_post: Init site (Reshape(h_src) -> RmsNorm -> ... -> kRmsNormMul/Mul).
+  if (!Is(c, top_id, Op::kRmsNorm) || top.Params<ir::NormParams>().eps != rms_eps) {
+    return std::nullopt;
+  }
+  const NodeId flat_id = Made(c, top.src[0]);
+  if (!Is(c, flat_id, Op::kReshape) || c.taken(flat_id) || c.node(flat_id).src[0] != h_src ||
+      Only(c, top.src[0]).value_or(NodeId{}) != top_id || top.batch != end_node.batch ||
+      c.node(flat_id).batch != end_node.batch ||
+      c.tensor(h_src).segment != c.tensor(normed_out).segment ||
+      c.tensor(top.src[0]).segment != c.tensor(normed_out).segment ||
+      c.tensor(top.out[0]).segment != c.tensor(normed_out).segment) {
+    return std::nullopt;
+  }
+  body_nodes.push_back(flat_id);
+  body_nodes.push_back(top_id);
+  const std::array<TensorId, 5> sources{h_src, fn, scale, base, norm};
+  const std::array<TensorId, 3> outputs{normed_out, c.node(post_scale_id).out[0],
+                                        c.node(comb_id).out[0]};
+  Building match(c);
+  const bool added = std::ranges::all_of(body_nodes, [&](NodeId nid) { return match.Add(nid); });
+  if (!added || !match.Closed(outputs)) return std::nullopt;
+  for (const TensorId out : outputs) {
+    for (const NodeId reader : c.readers(out)) {
+      if (reader < anchor && !match.Has(reader)) return std::nullopt;
+    }
+  }
+  if (!Has(c, ir::Fused(FusedKind::kSinkhornHcInit), Descs(c, sources), Descs(c, outputs),
+           ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    ContextOf(r, r.original().node(anchor));
+    std::array<TensorId, 5> mapped_sources{};
+    for (std::size_t i = 0; i < sources.size(); ++i) mapped_sources[i] = r.Map(sources[i]);
+    const auto out = r.builder().Fused(FusedKind::kSinkhornHcInit, mapped_sources, params);
+    for (std::size_t i = 0; i < outputs.size(); ++i) r.Set(outputs[i], out[i]);
+  };
+  return match.Finish({{anchor, 0}}, std::move(emit), sources);
+}
+
+}  // namespace
+
+std::optional<Match> SinkhornHcCorridorMatch(const MatchContext& c, NodeId anchor) {
+  return MatchSinkhornCorridorImpl(c, anchor, /*want_post=*/true);
+}
+
+std::optional<Match> SinkhornHcInitCorridorMatch(const MatchContext& c, NodeId anchor) {
+  return MatchSinkhornCorridorImpl(c, anchor, /*want_post=*/false);
+}
+
 // mean_pool_norm_rope_store: an owner's block keys (their raw rows pooled, normed, rotated
 // and rounded, stored at their cells) as llmp.qsa.pool, which writes only
 // the blocks the step completes.

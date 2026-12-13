@@ -3107,8 +3107,48 @@ Outputs DecomposeHcNormPost(D& d, const ParamBytes& params) {
   return Many({post, b.RmsNorm(b.Reshape(post, S(pt.ne(0) * pt.ne(1), pt.ne(2))), p.eps)});
 }
 
-Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
+Outputs DecomposeSinkhornHcPreBody(D& d, TensorId x, TensorId fn, TensorId scale, TensorId base,
+                                   TensorId norm, const SinkhornPreParams& p) {
   Builder& b = d.b();
+  const TensorDesc xd = d.t(x);
+  const std::uint64_t width = xd.ne(0);
+  const std::uint64_t hc = p.streams;
+  const std::uint64_t tokens = xd.ne(2);
+  const TensorId flat = b.Reshape(d.Packed(x), S(width * hc, tokens));
+  const TensorId mixes = b.MatMul(fn, b.RmsNorm(flat, p.eps));
+  if (!b.ok()) return {};
+  const TensorDesc md = d.t(mixes);
+  const auto run = [&](std::uint64_t first) {
+    return d.View2(mixes, hc, tokens, md.nb[0], md.nb[1], first * md.nb[0]);
+  };
+  TensorId post = b.Mul(run(hc), Element(d, scale, 1));
+  post = b.Scale(b.Unary(b.Add(post, Range(d, base, hc, hc)), UnaryFn::kSigmoid), 2.0F);
+  const TensorId comb = b.HcMix(mixes, scale, base,
+                                {.mix = HcMixKind::kSinkhorn,
+                                 .streams = p.streams,
+                                 .iterations = p.iterations,
+                                 .eps = p.hc_eps});
+  TensorId pre = b.Mul(run(0), Element(d, scale, 0));
+  pre = b.Scale(b.Unary(b.Add(pre, Range(d, base, 0, hc)), UnaryFn::kSigmoid), 1.0F, p.hc_eps);
+  const TensorId folded = b.HcPre(x, pre, {.fold = HcFold::kWeights, .streams = p.streams});
+  return Many({b.Mul(b.RmsNorm(folded, p.eps), norm), post, comb});
+}
+
+bool ValidSinkhornPreParams(D& d, const SinkhornPreParams& p, std::uint64_t width,
+                            std::uint64_t tokens) {
+  const std::uint64_t hc = p.streams;
+  constexpr std::uint64_t max = INT64_MAX / sizeof(float);
+  return d.check(hc > 0 && p.iterations > 0 && hc <= max / (hc + 2) && width > 0 && tokens > 0 &&
+                     width <= max / hc && width * hc <= max / tokens,
+                 GraphError::kParams, "positive Sinkhorn parameters with representable storage");
+}
+
+bool HasF32Shape(D& d, TensorId id, const Shape& wanted) {
+  const TensorDesc td = d.t(id);
+  return td.shape().ne == wanted.ne && td.format.encoding == format::Encoding::kF32;
+}
+
+Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
   if (!d.need(5, 5)) return {};
   const auto p = Get<SinkhornPreParams>(params);
   const TensorId x = d.s(0);
@@ -3116,36 +3156,38 @@ Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
   const std::uint64_t width = xd.ne(0);
   const std::uint64_t hc = p.streams;
   const std::uint64_t tokens = xd.ne(2);
-  const auto shape = [&](std::size_t at, const Shape& wanted) {
-    const TensorDesc td = d.t(d.s(at));
-    return td.shape().ne == wanted.ne && td.format.encoding == format::Encoding::kF32;
-  };
-  constexpr std::uint64_t max = INT64_MAX / sizeof(float);
-  if (!d.check(hc > 0 && p.iterations > 0 && hc <= max / (hc + 2) && width > 0 && tokens > 0 &&
-                   width <= max / hc && width * hc <= max / tokens,
-               GraphError::kParams, "positive Sinkhorn parameters with representable storage") ||
-      !d.check(shape(0, S(width, hc, tokens)) && shape(2, S(3)) && shape(3, S((2 + hc) * hc)) &&
-                   shape(4, S(width)) && d.t(d.s(1)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
+  if (!ValidSinkhornPreParams(d, p, width, tokens) ||
+      !d.check(HasF32Shape(d, x, S(width, hc, tokens)) && HasF32Shape(d, d.s(2), S(3)) &&
+                   HasF32Shape(d, d.s(3), S((2 + hc) * hc)) && HasF32Shape(d, d.s(4), S(width)) &&
+                   d.t(d.s(1)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
                GraphError::kShape, "Sinkhorn streams, mixing weights, scales, bases and norm"))
     return {};
-  const TensorId flat = b.Reshape(d.Packed(x), S(width * hc, tokens));
-  const TensorId mixes = b.MatMul(d.s(1), b.RmsNorm(flat, p.eps));
-  if (!b.ok()) return {};
-  const TensorDesc md = d.t(mixes);
-  const auto run = [&](std::uint64_t first) {
-    return d.View2(mixes, hc, tokens, md.nb[0], md.nb[1], first * md.nb[0]);
-  };
-  TensorId post = b.Mul(run(hc), Element(d, d.s(2), 1));
-  post = b.Scale(b.Unary(b.Add(post, Range(d, d.s(3), hc, hc)), UnaryFn::kSigmoid), 2.0F);
-  const TensorId comb = b.HcMix(mixes, d.s(2), d.s(3),
-                                {.mix = HcMixKind::kSinkhorn,
-                                 .streams = p.streams,
-                                 .iterations = p.iterations,
-                                 .eps = p.hc_eps});
-  TensorId pre = b.Mul(run(0), Element(d, d.s(2), 0));
-  pre = b.Scale(b.Unary(b.Add(pre, Range(d, d.s(3), 0, hc)), UnaryFn::kSigmoid), 1.0F, p.hc_eps);
-  const TensorId folded = b.HcPre(x, pre, {.fold = HcFold::kWeights, .streams = p.streams});
-  return Many({b.Mul(b.RmsNorm(folded, p.eps), d.s(4)), post, comb});
+  return DecomposeSinkhornHcPreBody(d, x, d.s(1), d.s(2), d.s(3), d.s(4), p);
+}
+
+Outputs DecomposeSinkhornHcPostPre(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(8, 8)) return {};
+  const auto p = Get<SinkhornPreParams>(params);
+  const TensorId y = d.s(0);
+  const TensorId x = d.s(1);
+  const TensorDesc xd = d.t(x);
+  const std::uint64_t width = xd.ne(0);
+  const std::uint64_t hc = p.streams;
+  const std::uint64_t tokens = xd.ne(2);
+  if (!ValidSinkhornPreParams(d, p, width, tokens) ||
+      !d.check(HasF32Shape(d, y, S(width, tokens)) && HasF32Shape(d, x, S(width, hc, tokens)) &&
+                   HasF32Shape(d, d.s(2), S(hc, tokens)) &&
+                   HasF32Shape(d, d.s(3), S(hc, hc, tokens)) && HasF32Shape(d, d.s(5), S(3)) &&
+                   HasF32Shape(d, d.s(6), S((2 + hc) * hc)) && HasF32Shape(d, d.s(7), S(width)) &&
+                   d.t(d.s(4)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
+               GraphError::kShape,
+               "Sinkhorn post residual, streams, carries, mixing weights, scales, bases and norm"))
+    return {};
+  const TensorId h_out = b.HcPost(y, x, d.s(2), d.s(3), {.streams = p.streams});
+  const Outputs body = DecomposeSinkhornHcPreBody(d, h_out, d.s(4), d.s(5), d.s(6), d.s(7), p);
+  if (!b.ok() || body.n != 3) return {};
+  return Many({h_out, body.ids[0], body.ids[1], body.ids[2]});
 }
 
 Outputs DecomposeHcPrep(D& d, const ParamBytes& params) {

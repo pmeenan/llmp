@@ -40,6 +40,8 @@ std::optional<Match> RmsNormRopeTailMatch(const MatchContext& c, ir::NodeId anch
 std::optional<Match> InverseRopeGroupedMatMulMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SoftmaxPoolCompressMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SinkhornHcPreMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SinkhornHcCorridorMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SinkhornHcInitCorridorMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcPostFlatNormMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcPrepMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, ir::NodeId anchor);

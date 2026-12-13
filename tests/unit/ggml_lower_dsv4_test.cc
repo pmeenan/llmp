@@ -35,6 +35,7 @@
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
@@ -3184,6 +3185,14 @@ TEST(GgmlLowerDsv4Test, DeepSeekServingPolicySelectsFastFormsAndDecodeThreshold)
         step->graph.Clone(), f.registry, {.device_class = "sm_121", .arch = 121}, *policy,
         {.staged = staged, .written = kg::WrittenBytes, .within = kg::WithinRoot, .shape = &shape});
     ASSERT_TRUE(plan) << plan.error().detail;
+    const auto corridor_post_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPostPreCorridorName;
+    });
+    const auto corridor_init_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPreCorridorName;
+    });
+    EXPECT_EQ(corridor_post_steps, 85);
+    EXPECT_EQ(corridor_init_steps, 1);
 
     const auto hc_pre_count = std::ranges::count_if(
         plan->applied, [](const auto& a) { return a.pattern == "sinkhorn_hc_pre"; });
@@ -3215,7 +3224,7 @@ TEST(GgmlLowerDsv4Test, DeepSeekServingPolicySelectsFastFormsAndDecodeThreshold)
         }
       }
     }
-    EXPECT_TRUE(found_hc_pre);
+    EXPECT_FALSE(found_hc_pre);
     EXPECT_TRUE(found_vecq_clamp);
     EXPECT_TRUE(found_direct_hc_post);
   }
@@ -3235,6 +3244,14 @@ TEST(GgmlLowerDsv4Test, DeepSeekServingPolicySelectsFastFormsAndDecodeThreshold)
     auto plan = pl::Plan(step->graph.Clone(), f.registry, {.device_class = "sm_121", .arch = 121},
                          *policy, {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
     ASSERT_TRUE(plan) << plan.error().detail;
+    const auto corridor_post_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPostPreCorridorName;
+    });
+    const auto corridor_init_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPreCorridorName;
+    });
+    EXPECT_EQ(corridor_post_steps, 85);
+    EXPECT_EQ(corridor_init_steps, 1);
 
     const auto hc_pre_count = std::ranges::count_if(
         plan->applied, [](const auto& a) { return a.pattern == "sinkhorn_hc_pre"; });
@@ -3258,6 +3275,55 @@ TEST(GgmlLowerDsv4Test, DeepSeekServingPolicySelectsFastFormsAndDecodeThreshold)
     }
     EXPECT_FALSE(found_hc_pre);
     EXPECT_TRUE(found_hc_post);
+  }
+}
+
+TEST(GgmlLowerDsv4Test, SinkhornCorridorFusesAcrossDFlash2StreamMeanTaps) {
+  Fixture f;
+  ASSERT_TRUE(f.Init());
+  ASSERT_EQ(f.spec.stages[0].taps.size(), 3U);
+  for (const auto& tap : f.spec.stages[0].taps) {
+    EXPECT_EQ(tap.point, sp::TapPoint::kStreamMean);
+  }
+
+  auto policy = pl::ParsePolicy(sp::mappings::kDeepSeekServingPolicy);
+  ASSERT_TRUE(policy) << policy.error();
+  policy->numerical_candidates = {pl::NumericalChange::kQ8VectorReduction};
+
+  const std::array<const md::StateLayoutDerived*, 2> layouts{&f.layouts[0], &f.layouts[1]};
+  const std::array<std::span<const co::BoundTensor>, 2> tensors{f.target_source.tensors,
+                                                                f.draft_source.tensors};
+  const co::Bindings bindings{
+      .tensors = tensors[0], .state = layouts[0], .stages = layouts, .artifacts = tensors};
+
+  for (const pl::StepShape& shape :
+       {pl::StepShape{.segments = {{.rows = 8, .read_cells = 768, .outputs = 1}}},
+        pl::StepShape{.segments = {{.rows = 130, .past = 127, .read_cells = 768, .outputs = 1}}}}) {
+    SCOPED_TRACE(shape.rows());
+    auto step = co::BuildStep(f.spec, 0, shape, bindings, {.narrow = false});
+    ASSERT_TRUE(step) << step.error();
+
+    std::vector<ir::TensorId> staged;
+    for (const auto& input : step->inputs) {
+      if (input.kind != co::InputKind::kCellPositions) staged.push_back(input.tensor);
+    }
+
+    auto plan = pl::Plan(
+        step->graph.Clone(), f.registry, {.device_class = "sm_121", .arch = 121}, *policy,
+        {.staged = staged, .written = kg::WrittenBytes, .within = kg::WithinRoot, .shape = &shape});
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    const auto corridor_post_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPostPreCorridorName;
+    });
+    const auto corridor_init_steps = std::ranges::count_if(plan->steps, [&](const auto& ps) {
+      return f.registry.at(ps.implementation).name == kg::kSinkhornPreCorridorName;
+    });
+    EXPECT_EQ(corridor_post_steps, 85);
+    EXPECT_EQ(corridor_init_steps, 1);
+
+    auto lowered = kg::LowerStep({*plan, *step, shape, {}, 65536}, f.registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
   }
 }
 
@@ -3582,12 +3648,46 @@ TEST(GgmlLowerDsv4Test, FullHcPreparationSelectedFromPrimitiveDefinition) {
                   plan->applied,
                   [](const auto& applied) { return applied.pattern == "sinkhorn_hc_pre"; }),
               1);
+    const std::string_view expected_impl =
+        hc == 4U ? kg::kSinkhornPreCorridorName : kg::kDsv4HcPrePackedName;
     EXPECT_EQ(std::ranges::count_if(plan->steps,
                                     [&](const auto& step) {
-                                      return registry.at(step.implementation).name ==
-                                             kg::kDsv4HcPrePackedName;
+                                      return registry.at(step.implementation).name == expected_impl;
                                     }),
               1);
+    if (hc == 4U) {
+      ir::Builder b_legacy;
+      const auto x_l = b_legacy.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+      const auto fn_l =
+          b_legacy.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({width * hc, mixes})), {});
+      const auto scale_l = b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.role = 1});
+      const auto base_l =
+          b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({mixes})), {.role = 2});
+      const auto norm_l =
+          b_legacy.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({width})), {.role = 3});
+      const auto outs_l = ir::Decompose(
+          b_legacy, ir::Fused(ir::FusedKind::kSinkhornHcPre),
+          ir::ToBytes(ir::SinkhornPreParams{
+              .streams = hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 1025}),
+          std::array{x_l, fn_l, scale_l, base_l, norm_l}, {});
+      for (const auto output : outs_l.span()) b_legacy.Output(output);
+      auto graph_l = std::move(b_legacy).Finish();
+      ASSERT_TRUE(graph_l);
+      auto legacy_plan = pl::Plan(
+          std::move(*graph_l), registry, {.device_class = "sm_121", .arch = 121},
+          {.disabled = {"sinkhorn_hc_init_corridor"}},
+          {.staged = std::vector{x_l},
+           .written = kg::WrittenBytes,
+           .within = kg::WithinRoot,
+           .shape = &shape});
+      ASSERT_TRUE(legacy_plan) << legacy_plan.error().detail;
+      EXPECT_EQ(std::ranges::count_if(
+                    legacy_plan->steps,
+                    [&](const auto& step) {
+                      return registry.at(step.implementation).name == kg::kDsv4HcPrePackedName;
+                    }),
+                1);
+    }
   }
 }
 

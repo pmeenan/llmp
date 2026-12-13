@@ -37,6 +37,7 @@
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/validate.h"

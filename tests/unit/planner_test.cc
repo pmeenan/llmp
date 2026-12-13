@@ -1780,6 +1780,222 @@ TEST(PlannerPatternTest, Dsv4HcPostPreservesBothOutputsAcrossComponentBoundaries
   }
 }
 
+TEST(PlannerPatternTest, SinkhornHcCorridorFusesPostAndMixAcrossDecodeAndPrefill) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(Fake("t.dsv4_hc_post", Any(ir::Fused(FusedKind::kHcNormPost))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto build_post_pre = [&](std::uint64_t rows, int mutation) {
+    ir::Builder b;
+    b.SetComponent(1);
+    constexpr std::uint64_t width = 8, hc = 4, mixes = 24;
+    const TensorId y_root = b.Input(F32({width * (mutation == 1 ? 2U : 1U), rows}));
+    const TensorId y =
+        mutation == 1 ? b.View(y_root, ir::ShapeOf({width, rows}), b.tensor(y_root).nb, 0) : y_root;
+    const TensorId x = b.Input(F32({width, hc, rows}));
+    const TensorId pin = b.Input(F32({hc, rows}));
+    const TensorId cin = mutation == 2 ? TensorId{} : b.Input(F32({hc, hc, rows}));
+    const TensorId h_out = b.HcPost(y, x, pin, cin, {.streams = 4});
+    if (mutation == 5) {
+      // Simulate DFlash2 TapPoint::kStreamMean + CacheStore between HcPost and next SinkhornEmit,
+      // with layer l+1 Op::kWeight leaves emitted afterward so Building::Pull must pull them.
+      b.SetComponent(0);
+      const auto hd = b.tensor(h_out);
+      const format::Shape one = ir::ShapeOf({width, rows});
+      const std::array<std::uint64_t, 4> nb{hd.nb[0], hd.nb[2], hd.nb[2] * rows, hd.nb[2] * rows};
+      TensorId tap_sum = b.View(h_out, one, nb, 0);
+      for (std::uint64_t st = 1; st < hc; ++st) {
+        tap_sum = b.Add(tap_sum, b.View(h_out, one, nb, st * hd.nb[1]));
+      }
+      const TensorId tap = b.Scale(tap_sum, 0.25F);
+      const TensorId tap_cache = b.State(F32({width, rows}), {});
+      const TensorId tap_idx = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})));
+      (void)b.CacheStore(tap_cache, tap, tap_idx);
+    }
+    b.SetComponent(2);
+    const TensorId fn = b.Weight(F32({width * hc, mixes}), {.role = 0});
+    const TensorId scale = b.Weight(F32({3}), {.role = 1});
+    const TensorId base = b.Weight(F32({mixes}), {.role = 2});
+    const TensorId norm = b.Weight(F32({width}), {.role = 3});
+    const ir::SinkhornPreParams params{
+        .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 20};
+    if (mutation == 3) {
+      // Escaped intermediate `mixes` must refuse both decode Round-0 and corridor fusion.
+      const TensorId flat = b.Reshape(h_out, ir::ShapeOf({width * hc, rows}));
+      const TensorId mm = b.MatMul(fn, b.RmsNorm(flat, 1e-5F));
+      const auto md = b.tensor(mm);
+      const auto run = [&](std::uint64_t f) {
+        return b.View(mm, ir::ShapeOf({hc, rows}),
+                      std::array{md.nb[0], md.nb[1], md.nb[1] * rows, md.nb[1] * rows},
+                      f * md.nb[0]);
+      };
+      const auto sl = [&](std::uint64_t f, std::uint64_t k) {
+        const auto d = b.tensor(base);
+        return b.View(base, ir::ShapeOf({k}),
+                      std::array{d.nb[0], d.nb[0] * k, d.nb[0] * k, d.nb[0] * k}, f * d.nb[0]);
+      };
+      const auto sc = [&](std::uint64_t f) {
+        const auto d = b.tensor(scale);
+        return b.View(scale, ir::ShapeOf({1}), std::array{d.nb[0], d.nb[0], d.nb[0], d.nb[0]},
+                      f * d.nb[0]);
+      };
+      const TensorId post = b.Scale(
+          b.Unary(b.Add(b.Mul(run(hc), sc(1)), sl(hc, hc)), ir::UnaryFn::kSigmoid), 2.0F);
+      const TensorId comb =
+          b.HcMix(mm, scale, base,
+                  {.mix = ir::HcMixKind::kSinkhorn, .streams = 4, .iterations = 20, .eps = 1e-6F});
+      const TensorId pre = b.Scale(
+          b.Unary(b.Add(b.Mul(run(0), sc(0)), sl(0, hc)), ir::UnaryFn::kSigmoid), 1.0F, 1e-6F);
+      const TensorId normed = b.Mul(
+          b.RmsNorm(b.HcPre(h_out, pre, {.fold = ir::HcFold::kWeights, .streams = 4}), 1e-5F),
+          norm);
+      b.Output(h_out);
+      b.Output(normed);
+      b.Output(post);
+      b.Output(comb);
+      b.Output(mm);
+    } else {
+      const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                                      std::array{h_out, fn, scale, base, norm}, {});
+      if (mutation == 4) b.Keep(h_out);
+      b.Output(h_out);
+      for (const TensorId o : outs.span()) b.Output(o);
+    }
+    return std::move(b).Finish();
+  };
+
+  for (const std::uint64_t rows : {4ULL, 32ULL}) {
+    SCOPED_TRACE(rows);
+    for (int mutation = 0; mutation <= 5; ++mutation) {
+      SCOPED_TRACE(mutation);
+      auto g = build_post_pre(rows, mutation);
+      ASSERT_TRUE(g) << (g ? "" : g.error().detail);
+      Policy policy;
+      policy.max_decode_rows = 16;
+      const SelectionView view(registry, kDevice, policy, false, false);
+      auto rewritten = ApplyPatterns(*g, view, nullptr);
+      ASSERT_TRUE(rewritten) << (rewritten ? "" : rewritten.error().detail);
+      const auto corridor_count = std::ranges::count_if(
+          rewritten->applied, [](const auto& a) { return a.pattern == "sinkhorn_hc_corridor"; });
+      // mutation 1 (strided y), 2 (missing comb_in), 3 (escaped mixes) refuse;
+      // mutation 0, 4 (kept H_out), 5 (DFlash2 TapOfStreams + CacheStore on H_out) fuse.
+      const bool expect_fused = (mutation == 0 || mutation == 4 || mutation == 5);
+      EXPECT_EQ(corridor_count > 0, expect_fused);
+      if (expect_fused) {
+        const ir::NodeId prod = rewritten->graph.producer(rewritten->graph.outputs()[0]);
+        EXPECT_EQ(rewritten->graph.node(prod).key, ir::Fused(FusedKind::kSinkhornHcPostPre));
+        for (std::size_t i = 0; i < 4; ++i) {
+          EXPECT_EQ(rewritten->graph.producer(rewritten->graph.outputs()[i]), prod);
+        }
+        if (rows == 32 && mutation == 0) {
+          Policy on;
+          on.enabled = {"sinkhorn_hc_corridor"};
+          CheckMatcherRewrites("sinkhorn_hc_corridor", *g, registry, &on);
+        }
+      }
+    }
+  }
+}
+
+TEST(PlannerPatternTest, SinkhornHcInitCorridorFusesInitAcrossPrefillAndRefusesEscaped) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(Fake("t.sinkhorn_init", Any(ir::Fused(FusedKind::kSinkhornHcInit))));
+  const auto registry = Registry(std::move(implementations));
+
+  for (int mutation = 0; mutation <= 2; ++mutation) {
+    SCOPED_TRACE(mutation);
+    ir::Builder b;
+    constexpr std::uint64_t width = 8, hc = 4, mixes = 24, rows = 32;
+    const TensorId x = b.Input(F32({width, hc, rows}));
+    const TensorId fn = b.Weight(F32({width * hc, mixes}), {.role = 0});
+    const TensorId scale = b.Weight(F32({3}), {.role = 1});
+    const TensorId base = b.Weight(F32({mixes}), {.role = 2});
+    const TensorId norm = b.Weight(F32({width}), {.role = 3});
+    const ir::SinkhornPreParams params{
+        .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 20};
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(params),
+                                    std::array{x, fn, scale, base, norm}, {});
+    for (const TensorId o : outs.span()) b.Output(o);
+    auto g = std::move(b).Finish();
+    ASSERT_TRUE(g) << (g ? "" : g.error().detail);
+    if (mutation == 1) {
+      // Rebuild with kept intermediate reshape output.
+      ir::Builder b2;
+      const TensorId x2 = b2.Input(F32({width, hc, rows}));
+      const TensorId fn2 = b2.Weight(F32({width * hc, mixes}), {.role = 0});
+      const TensorId sc2 = b2.Weight(F32({3}), {.role = 1});
+      const TensorId bs2 = b2.Weight(F32({mixes}), {.role = 2});
+      const TensorId n2 = b2.Weight(F32({width}), {.role = 3});
+      const TensorId flat = b2.Reshape(x2, ir::ShapeOf({width * hc, rows}));
+      b2.Keep(flat);
+      const TensorId mm = b2.MatMul(fn2, b2.RmsNorm(flat, 1e-5F));
+      const auto md = b2.tensor(mm);
+      const auto run = [&](std::uint64_t f) {
+        return b2.View(mm, ir::ShapeOf({hc, rows}),
+                       std::array{md.nb[0], md.nb[1], md.nb[1] * rows, md.nb[1] * rows},
+                       f * md.nb[0]);
+      };
+      const auto sl = [&](std::uint64_t f, std::uint64_t k) {
+        const auto d = b2.tensor(bs2);
+        return b2.View(bs2, ir::ShapeOf({k}),
+                       std::array{d.nb[0], d.nb[0] * k, d.nb[0] * k, d.nb[0] * k}, f * d.nb[0]);
+      };
+      const auto sc = [&](std::uint64_t f) {
+        const auto d = b2.tensor(sc2);
+        return b2.View(sc2, ir::ShapeOf({1}), std::array{d.nb[0], d.nb[0], d.nb[0], d.nb[0]},
+                       f * d.nb[0]);
+      };
+      TensorId post = b2.Scale(
+          b2.Unary(b2.Add(b2.Mul(run(hc), sc(1)), sl(hc, hc)), ir::UnaryFn::kSigmoid), 2.0F);
+      const TensorId comb =
+          b2.HcMix(mm, sc2, bs2,
+                   {.mix = ir::HcMixKind::kSinkhorn, .streams = 4, .iterations = 20, .eps = 1e-6F});
+      TensorId pre = b2.Scale(
+          b2.Unary(b2.Add(b2.Mul(run(0), sc(0)), sl(0, hc)), ir::UnaryFn::kSigmoid), 1.0F, 1e-6F);
+      b2.Output(b2.Mul(
+          b2.RmsNorm(b2.HcPre(x2, pre, {.fold = ir::HcFold::kWeights, .streams = 4}), 1e-5F), n2));
+      b2.Output(post);
+      b2.Output(comb);
+      g = std::move(b2).Finish();
+      ASSERT_TRUE(g) << g.error().detail;
+    } else if (mutation == 2) {
+      // Strided x must be refused.
+      ir::Builder b2;
+      const TensorId x_root = b2.Input(F32({width * 2, hc, rows}));
+      const TensorId x2 = b2.View(x_root, ir::ShapeOf({width, hc, rows}), b2.tensor(x_root).nb, 0);
+      const TensorId fn2 = b2.Weight(F32({width * hc, mixes}), {.role = 0});
+      const TensorId sc2 = b2.Weight(F32({3}), {.role = 1});
+      const TensorId bs2 = b2.Weight(F32({mixes}), {.role = 2});
+      const TensorId n2 = b2.Weight(F32({width}), {.role = 3});
+      const auto outs2 = ir::Decompose(b2, ir::Fused(FusedKind::kSinkhornHcPre),
+                                       ir::ToBytes(params), std::array{x2, fn2, sc2, bs2, n2}, {});
+      for (const TensorId o : outs2.span()) b2.Output(o);
+      g = std::move(b2).Finish();
+      ASSERT_TRUE(g) << g.error().detail;
+    }
+
+    Policy policy;
+    policy.max_decode_rows = 16;
+    const SelectionView view(registry, kDevice, policy, false, false);
+    auto rewritten = ApplyPatterns(*g, view, nullptr);
+    ASSERT_TRUE(rewritten) << (rewritten ? "" : rewritten.error().detail);
+    const auto init_count = std::ranges::count_if(
+        rewritten->applied, [](const auto& a) { return a.pattern == "sinkhorn_hc_init_corridor"; });
+    EXPECT_EQ(init_count > 0, mutation == 0);
+    if (mutation == 0) {
+      const ir::NodeId prod = rewritten->graph.producer(rewritten->graph.outputs()[0]);
+      EXPECT_EQ(rewritten->graph.node(prod).key, ir::Fused(FusedKind::kSinkhornHcInit));
+      Policy on;
+      on.enabled = {"sinkhorn_hc_init_corridor"};
+      CheckMatcherRewrites("sinkhorn_hc_init_corridor", *g, registry, &on);
+    }
+  }
+}
+
 TEST(PlannerPatternTest, Dsv4CompressorDefinitionRejectsMalformedTypedOperands) {
   for (int mutation = 0; mutation <= 7; ++mutation) {
     SCOPED_TRACE(mutation);
@@ -9368,29 +9584,27 @@ TEST(PlannerPatternCoverageTest, GroupedDownCombineFusesRoutedDownAndRefusesInco
                                "grouped_down_combine"),
             1);
   // Refusal: per-expert down_scale is unsupported.
-  EXPECT_EQ(std::ranges::count(
-                Patterns(PlanOf(graph({.with_shared = true, .with_down_scale = true}), registry,
-                                Policy{})),
-                "grouped_down_combine"),
-            0);
-  EXPECT_EQ(std::ranges::count(
-                Patterns(PlanOf(graph({.with_shared = false, .with_down_scale = true}), registry,
-                                Policy{})),
-                "grouped_down_combine"),
-            0);
+  EXPECT_EQ(
+      std::ranges::count(Patterns(PlanOf(graph({.with_shared = true, .with_down_scale = true}),
+                                         registry, Policy{})),
+                         "grouped_down_combine"),
+      0);
+  EXPECT_EQ(
+      std::ranges::count(Patterns(PlanOf(graph({.with_shared = false, .with_down_scale = true}),
+                                         registry, Policy{})),
+                         "grouped_down_combine"),
+      0);
   // Refusal: non-default ProductParams (accumulate, disallowed arithmetic).
   EXPECT_EQ(
-      std::ranges::count(
-          Patterns(PlanOf(graph({.params = {.accumulate = ir::Accumulate::kF32}}), registry,
-                          Policy{})),
-          "grouped_down_combine"),
+      std::ranges::count(Patterns(PlanOf(graph({.params = {.accumulate = ir::Accumulate::kF32}}),
+                                         registry, Policy{})),
+                         "grouped_down_combine"),
       0);
-  EXPECT_EQ(
-      std::ranges::count(
-          Patterns(PlanOf(graph({.params = {.arithmetic = ir::ProductArithmetic::kTf32F32}}),
-                          registry, Policy{})),
-          "grouped_down_combine"),
-      0);
+  EXPECT_EQ(std::ranges::count(
+                Patterns(PlanOf(graph({.params = {.arithmetic = ir::ProductArithmetic::kTf32F32}}),
+                                registry, Policy{})),
+                "grouped_down_combine"),
+            0);
   // Refusal: multi-consumer (down output is observed elsewhere).
   EXPECT_EQ(
       std::ranges::count(
@@ -10535,14 +10749,22 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.Dsv4CompressorChecksTheEntireCanonicalAssemblyAndReadOrder"},
       {"sinkhorn_hc_pre", "PlannerPatternTest.Dsv4HcPreChecksTheFullCarryAndPrimitiveArithmetic",
        "PlannerPatternTest.Dsv4HcPreChecksTheFullCarryAndPrimitiveArithmetic"},
+      {"sinkhorn_hc_corridor",
+       "PlannerPatternTest.SinkhornHcCorridorFusesPostAndMixAcrossDecodeAndPrefill",
+       "PlannerPatternTest.SinkhornHcCorridorFusesPostAndMixAcrossDecodeAndPrefill"},
+      {"sinkhorn_hc_init_corridor",
+       "PlannerPatternTest.SinkhornHcInitCorridorFusesInitAcrossPrefillAndRefusesEscaped",
+       "PlannerPatternTest.SinkhornHcInitCorridorFusesInitAcrossPrefillAndRefusesEscaped"},
       {"hc_post_flat_norm",
        "PlannerPatternTest.Dsv4HcPostPreservesBothOutputsAcrossComponentBoundaries",
        "PlannerPatternTest.Dsv4HcPostPreservesBothOutputsAcrossComponentBoundaries"},
       {"hc_prep", "PlannerPatternTest.HyperConnectionPrepRejectsLowRankScaleBias",
        "PlannerPatternTest.HyperConnectionPrepRejectsLowRankScaleBias"},
       {"hc_bf16_residual",
-       "PlannerPatternCoverageTest.HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible",
-       "PlannerPatternCoverageTest.HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible"},
+       "PlannerPatternCoverageTest."
+       "HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible",
+       "PlannerPatternCoverageTest."
+       "HcBf16ResidualQualifiesClosedHcChainsAndRefusesExposedOrIncompatible"},
       {"hc_mix", "PlannerPatternTest.HyperConnectionMixChecksItsStreamViewsAndFinalScale",
        "PlannerPatternTest.HyperConnectionMixChecksItsStreamViewsAndFinalScale"},
       {"hc_combine", "PlannerPatternTest.HyperConnectionCombineRejectsUnrepresentedScaleParameters",
@@ -10804,6 +11026,10 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},
       {"routed_experts", "PlannerPatternCoverageTest.RoutedExpertsTakeOnlyTheUnbiasedSeparateForm"},
       {"sinkhorn_hc_pre", "PlannerPatternTest.Dsv4HcPreChecksTheFullCarryAndPrimitiveArithmetic"},
+      {"sinkhorn_hc_corridor",
+       "PlannerPatternTest.SinkhornHcCorridorFusesPostAndMixAcrossDecodeAndPrefill"},
+      {"sinkhorn_hc_init_corridor",
+       "PlannerPatternTest.SinkhornHcInitCorridorFusesInitAcrossPrefillAndRefusesEscaped"},
       {"softmax_pool_compress",
        "PlannerPatternTest.Dsv4CompressorChecksTheEntireCanonicalAssemblyAndReadOrder"},
       {"spatial_channel_norm", "PlannerPatternTest.SpatialChannelNormTakesTheWholeLayoutRoundTrip"},

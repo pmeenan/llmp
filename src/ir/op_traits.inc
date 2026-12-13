@@ -528,6 +528,19 @@ LLMP_FUSED(kSoftmaxPoolCompress, "softmax_pool_compress", sizeof(CompressorParam
 // [W, T], post [hc, T], and combination [hc, hc, T], all packed F32.
 LLMP_FUSED(kSinkhornHcPre, "sinkhorn_hc_pre", sizeof(SinkhornPreParams), 5, 5, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPre, kDecomposition, 0, -1, -1)
+// (x [W, hc, T], fn [W * hc, (2 + hc) * hc], scale [3],
+// base [(2 + hc) * hc], norm [W]): SinkhornPreParams: fused 4-stream Sinkhorn
+// Init corridor producing packed normed [W, T], post [hc, T], comb [hc, hc, T].
+LLMP_FUSED(kSinkhornHcInit, "sinkhorn_hc_init", sizeof(SinkhornPreParams), 5, 5, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPre, kDecomposition, 0, -1, -1)
+// (y [W, T], x [W, hc, T], post_in [hc, T], comb_in [hc, hc, T],
+//  fn [W * hc, (2 + hc) * hc], scale [3], base [(2 + hc) * hc], norm [W]):
+// SinkhornPreParams: fused HcPost + full-carry Sinkhorn block mix. Outputs
+// are updated streams [W, hc, T], folded stream's weighted RMSNorm [W, T],
+// post [hc, T], and combination [hc, hc, T], all packed F32.
+LLMP_FUSED(kSinkhornHcPostPre, "sinkhorn_hc_post_pre", sizeof(SinkhornPreParams), 8, 8, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPostPre, kDecomposition, 0, -1,
+           -1)
 // (q [D, T, H], raw [D, 1, A], compressed [D, 1, B], mask?, sinks?):
 // AttnParams, unchanged: Attention(q, permute(concat(raw, compressed, 2)),
 // the same K as V, mask, sinks). The formula needs no layout fact;

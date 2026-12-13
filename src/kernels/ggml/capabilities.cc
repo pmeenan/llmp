@@ -47,6 +47,7 @@
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/topk_moe.h"
 #include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/weighted_reduce.h"
@@ -818,6 +819,19 @@ constexpr std::array<Rule, 8> kDsv4HcPreRules = {
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 12> kSinkhornPostPreCorridorRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kFloats, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = 6, .encodings = kF32, .layouts = kDense},
+     {.operand = 7, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 2, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 3, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 5> kHcPostRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -3914,6 +3928,91 @@ bool AcceptsDsv4HcPost(const ex::CapabilityQuery& q) {
     }
     return true;
   });
+}
+
+bool StridedF32ExtentFits(const ex::OperandFormat& operand) {
+  if (!KnownAligned(operand, sizeof(float))) return false;
+  if (!operand.memory) return true;
+  const auto& mem = *operand.memory;
+  if (mem.nb[0] != sizeof(float)) return false;
+  std::uint64_t span = sizeof(float);
+  for (std::size_t d = 0; d < 4; ++d) {
+    const auto stride = mem.nb[d];
+    if (stride % sizeof(float) != 0 ||
+        stride > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+      return false;
+    if (operand.ne[d] > 1) {
+      std::uint64_t extent = 0;
+      if (__builtin_mul_overflow(operand.ne[d] - 1, stride, &extent) ||
+          __builtin_add_overflow(span, extent, &span) ||
+          span > static_cast<std::uint64_t>(INT64_MAX))
+        return false;
+    }
+  }
+  return mem.view_offset <= static_cast<std::uint64_t>(INT64_MAX) - span;
+}
+
+template <bool kHasPost>
+bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::SinkhornPreParams>(q);
+  const std::uint64_t x_op = kHasPost ? 1ULL : 0ULL;
+  const std::uint64_t fn_op = kHasPost ? 4ULL : 1ULL;
+  const auto width = Ne(q, x_op, 0);
+  const auto tokens = Ne(q, x_op, 2);
+  if (!Built(q) || !p || p->streams != kSinkhornCorridorStreams || p->iterations < 1 ||
+      p->iterations > static_cast<std::uint32_t>(INT32_MAX) || !std::isfinite(p->eps) ||
+      p->eps <= 0.0F || !std::isfinite(p->hc_eps) || p->hc_eps < 0.0F ||
+      width > static_cast<std::uint64_t>(INT32_MAX) / kSinkhornCorridorStreams ||
+      tokens > static_cast<std::uint64_t>(INT32_MAX) || (q.row_invariant && tokens > 16)) {
+    return false;
+  }
+  const auto layout = SinkhornCorridorShape(width, p->streams, tokens, kHasPost);
+  const auto* weights = Operand(q, fn_op);
+  if (!layout || !weights) return false;
+  const std::uint64_t fn_bytes = weights->encoding == Encoding::kF32 ? 4ULL : 2ULL;
+  if (weights->encoding != Encoding::kF32 && weights->encoding != Encoding::kF16 &&
+      weights->encoding != Encoding::kBF16) {
+    return false;
+  }
+  if (width * layout->streams > (static_cast<std::uint64_t>(INT64_MAX) / fn_bytes) / layout->mixes)
+    return false;
+
+  if constexpr (kHasPost) {
+    if (q.operands.size() != 12 || !ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
+        !ShapedOperand(q, 1, {width, layout->streams, tokens, 1}) ||
+        !ShapedOperand(q, 2, {layout->streams, tokens, 1, 1}) ||
+        !ShapedOperand(q, 3, {layout->streams, layout->streams, tokens, 1}) ||
+        !ShapedOperand(q, 4, {width * layout->streams, layout->mixes, 1, 1}) ||
+        !ShapedOperand(q, 5, {3, 1, 1, 1}) || !ShapedOperand(q, 6, {layout->mixes, 1, 1, 1}) ||
+        !ShapedOperand(q, 7, {width, 1, 1, 1}) ||
+        !ShapedOperand(q, kOut, {width, layout->streams, tokens, 1}) ||
+        !ShapedOperand(q, kOut + 1, {width, tokens, 1, 1}) ||
+        !ShapedOperand(q, kOut + 2, {layout->streams, tokens, 1, 1}) ||
+        !ShapedOperand(q, kOut + 3, {layout->streams, layout->streams, tokens, 1})) {
+      return false;
+    }
+  } else {
+    if (q.operands.size() != 8 || !ShapedOperand(q, 0, {width, layout->streams, tokens, 1}) ||
+        !ShapedOperand(q, 1, {width * layout->streams, layout->mixes, 1, 1}) ||
+        !ShapedOperand(q, 2, {3, 1, 1, 1}) || !ShapedOperand(q, 3, {layout->mixes, 1, 1, 1}) ||
+        !ShapedOperand(q, 4, {width, 1, 1, 1}) || !ShapedOperand(q, kOut, {width, tokens, 1, 1}) ||
+        !ShapedOperand(q, kOut + 1, {layout->streams, tokens, 1, 1}) ||
+        !ShapedOperand(q, kOut + 2, {layout->streams, layout->streams, tokens, 1})) {
+      return false;
+    }
+  }
+
+  for (const auto& operand : q.operands) {
+    if (operand.layout != Layout::kDense) return false;
+    if (kHasPost && (operand.operand == 2 || operand.operand == 3)) {
+      if (operand.encoding != Encoding::kF32 || !StridedF32ExtentFits(operand)) return false;
+      continue;
+    }
+    const std::uint64_t elem_bytes = operand.operand == fn_op ? fn_bytes : sizeof(float);
+    if (operand.operand != fn_op && operand.encoding != Encoding::kF32) return false;
+    if (!KnownAligned(operand, elem_bytes) || !NativePacked(operand, elem_bytes)) return false;
+  }
+  return true;
 }
 bool NativeRows(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 0);
@@ -8454,6 +8553,15 @@ const std::array kEntries = {
     Entry{kDsv4HcPostNormF16Name,
           Cap(F(FusedKind::kHcNormPost), kDsv4HcPostRules, &AcceptsDsv4HcPost, true),
           "; checked F32 streams, post and flat norm"},
+    Entry{
+        kSinkhornPreCorridorName,
+        Cap(F(FusedKind::kSinkhornHcInit), kDsv4HcPreRules, &AcceptsSinkhornCorridor<false>, true),
+        "; fused 4-stream Sinkhorn Init corridor: packed normed, post, and comb"},
+    Entry{kSinkhornPostPreCorridorName,
+          Cap(F(FusedKind::kSinkhornHcPostPre), kSinkhornPostPreCorridorRules,
+              &AcceptsSinkhornCorridor<true>, true),
+          "; fused 4-stream HcPost + Sinkhorn + HcPre + RmsNorm corridor: packed streams, "
+          "normed, post, and comb"},
     Entry{kDsv4OutAFastPackName,
           Cap(F(FusedKind::kInverseRopeGroupedMatMul), kDsv4OutARules, &AcceptsDsv4OutA, true),
           "; paid raw-Q8 packing, inverse tail64 RoPE, staged F16/HMMA grouped output-A"},

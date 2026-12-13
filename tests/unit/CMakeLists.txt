@@ -2150,6 +2150,13 @@ if(LLMP_CUDA)
                                                         llmp_components llmp_cuda_device_memory llmp_engine_core
                                                         llmp_device_runtime llmp_paging_kernels llmp_platform)
   llmp_gpu_gtest(ggml_lower_dsv4_gpu_test DISCRETE ALL)
+  add_executable(hc_sinkhorn_gpu_test hc_sinkhorn_gpu_test.cc)
+  target_include_directories(hc_sinkhorn_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_include_directories(hc_sinkhorn_gpu_test SYSTEM PRIVATE
+      "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(hc_sinkhorn_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
+                                                     llmp_device_runtime llmp_platform)
+  llmp_gpu_gtest(hc_sinkhorn_gpu_test DISCRETE ALL)
 endif()
 add_executable(ggml_lower_qwen38_test ggml_lower_qwen38_test.cc)
 target_link_libraries(ggml_lower_qwen38_test PRIVATE llmp_ggml_tensors llmp_planner

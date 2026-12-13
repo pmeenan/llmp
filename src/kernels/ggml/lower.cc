@@ -56,6 +56,7 @@
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/validate.h"
@@ -310,6 +311,8 @@ auto NativeViewStrides(const ir::TensorDesc& tensor, std::uint64_t scale) {
 
 ggml_tensor* TypedView(ggml_context* c, ggml_tensor* blob, ggml_type type, std::int64_t ne0,
                        std::int64_t ne1, std::size_t offset);
+ggml_tensor* TypedView3D(ggml_context* c, ggml_tensor* blob, ggml_type type, std::int64_t ne0,
+                         std::int64_t ne1, std::int64_t ne2, std::size_t offset);
 
 // The native fused writer implements these exact formulas; unsupported GLUs
 // must keep their primitive fallback rather than silently becoming SwiGLU.
@@ -6434,62 +6437,62 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             }
           }
           if (MulAddPairs(want[0], wanted[*a_idx][0])) {
-          if (const auto ln_idx = next_real(*a_idx);
-              ln_idx &&
-              registry_.at(plan_.steps[*ln_idx].implementation).name ==
-                  kLayerNormModulateSplitName &&
-              wanted[*ln_idx].size() == 1) {
-            std::optional<std::size_t> hoist_rep;
-            std::optional<std::size_t> sh_idx = next_real(*ln_idx);
-            if (sh_idx &&
-                can_hoist_repeat(*sh_idx, {want[0], wanted[*a_idx][0], wanted[*ln_idx][0]})) {
-              hoist_rep = sh_idx;
-              sh_idx = next_real(*hoist_rep);
-            }
-            if (sh_idx &&
-                (registry_.at(plan_.steps[*sh_idx].implementation).name == kAddName ||
-                 registry_.at(plan_.steps[*sh_idx].implementation).name == kAddVec4Name) &&
-                wanted[*sh_idx].size() == 1 &&
-                dead_tensor(wanted[*ln_idx][0], wanted[*sh_idx][0])) {
-              auto emit_hoist = [&]() -> std::expected<void, KernelFailure> {
-                if (!hoist_rep) return {};
-                const std::array rep_orig{*hoist_rep};
-                return emit(registry_.at(plan_.steps[*hoist_rep].implementation).name,
-                            wanted[*hoist_rep], rep_orig);
-              };
-              if (const auto bf_idx = next_real(*sh_idx);
-                  bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
-                  wanted[*bf_idx].size() == 1 &&
-                  dead_tensor(wanted[*sh_idx][0], wanted[*bf_idx][0]) &&
-                  MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
-                                        wanted[*sh_idx][0], wanted[*bf_idx][0])) {
-                if (auto e = emit_hoist(); !e) return e;
-                const std::array origins{i, *a_idx, *ln_idx, *sh_idx, *bf_idx};
-                if (auto e = emit(kMulAddLnModShiftName,
-                                  {want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
-                                   wanted[*sh_idx][0], wanted[*bf_idx][0]},
-                                  origins);
-                    !e)
-                  return e;
-                continue;
+            if (const auto ln_idx = next_real(*a_idx);
+                ln_idx &&
+                registry_.at(plan_.steps[*ln_idx].implementation).name ==
+                    kLayerNormModulateSplitName &&
+                wanted[*ln_idx].size() == 1) {
+              std::optional<std::size_t> hoist_rep;
+              std::optional<std::size_t> sh_idx = next_real(*ln_idx);
+              if (sh_idx &&
+                  can_hoist_repeat(*sh_idx, {want[0], wanted[*a_idx][0], wanted[*ln_idx][0]})) {
+                hoist_rep = sh_idx;
+                sh_idx = next_real(*hoist_rep);
               }
-              if (MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
-                                        wanted[*sh_idx][0], nullptr)) {
-                if (auto e = emit_hoist(); !e) return e;
-                const std::array origins{i, *a_idx, *ln_idx, *sh_idx};
-                if (auto e =
-                        emit(kMulAddLnModShiftName,
-                             {want[0], wanted[*a_idx][0], wanted[*ln_idx][0], wanted[*sh_idx][0]},
-                             origins);
-                    !e)
-                  return e;
-                continue;
+              if (sh_idx &&
+                  (registry_.at(plan_.steps[*sh_idx].implementation).name == kAddName ||
+                   registry_.at(plan_.steps[*sh_idx].implementation).name == kAddVec4Name) &&
+                  wanted[*sh_idx].size() == 1 &&
+                  dead_tensor(wanted[*ln_idx][0], wanted[*sh_idx][0])) {
+                auto emit_hoist = [&]() -> std::expected<void, KernelFailure> {
+                  if (!hoist_rep) return {};
+                  const std::array rep_orig{*hoist_rep};
+                  return emit(registry_.at(plan_.steps[*hoist_rep].implementation).name,
+                              wanted[*hoist_rep], rep_orig);
+                };
+                if (const auto bf_idx = next_real(*sh_idx);
+                    bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+                    wanted[*bf_idx].size() == 1 &&
+                    dead_tensor(wanted[*sh_idx][0], wanted[*bf_idx][0]) &&
+                    MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                          wanted[*sh_idx][0], wanted[*bf_idx][0])) {
+                  if (auto e = emit_hoist(); !e) return e;
+                  const std::array origins{i, *a_idx, *ln_idx, *sh_idx, *bf_idx};
+                  if (auto e = emit(kMulAddLnModShiftName,
+                                    {want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                     wanted[*sh_idx][0], wanted[*bf_idx][0]},
+                                    origins);
+                      !e)
+                    return e;
+                  continue;
+                }
+                if (MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                          wanted[*sh_idx][0], nullptr)) {
+                  if (auto e = emit_hoist(); !e) return e;
+                  const std::array origins{i, *a_idx, *ln_idx, *sh_idx};
+                  if (auto e =
+                          emit(kMulAddLnModShiftName,
+                               {want[0], wanted[*a_idx][0], wanted[*ln_idx][0], wanted[*sh_idx][0]},
+                               origins);
+                      !e)
+                    return e;
+                  continue;
+                }
               }
             }
-          }
-          const std::array origins{i, *a_idx};
-          if (auto e = emit(kMulAddName, {want[0], wanted[*a_idx][0]}, origins); !e) return e;
-          continue;
+            const std::array origins{i, *a_idx};
+            if (auto e = emit(kMulAddName, {want[0], wanted[*a_idx][0]}, origins); !e) return e;
+            continue;
           }
         }
       }
@@ -8883,6 +8886,25 @@ ggml_tensor* TypedView(ggml_context* c, ggml_tensor* blob, ggml_type type, std::
   return v;
 }
 
+ggml_tensor* TypedView3D(ggml_context* c, ggml_tensor* blob, ggml_type type, std::int64_t ne0,
+                         std::int64_t ne1, std::int64_t ne2, std::size_t offset) {
+  const std::size_t row = ggml_row_size(type, ne0);
+  const std::size_t plane = row * static_cast<std::size_t>(ne1);
+  ggml_tensor* v = ggml_view_1d(
+      c, blob,
+      static_cast<std::int64_t>(plane * static_cast<std::size_t>(ne2) / ggml_type_size(blob->type)),
+      offset);
+  v->type = type;
+  v->ne[0] = ne0;
+  v->ne[1] = ne1;
+  v->ne[2] = ne2;
+  v->nb[0] = ggml_type_size(type);
+  v->nb[1] = row;
+  v->nb[2] = plane;
+  v->nb[3] = plane * static_cast<std::size_t>(ne2);
+  return v;
+}
+
 // GGML's row norms take packed input: qwen38_graph.cc's Packed.
 bool IsPacked(const ggml_tensor* x) {
   bool packed = x->nb[0] == ggml_type_size(x->type);
@@ -8907,6 +8929,8 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kRoundedIndexMask:
     case FusedKind::kSoftmaxPoolCompress:
     case FusedKind::kSinkhornHcPre:
+    case FusedKind::kSinkhornHcInit:
+    case FusedKind::kSinkhornHcPostPre:
     case FusedKind::kHcNormPost:
     case FusedKind::kHcPrep:
     case FusedKind::kScaledUnary:
@@ -9834,6 +9858,50 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, normed);
       set(1, post_packed);
       set(2, comb_packed);
+      return {};
+    }
+    case FusedKind::kSinkhornHcInit:
+    case FusedKind::kSinkhornHcPostPre: {
+      const bool has_post = n.key.fused == FusedKind::kSinkhornHcPostPre;
+      const auto p = n.Params<ir::SinkhornPreParams>();
+      ggml_tensor* x_t = has_post ? src(1) : src(0);
+      const auto width = x_t->ne[0];
+      const auto hc = static_cast<std::int64_t>(p.streams);
+      const auto tokens = x_t->ne[2];
+      const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
+                                                static_cast<std::uint64_t>(tokens), has_post);
+      if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
+      const SinkhornCorridorParams cp{.rms_eps = p.eps,
+                                      .hc_eps = p.hc_eps,
+                                      .streams = p.streams,
+                                      .iterations = p.iterations,
+                                      .has_post = has_post ? 1U : 0U};
+      ggml_tensor* blob =
+          has_post ? SinkhornCorridorPost(c_, src(0), src(1), src(2), src(3), src(4), src(5),
+                                          src(6), src(7), cp)
+                   : SinkhornCorridorInit(c_, src(0), src(1), src(2), src(3), src(4), cp);
+      if (!blob) return Refused("Sinkhorn corridor descriptors");
+      Node(blob, id);
+      placed_root_[n.out[0].v] = blob;
+      std::size_t out_idx = 0;
+      if (has_post) {
+        ggml_tensor* h_out = TypedView3D(c_, blob, GGML_TYPE_F32, width, hc, tokens,
+                                         static_cast<std::size_t>(layout->h_off));
+        Node(h_out, id);
+        set(out_idx++, h_out);
+      }
+      ggml_tensor* normed = TypedView(c_, blob, GGML_TYPE_F32, width, tokens,
+                                      static_cast<std::size_t>(layout->normed_off));
+      ggml_tensor* post = TypedView(c_, blob, GGML_TYPE_F32, hc, tokens,
+                                    static_cast<std::size_t>(layout->post_off));
+      ggml_tensor* comb = TypedView3D(c_, blob, GGML_TYPE_F32, hc, hc, tokens,
+                                      static_cast<std::size_t>(layout->comb_off));
+      Node(normed, id);
+      Node(post, id);
+      Node(comb, id);
+      set(out_idx++, normed);
+      set(out_idx++, post);
+      set(out_idx++, comb);
       return {};
     }
     case FusedKind::kHcNormPost: {
@@ -12225,6 +12293,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kDsv4HcPre:
             valid = CheckDsv4HcPre(node);
             break;
+          case LlmpOp::kSinkhornCorridor:
+            valid = CheckSinkhornCorridor(node);
+            break;
           case LlmpOp::kDsv4OutA:
             valid = CheckDsv4OutA(node);
             break;
@@ -12343,6 +12414,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       }
       if (n.key == ir::Fused(FusedKind::kHcNormPost))
         return planned_implementation(graph, n) == kDsv4HcPostNormF16Name;
+      if (n.key == ir::Fused(FusedKind::kSinkhornHcInit))
+        return planned_implementation(graph, n) == kSinkhornPreCorridorName;
+      if (n.key == ir::Fused(FusedKind::kSinkhornHcPostPre))
+        return planned_implementation(graph, n) == kSinkhornPostPreCorridorName;
       if (n.key == ir::Primitive(Op::kHcPost)) {
         if (&graph == &g_) return true;
         const auto selected = planned_implementation(graph, n);
@@ -13174,7 +13249,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
       n.key == ir::Fused(FusedKind::kBf16SiblingProducts) ||
       n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts) || SelectedRoutePlane(graph, n) != 0 ||
-      DirectHcPreCarries(graph, n);
+      n.key == ir::Fused(FusedKind::kSinkhornHcInit) ||
+      n.key == ir::Fused(FusedKind::kSinkhornHcPostPre) || DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // In-place stream slot update: when every other reader of r (and its views)
   // is a strict transitive ancestor of kWriteSlots and no written value aliases
@@ -13351,6 +13427,13 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
       // followed by the mix partials. Packed carry copies have own roots.
       const auto layout = HcFullShape(x.ne(0), x.ne(1), x.ne(2));
       return layout ? layout->root_bytes : UINT64_MAX;
+    }
+    if (made.key == ir::Fused(FusedKind::kSinkhornHcInit) ||
+        made.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+      const bool has_post = made.key.fused == FusedKind::kSinkhornHcPostPre;
+      const auto x = rows(has_post ? 1 : 0);
+      const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post);
+      return layout ? layout->output_bytes : UINT64_MAX;
     }
     if (made.key == ir::Fused(FusedKind::kHcPrep)) {
       const ir::TensorDesc& x = rows(0);

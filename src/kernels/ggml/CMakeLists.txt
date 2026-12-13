@@ -47,7 +47,7 @@ target_include_directories(llmp_ggml_tensors PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_sources(llmp_ggml_tensors PRIVATE weighted_reduce.cc topk_moe.cc)
 target_sources(llmp_ggml_tensors PRIVATE topk_moe_fusion.cc graph_read_index.cc)
 target_sources(llmp_ggml_tensors PRIVATE qhead.cc conv2d_tiled.cc attention_f32.cc)
-target_sources(llmp_ggml_tensors PRIVATE hc_norm.cc)
+target_sources(llmp_ggml_tensors PRIVATE hc_norm.cc sinkhorn_corridor.cc)
 target_sources(llmp_ggml_tensors PRIVATE outa.cc)
 target_sources(llmp_ggml_tensors PRIVATE norm_fused.cc set_rows_group.cc)
 target_sources(llmp_ggml_tensors PRIVATE fattn_owner.cc fattn_owner_common.cc)
@@ -128,7 +128,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE weighted_reduce.cu topk_moe.cu)
   target_sources(llmp_ggml_objects PRIVATE qhead.cu)
   target_sources(llmp_ggml_objects PRIVATE media_ops.cu)
-  target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu)
+  target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu sinkhorn_corridor.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
   target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
@@ -225,7 +225,7 @@ if(LLMP_CUDA)
                    graph_read_index.h graph_read_index.cc topk_moe_fusion.h topk_moe_fusion.cc
                    qhead.h qhead.cc qhead.cu
                    media_ops.cu
-                   hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu
+                   hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu sinkhorn_corridor.h sinkhorn_corridor.cc sinkhorn_corridor.cu
                    mul_mat_q_glu.cuh mul_mat_q_glu.cu mxfp4_mxfp8_mma.cuh mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cuh q4k_q80_int8_mma_common.cuh q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu
                    outa.h outa.cc outa.cu
                    norm_fused.h norm_fused.cc norm_fused.cu
@@ -311,7 +311,7 @@ if(LLMP_CUDA)
   # compiles as the nodes' does.
   set_source_files_properties(fattn_owner.cu fattn_owner_common.cu fattn_mma.cu fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.cu
                               mul_mat_q.cu mul_mat_q_glu.cu mxfp4_mxfp8_mma.cu q4k_q80_int8_mma.cu q5k_q6k_int8_mma.cu q2k_q3k_int8_mma.cu iq4_int8_mma.cu nvfp4_grouped_mma.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu gdn_chunked.cu kda.cu ssm_chunked.cu llmp_moe.cu
-                              vecq.cu mqa_fast.cu mqa_sparse.cu weighted_reduce.cu topk_moe.cu qhead.cu outa.cu hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
+                              vecq.cu mqa_fast.cu mqa_sparse.cu weighted_reduce.cu topk_moe.cu qhead.cu outa.cu hc_norm.cu sinkhorn.cu sinkhorn_corridor.cu PROPERTIES COMPILE_OPTIONS
                               "-use_fast_math;-extended-lambda")
 
   add_library(llmp_ggml_kernels STATIC)

@@ -227,6 +227,7 @@ enum class LlmpOp : std::uint8_t {
   kQ16_0Store,
   kMlaKvPrep,
   kKdaFusedStep,
+  kSinkhornCorridor,
 };
 
 class LaunchContext;

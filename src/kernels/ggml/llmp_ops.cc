@@ -27,6 +27,7 @@
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
 #include "kernels/ggml/weighted_reduce.h"
@@ -207,6 +208,7 @@ constinit std::array kTagGdnRect = std::to_array("llmp.gdn.rect");
 constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 constinit std::array kTagMlaKvPrep = std::to_array("llmp.mla.kv_prep");
 constinit std::array kTagKdaFusedStep = std::to_array("llmp.kda.fused_step");
+constinit std::array kTagSinkhornCorridor = std::to_array("llmp.hc.sinkhorn_corridor");
 
 // Where a norm's epsilon sits in op_params: after GGML's custom parameters.
 constexpr std::size_t kEpsOffset = 32;
@@ -364,6 +366,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagQ16_0Decode.data(), LlmpOp::kQ16_0Decode},
       {kTagQ16_0Store.data(), LlmpOp::kQ16_0Store},
       {kTagMlaKvPrep.data(), LlmpOp::kMlaKvPrep},
+      {kTagSinkhornCorridor.data(), LlmpOp::kSinkhornCorridor},
       {kTagGdnChunk.data(), LlmpOp::kGdnChunk},
       {kTagGdnGateProducts.data(), LlmpOp::kGdnGateProducts},
       {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
@@ -9445,6 +9448,74 @@ std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node) {
     return Rejected("llmp.mxfp8.mul_mat_vec_siblings blob layout or bounds invalid");
   }
   return {};
+}
+
+ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
+                                  ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
+                                  const SinkhornCorridorParams& params) {
+  if (!context || !x || !fn || !scale || !base || !norm || x->ne[0] <= 0 ||
+      x->ne[1] != kSinkhornCorridorStreams || x->ne[2] <= 0 || x->ne[3] != 1 ||
+      fn->ne[0] != x->ne[0] * kSinkhornCorridorStreams || fn->ne[1] != kSinkhornCorridorMixes ||
+      scale->ne[0] != 3 || base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != x->ne[0] ||
+      params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
+      !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
+      params.hc_eps < 0.0F || !SinkhornCorridorWeightType(fn->type)) {
+    return nullptr;
+  }
+  const auto layout =
+      SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
+                            static_cast<std::uint64_t>(x->ne[2]), /*has_post=*/false);
+  if (!layout) return nullptr;
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
+  static_assert(sizeof(LlmpCustomParams) <= offset);
+  SinkhornCorridorParams stored = params;
+  stored.has_post = 0;
+  ggml_tensor* node =
+      Custom(context, GGML_TYPE_F32, {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
+             {x, fn, scale, base, norm}, kTagSinkhornCorridor.data());
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &stored, sizeof(stored));
+  return node;
+}
+
+ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_tensor* residual,
+                                  ggml_tensor* post_in, ggml_tensor* comb_in, ggml_tensor* fn,
+                                  ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
+                                  const SinkhornCorridorParams& params) {
+  if (!context || !y || !residual || !post_in || !comb_in || !fn || !scale || !base || !norm ||
+      residual->ne[0] <= 0 || residual->ne[1] != kSinkhornCorridorStreams || residual->ne[2] <= 0 ||
+      residual->ne[3] != 1 || y->ne[0] != residual->ne[0] || y->ne[1] != residual->ne[2] ||
+      post_in->ne[0] != kSinkhornCorridorStreams || post_in->ne[1] != residual->ne[2] ||
+      comb_in->ne[0] != kSinkhornCorridorStreams || comb_in->ne[1] != kSinkhornCorridorStreams ||
+      comb_in->ne[2] != residual->ne[2] ||
+      fn->ne[0] != residual->ne[0] * kSinkhornCorridorStreams ||
+      fn->ne[1] != kSinkhornCorridorMixes || scale->ne[0] != 3 ||
+      base->ne[0] != kSinkhornCorridorMixes || norm->ne[0] != residual->ne[0] ||
+      params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
+      !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
+      params.hc_eps < 0.0F || !SinkhornCorridorWeightType(fn->type)) {
+    return nullptr;
+  }
+  const auto layout =
+      SinkhornCorridorShape(static_cast<std::uint64_t>(residual->ne[0]), params.streams,
+                            static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true);
+  if (!layout) return nullptr;
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
+  static_assert(sizeof(LlmpCustomParams) <= offset);
+  SinkhornCorridorParams stored = params;
+  stored.has_post = 1;
+  ggml_tensor* node =
+      Custom(context, GGML_TYPE_F32, {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
+             {y, residual, post_in, comb_in, fn, scale, base, norm}, kTagSinkhornCorridor.data());
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &stored, sizeof(stored));
+  return node;
+}
+
+SinkhornCorridorParams SinkhornCorridorParamsOf(const ggml_tensor* node) {
+  SinkhornCorridorParams params{};
+  if (node == nullptr) return params;
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
+  std::memcpy(&params, reinterpret_cast<const char*>(node->op_params) + offset, sizeof(params));
+  return params;
 }
 
 }  // namespace llmp::kernels::ggml
