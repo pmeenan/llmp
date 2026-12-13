@@ -4577,11 +4577,23 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
   constexpr std::uint64_t kFRank = 8;
   constexpr std::uint64_t kGRank = 8;
   constexpr std::uint64_t kHd = kHeads * kHeadDim;
-  auto in = MakeInstance(
-      C("attention.kda",
-        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
-         P("f_rank", I(kFRank)), P("g_rank", I(kGRank)), P("gate_lower_bound", R(-5.0))}),
-      kFacts, Site::kLayer, 0, 1);
+  const std::array<std::string, 1> folded_a{"ssm.a_neg_exp"};
+  StageFacts folded_facts = kFacts;
+  folded_facts.folds = folded_a;
+  const auto kda_cfg = C("attention.kda",
+                         {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+                          P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
+                          P("gate_lower_bound", R(-5.0))});
+  // Exclusivity guard: a_log=false without ssm.a_neg_exp fold, and a_log=true with fold, both fail.
+  EXPECT_FALSE(MakeInstance(kda_cfg, kFacts, Site::kLayer, 0, 1).has_value());
+  EXPECT_FALSE(
+      MakeInstance(C("attention.kda",
+                     {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+                      P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
+                      P("gate_lower_bound", R(-5.0)), P("a_log", ParamValue(true))}),
+                   folded_facts, Site::kLayer, 0, 1)
+          .has_value());
+  auto in = MakeInstance(kda_cfg, folded_facts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
   ASSERT_TRUE(shapes.has_value());
@@ -4609,14 +4621,161 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
   const std::array<std::uint64_t, 2> fixed_cells{1, 1};
   Compare(*in, formats, fixed_cells, steps, 1e-4);
 
-  const planner::StepShape verify_shape{
-      .phase = planner::Phase::kVerify,
-      .segments = {Seg(0, 4, 0, 0, 4)},
-  };
-  auto g = BuildComponent(*in, verify_shape, formats, fixed_cells);
-  ASSERT_TRUE(g.has_value()) << g.error();
-  EXPECT_EQ(g->step.saves.size(), 4U);
-  EXPECT_NE(in->def->commit, nullptr);
+  // Verify + Commit execution: verify 4 rows (segment 0) and 3 rows (segment 1),
+  // commit 2 kept rows (segment 0) and 3 kept rows (segment 1), and check that
+  // committed conv and recurrent states match a plain step of those kept rows
+  // for both unfused (Kimi-Linear) and fused_qkv (GLM-5.3) layouts.
+  for (const bool fused_qkv : {false, true}) {
+    SCOPED_TRACE(fused_qkv ? "fused_qkv=true" : "fused_qkv=false");
+    std::vector<Param> params{
+        P("conv", I(kConv)),       P("eps", R(1e-6)),
+        P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+        P("f_rank", I(kFRank)),    P("g_rank", I(kGRank)),
+        P("gate_lower_bound", R(-5.0)),
+    };
+    if (fused_qkv) params.push_back(P("fused_qkv", ParamValue(true)));
+    const ComponentRef comp = C("attention.kda", std::move(params));
+    auto inst = MakeInstance(comp, folded_facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(inst.has_value()) << inst.error();
+    const auto role_shapes = inst->def->shapes(*inst);
+    ASSERT_TRUE(role_shapes.has_value());
+    std::vector<format::TensorFormat> fmts(inst->def->roles.size(), Vector(1));
+    std::vector<std::vector<float>> wvals(inst->def->roles.size());
+    std::mt19937 rng(fused_qkv ? 912U : 911U);
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    for (const RoleShape& r : *role_shapes) {
+      const format::Shape sh{.ne = r.ne, .rank = r.rank};
+      fmts[r.role] = ir::Dense(Encoding::kF32, sh);
+      wvals[r.role].resize(ir::Elements(sh));
+      for (float& x : wvals[r.role]) x = 0.25F * u(rng);
+    }
+
+    auto run_step =
+        [&](const StepGraph& step, const planner::StepShape& shape,
+            const std::vector<ir::TensorId>& w_leaves,
+            const std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>>& state_in,
+            const std::vector<float>& stream,
+            const std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
+                           std::vector<float>>& saved_in,
+            std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>>& state_out,
+            std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>>&
+                saves_out) {
+          auto exec = ref::Executor::Create(step.graph);
+          ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+          for (std::size_t r = 0; r < w_leaves.size(); ++r) {
+            if (w_leaves[r].valid()) ASSERT_TRUE(exec->BindValues(w_leaves[r], wvals[r]));
+          }
+          for (const StepState& st : step.state) {
+            const std::uint8_t slot = shape.segments.at(st.ref.segment).slot;
+            const auto it = state_in.find({slot, st.ref.tensor});
+            if (it != state_in.end()) {
+              ASSERT_TRUE(exec->BindValues(st.tensor, it->second));
+            } else {
+              std::vector<float> zeros(ir::Elements(step.graph.tensor(st.tensor).shape()), 0.0F);
+              ASSERT_TRUE(exec->BindValues(st.tensor, zeros));
+            }
+          }
+          for (const StepInput& inp : step.inputs) {
+            if (inp.kind == InputKind::kStream) {
+              ASSERT_TRUE(exec->BindValues(inp.tensor, stream));
+            } else if (inp.kind == InputKind::kCommitRows) {
+              const auto it = saved_in.find({inp.component, inp.what, inp.segment});
+              ASSERT_NE(it, saved_in.end()) << "missing saved " << inp.what;
+              ASSERT_TRUE(exec->BindValues(inp.tensor, it->second));
+            } else {
+              auto vals = InputValues(inp, shape, {});
+              ASSERT_TRUE(vals.has_value()) << vals.error();
+              ASSERT_TRUE(exec->BindInts(inp.tensor, *vals));
+            }
+          }
+          auto ran = exec->Run();
+          ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+          state_out.clear();
+          for (const StepState& st : step.state) {
+            const std::uint8_t slot = shape.segments.at(st.ref.segment).slot;
+            auto vals = exec->Values(st.tensor);
+            ASSERT_TRUE(vals.has_value());
+            state_out[{slot, st.ref.tensor}] = *vals;
+          }
+          saves_out.clear();
+          for (const CommitSave& sv : step.saves) {
+            auto vals = exec->Values(sv.tensor);
+            ASSERT_TRUE(vals.has_value());
+            saves_out[{sv.component, sv.what, sv.segment}] = *vals;
+          }
+        };
+
+    const auto rand_stream = [&](std::uint32_t rows) {
+      std::vector<float> s(kWidth * rows);
+      for (float& x : s) x = 1.5F * u(rng);
+      return s;
+    };
+    std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>> start_state;
+    std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> unused_saves;
+    const planner::StepShape prefill{.segments = {Seg(0, 5, 0, 0, 1), Seg(1, 3, 0, 0, 1)}};
+    auto prefill_g = BuildComponent(*inst, prefill, fmts, fixed_cells);
+    ASSERT_TRUE(prefill_g.has_value()) << prefill_g.error();
+    run_step(prefill_g->step, prefill, prefill_g->weights, {}, rand_stream(8), {}, start_state,
+             unused_saves);
+
+    const planner::StepShape verify_shape{
+        .phase = planner::Phase::kVerify,
+        .segments = {Seg(0, 4, 5, 0, 4), Seg(1, 3, 3, 0, 3)},
+    };
+    auto verify_g = BuildComponent(*inst, verify_shape, fmts, fixed_cells);
+    ASSERT_TRUE(verify_g.has_value()) << verify_g.error();
+    EXPECT_EQ(verify_g->step.saves.size(), 8U);
+    EXPECT_NE(inst->def->commit, nullptr);
+    const std::vector<float> verify_rows = rand_stream(7);
+    std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>> verified_state;
+    std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> saves;
+    run_step(verify_g->step, verify_shape, verify_g->weights, start_state, verify_rows, {},
+             verified_state, saves);
+    EXPECT_EQ(verified_state, start_state);
+
+    spec::ModelSpec spec{.stages = {{.name = "target",
+                                     .embedding = C("embedding.token", {}),
+                                     .stream = {.streams = 1, .width = kWidth},
+                                     .layers = {{.components = {comp}}},
+                                     .folds = {"ssm.a_neg_exp"}}}};
+    const auto layout = StageLayout(spec, 0, 64, 8);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const planner::StepShape kept{.segments = {Seg(0, 2, 5, 0, 0), Seg(1, 3, 3, 0, 0)}};
+    auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+    ASSERT_TRUE(commit.has_value()) << commit.error();
+    const auto instances = InstancesOf(spec, 0);
+    ASSERT_TRUE(instances.has_value());
+    const std::uint16_t commit_comp = instances->layers[0][0].index;
+    std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> kept_saves;
+    for (const auto& [key, values] : saves) {
+      const auto& [lone, what, seg] = key;
+      const std::uint64_t width =
+          what == "beta" ? kHeads : (what == "gate" ? kHd : 3 * kHd);
+      const std::uint32_t keep = kept.segments.at(seg).rows;
+      kept_saves[{commit_comp, what, seg}] = std::vector<float>(
+          values.begin(), values.begin() + static_cast<std::ptrdiff_t>(width * keep));
+    }
+    std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>> committed_state;
+    run_step(*commit, kept, {}, start_state, {}, kept_saves, committed_state, unused_saves);
+
+    const planner::StepShape plain{.segments = {Seg(0, 2, 5, 0, 2), Seg(1, 3, 3, 0, 3)}};
+    auto plain_g = BuildComponent(*inst, plain, fmts, fixed_cells);
+    ASSERT_TRUE(plain_g.has_value()) << plain_g.error();
+    std::vector<float> kept_stream(verify_rows.begin(), verify_rows.begin() + (2 * kWidth));
+    kept_stream.insert(kept_stream.end(), verify_rows.begin() + (4 * kWidth), verify_rows.end());
+    std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<float>> want_state;
+    run_step(plain_g->step, plain, plain_g->weights, start_state, kept_stream, {}, want_state,
+             unused_saves);
+    ASSERT_EQ(committed_state.size(), want_state.size());
+    for (const auto& [key, got] : committed_state) {
+      const auto& want = want_state.at(key);
+      ASSERT_EQ(got.size(), want.size());
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        EXPECT_NEAR(got[i], want[i], 1e-5F)
+            << "slot=" << int{key.first} << " tensor=" << key.second << " idx=" << i;
+      }
+    }
+  }
 }
 
 TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReference) {
@@ -7426,7 +7585,7 @@ TEST(ComponentsTest, MlaDsaKpoolIndexerShortAndLongSparseMatchReference) {
       {.shape = {.segments = {Seg(0, 1, 17, 64, 1), Seg(1, 3, 0, 8, 3)}}},
       {.shape = {.segments = {Seg(0, 1, 18, 64, 1), Seg(1, 10, 3, 64, 10)}}},
   };
-  const std::array<std::uint64_t, 4> cells{64, 32, kIdxKpool, kIdxKpool};
+  const std::array<std::uint64_t, 4> cells{64, 32, 32, 32};
   Compare(*in, formats, cells, steps, 2e-3);
 }
 

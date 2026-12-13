@@ -596,6 +596,12 @@ model::StateContract State(const Instance& in) {
         .dummy_last = true,
         .rollback = model::Rollback::kSnapshot,
     });
+    // Size the position ring to at least 32 cells (rounded up to a multiple of
+    // index_kpool) so speculative verify steps up to 32 rows (e.g. DFlash2's
+    // 16-row verify) never overwrite a ring cell twice before rollback.
+    const std::uint32_t ring_cells =
+        ((std::max<std::uint32_t>(d.index_kpool, 32U) + d.index_kpool - 1U) / d.index_kpool) *
+        d.index_kpool;
     for (const char* part : {"index_kv", "index_score"}) {
       c.tensors.push_back(model::StateTensorContract{
           .name = part,
@@ -603,7 +609,7 @@ model::StateContract State(const Instance& in) {
           .encoding = format::Encoding::kF32,
           .cell_bytes = d.index_dim * 4,
           .cells = model::CellRule::kPositionRing,
-          .fixed_cells = d.index_kpool,
+          .fixed_cells = ring_cells,
           .rollback = model::Rollback::kSnapshot,
       });
     }
@@ -978,8 +984,11 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
   const ir::TensorId group_sel = b.Add(group_rows, gmask);
 
   // Expand each group selection into `ratio` contiguous token positions.
-  const ir::TensorId g3 = b.Reshape(group_sel, Shape({1, read_groups, seg.rows, 1}));
-  const ir::TensorId rep = b.Repeat(g3, Shape({ratio, read_groups, seg.rows, 1}));
+  // ggml.repeat operates on F32 tensors, so widen around the repeat.
+  const ir::TensorId g3 =
+      b.Convert(b.Reshape(group_sel, Shape({1, read_groups, seg.rows, 1})), format::Encoding::kF32);
+  const ir::TensorId rep =
+      b.Convert(b.Repeat(g3, Shape({ratio, read_groups, seg.rows, 1})), format::Encoding::kF16);
   const std::uint64_t exp_cols = read_groups * ratio;
   const ir::TensorId exp2 = b.Reshape(rep, Shape({exp_cols, seg.rows}));
 
@@ -1063,17 +1072,18 @@ void RunIndexerReference(const RefIO& io, const Dims& d,
             gate_all[(r * dim) + i] + static_cast<double>(w_idx_ape[(phase * dim) + i]);
       }
     }
+    const std::uint64_t ring_cap = ring_kv.size() / dim;
     const auto kv_at = [&](std::uint64_t pos, std::uint64_t i) -> double {
       if (pos >= seg.past && pos < end) {
         return k_all[((cur_row + (pos - seg.past)) * dim) + i];
       }
-      return ring_kv[((pos % ratio) * dim) + i];
+      return ring_kv[((pos % ring_cap) * dim) + i];
     };
     const auto sc_at = [&](std::uint64_t pos, std::uint64_t i) -> double {
       if (pos >= seg.past && pos < end) {
         return seg_scores[((pos - seg.past) * dim) + i];
       }
-      return ring_score[((pos % ratio) * dim) + i];
+      return ring_score[((pos % ring_cap) * dim) + i];
     };
     for (std::uint64_t blk = seg.past / ratio; blk < end / ratio; ++blk) {
       const std::uint64_t start = blk * ratio;
@@ -1101,9 +1111,9 @@ void RunIndexerReference(const RefIO& io, const Dims& d,
         idx_cache[(dummy_cell * dim) + i] = Stored(format::Encoding::kF16, kv_at(seg.past, i));
       }
     }
-    const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, ratio);
+    const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, ring_cap);
     for (std::uint64_t t = seg.rows - kept; t < seg.rows; ++t) {
-      const std::uint64_t slot = (seg.past + t) % ratio;
+      const std::uint64_t slot = (seg.past + t) % ring_cap;
       for (std::uint64_t i = 0; i < dim; ++i) {
         ring_kv[(slot * dim) + i] =
             Stored(format::Encoding::kF32, k_all[((cur_row + t) * dim) + i]);

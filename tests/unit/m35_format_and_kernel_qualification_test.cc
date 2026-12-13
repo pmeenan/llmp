@@ -1432,11 +1432,14 @@ TEST(M35KernelInternalConsistencyTest, Operation2AttentionKda) {
   constexpr std::uint64_t kGRank = 8;
   constexpr std::uint64_t kHd = kHeads * kHeadDim;
 
+  const std::array<std::string, 1> folded_a{"ssm.a_neg_exp"};
+  cp::StageFacts folded_facts = kFacts;
+  folded_facts.folds = folded_a;
   auto in = cp::MakeInstance(
       C("attention.kda", {P("placement", N("pre")), P("output_gate", N("sigmoid")),
                           P("eps", R(1e-5)), P("heads", I(kHeads)), P("head_dim", I(kHeadDim)),
                           P("conv", I(kConv)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank))}),
-      kFacts, Site::kLayer, 0, 1);
+      folded_facts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
 
   std::vector<TensorFormat> formats(16);

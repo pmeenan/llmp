@@ -891,7 +891,7 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
                      {P("placement", N("pre")), P("output_gate", N("sigmoid")), P("eps", R(1e-5)),
                       P("heads", I(4)), P("head_dim", I(128)), P("conv", I(4)), P("f_rank", I(32)),
                       P("g_rank", I(32)), P("a_log", B(false))});
-    tc.stage = {.width = 64, .context = 4096, .streams = 4};
+    tc.stage = {.width = 64, .context = 4096, .streams = 4, .folds = test_catalog::KdaFolds()};
     tc.cells = {1, 1};
     tc.shape = {.segments = decode ? std::vector{Seg(0, 1, 3, 1, 1)}
                                    : std::vector{Seg(0, 4, 0, 1, 4), Seg(1, 2, 0, 1, 2)}};

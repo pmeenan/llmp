@@ -157,7 +157,12 @@ constexpr std::array kGlm5Params = {
     Int("kda_attn", "f_rank", 128, "k"),
     FromTensorDim("kda_attn", "g_rank", "blk.{layer}.ssm_g_a.weight", 0, "k"),
     Int("kda_attn", "g_rank", 128, "k"),
-    Flag("kda_attn", "a_log", true, "k"),
+    ParamRule{.slot = "kda_attn",
+              .param = "a_log",
+              .layer_types = "k",
+              .type = kBool,
+              .value = {.flag = true},
+              .unless_fold = "ssm.a_neg_exp"},
     Flag("kda_attn", "fused_qkv", true, "k"),
     FromKey("kda_attn", "gate_lower_bound", "kda.gate_lower_bound", kReal, Transform::kNone, "k"),
     // mla_attn (DSA)
@@ -427,6 +432,11 @@ constexpr auto kGlm5HfAuxiliary = Concat(
                            "redundant with layer_types"},
     });
 
+constexpr std::array kGlm5Folds = {
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "safetensors", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
+};
+
 constexpr SourceDialect Glm5Dialect(std::string_view architecture, std::string_view container) {
   return SourceDialect{
       .architecture = architecture,
@@ -437,6 +447,7 @@ constexpr SourceDialect Glm5Dialect(std::string_view architecture, std::string_v
       .layer_count_key = "block_count",
       .params = kGlm5HfExtras,
       .parts = kGlm5MatrixParts,
+      .folds = kGlm5Folds,
       .tensor_aliases = kGlm5HfTensors,
       .key_aliases = kGlm5HfKeys,
       .auxiliary = kGlm5HfAuxiliary,

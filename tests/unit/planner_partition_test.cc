@@ -2374,7 +2374,8 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
                  {.name = "blk.0.ssm_g_b.weight", .format = Format(Encoding::kF32, {16, 64})},
                  {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {16})},
                  {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
-             });
+             },
+             {"ssm.a_neg_exp"});
 
   // 4. attention.mamba2
   verify_tp2("attention.mamba2",
@@ -2560,7 +2561,7 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
               {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {hd})},
               {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {dim, 64})},
           },
-          {}, divides);
+          {"ssm.a_neg_exp"}, divides);
     }
 
     for (const std::uint32_t heads : {64U, 128U}) {

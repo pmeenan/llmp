@@ -179,10 +179,17 @@ Dims DimsOf(const Instance& in) {
   };
 }
 
+bool Folded(const Instance& in, std::string_view fold) {
+  return std::ranges::find(in.stage.folds, fold) != in.stage.folds.end();
+}
+
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.eps <= 0.0F) {
     return std::unexpected("attention.kda requires eps > 0");
+  }
+  if (in.params.Flag("a_log") == Folded(in, "ssm.a_neg_exp")) {
+    return std::unexpected("logarithmic A and the ssm.a_neg_exp fold must be exclusive");
   }
   if (d.placement == "none") {
     if (in.params.Flag("norm_zero_centered")) {
@@ -248,15 +255,15 @@ model::StateContract State(const Instance& in) {
 
 constexpr std::array kHeadRoles{
     RoleSplit{.role = kQ, .dim = 1},           RoleSplit{.role = kK, .dim = 1},
-    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQkv, .dim = 0xFF},
-    RoleSplit{.role = kQConv, .dim = 1},       RoleSplit{.role = kKConv, .dim = 1},
-    RoleSplit{.role = kVConv, .dim = 1},       RoleSplit{.role = kConv, .dim = 0xFF},
+    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQConv, .dim = 1},
+    RoleSplit{.role = kKConv, .dim = 1},       RoleSplit{.role = kVConv, .dim = 1},
     RoleSplit{.role = kFa, .dim = 0xFF},       RoleSplit{.role = kFb, .dim = 1},
     RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
     RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kGa, .dim = 0xFF},
     RoleSplit{.role = kGb, .dim = 1},          RoleSplit{.role = kNorm, .dim = 0xFF},
     RoleSplit{.role = kOutput, .dim = 0},      RoleSplit{.role = kInputNorm, .dim = 0xFF},
-    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF}, RoleSplit{.role = kQkv, .dim = 0xFF},
+    RoleSplit{.role = kConv, .dim = 0xFF},
 };
 constexpr std::uint32_t kConvState = 0;
 constexpr std::uint32_t kState = 1;
@@ -362,11 +369,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const std::uint64_t n = segments[s].rows;
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
-      const ir::TensorId q_seg = b.Reshape(b.Cont(rows_of(q_proj, s, 1)), Shape({1, hd, n, 1}));
-      const ir::TensorId k_seg = b.Reshape(b.Cont(rows_of(k_proj, s, 1)), Shape({1, hd, n, 1}));
-      const ir::TensorId v_seg = b.Reshape(b.Cont(rows_of(v_proj, s, 1)), Shape({1, hd, n, 1}));
-      const ir::TensorId qkv_seg =
-          b.Reshape(b.Concat(b.Concat(q_seg, k_seg, 0), v_seg, 0), Shape({ch, n}));
+      const ir::TensorId q_seg = b.Reshape(b.Cont(rows_of(q_proj, s, 1)), Shape({hd, n}));
+      const ir::TensorId k_seg = b.Reshape(b.Cont(rows_of(k_proj, s, 1)), Shape({hd, n}));
+      const ir::TensorId v_seg = b.Reshape(b.Cont(rows_of(v_proj, s, 1)), Shape({hd, n}));
+      const ir::TensorId qkv_seg = b.Concat(b.Concat(q_seg, k_seg, 0), v_seg, 0);
       f.step.Save(in, "qkv", qkv_seg, static_cast<std::uint8_t>(s));
     }
     in_q[s] = b.Concat(hist_part(s, 0), b.Cont(b.Transpose(rows_of(q_proj, s, 1))), 0);
