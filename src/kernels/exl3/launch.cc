@@ -879,11 +879,11 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.bias_f32 = o.bias_f32;
   a.groups = o.groups;
   a.rows_max = o.rows_max;
-  a.state_g = Pointer(o.state_g);
-  a.state_u = Pointer(o.state_u);
-  a.interm_g = Pointer(o.interm_g);
-  a.interm_u = Pointer(o.interm_u);
-  a.scratch = Pointer(o.slots);
+  a.state_g = o.state_g != 0 ? Pointer(o.state_g) : nullptr;
+  a.state_u = o.state_u != 0 ? Pointer(o.state_u) : nullptr;
+  a.interm_g = o.interm_g != 0 ? Pointer(o.interm_g) : nullptr;
+  a.interm_u = o.interm_u != 0 ? Pointer(o.interm_u) : nullptr;
+  a.scratch = o.slots != 0 ? Pointer(o.slots) : nullptr;
   a.out = o.heavy_rows == 0 ? Pointer(o.y) : nullptr;
   a.locks = static_cast<int*>(Pointer(locks));
   // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
@@ -926,6 +926,9 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   if (o.groups > llmp_exl3::MoeFusedGroups(sm_count_))
     return Rejected(std::format("{} expert groups; the device holds {} co-resident", o.groups,
                                 llmp_exl3::MoeFusedGroups(sm_count_)));
+  if ((features_ & execution::kF16Mma) == 0U &&
+      (o.state_g == 0 || o.state_u == 0 || o.interm_g == 0 || o.interm_u == 0 || o.slots == 0))
+    return Rejected("the fused prefill MoE fallback requires F16 MMA or legacy scratch buffers");
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
   const int lw = o.logical_width > 0 ? o.logical_width : o.width;

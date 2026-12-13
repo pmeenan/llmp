@@ -132,6 +132,24 @@
   `exl3_moe_coop_a_kernel` for 2.5-bpw across all token counts. Candidate upstream
   decode MoE optimization (self-contained in `gemv_tile`, `exl3_moe_coop_rot_kernel`,
   and launch selection).
+  Patch `0028-llmp-exl3-w5a-roofline.patch` adds Wave 5A roofline and memory-footprint
+  optimizations (`llmp/llmp_exl3_kernels.cu`, `quant/exl3_moe_coop_kernel.cuh`,
+  `llmp/llmp_exl3_moe.cu`, `llmp/llmp_exl3_moe_fused.cu`): queries
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` (`EnsureGemv128PdlCarveout` /
+  `Gemv128PdlMaxBlocksPerSm`, including `m_mode = 0` in `Gemv128PdlPrepare`) so
+  `PickGemv128Ksplit` scales `wave_slots = per_sm * sms` (reaching `3 * sms` where
+  register pressure admits it) and unlocks single-wave `ks <= 12` saturation;
+  fixes `gemv_tile` `WIDE && VEC2_LOAD` folding for `K_PF >= FOLD`, removes the
+  redundant `p.x` global conversion write in `exl3_moe_coop_rot_kernel` (and skips
+  `rotate_chunk` when `!p.a_global`), widens `exl3_moe_coop_{a,b}_kernel` `K_PF`
+  to `8` for `CTA_WK == 8` at `bsz >= 2` (`base > 6 * sms`) while preserving
+  6-CTA/SM single-wave `CTA_WK == 4` for `bsz = 1`, and batches `d_out`/`d_svh`
+  preloads in `exl3_moe_coop_b_kernel`, checks `x_f32` unconditionally in
+  `MoeCoopLaunch`, caches GEMV carveout/occupancy/PDL device state with
+  acquire/release atomics on success only, and makes legacy `state_g`/`state_u`/
+  `interm_g`/`interm_u`/`scratch` checks in `MoeFusedLaunch` conditional on
+  `TryLaunchPromptMoe` not handling the call cleanly. Candidate upstream decode
+  and GEMV improvements.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

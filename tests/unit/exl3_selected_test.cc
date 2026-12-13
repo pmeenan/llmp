@@ -2443,12 +2443,15 @@ TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
   //    4096 tokens -> 21.0 MiB <= 24 MiB.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2816, 768, 6, 256, kGb10L2), 4096);
   //    GLM-5.3 (H=4096, I=2048, E=288, topk=8, groups=6) on 24 MiB L2:
-  //    4096 tokens -> 16.03 MiB <= 24 MiB (fits in 1 chunk);
-  //    8192 tokens -> 32.06 MiB > 24 MiB -> sub-chunks to 4096.
+  //    PromptMoE stages without legacy temp buffers, so 8192 runs in 1 chunk.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 288, 4096, 2048, 6, 256, kGb10L2), 4096);
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kGb10L2), 4096);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kGb10L2), 8192);
   //    Larger L2 (64 MiB): 8192 fits in one shot even for H=4096, I=2048.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kLargeL2), 8192);
+  //    Above kPromptMaxExperts, legacy fallback still sub-chunks temp_bytes to L2.
+  EXPECT_EQ(
+      ex::MoeFusedSubChunkTokens(8192, 32, ex::kPromptMaxExperts + 1, 4096, 2048, 6, 256, kGb10L2),
+      4096);
   //    Small chunks or unknown L2 never split below kMoeFusedMaxSubTokens.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(512, 8, 256, 2048, 512, 6, 256, kGb10L2), 512);
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, 0), 4096);
@@ -2547,7 +2550,8 @@ TEST(Exl3SelectedTest, MoeFusedPromptScratchSkipsAboveMaxExperts) {
   ASSERT_TRUE(above_limit) << llmp::test_support::Failed(above_limit)->detail;
   EXPECT_EQ((*at_limit)->launches(), 7U);
   EXPECT_EQ((*above_limit)->launches(), 6U);
-  EXPECT_GT((*at_limit)->scratch_bytes(), (*above_limit)->scratch_bytes());
+  // PromptMoE omits unused legacy state_g/u, interm_g/u, and (with heavy_rows==0) slots.
+  EXPECT_LT((*at_limit)->scratch_bytes(), (*above_limit)->scratch_bytes());
 }
 
 TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {

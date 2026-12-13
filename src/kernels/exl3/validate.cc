@@ -1175,11 +1175,6 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   const auto e = static_cast<std::uint64_t>(o.experts);
   const auto a = static_cast<std::uint64_t>(o.used) * t;
   const auto temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
-  // exl3_moe_kernel indexes the F16 input (token * W) and the temp buffers
-  // (group * rows_max * max(W, F)) in int.
-  if (w * t > static_cast<std::uint64_t>(INT32_MAX) ||
-      temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX))
-    return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
   const bool has_any_prompt =
       o.prompt_xgu != 0 || o.prompt_xd != 0 || o.prompt_items != 0 ||
       o.prompt_waves != 0 || o.prompt_counts != 0 || o.prompt_item_cap != 0;
@@ -1188,6 +1183,17 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
       o.prompt_waves != 0 && o.prompt_counts != 0 && o.prompt_item_cap > 0;
   if (has_any_prompt && !has_all_prompt)
     return Rejected("the fused MoE's single-wave prompt scratch is partial");
+  const bool prompt_capable =
+      has_all_prompt && o.experts <= kPromptMaxExperts &&
+      (o.codebook == format::Codebook::kMcg || o.codebook == format::Codebook::kMul1);
+  const bool has_any_temp = o.state_g != 0 || o.state_u != 0 || o.interm_g != 0 || o.interm_u != 0;
+  const bool need_temp = !prompt_capable || has_any_temp;
+  const bool need_slots = !prompt_capable || o.heavy_rows > 0 || o.slots != 0;
+  // exl3_moe_kernel indexes the F16 input (token * W) and the temp buffers
+  // (group * rows_max * max(W, F)) in int.
+  if (w * t > static_cast<std::uint64_t>(INT32_MAX) ||
+      (need_temp && temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX)))
+    return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
   const auto item_cap = static_cast<std::uint64_t>(o.prompt_item_cap);
   const auto min_items = (a + (63U * std::min(a, e))) / 64U;
   if (has_all_prompt && item_cap < min_items)
@@ -1202,11 +1208,11 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
       {"the assignment slots", o.slot_of, a * 4U},
       {"the expert order", o.order, o.order != 0 ? e * 4U : 0U},
       {"the F16 input", o.x_half, need_x_half ? w * t * 2U : 0U},
-      {"state_g", o.state_g, temp * w * 2U},
-      {"state_u", o.state_u, temp * w * 2U},
-      {"interm_g", o.interm_g, temp * f * 2U},
-      {"interm_u", o.interm_u, temp * f * 2U},
-      {"the slots", o.slots, a * w * 2U},
+      {"state_g", o.state_g, need_temp ? temp * w * 2U : 0U},
+      {"state_u", o.state_u, need_temp ? temp * w * 2U : 0U},
+      {"interm_g", o.interm_g, need_temp ? temp * f * 2U : 0U},
+      {"interm_u", o.interm_u, need_temp ? temp * f * 2U : 0U},
+      {"the slots", o.slots, need_slots ? a * w * 2U : 0U},
       {"prompt_xgu", o.prompt_xgu, has_all_prompt ? a * 2U * w * 2U : 0U},
       {"prompt_xd", o.prompt_xd, has_all_prompt ? a * f * 2U : 0U},
       {"prompt_items", o.prompt_items, has_all_prompt ? item_cap * 16U : 0U},

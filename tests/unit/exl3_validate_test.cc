@@ -1364,5 +1364,30 @@ TEST(Exl3ValidateTest, MoeFusedPromptScratchValidatesCompletenessAndCap) {
   auto small_cap = complete;
   small_cap.prompt_item_cap = 1;
   EXPECT_FALSE(exl3::CheckMoeFused(small_cap, kLocks).has_value());
+
+  // PromptMoE with heavy_rows == 0 requires neither legacy temp buffers nor slots.
+  auto no_legacy = complete;
+  no_legacy.state_g = 0;
+  no_legacy.state_u = 0;
+  no_legacy.interm_g = 0;
+  no_legacy.interm_u = 0;
+  no_legacy.slots = 0;
+  EXPECT_TRUE(exl3::CheckMoeFused(no_legacy, kLocks).has_value());
+
+  // With heavy_rows > 0, slots must stay allocated while state_g/u and interm_g/u stay omitted.
+  auto heavy_no_slots = no_legacy;
+  heavy_no_slots.heavy_rows = 4;
+  EXPECT_FALSE(exl3::CheckMoeFused(heavy_no_slots, kLocks).has_value());
+  auto heavy_with_slots = heavy_no_slots;
+  heavy_with_slots.slots = complete.slots;
+  EXPECT_TRUE(exl3::CheckMoeFused(heavy_with_slots, kLocks).has_value());
+
+  // Without prompt scratch, fallback path must keep all legacy temp buffers and slots.
+  auto fallback_missing_state = o;
+  fallback_missing_state.state_g = 0;
+  EXPECT_FALSE(exl3::CheckMoeFused(fallback_missing_state, kLocks).has_value());
+  auto fallback_missing_slots = o;
+  fallback_missing_slots.slots = 0;
+  EXPECT_FALSE(exl3::CheckMoeFused(fallback_missing_slots, kLocks).has_value());
 }
 }  // namespace

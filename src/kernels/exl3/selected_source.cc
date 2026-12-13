@@ -489,6 +489,8 @@ struct FusedLayout {
                 interm_u = 0, slots = 0, prompt_xgu = 0, prompt_xd = 0, prompt_items = 0,
                 prompt_waves = 0, prompt_counts = 0, total = 0;
   int prompt_item_cap = 0;
+  bool has_legacy = false;
+  bool has_slots = false;
 };
 // The heavy-expert tier's bound override: -1 the policy, 0 no heavy tier, a
 // row count that bound for every codebook. LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS
@@ -519,7 +521,7 @@ int HeavyExpertRows(format::Codebook codebook, int width, int hidden, std::uint6
 }
 
 FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidden, bool f32,
-                         int groups) {
+                         int groups, int heavy_rows) {
   const auto a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto e = static_cast<std::uint64_t>(experts);
   const auto w = static_cast<std::uint64_t>(width);
@@ -532,6 +534,9 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
     at += Align(bytes);
     return here;
   };
+  const bool use_prompt = experts <= kPromptMaxExperts;
+  l.has_legacy = !use_prompt;
+  l.has_slots = l.has_legacy || heavy_rows > 0;
   l.tables = take(9ULL * e * 8ULL);
   l.count = take((e + 1ULL) * 8ULL);
   l.slot_base = take(e * 8ULL);
@@ -540,12 +545,14 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
   l.slot_of = take(a * 4ULL);
   l.order = take(e * 4ULL);
   l.x_half = f32 ? take(w * static_cast<std::uint64_t>(tokens) * 2ULL) : 0;
-  l.state_g = take(temp * w * 2ULL);
-  l.state_u = take(temp * w * 2ULL);
-  l.interm_g = take(temp * f * 2ULL);
-  l.interm_u = take(temp * f * 2ULL);
-  l.slots = take(a * w * 2ULL);
-  if (experts <= kPromptMaxExperts) {
+  if (l.has_legacy) {
+    l.state_g = take(temp * w * 2ULL);
+    l.state_u = take(temp * w * 2ULL);
+    l.interm_g = take(temp * f * 2ULL);
+    l.interm_u = take(temp * f * 2ULL);
+  }
+  if (l.has_slots) l.slots = take(a * w * 2ULL);
+  if (use_prompt) {
     l.prompt_item_cap = MoeFusedPromptItemCap(tokens, used, experts);
     l.prompt_xgu = take(a * 2ULL * w * 2ULL);
     l.prompt_xd = take(a * f * 2ULL);
@@ -590,7 +597,9 @@ class Call final : public SelectedCall {
     }
     if (kind == Kind::kMoeFused) {
       const int lw = logical_k > 0 ? logical_k : k;
-      return FusedScratch(experts, used, SubTokens(), k, n, convert_input || lw < k, groups).total +
+      return FusedScratch(experts, used, SubTokens(), k, n, convert_input || lw < k, groups,
+                          heavy_rows)
+                 .total +
              HeavyScratch();
     }
     if (kind == Kind::kGrouped)
@@ -782,7 +791,7 @@ class Call final : public SelectedCall {
           return Reject("the fused prefill MoE's expert groups exceed the device's");
         const bool need_x_half = convert_input || lw < k;
         const int sub = SubTokens();
-        const auto l = FusedScratch(experts, used, sub, k, n, need_x_half, groups);
+        const auto l = FusedScratch(experts, used, sub, k, n, need_x_half, groups, heavy_rows);
         auto& o = bound->moe_fused;
         common(o);
         o.tables = scratch.base + l.tables;
@@ -793,11 +802,11 @@ class Call final : public SelectedCall {
         o.slot_of = scratch.base + l.slot_of;
         o.order = scratch.base + l.order;
         o.x_half = need_x_half ? scratch.base + l.x_half : 0;
-        o.state_g = scratch.base + l.state_g;
-        o.state_u = scratch.base + l.state_u;
-        o.interm_g = scratch.base + l.interm_g;
-        o.interm_u = scratch.base + l.interm_u;
-        o.slots = scratch.base + l.slots;
+        o.state_g = l.has_legacy ? scratch.base + l.state_g : 0;
+        o.state_u = l.has_legacy ? scratch.base + l.state_u : 0;
+        o.interm_g = l.has_legacy ? scratch.base + l.interm_g : 0;
+        o.interm_u = l.has_legacy ? scratch.base + l.interm_u : 0;
+        o.slots = l.has_slots ? scratch.base + l.slots : 0;
         o.prompt_xgu = l.prompt_item_cap > 0 ? scratch.base + l.prompt_xgu : 0;
         o.prompt_xd = l.prompt_item_cap > 0 ? scratch.base + l.prompt_xd : 0;
         o.prompt_items = l.prompt_item_cap > 0 ? scratch.base + l.prompt_items : 0;
@@ -806,6 +815,7 @@ class Call final : public SelectedCall {
         o.prompt_item_cap = l.prompt_item_cap;
         o.groups = groups;
         o.rows_max = kMoeFusedRows;
+        o.heavy_rows = heavy_rows;
         if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
         if (heavy_rows > 0) {

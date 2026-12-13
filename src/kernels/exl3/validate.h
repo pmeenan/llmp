@@ -429,11 +429,22 @@ inline constexpr int kMoeFusedMaxSubTokens = 8192;
 // for the once-read input hidden_state. Returns `tokens` when L2 is unknown or
 // the full chunk fits (capped at `kMoeFusedMaxSubTokens`); otherwise the largest
 // power-of-two sub-chunk (>= 512) that fits.
+// Sub-chunk tokens for MoeFused. PromptMoE (experts <= kPromptMaxExperts) stages
+// weights/activations without per-group state_g/u or interm_g/u buffers, so it
+// runs up to `kMoeFusedMaxSubTokens` (bounded by assignment and int32 x_half
+// limits). Above `kPromptMaxExperts`, the legacy fallback bounds the co-resident
+// expert groups' active temp buffers within L2.
 constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int width, int hidden,
                                      int groups, int rows_max, std::uint64_t l2_bytes) {
   if (tokens <= 512) return tokens;
   const int assign_cap = used > 0 ? (kMoeFusedMaxAssignments / used) : tokens;
-  const int max_sub = std::max(512, std::min(kMoeFusedMaxSubTokens, assign_cap));
+  const int width_cap = width > 0
+                            ? static_cast<int>(std::min<std::uint64_t>(
+                                  kMoeFusedMaxSubTokens, static_cast<std::uint64_t>(INT32_MAX) /
+                                                             static_cast<std::uint64_t>(width)))
+                            : kMoeFusedMaxSubTokens;
+  const int max_sub = std::max(512, std::min({kMoeFusedMaxSubTokens, assign_cap, width_cap}));
+  if (experts > 0 && experts <= kPromptMaxExperts) return std::min(tokens, max_sub);
   if (l2_bytes == 0 || width < 1 || hidden < 1 || groups < 1 || experts < 1 || used < 1 ||
       rows_max < 1) {
     return std::min(tokens, max_sub);

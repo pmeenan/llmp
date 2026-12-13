@@ -2298,14 +2298,15 @@ TEST_F(Exl3LinearTest, Gemv128PdlK5FoldAndRowInvarianceMatchReference) {
 
   constexpr int kFiveBits = 5;
   constexpr int kRefM = 21;
-  const int kSplit1Cols = 128 * 2 * std::max(1, capacity->sms);
+  const int kSplit1Cols = 128 * 6 * std::max(1, capacity->sms);
 
   for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::kMul1,
                         llmp::format::Codebook::k3Inst}) {
     const int limit = launch->GemmCoresident(cb, kFiveBits, 1, Output::kF32).value();
     const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
 
-    // 1) ksplit == 1 (total_groups == 2 * sms): bit-identical row 0 across M = 1, 2, 20.
+    // 1) ksplit == 1 (total_groups == 6 * sms, multiple of 2*sms and 3*sms): bit-identical row 0
+    // across M = 1, 2, 20.
     for (const Output output : {Output::kF16, Output::kF32}) {
       const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
       const int k = 4096;
