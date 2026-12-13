@@ -15,14 +15,16 @@
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
-  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0029 rebased onto `b13046`
-  (23 patches; including `0015-llmp-mxfp8-activations.patch`:
+  0006, 0008-0010, 0012-0016, 0018-0019, 0021-0031 rebased onto `b13046`
+  (25 patches; including `0015-llmp-mxfp8-activations.patch`:
   `GGML_PREC_F8` and Blackwell `mma_block_scaled_e2m1_e4m3` MXFP4×MXFP8 `m16n8k32`
   MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
   `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 key dot,
   `0025` vector attention skips hidden cells, `0026` whole tiles for causal prompt
   chunks on GB10, `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
-  and `0029` MMQ add/GLU/Q8 writeback). Dropped as superseded upstream at `b13046`:
+  `0029` MMQ add/GLU/Q8 writeback, `0030` fattn process-tile sync, and `0031`
+  Q-resident K-looping MMA lightning indexer with all-masked tile early skip for
+  multi-row prefill). Dropped as superseded upstream at `b13046`:
   `0007` (fattn empty rows, replaced by upstream `fattn_normalize`),
   `0011` (BF16 `SET_ROWS`, upstream `#32387`),
   `0017` (PDL ordered copies, upstream `#33384` applied `GGML_CUDA_RESTRICT` directly to `ggml_cuda_memcpy_1`),

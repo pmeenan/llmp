@@ -60,6 +60,7 @@ constexpr int kTileKv = 16;
 constexpr int kMinCellsPerSplit = 64;
 constexpr int kMaxSplits = 48;
 constexpr std::uint64_t kAlign = 256;
+constexpr float kLog2E = 1.4426950408889634074f;
 
 std::uint64_t RoundUp(std::uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
@@ -122,7 +123,7 @@ struct MlaSplitArgs {
   const char* q;
   const char* k;
   const char* mask;
-  float* dst;
+  void* dst;
   float* partial_o;
   float2* partial_ml;
   std::size_t q_nb1;     // row stride (bytes)
@@ -140,7 +141,7 @@ struct MlaSplitArgs {
 struct MlaCombineArgs {
   const float* partial_o;
   const float2* partial_ml;
-  float* dst;
+  void* dst;
   int n_heads;
   int n_rows;
   int splits;
@@ -161,7 +162,7 @@ struct MlaOwnerDesc {
 
 struct MlaOwnerSplitArgs {
   const char* q;
-  float* dst;
+  void* dst;
   float* partial_o;
   float2* partial_ml;
   std::size_t q_nb1;  // local row stride within owner (bytes)
@@ -177,7 +178,7 @@ struct MlaOwnerSplitArgs {
 struct MlaOwnerCombineArgs {
   const float* partial_o;
   const float2* partial_ml;
-  float* dst;
+  void* dst;
   int n_heads;
   int rows_per_owner;
   int splits[kMaxMlaOwners];
@@ -202,7 +203,7 @@ struct MlaSplitSmem {
 };
 
 template <int kDk, int kDv, int kGroups, bool kFp8, typename ArgsT = MlaSplitArgs,
-          bool kCompact = false>
+          bool kCompact = false, bool kOutF16 = false>
 __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     MlaMmaSplitKernel(const __grid_constant__ ArgsT args) {
   ggml_cuda_pdl_sync();
@@ -213,8 +214,6 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   constexpr int kHeadsPerCta = kGroups * 16;
   constexpr int kRope = kDk - kDv;
   constexpr int kFp8CellBytes = ((kDv + (2 * kRope) + (4 * (kDv / 128)) + 15) / 16) * 16;
-  // 16-byte aligned row stride that avoids 8-way SMEM bank conflicts on V.
-  constexpr int kDkPad = MlaDkPad<kDk, kDv, kFp8>();
   constexpr int kDkPerWarp = kDk / kWarpsPerGroup;         // 144 for 576, 80 for 320
   constexpr int kKSteps = kDkPerWarp / 16;                 // 9 for 576, 5 for 320
   constexpr int kDvPerWarp = kDv / kWarpsPerGroup;         // 128 for 512, 64 for 256
@@ -288,7 +287,9 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   const int k_warp_base = w_in_grp * kDkPerWarp;
   const int dv_warp_base = w_in_grp * kDvPerWarp;
 
-  // Load this warp's Q slice [16 heads, kDkPerWarp] into MMA A-fragments (F16, pre-scaled).
+  // Load this warp's Q slice [16 heads, kDkPerWarp] into MMA A-fragments (F16, pre-scaled by
+  // scale * log2(e) for single-instruction exp2f online softmax).
+  const float q_scale = args.scale * kLog2E;
   std::uint32_t q_frag[kKSteps][4];
   const float* q0_ptr =
       h0 < args.n_heads ? reinterpret_cast<const float*>(q_row_base + h0 * args.q_nb2) : nullptr;
@@ -307,13 +308,11 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     if (q0_v2 != nullptr) {
       const float2 a0 = q0_v2[k0 >> 1];
       const float2 a1 = q0_v2[k1 >> 1];
-      q_frag[ks][0] = PackHalf2(__floats2half2_rn(a0.x * args.scale, a0.y * args.scale));
-      q_frag[ks][2] = PackHalf2(__floats2half2_rn(a1.x * args.scale, a1.y * args.scale));
+      q_frag[ks][0] = PackHalf2(__floats2half2_rn(a0.x * q_scale, a0.y * q_scale));
+      q_frag[ks][2] = PackHalf2(__floats2half2_rn(a1.x * q_scale, a1.y * q_scale));
     } else if (q0_ptr != nullptr) {
-      q_frag[ks][0] =
-          PackHalf2(__floats2half2_rn(q0_ptr[k0] * args.scale, q0_ptr[k0 + 1] * args.scale));
-      q_frag[ks][2] =
-          PackHalf2(__floats2half2_rn(q0_ptr[k1] * args.scale, q0_ptr[k1 + 1] * args.scale));
+      q_frag[ks][0] = PackHalf2(__floats2half2_rn(q0_ptr[k0] * q_scale, q0_ptr[k0 + 1] * q_scale));
+      q_frag[ks][2] = PackHalf2(__floats2half2_rn(q0_ptr[k1] * q_scale, q0_ptr[k1 + 1] * q_scale));
     } else {
       q_frag[ks][0] = 0U;
       q_frag[ks][2] = 0U;
@@ -321,13 +320,11 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     if (q1_v2 != nullptr) {
       const float2 b0 = q1_v2[k0 >> 1];
       const float2 b1 = q1_v2[k1 >> 1];
-      q_frag[ks][1] = PackHalf2(__floats2half2_rn(b0.x * args.scale, b0.y * args.scale));
-      q_frag[ks][3] = PackHalf2(__floats2half2_rn(b1.x * args.scale, b1.y * args.scale));
+      q_frag[ks][1] = PackHalf2(__floats2half2_rn(b0.x * q_scale, b0.y * q_scale));
+      q_frag[ks][3] = PackHalf2(__floats2half2_rn(b1.x * q_scale, b1.y * q_scale));
     } else if (q1_ptr != nullptr) {
-      q_frag[ks][1] =
-          PackHalf2(__floats2half2_rn(q1_ptr[k0] * args.scale, q1_ptr[k0 + 1] * args.scale));
-      q_frag[ks][3] =
-          PackHalf2(__floats2half2_rn(q1_ptr[k1] * args.scale, q1_ptr[k1 + 1] * args.scale));
+      q_frag[ks][1] = PackHalf2(__floats2half2_rn(q1_ptr[k0] * q_scale, q1_ptr[k0 + 1] * q_scale));
+      q_frag[ks][3] = PackHalf2(__floats2half2_rn(q1_ptr[k1] * q_scale, q1_ptr[k1 + 1] * q_scale));
     } else {
       q_frag[ks][1] = 0U;
       q_frag[ks][3] = 0U;
@@ -481,18 +478,18 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
 
     const float m0_new = fmaxf(m0, tm0);
     const float m1_new = fmaxf(m1, tm1);
-    const float alpha0 = (m0_new > -INFINITY) ? expf(m0 - m0_new) : 0.0f;
-    const float alpha1 = (m1_new > -INFINITY) ? expf(m1 - m1_new) : 0.0f;
+    const float alpha0 = (m0_new > -INFINITY) ? exp2f(m0 - m0_new) : 0.0f;
+    const float alpha1 = (m1_new > -INFINITY) ? exp2f(m1 - m1_new) : 0.0f;
 
-    const float p00 = (m0_new > -INFINITY) ? expf(qk00 - m0_new) : 0.0f;
-    const float p01 = (m0_new > -INFINITY) ? expf(qk01 - m0_new) : 0.0f;
-    const float p02 = (m0_new > -INFINITY) ? expf(qk02 - m0_new) : 0.0f;
-    const float p03 = (m0_new > -INFINITY) ? expf(qk03 - m0_new) : 0.0f;
+    const float p00 = (m0_new > -INFINITY) ? exp2f(qk00 - m0_new) : 0.0f;
+    const float p01 = (m0_new > -INFINITY) ? exp2f(qk01 - m0_new) : 0.0f;
+    const float p02 = (m0_new > -INFINITY) ? exp2f(qk02 - m0_new) : 0.0f;
+    const float p03 = (m0_new > -INFINITY) ? exp2f(qk03 - m0_new) : 0.0f;
 
-    const float p10 = (m1_new > -INFINITY) ? expf(qk10 - m1_new) : 0.0f;
-    const float p11 = (m1_new > -INFINITY) ? expf(qk11 - m1_new) : 0.0f;
-    const float p12 = (m1_new > -INFINITY) ? expf(qk12 - m1_new) : 0.0f;
-    const float p13 = (m1_new > -INFINITY) ? expf(qk13 - m1_new) : 0.0f;
+    const float p10 = (m1_new > -INFINITY) ? exp2f(qk10 - m1_new) : 0.0f;
+    const float p11 = (m1_new > -INFINITY) ? exp2f(qk11 - m1_new) : 0.0f;
+    const float p12 = (m1_new > -INFINITY) ? exp2f(qk12 - m1_new) : 0.0f;
+    const float p13 = (m1_new > -INFINITY) ? exp2f(qk13 - m1_new) : 0.0f;
 
     float ps0 = (p00 + p01) + (p02 + p03);
     ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
@@ -598,7 +595,7 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
         const int rem = min(kTileKv, n_active - a0);
         if (tid < kTileKv) {
           s_mask[stage_idx][tid] =
-              (tid < rem) ? __half2float(smem.compact_mask[a0 + tid]) : -INFINITY;
+              (tid < rem) ? (__half2float(smem.compact_mask[a0 + tid]) * kLog2E) : -INFINITY;
         }
         if constexpr (kFp8 && kDk == 512 && kDv == 512 && kGroups == 4) {
           const int j = warp_id;
@@ -673,7 +670,8 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     const auto issue_tile = [&](int stage, int tile_kv, unsigned valid_bits) {
       if (tid < kTileKv) {
         const int rem = kv_end - tile_kv;
-        s_mask[stage][tid] = (tid < rem) ? __half2float(mask_row[tile_kv + tid]) : -INFINITY;
+        s_mask[stage][tid] =
+            (tid < rem) ? (__half2float(mask_row[tile_kv + tid]) * kLog2E) : -INFINITY;
       }
 #pragma unroll
       for (int chunk = tid; chunk < kTileChunks; chunk += kThreads) {
@@ -715,33 +713,43 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     }
   }
 
-  // Write final output directly when splits == 1, else write normalized F16 partial O + (m, l).
+  // Write final output directly when splits == 1, else write normalized F32 partial O + (m, l).
   const float inv_l0 = l0 > 0.0f ? (1.0f / l0) : 0.0f;
   const float inv_l1 = l1 > 0.0f ? (1.0f / l1) : 0.0f;
 
   if (splits == 1) {
     if (h0 < args.n_heads) {
-      float* out0 = args.dst +
-                    (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
-                     static_cast<std::size_t>(h0)) *
-                        static_cast<std::size_t>(kDv);
+      const std::size_t off0 =
+          (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+           static_cast<std::size_t>(h0)) *
+          static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
         const int d = dv_warp_base + dt * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(out0 + d) =
-            make_float2(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+        if constexpr (kOutF16) {
+          *reinterpret_cast<half2*>(static_cast<half*>(args.dst) + off0 + d) =
+              __floats2half2_rn(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+        } else {
+          *reinterpret_cast<float2*>(static_cast<float*>(args.dst) + off0 + d) =
+              make_float2(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+        }
       }
     }
     if (h1 < args.n_heads) {
-      float* out1 = args.dst +
-                    (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
-                     static_cast<std::size_t>(h1)) *
-                        static_cast<std::size_t>(kDv);
+      const std::size_t off1 =
+          (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
+           static_cast<std::size_t>(h1)) *
+          static_cast<std::size_t>(kDv);
 #pragma unroll
       for (int dt = 0; dt < kDvTiles; ++dt) {
         const int d = dv_warp_base + dt * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(out1 + d) =
-            make_float2(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+        if constexpr (kOutF16) {
+          *reinterpret_cast<half2*>(static_cast<half*>(args.dst) + off1 + d) =
+              __floats2half2_rn(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+        } else {
+          *reinterpret_cast<float2*>(static_cast<float*>(args.dst) + off1 + d) =
+              make_float2(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+        }
       }
     }
   } else {
@@ -782,9 +790,8 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   ggml_cuda_pdl_lc();
 }
 
-template <int kDv, typename ArgsT = MlaCombineArgs>
-__global__ void __launch_bounds__(256)
-    MlaDecodeCombineKernel(const __grid_constant__ ArgsT args) {
+template <int kDv, typename ArgsT = MlaCombineArgs, bool kOutF16 = false>
+__global__ void __launch_bounds__(256) MlaDecodeCombineKernel(const __grid_constant__ ArgsT args) {
   ggml_cuda_pdl_sync();
 #if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
   asm volatile("" : : : "memory");
@@ -827,7 +834,7 @@ __global__ void __launch_bounds__(256)
     for (int s = 0; s < splits; ++s) {
       const float2 ml = args.partial_ml[base_slot + s];
       if (ml.y > 0.0f) {
-        const float w = ml.y * expf(ml.x - m_max);
+        const float w = ml.y * exp2f(ml.x - m_max);
         s_weights[s] = w;
         l_sum += w;
       } else {
@@ -841,11 +848,10 @@ __global__ void __launch_bounds__(256)
   }
   __syncthreads();
 
-  auto* out_f2 = reinterpret_cast<float2*>(
-      args.dst +
+  const std::size_t out_off =
       (static_cast<std::size_t>(row) * static_cast<std::size_t>(args.n_heads) +
        static_cast<std::size_t>(head)) *
-          static_cast<std::size_t>(kDv));
+      static_cast<std::size_t>(kDv);
 
   constexpr int kDvF2Total = kDv / 2;
   if constexpr (kDvF2Total <= 256) {
@@ -864,7 +870,12 @@ __global__ void __launch_bounds__(256)
     }
     ggml_cuda_pdl_lc();
     if (tid < kDvF2Total) {
-      out_f2[tid] = acc;
+      if constexpr (kOutF16) {
+        reinterpret_cast<half2*>(static_cast<half*>(args.dst) + out_off)[tid] =
+            __floats2half2_rn(acc.x, acc.y);
+      } else {
+        reinterpret_cast<float2*>(static_cast<float*>(args.dst) + out_off)[tid] = acc;
+      }
     }
   } else {
     for (int d = tid; d < kDvF2Total; d += 256) {
@@ -879,7 +890,12 @@ __global__ void __launch_bounds__(256)
           acc.y = fmaf(w, v.y, acc.y);
         }
       }
-      out_f2[d] = acc;
+      if constexpr (kOutF16) {
+        reinterpret_cast<half2*>(static_cast<half*>(args.dst) + out_off)[d] =
+            __floats2half2_rn(acc.x, acc.y);
+      } else {
+        reinterpret_cast<float2*>(static_cast<float*>(args.dst) + out_off)[d] = acc;
+      }
     }
     ggml_cuda_pdl_lc();
   }
@@ -989,7 +1005,7 @@ Fa2Nope512Plan ChooseFa2Nope512Plan(int device_cc, int nsm, const ggml_tensor* n
       mask->ne[2] != 1 || mask->ne[3] != 1) {
     return plan;
   }
-  if (mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32 ||
+  if (mask->type != GGML_TYPE_F16 || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) ||
       (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
       q->nb[0] != ggml_type_size(q->type)) {
     return plan;
@@ -1171,11 +1187,13 @@ std::expected<void, KernelFailure> LaunchFa2Nope512Prefill(LaunchContext& launch
         fa_args.mask = mask_ptr;
         fa_args.mask_row = mask_row_halves;
         fa_args.mask_image = 0;
+        const bool out_f16 = (node->type == GGML_TYPE_F16);
+        const std::size_t out_el = out_f16 ? sizeof(half) : sizeof(float);
         fa_args.o = node->data;
-        fa_args.o_type = fa2::OutputType::kF32;
-        fa_args.o_head = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
-        fa_args.o_row = static_cast<std::int64_t>(node->nb[2] / sizeof(float));
-        fa_args.o_image = static_cast<std::int64_t>(node->nb[3] / sizeof(float));
+        fa_args.o_type = out_f16 ? fa2::OutputType::kF16 : fa2::OutputType::kF32;
+        fa_args.o_head = static_cast<std::int64_t>(node->nb[1] / out_el);
+        fa_args.o_row = static_cast<std::int64_t>(node->nb[2] / out_el);
+        fa_args.o_image = static_cast<std::int64_t>(node->nb[3] / out_el);
         fa_args.classes = classes_ptr;
         fa_args.classes_ready = false;
         fa_args.images = 1;
@@ -1224,11 +1242,12 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
             ? reinterpret_cast<float2*>(static_cast<char*>(scratch) + cfg.scratch_o_bytes)
             : nullptr;
 
+    const bool out_f16 = (node->type == GGML_TYPE_F16);
     MlaSplitArgs args{};
     args.q = static_cast<const char*>(q->data);
     args.k = static_cast<const char*>(k->data);
     args.mask = static_cast<const char*>(mask->data);
-    args.dst = static_cast<float*>(node->data);
+    args.dst = node->data;
     args.partial_o = partial_o;
     args.partial_ml = partial_ml;
     args.q_nb1 = q->nb[1];
@@ -1245,80 +1264,98 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
     const dim3 grid(static_cast<unsigned>(cfg.splits), static_cast<unsigned>(cfg.head_groups),
                     static_cast<unsigned>(n_rows));
     const dim3 block(static_cast<unsigned>(cfg.groups * 128));
-    const auto launch_split = [&]<int kDk, int kDv, int kGroups, bool kCompact = false>() {
-      constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, kFp8, kCompact>);
-      if constexpr (kSmem > 48U * 1024U) {
-        static PerDeviceOnce raised;
-        (void)raised.Ensure(launch.device(), [] {
-          if (cudaFuncSetAttribute(
-                  MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaSplitArgs, kCompact>,
-                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(kSmem)) == cudaSuccess) {
-            return true;
+    const auto launch_split =
+        [&]<int kDk, int kDv, int kGroups, bool kCompact = false, bool kOutF16 = false>() {
+          constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, kFp8, kCompact>);
+          if constexpr (kSmem > 48U * 1024U) {
+            static PerDeviceOnce raised;
+            (void)raised.Ensure(launch.device(), [] {
+              if (cudaFuncSetAttribute(
+                      MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaSplitArgs, kCompact, kOutF16>,
+                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                      static_cast<int>(kSmem)) == cudaSuccess) {
+                return true;
+              }
+              (void)cudaGetLastError();
+              return false;
+            });
           }
-          (void)cudaGetLastError();
-          return false;
-        });
+          const ggml_cuda_kernel_launch_params lp(grid, block, kSmem, context.stream());
+          ggml_cuda_kernel_launch(
+              MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaSplitArgs, kCompact, kOutF16>, lp,
+              args);
+        };
+
+    const auto dispatch_split = [&]<bool kOutF16>() {
+      if (head_k == 576) {
+        if (cfg.groups == 1) {
+          launch_split.template operator()<576, 512, 1, false, kOutF16>();
+        } else if (cfg.groups == 2) {
+          launch_split.template operator()<576, 512, 2, false, kOutF16>();
+        } else {
+          launch_split.template operator()<576, 512, 4, false, kOutF16>();
+        }
+      } else if (head_k == 512) {
+        const bool compact = (cfg.splits == 1 && n_rows >= 16 && n_kv >= 128);
+        if (cfg.groups == 1) {
+          if (compact) {
+            launch_split.template operator()<512, 512, 1, true, kOutF16>();
+          } else {
+            launch_split.template operator()<512, 512, 1, false, kOutF16>();
+          }
+        } else if (cfg.groups == 2) {
+          if (compact) {
+            launch_split.template operator()<512, 512, 2, true, kOutF16>();
+          } else {
+            launch_split.template operator()<512, 512, 2, false, kOutF16>();
+          }
+        } else {
+          if (compact) {
+            launch_split.template operator()<512, 512, 4, true, kOutF16>();
+          } else {
+            launch_split.template operator()<512, 512, 4, false, kOutF16>();
+          }
+        }
+      } else {
+        if (cfg.groups == 1) {
+          launch_split.template operator()<320, 256, 1, false, kOutF16>();
+        } else if (cfg.groups == 2) {
+          launch_split.template operator()<320, 256, 2, false, kOutF16>();
+        } else {
+          launch_split.template operator()<320, 256, 4, false, kOutF16>();
+        }
       }
-      const ggml_cuda_kernel_launch_params lp(grid, block, kSmem, context.stream());
-      ggml_cuda_kernel_launch(MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaSplitArgs, kCompact>,
-                              lp, args);
     };
 
-    if (head_k == 576) {
-      if (cfg.groups == 1) {
-        launch_split.template operator()<576, 512, 1>();
-      } else if (cfg.groups == 2) {
-        launch_split.template operator()<576, 512, 2>();
-      } else {
-        launch_split.template operator()<576, 512, 4>();
-      }
-    } else if (head_k == 512) {
-      const bool compact = (cfg.splits == 1 && n_rows >= 16 && n_kv >= 128);
-      if (cfg.groups == 1) {
-        if (compact) {
-          launch_split.template operator()<512, 512, 1, true>();
-        } else {
-          launch_split.template operator()<512, 512, 1, false>();
-        }
-      } else if (cfg.groups == 2) {
-        if (compact) {
-          launch_split.template operator()<512, 512, 2, true>();
-        } else {
-          launch_split.template operator()<512, 512, 2, false>();
-        }
-      } else {
-        if (compact) {
-          launch_split.template operator()<512, 512, 4, true>();
-        } else {
-          launch_split.template operator()<512, 512, 4, false>();
-        }
-      }
+    if (out_f16) {
+      dispatch_split.template operator()<true>();
     } else {
-      if (cfg.groups == 1) {
-        launch_split.template operator()<320, 256, 1>();
-      } else if (cfg.groups == 2) {
-        launch_split.template operator()<320, 256, 2>();
-      } else {
-        launch_split.template operator()<320, 256, 4>();
-      }
+      dispatch_split.template operator()<false>();
     }
 
     if (cfg.splits > 1) {
       MlaCombineArgs cargs{};
       cargs.partial_o = partial_o;
       cargs.partial_ml = partial_ml;
-      cargs.dst = static_cast<float*>(node->data);
+      cargs.dst = node->data;
       cargs.n_heads = n_heads;
       cargs.n_rows = n_rows;
       cargs.splits = cfg.splits;
       const ggml_cuda_kernel_launch_params cp(
           dim3(static_cast<unsigned>(n_heads), static_cast<unsigned>(n_rows)), dim3(256), 0,
           context.stream());
-      if (head_v == 512) {
-        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<512>, cp, cargs);
+      if (out_f16) {
+        if (head_v == 512) {
+          ggml_cuda_kernel_launch(MlaDecodeCombineKernel<512, MlaCombineArgs, true>, cp, cargs);
+        } else {
+          ggml_cuda_kernel_launch(MlaDecodeCombineKernel<256, MlaCombineArgs, true>, cp, cargs);
+        }
       } else {
-        ggml_cuda_kernel_launch(MlaDecodeCombineKernel<256>, cp, cargs);
+        if (head_v == 512) {
+          ggml_cuda_kernel_launch(MlaDecodeCombineKernel<512, MlaCombineArgs, false>, cp, cargs);
+        } else {
+          ggml_cuda_kernel_launch(MlaDecodeCombineKernel<256, MlaCombineArgs, false>, cp, cargs);
+        }
       }
       context.pool().free(scratch, alloc_size);
     }
@@ -1346,7 +1383,7 @@ bool SupportsMlaSplitKvDecode(const ggml_tensor* node) {
     return false;
   }
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
-      mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32) {
+      mask->type != GGML_TYPE_F16 || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16)) {
     return false;
   }
   if (v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1]) {
@@ -1591,15 +1628,16 @@ std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggm
       args.owners[o].partial_slot_offset = cfg.partial_slot_offset[o];
     }
 
+    const bool fp8_kv = (in->k[0]->type == GGML_TYPE_I8);
     const dim3 grid(static_cast<unsigned>(cfg.max_splits), static_cast<unsigned>(cfg.head_groups),
                     static_cast<unsigned>(total_rows));
     const dim3 block(static_cast<unsigned>(cfg.groups * 128));
-    const auto launch_split = [&]<int kDk, int kDv, int kGroups>() {
-      constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, false>);
+    const auto launch_split = [&]<int kDk, int kDv, int kGroups, bool kFp8>() {
+      constexpr std::size_t kSmem = sizeof(MlaSplitSmem<kDk, kDv, kGroups, kFp8>);
       if constexpr (kSmem > 48U * 1024U) {
         static PerDeviceOnce raised;
         (void)raised.Ensure(launch.device(), [] {
-          if (cudaFuncSetAttribute(MlaMmaSplitKernel<kDk, kDv, kGroups, false, MlaOwnerSplitArgs>,
+          if (cudaFuncSetAttribute(MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaOwnerSplitArgs>,
                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    static_cast<int>(kSmem)) == cudaSuccess) {
             return true;
@@ -1609,33 +1647,37 @@ std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggm
         });
       }
       const ggml_cuda_kernel_launch_params lp(grid, block, kSmem, context.stream());
-      ggml_cuda_kernel_launch(MlaMmaSplitKernel<kDk, kDv, kGroups, false, MlaOwnerSplitArgs>, lp,
+      ggml_cuda_kernel_launch(MlaMmaSplitKernel<kDk, kDv, kGroups, kFp8, MlaOwnerSplitArgs>, lp,
                               args);
     };
 
-    if (head_k == 576) {
+    const auto dispatch_owner_groups = [&]<int kDk, int kDv, bool kFp8>() {
       if (cfg.groups == 1) {
-        launch_split.template operator()<576, 512, 1>();
+        launch_split.template operator()<kDk, kDv, 1, kFp8>();
       } else if (cfg.groups == 2) {
-        launch_split.template operator()<576, 512, 2>();
+        launch_split.template operator()<kDk, kDv, 2, kFp8>();
       } else {
-        launch_split.template operator()<576, 512, 4>();
+        launch_split.template operator()<kDk, kDv, 4, kFp8>();
+      }
+    };
+
+    if (head_k == 576) {
+      if (fp8_kv) {
+        dispatch_owner_groups.template operator()<576, 512, true>();
+      } else {
+        dispatch_owner_groups.template operator()<576, 512, false>();
       }
     } else if (head_k == 512) {
-      if (cfg.groups == 1) {
-        launch_split.template operator()<512, 512, 1>();
-      } else if (cfg.groups == 2) {
-        launch_split.template operator()<512, 512, 2>();
+      if (fp8_kv) {
+        dispatch_owner_groups.template operator()<512, 512, true>();
       } else {
-        launch_split.template operator()<512, 512, 4>();
+        dispatch_owner_groups.template operator()<512, 512, false>();
       }
     } else {
-      if (cfg.groups == 1) {
-        launch_split.template operator()<320, 256, 1>();
-      } else if (cfg.groups == 2) {
-        launch_split.template operator()<320, 256, 2>();
+      if (fp8_kv) {
+        dispatch_owner_groups.template operator()<320, 256, true>();
       } else {
-        launch_split.template operator()<320, 256, 4>();
+        dispatch_owner_groups.template operator()<320, 256, false>();
       }
     }
 

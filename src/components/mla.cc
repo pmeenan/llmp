@@ -1023,9 +1023,11 @@ void EmitIndexerCompressor(Fragment& f, const Dims& d, F32Parameters<kRoles.size
 
 std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
     Fragment& f, const Dims& d, std::size_t s, std::uint64_t read, ir::TensorId causal_mask,
-    ir::TensorId idx_q, ir::TensorId idx_w) {
+    ir::TensorId idx_q, ir::TensorId idx_w, std::uint64_t row_offset = 0,
+    std::uint64_t sub_rows = 0) {
   ir::Builder& b = f.b;
   const SegmentRows& seg = f.step.segments()[s];
+  const std::uint64_t rows = sub_rows != 0 ? sub_rows : seg.rows;
   const std::uint32_t idx_cache = IndexStateBase(d);
   const std::uint32_t ratio = d.index_kpool;
   const CellKey cache_key{.capacity = b.tensor(f.State(s, idx_cache)).ne(1),
@@ -1036,9 +1038,9 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
   auto group_mask_res = f.step.Mask(s, cache_key, 0);
   if (!group_mask_res) return std::unexpected(group_mask_res.error());
   const ir::TensorDesc gmd = Desc(b, *group_mask_res);
-  const format::Shape gm_sh = Shape({gmd.ne(0), seg.rows});
-  const ir::TensorId gmask =
-      b.View(*group_mask_res, gm_sh, ViewStrides(gmd.nb[0], gmd.nb[1], 0, gm_sh), 0);
+  const format::Shape gm_sh = Shape({gmd.ne(0), rows});
+  const ir::TensorId gmask = b.View(
+      *group_mask_res, gm_sh, ViewStrides(gmd.nb[0], gmd.nb[1], 0, gm_sh), row_offset * gmd.nb[1]);
 
   const ir::TensorId cache = f.State(s, idx_cache);
   const ir::TensorDesc cd = Desc(b, cache);
@@ -1046,75 +1048,79 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
                                    {cd.nb[0], cd.nb[1], cd.nb[1], cd.nb[1] * cd.ne(1)}, 0);
 
   const ir::TensorDesc qd = Desc(b, idx_q);
-  const ir::TensorId q_seg =
-      b.View(idx_q, Shape({d.index_dim, d.index_heads, seg.rows, 1}),
-             {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
-             std::uint64_t{seg.first_row} * qd.nb[2]);
+  const ir::TensorId q_seg = b.View(idx_q, Shape({d.index_dim, d.index_heads, rows, 1}),
+                                    {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * rows},
+                                    (std::uint64_t{seg.first_row} + row_offset) * qd.nb[2]);
   const ir::TensorDesc wd = Desc(b, idx_w);
-  const format::Shape w_sh = Shape({d.index_heads, seg.rows, 1, 1});
+  const format::Shape w_sh = Shape({d.index_heads, rows, 1, 1});
   const ir::TensorId w_seg = b.View(idx_w, w_sh, ViewStrides(wd.nb[0], wd.nb[1], 0, w_sh),
-                                    std::uint64_t{seg.first_row} * wd.nb[1]);
+                                    (std::uint64_t{seg.first_row} + row_offset) * wd.nb[1]);
 
   const ir::TensorId scores = b.IndexScore(q_seg, keys, w_seg, gmask);
   const std::uint64_t top_groups = std::min(read_groups, d.index_topk / ratio);
   const ir::TensorId best = b.Cont(b.TopK(scores, static_cast<std::uint32_t>(top_groups)));
   const ir::TensorDesc bd = Desc(b, best);
-  const ir::TensorId best3 = b.View(best, Shape({top_groups, seg.rows, 1, 1}),
-                                    {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
+  const ir::TensorId best3 =
+      b.View(best, Shape({top_groups, rows, 1, 1}), {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
 
   const float neg_inf = -std::numeric_limits<float>::infinity();
-  const ir::TensorId zeros =
-      b.Fill(Shape({1, top_groups, seg.rows, 1}), 0.0F, format::Encoding::kF16);
-  const ir::TensorId all = b.Fill(Shape({read_groups, seg.rows}), neg_inf, format::Encoding::kF16);
+  const ir::TensorId zeros = b.Fill(Shape({1, top_groups, rows, 1}), 0.0F, format::Encoding::kF16);
+  const ir::TensorId all = b.Fill(Shape({read_groups, rows}), neg_inf, format::Encoding::kF16);
   const ir::TensorDesc ad = Desc(b, all);
-  const ir::TensorId all4 = b.View(all, Shape({1, read_groups, seg.rows, 1}),
-                                   {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
+  const ir::TensorId all4 =
+      b.View(all, Shape({1, read_groups, rows, 1}), {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
   const ir::TensorId masked = b.CacheStore(all4, zeros, best3);
   const ir::TensorDesc md = Desc(b, masked);
-  const ir::TensorId group_rows = b.View(masked, Shape({read_groups, seg.rows, 1, 1}),
-                                         {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
+  const ir::TensorId group_rows =
+      b.View(masked, Shape({read_groups, rows, 1, 1}), {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
   const ir::TensorId group_sel = b.Add(group_rows, gmask);
 
   // Expand each group selection into `ratio` contiguous token positions.
   // ggml.repeat operates on F32 tensors, so widen around the repeat.
   const ir::TensorId g3 =
-      b.Convert(b.Reshape(group_sel, Shape({1, read_groups, seg.rows, 1})), format::Encoding::kF32);
+      b.Convert(b.Reshape(group_sel, Shape({1, read_groups, rows, 1})), format::Encoding::kF32);
   const ir::TensorId rep =
-      b.Convert(b.Repeat(g3, Shape({ratio, read_groups, seg.rows, 1})), format::Encoding::kF16);
+      b.Convert(b.Repeat(g3, Shape({ratio, read_groups, rows, 1})), format::Encoding::kF16);
   const std::uint64_t exp_cols = read_groups * ratio;
-  const ir::TensorId exp2 = b.Reshape(rep, Shape({exp_cols, seg.rows}));
+  const ir::TensorId exp2 = b.Reshape(rep, Shape({exp_cols, rows}));
 
   ir::TensorId tok = exp2;
   if (exp_cols < read) {
-    tok = b.Concat(
-        exp2, b.Fill(Shape({read - exp_cols, seg.rows}), neg_inf, format::Encoding::kF16), 0);
+    tok =
+        b.Concat(exp2, b.Fill(Shape({read - exp_cols, rows}), neg_inf, format::Encoding::kF16), 0);
   } else if (exp_cols > read) {
     const ir::TensorDesc ed = Desc(b, exp2);
-    const format::Shape sh = Shape({read, seg.rows});
+    const format::Shape sh = Shape({read, rows});
     tok = b.Cont(b.View(exp2, sh, ViewStrides(ed.nb[0], ed.nb[1], 0, sh), 0));
   }
 
   if (d.index_select_tail) {
     const ir::TensorId padded =
-        b.Concat(b.Fill(Shape({1, seg.rows}), neg_inf, format::Encoding::kF16), tok, 0);
+        b.Concat(b.Fill(Shape({1, rows}), neg_inf, format::Encoding::kF16), tok, 0);
     const ir::TensorDesc pd = Desc(b, padded);
-    const ir::TensorId pad4 = b.View(padded, Shape({1, 1 + read, seg.rows, 1}),
-                                     {pd.nb[0], pd.nb[0], pd.nb[1], pd.nb[2]}, 0);
+    const ir::TensorId pad4 =
+        b.View(padded, Shape({1, 1 + read, rows, 1}), {pd.nb[0], pd.nb[0], pd.nb[1], pd.nb[2]}, 0);
     const ir::TensorId tail_zeros =
-        b.Fill(Shape({1, ratio - 1, seg.rows, 1}), 0.0F, format::Encoding::kF16);
-    const ir::TensorId tail_ids = b.Reshape(
-        f.step.HostInput({.def = &CompressorTailCellsInput(), .ratio = ratio}, s),
-        Shape({ratio - 1, seg.rows, 1, 1}));
+        b.Fill(Shape({1, ratio - 1, rows, 1}), 0.0F, format::Encoding::kF16);
+    const ir::TensorId full_tail =
+        b.Reshape(f.step.HostInput({.def = &CompressorTailCellsInput(), .ratio = ratio}, s),
+                  Shape({ratio - 1, seg.rows, 1, 1}));
+    ir::TensorId tail_ids = full_tail;
+    if (row_offset != 0 || rows != seg.rows) {
+      const ir::TensorDesc td = Desc(b, full_tail);
+      tail_ids = b.View(full_tail, Shape({ratio - 1, rows, 1, 1}),
+                        {td.nb[0], td.nb[1], td.nb[2], td.nb[3]}, row_offset * td.nb[1]);
+    }
     const ir::TensorId with_tail = b.CacheStore(pad4, tail_zeros, tail_ids);
     const ir::TensorDesc wt_d = Desc(b, with_tail);
-    tok = b.Cont(b.View(with_tail, Shape({read, seg.rows, 1, 1}),
+    tok = b.Cont(b.View(with_tail, Shape({read, rows, 1, 1}),
                         {wt_d.nb[1], wt_d.nb[2], wt_d.nb[3], wt_d.nb[3]}, wt_d.nb[1]));
   }
 
   const ir::TensorDesc cm_d = Desc(b, causal_mask);
-  const format::Shape cm_sh = Shape({cm_d.ne(0), seg.rows});
-  const ir::TensorId cm_rows =
-      b.View(causal_mask, cm_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, cm_sh), 0);
+  const format::Shape cm_sh = Shape({cm_d.ne(0), rows});
+  const ir::TensorId cm_rows = b.View(
+      causal_mask, cm_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, cm_sh), row_offset * cm_d.nb[1]);
   return b.Add(tok, cm_rows);
 }
 
@@ -1689,6 +1695,24 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, seg_rows}));
     };
 
+    bool any_split_prefix = false;
+    if (f.stream_needed && d.indexer && d.index_select_tail && kd == 512 && vd == 512 &&
+        (f.step.device_features() & execution::kF16Mma) != 0U) {
+      for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+        const SegmentRows& seg = f.step.segments()[s];
+        const std::uint64_t read = f.step.ReadCells(s, cells);
+        if (groups[s] == 0 && !seg.spans && read > d.index_topk && seg.past < d.index_topk) {
+          const std::uint64_t prefix_rows =
+              std::min<std::uint64_t>(seg.rows, d.index_topk - seg.past);
+          if (prefix_rows >= 64 && seg.rows > prefix_rows) {
+            any_split_prefix = true;
+            break;
+          }
+        }
+      }
+    }
+    const bool project_per_segment = any_expanded || any_split_prefix;
+
     std::vector<ir::TensorId> outputs;
     for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
       const SegmentRows& seg = f.step.segments()[s];
@@ -1711,8 +1735,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (!mask) return std::unexpected(mask.error());
 
       b.SetOwner(static_cast<std::uint8_t>(s));
+      const std::uint64_t dense_prefix_rows =
+          (groups[s] == 0 && d.indexer && d.index_select_tail && !seg.spans && kd == 512 &&
+           vd == 512 && (f.step.device_features() & execution::kF16Mma) != 0U &&
+           read > d.index_topk && seg.past < d.index_topk)
+              ? std::min<std::uint64_t>(seg.rows, d.index_topk - seg.past)
+              : 0;
+      const bool split_dense_prefix = dense_prefix_rows >= 64 && seg.rows > dense_prefix_rows;
+
       ir::TensorId attn_mask = *mask;
-      if (d.indexer && (read > d.index_topk || !d.index_select_tail)) {
+      if (!split_dense_prefix && d.indexer && (read > d.index_topk || !d.index_select_tail)) {
         auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w);
         if (!sparse) return std::unexpected(sparse.error());
         attn_mask = *sparse;
@@ -1722,7 +1754,6 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         b.SetJoined();
         continue;
       }
-      const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
       // Q8_0 cells always decode into a transient F16 tensor first (D-108; no
       // kernel reads Q8_0 latents at D576/512). Split-precision FP8 cells
       // (656 B for D576/512, 528 B for NoPE D512/512, 400 B for D320/256) use
@@ -1782,9 +1813,49 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       };
       const format::Shape v_shape = Shape({vd, 1, read, 1});
       const ir::TensorId values = b.Permute(b.View(latents, v_shape, v_nb, 0), {0, 2, 1, 3});
+
+      if (split_dense_prefix) {
+        // Rows [0, dense_prefix_rows) have read_cells <= index_topk so they are
+        // 100% dense causal; route them to FA2 [64, 32] prefill and run the
+        // indexer + sparse attention only on the suffix rows.
+        SegmentRows prefix_seg = seg;
+        prefix_seg.rows = static_cast<std::uint32_t>(dense_prefix_rows);
+        const ir::TensorId seg_pos = f.step.SegmentPositions(s);
+        const format::Shape prefix_pos_sh = Shape({dense_prefix_rows});
+        const ir::TensorId prefix_pos = b.View(
+            seg_pos, prefix_pos_sh, ViewStrides(4, 4 * dense_prefix_rows, 0, prefix_pos_sh), 0);
+        const std::uint64_t padded_prefix_rows = ((dense_prefix_rows + 31U) / 32U) * 32U;
+        const ir::TensorId prefix_mask =
+            b.MaskBuild(prefix_pos, f.step.HeldPositions(s, cells), padded_prefix_rows,
+                        {.kind = ir::MaskKind::kCausal}, format::Encoding::kF16);
+        const ir::TensorId prefix_q =
+            EmitSegmentQueries(b, q_lat, kd, d.heads, prefix_seg, false, true);
+        const ir::TensorId att_prefix =
+            EmitSegmentAttention(b, prefix_q, keys, values, prefix_mask, {}, attn_params, vd,
+                                 d.heads, dense_prefix_rows);
+        outputs.push_back(project_latent(att_prefix, dense_prefix_rows));
+
+        const std::uint64_t suffix_rows = seg.rows - dense_prefix_rows;
+        SegmentRows suffix_seg = seg;
+        suffix_seg.first_row = static_cast<std::uint32_t>(seg.first_row + dense_prefix_rows);
+        suffix_seg.rows = static_cast<std::uint32_t>(suffix_rows);
+        suffix_seg.past = static_cast<std::uint32_t>(seg.past + dense_prefix_rows);
+        auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w, dense_prefix_rows,
+                                            suffix_rows);
+        if (!sparse) return std::unexpected(sparse.error());
+        const ir::TensorId suffix_q =
+            EmitSegmentQueries(b, q_lat, kd, d.heads, suffix_seg, false, true);
+        const ir::TensorId att_suffix = EmitSegmentAttention(b, suffix_q, keys, values, *sparse, {},
+                                                             attn_params, vd, d.heads, suffix_rows);
+        outputs.push_back(project_latent(att_suffix, suffix_rows));
+        b.SetJoined();
+        continue;
+      }
+
+      const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
       ir::TensorId att = EmitSegmentAttention(b, queries, keys, values, attn_mask, {}, attn_params,
                                               vd, d.heads, seg.rows);
-      if (any_expanded) att = project_latent(att, seg.rows);
+      if (project_per_segment) att = project_latent(att, seg.rows);
       outputs.push_back(att);
       b.SetJoined();
     }
@@ -1792,7 +1863,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // 4. Output projection
     if (!f.stream_needed) return FragmentOut{.stream = x};
     const ir::TensorId out = JoinSegmentOutputs(b, outputs);
-    ir::TensorId v_flat = any_expanded ? out : project_latent(out, rows);
+    ir::TensorId v_flat = project_per_segment ? out : project_latent(out, rows);
     ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
     if (d.placement == "sandwich") {
       projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));

@@ -47,12 +47,12 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMlaDecode(const Laun
 std::expected<void, KernelFailure> FlashAttnMlaDecode(LaunchContext& launch, ggml_tensor* node);
 
 // Multi-owner absorbed MLA decode (ir FusedKind::kOwnerAttention,
-// LlmpOp::kFlashAttnOwners): 1..4 owners, R in 1..4 rows/owner, D=576/512,
-// D=512/512, or D=320/256, H_kv=1, F16 K with V as K's prefix view, F16 mask,
-// softcap == 0, no sinks. Schedules split-K via ChooseMlaOwnerSplitConfig over
-// total batch rows (R * owners) and queried device L2 budget (numerically
-// equivalent to per-segment FlashAttnMlaDecode; bit-exact for owners == 1 and
-// repeated same-config runs).
+// LlmpOp::kFlashAttnOwners): 1..4 owners, R in 1..8 rows/owner, D=576/512,
+// D=512/512, or D=320/256, H_kv=1, F16 or split-precision FP8 K with V as K's
+// prefix view, F16 mask, softcap == 0, no sinks. Schedules split-K via
+// ChooseMlaOwnerSplitConfig over total batch rows (R * owners) and queried
+// device L2 budget (numerically equivalent to per-segment FlashAttnMlaDecode /
+// FlashAttnMlaFp8; bit-exact for owners == 1 and repeated same-config runs).
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_tensor* node);
 std::expected<void, KernelFailure> CheckFlashAttnOwnersMlaNode(const ggml_tensor* node);
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnOwnersMla(const LaunchContext& launch,

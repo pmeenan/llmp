@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "kernels/ggml/fattn_mla_decode.h"
+#include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -22,7 +23,7 @@ constexpr std::int64_t kIndexMax = std::numeric_limits<std::int32_t>::max();
 
 // Bound the address chain without an arbitrary parent allocation size or depth
 // limit. Floyd traversal detects cycles; every real view must lie in its parent.
-bool CurrentView(const ggml_tensor* t, std::size_t min_align) {
+bool CurrentView(const ggml_tensor* t, std::size_t min_align, bool allow_i8 = false) {
   const auto* slow = t;
   const auto* fast = t;
   while (fast && fast->view_src) {
@@ -30,15 +31,17 @@ bool CurrentView(const ggml_tensor* t, std::size_t min_align) {
     fast = fast->view_src->view_src;
     if (slow == fast) return false;
   }
+  const auto valid_type = [allow_i8](ggml_type type) {
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_F32 || (allow_i8 && type == GGML_TYPE_I8);
+  };
   for (; t; t = t->view_src) {
-    if (!t->data || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) ||
+    if (!t->data || !valid_type(t->type) ||
         reinterpret_cast<std::uintptr_t>(t->data) % min_align != 0)
       return false;
     const auto bytes = detail::Extent(t);
     if (!bytes) return false;
     if (const auto* parent = t->view_src) {
-      if (!parent->data || (parent->type != GGML_TYPE_F16 && parent->type != GGML_TYPE_F32))
-        return false;
+      if (!parent->data || !valid_type(parent->type)) return false;
       const auto parent_bytes = detail::Extent(parent);
       std::uintptr_t address = 0;
       if (!parent_bytes || t->view_offs > *parent_bytes || *bytes > *parent_bytes - t->view_offs ||
@@ -357,7 +360,7 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_te
   const bool shape_576 = kd == 576 && vd == 512;
   const bool shape_512 = kd == 512 && vd == 512;
   const bool shape_320 = kd == 320 && vd == 256;
-  if ((!shape_576 && !shape_512 && !shape_320) || rows < 1 || rows > 4 || heads < 1 ||
+  if ((!shape_576 && !shape_512 && !shape_320) || rows < 1 || rows > 8 || heads < 1 ||
       in.q->ne[3] != static_cast<std::int64_t>(owners) || cells <= 0 || mask_rows < rows ||
       in.mask->ne[2] != 1 || in.mask->ne[3] != static_cast<std::int64_t>(owners)) {
     return Rejected("owner MLA decode shape is unsupported");
@@ -387,6 +390,10 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_te
   if (detail::Overlap(in.output, in.q) || detail::Overlap(in.output, in.mask)) {
     return Rejected("owner MLA decode output overlaps Q or mask");
   }
+  const bool fp8_kv = in.k[0]->type == GGML_TYPE_I8;
+  const std::uint64_t expected_fp8_cell =
+      fp8_kv ? MlaFp8CellBytes(static_cast<std::uint64_t>(vd), static_cast<std::uint64_t>(kd - vd))
+             : 0U;
   for (std::size_t o = 0; o < 4; ++o) {
     if (o >= owners) {
       if (in.k[o] != nullptr || in.v[o] != nullptr)
@@ -395,13 +402,20 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_te
     }
     const ggml_tensor* ko = in.k[o];
     const ggml_tensor* vo = in.v[o];
-    if (!ko || !vo || ko->type != GGML_TYPE_F16 || vo->type != GGML_TYPE_F16 || ko->ne[0] != kd ||
-        vo->ne[0] != vd || ko->ne[1] <= 0 || ko->ne[1] > cells || vo->ne[1] != ko->ne[1] ||
-        ko->ne[2] != 1 || vo->ne[2] != 1 || ko->ne[3] != 1 || vo->ne[3] != 1 ||
-        ko->nb[0] != sizeof(ggml_fp16_t) || ko->nb[1] % 16 != 0 || vo->data != ko->data ||
-        vo->nb[0] != ko->nb[0] || vo->nb[1] != ko->nb[1] || !CurrentView(ko, 16) ||
-        !CurrentView(vo, 16)) {
-      return Rejected("owner MLA decode requires 16-byte-aligned F16 absorbed K/V prefix views");
+    const bool valid_type =
+        fp8_kv ? (ko != nullptr && vo != nullptr && ko->type == GGML_TYPE_I8 &&
+                  vo->type == GGML_TYPE_I8 && ko->nb[0] == 1 && ko->nb[1] == expected_fp8_cell)
+               : (ko != nullptr && vo != nullptr && ko->type == GGML_TYPE_F16 &&
+                  vo->type == GGML_TYPE_F16 && ko->nb[0] == sizeof(ggml_fp16_t) &&
+                  ko->nb[1] % 16 == 0);
+    if (!valid_type || ko->ne[0] != kd || vo->ne[0] != vd || ko->ne[1] <= 0 || ko->ne[1] > cells ||
+        vo->ne[1] != ko->ne[1] || ko->ne[2] != 1 || vo->ne[2] != 1 || ko->ne[3] != 1 ||
+        vo->ne[3] != 1 || vo->data != ko->data || vo->nb[0] != ko->nb[0] ||
+        vo->nb[1] != ko->nb[1] || !CurrentView(ko, 16, fp8_kv) || !CurrentView(vo, 16, fp8_kv)) {
+      return Rejected(
+          "owner MLA decode requires 16-byte-aligned F16 or split-precision FP8 absorbed K/V "
+          "prefix "
+          "views");
     }
     if (detail::Overlap(in.output, ko) || detail::Overlap(in.output, vo)) {
       return Rejected("owner MLA decode output overlaps an owner K/V cache");

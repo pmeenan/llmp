@@ -2571,7 +2571,9 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
     std::size_t attn_8k = 0;
     plan_component(8192, 0, 8192, true, 2048, impls_8k, attn_8k);
     if (HasFatalFailure()) return;
-    EXPECT_EQ(attn_8k, 1U);
+    // Dense causal prefix [0..2047] (FA2 inside mma_mla) + sparse suffix [2048..8191] (compacted
+    // mma_mla).
+    EXPECT_EQ(attn_8k, 2U);
     EXPECT_TRUE(impls_8k.contains("llmp.mla.kv_decode_fp8_f16"));
     EXPECT_TRUE(impls_8k.contains("ggml.flash_attn_ext.mma_mla"));
     EXPECT_FALSE(impls_8k.contains(std::string(kg::kFlashAttnFa2Name)));
@@ -3742,6 +3744,287 @@ TEST(GlmMlaAttentionGpuTest, Nope512Fp8Prefill4080x8192Benchmark) {
                   sparse ? "sparse2048" : "causal    ", static_cast<unsigned long>(plan->scratch),
                   times_ms[times_ms.size() / 2]);
     }
+  }
+}
+
+// Multi-owner FP8 split-precision absorbed MLA decode/verify:
+// 4 owners x {1, 2, 4, 8} rows/owner at NoPE D=512/512 H=64 with heterogeneous
+// KV lengths, verifying capability selection (AcceptsOwnerAttentionMla),
+// lowering (MakeOwners), validation (FlashAttnOwnersMlaFromNode), and GPU
+// execution (MlaMmaSplitKernel<512, 512, 4, true, MlaOwnerSplitArgs>) against
+// FP64 reference over dequantized FP8 cells.
+TEST(GlmMlaAttentionGpuTest, MultiOwnerFp8MlaMatchesReferenceAndSupportsRows1To8) {
+  constexpr std::uint64_t kD = 512;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kOwners = 4;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+  static_assert(kCellBytes == 528);
+  constexpr double kMaxNmse = 5e-4;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+  const std::array<std::uint64_t, kOwners> kv_cells = {256, 512, 768, 1024};
+  const std::uint64_t max_cap = 1024;
+
+  std::mt19937 random(42088);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float s) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * s;
+    return out;
+  };
+
+  std::array<std::vector<std::uint8_t>, kOwners> raw_fp8;
+  std::array<std::vector<float>, kOwners> deq_fp8;
+  for (std::uint64_t o = 0; o < kOwners; ++o) {
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kv_cells[o]), 0.35F);
+    EncodeNope512Fp8Cells(kv_f32, kv_cells[o], raw_fp8[o], deq_fp8[o]);
+  }
+
+  for (const std::uint64_t rows :
+       {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}, std::uint64_t{8}}) {
+    SCOPED_TRACE("MultiOwner FP8 D=512/512 H=64 owners=4 rows=" + std::to_string(rows));
+    const std::uint64_t total_rows = kOwners * rows;
+    std::array<std::uint32_t, kOwners> pasts{};
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      pasts[o] = static_cast<std::uint32_t>(kv_cells[o] - rows - 3 - o);
+    }
+
+    ir::Builder b;
+    const ir::TensorId q_all =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kD, rows, kHeads, kOwners})), "q");
+    const ir::TensorId mask_all = b.Input(
+        ir::Dense(format::Encoding::kF16, ir::ShapeOf({max_cap, rows, 1, kOwners})), "mask");
+
+    std::array<ir::TensorId, kOwners> cache_ids{};
+    std::array<ir::TensorId, 2 + (2 * kOwners)> srcs{};
+    srcs[0] = q_all;
+    srcs[1] = mask_all;
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      const std::uint64_t cells = kv_cells[o];
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, cells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      cache_ids[o] = b.State(state_fmt, {.segment = static_cast<std::uint8_t>(o)},
+                             "kv_fp8_" + std::to_string(o));
+      const ir::TensorId k_seg = b.Permute(b.View(cache_ids[o], ir::ShapeOf({kD, 1, cells, 1}),
+                                                  {1, kD, kCellBytes, kCellBytes * cells}, 0),
+                                           {0, 2, 1, 3});
+      const ir::TensorId v_seg = b.Permute(b.View(cache_ids[o], ir::ShapeOf({kD, 1, cells, 1}),
+                                                  {1, kD, kCellBytes, kCellBytes * cells}, 0),
+                                           {0, 2, 1, 3});
+      srcs[2 + o] = k_seg;
+      srcs[2 + kOwners + o] = v_seg;
+    }
+
+    const ir::OwnerAttnParams params{
+        .attn = {.scale = scale, .accumulate = ir::Accumulate::kF32},
+        .owners = static_cast<std::uint32_t>(kOwners),
+        .cohort = static_cast<std::uint32_t>(kOwners),
+        .offset = 0,
+    };
+    const ir::TensorId out = b.Fused(ir::FusedKind::kOwnerAttention, srcs, params)[0];
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    const std::vector<float> q_vals =
+        values(static_cast<std::size_t>(kD * rows * kHeads * kOwners), 0.35F);
+    std::vector<float> mask_vals(static_cast<std::size_t>(max_cap * rows * kOwners),
+                                 -std::numeric_limits<float>::infinity());
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        const std::uint64_t limit = pasts[o] + r;
+        for (std::uint64_t c = 0; c <= limit && c < kv_cells[o]; ++c) {
+          mask_vals[static_cast<std::size_t>((o * rows + r) * max_cap + c)] = 0.0F;
+        }
+      }
+    }
+
+    Bindings bind;
+    bind.values.emplace_back(q_all, q_vals);
+    bind.values.emplace_back(mask_all, mask_vals);
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      bind.raw_state.emplace_back(cache_ids[o], raw_fp8[o]);
+    }
+
+    const auto multi = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(multi) << multi.error();
+    EXPECT_TRUE(multi->implementations.contains("llmp.flash_attn.owner_roots.mla_decode"))
+        << "rows=" << rows;
+
+    const std::size_t owner_elems = static_cast<std::size_t>(kD * kHeads * rows);
+    ASSERT_EQ(multi->values.size(), owner_elems * kOwners);
+    double max_nmse = 0.0;
+    double max_worst = 0.0;
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      const std::uint64_t cells = kv_cells[o];
+      const std::size_t q_off = static_cast<std::size_t>(o * kD * rows * kHeads);
+      std::vector<float> q_owner(
+          q_vals.begin() + static_cast<std::ptrdiff_t>(q_off),
+          q_vals.begin() + static_cast<std::ptrdiff_t>(q_off + kD * rows * kHeads));
+      std::vector<float> mask_owner(static_cast<std::size_t>(cells * rows),
+                                    -std::numeric_limits<float>::infinity());
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t c = 0; c < cells; ++c) {
+          mask_owner[static_cast<std::size_t>(r * cells + c)] =
+              mask_vals[static_cast<std::size_t>((o * rows + r) * max_cap + c)];
+        }
+      }
+      const std::vector<double> want =
+          RefNope512Attention(q_owner, deq_fp8[o], mask_owner, kD, rows, kHeads, cells, scale);
+      std::vector<float> got(
+          multi->values.begin() + static_cast<std::ptrdiff_t>(o * owner_elems),
+          multi->values.begin() + static_cast<std::ptrdiff_t>((o + 1) * owner_elems));
+      const double nmse = Nmse(got, want);
+      const double worst = WorstGap(got, want);
+      max_nmse = std::max(max_nmse, nmse);
+      max_worst = std::max(max_worst, worst);
+      EXPECT_LE(nmse, kMaxNmse) << "owner=" << o << " rows=" << rows << " worst=" << worst;
+    }
+    std::printf(
+        "MultiOwnerFp8Mla D=512/512 H=64 owners=4 rows=%lu (total=%lu): max_worst=%.2e "
+        "max_nmse=%.2e\n",
+        static_cast<unsigned long>(rows), static_cast<unsigned long>(total_rows), max_worst,
+        max_nmse);
+  }
+}
+
+// Lightning indexer prefill parity (H in {16, 32, 64}, D=128, causal + dense
+// masks vs FP64 reference) and 8K prefill latency benchmark (T=8192, KV=2048,
+// H=64, D=128, causal kpool=4 mask).
+TEST(GlmMlaAttentionGpuTest, LightningIndexerPrefillParityAndBenchmark) {
+  constexpr std::uint64_t kDim = 128;
+  std::mt19937 random(31081);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 0.5F);
+  const auto values = [&](std::size_t n) {
+    std::vector<float> out(n);
+    for (float& v : out) v = normal(random);
+    return out;
+  };
+
+  for (const std::uint64_t heads : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{64}}) {
+    constexpr std::uint64_t kRows = 64;
+    constexpr std::uint64_t kKv = 135;  // non-multiple of 64 to exercise tail bounds
+    const std::vector<float> q_vals = values(static_cast<std::size_t>(kDim * heads * kRows));
+    const std::vector<float> k_vals = values(static_cast<std::size_t>(kDim * kKv));
+    const std::vector<float> w_vals = values(static_cast<std::size_t>(heads * kRows));
+    std::vector<float> mask(static_cast<std::size_t>(kKv * kRows),
+                            -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      // Causal-like prefix with all-masked upper-right tiles and partial diagonal tiles.
+      const std::uint64_t lim = std::min<std::uint64_t>(kKv, (r + 1) * 2);
+      for (std::uint64_t c = 0; c < lim; ++c) {
+        mask[static_cast<std::size_t>(r * kKv + c)] = 0.0F;
+      }
+    }
+
+    ir::Builder b;
+    b.SetOwner(0);
+    (void)b.State(ir::Dense(format::Encoding::kF32, ir::ShapeOf({16, 1})), {.segment = 0}, "state");
+    const auto q =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kDim, heads, kRows, 1})), "idx_q");
+    const auto k =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kDim, 1, kKv, 1})), "idx_k");
+    const auto w =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({heads, kRows, 1, 1})), "idx_w");
+    const auto m =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKv, kRows})), "idx_mask");
+    b.Output(b.IndexScore(q, k, w, m));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    Bindings bind;
+    bind.values.emplace_back(q, q_vals);
+    bind.values.emplace_back(k, k_vals);
+    bind.values.emplace_back(w, w_vals);
+    bind.values.emplace_back(m, mask);
+
+    const auto ran = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(ran) << ran.error();
+    ASSERT_EQ(ran->values.size(), static_cast<std::size_t>(kKv * kRows));
+
+    // FP64 reference over F16-rounded K.
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    double worst = 0.0;
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t c = 0; c < kKv; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(r * kKv + c);
+        const float got = ran->values[idx];
+        if (std::isinf(mask[idx]) && mask[idx] < 0.0F) {
+          EXPECT_TRUE(std::isinf(got) && got < 0.0F) << "H=" << heads << " r=" << r << " c=" << c;
+          continue;
+        }
+        double score = 0.0;
+        for (std::uint64_t h = 0; h < heads; ++h) {
+          double dot = 0.0;
+          for (std::uint64_t d = 0; d < kDim; ++d) {
+            const float qv = q_vals[static_cast<std::size_t>((r * heads + h) * kDim + d)];
+            const float kv = ggml_fp16_to_fp32(
+                ggml_fp32_to_fp16(k_vals[static_cast<std::size_t>(c * kDim + d)]));
+            dot += static_cast<double>(qv) * static_cast<double>(kv);
+          }
+          if (dot > 0.0) {
+            score += dot * static_cast<double>(w_vals[static_cast<std::size_t>(r * heads + h)]);
+          }
+        }
+        const double diff = static_cast<double>(got) - score;
+        err2 += diff * diff;
+        ref2 += score * score;
+        worst = std::max(worst, std::abs(diff));
+      }
+    }
+    const double nmse = ref2 > 0.0 ? (err2 / ref2) : err2;
+    EXPECT_LE(nmse, 5e-4) << "H=" << heads << " worst=" << worst;
+    std::printf("LightningIndexer Parity H=%2lu T=%lu KV=%lu: worst=%.2e nmse=%.2e\n",
+                static_cast<unsigned long>(heads), static_cast<unsigned long>(kRows),
+                static_cast<unsigned long>(kKv), worst, nmse);
+  }
+
+  // 8K prefill causal benchmark (T=8192, KV=2048, H=64, D=128, kpool=4 causal mask).
+  {
+    constexpr std::uint64_t kHeads = 64;
+    constexpr std::uint64_t kRows = 8192;
+    constexpr std::uint64_t kKv = 2048;
+    const auto det = [](std::size_t n) {
+      std::vector<float> v(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.05F;
+      }
+      return v;
+    };
+    std::vector<float> mask(static_cast<std::size_t>(kKv * kRows),
+                            -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      const std::uint64_t groups = (r + 1) / 4;
+      for (std::uint64_t g = 0; g < groups && g < kKv; ++g) {
+        mask[static_cast<std::size_t>(r * kKv + g)] = 0.0F;
+      }
+    }
+    ir::Builder b;
+    b.SetOwner(0);
+    (void)b.State(ir::Dense(format::Encoding::kF32, ir::ShapeOf({16, 1})), {.segment = 0}, "state");
+    const auto q =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kDim, kHeads, kRows, 1})), "idx_q");
+    const auto k =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kDim, 1, kKv, 1})), "idx_k");
+    const auto w =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeads, kRows, 1, 1})), "idx_w");
+    const auto m =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKv, kRows})), "idx_mask");
+    b.Output(b.IndexScore(q, k, w, m));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    Bindings bind;
+    bind.values.emplace_back(q, det(static_cast<std::size_t>(kDim * kHeads * kRows)));
+    bind.values.emplace_back(k, det(static_cast<std::size_t>(kDim * kKv)));
+    bind.values.emplace_back(w, det(static_cast<std::size_t>(kHeads * kRows)));
+    bind.values.emplace_back(m, mask);
+
+    std::set<std::string> impls;
+    const auto ms = TimeOnGpu(*graph, bind, 2, 5, &impls);
+    ASSERT_TRUE(ms) << ms.error();
+    std::printf("Bench LightningIndexer T=8192 KV=2048 H=64 D=128 causal: %.3f ms\n", *ms);
   }
 }
 

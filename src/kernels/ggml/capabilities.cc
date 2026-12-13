@@ -428,11 +428,17 @@ constexpr std::array<Rule, 4> kNormMulRope = {
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 // fused.owner_attention's (q, mask, k0, v0 or k1, ...): the first four;
 // the predicate checks every root.
+constexpr std::array kF16OrFp8 = {Encoding::kF16, Encoding::kF8E4M3};
 constexpr std::array<Rule, 4> kOwnerAttention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF16, .layouts = kDense},
      {.operand = 2, .encodings = kF16, .layouts = kDense},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kOwnerAttentionMla = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF16, .layouts = kDense},
+     {.operand = 2, .encodings = kF16OrFp8, .layouts = kDense},
+     {.operand = 3, .encodings = kF16OrFp8, .layouts = kDense}}};
 constexpr std::array<Rule, 1> kMaskPositions = {
     {{.operand = 0, .encodings = kI32, .layouts = kDense}}};
 // kMatMulId's (as, b, ids) and output.
@@ -2644,8 +2650,9 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
 }
 
 // Multi-owner warp-grouped split-KV absorbed MLA decode (fattn_mla_decode.cu):
-// 1..4 owners, 1..4 rows/owner, D=576/512 or D=320/256, H_kv=1, F16 K with V
-// as K's prefix view, F16 mask, zero softcap, no sinks, finite positive scale.
+// 1..4 owners, 1..8 rows/owner, D=576/512, NoPE D=512/512, or D=320/256, H_kv=1,
+// F16 or split-precision FP8 K with V as K's prefix view, F16 mask, zero softcap,
+// no sinks, finite positive scale.
 // Requires hardware FP16 MMA (Ampere+ cp.async + mma.m16n8k16).
 bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::OwnerAttnParams>(q);
@@ -2678,7 +2685,7 @@ bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
   const auto rows = static_cast<std::int64_t>(query->ne[1]);
   const auto q_heads = static_cast<std::int64_t>(query->ne[2]);
   const auto cells = static_cast<std::int64_t>(mask->ne[0]);
-  if (rows < 1 || rows > 4 || q_heads < 1 || cells <= 0 || query->ne[3] != p->owners ||
+  if (rows < 1 || rows > 8 || q_heads < 1 || cells <= 0 || query->ne[3] != p->owners ||
       static_cast<std::int64_t>(mask->ne[1]) < rows || mask->ne[2] != 1 || mask->ne[3] != p->owners)
     return false;
 
@@ -2695,20 +2702,33 @@ bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
       return false;
   }
 
+  const Encoding kv_enc = key0->encoding;
+  if (kv_enc != Encoding::kF16 && kv_enc != Encoding::kF8E4M3) return false;
+  const bool fp8_kv = kv_enc == Encoding::kF8E4M3;
+  const std::uint64_t fp8_cell_bytes =
+      fp8_kv ? MlaFp8CellBytes(static_cast<std::uint64_t>(vd), static_cast<std::uint64_t>(kd - vd))
+             : 0U;
+
   for (std::uint32_t o = 0; o < p->owners; ++o) {
     const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
     const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
-    if (!k || !v || k->encoding != Encoding::kF16 || v->encoding != Encoding::kF16 ||
-        k->layout != Layout::kDense || v->layout != Layout::kDense ||
-        std::cmp_not_equal(k->ne[0], kd) || std::cmp_not_equal(v->ne[0], vd) || k->ne[2] != 1 ||
-        v->ne[2] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || k->ne[1] != v->ne[1] || k->ne[1] == 0 ||
-        std::cmp_greater(k->ne[1], cells))
+    if (!k || !v || k->encoding != kv_enc || v->encoding != kv_enc || k->layout != Layout::kDense ||
+        v->layout != Layout::kDense || std::cmp_not_equal(k->ne[0], kd) ||
+        std::cmp_not_equal(v->ne[0], vd) || k->ne[2] != 1 || v->ne[2] != 1 || k->ne[3] != 1 ||
+        v->ne[3] != 1 || k->ne[1] != v->ne[1] || k->ne[1] == 0 || std::cmp_greater(k->ne[1], cells))
       return false;
     // On real IR nodes (not synthetic OwnerNodesImplemented queries), V must
     // be K's prefix view with identical cell stride and offset.
     if (k->memory && v->memory && (k->memory->is_view || v->memory->is_view)) {
       if (!k->memory->is_view || !v->memory->is_view || k->memory->nb[1] != v->memory->nb[1] ||
           k->memory->nb[1] % 16 != 0 || k->memory->view_offset != v->memory->view_offset)
+        return false;
+      if (fp8_kv &&
+          (!k->params.mla_fp8_split || !v->params.mla_fp8_split ||
+           k->binding.source != ex::OperandSource::kState ||
+           v->binding.source != ex::OperandSource::kState || k->memory->nb[1] != fp8_cell_bytes ||
+           k->memory->view_offset % fp8_cell_bytes != 0 ||
+           (k->memory->root_alignment != 0 && k->memory->root_alignment % 16 != 0)))
         return false;
     }
   }
@@ -8819,11 +8839,11 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kF16Attention, &AcceptsWideAttention, false, kAttentionGroup, 1),
           "; a declared D512 sparse-any recipe over bounded F16 K/V and masks"},
     Entry{kFlashAttnOwnersMlaName,
-          Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttentionMla, false, {},
-              2),
+          Cap(F(FusedKind::kOwnerAttention), kOwnerAttentionMla, &AcceptsOwnerAttentionMla, false,
+              {}, 2),
           "; multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512, NoPE D=512/512, "
-          "and D=320/256, 1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, L2-bounded "
-          "total-row split-KV)"},
+          "and D=320/256, 1..4 owners, 1..8 rows/owner, F16 or split-precision FP8 latent KV "
+          "prefix views, L2-bounded total-row split-KV)"},
     Entry{kFlashAttnOwnersName,
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false, {}, 1),
           "; selectable for the build's SASS architectures: CheckFlashAttnOwners' Gemma "
