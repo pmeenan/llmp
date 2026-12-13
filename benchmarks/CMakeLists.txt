@@ -503,6 +503,12 @@ if(LLMP_CUDA)
   target_link_options(llmp_exl3_linear_sweep PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  add_executable(llmp_exl3_w4a_bench exl3_w4a_bench.cc)
+  target_link_libraries(llmp_exl3_w4a_bench PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                                    llmp_warnings)
+  target_link_options(llmp_exl3_w4a_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # Why host VMM slowed BP-F1's products, and what the alternatives cost:
   # microkernels over each kind of memory, copies between them, and GGML
   # products with each buffer group placed separately

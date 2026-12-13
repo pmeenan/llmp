@@ -71,11 +71,20 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
   return {static_cast<void*>(&values)...};
 }
 
-// Eligibility for non-coop PDL 128-column GEMV (K = 5, 6, 8; M = 1..32):
-// uses CTA-local sh_A for small M=1 and L2-streamed pre-rotated a_had (0 B sh_A
-// SMEM) for M > 1 or large K, eliminating the 32 KiB SMEM cliff.
-bool PdlGemv128Eligible(int m, int bits, bool half_bit) {
-  return !half_bit && (bits == 8 || bits == 6 || bits == 5) && m >= 1 && m <= 32;
+// Eligibility for non-coop PDL 128-column GEMV (K = 5, 6, 8):
+// Tensor-core capable GPUs cross over to cooperative 16-row exl3_gemm/mgemm past
+// M = 8 (saving ~11 ms on M = 16 verification), and to >= 32-row shapes at
+// M = 17..32 when a row-tile plan is active; M = 17..32 keeps PDL when the
+// caller's plan uses a 16-row tile (avoids 2-pass GEMM and preserves row
+// invariance). Non-tensor-core paths keep M = 1..32.
+bool PdlGemv128Eligible(int m, int bits, bool half_bit, std::uint32_t features, int tile_m) {
+  if (half_bit || (bits != 8 && bits != 6 && bits != 5) || m < 1 || m > 32) {
+    return false;
+  }
+  if ((features & execution::kF16Mma) == 0U) {
+    return true;
+  }
+  return m <= 8 || (m > 16 && tile_m < 32);
 }
 
 }  // namespace
@@ -370,7 +379,8 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit)) {
+  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, features_,
+                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -477,7 +487,8 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit)) {
+  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, features_,
+                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -580,7 +591,9 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   if (auto checked = CheckSiblingGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (o.count >= 1 && o.count <= 4 && PdlGemv128Eligible(o.m, w0.bits, w0.half_bit)) {
+  if (o.count >= 1 && o.count <= 4 &&
+      PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, features_,
+                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -786,6 +799,28 @@ llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
   a.rows_max = o.tokens;
   a.out = static_cast<float*>(Pointer(o.y));
   a.out_stride = lw;
+  a.prepare_inline = true;
+  a.x_is_f32 = o.x_is_f32;
+  a.x_f32 = o.x_is_f32 ? static_cast<const float*>(Pointer(o.x)) : nullptr;
+  a.ids = static_cast<const int*>(Pointer(o.ids));
+  a.ids_stride = o.ids_stride;
+  a.weights_in = static_cast<const float*>(Pointer(o.weights));
+  a.weights_stride = o.weights_stride;
+  a.scale = o.scale != 0 ? static_cast<const float*>(Pointer(o.scale)) : nullptr;
+  for (std::size_t j = 0; j < 3; ++j) {
+    a.trellis_base[j] = o.trellis[j];
+    a.suh_base[j] = o.suh[j];
+    a.svh_base[j] = o.svh[j];
+    a.trellis_pitch[j] = o.trellis_pitch[j];
+    a.suh_pitch[j] = o.suh_pitch[j];
+    a.svh_pitch[j] = o.svh_pitch[j];
+  }
+  a.g_bias_base = o.g_bias;
+  a.u_bias_base = o.u_bias;
+  a.d_bias_base = o.d_bias;
+  a.tables_out = reinterpret_cast<std::int64_t*>(o.tables);
+  a.sel_out = static_cast<int*>(Pointer(o.sel));
+  a.rw_out = static_cast<float*>(Pointer(o.rw));
   // NOLINTEND(performance-no-int-to-ptr)
   return a;
 }
@@ -805,20 +840,14 @@ std::expected<void, KernelFailure> LaunchContext::PrepareMoeCoop(const MoeCoopOp
 
 std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands& o) {
   if (auto checked = CheckCoop(o); !checked) return checked;
-  {
-    auto stream = Begin();
-    if (!stream) return std::unexpected(stream.error());
-    if (auto prepared = End(LaunchPrepareMoeCoop(*stream, o, CoopCounters(o))); !prepared)
-      return prepared;
-  }
   auto stream = Begin();
-  if (!stream) return AfterQueued(std::unexpected(stream.error()));
+  if (!stream) return std::unexpected(stream.error());
   const int status = llmp_exl3::MoeCoopLaunch(
       CoopArgs(o), CoopRate(o.bits_gu, o.half_gu), CoopRate(o.bits_d, o.half_d),
       UpstreamCodebook(o.codebook), sm_count_, cc_class_ == CcClass::kBlackwell, *stream);
-  if (status == 1) return AfterQueued(Rejected("the fused MoE refused its launch arguments"));
-  return AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}
-                                     : Fault("the fused MoE launch failed")));
+  if (status == 1) return End(Rejected("the fused MoE refused its launch arguments"));
+  return End(status == 0 ? std::expected<void, KernelFailure>{}
+                         : Fault("the fused MoE launch failed"));
 }
 
 namespace {

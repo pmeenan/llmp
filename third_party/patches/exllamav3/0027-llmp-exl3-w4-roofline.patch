@@ -1,0 +1,854 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index 701ff5c..08c5e39 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -80,6 +80,29 @@ struct MoeCoopParams
+     // Shared expert (nullable): out += gate * sh_out, gate = sigmoid(x . sh_gate_w) or 1
+     const float* sh_out;        // (bsz, H), row stride H
+     const half* sh_gate_w;      // (H,) or null
++
++    // Inline preparation (fusing PrepareMoeCoopKernel into exl3_moe_coop_rot_kernel)
++    bool prepare_inline;
++    bool ctr_a_prezeroed;
++    bool x_is_f32;
++    const float* x_f32;
++    const int* ids;
++    uint64_t ids_stride;
++    const float* weights_in;
++    uint64_t weights_stride;
++    const float* scale;
++    uint64_t trellis_base[3];
++    uint64_t suh_base[3];
++    uint64_t svh_base[3];
++    uint64_t trellis_pitch[3];
++    uint64_t suh_pitch[3];
++    uint64_t svh_pitch[3];
++    uint64_t g_bias_base;
++    uint64_t u_bias_base;
++    uint64_t d_bias_base;
++    int64_t* tables_out;
++    int* sel_out;
++    float* rw_out;
+ };
+ 
+ // Length of the int32 scratch for a module: completion counters + run table (slots_max =
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 51c2688..f779f77 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -285,6 +285,32 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
+ // run table (p.runs: [n_runs, -, run_start[0..], order[0..]]), read by every block of A and B.
+ // At bsz 1 top-k picks are distinct, so runs are the slots themselves and no table is built
+ 
++__device__ __forceinline__ SlotInfo slot_info_rot(const MoeCoopParams& p, int s)
++{
++    if (!p.prepare_inline) return slot_info(p, s);
++    SlotInfo si;
++    si.row = s / p.topk;
++    const int u = s % p.topk;
++    const int id = *reinterpret_cast<const int*>(
++        reinterpret_cast<const char*>(p.ids) + static_cast<size_t>(si.row) * p.ids_stride + u * 4);
++    const float w = *reinterpret_cast<const float*>(
++        reinterpret_cast<const char*>(p.weights_in) + static_cast<size_t>(si.row) * p.weights_stride + u * 4);
++    const bool valid = id >= 0 && id < p.n_local;
++    const float scale = (valid && p.scale != nullptr) ? p.scale[id] : 1.0f;
++    const float ws = valid ? (w * scale) : 0.0f;
++    int64_t e = valid ? static_cast<int64_t>(id) : 0;
++    bool ok = valid && (ws != 0.0f);
++    if (p.min_expert >= 0)
++    {
++        ok = ok && e >= p.min_expert && e < p.max_expert;
++        e -= p.min_expert;
++    }
++    si.local = ok ? (int) e : 0;
++    si.w = ws;
++    si.active = ok;
++    return si;
++}
++
+ __device__ __forceinline__ void build_runs
+ (
+     const MoeCoopParams& p, int16_t* sh_order, int16_t* sh_local, int* sh_scan, int* sh_res
+@@ -297,8 +323,8 @@ __device__ __forceinline__ void build_runs
+     int* run_start = p.runs + 2;
+     int* order = p.runs + 2 + p.slots_max + 1;
+ 
+-    // Routing of every slot: local expert or -1 when inactive
+-    if (t < slots)
++    // Routing of every slot: local expert or -1 when inactive (sh_local already filled when prepare_inline)
++    if (!p.prepare_inline && t < slots)
+     {
+         const SlotInfo si = slot_info(p, t);
+         sh_local[t] = si.active ? (int16_t) si.local : (int16_t) -1;
+@@ -395,7 +421,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
+ // 2/3/4 bpw; other widths stage each k-slice's tile words in shared memory and decode with
+ // dq_dispatch
+ 
+-template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = WK>
++template <int bits, int cb, bool WIDE, bool HALF = false, bool TO_SMEM = false, int CTA_WK = WK, int K_PF_ARG = PF>
+ __device__ __forceinline__ void gemv_tile
+ (
+     const uint32_t* __restrict__ B32,
+@@ -412,7 +438,8 @@ __device__ __forceinline__ void gemv_tile
+     int group,                          // block column group of tile_cols<WIDE>() columns
+     float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (unused when WKK == 1)
+     uint32_t* __restrict__ sh_stage,    // [CTA_WK][STAGE_WORDS], staged widths only
+-    float* sh_dst = nullptr             // non-null when TO_SMEM writes to SMEM instead of global C
++    float* sh_dst = nullptr,            // non-null when TO_SMEM writes to SMEM instead of global C
++    bool a_global = true                // true when A2 is in global memory (safe for __ldg)
+ )
+ {
+     constexpr bool REG = HALF ? (bits >= 1 && bits <= 3) : tile_reg<bits>();
+@@ -448,8 +475,8 @@ __device__ __forceinline__ void gemv_tile
+ 
+     [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
+     [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
+-    // Half-integer rates: word indices (< TWORDS <= 28) and funnel shifts (< 32) of both window
+-    // groups packed as six 5-bit fields in one register (matching exl3_gemv_kernel.cuh).
++    // Half-integer rates: pack lane indices/shifts/flags into ONE 32-bit register x_pack
++    // (for VEC2_LOAD: 4x 4-bit lane indices + two 5-bit shifts + 4 wrap/odd flags = 30 bits).
+     [[maybe_unused]] uint32_t x_pack = 0;
+     if constexpr (HALF && REG)
+     {
+@@ -464,7 +491,31 @@ __device__ __forceinline__ void gemv_tile
+         const uint32_t hi3 = ((e3 - 1) / 32) % TWORDS;
+         const uint32_t lo3 = ((e3 - gspan) / 32) % TWORDS;
+         const uint32_t s3 = ((e3 - 1) / 32 + 1) * 32 - e3;
+-        x_pack = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
++        if constexpr (VEC2_LOAD && bits == 2)
++        {
++            // All 34 bits [e7 - 34, e7) span at most two adjacent words: lo3 and (lo3 + 1) % TWORDS.
++            const uint32_t idx_e = ((lo3 + 1u) >> 1) % (TWORDS / 2);
++            const uint32_t idx_o = lo3 >> 1;
++            const uint32_t flags = (lo3 & 1u) | ((hi3 == lo3 ? 1u : 0u) << 1);
++            x_pack = idx_e | (idx_o << 5) | (s7 << 10) | (s3 << 15) | (flags << 20);
++        }
++        else if constexpr (VEC2_LOAD)
++        {
++            constexpr uint32_t half_tw = TWORDS / 2;
++            const uint32_t ev7 = (lo7 + 1u) >> 1;
++            const uint32_t ev3 = (lo3 + 1u) >> 1;
++            const uint32_t le7 = (ev7 == half_tw) ? 0u : ev7;
++            const uint32_t lo7h = lo7 >> 1;
++            const uint32_t le3 = (ev3 == half_tw) ? 0u : ev3;
++            const uint32_t lo3h = lo3 >> 1;
++            const uint32_t flags = (lo7 & 1u) | ((hi7 == lo7 ? 1u : 0u) << 1)
++                                 | ((lo3 & 1u) << 2) | ((hi3 == lo3 ? 1u : 0u) << 3);
++            x_pack = le7 | (lo7h << 4) | (le3 << 8) | (lo3h << 12) | (s7 << 16) | (s3 << 21) | (flags << 26);
++        }
++        else
++        {
++            x_pack = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
++        }
+     }
+     else if constexpr (bits == 2)
+     {
+@@ -498,7 +549,7 @@ __device__ __forceinline__ void gemv_tile
+     {
+         if (lane >= TWORDS) return make_uint2(0u, 0u);
+         const uint2* ptr = bp2 + (size_t) i * slice_stride2;
+-        return __ldcg(ptr);
++        return __ldcs(ptr);
+     };
+ 
+     auto ld_b = [&] (int i, int l) -> uint32_t
+@@ -521,9 +572,10 @@ __device__ __forceinline__ void gemv_tile
+             return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
+     };
+ 
+-    uint32_t pf[PF][VEC2_LOAD ? 2 : LOADS];
++    constexpr int K_PF = K_PF_ARG;
++    uint32_t pf[K_PF][VEC2_LOAD ? 2 : LOADS];
+     #pragma unroll
+-    for (int d = 0; d < PF; ++d)
++    for (int d = 0; d < K_PF; ++d)
+         if (d < myn)
+         {
+             if constexpr (VEC2_LOAD)
+@@ -543,10 +595,143 @@ __device__ __forceinline__ void gemv_tile
+     FragC_h ch[WNT][2] = {};
+     float2 acc0[WNT][2] = {};
+ 
+-    for (int ib = 0; ib < myn; ib += PF)
++    if constexpr (WIDE && VEC2_LOAD && K_PF == FOLD)
++    {
++        const uint32_t lane_b = (lane < TWORDS) ? 1u : 0u;
++        auto ld_b2_ptr = [&] (const uint2* p_slice) -> uint2
++        {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++            if constexpr (!TO_SMEM)
++            {
++                uint2 v;
++                asm volatile(
++                    "{\n"
++                    "  .reg .pred p;\n"
++                    "  setp.ne.u32 p, %2, 0;\n"
++                    "  @!p mov.u32 %0, 0;\n"
++                    "  @!p mov.u32 %1, 0;\n"
++                    "  @p ld.global.cs.v2.u32 {%0, %1}, [%3];\n"
++                    "}\n"
++                    : "=r"(v.x), "=r"(v.y)
++                    : "r"(lane_b), "l"(p_slice)
++                    : "memory");
++                return v;
++            }
++#endif
++            return lane_b ? __ldcs(p_slice) : make_uint2(0u, 0u);
++        };
++        auto vec2_slice = [&] (const uint32_t (&bw)[2], const half2* ap)
++        {
++            const half2 a_raw0 = a_global ? __ldg(ap + 0) : ap[0];
++            const half2 a_raw2 = a_global ? __ldg(ap + 4) : ap[4];
++            FragB a01, a23;
++            a01[0] = r0_ok ? a_raw0 : hzero;
++            a23[0] = r0_ok ? a_raw2 : hzero;
++            a01[1] = hzero;
++            a23[1] = hzero;
++
++            #pragma unroll
++            for (int t = 0; t < WNT; ++t)
++            {
++                FragB f0, f1;
++                if constexpr (HALF && bits == 2)
++                {
++                    const uint32_t base_l = t ? 10u : 0u;
++                    const uint32_t e = __shfl_sync(0xffffffffu, bw[0], base_l + (x_pack & 15u));
++                    const uint32_t o = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 5) & 15u));
++                    const uint32_t odd = x_pack & (1u << 20);
++                    const uint32_t u = odd ? o : e;
++                    const uint32_t v = odd ? e : o;
++                    const uint32_t b3 = (x_pack & (1u << 21)) ? u : v;
++                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                        u, v, (x_pack >> 10) & 31u, u, b3, (x_pack >> 15) & 31u, f0, f1);
++                }
++                else if constexpr (HALF)
++                {
++                    const uint32_t base_l = static_cast<uint32_t>(t * (TWORDS / 2));
++                    const uint32_t e7 = __shfl_sync(0xffffffffu, bw[0], base_l + (x_pack & 15u));
++                    const uint32_t o7 = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 4) & 15u));
++                    const uint32_t e3 = __shfl_sync(0xffffffffu, bw[0], base_l + ((x_pack >> 8) & 15u));
++                    const uint32_t o3 = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 12) & 15u));
++                    const uint32_t a7 = (x_pack & (1u << 26)) ? o7 : e7;
++                    const uint32_t b7 = (x_pack & (1u << 27)) ? a7 : ((x_pack & (1u << 26)) ? e7 : o7);
++                    const uint32_t a3 = (x_pack & (1u << 28)) ? o3 : e3;
++                    const uint32_t b3 = (x_pack & (1u << 29)) ? a3 : ((x_pack & (1u << 28)) ? e3 : o3);
++                    exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                        a7, b7, (x_pack >> 16) & 31u, a3, b3, (x_pack >> 21) & 31u, f0, f1);
++                }
++                else  // bits == 3
++                {
++                    const int src = t * (TWORDS / 2) + (lane >> 1);
++                    const uint32_t ux = __shfl_sync(0xffffffffu, bw[0], src);
++                    const uint32_t uy = __shfl_sync(0xffffffffu, bw[1], src);
++                    const uint32_t w = (lane & 1) ? uy : ux;
++                    uint32_t awv = __shfl_sync(0xffffffffu, w, x_src_a);
++                    uint32_t bwv = __shfl_sync(0xffffffffu, w, x_src_b);
++                    exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1);
++                }
++                exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
++                exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
++            }
++        };
++
++        auto fold_ch = [&] ()
++        {
++            #pragma unroll
++            for (int t = 0; t < WNT; ++t)
++                #pragma unroll
++                for (int f = 0; f < 2; ++f)
++                {
++                    acc0[t][f].x += __low2float(ch[t][f][0]);
++                    acc0[t][f].y += __high2float(ch[t][f][0]);
++                    ch[t][f][0] = hzero;
++                }
++        };
++
++        const uint2* bp_cur = bp2;
++        const half2* a_cur = A2 + a_row0 + static_cast<size_t>(ks0) * 8 + (lane & 3);
++        int rem = myn;
++        while (rem >= 2 * K_PF)
++        {
++            #pragma unroll
++            for (int d = 0; d < K_PF; ++d)
++            {
++                const uint32_t bw[2] = {pf[d][0], pf[d][1]};
++                const uint2 v = ld_b2_ptr(bp_cur + static_cast<size_t>(d + K_PF) * slice_stride2);
++                pf[d][0] = v.x;
++                pf[d][1] = v.y;
++                vec2_slice(bw, a_cur + d * 8);
++            }
++            fold_ch();
++            bp_cur += static_cast<size_t>(K_PF) * slice_stride2;
++            a_cur += K_PF * 8;
++            rem -= K_PF;
++        }
++        for (int ib = 0; ib < rem; ib += K_PF)
++        {
++            #pragma unroll
++            for (int d = 0; d < K_PF; ++d)
++            {
++                const int i = ib + d;
++                if (i >= rem) break;
++                const uint32_t bw[2] = {pf[d][0], pf[d][1]};
++                if (i + K_PF < rem)
++                {
++                    const uint2 v = ld_b2_ptr(bp_cur + static_cast<size_t>(i + K_PF) * slice_stride2);
++                    pf[d][0] = v.x;
++                    pf[d][1] = v.y;
++                }
++                vec2_slice(bw, a_cur + i * 8);
++                if (d + 1 == FOLD || i + 1 == rem) fold_ch();
++            }
++        }
++    }
++    else
++    {
++    for (int ib = 0; ib < myn; ib += K_PF)
+     {
+         #pragma unroll
+-        for (int d = 0; d < PF; ++d)
++        for (int d = 0; d < K_PF; ++d)
+         {
+             const int i = ib + d;
+             if (i >= myn) break;
+@@ -564,11 +749,11 @@ __device__ __forceinline__ void gemv_tile
+                     bw[l] = pf[d][l];
+             }
+ 
+-            if (i + PF < myn)
++            if (i + K_PF < myn)
+             {
+                 if constexpr (VEC2_LOAD)
+                 {
+-                    const uint2 v = ld_b2(i + PF);
++                    const uint2 v = ld_b2(i + K_PF);
+                     pf[d][0] = v.x;
+                     pf[d][1] = v.y;
+                 }
+@@ -576,7 +761,7 @@ __device__ __forceinline__ void gemv_tile
+                 {
+                     #pragma unroll
+                     for (int l = 0; l < LOADS; ++l)
+-                        pf[d][l] = ld_b(i + PF, l);
++                        pf[d][l] = ld_b(i + K_PF, l);
+                 }
+             }
+ 
+@@ -610,25 +795,31 @@ __device__ __forceinline__ void gemv_tile
+                 }
+                 else if constexpr (VEC2_LOAD)
+                 {
+-                    if constexpr (HALF)
++                    if constexpr (HALF && bits == 2)
+                     {
+-                        const int base_l = t * (TWORDS / 2);
+-                        const uint32_t lo7 = x_pack & 31u;
+-                        const uint32_t hi7 = (x_pack >> 5) & 31u;
+-                        const uint32_t lo3 = (x_pack >> 15) & 31u;
+-                        const uint32_t hi3 = (x_pack >> 20) & 31u;
+-                        const uint32_t ev7 = (lo7 + 1u) >> 1;
+-                        const uint32_t ev3 = (lo3 + 1u) >> 1;
+-                        const uint32_t e7 = __shfl_sync(0xffffffffu, bw[0], base_l + (ev7 == (TWORDS / 2) ? 0u : ev7));
+-                        const uint32_t o7 = __shfl_sync(0xffffffffu, bw[1], base_l + (lo7 >> 1));
+-                        const uint32_t e3 = __shfl_sync(0xffffffffu, bw[0], base_l + (ev3 == (TWORDS / 2) ? 0u : ev3));
+-                        const uint32_t o3 = __shfl_sync(0xffffffffu, bw[1], base_l + (lo3 >> 1));
+-                        const uint32_t a7 = (lo7 & 1u) ? o7 : e7;
+-                        const uint32_t b7 = (hi7 == lo7) ? a7 : ((lo7 & 1u) ? e7 : o7);
+-                        const uint32_t a3 = (lo3 & 1u) ? o3 : e3;
+-                        const uint32_t b3 = (hi3 == lo3) ? a3 : ((lo3 & 1u) ? e3 : o3);
++                        const uint32_t base_l = t ? 10u : 0u;
++                        const uint32_t e = __shfl_sync(0xffffffffu, bw[0], base_l + (x_pack & 15u));
++                        const uint32_t o = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 5) & 15u));
++                        const uint32_t odd = x_pack & (1u << 20);
++                        const uint32_t u = odd ? o : e;
++                        const uint32_t v = odd ? e : o;
++                        const uint32_t b3 = (x_pack & (1u << 21)) ? u : v;
+                         exl3_gemv_ns::dq8_regs_half<bits, cb>(
+-                            a7, b7, (x_pack >> 10) & 31u, a3, b3, (x_pack >> 25) & 31u, f0, f1);
++                            u, v, (x_pack >> 10) & 31u, u, b3, (x_pack >> 15) & 31u, f0, f1);
++                    }
++                    else if constexpr (HALF)
++                    {
++                        const uint32_t base_l = static_cast<uint32_t>(t * (TWORDS / 2));
++                        const uint32_t e7 = __shfl_sync(0xffffffffu, bw[0], base_l + (x_pack & 15u));
++                        const uint32_t o7 = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 4) & 15u));
++                        const uint32_t e3 = __shfl_sync(0xffffffffu, bw[0], base_l + ((x_pack >> 8) & 15u));
++                        const uint32_t o3 = __shfl_sync(0xffffffffu, bw[1], base_l + ((x_pack >> 12) & 15u));
++                        const uint32_t a7 = (x_pack & (1u << 26)) ? o7 : e7;
++                        const uint32_t b7 = (x_pack & (1u << 27)) ? a7 : ((x_pack & (1u << 26)) ? e7 : o7);
++                        const uint32_t a3 = (x_pack & (1u << 28)) ? o3 : e3;
++                        const uint32_t b3 = (x_pack & (1u << 29)) ? a3 : ((x_pack & (1u << 28)) ? e3 : o3);
++                        exl3_gemv_ns::dq8_regs_half<bits, cb>(
++                            a7, b7, (x_pack >> 16) & 31u, a3, b3, (x_pack >> 21) & 31u, f0, f1);
+                     }
+                     else  // bits == 3
+                     {
+@@ -690,6 +881,7 @@ __device__ __forceinline__ void gemv_tile
+             }
+         }
+     }
++    }
+ 
+     // Cross-warp reduction over the k splits. Lane l holds row l/4, cols
+     // tile*16 + frag*8 + 2*(l%4) (+1)
+@@ -803,7 +995,13 @@ __device__ __forceinline__ bool arrive_last(int* counter, int expected, int* sh_
+     return last;
+ }
+ 
+-// Number of active slots of a token
++__device__ __forceinline__ int token_active_slots_rot(const MoeCoopParams& p, int row)
++{
++    int n = 0;
++    for (int k = 0; k < p.topk; ++k)
++        n += slot_info_rot(p, row * p.topk + k).active ? 1 : 0;
++    return n;
++}
+ __device__ __forceinline__ int token_active_slots(const MoeCoopParams& p, int row)
+ {
+     int n = 0;
+@@ -824,13 +1022,25 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+         float gv = 1.0f;
+         if (p.sh_gate_w)
+         {
+-            const half* xr = p.x + (size_t) row * p.x_stride;
+             float dot = 0.0f;
+-            for (int i = lane * 2; i < p.H; i += 64)
++            if (p.prepare_inline && p.x_is_f32)
+             {
+-                half2 xv = *((const half2*) (xr + i));
+-                half2 wv = *((const half2*) (p.sh_gate_w + i));
+-                dot += __low2float(xv) * __low2float(wv) + __high2float(xv) * __high2float(wv);
++                const float* xr = p.x_f32 + (size_t) row * p.x_stride;
++                for (int i = lane * 2; i < p.H; i += 64)
++                {
++                    const half2 wv = *((const half2*) (p.sh_gate_w + i));
++                    dot += xr[i] * __low2float(wv) + xr[i + 1] * __high2float(wv);
++                }
++            }
++            else
++            {
++                const half* xr = p.x + (size_t) row * p.x_stride;
++                for (int i = lane * 2; i < p.H; i += 64)
++                {
++                    half2 xv = *((const half2*) (xr + i));
++                    half2 wv = *((const half2*) (p.sh_gate_w + i));
++                    dot += __low2float(xv) * __low2float(wv) + __high2float(xv) * __high2float(wv);
++                }
+             }
+             #pragma unroll
+             for (int o = 16; o > 0; o >>= 1)
+@@ -858,15 +1068,33 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, const half* suh, int c, half* dst, int lane)
+ {
+     const int col = c * 128 + lane * 4;
+-    const half* xr = p.x + (size_t) row * p.x_stride;
+     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+-    if (col + 3 < p.H)
+-        load_h4(xr + col, v0, v1, v2, v3);
++    if (p.prepare_inline && p.x_is_f32)
++    {
++        const float* xr = p.x_f32 + (size_t) row * p.x_stride;
++        if (col + 3 < p.H)
++        {
++            const float4 f4 = *((const float4*) (xr + col));
++            v0 = f4.x; v1 = f4.y; v2 = f4.z; v3 = f4.w;
++        }
++        else
++        {
++            if (col + 0 < p.H) v0 = xr[col + 0];
++            if (col + 1 < p.H) v1 = xr[col + 1];
++            if (col + 2 < p.H) v2 = xr[col + 2];
++        }
++    }
+     else
+     {
+-        if (col + 0 < p.H) v0 = __half2float(xr[col + 0]);
+-        if (col + 1 < p.H) v1 = __half2float(xr[col + 1]);
+-        if (col + 2 < p.H) v2 = __half2float(xr[col + 2]);
++        const half* xr = p.x + (size_t) row * p.x_stride;
++        if (col + 3 < p.H)
++            load_h4(xr + col, v0, v1, v2, v3);
++        else
++        {
++            if (col + 0 < p.H) v0 = __half2float(xr[col + 0]);
++            if (col + 1 < p.H) v1 = __half2float(xr[col + 1]);
++            if (col + 2 < p.H) v2 = __half2float(xr[col + 2]);
++        }
+     }
+     scale_h4(suh + col, v0, v1, v2, v3);
+     had128(v0, v1, v2, v3, lane);
+@@ -893,7 +1121,148 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+     cudaGridDependencySynchronize();
+     asm volatile("" ::: "memory");
+ #endif
+-    if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
++    if (p.prepare_inline)
++    {
++        const uint32_t gtid = blockIdx.x * THREADS + threadIdx.x;
++        const uint32_t gstride = gridDim.x * THREADS;
++        const uint32_t experts = static_cast<uint32_t>(p.n_local);
++        const bool has_bias = p.g_bias_base != 0 || p.u_bias_base != 0 || p.d_bias_base != 0;
++        const uint64_t b_elem = p.bias_f32 ? 4ULL : 2ULL;
++        const uint32_t lf = static_cast<uint32_t>(p.I_logical > 0 ? p.I_logical : p.I);
++        const uint32_t lw = static_cast<uint32_t>(p.H_out > 0 ? p.H_out : p.Ho);
++        const uint64_t gu_pitch = static_cast<uint64_t>(lf) * b_elem;
++        const uint64_t d_pitch = static_cast<uint64_t>(lw) * b_elem;
++        const bool sparse_tables = static_cast<uint32_t>(slots) < experts;
++        int64_t* tables = p.tables_out;
++
++        // Zero active counters for KernelA (if needed) and KernelB across all rot CTAs.
++        if (!p.fused_gu || p.ksplit_a > 1)
++        {
++            const uint32_t ca_cnt = static_cast<uint32_t>(slots * (p.I / 128));
++            if ((ca_cnt & 3u) == 0u && (reinterpret_cast<uintptr_t>(p.ctr_a) & 15u) == 0u)
++            {
++                const uint32_t vecs = ca_cnt >> 2;
++                uint4* p4 = reinterpret_cast<uint4*>(p.ctr_a);
++                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++                for (uint32_t i = gtid; i < vecs; i += gstride) p4[i] = z;
++            }
++            else
++            {
++                for (uint32_t i = gtid; i < ca_cnt; i += gstride) p.ctr_a[i] = 0;
++            }
++        }
++        {
++            const uint32_t cb_cnt = static_cast<uint32_t>(p.bsz * (p.Ho / 128));
++            if ((cb_cnt & 3u) == 0u && (reinterpret_cast<uintptr_t>(p.ctr_b) & 15u) == 0u)
++            {
++                const uint32_t vecs = cb_cnt >> 2;
++                uint4* p4 = reinterpret_cast<uint4*>(p.ctr_b);
++                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++                for (uint32_t i = gtid; i < vecs; i += gstride) p4[i] = z;
++            }
++            else
++            {
++                for (uint32_t i = gtid; i < cb_cnt; i += gstride) p.ctr_b[i] = 0;
++            }
++        }
++        if (p.x_is_f32)
++        {
++            const uint32_t elements = lw * static_cast<uint32_t>(p.bsz);
++            const float* xf = p.x_f32;
++            half* xh = const_cast<half*>(p.x);
++            if ((lw & 3u) == 0u && (reinterpret_cast<uintptr_t>(xf) & 15u) == 0u &&
++                (reinterpret_cast<uintptr_t>(xh) & 7u) == 0u)
++            {
++                const uint32_t vecs = elements >> 2;
++                const float4* x4 = reinterpret_cast<const float4*>(xf);
++                uint2* h4 = reinterpret_cast<uint2*>(xh);
++                for (uint32_t i = gtid; i < vecs; i += gstride)
++                {
++                    const float4 v = x4[i];
++                    uint2 out;
++                    *reinterpret_cast<__half2*>(&out.x) = __floats2half2_rn(v.x, v.y);
++                    *reinterpret_cast<__half2*>(&out.y) = __floats2half2_rn(v.z, v.w);
++                    h4[i] = out;
++                }
++            }
++            else
++            {
++                for (uint32_t i = gtid; i < elements; i += gstride) xh[i] = __float2half_rn(xf[i]);
++            }
++        }
++        if (!sparse_tables)
++        {
++            const uint32_t n_tbl = 9u * experts;
++            for (uint32_t i = gtid; i < n_tbl; i += gstride)
++            {
++                const uint32_t table = i / experts, e = i % experts, j = table / 3u, part = table % 3u;
++                const uint64_t base = part == 0 ? p.trellis_base[j] : part == 1 ? p.suh_base[j] : p.svh_base[j];
++                const uint64_t pitch = part == 0 ? p.trellis_pitch[j] : part == 1 ? p.suh_pitch[j] : p.svh_pitch[j];
++                tables[i] = static_cast<int64_t>(base + static_cast<uint64_t>(e) * pitch);
++            }
++            if (has_bias)
++            {
++                for (uint32_t e = gtid; e < experts; e += gstride)
++                {
++                    tables[9u * experts + e] = p.g_bias_base != 0
++                        ? static_cast<int64_t>(p.g_bias_base + static_cast<uint64_t>(e) * gu_pitch) : 0LL;
++                    tables[10u * experts + e] = p.u_bias_base != 0
++                        ? static_cast<int64_t>(p.u_bias_base + static_cast<uint64_t>(e) * gu_pitch) : 0LL;
++                    tables[11u * experts + e] = p.d_bias_base != 0
++                        ? static_cast<int64_t>(p.d_bias_base + static_cast<uint64_t>(e) * d_pitch) : 0LL;
++                }
++            }
++        }
++        if (blockIdx.x == 0)
++        {
++            if (static_cast<int>(threadIdx.x) < slots)
++            {
++                const int s = static_cast<int>(threadIdx.x);
++                const int row = s / p.topk;
++                const int u = s % p.topk;
++                const int id = *reinterpret_cast<const int*>(
++                    reinterpret_cast<const char*>(p.ids) + static_cast<size_t>(row) * p.ids_stride + u * 4);
++                const float w = *reinterpret_cast<const float*>(
++                    reinterpret_cast<const char*>(p.weights_in) + static_cast<size_t>(row) * p.weights_stride + u * 4);
++                const bool valid = id >= 0 && id < p.n_local;
++                const uint32_t e = valid ? static_cast<uint32_t>(id) : 0u;
++                const float scale = (valid && p.scale != nullptr) ? p.scale[id] : 1.0f;
++                const float ws = valid ? (w * scale) : 0.0f;
++                p.sel_out[s] = static_cast<int>(e);
++                p.rw_out[s] = ws;
++                int64_t local_e = static_cast<int64_t>(e);
++                bool ok = valid && (ws != 0.0f);
++                if (p.min_expert >= 0)
++                {
++                    ok = ok && local_e >= p.min_expert && local_e < p.max_expert;
++                    local_e -= p.min_expert;
++                }
++                sh_local[s] = ok ? static_cast<int16_t>(local_e) : static_cast<int16_t>(-1);
++                if (sparse_tables)
++                {
++                    const uint64_t eu = static_cast<uint64_t>(e);
++                    #pragma unroll
++                    for (uint32_t j = 0; j < 3u; ++j)
++                    {
++                        tables[(3u * j + 0u) * experts + e] = static_cast<int64_t>(p.trellis_base[j] + eu * p.trellis_pitch[j]);
++                        tables[(3u * j + 1u) * experts + e] = static_cast<int64_t>(p.suh_base[j] + eu * p.suh_pitch[j]);
++                        tables[(3u * j + 2u) * experts + e] = static_cast<int64_t>(p.svh_base[j] + eu * p.svh_pitch[j]);
++                    }
++                    if (has_bias)
++                    {
++                        tables[9u * experts + e] = p.g_bias_base != 0 ? static_cast<int64_t>(p.g_bias_base + eu * gu_pitch) : 0LL;
++                        tables[10u * experts + e] = p.u_bias_base != 0 ? static_cast<int64_t>(p.u_bias_base + eu * gu_pitch) : 0LL;
++                        tables[11u * experts + e] = p.d_bias_base != 0 ? static_cast<int64_t>(p.d_bias_base + eu * d_pitch) : 0LL;
++                    }
++                }
++            }
++            build_runs(p, sh_order, sh_local, sh_scan, sh_res);
++        }
++    }
++    else
++    {
++        if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
++    }
+     const int item = blockIdx.x * (THREADS / 32) + warp;
+     if (item >= slots * chunks * nproj)
+     {
+@@ -906,12 +1275,12 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+     const int rem = item % (chunks * nproj);
+     const int c = rem / nproj;
+     const bool is_gate = p.gated && (rem % nproj) == 0;
+-    const SlotInfo si = slot_info(p, s);
++    const SlotInfo si = slot_info_rot(p, s);
+     if (!si.active)
+     {
+         // Empty token row (no active slot on this rank): its first slot's warps write the output
+         // chunks c, c + chunks, ... (Hi chunks vs Ho chunks may differ)
+-        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
++        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots_rot(p, si.row) == 0)
+             for (int oc = c; oc < p.Ho / 128; oc += chunks)
+                 write_empty_row_chunk(p, si.row, oc, lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -919,7 +1288,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+ #endif
+         return;
+     }
+-    const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
++    const half* suh = p.prepare_inline
++        ? reinterpret_cast<const half*>(p.suh_base[is_gate ? 0 : 1] + static_cast<size_t>(si.local) * p.suh_pitch[is_gate ? 0 : 1])
++        : (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
+     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
+     rotate_chunk(p, si.row, suh, c, dst, lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -1012,9 +1383,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+         }
+         const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
+         void* C_g = (void*) (((char*) p.gu_g) + part);
+-        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
++        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+-                                              ksplit_multi ? nullptr : sh_gate);
++                                              ksplit_multi ? nullptr : sh_gate, p.a_global);
+         __syncthreads();
+     }
+ 
+@@ -1039,9 +1410,9 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+         }
+         const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
+         void* C_u = (void*) (((char*) p.gu_u) + part);
+-        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
++        gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+-                                              ksplit_multi ? nullptr : sh_red);
++                                              ksplit_multi ? nullptr : sh_red, p.a_global);
+         if (!ksplit_multi) __syncthreads();
+     }
+ 
+@@ -1202,7 +1573,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
+         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
+         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
+-        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
++        constexpr int K_PF_A = PF;
++        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+     }
+ 
+     for (int r = 0; r < nrows; ++r)
+@@ -1210,7 +1582,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     {
+         const int s = sh_rows[r];
+         const int chunk = (group * CPB + j) / GPC;
+-        if (!arrive_last(p.ctr_a + (size_t) s * (p.I / 128) + chunk, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
++        int* const ctr_a_ptr = p.ctr_a + (size_t) s * (p.I / 128) + chunk;
++        if (!arrive_last(ctr_a_ptr, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
++        if (threadIdx.x == 0) *ctr_a_ptr = 0;
+         if (p.dbg & 1) continue;
+         if (warp == 0)
+         {
+@@ -1301,8 +1675,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     cudaGridDependencySynchronize();
+     asm volatile("" ::: "memory");
+ #endif
+-    // Reset the gate/up stage's counters for the next call (skipped when fused_gu with ksplit_a == 1 used no ctr_a)
+-    if (!p.fused_gu || p.ksplit_a > 1)
++    // Reset the gate/up stage's counters for the next call (skipped when pre-zeroed/reset by rot/A or fused_gu)
++    if (!p.ctr_a_prezeroed && (!p.fused_gu || p.ksplit_a > 1))
+     {
+         for (int i = blockIdx.x * CTA_THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * CTA_THREADS)
+             p.ctr_a[i] = 0;
+@@ -1329,10 +1703,12 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     {
+         const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
+         float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
+-        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
++        constexpr int K_PF_B = PF;
++        gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
+                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+     }
+ 
++    bool did_write = false;
+     for (int r = 0; r < nrows; ++r)
+     for (int j = 0; j < CPB; ++j)
+     {
+@@ -1344,10 +1720,18 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+         // arrive_last reads `expected` only on thread 0, so no shared broadcast or extra barrier is needed.
+         const int n_active = threadIdx.x == 0 ? token_active_slots(p, row) : 0;
+         int* const ctr_b_ptr = p.ctr_b + (size_t) row * (p.Ho / 128) + chunk;
+-        if (!arrive_last(ctr_b_ptr, n_active * GPC * p.ksplit_b, &sh_flag)) continue;
++        if (!arrive_last(ctr_b_ptr, n_active * GPC * p.ksplit_b, &sh_flag))
++        {
++            did_write = false;
++            continue;
++        }
+         // Last arriving CTA owns the completed counter slot: reset it for the next call.
+         if (threadIdx.x == 0) *ctr_b_ptr = 0;
+-        if (p.dbg & 2) continue;
++        if (p.dbg & 2)
++        {
++            did_write = false;
++            continue;
++        }
+ 
+         const int col = chunk * 128 + lane * 4;
+ 
+@@ -1431,9 +1815,14 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+                 if (col + 2 < p.H_out) dst[2] = o2;
+             }
+         }
++        did_write = true;
+         if (r + 1 < nrows || j + 1 < CPB)
++        {
++            did_write = false;
+             __syncthreads();
++        }
+     }
++    if (did_write) __syncthreads();
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+     cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 35ee1f1..b956448 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -136,8 +136,31 @@ struct MoeCoopArgs {
+                        // first launch; each launch that completes leaves them reusable
+   int slots_max = 0;
+   int rows_max = 0;
++  // Output
+   float* out = nullptr;  // fp32 (bsz, H_out), row stride out_stride
+   int out_stride = 0;
++
++  // Optional inline preparation (fuses PrepareMoeCoopKernel into exl3_moe_coop_rot_kernel)
++  bool prepare_inline = false;
++  bool x_is_f32 = false;
++  const float* x_f32 = nullptr;
++  const int* ids = nullptr;
++  std::uint64_t ids_stride = 0;
++  const float* weights_in = nullptr;
++  std::uint64_t weights_stride = 0;
++  const float* scale = nullptr;
++  std::uint64_t trellis_base[3]{};
++  std::uint64_t suh_base[3]{};
++  std::uint64_t svh_base[3]{};
++  std::uint64_t trellis_pitch[3]{};
++  std::uint64_t suh_pitch[3]{};
++  std::uint64_t svh_pitch[3]{};
++  std::uint64_t g_bias_base = 0;
++  std::uint64_t u_bias_base = 0;
++  std::uint64_t d_bias_base = 0;
++  std::int64_t* tables_out = nullptr;
++  int* sel_out = nullptr;
++  float* rw_out = nullptr;
+ };
+ inline long long MoeCoopCounterInts(long long slots_max, long long rows_max, long long I,
+                                     long long Ho) {
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index b2f122a..106afc2 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -156,9 +156,34 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+       a.H < 1 || a.H > a.Hi || a.H % 4 != 0 || a.I_logical < 0 || a.I_logical > a.I ||
+       (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU &&
+        a.act != MOE_COOP_ACT_SILU_OAI && a.act != MOE_COOP_ACT_SILU_CLAMP) ||
+-      sms < 1 || !a.x || !a.sel || !a.rw || !a.ctr || !a.out)
++      sms < 1 || !a.x || !a.sel || !a.rw || !a.ctr || !a.out ||
++      (a.prepare_inline && (!a.ids || !a.weights_in || !a.tables_out || !a.sel_out || !a.rw_out ||
++                            (a.x_is_f32 && !a.x_f32))))
+     return 1;
+   MoeCoopParams p = {};
++  p.prepare_inline = a.prepare_inline;
++  p.ctr_a_prezeroed = a.prepare_inline;
++  p.x_is_f32 = a.x_is_f32;
++  p.x_f32 = a.x_f32;
++  p.ids = a.ids;
++  p.ids_stride = a.ids_stride;
++  p.weights_in = a.weights_in;
++  p.weights_stride = a.weights_stride;
++  p.scale = a.scale;
++  for (int j = 0; j < 3; ++j) {
++    p.trellis_base[j] = a.trellis_base[j];
++    p.suh_base[j] = a.suh_base[j];
++    p.svh_base[j] = a.svh_base[j];
++    p.trellis_pitch[j] = a.trellis_pitch[j];
++    p.suh_pitch[j] = a.suh_pitch[j];
++    p.svh_pitch[j] = a.svh_pitch[j];
++  }
++  p.g_bias_base = a.g_bias_base;
++  p.u_bias_base = a.u_bias_base;
++  p.d_bias_base = a.d_bias_base;
++  p.tables_out = a.tables_out;
++  p.sel_out = a.sel_out;
++  p.rw_out = a.rw_out;
+   p.x = static_cast<const half*>(a.x);
+   p.x_stride = a.x_stride;
+   p.sel = a.sel;
+@@ -218,10 +243,12 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const bool wide_b = PickWide(kslices_b, slots, base_wide_b, p.Ho, sms, blackwell);
+   const int max_split = std::max(1, p.slots_max / slots);
+   const int base_a_fused = slots * (p.I / 128);
+-  // When fused_gu alone covers >= 4*sms blocks (e.g. T >= 4), ksplit_a=1 with CTA_WK=4 skips
+-  // all gu_g/gu_u DRAM traffic, ctr_a atomics, and ctr_a zeroing while running 6 CTAs/SM.
+-  // For smaller token counts (e.g. T=1), parallel unfused gate/up doubles wave parallelism.
+-  p.fused_gu = wide_a && p.gated && (base_a_fused >= 4 * sms);
++  const BitsK bk_gu = bits_from_K(k_gu);
++  // For 2.5-bpw (half=true, bits=2), unfused gate/up a_kernel avoids register pressure and
++  // sequential barrier overhead while keeping 2-shuffle/branch-free hot loops at STACK: 0,
++  // improving all T = 1..16 vs a_fused_kernel. Other bitwidths retain fused_gu above 4*sms.
++  p.fused_gu =
++      wide_a && p.gated && !(bk_gu.half && bk_gu.bits == 2) && (base_a_fused >= 4 * sms);
+   const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));
+   p.ksplit_a = p.fused_gu ? 1 : PickKsplit(base_a, kslices_a, max_split, sms, 32);
+   const bool short_k_a =

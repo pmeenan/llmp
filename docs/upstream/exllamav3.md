@@ -120,6 +120,18 @@
   tables), parallel M-slabs for `TILESIZE_M > 16`, and
   `llmp_exl3::GemmShapeSharedMemory()`, while preserving v1.7.0's
   `EXL3_SLOT_ARGS` decode reduction for `TILESIZE_M == 16`.
+  Patch `0027-llmp-exl3-w4-roofline.patch` adds Wave 4A 2.5-bpw cooperative MoE
+  roofline optimizations (`quant/exl3_moe_coop_kernel.cuh`, `quant/exl3_moe_coop.cuh`,
+  `llmp/llmp_exl3_kernels.h`, `llmp/llmp_exl3_moe.cu`): fuses `PrepareMoeCoopKernel`
+  routing, table population, counter zeroing, and F32->F16 conversion into
+  `exl3_moe_coop_rot_kernel` (skipping redundant `ctr_a` zeroing in `b_kernel` when
+  pre-zeroed and synchronizing writes cleanly before PDL completion), reduces
+  2.5-bpw `VEC2_LOAD` warp shuffles from 4 to 2 (`dq8_regs_half`), adds a branch-free
+  pointer-stepping hot loop (`while (rem >= 2 * K_PF)`) with `__ldg` activation loads
+  and PTX predicated weight loads for `!TO_SMEM` at `STACK: 0`, and selects unfused
+  `exl3_moe_coop_a_kernel` for 2.5-bpw across all token counts. Candidate upstream
+  decode MoE optimization (self-contained in `gemv_tile`, `exl3_moe_coop_rot_kernel`,
+  and launch selection).
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 
