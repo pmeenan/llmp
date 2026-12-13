@@ -2284,9 +2284,11 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
   const auto plan_component = [&](std::uint64_t rows, std::uint64_t past, std::uint64_t read,
                                   bool indexer, std::uint64_t topk, std::set<std::string>& impls,
                                   std::size_t& attn_nodes,
-                                  format::Encoding kvb_enc = format::Encoding::kF16) {
+                                  format::Encoding kvb_enc = format::Encoding::kF16,
+                                  std::string_view kv_encoding = "fp8") {
     impls.clear();
     attn_nodes = 0;
+    const std::uint64_t ctx = std::max<std::uint64_t>(8192, read);
     const auto p_val = [](std::string name, auto val) {
       return sp::Param{.name = std::move(name), .value = val};
     };
@@ -2294,7 +2296,7 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
         p_val("cache", std::string("latent")),
         p_val("eps", 1e-5),
         p_val("heads", static_cast<std::int64_t>(kHeads)),
-        p_val("kv_encoding", std::string("fp8")),
+        p_val("kv_encoding", std::string(kv_encoding)),
         p_val("kv_lora_rank", static_cast<std::int64_t>(kKvLora)),
         p_val("nope", true),
         p_val("placement", std::string("pre")),
@@ -2315,7 +2317,7 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
     std::sort(params.begin(), params.end(),
               [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
     const sp::ComponentRef cref{.kind = "attention.mla", .version = 1, .params = std::move(params)};
-    const cp::StageFacts facts{.width = 64, .context = 8192};
+    const cp::StageFacts facts{.width = 64, .context = static_cast<std::uint32_t>(ctx)};
     auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
     ASSERT_TRUE(in.has_value()) << in.error();
     const auto shapes = in->def->shapes(*in);
@@ -2333,7 +2335,7 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
                                       .read_cells = static_cast<std::uint32_t>(read),
                                       .outputs = static_cast<std::uint32_t>(rows)}}};
     const model::StateContract contract = in->def->state(*in);
-    const std::vector<std::uint64_t> cells(contract.tensors.size(), 8192);
+    const std::vector<std::uint64_t> cells(contract.tensors.size(), ctx);
     const cp::ComponentInputs ci{.mla_prefill = cp::MlaPrefill::kMeasured,
                                  .device_arch = gpu.arch()};
     auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
@@ -2370,12 +2372,15 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
     addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
     const auto choices = kg::DeviceChoicesOf(gpu.launch());
     auto measured =
-        kg::LowerStep({*plan, built->step, shape, addrs, 8192}, gpu.registry(), choices);
+        kg::LowerStep({*plan, built->step, shape, addrs, static_cast<std::uint32_t>(ctx)},
+                      gpu.registry(), choices);
     ASSERT_TRUE(measured.has_value()) << measured.error().detail;
     addrs.activations = std::uint64_t{3} << 40;
     addrs.activation_bytes = std::max<std::uint64_t>(
         std::max<std::uint64_t>(plan->placement.extent, measured->extent), 256ULL);
-    auto lowered = kg::LowerStep({*plan, built->step, shape, addrs, 8192}, gpu.registry(), choices);
+    auto lowered =
+        kg::LowerStep({*plan, built->step, shape, addrs, static_cast<std::uint32_t>(ctx)},
+                      gpu.registry(), choices);
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
     for (const auto& step : lowered->plan.steps) {
       impls.insert(std::string(step.implementation));
@@ -2596,6 +2601,20 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
     EXPECT_EQ(attn_32, 1U);
     EXPECT_TRUE(impls_32.contains(std::string(kg::kFlashAttnMlaFp8Name)));
     EXPECT_FALSE(impls_32.contains("llmp.mla.kv_decode_fp8_f16"));
+
+    // F16 KV at 32K context (rows=8192, read=32768) stays absorbed (mma_mla) without
+    // overflowing INT32_MAX in CheckIrIndexBounds, for both sparse DSA and dense causal.
+    for (const bool sparse : {true, false}) {
+      std::set<std::string> impls_f16_32k;
+      std::size_t attn_f16_32k = 0;
+      plan_component(8192, 24576, 32768, sparse, 2048, impls_f16_32k, attn_f16_32k,
+                     format::Encoding::kF16, "f16");
+      if (HasFatalFailure()) return;
+      EXPECT_EQ(attn_f16_32k, 1U);
+      EXPECT_TRUE(impls_f16_32k.contains("ggml.flash_attn_ext.mma_mla"));
+      EXPECT_FALSE(impls_f16_32k.contains(std::string(kg::kFlashAttnFa2Name)));
+      EXPECT_FALSE(impls_f16_32k.contains("llmp.mla.kv_decode_fp8_f16"));
+    }
   }
 
   // 4. Execute Fast Absorbed Sparse Layer (F16 Conv->Permute + NoCont q_abs + D512 + W_vb F16

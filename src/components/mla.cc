@@ -697,8 +697,18 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
 //   and fill MMA tiles, with read-to-rows ratio <= 8 so expansion bandwidth
 //   stays bounded, and extra kv_b FLOPs over cached (read - rows) cells must
 //   be strictly smaller than attention FLOPs saved.
+enum class ExpandedKvbKind : std::uint8_t { kF32, kZeroCopyF16 };
+
+bool ExpandedStrideFits(const Dims& d, std::uint64_t read, std::uint64_t group_heads,
+                        ExpandedKvbKind kvb_kind) {
+  const std::uint64_t elem_bytes = kvb_kind == ExpandedKvbKind::kZeroCopyF16 ? 2U : 4U;
+  const std::uint64_t stride_width = std::max(d.qk_nope_dim + d.v_dim, d.qk_dim());
+  return static_cast<unsigned __int128>(stride_width) * group_heads * read * elem_bytes <=
+         static_cast<unsigned __int128>(std::numeric_limits<std::int32_t>::max());
+}
+
 bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const SegmentRows& seg,
-                             std::uint64_t read) {
+                             std::uint64_t read, ExpandedKvbKind kvb_kind = ExpandedKvbKind::kF32) {
   constexpr std::uint64_t kMaxExpandedHeadDim = 256;
   constexpr std::uint64_t kMinExpandedRows = 512;
   constexpr std::uint64_t kMaxReadToRows = 8;
@@ -708,6 +718,9 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   const std::uint64_t absorbed_width = 2 * d.kv_lora_rank;
   if (expanded_width >= absorbed_width) return false;
   if (seg.rows < kMinExpandedRows || read > seg.rows * kMaxReadToRows) return false;
+  // Expanded K/V intermediate and per-head views carry a 4th-dim byte stride
+  // `width * heads * read * elem_bytes` that must fit CheckIrIndexBounds (INT32_MAX).
+  if (!ExpandedStrideFits(d, read, d.heads, kvb_kind)) return false;
   // Sparse DSA prefill with index_kpool > 1 (e.g. kpool=4) distributes selected
   // blocks across query rows so expanded FA2 still computes over almost every
   // non-hidden tile up to avg_dense_keys, whereas compacted absorbed D512/512
@@ -716,8 +729,10 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   // causal-clamped average active top-k keys (<= min(avg_dense_keys, index_topk))
   // per row and avoids materializing expanded per-head KV. Switch back to
   // absorbed whenever sparse absorbed FLOPs do not exceed expanded FLOPs.
+  const format::Encoding kv_enc = KvEncodingOf(d.kv_encoding);
   if (d.indexer && read > d.index_topk && d.qk_rope_dim == 0 && d.kv_lora_rank == 512 &&
-      KvEncodingOf(d.kv_encoding) == format::Encoding::kF8E4M3 && seg.rows <= 65535) {
+      (kv_enc == format::Encoding::kF8E4M3 || kv_enc == format::Encoding::kF16) &&
+      seg.rows <= 65535) {
     const std::uint64_t past = read > seg.rows ? (read - seg.rows) : 0;
     const std::uint64_t avg_dense_keys = (past + 1 + read) / 2;
     std::uint64_t avg_effective_topk = d.index_topk;
@@ -748,8 +763,6 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   }
   return true;
 }
-
-enum class ExpandedKvbKind : std::uint8_t { kF32, kZeroCopyF16 };
 
 ExpandedKvbKind ExpandedKvbMode(ir::Builder& b, const Dims& d, ir::TensorId kv_b_merged,
                                 ir::TensorId w_kb, ir::TensorId w_vb) {
@@ -883,13 +896,14 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
     return p == planner::Phase::kPrefill || p == planner::Phase::kScore;
   };
   if (!prompt(step.phase()) || (seg.origin_phase && !prompt(*seg.origin_phase))) return 0;
-  if (step.mla_prefill() == MlaPrefill::kMeasured && !ExpandedPrefillEligible(d, step, seg, read)) {
+  if (step.mla_prefill() == MlaPrefill::kMeasured &&
+      !ExpandedPrefillEligible(d, step, seg, read, kvb_kind)) {
     return 0;
   }
   const bool q_f16 = ExpandedFa2F16QEligible(d, step, seg, read);
   const std::uint64_t budget = ExpandedBudget(d, seg.rows);
   for (std::uint64_t g = d.heads; g >= 1; --g) {
-    if (d.heads % g == 0 &&
+    if (d.heads % g == 0 && ExpandedStrideFits(d, read, g, kvb_kind) &&
         ExpandedBytes(d, seg.rows, read, g, step_bytes, kvb_kind, q_f16) <= budget) {
       return g;
     }

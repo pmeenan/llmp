@@ -5367,6 +5367,61 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   EXPECT_FALSE(expanded(wide_v, from_start(1024), 121));
 }
 
+TEST(ComponentsTest, MlaF16Kv32KContextStaysAbsorbedWithinInt32Bounds) {
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kNope = 256;
+  constexpr std::uint64_t kV = 256;
+  const auto attn_key_width = [&](bool indexer, const planner::StepShape& shape) -> std::uint64_t {
+    std::vector<Param> params{P("placement", N("pre")),      P("eps", R(1e-5)),
+                              P("heads", I(kHeads)),         P("q_lora_rank", I(64)),
+                              P("kv_lora_rank", I(kKvLora)), P("qk_nope_dim", I(kNope)),
+                              P("qk_rope_dim", I(0)),        P("v_dim", I(kV)),
+                              P("kv_encoding", N("f16")),    P("split_kv_b", ParamValue(false)),
+                              P("nope", ParamValue(true)),   P("cache", N("latent"))};
+    if (indexer) {
+      params.push_back(P("indexer", ParamValue(true)));
+      params.push_back(P("index_heads", I(4)));
+      params.push_back(P("index_dim", I(64)));
+      params.push_back(P("index_topk", I(2048)));
+      params.push_back(P("index_kpool", I(4)));
+      params.push_back(P("index_select_tail", ParamValue(true)));
+    }
+    auto in = MakeInstance(C("attention.mla", std::move(params)),
+                           {.width = kWidth, .context = 32768}, Site::kLayer, 0, 1);
+    EXPECT_TRUE(in.has_value()) << in.error();
+    if (!in) return 0;
+    const auto shapes = in->def->shapes(*in);
+    EXPECT_TRUE(shapes.has_value()) << shapes.error();
+    if (!shapes) return 0;
+    std::vector<format::TensorFormat> formats(in->def->roles.size(), Vector(kWidth));
+    for (const RoleShape& r : *shapes) {
+      const auto enc = in->def->roles[r.role].name == "kv_b" ? Encoding::kF16 : Encoding::kF32;
+      formats[r.role] = Matrix(enc, r.ne[0], r.ne[1]);
+      if (r.rank == 1) formats[r.role] = Vector(r.ne[0]);
+    }
+    const model::StateContract contract = in->def->state(*in);
+    const std::vector<std::uint64_t> cells(contract.tensors.size(), 32768);
+    auto graph = BuildComponent(*in, shape, formats, cells,
+                                {.mla_prefill = MlaPrefill::kMeasured, .device_arch = 121});
+    EXPECT_TRUE(graph.has_value()) << graph.error();
+    if (!graph) return 0;
+    const ir::Graph& g = graph->step.graph;
+    for (const auto& node : g.nodes()) {
+      if (node.key == ir::Primitive(ir::Op::kAttention)) return g.tensor(node.src[1]).ne(0);
+    }
+    return 0;
+  };
+  // At 8K prefix without overflow, dense causal expands (key width == 256).
+  EXPECT_EQ(attn_key_width(false, {.segments = {Seg(0, 8192, 0, 8192, 8192)}}), kNope);
+  // At 32K context (rows=8192, read=32768), [512, 64, 32768] * 2B = INT32_MAX + 1; both
+  // sparse DSA and dense causal stay absorbed (key width == 512) without overflowing INT32_MAX.
+  EXPECT_EQ(attn_key_width(false, {.segments = {Seg(0, 8192, 24576, 32768, 8192)}}), kKvLora);
+  EXPECT_EQ(attn_key_width(true, {.segments = {Seg(0, 8192, 24576, 32768, 8192)}}), kKvLora);
+  // F16 KV sparse DSA at T=4096, KV=8192 also stays absorbed like FP8.
+  EXPECT_EQ(attn_key_width(true, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}), kKvLora);
+}
+
 TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kQLoraRank = 8;

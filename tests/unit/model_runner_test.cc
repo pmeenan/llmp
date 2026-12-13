@@ -6043,6 +6043,91 @@ class PrivateUnprovenProbe final : public PrivateResourcesTest {
   std::array<std::byte, 256> target_{};
 };
 
+TEST(ModelRunnerWorkingSetTest, BlockDrafterUsesBoundedC4DraftFloorInsteadOfArMixedFloor) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  ASSERT_NE(scratch, nullptr);
+  std::filesystem::create_directories(scratch);
+
+  const auto measure_floor = [&](bool with_c4_ar_draft, bool with_block_draft) -> std::uint64_t {
+    en::PagedNode node(en::NodeSettings{
+        .compute_streams = 1, .slots = 4, .copy_lane = true, .slot_bytes = kExtent});
+    EXPECT_TRUE(node.Open());
+    const std::array<std::pair<std::uint32_t, md::StateContract>, 1> layers{
+        {{0, {.tensors = {{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 4096}}}}}};
+    const std::vector<en::StageState> stages{
+        {.name = "target", .layout = md::Layout(layers, kContext, 256).value()},
+        {.name = "drafter", .layout = md::Layout(layers, kContext, 256).value()},
+    };
+    ts::FakeSourceOptions src_opts;
+    for (const en::StageState& s : stages) src_opts.layouts.push_back(s.layout);
+    auto source = std::make_unique<ts::FakeStepSource>(std::move(src_opts));
+
+    en::RunnerConfig config;
+    config.slots = {.model = "FakeBlockDrafter",
+                    .slots = 4,
+                    .stages = stages,
+                    .spec = {},
+                    .read_align = 256,
+                    .spill_place = {},
+                    .spill_directory = scratch,
+                    .invalidate = {},
+                    .drop_plans = {}};
+    config.max_verify_rows = 8;
+    config.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, 0, 32, 1)})};
+    if (with_c4_ar_draft) {
+      config.setup_shapes.push_back(pl::StepShape{
+          .stage = 1,
+          .phase = pl::Phase::kDraft,
+          .segments = {Seg(0, 0, 2, 1), Seg(1, 0, 2, 1), Seg(2, 0, 2, 1), Seg(3, 0, 2, 1)},
+          .row_invariant = false,
+          .read_align = 256});
+    }
+    if (with_block_draft) {
+      config.setup_shapes.push_back(pl::StepShape{
+          .stage = 1,
+          .phase = pl::Phase::kDraft,
+          .segments = {Seg(0, 0, 8, 7), Seg(1, 0, 8, 7), Seg(2, 0, 8, 7), Seg(3, 0, 8, 7)},
+          .row_invariant = false,
+          .read_align = 256});
+    }
+    config.launch =
+        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return std::make_unique<kn::RecordingLaunch>();
+    };
+
+    auto created = en::ModelRunner::Create(node, std::move(config), std::move(source), 0, 0);
+    EXPECT_TRUE(created.has_value()) << (created ? "" : created.error());
+    if (!created) return 0;
+    auto runner = std::move(*created);
+    const auto setup = runner->Setup();
+    EXPECT_TRUE(setup.has_value()) << ts::Failed(setup).value_or("");
+    const std::uint64_t floor = runner->working_set_plan_bytes();
+    EXPECT_TRUE(runner->Release().has_value());
+    const bool closed = node.TearDown({}).has_value();
+    EXPECT_TRUE(closed);
+    return floor;
+  };
+
+  const std::uint64_t base_only =
+      measure_floor(/*with_c4_ar_draft=*/false, /*with_block_draft=*/false);
+  const std::uint64_t ar_with_c4 =
+      measure_floor(/*with_c4_ar_draft=*/true, /*with_block_draft=*/false);
+  const std::uint64_t block_only =
+      measure_floor(/*with_c4_ar_draft=*/false, /*with_block_draft=*/true);
+  const std::uint64_t block_with_c4 =
+      measure_floor(/*with_c4_ar_draft=*/true, /*with_block_draft=*/true);
+
+  ASSERT_GT(ar_with_c4, base_only);
+  ASSERT_EQ((ar_with_c4 - base_only) % 201U, 0U);
+  const std::uint64_t c4_plan_bytes = (ar_with_c4 - base_only) / 201U;
+  ASSERT_GT(c4_plan_bytes, 0U);
+  // AR drafters reserve c4_draft_mixed_floor = 200 (+1 setup shape); block drafters
+  // (block_draft_plan_bytes != 0) reserve the bounded c4_draft_mixed_floor = 16 (+1).
+  EXPECT_EQ(block_with_c4 - block_only, 17U * c4_plan_bytes);
+  EXPECT_LT(block_with_c4, ar_with_c4);
+}
+
 TEST(PrivateResourcesDeathTest, FailedFenceKeepsTheCompleteEnvironmentAndCannotGrantDrain) {
   EXPECT_EXIT(([] {
                 auto* probe = new PrivateUnprovenProbe;

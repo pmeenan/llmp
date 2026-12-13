@@ -587,9 +587,9 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "7194b6f0c2ec8726f32387d384067720508c4ae9bdc6d5b8c6cc407043b7142a";
+      return "752e7c7c08ea237a60ae9daea6c5e8f0701ca01d137fa0338a10dab18584d8de";
     case fx::Form::kGgmlExperts:
-      return "5af48b76c0808ed01a8c3e354fd13f413c1d90576060a667724dec23b73598b1";
+      return "188261f06d1e296c1f0dc32552045e645ae0e6455368abfa7c4f24bf239d1380";
     case fx::Form::kGguf:
       return "f76c8181ee3b92a5a52de8cdbadb670b808035ef433f070c6dc4684adb840b2c";
   }
@@ -3738,6 +3738,180 @@ TEST(GgmlLowerQwen38Test, GdnHistoryWideAncestryAuthenticatesEveryViewAndRoot) {
     }
     EXPECT_TRUE(kg::CheckSelectedIrIndexBounds(input, registry));
   }
+}
+
+TEST(GgmlLowerQwen38Test, WideF16GdnHistoryAuthenticatesAndRejectsForgedAncestry) {
+  const ex::Registry registry = PlanningRegistry();
+  std::uint32_t hist_impl = UINT32_MAX;
+  for (std::uint32_t i = 0; i < registry.size(); ++i) {
+    if (registry.at(i).name == kg::kGdnHistoryName) {
+      hist_impl = i;
+      break;
+    }
+  }
+  ASSERT_LT(hist_impl, registry.size());
+
+  constexpr std::uint64_t kChannels = 24576;
+  constexpr std::uint64_t kRows = 44000;  // 24576 * 44000 * 2 = 2,162,688,000 > INT32_MAX
+  constexpr std::uint32_t kTaps = 3;
+
+  const auto build_direct = [&](bool unauthenticated_source) {
+    ir::Builder b;
+    const auto f16_desc =
+        ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({kChannels, kRows, 2}));
+    const ir::TensorId x = b.Input(f16_desc);
+    const ir::TensorId src = unauthenticated_source ? b.Add(x, x) : x;
+    const ir::TensorId view =
+        b.View(src, ir::ShapeOf({kChannels, kRows, 1}),
+               {2, kChannels * 2, kChannels * kRows * 2, kChannels * kRows * 4}, 0);
+    const ir::TensorId rows = b.Reshape(view, ir::ShapeOf({kChannels, kRows}));
+    const ir::TensorId state =
+        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kTaps * kChannels, 1})),
+                ir::StateRef{.tensor = 0});
+    const ir::TensorId idx = b.Input(ir::Dense(llmp::format::Encoding::kI64, ir::ShapeOf({1})));
+    const ir::TensorId hist = b.Fused(ir::FusedKind::kGdnHistory, std::array{rows},
+                                      ir::GdnHistoryParams{.taps = kTaps})[0];
+    b.CacheStore(state, hist, idx);
+    return std::tuple{std::move(b).Finish().value(), x, view, rows, state, idx, hist};
+  };
+
+  auto [orig, ox, oview, orows, ostate, oidx, ohist] = build_direct(false);
+  auto [plan_g, px, pview, prows, pstate, pidx, phist] = build_direct(false);
+  ASSERT_TRUE(ir::Verify(orig));
+  ASSERT_TRUE(ir::Verify(plan_g));
+
+  const ir::NodeId hist_node = plan_g.producer(phist);
+  pl::StepPlan plan{
+      .graph = std::move(plan_g),
+      .steps = {pl::Selected{.nodes = {hist_node}, .implementation = hist_impl}},
+      .regions = {},
+      .placement = {},
+      .applied = {},
+      .from = {},
+      .tensors = {},
+      .decomposed = {},
+  };
+  plan.from.resize(plan.graph.nodes().size(), ir::NodeId{0});
+  for (std::uint32_t i = 0; i < plan.graph.nodes().size(); ++i) {
+    if (i < orig.nodes().size()) plan.from[i] = ir::NodeId{i};
+  }
+  plan.tensors.assign(orig.tensor_count(), ir::TensorId{});
+  plan.tensors[ox.v] = px;
+  plan.tensors[oview.v] = pview;
+  plan.tensors[orows.v] = prows;
+  plan.tensors[ostate.v] = pstate;
+  plan.tensors[oidx.v] = pidx;
+  plan.tensors[ohist.v] = phist;
+
+  const pl::StepShape shape{
+      .stage = 0, .phase = pl::Phase::kPrefill, .segments = {{.rows = kRows, .read_cells = 1}}};
+  const co::StepGraph step{.graph = std::move(orig), .inputs = {}, .weights = {}, .state = {}};
+  const kn::LowerInput input{plan, step, shape, {}, 262144};
+  EXPECT_TRUE(kg::CheckSelectedIrIndexBounds(input, registry))
+      << "wide F16 kGdnHistory direct closure should authenticate cleanly";
+
+  // An unauthenticated Add in the planned graph breaks the wide F16 closure.
+  auto [bad_g, bx, bview, brows, bstate, bidx, bhist] = build_direct(true);
+  ASSERT_TRUE(ir::Verify(bad_g));
+  const ir::NodeId bad_hist = bad_g.producer(bhist);
+  pl::StepPlan bad_plan{
+      .graph = std::move(bad_g),
+      .steps = {pl::Selected{.nodes = {bad_hist}, .implementation = hist_impl}},
+      .regions = {},
+      .placement = {},
+      .applied = {},
+      .from = {},
+      .tensors = {},
+      .decomposed = {},
+  };
+  bad_plan.from.resize(bad_plan.graph.nodes().size(), ir::NodeId{0});
+  bad_plan.from[bad_hist.v] = step.graph.producer(ohist);
+  bad_plan.tensors.assign(step.graph.tensor_count(), ir::TensorId{});
+  bad_plan.tensors[ox.v] = bx;
+  bad_plan.tensors[oview.v] = bview;
+  bad_plan.tensors[orows.v] = brows;
+  bad_plan.tensors[ostate.v] = bstate;
+  bad_plan.tensors[oidx.v] = bidx;
+  bad_plan.tensors[ohist.v] = bhist;
+  const kn::LowerInput bad_input{bad_plan, step, shape, {}, 262144};
+  const auto forged = kg::CheckSelectedIrIndexBounds(bad_input, registry);
+  EXPECT_FALSE(forged.has_value());
+}
+
+TEST(GgmlLowerQwen38Test, NarrowGdnHistorySurfacesUnrelatedWideNonHistoryBoundsError) {
+  const ex::Registry registry = PlanningRegistry();
+  std::uint32_t hist_impl = UINT32_MAX;
+  for (std::uint32_t i = 0; i < registry.size(); ++i) {
+    if (registry.at(i).name == kg::kGdnHistoryName) {
+      hist_impl = i;
+      break;
+    }
+  }
+  ASSERT_LT(hist_impl, registry.size());
+
+  constexpr std::uint64_t kSmallCh = 128;
+  constexpr std::uint64_t kSmallRows = 4;
+  constexpr std::uint32_t kTaps = 3;
+  // Unrelated wide tensor (> INT32_MAX bytes) in the same graph (e.g. MLA F16 tensor on GLM-5.3).
+  constexpr std::uint64_t kWideCols = 32768;
+  constexpr std::uint64_t kWideRows = 32769;
+
+  const auto build = [&] {
+    ir::Builder b;
+    const ir::TensorId w = b.Weight(
+        ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({64, kSmallCh})), ir::WeightRef{});
+    const ir::TensorId x =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({64, kSmallRows})));
+    const ir::TensorId mm = b.MatMul(w, x);
+    const ir::TensorId rows = b.Reshape(mm, ir::ShapeOf({kSmallCh, kSmallRows}));
+    const ir::TensorId state =
+        b.State(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kTaps * kSmallCh, 1})),
+                ir::StateRef{.tensor = 0});
+    const ir::TensorId idx = b.Input(ir::Dense(llmp::format::Encoding::kI64, ir::ShapeOf({1})));
+    const ir::TensorId hist = b.Fused(ir::FusedKind::kGdnHistory, std::array{rows},
+                                      ir::GdnHistoryParams{.taps = kTaps})[0];
+    b.CacheStore(state, hist, idx);
+
+    const ir::TensorId a =
+        b.Input(ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({kWideCols, kWideRows, 2})));
+    const ir::TensorId c =
+        b.Input(ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({kWideCols, kWideRows, 2})));
+    b.Output(b.Add(a, c));
+    return std::tuple{std::move(b).Finish().value(), hist};
+  };
+
+  auto [orig, ohist] = build();
+  auto [plan_g, phist] = build();
+  ASSERT_TRUE(ir::Verify(orig));
+  ASSERT_TRUE(ir::Verify(plan_g));
+
+  const ir::NodeId hist_node = plan_g.producer(phist);
+  pl::StepPlan plan{
+      .graph = std::move(plan_g),
+      .steps = {pl::Selected{.nodes = {hist_node}, .implementation = hist_impl}},
+      .regions = {},
+      .placement = {},
+      .applied = {},
+      .from = {},
+      .tensors = {},
+      .decomposed = {},
+  };
+  plan.from.resize(plan.graph.nodes().size(), ir::NodeId{0});
+  for (std::uint32_t i = 0; i < plan.graph.nodes().size(); ++i) plan.from[i] = ir::NodeId{i};
+  plan.tensors.resize(orig.tensor_count());
+  for (std::uint32_t i = 0; i < orig.tensor_count(); ++i) plan.tensors[i] = ir::TensorId{i};
+
+  const pl::StepShape shape{.stage = 0,
+                            .phase = pl::Phase::kPrefill,
+                            .segments = {{.rows = kSmallRows, .read_cells = 1}}};
+  const co::StepGraph step{.graph = std::move(orig), .inputs = {}, .weights = {}, .state = {}};
+  const kn::LowerInput input{plan, step, shape, {}, 262144};
+  const auto res = kg::CheckSelectedIrIndexBounds(input, registry);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().detail.find("wide history lacks an authenticated"), std::string::npos)
+      << res.error().detail;
+  EXPECT_NE(res.error().detail.find("exceeds int32 indexing"), std::string::npos)
+      << res.error().detail;
 }
 
 TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {

@@ -1230,8 +1230,8 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   if (batches < 1 || batches > 65535 || w->ne[3] != 1) return false;
   if (batches == 1 && q.k < 128) return false;
   if (batches > 1 && (q.k % 16) != 0) return false;
-  if (!q.row_invariant && (w->encoding != Encoding::kF32 || x->encoding != Encoding::kF32) &&
-      q.rows > 8)
+  if (!q.row_invariant && batches == 1 &&
+      (w->encoding != Encoding::kF32 || x->encoding != Encoding::kF32) && q.rows > 4)
     return false;
   if (!q.row_invariant && batches == 1 && w->encoding == Encoding::kBF16 &&
       x->encoding == Encoding::kF32 && std::ranges::any_of(q.tuned, [&](const ex::TunedShape& t) {
@@ -1355,8 +1355,8 @@ bool AcceptsBf16VecAdd(const ex::CapabilityQuery& q) {
 bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   if (!Built(q) || !p || q.row_invariant || (q.features & ex::kBf16Mma) == 0U || q.rows < 1 ||
-      q.rows > 8 || q.k < 256 ||
-      (q.k % 16) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+      q.rows > 4 || q.k < 256 || (q.k % 16) != 0 || q.n == 0 ||
+      q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
       (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
@@ -8314,7 +8314,7 @@ constexpr std::array<Rule, 4> kBf16SiblingsRules = {
 constexpr ex::Capability Bf16SiblingsProduct() {
   auto cap =
       Cap(ir::Fused(FusedKind::kBf16SiblingProducts), kBf16SiblingsRules, &AcceptsBf16Siblings,
-          false, {}, 4, {.min_rows = 1, .max_rows = 8, .k_multiple = 16, .n_multiple = 1});
+          false, {}, 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 16, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -8556,12 +8556,13 @@ const std::array kEntries = {
           "; a D-092 exact verify's quantized product of 1..32 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
-          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..8 rows"},
+          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows (F32/3D "
+          "up to 8, row-invariant up to 32)"},
     Entry{kMulMatAddBf16Vec, Bf16Vec128Add(),
           "; 256-bit PDL BF16/F16/F32 vector product + fused F32 [N, 1] or [N, rows] add"},
     Entry{kMulMatBf16Siblings, Bf16SiblingsProduct(),
           "; horizontal sibling BF16/F16 256-bit streaming multi-projection GEMV with PDL, 2..8 "
-          "siblings, 1..8 rows"},
+          "siblings, 1..4 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",
@@ -8821,8 +8822,8 @@ const std::array kEntries = {
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttentionMla, false, {},
               2),
           "; multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512, NoPE D=512/512, "
-          "and D=320/256, 1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, bit-exact to "
-          "single-owner MLA decode)"},
+          "and D=320/256, 1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, L2-bounded "
+          "total-row split-KV)"},
     Entry{kFlashAttnOwnersName,
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false, {}, 1),
           "; selectable for the build's SASS architectures: CheckFlashAttnOwners' Gemma "

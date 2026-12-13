@@ -87,19 +87,25 @@ struct HistoryProof {
     const auto& n = graph.node(graph.producer(t));
     return n.key == ir::Primitive(op) && n.nout == 1 ? &n : nullptr;
   }
-  static bool Packed(const ir::Graph& graph, TensorId t) {
+  static bool ContiguousSource(const ir::Graph& graph, TensorId t) {
     const auto& d = graph.tensor(t);
     const auto bytes = ir::StorageBytes(d);
-    return d.format.layout == format::Layout::kDense && d.nb == ir::NaturalStrides(d.format) &&
+    return d.format.layout == format::Layout::kDense && ir::IsContiguous(d) &&
+           std::ranges::all_of(d.nb, [](std::uint64_t stride) { return stride <= INT64_MAX; }) &&
            bytes && *bytes > 0 && *bytes <= INT64_MAX;
+  }
+  static bool Packed(const ir::Graph& graph, TensorId t) {
+    return ContiguousSource(graph, t) &&
+           graph.tensor(t).nb == ir::NaturalStrides(graph.tensor(t).format);
   }
   static bool Sources(const ir::Graph& graph, TensorId t, std::vector<std::uint8_t>& allowed) {
     const auto first = t;
     for (std::size_t depth = 0; depth < graph.nodes().size() && t.valid(); ++depth) {
       const auto id = graph.producer(t);
       const auto& n = graph.node(id);
-      if (!Packed(graph, t)) return false;
+      if (!ContiguousSource(graph, t)) return false;
       if (n.key == ir::Primitive(Op::kInput) || n.key == ir::Primitive(Op::kState)) {
+        if (!Packed(graph, t)) return false;
         for (auto at = first;;) {
           const auto producer = graph.producer(at);
           allowed[producer.v] = 1;
@@ -118,7 +124,8 @@ struct HistoryProof {
     const auto& out = p.tensor(h.out[0]);
     const auto taps = h.Params<ir::GdnHistoryParams>().taps;
     const bool old = h.src[1].valid();
-    if ((x.format.encoding != Encoding::kF32 && x.format.encoding != Encoding::kBF16) ||
+    if ((x.format.encoding != Encoding::kF32 && x.format.encoding != Encoding::kBF16 &&
+         x.format.encoding != Encoding::kF16) ||
         x.ne(2) != 1 || x.ne(3) != 1 ||
         !GdnHistoryShapeFits(x.ne(0), x.ne(1), taps, x.format.encoding == Encoding::kF32 ? 4 : 2,
                              old) ||
@@ -195,25 +202,40 @@ struct HistoryProof {
     }
     return false;
   }
+  static bool WideNode(const ir::Graph& graph, const ir::Node& n) {
+    constexpr auto limit = static_cast<std::uint64_t>(INT32_MAX);
+    const auto wide = [&](TensorId t) {
+      if (!t.valid()) return false;
+      const auto& d = graph.tensor(t);
+      for (std::size_t i = 0; i < 4; ++i)
+        if (d.ne(i) > limit || d.nb[i] > limit) return true;
+      return false;
+    };
+    return std::ranges::any_of(n.outputs(), wide) || std::ranges::any_of(n.sources(), wide);
+  }
+  static bool NarrowTensor(const ir::Graph& graph, TensorId t) {
+    if (!t.valid()) return true;
+    constexpr auto limit = static_cast<std::uint64_t>(INT32_MAX);
+    const auto& d = graph.tensor(t);
+    for (std::size_t i = 0; i < d.shape().rank; ++i)
+      if (d.ne(i) > limit || d.nb[i] > limit) return false;
+    return true;
+  }
   static std::expected<void, KernelFailure> Check(const ir::Graph& graph,
                                                   const std::vector<std::uint8_t>& allowed) {
     constexpr auto limit = static_cast<std::uint64_t>(INT32_MAX);
-    const auto narrow = [&](TensorId t) {
-      const auto& d = graph.tensor(t);
-      for (std::size_t i = 0; i < d.shape().rank; ++i)
-        if (d.ne(i) > limit || d.nb[i] > limit) return false;
-      return true;
-    };
     for (std::size_t i = 0; i < graph.nodes().size(); ++i) {
       const auto& n = graph.nodes()[i];
       if (allowed[i]) continue;
       for (const auto out : n.outputs())
-        if (!narrow(out)) return detail::Rejected("non-history output exceeds int32 indexing");
+        if (!NarrowTensor(graph, out))
+          return detail::Rejected("non-history output exceeds int32 indexing");
       // A wide input must not escape into another materialized recipe, even if
       // that consumer's output is small. CacheStore retains this test too.
       for (const auto source : n.sources()) {
         if (!source.valid()) continue;
-        if (!narrow(source)) return detail::Rejected("non-history consumer exceeds int32 indexing");
+        if (!NarrowTensor(graph, source))
+          return detail::Rejected("non-history consumer exceeds int32 indexing");
         if (n.key == ir::Primitive(Op::kPermute) || n.key == ir::Primitive(Op::kAttention)) {
           const auto first = n.key.op == Op::kPermute ? 0U : 1U;
           const auto end = n.key.op == Op::kPermute ? 4U : 3U;
@@ -243,6 +265,7 @@ std::expected<void, KernelFailure> CheckSelectedIrIndexBounds(const LowerInput& 
   if (!ir::Verify(input.io.graph) || !ir::Verify(input.plan.graph))
     return detail::Rejected("wide history requires valid original and planned geometry/ownership");
   HistoryProof proof{input};
+  bool any_wide_authenticated = false;
   for (const auto& selected : input.plan.steps) {
     if (registry.at(selected.implementation).name != kGdnHistoryName) continue;
     const auto& implementation = registry.at(selected.implementation);
@@ -252,12 +275,19 @@ std::expected<void, KernelFailure> CheckSelectedIrIndexBounds(const LowerInput& 
       return detail::Rejected("wide history selection is not the exact history recipe");
     const auto id = selected.nodes[0];
     const auto& h = proof.p.node(id);
-    if (h.key != kHistory || !proof.Geometry(h) || (!proof.Direct(h) && !proof.Commit(h)) ||
-        !HistoryProof::Sources(proof.p, h.src[0], proof.materialized) ||
-        (h.src[1].valid() && !HistoryProof::Sources(proof.p, h.src[1], proof.materialized)))
+    const bool wide_node = h.key != kHistory || HistoryProof::WideNode(proof.p, h);
+    const bool authenticated =
+        h.key == kHistory && proof.Geometry(h) && (proof.Direct(h) || proof.Commit(h)) &&
+        HistoryProof::Sources(proof.p, h.src[0], proof.materialized) &&
+        (!h.src[1].valid() || HistoryProof::Sources(proof.p, h.src[1], proof.materialized));
+    if (authenticated) {
+      proof.materialized[id.v] = 1;
+      any_wide_authenticated = true;
+    } else if (wide_node) {
       return detail::Rejected("wide history lacks an authenticated original/materialized closure");
-    proof.materialized[id.v] = 1;
+    }
   }
+  if (!any_wide_authenticated) return failure;
   if (auto checked = HistoryProof::Check(proof.g, proof.original); !checked) return checked;
   return HistoryProof::Check(proof.p, proof.materialized);
 }

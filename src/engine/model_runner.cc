@@ -828,7 +828,9 @@ Status ModelRunner::Setup() {
   };
   if (slots_.slots() >= 4 && config_.max_verify_rows >= 3) {
     const std::uint64_t c4_verify_mixed_floor = config_.max_verify_rows > 8U ? 26U : 12U;
-    const std::uint64_t c4_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
+    const std::uint64_t ar_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
+    const std::uint64_t c4_draft_mixed_floor =
+        block_draft_plan_bytes != 0 ? 16U : ar_draft_mixed_floor;
     if (c4_verify_plan_bytes != 0) {
       working_set_plan_bytes_ =
           add_sat(working_set_plan_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_plan_bytes));
