@@ -4880,8 +4880,10 @@ TEST_F(SpeedPolicyProbeTest, ProbeWaitsForWavesWhoseRepliesCanFillAVerify) {
 // policy.readback is installed for tool-constrained requests on the same Llm).
 TEST_F(EngineLlmTest, ConditionalDecodePrelaunchFiresThroughLlmOnNormalGreedyServing) {
   native_outputs_ = true;
+  retained_rows_ = true;
   slot_count_ = 2;
   Start(/*drafters=*/false, /*speculate=*/false);
+  ASSERT_TRUE(llm_->runner().retains_head_rows());
   Open({&BranchAt(0), &BranchAt(1)});
   const std::vector<std::int32_t> prompt{1, 2, 3, 4};
 

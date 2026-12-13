@@ -223,10 +223,26 @@ class BasicPlanCache final : public PlanCacheBase {
         continue;  // the step under way holds it
       }
       const std::uint64_t graphs = Charged(*e);
+      std::uint64_t plan_bytes = e->host_bytes;
+      if constexpr (requires(const Planned& p) {
+                      p.shared_owner;
+                      p.shared_bytes;
+                      p.owns_shared_bytes;
+                    }) {
+        if (e->planned && e->planned->owns_shared_bytes && e->planned->shared_owner != nullptr) {
+          const bool has_sibling = std::ranges::any_of(entries_, [&](const auto& other) {
+            return other.get() != e.get() && other->planned &&
+                   other->planned->shared_owner == e->planned->shared_owner;
+          });
+          if (has_sibling) {
+            plan_bytes -= std::min(plan_bytes, e->planned->shared_bytes);
+          }
+        }
+      }
       out.push_back({.kind = memory::ReclaimKind::kPlan,
                      .owner = owner,
                      .id = e->serial,
-                     .bytes = e->host_bytes + graphs,
+                     .bytes = plan_bytes + graphs,
                      .last_use = e->used,
                      .restore_seconds = e->seconds + e->graph_seconds(),
                      .running = running});
@@ -263,6 +279,30 @@ class BasicPlanCache final : public PlanCacheBase {
       ++reclaimed_graphs_;
     } else if (kind == memory::ReclaimKind::kPlan) {
       bytes += e.host_bytes;
+      if constexpr (requires(Planned& p) {
+                      p.shared_owner;
+                      p.shared_bytes;
+                      p.owns_shared_bytes;
+                    }) {
+        if (e.planned && e.planned->owns_shared_bytes && e.planned->shared_owner != nullptr) {
+          for (const auto& candidate : entries_) {
+            if (candidate.get() != &e && candidate->planned &&
+                candidate->planned->shared_owner == e.planned->shared_owner) {
+              if constexpr (requires(Planned& p) { p.SetOwnsSharedBytes(true); }) {
+                candidate->planned->SetOwnsSharedBytes(true);
+                e.planned->SetOwnsSharedBytes(false);
+              } else {
+                candidate->planned->owns_shared_bytes = true;
+                e.planned->owns_shared_bytes = false;
+              }
+              candidate->host_bytes += e.planned->shared_bytes;
+              candidate->seconds = std::max(candidate->seconds, e.seconds);
+              bytes -= std::min(bytes, e.planned->shared_bytes);
+              break;
+            }
+          }
+        }
+      }
       Unindex(e);
       entries_.erase(at);
       ++reclaimed_plans_;

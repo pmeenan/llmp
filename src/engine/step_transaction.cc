@@ -766,10 +766,11 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   if (cur_shape.stage != 0 || cur_shape.phase != pl::Phase::kDecode) return false;
   if (runner.pipe_dev_ctrl_.base == 0 || runner.pipe_host_ctrl_ == nullptr) return false;
   if (!entry.runs[0].conditional || !entry.runs[0].graph) return false;
-  if (runner.slots_.stages() != 1 || !runner.row_tables_.empty()) return false;
+  if (runner.slots_.stages() != 1 || !runner.RowTablesSupportPipeline()) return false;
   if (cur_request.batch) return false;
   const std::size_t seg_count = cur_shape.segments.size();
   if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
+  if (!runner.row_tables_.empty() && seg_count != 1) return false;
   if (seg_count > 1 && runner.StageHasInPlaceState(cur_shape.stage)) return false;
   if (cur_request.pipeline.stop_tokens.size() > providers::ConditionalRelayParams::kMaxStopTokens) {
     return false;
@@ -865,10 +866,17 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   Copies next_inputs;
   next_inputs.reserve(program.inputs().size());
   std::uint64_t cursor = 0;
+  bool has_side_rows = false;
   for (const kn::InputSlot& in : program.inputs()) {
     switch (in.kind) {
-      case kn::InputKind::kFeatures:
       case kn::InputKind::kSideRows:
+        if (!runner.RowTablesSupportPipeline() || runner.row_tables_.empty() || seg_count != 1 ||
+            in.bytes != sizeof(std::int32_t)) {
+          return false;
+        }
+        has_side_rows = true;
+        break;
+      case kn::InputKind::kFeatures:
       case kn::InputKind::kEmbeds:
       case kn::InputKind::kEmbedRows:
       case kn::InputKind::kSpanEnds:
@@ -910,6 +918,11 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
                                              out, std::span(packed).first(seg_count));
         break;
       }
+      case kn::InputKind::kSideRows: {
+        const std::array<std::int32_t, 1> zero_slot{0};
+        filled = WriteRows(out, zero_slot);
+        break;
+      }
       case kn::InputKind::kSampleRows: {
         if (!joined) return false;
         components::InputValueSink values(out, sizeof(std::int32_t), true);
@@ -946,7 +959,9 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
     cursor += support::Round(in.bytes, 256);
   }
   for (std::size_t s = 0; s < seg_count; ++s) {
-    if (token_in_dev[s] == 0) return false;
+    if (token_in_dev[s] == 0 && (seg_count != 1 || !has_side_rows || runner.row_tables_.empty())) {
+      return false;
+    }
   }
 
   auto next_outputs = ModelRunner::OutputCopies(program, out_base, out_cap);
@@ -958,7 +973,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   params.segment_count = static_cast<std::uint32_t>(seg_count);
   params.stop_count = static_cast<std::uint32_t>(cur_request.pipeline.stop_tokens.size());
   params.vocab_size = cur_request.pipeline.vocab_size;
-  params.ran_flag_dev = runner.pipe_dev_ctrl_.base + 512;
+  params.ran_flag_dev = runner.pipe_dev_ctrl_.base + ModelRunner::kPipeRanFlagOffset;
   params.cancel_flag_host = runner.pipe_cancel_dev_addr_[next_slot];
   for (std::size_t s = 0; s < seg_count; ++s) {
     params.head_out_dev[s] = head_out_dev[s];
@@ -967,6 +982,20 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   }
   for (std::size_t k = 0; k < cur_request.pipeline.stop_tokens.size(); ++k) {
     params.stop_tokens[k] = cur_request.pipeline.stop_tokens[k];
+  }
+  if (!runner.row_tables_.empty()) {
+    params.row_table_count = static_cast<std::uint32_t>(runner.row_tables_.size());
+    for (std::size_t t = 0; t < runner.row_tables_.size(); ++t) {
+      const auto& rt = *runner.row_tables_[t];
+      params.row_tables[t] = {.slots_dev = rt.slots.base,
+                              .buffer_dev = rt.buffer_dev_addr,
+                              .block_slots_dev = rt.block_slots_dev_addr,
+                              .file_offset = rt.table.file_offset,
+                              .file_bytes = rt.table.file_bytes,
+                              .row_bytes = rt.table.row_bytes,
+                              .num_rows = static_cast<std::uint32_t>(rt.table.rows),
+                              .num_blocks = static_cast<std::uint32_t>(rt.block_slots_count)};
+    }
   }
   runner.pipe_host_ctrl_->ran_flag[next_slot] = 0;
   runner.pipe_host_ctrl_->cancel_flag[next_slot].store(0, std::memory_order_release);
@@ -977,7 +1006,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
         const providers::ScopedSubmitRegion submit_guard;
         const StepQueued q = runner.programs_.runs().QueueConditional(
             entry.runs[0], next_inputs, staging_base, &params, runner.pipe_dev_ctrl_.base,
-            *next_outputs, runner.pipe_dev_ctrl_.base + 512,
+            *next_outputs, runner.pipe_dev_ctrl_.base + ModelRunner::kPipeRanFlagOffset,
             &runner.pipe_host_ctrl_->ran_flag[next_slot], native);
         if (!q.result) {
           return q.result.error().error == kn::StepError::kUnknown ? sc::JobResult::kUnknown
@@ -1285,10 +1314,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
           Count(runner_.graph_stats_, RunPath::kReplayed);
           return report;
         }
-        // The guard skipped step t (e.g. cancel_flag was set): drain any t+1
-        // and fall through to execute step t normally.
+        // The guard skipped step t (e.g. cancel_flag or row-table cache miss):
+        // cancel/drain any pipelined t+1 and fall through to execute step t normally.
         ++runner_.pipelined_skips_;
-        (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+        runner_.CancelPipelined();
+        if (auto drained = runner_.DrainPipelined(/*discard_if_ran=*/true); !drained) {
+          return Refused(drained.error(), false);
+        }
       } else {
         if (auto drained = runner_.DrainPipelined(/*discard_if_ran=*/false); !drained) {
           return Refused(drained.error(), false);
@@ -2422,16 +2454,38 @@ void StepTransaction::Queue(Frame& frame) {
   using RowRead = Frame::RowRead;
   using Saving = Frame::Saving;
   transaction.Queued();
+  const bool has_pending_cache_insert = std::ranges::any_of(row_reads, [](const RowRead& r) {
+    return r.table->pending_cache_insert || r.table->pending_prefetch_warm;
+  });
+  const auto queue_gather_row_reads = [&](providers::NativeStream native) -> bool {
+    for (const RowRead& read : row_reads) {
+      const ModelRunner::RowTableState& table = *read.table;
+      if (!kernels::paging::GatherPleRows(
+              table.buffer_base, table.sources, table.count,
+              static_cast<std::uint32_t>(read.plan.slots.size()),
+              static_cast<std::uint32_t>(table.table.row_bytes),
+              static_cast<std::byte*>(support::Pointer(table.slots.base)), native.handle)) {
+        failure = "a row table's gather failed";
+        unknown = true;
+        return false;
+      }
+      saves_queued = true;
+    }
+    return true;
+  };
   // Cold-start pipelining bootstrap: when replaying a conditional decode graph
   // on a direct stream with pipeline.enabled, submit step t without waiting,
   // immediately pre-launch step t+1 behind it on the CPU while step t runs on
   // the GPU, and then await step t's fence!
+  const bool row_reads_pipelinable =
+      row_reads.empty() || (!has_pending_cache_insert && runner_.RowTablesSupportPipeline() &&
+                            shape.segments.size() == 1);
   const bool can_bootstrap_pipeline =
       !frame.batch && !program.routed() && frame.execution.graphs() && runs.conditional &&
       runs.graph && request.pipeline.enabled && request.readback == nullptr &&
-      runner_.pipe_dev_ctrl_.base != 0 && runner_.pipe_host_ctrl_ != nullptr && row_reads.empty() &&
-      saving.empty() && taps->empty() && features->empty() && carries->empty() &&
-      upcoming == nullptr &&
+      runner_.pipe_dev_ctrl_.base != 0 && runner_.pipe_host_ctrl_ != nullptr &&
+      row_reads_pipelinable && saving.empty() && taps->empty() && features->empty() &&
+      carries->empty() && upcoming == nullptr &&
       runner_.node_.CanSubmitDirect(runner_.stream_, runner_.slots_.execution());
   const auto queue_all_owed = [&](providers::NativeStream native) -> std::optional<sc::JobResult> {
     if (frame.batched_commit_count == 0) {
@@ -2504,16 +2558,18 @@ void StepTransaction::Queue(Frame& frame) {
     auto& params0 = runner_.pipe_host_ctrl_->params[0];
     params0 = providers::ConditionalRelayParams{};
     params0.mode = 0;  // always run
-    params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + 512;
+    params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + ModelRunner::kPipeRanFlagOffset;
     runner_.pipe_host_ctrl_->ran_flag[0] = 0;
     auto submitted = runner_.node_.SubmitDirectJob(
         runner_.slots_.execution(),
         [&](providers::NativeStream native) {
           const providers::ScopedSubmitRegion submit_guard;
           if (const auto failed = queue_all_owed(native)) return *failed;
+          if (!queue_gather_row_reads(native)) return sc::JobResult::kUnknown;
           const StepQueued q = frame.execution.QueueConditional(
               runs, frame.input_copies(), frame.execution.staging(), &params0,
-              runner_.pipe_dev_ctrl_.base, *outputs, runner_.pipe_dev_ctrl_.base + 512,
+              runner_.pipe_dev_ctrl_.base, *outputs,
+              runner_.pipe_dev_ctrl_.base + ModelRunner::kPipeRanFlagOffset,
               &runner_.pipe_host_ctrl_->ran_flag[0], native);
           copies_queued = copies_queued || (q.before && !frame.input_copies().empty());
           own_wrote = own_wrote || q.result.has_value() ||
@@ -2549,9 +2605,6 @@ void StepTransaction::Queue(Frame& frame) {
     frame.prefix_retirement = job_report.retirement;
     return;
   }
-  const bool has_pending_cache_insert = std::ranges::any_of(row_reads, [](const RowRead& r) {
-    return r.table->pending_cache_insert || r.table->pending_prefetch_warm;
-  });
   const auto drain_ple_cache_inserts = [&]() {
     for (RowRead& read : row_reads) {
       ModelRunner::RowTableState& table = *read.table;
@@ -2651,18 +2704,8 @@ void StepTransaction::Queue(Frame& frame) {
           }
           copies_queued = true;
         }
-        for (const RowRead& read : row_reads) {
-          const ModelRunner::RowTableState& table = *read.table;
-          if (!kernels::paging::GatherPleRows(
-                  table.buffer_base, table.sources, table.count,
-                  static_cast<std::uint32_t>(read.plan.slots.size()),
-                  static_cast<std::uint32_t>(table.table.row_bytes),
-                  static_cast<std::byte*>(support::Pointer(table.slots.base)), native.handle)) {
-            failure = "a row table's gather failed";
-            unknown = true;
-            return sc::JobResult::kUnknown;
-          }
-          saves_queued = true;
+        if (!queue_gather_row_reads(native)) {
+          return sc::JobResult::kUnknown;
         }
         const GraphStats graphs_before = runner_.graph_stats_;
         const providers::ConditionalRelayParams* cond_params_dev =
@@ -2679,7 +2722,7 @@ void StepTransaction::Queue(Frame& frame) {
             auto& params0 = runner_.pipe_host_ctrl_->params[0];
             params0 = providers::ConditionalRelayParams{};
             params0.mode = 0;  // always run
-            params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + 512;
+            params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + ModelRunner::kPipeRanFlagOffset;
             return frame.execution.QueueConditional(
                 runs, frame.input_copies(), frame.execution.staging(), &params0,
                 runner_.pipe_dev_ctrl_.base, *outputs, 0, nullptr, native);

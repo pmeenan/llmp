@@ -661,6 +661,7 @@ Status ModelRunner::Setup() {
   std::uint64_t c1_verify_plan_bytes = 0;
   std::uint64_t c4_verify_plan_bytes = 0;
   std::uint64_t c4_draft_plan_bytes = 0;
+  std::uint64_t block_draft_plan_bytes = 0;
   std::optional<pl::StepShape> lane_probe_base;
   std::uint32_t max_target_rows = 0;
   std::uint32_t measured_lane_rows_mask = 0;
@@ -771,9 +772,12 @@ Status ModelRunner::Setup() {
       if (shape.stage == 0 && shape.phase == pl::Phase::kVerify) {
         c4_verify_plan_bytes = std::max(c4_verify_plan_bytes, shape_plan_bytes);
       } else if (shape.stage > 0 && shape.phase == pl::Phase::kDraft &&
-                 shape.segments[0].rows > 1 && shape.segments[0].rows <= config_.max_verify_rows &&
-                 shape.segments[0].outputs <= 1) {
-        c4_draft_plan_bytes = std::max(c4_draft_plan_bytes, shape_plan_bytes);
+                 shape.segments[0].rows > 1 && shape.segments[0].rows <= config_.max_verify_rows) {
+        if (shape.segments[0].outputs <= 1) {
+          c4_draft_plan_bytes = std::max(c4_draft_plan_bytes, shape_plan_bytes);
+        } else {
+          block_draft_plan_bytes = std::max(block_draft_plan_bytes, shape_plan_bytes);
+        }
       }
     }
   }
@@ -823,11 +827,11 @@ Status ModelRunner::Setup() {
     return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<std::uint64_t>::max() : out;
   };
   if (slots_.slots() >= 4 && config_.max_verify_rows >= 3) {
-    constexpr std::uint64_t kC4VerifyMixedFloor = 10;
+    const std::uint64_t c4_verify_mixed_floor = config_.max_verify_rows > 8U ? 26U : 12U;
     const std::uint64_t c4_draft_mixed_floor = config_.max_verify_rows >= 4 ? 200U : 80U;
     if (c4_verify_plan_bytes != 0) {
       working_set_plan_bytes_ =
-          add_sat(working_set_plan_bytes_, mul_sat(kC4VerifyMixedFloor, c4_verify_plan_bytes));
+          add_sat(working_set_plan_bytes_, mul_sat(c4_verify_mixed_floor, c4_verify_plan_bytes));
     }
     if (c4_draft_plan_bytes != 0) {
       working_set_plan_bytes_ =
@@ -837,6 +841,11 @@ Status ModelRunner::Setup() {
     constexpr std::uint64_t kC1VerifyBucketFloor = 4;
     working_set_plan_bytes_ =
         add_sat(working_set_plan_bytes_, mul_sat(kC1VerifyBucketFloor, c1_verify_plan_bytes));
+  }
+  if (block_draft_plan_bytes != 0) {
+    constexpr std::uint64_t kBlockDraftFloor = 20U;
+    working_set_plan_bytes_ =
+        add_sat(working_set_plan_bytes_, mul_sat(kBlockDraftFloor, block_draft_plan_bytes));
   }
   plan_floor_bytes_ = working_set_plan_bytes_;
   if (auto routed = FinishRoutingSetup(); !routed) return routed;
@@ -926,9 +935,13 @@ Status ModelRunner::Setup() {
       }
     }
   }
-  // A quarter's margin over the widest measured, as every family's.
+  // Cap speculative activation padding at 128 MiB once Setup has already
+  // measured the widest prefill, verify, draft, and lane shapes; Install()
+  // grows activations_needed_ dynamically if an unprobed shape needs more.
+  const std::uint64_t activation_margin =
+      std::min<std::uint64_t>(activations / 4, std::uint64_t{128} << 20U);
   activations_needed_ =
-      Round(std::max<std::uint64_t>(activations + (activations / 4), 1), kPagedExtent);
+      Round(std::max<std::uint64_t>(activations + activation_margin, 1), kPagedExtent);
   // The launch's lanes, each sized from the widest lane scratch measured
   // with the same quarter's margin (D-102: the real need, not a constant).
   lane_scratch_ = 0;
@@ -967,7 +980,7 @@ Status ModelRunner::Setup() {
     auto pipe_out = memory_.Pinned(pipe_out_bytes);
     auto pipe_ctrl = memory_.Pinned(ctrl_bytes);
     if (pipe_in && pipe_out && pipe_ctrl) {
-      auto dev_mapped = memory_.Map(pipe_dev_ctrl_, "the model's pipeline guard", 1024,
+      auto dev_mapped = memory_.Map(pipe_dev_ctrl_, "the model's pipeline guard", kPipeControlBytes,
                                     catalog::MemoryClass::kRuntime);
       if (dev_mapped) {
         auto* ctrl = new (*pipe_ctrl) PipeHostControl{};
@@ -1623,6 +1636,33 @@ Status ModelRunner::SetupRowTables() {
     held.cache_offset = total_landings;
     if (cache_bytes > 0) {
       held.block_cache.Init(held.buffer_base + held.cache_offset, held.cache_offset, cache_bytes);
+      constexpr std::uint64_t kMaxPipelinedTableBlocks = std::uint64_t{4} << 20U;
+      const bool non_token_side_rows =
+          held.config.weight.stage < stage_facts_.size()
+              ? stage_facts_[held.config.weight.stage].uses_non_token_side_rows
+              : (source_ != nullptr &&
+                 source_->StageFacts(held.config.weight.stage).uses_non_token_side_rows);
+      const std::uint64_t row_blocks = PleRowBlocks(held.table.row_bytes);
+      const std::uint64_t num_file_blocks = (held.table.file_bytes + kPleBlock - 1U) / kPleBlock;
+      if (!non_token_side_rows && held.config.weight.stage == 0 &&
+          held.config.rows_per_token == 1U && row_blocks > 0 &&
+          row_blocks <= providers::ConditionalRelayParams::kMaxRowTableBlocks &&
+          num_file_blocks > 0 && num_file_blocks <= kMaxPipelinedTableBlocks && config_.graphs &&
+          providers::SupportsConditionalReplay()) {
+        if (auto idx_buf = memory_.Pinned(num_file_blocks * sizeof(std::uint32_t), nullptr,
+                                          /*host_domain=*/true)) {
+          auto buf_dev = providers::PinnedDeviceAddress(held.buffer_base + held.cache_offset);
+          auto slots_dev = providers::PinnedDeviceAddress(*idx_buf);
+          if (buf_dev && slots_dev) {
+            held.block_slots = static_cast<std::uint32_t*>(*idx_buf);
+            held.block_slots_count = num_file_blocks;
+            held.buffer_dev_addr = *buf_dev;
+            held.block_slots_dev_addr = *slots_dev;
+            held.block_cache.AttachBlockSlots(
+                std::span(held.block_slots, static_cast<std::size_t>(num_file_blocks)));
+          }
+        }
+      }
     }
     if (held.storage) {
       constexpr std::uint64_t kMaxRegSegment = std::uint64_t{1} << 30U;
@@ -1923,17 +1963,38 @@ bool ModelRunner::StageHasInPlaceState(std::size_t stage) const noexcept {
   return false;
 }
 
+bool ModelRunner::RowTablesSupportPipeline() const noexcept {
+  if (row_tables_.empty()) return true;
+  if (row_tables_.size() > providers::ConditionalRelayParams::kMaxRowTables) return false;
+  const bool non_token_side_rows =
+      !stage_facts_.empty()
+          ? stage_facts_[0].uses_non_token_side_rows
+          : (source_ != nullptr && source_->StageFacts(0).uses_non_token_side_rows);
+  if (non_token_side_rows) return false;
+  for (const auto& table : row_tables_) {
+    if (!table || table->config.weight.stage != 0 || table->config.rows_per_token != 1U ||
+        table->slots.base == 0 || table->buffer_dev_addr == 0 || table->block_slots_dev_addr == 0 ||
+        table->block_slots_count == 0 ||
+        PleRowBlocks(table->table.row_bytes) >
+            providers::ConditionalRelayParams::kMaxRowTableBlocks) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ModelRunner::CanPipelineConditional(const pl::StepShape& shape) const noexcept {
   if (shape.stage != 0 || shape.phase != pl::Phase::kDecode) return false;
   if (pipe_dev_ctrl_.base == 0 || pipe_host_ctrl_ == nullptr) return false;
   if (!providers::SupportsConditionalReplay()) return false;
-  const bool uses_side_rows = shape.stage < stage_facts_.size()
-                                  ? stage_facts_[shape.stage].uses_side_rows
-                                  : (source_ != nullptr &&
-                                     source_->StageFacts(shape.stage).uses_side_rows);
-  if (slots_.stages() != 1 || !row_tables_.empty() || uses_side_rows) return false;
+  const bool non_token_side_rows =
+      shape.stage < stage_facts_.size()
+          ? stage_facts_[shape.stage].uses_non_token_side_rows
+          : (source_ != nullptr && source_->StageFacts(shape.stage).uses_non_token_side_rows);
+  if (slots_.stages() != 1 || non_token_side_rows || !RowTablesSupportPipeline()) return false;
   const std::size_t seg_count = shape.segments.size();
   if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
+  if (!row_tables_.empty() && seg_count != 1) return false;
   if (seg_count > 1 && StageHasInPlaceState(shape.stage)) return false;
   for (const pl::Segment& seg : shape.segments) {
     if (seg.rows != 1 || seg.outputs != 1 || !seg.want_head || !seg.greedy || seg.hidden ||
@@ -2191,8 +2252,8 @@ std::vector<std::uint64_t> ModelRunner::Residues(const pl::StepShape& shape) con
   return out;
 }
 
-void ModelRunner::Keep(const pl::StepShape& shape, std::unique_ptr<kn::StepProgram>& program,
-                       double seconds) {
+void ModelRunner::Keep(const pl::StepShape& shape, StepPlanned& planned, double seconds) {
+  std::unique_ptr<kn::StepProgram>& program = planned.program;
   if (!share_plans_ || program == nullptr || !program->rebindable() || program->routed()) return;
   auto key = KeyOf(shape);
   if (!key) return;
@@ -2202,16 +2263,22 @@ void ModelRunner::Keep(const pl::StepShape& shape, std::unique_ptr<kn::StepProgr
   slots.reserve(shape.segments.size());
   for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
   auto shared = std::make_shared<SharedProgram>();
+  const std::uint64_t shared_bytes = program->host_bytes() + sizeof(SharedProgram);
   shared->program = std::move(program);
   shared->slots = slots;
   shared->residues = Residues(shape);
-  auto kept =
-      std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table), &share_stats_);
+  auto kept = std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table),
+                                            &share_stats_, /*owns_shared_bytes=*/true);
   if (!kept->TakeTensors()) {
     program = std::move(shared->program);
     return;
   }
+  SlotProgram* wrapper = kept.get();
   program = std::move(kept);
+  planned.shared_owner = shared.get();
+  planned.shared_wrapper = wrapper;
+  planned.shared_bytes = shared_bytes;
+  planned.owns_shared_bytes = true;
   ++share_stats_.lowered;
   share_stats_.lowered_seconds += seconds;
   // A program lowered while another of its key is kept (built ahead before
@@ -2243,12 +2310,17 @@ ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
   std::vector<std::uint8_t> slots;
   slots.reserve(shape.segments.size());
   for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
-  auto program =
-      std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table), &share_stats_);
+  auto program = std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table),
+                                               &share_stats_, /*owns_shared_bytes=*/false);
   // Bound for this assignment now (between jobs), for its own tensor uses.
   if (!program->Ensure(*launch) || !program->TakeTensors()) return refuse();
+  SlotProgram* wrapper = program.get();
   auto planned = std::make_unique<StepPlanned>();
   planned->program = std::move(program);
+  planned->shared_owner = shared.get();
+  planned->shared_wrapper = wrapper;
+  planned->shared_bytes = shared->program->host_bytes() + sizeof(SharedProgram);
+  planned->owns_shared_bytes = false;
   const double seconds = support::Seconds(std::chrono::steady_clock::now() - started);
   auto entry = Install(shape, std::move(planned), seconds, {}, false);
   if (!entry) return refuse();
@@ -2293,7 +2365,7 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Install(
     const pl::StepShape& shape, std::unique_ptr<StepPlanned> planned, double seconds,
     const std::function<void()>& transfer, bool keep) {
   if (planned == nullptr || planned->program == nullptr) return Error("no program to install");
-  if (keep) Keep(shape, planned->program, seconds);
+  if (keep) Keep(shape, *planned, seconds);
   kn::StepProgram& program = *planned->program;
   if (auto routed = CheckRouting(program); !routed) return Error(routed.error());
   auto checked = programs_.BindPrepared(
@@ -2414,28 +2486,35 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
   }
   const auto started = std::chrono::steady_clock::now();
   // Allow prewarm to spill beyond `plan_floor_bytes_` / `host_floor_` into
-  // genuinely free node budget (without triggering reclaims or starving KV
-  // cache on tight discrete GPUs). Scaling with free memory (leaving 75% and
-  // at least 512 MiB free) lets large-memory hosts (e.g. 128 GB GB10) prewarm
-  // all canonical hot speculative graphs for deep composed models without
-  // hitting a fixed byte ceiling.
+  // genuinely free node budget while preserving per-slot conversation-state
+  // room (and accounting for both host graph nodes and measured device graph
+  // allocations so large-M captures never starve state allocation).
   constexpr std::uint64_t kPrewarmBudgetReserve = std::uint64_t{512} << 20U;
+  constexpr std::uint64_t kSlotStateReserve = std::uint64_t{384} << 20U;
   std::uint64_t extra_budget = 0;
   if (const auto free = node_.FreeBytes(); free && *free > kPrewarmBudgetReserve) {
-    const std::uint64_t above_reserve = *free - kPrewarmBudgetReserve;
-    extra_budget = std::min(above_reserve, *free / 4U);
+    const std::uint64_t slot_reserve =
+        static_cast<std::uint64_t>(std::max<std::uint32_t>(slots_.slots(), 1U)) * kSlotStateReserve;
+    const std::uint64_t reserve =
+        std::max(kPrewarmBudgetReserve, std::min<std::uint64_t>(*free / 2U, slot_reserve));
+    extra_budget = *free > reserve ? (*free - reserve) : 0U;
   }
   const std::uint64_t host_floor = node_.host_floor();
   const std::uint64_t host_start = node_.host_counted();
   const std::uint64_t over_floor_start = host_start > host_floor ? host_start - host_floor : 0;
+  const std::uint64_t graph_measured_start = plans_.graph_measured_bytes();
   const auto headroom = [&]() -> std::uint64_t {
     const std::uint64_t used = plans_.host_bytes() + plans_.graph_bytes();
     const std::uint64_t own = plan_floor_bytes_ > used ? plan_floor_bytes_ - used : 0;
     const std::uint64_t floor_room = std::min(own, node_.host_floor_headroom());
     const std::uint64_t host_now = node_.host_counted();
     const std::uint64_t over_floor_now = host_now > host_floor ? host_now - host_floor : 0;
-    const std::uint64_t extra_spent =
+    const std::uint64_t host_extra_spent =
         over_floor_now > over_floor_start ? over_floor_now - over_floor_start : 0;
+    const std::uint64_t graph_measured_now = plans_.graph_measured_bytes();
+    const std::uint64_t device_extra_spent =
+        graph_measured_now > graph_measured_start ? graph_measured_now - graph_measured_start : 0;
+    const std::uint64_t extra_spent = std::max(host_extra_spent, device_extra_spent);
     const std::uint64_t extra_room = extra_budget > extra_spent ? extra_budget - extra_spent : 0;
     // ChargeHost rounds bytes past host_floor_ up to whole kPagedExtent extents.
     const std::uint64_t aligned_extra = extra_room > kPagedExtent ? extra_room - kPagedExtent : 0;
@@ -2826,7 +2905,8 @@ std::string ModelRunner::report_json() const {
   return std::format(
       R"({{"plans":{},"graphs":{},"plan_host_bytes":{},"graph_bytes":{},)"
       R"("reclaimed_plans":{},"reclaimed_graphs":{},)"
-      R"("runs":{{"eager":{},"captured":{},"replayed":{},"refused":{}}},)"
+      R"("runs":{{"eager":{},"captured":{},"replayed":{},"refused":{},)"
+      R"("pipelined_hits":{},"pipelined_skips":{}}},)"
       R"("coverage":{{"tensors":{},"violations":{}}},)"
       R"("lookahead":{{"attempted":{},"built":{},"cached":{},"refused":{},)"
       R"("captured_ahead":{},"captured_first":{},"dropped_ahead":{},"prepared":{}}},)"
@@ -2840,18 +2920,19 @@ std::string ModelRunner::report_json() const {
       R"("host_stalled_instantiate_seconds":{:.6f}}},"phases":{}}})",
       plans_.size(), plans_.graphs(), plans_.host_bytes(), plans_.graph_bytes(),
       plans_.reclaimed_plans(), plans_.reclaimed_graphs(), graph_stats_.eager,
-      graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, coverage_.tensors,
-      coverage_.violations, lookahead_.attempted, lookahead_.built, lookahead_.cached,
-      lookahead_.refused, lookahead_.captured_ahead, lookahead_.captured_first,
-      lookahead_.dropped_ahead, lookahead_.prepared, share_plans_ ? "true" : "false",
-      share_stats_.lowered, share_stats_.shared, share_stats_.refused, share_stats_.rebinds,
-      share_stats_.lowered_seconds, share_stats_.shared_seconds, share_stats_.rebind_seconds,
-      activations_needed_, pool_needed_, lane_scratch_, launch_pool_reserve_, host_input_bytes_,
-      plan_floor_bytes_, graph_stats_.capture_seconds, graph_stats_.instantiate_seconds,
-      graph_stats_.memory_bytes, graph_stats_.recordings, graph_stats_.dropped,
-      graph_stats_.refused, plans_.graph_measured_bytes(), graph_stats_.host_free_min,
-      graph_stats_.host_cached_at_min, graph_stats_.host_stalled,
-      graph_stats_.host_stalled_instantiate_seconds, phase_report_json());
+      graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, pipelined_hits_,
+      pipelined_skips_, coverage_.tensors, coverage_.violations, lookahead_.attempted,
+      lookahead_.built, lookahead_.cached, lookahead_.refused, lookahead_.captured_ahead,
+      lookahead_.captured_first, lookahead_.dropped_ahead, lookahead_.prepared,
+      share_plans_ ? "true" : "false", share_stats_.lowered, share_stats_.shared,
+      share_stats_.refused, share_stats_.rebinds, share_stats_.lowered_seconds,
+      share_stats_.shared_seconds, share_stats_.rebind_seconds, activations_needed_, pool_needed_,
+      lane_scratch_, launch_pool_reserve_, host_input_bytes_, plan_floor_bytes_,
+      graph_stats_.capture_seconds, graph_stats_.instantiate_seconds, graph_stats_.memory_bytes,
+      graph_stats_.recordings, graph_stats_.dropped, graph_stats_.refused,
+      plans_.graph_measured_bytes(), graph_stats_.host_free_min, graph_stats_.host_cached_at_min,
+      graph_stats_.host_stalled, graph_stats_.host_stalled_instantiate_seconds,
+      phase_report_json());
 }
 
 }  // namespace llmp::engine

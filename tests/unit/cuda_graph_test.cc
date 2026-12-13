@@ -1736,4 +1736,225 @@ TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) 
   (void)cudaStreamDestroy(stream);
 }
 
+TEST(CudaConditionalGraphTest, GuardAndRelayRowTableCopiesBlockStraddlingRowAndSkipsOnMiss) {
+  ASSERT_TRUE(llmp::providers::SupportsConditionalReplay());
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  const llmp::providers::NativeStream native{.handle = stream};
+
+  // Row table geometry: 8 rows x 8192 bytes at an unaligned file_offset = 128.
+  // Token 1 starts at 128 + 8192 = 8320 (4KiB blocks 2, 3, 4; ends at 16512),
+  // straddling multiple blocks and requiring > 128 parallel word copies.
+  constexpr std::uint64_t kBlockBytes = 4096;
+  constexpr std::uint64_t kFileOffset = 128;
+  constexpr std::uint64_t kRowBytes = 8192;
+  constexpr std::uint32_t kNumRows = 7;
+  constexpr std::uint32_t kNumBlocks = 16;
+  constexpr std::uint64_t kFileBytes = kNumBlocks * kBlockBytes;
+  constexpr std::uint32_t kCacheSlots = 4;
+  constexpr std::uint32_t kMissBlockSlot = std::numeric_limits<std::uint32_t>::max();
+  constexpr std::uint32_t kMutated = 0x12345678U;
+  constexpr std::uint8_t kSentinel = 0x5AU;
+
+  llmp::providers::ConditionalRelayParams* params_dev = nullptr;
+  std::uint32_t* ran_flag_dev = nullptr;
+  std::int32_t* head_out_dev = nullptr;
+  std::int32_t* token_in_dev = nullptr;
+  std::uint32_t* state_src_dev = nullptr;
+  std::uint32_t* state_dst_dev = nullptr;
+  void* slots_dev = nullptr;
+  ASSERT_EQ(cudaMalloc(&params_dev, sizeof(llmp::providers::ConditionalRelayParams)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&ran_flag_dev, sizeof(std::uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&head_out_dev, 2 * sizeof(std::int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&token_in_dev, sizeof(std::int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&state_src_dev, sizeof(std::uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&state_dst_dev, sizeof(std::uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&slots_dev, kRowBytes), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(state_src_dev, &kMutated, sizeof(kMutated), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  auto cancel_pinned = llmp::providers::AllocatePinned(sizeof(std::uint32_t));
+  ASSERT_TRUE(cancel_pinned.has_value());
+  auto* cancel_host = static_cast<std::uint32_t*>(*cancel_pinned);
+  *cancel_host = 0;
+  auto cancel_dev = llmp::providers::PinnedDeviceAddress(cancel_host);
+  ASSERT_TRUE(cancel_dev.has_value());
+
+  auto buffer_pinned = llmp::providers::AllocatePinned(kCacheSlots * kBlockBytes);
+  ASSERT_TRUE(buffer_pinned.has_value());
+  auto* buffer_host = static_cast<std::uint8_t*>(*buffer_pinned);
+  auto buffer_dev = llmp::providers::PinnedDeviceAddress(buffer_host);
+  ASSERT_TRUE(buffer_dev.has_value());
+
+  for (std::uint32_t slot = 0; slot < kCacheSlots; ++slot) {
+    auto* words = reinterpret_cast<std::uint32_t*>(buffer_host + (slot * kBlockBytes));
+    for (std::size_t w = 0; w < kBlockBytes / sizeof(std::uint32_t); ++w) {
+      words[w] = 0xA0000000U | (slot << 16U) | static_cast<std::uint32_t>(w);
+    }
+  }
+
+  auto block_slots_pinned = llmp::providers::AllocatePinned(kNumBlocks * sizeof(std::uint32_t));
+  ASSERT_TRUE(block_slots_pinned.has_value());
+  auto* block_slots_host = static_cast<std::uint32_t*>(*block_slots_pinned);
+  auto block_slots_dev = llmp::providers::PinnedDeviceAddress(block_slots_host);
+  ASSERT_TRUE(block_slots_dev.has_value());
+  std::fill_n(block_slots_host, kNumBlocks, kMissBlockSlot);
+
+  ASSERT_TRUE(llmp::providers::BeginRecording(native).ok());
+  ASSERT_EQ(cudaMemcpyAsync(state_dst_dev, state_src_dev, sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice, stream),
+            cudaSuccess);
+  auto recorded = llmp::providers::EndRecordingConditional(native, params_dev);
+  ASSERT_TRUE(recorded.has_value()) << recorded.error().text();
+
+  auto make_params = [&]() {
+    llmp::providers::ConditionalRelayParams p{};
+    p.mode = 1;
+    p.segment_count = 1;
+    p.stop_count = 0;
+    p.vocab_size = 1000;
+    p.ran_flag_dev = reinterpret_cast<std::uint64_t>(ran_flag_dev);
+    p.cancel_flag_host = *cancel_dev;
+    p.head_out_dev[0] = reinterpret_cast<std::uint64_t>(head_out_dev);
+    p.token_in_dev[0] = reinterpret_cast<std::uint64_t>(token_in_dev);
+    p.row_table_count = 1;
+    p.row_tables[0].slots_dev = reinterpret_cast<std::uint64_t>(slots_dev);
+    p.row_tables[0].buffer_dev = *buffer_dev;
+    p.row_tables[0].block_slots_dev = *block_slots_dev;
+    p.row_tables[0].file_offset = kFileOffset;
+    p.row_tables[0].file_bytes = kFileBytes;
+    p.row_tables[0].row_bytes = kRowBytes;
+    p.row_tables[0].num_rows = kNumRows;
+    p.row_tables[0].num_blocks = kNumBlocks;
+    return p;
+  };
+
+  std::array<std::uint8_t, kRowBytes> expected{};
+  const auto fill_expected = [&](std::uint32_t token) {
+    const std::uint64_t start = kFileOffset + (static_cast<std::uint64_t>(token) * kRowBytes);
+    for (std::uint64_t i = 0; i < kRowBytes; ++i) {
+      const std::uint64_t file_pos = start + i;
+      const std::uint32_t slot = block_slots_host[file_pos >> 12U];
+      const std::uint64_t off_in_blk = file_pos & (kBlockBytes - 1U);
+      expected[i] = buffer_host[(static_cast<std::uint64_t>(slot) << 12U) + off_in_blk];
+    }
+  };
+
+  const std::array<std::int32_t, 2> tok1{1, 0};
+  ASSERT_EQ(cudaMemcpy(head_out_dev, tok1.data(), sizeof(tok1), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  std::uint32_t ran = 0;
+  std::uint32_t state = 0;
+  std::int32_t relayed = 0;
+  std::array<std::uint8_t, kRowBytes> got{};
+
+  // 1. Cache hit on all 3 straddling blocks (2 -> slot 3, 3 -> slot 0, 4 -> slot 2).
+  block_slots_host[2] = 3;
+  block_slots_host[3] = 0;
+  block_slots_host[4] = 2;
+  fill_expected(1);
+  {
+    const auto p = make_params();
+    ASSERT_EQ(cudaMemsetAsync(slots_dev, 0, kRowBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(state_dst_dev, 0, sizeof(std::uint32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(token_in_dev, 0, sizeof(std::int32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &p, sizeof(p), cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&ran, ran_flag_dev, sizeof(ran), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(&state, state_dst_dev, sizeof(state), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(&relayed, token_in_dev, sizeof(relayed), cudaMemcpyDeviceToHost, stream),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(got.data(), slots_dev, kRowBytes, cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+    EXPECT_EQ(relayed, 1);
+    EXPECT_EQ(got, expected);
+  }
+
+  // 2. Cache miss on middle block 3 -> SKIPS body and leaves slots_dev sentinel intact.
+  block_slots_host[3] = kMissBlockSlot;
+  {
+    const auto p = make_params();
+    ASSERT_EQ(cudaMemsetAsync(slots_dev, kSentinel, kRowBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(state_dst_dev, 0, sizeof(std::uint32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(token_in_dev, 0, sizeof(std::int32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &p, sizeof(p), cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&ran, ran_flag_dev, sizeof(ran), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(&state, state_dst_dev, sizeof(state), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(got.data(), slots_dev, kRowBytes, cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+    EXPECT_TRUE(std::ranges::all_of(got, [](std::uint8_t b) { return b == kSentinel; }));
+  }
+
+  // 3. Cache re-populated on block 3 -> slot 1 -> hits again with new slot contents.
+  block_slots_host[3] = 1;
+  fill_expected(1);
+  {
+    const auto p = make_params();
+    ASSERT_EQ(cudaMemsetAsync(slots_dev, 0, kRowBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(state_dst_dev, 0, sizeof(std::uint32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &p, sizeof(p), cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&ran, ran_flag_dev, sizeof(ran), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(&state, state_dst_dev, sizeof(state), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(got.data(), slots_dev, kRowBytes, cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+    EXPECT_EQ(got, expected);
+  }
+
+  // 4. Paged-embedding mode (token_in_dev[0] == 0, row_tables only): copies row and runs body.
+  {
+    auto p = make_params();
+    p.token_in_dev[0] = 0;
+    ASSERT_EQ(cudaMemsetAsync(slots_dev, 0, kRowBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(state_dst_dev, 0, sizeof(std::uint32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &p, sizeof(p), cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&ran, ran_flag_dev, sizeof(ran), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(&state, state_dst_dev, sizeof(state), cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(got.data(), slots_dev, kRowBytes, cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+    EXPECT_EQ(got, expected);
+  }
+
+  recorded->Reset();
+  llmp::providers::FreePinned(cancel_host);
+  llmp::providers::FreePinned(buffer_host);
+  llmp::providers::FreePinned(block_slots_host);
+  (void)cudaFree(slots_dev);
+  (void)cudaFree(params_dev);
+  (void)cudaFree(ran_flag_dev);
+  (void)cudaFree(head_out_dev);
+  (void)cudaFree(token_in_dev);
+  (void)cudaFree(state_src_dev);
+  (void)cudaFree(state_dst_dev);
+  (void)cudaStreamDestroy(stream);
+}
+
 }  // namespace

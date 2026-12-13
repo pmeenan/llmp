@@ -162,7 +162,8 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
                         ? mode_.drafters[0].max_depth
                         : 1U,
                     mode_.drafters.size() == 1 &&
-                        mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive) {
+                        mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive,
+                    mode_.is_moe) {
   const std::uint32_t slots = runner.slots().slots();
   cursor_.assign(std::size_t{slots} * mode_.drafters.size(), 0);
   std::vector<double> costs;
@@ -683,8 +684,10 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
       const std::uint32_t cap = std::max<std::uint32_t>(drafter_verify, 4U);
       return std::min(mode_.verify_rows(), cap);
     }();
+    const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
     const std::uint32_t cap = multi_slot_setup_verify_rows > 1U
-                                  ? std::min<std::uint32_t>(4U, multi_slot_setup_verify_rows - 1U)
+                                  ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
+                                                            multi_slot_setup_verify_rows - 1U)
                                   : 4U;
     max_allowed = std::min(max_allowed, cap);
   }
@@ -906,9 +909,9 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
         pipeline_hint.stop_tokens = std::span(merged_stops).first(merged_stop_count);
       }
     }
-    WaveReport wave =
-        RunWave(*runner_, *composer_, pending, segments, true, {}, {}, {}, Readback(pending),
-                pipeline_hint.enabled ? &pipeline_hint : nullptr);
+    WaveReport wave = RunWave(*runner_, *composer_, pending, segments, true, {}, {}, {},
+                              pipeline_hint.enabled ? WaveReadback{} : Readback(pending),
+                              pipeline_hint.enabled ? &pipeline_hint : nullptr);
     report.steps = wave.steps;
     for (std::size_t j = 0; j < pending.size(); ++j) {
       DecodeOutcome& out = report.outcomes[of[j]];
@@ -1757,13 +1760,20 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (!verify_width_units.empty()) {
       if (mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
           mode_.drafters[0].max_depth > 4U && live_units >= 4U) {
-        // Cap multi-slot block-drafter verify width at C >= 4 to match
-        // multi_slot_setup_verify_rows so a 64-row (4x16) full-block probe
-        // never triggers a MoE GEMM cliff or poisons AdaptiveWaveMode.
-        const std::uint32_t cap =
-            multi_slot_setup_verify_rows > 1U
-                ? std::min<std::uint32_t>(4U, multi_slot_setup_verify_rows - 1U)
-                : 4U;
+        // Align multi-slot block-drafter verify width at C >= 4 with
+        // compact_wave_cap() / multi_slot_setup_verify_rows (and on MoE models,
+        // keep total verify rows <= mode_.verify_rows() so Prewarm and Decoding
+        // agree for both max_depth=7 and max_depth=15).
+        const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
+        std::uint32_t cap = multi_slot_setup_verify_rows > 1U
+                                ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
+                                                          multi_slot_setup_verify_rows - 1U)
+                                : 4U;
+        if (mode_.is_moe) {
+          const std::uint32_t per_slot =
+              mode_.verify_rows() / static_cast<std::uint32_t>(live_units);
+          cap = std::min<std::uint32_t>(cap, per_slot > 1U ? per_slot - 1U : 1U);
+        }
         max_allowed = std::min(max_allowed, cap);
       }
       verify_width_sel =
@@ -1777,9 +1787,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
         }
-      } else if (mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive) {
-        // Autoregressive drafters (e.g. MTP) pay per draft step, so trim
-        // depth pre-draft rather than running max_depth steps and discarding.
+      } else {
+        // Trim pre-draft depth for both autoregressive and block drafters so
+        // kDraft never proposes/computes more rows per slot than Verify needs
+        // (`1 + chosen_verify_width` for anchored block drafters).
         for (const std::size_t i : verify_width_units) {
           if (verify_width_sel->width < units[i].depth[0]) {
             units[i].depth[0] = verify_width_sel->width;

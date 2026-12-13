@@ -831,4 +831,56 @@ TEST(ReadCellsForTest, CountsTheClassesOfALongContext) {
   EXPECT_EQ(classes(2048, 4, 262144), 24U);
 }
 
+TEST(PlanCacheTest, SharedPlanOwnerTransfersChargeOnceOnPrimaryReclaim) {
+  struct SharedStub {
+    const void* shared_owner = nullptr;
+    std::uint64_t shared_bytes = 0;
+    bool owns_shared_bytes = false;
+  };
+  int shared_token = 0;
+  Ledger ledger;
+  en::BasicPlanCache<int, SharedStub, 1, TestRuns> cache(&ledger.account);
+  auto& primary = cache.Add(
+      0,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = true}),
+      1024, 0, 10.0);
+  auto& alias = cache.Add(
+      1,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = false}),
+      24, 0, 0.001);
+  EXPECT_EQ(cache.host_bytes(), 1048U);
+  EXPECT_EQ(ledger.account.bytes(), 1048U);
+
+  std::vector<llmp::memory::ReclaimCandidate> cands;
+  cache.Collect(0, false, cands);
+  ASSERT_EQ(cands.size(), 2U);
+  // While sibling `alias` keeps `shared_owner` alive, reclaiming `primary`
+  // frees only its 24-byte wrapper; `alias` likewise frees 24 bytes.
+  EXPECT_EQ(cands[0].bytes, 24U);
+  EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
+  EXPECT_EQ(cands[1].bytes, 24U);
+  EXPECT_DOUBLE_EQ(cands[1].restore_seconds, 0.001);
+
+  // Reclaim primary: ownership of the 1000 shared bytes AND primary lowering
+  // cost (10.0s) transfer to `alias`.
+  EXPECT_EQ(cache.Reclaim(ReclaimKind::kPlan, primary.serial), 24U);
+  EXPECT_EQ(cache.size(), 1U);
+  EXPECT_TRUE(alias.planned->owns_shared_bytes);
+  EXPECT_EQ(alias.host_bytes, 1024U);
+  EXPECT_DOUBLE_EQ(alias.seconds, 10.0);
+  EXPECT_EQ(cache.host_bytes(), 1024U);
+  EXPECT_EQ(ledger.account.bytes(), 1024U);
+
+  cands.clear();
+  cache.Collect(0, false, cands);
+  ASSERT_EQ(cands.size(), 1U);
+  EXPECT_EQ(cands[0].bytes, 1024U);
+  EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
+
+  cache.Clear();
+  EXPECT_EQ(ledger.account.bytes(), 0U);
+}
+
 }  // namespace

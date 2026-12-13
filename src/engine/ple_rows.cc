@@ -298,7 +298,18 @@ void PleBlockCache::Init(std::byte* data, std::uint64_t base_offset, std::uint64
   step_start_clock_ = 0;
 }
 
+void PleBlockCache::AttachBlockSlots(std::span<std::uint32_t> block_slots) {
+  block_slots_ = block_slots;
+  if (!block_slots_.empty()) {
+    std::ranges::fill(block_slots_, kMissBlockSlot);
+  }
+}
+
 void PleBlockCache::Reset() {
+  if (!block_slots_.empty()) {
+    std::ranges::fill(block_slots_, kMissBlockSlot);
+  }
+  block_slots_ = {};
   data_ = nullptr;
   base_offset_ = 0;
   num_sets_ = 0;
@@ -311,6 +322,9 @@ void PleBlockCache::Reset() {
 
 void PleBlockCache::Clear() {
   std::ranges::fill(entries_, Entry{});
+  if (!block_slots_.empty()) {
+    std::ranges::fill(block_slots_, kMissBlockSlot);
+  }
   clock_ = 0;
   step_start_clock_ = 0;
 }
@@ -608,11 +622,19 @@ void PleBlockCache::InsertReads(std::span<const PleRead> reads, const std::byte*
         continue;
       }
       if (entries_[*victim].tag != Entry::kInvalid) {
+        const std::uint64_t old_blk = entries_[*victim].tag / kPleBlock;
+        if (old_blk < block_slots_.size()) {
+          block_slots_[old_blk] = kMissBlockSlot;
+        }
         ++total_evictions_;
       }
       std::memcpy(data_ + (*victim * kPleBlock), landing + read.landing + off, kPleBlock);
       entries_[*victim].tag = blk;
       entries_[*victim].last_used = ++clock_;
+      const std::uint64_t new_blk = blk / kPleBlock;
+      if (new_blk < block_slots_.size()) {
+        block_slots_[new_blk] = static_cast<std::uint32_t>(*victim);
+      }
       ++total_insertions_;
     }
   }

@@ -378,7 +378,7 @@ Status Llm::PromptSession::Fail(std::string error) {
 }
 
 bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
-  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.drafted_ ||
+  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ ||
       hidden_ != peer.hidden_ || hidden_logits_ != peer.hidden_logits_)
     return false;
   const auto a = NextUnit();
@@ -395,7 +395,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
     return std::nullopt;
   const auto& anchor = *sessions[*chosen];
   const auto unit = anchor.NextUnit();
-  if (!unit || unit->phase != Phase::kChunk || anchor.scoring_ || anchor.model_.drafted_ ||
+  if (!unit || unit->phase != Phase::kChunk || anchor.scoring_ ||
       anchor.model_.prefill_wave_capacity() <= 1)
     return chosen;
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -569,7 +569,7 @@ Status Llm::RunPromptWave(std::span<PromptSession* const> sessions,
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     const auto* session = sessions[i];
     if (!session || &session->model_ != this || session->done() || session->advancing_ ||
-        session->scoring_ || drafted_)
+        session->scoring_)
       return Error("a prompt cohort contains an inactive, scoring or foreign session");
     const auto next = session->NextUnit();
     if (!next || next->phase != PromptSession::Phase::kChunk ||
@@ -728,9 +728,11 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       return {};
     }
     prefix_checkpoint_pending_ =
-        !scoring_ && prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
+        !scoring_ && model_.turn_checkpoints_ && model_.prefix_checkpoints_ &&
+        prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
         !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_));
-    checkpoint_pending_ = stable_boundary_ != 0 && stable_boundary_ >= branch_.history_.size();
+    checkpoint_pending_ = model_.turn_checkpoint_capture_ && stable_boundary_ != 0 &&
+                          stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
     if (prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
       auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, go_on, run_.stopped, this);

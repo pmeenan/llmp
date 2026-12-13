@@ -2707,10 +2707,25 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
           continue;
         if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
         const bool streams = tap.point != spec::TapPoint::kLayerOut;
-        if (streams && !flow.residual.valid()) {
-          return Refused("a streams tap of a stage of one stream");
+        ir::TensorId value = flow.stream;
+        if (streams) {
+          if (!flow.residual.valid()) {
+            return Refused("a streams tap of a stage of one stream");
+          }
+          // Reduce multi-stream residuals (e.g. TapPoint::kStreamMean) at
+          // capture time so only the tapped single-stream rows stay live
+          // across later layers rather than retaining every 4-stream state.
+          if (tap.point == spec::TapPoint::kStreamMean) {
+            ir::Builder& b = sb.b();
+            const ir::Builder::Context caller = b.context();
+            b.SetComponent(kFrameworkComponent);
+            value = TapOfStreams(b, flow.residual, tap.point);
+            b.SetContext(caller);
+          } else {
+            value = flow.residual;
+          }
         }
-        captured.emplace(tap.name, streams ? flow.residual : flow.stream);
+        captured.emplace(tap.name, value);
       }
     }
   }
@@ -2861,12 +2876,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       ir::Builder& b = sb.b();
       const ir::Builder::Context caller = b.context();
       b.SetComponent(kFrameworkComponent);
-      const ir::TensorId value =
-          tap->point == spec::TapPoint::kLayerOut ||
-                  tap->point == spec::TapPoint::kPostFinalNorm ||
-                  tap->point == spec::TapPoint::kLayerMixed
-              ? kept->second
-              : TapOfStreams(b, kept->second, tap->point);
+      const ir::TensorId value = tap->point == spec::TapPoint::kStreams
+                                     ? TapOfStreams(b, kept->second, tap->point)
+                                     : kept->second;
       b.SetContext(caller);
       values.emplace(std::string(name), value);
       return value;

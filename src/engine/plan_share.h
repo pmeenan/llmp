@@ -53,7 +53,8 @@ class SlotProgram final : public kernels::StepProgram {
  public:
   // `table`: `shared`'s RebindTable for `slots`. `stats` outlives it.
   SlotProgram(std::shared_ptr<SharedProgram> shared, std::vector<std::uint8_t> slots,
-              std::vector<std::uint64_t> table, PlanShareStats* stats);
+              std::vector<std::uint64_t> table, PlanShareStats* stats,
+              bool owns_shared_bytes = true);
 
   // The shared program bound for this assignment on `launch`: rebound (if
   // another assignment holds it) and bound. Host work, between the queueing
@@ -70,10 +71,12 @@ class SlotProgram final : public kernels::StepProgram {
   std::uint64_t pool_bytes() const override { return program().pool_bytes(); }
   std::uint64_t private_pool_bytes() const override { return program().private_pool_bytes(); }
   std::uint64_t lane_scratch_bytes() const override { return program().lane_scratch_bytes(); }
-  // The shared program's whole bytes, as if its own: what a plan of each
-  // assignment held before sharing, and never less than what is held while
-  // any of them lives.
+  // Host bytes owned by this assignment wrapper: program bytes when primary,
+  // rebind/wrapper tables only on shared aliases.
   std::uint64_t host_bytes() const override;
+  bool owns_shared_bytes() const { return owns_shared_bytes_; }
+  void set_owns_shared_bytes(bool owns) { owns_shared_bytes_ = owns; }
+  std::uint64_t wrapper_host_bytes() const;
   std::uint64_t launches() const override { return program().launches(); }
   void ReportPlan(const kernels::PlanReportSink& sink) const override {
     program().ReportPlan(sink);
@@ -111,6 +114,7 @@ class SlotProgram final : public kernels::StepProgram {
   std::vector<kernels::TensorUse> tensors_;
   kernels::StepLaunch* launch_ = nullptr;  // Bind's: Position's binding
   PlanShareStats* stats_;
+  bool owns_shared_bytes_ = true;
 };
 
 }  // namespace llmp::engine

@@ -383,11 +383,13 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     // (serving.h Llm::Prefill).
     if (max_tokens == 0 || generation.stopped) return {};
     std::vector<float> last;
+    const std::uint32_t prefix_boundary =
+        service_detail::ServingPrefixBoundary(rendered.prefix_boundary);
     if (auto r = media.empty()
                      ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on,
-                                       &prefill, false, resume != nullptr, rendered.prefix_boundary)
+                                       &prefill, false, resume != nullptr, prefix_boundary)
                      : l.PrepareMediaPrompt(tokens, media, rendered.stable_boundary, last, reused,
-                                            go_on, &prefill, rendered.prefix_boundary);
+                                            go_on, &prefill, prefix_boundary);
         !r) {
       return capacity(r, "the prompt could not be processed: ");
     }

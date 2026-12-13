@@ -151,10 +151,13 @@ std::uint32_t DerivePrefillChunkFromGeometry(const ArtifactFacts::PrefillGeometr
   if (g.experts > 1U && l2_cache_bytes > 0U && g.hidden > 0U) {
     // Keep the MoE hot [chunk, hidden] BF16 atomic combine buffer within
     // <= 2 * l2_cache_bytes (<= 2 L2 passes in LaunchAffineGroupedCombine),
-    // clamped to a compute-saturation floor of 1024 rows. Dense models
+    // expanding to 3 * l2_cache_bytes when extreme MoE sparsity (chunk_sat >=
+    // 8192) needs 8192 rows to saturate routed experts (avoiding a 2x prefill
+    // weight-read penalty), floored at 1024 compute rows. Dense models
     // (experts <= 1) have no MoE atomic combine buffer and keep chunk_sat.
     constexpr std::uint32_t kMinL2ComputeRows = 1024U;
-    const std::uint64_t l2_budget = MulSat(l2_cache_bytes, 2U);
+    const std::uint64_t l2_passes = chunk_sat >= 8192U ? 3U : 2U;
+    const std::uint64_t l2_budget = MulSat(l2_cache_bytes, l2_passes);
     const std::uint64_t row_bytes = MulSat(g.hidden, 2U);
     const std::uint64_t fit_rows = row_bytes > 0U ? (l2_budget / row_bytes) : chunk_sat;
     const std::uint32_t clamped_fit =

@@ -9,6 +9,7 @@
 
 #include "base/work_pulse.h"
 #include "engine/plan_cache.h"
+#include "engine/plan_share.h"
 #include "engine/support.h"
 #include "platform/memory_pressure.h"
 #include "providers/device_runtime.h"
@@ -45,6 +46,13 @@ void Count(GraphStats& stats, RunPath path) {
 std::uint64_t PlannedHostBytes(const StepPlanned& planned) {
   if (planned.program == nullptr) return 0;
   return planned.program->host_bytes();
+}
+
+void StepPlanned::SetOwnsSharedBytes(bool owns) {
+  owns_shared_bytes = owns;
+  if (shared_wrapper != nullptr) {
+    shared_wrapper->set_owns_shared_bytes(owns);
+  }
 }
 
 std::expected<Copies, std::string> StepRuns::Layout(std::span<const kn::InputSlot> inputs,

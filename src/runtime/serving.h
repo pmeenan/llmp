@@ -1006,6 +1006,16 @@ class Llm : public Served {
   // failed (docs/experiments/m36-baselines), so a speed gate compares equal
   // work. Nothing else of a turn changes.
   void set_turn_checkpoints(bool save) { turn_checkpoints_ = save; }
+  // Whether shared-prefix checkpoints may spill to disk (`Server` disables
+  // when `[memory] spill_budget_gib == 0`, avoiding synchronous drains and
+  // micro-prefix chunk splits whose optional cache cannot be admitted).
+  void set_prefix_checkpoints(bool save) { prefix_checkpoints_ = save; }
+  bool prefix_checkpoints() const { return prefix_checkpoints_; }
+  // Whether turn-boundary checkpoint splits and synchronous GPU drains run at
+  // `stable_boundary` (`Server` disables when `spill_budget_gib == 0`, where
+  // no turn checkpoint can ever be admitted to disk).
+  void set_turn_checkpoint_capture(bool capture) { turn_checkpoint_capture_ = capture; }
+  bool turn_checkpoint_capture() const { return turn_checkpoint_capture_; }
   // The driver's admission of a new checkpoint's complete padded file,
   // before any disk write. False skips the optional cache, preserving the
   // conversation. Standalone harnesses without a Server may leave it unset.
@@ -2222,7 +2232,9 @@ class Llm : public Served {
   std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;
-  bool turn_checkpoints_ = true;  // set_turn_checkpoints
+  bool turn_checkpoints_ = true;         // set_turn_checkpoints
+  bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
+  bool prefix_checkpoints_ = true;       // set_prefix_checkpoints
   std::function<bool(std::uint64_t)> checkpoint_admission_;
   std::list<SharedPrefixCheckpoint> shared_prefix_checkpoints_;
   std::uint64_t next_shared_prefix_handle_ = 1;

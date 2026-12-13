@@ -218,18 +218,17 @@ std::uint32_t RepaymentInterval(const VerifyWidthSelector::LinearCost& cost, std
 
 }  // namespace
 
-VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive)
-    : max_depth_(std::clamp(max_depth, 1U, kMaxDepth)), autoregressive_(autoregressive) {
-  if (max_depth_ > static_cast<std::uint32_t>(AcceptanceProfile::kMaxDepth)) {
-    buckets_ = {0U, 1U, 2U, 3U, 7U, max_depth_};
-  } else {
-    static constexpr std::array<std::uint32_t, 6> kCanonicalBuckets{0U, 1U, 2U, 3U, 5U, 7U};
-    buckets_.reserve(kCanonicalBuckets.size());
-    for (const std::uint32_t b : kCanonicalBuckets) {
-      if (b <= max_depth_) buckets_.push_back(b);
-    }
-    if (buckets_.empty() || buckets_.back() != max_depth_) buckets_.push_back(max_depth_);
+VerifyWidthSelector::VerifyWidthSelector(std::uint32_t max_depth, bool autoregressive, bool is_moe)
+    : max_depth_(std::clamp(max_depth, 1U, kMaxDepth)),
+      autoregressive_(autoregressive),
+      is_moe_(is_moe) {
+  static constexpr std::array<std::uint32_t, 9> kCanonicalBuckets{0U, 1U, 2U,  3U, 4U,
+                                                                  5U, 7U, 11U, 15U};
+  buckets_.reserve(kCanonicalBuckets.size() + 1U);
+  for (const std::uint32_t b : kCanonicalBuckets) {
+    if (b <= max_depth_) buckets_.push_back(b);
   }
+  if (buckets_.empty() || buckets_.back() != max_depth_) buckets_.push_back(max_depth_);
 }
 
 std::size_t VerifyWidthSelector::ContextBand(std::uint32_t past_positions) noexcept {
@@ -499,20 +498,35 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
         }
       }
     }
-    const std::uint32_t cap =
-        full_cold_start ? (!autoregressive_ && wave_width >= 2U
-                               ? std::min({max_depth_, max_allowed_width, compact_wave_cap()})
-                               : std::min(max_depth_, max_allowed_width))
-                        : std::min({max_depth_, max_allowed_width, 3U});
+    std::uint32_t cap = std::min({max_depth_, max_allowed_width, 3U});
+    if (full_cold_start) {
+      cap = (!autoregressive_ && wave_width >= 2U)
+                ? std::min({max_depth_, max_allowed_width, compact_wave_cap()})
+                : std::min(max_depth_, max_allowed_width);
+    }
+    if (is_moe_ && !autoregressive_) {
+      // MoE verify scales steeply per verify row; cap cold-start by active wave
+      // width (`w=4` at B=1, `w=3` at B=2, `w=2` at B>=3 clamped within the
+      // 1-slot verify budget `1 + max_depth_`, e.g. `w=1` at B=4 when max_depth=7)
+      // so Expand steps up only once empirical acceptance proves headroom.
+      std::uint32_t moe_cold_cap = 4U;
+      if (wave_width == 2U) {
+        moe_cold_cap = 3U;
+      } else if (wave_width >= 3U) {
+        const std::uint32_t per_slot = (1U + max_depth_) / wave_width;
+        moe_cold_cap = std::min<std::uint32_t>(2U, per_slot > 1U ? per_slot - 1U : 1U);
+      }
+      cap = std::min(cap, moe_cold_cap);
+    }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
-    // 4 slot-steps (min_profile_steps * wave_width >= 4: 2 steps at C=2/3,
-    // 1 step at C>=4) have observed acceptance across all slots, exit
-    // cold-start early only when plain (w == 0) beats every positive bucket
-    // under both the shrunk posterior and unshrunk empirical acceptance (so
-    // the weight-1 0.5 prior never prematurely kills an 80-85% code drafter).
+    // 2 verify steps (`min_profile_steps >= 2U` and `>= 4` slot-steps) have
+    // observed acceptance across all slots, exit cold-start early only when
+    // plain (w == 0) beats every positive bucket under both the shrunk
+    // posterior and unshrunk empirical acceptance (so a single noisy wave or
+    // the weight-1 0.5 prior never prematurely kills an active drafter).
     bool early_plain_exit = false;
-    if (allow_plain && wave_width >= 2U && (min_profile_steps * wave_width) >= 4U &&
-        has_direct_plain &&
+    if (allow_plain && wave_width >= 2U && min_profile_steps >= 2U &&
+        (min_profile_steps * wave_width) >= 4U && has_direct_plain &&
         BestBucket(profiles, wave_width, band, cap, /*allow_plain=*/true) == 0U) {
       const LinearCost cost = CostModel(wave_width, band);
       const double plain_rate = cost.plain_ms > 0.0 ? (1.0 / cost.plain_ms) : 0.0;

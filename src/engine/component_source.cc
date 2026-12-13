@@ -450,6 +450,7 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
     }
   }
   return {.uses_side_rows = UsesSideRows(stage),
+          .uses_non_token_side_rows = UsesNonTokenSideRows(stage),
           .runtime_keep_commit = runtime_keep_commit,
           .commit_buffers = [this, stage](std::uint32_t max_rows) {
             return CommitBuffers(stage, max_rows);
@@ -596,6 +597,14 @@ planner::StateSpans ComponentStepSource::StateSpans(const planner::StepShape& sh
 
 bool ComponentStepSource::UsesSideRows(std::uint16_t stage) const {
   return stage == o_.stage && !side_.empty();
+}
+
+bool ComponentStepSource::UsesNonTokenSideRows(std::uint16_t stage) const {
+  if (stage != o_.stage) return false;
+  return std::ranges::any_of(side_, [](const components::Instance& s) {
+    return s.site != components::Site::kEmbedding || s.def->side_caller ||
+           (s.def->side_count != nullptr && s.def->side_count(s) != 1);
+  });
 }
 
 Status ComponentStepSource::SideRows(std::uint16_t stage, std::uint16_t component,
@@ -992,6 +1001,10 @@ bool StagedStepSource::SideRowsTakeMedia(std::uint16_t stage) const {
 
 bool StagedStepSource::UsesSideRows(std::uint16_t stage) const {
   return stage < stages_.size() && stages_[stage]->UsesSideRows(stage);
+}
+
+bool StagedStepSource::UsesNonTokenSideRows(std::uint16_t stage) const {
+  return stage < stages_.size() && stages_[stage]->UsesNonTokenSideRows(stage);
 }
 
 Status StagedStepSource::SideRows(std::uint16_t stage, std::uint16_t component,

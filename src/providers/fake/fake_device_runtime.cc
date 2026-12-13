@@ -325,11 +325,14 @@ std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
   auto shared_inner = std::shared_ptr<FakeDeviceExecution::Recording>(std::move(*inner));
   auto wrapper = std::make_unique<FakeDeviceExecution::Recording>();
   wrapper->push_back([params_dev, shared_inner = std::move(shared_inner)]() {
+    const auto addr_ptr = []<typename T>(std::uint64_t addr) {
+      return reinterpret_cast<T*>(addr);  // NOLINT(performance-no-int-to-ptr)
+    };
     std::uint32_t should_run = 1;
     if (params_dev->mode != 0) {
       if (params_dev->cancel_flag_host != 0) {
-        const auto* cancel =
-            reinterpret_cast<const std::atomic<std::uint32_t>*>(params_dev->cancel_flag_host);
+        const auto* cancel = addr_ptr.template operator()<const std::atomic<std::uint32_t>>(
+            params_dev->cancel_flag_host);
         if (cancel->load(std::memory_order_acquire) != 0) {
           should_run = 0;
         }
@@ -342,17 +345,20 @@ std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
         const std::uint32_t vocab = params_dev->vocab_size;
         std::array<std::int32_t, ConditionalRelayParams::kMaxSegments> relayed{};
         for (std::uint32_t s = 0; s < segs; ++s) {
-          if (params_dev->head_out_dev[s] == 0 || params_dev->token_in_dev[s] == 0) {
+          if (params_dev->head_out_dev[s] == 0 ||
+              (params_dev->token_in_dev[s] == 0 &&
+               (segs != 1 || params_dev->row_table_count == 0))) {
             should_run = 0;
             break;
           }
-          const auto* head = reinterpret_cast<const std::int32_t*>(params_dev->head_out_dev[s]);
+          const auto* head =
+              addr_ptr.template operator()<const std::int32_t>(params_dev->head_out_dev[s]);
           const std::int32_t token = head[0];
           if (params_dev->sampled[s] != 0 && head[1] != 0) {
             should_run = 0;
             break;
           }
-          if (token < 0 || (vocab != 0 && static_cast<std::uint32_t>(token) >= vocab)) {
+          if (token < 0 || (vocab != 0 && std::cmp_greater_equal(token, vocab))) {
             should_run = 0;
             break;
           }
@@ -365,16 +371,79 @@ std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
           if (should_run == 0) break;
           relayed[s] = token;
         }
+        if (should_run != 0 && params_dev->row_table_count != 0) {
+          const std::uint32_t tables = params_dev->row_table_count;
+          if (segs != 1 || tables > ConditionalRelayParams::kMaxRowTables) {
+            should_run = 0;
+          } else {
+            const std::int32_t token = relayed[0];
+            for (std::uint32_t t = 0; t < tables; ++t) {
+              const RowTableRelay& rt = params_dev->row_tables[t];
+              if (rt.slots_dev == 0 || rt.buffer_dev == 0 || rt.block_slots_dev == 0 ||
+                  rt.row_bytes == 0 || token < 0 || std::cmp_greater_equal(token, rt.num_rows)) {
+                should_run = 0;
+                break;
+              }
+              const std::uint64_t start =
+                  rt.file_offset + (static_cast<std::uint64_t>(token) * rt.row_bytes);
+              const std::uint64_t a = start >> 12U;
+              const std::uint64_t b = (start + rt.row_bytes + 4095ULL) >> 12U;
+              const std::uint64_t nblk = b - a;
+              if (nblk == 0 || nblk > ConditionalRelayParams::kMaxRowTableBlocks ||
+                  b > rt.num_blocks || (b << 12U) > rt.file_bytes) {
+                should_run = 0;
+                break;
+              }
+              const auto* block_slots =
+                  addr_ptr.template operator()<const std::uint32_t>(rt.block_slots_dev);
+              for (std::uint64_t k = 0; k < nblk; ++k) {
+                if (block_slots[a + k] == 0xFFFFFFFFU) {
+                  should_run = 0;
+                  break;
+                }
+              }
+              if (should_run == 0) break;
+            }
+            if (should_run != 0) {
+              for (std::uint32_t t = 0; t < tables; ++t) {
+                const RowTableRelay& rt = params_dev->row_tables[t];
+                const std::uint64_t start =
+                    rt.file_offset + (static_cast<std::uint64_t>(token) * rt.row_bytes);
+                const auto* block_slots =
+                    addr_ptr.template operator()<const std::uint32_t>(rt.block_slots_dev);
+                auto* dst = addr_ptr.template operator()<std::byte>(rt.slots_dev);
+                std::uint64_t rem = rt.row_bytes;
+                std::uint64_t pos = start;
+                std::uint64_t dst_off = 0;
+                while (rem > 0) {
+                  const std::uint64_t blk = pos >> 12U;
+                  const std::uint64_t off_in_blk = pos & 4095ULL;
+                  const std::uint64_t chunk =
+                      std::min<std::uint64_t>(rem, std::uint64_t{4096} - off_in_blk);
+                  const std::uint32_t slot = block_slots[blk];
+                  const auto* src = addr_ptr.template operator()<const std::byte>(
+                      rt.buffer_dev + (static_cast<std::uint64_t>(slot) << 12U) + off_in_blk);
+                  std::memcpy(dst + dst_off, src, chunk);
+                  dst_off += chunk;
+                  pos += chunk;
+                  rem -= chunk;
+                }
+              }
+            }
+          }
+        }
         if (should_run != 0) {
           for (std::uint32_t s = 0; s < segs; ++s) {
-            auto* dst = reinterpret_cast<std::int32_t*>(params_dev->token_in_dev[s]);
-            *dst = relayed[s];
+            if (params_dev->token_in_dev[s] != 0) {
+              auto* dst = addr_ptr.template operator()<std::int32_t>(params_dev->token_in_dev[s]);
+              *dst = relayed[s];
+            }
           }
         }
       }
     }
     if (params_dev->ran_flag_dev != 0) {
-      *reinterpret_cast<std::uint32_t*>(params_dev->ran_flag_dev) = should_run;
+      *addr_ptr.template operator()<std::uint32_t>(params_dev->ran_flag_dev) = should_run;
     }
     if (should_run != 0) {
       for (FakeDeviceExecution::HostWork& step : *shared_inner) {

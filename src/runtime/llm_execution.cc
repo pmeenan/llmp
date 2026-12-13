@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <print>
+#include <ranges>
 #include <tuple>
 #include <utility>
 
@@ -431,8 +432,15 @@ Status Llm::Prewarm() {
   std::vector<en::ModelRunner::PrewarmItem> items;
   const auto push_unique = [&](planner::StepShape shape,
                                en::ModelRunner::PrewarmItem::Capture capture) {
-    for (const auto& existing : items) {
-      if (existing.shape == shape && existing.capture == capture) return;
+    for (auto& existing : items) {
+      if (existing.shape != shape) continue;
+      if (capture == en::ModelRunner::PrewarmItem::Capture::kNone || existing.capture == capture) {
+        return;
+      }
+      if (existing.capture == en::ModelRunner::PrewarmItem::Capture::kNone) {
+        existing.capture = capture;
+        return;
+      }
     }
     items.push_back({.shape = std::move(shape), .capture = capture});
   };
@@ -572,12 +580,14 @@ Status Llm::Prewarm() {
         (w == 1U) ? verify_rows_
                   : ((w == 2U) ? std::min<std::uint32_t>(verify_rows_, 8U)
                                : std::min<std::uint32_t>(verify_rows_, 4U));
+    const auto capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
+                                 : en::ModelRunner::PrewarmItem::Capture::kFull;
     for (const std::uint32_t rows : {2U, 4U, 8U, 16U}) {
       if (rows > w_cap) continue;
       if (mode.drafters.empty() && w >= 2U && rows < 4U && w_cap >= 4U) continue;
       const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
       add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
-                   en::ModelRunner::PrewarmItem::Capture::kFull, past);
+                   capture, past);
     }
   };
   const auto add_verify_uniform = [&](bool sampled) {
@@ -587,45 +597,57 @@ Status Llm::Prewarm() {
       // buckets exhaust graph headroom.
       const auto buckets = speculative_->verify_width().buckets();
       const auto compact_cap = speculative_->verify_width().compact_wave_cap();
-      const auto add_bucket = [&](std::uint32_t w, std::uint32_t b) {
+      const auto verify_capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
+                                          : en::ModelRunner::PrewarmItem::Capture::kFull;
+      const auto add_bucket = [&](std::uint32_t w, std::uint32_t b,
+                                  en::ModelRunner::PrewarmItem::Capture cap) {
         if (std::ranges::find(buckets, b) == buckets.end()) return;
         if (w >= 4U && b > compact_cap) return;
         const std::uint32_t rows = 1U + b;
+        if (w >= 4U && speculative_->verify_width().is_moe() && rows * w > verify_rows_) return;
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
-                     en::ModelRunner::PrewarmItem::Capture::kFull);
+                     cap);
       };
       // Tier 1: primary operating widths across C=1,2,4 (including b=0 plain
       // 1-row verify so the one-time plain calibration probe runs steady-state).
       const std::uint32_t max_b = hi > 0U ? hi - 1U : 0U;
       for (const std::uint32_t w : kWidths) {
-        add_bucket(w, 0U);
+        if (!sampled) add_bucket(w, 0U, verify_capture);
         if (w == 1U) {
-          add_bucket(w, max_b);  // cold-start / high-acceptance code (w=max)
-          if (compact_cap > 3U && compact_cap < max_b) {
-            add_bucket(w, compact_cap);
+          add_bucket(w, max_b, verify_capture);  // high-acceptance code (w=max)
+          if (!sampled && compact_cap > 3U && compact_cap < max_b) {
+            add_bucket(w, compact_cap, verify_capture);
           }
-          add_bucket(w, 3U);  // prose/moderate sweet spot
-          add_bucket(w, 2U);
+          add_bucket(w, 4U, verify_capture);  // MoE C1 cold-start / optimal verify bucket
+          add_bucket(w, 3U, verify_capture);  // prose/moderate sweet spot
+          add_bucket(w, 2U, verify_capture);
         } else {
           // Include compact_wave_cap() (e.g. 7 on parallel block drafters) in
           // Tier 1 for C>=2 so C=4 cold-start shapes prewarm alongside b=2,3
-          // before sampled plans consume graph headroom.
-          add_bucket(w, 2U);  // C>=2 initial / prose sweet spot
-          add_bucket(w, 3U);  // C>=2 high-acceptance autoregressive cap
-          if (compact_cap > 3U) {
+          // before sampled plans consume graph headroom. When total verify rows
+          // at w>=4 are constrained (e.g. max_depth==7 -> verify_rows_==8),
+          // include b=1 in Tier 1 as well.
+          if (w >= 4U && speculative_->verify_width().is_moe() && verify_rows_ < w * 3U) {
+            add_bucket(w, 1U, verify_capture);
+          }
+          add_bucket(w, 2U, verify_capture);  // C>=2 initial / prose sweet spot
+          add_bucket(w, 3U, verify_capture);  // C>=2 high-acceptance autoregressive cap
+          if (!sampled && compact_cap > 3U) {
             const std::uint32_t w_cap = std::min(max_b, compact_cap);
-            add_bucket(w, w_cap);
+            add_bucket(w, w_cap, verify_capture);
             for (std::uint32_t b = w_cap; b-- > 4U;) {
-              add_bucket(w, b);
+              add_bucket(w, b, verify_capture);
             }
           }
         }
       }
-      // Tier 2: remaining buckets (w=5, w=1, etc.).
+      if (sampled) return;
+      // Tier 2: remaining buckets (w=5, w=1, etc.) — prewarm plans without
+      // pre-capturing graphs until actually stepped.
       for (const std::uint32_t w : kWidths) {
-        for (auto it = buckets.rbegin(); it != buckets.rend(); ++it) {
-          add_bucket(w, *it);
+        for (const std::uint32_t b : std::views::reverse(buckets)) {
+          add_bucket(w, b, en::ModelRunner::PrewarmItem::Capture::kNone);
         }
       }
       if (mode.history_depth != 0) {
@@ -633,10 +655,12 @@ Status Llm::Prewarm() {
       }
       if (slots_ >= 3U && verify_rows_ >= 4U) {
         add_composed(0, planner::Phase::kVerify, 3U, 4U, 4U, device_greedy_, sampled,
-                     mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+                     mode.row_invariant, verify_capture);
       }
       return;
     }
+    const auto uniform_capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
+                                         : en::ModelRunner::PrewarmItem::Capture::kFull;
     for (const std::uint32_t w : kWidths) {
       if (mode.drafters.empty()) {
         add_canonical_history_verify(w, sampled);
@@ -645,12 +669,12 @@ Status Llm::Prewarm() {
       for (const std::uint32_t rows : {hi, lo}) {
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
-                     en::ModelRunner::PrewarmItem::Capture::kFull);
+                     uniform_capture);
       }
       if (lo > 2U) {
         const bool invariant = mode.row_invariant;
         add_composed(0, planner::Phase::kVerify, w, 2U, 2U, device_greedy_, sampled, invariant,
-                     en::ModelRunner::PrewarmItem::Capture::kFull);
+                     uniform_capture);
       }
       if (mode.history_depth != 0) {
         add_canonical_history_verify(w, sampled);
@@ -658,19 +682,21 @@ Status Llm::Prewarm() {
     }
     if (slots_ >= 3U && verify_rows_ >= 4U) {
       add_composed(0, planner::Phase::kVerify, 3U, 4U, 4U, device_greedy_, sampled,
-                   mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+                   mode.row_invariant, uniform_capture);
     }
   };
   const auto add_verify_mixed = [&](bool sampled) {
     if (adaptive_verify || lo == hi || mode.drafters.empty()) return;
+    const auto mixed_capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
+                                       : en::ModelRunner::PrewarmItem::Capture::kFull;
     // C=2 mixed {hi, lo} pairs: [hi, lo] and [lo, hi].
     const bool inv2 = mode.row_invariant;
     const std::array<std::uint32_t, 2> p_hl{hi, lo};
     const std::array<std::uint32_t, 2> p_lh{lo, hi};
     add_composed_rows(0, planner::Phase::kVerify, p_hl, true, 0, device_greedy_, sampled, inv2,
-                      en::ModelRunner::PrewarmItem::Capture::kFull);
+                      mixed_capture);
     add_composed_rows(0, planner::Phase::kVerify, p_lh, true, 0, device_greedy_, sampled, inv2,
-                      en::ModelRunner::PrewarmItem::Capture::kFull);
+                      mixed_capture);
     // C=4 single-slot depth transitions (1-off from uniform [hi..hi] or [lo..lo]).
     const bool inv4 = mode.row_invariant;
     for (const std::pair<std::uint32_t, std::uint32_t> base_other :
@@ -680,7 +706,7 @@ Status Llm::Prewarm() {
                                           base_other.first};
         quad[pos] = base_other.second;
         add_composed_rows(0, planner::Phase::kVerify, quad, true, 0, device_greedy_, sampled, inv4,
-                          en::ModelRunner::PrewarmItem::Capture::kFull);
+                          mixed_capture);
       }
     }
   };
@@ -731,6 +757,36 @@ Status Llm::Prewarm() {
                              : en::ModelRunner::PrewarmItem::Capture::kFull;
     const std::uint32_t base_rows = block ? draft.max_depth + (draft.anchor_row ? 1U : 0U) : 1U;
     const std::uint32_t base_outs = block ? draft.max_depth : 1U;
+    if (block && adaptive_verify) {
+      const auto buckets = speculative_->verify_width().buckets();
+      const auto compact_cap = speculative_->verify_width().compact_wave_cap();
+      const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
+      const auto add_draft_bucket = [&](std::uint32_t w, std::uint32_t b) {
+        if (b == 0U || b > draft.max_depth) return;
+        if (std::ranges::find(buckets, b) == buckets.end()) return;
+        if (w >= 4U && b > compact_cap) return;
+        if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > verify_rows_) return;
+        add_composed(draft.stage, planner::Phase::kDraft, w, b + anchor, b, greedy, false, false,
+                     capture);
+      };
+      // Tier 1: primary active operating widths ONLY (leaving headroom for all
+      // greedy kVerify & 8K plans before secondary Tier-2 kDraft buckets).
+      for (const std::uint32_t w : kWidths) {
+        if (w == 1U) {
+          add_draft_bucket(w, 4U);
+          add_draft_bucket(w, draft.max_depth);
+          add_draft_bucket(w, 3U);
+          add_draft_bucket(w, 2U);
+        } else {
+          if (w >= 4U && speculative_->verify_width().is_moe() && verify_rows_ < w * 3U) {
+            add_draft_bucket(w, 1U);
+          }
+          add_draft_bucket(w, 2U);
+          add_draft_bucket(w, 3U);
+        }
+      }
+      continue;
+    }
     for (const std::uint32_t w : kWidths) {
       add_composed(draft.stage, planner::Phase::kDraft, w, base_rows, base_outs, greedy, false,
                    false, capture);
@@ -817,7 +873,7 @@ Status Llm::Prewarm() {
       const std::uint32_t margin = std::max<std::uint32_t>(verify_rows_, 1U);
       const std::uint32_t long_past =
           ctx > margin ? std::min<std::uint32_t>(8192U + 256U, ctx - margin) : 1U;
-      const auto add_long_context = [&](std::uint32_t past_pos) {
+      const auto add_long_context = [&](std::uint32_t past_pos, bool include_secondary) {
         add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
                      en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
         for (const auto& draft : mode.drafters) {
@@ -829,8 +885,25 @@ Status Llm::Prewarm() {
           const std::uint32_t base_rows =
               block ? draft.max_depth + (draft.anchor_row ? 1U : 0U) : 1U;
           const std::uint32_t base_outs = block ? draft.max_depth : 1U;
-          add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy, false,
-                       false, capture, past_pos);
+          if (block && adaptive_verify) {
+            const auto buckets = speculative_->verify_width().buckets();
+            const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
+            const auto add_long_draft = [&](std::uint32_t b) {
+              if (b == 0U || b > draft.max_depth) return;
+              if (std::ranges::find(buckets, b) == buckets.end()) return;
+              add_composed(
+                  draft.stage, planner::Phase::kDraft, 1U, b + anchor, b, greedy, false, false,
+                  include_secondary ? capture : en::ModelRunner::PrewarmItem::Capture::kNone,
+                  past_pos);
+            };
+            add_long_draft(4U);
+            if (include_secondary) add_long_draft(draft.max_depth);
+            add_long_draft(3U);
+            add_long_draft(2U);
+          } else {
+            add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy,
+                         false, false, capture, past_pos);
+          }
           if (capture == en::ModelRunner::PrewarmItem::Capture::kBody) {
             add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy,
                          false, false, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
@@ -844,26 +917,45 @@ Status Llm::Prewarm() {
         }
         if (adaptive_verify) {
           const auto buckets = speculative_->verify_width().buckets();
-          const auto add_long_bucket = [&](std::uint32_t b) {
+          const auto add_long_bucket = [&](std::uint32_t b,
+                                           en::ModelRunner::PrewarmItem::Capture cap) {
             if (std::ranges::find(buckets, b) == buckets.end()) return;
             const std::uint32_t rows = 1U + b;
             const bool invariant = mode.row_invariant && rows > 1U;
             add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false,
-                         invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
+                         invariant, cap, past_pos);
           };
           // Tier 1: primary 8K greedy verify buckets first.
+          const auto long_tier1_cap = include_secondary
+                                          ? en::ModelRunner::PrewarmItem::Capture::kFull
+                                          : en::ModelRunner::PrewarmItem::Capture::kNone;
           const auto compact_cap = speculative_->verify_width().compact_wave_cap();
           const std::uint32_t max_b = hi > 0U ? hi - 1U : 0U;
-          add_long_bucket(0U);
-          add_long_bucket(max_b);
-          if (compact_cap > 3U && compact_cap < max_b) {
-            add_long_bucket(compact_cap);
+          add_long_bucket(0U, long_tier1_cap);
+          if (include_secondary) {
+            add_long_bucket(max_b, long_tier1_cap);
+            if (compact_cap > 3U && compact_cap < max_b) {
+              add_long_bucket(compact_cap, long_tier1_cap);
+            }
           }
-          add_long_bucket(3U);
-          add_long_bucket(2U);
-          // Tier 2: remaining buckets (e.g., w=5, w=1).
-          for (auto it = buckets.rbegin(); it != buckets.rend(); ++it) {
-            add_long_bucket(*it);
+          add_long_bucket(4U, long_tier1_cap);
+          add_long_bucket(3U, long_tier1_cap);
+          add_long_bucket(2U, long_tier1_cap);
+          if (include_secondary) {
+            // Tier 2: remaining buckets (e.g., w=5, w=1) — prewarm plans only.
+            for (const std::uint32_t b : std::views::reverse(buckets)) {
+              add_long_bucket(b, en::ModelRunner::PrewarmItem::Capture::kNone);
+            }
+            for (const auto& draft : mode.drafters) {
+              if (draft.shape != en::DrafterSpec::Shape::kBlock) continue;
+              const bool greedy = draft.device_tokens && device_greedy_;
+              const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
+              for (const std::uint32_t b : std::views::reverse(buckets)) {
+                if (b == 0U || b > draft.max_depth) continue;
+                add_composed(draft.stage, planner::Phase::kDraft, 1U, b + anchor, b, greedy, false,
+                             false, en::ModelRunner::PrewarmItem::Capture::kNone, past_pos);
+              }
+            }
           }
         } else if (!mode.drafters.empty()) {
           for (const std::uint32_t rows : {hi, lo}) {
@@ -876,11 +968,11 @@ Status Llm::Prewarm() {
                          mode.row_invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
           }
         }
-        if (mode.history_depth != 0) {
+        if (include_secondary && mode.history_depth != 0) {
           add_canonical_history_verify(1U, /*sampled=*/false, past_pos);
         }
       };
-      add_long_context(long_past);
+      add_long_context(long_past, /*include_secondary=*/true);
       if (align0 < 8192U) {
         const std::uint32_t below_past = 8192U - 256U;
         const std::uint32_t long_cells =
@@ -888,14 +980,36 @@ Status Llm::Prewarm() {
         const std::uint32_t below_cells =
             execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
         if (below_cells != base_cells && below_cells != long_cells) {
-          add_long_context(below_past);
+          add_long_context(below_past, /*include_secondary=*/!adaptive_verify);
         }
       }
     }
   }
-  // Prewarm all greedy mixed verify shapes before any sampled verify shape
-  // so temperature=0 decode/verify never misses capture under headroom limits.
+  // Prewarm all greedy mixed verify shapes before secondary Tier-2 kDraft and
+  // sampled verify shapes so temperature=0 decode/verify never misses capture.
   add_verify_mixed(/*sampled=*/false);
+  for (const auto& draft : mode.drafters) {
+    const bool block = draft.shape == en::DrafterSpec::Shape::kBlock;
+    if (!(block && adaptive_verify)) continue;
+    const bool greedy = draft.device_tokens && device_greedy_;
+    const auto buckets = speculative_->verify_width().buckets();
+    const auto compact_cap = speculative_->verify_width().compact_wave_cap();
+    const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
+    const auto add_draft_bucket = [&](std::uint32_t w, std::uint32_t b) {
+      if (b == 0U || b > draft.max_depth) return;
+      if (std::ranges::find(buckets, b) == buckets.end()) return;
+      if (w >= 4U && b > compact_cap) return;
+      if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > verify_rows_) return;
+      add_composed(draft.stage, planner::Phase::kDraft, w, b + anchor, b, greedy, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone);
+    };
+    for (const std::uint32_t w : kWidths) {
+      if (w > slots_) continue;
+      for (const std::uint32_t b : std::views::reverse(buckets)) {
+        add_draft_bucket(w, b);
+      }
+    }
+  }
   if (device_sampling_) {
     add_verify_uniform(/*sampled=*/true);
     add_verify_mixed(/*sampled=*/true);

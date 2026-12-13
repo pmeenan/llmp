@@ -2345,4 +2345,26 @@ TEST(ModelSettings, AllQualifiedContainersDefaultToHistoryRowsWhileExactVerifySt
   }
 }
 
+TEST(ModelSettings, DerivePrefillChunkReaches8192ForHighSparsityMoeWithinThreeL2Passes) {
+  auto ultra_sparse = Facts("glm5_next");
+  ultra_sparse.context_ceiling = 32768;
+  ultra_sparse.prefill_geometry = {
+      .valid = true, .experts = 288, .experts_used = 8, .hidden = 4096};
+
+  constexpr std::uint64_t kL2_24MiB = std::uint64_t{24} << 20U;
+  constexpr std::uint64_t kL2_6MiB = std::uint64_t{6} << 20U;
+
+  // 288/8 -> ChunkSaturationTarget = 8192; 3 * 24 MiB / (4096 * 2) = 9216 -> 8192.
+  const auto res_24 =
+      ResolveSettings(Model("glm5"), ultra_sparse, nullptr, false, false, kL2_24MiB);
+  ASSERT_TRUE(res_24.has_value()) << res_24.error();
+  EXPECT_EQ(res_24->prefill_chunk.value, 8192U);
+  EXPECT_EQ(res_24->prefill_chunk.source, SettingSource::kFallback);
+
+  // Small 6 MiB L2 stays bounded (3 * 6 MiB / 8192 = 2304 -> 2048).
+  const auto res_6 = ResolveSettings(Model("glm5"), ultra_sparse, nullptr, false, false, kL2_6MiB);
+  ASSERT_TRUE(res_6.has_value()) << res_6.error();
+  EXPECT_EQ(res_6->prefill_chunk.value, 2048U);
+}
+
 }  // namespace

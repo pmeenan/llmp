@@ -1275,11 +1275,14 @@ Status Server::Start(bool snapshot) {
       config_.memory.retention_hours, config_.memory.spill_budget_gib));
   for (const auto& m : models_) {
     if (m->llm()) {
-      static_cast<Llm&>(*m).SetTokenMemory(token_memory_);
-      static_cast<Llm&>(*m).set_retention(retention_);
-      static_cast<Llm&>(*m).set_checkpoint_admission(
+      auto& llm = static_cast<Llm&>(*m);
+      llm.SetTokenMemory(token_memory_);
+      llm.set_retention(retention_);
+      llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
-      static_cast<Llm&>(*m).set_log([this](std::string_view text) { Log(text); });
+      llm.set_prefix_checkpoints(spill_budget_ != 0);
+      llm.set_turn_checkpoint_capture(spill_budget_ != 0);
+      llm.set_log([this](std::string_view text) { Log(text); });
     } else if (auto* image = dynamic_cast<Image*>(m.get())) {
       image->set_log([this](std::string_view text) { Log(text); });
     } else if (auto* pipeline = dynamic_cast<EnginePipeline*>(m.get())) {

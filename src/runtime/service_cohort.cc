@@ -568,6 +568,17 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     } else if (memory_ != nullptr) {
       raw_budget = memory_->capacity();
     }
+    const std::size_t max_join =
+        std::min(prefill_candidates.size(), cohort_model_->prefill_wave_capacity());
+    std::uint64_t join_want_mem = 0;
+    for (std::size_t i = 0; i < max_join; ++i) {
+      join_want_mem += prefill_candidates[i].memory_bytes;
+    }
+    join_want_mem = std::min(raw_budget, join_want_mem);
+    if (const auto free_now = server_.node().FreeBytes();
+        free_now && *free_now < join_want_mem && join_want_mem > max_prefill_mem) {
+      (void)server_.RoomFor(join_want_mem, "joined prefill");
+    }
     const std::uint64_t free_headroom = server_.node().FreeBytes().value_or(raw_budget);
     const std::uint64_t mem_budget = std::max(std::min(raw_budget, free_headroom), max_prefill_mem);
     const auto p_group = scheduler::SelectCompatibleCohortGroup(
@@ -1307,18 +1318,19 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
           frame.literal->prompt_top(), frame.options.max_tokens != 0);
     return budgeted(std::move(begun));
   }
+  const std::uint32_t prefix_boundary =
+      service_detail::ServingPrefixBoundary(frame.rendered.prefix_boundary);
   if (!frame.media.empty()) {
     // A vision LLM's prompt: its images' rows injected (their storage the
     // frame's, filled before its first unit), keyed by their digests.
     return budgeted(frame.branch.BeginMediaPrompt(
         frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.media,
-        frame.rendered.stable_boundary, false, frame.rendered.prefix_boundary));
+        frame.rendered.stable_boundary, false, prefix_boundary));
   }
   const bool started = frame.literal != nullptr && frame.literal->prompt_started();
-  return budgeted(
-      frame.branch.BeginPrompt(frame.resume ? frame.resume_tokens : frame.rendered.tokens(),
-                               frame.rendered.stable_boundary, frame.literal != nullptr && !started,
-                               frame.resume || started, frame.rendered.prefix_boundary));
+  return budgeted(frame.branch.BeginPrompt(
+      frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.rendered.stable_boundary,
+      frame.literal != nullptr && !started, frame.resume || started, prefix_boundary));
 }
 
 Status NodeBackend::BeginChatGeneration(ChatWork& frame) {

@@ -2006,7 +2006,7 @@ std::uint64_t Llm::Branch::turn_checkpoint_bytes() const {
 
 Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
                                   const PromptSession* prompt) {
-  if (branch.history_.empty()) {
+  if (!turn_checkpoint_capture_ || branch.history_.empty()) {
     return {};
   }
   const std::size_t position = branch.history_.size();
@@ -2854,15 +2854,15 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
   if (HasSharedPrefixCheckpoint(branch.history_)) {
     return {};
   }
+  if (!turn_checkpoints_ || !prefix_checkpoints_) {
+    return {};
+  }
   if (auto settled = SettleFor(branch); !settled) {
     return settled;
   }
   auto ranges = FullCheckpointRangesFor(branch, static_cast<std::uint32_t>(position));
   if (!ranges) {
     return std::unexpected(ranges.error());
-  }
-  if (!turn_checkpoints_) {
-    return {};
   }
   std::uint64_t file_bytes = 0;
   for (const auto& range : *ranges) {

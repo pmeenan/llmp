@@ -20,6 +20,12 @@
 #include "runtime/service_request.h"
 #include "scheduler/cohort_schedule.h"
 namespace llmp::runtime::service_detail {
+inline constexpr std::uint32_t kMinServingSharedPrefixTokens = 64;
+
+inline std::uint32_t ServingPrefixBoundary(std::uint32_t prefix_boundary) noexcept {
+  return prefix_boundary >= kMinServingSharedPrefixTokens ? prefix_boundary : 0U;
+}
+
 class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   class ChatWork final : public api::CooperativeBackend::Work {
    public:
@@ -42,8 +48,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
           output(model, exchange, this->rendered.reasoning, this->rendered.tools,
                  this->rendered.output_charge),
           literal(std::move(literal)) {
-      const std::size_t p_bound =
-          std::min<std::size_t>(this->rendered.prefix_boundary, this->rendered.tokens().size());
+      const std::size_t p_bound = std::min<std::size_t>(
+          ServingPrefixBoundary(this->rendered.prefix_boundary), this->rendered.tokens().size());
       if (p_bound > 0) {
         base::Xxh3 p_hasher;
         p_hasher.Update(std::as_bytes(std::span(this->rendered.tokens().data(), p_bound)));

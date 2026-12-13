@@ -462,6 +462,10 @@ constexpr std::array kGlm5Dialects = {
     Glm5Dialect("glm5_next_text", "exl3"),
 };
 
+constexpr std::array<PolicyRule, 1> kGlm5Policies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 4096},
+};
+
 constexpr ServingRecipe kGlm5Serving{
     .family = "GLM-5.3",
     .name = "GLM-5.3-Flash",
@@ -481,7 +485,7 @@ constexpr Mapping kGlm5NextMapping = {
     .slots = kGlm5Slots,
     .tensors = kGlm5Tensors,
     .params = kGlm5Params,
-    .policies = kDensePolicies,
+    .policies = kGlm5Policies,
     .serving = &kGlm5Serving,
     .containers = kGlm5Containers,
     .extended_components = true,

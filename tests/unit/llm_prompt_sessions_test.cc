@@ -1943,4 +1943,63 @@ TEST_F(LlmPromptSessions, PredictedDecodeAppliesHomogeneousCohortFallbackForRawL
   ASSERT_TRUE((*g1)->Finish());
 }
 
+TEST_F(LlmPromptSessions, JoinedPromptWaveSupportsDraftedModels) {
+  StartPrompts(64, 16, 2, /*drafters=*/true);
+  const std::vector<std::int32_t> a(10, 2);
+  const std::vector<std::int32_t> b(10, 3);
+  auto x = BranchAt(0).BeginPrompt(a);
+  auto y = BranchAt(1).BeginPrompt(b);
+  ASSERT_TRUE(x && y);
+  ASSERT_TRUE((*x)->Advance());
+  ASSERT_TRUE((*y)->Advance());
+  EXPECT_TRUE((*x)->CanJoin(**y));
+  std::array<Session*, 2> sessions{x->get(), y->get()};
+  const std::array<rt::PrefillGoOn, 2> callbacks{};
+  const auto before_joined = llm_->counts().joined_prefill_steps;
+  ASSERT_TRUE(llm_->RunPromptWave(sessions, callbacks, true));
+  EXPECT_EQ(llm_->counts().joined_prefill_steps - before_joined, 1U);
+  ASSERT_TRUE((*x)->Finish());
+  ASSERT_TRUE((*y)->Finish());
+  EXPECT_EQ(BranchAt(0).history(), a);
+  EXPECT_EQ(BranchAt(1).history(), b);
+  CheckInjection(0, a);
+  CheckInjection(1, b);
+}
+
+TEST_F(LlmPromptSessions, PrefixCheckpointsDisabledSkipsMicroPrefixSplitAndCapture) {
+  StartPrompts(64, 32, 2, /*drafters=*/true);
+  llm_->set_prefix_checkpoints(false);
+  const std::vector<std::int32_t> prompt(20, 5);
+  auto x = BranchAt(0).BeginPrompt(prompt, 0, false, false, /*prefix_boundary=*/9);
+  ASSERT_TRUE(x);
+  ASSERT_TRUE((*x)->Advance());
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*x)->NextUnit()->rows, 20U);
+  ASSERT_TRUE((*x)->Advance({}, true));
+  EXPECT_TRUE((*x)->done());
+  ASSERT_TRUE((*x)->Finish());
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
+  EXPECT_EQ(BranchAt(0).history(), prompt);
+  CheckInjection(0, prompt);
+}
+
+TEST_F(LlmPromptSessions, TurnCheckpointCaptureDisabledSkipsStableBoundarySplitAndCapture) {
+  StartPrompts(64, 32, 2, /*drafters=*/true);
+  llm_->set_turn_checkpoint_capture(false);
+  const std::vector<std::int32_t> prompt(20, 6);
+  auto x = BranchAt(0).BeginPrompt(prompt, /*stable_boundary=*/18, false, false, 0);
+  ASSERT_TRUE(x);
+  ASSERT_TRUE((*x)->Advance());
+  ASSERT_TRUE((*x)->NextUnit().has_value());
+  EXPECT_EQ((*x)->NextUnit()->phase, Phase::kChunk);
+  EXPECT_EQ((*x)->NextUnit()->rows, 20U);
+  ASSERT_TRUE((*x)->Advance({}, true));
+  EXPECT_TRUE((*x)->done());
+  ASSERT_TRUE((*x)->Finish());
+  EXPECT_EQ(BranchAt(0).turn_checkpoints(), 0U);
+  EXPECT_EQ(BranchAt(0).history(), prompt);
+  CheckInjection(0, prompt);
+}
+
 }  // namespace

@@ -3712,6 +3712,7 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthBlockDrafterDraftsFullBlockAndTrimsVerif
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -3741,8 +3742,8 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthBlockDrafterDraftsFullBlockAndTrimsVerif
   }
 
   // Low-acceptance C=1 prose on slot 1 (only 1 draft accepted): cold-start
-  // guard holds w=7 for the first 4 steps, then shrinks verify width while
-  // still drafting the full B=8 block.
+  // guard holds w=7 for the first 4 steps, then shrinks both Draft rows
+  // (1 + w) and Verify width so Draft never computes unused rows.
   accept_[1] = 1U;
   std::uint32_t shrunk_width = 7U;
   for (int step = 0; step < 12; ++step) {
@@ -3750,10 +3751,9 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthBlockDrafterDraftsFullBlockAndTrimsVerif
     const auto& out = rep.outcomes[0];
     ASSERT_FALSE(out.refusal) << out.refusal->what;
     ASSERT_EQ(out.drafts.size(), 1U);
-    EXPECT_EQ(out.drafts[0].depth, 7U);
-    EXPECT_EQ(out.drafts[0].proposed, 7U);
+    EXPECT_EQ(out.drafts[0].depth, out.proposed.size());
+    EXPECT_EQ(out.drafts[0].proposed, out.proposed.size());
     EXPECT_EQ(verify_rows_[1].size(), out.proposed.size() + 1U);
-    EXPECT_EQ(out.full, out.proposed.size() == 7U);
     if (step < static_cast<int>(llmp::execution::VerifyWidthSelector::kColdStartSteps)) {
       EXPECT_EQ(out.proposed.size(), 7U) << "cold start step " << step;
     } else {
@@ -3778,6 +3778,7 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4HarmonizesToCompactWidth) {
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -3790,26 +3791,89 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4HarmonizesToCompactWidth) {
   const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
   Prefill(prompts, &o);
 
-  // Moderate acceptance on C=4: once plain_ms is calibrated, all 4 slots draft
-  // full B=8 and harmonize to the same compact verify width <= kCompactWaveCap (3).
+  // Moderate acceptance on C=4 for a parallel block drafter: once plain_ms
+  // is calibrated, all 4 slots harmonize draft & verify width <= kBlockCompactWaveCap (7),
+  // drafting `expected_w` tokens (`1 + expected_w` block rows) without extra rows.
   o.ObserveVerifyCost(4U, 43U, 0U, 20.0);
   accept_ = {2U, 1U, 2U, 1U};
   for (int step = 0; step < 6; ++step) {
     const auto rep = Unit(o, {0, 1, 2, 3});
     const std::size_t expected_w = rep.outcomes[0].proposed.size();
-    EXPECT_LE(expected_w, llmp::execution::VerifyWidthSelector::kCompactWaveCap);
+    EXPECT_LE(expected_w, llmp::execution::VerifyWidthSelector::kBlockCompactWaveCap);
     EXPECT_GE(expected_w, 1U);
     for (std::uint32_t slot = 0; slot < 4U; ++slot) {
       const auto& out = rep.outcomes[slot];
       ASSERT_FALSE(out.refusal) << out.refusal->what;
       ASSERT_EQ(out.drafts.size(), 1U);
-      EXPECT_EQ(out.drafts[0].depth, 7U);
-      EXPECT_EQ(out.drafts[0].proposed, 7U);
+      EXPECT_EQ(out.drafts[0].depth, expected_w);
+      EXPECT_EQ(out.drafts[0].proposed, expected_w);
       EXPECT_EQ(out.proposed.size(), expected_w) << "slot " << slot;
       EXPECT_EQ(verify_rows_[slot].size(), expected_w + 1U) << "slot " << slot;
-      EXPECT_FALSE(out.full);
     }
   }
+}
+
+TEST_F(DecodingTest4, AdaptiveVerifyWidthC4ParallelBlockAlignsWidth7AndTrimsWhenVerifyCostly) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+  auto policy = Policy();
+  policy.propose =
+      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+             std::uint32_t want,
+             std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+
+  // Flat verify cost slope at C=4: w=7 verifies all 8 drafted rows per slot
+  // (32 verify rows across C=4) without being clamped down to w=3 (4 rows).
+  o.ObserveVerifyCost(4U, 43U, 0U, 20.0);
+  o.ObserveVerifyCost(4U, 43U, 1U, 21.0);
+  o.ObserveVerifyCost(4U, 43U, 3U, 22.0);
+  o.ObserveVerifyCost(4U, 43U, 7U, 24.0);
+  accept_ = {6U, 6U, 6U, 6U};
+  for (int step = 0; step < 6; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+      const auto& out = rep.outcomes[slot];
+      if (out.refusal) FAIL() << out.refusal->what;
+      EXPECT_EQ(out.proposed.size(), 7U);
+      EXPECT_EQ(verify_rows_[slot].size(), 8U);
+      EXPECT_TRUE(out.full);
+    }
+  }
+
+  // Once steep verify cost at w=7 is observed, VerifyWidthSelector trims C=4
+  // verify width below 7 while all 4 slots still harmonize to one width.
+  o.ObserveVerifyCost(4U, 43U, 7U, 120.0);
+  accept_ = {1U, 1U, 1U, 1U};
+  bool saw_trimmed = false;
+  for (int step = 0; step < 8; ++step) {
+    const auto rep = Unit(o, {0, 1, 2, 3});
+    const std::size_t expected_w = rep.outcomes[0].proposed.size();
+    for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+      const auto& out = rep.outcomes[slot];
+      if (out.refusal) FAIL() << out.refusal->what;
+      EXPECT_EQ(out.proposed.size(), expected_w);
+    }
+    if (expected_w < 7U) saw_trimmed = true;
+  }
+  EXPECT_TRUE(saw_trimmed);
 }
 
 TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
@@ -3827,6 +3891,7 @@ TEST_F(DecodingTest, AdaptiveVerifyWidthZeroAndTrimmedComplete) {
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -3890,6 +3955,7 @@ TEST_F(DecodingTest, WidthZeroPlainDecodePassesPreStepPositionAndMarksAnchorComm
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -3959,6 +4025,7 @@ TEST_F(DecodingTest4, AdaptiveVerifyWidthC4SkipsDrafterWhenPlainBeatsDraftAndRec
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -6276,6 +6343,7 @@ TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithou
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -6324,17 +6392,22 @@ TEST_F(DecodingTest4, VerifyWidthPrefersPlainRoutesC4PlainProbeAndFallbackWithou
   }
 
   // Simulate RunPlain (Phase::kDecode) recording fast plain_ms (10 ms vs 30 ms
-  // draft+verify), run 1 cold-start step to observe low acceptance (~1.5 tok),
-  // and verify VerifyWidthPrefersPlain stays true for calibrated fallback.
+  // draft+verify), run 2 cold-start steps to observe low acceptance (~1.5 tok),
+  // and verify VerifyWidthPrefersPlain stays false after 1 step and becomes true after 2 steps.
   history_len = 0;
   o.ObserveVerifyCost(4U, 40U, 0U, 10.0);
   o.ObserveVerifyCost(4U, 40U, 3U, 30.0);
   auto work = make_work();
   o.ObserveVerifyPlainStep(work);
   EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
-  const auto cold = Unit(o, {0, 1, 2, 3});
+  const auto cold0 = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t s = 0; s < 4U; ++s) {
-    ASSERT_FALSE(cold.outcomes[s].refusal) << cold.outcomes[s].refusal->what;
+    if (const auto& r = cold0.outcomes[s].refusal; r.has_value()) FAIL() << r->what;
+  }
+  EXPECT_FALSE(o.VerifyWidthPrefersPlain(make_work()));
+  const auto cold1 = Unit(o, {0, 1, 2, 3});
+  for (std::uint32_t s = 0; s < 4U; ++s) {
+    if (const auto& r = cold1.outcomes[s].refusal; r.has_value()) FAIL() << r->what;
   }
   work = make_work();
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
@@ -6355,6 +6428,7 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -6384,12 +6458,15 @@ TEST_F(DecodingTest4, ObserveVerifyPlainStepRecordsPlainMsIntoVerifyWidthSelecto
   EXPECT_TRUE(lc.plain_calibrated);
   EXPECT_NEAR(lc.plain_ms, 39.0, 1e-6);
 
-  // After 1 cold-start step observes losing acceptance vs 108 ms draft+verify,
+  // After 2 cold-start steps observe losing acceptance vs 108 ms draft+verify,
   // VerifyWidthPrefersPlain returns true via early plain exit.
   o.ObserveVerifyCost(4U, 40U, 3U, 108.0);
-  const auto cold = Unit(o, {0, 1, 2, 3});
-  for (std::uint32_t s = 0; s < 4U; ++s) {
-    ASSERT_FALSE(cold.outcomes[s].refusal) << cold.outcomes[s].refusal->what;
+  for (int c = 0; c < 2; ++c) {
+    const auto cold = Unit(o, {0, 1, 2, 3});
+    for (std::uint32_t s = 0; s < 4U; ++s) {
+      if (const auto& r = cold.outcomes[s].refusal; r.has_value()) FAIL() << r->what;
+    }
+    EXPECT_EQ(o.VerifyWidthPrefersPlain(make_work()), c == 1);
   }
   work = make_work();
   EXPECT_TRUE(o.VerifyWidthPrefersPlain(work));
@@ -6411,6 +6488,7 @@ TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
     auto& kept = draft_rows_[{slot, drafter}];
     kept.insert(kept.end(), rows.begin(), rows.end());
     std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
     for (const auto& row : rows) proposed.push_back(Truth(row.position));
     if (proposed.size() > want) proposed.resize(want);
     return proposed;
@@ -6436,7 +6514,7 @@ TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
     EXPECT_FALSE(o.VerifyWidthPrefersPlain(work)) << "step=" << step;
     const auto rep = Unit(o, {0, 1, 2, 3});
     for (std::uint32_t s = 0; s < 4U; ++s) {
-      ASSERT_FALSE(rep.outcomes[s].refusal) << rep.outcomes[s].refusal->what;
+      if (const auto& r = rep.outcomes[s].refusal; r.has_value()) FAIL() << r->what;
       EXPECT_FALSE(rep.outcomes[s].proposed.empty()) << "step=" << step << " slot=" << s;
       EXPECT_GE(rep.outcomes[s].verified_rows, 2U) << "step=" << step << " slot=" << s;
     }
@@ -6446,6 +6524,73 @@ TEST_F(DecodingTest4, ForcedSpeculativeNeverExecutesPlainStep) {
     EXPECT_NE(source_->built()[i].shape.phase, pl::Phase::kDecode)
         << "forced speculative must never build/execute a plain Phase::kDecode step";
   }
+}
+
+TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  std::map<std::uint32_t, std::size_t> draft_row_counts;
+  auto policy = Policy();
+  policy.propose =
+      [this, &draft_row_counts](
+          std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+          std::uint32_t want,
+          std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    draft_row_counts[slot] = rows.size();
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false,
+                 .is_moe = true},
+                std::move(policy));
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+
+  // Calibrate plain baselines; for max_depth=7 (verify_rows=8) + is_moe=true,
+  // C=1 cold-starts at w=4 (5 draft/verify rows) and C=4 cold-starts at w=1
+  // (2 rows/slot = 8 total verify rows <= 8) with trimmed kDraft inputs/outputs.
+  o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
+  o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
+  accept_ = {4U, 1U, 1U, 1U};
+  const auto c1_step = Unit(o, {0});
+  if (const auto& r = c1_step.outcomes[0].refusal; r.has_value()) FAIL() << r->what;
+  EXPECT_EQ(c1_step.outcomes[0].proposed.size(), 4U);
+  EXPECT_EQ(verify_rows_[0].size(), 5U);
+  EXPECT_EQ(draft_row_counts[0], 4U);
+
+  accept_ = {1U, 1U, 1U, 1U};
+  const std::size_t built_before = source_->built().size();
+  const auto c4_step = Unit(o, {0, 1, 2, 3});
+  for (std::uint32_t slot = 0; slot < 4U; ++slot) {
+    if (const auto& r = c4_step.outcomes[slot].refusal; r.has_value()) FAIL() << r->what;
+    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 1U);
+    EXPECT_EQ(verify_rows_[slot].size(), 2U);
+    EXPECT_EQ(draft_row_counts[slot], 1U);
+  }
+  bool saw_trimmed_draft = false;
+  for (std::size_t i = built_before; i < source_->built().size(); ++i) {
+    const auto& b = source_->built()[i];
+    if (b.measuring || b.shape.phase != pl::Phase::kDraft) continue;
+    saw_trimmed_draft = true;
+    ASSERT_EQ(b.shape.segments.size(), 4U);
+    for (const auto& seg : b.shape.segments) {
+      EXPECT_EQ(seg.rows, 2U);
+      EXPECT_EQ(seg.outputs, 1U);
+    }
+  }
+  EXPECT_TRUE(saw_trimmed_draft);
 }
 
 }  // namespace

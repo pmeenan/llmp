@@ -358,11 +358,17 @@ class PleBlockCache {
 
   PleBlockCache() = default;
 
+  static constexpr std::uint32_t kMissBlockSlot = std::numeric_limits<std::uint32_t>::max();
+
   // Initializes the cache over caller-owned, kPleBlock-aligned pinned memory
   // `data` located at `base_offset` from the GatherPleRows base pointer.
   // `bytes` is rounded down to a power-of-2 number of `kWays`-way sets of
   // `kPleBlock` blocks; if `< kWays * kPleBlock`, the cache is disabled.
   void Init(std::byte* data, std::uint64_t base_offset, std::uint64_t bytes);
+
+  // Attaches an external pinned per-4KiB-block slot index (`kMissBlockSlot` on
+  // miss, cache slot index on hit) kept in sync across Clear/Insert/Reset.
+  void AttachBlockSlots(std::span<std::uint32_t> block_slots);
 
   // Invalidates all cached blocks and detaches from backing memory.
   void Reset();
@@ -436,6 +442,7 @@ class PleBlockCache {
   unsigned set_bits_ = 0;
   std::vector<Entry> entries_;
   std::vector<SlotResolution> scratch_;
+  std::span<std::uint32_t> block_slots_;
   std::uint64_t clock_ = 0;
   std::uint64_t step_start_clock_ = 0;
   std::uint64_t total_hits_ = 0;

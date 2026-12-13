@@ -162,6 +162,7 @@ class ComponentStepSource final : public StepSource {
       const SpecializationRequest& request) const override;
   StageExecutionFacts StageFacts(std::uint16_t stage) const override;
   bool UsesSideRows(std::uint16_t stage) const override;
+  bool UsesNonTokenSideRows(std::uint16_t stage) const override;
   bool SideRowsTakeMedia(std::uint16_t stage) const override;
   bool SideRowsAreCallers(std::uint16_t stage) const override;
   Status SideRows(std::uint16_t stage, std::uint16_t component,
@@ -242,6 +243,7 @@ class StagedStepSource final : public StepSource {
   }
   StageExecutionFacts StageFacts(std::uint16_t stage) const override;
   bool UsesSideRows(std::uint16_t stage) const override;
+  bool UsesNonTokenSideRows(std::uint16_t stage) const override;
   bool SideRowsTakeMedia(std::uint16_t stage) const override;
   bool SideRowsAreCallers(std::uint16_t stage) const override;
   Status SideRows(std::uint16_t stage, std::uint16_t component,

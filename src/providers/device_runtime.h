@@ -306,9 +306,22 @@ DeviceStatus Replay(const RecordedWork& work, NativeStream stream);
 //   from head_out_dev[s] to token_in_dev[s], writes *ran_flag_dev = 1, and
 //   runs the body; otherwise writes *ran_flag_dev = 0 and skips the body
 //   completely (leaving KV cache and recurrent state untouched).
+struct RowTableRelay {
+  std::uint64_t slots_dev = 0;        // destination row buffer (table->slots.base)
+  std::uint64_t buffer_dev = 0;       // block cache base (table->buffer_base + cache_offset)
+  std::uint64_t block_slots_dev = 0;  // per-4KiB-block cache slot index array (UINT32_MAX = miss)
+  std::uint64_t file_offset = 0;
+  std::uint64_t file_bytes = 0;
+  std::uint64_t row_bytes = 0;
+  std::uint32_t num_rows = 0;
+  std::uint32_t num_blocks = 0;
+};
+
 struct ConditionalRelayParams {
   static constexpr std::uint32_t kMaxSegments = 16;
   static constexpr std::uint32_t kMaxStopTokens = 32;
+  static constexpr std::uint32_t kMaxRowTables = 4;
+  static constexpr std::uint32_t kMaxRowTableBlocks = 16;
 
   std::uint32_t mode = 0;  // 0 = always run, 1 = check & relay
   std::uint32_t segment_count = 0;
@@ -320,7 +333,11 @@ struct ConditionalRelayParams {
   std::array<std::uint64_t, kMaxSegments> token_in_dev{};
   std::array<std::uint8_t, kMaxSegments> sampled{};
   std::array<std::int32_t, kMaxStopTokens> stop_tokens{};
+  std::uint32_t row_table_count = 0;
+  std::uint32_t reserved = 0;
+  std::array<RowTableRelay, kMaxRowTables> row_tables{};
 };
+static_assert(sizeof(ConditionalRelayParams) <= 1024);
 
 bool SupportsConditionalReplay();
 // Ends the recording and wraps it in a device-conditional node guarded by

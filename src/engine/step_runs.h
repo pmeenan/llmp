@@ -43,6 +43,8 @@
 
 namespace llmp::engine {
 
+class SlotProgram;
+
 // One step program's runs: how often it ran launch by launch, and its
 // recording once captured with the input copies the recording holds
 // (PlanRuns' counterpart).
@@ -90,8 +92,14 @@ struct StepPlanRuns {
 // measured planning time.
 struct StepPlanned {
   std::unique_ptr<kernels::StepProgram> program;
-  bool bound = false;       // Bind ran
-  bool positioned = false;  // never captured: Position before each run
+  const void* shared_owner = nullptr;     // SharedProgram* when wrapped in a SlotProgram
+  SlotProgram* shared_wrapper = nullptr;  // SlotProgram* inside `program` when shared
+  std::uint64_t shared_bytes = 0;         // shared StepProgram + SharedProgram bytes charged once
+  bool owns_shared_bytes = false;         // true on the single Entry carrying shared_bytes
+  bool bound = false;                     // Bind ran
+  bool positioned = false;                // never captured: Position before each run
+
+  void SetOwnsSharedBytes(bool owns);
 };
 // What a planned step holds on the host, as the plan budget counts it (the
 // lookahead's allowance check finds it by argument-dependent lookup).

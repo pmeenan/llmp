@@ -158,7 +158,7 @@ TEST(DraftScheduleTest, LoadRefusesWordsNoStateCouldGive) {
 TEST(VerifyWidthSelectorTest, BucketsAndContextBands) {
   using llmp::execution::VerifyWidthSelector;
   const VerifyWidthSelector sel7(7);
-  const std::vector<std::uint32_t> expected7{0U, 1U, 2U, 3U, 5U, 7U};
+  const std::vector<std::uint32_t> expected7{0U, 1U, 2U, 3U, 4U, 5U, 7U};
   EXPECT_EQ(std::vector<std::uint32_t>(sel7.buckets().begin(), sel7.buckets().end()), expected7);
 
   const VerifyWidthSelector sel4(4);
@@ -954,7 +954,7 @@ TEST(VerifyWidthSelectorTest, BlockDepth15CanonicalBucketsProbesPlainAtC4AndDrop
 
   VerifyWidthSelector sel(15U, /*autoregressive=*/false);
   EXPECT_EQ(sel.max_depth(), 15U);
-  const std::vector<std::uint32_t> expected15{0U, 1U, 2U, 3U, 7U, 15U};
+  const std::vector<std::uint32_t> expected15{0U, 1U, 2U, 3U, 4U, 5U, 7U, 11U, 15U};
   EXPECT_EQ(std::vector<std::uint32_t>(sel.buckets().begin(), sel.buckets().end()), expected15);
 
   // High-acceptance profile at C=1 with cheap per-row slope picks w = 15 via
@@ -1101,8 +1101,8 @@ TEST(VerifyWidthSelectorTest,
   sel.ObserveCost(4U, 0U, 3U, 108.0);
   sel.ObserveCost(4U, 0U, 3U, 108.0);
 
-  // Fresh C=4 prose batch: exits cold-start after 1 step (instead of 4) once
-  // acceptance shows plain beats every positive bucket.
+  // Fresh C=4 prose batch: requires at least 2 verify steps before
+  // early-plain-exit disables the drafter (never tripped by 1 noisy wave).
   std::array<AcceptanceProfile, 4> prose{};
   const std::array<const AcceptanceProfile*, 4> c4_prose{&prose[0], &prose[1], &prose[2],
                                                          &prose[3]};
@@ -1111,9 +1111,13 @@ TEST(VerifyWidthSelectorTest,
   EXPECT_EQ(first_cold.width, 3U);
   for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
   const auto after_one = sel.Choose(c4_prose, 256U, 4U);
-  EXPECT_FALSE(after_one.cold_start);
-  EXPECT_EQ(after_one.width, 0U);
-  EXPECT_FALSE(after_one.probing);
+  EXPECT_TRUE(after_one.cold_start);
+  EXPECT_EQ(after_one.width, 3U);
+  for (auto& p : prose) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
+  const auto after_two = sel.Choose(c4_prose, 256U, 4U);
+  EXPECT_FALSE(after_two.cold_start);
+  EXPECT_EQ(after_two.width, 0U);
+  EXPECT_FALSE(after_two.probing);
 
   // Fresh C=4 80-85% code batch (2/3 accepted on both steps): despite the
   // weight-1 0.5 prior dragging posterior E(3) below 2.77, empirical acceptance
@@ -1422,6 +1426,65 @@ TEST(VerifyWidthSelectorTest, CompactWaveCapLiftsForParallelBlockDraftersOnly) {
   // still capping max_depth=15 to <= 7 when E(7) < 1.0 + 0.80 * 7 = 6.6).
   const auto blk_choice = blk_sel.Choose(c4, 256U, 15U);
   EXPECT_EQ(blk_choice.width, 7U);
+}
+
+TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoStepsForPlainExit) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  for (const std::uint32_t max_depth : {7U, 15U}) {
+    VerifyWidthSelector sel(max_depth, /*autoregressive=*/false, /*is_moe=*/true);
+    EXPECT_TRUE(sel.is_moe());
+    sel.ObserveCost(1U, 0U, 0U, 46.0);
+    sel.ObserveCost(2U, 0U, 0U, 52.0);
+    sel.ObserveCost(4U, 0U, 0U, 69.0);
+    // Steep MoE verify slope (+8.5 ms/row) where plain beats low acceptance.
+    sel.ObserveCost(4U, 0U, 1U, 100.0);
+    sel.ObserveCost(4U, 0U, 2U, 120.0);
+    sel.ObserveCost(4U, 0U, 3U, 150.0);
+
+    std::array<AcceptanceProfile, 4> profs{};
+    const std::array<const AcceptanceProfile*, 1> c1{profs.data()};
+    const std::array<const AcceptanceProfile*, 2> c2{profs.data(), &profs[1]};
+    const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
+
+    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=2 for max_depth=15 (12 <= 16 rows)
+    // and w=1 for max_depth=7 (8 <= 8 rows).
+    const std::uint32_t expected_c4 = (max_depth == 7U) ? 1U : 2U;
+    const auto s1 = sel.Choose(c1, 256U, max_depth);
+    EXPECT_TRUE(s1.cold_start);
+    EXPECT_EQ(s1.width, 4U);
+
+    const auto s2 = sel.Choose(c2, 256U, max_depth);
+    EXPECT_TRUE(s2.cold_start);
+    EXPECT_EQ(s2.width, 3U);
+
+    const auto s4_0 = sel.Choose(c4, 256U, max_depth);
+    EXPECT_TRUE(s4_0.cold_start);
+    EXPECT_EQ(s4_0.width, expected_c4);
+
+    // After 1 bad C4 verify wave, must NOT trigger early_plain_exit yet!
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, expected_c4, 0U);
+    const auto s4_1 = sel.Choose(c4, 256U, max_depth);
+    EXPECT_TRUE(s4_1.cold_start);
+    EXPECT_EQ(s4_1.width, expected_c4);
+
+    // After 2 consecutive bad C4 verify waves, early_plain_exit triggers.
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, expected_c4, 0U);
+    const auto s4_2 = sel.Choose(c4, 256U, max_depth);
+    EXPECT_FALSE(s4_2.cold_start);
+    EXPECT_EQ(s4_2.width, 0U);
+
+    // Post-cold-start C1 with high acceptance steps up past cold-start cap w=4!
+    AcceptanceProfile hot_c1;
+    for (int i = 0; i < 8; ++i) hot_c1.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
+    sel.ObserveCost(1U, 0U, 4U, 75.0);
+    sel.ObserveCost(1U, 0U, 7U, 95.0);
+    if (max_depth == 15U) sel.ObserveCost(1U, 0U, 15U, 160.0);
+    const std::array<const AcceptanceProfile*, 1> c1_hot{&hot_c1};
+    EXPECT_GE(sel.Choose(c1_hot, 256U, max_depth).width, 7U);
+  }
 }
 
 }  // namespace

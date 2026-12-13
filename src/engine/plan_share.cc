@@ -12,11 +12,13 @@ namespace llmp::engine {
 namespace kn = llmp::kernels;
 
 SlotProgram::SlotProgram(std::shared_ptr<SharedProgram> shared, std::vector<std::uint8_t> slots,
-                         std::vector<std::uint64_t> table, PlanShareStats* stats)
+                         std::vector<std::uint64_t> table, PlanShareStats* stats,
+                         bool owns_shared_bytes)
     : shared_(std::move(shared)),
       slots_(std::move(slots)),
       table_(std::move(table)),
-      stats_(stats) {}
+      stats_(stats),
+      owns_shared_bytes_(owns_shared_bytes) {}
 
 std::expected<void, kn::StepFailure> SlotProgram::Ensure(kn::StepLaunch& launch) const {
   SharedProgram& shared = *shared_;
@@ -51,10 +53,15 @@ void SlotProgram::ConstructionPaid() {
   kn::StepProgram::ConstructionPaid();
 }
 
-std::uint64_t SlotProgram::host_bytes() const {
-  return program().host_bytes() + sizeof(*this) + sizeof(SharedProgram) +
-         (slots_.capacity() * sizeof(std::uint8_t)) + (table_.capacity() * sizeof(std::uint64_t)) +
+std::uint64_t SlotProgram::wrapper_host_bytes() const {
+  return sizeof(*this) + (slots_.capacity() * sizeof(std::uint8_t)) +
+         (table_.capacity() * sizeof(std::uint64_t)) +
          (tensors_.capacity() * sizeof(kn::TensorUse));
+}
+
+std::uint64_t SlotProgram::host_bytes() const {
+  return (owns_shared_bytes_ ? program().host_bytes() + sizeof(SharedProgram) : 0ULL) +
+         wrapper_host_bytes();
 }
 
 std::expected<void, kn::StepFailure> SlotProgram::Bind(kn::StepLaunch& launch) {

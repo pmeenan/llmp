@@ -128,11 +128,15 @@ class StepSource : public ShapeExecutionFacts {
   virtual StageExecutionFacts StageFacts(std::uint16_t stage) const {
     return {
         .uses_side_rows = UsesSideRows(stage),
+        .uses_non_token_side_rows = UsesNonTokenSideRows(stage),
         .commit_buffers = [this, stage](std::uint32_t rows) { return CommitBuffers(stage, rows); }};
   }
   // A side-table component's row IDs from the owner's complete token
   // history. Pure host work before any state admission or device writes.
   virtual bool UsesSideRows(std::uint16_t /*stage*/) const { return false; }
+  // True when a side-table component requires non-identity row derivation
+  // (e.g. PLE n-gram hashing or caller-supplied IDs rather than token IDs).
+  virtual bool UsesNonTokenSideRows(std::uint16_t stage) const { return UsesSideRows(stage); }
   // Whether every side table of the stage maps a media row's key (an
   // injected row's, Llm::MediaKey) in its side rows (slice P4b).
   virtual bool SideRowsTakeMedia(std::uint16_t /*stage*/) const { return false; }
@@ -651,7 +655,11 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
   void CancelPipelined();
   Status DrainPipelined(bool discard_if_ran = false);
+  static constexpr std::uint64_t kPipeRanFlagOffset = 1024;
+  static constexpr std::uint64_t kPipeControlBytes = 2048;
+
   bool StageHasInPlaceState(std::size_t stage = 0) const noexcept;
+  bool RowTablesSupportPipeline() const noexcept;
   bool CanPipelineConditional(const planner::StepShape& shape) const noexcept;
   bool HasPendingPipeline() const {
     return pipelined_.has_value() || completed_pipelined_.has_value();
@@ -861,8 +869,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // lowered program made the shared program of `shape`'s assignments, if it
   // is rebindable (left as it is otherwise).
   Plans::Entry* Share(const planner::StepShape& shape);
-  void Keep(const planner::StepShape& shape, std::unique_ptr<kernels::StepProgram>& program,
-            double seconds);
+  void Keep(const planner::StepShape& shape, StepPlanned& planned, double seconds);
   // A key with each segment's slot replaced by its ordinal: its plan's
   // identity across assignments.
   static planner::PlanKey SlotFree(planner::PlanKey key);
@@ -1059,6 +1066,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint64_t active_landing_offset = 0;
     std::uint64_t cache_offset = 0;
     PleBlockCache block_cache;
+    std::uint32_t* block_slots = nullptr;
+    std::uint64_t block_slots_count = 0;
+    std::uint64_t buffer_dev_addr = 0;
+    std::uint64_t block_slots_dev_addr = 0;
     PleBlockCache::StepPlan resolved_step;
     bool step_used_cache = false;
     bool step_from_prefetch = false;
