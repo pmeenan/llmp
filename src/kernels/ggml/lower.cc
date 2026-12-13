@@ -102,14 +102,15 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
     return;
   }
   const auto stays = [&](std::string_view implementation) {
-    return on_stream ? on_stream(implementation)
-                     : implementation == kMulMatCublas || implementation == kMulMatCublasQ ||
-                           implementation == kMulMatCublasBiasName ||
-                           implementation == kQkvCublasF16Name ||
-                           implementation == kBiasGeluMulMatBiasName ||
-                           implementation == kMlpGeluF16Name || implementation == kGemmBf16Name ||
-                           implementation == kGemmBf16QuantName ||
-                           implementation == kGemmBf16LtName;
+    return on_stream
+               ? on_stream(implementation)
+               : implementation == kMulMatCublas || implementation == kMulMatCublasQ ||
+                     implementation == kMulMatCublasBiasName ||
+                     implementation == kMulMatTransposedWName ||
+                     implementation == kQkvCublasF16Name ||
+                     implementation == kBiasGeluMulMatBiasName ||
+                     implementation == kMlpGeluF16Name || implementation == kGemmBf16Name ||
+                     implementation == kGemmBf16QuantName || implementation == kGemmBf16LtName;
   };
   std::unordered_map<const ggml_tensor*, LaneTag> tag;
   tag.reserve(tags.size());
@@ -5245,6 +5246,22 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         const std::array origins{i, *c_match};
         if (auto e = emit(kCopy3dF16Name, {want[0], wanted[*c_match][0]}, origins); !e) return e;
         continue;
+      }
+      // 2b2. ggml.cont (transposed-01 dense F16/BF16/F32 weight view) +
+      //      ggml.mul_mat -> llmp.mul_mat_transposed_w (reads weight directly
+      //      with CUBLAS_OP_N, eliding the per-step transpose copy). Keep
+      //      row-invariant verify plans on row-by-row MMVF (D-092), and keep
+      //      cuBLAS on lane 0.
+      if (!device_.row_invariant && !plan_.owner_row_invariant && plan_.steps[i].lane == 0) {
+        if (const auto m_idx = next_real(i); m_idx && wanted[*m_idx].size() == 1 &&
+                                             wanted[*m_idx][0]->op == GGML_OP_MUL_MAT &&
+                                             dead_tensor(want[0], wanted[*m_idx][0]) &&
+                                             MulMatTransposedWPairs(want[0], wanted[*m_idx][0])) {
+          const std::array origins{i, *m_idx};
+          if (auto e = emit(kMulMatTransposedWName, {want[0], wanted[*m_idx][0]}, origins); !e)
+            return e;
+          continue;
+        }
       }
       // 2c. ggml.cont (2D transpose) + ggml.add (residual) + ggml.cont (2D transpose)
       //     -> llmp.transpose_add_transpose (keeps residual add live, elides first transpose).
@@ -11780,6 +11797,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kCopy3dF16Name) {
       if (step.nodes.size() != 2) return Refused("a copy3d-f16 step without its two nodes");
       if (!measuring) valid = CheckCopy3dF16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kMulMatTransposedWName) {
+      if (step.nodes.size() != 2)
+        return Refused("a mul-mat-transposed-w step without its two nodes");
+      if (!measuring) valid = CheckMulMatTransposedW(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kTransposeAddTransposeName) {
       if (step.nodes.size() != 3)
         return Refused("a transpose-add-transpose step without its three nodes");
@@ -11931,8 +11952,7 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("a MoE combine/add pair without its two nodes");
       if (!measuring) valid = CheckMoeCombineAdd(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kHcPrepBf16OutName ||
-               step.implementation == kHcPrepBf16Name ||
-               step.implementation == kHcPrepBf16InName) {
+               step.implementation == kHcPrepBf16Name || step.implementation == kHcPrepBf16InName) {
       if (step.nodes.size() != 1) return Refused("a compact BF16 hc_prep step without its node");
       if (!measuring) {
         const bool bf16_in = step.implementation != kHcPrepBf16OutName;

@@ -3916,6 +3916,102 @@ std::expected<void, KernelFailure> CheckCopy3dF16(const ggml_tensor* cont, const
   return {};
 }
 
+bool MulMatTransposedWPairs(const ggml_tensor* cont, const ggml_tensor* mul) {
+  if (cont == nullptr || mul == nullptr || cont->op != GGML_OP_CONT || mul->op != GGML_OP_MUL_MAT ||
+      mul->src[0] != cont || cont->src[0] == nullptr || mul->src[1] == nullptr) {
+    return false;
+  }
+  if (Tf32Product(mul)) return false;
+  std::int32_t hint = 0;
+  std::memcpy(&hint, &mul->op_params[1], sizeof(hint));
+  if (hint != GGML_HINT_NONE) return false;
+  const ggml_tensor* w = cont->src[0];
+  const ggml_tensor* x = mul->src[1];
+  // Never read the elided cont buffer through mul->src[1] (e.g. MatMul(cont, cont)).
+  if (detail::Root(x) == cont) return false;
+  if (w->type != cont->type ||
+      (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32)) {
+    return false;
+  }
+  if (mul->op_params[0] != GGML_PREC_UNDEFINED &&
+      (w->type != GGML_TYPE_F32 || mul->op_params[0] != GGML_PREC_F32)) {
+    return false;
+  }
+  const bool x_ok =
+      x->type == GGML_TYPE_F32 || (x->type == GGML_TYPE_F16 && w->type == GGML_TYPE_F16);
+  if (!x_ok || mul->type != GGML_TYPE_F32 || !Packed(cont) || !Packed(mul)) return false;
+  if (w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] != 1) return false;
+  if (w->ne[0] != cont->ne[0] || w->ne[1] != cont->ne[1] || w->ne[2] != cont->ne[2] ||
+      w->ne[3] != cont->ne[3]) {
+    return false;
+  }
+  if (x->ne[0] != w->ne[0] || x->ne[1] <= 0 || x->ne[2] <= 0 || x->ne[3] != 1) return false;
+  if (w->ne[2] != x->ne[2] && w->ne[2] != 1) return false;
+  if (mul->ne[0] != w->ne[1] || mul->ne[1] != x->ne[1] || mul->ne[2] != x->ne[2] ||
+      mul->ne[3] != 1) {
+    return false;
+  }
+  const std::size_t elem = ggml_type_size(w->type);
+  if (elem == 0 || w->nb[1] != elem || w->nb[0] < static_cast<std::size_t>(w->ne[1]) * elem ||
+      (w->nb[0] % elem) != 0 || (w->nb[2] % elem) != 0 || (w->nb[3] % elem) != 0) {
+    return false;
+  }
+  const std::size_t x_elem = ggml_type_size(x->type);
+  if (x_elem == 0 || x->nb[0] != x_elem || (x->nb[1] % x_elem) != 0 || (x->nb[2] % x_elem) != 0 ||
+      (x->nb[3] % x_elem) != 0) {
+    return false;
+  }
+  const bool direct_x = (w->type == GGML_TYPE_F32) || (x->type == GGML_TYPE_F16);
+  if (direct_x && x->ne[1] > 1 && x->nb[1] < static_cast<std::size_t>(x->ne[0]) * x_elem) {
+    return false;
+  }
+  constexpr std::int64_t kMaxInt32 = std::numeric_limits<std::int32_t>::max();
+  if (w->ne[0] > kMaxInt32 || w->ne[1] > kMaxInt32 || x->ne[1] > kMaxInt32 ||
+      x->ne[2] > kMaxInt32 || static_cast<std::int64_t>(w->nb[0] / elem) > kMaxInt32 ||
+      (direct_x && x->ne[1] > 1 && static_cast<std::int64_t>(x->nb[1] / x_elem) > kMaxInt32)) {
+    return false;
+  }
+  const auto w_elems = Product({w->ne[0], w->ne[1], w->ne[2]});
+  const auto x_elems = Product({x->ne[0], x->ne[1], x->ne[2]});
+  const auto mul_elems = Product({mul->ne[0], mul->ne[1], mul->ne[2]});
+  constexpr std::uint64_t kObjectMax =
+      static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+  if (!w_elems || !x_elems || !mul_elems || *w_elems > kObjectMax / sizeof(float) ||
+      *x_elems > kObjectMax / sizeof(float) || *mul_elems > kObjectMax / sizeof(float)) {
+    return false;
+  }
+  if (!direct_x && ggml_is_contiguous(x)) {
+    const std::uint64_t threads = (*x_elems % 4 == 0) ? (*x_elems / 4) : *x_elems;
+    if ((threads + 255) / 256 > kInt32Max) return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckMulMatTransposedW(const ggml_tensor* cont,
+                                                          const ggml_tensor* mul) {
+  if (cont == nullptr || mul == nullptr || !detail::Bound(cont->src[0]) ||
+      !detail::Bound(mul->src[1]) || !detail::Bound(mul) ||
+      detail::AnyEmpty({cont->src[0], mul->src[1], mul}) ||
+      !detail::AllSane({cont->src[0], mul->src[1], mul})) {
+    return Rejected("llmp.mul_mat_transposed_w requires bound non-empty weight, input and output");
+  }
+  if (!MulMatTransposedWPairs(cont, mul)) {
+    return Rejected("llmp.mul_mat_transposed_w requires transposed-01 dense weight Cont + MatMul");
+  }
+  const ggml_tensor* w = cont->src[0];
+  const ggml_tensor* x = mul->src[1];
+  const std::size_t elem = ggml_type_size(w->type);
+  const std::size_t x_elem = ggml_type_size(x->type);
+  if (!detail::Aligned(w, elem) || !detail::Aligned(x, x_elem) ||
+      !detail::Aligned(mul, sizeof(float))) {
+    return Rejected("llmp.mul_mat_transposed_w operands are misaligned");
+  }
+  if (!detail::AllCurrent({w, x, mul}) || detail::Overlap(mul, w) || detail::Overlap(mul, x)) {
+    return Rejected("llmp.mul_mat_transposed_w output overlaps operand or uses stale view");
+  }
+  return {};
+}
+
 bool TransposeAddTransposePairs(const ggml_tensor* t1, const ggml_tensor* add,
                                 const ggml_tensor* t2) {
   if (t1 == nullptr || add == nullptr || t2 == nullptr || t1->op != GGML_OP_CONT ||

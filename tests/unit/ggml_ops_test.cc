@@ -2887,4 +2887,146 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
   }
 }
 
+TEST_F(GgmlOpsTest, MulMatTransposedWMatchesReference) {
+  EXPECT_TRUE(llmp::kernels::ggml::UsesCublas(llmp::kernels::ggml::kMulMatTransposedWName));
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (100 * major) + (10 * minor);
+  const Bytes lt_bytes = llmp::kernels::ggml::CublasHandle::UpstreamWorkspace(cc);
+  void* lt_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&lt_ws, lt_bytes.value()), cudaSuccess);
+  malloced_.push_back(lt_ws);
+  auto cublas = llmp::kernels::ggml::CublasHandle::Create(
+      0, *execution_, stream_, {.base = reinterpret_cast<std::uintptr_t>(lt_ws), .size = lt_bytes});
+  ASSERT_TRUE(cublas.has_value()) << cublas.error().detail;
+
+  const Bytes scratch_bytes = Bytes(8ULL << 20U);
+  void* scratch_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&scratch_ws, scratch_bytes.value()), cudaSuccess);
+  malloced_.push_back(scratch_ws);
+  auto launch_res = LaunchContext::Create(
+      0, *execution_, stream_,
+      {.base = reinterpret_cast<std::uintptr_t>(scratch_ws), .size = scratch_bytes}, cublas->get());
+  ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
+  auto& launch = *launch_res;
+
+  struct Case {
+    const char* name;
+    ggml_type w_type;
+    ggml_type x_type;
+    std::int64_t kv_rank;
+    std::int64_t qk_nope;
+    std::int64_t w_heads;
+    std::int64_t x_heads;
+    std::int64_t rows;
+    std::int64_t extra_cols;
+    double tol;
+    int min_cc;
+  };
+  const std::array<Case, 6> cases{{
+      {"mla_f16_f32_rows1", GGML_TYPE_F16, GGML_TYPE_F32, 512, 64, 64, 64, 1, 128, 1e-2, 530},
+      {"mla_f16_f32_rows4", GGML_TYPE_F16, GGML_TYPE_F32, 512, 64, 64, 64, 4, 128, 1e-2, 530},
+      {"f16_f16_direct", GGML_TYPE_F16, GGML_TYPE_F16, 64, 32, 8, 8, 4, 16, 1e-2, 700},
+      {"bf16_f32_strided", GGML_TYPE_BF16, GGML_TYPE_F32, 64, 32, 8, 8, 4, 16, 5e-2, 800},
+      {"f32_f32_direct", GGML_TYPE_F32, GGML_TYPE_F32, 64, 32, 8, 8, 4, 16, 1e-4, 0},
+      {"broadcast_w_heads", GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 1, 8, 4, 16, 1e-2, 530},
+  }};
+
+  std::uint64_t seed = 100;
+  for (const Case& tc : cases) {
+    if (cc < tc.min_cc) continue;
+    SCOPED_TRACE(tc.name);
+    auto case_arena = TensorArena::Create(16).value();
+    ggml_context* case_c = case_arena.context();
+
+    const std::int64_t raw_cols = tc.kv_rank + tc.extra_cols;
+    const std::size_t raw_elems = static_cast<std::size_t>(raw_cols * tc.qk_nope * tc.w_heads);
+    const std::vector<float> raw_f32 = Values(seed++, raw_elems, 0.25f);
+    std::vector<double> w_ref(raw_elems);
+
+    ggml_tensor* kvb_raw = ggml_new_tensor_2d(case_c, tc.w_type, raw_cols, tc.qk_nope * tc.w_heads);
+    if (tc.w_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> raw_f16(raw_elems);
+      for (std::size_t i = 0; i < raw_elems; ++i) {
+        raw_f16[i] = ggml_fp32_to_fp16(raw_f32[i]);
+        w_ref[i] = static_cast<double>(ggml_fp16_to_fp32(raw_f16[i]));
+      }
+      Place(Memory::kCudaMalloc, kvb_raw, raw_f16);
+    } else if (tc.w_type == GGML_TYPE_BF16) {
+      std::vector<ggml_bf16_t> raw_bf16(raw_elems);
+      for (std::size_t i = 0; i < raw_elems; ++i) {
+        raw_bf16[i] = ggml_fp32_to_bf16(raw_f32[i]);
+        w_ref[i] = static_cast<double>(ggml_bf16_to_fp32(raw_bf16[i]));
+      }
+      Place(Memory::kCudaMalloc, kvb_raw, raw_bf16);
+    } else {
+      for (std::size_t i = 0; i < raw_elems; ++i) w_ref[i] = static_cast<double>(raw_f32[i]);
+      Place(Memory::kCudaMalloc, kvb_raw, raw_f32);
+    }
+
+    const std::size_t w_elem = ggml_type_size(tc.w_type);
+    const std::size_t row_bytes = static_cast<std::size_t>(raw_cols) * w_elem;
+    const std::size_t head_bytes = static_cast<std::size_t>(tc.qk_nope) * row_bytes;
+    ggml_tensor* merged_kb_t =
+        ggml_view_4d(case_c, kvb_raw, tc.kv_rank, tc.qk_nope, tc.w_heads, 1, row_bytes, head_bytes,
+                     head_bytes * static_cast<std::size_t>(tc.w_heads), 0);
+    ggml_tensor* perm_w = ggml_permute(case_c, merged_kb_t, 1, 0, 2, 3);
+
+    // Poison `cont`'s GPU buffer with NaNs to verify RunMulMatTransposedW reads `w` directly.
+    const std::size_t cont_elems = static_cast<std::size_t>(tc.qk_nope * tc.kv_rank * tc.w_heads);
+    ggml_tensor* cont = ggml_cont(case_c, perm_w);
+    if (tc.w_type == GGML_TYPE_F16) {
+      Place(Memory::kCudaMalloc, cont, std::vector<std::uint16_t>(cont_elems, kPoisonHalf));
+    } else if (tc.w_type == GGML_TYPE_BF16) {
+      Place(Memory::kCudaMalloc, cont, std::vector<std::uint16_t>(cont_elems, 0x7fc0U));
+    } else {
+      Place(Memory::kCudaMalloc, cont,
+            std::vector<float>(cont_elems, std::numeric_limits<float>::quiet_NaN()));
+    }
+
+    const std::size_t q_elems = static_cast<std::size_t>(tc.qk_nope * tc.x_heads * tc.rows);
+    const std::vector<float> q_f32 = Values(seed++, q_elems, 0.25f);
+    std::vector<double> q_ref(q_elems);
+    ggml_tensor* q_nope = ggml_new_tensor_3d(case_c, tc.x_type, tc.qk_nope, tc.x_heads, tc.rows);
+    if (tc.x_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> q_f16(q_elems);
+      for (std::size_t i = 0; i < q_elems; ++i) {
+        q_f16[i] = ggml_fp32_to_fp16(q_f32[i]);
+        q_ref[i] = static_cast<double>(ggml_fp16_to_fp32(q_f16[i]));
+      }
+      Place(Memory::kCudaMalloc, q_nope, q_f16);
+    } else {
+      for (std::size_t i = 0; i < q_elems; ++i) q_ref[i] = static_cast<double>(q_f32[i]);
+      Place(Memory::kCudaMalloc, q_nope, q_f32);
+    }
+    ggml_tensor* x = ggml_permute(case_c, q_nope, 0, 2, 1, 3);
+    ggml_tensor* mul = Place(Memory::kCudaMalloc, ggml_mul_mat(case_c, cont, x));
+
+    Launched(llmp::kernels::ggml::RunMulMatTransposedW(*launch, cont, mul), tc.name);
+    Finish();
+
+    const std::vector<float> got = Download(mul);
+    std::vector<double> want(static_cast<std::size_t>(tc.kv_rank * tc.rows * tc.x_heads), 0.0);
+    for (std::int64_t h = 0; h < tc.x_heads; ++h) {
+      const std::int64_t hw = (tc.w_heads == 1) ? 0 : h;
+      for (std::int64_t row = 0; row < tc.rows; ++row) {
+        for (std::int64_t r = 0; r < tc.kv_rank; ++r) {
+          double acc = 0.0;
+          for (std::int64_t d = 0; d < tc.qk_nope; ++d) {
+            const double w_val =
+                w_ref[static_cast<std::size_t>(r + ((d + (hw * tc.qk_nope)) * raw_cols))];
+            const double x_val =
+                q_ref[static_cast<std::size_t>(d + ((h + (row * tc.x_heads)) * tc.qk_nope))];
+            acc += w_val * x_val;
+          }
+          want[static_cast<std::size_t>(r + ((row + (h * tc.rows)) * tc.kv_rank))] = acc;
+        }
+      }
+    }
+    ExpectClose(got, want, tc.tol, tc.name);
+  }
+}
+
 }  // namespace

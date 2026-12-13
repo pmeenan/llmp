@@ -179,6 +179,22 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
        if (!cublas) return std::unexpected(cublas.error());
        return cublas->scratch;
      }},
+    {kMulMatTransposedWName,
+     [](const LaunchContext&, const PlanStep& step) -> Planned {
+       if (step.nodes.size() != 2 || step.nodes[0] == nullptr || step.nodes[1] == nullptr ||
+           step.nodes[0]->src[0] == nullptr || step.nodes[1]->src[1] == nullptr) {
+         return std::unexpected(
+             KernelFailure{.error = KernelError::kRejected,
+                           .detail = "llmp.mul_mat_transposed_w requires cont and mul_mat nodes"});
+       }
+       const ggml_tensor* w = step.nodes[0]->src[0];
+       const ggml_tensor* x = step.nodes[1]->src[1];
+       if ((w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32) {
+         const std::uint64_t bytes = static_cast<std::uint64_t>(ggml_nelements(x)) * 2ULL;
+         return ((bytes + 255ULL) / 256ULL) * 256ULL;
+       }
+       return std::uint64_t{0};
+     }},
     {kQkvCublasF16Name,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto cublas = PlanMulMatCublas(launch, step.nodes.front());

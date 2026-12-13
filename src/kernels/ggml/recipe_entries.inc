@@ -412,6 +412,14 @@ LLMP_GGML_RECIPE(kCopy3dF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  2, ([](ConstNodes n) { return CheckCopy3dF16(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunCopy3dF16(launch, n[0], n[1]); }))
 
+LLMP_GGML_RECIPE(kMulMatTransposedWName, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "MulMatTransposedW: fused transposed-01 dense weight Cont + batched MatMul via "
+                 "cuBLAS CUBLAS_OP_N; paired by lowering",
+                 2, ([](ConstNodes n) { return CheckMulMatTransposedW(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMulMatTransposedW(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE(kTransposeAddTransposeName, llmp::ir::Primitive(llmp::ir::Op::kCont),
                  "TransposeAddTransposeKernel: fused 2D transpose + residual add + 2D transpose "
                  "writing both residual and transposed outputs; paired by lowering",

@@ -56,6 +56,25 @@ bool Quantized(format::Encoding encoding) {
          encoding == format::Encoding::kF8E4M3;
 }
 
+bool AcceptsKvCacheEncoding(const spec::ComponentRef& component, const ComponentDef& definition) {
+  const bool has_kv_encoding = std::ranges::any_of(
+      definition.params, [](const ParamSpec& p) { return p.name == "kv_encoding"; });
+  if (!has_kv_encoding) return false;
+  // Stateless attention keeps no KV cache; injected cross-attention caches
+  // (e.g. DFlash2/DSpark drafters) use a dedicated F16 ring/injected cache
+  // separate from the target's KV cache.
+  if (const auto* stateless = component.Find("stateless"); stateless != nullptr) {
+    if (const auto* flag = std::get_if<bool>(&stateless->value); flag != nullptr && *flag)
+      return false;
+  }
+  if (const auto* cache = component.Find("cache"); cache != nullptr) {
+    if (const auto* kind = std::get_if<std::string>(&cache->value);
+        kind != nullptr && *kind == "injected")
+      return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name) {
@@ -104,9 +123,7 @@ std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::Model
         [&](const spec::ComponentRef& component, bool layer) -> std::expected<void, std::string> {
           const auto* definition = Find(component.kind, component.version);
           if (!definition) return std::unexpected("KV encoding encountered an unknown component");
-          const bool has_kv_encoding = std::ranges::any_of(
-              definition->params, [](const ParamSpec& p) { return p.name == "kv_encoding"; });
-          if (has_kv_encoding) {
+          if (AcceptsKvCacheEncoding(component, *definition)) {
             if (!layer || component.params.size() >= spec::kMaxParams ||
                 ++count > spec::kMaxComponents)
               return std::unexpected("KV parameter inventory exceeds the catalog bound");
@@ -154,9 +171,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
         [&](const spec::ComponentRef& component, bool layer) -> std::expected<void, std::string> {
           const auto* definition = Find(component.kind, component.version);
           if (!definition) return std::unexpected("KV encoding encountered an unknown component");
-          const bool has_kv_encoding = std::ranges::any_of(
-              definition->params, [](const ParamSpec& p) { return p.name == "kv_encoding"; });
-          if (!has_kv_encoding) {
+          if (!AcceptsKvCacheEncoding(component, *definition)) {
             return {};
           }
           // The catalog has bounded canonical parameters. Reject list inputs
@@ -187,9 +202,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
     for (auto& layer : stage.layers)
       for (auto& component : layer.components) {
         const auto* definition = Find(component.kind, component.version);
-        if (definition && std::ranges::any_of(definition->params, [](const ParamSpec& p) {
-              return p.name == "kv_encoding";
-            })) {
+        if (definition && AcceptsKvCacheEncoding(component, *definition)) {
           SetEncoding(component, name);
         }
       }

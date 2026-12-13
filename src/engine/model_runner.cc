@@ -2415,14 +2415,15 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
   const auto started = std::chrono::steady_clock::now();
   // Allow prewarm to spill beyond `plan_floor_bytes_` / `host_floor_` into
   // genuinely free node budget (without triggering reclaims or starving KV
-  // cache on tight discrete GPUs). On large-memory hosts (e.g. 128 GB GB10),
-  // this lets all canonical hot MTP/speculative plans & graphs prewarm cleanly.
+  // cache on tight discrete GPUs). Scaling with free memory (leaving 75% and
+  // at least 512 MiB free) lets large-memory hosts (e.g. 128 GB GB10) prewarm
+  // all canonical hot speculative graphs for deep composed models without
+  // hitting a fixed byte ceiling.
   constexpr std::uint64_t kPrewarmBudgetReserve = std::uint64_t{512} << 20U;
-  constexpr std::uint64_t kMaxPrewarmExtraBytes = std::uint64_t{4} << 30U;
   std::uint64_t extra_budget = 0;
   if (const auto free = node_.FreeBytes(); free && *free > kPrewarmBudgetReserve) {
     const std::uint64_t above_reserve = *free - kPrewarmBudgetReserve;
-    extra_budget = std::min({above_reserve, *free / 4U, kMaxPrewarmExtraBytes});
+    extra_budget = std::min(above_reserve, *free / 4U);
   }
   const std::uint64_t host_floor = node_.host_floor();
   const std::uint64_t host_start = node_.host_counted();

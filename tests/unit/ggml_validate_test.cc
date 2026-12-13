@@ -1730,6 +1730,150 @@ TEST_F(GgmlOpsValidateTest, TransformerPostPlanFusionsValidateAndRejectInvalidOp
   }
 }
 
+TEST_F(GgmlValidateTest, MulMatTransposedWValidatesAndRejectsInvalidLayouts) {
+  namespace kg = llmp::kernels::ggml;
+  auto local_arena = TensorArena::Create(256).value();
+  ggml_context* ctx = local_arena.context();
+
+  auto make_valid = [&](ggml_type w_type, ggml_type x_type, std::int64_t kv_rank,
+                        std::int64_t qk_nope, std::int64_t w_heads, std::int64_t x_heads,
+                        std::int64_t rows, bool strided_kvb) {
+    const std::size_t w_elem = ggml_type_size(w_type);
+    const std::int64_t raw_cols = strided_kvb ? kv_rank + 128 : kv_rank;
+    auto* kvb_raw = Bound(
+        ggml_new_tensor_2d(ctx, w_type, raw_cols, qk_nope * std::max<std::int64_t>(w_heads, 1)));
+    const std::size_t row_bytes = static_cast<std::size_t>(raw_cols) * w_elem;
+    const std::size_t head_bytes = static_cast<std::size_t>(qk_nope) * row_bytes;
+    auto* merged_kb_t = ggml_view_4d(ctx, kvb_raw, kv_rank, qk_nope, w_heads, 1, row_bytes,
+                                     head_bytes, head_bytes * static_cast<std::size_t>(w_heads), 0);
+    auto* perm_w = ggml_permute(ctx, merged_kb_t, 1, 0, 2, 3);  // [qk_nope, kv_rank, w_heads, 1]
+    auto* cont = Bound(ggml_cont(ctx, perm_w));
+    auto* q_nope = Bound(ggml_new_tensor_3d(ctx, x_type, qk_nope, x_heads, rows));
+    auto* x = ggml_permute(ctx, q_nope, 0, 2, 1, 3);  // [qk_nope, rows, x_heads, 1]
+    auto* mul = Bound(ggml_mul_mat(ctx, cont, x));
+    return std::tuple{kvb_raw, merged_kb_t, cont, q_nope, x, mul};
+  };
+
+  for (const auto [w_type, x_type] : std::array<std::pair<ggml_type, ggml_type>, 4>{
+           std::pair{GGML_TYPE_F16, GGML_TYPE_F32},
+           std::pair{GGML_TYPE_F16, GGML_TYPE_F16},
+           std::pair{GGML_TYPE_BF16, GGML_TYPE_F32},
+           std::pair{GGML_TYPE_F32, GGML_TYPE_F32},
+       }) {
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}}) {
+      auto [kvb_raw, w, cont, q_nope, x, mul] =
+          make_valid(w_type, x_type, 512, 64, 64, 64, rows, true);
+      EXPECT_TRUE(kg::MulMatTransposedWPairs(cont, mul));
+      EXPECT_TRUE(kg::CheckMulMatTransposedW(cont, mul).has_value());
+    }
+  }
+
+  // Broadcasted weight batch (w->ne[2] == 1) is accepted.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 1, 8, 4, true);
+    EXPECT_TRUE(kg::MulMatTransposedWPairs(cont, mul));
+    EXPECT_TRUE(kg::CheckMulMatTransposedW(cont, mul).has_value());
+  }
+
+  // Wrong permutation ({0, 2, 1, 3}) must be rejected.
+  {
+    auto* w = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 8, 64, 1));
+    auto* perm_wrong = ggml_permute(ctx, w, 0, 2, 1, 3);
+    auto* cont = Bound(ggml_cont(ctx, perm_wrong));
+    auto* x = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 4, 8, 1));
+    auto* mul = Bound(ggml_mul_mat(ctx, cont, x));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Non-contiguous inner dim on x (x->nb[0] != x_elem) must be rejected.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 8, 8, 4, false);
+    x->nb[0] = ggml_type_size(x->type) * 2;
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // GQA batch mismatch (w->ne[2] == 2, x->ne[2] == 8) must be rejected.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 2, 8, 4, false);
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Outer batch ne[3] > 1 must be rejected.
+  {
+    auto* w = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 32, 4, 2));
+    auto* cont = Bound(ggml_cont(ctx, ggml_permute(ctx, w, 1, 0, 2, 3)));
+    auto* x = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 4, 4, 2));
+    auto* mul = Bound(ggml_mul_mat(ctx, cont, x));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Swapped MatMul operand order (cont as src[1]) must be rejected.
+  {
+    auto* w = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 64, 8, 1));
+    auto* cont = Bound(ggml_cont(ctx, ggml_permute(ctx, w, 1, 0, 2, 3)));
+    auto* x = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 4, 8, 1));
+    auto* mul = Bound(ggml_mul_mat(ctx, x, cont));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Self-alias: x rooted in the elided cont buffer must be rejected.
+  {
+    auto* w = Bound(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 32, 4, 1));
+    auto* cont = Bound(ggml_cont(ctx, ggml_permute(ctx, w, 1, 0, 2, 3)));
+    auto* mul_direct = Bound(ggml_mul_mat(ctx, cont, cont));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul_direct));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul_direct));
+
+    auto* x_view = ggml_permute(ctx, cont, 0, 1, 2, 3);
+    auto* mul_view = Bound(ggml_mul_mat(ctx, cont, x_view));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul_view));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul_view));
+  }
+
+  // GGML_PREC_F32 on non-F32 weights must be rejected rather than silently downcasting x.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 8, 8, 4, true);
+    ASSERT_TRUE(ggml_prec_set_acc(mul, GGML_PREC_F32));
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Tf32Product on F32 weights must be rejected.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F32, GGML_TYPE_F32, 64, 32, 8, 8, 4, true);
+    mul->op_params[kg::kTf32OpParam] = 1;
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Non-packed mul (even when ne[1] == 1 or ne[0] == 1) must be rejected.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 8, 8, 1, true);
+    mul->nb[1] += sizeof(float);
+    EXPECT_FALSE(kg::MulMatTransposedWPairs(cont, mul));
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+
+  // Output aliasing w must be rejected.
+  {
+    auto [kvb_raw, w, cont, q_nope, x, mul] =
+        make_valid(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32, 8, 8, 4, false);
+    mul->data = kvb_raw->data;
+    Rejected(kg::CheckMulMatTransposedW(cont, mul));
+  }
+}
+
 TEST_F(GgmlValidateTest, StridedRmsNormAndStridedSigmoidMulValidation) {
   namespace kg = llmp::kernels::ggml;
   // Interleaved [q(256), gate(256)] per head across 24 heads, 4 rows.

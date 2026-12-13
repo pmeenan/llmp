@@ -2715,6 +2715,7 @@ inline constexpr std::string_view kMulMatCublasBiasName = "llmp.mul_mat_cublas_b
 inline constexpr std::string_view kAddVec4Name = "llmp.add_vec4";
 inline constexpr std::string_view kBiasGeluMulMatBiasName = "llmp.bias_gelu_mul_mat_bias";
 inline constexpr std::string_view kCopy3dF16Name = "llmp.copy3d_f16";
+inline constexpr std::string_view kMulMatTransposedWName = "llmp.mul_mat_transposed_w";
 inline constexpr std::string_view kTransposeAddTransposeName = "llmp.transpose_add_transpose";
 inline constexpr std::string_view kMlpGeluF16Name = "llmp.mlp_gelu_f16";
 inline constexpr std::string_view kMulMatF16VecBiasName = "llmp.mul_mat_f16_vec_bias";
@@ -2795,6 +2796,12 @@ bool Copy3dF16Pairs(const ggml_tensor* cont, const ggml_tensor* cpy);
 std::expected<void, KernelFailure> CheckCopy3dF16(const ggml_tensor* cont, const ggml_tensor* cpy);
 std::expected<void, KernelFailure> RunCopy3dF16(LaunchContext& launch, ggml_tensor* cont,
                                                 ggml_tensor* cpy);
+
+bool MulMatTransposedWPairs(const ggml_tensor* cont, const ggml_tensor* mul);
+std::expected<void, KernelFailure> CheckMulMatTransposedW(const ggml_tensor* cont,
+                                                          const ggml_tensor* mul);
+std::expected<void, KernelFailure> RunMulMatTransposedW(LaunchContext& launch, ggml_tensor* cont,
+                                                        ggml_tensor* mul);
 
 bool TransposeAddTransposePairs(const ggml_tensor* t1, const ggml_tensor* add,
                                 const ggml_tensor* t2);

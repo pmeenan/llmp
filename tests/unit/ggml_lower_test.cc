@@ -6231,4 +6231,213 @@ TEST(GgmlLowerTest, GluMulMatMmqLowersAndValidatesWithElidedIntermediates) {
   }
 }
 
+TEST(GgmlLowerTest, MlaMergedKvBFusesTransposedWeightMatMulWithoutF16Cont) {
+  // Lower the absorbed MLA NoPE query projection with merged F16 kv_b:
+  //   kb_t = View(kvb, [kv_lora_rank, qk_nope_dim, heads, 1])
+  //   w_kb = Cont(Permute(kb_t, {1, 0, 2, 3}))
+  //   q_abs = MatMul(w_kb, Permute(q_nope, {0, 2, 1, 3}))
+  // Lowering must fuse Cont + MatMul into llmp.mul_mat_transposed_w so zero
+  // F16 ggml.cont (cpy_scalar<__half>) launches remain on decode or verify.
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kQkNope = 256;
+  constexpr std::uint64_t kVDim = 256;
+  constexpr std::uint64_t kHeads = 16;
+  constexpr std::uint64_t kElem = 2;
+
+  const ex::Registry registry = PlanningRegistry();
+  const pl::DeviceFacts device =
+      kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}}) {
+    ir::Builder b;
+    const ir::WeightRef kvb_ref{.component = 0, .role = 0, .layer = 0};
+    const auto kvb = b.Weight(
+        ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * (kQkNope + kVDim)})),
+        kvb_ref);
+    const auto q_nope =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kQkNope, kHeads, rows, 1})));
+
+    const std::uint64_t row_bytes = kKvLora * kElem;
+    const std::uint64_t head_bytes = (kQkNope + kVDim) * row_bytes;
+    const std::uint64_t total_bytes = kHeads * head_bytes;
+    const auto kb_t = b.View(kvb, ir::ShapeOf({kKvLora, kQkNope, kHeads, 1}),
+                             {kElem, row_bytes, head_bytes, total_bytes}, 0);
+    const auto w_kb = b.Cont(b.Permute(kb_t, {1, 0, 2, 3}));
+    const auto q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
+    b.Output(q_abs);
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+    co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = q_nope, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = kvb,
+                     .ref = kvb_ref,
+                     .parts = {{"kv_b", llmp::format::PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = rows == 1 ? pl::Phase::kDecode : pl::Phase::kVerify,
+        .segments = {{.rows = static_cast<std::uint32_t>(rows), .outputs = 1}},
+    };
+    pl::PlanOptions opts;
+    opts.staged = {q_nope};
+    opts.shape = &shape;
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    for (const bool measuring : {true, false}) {
+      kn::Addresses addr{};
+      if (!measuring) {
+        addr.activations = 0x10000000ULL;
+        addr.activation_bytes = 1ULL << 26U;
+        addr.activation_alignment = 256;
+        addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+          return 0x60000000ULL;
+        };
+      }
+      auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+      ASSERT_TRUE(lowered) << "rows=" << rows << (measuring ? " [measuring] " : " [concrete] ")
+                           << lowered.error().detail;
+
+      std::size_t fused_count = 0;
+      std::size_t f16_cont_count = 0;
+      for (const auto& s : lowered->plan.steps) {
+        if (s.implementation == kg::kMulMatTransposedWName) {
+          ++fused_count;
+          EXPECT_EQ(s.nodes.size(), 2U);
+        }
+        if (s.implementation == kg::kContName && !s.nodes.empty() &&
+            s.nodes[0]->type == GGML_TYPE_F16) {
+          ++f16_cont_count;
+        }
+      }
+      EXPECT_EQ(fused_count, 1U) << "rows=" << rows;
+      EXPECT_EQ(f16_cont_count, 0U) << "rows=" << rows;
+    }
+  }
+}
+
+TEST(GgmlLowerTest, MulMatTransposedWRespectsRowInvarianceAndLaneConstraint) {
+  const auto registry = PlanningRegistry();
+  const pl::DeviceFacts device =
+      kg::CompiledFor(kGb10) ? Gb10() : pl::DeviceFacts{.device_class = "sm_86", .arch = 86};
+
+  constexpr std::uint64_t kKvRank = 512;
+  constexpr std::uint64_t kQkNope = 64;
+  constexpr std::uint64_t kHeads = 8;
+  constexpr std::uint64_t kRows = 4;
+  constexpr std::uint64_t kRawCols = kKvRank + 128;
+  constexpr std::uint64_t kElem = 2;
+
+  ir::Builder b;
+  const ir::WeightRef w_ref{.component = 0, .role = 0};
+  const auto kvb =
+      b.Weight(llmp::format::TensorFormat{.encoding = llmp::format::Encoding::kF16,
+                                          .layout = llmp::format::Layout::kDense,
+                                          .shape = ir::ShapeOf({kRawCols, kQkNope * kHeads})},
+               w_ref);
+  const std::uint64_t row_bytes = kRawCols * kElem;
+  const std::uint64_t head_bytes = kQkNope * row_bytes;
+  const auto merged_kb_t = b.View(kvb, ir::ShapeOf({kKvRank, kQkNope, kHeads}),
+                                  {kElem, row_bytes, head_bytes, kHeads * head_bytes}, 0);
+  const auto perm_w = b.Permute(merged_kb_t, {1, 0, 2, 3});
+  const auto cont_w = b.Cont(perm_w);
+  const auto x =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kQkNope, kRows, kHeads})));
+  const auto mul = b.MatMul(cont_w, x);
+  const auto branch_in =
+      b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kKvRank, kRows, kHeads})));
+  const auto branch_scale = b.Scale(branch_in, 2.0f);
+  const auto out = b.Add(mul, branch_scale);
+  b.Output(out);
+
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built);
+  const ir::NodeId cont_node = built->producer(cont_w);
+  const ir::NodeId mul_node = built->producer(mul);
+  const ir::NodeId branch_node = built->producer(branch_scale);
+  ASSERT_TRUE(cont_node.valid());
+  ASSERT_TRUE(mul_node.valid());
+  ASSERT_TRUE(branch_node.valid());
+
+  co::StepGraph step{
+      .graph = std::move(*built),
+      .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                 {.tensor = branch_in, .kind = co::InputKind::kFeatures}},
+      .weights = {{.tensor = kvb, .ref = w_ref, .parts = {{"kvb", llmp::format::PartRole::kData}}}},
+      .state = {},
+  };
+
+  const auto run_case = [&](bool row_invariant, pl::Phase phase, bool assign_lane_1,
+                            bool cublas_on_stream) {
+    const pl::StepShape shape{
+        .phase = phase,
+        .segments = {{.rows = static_cast<std::uint32_t>(kRows),
+                      .outputs = static_cast<std::uint32_t>(kRows)}},
+        .row_invariant = row_invariant,
+    };
+    pl::PlanOptions opts{
+        .row_invariant = row_invariant,
+        .staged = std::vector<ir::TensorId>{x, branch_in},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; },
+    };
+    if (assign_lane_1) {
+      opts.lanes = {
+          {cont_node, {.lane = 1, .region = 1}},
+          {mul_node, {.lane = 1, .region = 1}},
+          {branch_node, {.lane = 2, .region = 1}},
+      };
+      if (cublas_on_stream) {
+        opts.on_stream = [](std::string_view name) {
+          return name == kg::kMulMatCublas || name == kg::kMulMatTransposedWName;
+        };
+      }
+    }
+    const auto plan = pl::Plan(step.graph.Clone(), registry, device, {}, opts);
+    EXPECT_TRUE(plan) << plan.error().detail;
+    if (!plan) return std::pair<std::size_t, std::size_t>{0U, 0U};
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 26U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, llmp::format::PartRole) -> std::uint64_t {
+      return 0x60000000ULL;
+    };
+    kg::DeviceChoices choices = Device();
+    choices.row_invariant = row_invariant;
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, choices);
+    EXPECT_TRUE(lowered) << lowered.error().detail;
+    if (!lowered) return std::pair<std::size_t, std::size_t>{0U, 0U};
+
+    std::size_t fused_count = 0;
+    std::size_t f16_cont_count = 0;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kMulMatTransposedWName) ++fused_count;
+      if (s.implementation == kg::kContName && !s.nodes.empty() &&
+          s.nodes[0]->type == GGML_TYPE_F16) {
+        ++f16_cont_count;
+      }
+    }
+    return std::pair{fused_count, f16_cont_count};
+  };
+
+  // Control: prefill on lane 0 fuses cont + mul_mat into llmp.mul_mat_transposed_w.
+  EXPECT_EQ(run_case(false, pl::Phase::kPrefill, false, false),
+            (std::pair<std::size_t, std::size_t>{1U, 0U}));
+  // D-092 verify (row_invariant = true) must NOT fuse into cuBLAS strided batched GEMM.
+  EXPECT_EQ(run_case(true, pl::Phase::kVerify, false, false),
+            (std::pair<std::size_t, std::size_t>{0U, 1U}));
+  // Both ops on off-stream lane (lane = 1) must NOT fuse into a UsesCublas implementation.
+  EXPECT_EQ(run_case(false, pl::Phase::kPrefill, true, false),
+            (std::pair<std::size_t, std::size_t>{0U, 1U}));
+  // Cross-lane (cont on lane = 1, cuBLAS matmul kept on lane = 0) must NOT fuse either.
+  EXPECT_EQ(run_case(false, pl::Phase::kPrefill, true, true),
+            (std::pair<std::size_t, std::size_t>{0U, 1U}));
+}
+
 }  // namespace

@@ -12064,6 +12064,103 @@ std::expected<void, KernelFailure> RunBiasGeluMulMatBias(LaunchContext& launch, 
   });
 }
 
+std::expected<void, KernelFailure> RunMulMatTransposedW(LaunchContext& launch, ggml_tensor* cont,
+                                                        ggml_tensor* mul) {
+  if (auto checked = CheckMulMatTransposedW(cont, mul); !checked) return checked;
+  if (launch.cublas() == nullptr) {
+    return Refused("llmp.mul_mat_transposed_w requires a cuBLAS context");
+  }
+  const ggml_tensor* w = cont->src[0];
+  const ggml_tensor* x = mul->src[1];
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (w->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(device.cc)) {
+    return Refused("llmp.mul_mat_transposed_w F16 requires fast FP16 hardware");
+  }
+  if (w->type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(device.cc)) {
+    return Refused("llmp.mul_mat_transposed_w BF16 requires fast BF16 hardware");
+  }
+  for (const LaunchContext::Workspace workspace :
+       {launch.workspace(), launch.cublas()->workspace()}) {
+    for (const ggml_tensor* t : {w, x, static_cast<const ggml_tensor*>(mul)}) {
+      if (auto clear = CheckClearOf(t, workspace.base, workspace.size.value()); !clear) {
+        return clear;
+      }
+    }
+  }
+  const bool need_conv =
+      (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32;
+  const std::uint64_t scratch =
+      need_conv
+          ? (((static_cast<std::uint64_t>(ggml_nelements(x)) * 2ULL) + 255ULL) / 256ULL) * 256ULL
+          : 0ULL;
+  return launch.Run(
+      base::Bytes(scratch), [w, x, mul, need_conv](ggml_backend_cuda_context& context) {
+        const int m = static_cast<int>(w->ne[1]);
+        const int n = static_cast<int>(x->ne[1]);
+        const int k = static_cast<int>(w->ne[0]);
+        const int batch = static_cast<int>(x->ne[2]);
+        const std::size_t elem = ggml_type_size(w->type);
+        const std::size_t x_elem = ggml_type_size(x->type);
+        const int lda = static_cast<int>(w->nb[0] / elem);
+        const long long sma = w->ne[2] == 1 ? 0LL : static_cast<long long>(w->nb[2] / elem);
+        const int ldc = static_cast<int>(mul->ne[0]);
+        const long long smc = static_cast<long long>(mul->ne[0]) * mul->ne[1];
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+
+        ggml_cuda_pool_alloc<half> x_f16(context.pool());
+        ggml_cuda_pool_alloc<nv_bfloat16> x_bf16(context.pool());
+        const void* x_ptr = x->data;
+        int ldb = (n == 1) ? k : static_cast<int>(x->nb[1] / x_elem);
+        long long smb = x->ne[2] == 1 ? 0LL : static_cast<long long>(x->nb[2] / x_elem);
+        cudaDataType_t ab_type = CUDA_R_32F;
+        if (w->type == GGML_TYPE_F16) {
+          ab_type = CUDA_R_16F;
+          if (need_conv) {
+            const std::int64_t x_elems = ggml_nelements(x);
+            x_f16.alloc(static_cast<std::size_t>(x_elems));
+            if (ggml_is_contiguous(x)) {
+              const to_fp16_cuda_t conv = ggml_get_to_fp16_cuda(x->type);
+              conv(x->data, x_f16.get(), x_elems, context.stream());
+            } else {
+              const to_fp16_nc_cuda_t conv = ggml_get_to_fp16_nc_cuda(x->type);
+              conv(x->data, x_f16.get(), x->ne[0], x->ne[1], x->ne[2], x->ne[3],
+                   static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
+                   static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
+                   static_cast<std::int64_t>(x->nb[3] / sizeof(float)), context.stream());
+            }
+            x_ptr = x_f16.get();
+            ldb = k;
+            smb = static_cast<long long>(k) * n;
+          }
+        } else if (w->type == GGML_TYPE_BF16) {
+          ab_type = CUDA_R_16BF;
+          if (need_conv) {
+            const std::int64_t x_elems = ggml_nelements(x);
+            x_bf16.alloc(static_cast<std::size_t>(x_elems));
+            if (ggml_is_contiguous(x)) {
+              const to_bf16_cuda_t conv = ggml_get_to_bf16_cuda(x->type);
+              conv(x->data, x_bf16.get(), x_elems, context.stream());
+            } else {
+              const to_bf16_nc_cuda_t conv = ggml_get_to_bf16_nc_cuda(x->type);
+              conv(x->data, x_bf16.get(), x->ne[0], x->ne[1], x->ne[2], x->ne[3],
+                   static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
+                   static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
+                   static_cast<std::int64_t>(x->nb[3] / sizeof(float)), context.stream());
+            }
+            x_ptr = x_bf16.get();
+            ldb = k;
+            smb = static_cast<long long>(k) * n;
+          }
+        }
+
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            context.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &alpha, w->data, ab_type,
+            lda, sma, x_ptr, ab_type, ldb, smb, &beta, mul->data, CUDA_R_32F, ldc, smc, batch,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      });
+}
+
 std::expected<void, KernelFailure> RunCopy3dF16(LaunchContext& launch, ggml_tensor* cont,
                                                 ggml_tensor* cpy) {
   if (auto checked = CheckCopy3dF16(cont, cpy); !checked) return checked;

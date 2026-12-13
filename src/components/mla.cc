@@ -1189,6 +1189,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
   if (IsLatentCache(d)) {
     ir::TensorId w_kb{};
+    ir::TensorId merged_kb_t{};
     ir::TensorId w_vb{};
     if (f.stream_needed) {
       if (d.split_kv_b) {
@@ -1205,9 +1206,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const std::uint64_t row_bytes = d.kv_lora_rank * unit;
         const std::uint64_t head_bytes = (d.qk_nope_dim + d.v_dim) * row_bytes;
         const std::uint64_t total_bytes = d.heads * head_bytes;
-        const ir::TensorId kb_t = b.View(kvb, Shape({d.kv_lora_rank, d.qk_nope_dim, d.heads, 1}),
-                                         {unit, row_bytes, head_bytes, total_bytes}, 0);
-        w_kb = b.Cont(b.Permute(kb_t, {1, 0, 2, 3}));
+        merged_kb_t = b.View(kvb, Shape({d.kv_lora_rank, d.qk_nope_dim, d.heads, 1}),
+                             {unit, row_bytes, head_bytes, total_bytes}, 0);
         const ir::TensorId vb_view =
             b.View(kvb, Shape({d.kv_lora_rank, d.v_dim, d.heads, 1}),
                    {unit, row_bytes, head_bytes, total_bytes}, d.qk_nope_dim * row_bytes);
@@ -1273,14 +1273,20 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           q_rot = b.Rope(q_rope, f.step.Positions(), {}, MakeRopeParams(d));
         }
         if (any_absorbed) {
-          const ir::TensorId q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
+          // Emit the transposed k_b view immediately before its sole MatMul so
+          // lowering fuses Cont(Permute(kb_t)) + MatMul into zero-copy CUBLAS_OP_N.
+          const ir::TensorId kb_mat =
+              d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+          const ir::TensorId q_abs = b.MatMul(kb_mat, b.Permute(q_nope, {0, 2, 1, 3}));
           q_lat = b.Concat(b.Permute(q_abs, {0, 2, 1, 3}), q_rot, 0);
         }
         if (any_expanded) q_full = b.Concat(b.Cont(q_nope), q_rot, 0);
       } else {
         const ir::TensorId q_nope = b.Reshape(q_raw, Shape({d.qk_nope_dim, d.heads, rows, 1}));
         if (any_absorbed) {
-          const ir::TensorId q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
+          const ir::TensorId kb_mat =
+              d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+          const ir::TensorId q_abs = b.MatMul(kb_mat, b.Permute(q_nope, {0, 2, 1, 3}));
           q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
         }
         if (any_expanded) q_full = q_nope;

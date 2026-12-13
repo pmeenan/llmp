@@ -1041,4 +1041,131 @@ TEST(Q4StateTest, ApplyKvCacheEncodingQ4RefusesWholeModelOnOneUnsupportedLayer) 
   EXPECT_FALSE(KvCacheEncodingBytes(source, Encoding::kQ4_1));
 }
 
+TEST(Q8StateTest, ApplyKvCacheEncodingFp8WithDflash2AndStatelessAttention) {
+  // Composed glm5_next-like target (attention.kda + attention.mla) + dflash2
+  // drafter (embedding.inject + attention.dense with cache="injected") plus a
+  // stateless attention.dense component: FP8 KV applies to the target's
+  // stateful MLA layers while skipping injected/stateless attention.
+  std::vector<Param> kda_params{
+      P("conv", I(4)),     P("eps", R(1e-6)),      P("f_rank", I(128)),
+      P("fused_qkv", B(true)), P("g_rank", I(128)), P("head_dim", I(128)),
+      P("heads", I(2)),    P("placement", N("none")), P("qk_eps", R(1e-6)),
+  };
+  std::ranges::sort(kda_params, {}, &Param::name);
+
+  std::vector<Param> mla_params{
+      P("cache", N("latent")), P("eps", R(1e-6)),      P("heads", I(4)),
+      P("kv_lora_rank", I(512)), P("nope", B(true)),   P("placement", N("none")),
+      P("q_lora_rank", I(64)), P("qk_nope_dim", I(64)), P("qk_rope_dim", I(0)),
+      P("split_kv_b", B(false)), P("v_dim", I(64)),
+  };
+  std::ranges::sort(mla_params, {}, &Param::name);
+
+  std::vector<Param> inject_params{
+      P("cells", I(512)), P("eps", R(1e-6)),       P("tap", N("features")),
+      P("taps", I(1)),    P("target_width", I(256)), P("vocab", I(1024)),
+  };
+  std::ranges::sort(inject_params, {}, &Param::name);
+
+  std::vector<Param> dflash2_attn_params{
+      P("cache", N("injected")), P("cells", I(512)),   P("eps", R(1e-6)),
+      P("heads", I(4)),          P("key_dim", I(64)),  P("kv_heads", I(2)),
+      P("placement", N("pre")),  P("qk_norm", B(true)), P("rope_base", R(10000.0)),
+      P("rope_dims", I(64)),     P("rope_scale", R(1.0)), P("rotation", N("neox")),
+      P("scale", R(0.125)),      P("value_dim", I(64)), P("window", I(256)),
+  };
+  std::ranges::sort(dflash2_attn_params, {}, &Param::name);
+
+  std::vector<Param> stateless_attn_params{
+      P("eps", R(1e-6)),        P("heads", I(4)),      P("key_dim", I(64)),
+      P("kv_heads", I(2)),      P("placement", N("pre")), P("rope_base", R(10000.0)),
+      P("rope_dims", I(64)),    P("rope_scale", R(1.0)), P("rotation", N("neox")),
+      P("scale", R(0.125)),     P("stateless", B(true)), P("value_dim", I(64)),
+      P("window", I(0)),
+  };
+  std::ranges::sort(stateless_attn_params, {}, &Param::name);
+
+  spec::ModelSpec model{
+      .pipeline = spec::PipelineKind::kLlm,
+      .stages =
+          {
+              spec::Stage{
+                  .name = "glm5_next",
+                  .role = spec::StageRole::kTarget,
+                  .context = 4096,
+                  .stream = {.streams = 1, .width = 256},
+                  .layers =
+                      {
+                          spec::Layer{
+                              .components =
+                                  {
+                                      ComponentRef{.kind = "attention.kda",
+                                                   .version = 1,
+                                                   .params = kda_params},
+                                      ComponentRef{.kind = "attention.mla",
+                                                   .version = 1,
+                                                   .params = mla_params},
+                                      ComponentRef{.kind = "attention.dense",
+                                                   .version = 1,
+                                                   .params = stateless_attn_params},
+                                  },
+                          },
+                      },
+                  .taps = {{.name = "features", .layer = 0, .point = spec::TapPoint::kStreams}},
+              },
+              spec::Stage{
+                  .name = "dflash2",
+                  .role = spec::StageRole::kDrafter,
+                  .context = 4096,
+                  .embedding = ComponentRef{.kind = "embedding.inject",
+                                            .version = 1,
+                                            .params = inject_params},
+                  .stream = {.streams = 1, .width = 256},
+                  .layers =
+                      {
+                          spec::Layer{
+                              .components =
+                                  {
+                                      ComponentRef{.kind = "attention.dense",
+                                                   .version = 1,
+                                                   .params = dflash2_attn_params},
+                                  },
+                          },
+                      },
+                  .reads = {{.stage = "glm5_next",
+                             .kind = spec::ReadKind::kTap,
+                             .name = "features"}},
+              },
+          },
+  };
+
+  const auto source_digest = model.Digest();
+  auto bytes = KvCacheEncodingBytes(model, Encoding::kF8E4M3);
+  ASSERT_TRUE(bytes.has_value()) << bytes.error();
+  ASSERT_GT(*bytes, 0U);
+
+  auto applied = ApplyKvCacheEncoding(model, Encoding::kF8E4M3, *bytes);
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_NE(model.Digest(), source_digest);
+
+  // Target KDA stays unquantized; target MLA gets fp8; stateless attention stays untouched.
+  EXPECT_EQ(model.stages[0].layers[0].components[0].Find("kv_encoding"), nullptr);
+  const auto* mla_kv = model.stages[0].layers[0].components[1].Find("kv_encoding");
+  ASSERT_NE(mla_kv, nullptr);
+  EXPECT_EQ(mla_kv->value, ParamValue(std::string("fp8")));
+  EXPECT_EQ(model.stages[0].layers[0].components[2].Find("kv_encoding"), nullptr);
+
+  // DFlash2 injected cross-attention stays untouched (F16 ring).
+  EXPECT_EQ(model.stages[1].layers[0].components[0].Find("kv_encoding"), nullptr);
+
+  // Recovering the source spec round-trips cleanly.
+  EXPECT_EQ(WithoutKvCacheEncoding(model).Digest(), source_digest);
+
+  // Unsupported stateful attention layers are still rejected.
+  auto bad = DenseModel(96);
+  auto bad_bytes = KvCacheEncodingBytes(bad, Encoding::kF8E4M3);
+  ASSERT_TRUE(bad_bytes.has_value()) << bad_bytes.error();
+  EXPECT_FALSE(ApplyKvCacheEncoding(bad, Encoding::kF8E4M3, *bad_bytes).has_value());
+}
+
 }  // namespace llmp::components
