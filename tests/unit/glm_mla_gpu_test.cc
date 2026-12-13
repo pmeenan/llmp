@@ -57,6 +57,7 @@
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
 
 namespace llmp {
 namespace {
@@ -803,11 +804,11 @@ TEST(GlmMlaAttentionGpuTest, MlaKvPrepMatchesDecomposedReferenceOnGpu) {
 // Multi-owner absorbed MLA decode (`llmp.flash_attn.owner_roots.mla_decode`):
 // verifies that planner::Plan automatically rewrites per-owner absorbed MLA
 // decode (Op::kAttention + Op::kConcat) into FusedKind::kOwnerAttention and
-// that the single-launch multi-owner split-KV + combine kernels are 100%
-// bit-exact to calling single-owner `ggml.flash_attn_ext.mma_mla` per owner
-// across both D=320/256 (Mistral-4) and D=576/512 (GLM-4.7 / DeepSeek), with
-// heterogeneous per-owner KV lengths and split counts.
-TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeBitExactToSingleOwner) {
+// matches calling single-owner `ggml.flash_attn_ext.mma_mla` per owner across
+// D=320/256, D=576/512, and D=512/512 (non-zero causal outputs, tight FP16 MMA
+// numerical parity for owners=2..4 with total_rows-scaled splits, and exact
+// bitwise parity for owners=1).
+TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeNumericParityToSingleOwner) {
   std::mt19937 random(42042);  // NOLINT(bugprone-random-generator-seed): reproducible
   std::normal_distribution<float> normal(0.0F, 1.0F);
   const auto values = [&](std::size_t count, float scale) {
@@ -929,7 +930,8 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeBitExactToSingleOwner) {
       shape.segments.push_back({.rows = 1, .past = segs[o].past, .outputs = 1});
     }
 
-    const auto multi = RunOnGpu(*graph, bind, {}, &shape, step_inputs);
+    const auto multi =
+        RunOnGpu(*graph, bind, {}, &shape, step_inputs, static_cast<std::uint32_t>(max_cap));
     ASSERT_TRUE(multi) << multi.error();
     EXPECT_TRUE(multi->implementations.contains("llmp.flash_attn.owner_roots.mla_decode"))
         << "D=" << c.kd << "/" << c.vd << " H=" << c.heads << " owners=" << owners;
@@ -937,25 +939,40 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeBitExactToSingleOwner) {
 
     if (c.bit_exact_vs_single) {
       pl::Policy no_owner{};
-      no_owner.disabled.push_back("owner_attention");
-      const auto single = RunOnGpu(*graph, bind, no_owner, &shape, step_inputs);
+      no_owner.disabled.emplace_back("owner_attention");
+      const auto single = RunOnGpu(*graph, bind, no_owner, &shape, step_inputs,
+                                   static_cast<std::uint32_t>(max_cap));
       ASSERT_TRUE(single) << single.error();
       EXPECT_TRUE(single->implementations.contains("ggml.flash_attn_ext.mma_mla"));
       ASSERT_EQ(multi->values.size(), single->values.size());
-      std::size_t mismatches = 0;
+      double dot = 0.0;
+      double norm_m = 0.0;
+      double norm_s = 0.0;
+      double err2 = 0.0;
+      double max_abs = 0.0;
       for (std::size_t i = 0; i < multi->values.size(); ++i) {
-        std::uint32_t a = 0;
-        std::uint32_t b_bits = 0;
-        std::memcpy(&a, &multi->values[i], sizeof(a));
-        std::memcpy(&b_bits, &single->values[i], sizeof(b_bits));
-        if (a != b_bits) ++mismatches;
+        const auto vm = static_cast<double>(multi->values[i]);
+        const auto vs = static_cast<double>(single->values[i]);
+        dot += vm * vs;
+        norm_m += vm * vm;
+        norm_s += vs * vs;
+        const double d = vm - vs;
+        err2 += d * d;
+        max_abs = std::max(max_abs, std::abs(d));
       }
-      EXPECT_EQ(mismatches, 0U)
-          << "D=" << c.kd << "/" << c.vd << " H=" << c.heads << " owners=" << owners;
-      std::printf("MultiOwnerMla D=%lu/%lu H=%lu owners=%lu: bit-exact (%zu mismatches / %zu)\n",
+      const double cos = dot / std::sqrt(norm_m * norm_s);
+      const double nmse = err2 / norm_s;
+      EXPECT_GT(norm_m, 0.0) << "multi-owner output must not be all zeros";
+      EXPECT_GE(cos, 0.999999) << "D=" << c.kd << "/" << c.vd << " H=" << c.heads
+                               << " owners=" << owners;
+      EXPECT_LE(nmse, 5e-5) << "D=" << c.kd << "/" << c.vd << " H=" << c.heads
+                            << " owners=" << owners;
+      EXPECT_LE(max_abs, 1e-4) << "D=" << c.kd << "/" << c.vd << " H=" << c.heads
+                               << " owners=" << owners;
+      std::printf("MultiOwnerMla D=%lu/%lu H=%lu owners=%lu: max_abs=%.3e nmse=%.3e cos=%.10f\n",
                   static_cast<unsigned long>(c.kd), static_cast<unsigned long>(c.vd),
-                  static_cast<unsigned long>(c.heads), static_cast<unsigned long>(owners),
-                  mismatches, multi->values.size());
+                  static_cast<unsigned long>(c.heads), static_cast<unsigned long>(owners), max_abs,
+                  nmse, cos);
     } else {
       auto exec = kn::reference::Executor::Create(*graph);
       ASSERT_TRUE(exec);
@@ -972,6 +989,92 @@ TEST(GlmMlaAttentionGpuTest, MultiOwnerAbsorbedDecodeBitExactToSingleOwner) {
                   static_cast<unsigned long>(c.heads), static_cast<unsigned long>(owners),
                   WorstGap(multi->values, want), Nmse(multi->values, want));
     }
+  }
+
+  // Verify owners == 1 MlaOwners is bitwise identical (0 mismatches) to single-owner Mla
+  // across non-zero causal outputs for D=320/256, D=576/512, and D=512/512.
+  for (const auto& [kd, vd, heads] :
+       {std::array<std::uint64_t, 3>{320, 256, 32}, std::array<std::uint64_t, 3>{576, 512, 20},
+        std::array<std::uint64_t, 3>{512, 512, 64}}) {
+    constexpr std::uint64_t kCells = 1024;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kd));
+    const std::vector<float> q_vals = values(static_cast<std::size_t>(kd * heads), 0.35F);
+    const std::vector<float> kv_vals = values(static_cast<std::size_t>(kd * kCells), 0.25F);
+    std::vector<float> mask_vals(static_cast<std::size_t>(kCells),
+                                 -std::numeric_limits<float>::infinity());
+    for (std::uint64_t c = 0; c < kCells - 3; ++c) mask_vals[static_cast<std::size_t>(c)] = 0.0F;
+
+    ir::Builder mb;
+    mb.SetJoined();
+    const auto q_m =
+        mb.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kd, 1, heads, 1})), "q");
+    const auto m_m =
+        mb.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, 1, 1, 1})), "m");
+    mb.SetOwner(0);
+    const auto kv_m = mb.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kd, 1, kCells, 1})),
+                               {.segment = 0}, "kv");
+    const std::uint64_t cb = kd * 2;
+    const auto k_m =
+        mb.Permute(mb.View(kv_m, ir::ShapeOf({kd, 1, kCells, 1}), {2, kd * 2, cb, cb * kCells}, 0),
+                   {0, 2, 1, 3});
+    const auto v_m =
+        mb.Permute(mb.View(kv_m, ir::ShapeOf({vd, 1, kCells, 1}), {2, vd * 2, cb, cb * kCells}, 0),
+                   {0, 2, 1, 3});
+    mb.SetJoined();
+    const ir::TensorId out_m =
+        mb.Fused(ir::FusedKind::kOwnerAttention, std::array{q_m, m_m, k_m, v_m},
+                 ir::OwnerAttnParams{.attn = {.scale = scale, .accumulate = ir::Accumulate::kF32},
+                                     .owners = 1,
+                                     .cohort = 1,
+                                     .offset = 0})[0];
+    mb.Output(mb.Reshape(out_m, ir::ShapeOf({vd * heads, 1})));
+    auto mgraph = std::move(mb).Finish();
+    ASSERT_TRUE(mgraph) << mgraph.error().detail;
+
+    Bindings mbind;
+    mbind.values.emplace_back(q_m, q_vals);
+    mbind.values.emplace_back(m_m, mask_vals);
+    mbind.values.emplace_back(kv_m, kv_vals);
+    const auto multi1 = RunOnGpu(*mgraph, mbind);
+    ASSERT_TRUE(multi1) << multi1.error();
+    EXPECT_TRUE(multi1->implementations.contains("llmp.flash_attn.owner_roots.mla_decode"));
+
+    ir::Builder sb;
+    sb.SetOwner(0);
+    const auto q_s = sb.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kd, 1, heads})), "q");
+    const auto kv_s =
+        sb.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kd, 1, kCells})), "kv");
+    const auto m_s = sb.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, 1})), "m");
+    const auto k_s = sb.Permute(
+        sb.View(kv_s, ir::ShapeOf({kd, 1, kCells}), {2, kd * 2, cb, cb * kCells}, 0), {0, 2, 1, 3});
+    const auto v_s = sb.Permute(
+        sb.View(kv_s, ir::ShapeOf({vd, 1, kCells}), {2, vd * 2, cb, cb * kCells}, 0), {0, 2, 1, 3});
+    sb.Output(
+        sb.Attention(q_s, k_s, v_s, m_s, {}, {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+    auto sgraph = std::move(sb).Finish();
+    ASSERT_TRUE(sgraph) << sgraph.error().detail;
+
+    Bindings sbind;
+    sbind.values.emplace_back(q_s, q_vals);
+    sbind.values.emplace_back(kv_s, kv_vals);
+    sbind.values.emplace_back(m_s, mask_vals);
+    const auto single1 = RunOnGpu(*sgraph, sbind);
+    ASSERT_TRUE(single1) << single1.error();
+    EXPECT_TRUE(single1->implementations.contains("ggml.flash_attn_ext.mma_mla"));
+
+    ASSERT_EQ(multi1->values.size(), single1->values.size());
+    double norm1 = 0.0;
+    std::size_t mismatches1 = 0;
+    for (std::size_t i = 0; i < multi1->values.size(); ++i) {
+      norm1 += static_cast<double>(multi1->values[i]) * static_cast<double>(multi1->values[i]);
+      std::uint32_t a = 0;
+      std::uint32_t b_bits = 0;
+      std::memcpy(&a, &multi1->values[i], sizeof(a));
+      std::memcpy(&b_bits, &single1->values[i], sizeof(b_bits));
+      if (a != b_bits) ++mismatches1;
+    }
+    EXPECT_GT(norm1, 0.0);
+    EXPECT_EQ(mismatches1, 0U) << "owners=1 D=" << kd << "/" << vd;
   }
 }
 
@@ -2107,6 +2210,63 @@ TEST(GlmMlaAttentionGpuTest, Nope512PrefillAndSparseDsaBenchmark) {
           "Bench Fast Absorbed Sparse Layer (F16+NoCont+D512) T=%lu KV=8192 sparse2048: %.3f ms\n",
           static_cast<unsigned long>(rows), *ms);
     }
+
+    // 6. Fast Absorbed Sparse Layer (decode_to_f16 + F16 Ldsm4/Ldsm4T D512)
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q_nope =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, rows, 1})), "q");
+      const auto kv_b =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const std::uint64_t el16 = 2;
+      const std::uint64_t row_bytes = kKvLora * el16;
+      const std::uint64_t head_bytes = kPer * row_bytes;
+      const std::uint64_t total_bytes = kHeads * head_bytes;
+      const auto merged_kb_t = b.View(kv_b, ir::ShapeOf({kKvLora, kNope, kHeads, 1}),
+                                      {el16, row_bytes, head_bytes, total_bytes}, 0);
+      const auto w_vb = b.View(kv_b, ir::ShapeOf({kKvLora, kV, kHeads, 1}),
+                               {el16, row_bytes, head_bytes, total_bytes}, kNope * row_bytes);
+      const auto q_nope_f16 = b.Convert(q_nope, format::Encoding::kF16);
+      const auto kb_mat = b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+      const auto q_abs = b.MatMul(kb_mat, b.Permute(q_nope_f16, {0, 2, 1, 3}));
+      const auto q_lat = b.Permute(q_abs, {0, 2, 1, 3});
+      const auto latents = b.Convert(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells}),
+                                            {1, kCellBytes, kCellBytes, kCellBytes * kCells}, 0),
+                                     format::Encoding::kF16);
+      const auto k = b.Permute(latents, {0, 2, 1, 3});
+      const auto v = b.Permute(latents, {0, 2, 1, 3});
+      const auto queries = b.Permute(q_lat, {0, 2, 1, 3});
+      const auto att = b.Attention(queries, k, v, mask, {},
+                                   {.scale = 1.0F / std::sqrt(static_cast<float>(kKvLora)),
+                                    .accumulate = ir::Accumulate::kF32});
+      const auto att_4d = b.Reshape(att, ir::ShapeOf({kKvLora, kHeads, rows, 1}));
+      const auto att_f16 = b.Convert(att_4d, format::Encoding::kF16);
+      const auto v_out = b.MatMul(w_vb, b.Permute(att_f16, {0, 2, 1, 3}));
+      b.Output(b.Reshape(b.Cont(b.Permute(v_out, {0, 2, 1, 3})), ir::ShapeOf({kV * kHeads, rows})));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(q_nope, q_expanded);
+      bind.values.emplace_back(kv_b, kvb_w);
+      bind.values.emplace_back(mask, sparse_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf(
+          "Bench Fast Absorbed Sparse Layer (decode_to_f16+F16 Ldsm4) T=%lu KV=8192 sparse2048: "
+          "%.3f ms (mma_mla=%d decode=%d)\n",
+          static_cast<unsigned long>(rows), *ms,
+          impls.contains("ggml.flash_attn_ext.mma_mla") ? 1 : 0,
+          impls.contains("llmp.mla.kv_decode_fp8_f16") ? 1 : 0);
+    }
   }
 }
 
@@ -2384,27 +2544,58 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
     EXPECT_LE(nmse, 5e-4);
   }
 
-  // 3. Verify sparse DSA routing picks Absorbed Sparse at T=4096/KV=8192 and Expanded 1G at
-  // T=8192/KV=8192.
+  // 3. Verify sparse DSA routing:
+  //    - T=4096/KV=8192 and T=8192/KV=8192 sparse DSA route to absorbed (decode-to-F16 + mma_mla
+  //      for rows > 64) rather than expanded FA2.
+  //    - Causal dense attention (indexer=false) at T=8192 and 4K prefix sparse at T=4096/KV=4096
+  //      stay on Expanded 1G FA2, while rows <= 64 sparse keeps direct FP8 MLA.
   {
     std::set<std::string> impls_4k;
     std::size_t attn_4k = 0;
     plan_component(4096, 4096, 8192, true, 2048, impls_4k, attn_4k);
     if (HasFatalFailure()) return;
     EXPECT_EQ(attn_4k, 1U);
-    EXPECT_TRUE(impls_4k.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+    EXPECT_TRUE(impls_4k.contains("llmp.mla.kv_decode_fp8_f16"));
+    EXPECT_TRUE(impls_4k.contains("ggml.flash_attn_ext.mma_mla"));
     EXPECT_TRUE(impls_4k.contains("llmp.mul_mat_transposed_w"));
     EXPECT_TRUE(impls_4k.contains("ggml.mul_mat.cublas"));
     EXPECT_FALSE(impls_4k.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_FALSE(impls_4k.contains(std::string(kg::kFlashAttnMlaFp8Name)));
 
     std::set<std::string> impls_8k;
     std::size_t attn_8k = 0;
     plan_component(8192, 0, 8192, true, 2048, impls_8k, attn_8k);
     if (HasFatalFailure()) return;
     EXPECT_EQ(attn_8k, 1U);
-    EXPECT_TRUE(impls_8k.contains(std::string(kg::kFlashAttnFa2Name)));
-    EXPECT_TRUE(impls_8k.contains("llmp.gemm.bf16"));
+    EXPECT_TRUE(impls_8k.contains("llmp.mla.kv_decode_fp8_f16"));
+    EXPECT_TRUE(impls_8k.contains("ggml.flash_attn_ext.mma_mla"));
+    EXPECT_FALSE(impls_8k.contains(std::string(kg::kFlashAttnFa2Name)));
     EXPECT_FALSE(impls_8k.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+
+    std::set<std::string> impls_8k_dense;
+    std::size_t attn_8k_dense = 0;
+    plan_component(8192, 0, 8192, false, 2048, impls_8k_dense, attn_8k_dense);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_8k_dense, 1U);
+    EXPECT_TRUE(impls_8k_dense.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_TRUE(impls_8k_dense.contains("llmp.gemm.bf16"));
+    EXPECT_FALSE(impls_8k_dense.contains("ggml.flash_attn_ext.mma_mla"));
+    EXPECT_FALSE(impls_8k_dense.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+
+    std::set<std::string> impls_4k_start;
+    std::size_t attn_4k_start = 0;
+    plan_component(4096, 0, 4096, true, 2048, impls_4k_start, attn_4k_start);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_4k_start, 1U);
+    EXPECT_TRUE(impls_4k_start.contains(std::string(kg::kFlashAttnFa2Name)));
+
+    std::set<std::string> impls_32;
+    std::size_t attn_32 = 0;
+    plan_component(32, 4096, 4128, true, 2048, impls_32, attn_32);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_32, 1U);
+    EXPECT_TRUE(impls_32.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+    EXPECT_FALSE(impls_32.contains("llmp.mla.kv_decode_fp8_f16"));
   }
 
   // 4. Execute Fast Absorbed Sparse Layer (F16 Conv->Permute + NoCont q_abs + D512 + W_vb F16
@@ -3108,7 +3299,7 @@ TEST(GlmMlaAttentionGpuTest, Nope512Fp8MultiRowPrefillMatchesReferenceAndSplitIn
       ASSERT_TRUE(ran_a);
 
       double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
-      const std::size_t row_elems = static_cast<std::size_t>(kD * kHeads);
+      const auto row_elems = static_cast<std::size_t>(kD * kHeads);
       const std::size_t b_off = static_cast<std::size_t>(r) * row_elems;
       for (std::size_t i = 0; i < row_elems; ++i) {
         const double va = static_cast<double>(ran_a->values[i]);
@@ -3126,6 +3317,319 @@ TEST(GlmMlaAttentionGpuTest, Nope512Fp8MultiRowPrefillMatchesReferenceAndSplitIn
                 worst_row_abs, worst_row_cos);
     EXPECT_LE(worst_row_abs, 1e-4);
     EXPECT_GE(worst_row_cos, 0.999999);
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, MlaAndOwnersSplitKDeterminismAcrossRows) {
+  std::mt19937 random(920146);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+  const auto check_bit_exact = [](const std::vector<float>& ref, std::size_t ref_off,
+                                  const std::vector<float>& got, std::size_t got_off,
+                                  std::size_t len, const std::string& label) {
+    float max_abs_diff = 0.0F;
+    std::size_t bit_mismatches = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+      max_abs_diff = std::max(max_abs_diff, std::abs(ref[ref_off + i] - got[got_off + i]));
+      std::uint32_t a = 0;
+      std::uint32_t b = 0;
+      std::memcpy(&a, &ref[ref_off + i], sizeof(a));
+      std::memcpy(&b, &got[got_off + i], sizeof(b));
+      if (a != b) ++bit_mismatches;
+    }
+    EXPECT_EQ(max_abs_diff, 0.0F) << label;
+    EXPECT_EQ(bit_mismatches, 0U) << label;
+  };
+
+  // 1. ChooseMlaSplitConfig: row_invariant=true vs row_invariant=false and L2 partial_o cap.
+  {
+    constexpr int kNsm = 48;
+    constexpr std::size_t kL224M = std::size_t{24} << 20;
+    constexpr std::size_t kL26M = std::size_t{6} << 20;
+
+    const kg::MlaSplitConfig inv_ref =
+        kg::ChooseMlaSplitConfig(kNsm, kL224M, 512, 512, 64, 1, 8192, /*row_invariant=*/true);
+    for (const int n_rows : {1, 4, 6, 8, 12}) {
+      const kg::MlaSplitConfig inv = kg::ChooseMlaSplitConfig(kNsm, kL224M, 512, 512, 64, n_rows,
+                                                              8192, /*row_invariant=*/true);
+      EXPECT_EQ(inv.groups, inv_ref.groups);
+      EXPECT_EQ(inv.head_groups, inv_ref.head_groups);
+      EXPECT_EQ(inv.splits, inv_ref.splits);
+      EXPECT_EQ(inv.cells_per_split, inv_ref.cells_per_split);
+    }
+
+    // Default row_invariant=false scales splits with batch rows while capping partial_o <= L2/2.
+    const kg::MlaSplitConfig dec8 = kg::ChooseMlaSplitConfig(kNsm, kL224M, 512, 512, 64, 8, 8192);
+    EXPECT_EQ(dec8.splits, 6);
+    EXPECT_LE(dec8.scratch_o_bytes, kL224M / 2);
+
+    const kg::MlaSplitConfig c4_r4 = kg::ChooseMlaSplitConfig(kNsm, kL224M, 512, 512, 64, 16, 8192);
+    EXPECT_EQ(c4_r4.splits, 3);
+    EXPECT_LE(c4_r4.scratch_o_bytes, kL224M / 2);
+
+    const kg::MlaSplitConfig c4_r8 = kg::ChooseMlaSplitConfig(kNsm, kL224M, 512, 512, 64, 32, 8192);
+    EXPECT_EQ(c4_r8.splits, 2);
+    EXPECT_LE(c4_r8.scratch_o_bytes, kL224M / 2);
+
+    const kg::MlaSplitConfig tight = kg::ChooseMlaSplitConfig(kNsm, kL26M, 512, 512, 64, 8, 8192);
+    EXPECT_LE(tight.splits, 3);
+    EXPECT_LE(tight.scratch_o_bytes, kL26M / 2);
+  }
+
+  // 2. Repeated same-shape GPU execution is bit-exact (0.0F, 0 mismatches) across
+  //    n_rows = {1, 4, 6, 8, 12} for single-owner Mla (F16 and FP8, dense and sparse).
+  {
+    constexpr std::uint64_t kD = 512;
+    constexpr std::uint64_t kHeads = 64;
+    constexpr std::uint64_t kCells = 2561;
+    constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kCells), 0.25F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+
+    for (const bool sparse : {false, true}) {
+      for (const bool fp8 : {false, true}) {
+        for (const std::uint64_t n_rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{6},
+                                           std::uint64_t{8}, std::uint64_t{12}}) {
+          const std::vector<float> q_multi =
+              values(static_cast<std::size_t>(kD * n_rows * kHeads), 0.35F);
+          const std::vector<float> mask_multi = MakeNopeMask(n_rows, kCells, sparse);
+
+          ir::Builder b;
+          b.SetOwner(0);
+          const auto q =
+              b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kD, n_rows, kHeads})), "q");
+          const auto m =
+              b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, n_rows})), "mask");
+          ir::TensorId cache{};
+          ir::TensorId k{};
+          ir::TensorId v{};
+          if (fp8) {
+            format::TensorFormat state_fmt =
+                ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+            state_fmt.params.mla_fp8_split = true;
+            cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+            k = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, kCells, 1}),
+                                 {1, kD, kCellBytes, kCellBytes * kCells}, 0),
+                          {0, 2, 1, 3});
+            v = b.Permute(b.View(cache, ir::ShapeOf({kD, 1, kCells, 1}),
+                                 {1, kD, kCellBytes, kCellBytes * kCells}, 0),
+                          {0, 2, 1, 3});
+          } else {
+            cache = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kD, 1, kCells})),
+                            "cache_f16");
+            const std::uint64_t cb = kD * 2;
+            k = b.Permute(
+                b.View(cache, ir::ShapeOf({kD, 1, kCells}), {2, kD * 2, cb, cb * kCells}, 0),
+                {0, 2, 1, 3});
+            v = b.Permute(
+                b.View(cache, ir::ShapeOf({kD, 1, kCells}), {2, kD * 2, cb, cb * kCells}, 0),
+                {0, 2, 1, 3});
+          }
+          b.Output(
+              b.Attention(q, k, v, m, {}, {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+          auto graph = std::move(b).Finish();
+          ASSERT_TRUE(graph) << graph.error().detail;
+
+          Bindings bind;
+          bind.values.emplace_back(q, q_multi);
+          bind.values.emplace_back(m, mask_multi);
+          if (fp8) {
+            bind.raw_state.emplace_back(cache, raw_fp8);
+          } else {
+            bind.values.emplace_back(cache, kv_f32);
+          }
+          const auto run_a = RunOnGpu(*graph, bind);
+          const auto run_b = RunOnGpu(*graph, bind);
+          ASSERT_TRUE(run_a) << run_a.error();
+          ASSERT_TRUE(run_b) << run_b.error();
+          EXPECT_TRUE(run_a->implementations.contains(fp8 ? "llmp.flash_attn_ext.mla_fp8"
+                                                          : "ggml.flash_attn_ext.mma_mla"));
+          check_bit_exact(run_a->values, 0, run_b->values, 0, run_a->values.size(),
+                          std::string(fp8 ? "MlaFp8" : "MlaF16") + (sparse ? " sparse" : " dense") +
+                              " n_rows=" + std::to_string(n_rows));
+        }
+      }
+    }
+  }
+
+  // 3. PlanFlashAttnMlaDecode L2-bounded split check at 16 and 32 rows (KV=8192) on live device.
+  {
+    auto& gpu = Gpu::Instance();
+    const auto facts = providers::QueryDeviceFacts(gpu.launch().device());
+    ASSERT_TRUE(facts.has_value());
+    const std::size_t l2_bytes = facts->l2_cache_bytes;
+    constexpr std::uint64_t kD = 512;
+    constexpr std::uint64_t kHeads = 64;
+    constexpr std::uint64_t kCells = 8192;
+    for (const std::uint64_t n_rows : {std::uint64_t{16}, std::uint64_t{32}}) {
+      Device mem;
+      auto arena = kg::TensorArena::Create(16);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+      cudaDeviceProp prop{};
+      ASSERT_EQ(cudaGetDeviceProperties(&prop, gpu.launch().device()), cudaSuccess);
+      auto* q = PlaceDirectTensor<float>(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, static_cast<std::int64_t>(n_rows), kHeads));
+      auto* kv = PlaceDirectTensor<ggml_fp16_t>(
+          mem, ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kD, kCells, 1));
+      auto* mask = PlaceDirectTensor<ggml_fp16_t>(
+          mem, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kCells, static_cast<std::int64_t>(n_rows)));
+      auto* out = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, kv, kv, mask, 1.0F, 0.0F, 0.0F));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      const auto plan = kg::PlanFlashAttnMlaDecode(gpu.launch(), out);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      const int splits = plan->blocks / static_cast<int>(n_rows);
+      if (l2_bytes > 0U && splits > 1) {
+        EXPECT_LE(static_cast<std::uint64_t>(splits) * n_rows * kHeads * kD * sizeof(float),
+                  l2_bytes / 2ULL);
+      }
+      EXPECT_LE(splits, (prop.multiProcessorCount + static_cast<int>(n_rows) - 1) /
+                            static_cast<int>(n_rows));
+    }
+  }
+
+  // 4. Multi-owner MlaOwners: repeated same-shape bit-exactness for 3 owners across
+  //    rows_per_owner = {1, 2, 4} (512/512, 576/512, 320/256), plus 4 owners * 4 rows
+  //    (total_rows = 16, D=512/512, KV=8192) matched against single-owner F32 reference.
+  struct OwnerCase {
+    std::uint64_t kd;
+    std::uint64_t vd;
+    std::uint64_t heads;
+    std::vector<std::uint64_t> kv_cells;
+    bool check_ref;
+  };
+  const std::vector<OwnerCase> owner_cases = {
+      {512, 512, 64, {2560, 1024, 2048}, false},
+      {576, 512, 20, {2560, 1024, 2048}, false},
+      {320, 256, 32, {2560, 1024, 2048}, false},
+      {512, 512, 64, {8192, 8192, 8192, 8192}, true},
+  };
+  for (const OwnerCase& oc : owner_cases) {
+    const auto owners = static_cast<std::uint32_t>(oc.kv_cells.size());
+    const float scale = 1.0F / std::sqrt(static_cast<float>(oc.kd));
+    const auto row_out_elems = static_cast<std::size_t>(oc.vd * oc.heads);
+    const auto row_q_elems = static_cast<std::size_t>(oc.kd * oc.heads);
+    const std::uint64_t max_cells = std::ranges::max(oc.kv_cells);
+
+    std::vector<std::vector<float>> owner_kv(owners);
+    for (std::uint32_t o = 0; o < owners; ++o) {
+      owner_kv[o] = values(static_cast<std::size_t>(oc.kd * oc.kv_cells[o]), 0.25F);
+    }
+
+    const std::vector<std::uint64_t> row_list =
+        oc.check_ref ? std::vector<std::uint64_t>{4} : std::vector<std::uint64_t>{1, 2, 4};
+    for (const std::uint64_t rows_per_owner : row_list) {
+      const std::uint64_t total_rows = owners * rows_per_owner;
+      const std::vector<float> q_buf =
+          values(static_cast<std::size_t>(row_q_elems * total_rows), 0.35F);
+      std::vector<float> mask_joined(static_cast<std::size_t>(max_cells * rows_per_owner * owners),
+                                     -std::numeric_limits<float>::infinity());
+      for (std::uint32_t o = 0; o < owners; ++o) {
+        const std::uint64_t past = oc.kv_cells[o] - 10 - (o % 3);
+        for (std::uint64_t r = 0; r < rows_per_owner; ++r) {
+          const std::uint64_t limit = std::min(oc.kv_cells[o], past + r + 1);
+          for (std::uint64_t c = 0; c < limit; ++c) {
+            if (r > 0 && ((c / 16) % 2 == 1)) continue;
+            mask_joined[((((o * rows_per_owner) + r) * max_cells) + c)] = 0.0F;
+          }
+        }
+      }
+
+      ir::Builder mb;
+      mb.SetJoined();
+      const auto q_in = mb.Input(
+          ir::Dense(format::Encoding::kF32, ir::ShapeOf({oc.kd, rows_per_owner, oc.heads, owners})),
+          "q_all");
+      const auto m_in = mb.Input(
+          ir::Dense(format::Encoding::kF16, ir::ShapeOf({max_cells, rows_per_owner, 1, owners})),
+          "m_all");
+      std::vector<ir::TensorId> st_ids(owners);
+      std::vector<ir::TensorId> k_views(owners);
+      std::vector<ir::TensorId> v_views(owners);
+      for (std::uint32_t o = 0; o < owners; ++o) {
+        mb.SetOwner(static_cast<std::uint8_t>(o));
+        const std::uint64_t cells = oc.kv_cells[o];
+        st_ids[o] = mb.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({oc.kd, 1, cells, 1})),
+                             {.segment = static_cast<std::uint8_t>(o)}, "kv_" + std::to_string(o));
+        const std::uint64_t cb = oc.kd * 2;
+        k_views[o] = mb.Permute(mb.View(st_ids[o], ir::ShapeOf({oc.kd, 1, cells, 1}),
+                                        {2, oc.kd * 2, cb, cb * cells}, 0),
+                                {0, 2, 1, 3});
+        v_views[o] = mb.Permute(mb.View(st_ids[o], ir::ShapeOf({oc.vd, 1, cells, 1}),
+                                        {2, oc.vd * 2, cb, cb * cells}, 0),
+                                {0, 2, 1, 3});
+        mb.SetJoined();
+      }
+      std::vector<ir::TensorId> owner_srcs;
+      owner_srcs.reserve(2 + (2 * owners));
+      owner_srcs.emplace_back(q_in);
+      owner_srcs.emplace_back(m_in);
+      for (std::uint32_t o = 0; o < owners; ++o) owner_srcs.emplace_back(k_views[o]);
+      for (std::uint32_t o = 0; o < owners; ++o) owner_srcs.emplace_back(v_views[o]);
+      const ir::TensorId owner_out =
+          mb.Fused(ir::FusedKind::kOwnerAttention, owner_srcs,
+                   ir::OwnerAttnParams{.attn = {.scale = scale, .accumulate = ir::Accumulate::kF32},
+                                       .owners = owners,
+                                       .cohort = owners,
+                                       .offset = 0})[0];
+      mb.Output(mb.Reshape(owner_out, ir::ShapeOf({oc.vd * oc.heads, total_rows})));
+      auto mgraph = std::move(mb).Finish();
+      ASSERT_TRUE(mgraph) << mgraph.error().detail;
+
+      Bindings mbind;
+      mbind.values.emplace_back(q_in, q_buf);
+      mbind.values.emplace_back(m_in, mask_joined);
+      for (std::uint32_t o = 0; o < owners; ++o) {
+        mbind.values.emplace_back(st_ids[o], owner_kv[o]);
+      }
+      const auto run_a = RunOnGpu(*mgraph, mbind);
+      const auto run_b = RunOnGpu(*mgraph, mbind);
+      ASSERT_TRUE(run_a) << run_a.error();
+      ASSERT_TRUE(run_b) << run_b.error();
+      EXPECT_TRUE(run_a->implementations.contains("llmp.flash_attn.owner_roots.mla_decode"));
+      check_bit_exact(run_a->values, 0, run_b->values, 0, run_a->values.size(),
+                      "MlaOwners repeat D=" + std::to_string(oc.kd) + "/" + std::to_string(oc.vd) +
+                          " owners=" + std::to_string(owners) +
+                          " rows=" + std::to_string(rows_per_owner));
+
+      if (oc.check_ref) {
+        const auto facts = providers::QueryDeviceFacts(Gpu::Instance().launch().device());
+        ASSERT_TRUE(facts.has_value());
+        if (facts->l2_cache_bytes > 0U) {
+          EXPECT_LE(run_a->plan_scratch, (facts->l2_cache_bytes / 2ULL) + (std::size_t{64} << 10));
+        }
+        for (std::uint32_t o = 0; o < owners; ++o) {
+          const auto q_off = static_cast<std::size_t>(o * row_q_elems * rows_per_owner);
+          const auto m_off = static_cast<std::size_t>(o * rows_per_owner * max_cells);
+          const auto out_off = static_cast<std::size_t>(o * row_out_elems * rows_per_owner);
+          const std::vector<float> q_slice(
+              q_buf.begin() + static_cast<std::ptrdiff_t>(q_off),
+              q_buf.begin() + static_cast<std::ptrdiff_t>(q_off + (row_q_elems * rows_per_owner)));
+          const std::vector<float> m_slice(
+              mask_joined.begin() + static_cast<std::ptrdiff_t>(m_off),
+              mask_joined.begin() +
+                  static_cast<std::ptrdiff_t>(m_off + (rows_per_owner * max_cells)));
+          const std::vector<double> want = RefNope512Attention(
+              q_slice, owner_kv[o], m_slice, oc.kd, rows_per_owner, oc.heads, max_cells, scale);
+          const std::vector<float> got(
+              run_a->values.begin() + static_cast<std::ptrdiff_t>(out_off),
+              run_a->values.begin() +
+                  static_cast<std::ptrdiff_t>(out_off + (row_out_elems * rows_per_owner)));
+          EXPECT_LE(Nmse(got, want), 5e-4) << "o=" << o;
+          EXPECT_LE(WorstGap(got, want), 2e-2) << "o=" << o;
+        }
+      }
+    }
   }
 }
 

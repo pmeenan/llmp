@@ -37,6 +37,7 @@
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <type_traits>
 
@@ -50,6 +51,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
 namespace {
@@ -60,6 +62,18 @@ constexpr int kMaxSplits = 48;
 constexpr std::uint64_t kAlign = 256;
 
 std::uint64_t RoundUp(std::uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
+std::size_t QueryL2CacheBytes(int device) {
+  static std::array<std::once_flag, GGML_CUDA_MAX_DEVICES> once;
+  static std::array<std::size_t, GGML_CUDA_MAX_DEVICES> cached{};
+  if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return 0U;
+  std::call_once(once[static_cast<std::size_t>(device)], [device] {
+    const auto facts = providers::QueryDeviceFacts(device);
+    cached[static_cast<std::size_t>(device)] =
+        facts ? static_cast<std::size_t>(facts->l2_cache_bytes) : 0U;
+  });
+  return cached[static_cast<std::size_t>(device)];
+}
 
 __device__ __forceinline__ void CpAsync16Pred(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
   const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -72,6 +86,20 @@ __device__ __forceinline__ void CpAsyncCommit() { asm volatile("cp.async.commit_
 template <int kPending>
 __device__ __forceinline__ void CpAsyncWait() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending));
+}
+
+__device__ __forceinline__ void Ldsm4(std::uint32_t (&r)[4], const void* p) {
+  const auto smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void Ldsm4T(std::uint32_t (&r)[4], const void* p) {
+  const auto smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_addr));
 }
 
 __device__ __forceinline__ void MmaM16N8K16(float& d0, float& d1, float& d2, float& d3,
@@ -327,57 +355,55 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
 
   const auto* mask_row = reinterpret_cast<const half*>(mask_ptr);
 
-  const auto load_k_pair = [&](int stage, int r, int k) -> std::uint32_t {
-    if constexpr (kFp8) {
-      if (k < kDv) {
-        const std::uint16_t raw = *reinterpret_cast<const std::uint16_t*>(&s_kv[stage][r][k]);
-        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
-        if constexpr (kDk == 512 && kDv == 512) {
-          // Deferred per-cell block scale multiplication happens once in FP32 after the K loop.
-          std::uint32_t out;
-          std::memcpy(&out, &h, sizeof(out));
-          return out;
-        } else {
-          const float sc =
-              *reinterpret_cast<const float*>(&s_kv[stage][r][kScaleByteOff + (4 * (k >> 7))]);
-          const float2 f = __half22float2(*reinterpret_cast<const half2*>(&h));
-          return PackHalf2(__floats2half2_rn(f.x * sc, f.y * sc));
-        }
-      }
-      const int rope_off = kDv + (2 * (k - kDv));
-      return PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][r][rope_off]));
-    } else {
-      return PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][r][k]));
-    }
-  };
-
-  const auto load_v_pair = [&](int stage, int r0, int r1, int d) -> std::uint32_t {
-    if constexpr (kFp8) {
-      const std::uint16_t raw = static_cast<std::uint16_t>(s_kv[stage][r0][d]) |
-                                (static_cast<std::uint16_t>(s_kv[stage][r1][d]) << 8U);
-      const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
-      return PackHalf2(*reinterpret_cast<const half2*>(&h));
-    } else {
-      return PackHalf2(__halves2half2(s_kv[stage][r0][d], s_kv[stage][r1][d]));
-    }
-  };
-
   const auto compute_tile = [&](int stage) __attribute__((always_inline)) {
     // 1. Q·K^T partial dot product over this warp's kDkPerWarp slice.
     float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;  // kv 0..7
     float s02 = 0.0f, s03 = 0.0f, s12 = 0.0f, s13 = 0.0f;  // kv 8..15
+    if constexpr (kFp8) {
+      const auto load_k_pair = [&](int r, int k) -> std::uint32_t {
+        if (k < kDv) {
+          const std::uint16_t raw = *reinterpret_cast<const std::uint16_t*>(&s_kv[stage][r][k]);
+          const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
+          if constexpr (kDk == 512 && kDv == 512) {
+            // Deferred per-cell block scale multiplication happens once in FP32 after the K loop.
+            std::uint32_t out;
+            std::memcpy(&out, &h, sizeof(out));
+            return out;
+          } else {
+            const float sc =
+                *reinterpret_cast<const float*>(&s_kv[stage][r][kScaleByteOff + (4 * (k >> 7))]);
+            const float2 f = __half22float2(*reinterpret_cast<const half2*>(&h));
+            return PackHalf2(__floats2half2_rn(f.x * sc, f.y * sc));
+          }
+        }
+        const int rope_off = kDv + (2 * (k - kDv));
+        return PackHalf2(*reinterpret_cast<const half2*>(&s_kv[stage][r][rope_off]));
+      };
 #pragma unroll
-    for (int ks = 0; ks < kKSteps; ++ks) {
-      const int k0 = k_warp_base + ks * 16 + 2 * tig;
-      const int k1 = k0 + 8;
-      const std::uint32_t b0_lo = load_k_pair(stage, gid, k0);
-      const std::uint32_t b1_lo = load_k_pair(stage, gid, k1);
-      MmaM16N8K16(s00, s01, s10, s11, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
-                  b0_lo, b1_lo);
-      const std::uint32_t b0_hi = load_k_pair(stage, gid + 8, k0);
-      const std::uint32_t b1_hi = load_k_pair(stage, gid + 8, k1);
-      MmaM16N8K16(s02, s03, s12, s13, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
-                  b0_hi, b1_hi);
+      for (int ks = 0; ks < kKSteps; ++ks) {
+        const int k0 = k_warp_base + ks * 16 + 2 * tig;
+        const int k1 = k0 + 8;
+        const std::uint32_t b0_lo = load_k_pair(gid, k0);
+        const std::uint32_t b1_lo = load_k_pair(gid, k1);
+        MmaM16N8K16(s00, s01, s10, s11, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                    b0_lo, b1_lo);
+        const std::uint32_t b0_hi = load_k_pair(gid + 8, k0);
+        const std::uint32_t b1_hi = load_k_pair(gid + 8, k1);
+        MmaM16N8K16(s02, s03, s12, s13, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                    b0_hi, b1_hi);
+      }
+    } else {
+      const int k_smem_row = (lane & 7) + ((lane >> 4) * 8);
+      const int k_smem_col_off = ((lane >> 3) & 1) * 8;
+#pragma unroll
+      for (int ks = 0; ks < kKSteps; ++ks) {
+        std::uint32_t b[4];
+        Ldsm4(b, &s_kv[stage][k_smem_row][k_warp_base + (ks * 16) + k_smem_col_off]);
+        MmaM16N8K16(s00, s01, s10, s11, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                    b[0], b[1]);
+        MmaM16N8K16(s02, s03, s12, s13, q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                    b[2], b[3]);
+      }
     }
 
     const int c0 = 2 * tig;
@@ -486,17 +512,48 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     const std::uint32_t pa2 = PackHalf2(__floats2half2_rn(p02 * vsc2, p03 * vsc3));
     const std::uint32_t pa3 = PackHalf2(__floats2half2_rn(p12 * vsc2, p13 * vsc3));
 
+    if constexpr (kFp8) {
+      const auto load_v_pair = [&](int r0, int r1, int d) -> std::uint32_t {
+        const std::uint16_t raw = static_cast<std::uint16_t>(s_kv[stage][r0][d]) |
+                                  (static_cast<std::uint16_t>(s_kv[stage][r1][d]) << 8U);
+        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
+        return PackHalf2(*reinterpret_cast<const half2*>(&h));
+      };
 #pragma unroll
-    for (int dt = 0; dt < kDvTiles; ++dt) {
-      o_acc[dt][0] *= alpha0;
-      o_acc[dt][1] *= alpha0;
-      o_acc[dt][2] *= alpha1;
-      o_acc[dt][3] *= alpha1;
-      const int d = dv_warp_base + dt * 8 + gid;
-      const std::uint32_t vb0 = load_v_pair(stage, c0, c1, d);
-      const std::uint32_t vb1 = load_v_pair(stage, c2, c3, d);
-      MmaM16N8K16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3], pa0, pa1, pa2, pa3, vb0,
-                  vb1);
+      for (int dt = 0; dt < kDvTiles; ++dt) {
+        o_acc[dt][0] *= alpha0;
+        o_acc[dt][1] *= alpha0;
+        o_acc[dt][2] *= alpha1;
+        o_acc[dt][3] *= alpha1;
+        const int d = dv_warp_base + dt * 8 + gid;
+        const std::uint32_t vb0 = load_v_pair(c0, c1, d);
+        const std::uint32_t vb1 = load_v_pair(c2, c3, d);
+        MmaM16N8K16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3], pa0, pa1, pa2, pa3, vb0,
+                    vb1);
+      }
+    } else {
+      static_assert((kDvTiles % 2) == 0);
+      const int v_smem_row = lane & 15;
+      const int v_smem_col_off = (lane >> 4) * 8;
+#pragma unroll
+      for (int dp = 0; dp < (kDvTiles / 2); ++dp) {
+        const int dt0 = dp * 2;
+        const int dt1 = dt0 + 1;
+        o_acc[dt0][0] *= alpha0;
+        o_acc[dt0][1] *= alpha0;
+        o_acc[dt0][2] *= alpha1;
+        o_acc[dt0][3] *= alpha1;
+        o_acc[dt1][0] *= alpha0;
+        o_acc[dt1][1] *= alpha0;
+        o_acc[dt1][2] *= alpha1;
+        o_acc[dt1][3] *= alpha1;
+        std::uint32_t vb[4];
+        Ldsm4T(vb, &s_kv[stage][v_smem_row][dv_warp_base + (dp * 16) + v_smem_col_off]);
+        MmaM16N8K16(o_acc[dt0][0], o_acc[dt0][1], o_acc[dt0][2], o_acc[dt0][3], pa0, pa1, pa2, pa3,
+                    vb[0], vb[1]);
+        MmaM16N8K16(o_acc[dt1][0], o_acc[dt1][1], o_acc[dt1][2], o_acc[dt1][3], pa0, pa1, pa2, pa3,
+                    vb[2], vb[3]);
+      }
     }
   };
 
@@ -894,6 +951,12 @@ __global__ void __launch_bounds__(256)
   ggml_cuda_pdl_lc();
 }
 
+bool SupportsF16MmaDevice(int device_cc) {
+  if (!GGML_CUDA_CC_IS_NVIDIA(device_cc)) return false;
+  const auto arch = static_cast<std::uint32_t>(device_cc / 10);
+  return (execution::FeaturesForArch(arch) & execution::kF16Mma) != 0U;
+}
+
 struct Fa2Nope512Plan {
   bool eligible = false;
   int cc = 0;
@@ -947,10 +1010,8 @@ Fa2Nope512Plan ChooseFa2Nope512Plan(int device_cc, int nsm, const ggml_tensor* n
       return plan;
     }
   }
-  if (!GGML_CUDA_CC_IS_NVIDIA(device_cc)) return plan;
+  if (!SupportsF16MmaDevice(device_cc)) return plan;
   const int cc = device_cc / 10;
-  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(cc));
-  if ((features & execution::kF16Mma) == 0U) return plan;
   const fa2::Tile tile = fa2::TileFor(512, cc, nsm, n_rows, n_heads, /*masked=*/true);
   if (tile.block_m == 0 || tile.block_n <= 0) return plan;
   if (!fp8_kv && (n_kv % tile.block_n) != 0) return plan;
@@ -979,28 +1040,34 @@ Fa2Nope512Plan ChooseFa2Nope512Plan(int device_cc, int nsm, const ggml_tensor* n
   return plan;
 }
 
-struct MlaSplitConfig {
-  int groups = 2;       // 16-head groups per CTA (1, 2, or 4)
-  int head_groups = 1;  // CTA grid.y
-  int splits = 1;       // CTA grid.x
-  int cells_per_split = 256;
-  std::uint64_t scratch_o_bytes = 0;
-  std::uint64_t scratch_total = 0;
-};
+}  // namespace
 
-MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads, int n_rows,
-                                    int n_kv) {
+MlaSplitConfig ChooseMlaSplitConfig(int nsm, std::size_t l2_bytes, int head_k, int head_v,
+                                    int n_heads, int n_rows, int n_kv, bool row_invariant) {
   MlaSplitConfig cfg{};
   cfg.groups = n_heads <= 16 ? 1 : (n_heads >= 48 ? 4 : 2);
   (void)head_k;
   const int heads_per_cta = cfg.groups * 16;
   cfg.head_groups = (n_heads + heads_per_cta - 1) / heads_per_cta;
-  const int base_ctas = n_rows * cfg.head_groups;
+  const int effective_rows = row_invariant ? 1 : std::max(1, n_rows);
+  const int base_ctas = effective_rows * cfg.head_groups;
   const int target_ctas = nsm;
   const std::int64_t n_kv_64 = n_kv;
-  const int max_splits = static_cast<int>(std::clamp<std::int64_t>(
-      (n_kv_64 + kMinCellsPerSplit - 1) / kMinCellsPerSplit, 1, kMaxSplits));
-  int splits = std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, max_splits);
+  std::int64_t max_splits = std::clamp<std::int64_t>(
+      (n_kv_64 + kMinCellsPerSplit - 1) / kMinCellsPerSplit, 1, kMaxSplits);
+  // Keep split-K partial_o scratch within half of queried L2 so combine reads hit L2.
+  if (l2_bytes > 0U) {
+    const std::uint64_t l2_cap = static_cast<std::uint64_t>(l2_bytes) / 2ULL;
+    const std::uint64_t per_split_bytes = static_cast<std::uint64_t>(effective_rows) *
+                                          static_cast<std::uint64_t>(std::max(1, n_heads)) *
+                                          static_cast<std::uint64_t>(std::max(1, head_v)) *
+                                          sizeof(float);
+    const std::int64_t l2_max_splits = static_cast<std::int64_t>(
+        std::max<std::uint64_t>(1ULL, l2_cap / std::max<std::uint64_t>(1ULL, per_split_bytes)));
+    max_splits = std::min(max_splits, l2_max_splits);
+  }
+  int splits =
+      std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, static_cast<int>(max_splits));
   int cells_per_split = n_kv;
   if (splits > 1) {
     const std::int64_t per = ((n_kv_64 + splits - 1) / splits + kTileKv - 1) / kTileKv * kTileKv;
@@ -1018,6 +1085,8 @@ MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads
   }
   return cfg;
 }
+
+namespace {
 
 template <bool kFp8>
 std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launch,
@@ -1313,16 +1382,17 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMlaDecode(const Laun
     plan.scratch = fa2_plan.scratch_total;
     return plan;
   }
-  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
-    return detail::Rejected("split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+  if (!SupportsF16MmaDevice(device.cc)) {
+    return detail::Rejected(
+        "split-KV MLA decode requires F16 Tensor-Core capability (execution::kF16Mma)");
   }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
-  const MlaSplitConfig cfg =
-      ChooseMlaSplitConfig(device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
-                           static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
-                           static_cast<int>(k->ne[1]));
+  const MlaSplitConfig cfg = ChooseMlaSplitConfig(
+      device.nsm, QueryL2CacheBytes(launch.device()), static_cast<int>(q->ne[0]),
+      static_cast<int>(v->ne[0]), static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
+      static_cast<int>(k->ne[1]));
   FlashAttnMmaPlan plan{};
   plan.head = static_cast<int>(q->ne[0]);
   plan.group = cfg.groups * 16;
@@ -1345,8 +1415,9 @@ std::expected<void, KernelFailure> FlashAttnMlaDecode(LaunchContext& launch, ggm
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const MlaSplitConfig cfg = ChooseMlaSplitConfig(
-      device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
-      static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]), static_cast<int>(k->ne[1]));
+      device.nsm, QueryL2CacheBytes(launch.device()), static_cast<int>(q->ne[0]),
+      static_cast<int>(v->ne[0]), static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
+      static_cast<int>(k->ne[1]));
   return LaunchFlashAttnMlaDecode<false>(launch, node, cfg);
 }
 
@@ -1366,16 +1437,17 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnMlaFp8(const LaunchCont
                          .parallel_blocks = row_blocks * n_heads,
                          .scratch = fa2_plan.scratch_total};
   }
-  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+  if (!SupportsF16MmaDevice(device.cc)) {
     return detail::Rejected(
-        "FP8 split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+        "FP8 split-KV MLA decode requires F16 Tensor-Core capability (execution::kF16Mma)");
   }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const MlaSplitConfig cfg = ChooseMlaSplitConfig(
-      device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
-      static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]), static_cast<int>(k->ne[1]));
+      device.nsm, QueryL2CacheBytes(launch.device()), static_cast<int>(q->ne[0]),
+      static_cast<int>(v->ne[0]), static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
+      static_cast<int>(k->ne[1]));
   return FlashAttnPlan{.columns_per_block = static_cast<int>(q->ne[1]),
                        .parallel_blocks = cfg.splits * cfg.head_groups * static_cast<int>(q->ne[1]),
                        .scratch = cfg.scratch_total};
@@ -1394,8 +1466,9 @@ std::expected<void, KernelFailure> FlashAttnMlaFp8(LaunchContext& launch, ggml_t
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const MlaSplitConfig cfg = ChooseMlaSplitConfig(
-      device.nsm, static_cast<int>(q->ne[0]), static_cast<int>(v->ne[0]),
-      static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]), static_cast<int>(k->ne[1]));
+      device.nsm, QueryL2CacheBytes(launch.device()), static_cast<int>(q->ne[0]),
+      static_cast<int>(v->ne[0]), static_cast<int>(q->ne[2]), static_cast<int>(q->ne[1]),
+      static_cast<int>(k->ne[1]));
   return LaunchFlashAttnMlaDecode<true>(launch, node, cfg);
 }
 
@@ -1413,18 +1486,20 @@ struct MlaOwnerSplitConfig {
   std::uint64_t scratch_total = 0;
 };
 
-MlaOwnerSplitConfig ChooseMlaOwnerSplitConfig(int nsm, const FlashAttnOwners& in) {
+MlaOwnerSplitConfig ChooseMlaOwnerSplitConfig(int nsm, std::size_t l2_bytes,
+                                              const FlashAttnOwners& in) {
   MlaOwnerSplitConfig cfg{};
   const int head_k = static_cast<int>(in.q->ne[0]);
   const int head_v = static_cast<int>(in.v[0]->ne[0]);
   const int n_heads = static_cast<int>(in.q->ne[2]);
   const int rows_per_owner = static_cast<int>(in.q->ne[1]);
   cfg.n_owners = static_cast<int>(in.owner_count);
+  const int total_rows = rows_per_owner * cfg.n_owners;
   std::uint64_t total_slots = 0;
   for (std::size_t o = 0; o < static_cast<std::size_t>(cfg.n_owners); ++o) {
     const int n_kv = static_cast<int>(in.k[o]->ne[1]);
     const MlaSplitConfig ocfg =
-        ChooseMlaSplitConfig(nsm, head_k, head_v, n_heads, rows_per_owner, n_kv);
+        ChooseMlaSplitConfig(nsm, l2_bytes, head_k, head_v, n_heads, total_rows, n_kv);
     cfg.groups = ocfg.groups;
     cfg.head_groups = ocfg.head_groups;
     cfg.splits[o] = ocfg.splits;
@@ -1450,11 +1525,12 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnOwnersMla(const Laun
   auto in = FlashAttnOwnersMlaFromNode(const_cast<ggml_tensor*>(node));
   if (!in) return std::unexpected(in.error());
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+  if (!SupportsF16MmaDevice(device.cc)) {
     return detail::Rejected(
-        "multi-owner split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+        "multi-owner split-KV MLA decode requires F16 Tensor-Core capability (execution::kF16Mma)");
   }
-  const MlaOwnerSplitConfig cfg = ChooseMlaOwnerSplitConfig(device.nsm, *in);
+  const MlaOwnerSplitConfig cfg =
+      ChooseMlaOwnerSplitConfig(device.nsm, QueryL2CacheBytes(launch.device()), *in);
   const int total_rows = static_cast<int>(in->q->ne[1]) * static_cast<int>(in->owner_count);
   FlashAttnMmaPlan plan{};
   plan.head = static_cast<int>(in->q->ne[0]);
@@ -1469,11 +1545,12 @@ std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggm
   auto in = FlashAttnOwnersMlaFromNode(node);
   if (!in) return std::unexpected(in.error());
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE) {
+  if (!SupportsF16MmaDevice(device.cc)) {
     return detail::Rejected(
-        "multi-owner split-KV MLA decode requires Ampere or later (cp.async + mma.m16n8k16)");
+        "multi-owner split-KV MLA decode requires F16 Tensor-Core capability (execution::kF16Mma)");
   }
-  const MlaOwnerSplitConfig cfg = ChooseMlaOwnerSplitConfig(device.nsm, *in);
+  const MlaOwnerSplitConfig cfg =
+      ChooseMlaOwnerSplitConfig(device.nsm, QueryL2CacheBytes(launch.device()), *in);
   const int head_k = static_cast<int>(in->q->ne[0]);
   const int head_v = static_cast<int>(in->v[0]->ne[0]);
   const int n_heads = static_cast<int>(in->q->ne[2]);

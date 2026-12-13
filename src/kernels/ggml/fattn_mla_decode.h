@@ -11,6 +11,8 @@
 #ifndef LLMP_KERNELS_GGML_FATTN_MLA_DECODE_H_
 #define LLMP_KERNELS_GGML_FATTN_MLA_DECODE_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <expected>
 
 #include "ggml.h"
@@ -20,6 +22,19 @@
 namespace llmp::kernels::ggml {
 
 inline constexpr const char* kFlashAttnOwnersMlaName = "llmp.flash_attn.owner_roots.mla_decode";
+
+// Split-KV launch geometry and scratch sizes chosen for warp-grouped MLA kernels.
+struct MlaSplitConfig {
+  int groups = 2;       // 16-head groups per CTA (1, 2, or 4)
+  int head_groups = 1;  // CTA grid.y
+  int splits = 1;       // CTA grid.x
+  int cells_per_split = 256;
+  std::uint64_t scratch_o_bytes = 0;
+  std::uint64_t scratch_total = 0;
+};
+
+MlaSplitConfig ChooseMlaSplitConfig(int nsm, std::size_t l2_bytes, int head_k, int head_v,
+                                    int n_heads, int n_rows, int n_kv, bool row_invariant = false);
 
 // True when `node` is an absorbed MLA shape (D=576/512 or D=320/256 with R in
 // 1..4, or NoPE D=512/512 with R in 1..65535; H_kv=1, F16 K with V as K's
@@ -34,9 +49,10 @@ std::expected<void, KernelFailure> FlashAttnMlaDecode(LaunchContext& launch, ggm
 // Multi-owner absorbed MLA decode (ir FusedKind::kOwnerAttention,
 // LlmpOp::kFlashAttnOwners): 1..4 owners, R in 1..4 rows/owner, D=576/512,
 // D=512/512, or D=320/256, H_kv=1, F16 K with V as K's prefix view, F16 mask,
-// softcap == 0, no sinks. Uses the exact same per-owner split count and
-// arithmetic as single-owner FlashAttnMlaDecode (bit-exact to per-segment
-// execution).
+// softcap == 0, no sinks. Schedules split-K via ChooseMlaOwnerSplitConfig over
+// total batch rows (R * owners) and queried device L2 budget (numerically
+// equivalent to per-segment FlashAttnMlaDecode; bit-exact for owners == 1 and
+// repeated same-config runs).
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_tensor* node);
 std::expected<void, KernelFailure> CheckFlashAttnOwnersMlaNode(const ggml_tensor* node);
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnOwnersMla(const LaunchContext& launch,

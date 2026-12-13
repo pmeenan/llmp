@@ -710,21 +710,32 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   if (seg.rows < kMinExpandedRows || read > seg.rows * kMaxReadToRows) return false;
   // Sparse DSA prefill with index_kpool > 1 (e.g. kpool=4) distributes selected
   // blocks across query rows so expanded FA2 still computes over almost every
-  // non-hidden tile up to avg_dense_keys, whereas the compacted direct NoPE
-  // D512/512 FP8 absorbed kernel (llmp.flash_attn_ext.mla_fp8) evaluates only
-  // min(avg_dense_keys, index_topk) keys per row. Switch back to absorbed when
-  // sparse absorbed compute (W_kb + D512/512 + W_vb) beats expanded by >= 25%.
+  // non-hidden tile up to avg_dense_keys, whereas compacted absorbed D512/512
+  // (via llmp.flash_attn_ext.mla_fp8 for rows <= 64, or decode-to-F16 +
+  // ggml.flash_attn_ext.mma_mla for rows > 64) evaluates only the
+  // causal-clamped average active top-k keys (<= min(avg_dense_keys, index_topk))
+  // per row and avoids materializing expanded per-head KV. Switch back to
+  // absorbed whenever sparse absorbed FLOPs do not exceed expanded FLOPs.
   if (d.indexer && read > d.index_topk && d.qk_rope_dim == 0 && d.kv_lora_rank == 512 &&
       KvEncodingOf(d.kv_encoding) == format::Encoding::kF8E4M3 && seg.rows <= 65535) {
-    const std::uint64_t avg_dense_keys = read > seg.rows ? (read - (seg.rows / 2)) : (read / 2);
-    if (avg_dense_keys > d.index_topk) {
+    const std::uint64_t past = read > seg.rows ? (read - seg.rows) : 0;
+    const std::uint64_t avg_dense_keys = (past + 1 + read) / 2;
+    std::uint64_t avg_effective_topk = d.index_topk;
+    if (past < d.index_topk) {
+      const unsigned __int128 ramp_rows = d.index_topk - past;
+      const unsigned __int128 full_rows = read - d.index_topk;
+      const unsigned __int128 span = static_cast<unsigned __int128>(past) + 1 + d.index_topk;
+      const unsigned __int128 total_sparse = ((ramp_rows * span) / 2) + (full_rows * d.index_topk);
+      avg_effective_topk = static_cast<std::uint64_t>(total_sparse / seg.rows);
+    }
+    if (avg_dense_keys > avg_effective_topk) {
       const unsigned __int128 expanded_flops =
           (static_cast<unsigned __int128>(read) * d.kv_lora_rank * expanded_width) +
           (static_cast<unsigned __int128>(seg.rows) * avg_dense_keys * (d.qk_dim() + d.v_dim));
       const unsigned __int128 absorbed_flops =
           (static_cast<unsigned __int128>(seg.rows) * d.kv_lora_rank * expanded_width) +
-          (static_cast<unsigned __int128>(seg.rows) * d.index_topk * absorbed_width);
-      if ((absorbed_flops * 4) <= (expanded_flops * 3)) return false;
+          (static_cast<unsigned __int128>(seg.rows) * avg_effective_topk * absorbed_width);
+      if (absorbed_flops <= expanded_flops) return false;
     }
   }
   if (read > seg.rows) {
@@ -1702,14 +1713,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // kernel reads Q8_0 latents at D576/512). Split-precision FP8 cells
       // (656 B for D576/512, 528 B for NoPE D512/512, 400 B for D320/256) use
       // the direct absorbed-MLA Tensor-Core split-KV kernel
-      // (llmp.flash_attn_ext.mla_fp8) on Ampere+ (1..4 decode rows for
-      // D576/512 and D320/256, and up to 65535 rows for NoPE D512/512), and
-      // otherwise unpack into a transient F16 tensor via
-      // llmp.mla.kv_decode_fp8_f16.
+      // (llmp.flash_attn_ext.mla_fp8) on F16-MMA GPUs for small row counts
+      // (1..4 decode rows for D576/512 and D320/256, and <= 64 rows for NoPE
+      // D512/512). Above 64 rows at NoPE D512/512, decode once into a transient
+      // F16 tensor via llmp.mla.kv_decode_fp8_f16 so FA2 prefill or vectorized
+      // Ldsm4 F16 split-MLA runs without per-tile FP8 unpacking.
       const bool direct_fp8_mla =
           kv_enc == format::Encoding::kF8E4M3 &&
           (f.step.device_features() & execution::kF16Mma) != 0U &&
-          ((kd == 512 && vd == 512 && seg.rows <= 65535) ||
+          ((kd == 512 && vd == 512 && seg.rows <= 64) ||
            (seg.rows <= 4 && ((kd == 576 && vd == 512) || (kd == 320 && vd == 256))));
       const bool decode_to_f16 = kv_enc == format::Encoding::kQ8_0 ||
                                  (kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_mla);
