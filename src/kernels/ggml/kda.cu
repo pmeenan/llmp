@@ -484,27 +484,31 @@ struct KdaTilePair {
   __nv_bfloat16 lo[kC][kTP];
 };
 
-// Dynamic shared memory (73.25 KiB for kD=128, 43.88 KiB for kD=64):
-//   k:         K_shift through Step 3b, then K_last for Step 6 state update
-//   k_inv:     K_inv_shift (fast path intra-chunk A & P)
-//   w.q:       Q_shift through state products, then {t, p}
-//   gc:        per-channel cumulative log-decay (stride kD+1 -> bank-conflict-free)
-//   u:         A, then Tu = T diag(beta)
-//   glast_exp: exp(gc[C-1, d])
-//   gmid_exp:  exp(0.5 * gc[C-1, d]) (incoming-state midpoint shift)
+// Dynamic shared memory (40.14 KiB for kD=128, 24.14 KiB for kD=64) -> <= 49 KiB so
+// 2 CTAs/SM fit on 100 KiB SMEM GPUs (e.g. 96 slots on 48 SMs -> all 64 heads in 1 wave):
+//   a_buf.gc_stage: Step 1 coalesced g load staging, then
+//   a_buf.kq:       K_shift (Step 2a-3a), then Q_shift (Step 2b-3b), then K_last (Step 3c-6)
+//   b_buf.k_inv:    K_inv_shift (fast path Step 2a-3c), or
+//   b_buf.gc:       cumulative log-decay (fallback path Step 2a-4), then
+//   b_buf.tp:       {t, p} (Step 4-5)
+//   u:              A, then Tu = T diag(beta)
+//   glast_exp:      exp(gc[C-1, d])
+//   gmid_exp:       exp(0.5 * gc[C-1, d]) (incoming-state midpoint shift)
 template <int kD>
 struct alignas(16) KdaChunkSmem {
   static constexpr int kGP = kD + 1;
-  KdaPair<kD> k;
-  KdaPair<kD> k_inv;
   union {
-    KdaPair<kD> q;
+    KdaPair<kD> kq;
+    float gc_stage[kC][kGP];
+  } a_buf;
+  union {
+    KdaPair<kD> k_inv;
+    float gc[kC][kGP];
     struct {
       float t[kC][kAP];
       KdaTilePair p;
     } tp;
-  } w;
-  float gc[kC][kGP];
+  } b_buf;
   union {
     float a[kC][kAP];
     KdaTilePair tu;
@@ -787,7 +791,7 @@ __device__ __forceinline__ void KdaStateUpdate(float (&hs)[kD / 8][4], const Kda
 #endif
 
 template <int kD, bool kFusedNormGate = false, typename DstT = float, typename ZT = float>
-__global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
+__global__ void __launch_bounds__(kD * 2, 2) KdaChunkKernel(const KdaStepArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kWarps = kD / 16;
   constexpr int kThreads = 32 * kWarps;
@@ -844,7 +848,7 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
     const int t0 = c * kC;
     const int n = min(kC, a.tokens - t0);
 
-    // 1. Load g[0..n-1] and beta[0..n-1]; zero-pad past n.
+    // 1. Load g[0..n-1] into a_buf.gc_stage and beta[0..n-1]; zero-pad past n.
     if (tid == 0) {
       s.fast_chunk = 1;
     }
@@ -862,29 +866,31 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
             ((gb_head + (static_cast<std::int64_t>(t0 + tok) * a.heads)) * kD) + (4 * c4);
         gv = __ldg(reinterpret_cast<const float4*>(a.g + g_off));
       }
-      s.gc[tok][(4 * c4) + 0] = gv.x;
-      s.gc[tok][(4 * c4) + 1] = gv.y;
-      s.gc[tok][(4 * c4) + 2] = gv.z;
-      s.gc[tok][(4 * c4) + 3] = gv.w;
+      s.a_buf.gc_stage[tok][(4 * c4) + 0] = gv.x;
+      s.a_buf.gc_stage[tok][(4 * c4) + 1] = gv.y;
+      s.a_buf.gc_stage[tok][(4 * c4) + 2] = gv.z;
+      s.a_buf.gc_stage[tok][(4 * c4) + 3] = gv.w;
     }
     __syncthreads();
 
-    // Per-channel warp prefix sum over the 32 tokens (stride kGP=kD+1 -> bank-conflict-free).
+    // Per-channel warp prefix sum over the 32 tokens into per-thread registers gc_reg[kChPerWarp]
+    // (16 floats/thread for kD=128 and kD=64), eliminating persistent s.gc in SMEM on fast path.
+    constexpr int kChPerWarp = kD / kWarps;
+    const int d0 = warp * kChPerWarp;
+    float gc_reg[kChPerWarp];
     {
-      constexpr int kChPerWarp = kD / kWarps;
-      const int d0 = warp * kChPerWarp;
       bool ok_chunk = true;
 #pragma unroll
       for (int dc = 0; dc < kChPerWarp; ++dc) {
         const int d = d0 + dc;
-        const float raw = s.gc[lane][d];
+        const float raw = s.a_buf.gc_stage[lane][d];
         float val = raw;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
           const float up = __shfl_up_sync(0xffffffffu, val, o);
           if (lane >= o) val += up;
         }
-        s.gc[lane][d] = val;
+        gc_reg[dc] = val;
         const float g0 = __shfl_sync(0xffffffffu, val, 0);
         const float g15 = __shfl_sync(0xffffffffu, val, 15);
         const float g16 = __shfl_sync(0xffffffffu, val, 16);
@@ -906,154 +912,92 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
 
     const bool fast = s.fast_chunk != 0;
 
-    // 2. Single load of k and q: form midpoint-shifted K_shift, Q_shift, and
-    //    K_inv_shift (fast path) or unshifted K_tilde, Q_tilde (fallback) in one pass.
-    for (int i = tid; i < kGVecs; i += kThreads) {
-      const int tok = i / (kD / 4);
-      const int c4 = i % (kD / 4);
-      float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4 ki = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (tok < n) {
-        const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
-        const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
-        const float4 qr = __ldg(reinterpret_cast<const float4*>(a.q + at));
-        const float g0 = s.gc[tok][(4 * c4) + 0];
-        const float g1 = s.gc[tok][(4 * c4) + 1];
-        const float g2 = s.gc[tok][(4 * c4) + 2];
-        const float g3 = s.gc[tok][(4 * c4) + 3];
+    // 2a. Load k once: form K_shift in s.a_buf.kq and K_inv_shift in s.b_buf.k_inv (fast path)
+    //     or unshifted K_tilde in s.a_buf.kq + save gc into s.b_buf.gc (fallback path).
+    {
+      const std::int64_t k_row =
+          lane < n ? (q_head + (static_cast<std::int64_t>(t0 + lane) * a.sq2) + d0) : 0;
+#pragma unroll
+      for (int g4 = 0; g4 < kChPerWarp / 4; ++g4) {
+        const int dc = 4 * g4;
+        const float g0 = gc_reg[dc + 0];
+        const float g1 = gc_reg[dc + 1];
+        const float g2 = gc_reg[dc + 2];
+        const float g3 = gc_reg[dc + 3];
+        float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 ki = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (fast) {
-          const float c0 = 0.5f * s.gc[kC - 1][(4 * c4) + 0];
-          const float c1 = 0.5f * s.gc[kC - 1][(4 * c4) + 1];
-          const float c2 = 0.5f * s.gc[kC - 1][(4 * c4) + 2];
-          const float c3 = 0.5f * s.gc[kC - 1][(4 * c4) + 3];
-          const float e0 = __expf(g0 - c0);
-          const float e1 = __expf(g1 - c1);
-          const float e2 = __expf(g2 - c2);
-          const float e3 = __expf(g3 - c3);
-          kv = make_float4(kr.x * e0, kr.y * e1, kr.z * e2, kr.w * e3);
-          qv = make_float4(qr.x * e0, qr.y * e1, qr.z * e2, qr.w * e3);
-          ki = make_float4(kr.x * __expf(c0 - g0), kr.y * __expf(c1 - g1),
-                           kr.z * __expf(c2 - g2), kr.w * __expf(c3 - g3));
+          const float c0 = 0.5f * __shfl_sync(0xffffffffu, g0, 31);
+          const float c1 = 0.5f * __shfl_sync(0xffffffffu, g1, 31);
+          const float c2 = 0.5f * __shfl_sync(0xffffffffu, g2, 31);
+          const float c3 = 0.5f * __shfl_sync(0xffffffffu, g3, 31);
+          if (lane < n) {
+            const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + k_row + dc));
+            kv = make_float4(kr.x * __expf(g0 - c0), kr.y * __expf(g1 - c1), kr.z * __expf(g2 - c2),
+                             kr.w * __expf(g3 - c3));
+            ki = make_float4(kr.x * __expf(c0 - g0), kr.y * __expf(c1 - g1), kr.z * __expf(c2 - g2),
+                             kr.w * __expf(c3 - g3));
+          }
         } else {
-          const float e0 = __expf(g0);
-          const float e1 = __expf(g1);
-          const float e2 = __expf(g2);
-          const float e3 = __expf(g3);
-          kv = make_float4(kr.x * e0, kr.y * e1, kr.z * e2, kr.w * e3);
-          qv = make_float4(qr.x * e0, qr.y * e1, qr.z * e2, qr.w * e3);
+          s.b_buf.gc[lane][d0 + dc + 0] = g0;
+          s.b_buf.gc[lane][d0 + dc + 1] = g1;
+          s.b_buf.gc[lane][d0 + dc + 2] = g2;
+          s.b_buf.gc[lane][d0 + dc + 3] = g3;
+          if (lane < n) {
+            const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + k_row + dc));
+            kv = make_float4(kr.x * __expf(g0), kr.y * __expf(g1), kr.z * __expf(g2),
+                             kr.w * __expf(g3));
+          }
         }
-      }
-      std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
-      Split(kv.x, kv.y, h0, l0);
-      Split(kv.z, kv.w, h1, l1);
-      *reinterpret_cast<uint2*>(&s.k.hi[tok][4 * c4]) = make_uint2(h0, h1);
-      *reinterpret_cast<uint2*>(&s.k.lo[tok][4 * c4]) = make_uint2(l0, l1);
-      Split(qv.x, qv.y, h0, l0);
-      Split(qv.z, qv.w, h1, l1);
-      *reinterpret_cast<uint2*>(&s.w.q.hi[tok][4 * c4]) = make_uint2(h0, h1);
-      *reinterpret_cast<uint2*>(&s.w.q.lo[tok][4 * c4]) = make_uint2(l0, l1);
-      if (fast) {
-        Split(ki.x, ki.y, h0, l0);
-        Split(ki.z, ki.w, h1, l1);
-        *reinterpret_cast<uint2*>(&s.k_inv.hi[tok][4 * c4]) = make_uint2(h0, h1);
-        *reinterpret_cast<uint2*>(&s.k_inv.lo[tok][4 * c4]) = make_uint2(l0, l1);
+        std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+        Split(kv.x, kv.y, h0, l0);
+        Split(kv.z, kv.w, h1, l1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.hi[lane][d0 + dc]) = make_uint2(h0, h1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.lo[lane][d0 + dc]) = make_uint2(l0, l1);
+        if (fast) {
+          Split(ki.x, ki.y, h0, l0);
+          Split(ki.z, ki.w, h1, l1);
+          *reinterpret_cast<uint2*>(&s.b_buf.k_inv.hi[lane][d0 + dc]) = make_uint2(h0, h1);
+          *reinterpret_cast<uint2*>(&s.b_buf.k_inv.lo[lane][d0 + dc]) = make_uint2(l0, l1);
+        }
       }
     }
     __syncthreads();
 
-    // 3a. Compute A = strictly lower beta_i (K_tilde_i . K_inv_j) into s.u.a
-    //     and P = lower-or-diag scale (Q_tilde_i . K_inv_j) into registers pacc (fast path).
-    //     For kD=128 (8 warps): warps 0..2 do A's 3 tiles, warps 3..5 do P's 3 tiles in parallel!
-    //     For kD=64  (4 warps): warps 0..2 do A then P (2 iterations).
-    float pacc[2][4] = {};
-    if (fast) {
-      if constexpr (kWarps >= 6) {
-        if (warp < 6) {
-          const bool is_p = warp >= 3;
-          const int idx = is_p ? (warp - 3) : warp;
-          const int mt = TileMt(idx);
-          const int np = TileNp(idx);
-          float acc[2][4] = {};
-          const KdaPair<kD>& px = is_p ? s.w.q : s.k;
+    // 3a. K products: A = strictly lower beta_i (K_shift_i . K_inv_j) into s.u.a (fast path)
+    //     and Y = S^T K_shift^T into registers y, then R = V^T - Y.
+    if (fast && warp < 3) {
+      const int mt = TileMt(warp);
+      const int np = TileNp(warp);
+      float aacc[2][4] = {};
 #pragma unroll
-          for (int ks = 0; ks < kKS; ++ks) {
-            const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
-            const int ac = (16 * ks) + ((lane / 16) * 8);
-            const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
-            const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
-            std::uint32_t ah[4], al[4], bh[4], bl[4];
-            Ldsm4(ah, &px.hi[ar][ac]);
-            Ldsm4(al, &px.lo[ar][ac]);
-            Ldsm4(bh, &s.k_inv.hi[br][bc]);
-            Ldsm4(bl, &s.k_inv.lo[br][bc]);
-            Mma3(acc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            Mma3(acc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-          }
-          if (is_p) {
+      for (int ks = 0; ks < kKS; ++ks) {
+        const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
+        const int ac = (16 * ks) + ((lane / 16) * 8);
+        const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t ah[4], al[4], bh[4], bl[4];
+        Ldsm4(ah, &s.a_buf.kq.hi[ar][ac]);
+        Ldsm4(al, &s.a_buf.kq.lo[ar][ac]);
+        Ldsm4(bh, &s.b_buf.k_inv.hi[br][bc]);
+        Ldsm4(bl, &s.b_buf.k_inv.lo[br][bc]);
+        Mma3(aacc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(aacc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
+      for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-              for (int e = 0; e < 4; ++e) pacc[nt][e] = acc[nt][e];
-            }
-          } else {
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-              for (int hi = 0; hi < 2; ++hi) {
-                const int i = (16 * mt) + gi + (hi * 8);
-                const int j = (16 * np) + (8 * nt) + (2 * ti);
-                const float bv = s.beta[i];
-                s.u.a[i][j] = i > j ? acc[nt][2 * hi] * bv : 0.0f;
-                s.u.a[i][j + 1] = i > j + 1 ? acc[nt][(2 * hi) + 1] * bv : 0.0f;
-              }
-            }
-          }
-        }
-      } else {
-        // kWarps == 4 (kD == 64): warps 0..2 compute A tile then P tile.
-        if (warp < 3) {
-          const int mt = TileMt(warp);
-          const int np = TileNp(warp);
-          float aacc[2][4] = {};
-#pragma unroll
-          for (int ks = 0; ks < kKS; ++ks) {
-            const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
-            const int ac = (16 * ks) + ((lane / 16) * 8);
-            const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
-            const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
-            std::uint32_t ah[4], al[4], bh[4], bl[4];
-            Ldsm4(bh, &s.k_inv.hi[br][bc]);
-            Ldsm4(bl, &s.k_inv.lo[br][bc]);
-            Ldsm4(ah, &s.k.hi[ar][ac]);
-            Ldsm4(al, &s.k.lo[ar][ac]);
-            Mma3(aacc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            Mma3(aacc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            Ldsm4(ah, &s.w.q.hi[ar][ac]);
-            Ldsm4(al, &s.w.q.lo[ar][ac]);
-            Mma3(pacc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            Mma3(pacc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-          }
-#pragma unroll
-          for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-            for (int hi = 0; hi < 2; ++hi) {
-              const int i = (16 * mt) + gi + (hi * 8);
-              const int j = (16 * np) + (8 * nt) + (2 * ti);
-              const float bv = s.beta[i];
-              s.u.a[i][j] = i > j ? aacc[nt][2 * hi] * bv : 0.0f;
-              s.u.a[i][j + 1] = i > j + 1 ? aacc[nt][(2 * hi) + 1] * bv : 0.0f;
-            }
-          }
+        for (int hi = 0; hi < 2; ++hi) {
+          const int i = (16 * mt) + gi + (hi * 8);
+          const int j = (16 * np) + (8 * nt) + (2 * ti);
+          const float bv = s.beta[i];
+          s.u.a[i][j] = i > j ? aacc[nt][2 * hi] * bv : 0.0f;
+          s.u.a[i][j + 1] = i > j + 1 ? aacc[nt][(2 * hi) + 1] * bv : 0.0f;
         }
       }
     }
 
-    // 3b. Fused state products: Y = S^T K_tilde^T and O = scale * (S^T Q_tilde^T),
-    //     scaling temporary copies of hs by s.gmid_exp on the midpoint-shifted fast path
-    //     while leaving unshifted hs intact in registers.
     float y[kNT][4] = {};
-    float o[kNT][4] = {};
 #pragma unroll
     for (int ks = 0; ks < kKS; ++ks) {
       const int kk0 = (16 * ks) + (2 * ti);
@@ -1072,14 +1016,10 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
         const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
         const int col = (16 * ks) + (((lane / 8) % 2) * 8);
         std::uint32_t bh[4], bl[4];
-        Ldsm4(bh, &s.k.hi[row][col]);
-        Ldsm4(bl, &s.k.lo[row][col]);
+        Ldsm4(bh, &s.a_buf.kq.hi[row][col]);
+        Ldsm4(bl, &s.a_buf.kq.lo[row][col]);
         Mma3(y[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
         Mma3(y[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-        Ldsm4(bh, &s.w.q.hi[row][col]);
-        Ldsm4(bl, &s.w.q.lo[row][col]);
-        Mma3(o[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-        Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
       }
     }
 #pragma unroll
@@ -1103,27 +1043,133 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
       y[nt][1] = vr1 - y[nt][1];
       y[nt][2] = vr2 - y[nt][2];
       y[nt][3] = vr3 - y[nt][3];
+    }
+    __syncthreads();  // K_shift in s.a_buf.kq is dead; s.u.a is complete (fast path)
+
+    // 2b. Load q once: form Q_shift (fast) or Q_tilde (fallback) into s.a_buf.kq.
+    //     gc_reg[] dies immediately after this block, before O/P registers become live.
+    {
+      const std::int64_t q_row =
+          lane < n ? (q_head + (static_cast<std::int64_t>(t0 + lane) * a.sq2) + d0) : 0;
+#pragma unroll
+      for (int g4 = 0; g4 < kChPerWarp / 4; ++g4) {
+        const int dc = 4 * g4;
+        const float g0 = gc_reg[dc + 0];
+        const float g1 = gc_reg[dc + 1];
+        const float g2 = gc_reg[dc + 2];
+        const float g3 = gc_reg[dc + 3];
+        float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (fast) {
+          const float c0 = 0.5f * __shfl_sync(0xffffffffu, g0, 31);
+          const float c1 = 0.5f * __shfl_sync(0xffffffffu, g1, 31);
+          const float c2 = 0.5f * __shfl_sync(0xffffffffu, g2, 31);
+          const float c3 = 0.5f * __shfl_sync(0xffffffffu, g3, 31);
+          if (lane < n) {
+            const float4 qr = __ldg(reinterpret_cast<const float4*>(a.q + q_row + dc));
+            qv = make_float4(qr.x * __expf(g0 - c0), qr.y * __expf(g1 - c1), qr.z * __expf(g2 - c2),
+                             qr.w * __expf(g3 - c3));
+          }
+        } else if (lane < n) {
+          const float4 qr = __ldg(reinterpret_cast<const float4*>(a.q + q_row + dc));
+          qv = make_float4(qr.x * __expf(g0), qr.y * __expf(g1), qr.z * __expf(g2),
+                           qr.w * __expf(g3));
+        }
+        std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+        Split(qv.x, qv.y, h0, l0);
+        Split(qv.z, qv.w, h1, l1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.hi[lane][d0 + dc]) = make_uint2(h0, h1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.lo[lane][d0 + dc]) = make_uint2(l0, l1);
+      }
+    }
+    __syncthreads();
+
+    // 3b. Q products: P = lower-or-diag scale (Q_shift_i . K_inv_j) into pacc (fast path)
+    //     and O = scale * (S^T Q_shift^T) into registers o.
+    float pacc[2][4] = {};
+    if (fast && warp < 3) {
+      const int mt = TileMt(warp);
+      const int np = TileNp(warp);
+#pragma unroll
+      for (int ks = 0; ks < kKS; ++ks) {
+        const int ar = (16 * mt) + (lane % 8) + (((lane / 8) % 2) * 8);
+        const int ac = (16 * ks) + ((lane / 16) * 8);
+        const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t ah[4], al[4], bh[4], bl[4];
+        Ldsm4(ah, &s.a_buf.kq.hi[ar][ac]);
+        Ldsm4(al, &s.a_buf.kq.lo[ar][ac]);
+        Ldsm4(bh, &s.b_buf.k_inv.hi[br][bc]);
+        Ldsm4(bl, &s.b_buf.k_inv.lo[br][bc]);
+        Mma3(pacc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(pacc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+
+    float o[kNT][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < kKS; ++ks) {
+      const int kk0 = (16 * ks) + (2 * ti);
+      const int kk1 = kk0 + 8;
+      const float m00 = fast ? s.gmid_exp[kk0] : 1.0f;
+      const float m01 = fast ? s.gmid_exp[kk0 + 1] : 1.0f;
+      const float m10 = fast ? s.gmid_exp[kk1] : 1.0f;
+      const float m11 = fast ? s.gmid_exp[kk1 + 1] : 1.0f;
+      std::uint32_t ah[4], al[4];
+      Split(hs[2 * ks][0] * m00, hs[2 * ks][1] * m01, ah[0], al[0]);
+      Split(hs[2 * ks][2] * m00, hs[2 * ks][3] * m01, ah[1], al[1]);
+      Split(hs[(2 * ks) + 1][0] * m10, hs[(2 * ks) + 1][1] * m11, ah[2], al[2]);
+      Split(hs[(2 * ks) + 1][2] * m10, hs[(2 * ks) + 1][3] * m11, ah[3], al[3]);
+#pragma unroll
+      for (int np = 0; np < kC / 16; ++np) {
+        const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+        const int col = (16 * ks) + (((lane / 8) % 2) * 8);
+        std::uint32_t bh[4], bl[4];
+        Ldsm4(bh, &s.a_buf.kq.hi[row][col]);
+        Ldsm4(bl, &s.a_buf.kq.lo[row][col]);
+        Mma3(o[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+        Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
       o[nt][0] *= a.scale;
       o[nt][1] *= a.scale;
       o[nt][2] *= a.scale;
       o[nt][3] *= a.scale;
     }
-    __syncthreads();  // s.w.q is dead; s.u.a is complete (fast path)
+    __syncthreads();  // Q_shift in s.a_buf.kq is dead
 
-    // 4. Write P into s.w.tp.p (fast path) or compute exact FP32 A and P (extreme-decay fallback).
+    // 4. Form K_last in s.a_buf.kq and P in s.b_buf.tp.p (fast: K_last = K_inv_shift * gmid_exp
+    //    with zero HBM re-read of k and zero expf; fallback: exact FP32 A, P, K_last).
     if (fast) {
+      for (int i = tid; i < kC * (kD / 2); i += kThreads) {
+        const int tok = i / (kD / 2);
+        const int c2 = 2 * (i % (kD / 2));
+        const __nv_bfloat162 hi2 =
+            *reinterpret_cast<const __nv_bfloat162*>(&s.b_buf.k_inv.hi[tok][c2]);
+        const __nv_bfloat162 lo2 =
+            *reinterpret_cast<const __nv_bfloat162*>(&s.b_buf.k_inv.lo[tok][c2]);
+        const float2 hf = __bfloat1622float2(hi2);
+        const float2 lf = __bfloat1622float2(lo2);
+        const float v0 = (hf.x + lf.x) * s.gmid_exp[c2];
+        const float v1 = (hf.y + lf.y) * s.gmid_exp[c2 + 1];
+        std::uint32_t kh = 0, kl = 0;
+        Split(v0, v1, kh, kl);
+        *reinterpret_cast<std::uint32_t*>(&s.a_buf.kq.hi[tok][c2]) = kh;
+        *reinterpret_cast<std::uint32_t*>(&s.a_buf.kq.lo[tok][c2]) = kl;
+      }
+      __syncthreads();  // s.b_buf.k_inv is now dead -> safe to write s.b_buf.tp
+
       // Zero upper-right 16x16 block of P.
       for (int idx = tid; idx < 128; idx += kThreads) {
         const int r = idx / 8;
         const int c2 = 16 + (2 * (idx % 8));
-        *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[r][c2]) = 0U;
-        *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.lo[r][c2]) = 0U;
+        *reinterpret_cast<std::uint32_t*>(&s.b_buf.tp.p.hi[r][c2]) = 0U;
+        *reinterpret_cast<std::uint32_t*>(&s.b_buf.tp.p.lo[r][c2]) = 0U;
       }
-      const bool write_p = (kWarps >= 6) ? (warp >= 3 && warp < 6) : (warp < 3);
-      if (write_p) {
-        const int idx = (kWarps >= 6) ? (warp - 3) : warp;
-        const int mt = TileMt(idx);
-        const int np = TileNp(idx);
+      if (warp < 3) {
+        const int mt = TileMt(warp);
+        const int np = TileNp(warp);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -1134,21 +1180,23 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
             const float p1 = i >= j + 1 ? pacc[nt][(2 * hi) + 1] * a.scale : 0.0f;
             std::uint32_t ph = 0, pl = 0;
             Split(p0, p1, ph, pl);
-            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.hi[i][j]) = ph;
-            *reinterpret_cast<std::uint32_t*>(&s.w.tp.p.lo[i][j]) = pl;
+            *reinterpret_cast<std::uint32_t*>(&s.b_buf.tp.p.hi[i][j]) = ph;
+            *reinterpret_cast<std::uint32_t*>(&s.b_buf.tp.p.lo[i][j]) = pl;
           }
         }
       }
     } else {
-      // Exact FP32 fallback for all 32x32 entries of A and P under extreme or positive decay.
+      // Exact FP32 fallback: stage P in dead s.a_buf.kq while reading s.b_buf.gc, save P in
+      // registers, build K_last into s.a_buf.kq, then scatter P into s.b_buf.tp.p.
+      auto& p_tmp = *reinterpret_cast<KdaTilePair*>(&s.a_buf.kq);
       for (int pair_idx = warp; pair_idx < kC * kC; pair_idx += kWarps) {
         const int i = pair_idx / kC;
         const int j = pair_idx % kC;
         if (i < j || i >= n || j >= n) {
           if (lane == 0) {
             s.u.a[i][j] = 0.0f;
-            s.w.tp.p.hi[i][j] = __float2bfloat16_rn(0.0f);
-            s.w.tp.p.lo[i][j] = __float2bfloat16_rn(0.0f);
+            p_tmp.hi[i][j] = __float2bfloat16_rn(0.0f);
+            p_tmp.lo[i][j] = __float2bfloat16_rn(0.0f);
           }
           continue;
         }
@@ -1156,7 +1204,7 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
         const std::int64_t row_j = q_head + (static_cast<std::int64_t>(t0 + j) * a.sq2);
         float ak = 0.0f, pq = 0.0f;
         for (int d = lane; d < kD; d += 32) {
-          const float e = expf(s.gc[i][d] - s.gc[j][d]);
+          const float e = expf(s.b_buf.gc[i][d] - s.b_buf.gc[j][d]);
           const float kj = __ldg(a.k + row_j + d) * e;
           if (i > j) ak = fmaf(__ldg(a.k + row_i + d), kj, ak);
           pq = fmaf(__ldg(a.q + row_i + d), kj, pq);
@@ -1165,47 +1213,62 @@ __global__ void __launch_bounds__(kD * 2) KdaChunkKernel(const KdaStepArgs a) {
         pq = WarpSum(pq);
         if (lane == 0) {
           s.u.a[i][j] = i > j ? ak * s.beta[i] : 0.0f;
-          Split1(pq * a.scale, s.w.tp.p.hi[i][j], s.w.tp.p.lo[i][j]);
+          Split1(pq * a.scale, p_tmp.hi[i][j], p_tmp.lo[i][j]);
         }
+      }
+      __syncthreads();
+      constexpr int kPWords = sizeof(KdaTilePair) / sizeof(std::uint32_t);
+      constexpr int kPPerThread = kPWords / kThreads;
+      static_assert(kPWords % kThreads == 0);
+      std::uint32_t p_save[kPPerThread];
+      const auto* p_src = reinterpret_cast<const std::uint32_t*>(&p_tmp);
+#pragma unroll
+      for (int w = 0; w < kPPerThread; ++w) {
+        p_save[w] = p_src[tid + (w * kThreads)];
+      }
+      __syncthreads();
+      for (int i = tid; i < kGVecs; i += kThreads) {
+        const int tok = i / (kD / 4);
+        const int c4 = i % (kD / 4);
+        float4 kl = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tok < n) {
+          const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
+          const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
+          const float d0_f = s.b_buf.gc[kC - 1][(4 * c4) + 0] - s.b_buf.gc[tok][(4 * c4) + 0];
+          const float d1_f = s.b_buf.gc[kC - 1][(4 * c4) + 1] - s.b_buf.gc[tok][(4 * c4) + 1];
+          const float d2_f = s.b_buf.gc[kC - 1][(4 * c4) + 2] - s.b_buf.gc[tok][(4 * c4) + 2];
+          const float d3_f = s.b_buf.gc[kC - 1][(4 * c4) + 3] - s.b_buf.gc[tok][(4 * c4) + 3];
+          kl.x = kr.x * expf(d0_f);
+          kl.y = kr.y * expf(d1_f);
+          kl.z = kr.z * expf(d2_f);
+          kl.w = kr.w * expf(d3_f);
+        }
+        std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+        Split(kl.x, kl.y, h0, l0);
+        Split(kl.z, kl.w, h1, l1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.hi[tok][4 * c4]) = make_uint2(h0, h1);
+        *reinterpret_cast<uint2*>(&s.a_buf.kq.lo[tok][4 * c4]) = make_uint2(l0, l1);
+      }
+      __syncthreads();  // s.b_buf.gc is now dead -> safe to write s.b_buf.tp.p
+      auto* p_dst = reinterpret_cast<std::uint32_t*>(&s.b_buf.tp.p);
+#pragma unroll
+      for (int w = 0; w < kPPerThread; ++w) {
+        p_dst[tid + (w * kThreads)] = p_save[w];
       }
       __syncthreads();
     }
 
     // 4a-4c. Schur inverse T = (I + A)^-1 and Tu = T diag(beta).
-    KdaSchurAndTu<kThreads>(s.u.a, s.w.tp.t, s.u.tu, s.beta, tid, warp, lane);
-    // Refill dead s.k with exact K_last = k * exp(g_last - gc[tok]) for both fast and fallback
-    // paths (<= 0 exponent -> factors in (0, 1], zero overflow and zero subnormal state loss).
-    for (int i = tid; i < kGVecs; i += kThreads) {
-      const int tok = i / (kD / 4);
-      const int c4 = i % (kD / 4);
-      float4 kl = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (tok < n) {
-        const std::int64_t at = q_head + (static_cast<std::int64_t>(t0 + tok) * a.sq2) + (4 * c4);
-        const float4 kr = __ldg(reinterpret_cast<const float4*>(a.k + at));
-        const float d0 = s.gc[kC - 1][(4 * c4) + 0] - s.gc[tok][(4 * c4) + 0];
-        const float d1 = s.gc[kC - 1][(4 * c4) + 1] - s.gc[tok][(4 * c4) + 1];
-        const float d2 = s.gc[kC - 1][(4 * c4) + 2] - s.gc[tok][(4 * c4) + 2];
-        const float d3 = s.gc[kC - 1][(4 * c4) + 3] - s.gc[tok][(4 * c4) + 3];
-        kl.x = kr.x * (fast ? __expf(d0) : expf(d0));
-        kl.y = kr.y * (fast ? __expf(d1) : expf(d1));
-        kl.z = kr.z * (fast ? __expf(d2) : expf(d2));
-        kl.w = kr.w * (fast ? __expf(d3) : expf(d3));
-      }
-      std::uint32_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
-      Split(kl.x, kl.y, h0, l0);
-      Split(kl.z, kl.w, h1, l1);
-      *reinterpret_cast<uint2*>(&s.k.hi[tok][4 * c4]) = make_uint2(h0, h1);
-      *reinterpret_cast<uint2*>(&s.k.lo[tok][4 * c4]) = make_uint2(l0, l1);
-    }
+    KdaSchurAndTu<kThreads>(s.u.a, s.b_buf.tp.t, s.u.tu, s.beta, tid, warp, lane);
     __syncthreads();
 
     // 5. Vn^T = R Tu^T, O^T += Vn^T P^T, store O^T (and optional RMSNorm*gate epilogue).
     float vn[kNT][4] = {};
-    KdaStep5Output<kD, kFusedNormGate, DstT, ZT>(a, s.u.tu, s.w.tp.p, s.w.tp.t, y, o, vn, out_head,
-                                                 out_step, t0, n, vw, warp, lane, gi, ti);
+    KdaStep5Output<kD, kFusedNormGate, DstT, ZT>(a, s.u.tu, s.b_buf.tp.p, s.b_buf.tp.t, y, o, vn,
+                                                 out_head, out_step, t0, n, vw, warp, lane, gi, ti);
 
     // 6. State update.
-    KdaStateUpdate<kD>(hs, s.k, vn, s.glast_exp, lane, ti);
+    KdaStateUpdate<kD>(hs, s.a_buf.kq, vn, s.glast_exp, lane, ti);
     __syncthreads();
   }
 

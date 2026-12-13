@@ -12386,25 +12386,25 @@ __device__ __forceinline__ void TransposedWUnpack8<nv_bfloat16>(uint4 pack, floa
 }
 
 template <typename TWeight, typename TX, int kNMax>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
     MulMatTransposedWGemvPdlKernel(const TWeight* w, const TX* x, float* mul, int m, int n, int k,
                                    int lda, std::int64_t sma, std::int64_t x_col_stride,
                                    std::int64_t smb, int tile_k_cap) {
   ggml_cuda_pdl_sync();
 
   constexpr int kThreads = 128;
-  constexpr int kBm = 64;
+  constexpr int kBm = 128;
 
   // Dynamic shared memory aliases x[kNMax][tile_k_cap] across the K pass and red[4][kNMax][kBm]
-  // during final block reduction, keeping smem <= 8 KiB when K <= 256 (12 CTAs/SM) and preloading
-  // up to K <= 512 in a single pass with zero in-loop barriers.
+  // during final block reduction. With kBm=128 (16 lanes x 8 elems = 256 B contiguous per
+  // half-warp) and grid=(m_tiles, batch), one head's rows coalesce in L2 before advancing heads.
   extern __shared__ float smem_raw[];
   float* const smem_x = smem_raw;
   auto* const smem_red = reinterpret_cast<float (*)[kNMax][kBm]>(smem_raw);
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane_m = tid & 7;
-  const int k_slice = tid >> 3;
+  const int lane_m = tid & 15;
+  const int k_slice = tid >> 4;
   const int m_base = static_cast<int>(blockIdx.x) * kBm;
   const int m_idx = m_base + (lane_m * 8);
   const int head = static_cast<int>(blockIdx.y);
@@ -12470,9 +12470,9 @@ __global__ void __launch_bounds__(128)
         }
       };
 
-      const int full_k = tile_k & ~15;
+      const int full_k = tile_k & ~7;
 #pragma unroll 4
-      for (int kk = 0; kk < full_k; kk += 16) {
+      for (int kk = 0; kk < full_k; kk += 8) {
         accum_slice(kk);
       }
       if (full_k + k_slice < tile_k) {
@@ -12486,7 +12486,6 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         float v = acc[c][r];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
         v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
         acc[c][r] = v;
       }
@@ -12494,7 +12493,7 @@ __global__ void __launch_bounds__(128)
   }
   __syncthreads();
 
-  if ((tid & 31) < 8 && valid_m) {
+  if ((tid & 31) < 16 && valid_m) {
     const int warp = tid >> 5;
     const int m_off = lane_m * 8;
     for (int c = 0; c < kNMax; ++c) {
@@ -12526,12 +12525,12 @@ template <typename TWeight, typename TX>
 void LaunchMulMatTransposedWGemvPdl(cudaStream_t stream, const TWeight* w, const TX* x, float* mul,
                                     int m, int n, int k, int batch, int lda, std::int64_t sma,
                                     std::int64_t x_col_stride, std::int64_t smb) {
-  const dim3 grid(static_cast<unsigned>((m + 63) / 64), static_cast<unsigned>(batch), 1U);
+  const dim3 grid(static_cast<unsigned>((m + 127) / 128), static_cast<unsigned>(batch), 1U);
   const dim3 block(128U, 1U, 1U);
   const int tile_k_cap = (k <= 256) ? 256 : 512;
   const int k_n_max = (n == 1) ? 1 : (n == 2) ? 2 : (n <= 4) ? 4 : 8;
   const std::size_t smem_bytes =
-      std::max(static_cast<std::size_t>(4 * k_n_max * 64) * sizeof(float),
+      std::max(static_cast<std::size_t>(4 * k_n_max * 128) * sizeof(float),
                static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
   const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
   if (n == 1) {

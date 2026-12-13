@@ -2333,6 +2333,130 @@ TEST(PlannerPatternTest, SinkhornHcCorridorRebindsTrellisMatMulIdWhileKeepingRou
   }
 }
 
+TEST(PlannerPatternTest, SinkhornHcCorridorRebindsF16MatMulPrefillAndDropsDual) {
+  std::vector<ex::Implementation> implementations;
+  implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  for (const Op op : {Op::kHcPost, Op::kHcPre, Op::kHcMix, Op::kRmsNorm, Op::kMul, Op::kAdd,
+                      Op::kScale, Op::kUnary, Op::kReshape, Op::kPad, Op::kView, Op::kRepeat,
+                      Op::kConcat, Op::kConvert, Op::kMatMul}) {
+    implementations.push_back(
+        Fake(std::format("t.prim.{}", static_cast<int>(op)), Any(ir::Primitive(op))));
+  }
+  const ex::Registry registry = Registry(std::move(implementations));
+
+  constexpr std::uint64_t kW = 256;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 5};
+  auto W = [](std::uint16_t role) { return ir::WeightRef{.component = 1, .role = role}; };
+
+  auto run_case = [&](std::uint64_t rows, bool with_router) {
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, rows})));
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, rows})));
+    const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, rows})));
+    const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, rows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
+    const auto w_f16 = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 64})), W(4));
+    const auto w_router = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 8})), W(5));
+    const auto h_out = b.HcPost(y, x, post_in, comb_in, {.streams = 4});
+    const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
+                                    std::array{h_out, fn, scale, base, norm}, {});
+    const auto out_span = outs.span();
+    b.Output(b.MatMul(w_f16, out_span[0]));
+    if (with_router) {
+      b.Output(b.MatMul(w_router, out_span[0], {.accumulate = ir::Accumulate::kF32}));
+    }
+    b.Output(out_span[1]);
+    b.Output(out_span[2]);
+    auto g = Finish(b);
+    Policy policy;
+    policy.enabled = {"sinkhorn_hc_pre", "sinkhorn_hc_corridor"};
+    Canonicalize(policy);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    return ApplyPatterns(g, view);
+  };
+
+  // Prefill (rows > 8) with only F16 MatMul: rebinds to normed_f16 and drops kDual -> kF16.
+  {
+    const auto rewritten = run_case(16, /*with_router=*/false);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    TensorId normed_f16_tid{};
+    bool saw_corridor = false;
+    bool saw_f16_mm = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_corridor = true;
+        EXPECT_FALSE(node.Params<ir::SinkhornPreParams>().dual_normed);
+        EXPECT_EQ(node.nout, 4U);
+        normed_f16_tid = node.out[1];
+        EXPECT_EQ(rewritten->graph.tensor(normed_f16_tid).format.encoding, Encoding::kF16);
+      } else if (node.key == ir::Primitive(Op::kMatMul)) {
+        saw_f16_mm = true;
+        EXPECT_EQ(node.src[1], normed_f16_tid);
+      }
+    }
+    EXPECT_TRUE(saw_corridor && saw_f16_mm);
+  }
+
+  // Prefill (rows > 8) with F16 MatMul + router_f32: kDual, F16 on normed_f16, router on f32.
+  {
+    const auto rewritten = run_case(16, /*with_router=*/true);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    TensorId normed_f32_tid{};
+    TensorId normed_f16_tid{};
+    bool saw_corridor = false;
+    bool saw_f16_mm = false;
+    bool saw_router = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_corridor = true;
+        EXPECT_TRUE(node.Params<ir::SinkhornPreParams>().dual_normed);
+        EXPECT_EQ(node.nout, 5U);
+        normed_f32_tid = node.out[1];
+        normed_f16_tid = node.out[4];
+      } else if (node.key == ir::Primitive(Op::kMatMul)) {
+        if (node.Params<ir::ProductParams>().accumulate == ir::Accumulate::kF32) {
+          saw_router = true;
+          EXPECT_EQ(node.src[1], normed_f32_tid);
+        } else {
+          saw_f16_mm = true;
+          EXPECT_EQ(node.src[1], normed_f16_tid);
+        }
+      }
+    }
+    EXPECT_TRUE(saw_corridor && saw_f16_mm && saw_router);
+  }
+
+  // Decode (rows <= 8): F16 MatMul stays on normed_f32 (preserving Bf16SiblingProducts).
+  {
+    const auto rewritten = run_case(4, /*with_router=*/false);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    TensorId normed_f32_tid{};
+    bool saw_corridor = false;
+    bool saw_f16_mm = false;
+    for (const auto& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) {
+        saw_corridor = true;
+        EXPECT_FALSE(node.Params<ir::SinkhornPreParams>().dual_normed);
+        EXPECT_EQ(node.nout, 4U);
+        normed_f32_tid = node.out[1];
+        EXPECT_EQ(rewritten->graph.tensor(normed_f32_tid).format.encoding, Encoding::kF32);
+      } else if (node.key == ir::Primitive(Op::kMatMul)) {
+        saw_f16_mm = true;
+        EXPECT_EQ(node.src[1], normed_f32_tid);
+      }
+    }
+    EXPECT_TRUE(saw_corridor && saw_f16_mm);
+  }
+}
+
 TEST(PlannerPatternTest, SinkhornHcCorridorDoesNotUnwrapNonZeroOffsetViews) {
   std::vector<ex::Implementation> implementations;
   implementations.push_back(Fake("t.dsv4_hc_pre", Any(ir::Fused(FusedKind::kSinkhornHcPre))));

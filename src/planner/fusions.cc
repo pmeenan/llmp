@@ -4167,9 +4167,12 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
     if (q.key == Prim(Op::kMatMul)) {
       const auto pp = q.Params<ir::ProductParams>();
       if (q.nsrc == 2 && q.src[1] == src_t && pp.accumulate == ir::Accumulate::kDefault &&
-          pp.arithmetic == ir::ProductArithmetic::kImplementation && Weight(c, q.src[0]) &&
-          c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis) {
-        x_slot = 1;
+          pp.arithmetic == ir::ProductArithmetic::kImplementation && Weight(c, q.src[0])) {
+        const Encoding w_enc = c.tensor(q.src[0]).format.encoding;
+        const std::uint64_t cols = f16_src.ne(1) * f16_src.ne(2) * f16_src.ne(3);
+        if (w_enc == Encoding::kExl3Trellis || (w_enc == Encoding::kF16 && cols > 8)) {
+          x_slot = 1;
+        }
       }
     } else if (q.key == Prim(Op::kMatMulId) || q.key == ir::Fused(FusedKind::kMatMulIdAdd) ||
                q.key == ir::Fused(FusedKind::kMatMulIdCombine)) {
@@ -7536,7 +7539,8 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
   }
   const TensorId x = p.src[1];
   const ir::TensorDesc& xd = c.tensor(x);
-  if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1 ||
+  const bool x_already_f16 = xd.format.encoding == Encoding::kF16;
+  if ((xd.format.encoding != Encoding::kF32 && !x_already_f16) || xd.ne(2) != 1 || xd.ne(3) != 1 ||
       !ir::IsContiguous(xd)) {
     return std::nullopt;
   }
@@ -7554,8 +7558,8 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
   x_f16.nb = ir::NaturalStrides(x_f16.format);
   x_f16.view_of = {};
   x_f16.view_offset = 0;
-  if (!Has(c, Prim(Op::kConvert), std::array<const ir::TensorDesc*, 1>{&xd},
-           std::array<const ir::TensorDesc*, 1>{&x_f16}, {})) {
+  if (!x_already_f16 && !Has(c, Prim(Op::kConvert), std::array<const ir::TensorDesc*, 1>{&xd},
+                             std::array<const ir::TensorDesc*, 1>{&x_f16}, {})) {
     return std::nullopt;
   }
   enum class Kind : std::uint8_t { kF32Out, kF16Widen, kBiasedF16, kGdnRowsF16 };
@@ -7740,9 +7744,9 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
       std::ranges::sort(gdn_shaped);
       items.push_back(
           {.matmul = r, .kind = Kind::kGdnRowsF16, .shaped = std::move(gdn_shaped)});
-    } else if (can_f32 && (!c.external(q.out[0]) || !can_f16)) {
+    } else if (!x_already_f16 && can_f32 && (!c.external(q.out[0]) || !can_f16)) {
       items.push_back({.matmul = r, .kind = Kind::kF32Out});
-    } else if (can_f16) {
+    } else if (!x_already_f16 && can_f16) {
       items.push_back({.matmul = r, .kind = Kind::kF16Widen});
     }
   }
