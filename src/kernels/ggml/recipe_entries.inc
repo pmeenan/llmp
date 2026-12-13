@@ -1313,10 +1313,9 @@ LLMP_GGML_RECIPE(
     ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaCommon(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("ggml.flash_attn_ext.mma_mla", llmp::ir::Primitive(llmp::ir::Op::kAttention),
-                 "upstream D576/512 MMA for absorbed MLA, V read from K's tile, F16 KV and mask, "
-                 "query heads grouped 4/16/32 as fattn.cu's case 576 picks them (GLM-4.7-Flash's "
-                 "20 over one KV head); D320/256 with 32 query heads a tile as its case 320 "
-                 "(Mistral Small 4); original stream-k fixup",
+                 "absorbed MLA MMA for D576/512, NoPE D512/512 (V read from K's tile), and "
+                 "D320/256, F16 KV and mask; warp-grouped split-KV MMA on Ampere+ (all rows for "
+                 "NoPE D512/512, 1..4 rows for D576/320) with early skip of all-masked tiles",
                  1, ([](ConstNodes n) { return CheckFlashAttnMmaMla(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaMla(launch, n[0]); }))
 
@@ -2465,8 +2464,9 @@ LLMP_GGML_RECIPE(kDsv4LidTopKName, llmp::ir::Primitive(llmp::ir::Op::kIndexScore
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4LidTopK(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kFlashAttnOwnersMlaName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
-                 "multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512 and D=320/256, "
-                 "1..4 owners, bit-exact per-owner split count and arithmetic)",
+                 "multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512, NoPE "
+                 "D=512/512, and D=320/256, 1..4 owners, bit-exact per-owner split count and "
+                 "arithmetic)",
                  1, ([](ConstNodes n) { return CheckFlashAttnOwnersMlaNode(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnOwnersMla(launch, n[0]); }))
 
@@ -2559,7 +2559,8 @@ LLMP_GGML_RECIPE(kFlashAttnVecFp8Name, llmp::ir::Primitive(llmp::ir::Op::kAttent
 
 LLMP_GGML_RECIPE(kFlashAttnMlaFp8Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "MlaMmaSplitKernel<kFp8=true>: direct OCP E4M3 absorbed-MLA split-KV Tensor-Core "
-                 "decode attention for D 576/512 and D 320/256 (1..4 rows, V a prefix view of K)",
+                 "attention for D 576/512, D 320/256 (1..4 rows), and NoPE D 512/512 (1..65535 "
+                 "rows), V a prefix view of K",
                  1, ([](ConstNodes n) { return CheckFlashAttnMlaFp8(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnMlaFp8(launch, n[0]); }))
 

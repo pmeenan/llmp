@@ -4234,7 +4234,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                      CheckFlashAttnVecCommon(node)
                  ? "ggml.flash_attn_ext.vec_common"
                  : "ggml.flash_attn_ext.mma_common";
-    if ((head == 576 || head == 320) && CheckFlashAttnMmaMla(node))
+    if ((head == 576 || head == 320 || head == 512) && CheckFlashAttnMmaMla(node))
       return "ggml.flash_attn_ext.mma_mla";
     // D256 at one query head a KV head: the group-one MMA for prompt rows
     // (MLA-MHA: the expanded MLA prompt form). One row keeps the vector

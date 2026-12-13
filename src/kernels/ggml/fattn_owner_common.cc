@@ -355,8 +355,9 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersMlaFromNode(ggml_te
   const std::int64_t cells = in.mask->ne[0];
   const std::int64_t mask_rows = in.mask->ne[1];
   const bool shape_576 = kd == 576 && vd == 512;
+  const bool shape_512 = kd == 512 && vd == 512;
   const bool shape_320 = kd == 320 && vd == 256;
-  if ((!shape_576 && !shape_320) || rows < 1 || rows > 4 || heads < 1 ||
+  if ((!shape_576 && !shape_512 && !shape_320) || rows < 1 || rows > 4 || heads < 1 ||
       in.q->ne[3] != static_cast<std::int64_t>(owners) || cells <= 0 || mask_rows < rows ||
       in.mask->ne[2] != 1 || in.mask->ne[3] != static_cast<std::int64_t>(owners)) {
     return Rejected("owner MLA decode shape is unsupported");

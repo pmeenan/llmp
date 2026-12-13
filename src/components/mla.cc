@@ -1546,14 +1546,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
       // Q8_0 cells always decode into a transient F16 tensor first (D-108; no
       // kernel reads Q8_0 latents at D576/512). Split-precision FP8 cells
-      // (656 B for D576/512, 400 B for D320/256) use the direct absorbed-MLA
-      // Tensor-Core split-KV kernel (llmp.flash_attn_ext.mla_fp8) for 1..4
-      // decode rows on Ampere+, and otherwise unpack into a transient F16
-      // tensor via llmp.mla.kv_decode_fp8_f16.
+      // (656 B for D576/512, 528 B for NoPE D512/512, 400 B for D320/256) use
+      // the direct absorbed-MLA Tensor-Core split-KV kernel
+      // (llmp.flash_attn_ext.mla_fp8) on Ampere+ (1..4 decode rows for
+      // D576/512 and D320/256, and up to 65535 rows for NoPE D512/512), and
+      // otherwise unpack into a transient F16 tensor via
+      // llmp.mla.kv_decode_fp8_f16.
       const bool direct_fp8_mla =
-          kv_enc == format::Encoding::kF8E4M3 && seg.rows <= 4 &&
+          kv_enc == format::Encoding::kF8E4M3 &&
           (f.step.device_features() & execution::kF16Mma) != 0U &&
-          ((kd == 576 && vd == 512) || (kd == 320 && vd == 256));
+          ((kd == 512 && vd == 512 && seg.rows <= 65535) ||
+           (seg.rows <= 4 && ((kd == 576 && vd == 512) || (kd == 320 && vd == 256))));
       const bool decode_to_f16 = kv_enc == format::Encoding::kQ8_0 ||
                                  (kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_mla);
       ir::TensorId latents = f.State(s, 0);

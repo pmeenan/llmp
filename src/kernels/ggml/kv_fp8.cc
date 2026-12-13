@@ -134,11 +134,13 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
     return Rejected("FP8 MLA attention over an empty or unmeasurable tensor");
   }
   const bool shape_576 = q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512;
+  const bool shape_512 = q->ne[0] == 512 && k->ne[0] == 512 && v->ne[0] == 512;
   const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
-  if (!shape_576 && !shape_320) {
-    return Rejected("FP8 MLA attention supports D576/512 and D320/256");
+  if (!shape_576 && !shape_512 && !shape_320) {
+    return Rejected("FP8 MLA attention supports D576/512, NoPE D512/512, and D320/256");
   }
-  if (q->ne[1] < 1 || q->ne[1] > 4 || k->ne[2] != 1 || v->ne[2] != 1 || q->ne[3] != 1 ||
+  const std::int64_t max_rows = shape_512 ? 65535 : 4;
+  if (q->ne[1] < 1 || q->ne[1] > max_rows || k->ne[2] != 1 || v->ne[2] != 1 || q->ne[3] != 1 ||
       k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != k->ne[1] || q->ne[2] <= 0 ||
       q->ne[2] > 65535 || k->ne[1] <= 0 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max ||
       node->ne[0] != v->ne[0] || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] ||

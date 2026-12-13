@@ -66,6 +66,10 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int head, int co
     if (group == 32 && columns == 2) return MmaShape<320, 2, false, 32, false, 256>(device);
     return std::unexpected(std::string("no D=320/256 MMA case for this group and column count"));
   }
+  if (head == 512) {
+    if (group == 8) return FlashAttnMmaShape512(columns, false, device);
+    return std::unexpected(std::string("no D=512/512 MMA case for this group and column count"));
+  }
   if (head != 576) return std::unexpected(std::string("no absorbed-MLA MMA case for this head"));
   if (group == 4) {
     switch (columns) {
@@ -108,6 +112,10 @@ MmaCase FlashAttnMmaCaseMla(int head, int columns, int group) {
   if (head == 320) {
     if (group == 32 && columns == 1) return &ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 1, 32>;
     if (group == 32 && columns == 2) return &ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 2, 32>;
+    return nullptr;
+  }
+  if (head == 512) {
+    if (group == 8) return FlashAttnMmaCase512(columns);
     return nullptr;
   }
   if (head != 576) return nullptr;
@@ -177,6 +185,8 @@ MlaTile ChooseMlaTile(int cc, std::int64_t head, std::int64_t rows, std::int64_t
   int group = 4;
   if (head == 320) {
     group = 32;
+  } else if (head == 512) {
+    group = 8;
   } else if (ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {  // GLM 4.7 Flash
     if (cc >= GGML_CUDA_CC_GB10) {
       group = rows <= 8 ? 16 : 4;
@@ -221,6 +231,15 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   const ggml_tensor* k = node->src[1];
   if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {
     return detail::Rejected("the MMA flash-attention kernels need Turing or later");
+  }
+  if (k->ne[1] % 256 != 0) {
+    return detail::Rejected("the upstream MMA MLA fallback requires KV cells padded to 256");
+  }
+  const ggml_tensor* mask_check = node->src[3];
+  if (!detail::Packed(mask_check) || !detail::Aligned(mask_check, 4) ||
+      mask_check->nb[1] % 4 != 0) {
+    return detail::Rejected(
+        "the upstream MMA MLA fallback requires a 4-byte aligned packed F16 mask");
   }
   FlashAttnMmaPlan plan;
   plan.head = static_cast<int>(q->ne[0]);

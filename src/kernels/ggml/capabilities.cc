@@ -2255,37 +2255,54 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
   const bool wide = q.k == 576 && q.n == 512;
+  const bool nope512 = q.k == 512 && q.n == 512;
   const bool narrow = q.k == 320 && q.n == 256;
-  if (!Built(q) || (q.features & ex::kInt8Mma) == 0U || !(wide || narrow) || !p || !query || !key ||
-      !value || !mask ||
-      Operand(q, 4) != nullptr || p->sparse_any || p->n_kv_max != 0 || p->softcap != 0 ||
-      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
-      p->scale <= 0)
+  if (!Built(q) || (q.features & ex::kInt8Mma) == 0U || !(wide || nope512 || narrow) || !p ||
+      !query || !key || !value || !mask || Operand(q, 4) != nullptr || p->sparse_any ||
+      p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
+      p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
     return false;
-  // At 576, V reads K's tile: the same cells at the same stride and offset, as views.
-  if (wide && (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
-               key->memory->nb[1] != value->memory->nb[1] ||
-               key->memory->view_offset != value->memory->view_offset ||
-               (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2])))
+  // At 576 and NoPE 512, V reads K's tile: the same cells at the same stride and offset, as views.
+  const bool v_is_k_view = wide || nope512;
+  if (v_is_k_view &&
+      (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
+       key->memory->nb[1] != value->memory->nb[1] ||
+       key->memory->view_offset != value->memory->view_offset ||
+       (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2])))
     return false;
-  // Upstream selects these kernels only over cells padded to 256 (fattn.cu's gqa_opt_applies
+  // Upstream selects 576/320 kernels only over cells padded to 256 (fattn.cu's gqa_opt_applies
   // requires K->ne[1] % FATTN_KQ_STRIDE == 0, and `case 576`/`case 320` are unreachable without
   // it; llama.cpp pads n_kv); a tail tile read past them gave wrong values in the device test (9
-  // rows over 1,000 cells).
+  // rows over 1,000 cells). NoPE 512 with hardware FP16 MMA runs MlaMmaSplitKernel directly over
+  // any cell count; without FP16 MMA it falls back to the upstream 256-padded MMA tiles.
   // At 320 the kernel reads V through its own strides: contiguous F16 rows at 16-byte strides
   // (CheckFlashAttnMmaMla), wherever the asker describes V's memory.
   if (narrow && value->memory &&
       (value->memory->nb[0] != 2 || value->memory->nb[1] % 16 != 0 ||
        value->memory->nb[2] % 16 != 0 || value->memory->nb[3] % 16 != 0))
     return false;
-  if (key->ne[1] % 256 != 0) return false;
+  const bool nope512_split_kv = nope512 && (q.features & ex::kF16Mma) != 0U;
+  if (!nope512_split_kv && key->ne[1] % 256 != 0) return false;
   if (key->ne[2] != 1) return false;
   if (wide && query->ne[2] != 20 && query->ne[2] % 16 != 0) return false;
+  if (nope512 && !nope512_split_kv && query->ne[2] % 8 != 0) return false;
+  if (nope512_split_kv && (query->ne[1] > 65535 || query->ne[2] > 65535)) return false;
   if (narrow && query->ne[2] % 32 != 0) return false;
   // The mask pre-pass reads whole query tiles of up to 16 rows (group 4).
-  if (query->ne[1] >= 1024 && mask->ne[1] / 16 < ((query->ne[1] - 1) / 16) + 1) return false;
-  const std::uint64_t head = wide ? 576 : 320;
-  const std::uint64_t width = wide ? 512 : 256;
+  if (!nope512_split_kv && query->ne[1] >= 1024 && mask->ne[1] / 16 < ((query->ne[1] - 1) / 16) + 1)
+    return false;
+  if (nope512 && !nope512_split_kv &&
+      (mask->ne[0] % 2 != 0 ||
+       (mask->memory &&
+        (mask->memory->nb[0] != 2 || mask->memory->nb[1] != mask->ne[0] * 2 ||
+         (mask->memory->root_alignment != 0 && mask->memory->root_alignment % 4 != 0)))))
+    return false;
+  if (nope512_split_kv && mask->memory &&
+      (mask->memory->nb[0] != 2 || mask->memory->nb[1] % 2 != 0 ||
+       (mask->memory->root_alignment != 0 && mask->memory->root_alignment % 2 != 0)))
+    return false;
+  const std::uint64_t head = wide ? 576 : (nope512 ? 512 : 320);
+  const std::uint64_t width = v_is_k_view ? 512 : 256;
   return query->ne[0] == head && key->ne[0] == head && value->ne[0] == width &&
          value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && value->ne[3] == key->ne[3] &&
          query->ne[1] > 0 && query->ne[2] > 0 && key->ne[2] > 0 && key->ne[1] > 0 &&
@@ -2460,8 +2477,9 @@ bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
   const auto kd = static_cast<std::int64_t>(query->ne[0]);
   const auto vd = static_cast<std::int64_t>(val0->ne[0]);
   const bool shape_576 = kd == 576 && vd == 512;
+  const bool shape_512 = kd == 512 && vd == 512;
   const bool shape_320 = kd == 320 && vd == 256;
-  if (!shape_576 && !shape_320) return false;
+  if (!shape_576 && !shape_512 && !shape_320) return false;
 
   const auto rows = static_cast<std::int64_t>(query->ne[1]);
   const auto q_heads = static_cast<std::int64_t>(query->ne[2]);
@@ -7257,18 +7275,19 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
   const bool wide = q.k == 576 && q.n == 512;
+  const bool nope512 = q.k == 512 && q.n == 512;
   const bool narrow = q.k == 320 && q.n == 256;
-  if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !(wide || narrow) || !p || !query || !key ||
-      !value || !mask ||
-      Operand(q, 4) != nullptr || p->sparse_any || p->n_kv_max != 0 || p->softcap != 0 ||
-      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
-      p->scale <= 0)
+  if (!Built(q) || (q.features & ex::kF16Mma) == 0U || !(wide || nope512 || narrow) || !p ||
+      !query || !key || !value || !mask || Operand(q, 4) != nullptr || p->sparse_any ||
+      p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
+      p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
     return false;
-  if (query->ne[1] < 1 || query->ne[1] > 4 || key->ne[2] != 1 || value->ne[2] != 1 ||
+  const std::uint64_t max_rows = nope512 ? 65535 : 4;
+  if (query->ne[1] < 1 || query->ne[1] > max_rows || key->ne[2] != 1 || value->ne[2] != 1 ||
       query->ne[3] != 1 || key->ne[3] != 1 || value->ne[3] != 1)
     return false;
-  const std::uint64_t head = wide ? 576 : 320;
-  const std::uint64_t width = wide ? 512 : 256;
+  const std::uint64_t head = wide ? 576 : (nope512 ? 512 : 320);
+  const std::uint64_t width = (wide || nope512) ? 512 : 256;
   const std::uint64_t cell_bytes = MlaFp8CellBytes(width, head - width);
   if (key->binding.source != ex::OperandSource::kState ||
       value->binding.source != ex::OperandSource::kState || !key->params.mla_fp8_split ||
@@ -8065,22 +8084,22 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMatMulIdAdd), kQuantExpertsAdd, &AcceptsMulMatIdVecQAdd, false, {}, 1),
           "; selectable past Pascal at 1..8 rows: routed product + per-expert bias via "
           "ggml_cuda_mul_mat_vec_q (mul_mat_vec_q_moe / mul_mat_vec_q<type, 1, true>)"},
-    Entry{kMulMatIdQ,
-          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
-              kMulMatIdGroup),
-          kBuilt},
+    Entry{
+        kMulMatIdQ,
+        Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false, kMulMatIdGroup),
+        kBuilt},
     Entry{"ggml.mul_mat_id.mmvq_rows",
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantIdRows, true, kMulMatIdGroup),
           "; a D-092 exact verify's expert products of 1..32 tokens, each token's the one-token "
           "launch's (llmp.mul_mat_id.mmvq_rows)"},
-    Entry{kMulMatIdQCompact,
-          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
-              kMulMatIdGroup),
-          kBuilt},
-    Entry{kMulMatIdQCompactPrequant,
-          Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false,
-              kMulMatIdGroup),
-          kBuilt},
+    Entry{
+        kMulMatIdQCompact,
+        Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false, kMulMatIdGroup),
+        kBuilt},
+    Entry{
+        kMulMatIdQCompactPrequant,
+        Cap(P(Op::kMatMulId), kQuantExpertsBf16Out, &AcceptsQuantExpertsOut, false, kMulMatIdGroup),
+        kBuilt},
     Entry{kMulMatIdQ2D2r, Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup),
           kBuilt},
     Entry{kDsv4RouteName, Cap(P(Op::kRoute), kSelectedRouteRules, &AcceptsSelectedRoute, true),
@@ -8256,10 +8275,10 @@ const std::array kEntries = {
           "; compiled D64/72/80/96/112/128/192 group-one MMA, F16 KV, F16 mask or none, "
           "arbitrary GQA; D256 at one query head a KV head"},
     Entry{"ggml.flash_attn_ext.mma_mla",
-          Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup),
-          "; compiled D576/512 (V read from K) and D320/256 (GQA ratio a multiple of 32) "
-          "absorbed-MLA "
-          "MMA, F16 KV/mask"},
+          Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup,
+              1),
+          "; compiled D576/512 and NoPE D512/512 (V read from K) and D320/256 (GQA ratio a "
+          "multiple of 32) absorbed-MLA MMA, F16 KV/mask"},
     Entry{"ggml.flash_attn_ext.vec_common",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsCommonVectorAttention, false,
               kAttentionGroup),
@@ -8279,9 +8298,9 @@ const std::array kEntries = {
     Entry{kFlashAttnOwnersMlaName,
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttentionMla, false, {},
               2),
-          "; multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512 and D=320/256, "
-          "1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, bit-exact to single-owner "
-          "MLA decode)"},
+          "; multi-owner warp-grouped split-KV absorbed MLA decode (D=576/512, NoPE D=512/512, "
+          "and D=320/256, 1..4 owners, 1..4 rows/owner, F16 latent KV prefix views, bit-exact to "
+          "single-owner MLA decode)"},
     Entry{kFlashAttnOwnersName,
           Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false, {}, 1),
           "; selectable for the build's SASS architectures: CheckFlashAttnOwners' Gemma "
@@ -8380,8 +8399,8 @@ const std::array kEntries = {
           "; row-invariant BF16 vector recipe within checked vector resources; whole weight only"},
     // The pinned form below the plain one: a policy that ranks it (the
     // image's) takes it.
-    Entry{kGemmBf16LtName,
-          Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16LtProduct, false, {}, 3), kBuilt},
+    Entry{kGemmBf16LtName, Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16LtProduct, false, {}, 3),
+          kBuilt},
     Entry{
         "ggml.convert", Cap(P(Op::kConvert), kFloatConvert, &AcceptsConvert, true),
         "; selectable for the build's SASS architectures: F16/F32 casts and I32 to F32 within I32 "
@@ -8444,8 +8463,7 @@ const std::array kEntries = {
           Cap(F(FusedKind::kGdnOwnersConv), kGdnOwnersConvRules, &AcceptsGdnOwnersConv, true),
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, 1 to 7 "
           "owners of equal rows"},
-    Entry{kMlaKvPrepName,
-          Cap(F(FusedKind::kMlaKvPrep), kMlaKvPrepRules, &AcceptsMlaKvPrep, true),
+    Entry{kMlaKvPrepName, Cap(F(FusedKind::kMlaKvPrep), kMlaKvPrepRules, &AcceptsMlaKvPrep, true),
           "; fused MLA latent RMSNorm * gamma + RoPE directly into 1 to 4 owners' F16 caches"},
     Entry{kGdnOwnersStepName,
           Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, true),
@@ -8489,8 +8507,7 @@ const std::array kEntries = {
           Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaChunked, false, {}, 3),
           "; selectable for the build's SASS architectures: the lanes kernel's operands, from 64 "
           "tokens, in 64-token chunks on BF16-pair tensor cores"},
-    Entry{kKdaStepName,
-          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsKdaStep, false, {}, 1),
+    Entry{kKdaStepName, Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsKdaStep, false, {}, 1),
           "; selectable for the build's SASS architectures: vector-gate KDA (g[d,h,t,b]) for 32-, "
           "64-, or 128-wide heads with register-tiled F32 state"},
     Entry{kKdaChunkName,
@@ -8615,14 +8632,13 @@ const std::array kEntries = {
               {.k_multiple = 32}),
           "; selectable for the build's SASS architectures, rows of whole 32-value blocks"},
     // Opt-in OCP E4M3 FP8 KV caches (kv_fp8.h).
-    Entry{kFlashAttnVecFp8Name,
-          Cap(P(Op::kAttention), kFp8Attention, &AcceptsFp8Attention, false),
+    Entry{kFlashAttnVecFp8Name, Cap(P(Op::kAttention), kFp8Attention, &AcceptsFp8Attention, false),
           "; selectable for the build's SASS architectures at head size 64, 128, 256 or 512, "
           "with optional softcap and F32 sinks"},
     Entry{kFlashAttnMlaFp8Name,
           Cap(P(Op::kAttention), kFp8Attention, &AcceptsMlaFp8Attention, false),
-          "; selectable on Ampere+ for absorbed-MLA D576/512 and D320/256 E4M3 KV decode "
-          "(1..4 rows, V a prefix view of K)"},
+          "; selectable on Ampere+ for absorbed-MLA D576/512, D320/256 (1..4 rows), and NoPE "
+          "D512/512 (1..65535 rows) E4M3 KV attention (V a prefix view of K)"},
     Entry{kSetRowsFp8Name, Cap(P(Op::kCacheStore), kFp8Store, &AcceptsFp8Store, true),
           "; selectable for the build's SASS architectures, F32 rows into E4M3 KV cache"},
     Entry{kKvDecodeFp8F16Name, Cap(P(Op::kConvert), kFp8KvDecode, &AcceptsFp8KvDecode, true),

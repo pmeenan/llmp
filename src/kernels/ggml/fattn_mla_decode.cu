@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Tensor-Core warp-grouped split-KV absorbed MLA decode kernel for D=576/512 and D=320/256.
+// Tensor-Core warp-grouped split-KV absorbed MLA kernel for D=576/512,
+// NoPE D=512/512, and D=320/256 (F16 and split-precision FP8 KV).
 //
 // Each CTA processes one (row r, head_group g, kv_split s) over a chunk of KV cells:
 //   - Double-buffered 16-cell F16 KV tiles loaded into shared memory via 16-byte
@@ -237,13 +238,14 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
-  const int grp = warp_id >> 2;            // 0 .. kGroups - 1
-  const int w_in_grp = warp_id & 3;        // 0 .. 3
-  const int gid = lane >> 2;               // 0 .. 7 (MMA row group)
-  const int tig = lane & 3;                // 0 .. 3 (MMA lane in group)
+  const int grp = warp_id >> 2;      // 0 .. kGroups - 1
+  const int w_in_grp = warp_id & 3;  // 0 .. 3
+  const int gid = lane >> 2;         // 0 .. 7 (MMA row group)
+  const int tig = lane & 3;          // 0 .. 3 (MMA lane in group)
 
   const int kv_start = split_id * cells_per_split;
-  const int kv_end = min(kv_start + cells_per_split, n_kv);
+  const int kv_end = static_cast<int>(
+      min(static_cast<std::int64_t>(kv_start) + cells_per_split, static_cast<std::int64_t>(n_kv)));
 
   const int h_base = cta_group * kHeadsPerCta + grp * 16;
   const int h0 = h_base + gid;
@@ -296,33 +298,45 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
   auto& s_kv = smem.kv;
   auto& s_scores = smem.scores;
   __shared__ float s_mask[2][kTileKv];
-  __shared__ int s_valid[2];
 
   const auto* mask_row = reinterpret_cast<const half*>(mask_ptr);
 
-  const auto issue_tile = [&](int stage, int tile_kv) {
-    if (tid < 32) {
-      const int idx = tile_kv + tid;
-      const float m = (tid < kTileKv && idx < kv_end) ? __half2float(mask_row[idx]) : -INFINITY;
-      if (tid < kTileKv) s_mask[stage][tid] = m;
-      const unsigned valid_mask = __ballot_sync(0xffffffffu, !(isinf(m) && m < 0.0f));
-      if (tid == 0) s_valid[stage] = valid_mask != 0u ? 1 : 0;
+  const auto tile_valid_bits = [&](int tile_kv) -> unsigned {
+    const int rem = kv_end - tile_kv;
+    bool active = false;
+    if (lane < kTileKv && lane < rem) {
+      const float m = __half2float(mask_row[tile_kv + lane]);
+      active = !(isinf(m) && m < 0.0f);
+    }
+    return __ballot_sync(0xffffffffu, active);
+  };
+
+  const auto next_valid_tile = [&](int start_kv, unsigned& valid_bits_out) -> int {
+    for (int t = start_kv; t < kv_end; t += kTileKv) {
+      const unsigned vb = tile_valid_bits(t);
+      if (vb != 0u) {
+        valid_bits_out = vb;
+        return t;
+      }
+    }
+    valid_bits_out = 0u;
+    return kv_end;
+  };
+
+  const auto issue_tile = [&](int stage, int tile_kv, unsigned valid_bits) {
+    if (tid < kTileKv) {
+      const int rem = kv_end - tile_kv;
+      s_mask[stage][tid] = (tid < rem) ? __half2float(mask_row[tile_kv + tid]) : -INFINITY;
     }
 #pragma unroll
     for (int chunk = tid; chunk < kTileChunks; chunk += kThreads) {
       const int j = chunk / kChunksPerCell;
       const int c = chunk % kChunksPerCell;
-      const int kv_idx = tile_kv + j;
-      int src_bytes = 0;
-      const char* src = k_ptr;
-      if (kv_idx < kv_end) {
-        const float m = __half2float(mask_row[kv_idx]);
-        if (!(isinf(m) && m < 0.0f)) {
-          src_bytes = 16;
-          src = k_ptr + static_cast<std::size_t>(kv_idx) * k_nb1 +
-                static_cast<std::size_t>(c) * 16U;
-        }
-      }
+      const bool cell_valid = ((valid_bits >> j) & 1u) != 0u;
+      const int src_bytes = cell_valid ? 16 : 0;
+      const char* src = cell_valid ? (k_ptr + static_cast<std::size_t>(tile_kv + j) * k_nb1 +
+                                      static_cast<std::size_t>(c) * 16U)
+                                   : k_ptr;
       CpAsync16Pred(&s_kv[stage][j][c * kElemsPerChunk], src, src_bytes);
     }
     CpAsyncCommit();
@@ -356,21 +370,24 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
     }
   };
 
-  if (kv_start < kv_end) {
+  unsigned cur_valid = 0u;
+  int cur_kv = next_valid_tile(kv_start, cur_valid);
+  if (cur_kv < kv_end) {
     int stage = 0;
-    issue_tile(stage, kv_start);
+    issue_tile(stage, cur_kv, cur_valid);
 
-    for (int tile_kv = kv_start; tile_kv < kv_end; tile_kv += kTileKv) {
-      const int next_kv = tile_kv + kTileKv;
+    while (cur_kv < kv_end) {
+      unsigned next_valid = 0u;
+      const int next_kv = next_valid_tile(cur_kv + kTileKv, next_valid);
       if (next_kv < kv_end) {
-        issue_tile(stage ^ 1, next_kv);
+        issue_tile(stage ^ 1, next_kv, next_valid);
         CpAsyncWait<1>();
       } else {
         CpAsyncWait<0>();
       }
       __syncthreads();
 
-      if (s_valid[stage] != 0) {
+      {
         // 1. Q·K^T partial dot product over this warp's kDkPerWarp slice.
         float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;  // kv 0..7
         float s02 = 0.0f, s03 = 0.0f, s12 = 0.0f, s13 = 0.0f;  // kv 8..15
@@ -499,6 +516,7 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
         __syncthreads();
         stage ^= 1;
       }
+      cur_kv = next_kv;
     }
   }
 
@@ -690,12 +708,16 @@ MlaSplitConfig ChooseMlaSplitConfig(int nsm, int head_k, int head_v, int n_heads
   cfg.head_groups = (n_heads + heads_per_cta - 1) / heads_per_cta;
   const int base_ctas = n_rows * cfg.head_groups;
   const int target_ctas = nsm;
-  const int max_splits =
-      std::clamp((n_kv + kMinCellsPerSplit - 1) / kMinCellsPerSplit, 1, kMaxSplits);
+  const std::int64_t n_kv_64 = n_kv;
+  const int max_splits = static_cast<int>(std::clamp<std::int64_t>(
+      (n_kv_64 + kMinCellsPerSplit - 1) / kMinCellsPerSplit, 1, kMaxSplits));
   int splits = std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, max_splits);
-  int cells_per_split = ((n_kv + splits - 1) / splits + kTileKv - 1) / kTileKv * kTileKv;
-  if (cells_per_split < kTileKv) cells_per_split = kTileKv;
-  splits = (n_kv + cells_per_split - 1) / cells_per_split;
+  int cells_per_split = n_kv;
+  if (splits > 1) {
+    const std::int64_t per = ((n_kv_64 + splits - 1) / splits + kTileKv - 1) / kTileKv * kTileKv;
+    cells_per_split = static_cast<int>(std::max<std::int64_t>(per, kTileKv));
+    splits = static_cast<int>((n_kv_64 + cells_per_split - 1) / cells_per_split);
+  }
   cfg.splits = splits;
   cfg.cells_per_split = cells_per_split;
   if (splits > 1) {
@@ -781,6 +803,14 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
       } else {
         launch_split.template operator()<576, 512, 4>();
       }
+    } else if (head_k == 512) {
+      if (cfg.groups == 1) {
+        launch_split.template operator()<512, 512, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<512, 512, 2>();
+      } else {
+        launch_split.template operator()<512, 512, 4>();
+      }
     } else {
       if (cfg.groups == 1) {
         launch_split.template operator()<320, 256, 1>();
@@ -823,12 +853,15 @@ bool SupportsMlaSplitKvDecode(const ggml_tensor* node) {
   if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || node->src[4] != nullptr) {
     return false;
   }
-  if (q->ne[1] < 1 || q->ne[1] > 4 || k->ne[2] != 1 || q->ne[3] != 1 || k->ne[3] != 1) {
+  const bool shape_576 = q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512;
+  const bool shape_512 = q->ne[0] == 512 && k->ne[0] == 512 && v->ne[0] == 512;
+  const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
+  if (!shape_576 && !shape_512 && !shape_320) return false;
+  const std::int64_t max_rows = shape_512 ? 65535 : 4;
+  if (q->ne[1] < 1 || q->ne[1] > max_rows || q->ne[2] < 1 || q->ne[2] > 65535 || k->ne[2] != 1 ||
+      q->ne[3] != 1 || k->ne[3] != 1) {
     return false;
   }
-  const bool shape_576 = q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512;
-  const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
-  if (!shape_576 && !shape_320) return false;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32) {
     return false;
@@ -836,7 +869,10 @@ bool SupportsMlaSplitKvDecode(const ggml_tensor* node) {
   if (v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1]) {
     return false;
   }
-  if (mask->nb[0] != sizeof(ggml_fp16_t)) return false;
+  if (mask->nb[0] != sizeof(ggml_fp16_t) || mask->nb[1] % sizeof(ggml_fp16_t) != 0 ||
+      reinterpret_cast<std::uintptr_t>(mask->data) % sizeof(ggml_fp16_t) != 0) {
+    return false;
+  }
   return true;
 }
 
@@ -1059,6 +1095,14 @@ std::expected<void, KernelFailure> FlashAttnOwnersMla(LaunchContext& launch, ggm
         launch_split.template operator()<576, 512, 2>();
       } else {
         launch_split.template operator()<576, 512, 4>();
+      }
+    } else if (head_k == 512) {
+      if (cfg.groups == 1) {
+        launch_split.template operator()<512, 512, 1>();
+      } else if (cfg.groups == 2) {
+        launch_split.template operator()<512, 512, 2>();
+      } else {
+        launch_split.template operator()<512, 512, 4>();
       }
     } else {
       if (cfg.groups == 1) {
