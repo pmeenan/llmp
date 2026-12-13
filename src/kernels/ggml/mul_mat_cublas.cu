@@ -85,6 +85,144 @@ std::unexpected<KernelFailure> Rejected(std::string detail) {
       KernelFailure{.error = KernelError::kRejected, .detail = std::move(detail)});
 }
 
+// Exact-FP32 small-M GEMM for memory-bandwidth-bound F32 projections (m <= 32,
+// n > 32, k % 4 == 0, contiguous 16-byte-aligned W[m, k], X[n, k], Y[n, m]).
+// Replaces cuBLAS's under-occupied 32x128 SIMT SGEMM (which activates only 8
+// CTAs at m=24, n=1024) with 1 warp per token (8 warps/CTA = n/8 CTAs),
+// staging W[m, 128] in shared memory and holding all 32 accumulators in
+// registers (zero local-memory spills). Exact FP32 FMA and row-invariant
+// across any batch size n.
+constexpr int kSmallMF32Warps = 8;
+__global__ void __launch_bounds__(kSmallMF32Warps * 32)
+    SmallMF32GemmKernel(const float* __restrict__ w, const float* __restrict__ x,
+                        float* __restrict__ y, int m, int n, int k) {
+  extern __shared__ float4 smem4[];  // [m, 32] float4 (<= 16 KiB)
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int token = (static_cast<int>(blockIdx.x) * kSmallMF32Warps) + warp;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+
+  const int k4 = k >> 2;
+  const auto* w4 = reinterpret_cast<const float4*>(w);
+  const auto* x4 = reinterpret_cast<const float4*>(x) + (static_cast<std::size_t>(token) * k4);
+
+  auto dot4 = [](float acc, float4 xv, float4 wv) {
+    acc = fmaf(xv.x, wv.x, acc);
+    acc = fmaf(xv.y, wv.y, acc);
+    acc = fmaf(xv.z, wv.z, acc);
+    acc = fmaf(xv.w, wv.w, acc);
+    return acc;
+  };
+
+  for (int base4 = 0; base4 < k4; base4 += 32) {
+    const int rem4 = min(32, k4 - base4);
+    const int total_w4 = m * rem4;
+    for (int idx = tid; idx < total_w4; idx += kSmallMF32Warps * 32) {
+      const int r = idx / rem4;
+      const int c = idx - (r * rem4);
+      smem4[(r * 32) + c] = w4[(static_cast<std::size_t>(r) * k4) + base4 + c];
+    }
+    __syncthreads();
+
+    if (token < n && lane < rem4) {
+      const float4 xv = __ldcs(x4 + base4 + lane);
+      if (m > 0) a0 = dot4(a0, xv, smem4[(0 * 32) + lane]);
+      if (m > 1) a1 = dot4(a1, xv, smem4[(1 * 32) + lane]);
+      if (m > 2) a2 = dot4(a2, xv, smem4[(2 * 32) + lane]);
+      if (m > 3) a3 = dot4(a3, xv, smem4[(3 * 32) + lane]);
+      if (m > 4) a4 = dot4(a4, xv, smem4[(4 * 32) + lane]);
+      if (m > 5) a5 = dot4(a5, xv, smem4[(5 * 32) + lane]);
+      if (m > 6) a6 = dot4(a6, xv, smem4[(6 * 32) + lane]);
+      if (m > 7) a7 = dot4(a7, xv, smem4[(7 * 32) + lane]);
+      if (m > 8) {
+        b0 = dot4(b0, xv, smem4[(8 * 32) + lane]);
+        if (m > 9) b1 = dot4(b1, xv, smem4[(9 * 32) + lane]);
+        if (m > 10) b2 = dot4(b2, xv, smem4[(10 * 32) + lane]);
+        if (m > 11) b3 = dot4(b3, xv, smem4[(11 * 32) + lane]);
+        if (m > 12) b4 = dot4(b4, xv, smem4[(12 * 32) + lane]);
+        if (m > 13) b5 = dot4(b5, xv, smem4[(13 * 32) + lane]);
+        if (m > 14) b6 = dot4(b6, xv, smem4[(14 * 32) + lane]);
+        if (m > 15) b7 = dot4(b7, xv, smem4[(15 * 32) + lane]);
+      }
+      if (m > 16) {
+        c0 = dot4(c0, xv, smem4[(16 * 32) + lane]);
+        if (m > 17) c1 = dot4(c1, xv, smem4[(17 * 32) + lane]);
+        if (m > 18) c2 = dot4(c2, xv, smem4[(18 * 32) + lane]);
+        if (m > 19) c3 = dot4(c3, xv, smem4[(19 * 32) + lane]);
+        if (m > 20) c4 = dot4(c4, xv, smem4[(20 * 32) + lane]);
+        if (m > 21) c5 = dot4(c5, xv, smem4[(21 * 32) + lane]);
+        if (m > 22) c6 = dot4(c6, xv, smem4[(22 * 32) + lane]);
+        if (m > 23) c7 = dot4(c7, xv, smem4[(23 * 32) + lane]);
+      }
+      if (m > 24) {
+        d0 = dot4(d0, xv, smem4[(24 * 32) + lane]);
+        if (m > 25) d1 = dot4(d1, xv, smem4[(25 * 32) + lane]);
+        if (m > 26) d2 = dot4(d2, xv, smem4[(26 * 32) + lane]);
+        if (m > 27) d3 = dot4(d3, xv, smem4[(27 * 32) + lane]);
+        if (m > 28) d4 = dot4(d4, xv, smem4[(28 * 32) + lane]);
+        if (m > 29) d5 = dot4(d5, xv, smem4[(29 * 32) + lane]);
+        if (m > 30) d6 = dot4(d6, xv, smem4[(30 * 32) + lane]);
+        if (m > 31) d7 = dot4(d7, xv, smem4[(31 * 32) + lane]);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (token < n) {
+    float* y_row = y + (static_cast<std::size_t>(token) * m);
+    auto reduce_store = [&](int r, float v) {
+      if (r < m) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffU, v, off);
+        if (lane == 0) y_row[r] = v;
+      }
+    };
+    reduce_store(0, a0);
+    reduce_store(1, a1);
+    reduce_store(2, a2);
+    reduce_store(3, a3);
+    reduce_store(4, a4);
+    reduce_store(5, a5);
+    reduce_store(6, a6);
+    reduce_store(7, a7);
+    if (m > 8) {
+      reduce_store(8, b0);
+      reduce_store(9, b1);
+      reduce_store(10, b2);
+      reduce_store(11, b3);
+      reduce_store(12, b4);
+      reduce_store(13, b5);
+      reduce_store(14, b6);
+      reduce_store(15, b7);
+    }
+    if (m > 16) {
+      reduce_store(16, c0);
+      reduce_store(17, c1);
+      reduce_store(18, c2);
+      reduce_store(19, c3);
+      reduce_store(20, c4);
+      reduce_store(21, c5);
+      reduce_store(22, c6);
+      reduce_store(23, c7);
+    }
+    if (m > 24) {
+      reduce_store(24, d0);
+      reduce_store(25, d1);
+      reduce_store(26, d2);
+      reduce_store(27, d3);
+      reduce_store(28, d4);
+      reduce_store(29, d5);
+      reduce_store(30, d6);
+      reduce_store(31, d7);
+    }
+  }
+}
+
 struct LtPinShape {
   int m_rows = 0;  // n in column-major cuBLAS (src1->ne[1])
   int n_cols = 0;  // m in column-major cuBLAS (src0->ne[1])
@@ -727,6 +865,21 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
                              (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldc));
             ggml_cuda_mul_mat_vec_f(ctx, src0, &x_chunk, nullptr, &dst_chunk);
           }
+          break;
+        }
+        const auto aligned16 = [](const void* p) {
+          return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+        };
+        if (m >= 1 && m <= 32 && n > 32 && k >= 128 && k % 4 == 0 && lda == k && ldb == k &&
+            ldc == m && aligned16(src0_ptr) && aligned16(src1_ptr) && src0->ne[2] == 1 &&
+            src0->ne[3] == 1 && ne12 == 1 && ne13 == 1) {
+          const auto blocks = static_cast<unsigned>(
+              (static_cast<std::uint64_t>(n) + kSmallMF32Warps - 1ULL) / kSmallMF32Warps);
+          const std::size_t smem = static_cast<std::size_t>(m) * 128U * sizeof(float);
+          SmallMF32GemmKernel<<<blocks, kSmallMF32Warps * 32, smem, ctx.stream()>>>(
+              reinterpret_cast<const float*>(src0_ptr), reinterpret_cast<const float*>(src1_ptr),
+              reinterpret_cast<float*>(dst_ptr), m, n, k);
+          CUDA_CHECK(cudaGetLastError());
           break;
         }
         if (m <= 256 && n > 1024) {

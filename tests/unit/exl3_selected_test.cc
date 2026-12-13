@@ -2429,17 +2429,26 @@ TEST(Exl3SelectedTest, MoeFusedL2SubChunkAndShapeAwareHeavy) {
   constexpr std::uint64_t kLargeL2 = 64ULL << 20;
 
   // 1. L2-budgeted sub-chunk sizing (capability/budget-driven, zero arch numbers):
+  //    Bounds the co-resident expert groups' active temp buffers against L2
+  //    without re-streaming all active expert weights just for once-read hidden_state.
   //    Qwen3.5/4 (H=2048, I=512, E=256, topk=8, groups=6, rows_max=256) on 24 MiB L2:
-  //    4096 tokens -> 23.5 MiB > 18 MiB (75% of 24 MiB); 2048 -> 11.75 MiB <= 18 MiB.
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
+  //    4096 tokens -> 7.5 MiB <= 24 MiB; 8192 tokens -> 15.0 MiB <= 24 MiB.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, kGb10L2), 4096);
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(2048, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 256, 2048, 512, 6, 256, kGb10L2), 2048);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 256, 2048, 512, 6, 256, kGb10L2), 8192);
   //    Qwen3-30B (H=2048, I=768, E=128, topk=8, groups=6) on 24 MiB L2:
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2048, 768, 6, 256, kGb10L2), 2048);
+  //    4096 tokens -> 16.5 MiB <= 24 MiB.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2048, 768, 6, 256, kGb10L2), 4096);
   //    Gemma 4 26B (H=2816, I=768, E=128, topk=8, groups=6) on 24 MiB L2:
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2816, 768, 6, 256, kGb10L2), 1024);
-  //    Larger L2 (64 MiB): 4096 fits in one shot.
-  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, kLargeL2), 4096);
+  //    4096 tokens -> 21.0 MiB <= 24 MiB.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 128, 2816, 768, 6, 256, kGb10L2), 4096);
+  //    GLM-5.3 (H=4096, I=2048, E=288, topk=8, groups=6) on 24 MiB L2:
+  //    4096 tokens -> 16.03 MiB <= 24 MiB (fits in 1 chunk);
+  //    8192 tokens -> 32.06 MiB > 24 MiB -> sub-chunks to 4096.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 288, 4096, 2048, 6, 256, kGb10L2), 4096);
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kGb10L2), 4096);
+  //    Larger L2 (64 MiB): 8192 fits in one shot even for H=4096, I=2048.
+  EXPECT_EQ(ex::MoeFusedSubChunkTokens(8192, 8, 288, 4096, 2048, 6, 256, kLargeL2), 8192);
   //    Small chunks or unknown L2 never split.
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(512, 8, 256, 2048, 512, 6, 256, kGb10L2), 512);
   EXPECT_EQ(ex::MoeFusedSubChunkTokens(4096, 8, 256, 2048, 512, 6, 256, 0), 4096);

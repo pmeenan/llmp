@@ -408,10 +408,11 @@ inline constexpr int kMoeFusedRows = 256;
 // the slots' int32 indexing.
 inline constexpr int kMoeFusedMaxAssignments = 1 << 20;
 // L2-budgeted token sub-chunk size for LaunchContext::MoeFused: keeps the
-// active F16 hidden_state plus the co-resident expert groups' active temp
-// buffers within 75% of the device's L2 cache so large prefill chunks (e.g.
-// 4096 tokens) do not thrash L2. Returns `tokens` when L2 is unknown or the
-// full chunk fits; otherwise the largest power-of-two sub-chunk (>= 512)
+// co-resident expert groups' active per-expert temp buffers (state_g, state_u,
+// interm_g, interm_u) within the device's L2 cache without unnecessarily
+// splitting chunks (and re-streaming all active expert weights from DRAM) just
+// for the once-read input hidden_state. Returns `tokens` when L2 is unknown or
+// the full chunk fits; otherwise the largest power-of-two sub-chunk (>= 512)
 // that fits.
 constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int width, int hidden,
                                      int groups, int rows_max, std::uint64_t l2_bytes) {
@@ -419,24 +420,22 @@ constexpr int MoeFusedSubChunkTokens(int tokens, int used, int experts, int widt
       used < 1 || rows_max < 1) {
     return tokens;
   }
-  const std::uint64_t budget = (l2_bytes * 3ULL) / 4ULL;
-  const auto working_set = [&](int bt) -> std::uint64_t {
-    const std::uint64_t hidden_bytes =
-        static_cast<std::uint64_t>(bt) * static_cast<std::uint64_t>(width) * 2ULL;
+  const auto temp_bytes = [&](int bt) -> std::uint64_t {
+    const auto max_rows = static_cast<std::uint64_t>(rows_max);
     const std::uint64_t avg_rows = std::clamp<std::uint64_t>(
         ((static_cast<std::uint64_t>(bt) * static_cast<std::uint64_t>(used)) +
          static_cast<std::uint64_t>(experts) - 1ULL) /
             static_cast<std::uint64_t>(experts),
-        16ULL, static_cast<std::uint64_t>(rows_max));
-    const std::uint64_t temp_bytes =
-        static_cast<std::uint64_t>(groups) * avg_rows *
-        ((2ULL * static_cast<std::uint64_t>(width)) + (2ULL * static_cast<std::uint64_t>(hidden))) *
-        2ULL;
-    return hidden_bytes + temp_bytes;
+        std::min<std::uint64_t>(16ULL, max_rows), max_rows);
+    return static_cast<std::uint64_t>(groups) * avg_rows *
+           ((2ULL * static_cast<std::uint64_t>(width)) +
+            (2ULL * static_cast<std::uint64_t>(hidden))) *
+           2ULL;
   };
-  if (working_set(tokens) <= budget) return tokens;
+  if (temp_bytes(tokens) <= l2_bytes) return tokens;
   int candidate = 512;
-  while (candidate * 2 < tokens && working_set(candidate * 2) <= budget) {
+  while (static_cast<std::uint64_t>(candidate) * 2ULL < static_cast<std::uint64_t>(tokens) &&
+         temp_bytes(candidate * 2) <= l2_bytes) {
     candidate *= 2;
   }
   return candidate;
