@@ -553,9 +553,10 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
   }
   if (l.has_slots) l.slots = take(a * w * 2ULL);
   if (use_prompt) {
+    const std::uint64_t prompt_rows = MoeFusedPromptRowCap(tokens, used);
     l.prompt_item_cap = MoeFusedPromptItemCap(tokens, used, experts);
-    l.prompt_xgu = take(a * 2ULL * w * 2ULL);
-    l.prompt_xd = take(a * f * 2ULL);
+    l.prompt_xgu = take(prompt_rows * 2ULL * w * 2ULL);
+    l.prompt_xd = take(prompt_rows * f * 2ULL);
     l.prompt_items = take(static_cast<std::uint64_t>(l.prompt_item_cap) * 16ULL);
     l.prompt_waves = take(256ULL);
     l.prompt_counts = take(256ULL);
@@ -648,7 +649,9 @@ class Call final : public SelectedCall {
           (static_cast<std::uint64_t>(tokens) + static_cast<std::uint64_t>(sub) - 1U) /
           static_cast<std::uint64_t>(sub);
       const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(sub);
-      const std::uint64_t base_launches = experts <= kPromptMaxExperts ? 6U : 5U;
+      const auto prompt_waves = static_cast<std::uint64_t>(MoeFusedPromptWaveCount(sub, used));
+      const std::uint64_t base_launches =
+          experts <= kPromptMaxExperts ? (3U + (3U * prompt_waves)) : 5U;
       const std::uint64_t per_chunk =
           base_launches + (heavy_rows > 0 ? 1U + (9U * static_cast<unsigned>(heavy::Batches(
                                                            experts, a, heavy_rows, HeavyBatch())))

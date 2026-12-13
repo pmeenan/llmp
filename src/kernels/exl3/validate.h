@@ -407,6 +407,24 @@ struct MoeFusedOperands {
 };
 // Maximum experts supported by the single-wave 64-row-item prompt MoE kernels.
 inline constexpr int kPromptMaxExperts = 1024;
+// Assignment threshold above which PromptMoE runs in 2 item-packed waves of at
+// most (a / 2) + 128 rows each, halving prompt_xgu + prompt_xd peak memory
+// while keeping 1.0x expert weight reads and guaranteeing <= 2 waves under any
+// routing skew (every PromptItem has <= 128 rows).
+inline constexpr int kPromptTwoWaveMinAssignments = 4096;
+inline constexpr int kPromptItemMaxRows = 128;
+
+constexpr int MoeFusedPromptWaveCount(int tokens, int used) {
+  const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
+  return a > static_cast<std::uint64_t>(kPromptTwoWaveMinAssignments) ? 2 : 1;
+}
+
+constexpr std::uint64_t MoeFusedPromptRowCap(int tokens, int used) {
+  const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
+  if (a <= static_cast<std::uint64_t>(kPromptTwoWaveMinAssignments)) return a;
+  return (a / 2ULL) + static_cast<std::uint64_t>(kPromptItemMaxRows);
+}
+
 // Maximum 64-row prompt items produced across all active experts for a call.
 constexpr int MoeFusedPromptItemCap(int tokens, int used, int experts) {
   const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);

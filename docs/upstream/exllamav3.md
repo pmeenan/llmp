@@ -150,6 +150,22 @@
   `interm_g`/`interm_u`/`scratch` checks in `MoeFusedLaunch` conditional on
   `TryLaunchPromptMoe` not handling the call cleanly. Candidate upstream decode
   and GEMV improvements.
+  Patch `0029-llmp-exl3-w6a-roofline.patch` adds Wave 6A fixes and roofline
+  improvements (`quant/exl3_moe_coop_kernel.cuh`, `llmp/llmp_exl3_moe.cu`,
+  `llmp/llmp_exl3_kernels.cu`, `llmp/llmp_exl3_prompt_moe.cuh`,
+  `llmp/llmp_exl3_prompt_moe.cu`, `llmp/llmp_exl3_moe_fused.cu`): reverts the
+  `base <= 6 * sms` cap and `(256, 2)` launch-bound reduction in `exl3_moe_coop`
+  so C4 (`bsz=4`) and Verify (`bsz=8`) stay on high-occupancy 6-CTA/SM
+  `CTA_WK == 4` (`REG:80, STACK:0`) while keeping `K_PF = 4` (`STACK: 0`) and
+  SM-balanced `PickKsplit`; allows 2-wave exact-multiple split-K (`ks <= 12`,
+  `grid % wave_slots == 0`, `180 <= kslices <= 384`) in `PickGemv128Ksplit` so
+  `N=4096` (`total_groups=32`) saturates `2 * wave_slots` without regressing
+  large-K `8192`/`12288` shapes; and adds 2-wave item-packed execution to
+  PromptMoE (`a > 4096`, `row_cap = a/2 + 128`) in `BuildPromptItemsFastKernel`
+  and `TryLaunchPromptMoe` to cut `prompt_xgu + prompt_xd` peak memory by ~50%
+  (`-637.5 MiB` at 8K) under any routing skew while preserving `1.0x` expert
+  weight reads and CUDA graph capture. Candidate upstream decode, GEMV, and
+  prefill MoE improvements.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

@@ -2663,7 +2663,7 @@ TEST_F(Exl3LinearTest, MoeFusedPromptMultiItemBiasesAndLogicalDimsMatchReference
     float act_limit;
     bool bias_f32;
   };
-  const std::array<Case, 3> cases{{
+  const std::array<Case, 4> cases{{
       {.name = "2.5bpw_mul1_h896_logical_f16bias_act6",
        .cb = llmp::format::Codebook::kMul1,
        .bits_gu = 2,
@@ -2712,6 +2712,22 @@ TEST_F(Exl3LinearTest, MoeFusedPromptMultiItemBiasesAndLogicalDimsMatchReference
        .act = 0,
        .act_limit = 0.0F,
        .bias_f32 = true},
+      {.name = "two_wave_2.5bpw_mul1_a4800_act6",
+       .cb = llmp::format::Codebook::kMul1,
+       .bits_gu = 2,
+       .half_gu = true,
+       .bits_d = 2,
+       .half_d = true,
+       .experts = 12,
+       .topk = 8,
+       .tokens = 600,  // a = 4800 > 4096 -> 2 item-packed waves, halved prompt_xgu/prompt_xd
+       .width = 512,
+       .hidden = 256,
+       .logical_width = 512,
+       .logical_hidden = 256,
+       .act = 6,
+       .act_limit = 10.0F,
+       .bias_f32 = false},
   }};
 
   std::uint64_t seed = 0x51a9c37ULL;
@@ -2876,8 +2892,9 @@ TEST_F(Exl3LinearTest, MoeFusedPromptMultiItemBiasesAndLogicalDimsMatchReference
 
     o.y = y_new_dev;
     o.prompt_item_cap = exl3::MoeFusedPromptItemCap(c.tokens, c.topk, c.experts);
-    o.prompt_xgu = Allocate(Placement::kCudaMalloc, assign * 2ULL * w * 2ULL);
-    o.prompt_xd = Allocate(Placement::kCudaMalloc, assign * f * 2ULL);
+    const std::uint64_t prompt_rows = exl3::MoeFusedPromptRowCap(c.tokens, c.topk);
+    o.prompt_xgu = Allocate(Placement::kCudaMalloc, prompt_rows * 2ULL * w * 2ULL);
+    o.prompt_xd = Allocate(Placement::kCudaMalloc, prompt_rows * f * 2ULL);
     o.prompt_items =
         Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(o.prompt_item_cap) * 16ULL);
     o.prompt_waves = Allocate(Placement::kCudaMalloc, 256ULL);

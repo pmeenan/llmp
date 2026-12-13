@@ -2552,6 +2552,11 @@ TEST(Exl3SelectedTest, MoeFusedPromptScratchSkipsAboveMaxExperts) {
   EXPECT_EQ((*above_limit)->launches(), 6U);
   // PromptMoE omits unused legacy state_g/u, interm_g/u, and (with heavy_rows==0) slots.
   EXPECT_LT((*at_limit)->scratch_bytes(), (*above_limit)->scratch_bytes());
+  // Two-wave item-packing activates above kPromptTwoWaveMinAssignments and halves prompt_xgu/xd.
+  EXPECT_EQ(ex::MoeFusedPromptWaveCount(512, 8), 1);
+  EXPECT_EQ(ex::MoeFusedPromptRowCap(512, 8), 4096U);
+  EXPECT_EQ(ex::MoeFusedPromptWaveCount(8192, 8), 2);
+  EXPECT_EQ(ex::MoeFusedPromptRowCap(8192, 8), 32896U);
 }
 
 TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {

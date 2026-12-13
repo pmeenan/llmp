@@ -1,0 +1,284 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index ea6e66b..9e3d686 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -1483,10 +1483,7 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+ }
+ 
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+-__global__ __launch_bounds__(CTA_WK * 32,
+-                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
+-                                ? 2
+-                                : (CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : (HALF ? 2 : 1))))
++__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : (HALF ? 2 : 1)))
+ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ {
+     constexpr int CTA_THREADS = CTA_WK * 32;
+@@ -1569,7 +1566,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
+         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
+         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
+-        constexpr int K_PF_A = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
++        constexpr int K_PF_A = PF;
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_A>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage, nullptr, p.a_global);
+     }
+ 
+@@ -1646,10 +1643,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ // expert and stores the trimmed row
+ 
+ template <int bits, int cb, bool WIDE, bool HALF = false, int CTA_WK = (WIDE ? 8 : WK)>
+-__global__ __launch_bounds__(CTA_WK * 32,
+-                            (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8)
+-                                ? 2
+-                                : (CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : 2)))
++__global__ __launch_bounds__(CTA_WK * 32, CTA_WK == 4 ? 6 : (CTA_WK == 8 ? 3 : 2))
+ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+ {
+     constexpr int CTA_THREADS = CTA_WK * 32;
+@@ -1702,7 +1696,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     {
+         const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
+         float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
+-        constexpr int K_PF_B = (WIDE && HALF && (bits == 2 || bits == 3) && CTA_WK == 8) ? 8 : PF;
++        constexpr int K_PF_B = PF;
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
+                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+     }
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index b75e6bf..0bce102 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -309,13 +309,18 @@ int PickGemv128Ksplit(int total_groups, int size_m, int kslices, int sms, int pe
+     float best_score = -1.0f;
+     for (int ks = 1; ks <= max_ks; ++ks) {
+         const int grid = total_groups * ks;
+-        if (ks > 8 && grid > wave_slots) break;
++        if (ks > 8 && grid > wave_slots) {
++            if (grid > 2 * wave_slots) break;
++            if ((grid % wave_slots) != 0 || kslices < 180 || kslices > 384) continue;
++        }
+         const int waves = (grid + wave_slots - 1) / wave_slots;
+         const float balance = static_cast<float>(grid) / static_cast<float>(waves * wave_slots);
+         float sat = 1.0f;
+         if (grid < sms) {
+             sat = static_cast<float>(grid) / static_cast<float>(sms);
+-        } else if (grid >= wave_slots && kslices / ks >= 24) {
++        } else if (grid >= wave_slots &&
++                   (kslices / ks >= 24 ||
++                    ((grid % wave_slots) == 0 && kslices >= 180 && kslices / ks >= 20))) {
+             sat = 1.06f;
+         }
+         const float penalty = 1.0f - 0.020f * static_cast<float>(ks - 1);
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index b0dafa2..6bb87c4 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -251,13 +251,11 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const int base_a = p.fused_gu ? base_a_fused : (slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS)));
+   p.ksplit_a = p.fused_gu ? 1 : PickKsplit(base_a, kslices_a, max_split, sms, 32);
+   const bool short_k_a =
+-      wide_a && (base_a <= 6 * sms) &&
+-      ((base_a >= 2 * sms) || ((kslices_a / std::max(p.ksplit_a, 1)) <= 64));
++      wide_a && ((base_a >= 2 * sms) || ((kslices_a / std::max(p.ksplit_a, 1)) <= 64));
+   const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
+   p.ksplit_b = PickKsplit(base_b, kslices_b, max_split, sms, 32);
+   const bool short_k_b =
+-      wide_b && (base_b <= 6 * sms) &&
+-      ((base_b >= 2 * sms) || ((kslices_b / std::max(p.ksplit_b, 1)) <= 64));
++      wide_b && ((base_b >= 2 * sms) || ((kslices_b / std::max(p.ksplit_b, 1)) <= 64));
+   const MoeCoopKernel ka =
+       KernelA(k_gu, codebook, p.a_global ? 0 : p.Hi, wide_a, p.fused_gu, short_k_a);
+   const MoeCoopKernel kb = KernelB(k_d, codebook, wide_b, short_k_b);
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 14986c6..b37cbfb 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -462,15 +462,22 @@ int TryLaunchPromptMoe(const llmp_exl3::MoeFusedArgs& a, int k2_g, int k2_u, int
+     }
+   }
+   const int max_items = static_cast<int>(max_need);
++  const int n_waves = (a_slots > 4096LL) ? 2 : 1;
++  const int row_cap =
++      (n_waves > 1) ? static_cast<int>((a_slots / 2LL) + llmp_exl3::prompt_moe::kPromptItemM)
++                    : static_cast<int>(a_slots);
+   const std::int64_t* c_ptr = a.count;
+   const std::int64_t* sb_ptr = a.slot_base;
+   const int* ord_ptr = a.order;
+   int experts = a.experts;
+   int cmax = a.count_max;
++  int rcap = row_cap;
++  int mwaves = n_waves;
+   auto* items_ptr = static_cast<llmp_exl3::prompt_moe::PromptItem*>(a.prompt_items);
+   auto* waves_ptr = static_cast<llmp_exl3::prompt_moe::PromptWave*>(a.prompt_waves);
+   int* cnt_ptr = a.prompt_counts;
+-  void* b_args[] = {&c_ptr, &sb_ptr, &ord_ptr, &experts, &cmax, &items_ptr, &waves_ptr, &cnt_ptr};
++  void* b_args[] = {&c_ptr, &sb_ptr,    &ord_ptr,   &experts, &cmax,
++                    &rcap,  &mwaves,    &items_ptr, &waves_ptr, &cnt_ptr};
+   if (LaunchWithPdlFlag(reinterpret_cast<const void*>(llmp_exl3::prompt_moe::BuildPromptItemsFastKernel),
+                         dim3(1), dim3(256), 0, stream, b_args, build_pdl) != cudaSuccess)
+     return 2;
+@@ -480,13 +487,6 @@ int TryLaunchPromptMoe(const llmp_exl3::MoeFusedArgs& a, int k2_g, int k2_u, int
+   const std::int64_t* tbl_ptr = a.tables;
+   __half* xgu_ptr = static_cast<__half*>(a.prompt_xgu);
+   int H = a.H;
+-  void* rot_args[] = {&x_ptr,     &tok_ptr,   &tbl_ptr, &experts,
+-                      &items_ptr, &waves_ptr, &xgu_ptr, &H};
+-  if (LaunchWithPdlFlag(reinterpret_cast<const void*>(llmp_exl3::prompt_moe::PromptRotInItemKernel),
+-                        dim3(static_cast<unsigned>(max_items), static_cast<unsigned>(H / 128)),
+-                        dim3(256), 0, stream, rot_args, rot_pdl) != cudaSuccess)
+-    return 2;
+-
+   __half* xd_ptr = static_cast<__half*>(a.prompt_xd);
+   int I = a.I;
+   int logical_I = a.I_logical > 0 ? a.I_logical : a.I;
+@@ -495,24 +495,34 @@ int TryLaunchPromptMoe(const llmp_exl3::MoeFusedArgs& a, int k2_g, int k2_u, int
+   const void* gb = a.g_bias;
+   const void* ub = a.u_bias;
+   bool bf32 = a.bias_f32;
+-  void* gu_args[] = {&xgu_ptr,   &tbl_ptr,   &experts, &items_ptr, &waves_ptr, &xd_ptr, &H,
+-                     &I,         &logical_I, &act_fn,  &act_limit, &gb,        &ub,     &bf32};
+-  if (LaunchWithPdlFlag(gu.fn, dim3(static_cast<unsigned>(I / 128), static_cast<unsigned>(max_items)),
+-                        dim3(static_cast<unsigned>(gu.threads)), static_cast<std::size_t>(gu.smem),
+-                        stream, gu_args, pdl && gu_pdl) != cudaSuccess)
+-    return 2;
+-
+   const __half* wt_ptr = static_cast<const __half*>(a.weight_sorted);
+   __half* out_scr = static_cast<__half*>(a.scratch);
+   float* out_ptr = use_atomic_out ? static_cast<float*>(a.out) : nullptr;
+   const void* db = a.d_bias;
+-  void* dn_args[] = {&xd_ptr,  &wt_ptr, &tok_ptr,   &tbl_ptr, &experts,   &items_ptr, &waves_ptr,
+-                     &out_scr, &out_ptr, &I,        &H,       &logical_H, &db,        &bf32};
+-  if (LaunchWithPdlFlag(dn.fn,
+-                        dim3(static_cast<unsigned>(H / 128), static_cast<unsigned>(max_items)),
+-                        dim3(static_cast<unsigned>(dn.threads)), static_cast<std::size_t>(dn.smem),
+-                        stream, dn_args, pdl && dn_pdl) != cudaSuccess)
+-    return 2;
++  for (int w = 0; w < n_waves; ++w) {
++    llmp_exl3::prompt_moe::PromptWave* wave_ptr = waves_ptr + w;
++    void* rot_args[] = {&x_ptr,     &tok_ptr,  &tbl_ptr, &experts,
++                        &items_ptr, &wave_ptr, &xgu_ptr, &H};
++    if (LaunchWithPdlFlag(reinterpret_cast<const void*>(llmp_exl3::prompt_moe::PromptRotInItemKernel),
++                          dim3(static_cast<unsigned>(max_items), static_cast<unsigned>(H / 128)),
++                          dim3(256), 0, stream, rot_args, rot_pdl) != cudaSuccess)
++      return 2;
++
++    void* gu_args[] = {&xgu_ptr,   &tbl_ptr,   &experts, &items_ptr, &wave_ptr, &xd_ptr, &H,
++                       &I,         &logical_I, &act_fn,  &act_limit, &gb,       &ub,     &bf32};
++    if (LaunchWithPdlFlag(gu.fn, dim3(static_cast<unsigned>(I / 128), static_cast<unsigned>(max_items)),
++                          dim3(static_cast<unsigned>(gu.threads)), static_cast<std::size_t>(gu.smem),
++                          stream, gu_args, pdl && gu_pdl) != cudaSuccess)
++      return 2;
++
++    void* dn_args[] = {&xd_ptr,  &wt_ptr, &tok_ptr,   &tbl_ptr, &experts,   &items_ptr, &wave_ptr,
++                       &out_scr, &out_ptr, &I,        &H,       &logical_H, &db,        &bf32};
++    if (LaunchWithPdlFlag(dn.fn,
++                          dim3(static_cast<unsigned>(H / 128), static_cast<unsigned>(max_items)),
++                          dim3(static_cast<unsigned>(dn.threads)), static_cast<std::size_t>(dn.smem),
++                          stream, dn_args, pdl && dn_pdl) != cudaSuccess)
++      return 2;
++  }
+   if (direct_out) *direct_out = use_atomic_out;
+   return 0;
+ }
+diff --git a/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
+index e228166..a580f9d 100644
+--- a/llmp/llmp_exl3_prompt_moe.cu
++++ b/llmp/llmp_exl3_prompt_moe.cu
+@@ -8,6 +8,7 @@ namespace llmp_exl3::prompt_moe {
+ 
+ __global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std::int64_t* slot_base,
+                                            const int* order, int experts, int count_max,
++                                           int row_cap, int max_waves,
+                                            PromptItem* __restrict__ items,
+                                            PromptWave* __restrict__ waves,
+                                            int* __restrict__ out_counts) {
+@@ -87,6 +88,42 @@ __global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std:
+       items[dst0 + j] = {e, base + off, base + off, icnt};
+     }
+   }
++  __syncthreads();
++  if (tid == 0) {
++    const int total_items = s_warp_tot[7];
++    if (max_waves <= 1 || row_cap <= 0) {
++      int local_row = 0;
++      for (int i = 0; i < total_items; ++i) {
++        items[i].local_row0 = local_row;
++        local_row += items[i].cnt;
++      }
++      waves[0] = {0, total_items, local_row};
++      waves[1] = {total_items, 0, 0};
++      out_counts[0] = total_items;
++      out_counts[1] = 1;
++    } else {
++      int split_item = total_items;
++      int w0_rows = 0;
++      for (int i = 0; i < total_items; ++i) {
++        const int ic = items[i].cnt;
++        if (w0_rows + ic > row_cap) {
++          split_item = i;
++          break;
++        }
++        items[i].local_row0 = w0_rows;
++        w0_rows += ic;
++      }
++      int w1_rows = 0;
++      for (int i = split_item; i < total_items; ++i) {
++        items[i].local_row0 = w1_rows;
++        w1_rows += items[i].cnt;
++      }
++      waves[0] = {0, split_item, w0_rows};
++      waves[1] = {split_item, total_items - split_item, w1_rows};
++      out_counts[0] = total_items;
++      out_counts[1] = (split_item < total_items) ? 2 : 1;
++    }
++  }
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+@@ -101,13 +138,14 @@ __global__ void __launch_bounds__(256, 4) PromptRotInItemKernel(
+ #endif
+   const int item_idx = static_cast<int>(blockIdx.x);
+   const int blk = static_cast<int>(blockIdx.y);
+-  if (item_idx >= waves[0].n_items) {
++  const PromptWave wv = waves[0];
++  if (item_idx >= wv.n_items) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+     return;
+   }
+-  const PromptItem it = items[item_idx];
++  const PromptItem it = items[wv.item0 + item_idx];
+   const int e = it.expert;
+   const int warp = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+diff --git a/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
+index fdadebc..399ce3a 100644
+--- a/llmp/llmp_exl3_prompt_moe.cuh
++++ b/llmp/llmp_exl3_prompt_moe.cuh
+@@ -163,7 +163,7 @@ __global__ void __launch_bounds__(512, 1) PromptGuKernel(
+     return;
+   }
+   const int cb_n = static_cast<int>(blockIdx.x);
+-  const PromptItem it = items[blockIdx.y];
++  const PromptItem it = items[wv.item0 + blockIdx.y];
+   const int e = it.expert;
+   const int cnt = it.cnt;
+   const int nblocks = (cnt + 15) >> 4;
+@@ -520,7 +520,7 @@ __global__ void __launch_bounds__(256, 2) PromptDownKernel(
+ #endif
+     return;
+   }
+-  const PromptItem it = items[item_idx];
++  const PromptItem it = items[wv.item0 + item_idx];
+   const int e = it.expert;
+   const int cnt = it.cnt;
+   const int nblocks = (cnt + 15) >> 4;
+@@ -824,6 +824,7 @@ __global__ void __launch_bounds__(256, 2) PromptDownKernel(
+ 
+ __global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std::int64_t* slot_base,
+                                            const int* order, int experts, int count_max,
++                                           int row_cap, int max_waves,
+                                            PromptItem* __restrict__ items,
+                                            PromptWave* __restrict__ waves,
+                                            int* __restrict__ out_counts);

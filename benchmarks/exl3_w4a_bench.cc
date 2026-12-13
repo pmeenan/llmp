@@ -435,6 +435,7 @@ void RunGemvGemmCrossover(cudaStream_t native, const ex::PackedCapacity& cap,
   const std::vector<Shape> shapes = {
       {.k = 4096, .n = 1536, .bits = 5, .out = ex::Output::kF16, .copies = 32},
       {.k = 4096, .n = 2048, .bits = 5, .out = ex::Output::kF16, .copies = 32},
+      {.k = 4096, .n = 4096, .bits = 5, .out = ex::Output::kF16, .copies = 16},
       {.k = 4096, .n = 6144, .bits = 5, .out = ex::Output::kF16, .copies = 16},
       {.k = 4096, .n = 8192, .bits = 5, .out = ex::Output::kF16, .copies = 16},
       {.k = 4096, .n = 12288, .bits = 5, .out = ex::Output::kF16, .copies = 8},
@@ -727,8 +728,9 @@ void RunPromptMoeBench(cudaStream_t native, ex::LaunchContext& launch, const Moe
   const std::uint64_t off_interm_g = take(temp * f * 2ULL);
   const std::uint64_t off_interm_u = take(temp * f * 2ULL);
   const std::uint64_t off_slots = take(a * w * 2ULL);
-  const std::uint64_t off_pxgu = take(a * 2ULL * w * 2ULL);
-  const std::uint64_t off_pxd = take(a * f * 2ULL);
+  const std::uint64_t prompt_rows = ex::MoeFusedPromptRowCap(max_sub, MoeWeightPool::kUsed);
+  const std::uint64_t off_pxgu = take(prompt_rows * 2ULL * w * 2ULL);
+  const std::uint64_t off_pxd = take(prompt_rows * f * 2ULL);
   const std::uint64_t off_pitems = take(static_cast<std::uint64_t>(item_cap) * 16ULL);
   const std::uint64_t off_pwaves = take(256ULL);
   const std::uint64_t off_pcounts = take(256ULL);
