@@ -4214,6 +4214,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
     const auto head = node->src[0]->ne[0];
     const auto selected_name = registry_.at(selected.implementation).name;
+    if (selected_name == kFlashAttnFa2Name) {
+      if (auto checked = CheckFlashAttnFa2(node); !checked) return std::unexpected(checked.error());
+      return kFlashAttnFa2Name;
+    }
     if (selected_name == kAttentionTf32) return kAttentionTf32;
     if (head == 128 && node->src[1]->type == GGML_TYPE_F32) return kAttentionF32;
     if (selected_name == kAttentionF32D64) return kAttentionF32D64;
@@ -9378,8 +9382,9 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (!imported_atoms) Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
         return {};
       }
-      if ((w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) ||
-          (w.format.encoding == Encoding::kF16 && x.format.encoding == Encoding::kF16)) {
+      if (impl != "ggml.mul_mat.cublas" &&
+          ((w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) ||
+           (w.format.encoding == Encoding::kF16 && x.format.encoding == Encoding::kF16))) {
         // The hyper-connections' products (their normed streams' and
         // low-rank rows): GemvBf16, which takes its vector kernel at one
         // column; any other GemmBf16. The vector kernel loads its weights

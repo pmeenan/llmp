@@ -729,6 +729,9 @@ bool F32Output(ggml_type compute, int cc) {
 bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   const ggml_tensor* src0 = node->src[0];
   const ggml_tensor* src1 = node->src[1];
+  if (src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
+    return true;
+  }
   const std::int64_t ne11 = src1->ne[1];
   if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id=*/false)) {
     return false;

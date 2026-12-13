@@ -708,6 +708,25 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   const std::uint64_t absorbed_width = 2 * d.kv_lora_rank;
   if (expanded_width >= absorbed_width) return false;
   if (seg.rows < kMinExpandedRows || read > seg.rows * kMaxReadToRows) return false;
+  // Sparse DSA prefill with index_kpool > 1 (e.g. kpool=4) distributes selected
+  // blocks across query rows so expanded FA2 still computes over almost every
+  // non-hidden tile up to avg_dense_keys, whereas the compacted direct NoPE
+  // D512/512 FP8 absorbed kernel (llmp.flash_attn_ext.mla_fp8) evaluates only
+  // min(avg_dense_keys, index_topk) keys per row. Switch back to absorbed when
+  // sparse absorbed compute (W_kb + D512/512 + W_vb) beats expanded by >= 25%.
+  if (d.indexer && read > d.index_topk && d.qk_rope_dim == 0 && d.kv_lora_rank == 512 &&
+      KvEncodingOf(d.kv_encoding) == format::Encoding::kF8E4M3 && seg.rows <= 65535) {
+    const std::uint64_t avg_dense_keys = read > seg.rows ? (read - (seg.rows / 2)) : (read / 2);
+    if (avg_dense_keys > d.index_topk) {
+      const unsigned __int128 expanded_flops =
+          (static_cast<unsigned __int128>(read) * d.kv_lora_rank * expanded_width) +
+          (static_cast<unsigned __int128>(seg.rows) * avg_dense_keys * (d.qk_dim() + d.v_dim));
+      const unsigned __int128 absorbed_flops =
+          (static_cast<unsigned __int128>(seg.rows) * d.kv_lora_rank * expanded_width) +
+          (static_cast<unsigned __int128>(seg.rows) * d.index_topk * absorbed_width);
+      if ((absorbed_flops * 4) <= (expanded_flops * 3)) return false;
+    }
+  }
   if (read > seg.rows) {
     const std::uint64_t saved_width = absorbed_width - expanded_width;
     const unsigned __int128 extra_flops =
@@ -719,11 +738,47 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   return true;
 }
 
+enum class ExpandedKvbKind : std::uint8_t { kF32, kZeroCopyF16 };
+
+ExpandedKvbKind ExpandedKvbMode(ir::Builder& b, const Dims& d, ir::TensorId kv_b_merged,
+                                ir::TensorId w_kb, ir::TensorId w_vb) {
+  if (d.qk_rope_dim != 0 || d.kv_lora_rank % 8 != 0 || d.qk_nope_dim % 8 != 0 || d.v_dim % 8 != 0) {
+    return ExpandedKvbKind::kF32;
+  }
+  if (!d.split_kv_b) {
+    return b.tensor(kv_b_merged).format.encoding == format::Encoding::kF16
+               ? ExpandedKvbKind::kZeroCopyF16
+               : ExpandedKvbKind::kF32;
+  }
+  const auto f16_or_decoded = [&](ir::TensorId t) {
+    const auto& f = b.tensor(t).format;
+    return f.encoding == format::Encoding::kF16 || ir::UnitElements(f) != 1;
+  };
+  return (f16_or_decoded(w_kb) && f16_or_decoded(w_vb)) ? ExpandedKvbKind::kZeroCopyF16
+                                                        : ExpandedKvbKind::kF32;
+}
+
+bool ExpandedFa2F16QEligible(const Dims& d, const StepContext& step, const SegmentRows& seg,
+                             std::uint64_t read) {
+  constexpr std::uint64_t kMaxFa2HeadDim = 256;
+  constexpr std::uint64_t kMaskCellMultiple = 128;
+  return d.qk_rope_dim == 0 && (step.device_features() & execution::kF16Mma) != 0U &&
+         d.qk_dim() == d.v_dim &&
+         (d.qk_dim() == 64 || d.qk_dim() == 96 || d.qk_dim() == 128 ||
+          d.qk_dim() == kMaxFa2HeadDim) &&
+         d.qk_dim() % 8 == 0 && seg.rows > 0 && ((seg.rows + 63) / 64) <= 65535 &&
+         (read % kMaskCellMultiple == 0);
+}
+
 // The transient bytes one head of the expanded form holds for `read` cells:
-// its kv_b columns (F32 nope + v; merged kv_b also copies K_nope and V out
-// of them, F32), its K (F32 and F16 qk), its V (F16), and its share of the
-// rotary key's repeat (F32).
-std::uint64_t ExpandedHeadBytes(const Dims& d, std::uint64_t read) {
+// when NoPE F16 K/V expansion applies (kZeroCopyF16), kvb outputs directly in
+// F16 without F32 transients or Cont/Concat copies (read * (nope + v) * 2 B);
+// otherwise full F32 expansion plus F16 K/V conversions.
+std::uint64_t ExpandedHeadBytes(const Dims& d, std::uint64_t read,
+                                ExpandedKvbKind kvb_kind = ExpandedKvbKind::kF32) {
+  if (kvb_kind == ExpandedKvbKind::kZeroCopyF16) {
+    return read * (d.qk_nope_dim + d.v_dim) * 2;
+  }
   const std::uint64_t columns = (d.qk_nope_dim + d.v_dim) * 4 * (d.split_kv_b ? 1 : 2);
   return read * (columns + (d.qk_dim() * 6) + (d.v_dim * 2) + (d.qk_rope_dim * 4));
 }
@@ -786,10 +841,15 @@ std::uint64_t ExpandedBudget(const Dims& d, std::uint64_t rows) {
 // groups' outputs are joined), and the step-wide kv_b copies (counted
 // against every segment: conservative).
 std::uint64_t ExpandedBytes(const Dims& d, std::uint64_t rows, std::uint64_t read,
-                            std::uint64_t group, std::uint64_t step_bytes) {
+                            std::uint64_t group, std::uint64_t step_bytes,
+                            ExpandedKvbKind kvb_kind = ExpandedKvbKind::kF32, bool q_f16 = false) {
   const std::uint64_t outputs = rows * d.heads * d.v_dim * 4 * (group < d.heads ? 2 : 1);
-  return (group * ExpandedHeadBytes(d, read)) + (read * (d.kv_lora_rank + d.qk_rope_dim) * 4) +
-         (rows * d.heads * d.qk_dim() * 4) + outputs + step_bytes;
+  const std::uint64_t latent_bytes = kvb_kind == ExpandedKvbKind::kZeroCopyF16
+                                         ? (read * d.kv_lora_rank * 2)
+                                         : (read * (d.kv_lora_rank + d.qk_rope_dim) * 4);
+  const std::uint64_t q_bytes = rows * d.heads * d.qk_dim() * (q_f16 ? 2 : 4);
+  return (group * ExpandedHeadBytes(d, read, kvb_kind)) + latent_bytes + q_bytes + outputs +
+         step_bytes;
 }
 
 // The head group a segment's expanded attention runs in (heads a group), or
@@ -803,7 +863,8 @@ std::uint64_t ExpandedBytes(const Dims& d, std::uint64_t rows, std::uint64_t rea
 // step's workspace stays near the form it replaces: the heads run in the largest group (a
 // divisor of heads) within that, the whole when it fits; none fitting keeps the absorbed form.
 std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const SegmentRows& seg,
-                            std::uint64_t read, std::uint64_t step_bytes) {
+                            std::uint64_t read, std::uint64_t step_bytes,
+                            ExpandedKvbKind kvb_kind = ExpandedKvbKind::kF32) {
   if (step.mla_prefill() == MlaPrefill::kAbsorbed || step.row_invariant() || seg.rows < 2) {
     return 0;
   }
@@ -814,9 +875,13 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
   if (step.mla_prefill() == MlaPrefill::kMeasured && !ExpandedPrefillEligible(d, step, seg, read)) {
     return 0;
   }
+  const bool q_f16 = ExpandedFa2F16QEligible(d, step, seg, read);
   const std::uint64_t budget = ExpandedBudget(d, seg.rows);
   for (std::uint64_t g = d.heads; g >= 1; --g) {
-    if (d.heads % g == 0 && ExpandedBytes(d, seg.rows, read, g, step_bytes) <= budget) return g;
+    if (d.heads % g == 0 &&
+        ExpandedBytes(d, seg.rows, read, g, step_bytes, kvb_kind, q_f16) <= budget) {
+      return g;
+    }
   }
   return 0;
 }
@@ -827,7 +892,8 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
 // budget: with their chosen groups, else with one head a group (the least
 // transient), else every segment keeps the absorbed form.
 void BoundMixedStep(const Dims& d, const StepContext& step, const CellKey& cells,
-                    std::uint64_t step_bytes, std::vector<std::uint64_t>& groups) {
+                    std::uint64_t step_bytes, std::vector<std::uint64_t>& groups,
+                    ExpandedKvbKind kvb_kind = ExpandedKvbKind::kF32) {
   const bool mixed = std::ranges::contains(groups, std::uint64_t{0}) &&
                      std::ranges::any_of(groups, [](std::uint64_t g) { return g != 0; });
   if (!mixed) return;
@@ -845,8 +911,9 @@ void BoundMixedStep(const Dims& d, const StepContext& step, const CellKey& cells
       // group; one head a group is not always smaller (its outputs are
       // joined), so a group past the budget does not fit (no underflow).
       const std::uint64_t budget = ExpandedBudget(d, rows);
-      const std::uint64_t bytes =
-          ExpandedBytes(d, rows, step.ReadCells(s, cells), g[s], step_bytes);
+      const std::uint64_t read = step.ReadCells(s, cells);
+      const bool q_f16 = ExpandedFa2F16QEligible(d, step, step.segments()[s], read);
+      const std::uint64_t bytes = ExpandedBytes(d, rows, read, g[s], step_bytes, kvb_kind, q_f16);
       if (bytes > budget) return false;
       slack += budget - bytes;
     }
@@ -1219,6 +1286,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // expanded form's head group.
     const CellKey cells = CellsOf(f, 0);
     const auto kv_enc = KvEncodingOf(d.kv_encoding);
+    const ir::TensorId kv_b_weight = !d.split_kv_b ? w(kKvB) : ir::TensorId{};
+    const ExpandedKvbKind kvb_kind = ExpandedKvbMode(b, d, kv_b_weight, w_kb, w_vb);
     std::vector<std::uint64_t> groups(f.step.segments().size(), 0);
     bool any_expanded = false;
     bool any_absorbed = false;
@@ -1230,9 +1299,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const std::uint64_t step_bytes = ExpandedStepBytes(b, d, w_kb, w_vb);
         for (std::size_t s = 0; s < groups.size(); ++s) {
           groups[s] = ExpandedGroup(d, f.step, f.step.segments()[s], f.step.ReadCells(s, cells),
-                                    step_bytes);
+                                    step_bytes, kvb_kind);
         }
-        BoundMixedStep(d, f.step, cells, step_bytes, groups);
+        BoundMixedStep(d, f.step, cells, step_bytes, groups, kvb_kind);
       }
       for (const std::uint64_t g : groups) (g != 0 ? any_expanded : any_absorbed) = true;
     }
@@ -1252,6 +1321,20 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       } else {
         q_raw = b.MatMul(w(kQ), in_stream);
       }
+
+      // Emit the transposed k_b view immediately before its sole MatMul so
+      // lowering fuses Cont(Permute(kb_t)) + MatMul into zero-copy CUBLAS_OP_N.
+      const auto project_q_abs = [&](ir::TensorId q_nope) {
+        const bool f16_kb_in =
+            (f.step.device_features() & execution::kF16Mma) != 0U && !f.step.row_invariant() &&
+            rows >= 32 &&
+            b.tensor(d.split_kv_b ? w_kb : merged_kb_t).format.encoding == format::Encoding::kF16;
+        const ir::TensorId q_nope_in =
+            f16_kb_in ? b.Convert(q_nope, format::Encoding::kF16) : q_nope;
+        const ir::TensorId kb_mat =
+            d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+        return b.MatMul(kb_mat, b.Permute(q_nope_in, {0, 2, 1, 3}));
+      };
 
       if (d.qk_rope_dim > 0) {
         const std::uint64_t el = 4;
@@ -1273,21 +1356,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           q_rot = b.Rope(q_rope, f.step.Positions(), {}, MakeRopeParams(d));
         }
         if (any_absorbed) {
-          // Emit the transposed k_b view immediately before its sole MatMul so
-          // lowering fuses Cont(Permute(kb_t)) + MatMul into zero-copy CUBLAS_OP_N.
-          const ir::TensorId kb_mat =
-              d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
-          const ir::TensorId q_abs = b.MatMul(kb_mat, b.Permute(q_nope, {0, 2, 1, 3}));
-          q_lat = b.Concat(b.Permute(q_abs, {0, 2, 1, 3}), q_rot, 0);
+          q_lat = b.Concat(b.Permute(project_q_abs(q_nope), {0, 2, 1, 3}), q_rot, 0);
         }
         if (any_expanded) q_full = b.Concat(b.Cont(q_nope), q_rot, 0);
       } else {
         const ir::TensorId q_nope = b.Reshape(q_raw, Shape({d.qk_nope_dim, d.heads, rows, 1}));
         if (any_absorbed) {
-          const ir::TensorId kb_mat =
-              d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
-          const ir::TensorId q_abs = b.MatMul(kb_mat, b.Permute(q_nope, {0, 2, 1, 3}));
-          q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
+          const ir::TensorId q_abs = project_q_abs(q_nope);
+          const bool zero_copy_q_lat = !TemperatureScaled(d) && (d.kv_lora_rank % 4 == 0);
+          q_lat = zero_copy_q_lat ? b.Permute(q_abs, {0, 2, 1, 3})
+                                  : b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
         }
         if (any_expanded) q_full = q_nope;
       }
@@ -1424,7 +1502,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                        Shape({d.kv_lora_rank, d.qk_nope_dim * d.heads}));
       vb_2d = b.Reshape(dense(w_vb), Shape({d.kv_lora_rank, d.v_dim * d.heads}));
     }
-    const ir::TensorId kv_b_merged = any_expanded && !d.split_kv_b ? w(kKvB) : ir::TensorId{};
+    ir::TensorId q_full_f16{};
+    if (any_expanded) {
+      bool any_seg_f16_q = false;
+      for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+        if (groups[s] != 0 &&
+            ExpandedFa2F16QEligible(d, f.step, f.step.segments()[s], f.step.ReadCells(s, cells))) {
+          any_seg_f16_q = true;
+          break;
+        }
+      }
+      if (any_seg_f16_q) {
+        q_full_f16 = b.Convert(q_full, format::Encoding::kF16);
+      }
+    }
+
+    const ir::TensorId kv_b_merged = any_expanded && !d.split_kv_b ? kv_b_weight : ir::TensorId{};
     // Rows [first, first + count) of a 2-D weight-like operand, as a view.
     const auto weight_rows = [&](ir::TensorId t, std::uint64_t first, std::uint64_t count) {
       const auto& desc = b.tensor(t);
@@ -1434,9 +1527,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     };
 
     // A segment's expanded attention: per group of `group` heads, the read
-    // cells' latents (F32) through the group's kv_b columns into K_nope and
+    // cells' latents through the group's kv_b columns into K_nope and
     // V, K = [K_nope, the cells' rotary key], both F16, and multi-head
-    // attention over them; the groups' outputs joined head-major.
+    // attention over them; the groups' outputs joined head-major. When
+    // `kvb_kind` is kZeroCopyF16 (NoPE), latents stay half-precision,
+    // kv_b emits directly in F16, and K/V are strided views of kv_b's
+    // output with zero Cont/Concat/Convert copies.
     const auto expanded_attention = [&](std::size_t s, std::uint64_t group, std::uint64_t read,
                                         ir::TensorId mask,
                                         const ir::AttnParams& attn_params) -> ir::TensorId {
@@ -1456,46 +1552,100 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         base::Check(cell_bytes_opt.has_value(), "cell bytes validated in Shapes");
         cell = *cell_bytes_opt;
       }
-      const ir::TensorId latent = b.Convert(
-          b.View(cache_f16, Shape({d.kv_lora_rank, read}), {h16, cell}, 0), format::Encoding::kF32);
-      ir::TensorId rope{};
-      if (d.qk_rope_dim > 0) {
-        rope = b.Convert(b.View(cache_f16, Shape({d.qk_rope_dim, 1, read, 1}),
-                                {h16, d.qk_rope_dim * h16, cell, cell * read}, d.kv_lora_rank * h16),
-                         format::Encoding::kF32);
-      }
-      const ir::TensorDesc qd = Desc(b, q_full);
+      const bool seg_f16_q = q_full_f16.valid() && ExpandedFa2F16QEligible(d, f.step, seg, read);
+      const ir::TensorId seg_q = seg_f16_q ? q_full_f16 : q_full;
+      const ir::TensorDesc qd = Desc(b, seg_q);
       std::vector<ir::TensorId> parts;
-      for (std::uint64_t h0 = 0; h0 < d.heads; h0 += group) {
-        ir::TensorId k_nope{};
-        ir::TensorId v{};
-        if (d.split_kv_b) {
-          const ir::TensorId kb_g = weight_rows(kb_t, h0 * d.qk_nope_dim, group * d.qk_nope_dim);
-          const ir::TensorId vb_g = weight_rows(vb_2d, h0 * d.v_dim, group * d.v_dim);
-          k_nope = b.Reshape(b.MatMul(kb_g, latent), Shape({d.qk_nope_dim, group, read, 1}));
-          v = b.Reshape(b.MatMul(vb_g, latent), Shape({d.v_dim, group, read, 1}));
-        } else {
-          const std::uint64_t per = d.qk_nope_dim + d.v_dim;
-          const ir::TensorId kvb =
-              b.MatMul(weight_rows(kv_b_merged, h0 * per, group * per), latent);
-          const std::array<std::uint64_t, format::kMaxDims> nb{el, per * el, group * per * el,
-                                                               group * per * el * read};
-          k_nope = b.Cont(b.View(kvb, Shape({d.qk_nope_dim, group, read, 1}), nb, 0));
-          v = b.Cont(b.View(kvb, Shape({d.v_dim, group, read, 1}), nb, d.qk_nope_dim * el));
+
+      if (kvb_kind == ExpandedKvbKind::kZeroCopyF16) {
+        const format::Shape lat_sh = Shape({d.kv_lora_rank, read});
+        const ir::TensorId latent_f16 =
+            (kv_enc == format::Encoding::kF8E4M3 && d.qk_rope_dim == 0)
+                ? cache_f16
+                : b.View(cache_f16, lat_sh, ViewStrides(h16, cell, 0, lat_sh), 0);
+        ir::TensorDesc f16_req;
+        f16_req.format.encoding = format::Encoding::kF16;
+        f16_req.format.layout = format::Layout::kDense;
+        const ir::ParamBytes mm_params = ir::ToBytes(ir::ProductParams{});
+        for (std::uint64_t h0 = 0; h0 < d.heads; h0 += group) {
+          ir::TensorId keys{};
+          ir::TensorId values{};
+          if (d.split_kv_b) {
+            const ir::TensorId kb_g = weight_rows(kb_t, h0 * d.qk_nope_dim, group * d.qk_nope_dim);
+            const ir::TensorId vb_g = weight_rows(vb_2d, h0 * d.v_dim, group * d.v_dim);
+            const ir::TensorId k_raw =
+                b.Emit(ir::Primitive(ir::Op::kMatMul), mm_params, std::array{kb_g, latent_f16},
+                       std::span(&f16_req, 1))[0];
+            const ir::TensorId v_raw =
+                b.Emit(ir::Primitive(ir::Op::kMatMul), mm_params, std::array{vb_g, latent_f16},
+                       std::span(&f16_req, 1))[0];
+            keys =
+                b.Permute(b.Reshape(k_raw, Shape({d.qk_nope_dim, group, read, 1})), {0, 2, 1, 3});
+            values = b.Permute(b.Reshape(v_raw, Shape({d.v_dim, group, read, 1})), {0, 2, 1, 3});
+          } else {
+            const std::uint64_t per = d.qk_nope_dim + d.v_dim;
+            const ir::TensorId kvb_f16 =
+                b.Emit(ir::Primitive(ir::Op::kMatMul), mm_params,
+                       std::array{weight_rows(kv_b_merged, h0 * per, group * per), latent_f16},
+                       std::span(&f16_req, 1))[0];
+            const std::array<std::uint64_t, format::kMaxDims> nb{h16, per * h16, group * per * h16,
+                                                                 group * per * h16 * read};
+            keys = b.Permute(b.View(kvb_f16, Shape({d.qk_nope_dim, group, read, 1}), nb, 0),
+                             {0, 2, 1, 3});
+            values = b.Permute(
+                b.View(kvb_f16, Shape({d.v_dim, group, read, 1}), nb, d.qk_nope_dim * h16),
+                {0, 2, 1, 3});
+          }
+          const ir::TensorId q_view =
+              b.View(seg_q, Shape({qk_dim, group, seg.rows, 1}),
+                     {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
+                     (std::uint64_t{seg.first_row} * qd.nb[2]) + (h0 * qd.nb[1]));
+          const ir::TensorId queries = b.Permute(q_view, {0, 2, 1, 3});
+          parts.push_back(EmitSegmentAttention(b, queries, keys, values, mask, {}, attn_params,
+                                               d.v_dim, group, seg.rows));
         }
-        ir::TensorId k = k_nope;
+      } else {
+        const ir::TensorId latent =
+            b.Convert(b.View(cache_f16, Shape({d.kv_lora_rank, read}), {h16, cell}, 0),
+                      format::Encoding::kF32);
+        ir::TensorId rope{};
         if (d.qk_rope_dim > 0) {
-          k = b.Concat(k_nope, b.Repeat(rope, Shape({d.qk_rope_dim, group, read, 1})), 0);
+          rope =
+              b.Convert(b.View(cache_f16, Shape({d.qk_rope_dim, 1, read, 1}),
+                               {h16, d.qk_rope_dim * h16, cell, cell * read}, d.kv_lora_rank * h16),
+                        format::Encoding::kF32);
         }
-        const ir::TensorId keys = b.Permute(b.Convert(k, format::Encoding::kF16), {0, 2, 1, 3});
-        const ir::TensorId values = b.Permute(b.Convert(v, format::Encoding::kF16), {0, 2, 1, 3});
-        const ir::TensorId q_view =
-            b.View(q_full, Shape({qk_dim, group, seg.rows, 1}),
-                   {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
-                   (std::uint64_t{seg.first_row} * qd.nb[2]) + (h0 * qd.nb[1]));
-        const ir::TensorId queries = b.Permute(q_view, {0, 2, 1, 3});
-        parts.push_back(EmitSegmentAttention(b, queries, keys, values, mask, {}, attn_params,
-                                             d.v_dim, group, seg.rows));
+        for (std::uint64_t h0 = 0; h0 < d.heads; h0 += group) {
+          ir::TensorId k_nope{};
+          ir::TensorId v{};
+          if (d.split_kv_b) {
+            const ir::TensorId kb_g = weight_rows(kb_t, h0 * d.qk_nope_dim, group * d.qk_nope_dim);
+            const ir::TensorId vb_g = weight_rows(vb_2d, h0 * d.v_dim, group * d.v_dim);
+            k_nope = b.Reshape(b.MatMul(kb_g, latent), Shape({d.qk_nope_dim, group, read, 1}));
+            v = b.Reshape(b.MatMul(vb_g, latent), Shape({d.v_dim, group, read, 1}));
+          } else {
+            const std::uint64_t per = d.qk_nope_dim + d.v_dim;
+            const ir::TensorId kvb =
+                b.MatMul(weight_rows(kv_b_merged, h0 * per, group * per), latent);
+            const std::array<std::uint64_t, format::kMaxDims> nb{el, per * el, group * per * el,
+                                                                 group * per * el * read};
+            k_nope = b.Cont(b.View(kvb, Shape({d.qk_nope_dim, group, read, 1}), nb, 0));
+            v = b.Cont(b.View(kvb, Shape({d.v_dim, group, read, 1}), nb, d.qk_nope_dim * el));
+          }
+          ir::TensorId k = k_nope;
+          if (d.qk_rope_dim > 0) {
+            k = b.Concat(k_nope, b.Repeat(rope, Shape({d.qk_rope_dim, group, read, 1})), 0);
+          }
+          const ir::TensorId keys = b.Permute(b.Convert(k, format::Encoding::kF16), {0, 2, 1, 3});
+          const ir::TensorId values = b.Permute(b.Convert(v, format::Encoding::kF16), {0, 2, 1, 3});
+          const ir::TensorId q_view =
+              b.View(seg_q, Shape({qk_dim, group, seg.rows, 1}),
+                     {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg.rows},
+                     (std::uint64_t{seg.first_row} * qd.nb[2]) + (h0 * qd.nb[1]));
+          const ir::TensorId queries = b.Permute(q_view, {0, 2, 1, 3});
+          parts.push_back(EmitSegmentAttention(b, queries, keys, values, mask, {}, attn_params,
+                                               d.v_dim, group, seg.rows));
+        }
       }
       ir::TensorId joined = parts.front();
       for (std::size_t i = 1; i < parts.size(); ++i) joined = b.Concat(joined, parts[i], 0);
@@ -1505,7 +1655,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // [v_dim x heads, rows] (only when segments of both forms join).
     const auto project_latent = [&](ir::TensorId att, std::uint64_t seg_rows) {
       const ir::TensorId att_4d = b.Reshape(att, Shape({vd, d.heads, seg_rows, 1}));
-      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att_4d, {0, 2, 1, 3}));
+      const bool f16_vb_in = (f.step.device_features() & execution::kF16Mma) != 0U &&
+                             !f.step.row_invariant() && seg_rows >= 32 &&
+                             b.tensor(w_vb).format.encoding == format::Encoding::kF16;
+      const ir::TensorId att_in = f16_vb_in ? b.Convert(att_4d, format::Encoding::kF16) : att_4d;
+      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att_in, {0, 2, 1, 3}));
       const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
       return b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, seg_rows}));
     };
@@ -1612,16 +1766,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // 4. Output projection
     if (!f.stream_needed) return FragmentOut{.stream = x};
     const ir::TensorId out = JoinSegmentOutputs(b, outputs);
-    ir::TensorId v_flat{};
-    if (any_expanded) {
-      v_flat = out;
-    } else {
-      const ir::TensorId out_4d = b.Reshape(out, Shape({vd, d.heads, rows, 1}));
-      // W_vb reads the attention's [vd, rows, heads] through its strides.
-      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(out_4d, {0, 2, 1, 3}));
-      const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
-      v_flat = b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, rows}));
-    }
+    ir::TensorId v_flat = any_expanded ? out : project_latent(out, rows);
     ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
     if (d.placement == "sandwich") {
       projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));

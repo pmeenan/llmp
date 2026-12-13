@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -51,6 +52,7 @@
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
@@ -268,6 +270,161 @@ class GgmlCublasTest : public ::testing::Test {
       done += part;
     }
     return values;
+  }
+
+  void RunMulMatTransposedWCase(LaunchContext& launch, const char* label, ggml_type w_type,
+                                ggml_type x_type, std::int64_t k, std::int64_t m,
+                                std::int64_t batch, std::int64_t n, std::int64_t extra_m,
+                                bool strided_x, bool bench) {
+    SCOPED_TRACE(label);
+    const cudaStream_t stream =
+        reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+    auto arena = TensorArena::Create(32).value();
+    ggml_context* ctx = arena.context();
+
+    const std::int64_t lda = m + extra_m;
+    const std::size_t w_elem = ggml_type_size(w_type);
+    const std::size_t x_elem = ggml_type_size(x_type);
+
+    ggml_tensor* kvb_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * batch);
+    const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(kvb_raw));
+    TensorArena::Bind(kvb_raw, w_addr);
+    const std::size_t w_count = static_cast<std::size_t>(lda * k * batch);
+    std::vector<double> w_ref(w_count);
+    if (w_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> w_h(w_count);
+      for (std::size_t i = 0; i < w_count; ++i) {
+        const float v = Value(401, i) * 0.25f;
+        w_h[i] = ggml_fp32_to_fp16(v);
+        w_ref[i] = static_cast<double>(ggml_fp16_to_fp32(w_h[i]));
+      }
+      Upload(w_addr, w_h.data(), ggml_nbytes(kvb_raw));
+    } else {
+      std::vector<ggml_bf16_t> w_b(w_count);
+      for (std::size_t i = 0; i < w_count; ++i) {
+        const float v = Value(401, i) * 0.25f;
+        w_b[i] = ggml_fp32_to_bf16(v);
+        w_ref[i] = static_cast<double>(ggml_bf16_to_fp32(w_b[i]));
+      }
+      Upload(w_addr, w_b.data(), ggml_nbytes(kvb_raw));
+    }
+
+    const std::size_t row_bytes = static_cast<std::size_t>(lda) * w_elem;
+    const std::size_t head_bytes = static_cast<std::size_t>(k) * row_bytes;
+    ggml_tensor* merged = ggml_view_4d(ctx, kvb_raw, m, k, batch, 1, row_bytes, head_bytes,
+                                       head_bytes * static_cast<std::size_t>(batch), 0);
+    ggml_tensor* perm_w = ggml_permute(ctx, merged, 1, 0, 2, 3);
+    ggml_tensor* cont = ggml_cont(ctx, perm_w);
+    const std::uint64_t cont_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(cont));
+    TensorArena::Bind(cont, cont_addr);
+
+    // Input x: either packed [k, n, batch] or strided permute of [k, batch, n] (real MLA shape).
+    ggml_tensor* x_base = strided_x ? ggml_new_tensor_3d(ctx, x_type, k, batch, n)
+                                    : ggml_new_tensor_3d(ctx, x_type, k, n, batch);
+    const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(x_base));
+    TensorArena::Bind(x_base, x_addr);
+    const std::size_t x_count = static_cast<std::size_t>(k * n * batch);
+    std::vector<double> x_ref(x_count);
+    if (x_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> x_h(x_count);
+      for (std::size_t i = 0; i < x_count; ++i) {
+        const float v = Value(701, i) * 0.25f;
+        x_h[i] = ggml_fp32_to_fp16(v);
+        x_ref[i] = static_cast<double>(ggml_fp16_to_fp32(x_h[i]));
+      }
+      Upload(x_addr, x_h.data(), ggml_nbytes(x_base));
+    } else {
+      std::vector<float> x_f(x_count);
+      for (std::size_t i = 0; i < x_count; ++i) {
+        const float v = Value(701, i) * 0.25f;
+        x_f[i] = v;
+        x_ref[i] = static_cast<double>(v);
+      }
+      Upload(x_addr, x_f.data(), ggml_nbytes(x_base));
+    }
+    ggml_tensor* x = strided_x ? ggml_permute(ctx, x_base, 0, 2, 1, 3) : x_base;
+    ggml_tensor* mul = ggml_mul_mat(ctx, cont, x);
+    const std::uint64_t mul_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul));
+    TensorArena::Bind(mul, mul_addr);
+
+    ASSERT_TRUE(llmp::kernels::ggml::RunMulMatTransposedW(launch, cont, mul).has_value());
+    Finish();
+
+    const std::vector<float> got = Download(mul_addr, static_cast<std::size_t>(m * n * batch));
+    double max_err = 0.0;
+    for (std::int64_t h = 0; h < batch; ++h) {
+      for (std::int64_t col = 0; col < n; ++col) {
+        for (std::int64_t row = 0; row < m; ++row) {
+          double acc = 0.0;
+          for (std::int64_t d = 0; d < k; ++d) {
+            const double wv = w_ref[static_cast<std::size_t>(row + (d + h * k) * lda)];
+            const std::size_t x_idx = strided_x
+                                          ? static_cast<std::size_t>(d + (h + col * batch) * k)
+                                          : static_cast<std::size_t>(d + (col + h * n) * k);
+            acc += wv * x_ref[x_idx];
+          }
+          const double g =
+              static_cast<double>(got[static_cast<std::size_t>(row + (col + h * n) * m)]);
+          max_err = std::max(max_err, std::abs(g - acc) / (1.0 + std::abs(acc)));
+        }
+      }
+    }
+    EXPECT_LT(max_err, w_type == GGML_TYPE_BF16 ? 5e-2 : 1e-2) << label << " max_err=" << max_err;
+
+    if (bench) {
+      // Also test across 4 weight buffers (4 x 16 MB = 64 MB > L2) to measure true cold DRAM BW.
+      constexpr int kRing = 4;
+      std::vector<ggml_tensor*> conts(kRing, cont);
+      std::vector<ggml_tensor*> muls(kRing, mul);
+      for (int r = 1; r < kRing; ++r) {
+        ggml_tensor* r_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * batch);
+        const std::uint64_t r_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(r_raw));
+        TensorArena::Bind(r_raw, r_addr);
+        EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(r_addr), reinterpret_cast<const void*>(w_addr),
+                             ggml_nbytes(r_raw), cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+        ggml_tensor* r_merged = ggml_view_4d(ctx, r_raw, m, k, batch, 1, row_bytes, head_bytes,
+                                             head_bytes * static_cast<std::size_t>(batch), 0);
+        ggml_tensor* r_perm = ggml_permute(ctx, r_merged, 1, 0, 2, 3);
+        ggml_tensor* r_cont = ggml_cont(ctx, r_perm);
+        TensorArena::Bind(r_cont, Allocate(Memory::kDeviceVmm, ggml_nbytes(r_cont)));
+        ggml_tensor* r_mul = ggml_mul_mat(ctx, r_cont, x);
+        TensorArena::Bind(r_mul, Allocate(Memory::kDeviceVmm, ggml_nbytes(r_mul)));
+        conts[static_cast<std::size_t>(r)] = r_cont;
+        muls[static_cast<std::size_t>(r)] = r_mul;
+      }
+      cudaEvent_t ev0{}, ev1{};
+      ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+      ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+      for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(llmp::kernels::ggml::RunMulMatTransposedW(
+                        launch, conts[static_cast<std::size_t>(i % kRing)],
+                        muls[static_cast<std::size_t>(i % kRing)])
+                        .has_value());
+      }
+      Finish();
+      constexpr int kIters = 40;
+      ASSERT_EQ(cudaEventRecord(ev0, stream), cudaSuccess);
+      for (int i = 0; i < kIters; ++i) {
+        ASSERT_TRUE(llmp::kernels::ggml::RunMulMatTransposedW(
+                        launch, conts[static_cast<std::size_t>(i % kRing)],
+                        muls[static_cast<std::size_t>(i % kRing)])
+                        .has_value());
+      }
+      ASSERT_EQ(cudaEventRecord(ev1, stream), cudaSuccess);
+      Finish();
+      float total_ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&total_ms, ev0, ev1), cudaSuccess);
+      ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+      ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+      const double us = (total_ms * 1000.0) / static_cast<double>(kIters);
+      const double total_bytes = static_cast<double>(k * m * batch) * static_cast<double>(w_elem) +
+                                 static_cast<double>(k * n * batch) * static_cast<double>(x_elem) +
+                                 static_cast<double>(m * n * batch) * sizeof(float);
+      const double gbps = (total_bytes / 1e9) / (us / 1e6);
+      std::printf("Bench COLD %-31s : %7.2f us  (%6.1f GB/s, rel=%.2e)\n", label, us, gbps,
+                  max_err);
+    }
   }
 
   std::unique_ptr<VmmProvider> memory_;
@@ -2000,6 +2157,146 @@ TEST_F(GgmlCublasTest, SmallMF32GemmKernelMatchesReferenceAndChecksAlignment) {
       }
     }
     EXPECT_LT(worst, 1e-4);
+  }
+}
+
+TEST_F(GgmlCublasTest, MulMatTransposedWGemvMatchesReference) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (100 * major) + (10 * minor);
+  if (cc < 800) GTEST_SKIP() << "Requires Ampere+ hardware";
+
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  // Correctness across odd/edge/BF16/F16/F32 and cuBLAS fallback shapes (run without *Benchmark*).
+  RunMulMatTransposedWCase(*launch, "odd_k40_m72_n3_f16_f32", GGML_TYPE_F16, GGML_TYPE_F32, 40, 72,
+                           8, 3, 16, true, false);
+  RunMulMatTransposedWCase(*launch, "odd_k40_m72_n7_bf16_f32", GGML_TYPE_BF16, GGML_TYPE_F32, 40,
+                           72, 8, 7, 8, true, false);
+  RunMulMatTransposedWCase(*launch, "fallback_m20_n2_f16_f32", GGML_TYPE_F16, GGML_TYPE_F32, 24, 20,
+                           4, 2, 0, true, false);
+  RunMulMatTransposedWCase(*launch, "f16_f16_k256_m512_n1", GGML_TYPE_F16, GGML_TYPE_F16, 256, 512,
+                           64, 1, 0, false, false);
+  RunMulMatTransposedWCase(*launch, "f16_f16_k256_m512_n4", GGML_TYPE_F16, GGML_TYPE_F16, 256, 512,
+                           64, 4, 0, true, false);
+  RunMulMatTransposedWCase(*launch, "f16_f16_k256_m512_n8", GGML_TYPE_F16, GGML_TYPE_F16, 256, 512,
+                           64, 8, 0, true, false);
+  RunMulMatTransposedWCase(*launch, "f16_f16_k256_m512_n32", GGML_TYPE_F16, GGML_TYPE_F16, 256, 512,
+                           64, 32, 0, true, false);
+  RunMulMatTransposedWCase(*launch, "bf16_f32_k256_m512_n4", GGML_TYPE_BF16, GGML_TYPE_F32, 256,
+                           512, 64, 4, 0, true, false);
+  RunMulMatTransposedWCase(*launch, "n16_cublas_k256_m512", GGML_TYPE_F16, GGML_TYPE_F32, 256, 512,
+                           64, 16, 0, true, false);
+}
+
+TEST_F(GgmlCublasTest, BatchedF16InputsRouteAndRunThroughCublas) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  if ((100 * major) + (10 * minor) < 800) GTEST_SKIP() << "Requires Ampere+ hardware";
+
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  // Batched 3D F16 * F16 -> F32 at small N (where upstream F32-only MMVF/MMF would match weights)
+  // must be accepted by PlanMulMatCublas and MulMatCublas without failing UpstreamSelectsCublas.
+  constexpr std::int64_t k = 256;
+  constexpr std::int64_t m = 512;
+  constexpr std::int64_t batch = 64;
+  for (const std::int64_t n : {1, 4, 16}) {
+    SCOPED_TRACE("batched_f16_cublas_n=" + std::to_string(n));
+    auto arena = TensorArena::Create(16).value();
+    ggml_context* ctx = arena.context();
+    ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, m, batch);
+    ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, batch, n);
+    const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(w));
+    const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(x_base));
+    TensorArena::Bind(w, w_addr);
+    TensorArena::Bind(x_base, x_addr);
+
+    std::vector<ggml_fp16_t> w_h(static_cast<std::size_t>(k * m * batch));
+    std::vector<double> w_ref(w_h.size());
+    for (std::size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = ggml_fp32_to_fp16(Value(503, i) * 0.25f);
+      w_ref[i] = static_cast<double>(ggml_fp16_to_fp32(w_h[i]));
+    }
+    std::vector<ggml_fp16_t> x_h(static_cast<std::size_t>(k * batch * n));
+    std::vector<double> x_ref(x_h.size());
+    for (std::size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = ggml_fp32_to_fp16(Value(809, i) * 0.25f);
+      x_ref[i] = static_cast<double>(ggml_fp16_to_fp32(x_h[i]));
+    }
+    Upload(w_addr, w_h.data(), ggml_nbytes(w));
+    Upload(x_addr, x_h.data(), ggml_nbytes(x_base));
+
+    ggml_tensor* x = ggml_permute(ctx, x_base, 0, 2, 1, 3);
+    ggml_tensor* mul = ggml_mul_mat(ctx, w, x);
+    const std::uint64_t mul_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul));
+    TensorArena::Bind(mul, mul_addr);
+
+    const auto sel = llmp::kernels::ggml::SelectMulMat(*launch, mul);
+    ASSERT_TRUE(sel.has_value()) << sel.error().detail;
+    EXPECT_EQ(*sel, llmp::kernels::ggml::MulMatPath::kCublas);
+    const auto plan = llmp::kernels::ggml::PlanMulMatCublas(*launch, mul);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul).has_value());
+    Finish();
+
+    const std::vector<float> got = Download(mul_addr, static_cast<std::size_t>(m * n * batch));
+    double max_err = 0.0;
+    for (std::int64_t h = 0; h < batch; ++h) {
+      for (std::int64_t col = 0; col < n; ++col) {
+        for (std::int64_t row = 0; row < m; ++row) {
+          double acc = 0.0;
+          for (std::int64_t d = 0; d < k; ++d) {
+            acc += w_ref[static_cast<std::size_t>(d + (row + h * m) * k)] *
+                   x_ref[static_cast<std::size_t>(d + (h + col * batch) * k)];
+          }
+          const double g =
+              static_cast<double>(got[static_cast<std::size_t>(row + (col + h * n) * m)]);
+          max_err = std::max(max_err, std::abs(g - acc) / (1.0 + std::abs(acc)));
+        }
+      }
+    }
+    EXPECT_LT(max_err, 1e-2) << "n=" << n << " max_err=" << max_err;
+  }
+}
+
+TEST_F(GgmlCublasTest, MulMatTransposedWGemvBenchmark) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (100 * major) + (10 * minor);
+  if (cc < 800) GTEST_SKIP() << "Requires Ampere+ hardware";
+
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  // GLM-5.3 / MLA decode & compact verify shapes: W_kb [K=256,M=512,H=64] & W_vb [K=512,M=256,H=64]
+  for (const std::int64_t n : {1, 2, 4, 8}) {
+    char name_kb[64];
+    std::snprintf(name_kb, sizeof(name_kb), "W_kb_F16_K256_M512_H64_n%lld",
+                  static_cast<long long>(n));
+    RunMulMatTransposedWCase(*launch, name_kb, GGML_TYPE_F16, GGML_TYPE_F32, 256, 512, 64, n, 0,
+                             true, true);
+  }
+  for (const std::int64_t n : {1, 2, 4, 8}) {
+    char name_vb[64];
+    std::snprintf(name_vb, sizeof(name_vb), "W_vb_F16_K512_M256_H64_n%lld",
+                  static_cast<long long>(n));
+    RunMulMatTransposedWCase(*launch, name_vb, GGML_TYPE_F16, GGML_TYPE_F32, 512, 256, 64, n, 0,
+                             true, true);
   }
 }
 

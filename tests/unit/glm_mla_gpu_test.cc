@@ -43,6 +43,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/common/step_program.h"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
@@ -64,7 +65,7 @@ namespace kn = llmp::kernels;
 namespace pl = llmp::planner;
 using providers::FenceState;
 
-constexpr std::uint64_t kPoolBytes = 64ULL << 20;
+constexpr std::uint64_t kPoolBytes = 640ULL << 20;
 constexpr std::uint64_t kCublasBytes = 32ULL << 20;
 
 struct Bindings {
@@ -1414,7 +1415,7 @@ TEST(GlmMlaAttentionGpuTest, Nope512EdgeMasksAndMultiRowDivergence) {
     std::uint64_t rows;
     std::uint64_t cells;
   };
-  for (const EdgeCase ec : {EdgeCase{8, 517}, EdgeCase{64, 133}}) {
+  for (const EdgeCase ec : {EdgeCase{8, 517}, EdgeCase{64, 133}, EdgeCase{17, 2053}}) {
     const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * ec.cells), 0.3F);
     std::vector<std::uint8_t> raw_fp8;
     std::vector<float> deq_fp8;
@@ -1435,6 +1436,12 @@ TEST(GlmMlaAttentionGpuTest, Nope512EdgeMasksAndMultiRowDivergence) {
         for (const std::uint64_t c : {std::uint64_t{0}, std::uint64_t{15}, std::uint64_t{16},
                                       std::uint64_t{63}, std::uint64_t{64}, ec.cells - 1}) {
           if (c < ec.cells) mask[(r * ec.cells) + c] = 0.0F;
+        }
+      } else if (r == 4) {
+        // Leave the middle compaction window [1024, 2048) empty while activating windows 0 and 2.
+        for (std::uint64_t c = 0; c < ec.cells; ++c) {
+          if (c >= 1024 && c < 2048) continue;
+          if (((c / 16) + r) % 3 == 0) mask[(r * ec.cells) + c] = 0.0F;
         }
       } else {
         for (std::uint64_t c = 0; c < ec.cells; ++c) {
@@ -1738,6 +1745,851 @@ TEST(GlmMlaAttentionGpuTest, Nope512LatenciesDenseAndSparse) {
                     static_cast<unsigned long>(rows), *ms, *ms * 1000.0);
       }
     }
+  }
+}
+
+std::vector<float> MakeKpool4SparseMask(std::uint64_t rows, std::uint64_t cells,
+                                        std::uint64_t topk) {
+  std::vector<float> mask(static_cast<std::size_t>(cells * rows),
+                          -std::numeric_limits<float>::infinity());
+  constexpr std::uint64_t kPool = 4;
+  const std::uint64_t past = cells > rows ? (cells - rows) : 0;
+  const std::uint64_t pool_stride = std::max<std::uint64_t>(1, cells / topk);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::uint64_t limit = std::min(cells, past + r + 1);
+    const std::uint64_t max_pool = (limit + kPool - 1) / kPool;
+    const std::uint64_t shift = (r * 3) % pool_stride;
+    for (std::uint64_t g = 0; g < max_pool; ++g) {
+      if ((g % pool_stride == shift) || (g + 1 == max_pool)) {
+        const std::uint64_t c0 = g * kPool;
+        const std::uint64_t c1 = std::min(limit, c0 + kPool);
+        for (std::uint64_t c = c0; c < c1; ++c) mask[(r * cells) + c] = 0.0F;
+      }
+    }
+  }
+  return mask;
+}
+
+TEST(GlmMlaAttentionGpuTest, Nope512PrefillAndSparseDsaBenchmark) {
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kNope = 256;
+  constexpr std::uint64_t kV = 256;
+  constexpr std::uint64_t kPer = kNope + kV;
+  constexpr std::uint64_t kTopK = 2048;
+  constexpr std::uint64_t kKPool = 4;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kKvLora, 0);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kNope));
+
+  const auto det_vals = [](std::size_t n, float s) {
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      v[i] = static_cast<float>(static_cast<int>(i % 97) - 48) * (s / 48.0F);
+    }
+    return v;
+  };
+
+  constexpr std::uint64_t kCells = 8192;
+  const std::vector<float> kv_f32 = det_vals(static_cast<std::size_t>(kKvLora * kCells), 0.25F);
+  std::vector<std::uint8_t> raw_fp8;
+  std::vector<float> deq_fp8;
+  EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+  const std::vector<float> kvb_w =
+      det_vals(static_cast<std::size_t>(kKvLora * kHeads * kPer), 0.125F);
+
+  // SparseMaskBuild (EmitIndexerSparseMask at rows=4096, read=8192, kpool=4, topk=2048)
+  {
+    constexpr std::uint64_t kRows = 4096;
+    constexpr std::uint64_t kReadGroups = kCells / kKPool;
+    constexpr std::uint64_t kTopGroups = kTopK / kKPool;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto dummy_state =
+        b.State(ir::Dense(format::Encoding::kF32, ir::ShapeOf({16, 1})), {.segment = 0}, "state");
+    (void)dummy_state;
+    const auto scores =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kReadGroups, kRows})), "scores");
+    const auto gmask =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kReadGroups, kRows})), "gmask");
+    const auto cm_rows =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, kRows})), "causal");
+    const auto best = b.Cont(b.TopK(scores, static_cast<std::uint32_t>(kTopGroups)));
+    const ir::TensorDesc bd = b.tensor(best);
+    const auto best3 = b.View(best, ir::ShapeOf({kTopGroups, kRows, 1, 1}),
+                              {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const auto zeros = b.Fill(ir::ShapeOf({1, kTopGroups, kRows, 1}), 0.0F, format::Encoding::kF16);
+    const auto all = b.Fill(ir::ShapeOf({kReadGroups, kRows}), neg_inf, format::Encoding::kF16);
+    const ir::TensorDesc ad = b.tensor(all);
+    const auto all4 = b.View(all, ir::ShapeOf({1, kReadGroups, kRows, 1}),
+                             {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
+    const auto masked = b.CacheStore(all4, zeros, best3);
+    const ir::TensorDesc md = b.tensor(masked);
+    const auto group_rows = b.View(masked, ir::ShapeOf({kReadGroups, kRows, 1, 1}),
+                                   {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
+    const auto group_sel = b.Add(group_rows, gmask);
+    const auto g3 = b.Convert(b.Reshape(group_sel, ir::ShapeOf({1, kReadGroups, kRows, 1})),
+                              format::Encoding::kF32);
+    const auto rep = b.Convert(b.Repeat(g3, ir::ShapeOf({kKPool, kReadGroups, kRows, 1})),
+                               format::Encoding::kF16);
+    const auto tok = b.Reshape(rep, ir::ShapeOf({kCells, kRows}));
+    b.Output(b.Add(tok, cm_rows));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    Bindings bind;
+    bind.values.emplace_back(scores, det_vals(static_cast<std::size_t>(kReadGroups * kRows), 1.0F));
+    bind.values.emplace_back(
+        gmask, std::vector<float>(static_cast<std::size_t>(kReadGroups * kRows), 0.0F));
+    bind.values.emplace_back(cm_rows, MakeNopeMask(kRows, kCells, false));
+    std::set<std::string> impls;
+    const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+    ASSERT_TRUE(ms) << ms.error();
+    std::printf("Bench EmitIndexerSparseMask T=4096 KV=8192 kpool=4: %.3f ms\n", *ms);
+  }
+
+  for (const std::uint64_t rows : {std::uint64_t{4096}, std::uint64_t{8192}}) {
+    const std::vector<float> q_expanded =
+        det_vals(static_cast<std::size_t>(kNope * kHeads * rows), 0.35F);
+    const std::vector<float> sparse_mask = MakeKpool4SparseMask(rows, kCells, kTopK);
+    const std::vector<float> causal_mask = MakeNopeMask(rows, kCells, false);
+
+    // 1. Current 4-group (group=16) F32 kvb -> Cont -> Convert -> FA2 at T=4096 (baseline)
+    if (rows == 4096) {
+      constexpr std::uint64_t kGroup = 16;
+      constexpr std::uint64_t kEl = 4;
+      ir::Builder b;
+      b.SetOwner(0);
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto kv_b =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+      const auto q_full =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, rows, 1})), "q");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const auto cache_f16 =
+          b.Convert(b.View(cache, ir::ShapeOf({kKvLora, kCells}),
+                           {1, kCellBytes, kCellBytes * kCells, kCellBytes * kCells}, 0),
+                    format::Encoding::kF16);
+      const auto latent =
+          b.Convert(b.View(cache_f16, ir::ShapeOf({kKvLora, kCells}), {2, kKvLora * 2, 0, 0}, 0),
+                    format::Encoding::kF32);
+      const ir::TensorDesc kvbd = b.tensor(kv_b);
+      const ir::TensorDesc qd = b.tensor(q_full);
+      std::vector<ir::TensorId> parts;
+      for (std::uint64_t h0 = 0; h0 < kHeads; h0 += kGroup) {
+        const format::Shape w_sh = ir::ShapeOf({kKvLora, kGroup * kPer});
+        const auto wg = b.View(kv_b, w_sh, {kvbd.nb[0], kvbd.nb[1], kvbd.nb[1] * w_sh.ne[1], 0},
+                               h0 * kPer * kvbd.nb[1]);
+        const auto kvb = b.MatMul(wg, latent);
+        const std::array<std::uint64_t, format::kMaxDims> nb{kEl, kPer * kEl, kGroup * kPer * kEl,
+                                                             kGroup * kPer * kEl * kCells};
+        const auto k = b.Cont(b.View(kvb, ir::ShapeOf({kNope, kGroup, kCells, 1}), nb, 0));
+        const auto v = b.Cont(b.View(kvb, ir::ShapeOf({kV, kGroup, kCells, 1}), nb, kNope * kEl));
+        const auto keys = b.Permute(b.Convert(k, format::Encoding::kF16), {0, 2, 1, 3});
+        const auto values = b.Permute(b.Convert(v, format::Encoding::kF16), {0, 2, 1, 3});
+        const auto qv = b.View(q_full, ir::ShapeOf({kNope, kGroup, rows, 1}),
+                               {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * rows}, h0 * qd.nb[1]);
+        const auto queries = b.Permute(qv, {0, 2, 1, 3});
+        parts.push_back(b.Attention(queries, keys, values, mask, {},
+                                    {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+      }
+      auto joined = parts.front();
+      for (std::size_t i = 1; i < parts.size(); ++i) joined = b.Concat(joined, parts[i], 0);
+      b.Output(joined);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(kv_b, kvb_w);
+      bind.values.emplace_back(q_full, q_expanded);
+      bind.values.emplace_back(mask, sparse_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf("Bench Expanded 4G (group=16, F32->F16) T=%lu KV=8192 sparse2048: %.3f ms\n",
+                  static_cast<unsigned long>(rows), *ms);
+    }
+
+    // 2. 1-group (group=64) Zero-Copy F16 kvb + Wave37B F16Q FA2 (sparse2048 & causal)
+    for (const bool is_sparse : {true, false}) {
+      ir::Builder b;
+      b.SetOwner(0);
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto kv_b =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+      const auto q_in = b.Input(
+          ir::Dense(format::Encoding::kF16, ir::ShapeOf({kNope, kHeads, rows, 1})), "q_f16");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const auto latent_f16 =
+          b.Convert(b.View(cache, ir::ShapeOf({kKvLora, kCells}),
+                           {1, kCellBytes, kCellBytes * kCells, kCellBytes * kCells}, 0),
+                    format::Encoding::kF16);
+      ir::TensorDesc f16_req;
+      f16_req.format.encoding = format::Encoding::kF16;
+      f16_req.format.layout = format::Layout::kDense;
+      const auto kvb_f16 = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                                  std::array{kv_b, latent_f16}, std::span(&f16_req, 1))[0];
+      constexpr std::uint64_t kH16 = 2;
+      const std::array<std::uint64_t, format::kMaxDims> nb{kH16, kPer * kH16, kHeads * kPer * kH16,
+                                                           kHeads * kPer * kH16 * kCells};
+      const auto keys =
+          b.Permute(b.View(kvb_f16, ir::ShapeOf({kNope, kHeads, kCells, 1}), nb, 0), {0, 2, 1, 3});
+      const auto values = b.Permute(
+          b.View(kvb_f16, ir::ShapeOf({kV, kHeads, kCells, 1}), nb, kNope * kH16), {0, 2, 1, 3});
+      const auto queries = b.Permute(q_in, {0, 2, 1, 3});
+      b.Output(b.Attention(queries, keys, values, mask, {},
+                           {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(kv_b, kvb_w);
+      bind.values.emplace_back(q_in, q_expanded);
+      bind.values.emplace_back(mask, is_sparse ? sparse_mask : causal_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf("Bench Expanded 1G ZeroCopy F16 T=%lu KV=8192 %s: %.3f ms (fa2=%d)\n",
+                  static_cast<unsigned long>(rows), is_sparse ? "sparse2048" : "causal    ", *ms,
+                  impls.contains(std::string(kg::kFlashAttnFa2Name)) ? 1 : 0);
+    }
+
+    // 3. Absorbed D=512/512 FP8 MlaMmaSplitKernel at T=4096, KV=8192, sparse2048
+    if (rows == 4096) {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kKvLora, rows, kHeads})), "q");
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const auto k = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      const auto v = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      b.Output(b.Attention(q, k, v, mask, {},
+                           {.scale = 1.0F / std::sqrt(static_cast<float>(kKvLora)),
+                            .accumulate = ir::Accumulate::kF32}));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(q,
+                               det_vals(static_cast<std::size_t>(kKvLora * rows * kHeads), 0.35F));
+      bind.values.emplace_back(mask, sparse_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf("Bench Absorbed D512/512 FP8 T=4096 KV=8192 sparse2048: %.3f ms\n", *ms);
+    }
+
+    // 4. Full Absorbed Sparse Layer (W_kb + D512/512 FP8 + W_vb) at T=4096/8192, KV=8192
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q_nope =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, rows, 1})), "q");
+      const auto w_kb = b.Input(
+          ir::Dense(format::Encoding::kF16, ir::ShapeOf({kNope, kKvLora, kHeads, 1})), "w_kb");
+      const auto w_vb =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kV, kHeads, 1})), "w_vb");
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const auto q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
+      const auto q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
+      const auto k = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      const auto v = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      const auto queries = b.Permute(q_lat, {0, 2, 1, 3});
+      const auto att = b.Attention(queries, k, v, mask, {},
+                                   {.scale = 1.0F / std::sqrt(static_cast<float>(kKvLora)),
+                                    .accumulate = ir::Accumulate::kF32});
+      const auto att_4d = b.Reshape(att, ir::ShapeOf({kKvLora, kHeads, rows, 1}));
+      const auto v_out = b.MatMul(w_vb, b.Permute(att_4d, {0, 2, 1, 3}));
+      b.Output(b.Reshape(b.Cont(b.Permute(v_out, {0, 2, 1, 3})), ir::ShapeOf({kV * kHeads, rows})));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(q_nope, q_expanded);
+      bind.values.emplace_back(
+          w_kb, det_vals(static_cast<std::size_t>(kNope * kKvLora * kHeads), 0.125F));
+      bind.values.emplace_back(w_vb,
+                               det_vals(static_cast<std::size_t>(kKvLora * kV * kHeads), 0.125F));
+      bind.values.emplace_back(mask, sparse_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf(
+          "Bench Full Absorbed Sparse Layer (W_kb+D512+W_vb) T=%lu KV=8192 sparse2048: %.3f ms\n",
+          static_cast<unsigned long>(rows), *ms);
+    }
+
+    // 5. Fast Absorbed Sparse Layer (merged kv_b, F16 Convert->Permute, no-Cont q_abs, compacted
+    // D512)
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q_nope =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, rows, 1})), "q");
+      const auto kv_b =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+      format::TensorFormat state_fmt =
+          ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+      state_fmt.params.mla_fp8_split = true;
+      const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+      const auto mask =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, rows})), "mask");
+      const std::uint64_t el16 = 2;
+      const std::uint64_t row_bytes = kKvLora * el16;
+      const std::uint64_t head_bytes = kPer * row_bytes;
+      const std::uint64_t total_bytes = kHeads * head_bytes;
+      const auto merged_kb_t = b.View(kv_b, ir::ShapeOf({kKvLora, kNope, kHeads, 1}),
+                                      {el16, row_bytes, head_bytes, total_bytes}, 0);
+      const auto w_vb = b.View(kv_b, ir::ShapeOf({kKvLora, kV, kHeads, 1}),
+                               {el16, row_bytes, head_bytes, total_bytes}, kNope * row_bytes);
+      const auto q_nope_f16 = b.Convert(q_nope, format::Encoding::kF16);
+      const auto kb_mat = b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+      const auto q_abs = b.MatMul(kb_mat, b.Permute(q_nope_f16, {0, 2, 1, 3}));
+      const auto q_lat = b.Permute(q_abs, {0, 2, 1, 3});
+      const auto k = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      const auto v = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                      {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                               {0, 2, 1, 3});
+      const auto queries = b.Permute(q_lat, {0, 2, 1, 3});
+      const auto att = b.Attention(queries, k, v, mask, {},
+                                   {.scale = 1.0F / std::sqrt(static_cast<float>(kKvLora)),
+                                    .accumulate = ir::Accumulate::kF32});
+      const auto att_4d = b.Reshape(att, ir::ShapeOf({kKvLora, kHeads, rows, 1}));
+      const auto att_f16 = b.Convert(att_4d, format::Encoding::kF16);
+      const auto v_out = b.MatMul(w_vb, b.Permute(att_f16, {0, 2, 1, 3}));
+      b.Output(b.Reshape(b.Cont(b.Permute(v_out, {0, 2, 1, 3})), ir::ShapeOf({kV * kHeads, rows})));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      Bindings bind;
+      bind.values.emplace_back(q_nope, q_expanded);
+      bind.values.emplace_back(kv_b, kvb_w);
+      bind.values.emplace_back(mask, sparse_mask);
+      bind.raw_state.emplace_back(cache, raw_fp8);
+      std::set<std::string> impls;
+      const auto ms = TimeOnGpu(*graph, bind, 2, 3, &impls);
+      ASSERT_TRUE(ms) << ms.error();
+      std::printf(
+          "Bench Fast Absorbed Sparse Layer (F16+NoCont+D512) T=%lu KV=8192 sparse2048: %.3f ms\n",
+          static_cast<unsigned long>(rows), *ms);
+    }
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
+  namespace cp = llmp::components;
+  namespace sp = llmp::spec;
+  auto& gpu = Gpu::Instance();
+
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kNope = 256;
+  constexpr std::uint64_t kV = 256;
+  constexpr std::uint64_t kPer = kNope + kV;
+
+  const auto plan_component = [&](std::uint64_t rows, std::uint64_t past, std::uint64_t read,
+                                  bool indexer, std::uint64_t topk, std::set<std::string>& impls,
+                                  std::size_t& attn_nodes,
+                                  format::Encoding kvb_enc = format::Encoding::kF16) {
+    impls.clear();
+    attn_nodes = 0;
+    const auto p_val = [](std::string name, auto val) {
+      return sp::Param{.name = std::move(name), .value = val};
+    };
+    std::vector<sp::Param> params{
+        p_val("cache", std::string("latent")),
+        p_val("eps", 1e-5),
+        p_val("heads", static_cast<std::int64_t>(kHeads)),
+        p_val("kv_encoding", std::string("fp8")),
+        p_val("kv_lora_rank", static_cast<std::int64_t>(kKvLora)),
+        p_val("nope", true),
+        p_val("placement", std::string("pre")),
+        p_val("q_lora_rank", static_cast<std::int64_t>(64)),
+        p_val("qk_nope_dim", static_cast<std::int64_t>(kNope)),
+        p_val("qk_rope_dim", std::int64_t{0}),
+        p_val("split_kv_b", false),
+        p_val("v_dim", static_cast<std::int64_t>(kV)),
+    };
+    if (indexer) {
+      params.push_back(p_val("index_dim", std::int64_t{64}));
+      params.push_back(p_val("index_kpool", std::int64_t{4}));
+      params.push_back(p_val("index_heads", std::int64_t{4}));
+      params.push_back(p_val("index_select_tail", true));
+      params.push_back(p_val("index_topk", static_cast<std::int64_t>(topk)));
+      params.push_back(p_val("indexer", true));
+    }
+    std::sort(params.begin(), params.end(),
+              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    const sp::ComponentRef cref{.kind = "attention.mla", .version = 1, .params = std::move(params)};
+    const cp::StageFacts facts{.width = 64, .context = 8192};
+    auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+    std::vector<format::TensorFormat> formats(in->def->roles.size(),
+                                              ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})));
+    for (const cp::RoleShape& r : *shapes) {
+      const auto enc = in->def->roles[r.role].name == "kv_b" ? kvb_enc : format::Encoding::kF32;
+      formats[r.role] = ir::Dense(enc, format::Shape{.ne = r.ne, .rank = r.rank});
+    }
+    const planner::StepShape shape{
+        .segments = {planner::Segment{.slot = 0,
+                                      .rows = static_cast<std::uint32_t>(rows),
+                                      .past = static_cast<std::uint32_t>(past),
+                                      .read_cells = static_cast<std::uint32_t>(read),
+                                      .outputs = static_cast<std::uint32_t>(rows)}}};
+    const model::StateContract contract = in->def->state(*in);
+    const std::vector<std::uint64_t> cells(contract.tensors.size(), 8192);
+    const cp::ComponentInputs ci{.mla_prefill = cp::MlaPrefill::kMeasured,
+                                 .device_arch = gpu.arch()};
+    auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
+    ASSERT_TRUE(built.has_value()) << built.error();
+    std::vector<ir::TensorId> staged;
+    for (cp::StepInput& si : built->step.inputs) {
+      if (si.kind == cp::InputKind::kStream) si.kind = cp::InputKind::kFeatures;
+      if (si.kind != cp::InputKind::kCellPositions) staged.push_back(si.tensor);
+    }
+    auto plan = pl::Plan(built->step.graph.Clone(), gpu.registry(),
+                         {.device_class = gpu.device_class(), .arch = gpu.arch()}, pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .shape = &shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    kn::Addresses addrs;
+    addrs.weight = [](const ir::WeightRef& w, format::PartRole) {
+      return (std::uint64_t{1} << 40) + (static_cast<std::uint64_t>(w.role + 1) << 30);
+    };
+    addrs.weight_rows = [](const ir::WeightRef&) { return 0ULL; };
+    addrs.state = [](const ir::StateRef& s) {
+      return (std::uint64_t{2} << 40) + (static_cast<std::uint64_t>(s.segment + 1) << 32) +
+             (static_cast<std::uint64_t>(s.tensor + 1) << 28);
+    };
+    addrs.save = [](std::uint32_t, std::uint16_t, std::string_view, std::uint8_t) { return 0ULL; };
+    addrs.save_rows = 0;
+    addrs.activations = 0;
+    addrs.activation_bytes = 0;
+    addrs.activation_alignment = 256;
+    addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+    const auto choices = kg::DeviceChoicesOf(gpu.launch());
+    auto measured =
+        kg::LowerStep({*plan, built->step, shape, addrs, 8192}, gpu.registry(), choices);
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+    addrs.activations = std::uint64_t{3} << 40;
+    addrs.activation_bytes = std::max<std::uint64_t>(
+        std::max<std::uint64_t>(plan->placement.extent, measured->extent), 256ULL);
+    auto lowered = kg::LowerStep({*plan, built->step, shape, addrs, 8192}, gpu.registry(), choices);
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    for (const auto& step : lowered->plan.steps) {
+      impls.insert(std::string(step.implementation));
+      if (step.operation == ir::Primitive(ir::Op::kAttention)) ++attn_nodes;
+    }
+  };
+
+  // 1. Verify AttentionMla component + planner chooses 1-group Zero-Copy F16 FA2 at T=512, KV=512,
+  //    and BF16 merged-kv_b cleanly plans & lowers via the supported F32->F16 path.
+  {
+    std::set<std::string> impls;
+    std::size_t attn_nodes = 0;
+    plan_component(512, 0, 512, false, 0, impls, attn_nodes);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_nodes, 1U);
+    EXPECT_TRUE(impls.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_TRUE(impls.contains("llmp.gemm.bf16"));
+
+    std::set<std::string> bf16_impls;
+    std::size_t bf16_attn = 0;
+    plan_component(512, 0, 512, false, 0, bf16_impls, bf16_attn, format::Encoding::kBF16);
+    if (HasFatalFailure()) return;
+    EXPECT_GE(bf16_attn, 1U);
+    EXPECT_TRUE(bf16_impls.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_TRUE(bf16_impls.contains("ggml.mul_mat.cublas"));
+  }
+
+  // 2. Execute Zero-Copy F16 Expanded path on GPU and check numerical accuracy against FP64.
+  {
+    constexpr std::uint64_t kRows = 128;
+    constexpr std::uint64_t kCells = 512;
+    constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kKvLora, 0);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kNope));
+    const auto det_vals = [](std::size_t n, float s) {
+      std::vector<float> v(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v[i] = static_cast<float>(static_cast<int>(i % 89) - 44) * (s / 44.0F);
+      }
+      return v;
+    };
+    const std::vector<float> kv_f32 = det_vals(static_cast<std::size_t>(kKvLora * kCells), 0.25F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+    const std::vector<float> kvb_w =
+        det_vals(static_cast<std::size_t>(kKvLora * kHeads * kPer), 0.125F);
+    const std::vector<float> q_f32 =
+        det_vals(static_cast<std::size_t>(kNope * kHeads * kRows), 0.3F);
+    const std::vector<float> mask = MakeNopeMask(kRows, kCells, false);
+
+    ir::Builder b;
+    b.SetOwner(0);
+    format::TensorFormat state_fmt =
+        ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+    state_fmt.params.mla_fp8_split = true;
+    const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+    const auto kv_b =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+    const auto q_in =
+        b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, kRows, 1})), "q_f32");
+    const auto mask_in =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, kRows})), "mask");
+    const auto latent_f16 =
+        b.Convert(b.View(cache, ir::ShapeOf({kKvLora, kCells}),
+                         {1, kCellBytes, kCellBytes * kCells, kCellBytes * kCells}, 0),
+                  format::Encoding::kF16);
+    ir::TensorDesc f16_req;
+    f16_req.format.encoding = format::Encoding::kF16;
+    f16_req.format.layout = format::Layout::kDense;
+    const auto kvb_f16 = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(ir::ProductParams{}),
+                                std::array{kv_b, latent_f16}, std::span(&f16_req, 1))[0];
+    constexpr std::uint64_t kH16 = 2;
+    const std::array<std::uint64_t, format::kMaxDims> nb{kH16, kPer * kH16, kHeads * kPer * kH16,
+                                                         kHeads * kPer * kH16 * kCells};
+    const auto keys =
+        b.Permute(b.View(kvb_f16, ir::ShapeOf({kNope, kHeads, kCells, 1}), nb, 0), {0, 2, 1, 3});
+    const auto values = b.Permute(
+        b.View(kvb_f16, ir::ShapeOf({kV, kHeads, kCells, 1}), nb, kNope * kH16), {0, 2, 1, 3});
+    const auto q_f16 = b.Convert(q_in, format::Encoding::kF16);
+    const auto queries = b.Permute(q_f16, {0, 2, 1, 3});
+    b.Output(b.Attention(queries, keys, values, mask_in, {},
+                         {.scale = scale, .accumulate = ir::Accumulate::kF32}));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    Bindings bind;
+    bind.values.emplace_back(kv_b, kvb_w);
+    bind.values.emplace_back(q_in, q_f32);
+    bind.values.emplace_back(mask_in, mask);
+    bind.raw_state.emplace_back(cache, raw_fp8);
+    const auto ran = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(ran) << ran.error();
+    EXPECT_TRUE(ran->implementations.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_TRUE(ran->implementations.contains("llmp.gemm.bf16"));
+
+    // Independent FP64 reference over dequantized FP8 latents * kv_b -> K, V -> attention.
+    std::vector<double> k_exp(static_cast<std::size_t>(kNope * kHeads * kCells), 0.0);
+    std::vector<double> v_exp(static_cast<std::size_t>(kV * kHeads * kCells), 0.0);
+    for (std::uint64_t c = 0; c < kCells; ++c) {
+      const float* lat = deq_fp8.data() + (c * kKvLora);
+      for (std::uint64_t h = 0; h < kHeads; ++h) {
+        const std::uint64_t w_base = (h * kPer) * kKvLora;
+        for (std::uint64_t d = 0; d < kNope; ++d) {
+          double acc = 0.0;
+          const float* wr = kvb_w.data() + w_base + (d * kKvLora);
+          for (std::uint64_t j = 0; j < kKvLora; ++j) {
+            acc += static_cast<double>(wr[j]) * static_cast<double>(lat[j]);
+          }
+          k_exp[((c * kHeads + h) * kNope) + d] = acc;
+        }
+        for (std::uint64_t d = 0; d < kV; ++d) {
+          double acc = 0.0;
+          const float* wr = kvb_w.data() + w_base + ((kNope + d) * kKvLora);
+          for (std::uint64_t j = 0; j < kKvLora; ++j) {
+            acc += static_cast<double>(wr[j]) * static_cast<double>(lat[j]);
+          }
+          v_exp[((c * kHeads + h) * kV) + d] = acc;
+        }
+      }
+    }
+    std::vector<double> want(static_cast<std::size_t>(kV * kHeads * kRows), 0.0);
+    std::vector<double> scores(static_cast<std::size_t>(kCells));
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t h = 0; h < kHeads; ++h) {
+        const float* qr = q_f32.data() + ((r * kHeads + h) * kNope);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (std::uint64_t c = 0; c < kCells; ++c) {
+          const float mb = mask[(r * kCells) + c];
+          if (std::isinf(mb) && mb < 0.0F) {
+            scores[c] = -std::numeric_limits<double>::infinity();
+            continue;
+          }
+          double dot = 0.0;
+          const double* kr = k_exp.data() + ((c * kHeads + h) * kNope);
+          for (std::uint64_t d = 0; d < kNope; ++d) dot += static_cast<double>(qr[d]) * kr[d];
+          const double s = (dot * static_cast<double>(scale)) + static_cast<double>(mb);
+          scores[c] = s;
+          mx = std::max(mx, s);
+        }
+        double denom = 0.0;
+        for (std::uint64_t c = 0; c < kCells; ++c) {
+          if (scores[c] > -std::numeric_limits<double>::infinity()) {
+            scores[c] = std::exp(scores[c] - mx);
+            denom += scores[c];
+          } else {
+            scores[c] = 0.0;
+          }
+        }
+        double* out_r = want.data() + ((r * kHeads + h) * kV);
+        if (denom > 0.0) {
+          const double inv = 1.0 / denom;
+          for (std::uint64_t c = 0; c < kCells; ++c) {
+            const double w = scores[c] * inv;
+            if (w == 0.0) continue;
+            const double* vr = v_exp.data() + ((c * kHeads + h) * kV);
+            for (std::uint64_t d = 0; d < kV; ++d) out_r[d] += w * vr[d];
+          }
+        }
+      }
+    }
+    const double worst = WorstGap(ran->values, want);
+    const double nmse = Nmse(ran->values, want);
+    std::printf("Nope512 ZeroCopy 1G F16 Expanded T=128 KV=512: worst %.2e nmse %.2e\n", worst,
+                nmse);
+    EXPECT_LE(worst, 2e-2);
+    EXPECT_LE(nmse, 5e-4);
+  }
+
+  // 3. Verify sparse DSA routing picks Absorbed Sparse at T=4096/KV=8192 and Expanded 1G at
+  // T=8192/KV=8192.
+  {
+    std::set<std::string> impls_4k;
+    std::size_t attn_4k = 0;
+    plan_component(4096, 4096, 8192, true, 2048, impls_4k, attn_4k);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_4k, 1U);
+    EXPECT_TRUE(impls_4k.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+    EXPECT_TRUE(impls_4k.contains("llmp.mul_mat_transposed_w"));
+    EXPECT_TRUE(impls_4k.contains("ggml.mul_mat.cublas"));
+    EXPECT_FALSE(impls_4k.contains(std::string(kg::kFlashAttnFa2Name)));
+
+    std::set<std::string> impls_8k;
+    std::size_t attn_8k = 0;
+    plan_component(8192, 0, 8192, true, 2048, impls_8k, attn_8k);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(attn_8k, 1U);
+    EXPECT_TRUE(impls_8k.contains(std::string(kg::kFlashAttnFa2Name)));
+    EXPECT_TRUE(impls_8k.contains("llmp.gemm.bf16"));
+    EXPECT_FALSE(impls_8k.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+  }
+
+  // 4. Execute Fast Absorbed Sparse Layer (F16 Conv->Permute + NoCont q_abs + D512 + W_vb F16
+  // direct)
+  //    on GPU and match FP64 reference.
+  {
+    constexpr std::uint64_t kRows = 128;
+    constexpr std::uint64_t kCells = 2560;
+    constexpr std::uint64_t kTopK = 640;
+    constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kKvLora, 0);
+    const float att_scale = 1.0F / std::sqrt(static_cast<float>(kKvLora));
+    const auto det_vals = [](std::size_t n, float s) {
+      std::vector<float> v(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v[i] = static_cast<float>(static_cast<int>(i % 73) - 36) * (s / 36.0F);
+      }
+      return v;
+    };
+    const std::vector<float> kv_f32 = det_vals(static_cast<std::size_t>(kKvLora * kCells), 0.25F);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+    const std::vector<float> kvb_w =
+        det_vals(static_cast<std::size_t>(kKvLora * kHeads * kPer), 0.125F);
+    const std::vector<float> q_nope_vals =
+        det_vals(static_cast<std::size_t>(kNope * kHeads * kRows), 0.3F);
+    const std::vector<float> sparse_mask = MakeKpool4SparseMask(kRows, kCells, kTopK);
+
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q_nope = b.Input(
+        ir::Dense(format::Encoding::kF32, ir::ShapeOf({kNope, kHeads, kRows, 1})), "q_nope");
+    const auto kv_b =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kKvLora, kHeads * kPer})), "kv_b");
+    format::TensorFormat state_fmt =
+        ir::Dense(format::Encoding::kF8E4M3, ir::ShapeOf({kCellBytes, kCells, 1, 1}));
+    state_fmt.params.mla_fp8_split = true;
+    const auto cache = b.State(state_fmt, {.segment = 0}, "cache_fp8");
+    const auto mask =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kCells, kRows})), "mask");
+    const std::uint64_t el16 = 2;
+    const std::uint64_t row_bytes = kKvLora * el16;
+    const std::uint64_t head_bytes = kPer * row_bytes;
+    const std::uint64_t total_bytes = kHeads * head_bytes;
+    const auto merged_kb_t = b.View(kv_b, ir::ShapeOf({kKvLora, kNope, kHeads, 1}),
+                                    {el16, row_bytes, head_bytes, total_bytes}, 0);
+    const auto w_vb = b.View(kv_b, ir::ShapeOf({kKvLora, kV, kHeads, 1}),
+                             {el16, row_bytes, head_bytes, total_bytes}, kNope * row_bytes);
+    const auto q_nope_f16 = b.Convert(q_nope, format::Encoding::kF16);
+    const auto kb_mat = b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
+    const auto q_abs = b.MatMul(kb_mat, b.Permute(q_nope_f16, {0, 2, 1, 3}));
+    const auto q_lat = b.Permute(q_abs, {0, 2, 1, 3});
+    const auto k = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                    {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                             {0, 2, 1, 3});
+    const auto v = b.Permute(b.View(cache, ir::ShapeOf({kKvLora, 1, kCells, 1}),
+                                    {1, kKvLora, kCellBytes, kCellBytes * kCells}, 0),
+                             {0, 2, 1, 3});
+    const auto queries = b.Permute(q_lat, {0, 2, 1, 3});
+    const auto att = b.Attention(queries, k, v, mask, {},
+                                 {.scale = att_scale, .accumulate = ir::Accumulate::kF32});
+    const auto att_4d = b.Reshape(att, ir::ShapeOf({kKvLora, kHeads, kRows, 1}));
+    const auto att_f16 = b.Convert(att_4d, format::Encoding::kF16);
+    const auto v_out = b.MatMul(w_vb, b.Permute(att_f16, {0, 2, 1, 3}));
+    b.Output(b.Reshape(b.Cont(b.Permute(v_out, {0, 2, 1, 3})), ir::ShapeOf({kV * kHeads, kRows})));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    Bindings bind;
+    bind.values.emplace_back(q_nope, q_nope_vals);
+    bind.values.emplace_back(kv_b, kvb_w);
+    bind.values.emplace_back(mask, sparse_mask);
+    bind.raw_state.emplace_back(cache, raw_fp8);
+    const auto ran = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(ran) << ran.error();
+    EXPECT_TRUE(ran->implementations.contains(std::string(kg::kFlashAttnMlaFp8Name)));
+    EXPECT_TRUE(ran->implementations.contains("ggml.mul_mat.cublas"));
+
+    // FP64 reference: q_abs [kKvLora, kRows, kHeads], attention, W_vb [kV, kHeads, kRows].
+    std::vector<float> q_abs_f32(static_cast<std::size_t>(kKvLora * kRows * kHeads), 0.0F);
+    for (std::uint64_t h = 0; h < kHeads; ++h) {
+      const std::uint64_t w_base = (h * kPer) * kKvLora;
+      for (std::uint64_t r = 0; r < kRows; ++r) {
+        const float* qr = q_nope_vals.data() + ((r * kHeads + h) * kNope);
+        for (std::uint64_t j = 0; j < kKvLora; ++j) {
+          double acc = 0.0;
+          for (std::uint64_t d = 0; d < kNope; ++d) {
+            acc +=
+                static_cast<double>(kvb_w[w_base + (d * kKvLora) + j]) * static_cast<double>(qr[d]);
+          }
+          q_abs_f32[(((h * kRows) + r) * kKvLora) + j] = static_cast<float>(acc);
+        }
+      }
+    }
+    const std::vector<double> att_ref = RefNope512Attention(
+        q_abs_f32, deq_fp8, sparse_mask, kKvLora, kRows, kHeads, kCells, att_scale);
+    std::vector<double> want(static_cast<std::size_t>(kV * kHeads * kRows), 0.0);
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t h = 0; h < kHeads; ++h) {
+        const std::uint64_t w_base = ((h * kPer) + kNope) * kKvLora;
+        const double* ar = att_ref.data() + ((r * kHeads + h) * kKvLora);
+        double* out_r = want.data() + ((r * kHeads + h) * kV);
+        for (std::uint64_t d = 0; d < kV; ++d) {
+          double acc = 0.0;
+          const float* wr = kvb_w.data() + w_base + (d * kKvLora);
+          for (std::uint64_t j = 0; j < kKvLora; ++j) {
+            acc += static_cast<double>(wr[j]) * ar[j];
+          }
+          out_r[d] = acc;
+        }
+      }
+    }
+    const double worst = WorstGap(ran->values, want);
+    const double nmse = Nmse(ran->values, want);
+    std::printf("Nope512 Fast Absorbed Sparse T=128 KV=2560 kpool=4: worst %.2e nmse %.2e\n", worst,
+                nmse);
+    EXPECT_LE(worst, 2e-2);
+    EXPECT_LE(nmse, 5e-4);
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, Fa2F16QCapabilityMatchesCheckFlashAttnFa2) {
+  auto& gpu = Gpu::Instance();
+  const execution::Capability* cap = kg::CapabilityOf(kg::kFlashAttnFa2Name);
+  ASSERT_NE(cap, nullptr);
+  ASSERT_NE(cap->accepts, nullptr);
+
+  const ir::AttnParams params{.scale = 0.0625F, .accumulate = ir::Accumulate::kF32};
+  const ir::ParamBytes param_bytes = ir::ToBytes(params);
+  const std::uint32_t arch = gpu.arch();
+  const std::uint32_t features = execution::FeaturesForArch(arch);
+  const auto make_op = [](std::uint8_t index, format::Encoding enc, std::array<std::uint64_t, 4> ne,
+                          std::array<std::uint64_t, 4> nb, std::uint64_t root_align = 16ULL,
+                          std::uint64_t offset = 0ULL) {
+    return execution::OperandFormat{
+        .operand = index,
+        .encoding = enc,
+        .layout = format::Layout::kDense,
+        .ne = ne,
+        .memory = execution::OperandMemory{
+            .nb = nb, .view_offset = offset, .root_alignment = root_align, .is_view = 1}};
+  };
+
+  std::array<execution::OperandFormat, 5> base_ops{
+      make_op(0, format::Encoding::kF16, {128, 1, 8, 1}, {2, 256, 256, 256}),
+      make_op(1, format::Encoding::kF16, {128, 128, 8, 1}, {2, 256, 32768, 32768}),
+      make_op(2, format::Encoding::kF16, {128, 128, 8, 1}, {2, 256, 32768, 32768}),
+      make_op(3, format::Encoding::kF16, {128, 1, 1, 1}, {2, 256, 256, 256}),
+      make_op(execution::kOutputOperand, format::Encoding::kF32, {128, 8, 1, 1},
+              {4, 512, 4096, 4096}),
+  };
+  execution::CapabilityQuery q{.op = ir::Primitive(ir::Op::kAttention),
+                               .operands = base_ops,
+                               .rows = 1,
+                               .k = 128,
+                               .n = 128,
+                               .arch = arch,
+                               .features = features,
+                               .params = param_bytes};
+  EXPECT_TRUE(cap->accepts(q));
+
+  // Non-unit inner stride nb[0] != 2 on Q or mask must be rejected (matches CheckFlashAttnFa2).
+  {
+    auto ops = base_ops;
+    ops[0].memory->nb[0] = 4;
+    q.operands = ops;
+    EXPECT_FALSE(cap->accepts(q));
+  }
+  {
+    auto ops = base_ops;
+    ops[3].memory->nb[0] = 4;
+    q.operands = ops;
+    EXPECT_FALSE(cap->accepts(q));
+  }
+  // Unaligned stride even when ne[axis] == 1 (AlignedEverywhere requires nb[1..3] % 16 == 0).
+  {
+    auto ops = base_ops;
+    ops[0].memory->nb[1] = 264;
+    q.operands = ops;
+    EXPECT_FALSE(cap->accepts(q));
+  }
+  {
+    auto ops = base_ops;
+    ops[3].memory->nb[1] = 264;
+    q.operands = ops;
+    EXPECT_FALSE(cap->accepts(q));
+  }
+  // Sub-16B root alignment must be rejected.
+  {
+    auto ops = base_ops;
+    ops[1].memory->root_alignment = 4;
+    q.operands = ops;
+    EXPECT_FALSE(cap->accepts(q));
   }
 }
 

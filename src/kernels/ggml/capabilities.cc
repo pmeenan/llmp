@@ -318,6 +318,11 @@ constexpr std::array<Rule, 4> kCommonMaskOptionalAttention = {
      kF16Attention[1],
      kF16Attention[2],
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kFa2F16QAttention = {
+    {{.operand = 0, .encodings = kF16, .layouts = kDense},
+     {.operand = 1, .encodings = kF16, .layouts = kDense},
+     {.operand = 2, .encodings = kF16, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kQ8Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kQ8, .layouts = kGgml},
@@ -348,6 +353,10 @@ constexpr std::array<Rule, 2> kQuantProduct = {
 constexpr std::array<Rule, 2> kFloatProduct = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kCublasProduct = {
+    {{.operand = 0, .encodings = kFloats, .layouts = kDense},
+     {.operand = 1, .encodings = kF32F16, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 // The explicitly tuned vector product keeps F32 activation values.
 constexpr std::array<Rule, 3> kBf16VectorProduct = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
@@ -1121,6 +1130,18 @@ bool AcceptsMmq(const ex::CapabilityQuery& q) {
 bool AcceptsFloatProduct(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   return Built(q) && (!p || p->hint == ir::ProductHint::kNone);
+}
+bool AcceptsCublasProduct(const ex::CapabilityQuery& q) {
+  if (!AcceptsFloatProduct(q)) return false;
+  const auto* input = Operand(q, 1);
+  if (!input) return false;
+  if (input->encoding == Encoding::kF32) return true;
+  if (input->encoding != Encoding::kF16) return false;
+  const auto* weight = Operand(q, 0);
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  return weight && weight->encoding == Encoding::kF16 && (q.features & ex::kF16Mma) != 0U &&
+         (!p || (p->accumulate != ir::Accumulate::kF32 &&
+                 p->arithmetic != ir::ProductArithmetic::kTf32F32));
 }
 bool AcceptsFloatRows(const ex::CapabilityQuery& q) {
   return q.row_invariant && Built(q) && q.rows >= 1 &&
@@ -2258,6 +2279,58 @@ bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
 }
 bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
   return CommonAttention(q, false) && !PrefersVectorDecode128(q);
+}
+bool AcceptsFa2F16QAttention(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  if (!Built(q) || (q.features & ex::kF16Mma) == 0U ||
+      (q.k != 64 && q.k != 96 && q.k != 128 && q.k != 256 && q.k != 512) || q.n != q.k || !p ||
+      !query || !key || !value || !AttentionSinks(q, false) || p->sparse_any || p->n_kv_max != 0 ||
+      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
+      p->scale <= 0.0F || !std::isfinite(p->softcap) || p->softcap < 0.0F ||
+      (p->softcap > 0.0F &&
+       (!std::isfinite(p->scale / p->softcap) || !std::isfinite(1.0F / p->softcap)))) {
+    return false;
+  }
+  constexpr auto kIntMax = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  if (query->ne[0] != q.k || key->ne[0] != q.k || value->ne[0] != q.n ||
+      value->ne[1] != key->ne[1] || value->ne[2] != key->ne[2] || value->ne[3] != key->ne[3] ||
+      query->ne[1] == 0 || key->ne[1] == 0 || query->ne[2] == 0 || key->ne[2] == 0 ||
+      query->ne[2] % key->ne[2] != 0 || query->ne[3] == 0 || key->ne[3] != query->ne[3] ||
+      query->ne[1] > kIntMax || key->ne[1] > kIntMax || query->ne[3] > 65535 ||
+      query->ne[2] > 65535 || (query->ne[1] + 63) / 64 > 65535) {
+    return false;
+  }
+  if (mask != nullptr) {
+    if (mask->encoding != Encoding::kF16 || mask->layout != Layout::kDense ||
+        key->ne[1] % 128 != 0 || mask->ne[0] < key->ne[1] || mask->ne[1] < query->ne[1] ||
+        mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != query->ne[3])) {
+      return false;
+    }
+  } else if (q.k == 512 && key->ne[1] % 64 != 0) {
+    return false;
+  }
+  const auto aligned16 = [](const ex::OperandFormat* op, bool is_mask) {
+    if (!op->memory) return true;
+    if (op->memory->nb[0] != 2ULL) return false;
+    if (op->memory->root_alignment != 0ULL && (op->memory->root_alignment % 16ULL) != 0ULL) {
+      return false;
+    }
+    if ((op->memory->view_offset % 16ULL) != 0ULL) return false;
+    if (is_mask) {
+      return (op->memory->nb[1] % 16ULL) == 0ULL &&
+             (op->ne[3] == 1 || (op->memory->nb[3] % 16ULL) == 0ULL);
+    }
+    for (std::size_t axis = 1; axis < 4; ++axis) {
+      if ((op->memory->nb[axis] % 16ULL) != 0ULL) return false;
+    }
+    return true;
+  };
+  return aligned16(query, false) && aligned16(key, false) && aligned16(value, false) &&
+         (!mask || aligned16(mask, true));
 }
 // Absorbed MLA, a mask and no sinks, at the two shapes upstream compiles for it:
 // - Q and K of 576, V the first 512 columns of K's own cells (GLM-4.7-Flash's 20 heads, or
@@ -7972,7 +8045,8 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
   }
   if (op.op == Op::kMatMul) {
     if (group == "ggml.mul_mat" &&
-        (accepts == &AcceptsFloatProduct || accepts == &AcceptsFloatRows))
+        (accepts == &AcceptsFloatProduct || accepts == &AcceptsCublasProduct ||
+         accepts == &AcceptsFloatRows))
       result.product_arithmetic = &Bf16ProductArithmetic;
     if (std::ranges::any_of(rules, [](const Rule& rule) {
           return rule.operand == 1 && std::ranges::contains(rule.encodings, Encoding::kBF16);
@@ -7983,7 +8057,8 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
       result.product_arithmetic = &Q8ProductArithmetic;
     if (accepts == &AcceptsVecQ) result.product_arithmetic = &Q8VecQDenseArithmetic;
     // Only the float product group's cuBLAS route computes TF32 (G5).
-    if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
+    if (group == "ggml.mul_mat" &&
+        (accepts == &AcceptsFloatProduct || accepts == &AcceptsCublasProduct))
       result.product_arithmetic = &FloatProductArithmetic;
   }
   if (op.op == Op::kMatMulId && accepts == &AcceptsMxfp8Experts) {
@@ -8304,7 +8379,7 @@ const std::array kEntries = {
     Entry{"ggml.mul_mat.mmf",
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup, 1), kBuilt},
     Entry{"ggml.mul_mat.cublas",
-          Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup), kBuilt},
+          Cap(P(Op::kMatMul), kCublasProduct, &AcceptsCublasProduct, false, kMulMatGroup), kBuilt},
     Entry{"ggml.mul_mat.mmvf_rows",
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatRows, true, kMulMatGroup),
           "; a D-092 exact verify's float product of 1..32 columns, each with the one-column "
@@ -8527,6 +8602,10 @@ const std::array kEntries = {
               kAttentionGroup),
           "; compiled D64/72/80/96/112/128/192 group-one MMA, F16 KV, F16 mask or none, "
           "arbitrary GQA; D256 at one query head a KV head"},
+    Entry{kFlashAttnFa2Name,
+          Cap(P(Op::kAttention), kFa2F16QAttention, &AcceptsFa2F16QAttention, false,
+              kAttentionGroup, 1),
+          "; FA2 prefill directly over F16 queries and F16 K/V, F16 mask or none"},
     Entry{"ggml.flash_attn_ext.mma_mla",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup,
               1),
@@ -8718,7 +8797,8 @@ const std::array kEntries = {
     Entry{kGdnConvName, Cap(F(FusedKind::kGdnConv), kGdnConvRules, &AcceptsGdnConv, true),
           "; selectable for the build's SASS architectures: F32/BF16/F16 rows, heads of 128, a "
           "kernel of 4"},
-    Entry{kGdnHistoryName, Cap(F(FusedKind::kGdnHistory), kGdnHistoryRules, &AcceptsGdnHistory, true),
+    Entry{kGdnHistoryName,
+          Cap(F(FusedKind::kGdnHistory), kGdnHistoryRules, &AcceptsGdnHistory, true),
           "; positive representable F32/BF16/F16 rows and U32 taps; old history for short chunks"},
     Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaStepRules, &AcceptsGdnStep, false),
           "; selectable for the build's SASS architectures: heads of 128, up to 16 tokens"},

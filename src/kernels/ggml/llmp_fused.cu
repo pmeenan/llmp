@@ -12071,6 +12071,224 @@ std::expected<void, KernelFailure> RunBiasGeluMulMatBias(LaunchContext& launch, 
   });
 }
 
+namespace {
+
+template <typename TX>
+__device__ __forceinline__ float TransposedWToFloat(TX v);
+
+template <>
+__device__ __forceinline__ float TransposedWToFloat<float>(float v) {
+  return v;
+}
+
+template <>
+__device__ __forceinline__ float TransposedWToFloat<half>(half v) {
+  return __half2float(v);
+}
+
+template <typename TWeight>
+__device__ __forceinline__ void TransposedWUnpack8(uint4 pack, float2 (&out)[4]);
+
+template <>
+__device__ __forceinline__ void TransposedWUnpack8<half>(uint4 pack, float2 (&out)[4]) {
+  const std::uint32_t raw[4] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    half2 h;
+    std::memcpy(&h, &raw[i], sizeof(h));
+    out[i] = __half22float2(h);
+  }
+}
+
+template <>
+__device__ __forceinline__ void TransposedWUnpack8<nv_bfloat16>(uint4 pack, float2 (&out)[4]) {
+  const std::uint32_t raw[4] = {pack.x, pack.y, pack.z, pack.w};
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    nv_bfloat162 b;
+    std::memcpy(&b, &raw[i], sizeof(b));
+    out[i] = __bfloat1622float2(b);
+  }
+#else
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    std::uint16_t bits[2];
+    std::memcpy(bits, &raw[i], sizeof(bits));
+    std::uint32_t u0 = static_cast<std::uint32_t>(bits[0]) << 16;
+    std::uint32_t u1 = static_cast<std::uint32_t>(bits[1]) << 16;
+    float f0 = 0.0f;
+    float f1 = 0.0f;
+    std::memcpy(&f0, &u0, sizeof(f0));
+    std::memcpy(&f1, &u1, sizeof(f1));
+    out[i] = make_float2(f0, f1);
+  }
+#endif
+}
+
+template <typename TWeight, typename TX, int kNMax>
+__global__ void __launch_bounds__(128)
+    MulMatTransposedWGemvPdlKernel(const TWeight* w, const TX* x, float* mul, int m, int n, int k,
+                                   int lda, std::int64_t sma, std::int64_t x_col_stride,
+                                   std::int64_t smb) {
+  ggml_cuda_pdl_sync();
+
+  constexpr int kThreads = 128;
+  constexpr int kBm = 64;
+  constexpr int kBk = 128;
+
+  __shared__ union {
+    float x[kNMax][kBk];
+    float red[4][kNMax][kBm];
+  } smem;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane_m = tid & 7;
+  const int k_slice = tid >> 3;
+  const int m_base = static_cast<int>(blockIdx.x) * kBm;
+  const int m_idx = m_base + (lane_m * 8);
+  const int head = static_cast<int>(blockIdx.y);
+  const bool valid_m = m_idx < m;
+
+  const TWeight* w_head = w + (static_cast<std::int64_t>(head) * sma);
+  const TX* x_head = x + (static_cast<std::int64_t>(head) * smb);
+
+  float acc[kNMax][8]{};
+
+  for (int k0 = 0; k0 < k; k0 += kBk) {
+    if (k0 > 0) __syncthreads();
+    const int tile_k = min(kBk, k - k0);
+    if (tid < tile_k) {
+      if constexpr (kNMax == 1) {
+        smem.x[0][tid] = TransposedWToFloat(x_head[k0 + tid]);
+      } else {
+#pragma unroll
+        for (int c = 0; c < kNMax; ++c) {
+          if (c < n) {
+            smem.x[c][tid] = TransposedWToFloat(
+                x_head[(static_cast<std::int64_t>(c) * x_col_stride) + k0 + tid]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    if (valid_m) {
+      const auto accum_slice = [&](int kk) __attribute__((always_inline)) {
+        const int col_k = k0 + kk + k_slice;
+        const uint4 w_pack = *reinterpret_cast<const uint4*>(
+            w_head + (static_cast<std::int64_t>(col_k) * lda) + m_idx);
+        float2 wf[4];
+        TransposedWUnpack8<TWeight>(w_pack, wf);
+        if constexpr (kNMax == 1) {
+          const float xv = smem.x[0][kk + k_slice];
+          acc[0][0] = fmaf(wf[0].x, xv, acc[0][0]);
+          acc[0][1] = fmaf(wf[0].y, xv, acc[0][1]);
+          acc[0][2] = fmaf(wf[1].x, xv, acc[0][2]);
+          acc[0][3] = fmaf(wf[1].y, xv, acc[0][3]);
+          acc[0][4] = fmaf(wf[2].x, xv, acc[0][4]);
+          acc[0][5] = fmaf(wf[2].y, xv, acc[0][5]);
+          acc[0][6] = fmaf(wf[3].x, xv, acc[0][6]);
+          acc[0][7] = fmaf(wf[3].y, xv, acc[0][7]);
+        } else {
+#pragma unroll
+          for (int c = 0; c < kNMax; ++c) {
+            if (c < n) {
+              const float xv = smem.x[c][kk + k_slice];
+              acc[c][0] = fmaf(wf[0].x, xv, acc[c][0]);
+              acc[c][1] = fmaf(wf[0].y, xv, acc[c][1]);
+              acc[c][2] = fmaf(wf[1].x, xv, acc[c][2]);
+              acc[c][3] = fmaf(wf[1].y, xv, acc[c][3]);
+              acc[c][4] = fmaf(wf[2].x, xv, acc[c][4]);
+              acc[c][5] = fmaf(wf[2].y, xv, acc[c][5]);
+              acc[c][6] = fmaf(wf[3].x, xv, acc[c][6]);
+              acc[c][7] = fmaf(wf[3].y, xv, acc[c][7]);
+            }
+          }
+        }
+      };
+
+      if (tile_k == kBk) {
+#pragma unroll 4
+        for (int kk = 0; kk < kBk; kk += 16) {
+          accum_slice(kk);
+        }
+      } else {
+        for (int kk = 0; kk < tile_k; kk += 16) {
+          if (kk + k_slice < tile_k) {
+            accum_slice(kk);
+          }
+        }
+      }
+    }
+  }
+
+  for (int c = 0; c < kNMax; ++c) {
+    if (c < n) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        float v = acc[c][r];
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+        acc[c][r] = v;
+      }
+    }
+  }
+  __syncthreads();
+
+  if ((tid & 31) < 8 && valid_m) {
+    const int warp = tid >> 5;
+    const int m_off = lane_m * 8;
+    for (int c = 0; c < kNMax; ++c) {
+      if (c < n) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          smem.red[warp][c][m_off + r] = acc[c][r];
+        }
+      }
+    }
+  }
+  __syncthreads();
+  ggml_cuda_pdl_lc();
+
+  float* mul_head = mul + (static_cast<std::int64_t>(head) * (static_cast<std::int64_t>(m) * n));
+  for (int idx = tid; idx < kBm * n; idx += kThreads) {
+    const int m_off = idx % kBm;
+    const int c = idx / kBm;
+    const int gm = m_base + m_off;
+    if (gm < m) {
+      const float sum = smem.red[0][c][m_off] + smem.red[1][c][m_off] + smem.red[2][c][m_off] +
+                        smem.red[3][c][m_off];
+      mul_head[(static_cast<std::int64_t>(c) * m) + gm] = sum;
+    }
+  }
+}
+
+template <typename TWeight, typename TX>
+void LaunchMulMatTransposedWGemvPdl(cudaStream_t stream, const TWeight* w, const TX* x, float* mul,
+                                    int m, int n, int k, int batch, int lda, std::int64_t sma,
+                                    std::int64_t x_col_stride, std::int64_t smb) {
+  const dim3 grid(static_cast<unsigned>((m + 63) / 64), static_cast<unsigned>(batch), 1U);
+  const dim3 block(128U, 1U, 1U);
+  const auto lp = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+  if (n == 1) {
+    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1>, lp, w, x, mul, m, n, k,
+                            lda, sma, x_col_stride, smb);
+  } else if (n == 2) {
+    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2>, lp, w, x, mul, m, n, k,
+                            lda, sma, x_col_stride, smb);
+  } else if (n <= 4) {
+    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4>, lp, w, x, mul, m, n, k,
+                            lda, sma, x_col_stride, smb);
+  } else {
+    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8>, lp, w, x, mul, m, n, k,
+                            lda, sma, x_col_stride, smb);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace
+
 std::expected<void, KernelFailure> RunMulMatTransposedW(LaunchContext& launch, ggml_tensor* cont,
                                                         ggml_tensor* mul) {
   if (auto checked = CheckMulMatTransposedW(cont, mul); !checked) return checked;
@@ -12094,22 +12312,54 @@ std::expected<void, KernelFailure> RunMulMatTransposedW(LaunchContext& launch, g
       }
     }
   }
-  const bool need_conv =
-      (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32;
+  const int m = static_cast<int>(w->ne[1]);
+  const int n = static_cast<int>(x->ne[1]);
+  const int k = static_cast<int>(w->ne[0]);
+  const int batch = static_cast<int>(x->ne[2]);
+  const std::size_t elem = ggml_type_size(w->type);
+  const int lda = static_cast<int>(w->nb[0] / elem);
+  const std::int64_t sma = w->ne[2] == 1 ? 0LL : static_cast<std::int64_t>(w->nb[2] / elem);
+  const bool use_gemv =
+      n <= 8 && batch <= 65535 && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
+      (x->type == GGML_TYPE_F32 || (x->type == GGML_TYPE_F16 && w->type == GGML_TYPE_F16)) &&
+      (k % 8 == 0) && (m % 8 == 0) && (lda % 8 == 0) && (sma % 8 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(w->data) % 16U) == 0U;
+  const bool need_conv = !use_gemv && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
+                         x->type == GGML_TYPE_F32;
   const std::uint64_t scratch =
       need_conv
           ? (((static_cast<std::uint64_t>(ggml_nelements(x)) * 2ULL) + 255ULL) / 256ULL) * 256ULL
           : 0ULL;
   return launch.Run(
-      base::Bytes(scratch), [w, x, mul, need_conv](ggml_backend_cuda_context& context) {
-        const int m = static_cast<int>(w->ne[1]);
-        const int n = static_cast<int>(x->ne[1]);
-        const int k = static_cast<int>(w->ne[0]);
-        const int batch = static_cast<int>(x->ne[2]);
+      base::Bytes(scratch), [w, x, mul, m, n, k, batch, lda, sma, use_gemv,
+                             need_conv](ggml_backend_cuda_context& context) {
         const std::size_t elem = ggml_type_size(w->type);
         const std::size_t x_elem = ggml_type_size(x->type);
-        const int lda = static_cast<int>(w->nb[0] / elem);
-        const long long sma = w->ne[2] == 1 ? 0LL : static_cast<long long>(w->nb[2] / elem);
+        if (use_gemv) {
+          const std::int64_t x_col_stride =
+              n > 1 ? static_cast<std::int64_t>(x->nb[1] / x_elem) : 0LL;
+          const std::int64_t smb =
+              x->ne[2] == 1 ? 0LL : static_cast<std::int64_t>(x->nb[2] / x_elem);
+          if (w->type == GGML_TYPE_F16) {
+            if (x->type == GGML_TYPE_F16) {
+              LaunchMulMatTransposedWGemvPdl<half, half>(
+                  context.stream(), static_cast<const half*>(w->data),
+                  static_cast<const half*>(x->data), static_cast<float*>(mul->data), m, n, k, batch,
+                  lda, sma, x_col_stride, smb);
+            } else {
+              LaunchMulMatTransposedWGemvPdl<half, float>(
+                  context.stream(), static_cast<const half*>(w->data),
+                  static_cast<const float*>(x->data), static_cast<float*>(mul->data), m, n, k,
+                  batch, lda, sma, x_col_stride, smb);
+            }
+          } else {
+            LaunchMulMatTransposedWGemvPdl<nv_bfloat16, float>(
+                context.stream(), static_cast<const nv_bfloat16*>(w->data),
+                static_cast<const float*>(x->data), static_cast<float*>(mul->data), m, n, k, batch,
+                lda, sma, x_col_stride, smb);
+          }
+          return;
+        }
         const int ldc = static_cast<int>(mul->ne[0]);
         const long long smc = static_cast<long long>(mul->ne[0]) * mul->ne[1];
         const float alpha = 1.0f;
