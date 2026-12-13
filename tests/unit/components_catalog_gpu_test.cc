@@ -54,9 +54,12 @@
 #include "kernels/ggml/lower.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/exec.h"
+#include "model/state_contract.h"
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
+#include "spec/spec.h"
 
 namespace llmp::components {
 namespace {
@@ -603,7 +606,8 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, 
     if (impl == kg::kSsmScanName || impl == kg::kGdnRectName ||
         impl == kg::kGatedDeltaNetColumnsName || impl == kg::kGatedDeltaNetLanesName ||
         impl == kg::kGatedDeltaNetChunkedName || impl == kg::kKdaStepName ||
-        impl == kg::kKdaChunkName) {
+        impl == kg::kKdaChunkName || impl == kg::kKdaFusedStepName ||
+        impl == kg::kKdaFusedChunkName) {
       found_fused = true;
     }
   }
@@ -909,7 +913,8 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
     std::vector<std::string> implementations;
     RunCatalogTokenGpuCase(tc, false, &implementations);
     EXPECT_TRUE(std::ranges::any_of(implementations, [](const std::string& i) {
-      return i == kg::kKdaStepName || i == kg::kKdaChunkName || i == "ggml.gated_delta_net";
+      return i == kg::kKdaStepName || i == kg::kKdaChunkName || i == kg::kKdaFusedStepName ||
+             i == kg::kKdaFusedChunkName || i == "ggml.gated_delta_net";
     }));
   }
 
@@ -945,4 +950,490 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
 }
 
 }  // namespace
+
+TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
+  namespace md = llmp::model;
+  namespace sp = llmp::spec;
+  namespace co = llmp::components;
+
+  const auto gpu_facts = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(gpu_facts.has_value());
+  const pl::DeviceFacts plan_facts{
+      .device_class = std::format("sm_{}", gpu_facts->architecture),
+      .arch = gpu_facts->architecture / 10U,
+      .features = gpu_facts->bf16_mma ? std::uint32_t{ex::Feature::kBf16Mma} : 0U};
+
+  constexpr std::uint32_t kContext = 256;
+  constexpr std::uint32_t kMaxRows = 64;
+  constexpr std::uint64_t kExtent = 256;
+  constexpr std::uint64_t kWidth = 256;  // >= 256 so [f_a, beta, g_a] hit llmp.mul_mat.bf16_siblings
+  constexpr std::uint64_t kVocab = 64;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 128;
+  constexpr std::uint64_t kHd = kHeads * kHeadDim;
+  constexpr std::uint64_t kFRank = 32;
+  constexpr std::uint64_t kGRank = 32;
+  constexpr std::uint64_t kConv = 4;
+
+  const auto make_t = [](std::string name, Encoding enc, std::initializer_list<std::uint64_t> dims) {
+    return co::BoundTensor{
+        .name = std::move(name),
+        .format = format::TensorFormat{
+            .encoding = enc, .layout = format::Layout::kDense, .shape = ir::ShapeOf(dims)}};
+  };
+
+  sp::ModelSpec spec;
+  spec.version = 1;
+  spec.pipeline = sp::PipelineKind::kLlm;
+  sp::Stage stage;
+  stage.role = sp::StageRole::kTarget;
+  stage.context = kContext;
+  stage.stream.width = kWidth;
+  stage.folds = {"ssm.a_neg_exp"};
+  stage.embedding = sp::ComponentRef{.kind = "embedding.token",
+                                     .version = 1,
+                                     .weights = {{.role = "table", .tensor = "emb"}}};
+  stage.heads.final_norm = sp::ComponentRef{
+      .kind = "norm.rms",
+      .version = 1,
+      .params = {{.name = "eps", .value = 1e-5}},
+      .weights = {{.role = "weight", .tensor = "final_norm"}}};
+  stage.heads.output = sp::ComponentRef{
+      .kind = "head.linear",
+      .version = 1,
+      .weights = {{.role = "weight", .tensor = "lm_head"}}};
+  stage.layers.push_back(sp::Layer{
+      .components = {sp::ComponentRef{
+          .kind = "attention.kda",
+          .version = 1,
+          .params =
+              {
+                  {.name = "placement", .value = std::string("pre")},
+                  {.name = "output_gate", .value = std::string("sigmoid")},
+                  {.name = "eps", .value = 1e-5},
+                  {.name = "qk_eps", .value = 1e-6},
+                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                  {.name = "head_dim", .value = static_cast<std::int64_t>(kHeadDim)},
+                  {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
+                  {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
+                  {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
+                  {.name = "a_log", .value = false},
+                  {.name = "fused_qkv", .value = true},
+                  {.name = "gate_lower_bound", .value = -5.0},
+              },
+          .weights =
+              {
+                  {.role = "input_norm", .tensor = "l0.input_norm"},
+                  {.role = "qkv", .tensor = "l0.qkv"},
+                  {.role = "conv", .tensor = "l0.conv"},
+                  {.role = "f_a", .tensor = "l0.f_a"},
+                  {.role = "f_b", .tensor = "l0.f_b"},
+                  {.role = "dt_bias", .tensor = "l0.dt_bias"},
+                  {.role = "a", .tensor = "l0.a"},
+                  {.role = "beta", .tensor = "l0.beta"},
+                  {.role = "g_a", .tensor = "l0.g_a"},
+                  {.role = "g_b", .tensor = "l0.g_b"},
+                  {.role = "norm", .tensor = "l0.norm"},
+                  {.role = "output", .tensor = "l0.out"},
+              },
+      }}});
+  spec.stages.push_back(std::move(stage));
+
+  const std::vector<co::BoundTensor> tensors{
+      make_t("emb", Encoding::kF16, {kWidth, kVocab}),
+      make_t("final_norm", Encoding::kF32, {kWidth}),
+      make_t("lm_head", Encoding::kF16, {kWidth, kVocab}),
+      make_t("l0.input_norm", Encoding::kF32, {kWidth}),
+      make_t("l0.qkv", Encoding::kF16, {kWidth, 3 * kHd}),
+      make_t("l0.conv", Encoding::kBF16, {kConv, 3 * kHd}),
+      make_t("l0.f_a", Encoding::kF16, {kWidth, kFRank}),
+      make_t("l0.f_b", Encoding::kF16, {kFRank, kHd}),
+      make_t("l0.dt_bias", Encoding::kF32, {kHd}),
+      make_t("l0.a", Encoding::kF32, {kHeads}),
+      make_t("l0.beta", Encoding::kF16, {kWidth, kHeads}),
+      make_t("l0.g_a", Encoding::kF16, {kWidth, kGRank}),
+      make_t("l0.g_b", Encoding::kF16, {kGRank, kHd}),
+      make_t("l0.norm", Encoding::kBF16, {kHeadDim}),
+      make_t("l0.out", Encoding::kF16, {kHd, kWidth}),
+  };
+
+  auto contracts = co::StageContracts(spec, 0);
+  ASSERT_TRUE(contracts.has_value()) << contracts.error();
+  auto layout = md::Layout(*contracts, kContext, kMaxRows, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const std::vector<std::span<const co::BoundTensor>> tables{tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&*layout};
+  const co::Bindings bindings{
+      .tensors = tables.at(0), .state = &*layout, .stages = stages, .artifacts = tables};
+
+  auto& env = CatalogGpuEnvironment::Instance();
+  DeviceBufferScope mem{env.execution(), env.stream(), {}};
+
+  std::mt19937 rng(202657);
+  std::uniform_real_distribution<float> u(-0.4F, 0.4F);
+  std::map<std::string, std::vector<std::byte>> encoded_weights;
+  std::map<std::string, std::uint64_t> weight_addrs_by_name;
+  for (const co::BoundTensor& bt : tensors) {
+    const std::uint64_t n_elems = ir::Elements(bt.format.shape);
+    std::vector<float> vals(static_cast<std::size_t>(n_elems));
+    const bool norm = bt.name.find("norm") != std::string::npos;
+    const bool a_weight = bt.name == "l0.a";
+    for (float& x : vals) {
+      x = a_weight ? -std::exp(u(rng)) : norm ? (1.0F + 0.1F * u(rng)) : (0.35F * u(rng));
+    }
+    const auto parts = format::PartsOf(bt.format);
+    ASSERT_TRUE(parts.has_value());
+    std::vector<std::byte> bytes((*parts)[0].bytes);
+    ASSERT_TRUE(ref::EncodeRows(bt.format, 0, 0, vals, bytes));
+    const std::uint64_t addr = mem.Allocate(bytes.size() + 256);
+    mem.Upload(addr, bytes);
+    weight_addrs_by_name.emplace(bt.name, addr);
+    encoded_weights.emplace(bt.name, std::move(bytes));
+  }
+
+  // Allocate independent F32 conv-history (tensor 0) and recurrent (tensor 1) device buffers
+  // for slots 0 and 1, seeded with non-zero state so cross-slot isolation and rollbacks are tested.
+  std::array<std::array<std::uint64_t, 2>, 2> gpu_state{};
+  std::array<std::array<std::vector<std::byte>, 2>, 2> host_state{};
+  ASSERT_EQ(layout->items.size(), 2U);
+  for (std::size_t slot = 0; slot < 2; ++slot) {
+    for (std::size_t ti = 0; ti < 2; ++ti) {
+      const auto& item = layout->items[ti];
+      const std::uint64_t elems = item.bytes / sizeof(float);
+      std::vector<float> init(static_cast<std::size_t>(elems));
+      for (float& x : init) x = 0.15F * u(rng);
+      host_state[slot][ti].resize(init.size() * sizeof(float));
+      std::memcpy(host_state[slot][ti].data(), init.data(), host_state[slot][ti].size());
+      gpu_state[slot][ti] = mem.Allocate(host_state[slot][ti].size());
+      mem.Upload(gpu_state[slot][ti], host_state[slot][ti]);
+    }
+  }
+
+  const auto registry = ex::Registry::Create(kg::Implementations()).value();
+  const auto choices = kg::DeviceChoicesOf(env.launch());
+
+  using SaveKey = std::tuple<std::uint32_t, std::uint16_t, std::string, std::uint8_t>;
+  std::map<SaveKey, std::uint64_t> save_addrs;
+  std::map<SaveKey, std::vector<std::byte>> ref_saves;
+
+  const auto bytes_to_f32 = [](std::span<const std::byte> b) {
+    std::vector<float> out(b.size() / sizeof(float));
+    std::memcpy(out.data(), b.data(), b.size());
+    return out;
+  };
+  const auto expect_close = [](std::span<const float> got, std::span<const float> want,
+                               double tol, std::string_view label) {
+    ASSERT_EQ(got.size(), want.size()) << label;
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double d = static_cast<double>(got[i]) - static_cast<double>(want[i]);
+      err2 += d * d;
+      ref2 += static_cast<double>(want[i]) * static_cast<double>(want[i]);
+      max_abs = std::max(max_abs, std::abs(d));
+    }
+    const double rel = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+    EXPECT_LE(rel, tol) << label << " rel_l2=" << rel << " max_abs=" << max_abs;
+  };
+
+  struct StepExpectation {
+    std::size_t gdn_conv = 0;
+    std::size_t gdn_history = 0;
+    std::size_t kda_fused_step = 0;
+    std::size_t kda_chunk_norm_gate = 0;
+    std::size_t gdn_norm_gate = 0;
+    std::size_t bf16_siblings = 0;
+    std::size_t recurrent_set_rows = 0;
+    std::optional<std::int32_t> write_flag;
+    std::optional<std::int32_t> state_only_flag;
+    bool readonly_state = false;
+  };
+
+  const auto run_step = [&](const co::StepGraph& step, const pl::StepShape& shape,
+                            std::span<const std::int32_t> tokens, const StepExpectation& want,
+                            std::string_view tag) {
+    SCOPED_TRACE(tag);
+    auto exec = ref::Executor::Create(step.graph);
+    ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+
+    std::map<ir::WeightRef, std::uint64_t> step_weights;
+    for (const co::StepWeight& w : step.weights) {
+      ASSERT_EQ(w.parts.size(), 1U);
+      const std::string& wname = w.parts[0].first;
+      const auto it = encoded_weights.find(wname);
+      ASSERT_NE(it, encoded_weights.end()) << wname;
+      const ref::PartView part{.role = w.parts[0].second, .bytes = it->second};
+      ASSERT_TRUE(exec->Bind(w.tensor, std::span(&part, 1)));
+      step_weights[w.ref] = weight_addrs_by_name.at(wname);
+    }
+    for (const co::StepState& st : step.state) {
+      const std::uint8_t slot = shape.segments.at(st.ref.segment).slot;
+      const ref::PartView part{.role = format::PartRole::kData,
+                               .bytes = host_state[slot][st.ref.tensor]};
+      ASSERT_TRUE(exec->Bind(st.tensor, std::span(&part, 1)));
+    }
+
+    std::map<std::uint32_t, std::vector<std::byte>> input_bytes;
+    for (const co::StepInput& in : step.inputs) {
+      if (in.kind == co::InputKind::kCommitRows) {
+        const SaveKey key{in.layer, in.component, in.what, in.segment};
+        const auto it = ref_saves.find(key);
+        ASSERT_NE(it, ref_saves.end()) << in.what;
+        const std::size_t need = ir::Elements(step.graph.tensor(in.tensor).shape()) * sizeof(float);
+        ASSERT_GE(it->second.size(), need);
+        const ref::PartView part{.role = format::PartRole::kData,
+                                 .bytes = std::span(it->second).first(need)};
+        ASSERT_TRUE(exec->Bind(in.tensor, std::span(&part, 1)));
+      } else {
+        auto vals = co::InputValues(in, shape, tokens);
+        ASSERT_TRUE(vals.has_value()) << vals.error();
+        ASSERT_TRUE(exec->BindInts(in.tensor, *vals));
+      }
+      const auto b = exec->Bytes(in.tensor);
+      ASSERT_FALSE(b.empty());
+      input_bytes[in.tensor.v].assign(b.begin(), b.end());
+    }
+
+    ASSERT_TRUE(exec->Run().has_value());
+
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step.inputs) {
+      if (in.kind != co::InputKind::kCommitRows) staged.push_back(in.tensor);
+    }
+    auto plan = pl::Plan(step.graph.Clone(), registry, plan_facts, pl::Policy{},
+                         {.capturable = true,
+                          .staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    for (const co::CommitSave& s : step.saves) {
+      const SaveKey key{s.layer, s.component, s.what, s.segment};
+      if (!save_addrs.contains(key)) {
+        const std::size_t bytes =
+            ir::Elements(step.graph.tensor(s.tensor).shape()) * sizeof(float);
+        save_addrs[key] = mem.Allocate(bytes + 256);
+      }
+      // Executor::Values resolves view offsets/strides on per-segment views (Executor::Bytes reads
+      // from root offset 0 and would alias segment 0 onto segment 1).
+      auto sv = exec->Values(s.tensor);
+      ASSERT_TRUE(sv.has_value()) << sv.error().detail;
+      ref_saves[key].resize(sv->size() * sizeof(float));
+      std::memcpy(ref_saves[key].data(), sv->data(), ref_saves[key].size());
+    }
+
+    kn::Addresses addrs;
+    addrs.weight = [&](const ir::WeightRef& ref, format::PartRole) -> std::uint64_t {
+      const auto it = step_weights.find(ref);
+      return it != step_weights.end() ? it->second : 0;
+    };
+    addrs.state = [&](const ir::StateRef& ref) -> std::uint64_t {
+      const std::uint8_t slot = shape.segments.at(ref.segment).slot;
+      return gpu_state[slot][ref.tensor];
+    };
+    addrs.save = [&](std::uint32_t layer, std::uint16_t component, std::string_view what,
+                     std::uint8_t segment) -> std::uint64_t {
+      const auto it = save_addrs.find({layer, component, std::string(what), segment});
+      return it != save_addrs.end() ? it->second : 0;
+    };
+    addrs.activation_alignment = 256;
+    addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+
+    auto measured =
+        kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+    addrs.activation_bytes = std::max<std::uint64_t>(measured->extent, 256);
+    addrs.activations = mem.Allocate(addrs.activation_bytes);
+    auto lowered =
+        kg::LowerStep({*plan, step, shape, addrs, kContext}, registry, choices);
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    std::size_t gdn_conv = 0, gdn_history = 0, kda_fused_step = 0, kda_chunk_norm_gate = 0;
+    std::size_t gdn_norm_gate = 0, bf16_siblings = 0, recurrent_set_rows = 0;
+    for (const ggml_tensor* n : lowered->nodes) {
+      if (n->op == GGML_OP_SET_ROWS &&
+          n->src[0] != nullptr && ggml_nbytes(n->src[0]) >= kHeads * kHeadDim * kHeadDim * 4) {
+        ++recurrent_set_rows;
+      }
+    }
+    for (const kg::PlanStep& ls : lowered->plan.steps) {
+      if (ls.implementation == kg::kGdnConvName) {
+        ++gdn_conv;
+      } else if (ls.implementation == kg::kGdnHistoryName) {
+        ++gdn_history;
+      } else if (ls.implementation == kg::kKdaFusedStepName) {
+        ++kda_fused_step;
+        if (want.write_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 0), *want.write_flag);
+        if (want.state_only_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 1), *want.state_only_flag);
+      } else if (ls.implementation == kg::kKdaChunkNormGateName) {
+        ++kda_chunk_norm_gate;
+        if (want.write_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 0), *want.write_flag);
+        if (want.state_only_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 1), *want.state_only_flag);
+      } else if (ls.implementation == kg::kGdnNormGateName) {
+        ++gdn_norm_gate;
+      } else if (ls.implementation == kg::kMulMatBf16Siblings) {
+        ++bf16_siblings;
+      }
+    }
+    EXPECT_EQ(gdn_conv, want.gdn_conv);
+    EXPECT_EQ(gdn_history, want.gdn_history);
+    EXPECT_EQ(kda_fused_step, want.kda_fused_step);
+    EXPECT_EQ(kda_chunk_norm_gate, want.kda_chunk_norm_gate);
+    EXPECT_EQ(gdn_norm_gate, want.gdn_norm_gate);
+    EXPECT_EQ(bf16_siblings, want.bf16_siblings);
+    EXPECT_EQ(recurrent_set_rows, want.recurrent_set_rows);
+
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      mem.Upload(slot.device_address, input_bytes.at(slot.tensor.v));
+    }
+
+    std::array<std::array<std::vector<std::byte>, 2>, 2> pre_verify_gpu;
+    if (want.readonly_state) {
+      for (std::size_t slot = 0; slot < 2; ++slot) {
+        for (std::size_t ti = 0; ti < 2; ++ti) {
+          pre_verify_gpu[slot][ti] =
+              mem.DownloadBytes(gpu_state[slot][ti], host_state[slot][ti].size());
+        }
+      }
+    }
+
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan, lowered->selected);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    ASSERT_TRUE(bound->Run(env.launch()).has_value());
+    env.Finish();
+
+    if (step.logits.valid()) {
+      std::vector<float> got_logits;
+      for (const kn::OutputSlot& out_slot : lowered->outputs) {
+        if (out_slot.tensor != step.logits) continue;
+        const auto seg_b = mem.DownloadBytes(out_slot.device_address, out_slot.bytes);
+        const auto seg_f = bytes_to_f32(seg_b);
+        got_logits.insert(got_logits.end(), seg_f.begin(), seg_f.end());
+      }
+      const std::vector<float> want_logits = bytes_to_f32(exec->Bytes(step.logits));
+      expect_close(got_logits, want_logits, 5e-3, "logits");
+    }
+
+    if (want.readonly_state) {
+      for (std::size_t slot = 0; slot < 2; ++slot) {
+        for (std::size_t ti = 0; ti < 2; ++ti) {
+          const auto got_b = mem.DownloadBytes(gpu_state[slot][ti], host_state[slot][ti].size());
+          EXPECT_EQ(got_b, pre_verify_gpu[slot][ti])
+              << "readonly verify modified slot=" << slot << " state=" << ti;
+        }
+      }
+    } else {
+      for (const co::StepState& st : step.state) {
+        if (!st.written) continue;
+        const std::uint8_t slot = shape.segments.at(st.ref.segment).slot;
+        const auto ref_b = exec->Bytes(st.tensor);
+        const auto got_b = mem.DownloadBytes(gpu_state[slot][st.ref.tensor], ref_b.size());
+        expect_close(bytes_to_f32(got_b), bytes_to_f32(ref_b), 2e-3,
+                     std::format("slot{}_state{}", slot, st.ref.tensor));
+        host_state[slot][st.ref.tensor].assign(ref_b.begin(), ref_b.end());
+      }
+    }
+  };
+
+  // 1. Prefill (T=40 >= 32, slot 0): exercises gdn.conv + gdn.history + kda.chunk_norm_gate.
+  {
+    const pl::StepShape prefill{
+        .stage = 0,
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.slot = 0, .rows = 40, .past = 0, .outputs = 1, .want_head = true}}};
+    auto step = co::BuildStep(spec, 0, prefill, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+    std::vector<std::int32_t> tokens(40);
+    for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % kVocab);
+    run_step(*step, prefill, tokens,
+             {.gdn_conv = 1,
+              .gdn_history = 1,
+              .kda_fused_step = gpu_facts->bf16_mma ? 0U : 1U,
+              .kda_chunk_norm_gate = gpu_facts->bf16_mma ? 1U : 0U,
+              .gdn_norm_gate = gpu_facts->bf16_mma ? 0U : 1U,
+              .bf16_siblings = 0,
+              .recurrent_set_rows = 0,
+              .write_flag = 0,
+              .state_only_flag = 0},
+             "prefill_t40");
+  }
+
+  // 2. Decode (T=1, slot 0 chained from prefill): exercises gdn.conv + gdn.history + F16 siblings
+  //    + fused_step.
+  {
+    const pl::StepShape decode{
+        .stage = 0,
+        .phase = pl::Phase::kDecode,
+        .segments = {{.slot = 0, .rows = 1, .past = 40, .outputs = 1, .want_head = true}}};
+    auto step = co::BuildStep(spec, 0, decode, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+    const std::array<std::int32_t, 1> tokens{19};
+    run_step(*step, decode, tokens,
+             {.gdn_conv = 1,
+              .gdn_history = 1,
+              .kda_fused_step = 1,
+              .kda_chunk_norm_gate = 0,
+              .gdn_norm_gate = 1,
+              .bf16_siblings = gpu_facts->bf16_mma ? 1U : 0U,
+              .recurrent_set_rows = 0,
+              .write_flag = 0,
+              .state_only_flag = 0},
+             "decode_t1");
+  }
+
+  // 3. Multi-segment kVerify (slot 0 drafted=4, slot 1 drafted=3): read-only fused_step (write=1),
+  //    F16 siblings, saves written via MakeSaves, BOTH slot 0 & slot 1 GPU states untouched.
+  {
+    const pl::StepShape verify{
+        .stage = 0,
+        .phase = pl::Phase::kVerify,
+        .segments = {{.slot = 0, .rows = 4, .past = 41, .outputs = 4, .want_head = true},
+                     {.slot = 1, .rows = 3, .past = 12, .outputs = 3, .want_head = true}}};
+    auto step = co::BuildStep(spec, 0, verify, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+    const std::array<std::int32_t, 7> tokens{5, 11, 23, 31, 9, 41, 17};
+    run_step(*step, verify, tokens,
+             {.gdn_conv = 2,
+              .gdn_history = 0,
+              .kda_fused_step = 2,
+              .kda_chunk_norm_gate = 0,
+              .gdn_norm_gate = 1,
+              .bf16_siblings = gpu_facts->bf16_mma ? 1U : 0U,
+              .recurrent_set_rows = 0,
+              .write_flag = 1,
+              .state_only_flag = 0,
+              .readonly_state = true},
+             "verify_multi_owner");
+  }
+
+  // 4. Multi-segment Post-Verify BuildCommit (slot 0 kept=2 < 4, slot 1 kept=1 < 3):
+  //    gdn.history + state_only kda.fused_step reading verify's GPU saves without tail leakage.
+  {
+    const pl::StepShape commit_shape{
+        .stage = 0,
+        .phase = pl::Phase::kVerify,
+        .segments = {{.slot = 0, .rows = 2, .past = 41, .outputs = 0, .want_head = false},
+                     {.slot = 1, .rows = 1, .past = 12, .outputs = 0, .want_head = false}}};
+    auto commit = co::BuildCommit(spec, 0, commit_shape, bindings);
+    ASSERT_TRUE(commit.has_value()) << commit.error();
+    run_step(*commit, commit_shape, {},
+             {.gdn_conv = 0,
+              .gdn_history = 2,
+              .kda_fused_step = 2,
+              .kda_chunk_norm_gate = 0,
+              .gdn_norm_gate = 0,
+              .bf16_siblings = 0,
+              .recurrent_set_rows = 0,
+              .write_flag = 0,
+              .state_only_flag = 1,
+              .readonly_state = false},
+             "commit_multi_owner_partial");
+  }
+}
+
 }  // namespace llmp::components

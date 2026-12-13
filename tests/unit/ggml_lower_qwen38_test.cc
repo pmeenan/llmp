@@ -5762,3 +5762,379 @@ TEST(GgmlLowerQwen38Test, MixedFusedAndUnfusedQsaBlockPositionsLowersCleanly) {
   }
   EXPECT_GT(pool_nodes, 0U);
 }
+
+TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) {
+  const ex::Registry registry = PlanningRegistry();
+  constexpr std::uint64_t kWidth = 256;
+  constexpr std::uint64_t kVocab = 128;
+  constexpr std::uint64_t kHeads = 32;
+  constexpr std::uint64_t kHeadDim = 128;
+  constexpr std::uint64_t kHd = kHeads * kHeadDim;
+  constexpr std::uint64_t kFRank = 128;
+  constexpr std::uint64_t kGRank = 128;
+  constexpr std::uint64_t kConv = 4;
+
+  const auto make_t = [](std::string name, llmp::format::Encoding enc,
+                         std::initializer_list<std::uint64_t> dims) {
+    const auto layout =
+        (enc == llmp::format::Encoding::kF32 || enc == llmp::format::Encoding::kF16 ||
+         enc == llmp::format::Encoding::kBF16)
+            ? llmp::format::Layout::kDense
+            : llmp::format::Layout::kGgmlBlocks;
+    return co::BoundTensor{
+        .name = std::move(name),
+        .format = llmp::format::TensorFormat{
+            .encoding = enc, .layout = layout, .shape = ir::ShapeOf(dims)}};
+  };
+
+  for (const bool fused_qkv : {true, false}) {
+    SCOPED_TRACE(fused_qkv ? "fused_qkv=true" : "fused_qkv=false");
+    sp::ModelSpec spec;
+    spec.version = 1;
+    spec.pipeline = sp::PipelineKind::kLlm;
+    sp::Stage stage;
+    stage.role = sp::StageRole::kTarget;
+    stage.context = kContext;
+    stage.stream.width = kWidth;
+    stage.folds = {"ssm.a_neg_exp"};
+    stage.embedding = sp::ComponentRef{.kind = "embedding.token",
+                                       .version = 1,
+                                       .weights = {{.role = "table", .tensor = "emb"}}};
+    stage.heads.final_norm = sp::ComponentRef{
+        .kind = "norm.rms",
+        .version = 1,
+        .params = {{.name = "eps", .value = 1e-5}},
+        .weights = {{.role = "weight", .tensor = "final_norm"}}};
+    stage.heads.output = sp::ComponentRef{
+        .kind = "head.linear",
+        .version = 1,
+        .weights = {{.role = "weight", .tensor = "lm_head"}}};
+    std::vector<sp::WeightBinding> weights{
+        {.role = "input_norm", .tensor = "l0.input_norm"},
+        {.role = "f_a", .tensor = "l0.f_a"},
+        {.role = "f_b", .tensor = "l0.f_b"},
+        {.role = "dt_bias", .tensor = "l0.dt_bias"},
+        {.role = "a", .tensor = "l0.a"},
+        {.role = "beta", .tensor = "l0.beta"},
+        {.role = "g_a", .tensor = "l0.g_a"},
+        {.role = "g_b", .tensor = "l0.g_b"},
+        {.role = "norm", .tensor = "l0.norm"},
+        {.role = "output", .tensor = "l0.out"},
+    };
+    std::vector<co::BoundTensor> tensors{
+        make_t("emb", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+        make_t("final_norm", llmp::format::Encoding::kF32, {kWidth}),
+        make_t("lm_head", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+        make_t("l0.input_norm", llmp::format::Encoding::kF32, {kWidth}),
+        make_t("l0.f_a", llmp::format::Encoding::kF16, {kWidth, kFRank}),
+        make_t("l0.f_b", llmp::format::Encoding::kF16, {kFRank, kHd}),
+        make_t("l0.dt_bias", llmp::format::Encoding::kF32, {kHd}),
+        make_t("l0.a", llmp::format::Encoding::kF32, {kHeads}),
+        make_t("l0.beta", llmp::format::Encoding::kF16, {kWidth, kHeads}),
+        make_t("l0.g_a", llmp::format::Encoding::kF16, {kWidth, kGRank}),
+        make_t("l0.g_b", llmp::format::Encoding::kF16, {kGRank, kHd}),
+        make_t("l0.norm", llmp::format::Encoding::kF32, {kHeadDim}),
+        make_t("l0.out", llmp::format::Encoding::kQ4_K, {kHd, kWidth}),
+    };
+    if (fused_qkv) {
+      weights.push_back({.role = "qkv", .tensor = "l0.qkv"});
+      weights.push_back({.role = "conv", .tensor = "l0.conv"});
+      tensors.push_back(make_t("l0.qkv", llmp::format::Encoding::kQ4_K, {kWidth, 3 * kHd}));
+      tensors.push_back(make_t("l0.conv", llmp::format::Encoding::kF32, {kConv, 3 * kHd}));
+    } else {
+      weights.push_back({.role = "q", .tensor = "l0.q"});
+      weights.push_back({.role = "k", .tensor = "l0.k"});
+      weights.push_back({.role = "v", .tensor = "l0.v"});
+      weights.push_back({.role = "q_conv", .tensor = "l0.q_conv"});
+      weights.push_back({.role = "k_conv", .tensor = "l0.k_conv"});
+      weights.push_back({.role = "v_conv", .tensor = "l0.v_conv"});
+      tensors.push_back(make_t("l0.q", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.k", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.v", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.q_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
+      tensors.push_back(make_t("l0.k_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
+      tensors.push_back(make_t("l0.v_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
+    }
+    stage.layers.push_back(sp::Layer{
+        .components = {sp::ComponentRef{
+            .kind = "attention.kda",
+            .version = 1,
+            .params =
+                {
+                    {.name = "placement", .value = std::string("pre")},
+                    {.name = "output_gate", .value = std::string("sigmoid")},
+                    {.name = "eps", .value = 1e-5},
+                    {.name = "qk_eps", .value = 1e-6},
+                    {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                    {.name = "head_dim", .value = static_cast<std::int64_t>(kHeadDim)},
+                    {.name = "conv", .value = static_cast<std::int64_t>(kConv)},
+                    {.name = "f_rank", .value = static_cast<std::int64_t>(kFRank)},
+                    {.name = "g_rank", .value = static_cast<std::int64_t>(kGRank)},
+                    {.name = "a_log", .value = false},
+                    {.name = "fused_qkv", .value = fused_qkv},
+                    {.name = "gate_lower_bound", .value = -5.0},
+                },
+            .weights = std::move(weights),
+        }}});
+    spec.stages.push_back(std::move(stage));
+
+    const auto layout = co::StageLayoutUniform(spec, 0, kContext, kMaxRows, kExtent);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const std::vector<std::span<const co::BoundTensor>> tables{tensors};
+    const std::vector<const md::StateLayoutDerived*> stages{&*layout};
+    const co::Bindings bindings{
+        .tensors = tables.at(0), .state = &*layout, .stages = stages, .artifacts = tables};
+
+    struct Counts {
+      std::size_t kda_step = 0;
+      std::size_t kda_chunk_norm_gate = 0;
+      std::size_t gdn_conv = 0;
+      std::size_t gdn_history = 0;
+      std::size_t gdn_norm_gate = 0;
+      std::size_t bf16_siblings = 0;
+      std::size_t bf16_sibling_outputs = 0;
+      std::size_t set_rows = 0;
+      std::size_t recurrent_state_set_rows = 0;
+      std::size_t ssm_conv = 0;
+      std::int32_t kda_write_flag = -1;
+      std::int32_t kda_state_only_flag = -1;
+    };
+
+    const auto lower_and_count = [&](const co::StepGraph& built, const pl::StepShape& shape) {
+      Counts c;
+      std::vector<ir::TensorId> staged;
+      for (const co::StepInput& in : built.inputs) staged.push_back(in.tensor);
+      auto plan = pl::Plan(built.graph.Clone(), registry, Gb10(), {},
+                           {.capturable = true,
+                            .staged = staged,
+                            .written = &kg::WrittenBytes,
+                            .within = &kg::WithinRoot,
+                            .shape = &shape});
+      EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().detail);
+      if (!plan) return c;
+      for (const auto& ps : plan->steps) {
+        if (registry.at(ps.implementation).name == kg::kMulMatBf16Siblings &&
+            !ps.nodes.empty()) {
+          c.bf16_sibling_outputs += plan->graph.node(ps.nodes[0]).nout;
+        }
+      }
+      const kn::Addresses addresses{};
+      auto lowered = kg::LowerStep({*plan, built, shape, addresses}, registry, Device());
+      EXPECT_TRUE(lowered.has_value()) << (lowered ? "" : lowered.error().detail);
+      if (!lowered) return c;
+      for (const ggml_tensor* n : lowered->nodes) {
+        if (n->op == GGML_OP_SET_ROWS) {
+          ++c.set_rows;
+          const std::size_t recurrent_bytes = kHeads * kHeadDim * kHeadDim * sizeof(float);
+          if (ggml_nbytes(n) >= recurrent_bytes ||
+              (n->src[0] != nullptr && ggml_nbytes(n->src[0]) >= recurrent_bytes)) {
+            ++c.recurrent_state_set_rows;
+          }
+        }
+        if (n->op == GGML_OP_SSM_CONV) ++c.ssm_conv;
+      }
+      for (const kg::PlanStep& ls : lowered->plan.steps) {
+        const std::string_view name = ls.implementation;
+        if (name == kg::kKdaFusedStepName) {
+          ++c.kda_step;
+          if (!ls.nodes.empty()) {
+            c.kda_write_flag = kg::LlmpOpInt(ls.nodes[0], 0);
+            c.kda_state_only_flag = kg::LlmpOpInt(ls.nodes[0], 1);
+          }
+        } else if (name == kg::kKdaChunkNormGateName) {
+          ++c.kda_chunk_norm_gate;
+          if (!ls.nodes.empty()) {
+            c.kda_write_flag = kg::LlmpOpInt(ls.nodes[0], 0);
+            c.kda_state_only_flag = kg::LlmpOpInt(ls.nodes[0], 1);
+          }
+        } else if (name == kg::kGdnConvName) {
+          ++c.gdn_conv;
+        } else if (name == kg::kGdnHistoryName) {
+          ++c.gdn_history;
+        } else if (name == kg::kGdnNormGateName) {
+          ++c.gdn_norm_gate;
+        } else if (name == kg::kMulMatBf16Siblings) {
+          ++c.bf16_siblings;
+        }
+      }
+      return c;
+    };
+
+    // 1. Decode (T=1): direct fused_step, [f_a | beta | g_a] siblings, norm_gate, gdn.conv.
+    {
+      const pl::StepShape decode_shape{
+          .stage = 0,
+          .phase = pl::Phase::kDecode,
+          .segments = {{.slot = 0, .rows = 1, .past = 40, .outputs = 1, .want_head = true}}};
+      auto step = co::BuildStep(spec, 0, decode_shape, bindings);
+      ASSERT_TRUE(step.has_value()) << step.error();
+      const Counts c = lower_and_count(*step, decode_shape);
+      EXPECT_EQ(c.kda_step, 1U);
+      EXPECT_EQ(c.kda_write_flag, 0);
+      EXPECT_EQ(c.kda_state_only_flag, 0);
+      EXPECT_EQ(c.gdn_norm_gate, 1U);
+      EXPECT_EQ(c.bf16_siblings, 1U);
+      EXPECT_EQ(c.bf16_sibling_outputs, 3U);
+      EXPECT_EQ(c.recurrent_state_set_rows, 0U);
+      EXPECT_EQ(c.set_rows, 1U);
+      if (fused_qkv) {
+        EXPECT_EQ(c.gdn_conv, 1U);
+        EXPECT_EQ(c.ssm_conv, 0U);
+      }
+    }
+
+    // 2. Prefill (T=64): fused llmp.kda.chunk_norm_gate replaces fused_chunk + gdn.norm_gate.
+    {
+      const pl::StepShape prefill_shape{
+          .stage = 0,
+          .phase = pl::Phase::kPrefill,
+          .segments = {{.slot = 0, .rows = 64, .past = 0, .outputs = 64, .want_head = true}}};
+      auto step = co::BuildStep(spec, 0, prefill_shape, bindings);
+      ASSERT_TRUE(step.has_value()) << step.error();
+      const Counts c = lower_and_count(*step, prefill_shape);
+      EXPECT_EQ(c.kda_chunk_norm_gate, 1U);
+      EXPECT_EQ(c.kda_write_flag, 0);
+      EXPECT_EQ(c.kda_state_only_flag, 0);
+      EXPECT_EQ(c.gdn_norm_gate, 0U);
+      EXPECT_EQ(c.recurrent_state_set_rows, 0U);
+      EXPECT_EQ(c.set_rows, 1U);
+      if (fused_qkv) {
+        EXPECT_EQ(c.gdn_conv, 1U);
+        EXPECT_EQ(c.ssm_conv, 0U);
+      }
+    }
+
+    // 3. Speculative Verify (T=4): read-only fused_step (write_flag=1), no gdn.history.
+    {
+      const pl::StepShape verify_shape{
+          .stage = 0,
+          .phase = pl::Phase::kVerify,
+          .segments = {{.slot = 0, .rows = 4, .past = 40, .outputs = 4, .want_head = true}}};
+      auto step = co::BuildStep(spec, 0, verify_shape, bindings);
+      ASSERT_TRUE(step.has_value()) << step.error();
+      const Counts c = lower_and_count(*step, verify_shape);
+      EXPECT_EQ(c.kda_step, 1U);
+      EXPECT_EQ(c.kda_write_flag, 1);
+      EXPECT_EQ(c.kda_state_only_flag, 0);
+      EXPECT_EQ(c.gdn_norm_gate, 1U);
+      EXPECT_EQ(c.bf16_siblings, 1U);
+      EXPECT_EQ(c.bf16_sibling_outputs, 3U);
+      EXPECT_EQ(c.gdn_history, 0U);
+      EXPECT_EQ(c.recurrent_state_set_rows, 0U);
+      EXPECT_EQ(c.set_rows, 4U);
+      if (fused_qkv) {
+        EXPECT_EQ(c.gdn_conv, 1U);
+        EXPECT_EQ(c.ssm_conv, 0U);
+      }
+    }
+
+    // 4. Post-Verify Commit (T=2 kept): gdn.history + state_only fused_step, zero recurrent
+    //    set_rows (one set_rows remains for the conv history state store).
+    {
+      const pl::StepShape commit_shape{
+          .stage = 0,
+          .phase = pl::Phase::kVerify,
+          .segments = {{.slot = 0, .rows = 2, .past = 40, .outputs = 0, .want_head = false}}};
+      auto commit = co::BuildCommit(spec, 0, commit_shape, bindings);
+      ASSERT_TRUE(commit.has_value()) << commit.error();
+      const Counts c = lower_and_count(*commit, commit_shape);
+      EXPECT_EQ(c.kda_step, 1U);
+      EXPECT_EQ(c.kda_write_flag, 0);
+      EXPECT_EQ(c.kda_state_only_flag, 1);
+      EXPECT_EQ(c.recurrent_state_set_rows, 0U);
+      EXPECT_EQ(c.set_rows, 1U);
+      if (fused_qkv) {
+        EXPECT_EQ(c.gdn_history, 1U);
+        EXPECT_EQ(c.ssm_conv, 0U);
+      }
+    }
+  }
+}
+
+TEST(GgmlLowerQwen38Test, KdaFusedStepCapabilityParityRejectsGroupedAndBadStateOnlyAndOverflow) {
+  const ex::Registry registry = PlanningRegistry();
+  const auto has_candidate = [&](const ir::GdnStepParams& params, std::uint64_t qk_heads,
+                                 std::uint64_t heads, std::uint64_t tokens,
+                                 std::uint64_t q_tok_stride_bytes, std::string_view target) {
+    constexpr std::uint64_t kD = 128;
+    std::vector<ex::OperandFormat> ops;
+    const auto add_dense = [&](std::uint8_t slot, std::array<std::uint64_t, 4> ne,
+                               ex::OperandMemory mem = {}) {
+      ex::OperandFormat op{};
+      op.operand = slot;
+      op.encoding = llmp::format::Encoding::kF32;
+      op.layout = llmp::format::Layout::kDense;
+      op.ne = ne;
+      if (mem.nb[0] != 0) {
+        op.memory = mem;
+      } else {
+        op.memory = ex::OperandMemory{
+            .nb = {4, ne[0] * 4, ne[0] * ne[1] * 4, ne[0] * ne[1] * ne[2] * 4},
+            .root_alignment = 256,
+        };
+      }
+      ops.push_back(op);
+    };
+    const ex::OperandMemory q_mem{
+        .nb = {4, kD * 4, q_tok_stride_bytes, q_tok_stride_bytes * tokens},
+        .root_alignment = 256,
+    };
+    add_dense(0, {kD, qk_heads, tokens, 1}, q_mem);
+    add_dense(1, {kD, qk_heads, tokens, 1}, q_mem);
+    add_dense(2, {kD, heads, tokens, 1});
+    add_dense(3, {kD, heads, tokens, 1});  // vector gate -> KDA only
+    add_dense(4, {1, heads, tokens, 1});
+    add_dense(5, {kD, kD, heads, 1});
+    if (params.write) {
+      ex::OperandFormat idx{};
+      idx.operand = 6;
+      idx.encoding = llmp::format::Encoding::kI64;
+      idx.layout = llmp::format::Layout::kDense;
+      idx.ne = {1, 1, 1, 1};
+      idx.memory = ex::OperandMemory{.nb = {8, 8, 8, 8}, .root_alignment = 256};
+      ops.push_back(idx);
+    }
+    add_dense(ex::kOutputOperand, {kD, heads, tokens, 1});
+    if (params.write) {
+      add_dense(ex::kOutputOperand + 1, {kD, kD, heads, 1});
+    }
+
+    ex::CapabilityQuery q{};
+    q.op = ir::Fused(ir::FusedKind::kGdnStep);
+    q.arch = 121;
+    q.features = ex::kBf16Mma;
+    q.params = std::as_bytes(std::span(&params, 1));
+    q.operands = ops;
+    const auto matches = ex::Candidates(registry, q);
+    return std::ranges::any_of(matches, [&](std::size_t c) {
+      return registry.at(c).name == target;
+    });
+  };
+
+  // Modulo GQA (grouped=false) and matched heads (grouped=true, qk==heads) are valid.
+  EXPECT_TRUE(has_candidate({.write = true, .state_only = false, .grouped = false}, 4, 8, 1,
+                            128 * 4 * 4, kg::kKdaFusedStepName));
+  EXPECT_TRUE(has_candidate({.write = true, .state_only = false, .grouped = true}, 8, 8, 1,
+                            128 * 8 * 4, kg::kKdaFusedStepName));
+  EXPECT_TRUE(has_candidate({.write = true, .state_only = false, .grouped = true}, 8, 8, 32,
+                            128 * 8 * 4, kg::kKdaFusedChunkName));
+
+  // grouped=true with qk_heads != heads requires contiguous head repetition (not KDA's h % qk).
+  EXPECT_FALSE(has_candidate({.write = true, .state_only = false, .grouped = true}, 4, 8, 1,
+                             128 * 4 * 4, kg::kKdaFusedStepName));
+  EXPECT_FALSE(has_candidate({.write = true, .state_only = false, .grouped = true}, 4, 8, 32,
+                             128 * 4 * 4, kg::kKdaFusedChunkName));
+
+  // state_only=true without write=true is rejected.
+  EXPECT_FALSE(has_candidate({.write = false, .state_only = true, .grouped = false}, 8, 8, 1,
+                             128 * 8 * 4, kg::kKdaFusedStepName));
+  EXPECT_FALSE(has_candidate({.write = false, .state_only = true, .grouped = false}, 8, 8, 32,
+                             128 * 8 * 4, kg::kKdaFusedChunkName));
+
+  // Extent exceeding INT64_MAX (CheckKdaFusedStep AllSane parity) is rejected even when
+  // nb[2]/4 <= INT32_MAX and tokens <= INT32_MAX.
+  const std::uint64_t max_i32_floats = static_cast<std::uint64_t>(INT32_MAX) * 4ULL;
+  const std::uint64_t big_tokens = (std::uint64_t{1} << 30U) + 1000U;
+  EXPECT_FALSE(has_candidate({.write = true, .state_only = false, .grouped = false}, 8, 8,
+                             big_tokens, max_i32_floats, kg::kKdaFusedStepName));
+}

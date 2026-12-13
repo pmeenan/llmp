@@ -657,6 +657,14 @@ constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
      {.operand = 4, .encodings = kF32, .layouts = kDense},
      {.operand = 5, .encodings = kF32F16Q16_0, .layouts = kDenseOrGgml},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 7> kKdaFusedStepRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 8> kGdnChunkRules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -4900,7 +4908,7 @@ bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
 bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::GdnStepParams>(q);
-  if (!p) return false;
+  if (!p || (p->state_only && !p->write)) return false;
   const auto* q_op = Operand(q, 0);
   const auto* k_op = Operand(q, 1);
   const auto* v_op = Operand(q, 2);
@@ -5368,6 +5376,112 @@ bool AcceptsKdaChunk(const ex::CapabilityQuery& q) {
   return std::ranges::all_of(std::array{q_op, k_op, v_op, g_op, s_op, out0, out1},
                              [](const auto* op) {
                                if (!op->memory) return true;
+                               const auto& m = *op->memory;
+                               return m.view_offset % 16 == 0 &&
+                                      (m.root_alignment == 0 || m.root_alignment % 16 == 0);
+                             });
+}
+
+bool AcceptsKdaFusedStep(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnStepParams>(q);
+  if (!p || (p->state_only && !p->write)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0) return false;
+  if (p->write) {
+    const auto* idx = Operand(q, 6);
+    const auto* out1 = Operand(q, kOut + 1);
+    if (!idx || (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
+        idx->layout != Layout::kDense || Has(q, 7) || !out1 || out1->encoding != Encoding::kF32 ||
+        out1->layout != Layout::kDense || Has(q, kOut + 2) || out1->ne != s_op->ne) {
+      return false;
+    }
+  } else {
+    if (Has(q, 6) || Has(q, kOut + 1)) return false;
+  }
+  const auto* out1 = p->write ? Operand(q, kOut + 1) : nullptr;
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  const std::uint64_t s = q_op->ne[0];
+  const std::uint64_t qk_heads = q_op->ne[1];
+  const std::uint64_t tokens = q_op->ne[2];
+  const std::uint64_t heads = v_op->ne[1];
+  if ((s != 32 && s != 64 && s != 128) || v_op->ne[0] != s || qk_heads == 0 || heads == 0 ||
+      heads > 65535 || heads % qk_heads != 0 || (p->grouped && qk_heads != heads) || tokens == 0 ||
+      tokens > static_cast<std::uint64_t>(INT32_MAX) || q_op->ne[3] != 1 ||
+      v_op->ne[2] != tokens || v_op->ne[3] != 1 || k_op->ne != q_op->ne) {
+    return false;
+  }
+  if (!ShapedOperand(q, 3, {s, heads, tokens, 1}) ||
+      !ShapedOperand(q, 4, {1, heads, tokens, 1}) ||
+      !ShapedOperand(q, kOut, {s, heads, tokens, 1})) {
+    return false;
+  }
+  const std::uint64_t state_matrix = s * s * heads;
+  std::uint64_t state_elements = 1;
+  for (const auto dim : s_op->ne) {
+    if (dim == 0 || __builtin_mul_overflow(state_elements, dim, &state_elements)) return false;
+  }
+  if (state_elements != state_matrix) return false;
+  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0) ||
+        m.nb[0] != 4 || m.nb[1] % 4 != 0 || m.nb[2] % 4 != 0 || m.nb[3] % 4 != 0) {
+      return false;
+    }
+  }
+  for (const auto* op : {g_op, b_op, s_op, out0, out1}) {
+    if (!op || !op->memory) continue;
+    if (!PackedOf(op, 4)) return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.nb[2] / 4 > static_cast<std::uint64_t>(INT32_MAX)) return false;
+    std::uint64_t span = 4;
+    for (std::size_t d = 0; d < 4; ++d) {
+      std::uint64_t term = 0;
+      if (__builtin_mul_overflow(op->ne[d] - 1, m.nb[d], &term) ||
+          __builtin_add_overflow(span, term, &span)) {
+        return false;
+      }
+    }
+    if (span > static_cast<std::uint64_t>(INT64_MAX)) return false;
+  }
+  return true;
+}
+
+bool AcceptsKdaFusedChunk(const ex::CapabilityQuery& q) {
+  if ((q.features & ex::kBf16Mma) == 0U || !AcceptsKdaFusedStep(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if ((q_op->ne[0] != 64 && q_op->ne[0] != 128) ||
+      v_op->ne[2] < static_cast<std::uint64_t>(kKdaChunkTokens)) {
+    return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (op->memory && (op->memory->nb[1] % 16 != 0 || op->memory->nb[2] % 16 != 0 ||
+                       op->memory->nb[3] % 16 != 0)) {
+      return false;
+    }
+  }
+  return std::ranges::all_of(std::array{q_op, k_op, v_op, g_op, s_op, out0, out1},
+                             [](const auto* op) {
+                               if (!op || !op->memory) return true;
                                const auto& m = *op->memory;
                                return m.view_offset % 16 == 0 &&
                                       (m.root_alignment == 0 || m.root_alignment % 16 == 0);
@@ -8459,6 +8573,15 @@ const std::array kEntries = {
           "; positive representable F32/BF16 rows and U32 taps; old history for short chunks"},
     Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaStepRules, &AcceptsGdnStep, false),
           "; selectable for the build's SASS architectures: heads of 128, up to 16 tokens"},
+    Entry{kKdaFusedStepName,
+          Cap(F(FusedKind::kGdnStep), kKdaFusedStepRules, &AcceptsKdaFusedStep, false, {}, 1),
+          "; selectable for the build's SASS architectures: direct-state vector-gate KDA "
+          "(g[d,h,t,1]) for 32-, 64-, or 128-wide heads; optional verify read-only and commit "
+          "state-only"},
+    Entry{kKdaFusedChunkName,
+          Cap(F(FusedKind::kGdnStep), kKdaFusedStepRules, &AcceptsKdaFusedChunk, false, {}, 2),
+          "; selectable for kBf16Mma devices: direct-state vector-gate KDA for 64- or 128-wide "
+          "heads from 32 tokens in 32-token WY chunks on BF16-pair tensor cores"},
     Entry{kGdnOwnersConvName,
           Cap(F(FusedKind::kGdnOwnersConv), kGdnOwnersConvRules, &AcceptsGdnOwnersConv, true),
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, 1 to 7 "

@@ -7168,11 +7168,14 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
-    if (impl.name == kGdnStepName && want.size() == 1) {
+    const bool pair_gdn = impl.name == kGdnStepName;
+    const bool pair_kda = impl.name == kKdaFusedChunkName;
+    if ((pair_gdn || pair_kda) && want.size() == 1) {
       if (const auto next = next_real(i);
           next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
           wanted[*next].size() == 1 && dead_tensor(want[0], wanted[*next][0]) &&
-          GdnStepNormGatePairs(want[0], wanted[*next][0])) {
+          (pair_gdn ? GdnStepNormGatePairs(want[0], wanted[*next][0])
+                    : KdaChunkNormGatePairs(want[0], wanted[*next][0]))) {
         ggml_tensor* const st_step = want[0];
         ggml_tensor* const ng = wanted[*next][0];
         auto same_storage = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
@@ -7202,7 +7205,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (disjoint) {
           const std::array origins{i, *next};
           want.push_back(ng);
-          if (auto e = emit(kGdnStepNormGateName, std::move(want), origins); !e) return e;
+          if (auto e = emit(pair_gdn ? kGdnStepNormGateName : kKdaChunkNormGateName,
+                            std::move(want), origins);
+              !e)
+            return e;
           continue;
         }
       }
@@ -10091,8 +10097,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           ggml_reshape_4d(c_, src(5), state_ne0, static_cast<std::int64_t>(v.ne(0)),
                           static_cast<std::int64_t>(v.ne(1)), 1);
       Node(state, id);
-      ggml_tensor* t = GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write,
-                               p.state_only, p.grouped);
+      const std::string_view sel = Selected(id);
+      const bool kda_fused = sel == kKdaFusedStepName || sel == kKdaFusedChunkName;
+      ggml_tensor* t =
+          kda_fused
+              ? KdaFusedStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write,
+                             p.state_only)
+              : GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write, p.state_only,
+                        p.grouped);
       Node(t, id);
       set(0, t);
       if (p.write) {
@@ -11947,6 +11959,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a GDN step/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckGdnStepNormGate(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kKdaChunkNormGateName) {
+      if (step.nodes.size() != 2)
+        return Refused("a KDA chunk/norm_gate pair without its two nodes");
+      if (!measuring) valid = CheckKdaChunkNormGate(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kMoeCombineAddName) {
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/add pair without its two nodes");
@@ -12038,6 +12054,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         valid = CheckKdaStep(node);
       } else if (!measuring && step.implementation == kKdaChunkName) {
         valid = CheckKdaChunk(node);
+      } else if (!measuring && step.implementation == kKdaFusedStepName) {
+        valid = CheckKdaFusedStep(node);
+      } else if (!measuring && step.implementation == kKdaFusedChunkName) {
+        valid = CheckKdaFusedChunk(node);
       } else if (!measuring && step.implementation == kGatedDeltaNetName) {
         valid = CheckGatedDeltaNet(node);
       } else if (!measuring && step.implementation == kGdnRectName) {
@@ -12072,6 +12092,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kGdnStep:
             valid = CheckGdnStep(node);
+            break;
+          case LlmpOp::kKdaFusedStep:
+            valid = CheckKdaFusedStep(node);
             break;
           case LlmpOp::kGdnOwnersConv:
             valid = CheckGdnOwnersConv(node);
@@ -12302,7 +12325,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kGdnStep)) {
         if (n.Params<ir::GdnStepParams>().write) return false;
         if (&graph == &g_) return true;
-        return planned_implementation(graph, n) == kGdnStepName;
+        const std::string_view selected = planned_implementation(graph, n);
+        return selected == kGdnStepName || selected == kKdaFusedStepName ||
+               selected == kKdaFusedChunkName;
       }
       if (n.key == ir::Primitive(Op::kSsmConv)) {
         if (&graph == &g_) return true;

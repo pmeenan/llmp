@@ -1721,6 +1721,18 @@ LLMP_GGML_RECIPE("llmp.kda.chunk", llmp::ir::Primitive(llmp::ir::Op::kGatedDelta
                  1, ([](ConstNodes n) { return CheckKdaChunk(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunKdaChunk(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.kda.fused_step", llmp::ir::Fused(llmp::ir::FusedKind::kGdnStep),
+                 "KdaStepKernel in-place over direct F32 state: vector-gate KDA recurrence, "
+                 "optional state writeback and commit state-only output omission",
+                 1, ([](ConstNodes n) { return CheckKdaFusedStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaFusedStep(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.kda.fused_chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnStep),
+                 "KdaChunkKernel in-place over direct F32 state: vector-gate KDA 32-token WY/UT "
+                 "chunked prefill, optional state writeback",
+                 1, ([](ConstNodes n) { return CheckKdaFusedChunk(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunKdaFusedChunk(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gdn.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnChunk),
                  "GdnChunkedKernel<8, F32 or BF16 rows>: llmp.gdn.conv's convolution, SiLU and "
                  "L2 norms in the chunked recurrence's loads, key heads read in place",
@@ -2071,6 +2083,14 @@ LLMP_GGML_RECIPE(kGdnStepNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNor
                  2, ([](ConstNodes n) { return CheckGdnStepNormGate(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunGdnStepNormGate(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kKdaChunkNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
+                 "KdaChunkKernel<128> epilogue: fused KDA chunked prefill + gated output RMSNorm "
+                 "(F32 or BF16), 1 CTA per head; paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckKdaChunkNormGate(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunKdaChunkNormGate(launch, n[0], n[1]);
                  }))
 
 LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),

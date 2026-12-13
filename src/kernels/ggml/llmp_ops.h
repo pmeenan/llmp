@@ -226,6 +226,7 @@ enum class LlmpOp : std::uint8_t {
   kQ16_0Decode,
   kQ16_0Store,
   kMlaKvPrep,
+  kKdaFusedStep,
 };
 
 class LaunchContext;
@@ -898,6 +899,15 @@ bool KdaStepFits(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckKdaStep(const ggml_tensor* node);
 bool KdaChunkFits(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckKdaChunk(const ggml_tensor* node);
+// Direct-state fused KDA recurrence (ir FusedKind::kGdnStep with vector gate
+// g[d,h,t,1]): reads state in-place, optionally writes it back when
+// write_state is set (op_params[0] == 0), and skips writing dst when
+// state_only is set (op_params[1] != 0).
+ggml_tensor* KdaFusedStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                          ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state,
+                          bool state_only);
+std::expected<void, KernelFailure> CheckKdaFusedStep(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckKdaFusedChunk(const ggml_tensor* node);
 // llmp.gdn.chunk (ir kGdnChunk; gdn_chunked.cu): llmp.gdn.conv folded into
 // the chunked recurrence's loads. x F32 or BF16 [channels, t] (the qkv rows
 // before the convolution), its history F32 [3 · channels] and weight F32
@@ -1100,6 +1110,15 @@ std::expected<void, KernelFailure> CheckGdnStepNormGate(const ggml_tensor* step,
                                                         const ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnStepNormGate(LaunchContext& launch, ggml_tensor* step,
                                                       ggml_tensor* norm_gate);
+// Fused KDA chunked prefill + gated output RMSNorm (F32 or BF16), paired by
+// lowering when llmp.kda.fused_chunk (!state_only) feeds llmp.gdn.norm_gate
+// exclusively with 128-wide heads from 32 tokens.
+inline constexpr std::string_view kKdaChunkNormGateName = "llmp.kda.chunk_norm_gate";
+bool KdaChunkNormGatePairs(const ggml_tensor* chunk, const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chunk,
+                                                         const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, ggml_tensor* chunk,
+                                                       ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 
@@ -1660,6 +1679,8 @@ std::expected<void, KernelFailure> RunGatedDeltaNetChunked(
     GdnClusterPolicy cluster_policy = GdnClusterPolicy::kAuto);
 std::expected<void, KernelFailure> RunKdaStep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunKdaChunk(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaFusedStep(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunKdaFusedChunk(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnChunk(
     LaunchContext& launch, ggml_tensor* node,

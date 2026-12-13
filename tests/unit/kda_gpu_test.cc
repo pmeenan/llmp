@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // GPU unit tests and microbenchmark for vector-gate KDA kernels:
-//   - llmp.kda.step (register-tiled F32 state recurrence)
-//   - llmp.kda.chunk (32-token WY/UT chunked prefill on BF16-pair tensor cores)
+//   - llmp.kda.step / llmp.kda.fused_step (register-tiled F32 state recurrence)
+//   - llmp.kda.chunk / llmp.kda.fused_chunk (32-token WY/UT chunked prefill on BF16-pair MMA)
+//   - llmp.kda.chunk_norm_gate (fused chunked prefill + RMSNorm * sigmoid/SiLU epilogue)
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -209,6 +211,72 @@ class KdaGpuTest : public ::testing::Test {
     EXPECT_EQ(cudaMemcpy(host.data(), tensor->data, ggml_nbytes(tensor), cudaMemcpyDeviceToHost),
               cudaSuccess);
     return host;
+  }
+
+  static std::uint16_t FloatToBf16(float f) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) return static_cast<std::uint16_t>((u >> 16) | 0x0040U);
+    const std::uint32_t lsb = (u >> 16) & 1U;
+    u += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(u >> 16);
+  }
+
+  static float Bf16ToFloat(std::uint16_t b) {
+    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+  }
+
+  ggml_tensor* LeafBf16(ggml_tensor* tensor, const std::vector<float>& data) {
+    const std::uint64_t address = Allocate(ggml_nbytes(tensor));
+    TensorArena::Bind(tensor, address);
+    std::vector<std::uint16_t> bf16(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i) {
+      bf16[i] = FloatToBf16(data[i]);
+    }
+    EXPECT_EQ(bf16.size() * sizeof(std::uint16_t), ggml_nbytes(tensor));
+    EXPECT_EQ(cudaMemcpy(tensor->data, bf16.data(), ggml_nbytes(tensor), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    return tensor;
+  }
+
+  std::vector<float> DownloadAsFloat(const ggml_tensor* tensor) {
+    if (tensor->type == GGML_TYPE_F32) return Download(tensor);
+    EXPECT_EQ(tensor->type, GGML_TYPE_BF16);
+    Finish();
+    std::vector<std::uint16_t> raw(static_cast<std::size_t>(ggml_nelements(tensor)));
+    EXPECT_EQ(cudaMemcpy(raw.data(), tensor->data, ggml_nbytes(tensor), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    std::vector<float> out(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      out[i] = Bf16ToFloat(raw[i]);
+    }
+    return out;
+  }
+
+  static std::vector<double> ReferenceNormGate(const std::vector<double>& attn,
+                                               const std::vector<float>& nw,
+                                               const std::vector<float>& z, std::size_t d,
+                                               std::size_t rows, float eps, bool gate_silu) {
+    std::vector<double> want(d * rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+      double ss = 0.0;
+      for (std::size_t i = 0; i < d; ++i) {
+        const double v = attn[(row * d) + i];
+        ss += v * v;
+      }
+      const double inv = 1.0 / std::sqrt((ss / static_cast<double>(d)) + static_cast<double>(eps));
+      for (std::size_t i = 0; i < d; ++i) {
+        const double zv = static_cast<double>(z[(row * d) + i]);
+        const double sig = 1.0 / (1.0 + std::exp(-zv));
+        const double g = gate_silu ? (zv * sig) : sig;
+        want[(row * d) + i] = attn[(row * d) + i] * inv * static_cast<double>(nw[i]) * g;
+      }
+    }
+    return want;
   }
 
   struct CaseData {
@@ -547,6 +615,39 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
     if (chunk_us > 0.0f) {
       std::cout << " | chunk=" << std::setw(8) << chunk_us << " us";
     }
+    if (has_bf16 && (t == 512 || t == 8192)) {
+      ggml_context* ctx = arena_->context();
+      ggml_tensor* fc = Place(kg::KdaFusedStep(ctx, cd.node->src[0], cd.node->src[1],
+                                               cd.node->src[2], cd.node->src[3], cd.node->src[4],
+                                               cd.node->src[5], /*write_state=*/true,
+                                               /*state_only=*/false));
+      std::vector<float> nw_vec(kD, 1.0f);
+      std::vector<float> z_vec(kD * kH * t, 0.25f);
+      ggml_tensor* t_nw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), nw_vec);
+      ggml_tensor* t_z_f32 = Leaf(
+          ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD * kH),
+                             static_cast<std::int64_t>(t)),
+          z_vec);
+      ggml_tensor* t_z_bf16 = LeafBf16(
+          ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, static_cast<std::int64_t>(kD * kH),
+                             static_cast<std::int64_t>(t)),
+          z_vec);
+      ggml_tensor* ng_f32 =
+          Place(kg::GdnNormGate(ctx, fc, t_nw, t_z_f32, 1e-5f, GGML_TYPE_F32, /*gate=*/0));
+      ggml_tensor* ng_bf16 =
+          Place(kg::GdnNormGate(ctx, fc, t_nw, t_z_bf16, 1e-5f, GGML_TYPE_BF16, /*gate=*/0));
+
+      const float fc_us = bench([&] { return kg::RunKdaFusedChunk(*launch_, fc); }, 3, batch, 7);
+      const float ng_us = bench([&] { return kg::RunGdnNormGate(*launch_, ng_f32); }, 3, batch, 7);
+      const float cng_f32_us =
+          bench([&] { return kg::RunKdaChunkNormGate(*launch_, fc, ng_f32); }, 3, batch, 7);
+      const float cng_bf16_us =
+          bench([&] { return kg::RunKdaChunkNormGate(*launch_, fc, ng_bf16); }, 3, batch, 7);
+      std::cout << " | fused_chunk=" << std::setw(7) << fc_us
+                << " | fc+ng=" << std::setw(7) << (fc_us + ng_us)
+                << " | cng_f32=" << std::setw(7) << cng_f32_us
+                << " | cng_bf16=" << std::setw(7) << cng_bf16_us;
+    }
     if (ggml_us > 0.0f) {
       std::cout << " | ggml=" << std::setw(8) << ggml_us << " us"
                 << " (speedup=" << std::setprecision(2)
@@ -560,19 +661,25 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
   std::cout << "\n=== KDA Cold-HBM Microbench (H=64, D=128, 16x4MB rotated state) ===\n";
   constexpr std::size_t kRing = 16;
   for (std::size_t t : {std::size_t{1}, std::size_t{8}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(256).value());
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
     std::vector<ggml_tensor*> ring_nodes;
+    std::vector<ggml_tensor*> ring_fused;
     ring_nodes.reserve(kRing);
+    ring_fused.reserve(kRing);
     for (std::size_t r = 0; r < kRing; ++r) {
-      ring_nodes.push_back(BuildCase(kD, kH, kH, t, 1, static_cast<std::uint32_t>(1000 + r + t)).node);
+      auto rcd = BuildCase(kD, kH, kH, t, 1, static_cast<std::uint32_t>(1000 + r + t));
+      ring_nodes.push_back(rcd.node);
+      ring_fused.push_back(Place(kg::KdaFusedStep(
+          arena_->context(), rcd.node->src[0], rcd.node->src[1], rcd.node->src[2], rcd.node->src[3],
+          rcd.node->src[4], rcd.node->src[5], /*write_state=*/true, /*state_only=*/false)));
     }
     const double state_bytes = 2.0 * static_cast<double>(kH * kD * kD) * sizeof(float);
     const double tok_bytes = 5.0 * static_cast<double>(kH * kD * t) * sizeof(float);
     const double total_gb = (state_bytes + tok_bytes) / 1e9;
 
-    auto bench_ring = [&](auto&& launch_one) -> float {
+    auto bench_ring = [&](const std::vector<ggml_tensor*>& nodes, auto&& launch_one) -> float {
       for (std::size_t r = 0; r < kRing; ++r) {
-        EXPECT_TRUE(launch_one(ring_nodes[r]).has_value());
+        EXPECT_TRUE(launch_one(nodes[r]).has_value());
       }
       Finish();
       cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
@@ -580,7 +687,7 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
       for (std::size_t it = 0; it < ms.size(); ++it) {
         EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
         for (std::size_t r = 0; r < kRing; ++r) {
-          EXPECT_TRUE(launch_one(ring_nodes[r]).has_value());
+          EXPECT_TRUE(launch_one(nodes[r]).has_value());
         }
         EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
         EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
@@ -591,18 +698,179 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
       return ms[ms.size() / 2] * 1000.0f;
     };
 
-    const float step_us = bench_ring([&](ggml_tensor* n) { return kg::RunKdaStep(*launch_, n); });
-    const float ggml_us = bench_ring([&](ggml_tensor* n) { return kg::GatedDeltaNet(*launch_, n); });
+    const float step_us =
+        bench_ring(ring_nodes, [&](ggml_tensor* n) { return kg::RunKdaStep(*launch_, n); });
+    const float fused_us =
+        bench_ring(ring_fused, [&](ggml_tensor* n) { return kg::RunKdaFusedStep(*launch_, n); });
+    const float ggml_us =
+        bench_ring(ring_nodes, [&](ggml_tensor* n) { return kg::GatedDeltaNet(*launch_, n); });
     std::cout << std::fixed << std::setprecision(1) << "T=" << std::setw(4) << t
               << " | step=" << std::setw(6) << step_us << " us (" << std::setw(5)
               << (total_gb / (static_cast<double>(step_us) * 1e-6)) << " GB/s)"
+              << " | fused_step=" << std::setw(6) << fused_us << " us (" << std::setw(5)
+              << (total_gb / (static_cast<double>(fused_us) * 1e-6)) << " GB/s)"
               << " | ggml=" << std::setw(6) << ggml_us << " us (" << std::setw(5)
               << (total_gb / (static_cast<double>(ggml_us) * 1e-6)) << " GB/s)"
-              << " | speedup=" << std::setprecision(2) << (ggml_us / step_us) << "x\n";
+              << " | speedup=" << std::setprecision(2) << (ggml_us / fused_us) << "x\n";
   }
 
   cudaEventDestroy(ev0);
   cudaEventDestroy(ev1);
+}
+
+TEST_F(KdaGpuTest, FusedStepAndChunkRespectWriteAndStateOnly) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  const bool has_bf16 = facts && facts->bf16_mma;
+
+  struct Shape {
+    std::size_t h, qk_h, d;
+  };
+  const std::vector<Shape> shapes = {{8, 4, 128}, {8, 8, 64}};
+  std::uint32_t seed = 5500;
+  for (const auto& sh : shapes) {
+    for (std::size_t t : {std::size_t{1}, std::size_t{8}, std::size_t{48}}) {
+      for (const bool use_chunk : {false, true}) {
+        if (use_chunk && (!has_bf16 || t < 32)) continue;
+        const double bound = use_chunk ? 1e-7 : 1e-10;
+        const std::string tag = std::string(use_chunk ? "fused_chunk" : "fused_step") +
+                                " H=" + std::to_string(sh.h) + " QK=" + std::to_string(sh.qk_h) +
+                                " D=" + std::to_string(sh.d) + " T=" + std::to_string(t);
+        auto run_fn = [&](ggml_tensor* n) {
+          return use_chunk ? kg::RunKdaFusedChunk(*launch_, n) : kg::RunKdaFusedStep(*launch_, n);
+        };
+
+        // 1. write_state=true, state_only=false: updates state in-place and writes attn output.
+        {
+          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
+          const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
+                                        cd.beta, cd.s);
+          ggml_tensor* st = cd.node->src[5];
+          ggml_tensor* node = Place(kg::KdaFusedStep(arena_->context(), cd.node->src[0],
+                                                     cd.node->src[1], cd.node->src[2],
+                                                     cd.node->src[3], cd.node->src[4], st,
+                                                     /*write_state=*/true, /*state_only=*/false));
+          ASSERT_TRUE(run_fn(node).has_value()) << tag << " write";
+          const std::vector<float> got_o = Download(node);
+          const std::vector<float> got_s = Download(st);
+          EXPECT_LE(Nmse(got_o, ref.attn), bound) << tag << " write attn";
+          EXPECT_LE(Nmse(got_s, ref.state), bound) << tag << " write state";
+        }
+
+        // 2. write_state=false (kVerify): writes attn output, leaves state bit-identical.
+        {
+          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
+          const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
+                                        cd.beta, cd.s);
+          ggml_tensor* st = cd.node->src[5];
+          ggml_tensor* node = Place(kg::KdaFusedStep(arena_->context(), cd.node->src[0],
+                                                     cd.node->src[1], cd.node->src[2],
+                                                     cd.node->src[3], cd.node->src[4], st,
+                                                     /*write_state=*/false, /*state_only=*/false));
+          ASSERT_TRUE(run_fn(node).has_value()) << tag << " readonly";
+          const std::vector<float> got_o = Download(node);
+          const std::vector<float> got_s = Download(st);
+          EXPECT_LE(Nmse(got_o, ref.attn), bound) << tag << " readonly attn";
+          EXPECT_EQ(got_s, cd.s) << tag << " readonly mutated state!";
+        }
+
+        // 3. write_state=true, state_only=true (Commit): updates state, leaves dst untouched.
+        {
+          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
+          const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
+                                        cd.beta, cd.s);
+          ggml_tensor* st = cd.node->src[5];
+          ggml_tensor* node = Place(kg::KdaFusedStep(arena_->context(), cd.node->src[0],
+                                                     cd.node->src[1], cd.node->src[2],
+                                                     cd.node->src[3], cd.node->src[4], st,
+                                                     /*write_state=*/true, /*state_only=*/true));
+          std::vector<float> sentinel(sh.d * sh.h * t, -123.5f);
+          ASSERT_EQ(cudaMemcpy(node->data, sentinel.data(), ggml_nbytes(node),
+                               cudaMemcpyHostToDevice),
+                    cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          ASSERT_TRUE(run_fn(node).has_value()) << tag << " state_only";
+          const std::vector<float> got_o = Download(node);
+          const std::vector<float> got_s = Download(st);
+          EXPECT_EQ(got_o, sentinel) << tag << " state_only touched dst!";
+          EXPECT_LE(Nmse(got_s, ref.state), bound) << tag << " state_only state";
+        }
+      }
+    }
+  }
+}
+
+TEST_F(KdaGpuTest, ChunkNormGateMatchesFp64Reference) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  if (!facts || !facts->bf16_mma) {
+    GTEST_SKIP() << "device lacks kBf16Mma";
+  }
+
+  constexpr std::size_t kD = 128;
+  constexpr std::size_t kH = 8;
+  constexpr std::size_t kT = 48;
+  std::uint32_t seed = 5600;
+  for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+    for (const ggml_type z_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+      for (const std::int32_t gate : {0, 1}) {
+        for (const bool write_state : {true, false}) {
+          for (const bool extreme : {false, true}) {
+            if (extreme && (dst_type != GGML_TYPE_F32 || z_type != GGML_TYPE_F32 || !write_state)) {
+              continue;  // cover extreme-decay FP32 fallback without repeating all combos
+            }
+            arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+            auto cd = BuildCase(kD, kH, 4, kT, 1, seed++, extreme ? -8.0f : -1.5f,
+                                extreme ? -3.0f : -0.02f);
+            const auto ref =
+                ReferenceKda(kD, kH, 4, kT, 1, 1, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
+
+            std::mt19937 rng(seed++);
+            std::normal_distribution<float> dist(0.0f, 1.0f);
+            std::vector<float> nw(kD);
+            std::vector<float> z(kD * kH * kT);
+            for (float& x : nw) x = dist(rng);
+            for (float& x : z) x = dist(rng);
+
+            ggml_context* ctx = arena_->context();
+            ggml_tensor* st = cd.node->src[5];
+            ggml_tensor* chunk = Place(kg::KdaFusedStep(
+                ctx, cd.node->src[0], cd.node->src[1], cd.node->src[2], cd.node->src[3],
+                cd.node->src[4], st, write_state, /*state_only=*/false));
+            ggml_tensor* t_nw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), nw);
+            ggml_tensor* raw_z = ggml_new_tensor_2d(
+                ctx, z_type, static_cast<std::int64_t>(kD * kH), static_cast<std::int64_t>(kT));
+            ggml_tensor* t_z = (z_type == GGML_TYPE_BF16) ? LeafBf16(raw_z, z) : Leaf(raw_z, z);
+            ggml_tensor* ng =
+                Place(kg::GdnNormGate(ctx, chunk, t_nw, t_z, 1e-5f, dst_type, gate));
+
+            ASSERT_TRUE(kg::RunKdaChunkNormGate(*launch_, chunk, ng).has_value());
+
+            std::vector<float> z_eff = z;
+            if (z_type == GGML_TYPE_BF16) {
+              for (float& x : z_eff) x = Bf16ToFloat(FloatToBf16(x));
+            }
+            const std::vector<double> want_out =
+                ReferenceNormGate(ref.attn, nw, z_eff, kD, kH * kT, 1e-5f, gate == 1);
+            const std::vector<float> got_out = DownloadAsFloat(ng);
+            const double out_bound = (dst_type == GGML_TYPE_BF16) ? 1e-4 : 1e-7;
+            EXPECT_LE(Nmse(got_out, want_out), out_bound)
+                << "dst=" << (dst_type == GGML_TYPE_BF16 ? "BF16" : "F32")
+                << " z=" << (z_type == GGML_TYPE_BF16 ? "BF16" : "F32") << " gate=" << gate
+                << " write=" << write_state << " extreme=" << extreme;
+
+            const std::vector<float> got_s = Download(st);
+            if (write_state) {
+              EXPECT_LE(Nmse(got_s, ref.state), 1e-7);
+            } else {
+              EXPECT_EQ(got_s, cd.s) << "read-only chunk_norm_gate mutated state!";
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

@@ -206,6 +206,7 @@ constinit std::array kTagSsmOwnersScan = std::to_array("llmp.ssm.owners_scan");
 constinit std::array kTagGdnRect = std::to_array("llmp.gdn.rect");
 constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 constinit std::array kTagMlaKvPrep = std::to_array("llmp.mla.kv_prep");
+constinit std::array kTagKdaFusedStep = std::to_array("llmp.kda.fused_step");
 
 // Where a norm's epsilon sits in op_params: after GGML's custom parameters.
 constexpr std::size_t kEpsOffset = 32;
@@ -347,6 +348,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4QHead.data(), LlmpOp::kDsv4QHead},
       {kTagDsv4OutA.data(), LlmpOp::kDsv4OutA},
       {kTagGdnStep.data(), LlmpOp::kGdnStep},
+      {kTagKdaFusedStep.data(), LlmpOp::kKdaFusedStep},
       {kTagSsmScan.data(), LlmpOp::kSsmScan},
       {kTagSsmDt.data(), LlmpOp::kSsmDt},
       {kTagSsmGateNorm.data(), LlmpOp::kSsmGateNorm},
@@ -995,6 +997,14 @@ ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
                   {write_state ? 0 : 1, (write_state && state_only) ? 1 : 0, grouped ? 1 : 0});
+}
+
+ggml_tensor* KdaFusedStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                          ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state,
+                          bool state_only) {
+  return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
+                         {q, k, v, g, beta, state}, kTagKdaFusedStep.data()),
+                  {write_state ? 0 : 1, (write_state && state_only) ? 1 : 0});
 }
 
 ggml_tensor* Q16_0Decode(ggml_context* context, ggml_tensor* src) {
@@ -4237,6 +4247,49 @@ std::expected<void, KernelFailure> CheckGdnStepNormGate(const ggml_tensor* step,
   return {};
 }
 
+bool KdaChunkNormGatePairs(const ggml_tensor* chunk, const ggml_tensor* norm_gate) {
+  if (chunk == nullptr || norm_gate == nullptr || LlmpOpOf(chunk) != LlmpOp::kKdaFusedStep ||
+      LlmpOpOf(norm_gate) != LlmpOp::kGdnNormGate || norm_gate->src[0] != chunk) {
+    return false;
+  }
+  if (norm_gate->type != GGML_TYPE_F32 && norm_gate->type != GGML_TYPE_BF16) {
+    return false;
+  }
+  const bool write = LlmpOpInt(chunk, 0) != 1;
+  const bool state_only = write && LlmpOpInt(chunk, 1) == 1;
+  if (state_only) return false;
+  const ggml_tensor* v = chunk->src[2];
+  return v != nullptr && v->ne[0] == 128 && v->ne[2] >= kKdaChunkTokens;
+}
+
+std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chunk,
+                                                         const ggml_tensor* norm_gate) {
+  if (auto checked = CheckKdaFusedChunk(chunk); !checked) return checked;
+  if (auto checked = CheckGdnNormGate(norm_gate); !checked) return checked;
+  if (!KdaChunkNormGatePairs(chunk, norm_gate)) {
+    return Rejected(
+        "llmp.kda.chunk_norm_gate requires paired non-state-only kda.fused_chunk (d=128) and "
+        "F32/BF16 norm_gate");
+  }
+  const ggml_tensor* q = chunk->src[0];
+  const ggml_tensor* k = chunk->src[1];
+  const ggml_tensor* v = chunk->src[2];
+  const ggml_tensor* g = chunk->src[3];
+  const ggml_tensor* beta = chunk->src[4];
+  const ggml_tensor* st = chunk->src[5];
+  const ggml_tensor* weight = norm_gate->src[1];
+  const ggml_tensor* z = norm_gate->src[2];
+  for (const ggml_tensor* t : {q, k, v, g, beta, st}) {
+    if (!Disjoint(norm_gate, t, false)) {
+      return Rejected("llmp.kda.chunk_norm_gate output overlaps chunk operand");
+    }
+  }
+  if (!Disjoint(st, weight, false) || !Disjoint(st, z, false)) {
+    return Rejected("llmp.kda.chunk_norm_gate state overlaps norm_gate operand");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Decode, 1); !checked) return checked;
   const ggml_tensor* src = node->src[0];
@@ -5039,6 +5092,83 @@ std::expected<void, KernelFailure> CheckKdaChunk(const ggml_tensor* node) {
     if (!AlignedEverywhere(t, 16)) {
       return Rejected(
           "llmp.kda.chunk requires 16-byte aligned q, k, v, g, state and output operands");
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckKdaFusedStep(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kKdaFusedStep, 6); !checked) {
+    return checked;
+  }
+  const std::int32_t write_flag = LlmpOpInt(node, 0);
+  const std::int32_t state_only_flag = LlmpOpInt(node, 1);
+  if ((write_flag != 0 && write_flag != 1) || (state_only_flag != 0 && state_only_flag != 1) ||
+      (write_flag != 0 && state_only_flag != 0)) {
+    return Rejected("llmp.kda.fused_step invalid write/state_only parameters");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* g = node->src[3];
+  const ggml_tensor* beta = node->src[4];
+  const ggml_tensor* state = node->src[5];
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
+    if (!IsF32(tensor)) {
+      return Rejected("llmp.kda.fused_step takes F32 operands");
+    }
+  }
+  if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
+      !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v, g, beta, state})) {
+    return Rejected("llmp.kda.fused_step on an empty, unmeasurable or stale tensor");
+  }
+  const std::int64_t s = v->ne[0];
+  const std::int64_t heads = v->ne[1];
+  const std::int64_t tokens = v->ne[2];
+  if ((s != 32 && s != 64 && s != 128) || v->ne[3] != 1 || !ggml_are_same_shape(q, k) ||
+      q->ne[0] != s || q->ne[2] != tokens || q->ne[3] != 1 || q->ne[1] <= 0 ||
+      heads % q->ne[1] != 0 || !Shaped(g, s, heads, tokens) || !Shaped(beta, 1, heads, tokens) ||
+      !Shaped(state, s, s, heads) || !Shaped(node, s, heads, tokens) || tokens < 1 ||
+      std::cmp_greater(tokens, kInt32Max) || heads > 65535) {
+    return Rejected(
+        "llmp.kda.fused_step takes one sequence of 32-, 64-, or 128-wide heads and a vector gate "
+        "g[d,h,t,1]");
+  }
+  if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(v) || !ggml_are_same_stride(q, k) ||
+      !detail::ElementStrides(q) || !detail::ElementStrides(v) ||
+      std::cmp_greater(q->nb[2] / sizeof(float), kInt32Max) ||
+      std::cmp_greater(v->nb[2] / sizeof(float), kInt32Max)) {
+    return Rejected("llmp.kda.fused_step needs contiguous rows of q, k and v");
+  }
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, state, node}) {
+    if (!Aligned(tensor, sizeof(float))) {
+      return Rejected("llmp.kda.fused_step operands at misaligned addresses");
+    }
+  }
+  for (const ggml_tensor* tensor : {q, k, v, g, beta}) {
+    if (!Disjoint(state, tensor, /*in_place=*/false) || !Disjoint(node, tensor, false)) {
+      return Rejected("llmp.kda.fused_step state and output must not overlap inputs");
+    }
+  }
+  if (!Disjoint(node, state, /*in_place=*/false)) {
+    return Rejected("llmp.kda.fused_step output must not overlap state");
+  }
+  return CheckDense(node, {g, beta, state});
+}
+
+std::expected<void, KernelFailure> CheckKdaFusedChunk(const ggml_tensor* node) {
+  if (auto checked = CheckKdaFusedStep(node); !checked) {
+    return checked;
+  }
+  const std::int64_t s = node->src[2]->ne[0];
+  if ((s != 64 && s != 128) || node->src[2]->ne[2] < kKdaChunkTokens) {
+    return Rejected("llmp.kda.fused_chunk takes 64- or 128-wide heads from 32 tokens");
+  }
+  for (const ggml_tensor* t : std::initializer_list<const ggml_tensor*>{
+           node->src[0], node->src[1], node->src[2], node->src[3], node->src[5], node}) {
+    if (!AlignedEverywhere(t, 16)) {
+      return Rejected(
+          "llmp.kda.fused_chunk requires 16-byte aligned q, k, v, g, state and output operands");
     }
   }
   return {};
