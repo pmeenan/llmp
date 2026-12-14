@@ -944,7 +944,10 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     stage = policy_.injected_stage;
   }
   const std::uint16_t component =
-      (stage != policy_.active_stage && weight) ? weight->reference.component : node.component;
+      ((stage != policy_.active_stage || node.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) &&
+       weight)
+          ? weight->reference.component
+          : node.component;
   for (const auto& entry : facts->entries()) {
     if (entry.change != change || entry.stage != stage || entry.component != component ||
         entry.anchor != anchor || entry.arch != device_.arch || shape.rows < entry.min_rows ||
