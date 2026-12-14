@@ -447,32 +447,7 @@ std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfil
     const LinearCost cost = CostModel(wave_width, context_band);
     const bool flat_calibrated = cost.calibrated && cost.c0 > 0.0 && (cost.c1 / cost.c0) < 0.08;
     if (!flat_calibrated) {
-      if (wave_width == 1U) {
-        if (context_band >= 2U && cap > 3U) {
-          const std::uint32_t ref_w = std::min<std::uint32_t>(3U, max_depth_);
-          const double high_acc = 1.0 + (kHighAcceptanceRate * static_cast<double>(ref_w));
-          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
-            cap = 3U;
-          }
-        }
-      } else if (wave_width == 2U) {
-        if (cap > 4U) {
-          const std::uint32_t ref_w = std::min<std::uint32_t>(4U, max_depth_);
-          const double high_acc = 1.0 + (kHighAcceptanceRate * static_cast<double>(ref_w));
-          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
-            cap = 4U;
-          }
-        }
-      } else if (wave_width >= 3U) {
-        constexpr double kMoeWideHighAcceptanceRate = 0.85;
-        if (cap > 3U) {
-          const std::uint32_t ref_w = std::min<std::uint32_t>(3U, max_depth_);
-          const double high_acc = 1.0 + (kMoeWideHighAcceptanceRate * static_cast<double>(ref_w));
-          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
-            cap = 3U;
-          }
-        }
-      }
+      cap = std::min(cap, MoeBlockCap(wave_width, context_band));
     }
   }
   const std::uint32_t compact_cap = compact_wave_cap();
@@ -607,13 +582,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
       // Parallel block drafters on MoE models cap cold-start by wave width and
       // context band: C1 short -> b=4 (M=5), C1 8K+ -> b=3 (M=4), C2 -> b=3
       // (M=8), C>=3 -> b=2 (M=12 at C4).
-      std::uint32_t moe_cold_cap = 2U;
-      if (wave_width == 1U) {
-        moe_cold_cap = (band <= 1U) ? 4U : 3U;
-      } else if (wave_width == 2U) {
-        moe_cold_cap = 3U;
-      }
-      cap = std::min(cap, moe_cold_cap);
+      cap = std::min(cap, MoeBlockCap(wave_width, band));
     }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
     // 2 verify steps (`min_profile_steps >= 2U` and `>= 4` slot-steps) have

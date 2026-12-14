@@ -180,6 +180,12 @@ class VerifyWidthSelector {
 
   static std::size_t ContextBand(std::uint32_t past_positions) noexcept;
 
+  static constexpr std::uint32_t MoeBlockCap(std::uint32_t width, std::size_t band) noexcept {
+    if (width <= 1U) return band >= 2U ? 3U : 4U;
+    if (width == 2U) return 3U;
+    return 2U;
+  }
+
   LinearCost CostModel(std::uint32_t wave_width, std::size_t context_band) const noexcept;
 
   double VerifyCost(std::uint32_t width, std::uint32_t wave_width,

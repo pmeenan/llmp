@@ -1563,6 +1563,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         limit = std::min(mode_.history_depth, std::bit_ceil(limit + 1U) - 1U);
       }
       limit = std::min(limit, multi_slot_history_cap);
+      if (mode_.is_moe && has_block) {
+        limit = std::min(limit, execution::VerifyWidthSelector::MoeBlockCap(
+                                    static_cast<std::uint32_t>(live_units), wave_band));
+      }
       const std::uint32_t want =
           room > 1U ? static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1U)) : 0U;
       history_want_cache[i] = want;
@@ -1759,7 +1763,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
   std::uint32_t verify_width_max_past = 0;
   std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
-  bool c1_block_confidence = false;
+  bool moe_block_confidence = false;
   if (!wave_preempted && drafters == 1 && mode_.drafters[0].adaptive_verify) {
     std::uint32_t max_allowed = 0;
     for (std::size_t i = 0; i < work.size(); ++i) {
@@ -1800,38 +1804,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       for (const std::size_t i : verify_width_units) {
         units[i].verify_width_managed = true;
       }
-      c1_block_confidence = live_units == 1U && mode_.is_moe &&
-                            mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
-                            static_cast<bool>(policy_.admit);
+      moe_block_confidence = live_units >= 1U && mode_.is_moe &&
+                             mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
+                             static_cast<bool>(policy_.admit);
       if (verify_width_sel->width == 0U) {
         for (const std::size_t i : verify_width_units) {
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
         }
-      } else if (c1_block_confidence) {
-        // On short C1 (past < 8192, band <= 1), let kDraft propose the full
-        // block (u.full[0] = true) unless VerifyWidthSelector is in cold start
-        // (respecting verify_width_sel->width, e.g. b = 4); post-draft
-        // ChooseSnappedWaveConfidenceBudgets then chooses b in {0..max_depth}.
-        // On 8K+ C1 (past >= 8192, band >= 2), cap kDraft to b <= 3 (M <= 4)
-        // (or tighter cold-start width).
-        const bool long_c1 =
-            execution::VerifyWidthSelector::ContextBand(verify_width_max_past) >= 2U;
-        std::optional<std::uint32_t> c1_cap;
-        if (long_c1) {
-          c1_cap = verify_width_sel->cold_start
-                       ? std::min(verify_width_sel->width, std::uint32_t{3U})
-                       : std::uint32_t{3U};
-        } else if (verify_width_sel->cold_start) {
-          c1_cap = verify_width_sel->width;
-        }
-        if (c1_cap) {
-          for (const std::size_t i : verify_width_units) {
-            const std::uint32_t capped = std::min(units[i].depth[0], *c1_cap);
-            if (capped < units[i].depth[0]) {
-              units[i].depth[0] = capped;
-              if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
-            }
+      } else if (moe_block_confidence) {
+        // Cap pre-draft depth to the MoE block cap (<= 4 short C1, <= 3
+        // 8K_C1/C2, <= 2 C3/C4; or tighter during cold-start) so kDraft never
+        // computes unused rows while policy_.admit dynamically snaps each wave
+        // among {0..cap_for_wave}.
+        const std::uint32_t cap_for_wave = execution::VerifyWidthSelector::MoeBlockCap(
+            static_cast<std::uint32_t>(live_units), wave_band);
+        const std::uint32_t draft_cap = verify_width_sel->cold_start
+                                            ? std::min(cap_for_wave, verify_width_sel->width)
+                                            : cap_for_wave;
+        for (const std::size_t i : verify_width_units) {
+          const std::uint32_t capped = std::min(units[i].depth[0], draft_cap);
+          if (capped < units[i].depth[0]) {
+            units[i].depth[0] = capped;
+            if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
           }
         }
       } else {
@@ -1870,6 +1865,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         }
       }
       limit = std::min(limit, multi_slot_history_cap);
+      if (mode_.is_moe && std::ranges::any_of(mode_.drafters, [](const DrafterSpec& d) {
+            return d.shape == DrafterSpec::Shape::kBlock;
+          })) {
+        limit = std::min(limit, execution::VerifyWidthSelector::MoeBlockCap(
+                                    static_cast<std::uint32_t>(live_units), wave_band));
+      }
       const auto want = static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, room - 1U));
       if (want == 0U) continue;
       HistoryProposal given;
@@ -2477,9 +2478,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
 
   // Post-draft verify prefix truncation for adaptive_verify: when the drafter
   // ran (width > 0 or probing), trim proposals to the chosen verify bucket,
-  // unless C1 parallel-block confidence budgeting already snapped the verify
+  // unless MoE parallel-block confidence budgeting already snapped the verify
   // width from live per-token confidences.
-  if (verify_width_sel && verify_width_sel->width > 0U && !c1_block_confidence) {
+  if (verify_width_sel && verify_width_sel->width > 0U && !moe_block_confidence) {
     for (const std::size_t i : verify_width_units) {
       Unit& u = units[i];
       if (verify_width_sel->width < u.proposed.size()) {
