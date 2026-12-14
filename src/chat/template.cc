@@ -534,6 +534,34 @@ const PinnedStops* PinnedStopsFor(std::string_view sha256) {
   return nullptr;
 }
 
+// Detects an interpreted template that unconditionally opens `<think>` (or
+// `<think>\n`) at the generation prompt without reading `enable_thinking` or
+// `thinking` (e.g. GLM-5.3). Returns the matching closing tag (`"</think>"` or
+// `"</think>\n"`) so `enable_thinking: false` and `reasoning_effort: "none"`
+// can close the opened think block cleanly at render time.
+std::string ProbeUnconditionalThinkOpen(const jinja::Template& program, const TokenFacts& tokens,
+                                        jinja::Usage& spent) {
+  const auto budget = ProbeBudget(spent);
+  if (!budget) return {};
+  Conversation with_prompt;
+  with_prompt.messages = {M(Role::kUser, "PROBE-USER")};
+  with_prompt.add_generation_prompt = true;
+  auto r_with = RenderInterpreted(program, with_prompt, tokens, kProbeTime, *budget);
+  if (!r_with) return {};
+
+  const auto budget2 = ProbeBudget(spent);
+  if (!budget2) return {};
+  Conversation without_prompt = with_prompt;
+  without_prompt.add_generation_prompt = false;
+  auto r_without = RenderInterpreted(program, without_prompt, tokens, kProbeTime, *budget2);
+  if (!r_without || !std::string_view(r_with->text).starts_with(r_without->text)) return {};
+
+  const std::string_view suffix = std::string_view(r_with->text).substr(r_without->text.size());
+  if (suffix.ends_with("<think>")) return "</think>";
+  if (suffix.ends_with("<think>\n")) return "</think>\n";
+  return {};
+}
+
 // The end-of-turn token an interpreted template places after an assistant
 // message's content, if any.
 std::optional<std::string> EndOfTurn(const jinja::Template& program, const TokenFacts& tokens,
@@ -874,6 +902,9 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
   }
   t.how_ = How::kInterpreted;
   t.structured_image_tokens_ = ProbeStructuredImage(*t.program_, t.tokens_, probes);
+  if (!t.ReadsVariable("enable_thinking") && !t.ReadsVariable("thinking")) {
+    t.unconditional_think_close_ = ProbeUnconditionalThinkOpen(*t.program_, t.tokens_, probes);
+  }
   if (const PinnedStops* pinned = PinnedStopsFor(t.sha256_)) {
     for (const std::string_view s : pinned->tokens) {
       if (!s.empty()) t.stop_.emplace_back(s);
@@ -971,7 +1002,8 @@ std::expected<void, TemplateKwargsError> ApplyTemplateKwargs(
   TemplateVariables variables;
   for (const auto& [name, value, configured_entry] : merged) {
     from_setting = configured_entry;
-    if (!tmpl.ReadsVariable(name)) {
+    const bool synthetic_thinking = tmpl.closes_unconditional_think() && name == "enable_thinking";
+    if (!tmpl.ReadsVariable(name) && !synthetic_thinking) {
       return refuse(std::format("chat_template_kwargs.{} is not a variable this model's chat "
                                 "template reads",
                                 name),
@@ -1271,6 +1303,41 @@ std::expected<Rendered, Error> ExpandStructuredMedia(Rendered in,
   return out;
 }
 
+std::expected<Rendered, Error> MaybeCloseUnconditionalThink(Rendered out,
+                                                            const Conversation& conversation,
+                                                            std::string_view close_text,
+                                                            const TokenFacts& tokens,
+                                                            std::size_t max_bytes) {
+  if (close_text.empty() || !conversation.add_generation_prompt) return out;
+  const bool disable_thinking =
+      (conversation.enable_thinking && !*conversation.enable_thinking) ||
+      (conversation.reasoning_effort && *conversation.reasoning_effort == "none");
+  if (!disable_thinking) return out;
+  const std::string_view open_text =
+      close_text.ends_with('\n') ? std::string_view("<think>\n") : std::string_view("<think>");
+  if (!std::string_view(out.text).ends_with(open_text)) return out;
+  std::size_t bound = max_bytes;
+  if (conversation.max_render_bytes != 0) bound = std::min(bound, conversation.max_render_bytes);
+  if (bound != 0 && (close_text.size() > bound || out.text.size() > bound - close_text.size())) {
+    return std::unexpected(FromJinja(
+        jinja::Error{.code = jinja::Code::kLimit,
+                     .reason = "the rendering and its control tokens are longer than its bound"}));
+  }
+  const std::size_t close_offset = out.text.size();
+  out.text.append(close_text);
+  constexpr std::string_view kCloseTag = "</think>";
+  if (std::ranges::find(tokens.control, kCloseTag) != tokens.control.end()) {
+    const std::size_t needed_specials = (out.specials.size() + 1) * sizeof(tokenizer::SpecialSpan);
+    if (bound != 0 && (needed_specials > bound || out.text.size() > bound - needed_specials)) {
+      return std::unexpected(FromJinja(jinja::Error{
+          .code = jinja::Code::kLimit,
+          .reason = "the rendering and its control tokens are longer than its bound"}));
+    }
+    out.specials.push_back({.offset = close_offset, .length = kCloseTag.size()});
+  }
+  return out;
+}
+
 }  // namespace
 
 std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversation,
@@ -1327,7 +1394,10 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
                           .max_output_bytes = conversation.max_render_bytes},
             native_ != nullptr && native_->tool_association_name_only, /*keep_structured=*/true);
         if (!rendered) return rendered;
-        return ExpandStructuredMedia(std::move(*rendered), *conversation.media);
+        auto expanded = ExpandStructuredMedia(std::move(*rendered), *conversation.media);
+        if (!expanded) return expanded;
+        return MaybeCloseUnconditionalThink(std::move(*expanded), conversation,
+                                            unconditional_think_close_, tokens_, max_bytes_);
       }
     }
     auto rendered = Render(*projected, now, cancelled);
@@ -1351,14 +1421,18 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
       return rendered;
     }
   }
-  return RenderInterpreted(*program_, conversation, tokens_, now,
-                           jinja::Budget{.max_steps = 0,
-                                         .max_work_bytes = 0,
-                                         .usage = nullptr,
-                                         .cancelled = cancelled,
-                                         .max_live_bytes = conversation.max_live_bytes,
-                                         .max_output_bytes = conversation.max_render_bytes},
-                           native_ != nullptr && native_->tool_association_name_only);
+  auto rendered =
+      RenderInterpreted(*program_, conversation, tokens_, now,
+                        jinja::Budget{.max_steps = 0,
+                                      .max_work_bytes = 0,
+                                      .usage = nullptr,
+                                      .cancelled = cancelled,
+                                      .max_live_bytes = conversation.max_live_bytes,
+                                      .max_output_bytes = conversation.max_render_bytes},
+                        native_ != nullptr && native_->tool_association_name_only);
+  if (!rendered) return rendered;
+  return MaybeCloseUnconditionalThink(std::move(*rendered), conversation,
+                                      unconditional_think_close_, tokens_, max_bytes_);
 }
 
 }  // namespace llmp::chat

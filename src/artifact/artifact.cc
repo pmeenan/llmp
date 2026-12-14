@@ -582,6 +582,10 @@ class Opener {
         if (auto ok = CheckApplied(t, k != "relayout", i, k == "source-fold"); !ok) {
           return ok;
         }
+      } else if (k == "transcode") {
+        if (auto ok = CheckTranscode(t, i); !ok) {
+          return ok;
+        }
       } else {
         return Fail(Rule::kSchema, "unknown transformation kind", i);
       }
@@ -656,6 +660,52 @@ class Opener {
       out.tensors.push_back(*tensor);
     }
     (fold ? folds : applied_relayouts_).push_back(std::move(out));
+    return {};
+  }
+
+  // v1's opt-in `transcode` {kind, from, to, tensors} (D-108 Clause 4):
+  // source and target encodings and the transcoded resource names, sorted,
+  // at least one. Each (from, to) pair once.
+  Step CheckTranscode(json::Value t, Item i) {
+    if (auto ok =
+            schema::Object(t, {"kind", "from", "to", "tensors"}, {}, "transformation keys", i);
+        !ok) {
+      return ok;
+    }
+    const json::Value f = schema::Get(t, "from");
+    const json::Value to = schema::Get(t, "to");
+    const auto from_enc = f.is_string() ? format::EncodingByName(f.string()) : std::nullopt;
+    const auto to_enc = to.is_string() ? format::EncodingByName(to.string()) : std::nullopt;
+    if (!from_enc || !to_enc || *from_enc == *to_enc || format::Info(*from_enc).quantized ||
+        !format::Info(*to_enc).quantized) {
+      return Fail(Rule::kSchema, "transformation.from/to is not a valid float-to-quant transcode",
+                  i);
+    }
+    if (std::ranges::any_of(applied_transcodes_, [&](const AppliedTranscode& e) {
+          return e.from == *from_enc && e.to == *to_enc;
+        })) {
+      return Fail(Rule::kSchema, "a transcode's (from, to) pair recorded twice", i);
+    }
+    const json::Value tensors = schema::Get(t, "tensors");
+    if (auto ok = schema::List(tensors, 1, "transformation.tensors", i); !ok) {
+      return ok;
+    }
+    applied_tensors_ += tensors.size();
+    if (applied_tensors_ > kMaxEntries) {
+      return Fail(Rule::kBounds, "more tensors in folds, relayouts and transcodes than the cap", i);
+    }
+    AppliedTranscode out{.from = *from_enc, .to = *to_enc, .tensors = {}};
+    for (std::size_t k = 0; k < tensors.size(); ++k) {
+      auto tensor = schema::Str(tensors.at(k), schema::IsName, "transformation.tensors", i);
+      if (!tensor) {
+        return Pass(tensor);
+      }
+      if (!out.tensors.empty() && out.tensors.back() >= *tensor) {
+        return Fail(Rule::kCanonical, "a transformation's tensors not sorted or duplicated", i);
+      }
+      out.tensors.push_back(*tensor);
+    }
+    applied_transcodes_.push_back(std::move(out));
     return {};
   }
 
@@ -1491,7 +1541,8 @@ class Opener {
   // it has and which holds its format (a relayout is lossless only between
   // layouts of one format).
   Step CheckApplications() {
-    if (applied_folds_.empty() && applied_source_folds_.empty() && applied_relayouts_.empty()) {
+    if (applied_folds_.empty() && applied_source_folds_.empty() && applied_relayouts_.empty() &&
+        applied_transcodes_.empty()) {
       return {};
     }
     // Every v1 entry has a format (CheckResourceV1, CheckExpertArrays).
@@ -1551,6 +1602,24 @@ class Opener {
     for (const Applied& a : applied_relayouts_) {
       artifact_.relayouts_.push_back(
           {.from = a.from, .tensors = {a.tensors.begin(), a.tensors.end()}});
+    }
+    std::set<std::string_view> transcoded;
+    for (std::size_t k = 0; k < applied_transcodes_.size(); ++k) {
+      const AppliedTranscode& tc = applied_transcodes_[k];
+      for (const std::string_view t : tc.tensors) {
+        const format::TensorFormat* f = named(t);
+        if (f == nullptr) {
+          return Fail(Rule::kSchema, "a transcode names no resource or expert array", k);
+        }
+        if (!transcoded.insert(t).second) {
+          return Fail(Rule::kSchema, "a tensor transcoded twice", k);
+        }
+        if (f->encoding != tc.to) {
+          return Fail(Rule::kRepr, "a transcode's target encoding disagrees with its tensor", k);
+        }
+      }
+      artifact_.transcodes_.push_back(
+          {.from = tc.from, .to = tc.to, .tensors = {tc.tensors.begin(), tc.tensors.end()}});
     }
     return {};
   }
@@ -1723,9 +1792,15 @@ class Opener {
   json::Document index_;
   std::vector<std::pair<std::string_view, std::string_view>> dedupes_;
   std::vector<std::pair<std::string_view, std::uint64_t>> slices_;
+  struct AppliedTranscode {
+    format::Encoding from = format::Encoding::kBF16;
+    format::Encoding to = format::Encoding::kQ4_K;
+    std::vector<std::string_view> tensors;
+  };
   std::vector<Applied> applied_folds_;
   std::vector<Applied> applied_source_folds_;
   std::vector<Applied> applied_relayouts_;
+  std::vector<AppliedTranscode> applied_transcodes_;
   std::uint64_t applied_tensors_ = 0;
   std::uint64_t total_chunks_ = 0;
   std::uint64_t entries_ = 0;

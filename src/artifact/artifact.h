@@ -202,6 +202,14 @@ struct Relayout {
   std::vector<std::string> tensors;  // sorted
 };
 
+// v1: tensors the importer explicitly transcoded (opt-in lossy quantization,
+// D-108 Clause 4) from encoding `from` into encoding `to`.
+struct Transcode {
+  format::Encoding from = format::Encoding::kBF16;
+  format::Encoding to = format::Encoding::kQ4_K;
+  std::vector<std::string> tensors;  // sorted
+};
+
 // Where a resource or slice lives: its byte range in its group and the
 // chunks its readable range needs.
 struct Placement {
@@ -270,6 +278,7 @@ class Artifact {
   // Folds already present in the source, asserted by the selected import dialect.
   std::span<const AppliedFold> source_folds() const { return source_folds_; }
   std::span<const Relayout> relayouts() const { return relayouts_; }
+  std::span<const Transcode> transcodes() const { return transcodes_; }
 
   // The resource bound to `role` (its name or a tied alias).
   std::optional<std::uint32_t> FindResource(std::string_view role) const;
@@ -332,6 +341,7 @@ class Artifact {
   std::vector<AppliedFold> folds_;
   std::vector<AppliedFold> source_folds_;
   std::vector<Relayout> relayouts_;
+  std::vector<Transcode> transcodes_;
   // (role, resource) and (name, array), sorted by name.
   std::vector<std::pair<std::string, std::uint32_t>> roles_;
   std::vector<std::pair<std::string, std::uint32_t>> array_names_;

@@ -116,6 +116,8 @@ class PartRouteExecution {
   // its rows in lane_ and its columns in row_bytes_ (a strided route's
   // otherwise; stride_ stays 0). One byte, so a cursor stays its size.
   std::uint8_t transpose_ = 0;
+  std::uint8_t quantize_target_ = 0;  // 0: none, 1: Q4_K, 2: Q4_0
+  std::uint16_t quantize_carried_ = 0;
   std::uint32_t repeat_ = 0;  // a broadcast route's copies of its 4 bytes
 };
 
@@ -190,6 +192,13 @@ class PartRoutePlan {
   // transposes scales, into canonical affine layout.
   static std::expected<PartRoutePlan, Error> AffineUnpack(
       const AffinePackInfo& info, std::optional<HeadPermutationPlan> permutation = std::nullopt);
+  // Opt-in lossy row-wise quantization (D-108 Clause 4) of a dense 2D
+  // F16/BF16/F32 weight matrix (`rows` rows of `cols` elements) into GGML
+  // `kQ4_K` (cols % 256 == 0, 144 B/block) or `kQ4_0` (cols % 32 == 0,
+  // 18 B/block) blocks.
+  static std::expected<PartRoutePlan, Error> Quantize(format::Encoding source_encoding,
+                                                      format::Encoding target_encoding,
+                                                      std::uint64_t rows, std::uint64_t cols);
   std::uint64_t input_bytes() const { return input_bytes_; }
   // The bytes it writes, and the output range they lie in (a strided
   // route's rows · stride; otherwise the same).
@@ -239,6 +248,7 @@ class PartRoutePlan {
   bool trim_zero_tail_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;
+  std::uint8_t quantize_target_ = 0;  // 0: none, 1: Q4_K, 2: Q4_0
   std::uint64_t csf_rows_ = 0;
   std::uint64_t csf_cols_ = 0;
   std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_;

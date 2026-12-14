@@ -363,4 +363,87 @@ std::expected<std::vector<std::uint32_t>, Error> TrimPaddedExl3Parameters(
   return trimmed;
 }
 
+std::expected<std::vector<std::uint32_t>, Error> TranscodeLinearWeights(
+    const spec::Stage& stage, std::span<const Tensor> sources, format::Encoding target,
+    std::vector<TensorAssembly>& outputs) {
+  if (target != format::Encoding::kQ4_K && target != format::Encoding::kQ4_0) {
+    return std::unexpected(
+        Error{.rule = Rule::kUnsupported, .reason = "--transcode supports only q4_k or q4_0"});
+  }
+  for (const auto& out : outputs) {
+    if (format::Info(out.format.encoding).quantized) {
+      return std::unexpected(
+          Error{.rule = Rule::kQuantization,
+                .reason = "--transcode only applies to floating-point checkpoints; source "
+                          "checkpoint is already quantized"});
+    }
+  }
+  std::map<std::string_view, std::uint32_t> by_name;
+  for (std::uint32_t i = 0; i < outputs.size(); ++i) by_name.emplace(outputs[i].name, i);
+  std::vector<bool> bound(outputs.size(), false);
+  std::vector<bool> ineligible(outputs.size(), false);
+  auto visited =
+      EachComponent(stage, [&](const spec::ComponentRef& ref) -> std::expected<void, Error> {
+        const components::ComponentDef* def = components::Find(ref.kind, ref.version);
+        if (def == nullptr) return Bad("a transcode's spec names a component the catalog lacks");
+        const bool is_output_head =
+            ref.kind == "head.linear" || ref.kind == "output_head" || ref.kind == "lm_head";
+        for (const spec::WeightBinding& w : ref.weights) {
+          const auto at = by_name.find(w.tensor);
+          if (at == by_name.end()) continue;
+          const std::uint32_t oi = at->second;
+          bound[oi] = true;
+          const auto role = components::RoleIndex(*def, w.role);
+          if (!role) return Bad("a transcode's spec binds a role its component lacks");
+          const components::WeightRole& wr = def->roles[*role];
+          if (!w.stage.empty() || w.part != format::PartRole::kData || w.experts ||
+              wr.import_transform.row_table || wr.f32_read || wr.small_parameter ||
+              (is_output_head && w.role == "weight")) {
+            ineligible[oi] = true;
+            continue;
+          }
+          if (!wr.encodings.empty() && !std::ranges::contains(wr.encodings, target)) {
+            ineligible[oi] = true;
+          }
+        }
+        return {};
+      });
+  if (!visited) return std::unexpected(visited.error());
+  const std::uint64_t block_elements = format::Info(target).block_elements;
+  std::vector<std::uint32_t> transcoded;
+  for (std::uint32_t oi = 0; oi < outputs.size(); ++oi) {
+    if (!bound[oi] || ineligible[oi]) continue;
+    auto& out = outputs[oi];
+    if (out.name == "output.weight" || out.name == "lm_head.weight" ||
+        out.name == "token_embd.weight" || out.name == "embed_tokens.weight")
+      continue;
+    if (out.fold || out.transpose || out.permutation || out.relayout_from || out.kv_split ||
+        out.trim_zero_tail || out.separate_tensor_scale || out.transcode_from)
+      continue;
+    if (out.parts.size() != 1 || out.parts[0].kind != PartAssemblyKind::kCopy ||
+        out.parts[0].part != format::PartRole::kData || out.parts[0].sources.size() != 1)
+      continue;
+    if (out.format.layout != format::Layout::kDense || out.format.shape.rank != 2 ||
+        out.format.stacked != 1)
+      continue;
+    const format::Encoding src_enc = out.format.encoding;
+    if (src_enc != format::Encoding::kBF16 && src_enc != format::Encoding::kF16 &&
+        src_enc != format::Encoding::kF32)
+      continue;
+    if (out.format.shape.ne[0] == 0 || out.format.shape.ne[1] == 0 ||
+        out.format.shape.ne[0] % block_elements != 0)
+      continue;
+    const std::uint32_t si = out.parts[0].sources[0];
+    if (si >= sources.size() || sources[si].affine_pack || sources[si].csf ||
+        sources[si].scalar_storage || sources[si].scalar_fold ||
+        sources[si].format.encoding != src_enc || sources[si].format.shape != out.format.shape)
+      continue;
+    out.transcode_from = src_enc;
+    out.format.encoding = target;
+    out.format.layout = format::Layout::kGgmlBlocks;
+    transcoded.push_back(oi);
+  }
+  return transcoded;
+}
+
 }  // namespace llmp::import

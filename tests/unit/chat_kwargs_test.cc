@@ -240,3 +240,112 @@ TEST(ChatKwargs, AnInvalidConfiguredDefaultIsInternal) {
   ASSERT_FALSE(r.has_value());
   EXPECT_TRUE(r.error().internal);
 }
+
+// Templates that unconditionally emit `<think>` at the generation prompt without
+// reading `enable_thinking` or `thinking` (e.g. GLM-5.3): `enable_thinking: false`
+// and `reasoning_effort: "none"` are accepted and close the opened `<think>` tag
+// with `</think>`, while unread kwargs remain refused.
+TEST(ChatKwargs, UnconditionalThinkTemplateSupportsDisableThinkingAndEffortNone) {
+  constexpr std::string_view kGlm53Style =
+      "[gMASK]<sop>"
+      "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in "
+      "['low', 'high'] else 'max' -%}"
+      "<|system|>Reasoning Effort: {{ eff | capitalize }}"
+      "{%- for m in messages -%}"
+      "{%- if m.role == 'user' -%}<|user|>{{ m.content }}{%- endif -%}"
+      "{%- if m.role == 'assistant' -%}<|assistant|><think></think>{{ m.content }}{%- endif -%}"
+      "{%- endfor -%}"
+      "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}";
+  chat::TokenFacts facts;
+  facts.eos = "<|endoftext|>";
+  facts.control = {"<|endoftext|>", "<|system|>", "<|user|>", "<|assistant|>"};
+
+  auto tmpl = chat::ChatTemplate::ForText(kGlm53Style, facts);
+  ASSERT_TRUE(tmpl.has_value()) << tmpl.error();
+  EXPECT_EQ(tmpl->how(), chat::ChatTemplate::How::kInterpreted);
+  EXPECT_FALSE(tmpl->ReadsVariable("enable_thinking"));
+  EXPECT_TRUE(tmpl->ReadsVariable("reasoning_effort"));
+  EXPECT_TRUE(tmpl->closes_unconditional_think());
+
+  // Default rendering leaves `<think>` open.
+  const auto def = tmpl->Render(OneUser());
+  ASSERT_TRUE(def.has_value()) << def.error().ToString();
+  EXPECT_TRUE(def->text.ends_with("<|assistant|><think>")) << def->text;
+
+  // `enable_thinking: false` closes `<think>` with `</think>` (no extra newline).
+  chat::Conversation no_think = OneUser();
+  no_think.enable_thinking = false;
+  const auto r_no_think = tmpl->Render(no_think);
+  ASSERT_TRUE(r_no_think.has_value()) << r_no_think.error().ToString();
+  EXPECT_EQ(r_no_think->text, def->text + "</think>");
+  // `</think>` is not in facts.control, so no extra special span is added.
+  EXPECT_EQ(r_no_think->specials.size(), def->specials.size());
+
+  // `enable_thinking: true` leaves `<think>` open.
+  chat::Conversation think_on = OneUser();
+  think_on.enable_thinking = true;
+  const auto r_think_on = tmpl->Render(think_on);
+  ASSERT_TRUE(r_think_on.has_value()) << r_think_on.error().ToString();
+  EXPECT_EQ(r_think_on->text, def->text);
+
+  // `reasoning_effort: "none"` closes `<think>` even when `enable_thinking` was
+  // defaulted to `true` by the model.
+  chat::Conversation effort_none = OneUser();
+  effort_none.enable_thinking = true;
+  effort_none.reasoning_effort = "none";
+  const auto r_none = tmpl->Render(effort_none);
+  ASSERT_TRUE(r_none.has_value()) << r_none.error().ToString();
+  EXPECT_EQ(r_none->text, def->text + "</think>");
+
+  // `add_generation_prompt = false` never appends `</think>`.
+  chat::Conversation no_gen = OneUser();
+  no_gen.add_generation_prompt = false;
+  no_gen.enable_thinking = false;
+  const auto r_no_gen = tmpl->Render(no_gen);
+  ASSERT_TRUE(r_no_gen.has_value()) << r_no_gen.error().ToString();
+  EXPECT_FALSE(r_no_gen->text.ends_with("</think>")) << r_no_gen->text;
+
+  // `chat_template_kwargs: {"enable_thinking": false}` is accepted, not refused.
+  chat::Conversation ctk_no_think = OneUser();
+  const auto applied = chat::ApplyTemplateKwargs(*tmpl, "", Kwargs(R"({"enable_thinking":false})"),
+                                                 AnyEffort, 64, ctk_no_think);
+  ASSERT_TRUE(applied.has_value()) << applied.error().message;
+  EXPECT_EQ(ctk_no_think.enable_thinking, false);
+  const auto r_ctk = tmpl->Render(ctk_no_think);
+  ASSERT_TRUE(r_ctk.has_value()) << r_ctk.error().ToString();
+  EXPECT_EQ(r_ctk->text, def->text + "</think>");
+
+  // `chat_template_kwargs: {"reasoning_effort": "none"}` is accepted when effort_ok
+  // probes Render() (same check as service_request.cc SupportsReasoningEffortCached).
+  const auto probe_effort = [&](std::string_view effort) {
+    chat::Conversation base = OneUser();
+    chat::Conversation trial = base;
+    trial.reasoning_effort = std::string(effort);
+    const auto a = tmpl->Render(base);
+    const auto b = tmpl->Render(trial);
+    return a && b && a->text != b->text;
+  };
+  EXPECT_TRUE(probe_effort("none"));
+  chat::Conversation ctk_none = OneUser();
+  const auto applied_none = chat::ApplyTemplateKwargs(
+      *tmpl, "", Kwargs(R"({"reasoning_effort":"none"})"), probe_effort, 64, ctk_none);
+  ASSERT_TRUE(applied_none.has_value()) << applied_none.error().message;
+  EXPECT_EQ(ctk_none.reasoning_effort, "none");
+
+  // Unread kwargs other than `enable_thinking` are still refused.
+  chat::Conversation bad_var = OneUser();
+  const auto refused = chat::ApplyTemplateKwargs(*tmpl, "", Kwargs(R"({"unknown_flag":true})"),
+                                                 AnyEffort, 64, bad_var);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().name, "unknown_flag");
+
+  // When `</think>` IS a control token in TokenFacts, a SpecialSpan is emitted for it.
+  facts.control.emplace_back("</think>");
+  auto tmpl_special = chat::ChatTemplate::ForText(kGlm53Style, facts);
+  ASSERT_TRUE(tmpl_special.has_value()) << tmpl_special.error();
+  const auto r_spec = tmpl_special->Render(no_think);
+  ASSERT_TRUE(r_spec.has_value()) << r_spec.error().ToString();
+  ASSERT_EQ(r_spec->specials.size(), def->specials.size() + 1);
+  const auto& last_sp = r_spec->specials.back();
+  EXPECT_EQ(std::string_view(r_spec->text).substr(last_sp.offset, last_sp.length), "</think>");
+}

@@ -3,6 +3,7 @@
 #include "import/route.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -30,6 +31,292 @@ inline std::uint32_t ReadU32Le(const std::byte* p) {
          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 16U) |
          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3])) << 24U);
 }
+
+inline std::uint16_t ReadU16Le(const std::byte* p) {
+  return static_cast<std::uint16_t>(
+      static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[0])) |
+      static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[1]) << 8U));
+}
+
+inline void WriteU16Le(std::byte* p, std::uint16_t v) {
+  p[0] = static_cast<std::byte>(v & 0xFFU);
+  p[1] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+}
+
+float F16ToF32(std::uint16_t bits) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U;
+  const std::uint32_t exp = (bits >> 10U) & 0x1FU;
+  const std::uint32_t frac = bits & 0x03FFU;
+  if (exp == 0) {
+    if (frac == 0) return std::bit_cast<float>(sign);
+    const auto shift = static_cast<unsigned>(std::countl_zero(frac) - 21);
+    const std::uint32_t norm_exp = (127U - 14U) - shift;
+    const std::uint32_t norm_frac = (frac << shift) & 0x03FFU;
+    return std::bit_cast<float>(sign | (norm_exp << 23U) | (norm_frac << 13U));
+  }
+  if (exp == 31U) {
+    return std::bit_cast<float>(sign | 0x7F800000U | (frac << 13U));
+  }
+  return std::bit_cast<float>(sign | ((exp + (127U - 15U)) << 23U) | (frac << 13U));
+}
+
+// IEEE 754 binary32 -> binary16 round-to-nearest-even.
+std::uint16_t F32ToF16Bits(float v) noexcept {
+  const auto bits = std::bit_cast<std::uint32_t>(v);
+  const auto sign = static_cast<std::uint16_t>((bits >> 16U) & 0x8000U);
+  const std::uint32_t exp = (bits >> 23U) & 0xFFU;
+  const std::uint32_t frac = bits & 0x007FFFFFU;
+  if (exp == 255U) {
+    if (frac == 0) return static_cast<std::uint16_t>(sign | 0x7C00U);
+    return static_cast<std::uint16_t>(sign | 0x7E00U | static_cast<std::uint16_t>(frac >> 13U));
+  }
+  const int unbiased = static_cast<int>(exp) - 127;
+  if (unbiased > 15) return static_cast<std::uint16_t>(sign | 0x7C00U);
+  if (unbiased >= -14) {
+    const auto half_exp = static_cast<std::uint32_t>(unbiased + 15);
+    const std::uint32_t half_frac = frac >> 13U;
+    const std::uint32_t rem = frac & 0x1FFFU;
+    const std::uint32_t rounded =
+        ((half_exp << 10U) | half_frac) +
+        static_cast<std::uint32_t>(rem > 0x1000U || (rem == 0x1000U && (half_frac & 1U) != 0));
+    return static_cast<std::uint16_t>(sign | rounded);
+  }
+  if (unbiased < -25) return sign;
+  const std::uint32_t sig = 0x00800000U | frac;
+  const auto shift = static_cast<unsigned>(-14 - unbiased + 13);
+  const std::uint32_t half_frac = sig >> shift;
+  const std::uint32_t mask = (std::uint32_t{1} << shift) - 1U;
+  const std::uint32_t half = std::uint32_t{1} << (shift - 1U);
+  const std::uint32_t rem = sig & mask;
+  const std::uint32_t rounded =
+      half_frac + static_cast<std::uint32_t>(rem > half || (rem == half && (half_frac & 1U) != 0));
+  return static_cast<std::uint16_t>(sign | rounded);
+}
+
+inline int NearestInt(float fval) noexcept {
+  const float val = fval + 12582912.0F;
+  const auto bits = std::bit_cast<std::uint32_t>(val);
+  return static_cast<int>(bits & 0x007FFFFFU) - 0x00400000;
+}
+
+inline void GetScaleMinK4(std::size_t j, const std::uint8_t* q, std::uint8_t& sc,
+                          std::uint8_t& m) noexcept {
+  if (j < 4) {
+    sc = q[j] & 63U;
+    m = q[j + 4] & 63U;
+  } else {
+    sc = static_cast<std::uint8_t>((q[j + 4] & 0x0FU) |
+                                   ((static_cast<unsigned>(q[j - 4]) >> 6U) << 4U));
+    m = static_cast<std::uint8_t>((static_cast<unsigned>(q[j + 4]) >> 4U) |
+                                  ((static_cast<unsigned>(q[j]) >> 6U) << 4U));
+  }
+}
+
+inline format::Encoding QuantizeEncodingOf(std::uint8_t code) noexcept {
+  return code == 1U ? format::Encoding::kQ4_K : format::Encoding::kQ4_0;
+}
+
+// Matches GGML's make_qkx2_quants (ggml-quants.c) for Q4_K sub-blocks.
+float MakeQkx2Quants(int n, int nmax, const float* x, const float* weights, std::uint8_t* l_out,
+                     float& the_min, std::uint8_t* l_aux, float rmin, float rdelta, int nstep) {
+  float vmin = x[0];
+  float vmax = x[0];
+  float sum_w = weights[0];
+  float sum_x = sum_w * x[0];
+  for (int i = 1; i < n; ++i) {
+    vmin = std::min(vmin, x[i]);
+    vmax = std::max(vmax, x[i]);
+    const float w = weights[i];
+    sum_w += w;
+    sum_x += w * x[i];
+  }
+  vmin = std::min(vmin, 0.0F);
+  if (vmax == vmin) {
+    for (int i = 0; i < n; ++i) l_out[i] = 0;
+    the_min = -vmin;
+    return 0.0F;
+  }
+  float iscale = static_cast<float>(nmax) / (vmax - vmin);
+  float scale = 1.0F / iscale;
+  float best_error = 0.0F;
+  for (int i = 0; i < n; ++i) {
+    const int l = std::clamp(NearestInt(iscale * (x[i] - vmin)), 0, nmax);
+    l_out[i] = static_cast<std::uint8_t>(l);
+    const float diff = (scale * static_cast<float>(l)) + vmin - x[i];
+    best_error += weights[i] * diff * diff;
+  }
+  if (nstep < 1) {
+    the_min = -vmin;
+    return scale;
+  }
+  for (int is = 0; is <= nstep; ++is) {
+    iscale = (rmin + (rdelta * static_cast<float>(is)) + static_cast<float>(nmax)) / (vmax - vmin);
+    float sum_l = 0.0F;
+    float sum_l2 = 0.0F;
+    float sum_xl = 0.0F;
+    for (int i = 0; i < n; ++i) {
+      const int l = std::clamp(NearestInt(iscale * (x[i] - vmin)), 0, nmax);
+      l_aux[i] = static_cast<std::uint8_t>(l);
+      const float w = weights[i];
+      const auto fl = static_cast<float>(l);
+      sum_l += w * fl;
+      sum_l2 += w * fl * fl;
+      sum_xl += w * fl * x[i];
+    }
+    const float det = (sum_w * sum_l2) - (sum_l * sum_l);
+    if (det > 0.0F) {
+      float this_scale = ((sum_w * sum_xl) - (sum_x * sum_l)) / det;
+      float this_min = ((sum_l2 * sum_x) - (sum_l * sum_xl)) / det;
+      if (this_min > 0.0F) {
+        this_min = 0.0F;
+        this_scale = sum_xl / sum_l2;
+      }
+      float cur_error = 0.0F;
+      for (int i = 0; i < n; ++i) {
+        const float diff = (this_scale * static_cast<float>(l_aux[i])) + this_min - x[i];
+        cur_error += weights[i] * diff * diff;
+      }
+      if (cur_error < best_error) {
+        for (int i = 0; i < n; ++i) l_out[i] = l_aux[i];
+        best_error = cur_error;
+        scale = this_scale;
+        vmin = this_min;
+      }
+    }
+  }
+  the_min = -vmin;
+  return scale;
+}
+
+// Matches GGML's quantize_row_q4_0_ref: 32 floats -> 18 bytes (F16 d + 16 B qs).
+void QuantizeBlockQ4_0(const float* x, std::byte* out) noexcept {
+  float amax = 0.0F;
+  float vmax = 0.0F;
+  for (int j = 0; j < 32; ++j) {
+    const float v = x[j];
+    const float av = std::fabs(v);
+    if (amax < av) {
+      amax = av;
+      vmax = v;
+    }
+  }
+  const float d = vmax / -8.0F;
+  const float id = d != 0.0F ? (1.0F / d) : 0.0F;
+  WriteU16Le(out, F32ToF16Bits(d));
+  for (int j = 0; j < 16; ++j) {
+    const float x0 = x[j] * id;
+    const float x1 = x[j + 16] * id;
+    const auto xi0 = static_cast<std::uint8_t>(std::clamp(static_cast<int>(x0 + 8.5F), 0, 15));
+    const auto xi1 = static_cast<std::uint8_t>(std::clamp(static_cast<int>(x1 + 8.5F), 0, 15));
+    out[2 + j] = static_cast<std::byte>(xi0 | static_cast<std::uint8_t>(xi1 << 4U));
+  }
+}
+
+// Matches GGML's quantize_row_q4_K_ref: 256 floats -> 144 bytes
+// (F16 d + F16 dmin + 12 B scales + 128 B qs).
+void QuantizeBlockQ4_K(const float* x, std::byte* out) noexcept {
+  std::array<std::uint8_t, 256> q_vals{};
+  std::array<std::uint8_t, 32> q_aux{};
+  std::array<float, 32> weights{};
+  std::array<float, 8> mins{};
+  std::array<float, 8> scales{};
+  float max_scale = 0.0F;
+  float max_min = 0.0F;
+  for (std::size_t j = 0; j < 8; ++j) {
+    float sum_x2 = 0.0F;
+    for (std::size_t l = 0; l < 32; ++l) {
+      const float v = x[(32 * j) + l];
+      sum_x2 += v * v;
+    }
+    const float av_x = std::sqrt(sum_x2 / 32.0F);
+    for (std::size_t l = 0; l < 32; ++l) weights[l] = av_x + std::fabs(x[(32 * j) + l]);
+    scales[j] = MakeQkx2Quants(32, 15, x + (32 * j), weights.data(), q_vals.data() + (32 * j),
+                               mins[j], q_aux.data(), -1.0F, 0.1F, 20);
+    max_scale = std::max(max_scale, scales[j]);
+    max_min = std::max(max_min, mins[j]);
+  }
+  const float inv_scale = max_scale > 0.0F ? (63.0F / max_scale) : 0.0F;
+  const float inv_min = max_min > 0.0F ? (63.0F / max_min) : 0.0F;
+  std::array<std::uint8_t, 12> packed_scales{};
+  for (std::size_t j = 0; j < 8; ++j) {
+    const auto ls = static_cast<std::uint8_t>(std::clamp(NearestInt(inv_scale * scales[j]), 0, 63));
+    const auto lm = static_cast<std::uint8_t>(std::clamp(NearestInt(inv_min * mins[j]), 0, 63));
+    if (j < 4) {
+      packed_scales[j] = ls;
+      packed_scales[j + 4] = lm;
+    } else {
+      packed_scales[j + 4] = static_cast<std::uint8_t>((ls & 0x0FU) | ((lm & 0x0FU) << 4U));
+      packed_scales[j - 4] |= static_cast<std::uint8_t>((ls >> 4U) << 6U);
+      packed_scales[j] |= static_cast<std::uint8_t>((lm >> 4U) << 6U);
+    }
+  }
+  const std::uint16_t d_bits = F32ToF16Bits(max_scale / 63.0F);
+  const std::uint16_t dmin_bits = F32ToF16Bits(max_min / 63.0F);
+  WriteU16Le(out, d_bits);
+  WriteU16Le(out + 2, dmin_bits);
+  std::memcpy(out + 4, packed_scales.data(), packed_scales.size());
+  const float d_f = F16ToF32(d_bits);
+  const float dmin_f = F16ToF32(dmin_bits);
+  for (std::size_t j = 0; j < 8; ++j) {
+    std::uint8_t sc = 0;
+    std::uint8_t m = 0;
+    GetScaleMinK4(j, packed_scales.data(), sc, m);
+    const float d = d_f * static_cast<float>(sc);
+    if (d == 0.0F) continue;
+    const float dm = dmin_f * static_cast<float>(m);
+    for (std::size_t ii = 0; ii < 32; ++ii) {
+      const int l = std::clamp(NearestInt((x[(32 * j) + ii] + dm) / d), 0, 15);
+      q_vals[(32 * j) + ii] = static_cast<std::uint8_t>(l);
+    }
+  }
+  std::byte* q = out + 16;
+  for (std::size_t j = 0; j < 256; j += 64) {
+    for (std::size_t l = 0; l < 32; ++l) {
+      q[l] = static_cast<std::byte>(q_vals[j + l] | (q_vals[j + l + 32] << 4U));
+    }
+    q += 32;
+  }
+}
+
+std::expected<void, Error> QuantizeOneBlock(format::Encoding source_encoding,
+                                            format::Encoding target_encoding,
+                                            std::span<const std::byte> in_block,
+                                            std::span<std::byte> out_block) {
+  const std::size_t elems = target_encoding == format::Encoding::kQ4_K ? 256U : 32U;
+  std::array<float, 256> values{};
+  if (source_encoding == format::Encoding::kBF16) {
+    for (std::size_t i = 0; i < elems; ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(ReadU16Le(in_block.data() + (i * 2)))
+                                 << 16U;
+      values[i] = std::bit_cast<float>(bits);
+      if (!std::isfinite(values[i])) {
+        return Bad("non-finite BF16 weight cannot be transcoded", Rule::kQuantization);
+      }
+    }
+  } else if (source_encoding == format::Encoding::kF16) {
+    for (std::size_t i = 0; i < elems; ++i) {
+      values[i] = F16ToF32(ReadU16Le(in_block.data() + (i * 2)));
+      if (!std::isfinite(values[i])) {
+        return Bad("non-finite F16 weight cannot be transcoded", Rule::kQuantization);
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i < elems; ++i) {
+      values[i] = std::bit_cast<float>(ReadU32Le(in_block.data() + (i * 4)));
+      if (!std::isfinite(values[i])) {
+        return Bad("non-finite F32 weight cannot be transcoded", Rule::kQuantization);
+      }
+    }
+  }
+  if (target_encoding == format::Encoding::kQ4_K) {
+    QuantizeBlockQ4_K(values.data(), out_block.data());
+  } else {
+    QuantizeBlockQ4_0(values.data(), out_block.data());
+  }
+  return {};
+}
+
+constexpr std::size_t kQuantizeBatchBlocks = 64;
 }  // namespace
 
 std::expected<PartRoutePlan, Error> PartRoutePlan::Copy(std::uint64_t bytes) {
@@ -421,6 +708,36 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
   }
   return out;
 }
+
+std::expected<PartRoutePlan, Error> PartRoutePlan::Quantize(format::Encoding source_encoding,
+                                                            format::Encoding target_encoding,
+                                                            std::uint64_t rows,
+                                                            std::uint64_t cols) {
+  if (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
+      source_encoding != format::Encoding::kF32)
+    return Bad("quantize route source must be BF16, F16 or F32", Rule::kQuantization);
+  if (target_encoding != format::Encoding::kQ4_K && target_encoding != format::Encoding::kQ4_0)
+    return Bad("quantize route target must be Q4_K or Q4_0", Rule::kQuantization);
+  const auto& target_info = format::Info(target_encoding);
+  if (rows == 0 || cols == 0 || cols % target_info.block_elements != 0)
+    return Bad("quantize route shape is not a positive multiple of the block size",
+               Rule::kQuantization);
+  const std::uint64_t elem_bytes = source_encoding == format::Encoding::kF32 ? 4U : 2U;
+  std::uint64_t total_elems = 0;
+  std::uint64_t in_bytes = 0;
+  std::uint64_t out_bytes = 0;
+  if (__builtin_mul_overflow(rows, cols, &total_elems) ||
+      __builtin_mul_overflow(total_elems, elem_bytes, &in_bytes) ||
+      __builtin_mul_overflow(total_elems / target_info.block_elements, target_info.block_bytes,
+                             &out_bytes))
+    return Bad("quantize route byte count overflows");
+  PartRoutePlan out;
+  out.input_bytes_ = in_bytes;
+  out.output_bytes_ = out_bytes;
+  out.source_encoding_ = source_encoding;
+  out.quantize_target_ = target_encoding == format::Encoding::kQ4_K ? 1U : 2U;
+  return out;
+}
 std::uint64_t PartRouteExecution::held_bytes() const {
   if (!affine_unpack_) return 0;
   if (affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes) {
@@ -437,6 +754,11 @@ std::uint64_t PartRouteExecution::held_bytes() const {
   return (pack.k * pack.n) + (band_rows * pack.k * (pack.scale_atoms ? 2 : 1));
 }
 std::uint64_t PartRoutePlan::workspace_bytes() const {
+  if (quantize_target_ != 0) {
+    const auto& info = format::Info(QuantizeEncodingOf(quantize_target_));
+    const std::uint64_t elem_bytes = source_encoding_ == format::Encoding::kF32 ? 4U : 2U;
+    return (info.block_elements * elem_bytes) + (kQuantizeBatchBlocks * info.block_bytes);
+  }
   if (affine_pack_) {
     if (affine_pack_->kind == AffinePackKind::kDeinterleaveRows ||
         affine_pack_->kind == AffinePackKind::kDeinterleavePlanes ||
@@ -463,6 +785,8 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
 }
 std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     std::span<std::byte> workspace) const {
+  if (quantize_target_ != 0 && workspace.size() < workspace_bytes())
+    return Bad("quantize route workspace was not provided");
   if (is_csf_ && workspace.size() < workspace_bytes())
     return Bad("CSF route workspace was not provided");
   if (affine_pack_ && workspace.size() < workspace_bytes())
@@ -495,7 +819,10 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   }
   out.source_encoding_ = source_encoding_;
   out.trim_zero_tail_ = trim_zero_tail_;
-  if (affine_pack_) {
+  out.quantize_target_ = quantize_target_;
+  if (quantize_target_ != 0) {
+    out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  } else if (affine_pack_) {
     out.affine_unpack_ = std::make_unique<AffineUnpackExecution>(*affine_pack_);
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
   } else if (is_csf_) {
@@ -556,6 +883,8 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   failed_ = other.failed_ || other.busy_;
   busy_ = false;
   trim_zero_tail_ = other.trim_zero_tail_;
+  quantize_target_ = other.quantize_target_;
+  quantize_carried_ = other.quantize_carried_;
   other.failed_ = true;
   other.workspace_ = {};
   return *this;
@@ -1337,6 +1666,57 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     return {};
   }
   while (!input.empty()) {
+    if (quantize_target_ != 0) {
+      const format::Encoding target_enc = QuantizeEncodingOf(quantize_target_);
+      const auto& info = format::Info(target_enc);
+      const std::size_t elem_bytes = source_encoding_ == format::Encoding::kF32 ? 4U : 2U;
+      const std::size_t in_block = static_cast<std::size_t>(info.block_elements) * elem_bytes;
+      const std::size_t out_block = info.block_bytes;
+      auto carry_buf = workspace_.first(in_block);
+      auto out_buf = workspace_.subspan(in_block);
+      if (quantize_carried_ > 0) {
+        const std::size_t need = in_block - quantize_carried_;
+        if (input.size() < need) {
+          std::memcpy(carry_buf.data() + quantize_carried_, input.data(), input.size());
+          quantize_carried_ = static_cast<std::uint16_t>(quantize_carried_ + input.size());
+          received_ += input.size();
+          input = {};
+          continue;
+        }
+        std::memcpy(carry_buf.data() + quantize_carried_, input.data(), need);
+        if (auto ok =
+                QuantizeOneBlock(source_encoding_, target_enc, carry_buf, out_buf.first(out_block));
+            !ok)
+          return ok;
+        if (auto ok = emit(acknowledged_, out_buf.first(out_block)); !ok) return ok;
+        received_ += need;
+        acknowledged_ += out_block;
+        quantize_carried_ = 0;
+        input = input.subspan(need);
+        continue;
+      }
+      const std::size_t blocks =
+          std::min<std::size_t>(input.size() / in_block, kQuantizeBatchBlocks);
+      if (blocks == 0) {
+        std::memcpy(carry_buf.data(), input.data(), input.size());
+        quantize_carried_ = static_cast<std::uint16_t>(input.size());
+        received_ += input.size();
+        input = {};
+        continue;
+      }
+      for (std::size_t b = 0; b < blocks; ++b) {
+        if (auto ok = QuantizeOneBlock(source_encoding_, target_enc,
+                                       input.subspan(b * in_block, in_block),
+                                       out_buf.subspan(b * out_block, out_block));
+            !ok)
+          return ok;
+      }
+      if (auto ok = emit(acknowledged_, out_buf.first(blocks * out_block)); !ok) return ok;
+      received_ += blocks * in_block;
+      acknowledged_ += blocks * out_block;
+      input = input.subspan(blocks * in_block);
+      continue;
+    }
     if (!fold_) {
       CopyRun run{.source = received_, .destination = received_, .bytes = input.size()};
       if (permutation_) {
@@ -1399,7 +1779,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
   return {};
 }
 std::expected<void, Error> PartRouteExecution::Finish() const {
-  if (failed_ || busy_ || carried_ != 0 || received_ != input_bytes_ ||
+  if (failed_ || busy_ || carried_ != 0 || quantize_carried_ != 0 || received_ != input_bytes_ ||
       acknowledged_ != output_bytes_)
     return Bad("part route has not acknowledged complete input and output");
   return {};

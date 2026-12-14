@@ -505,6 +505,11 @@ class ChatTemplate {
   // chat_template_kwargs entry may set); false when it has no interpreter
   // program to say.
   bool ReadsVariable(std::string_view name) const;
+  // Whether this interpreted template unconditionally opens `<think>` at the
+  // generation prompt without reading `enable_thinking` or `thinking`
+  // (e.g. GLM-5.3); when true, `enable_thinking: false` and
+  // `reasoning_effort: "none"` close the opened think tag at render time.
+  bool closes_unconditional_think() const { return !unconditional_think_close_.empty(); }
   // The interpreter's live-value bound (its Limits').
   std::size_t max_live_bytes() const { return max_live_bytes_; }
   // An interpreted rendering's output bound (its Limits'); a conversation's
@@ -538,6 +543,10 @@ class ChatTemplate {
   // interpreted template renders structured content lists directly (probed in
   // ForText). Empty when the template expects flattened kMediaMarker text.
   std::vector<std::string> structured_image_tokens_;
+  // Closing tag (`"</think>"` or `"</think>\n"`) appended when thinking is
+  // disabled on an interpreted template that unconditionally opens `<think>`
+  // at the generation prompt without reading `enable_thinking`/`thinking`.
+  std::string unconditional_think_close_;
 };
 
 // A request's or a model's chat_template_kwargs (CTK): a JSON object, held

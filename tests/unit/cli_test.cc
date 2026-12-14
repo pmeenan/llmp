@@ -437,4 +437,11 @@ TEST(Cli, DrafterTargetMustBeAnIdWithinTheStore) {
   EXPECT_THAT(missing.err, HasSubstr("--target"));
 }
 
+TEST(Cli, ImportTranscodeRejectsUnknownFormat) {
+  const Result bad =
+      RunWith({"import", "absent", "--store", "/tmp/llmp-absent-store", "--transcode", "q8_0"});
+  EXPECT_EQ(bad.status, llmp::cli::kExitUsage);
+  EXPECT_THAT(bad.err, HasSubstr("--transcode"));
+}
+
 }  // namespace

@@ -570,12 +570,16 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   const auto usage = [&]() {
     Print(err,
           "Usage: llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]\n"
-          "                   [--target TARGET_ID] [--component NAME [--draft-head IDS]]\n"
+          "                   [--transcode q4_k|q4_0] [--target TARGET_ID]\n"
+          "                   [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
           "  --variant TAG     tag this import (an import A/B): the tag is part of the\n"
           "                    artifact's identity and ID, so it coexists with the untagged\n"
           "                    import; without it, a re-import of the same model and quant\n"
           "                    replaces the earlier one under the same ID\n"
+          "  --transcode FMT   opt-in lossy quantization (D-108 Clause 4) of eligible 2D\n"
+          "                    F16/BF16/F32 linear weights to q4_k or q4_0 (refuses\n"
+          "                    already-quantized checkpoints; default: preserve source)\n"
           "  --reuse-component explicitly reuse prepared image weights with matching\n"
           "                    spec, inventory and complete archive source identities;\n"
           "                    authenticates metadata, without rehashing payloads\n"
@@ -603,6 +607,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   std::string_view decision_backbone;
   std::filesystem::path speech_codec;
   std::string_view variant;
+  std::optional<format::Encoding> transcode;
   std::map<std::string_view, std::string_view, std::less<>> reuse;
   const auto artifact_id = [](std::string_view id) {
     return id.size() == 64 && std::ranges::all_of(id, [](char c) {
@@ -658,6 +663,14 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
+    } else if (args[i] == "--transcode" && !transcode.has_value()) {
+      if (args[i + 1] == "q4_k") {
+        transcode = format::Encoding::kQ4_K;
+      } else if (args[i + 1] == "q4_0") {
+        transcode = format::Encoding::kQ4_0;
+      } else {
+        return usage();
+      }
     } else {
       return usage();
     }
@@ -667,7 +680,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       strict_links ? import::LinkPolicy::kStrictNoLinks : import::LinkPolicy::kFollowRegular);
   if (!speech_codec.empty()) {
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
-        !reuse.empty() || !decision_backbone.empty())
+        !reuse.empty() || !decision_backbone.empty() || transcode.has_value())
       return usage();
     return ImportSpeech(source, store, speech_codec, metadata, variant, strict_links,
                         no_archive_event, out, err, captured_id);
@@ -689,7 +702,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     return usage();
   if (!target_id.empty() && !artifact_id(target_id)) return usage();
   if (!decision_backbone.empty() && (!artifact_id(decision_backbone) || !component.empty() ||
-                                     !target_id.empty() || !reuse.empty()))
+                                     !target_id.empty() || !reuse.empty() || transcode.has_value()))
     return usage();
   std::optional<import::NormalizationTarget> target;
   std::optional<artifact::Artifact> opened_target;
@@ -934,6 +947,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                                                .build = build,
                                                .expected = expected,
                                                .metadata_bytes = metadata - used,
+                                               .options = plan.options(),
                                                .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, checkpoint, false, false);
@@ -960,15 +974,17 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       list_name = list->file.name;
       head = std::move(*list);
     }
-    auto bound = import::NormalizationBound(
-        *input, {.component = component, .draft_head_rows = head ? head->ids.size() : 0});
+    auto bound = import::NormalizationBound(*input, {.component = component,
+                                                     .draft_head_rows = head ? head->ids.size() : 0,
+                                                     .transcode = transcode});
     if (!bound) return Failure(err, bound.error());
     if (!funded(*bound))
       return Failure(err, {.rule = import::Rule::kBounds,
                            .reason = "normalization exceeds the requested metadata budget"});
-    auto plan =
-        import::Normalize(*input, {bound->metadata_bytes, bound->work_units}, &*target,
-                          {.component = std::string(component), .draft_head = std::move(head)});
+    auto plan = import::Normalize(*input, {bound->metadata_bytes, bound->work_units}, &*target,
+                                  {.component = std::string(component),
+                                   .draft_head = std::move(head),
+                                   .transcode = transcode});
     if (!plan) return Failure(err, plan.error());
     // The archive's identities of the files it reads (the head list is
     // the caller's, not the archive's): an indexed drafter's kept files, or
@@ -1018,7 +1034,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       return Failure(err,
                      {.rule = import::Rule::kUnsupported,
                       .reason = "no configured spatial component mapping matches --component"});
-    if (target || !reuse.empty()) return usage();
+    if (target || !reuse.empty() || transcode.has_value()) return usage();
     if (auto locked = take_lock(); !locked) return Failure(err, locked.error());
     auto bound = import::NormalizationBound(*spatial_source, {.component = component});
     if (!bound) return Failure(err, bound.error());
@@ -1045,17 +1061,17 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   }
   if (target && (input->container == "safetensors" || input->container == "mlx")) return usage();
   if (input->container == "safetensors" && input->architecture == "whisper") {
-    if (target || !reuse.empty()) return usage();
+    if (target || !reuse.empty() || transcode.has_value()) return usage();
     return ImportWhisper(source, store, metadata, variant, *archive, *input, strict_links,
                          no_archive_event, out, err, captured_id);
   }
   if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
-    if (target || !reuse.empty()) return usage();
+    if (target || !reuse.empty() || transcode.has_value()) return usage();
     return ImportKokoro(source, store, metadata, variant, *archive, *input, strict_links,
                         no_archive_event, out, err, captured_id);
   }
   if (allow_auto_compose && input->container == "safetensors" && input->architecture == "breeze") {
-    if (target || !reuse.empty()) return usage();
+    if (target || !reuse.empty() || transcode.has_value()) return usage();
     const std::filesystem::path codec_dir =
         speech_codec.empty() ? (source / "audio_tokenizer") : speech_codec;
     if (speech_codec.empty() && !import::ResolvesInside(source, codec_dir)) {
@@ -1072,7 +1088,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                         out, err, captured_id);
   }
   if (import::IsImagePipeline(*input)) {
-    if (target) return usage();
+    if (target || transcode.has_value()) return usage();
     for (const auto& [role, id] : reuse) {
       (void)id;
       if (std::ranges::none_of(input->components,
@@ -1166,7 +1182,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (!reuse.empty()) return usage();
   if (const auto* mapping = import::FindImportMapping(input->container, input->architecture);
       mapping && mapping->stage_recipe != nullptr) {
-    if (target) return usage();
+    if (target || transcode.has_value()) return usage();
     if (auto locked = take_lock(); !locked) return Failure(err, locked.error());
     auto bound = import::NormalizationBound(*input);
     if (!bound) return Failure(err, bound.error());
@@ -1191,7 +1207,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     return finish(*result, *input, false, true);
   }
   if (auto locked = take_lock(); !locked) return Failure(err, locked.error());
-  auto bound = import::NormalizationBound(*input);
+  auto bound = import::NormalizationBound(*input, {.transcode = transcode});
   if (!bound) {
     if (bound.error().kind == import::ItemKind::kTensor &&
         bound.error().item < input->tensors.size())
@@ -1204,7 +1220,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     return Failure(err, {.rule = import::Rule::kBounds,
                          .reason = "normalization exceeds the requested metadata budget"});
   auto plan = import::Normalize(std::move(*input), {bound->metadata_bytes, bound->work_units},
-                                target ? &*target : nullptr);
+                                target ? &*target : nullptr, {.transcode = transcode});
   if (!plan) return Failure(err, plan.error());
   return publish(*plan, plan->source(), bound->metadata_bytes);
 }

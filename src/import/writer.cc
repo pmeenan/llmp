@@ -589,6 +589,7 @@ struct Layout {
   std::vector<artifact::AppliedFold> folds{};
   std::vector<artifact::AppliedFold> source_folds{};
   std::vector<artifact::Relayout> relayouts{};
+  std::vector<artifact::Transcode> transcodes{};
   // Shared input orders (SharedInputOrders): each canonical tensor's tied
   // aliases, sorted by name, and the SHA-256 of the bytes they share.
   std::vector<std::vector<std::uint32_t>> aliases{};
@@ -704,6 +705,27 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
       }
     }
     for (auto& relayout : layout.relayouts) std::ranges::sort(relayout.tensors);
+    // Opt-in transcodes (D-108 Clause 4): every transcoded output grouped by
+    // (from, to) encoding pair.
+    for (std::uint32_t o = 0; o < plan.parts->outputs().size(); ++o) {
+      const auto& output = plan.parts->outputs()[o];
+      if (!output.transcode_from) continue;
+      const format::Encoding from = *output.transcode_from;
+      const format::Encoding to = output.format.encoding;
+      auto found = std::ranges::find_if(layout.transcodes, [&](const artifact::Transcode& tc) {
+        return tc.from == from && tc.to == to;
+      });
+      if (found == layout.transcodes.end()) {
+        layout.transcodes.push_back({.from = from, .to = to, .tensors = {}});
+        found = std::prev(layout.transcodes.end());
+      }
+      for (const auto& part : output.parts.parts()) {
+        const auto at = binding.find({o, part.role});
+        if (at == binding.end()) return Bad("publication transcode part coverage", Rule::kConfig);
+        found->tensors.push_back(tensors[at->second].name);
+      }
+    }
+    for (auto& transcode : layout.transcodes) std::ranges::sort(transcode.tensors);
     std::size_t required = 0;
     for (const auto& output : plan.parts->outputs()) required += output.parts.size();
     if (binding.size() != required)
@@ -1841,6 +1863,15 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     transformations.push_back(O({{"kind", Q("relayout")},
                                  {"from", Q(format::Info(relayout.from).name)},
                                  {"tensors", A(names)}}));
+  }
+  for (const auto& transcode : layout->transcodes) {
+    std::vector<std::string> names;
+    names.reserve(transcode.tensors.size());
+    for (const auto& name : transcode.tensors) names.push_back(Q(name));
+    transformations.push_back(O({{"from", Q(format::Info(transcode.from).name)},
+                                 {"kind", Q("transcode")},
+                                 {"tensors", A(names)},
+                                 {"to", Q(format::Info(transcode.to).name)}}));
   }
   std::ranges::sort(transformations);
   std::map<std::string, std::string> importer{{"build", Q(options.build)},

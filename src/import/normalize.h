@@ -72,10 +72,12 @@ std::expected<DraftHeadList, Error> ReadDraftHeadList(const std::filesystem::pat
 struct NormalizeBoundOptions {
   std::string_view component{};
   std::size_t draft_head_rows = 0;
+  std::optional<format::Encoding> transcode{};
 };
 struct NormalizeOptions {
   std::string component{};
   std::optional<DraftHeadList> draft_head{};
+  std::optional<format::Encoding> transcode{};
 };
 
 // Where a component's tensors are stored when the graph's bindings do not

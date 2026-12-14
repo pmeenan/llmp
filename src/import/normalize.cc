@@ -2055,7 +2055,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   }
   const bool has_imported_folds = std::ranges::any_of(
       m.folds, [&](const spec::FoldRule& f) { return f.imported && f.container == s.container; });
-  if (has_imported_folds) charge(a.Add(65536, a.Mul(T, 2048)));
+  const bool needs_indexed = has_imported_folds || options.transcode.has_value();
+  if (needs_indexed) charge(a.Add(65536, a.Mul(T, 2048)));
   // Three classification scans plus selected-key duplicate, width and constraint
   // scans total at most 2048 bounded key comparisons per metadata entry.
   std::uint64_t work = metadata_bytes;
@@ -2069,8 +2070,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   if (m.role == spec::StageRole::kDrafter)
     effort(a.Mul(a.Mul(spec::kMaxMappingRules, spec::kMaxMappingRules), spec::kMaxText));
   effort((64ULL * 64 * 1024 * 256) + (1024ULL * 1024 * 256));
-  if (has_imported_folds) effort(a.Mul(T, 4096));
-  if (IndexedSource(s, t) || has_imported_folds) {
+  if (needs_indexed) effort(a.Mul(T, 4096));
+  if (IndexedSource(s, t) || needs_indexed) {
     const auto O = std::min<std::uint64_t>(kMaxTensors, a.Mul(T, 2));
     const auto Mem = T;
     charge(a.Add(65536 + (8 * 64),
@@ -2187,8 +2188,10 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   if (table.role == spec::StageRole::kDrafter && !target)
     return Bad("drafter import requires --target TARGET_ID in the selected store",
                Rule::kUnsupported);
-  const auto cost = Bound(
-      source, table, {options.component, options.draft_head ? options.draft_head->ids.size() : 0});
+  const auto cost =
+      Bound(source, table,
+            {options.component, options.draft_head ? options.draft_head->ids.size() : 0,
+             options.transcode});
   if (!cost) return std::unexpected(cost.error());
   if (cost->metadata_bytes > limits.metadata_bytes || cost->work_units > limits.work_units)
     return Bad("normalization reservation is insufficient", ItemKind::kNone, kNoItem,
@@ -3029,7 +3032,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   const bool has_imported_folds = std::ranges::any_of(table.folds, [&](const spec::FoldRule& f) {
     return f.imported && f.container == plan.canonical_.container;
   });
-  if (has_imported_folds || assembled) {
+  if (has_imported_folds || assembled || options.transcode.has_value()) {
     std::vector<TensorAssembly> outputs;
     // When `!assembled`, multi-part tensors (e.g. non-indexed EXL3 trellis matrices)
     // share one TensorAssembly grouped by WeightName while single-part kData tensors
@@ -3090,6 +3093,29 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     // to F32 once here (D-108's small folds), never at every step.
     auto widened = WidenUndeclaredParameters(own_stage(), plan.source_.tensors, outputs);
     if (!widened) return std::unexpected(widened.error());
+    // Opt-in lossy transcode (D-108 Clause 4): quantize eligible 2D float
+    // linear projection weights to Q4_K or Q4_0.
+    std::vector<std::uint32_t> transcoded;
+    if (options.transcode) {
+      auto tc =
+          TranscodeLinearWeights(own_stage(), plan.source_.tensors, *options.transcode, outputs);
+      if (!tc) return std::unexpected(tc.error());
+      transcoded = std::move(*tc);
+      plan.has_options_ = true;
+      const std::string_view tc_name = format::Info(*options.transcode).name;
+      if (plan.options_.empty()) {
+        plan.options_ = "{\"transcode\":";
+        json::AppendQuoted(tc_name, plan.options_);
+        plan.options_ += '}';
+      } else {
+        // Append before the closing '}' (canonical key order: "transcode" >
+        // "draft_head_sha256").
+        plan.options_.pop_back();
+        plan.options_ += ",\"transcode\":";
+        json::AppendQuoted(tc_name, plan.options_);
+        plan.options_ += '}';
+      }
+    }
     // A merged kv_b a component's role splits (kv_b_split.h): the split
     // roles' tensors are the rule's own names for the same layer.
     if (assembled) {
@@ -3120,7 +3146,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         plan.planned_folds_.push_back({"mla.kv_b_split", std::move(*split)});
       }
     }
-    if (!assembled)
+    if (!assembled) {
       for (const std::uint32_t oi : *widened) {
         if (oi >= canonical_of_output.size() ||
             canonical_of_output[oi] >= plan.canonical_.tensors.size())
@@ -3130,7 +3156,17 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         const auto parts = format::PartsOf(outputs[oi].format);
         plan.routes_[ci].readable = parts->Find(plan.canonical_.tensors[ci].part)->readable;
       }
-    if (!applied->empty() || !widened->empty() || assembled) {
+      for (const std::uint32_t oi : transcoded) {
+        if (oi >= canonical_of_output.size() ||
+            canonical_of_output[oi] >= plan.canonical_.tensors.size())
+          return Bad("transcoded output has no canonical tensor", Rule::kConfig);
+        const std::size_t ci = canonical_of_output[oi];
+        plan.canonical_.tensors[ci].format = outputs[oi].format;
+        const auto parts = format::PartsOf(outputs[oi].format);
+        plan.routes_[ci].readable = parts->Find(plan.canonical_.tensors[ci].part)->readable;
+      }
+    }
+    if (!applied->empty() || !widened->empty() || !transcoded.empty() || assembled) {
       for (auto& a : *applied) {
         if (!assembled)
           for (const std::uint32_t oi : a.outputs) {
@@ -3191,8 +3227,10 @@ std::expected<NormalizedPlan, Error> Build(const Checkpoint& source, const spec:
   if (table.role == spec::StageRole::kDrafter && !target)
     return Bad("drafter import requires --target TARGET_ID in the selected store",
                Rule::kUnsupported);
-  const auto cost = Bound(
-      source, table, {options.component, options.draft_head ? options.draft_head->ids.size() : 0});
+  const auto cost =
+      Bound(source, table,
+            {options.component, options.draft_head ? options.draft_head->ids.size() : 0,
+             options.transcode});
   if (!cost) return std::unexpected(cost.error());
   if (cost->metadata_bytes > limits.metadata_bytes || cost->work_units > limits.work_units)
     return Bad("normalization reservation is insufficient", ItemKind::kNone, kNoItem,

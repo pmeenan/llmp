@@ -393,5 +393,74 @@ TEST(ImportParameterFoldsTest, WidensAPermutedVectorUpToTheRouteBound) {
   EXPECT_EQ(run(48, 16, false).first, 1U);
 }
 
+TEST(ImportParameterFoldsTest, TranscodeLinearWeightsSelectsEligibleLinearsAndRefusesQuantized) {
+  auto matrix = [](std::string name, std::uint64_t cols, std::uint64_t rows,
+                   Encoding enc = Encoding::kBF16, std::uint32_t src_idx = 0) {
+    return TensorAssembly{
+        .name = std::move(name),
+        .format = {.encoding = enc,
+                   .layout = format::Layout::kDense,
+                   .shape = {.ne = {cols, rows, 1, 1}, .rank = 2}},
+        .parts = {{.part = format::PartRole::kData,
+                   .kind = PartAssemblyKind::kCopy,
+                   .sources = {src_idx}}},
+    };
+  };
+  spec::Stage stage;
+  stage.embedding = Ref("embedding.token", {}, {{"table", "token_embd.weight"}});
+  stage.layers.push_back(
+      {.components = {Ref("norm.rms", {}, {{"weight", "blk.0.attn_norm.weight"}}),
+                      Ref("ffn.glu", {},
+                          {{"gate", "blk.0.ffn_gate.weight"},
+                           {"up", "blk.0.ffn_up.weight"},
+                           {"down", "blk.0.ffn_down.weight"}})}});
+  stage.heads.output = Ref("head.linear", {}, {{"weight", "output.weight"}});
+
+  std::vector<TensorAssembly> outputs{
+      matrix("token_embd.weight", 256, 64, Encoding::kBF16, 0),
+      Dense("blk.0.attn_norm.weight", 256),
+      matrix("blk.0.ffn_gate.weight", 256, 512, Encoding::kBF16, 2),
+      matrix("blk.0.ffn_up.weight", 128, 512, Encoding::kBF16, 3),  // ne[0]=128: !%256, %32
+      matrix("blk.0.ffn_down.weight", 512, 256, Encoding::kF16, 4),
+      matrix("output.weight", 256, 64, Encoding::kBF16, 5),
+  };
+  outputs[1].parts[0].sources = {1};
+  std::vector<Tensor> sources;
+  for (const auto& o : outputs) sources.push_back({.name = o.name, .format = o.format});
+
+  // Q4_K: transcodes ffn_gate (ne[0]=256) and ffn_down (ne[0]=512, F16); preserves
+  // token_embd (row_table), attn_norm (1D), ffn_up (ne[0]=128 not multiple of 256),
+  // and output.weight (lm_head).
+  auto q4k_out = outputs;
+  auto res_q4k = TranscodeLinearWeights(stage, sources, Encoding::kQ4_K, q4k_out);
+  ASSERT_TRUE(res_q4k) << res_q4k.error().ToString();
+  EXPECT_EQ(*res_q4k, (std::vector<std::uint32_t>{2, 4}));
+  EXPECT_EQ(q4k_out[0].format.encoding, Encoding::kBF16);
+  EXPECT_EQ(q4k_out[1].format.encoding, Encoding::kBF16);
+  EXPECT_EQ(q4k_out[2].format.encoding, Encoding::kQ4_K);
+  EXPECT_EQ(q4k_out[2].format.layout, format::Layout::kGgmlBlocks);
+  EXPECT_EQ(q4k_out[2].transcode_from, Encoding::kBF16);
+  EXPECT_EQ(q4k_out[3].format.encoding, Encoding::kBF16);
+  EXPECT_EQ(q4k_out[4].format.encoding, Encoding::kQ4_K);
+  EXPECT_EQ(q4k_out[4].transcode_from, Encoding::kF16);
+  EXPECT_EQ(q4k_out[5].format.encoding, Encoding::kBF16);
+
+  // Q4_0: also transcodes ffn_up (ne[0]=128 is a multiple of 32).
+  auto q40_out = outputs;
+  auto res_q40 = TranscodeLinearWeights(stage, sources, Encoding::kQ4_0, q40_out);
+  ASSERT_TRUE(res_q40) << res_q40.error().ToString();
+  EXPECT_EQ(*res_q40, (std::vector<std::uint32_t>{2, 3, 4}));
+  EXPECT_EQ(q40_out[3].format.encoding, Encoding::kQ4_0);
+  EXPECT_EQ(q40_out[3].format.layout, format::Layout::kGgmlBlocks);
+
+  // Already-quantized checkpoint is refused with Rule::kQuantization.
+  auto quant_out = outputs;
+  quant_out[2].format.encoding = Encoding::kQ8_0;
+  quant_out[2].format.layout = format::Layout::kGgmlBlocks;
+  auto refused = TranscodeLinearWeights(stage, sources, Encoding::kQ4_K, quant_out);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().rule, Rule::kQuantization);
+}
+
 }  // namespace
 }  // namespace llmp::import

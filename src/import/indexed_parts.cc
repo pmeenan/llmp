@@ -359,6 +359,15 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            (kind == PartAssemblyKind::kCopy && out.format.shape.rank != 1) ||
            (kind == PartAssemblyKind::kMatrices && out.format.shape.rank != 2)))
         return std::unexpected(Bad("invalid indexed trimmed zero-tail assembly"));
+      if (out.transcode_from &&
+          (out.permutation || out.fold || out.transpose || relaid || out.kv_split ||
+           out.separate_tensor_scale || out.trim_zero_tail || out.parts.size() != 1 ||
+           assembly.part != format::PartRole::kData || kind != PartAssemblyKind::kCopy ||
+           out.format.layout != format::Layout::kGgmlBlocks || out.format.shape.rank != 2 ||
+           out.format.stacked != 1 || !IsFoldSourceEncoding(*out.transcode_from) ||
+           (out.format.encoding != format::Encoding::kQ4_K &&
+            out.format.encoding != format::Encoding::kQ4_0)))
+        return std::unexpected(Bad("invalid indexed transcode assembly"));
       // Each of a split's pair reads the source once: bit 1 is any other use.
       std::uint8_t use = 1;
       if (kvb) use = out.kv_split->values ? std::uint8_t{4} : std::uint8_t{2};
@@ -389,6 +398,11 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           as_output.params.block_rows = out.format.params.block_rows;
         if (out.fold && IsFoldSourceEncoding(t.format.encoding))
           as_output.encoding = format::Encoding::kF32;
+        if (out.transcode_from && t.format.encoding == *out.transcode_from &&
+            t.format.layout == format::Layout::kDense) {
+          as_output.encoding = out.format.encoding;
+          as_output.layout = out.format.layout;
+        }
         if (out.separate_tensor_scale) {
           if (!t.format.params.tensor_scale)
             return std::unexpected(Bad("source lacks separated tensor scale"));
@@ -426,6 +440,15 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
               valid = t.format.layout == format::Layout::kDense && t.format.shape.rank == 1 &&
                       out.format.shape.rank == 1 && out.format.shape.ne[0] < t.format.shape.ne[0] &&
                       pad128(out.format.shape.ne[0]) == t.format.shape.ne[0];
+            } else if (out.transcode_from) {
+              valid = IsFoldSourceEncoding(t.format.encoding) &&
+                      t.format.encoding == *out.transcode_from &&
+                      t.format.layout == format::Layout::kDense && t.format.shape.rank == 2 &&
+                      t.format.stacked == 1 && out.format.layout == format::Layout::kGgmlBlocks &&
+                      (out.format.encoding == format::Encoding::kQ4_K ||
+                       out.format.encoding == format::Encoding::kQ4_0) &&
+                      as_output == out.format && !t.scalar_storage && !t.csf && !t.affine_pack &&
+                      !t.scalar_fold;
             } else if (out.fold) {
               valid = IsFoldSourceEncoding(t.format.encoding) &&
                       out.format.encoding == format::Encoding::kF32 &&
@@ -574,6 +597,10 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (out.trim_zero_tail) {
             return PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size);
           }
+          if (out.transcode_from) {
+            return PartRoutePlan::Quantize(*out.transcode_from, out.format.encoding,
+                                           out.format.shape.ne[1], out.format.shape.ne[0]);
+          }
           return PartRoutePlan::Copy(t.extent.bytes);
         }();
         const auto t_part = t.affine_pack ? ([&]() -> std::optional<format::PartExtent> {
@@ -588,6 +615,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (t.scalar_storage) return stored_elements * 4U;
           if (out.fold) return (t.extent.bytes / elem_size) * 4U;
           if (out.trim_zero_tail) return out.format.shape.ne[0] * elem_size;
+          if (out.transcode_from) return route ? route->output_bytes() : 0U;
           return t.extent.bytes;
         }();
         // The output range it writes in (an interleaved lane's rows' span).
@@ -622,7 +650,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
     plan.outputs_.push_back({.name = out.name,
                              .format = out.format,
                              .parts = *out_parts,
-                             .relayout_from = out.relayout_from});
+                             .relayout_from = out.relayout_from,
+                             .transcode_from = out.transcode_from});
   }
   for (std::size_t i = 0; i < dispositions.size(); ++i) {
     const auto& d = dispositions[i];

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1509,6 +1510,161 @@ TEST(ImportRouteTest, TrimsZeroTailAndRefusesNonZeroTail) {
   EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kPadded, 0));
   EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kPadded, kPadded));
   EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kLogical, kPadded));
+}
+
+namespace {
+float DecodeF16Le(const std::byte* p) {
+  const auto bits = static_cast<std::uint16_t>(
+      static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[0])) |
+      static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[1]) << 8U));
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U;
+  const std::uint32_t exp = (bits >> 10U) & 0x1FU;
+  const std::uint32_t frac = bits & 0x03FFU;
+  if (exp == 0) {
+    if (frac == 0) return std::bit_cast<float>(sign);
+    const unsigned shift = static_cast<unsigned>(std::countl_zero(frac) - 21);
+    return std::bit_cast<float>(sign | (((127U - 14U) - shift) << 23U) |
+                                (((frac << shift) & 0x03FFU) << 13U));
+  }
+  if (exp == 31U) return std::bit_cast<float>(sign | 0x7F800000U | (frac << 13U));
+  return std::bit_cast<float>(sign | ((exp + (127U - 15U)) << 23U) | (frac << 13U));
+}
+
+std::vector<std::byte> EncodeBf16(std::span<const float> vals) {
+  std::vector<std::byte> out(vals.size() * 2);
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    const std::uint16_t bf16 =
+        static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(vals[i]) >> 16U);
+    out[(i * 2) + 0] = static_cast<std::byte>(bf16 & 0xFFU);
+    out[(i * 2) + 1] = static_cast<std::byte>((bf16 >> 8U) & 0xFFU);
+  }
+  return out;
+}
+
+std::vector<float> DequantizeQ4_0(std::span<const std::byte> bytes, std::size_t n) {
+  std::vector<float> out(n);
+  const std::size_t nb = n / 32;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const std::byte* blk = bytes.data() + (b * 18);
+    const float d = DecodeF16Le(blk);
+    for (std::size_t j = 0; j < 16; ++j) {
+      const auto q = std::to_integer<std::uint8_t>(blk[2 + j]);
+      const int x0 = static_cast<int>(q & 0x0FU) - 8;
+      const int x1 = static_cast<int>(q >> 4U) - 8;
+      out[(b * 32) + j] = static_cast<float>(x0) * d;
+      out[(b * 32) + j + 16] = static_cast<float>(x1) * d;
+    }
+  }
+  return out;
+}
+
+std::vector<float> DequantizeQ4K(std::span<const std::byte> bytes, std::size_t n) {
+  std::vector<float> out(n);
+  const std::size_t nb = n / 256;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const std::byte* blk = bytes.data() + (b * 144);
+    const float d = DecodeF16Le(blk);
+    const float dmin = DecodeF16Le(blk + 2);
+    std::array<std::uint8_t, 12> sc{};
+    for (std::size_t k = 0; k < 12; ++k) sc[k] = std::to_integer<std::uint8_t>(blk[4 + k]);
+    const std::byte* qs = blk + 16;
+    const auto get_sc_m = [&](std::size_t j) -> std::pair<std::uint8_t, std::uint8_t> {
+      if (j < 4)
+        return {static_cast<std::uint8_t>(sc[j] & 63U), static_cast<std::uint8_t>(sc[j + 4] & 63U)};
+      return {static_cast<std::uint8_t>((sc[j + 4] & 0x0FU) |
+                                        ((static_cast<unsigned>(sc[j - 4]) >> 6U) << 4U)),
+              static_cast<std::uint8_t>((static_cast<unsigned>(sc[j + 4]) >> 4U) |
+                                        ((static_cast<unsigned>(sc[j]) >> 6U) << 4U))};
+    };
+    std::size_t is = 0;
+    for (std::size_t j = 0; j < 256; j += 64) {
+      const auto [sc1, m1] = get_sc_m(is++);
+      const auto [sc2, m2] = get_sc_m(is++);
+      const float d1 = d * static_cast<float>(sc1);
+      const float min1 = dmin * static_cast<float>(m1);
+      const float d2 = d * static_cast<float>(sc2);
+      const float min2 = dmin * static_cast<float>(m2);
+      for (std::size_t l = 0; l < 32; ++l) {
+        const auto q = std::to_integer<std::uint8_t>(qs[(j / 2) + l]);
+        out[(b * 256) + j + l] = (d1 * static_cast<float>(q & 0x0FU)) - min1;
+        out[(b * 256) + j + 32 + l] = (d2 * static_cast<float>(q >> 4U)) - min2;
+      }
+    }
+  }
+  return out;
+}
+}  // namespace
+
+TEST(ImportRouteTest, QuantizeQ4_0AndQ4KStreamAcrossChunksAndMatchGgmlLayout) {
+  constexpr std::uint64_t kRows = 2;
+  constexpr std::uint64_t kCols = 512;
+  std::vector<float> src_f32(kRows * kCols);
+  for (std::size_t i = 0; i < src_f32.size(); ++i) {
+    // Deterministic smooth + mixed-sign weights in [-2, 2].
+    src_f32[i] = std::sin(static_cast<float>(i) * 0.137F) * 1.5F +
+                 std::cos(static_cast<float>(i) * 0.043F) * 0.5F;
+  }
+  const std::vector<std::byte> src_bf16 = EncodeBf16(src_f32);
+
+  for (const format::Encoding target : {format::Encoding::kQ4_0, format::Encoding::kQ4_K}) {
+    auto plan = PartRoutePlan::Quantize(format::Encoding::kBF16, target, kRows, kCols);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const auto& info = format::Info(target);
+    EXPECT_EQ(plan->input_bytes(), src_bf16.size());
+    EXPECT_EQ(plan->output_bytes(), (kRows * kCols / info.block_elements) * info.block_bytes);
+    std::vector<std::byte> ws(static_cast<std::size_t>(plan->workspace_bytes()));
+    EXPECT_FALSE(plan->Start(std::span(ws).first(ws.size() - 1)));
+
+    // Run whole-buffer reference and verify arbitrary chunk sizes match byte-for-byte.
+    std::vector<std::byte> whole(static_cast<std::size_t>(plan->output_bytes()));
+    {
+      auto run = plan->Start(ws);
+      ASSERT_TRUE(run);
+      const PartSink sink = [&](std::uint64_t at,
+                                std::span<const std::byte> bytes) -> std::expected<void, Error> {
+        std::ranges::copy(bytes, whole.begin() + static_cast<std::ptrdiff_t>(at));
+        return {};
+      };
+      ASSERT_TRUE(run->Consume(0, src_bf16, sink));
+      ASSERT_TRUE(run->Finish());
+    }
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{17}, std::size_t{63},
+                                    std::size_t{511}, std::size_t{1025}, std::size_t{8192}}) {
+      Check(*plan, src_bf16, whole, chunk, ws);
+    }
+    const std::vector<float> deq = target == format::Encoding::kQ4_K
+                                       ? DequantizeQ4K(whole, src_f32.size())
+                                       : DequantizeQ4_0(whole, src_f32.size());
+    double sq_err = 0.0;
+    double max_err = 0.0;
+    for (std::size_t i = 0; i < src_f32.size(); ++i) {
+      const double e = std::fabs(static_cast<double>(deq[i]) - static_cast<double>(src_f32[i]));
+      sq_err += e * e;
+      max_err = std::max(max_err, e);
+    }
+    const double rmse = std::sqrt(sq_err / static_cast<double>(src_f32.size()));
+    EXPECT_LT(rmse, target == format::Encoding::kQ4_K ? 0.12 : 0.18);
+    EXPECT_LT(max_err, target == format::Encoding::kQ4_K ? 0.35 : 0.55);
+  }
+
+  // Non-multiple cols and non-finite inputs are refused with Rule::kQuantization.
+  EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_K, 2, 128));
+  EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_0, 2, 48));
+  EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kQ8_0, format::Encoding::kQ4_K, 2, 256));
+
+  auto nan_plan = PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_0, 1, 32);
+  ASSERT_TRUE(nan_plan);
+  std::vector<float> nan_vals(32, 0.5F);
+  nan_vals[7] = std::numeric_limits<float>::quiet_NaN();
+  const auto nan_bytes = EncodeBf16(nan_vals);
+  std::vector<std::byte> ws(static_cast<std::size_t>(nan_plan->workspace_bytes()));
+  auto run = nan_plan->Start(ws);
+  ASSERT_TRUE(run);
+  const PartSink sink = [](std::uint64_t,
+                           std::span<const std::byte>) -> std::expected<void, Error> { return {}; };
+  auto res = run->Consume(0, nan_bytes, sink);
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().rule, Rule::kQuantization);
 }
 
 }  // namespace

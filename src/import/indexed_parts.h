@@ -122,6 +122,10 @@ struct TensorAssembly {
   // along dim 0 to the next multiple of 128 and its trailing zero padding is
   // verified and trimmed to the component role's logical width at import.
   bool trim_zero_tail = false;
+  // Opt-in lossy transcode (D-108 Clause 4): the dense source encoding
+  // (`kBF16`, `kF16`, or `kF32`) quantized row-wise into `format.encoding`
+  // (`kQ4_K` or `kQ4_0`, `kGgmlBlocks`).
+  std::optional<format::Encoding> transcode_from{};
 };
 struct IndexedPartCost {
   std::uint64_t metadata_bytes = 0;
@@ -135,6 +139,8 @@ struct IndexedOutput {
   // The layout its sources held when it is a relayout (the writer records
   // it as an applied relayout, D-113).
   std::optional<format::Layout> relayout_from{};
+  // The dense source encoding when explicitly transcoded (D-108 Clause 4).
+  std::optional<format::Encoding> transcode_from{};
 };
 struct IndexedMember {
   std::uint32_t source = 0;
