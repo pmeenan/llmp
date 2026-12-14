@@ -912,13 +912,35 @@ bool IsRowInvariantStepName(std::string_view name) {
          name == kGemvBf16InvariantName;
 }
 
+constexpr std::size_t kL2PrefetchMaxLookahead = 8;
+
 bool IsLowBwPrefetchWindow(std::string_view name) {
   return name == kSinkhornPreCorridorName || name == kSinkhornPostPreCorridorName ||
-         name == kDsv4HcMixName || name == kFlashAttnOwnersMlaName ||
-         name == kFlashAttnMlaFp8Name || name == "ggml.flash_attn_ext.mma_mla" ||
-         name == kDsv4RouteName || name == kMoeRouteName || name == kMoeRouterName ||
-         name == kGdnOwnersConvName || name == kSsmOwnersConvName || name == kKdaStepName ||
-         name == kKdaOwnersStepName || name == kKdaOwnersStepFusedName;
+         name == kDsv4HcMixName || name == kHcCorridorTiledName ||
+         name == kHcCorridorTiledBf16OutName || name == kHcCorridorTiledBf16Name ||
+         name == kHcCorridorTiledBf16InName || name == kMoeCombineHcName ||
+         name == kMoeCombineHcBf16OutName || name == kMoeCombineHcBf16Name ||
+         name == kMoeCombineHcBf16InName || name == kMoeCombineHcPrepName ||
+         name == kMoeCombineHcPrepBf16OutName || name == kMoeCombineHcPrepBf16Name ||
+         name == kMoeCombineHcPrepBf16InName || name == kFlashAttnOwnersMlaName ||
+         name == kFlashAttnOwnersCommonName || name == kFlashAttnOwnersName ||
+         name == kFlashAttnMlaFp8Name || name == kFlashAttnVecFp8Name ||
+         name == kFlashAttnVecQ8Name || name == kFlashAttnVecQ4Name ||
+         name == kFlashAttnVec256Name || name == kFlashAttnMmaGqa2Name ||
+         name == kFlashAttnMmaName || name == kFlashAttnMmaWideName || name == kFlashAttnFa2Name ||
+         name == kFlashAttnFa2OutName || name == kFlashAttnFa2F16QName ||
+         name == kFlashAttnFa2F16QOutName || name == "ggml.flash_attn_ext.vec" ||
+         name == "ggml.flash_attn_ext.vec_common" || name == "ggml.flash_attn_ext.mma_common" ||
+         name == "ggml.flash_attn_ext.mma_mla" || name == kDsv4RouteName || name == kMoeRouteName ||
+         name == kMoeRouterName || name == kQsaTopKName || name == kQsaAttnName ||
+         name == kQsaOwnersPoolStoreName || name == kIndexerSparseMaskName || name == kTopKName ||
+         name == kVisibleTopKName || name == kStableTopKName || name == kGdnOwnersConvName ||
+         name == kGdnOwnersStepNormGateName || name == kGdnStepNormGateName ||
+         name == kSsmOwnersConvName || name == kSsmOwnersConvScanName || name == kKdaStepName ||
+         name == kKdaOwnersStepName || name == kKdaOwnersStepFusedName ||
+         name == kKdaChunkNormGateName || name == kKdaDecayChunkName ||
+         name == kKdaDecayChunkNormGateName || name == kKdaConvDecayChunkName ||
+         name == kKdaConvDecayChunkNormGateName;
 }
 
 bool IsSmallFloatWeightTensor(const ggml_tensor* w) {
@@ -926,6 +948,12 @@ bool IsSmallFloatWeightTensor(const ggml_tensor* w) {
   if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) {
     return false;
   }
+  return ggml_is_contiguous(w);
+}
+
+bool IsSmallQuantWeightTensor(const ggml_tensor* w) {
+  if (w == nullptr || w->data == nullptr) return false;
+  if (!ggml_is_quantized(w->type)) return false;
   return ggml_is_contiguous(w);
 }
 
@@ -947,6 +975,15 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
   std::uint64_t total_bytes = 0;
   const auto add_weight = [&](const ggml_tensor* w) -> bool {
     if (!IsSmallFloatWeightTensor(w)) return false;
+    const std::size_t bytes = ggml_nbytes(w);
+    if (bytes == 0 || total_bytes + bytes > max_weight_bytes) return false;
+    total_bytes += bytes;
+    out.push_back(L2PrefetchSpan{.data = w->data, .bytes = bytes});
+    storages.push_back(StorageOf(w));
+    return true;
+  };
+  const auto add_quant_weight = [&](const ggml_tensor* w) -> bool {
+    if (!IsSmallQuantWeightTensor(w)) return false;
     const std::size_t bytes = ggml_nbytes(w);
     if (bytes == 0 || total_bytes + bytes > max_weight_bytes) return false;
     total_bytes += bytes;
@@ -987,6 +1024,22 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
     const ggml_tensor* y = node->src[0];
     if (!IsSmallDecodeOrVerifyBatch(y)) return false;
     if (!add_weight(node->src[4])) return false;
+  } else if (name == kMulMatVecQ) {
+    const ggml_tensor* node = nodes[0];
+    if (!IsSmallDecodeOrVerifyBatch(node->src[1]) || !add_quant_weight(node->src[0])) return false;
+  } else if (name == kMmvqPreparedName) {
+    const ggml_tensor* node = nodes[0];
+    if (!IsSmallDecodeOrVerifyBatch(node->src[2]) || !add_quant_weight(node->src[0])) return false;
+  } else if (name == kVecQSiblingsName) {
+    const std::int64_t tokens = LlmpOpInt(nodes[0], 0);
+    if (tokens < 1 || tokens > kL2PrefetchMaxBatchRows) return false;
+    for (const ggml_tensor* sib : nodes) {
+      if (sib == nullptr || !add_quant_weight(sib->src[0])) return false;
+    }
+  } else if (name == kMulMatGluQFused || name == kMulMatGeGluQFused) {
+    if (nodes.size() < 2 || nodes[1] == nullptr) return false;
+    if (!IsSmallDecodeOrVerifyBatch(nodes[0]->src[1])) return false;
+    if (!add_quant_weight(nodes[0]->src[0]) || !add_quant_weight(nodes[1]->src[0])) return false;
   } else {
     return false;
   }
@@ -1000,7 +1053,7 @@ bool ExtractUpcomingSelectedWeights(const BoundSelectedCall& call, std::uint64_t
   if (max_weight_bytes < kL2PrefetchMinWeightBytes) {
     return false;
   }
-  std::array<SelectedPrefetchSpan, 8> raw{};
+  std::array<SelectedPrefetchSpan, 12> raw{};
   const std::size_t count = call.PrefetchSpans(kL2PrefetchMaxBatchRows, max_weight_bytes, raw);
   if (count == 0) {
     return false;
@@ -1018,10 +1071,12 @@ bool ExtractUpcomingSelectedWeights(const BoundSelectedCall& call, std::uint64_t
 
 bool IsPrefetchLookaheadBarrier(std::string_view name) {
   return name == "selected" || IsLowBwPrefetchWindow(name) || IsRowInvariantStepName(name) ||
-         name == kMulMatVecQ || name == kMulMatIdVecQ || name == kMulMatQ || name == kMulMatIdQ ||
-         name == kMulMatCublas || name == kMulMatCublasQ || name == kMoeGemvName ||
-         name == kMoeGemmName || name == kMxfp8MoeGemvName || name == kMxfp8MoeGemmName ||
-         name == kMxfp8MulMatVecName || name == kMxfp8SiblingsName;
+         name == kMulMatVecQ || name == kMmvqPreparedName || name == kVecQSiblingsName ||
+         name == kMulMatGluQFused || name == kMulMatGeGluQFused || name == kMulMatIdVecQ ||
+         name == kMulMatQ || name == kMulMatIdQ || name == kMulMatCublas ||
+         name == kMulMatCublasQ || name == kMoeGemvName || name == kMoeGemmName ||
+         name == kMxfp8MoeGemvName || name == kMxfp8MoeGemmName || name == kMxfp8MulMatVecName ||
+         name == kMxfp8SiblingsName;
 }
 
 }  // namespace
@@ -1055,11 +1110,15 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
-  constexpr std::size_t kMaxLookahead = 4;
   std::optional<std::size_t> prefetch_join_at;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
+    if (prefetch_join_at.has_value() && i >= *prefetch_join_at) {
+      auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
+      if (!joined) return joined;
+    }
     if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
-      const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
+      const std::size_t limit = std::min(steps_.size(), i + 1 + kL2PrefetchMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
         if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
@@ -1094,12 +1153,15 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       }
     }
     auto r = RunStep(launch, i);
-    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
-      auto joined = JoinL2Prefetch(launch);
-      prefetch_join_at.reset();
-      if (!r) return r;
-      if (!joined) return joined;
-    } else if (!r) {
+    if (!r) {
+      if (prefetch_join_at.has_value()) {
+        auto joined = JoinL2Prefetch(launch);
+        prefetch_join_at.reset();
+        if (!joined && r.error().error != KernelError::kUnknown &&
+            joined.error().error == KernelError::kUnknown) {
+          return joined;
+        }
+      }
       return r;
     }
   }
@@ -1134,7 +1196,6 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
-  constexpr std::size_t kMaxLookahead = 4;
   std::optional<std::size_t> prefetch_join_at;
   std::size_t at = 0;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
@@ -1142,8 +1203,13 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       ++at;
       continue;
     }
+    if (prefetch_join_at.has_value() && i >= *prefetch_join_at) {
+      auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
+      if (!joined) return joined;
+    }
     if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
-      const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
+      const std::size_t limit = std::min(steps_.size(), i + 1 + kL2PrefetchMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         if (std::ranges::binary_search(skip, j)) continue;
         const std::string_view next_name = step_name(j);
@@ -1180,12 +1246,15 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       }
     }
     auto r = RunStep(launch, i);
-    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
-      auto joined = JoinL2Prefetch(launch);
-      prefetch_join_at.reset();
-      if (!r) return r;
-      if (!joined) return joined;
-    } else if (!r) {
+    if (!r) {
+      if (prefetch_join_at.has_value()) {
+        auto joined = JoinL2Prefetch(launch);
+        prefetch_join_at.reset();
+        if (!joined && r.error().error != KernelError::kUnknown &&
+            joined.error().error == KernelError::kUnknown) {
+          return joined;
+        }
+      }
       return r;
     }
   }
@@ -1222,11 +1291,15 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
-  constexpr std::size_t kMaxLookahead = 4;
   std::optional<std::size_t> prefetch_join_at;
   for (auto i = first; i != end; ++i) {
+    if (prefetch_join_at.has_value() && i >= *prefetch_join_at) {
+      auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
+      if (!joined) return joined;
+    }
     if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
-      const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
+      const std::size_t limit = std::min(end, i + 1 + kL2PrefetchMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
         if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
@@ -1261,12 +1334,15 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       }
     }
     auto r = RunStep(launch, i);
-    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
-      auto joined = JoinL2Prefetch(launch);
-      prefetch_join_at.reset();
-      if (!r) return r;
-      if (!joined) return joined;
-    } else if (!r) {
+    if (!r) {
+      if (prefetch_join_at.has_value()) {
+        auto joined = JoinL2Prefetch(launch);
+        prefetch_join_at.reset();
+        if (!joined && r.error().error != KernelError::kUnknown &&
+            joined.error().error == KernelError::kUnknown) {
+          return joined;
+        }
+      }
       return r;
     }
   }
@@ -1385,7 +1461,6 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
   const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
-  constexpr std::size_t kMaxLookahead = 4;
   std::optional<std::size_t> prefetch_join_at;
   std::expected<void, KernelFailure> result;
   for (std::size_t i = first; i < end && result; ++i) {
@@ -1424,13 +1499,21 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         break;
       }
     }
+    if (prefetch_join_at.has_value() && i >= *prefetch_join_at) {
+      result = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
+      if (!result) {
+        break;
+      }
+    }
     if (allow_prefetch && !open && lane == 0 && !prefetch_join_at.has_value() &&
         IsLowBwPrefetchWindow(step_name(i))) {
-      const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
+      const std::size_t limit = std::min(end, i + 1 + kL2PrefetchMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
-        const bool j_in_region =
-            region < regions_.size() && j >= regions_[region].first && j <= regions_[region].last;
-        if (j_in_region) break;
+        const std::size_t join_at =
+            region < regions_.size()
+                ? std::min<std::size_t>(j, static_cast<std::size_t>(regions_[region].first))
+                : j;
         const std::string_view next_name = step_name(j);
         if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
             native != nullptr && *native != nullptr) {
@@ -1440,7 +1523,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
               result = std::unexpected(f.error());
               break;
             }
-            if (*f) prefetch_join_at = j;
+            if (*f) prefetch_join_at = join_at;
           }
           break;
         }
@@ -1462,7 +1545,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
               result = std::unexpected(f.error());
               break;
             }
-            if (*f) prefetch_join_at = j;
+            if (*f) prefetch_join_at = join_at;
           }
           break;
         }
@@ -1471,11 +1554,6 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
     }
     if (!result) break;
     result = RunStep(launch, i);
-    if (prefetch_join_at.has_value() && i == *prefetch_join_at) {
-      auto joined = JoinL2Prefetch(launch);
-      prefetch_join_at.reset();
-      if (result && !joined) result = std::move(joined);
-    }
     if (open) {
       order.Queued(lane, reads, writes);
     }

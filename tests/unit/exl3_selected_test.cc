@@ -4617,8 +4617,8 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
     EXPECT_EQ((*bound)->PrefetchSpans(0, kBudget12M, spans), 0U);
   }
 
-  // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) is prefix-clamped to 4
-  // MiB.
+  // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) uses full max_weight_bytes
+  // without a hardcoded 4 MiB cap, and clamps cleanly when max_weight_bytes is smaller.
   {
     auto arena = kg::TensorArena::Create(32).value();
     auto p = Make(arena.context(), 4, 4096, 6144, Encoding::kF32, 4);
@@ -4633,6 +4633,10 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
     std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
     EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 1U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(p.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, kBudget12M);
+    // Respects smaller max_weight_bytes cap.
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kCap4M, spans), 1U);
     EXPECT_EQ(spans[0].data, kg::TensorOf(p.inputs[0].parts[0].tensor)->data);
     EXPECT_EQ(spans[0].bytes, kCap4M);
     // Respects max_batch_rows (m = 4 > 3).

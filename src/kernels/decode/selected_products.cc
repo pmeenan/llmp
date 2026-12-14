@@ -1023,6 +1023,90 @@ class BoundCall final : public BoundSelectedCall {
     return {};
   }
 
+  std::size_t PrefetchSpans(std::int64_t max_batch_rows, std::uint64_t max_weight_bytes,
+                            std::span<SelectedPrefetchSpan> out) const override {
+    if (out.empty() || max_batch_rows <= 0 || max_weight_bytes == 0) {
+      return 0;
+    }
+    constexpr std::uint64_t kMaxTotalWeightBytes = 64ULL << 20;
+    std::uint64_t rows = 0;
+    std::uint64_t batches2 = 0;
+    std::uint64_t batches3 = 0;
+    std::array<const WeightGeometry*, kMaxMultiVectorProjs> ws{};
+    std::size_t w_count = 0;
+    if (const auto* sg = std::get_if<SingleGeometry>(&geometry_)) {
+      rows = sg->rows;
+      batches2 = sg->batches2;
+      batches3 = sg->batches3;
+      ws[0] = &sg->weight;
+      w_count = 1;
+    } else if (const auto* mg = std::get_if<MultiGeometry>(&geometry_)) {
+      rows = mg->rows;
+      batches2 = mg->batches2;
+      batches3 = mg->batches3;
+      w_count = std::min<std::size_t>(mg->num_projs, kMaxMultiVectorProjs);
+      for (std::size_t i = 0; i < w_count; ++i) {
+        ws[i] = &mg->weights[i];
+      }
+    } else {
+      const auto& gg = std::get<GluGeometry>(geometry_);
+      rows = gg.rows;
+      batches2 = gg.batches2;
+      batches3 = gg.batches3;
+      ws[0] = &gg.gate;
+      ws[1] = &gg.up;
+      w_count = 2;
+    }
+    if (rows < 1 || std::cmp_greater(rows, max_batch_rows) || batches2 != 1 || batches3 != 1 ||
+        w_count == 0) {
+      return 0;
+    }
+
+    const auto is_prefetch_role = [](Role role) {
+      return role == Role::kCodes || role == Role::kBlockScales || role == Role::kBiases ||
+             role == Role::kZeros || role == Role::kData;
+    };
+
+    std::uint64_t total_weight_bytes = 0;
+    for (std::size_t w_idx = 0; w_idx < w_count; ++w_idx) {
+      const WeightGeometry& w = *ws[w_idx];
+      for (std::size_t p_idx = 0; p_idx < w.count; ++p_idx) {
+        if (!is_prefetch_role(w.roles[p_idx])) continue;
+        if (!w.parts[p_idx]) return 0;
+        const auto facts = w.parts[p_idx].facts();
+        if (!facts.current || !facts.extent || facts.data == nullptr || facts.bytes == 0 ||
+            !facts.contiguous || *facts.extent < facts.bytes) {
+          return 0;
+        }
+        if (facts.bytes > kMaxTotalWeightBytes - total_weight_bytes) {
+          return 0;
+        }
+        total_weight_bytes += facts.bytes;
+      }
+    }
+    if (total_weight_bytes == 0 || total_weight_bytes > kMaxTotalWeightBytes) {
+      return 0;
+    }
+
+    std::uint64_t remaining = max_weight_bytes;
+    std::size_t emitted = 0;
+    for (std::size_t w_idx = 0; w_idx < w_count && emitted < out.size() && remaining > 0; ++w_idx) {
+      const WeightGeometry& w = *ws[w_idx];
+      for (std::size_t p_idx = 0; p_idx < w.count && emitted < out.size() && remaining > 0;
+           ++p_idx) {
+        if (!is_prefetch_role(w.roles[p_idx])) continue;
+        const auto facts = w.parts[p_idx].facts();
+        const std::uint64_t take = std::min<std::uint64_t>(facts.bytes, remaining);
+        out[emitted++] = SelectedPrefetchSpan{
+            .data = facts.data,
+            .bytes = static_cast<std::size_t>(take),
+        };
+        remaining -= take;
+      }
+    }
+    return emitted;
+  }
+
  private:
   Runtime& runtime_;
   ProductGeometry geometry_;

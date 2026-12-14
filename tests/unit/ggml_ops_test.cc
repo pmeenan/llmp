@@ -4235,4 +4235,184 @@ TEST_F(GgmlOpsTest, L2PrefetchDeferredJoinAcrossIntermediateStepBitExact) {
   }
 }
 
+TEST_F(GgmlOpsTest, L2PrefetchExtendedLookaheadAndJoinBeforeConsumerBitExact) {
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+
+  auto arena = TensorArena::Create(64).value();
+  ggml_context* ctx = arena.context();
+  constexpr std::int64_t kK = 1024;
+  constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 4;
+
+  const auto logits_h = Values(951, static_cast<std::size_t>(kExperts), 1.0F);
+  const auto bias_h = Values(952, static_cast<std::size_t>(kExperts), 0.1F);
+  const auto x_h = Values(953, static_cast<std::size_t>(kK), 0.25F);
+  const auto w1_h = Halves(954, static_cast<std::size_t>(kK * kN), 0.25F);
+  const auto w2_h = Halves(955, static_cast<std::size_t>(kK * kN), 0.25F);
+
+  ggml_tensor* logits =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, 1), logits_h);
+  ggml_tensor* bias =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+  ggml_tensor* route1 = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x_h);
+  // 5 intermediate rms_norm steps between route1 (step 0) and y1 (step 6),
+  // exercising lookahead distance 6 (> old kMaxLookahead = 4, <= new 8).
+  ggml_tensor* cur = x;
+  std::array<ggml_tensor*, 5> norms{};
+  for (std::size_t k = 0; k < norms.size(); ++k) {
+    cur = Place(Memory::kCudaMalloc, ggml_rms_norm(ctx, cur, 1e-5F));
+    norms[k] = cur;
+  }
+  ggml_tensor* w1 =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w1_h);
+  ggml_tensor* y1 = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w1, cur));
+  ggml_tensor* route2 = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* w2 =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w2_h);
+  ggml_tensor* y2 = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w2, cur));
+  Finish();
+
+  auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  llmp::kernels::ggml::GraphPlan plan;
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route1},
+  });
+  for (ggml_tensor* n : norms) {
+    plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+        .operation = llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+        .implementation = "ggml.rms_norm",
+        .nodes = {n},
+    });
+  }
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = llmp::kernels::ggml::kMulMatBf16Vec,
+      .nodes = {y1},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route2},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = llmp::kernels::ggml::kMulMatBf16Vec,
+      .nodes = {y2},
+  });
+
+  auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+  ASSERT_TRUE(bound->Run(*launch).has_value());
+  Finish();
+  const std::vector<float> eager_y1 = Download(y1);
+  const std::vector<float> eager_y2 = Download(y2);
+
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 2U : 0U);
+
+  ASSERT_EQ(cudaMemset(y1->data, 0, ggml_nbytes(y1)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(y2->data, 0, ggml_nbytes(y2)), cudaSuccess);
+  ASSERT_TRUE(launch->Launch(*graph).has_value());
+  Finish();
+  const std::vector<float> graph_y1 = Download(y1);
+  const std::vector<float> graph_y2 = Download(y2);
+  ASSERT_EQ(graph_y1, eager_y1);
+  ASSERT_EQ(graph_y2, eager_y2);
+}
+
+TEST_F(GgmlOpsTest, L2PrefetchRunLanesRangeLookaheadIntoUnopenedRegionBitExact) {
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  ASSERT_TRUE(launch->ConfigureLanes(1, Bytes(0)).has_value());
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+
+  auto arena = TensorArena::Create(32).value();
+  ggml_context* ctx = arena.context();
+  constexpr std::int64_t kK = 1024;
+  constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 4;
+
+  const auto logits_h = Values(961, static_cast<std::size_t>(kExperts), 1.0F);
+  const auto bias_h = Values(962, static_cast<std::size_t>(kExperts), 0.1F);
+  const auto x_h = Values(963, static_cast<std::size_t>(kK), 0.25F);
+  const auto w_h = Halves(964, static_cast<std::size_t>(kK * kN), 0.25F);
+
+  ggml_tensor* logits =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, 1), logits_h);
+  ggml_tensor* bias =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+  ggml_tensor* route = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x_h);
+  ggml_tensor* x_norm = Place(Memory::kCudaMalloc, ggml_rms_norm(ctx, x, 1e-5F));
+  ggml_tensor* w = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+  ggml_tensor* y = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w, x));
+  Finish();
+
+  auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  // Step 0 (lane 0, outside region): Dsv4Route -> looks ahead into unopened region [1..2]
+  // containing step 2 (lane 1, MulMatBf16Vec) and joins on lane 0 before fork() at step 1.
+  llmp::kernels::ggml::GraphPlan plan;
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route},
+      .lane = 0,
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+      .implementation = "ggml.rms_norm",
+      .nodes = {x_norm},
+      .lane = 0,
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = llmp::kernels::ggml::kMulMatBf16Vec,
+      .nodes = {y},
+      .lane = 1,
+  });
+  plan.regions.push_back({.first = 1, .last = 2});
+
+  auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+  ASSERT_TRUE(bound->Run(*launch).has_value());
+  Finish();
+  const std::vector<float> eager_norm = Download(x_norm);
+  const std::vector<float> eager_y = Download(y);
+
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
+
+  ASSERT_EQ(cudaMemset(x_norm->data, 0, ggml_nbytes(x_norm)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+  ASSERT_TRUE(launch->Launch(*graph).has_value());
+  Finish();
+  const std::vector<float> graph_norm = Download(x_norm);
+  const std::vector<float> graph_y = Download(y);
+  ASSERT_EQ(graph_norm, eager_norm);
+  ASSERT_EQ(graph_y, eager_y);
+}
+
 }  // namespace

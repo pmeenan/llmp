@@ -425,7 +425,6 @@ class Bound final : public BoundSelectedCall {
       return 0;
     }
     constexpr std::uint64_t kMaxTotalTrellisBytes = 64ULL << 20;
-    constexpr std::uint64_t kPerSiteCapBytes = 4ULL << 20;
     int rows = 0;
     std::array<const Weights*, kMaxSiblings> ws{};
     std::size_t w_count = 0;
@@ -465,7 +464,7 @@ class Bound final : public BoundSelectedCall {
     if (total_trellis_bytes == 0 || total_trellis_bytes > kMaxTotalTrellisBytes) {
       return 0;
     }
-    std::uint64_t remaining = std::min<std::uint64_t>(max_weight_bytes, kPerSiteCapBytes);
+    std::uint64_t remaining = max_weight_bytes;
     std::size_t emitted = 0;
     for (std::size_t i = 0; i < w_count && emitted < out.size() && remaining > 0; ++i) {
       const std::uint64_t bytes = TrellisBytes(*ws[i]);

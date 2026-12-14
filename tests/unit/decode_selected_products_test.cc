@@ -3000,4 +3000,209 @@ TEST(DecodeSelectedProducts, Fp8W8A8Bf16InputAllocatesQuantScratch) {
     }
   }
 }
+
+TEST(DecodeSelectedProductsGpuTest,
+     PrefetchSpansCoversNvfp4Fp8AffineSingleMultiGluAndSkipsHugeLmHead) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  llmp::providers::fake::FakeDeviceExecution execution;
+  const auto stream = execution.CreateStream();
+  ASSERT_TRUE(stream);
+  auto launch = (*source)->Launch(0, execution, *stream, {});
+  ASSERT_TRUE(launch) << launch.error().detail;
+
+  const auto find_impl = [&](std::string_view name) {
+    const auto it = std::ranges::find(impls, name, &ex::Implementation::name);
+    EXPECT_NE(it, impls.end()) << name;
+    return it;
+  };
+
+  constexpr std::uint64_t kBudget12M = 12ULL << 20;
+
+  // 1. NVFP4 SingleGeometry: emits kCodes + kBlockScales, skips 4-byte kTensorScale.
+  {
+    constexpr std::uint64_t kTestK = 512;
+    constexpr std::uint64_t kTestN = 512;
+    fmt::TensorFormat wf{.encoding = fmt::Encoding::kNvfp4,
+                         .params = {.tensor_scale = true},
+                         .layout = fmt::Layout::kSplit,
+                         .shape = ir::ShapeOf({kTestK, kTestN})};
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, wf, 0x1000000);
+    std::array inputs{
+        rw, Activation(c, ir::ShapeOf({kTestK, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x4000000)};
+    std::array outputs{
+        Activation(c, ir::ShapeOf({kTestN, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x5000000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    const auto it = find_impl("llmp.decode.vector.nvfp4.split");
+    auto call = (*source)->Lower(*it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x6000000, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 2U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(rw.parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, ggml_nbytes(kg::TensorOf(rw.parts[0].tensor)));
+    EXPECT_EQ(spans[1].data, kg::TensorOf(rw.parts[1].tensor)->data);
+    EXPECT_EQ(spans[1].bytes, ggml_nbytes(kg::TensorOf(rw.parts[1].tensor)));
+    // Respects max_batch_rows (rows = 2 > 1).
+    EXPECT_EQ((*bound)->PrefetchSpans(1, kBudget12M, spans), 0U);
+  }
+
+  // 2. FP8 SingleGeometry: emits kCodes + kBlockScales.
+  {
+    constexpr std::uint64_t kTestK = 512;
+    constexpr std::uint64_t kTestN = 512;
+    fmt::TensorFormat wf{.encoding = fmt::Encoding::kFp8Scaled,
+                         .params = {.block_rows = 128, .block_cols = 128},
+                         .layout = fmt::Layout::kSplit,
+                         .shape = ir::ShapeOf({kTestK, kTestN})};
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, wf, 0x1000000);
+    std::array inputs{
+        rw, Activation(c, ir::ShapeOf({kTestK, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x4000000)};
+    std::array outputs{
+        Activation(c, ir::ShapeOf({kTestN, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x5000000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    const auto it = find_impl("llmp.decode.vector.fp8_scaled.split");
+    auto call = (*source)->Lower(*it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x6000000, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 2U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(rw.parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, ggml_nbytes(kg::TensorOf(rw.parts[0].tensor)));
+    EXPECT_EQ(spans[1].data, kg::TensorOf(rw.parts[1].tensor)->data);
+    EXPECT_EQ(spans[1].bytes, ggml_nbytes(kg::TensorOf(rw.parts[1].tensor)));
+  }
+
+  // 3. Affine SingleGeometry (kCodes + kBlockScales + kBiases) and budget clamping.
+  {
+    SingleProductFixture fix(2);
+    const auto it = find_impl("llmp.decode.vector.affine.split");
+    auto call = (*source)->Lower(*it, fix.node, fix.inputs, fix.outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x6000000, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 3U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(fix.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, ggml_nbytes(kg::TensorOf(fix.inputs[0].parts[0].tensor)));
+    EXPECT_EQ(spans[1].data, kg::TensorOf(fix.inputs[0].parts[1].tensor)->data);
+    EXPECT_EQ(spans[1].bytes, ggml_nbytes(kg::TensorOf(fix.inputs[0].parts[1].tensor)));
+    EXPECT_EQ(spans[2].data, kg::TensorOf(fix.inputs[0].parts[2].tensor)->data);
+    EXPECT_EQ(spans[2].bytes, ggml_nbytes(kg::TensorOf(fix.inputs[0].parts[2].tensor)));
+    // Clamps cumulative spans to max_weight_bytes.
+    const std::uint64_t first_bytes = spans[0].bytes;
+    EXPECT_EQ((*bound)->PrefetchSpans(16, first_bytes + 16U, spans), 2U);
+    EXPECT_EQ(spans[0].bytes, first_bytes);
+    EXPECT_EQ(spans[1].bytes, 16U);
+  }
+
+  // 4. Affine GluGeometry (gate + up = 6 spans).
+  {
+    GluProductFixture fix;
+    const auto it = find_impl("llmp.decode.vector_glu.affine.split");
+    auto call = (*source)->Lower(*it, fix.node, fix.inputs, fix.outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x6000000, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 6U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(fix.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[3].data, kg::TensorOf(fix.inputs[1].parts[0].tensor)->data);
+  }
+
+  // 5. Affine MultiGeometry (2 projections = 6 spans).
+  {
+    constexpr std::uint64_t kTestK = 512;
+    constexpr std::uint64_t kTestN0 = 128;
+    constexpr std::uint64_t kTestN1 = 64;
+    fmt::TensorFormat wf0{.encoding = fmt::Encoding::kAffine,
+                          .params = {.bits = 4, .group = 128, .scale = fmt::AffineScale::kF16},
+                          .layout = fmt::Layout::kSplit,
+                          .shape = ir::ShapeOf({kTestK, kTestN0})};
+    fmt::TensorFormat wf1 = wf0;
+    wf1.shape = ir::ShapeOf({kTestK, kTestN1});
+    auto arena = kg::TensorArena::Create(32);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto w0 = RawWeight(c, wf0, 0x1000000);
+    auto w1 = RawWeight(c, wf1, 0x2000000);
+    auto x = Activation(c, ir::ShapeOf({kTestK, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x3000000);
+    auto y0 =
+        Activation(c, ir::ShapeOf({kTestN0, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x4000000);
+    auto y1 =
+        Activation(c, ir::ShapeOf({kTestN1, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x5000000);
+    std::array inputs{w0, w1, x};
+    std::array outputs{y0, y1};
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+    node.nsrc = 3;
+    node.nout = 2;
+    const auto it = find_impl("llmp.decode.vector_multi.affine.split.rows");
+    auto call = (*source)->Lower(*it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x6000000, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 6U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(w0.parts[0].tensor)->data);
+    EXPECT_EQ(spans[3].data, kg::TensorOf(w1.parts[0].tensor)->data);
+  }
+
+  // 6. Huge > 64 MiB lm_head (NVFP4 4096 x 65536 = 128 MiB codes + 16 MiB scales) is skipped.
+  {
+    constexpr std::uint64_t kTestK = 4096;
+    constexpr std::uint64_t kTestN = 65536;
+    fmt::TensorFormat wf{.encoding = fmt::Encoding::kNvfp4,
+                         .params = {.tensor_scale = true},
+                         .layout = fmt::Layout::kSplit,
+                         .shape = ir::ShapeOf({kTestK, kTestN})};
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto rw = RawWeight(c, wf, 0x10000000ULL);
+    std::uint64_t next_addr = 0x10000000ULL;
+    for (auto& part : rw.parts) {
+      auto* t = kg::TensorOf(part.tensor);
+      kg::TensorArena::Bind(t, next_addr);
+      const std::uint64_t bytes = static_cast<std::uint64_t>(ggml_nbytes(t));
+      next_addr += ((bytes + 0xFFFFULL) & ~0xFFFFULL) + 0x10000ULL;
+    }
+    std::array inputs{rw, Activation(c, ir::ShapeOf({kTestK, 1}), fmt::Encoding::kF32,
+                                     GGML_TYPE_F32, 0x40000000ULL)};
+    std::array outputs{
+        Activation(c, ir::ShapeOf({kTestN, 1}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x50000000ULL)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    const auto it = find_impl("llmp.decode.vector.nvfp4.split");
+    auto call = (*source)->Lower(*it, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    auto bound = (*call)->Bind(*it, **launch, {.base = 0x60000000ULL, .bytes = 1ULL << 20});
+    ASSERT_TRUE(bound) << bound.error().detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 8> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 0U);
+  }
+}
 }  // namespace
