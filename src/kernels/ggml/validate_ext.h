@@ -202,6 +202,10 @@ std::expected<void, KernelFailure> CheckFill(const ggml_tensor* node);
 // packed F32 one (binbcast.cu:433-435, the broadcast launcher's limits).
 std::expected<void, KernelFailure> CheckRepeat(const ggml_tensor* node);
 
+// True when a bound dim-1 2D contiguous concat already has its two inputs
+// placed contiguously at [dst, dst + bytes(a)) and [dst + bytes(a), dst + bytes(dst)).
+bool IsInPlaceContiguousDim1Concat(const ggml_tensor* node);
+
 // ggml_concat along dimension 0 to 3 of two tensors of one 2- or 4-byte
 // unblocked type (concat.cu:201-242): whole-element strides, the output's
 // rows, channels and samples within the grid.

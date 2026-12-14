@@ -1663,6 +1663,9 @@ std::expected<void, KernelFailure> Concat(LaunchContext& launch, ggml_tensor* no
   if (auto checked = CheckConcat(node); !checked) {
     return checked;
   }
+  if (IsInPlaceContiguousDim1Concat(node)) {
+    return {};
+  }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     ggml_tensor dst = *node;
     ggml_tensor s0 = *node->src[0];

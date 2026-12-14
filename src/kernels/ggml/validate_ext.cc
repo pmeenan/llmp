@@ -1052,6 +1052,22 @@ std::expected<void, KernelFailure> CheckRepeat(const ggml_tensor* node) {
   return {};
 }
 
+bool IsInPlaceContiguousDim1Concat(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CONCAT || node->src[0] == nullptr ||
+      node->src[1] == nullptr || node->data == nullptr || node->src[0]->data == nullptr ||
+      node->src[1]->data == nullptr) {
+    return false;
+  }
+  const ggml_tensor* a = node->src[0];
+  const ggml_tensor* b = node->src[1];
+  return node->op_params[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 && a->ne[2] == 1 &&
+         a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->type == node->type &&
+         b->type == node->type && a->ne[0] == node->ne[0] && b->ne[0] == node->ne[0] &&
+         a->ne[1] + b->ne[1] == node->ne[1] && ggml_is_contiguous(node) && ggml_is_contiguous(a) &&
+         ggml_is_contiguous(b) && a->data == node->data &&
+         b->data == static_cast<const std::byte*>(node->data) + ggml_nbytes(a);
+}
+
 std::expected<void, KernelFailure> CheckConcat(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_CONCAT || !Bound(node) || !Bound(node->src[0]) ||
       !Bound(node->src[1])) {
@@ -1114,8 +1130,9 @@ std::expected<void, KernelFailure> CheckConcat(const ggml_tensor* node) {
   if (!AlignedEverywhere(a, align) || !AlignedEverywhere(b, align) || !Aligned(node, align)) {
     return Rejected("concat operands at misaligned addresses");
   }
-  if (!AllCurrent({node, a, b}) || !Disjoint(node, a, /*in_place=*/false) ||
-      !Disjoint(node, b, /*in_place=*/false)) {
+  const bool in_place_dim1 = IsInPlaceContiguousDim1Concat(node);
+  if (!AllCurrent({node, a, b}) || (!in_place_dim1 && (!Disjoint(node, a, /*in_place=*/false) ||
+                                                       !Disjoint(node, b, /*in_place=*/false)))) {
     return Rejected("a stale view, or an output overlapping an operand");
   }
   return {};
@@ -3087,6 +3104,11 @@ bool ConcatRowsPairs(std::span<const ggml_tensor* const> nodes, bool bf16) {
   const std::size_t max_nodes = bf16 ? 8 : 7;
   if (nodes.size() < min_nodes || nodes.size() > max_nodes) return false;
   const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
+  if (!bf16) {
+    for (std::size_t k = 0; k < concats; ++k) {
+      if (IsInPlaceContiguousDim1Concat(nodes[k])) return false;
+    }
+  }
   const ggml_tensor* first = nodes[0];
   if (first == nullptr || first->op != GGML_OP_CONCAT || first->op_params[0] != 1 ||
       !ggml_is_contiguous(first) || first->ne[2] != 1 || first->ne[3] != 1)
@@ -4818,7 +4840,7 @@ std::expected<void, KernelFailure> CheckConcatSwiGluBf16(const ggml_tensor* glu,
 
 bool ConcatVec4Eligible(const ggml_tensor* cat) {
   if (cat == nullptr || cat->op != GGML_OP_CONCAT || cat->src[0] == nullptr ||
-      cat->src[1] == nullptr)
+      cat->src[1] == nullptr || IsInPlaceContiguousDim1Concat(cat))
     return false;
   const int dim = cat->op_params[0];
   if (dim != 0 && dim != 1 && dim != 2) return false;

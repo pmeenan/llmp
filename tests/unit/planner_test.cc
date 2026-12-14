@@ -14380,5 +14380,221 @@ TEST(PlannerTest, Exl3RoutedExpertsFp8PrefillRequiresAllThreeLinearsAndHwFp8) {
   }
 }
 
+TEST(PlannerPlacementTest, InPlaceConcatAxis1AliasesInputsIntoOutput) {
+  const auto offset_of = [](const Placement& p, ir::TensorId t) -> std::uint64_t {
+    const auto it = std::ranges::find_if(p.offsets, [t](const auto& kv) { return kv.first == t; });
+    EXPECT_NE(it, p.offsets.end());
+    return it == p.offsets.end() ? ~std::uint64_t{0} : it->second;
+  };
+  const auto range_of = [&](const ir::Graph& g, const Placement& p,
+                            ir::TensorId t) -> std::pair<std::uint64_t, std::uint64_t> {
+    const std::uint64_t off = offset_of(p, t);
+    const auto bytes = RootBytes(g.tensor(t));
+    EXPECT_TRUE(bytes.has_value());
+    return {off, off + (bytes ? *bytes : 0U)};
+  };
+  const auto disjoint = [](std::pair<std::uint64_t, std::uint64_t> a,
+                           std::pair<std::uint64_t, std::uint64_t> b) {
+    return a.second <= b.first || b.second <= a.first;
+  };
+  const auto make_steps = [](const ir::Graph& g) {
+    std::vector<Selected> steps;
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+      if (!LaunchesNothing(g.nodes()[i].key)) steps.push_back({.nodes = {ir::NodeId{i}}});
+    }
+    return steps;
+  };
+  const auto f16 = [](std::initializer_list<std::uint64_t> dims) {
+    return ir::Dense(Encoding::kF16, ir::ShapeOf(dims));
+  };
+
+  // 1. Positive control: 2D contiguous Concat(a, b, axis=1) aliases a -> dst+0, b -> dst+bytes(a),
+  // saving bytes(a) + bytes(b) of workspace.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 4}));   // 1024 B
+    const auto in_b = b.Input(f16({128, 12}));  // 3072 B
+    const auto a = b.Scale(in_a, 2.0F);         // 1024 B
+    const auto b_act = b.Scale(in_b, 3.0F);     // 3072 B
+    const auto dst = b.Concat(a, b_act, 1);     // 4096 B
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto steps = make_steps(g);
+
+    const auto p = PlaceActivations(g, steps, {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    const std::uint64_t off_dst = offset_of(*p, dst);
+    EXPECT_EQ(offset_of(*p, a), off_dst);
+    EXPECT_EQ(offset_of(*p, b_act), off_dst + 1024U);
+    EXPECT_EQ(p->extent, 1024U + 3072U + 4096U);
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, in_a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, in_b)));
+
+    // Fast-path disjoint placement also preserves the in-place alias.
+    const auto fast = PlaceActivations(g, steps, {}, staged, 256, {}, {}, {}, nullptr, 1U << 20);
+    ASSERT_TRUE(fast) << fast.error();
+    EXPECT_EQ(offset_of(*fast, a), offset_of(*fast, dst));
+    EXPECT_EQ(offset_of(*fast, b_act), offset_of(*fast, dst) + 1024U);
+    EXPECT_EQ(fast->extent, 1024U + 3072U + 4096U);
+  }
+
+  // 2. Chained Concat(Concat(a, b, 1), c, 1) -> transitive zero-copy placement.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 2}));  // 512 B
+    const auto in_b = b.Input(f16({128, 4}));  // 1024 B
+    const auto in_c = b.Input(f16({128, 6}));  // 1536 B
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto c = b.Scale(in_c, 4.0F);
+    const auto ab = b.Concat(a, b_act, 1);
+    const auto abc = b.Concat(ab, c, 1);
+    b.Output(abc);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b, in_c};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    const std::uint64_t off = offset_of(*p, abc);
+    EXPECT_EQ(offset_of(*p, ab), off);
+    EXPECT_EQ(offset_of(*p, a), off);
+    EXPECT_EQ(offset_of(*p, b_act), off + 512U);
+    EXPECT_EQ(offset_of(*p, c), off + 512U + 1024U);
+  }
+
+  // 3. Refusal: extra reader of `a` prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 4}));
+    const auto in_b = b.Input(f16({128, 12}));
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto dst = b.Concat(a, b_act, 1);
+    const auto extra = b.Scale(a, 5.0F);
+    b.Output(dst);
+    b.Output(extra);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, b_act)));
+  }
+
+  // 4. Refusal: bytes(a) not a multiple of alignment (128 B < 256 B alignment).
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({64, 1}));  // 128 B
+    const auto in_b = b.Input(f16({64, 3}));  // 384 B
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto dst = b.Concat(a, b_act, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, b_act)));
+  }
+
+  // 5. Refusal: axis != 1 (axis = 0) or ne[2] > 1.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 4}));
+    const auto in_b = b.Input(f16({128, 4}));
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto dst = b.Concat(a, b_act, 0);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, b_act)));
+  }
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 4, 2}));
+    const auto in_b = b.Input(f16({128, 4, 2}));
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto dst = b.Concat(a, b_act, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, b_act)));
+  }
+
+  // 6. Refusal: written(a) exceeds RootBytes(a).
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 4}));
+    const auto in_b = b.Input(f16({128, 12}));
+    const auto a = b.Scale(in_a, 2.0F);
+    const auto b_act = b.Scale(in_b, 3.0F);
+    const auto dst = b.Concat(a, b_act, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const RootBytesOf padded_a = [a](const ir::Graph&, ir::TensorId t) -> std::uint64_t {
+      return t == a ? 1280U : 0U;
+    };
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256, padded_a);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, b_act)));
+  }
+}
+
+TEST(PlannerPatternTest, F16TrellisGluRunsBeforeTrellisSiblingProducts) {
+  std::vector<execution::Implementation> impls{
+      Fake("t.mm", Any(ir::Primitive(Op::kMatMul))),
+      Fake("t.glu", Any(ir::Primitive(Op::kGlu))),
+      Fake("t.cvt", Any(ir::Primitive(Op::kConvert))),
+      Fake("t.trellis_sibling", Any(ir::Fused(FusedKind::kPreparedProducts))),
+  };
+  const auto r = Registry(std::move(impls));
+
+  ir::Builder b;
+  format::TensorFormat w_fmt{.encoding = Encoding::kExl3Trellis,
+                             .layout = format::Layout::kExl3Tiles,
+                             .shape = ir::ShapeOf({128, 256})};
+  w_fmt.params.k_bits = 4;
+  w_fmt.params.codebook = format::Codebook::kMul1;
+  const TensorId wg = b.Weight(w_fmt, W(0));
+  const TensorId wu = b.Weight(w_fmt, W(1));
+  const TensorId x = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({128, 1})));
+  const TensorId g = b.MatMul(wg, x);
+  const TensorId u = b.MatMul(wu, x);
+  const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+  b.Output(b.Convert(glu, Encoding::kF16));
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kF16ProductResult};
+  // Isolate round-3 f16_trellis_glu vs round-4 trellis_sibling_products from round-1
+  // trellis_products / paired_glu_products pairing.
+  candidate.disabled = {"paired_glu_products", "trellis_products"};
+  const StepPlan p = PlanOf(Finish(b), r, candidate);
+  EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
+  EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 1);
+  EXPECT_EQ(std::ranges::count(Patterns(p), "trellis_sibling_products"), 1);
+
+  int fused_siblings = 0;
+  for (const ir::Node& n : p.graph.nodes()) {
+    if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
+      ++fused_siblings;
+      ASSERT_EQ(n.nout, 2U);
+      EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kF16);
+      EXPECT_EQ(p.graph.tensor(n.out[1]).format.encoding, Encoding::kF16);
+    }
+    EXPECT_NE(n.key, ir::Primitive(Op::kMatMul));
+  }
+  EXPECT_EQ(fused_siblings, 1);
+}
+
 }  // namespace
 }  // namespace llmp::planner

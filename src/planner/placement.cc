@@ -10,7 +10,6 @@
 #include <format>
 #include <functional>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -702,10 +701,125 @@ std::expected<Placement, std::string> PlaceActivations(
     to_end(t);
     if (const std::size_t at = index.at(holder(t).v); at != ~std::size_t{0}) lives[at].first = -1;
   }
+  // In-place Concat(a, b, axis=1) placement: when both operands are single-consumer,
+  // non-escaping, contiguous 2D activations (ne[2] == ne[3] == 1) whose exact byte
+  // extents partition dst with bytes(a) % alignment == 0, alias `a` to [0..bytes(a))
+  // and `b` to [bytes(a)..bytes(a)+bytes(b)) of `dst` and widen `dst`'s lifetime to
+  // cover both producers. This eliminates workspace duplication and enables concat
+  // elision once lowering skips contiguous in-place dim-1 concats.
+  struct SubSlice {
+    ir::TensorId parent{};
+    std::uint64_t delta = 0;
+  };
+  std::vector<SubSlice> sub_slice(graph.tensor_count());
+  std::vector<bool> aliased(lives.size(), false);
+  {
+    std::vector<std::uint32_t> root_readers(graph.tensor_count(), 0);
+    std::vector<ir::NodeId> only_reader(graph.tensor_count(), ir::NodeId{});
+    for (const Selected& step : steps) {
+      for (const ir::NodeId id : step.nodes) {
+        for (const ir::TensorId src : sources(id)) {
+          if (!src.valid()) continue;
+          const ir::TensorId r = root_of[src.v];
+          ++root_readers[r.v];
+          only_reader[r.v] = id;
+        }
+      }
+    }
+    std::vector<bool> escaped(graph.tensor_count(), false);
+    const auto mark_escaped = [&](ir::TensorId t) {
+      if (t.valid()) escaped[root_of[t.v].v] = true;
+    };
+    for (const ir::TensorId t : staged) mark_escaped(t);
+    for (const auto list : {graph.outputs(), graph.keep(), preserved}) {
+      for (const ir::TensorId t : list) mark_escaped(t);
+    }
+    for (std::size_t i = graph.nodes().size(); i-- > 0;) {
+      const ir::Node& n = graph.nodes()[i];
+      if (!LaunchesNothing(n.key)) {
+        for (const ir::TensorId o : n.outputs()) mark_escaped(o);
+        break;
+      }
+    }
+    std::vector<bool> has_inner(graph.tensor_count(), false);
+    for (std::uint32_t t = 0; t < graph.tensor_count(); ++t) {
+      if (inside[t].valid()) {
+        has_inner[t] = true;
+        has_inner[inside[t].v] = true;
+      }
+    }
+    for (std::size_t s = 0; s < steps.size(); ++s) {
+      if (steps[s].nodes.size() != 1) continue;
+      const ir::NodeId id = steps[s].nodes[0];
+      const ir::Node& n = graph.node(id);
+      if (n.key != ir::Primitive(ir::Op::kConcat) || n.nsrc != 2 || n.nout != 1 ||
+          n.Params<ir::ConcatParams>().dim != 1) {
+        continue;
+      }
+      const ir::TensorId a = n.src[0];
+      const ir::TensorId b = n.src[1];
+      const ir::TensorId dst = n.out[0];
+      if (!a.valid() || !b.valid() || !dst.valid() || a == b || a == dst || b == dst) continue;
+      const ir::TensorDesc& ta = graph.tensor(a);
+      const ir::TensorDesc& tb = graph.tensor(b);
+      const ir::TensorDesc& td = graph.tensor(dst);
+      if (ta.is_view() || tb.is_view() || td.is_view() || ta.role != ir::Role::kActivation ||
+          tb.role != ir::Role::kActivation || !Placed(td)) {
+        continue;
+      }
+      const std::size_t ia = index.at(a.v);
+      const std::size_t ib = index.at(b.v);
+      const std::size_t idst = index.at(dst.v);
+      if (ia == ~std::size_t{0} || ib == ~std::size_t{0} || idst == ~std::size_t{0} ||
+          aliased[ia] || aliased[ib] || aliased[idst]) {
+        continue;
+      }
+      if (root_readers[a.v] != 1 || only_reader[a.v] != id || escaped[a.v] || has_inner[a.v] ||
+          root_readers[b.v] != 1 || only_reader[b.v] != id || escaped[b.v] || has_inner[b.v]) {
+        continue;
+      }
+      if (ta.ne(2) != 1 || ta.ne(3) != 1 || tb.ne(2) != 1 || tb.ne(3) != 1 || td.ne(2) != 1 ||
+          td.ne(3) != 1 || ta.ne(0) != tb.ne(0) || td.ne(0) != ta.ne(0) ||
+          td.ne(1) != ta.ne(1) + tb.ne(1) || ta.format.encoding != td.format.encoding ||
+          tb.format.encoding != td.format.encoding || ir::UnitBytes(td.format) == 0 ||
+          ir::UnitElements(td.format) == 0 || !ir::IsContiguous(ta) || !ir::IsContiguous(tb) ||
+          !ir::IsContiguous(td)) {
+        continue;
+      }
+      const auto ba = RootBytes(ta);
+      const auto bb = RootBytes(tb);
+      const auto bd = RootBytes(td);
+      if (!ba || !bb || !bd || *ba > kMax - *bb || *ba + *bb != *bd || (*ba % alignment) != 0) {
+        continue;
+      }
+      if (written && (written(graph, a) > *ba || written(graph, b) > *bb)) continue;
+      const auto step = static_cast<std::int64_t>(s);
+      if (lives[ia].first >= step || lives[ib].first >= step) continue;
+      lives[idst].first = std::min({lives[idst].first, lives[ia].first, lives[ib].first});
+      lives[idst].last = std::max({lives[idst].last, lives[ia].last, lives[ib].last});
+      aliased[ia] = true;
+      aliased[ib] = true;
+      sub_slice[a.v] = {.parent = dst, .delta = 0};
+      sub_slice[b.v] = {.parent = dst, .delta = *ba};
+    }
+  }
+  const auto resolve_aliased = [&]() {
+    for (std::size_t i = 0; i < lives.size(); ++i) {
+      if (!aliased[i]) continue;
+      ir::TensorId cur = lives[i].tensor;
+      std::uint64_t delta = 0;
+      while (sub_slice[cur.v].parent.valid()) {
+        delta += sub_slice[cur.v].delta;
+        cur = sub_slice[cur.v].parent;
+      }
+      lives[i].offset = lives[index.at(cur.v)].offset + delta;
+    }
+  };
   std::uint64_t disjoint_extent = 0;
   bool overflow = false;
-  for (const auto& life : lives) {
-    if (__builtin_add_overflow(disjoint_extent, life.bytes, &disjoint_extent)) {
+  for (std::size_t i = 0; i < lives.size(); ++i) {
+    if (aliased[i]) continue;
+    if (__builtin_add_overflow(disjoint_extent, lives[i].bytes, &disjoint_extent)) {
       overflow = true;
       break;
     }
@@ -714,15 +828,23 @@ std::expected<Placement, std::string> PlaceActivations(
     Placement placement{.alignment = alignment};
     placement.offsets.reserve(lives.size());
     std::uint64_t at = 0;
-    for (const auto& life : lives) {
-      placement.offsets.emplace_back(life.tensor, at);
-      at += life.bytes;
+    for (std::size_t i = 0; i < lives.size(); ++i) {
+      if (aliased[i]) continue;
+      lives[i].offset = at;
+      at += lives[i].bytes;
+    }
+    resolve_aliased();
+    for (const Life& life : lives) {
+      placement.offsets.emplace_back(life.tensor, life.offset);
     }
     placement.extent = at;
     return placement;
   }
-  std::vector<std::size_t> order(lives.size());
-  std::ranges::iota(order, std::size_t{0});
+  std::vector<std::size_t> order;
+  order.reserve(lives.size());
+  for (std::size_t i = 0; i < lives.size(); ++i) {
+    if (!aliased[i]) order.push_back(i);
+  }
   std::ranges::stable_sort(
       order, [&](std::size_t a, std::size_t b) { return lives[a].bytes > lives[b].bytes; });
   Placement placement{.alignment = alignment};
@@ -733,6 +855,7 @@ std::expected<Placement, std::string> PlaceActivations(
   auto fit = FitIntervals(intervals);
   if (!fit) return std::unexpected(std::move(fit.error()));
   for (std::size_t k = 0; k < order.size(); ++k) lives[order[k]].offset = fit->offsets[k];
+  resolve_aliased();
   placement.extent = fit->extent;
   placement.offsets.reserve(lives.size());
   for (const Life& life : lives) {
