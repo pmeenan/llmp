@@ -5334,11 +5334,21 @@ TEST(GgmlLowerQwen38Test, MlaFp8KvLowersDecodeAndPrefillSteps) {
                                 .outputs = 1,
                                 .want_head = true}}},
                  /*want_mla_fp8=*/true, /*want_kv_decode=*/false, /*want_mma_mla=*/false);
-  // Absorbed prefill (R=32): transient FP8 -> F16 decode + mma_mla.
+  // Absorbed multi-row verify/prefill (R=32 <= 64): direct FP8 split-KV TC kernel.
   plan_and_check({.stage = 0,
                   .phase = pl::Phase::kPrefill,
                   .segments = {{.slot = 0,
                                 .rows = 32,
+                                .past = 0,
+                                .read_cells = 256,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_mla_fp8=*/true, /*want_kv_decode=*/false, /*want_mma_mla=*/false);
+  // Absorbed prefill above 64 rows (R=128): transient FP8 -> F16 decode + mma_mla.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kPrefill,
+                  .segments = {{.slot = 0,
+                                .rows = 128,
                                 .past = 0,
                                 .read_cells = 256,
                                 .outputs = 1,
@@ -5570,6 +5580,204 @@ TEST(GgmlLowerQwen38Test, Nope512Fp8IndexerAndMultiSlotLowerDirectly) {
                                 .outputs = 1,
                                 .want_head = true}}},
                  /*want_mla_fp8=*/false, /*want_kv_decode=*/true, /*want_indexer=*/false);
+}
+
+TEST(GgmlLowerQwen38Test, SparseDsaD576RoutesToAbsorbedMmaMla) {
+  const ex::Registry registry = PlanningRegistry();
+  // Synthetic 1-layer GLM-5 / DeepSeek-V3.2-shaped D=576/512 attention.mla spec
+  // (qk_rope_dim=64, kv_lora_rank=512, H=64, DSA index_topk=2048, index_kpool=4).
+  constexpr std::uint64_t kWidth = 512;
+  constexpr std::uint64_t kVocab = 128;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kQLora = 256;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kNope = 192;
+  constexpr std::uint64_t kRope = 64;
+  constexpr std::uint64_t kVDim = 256;
+  constexpr std::uint64_t kIdxHeads = 32;
+  constexpr std::uint64_t kIdxDim = 128;
+  constexpr std::uint64_t kIdxTopK = 2048;
+  constexpr std::uint64_t kIdxKPool = 4;
+  constexpr std::uint32_t kSparseContext = 16384;
+  constexpr std::uint32_t kSparseMaxRows = 4096;
+
+  sp::ModelSpec spec;
+  spec.version = 1;
+  spec.pipeline = sp::PipelineKind::kLlm;
+  sp::Stage stage;
+  stage.role = sp::StageRole::kTarget;
+  stage.context = kSparseContext;
+  stage.stream.width = kWidth;
+  stage.embedding = sp::ComponentRef{
+      .kind = "embedding.token", .version = 1, .weights = {{.role = "table", .tensor = "emb"}}};
+  stage.heads.final_norm =
+      sp::ComponentRef{.kind = "norm.rms",
+                       .version = 1,
+                       .params = {{.name = "eps", .value = 1e-6}},
+                       .weights = {{.role = "weight", .tensor = "final_norm"}}};
+  stage.heads.output = sp::ComponentRef{
+      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "lm_head"}}};
+  stage.layers
+      .push_back(
+          sp::Layer{
+              .components =
+                  {
+                      sp::ComponentRef{
+                          .kind = "attention.mla",
+                          .version = 1,
+                          .params =
+                              {
+                                  {.name = "eps", .value = 1e-6},
+                                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                                  {.name = "index_dim",
+                                   .value = static_cast<std::int64_t>(kIdxDim)},
+                                  {.name = "index_heads",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxHeads)},
+                                  {.name = "index_kpool",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxKPool)},
+                                  {.name = "index_select_tail", .value = true},
+                                  {.name = "index_topk",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxTopK)},
+                                  {.name = "indexer", .value = true},
+                                  {.name = "kv_lora_rank",
+                                   .value =
+                                       static_cast<std::int64_t>(kKvLora)},
+                                  {.name = "placement", .value = std::string("pre")},
+                                  {.name = "q_lora_rank",
+                                   .value =
+                                       static_cast<std::int64_t>(kQLora)},
+                                  {.name = "qk_nope_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kNope)},
+                                  {.name = "qk_rope_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kRope)},
+                                  {.name = "rope_base", .value = 1000000.0},
+                                  {.name = "split_kv_b", .value = true},
+                                  {.name = "v_dim", .value = static_cast<std::int64_t>(kVDim)},
+                              },
+                          .weights =
+                              {
+                                  {.role = "idx_ape", .tensor = "l0.idx_ape"},
+                                  {.role = "idx_gate", .tensor = "l0.idx_gate"},
+                                  {.role = "idx_k", .tensor = "l0.idx_k"},
+                                  {.role = "idx_k_norm", .tensor = "l0.idx_kn"},
+                                  {.role = "idx_k_norm_bias", .tensor = "l0.idx_knb"},
+                                  {.role = "idx_q", .tensor = "l0.idx_q"},
+                                  {.role = "idx_weights", .tensor = "l0.idx_w"},
+                                  {.role = "k_b", .tensor = "l0.k_b"},
+                                  {.role = "kv_a", .tensor = "l0.kv_a"},
+                                  {.role = "kv_a_norm", .tensor = "l0.kv_a_norm"},
+                                  {.role = "norm", .tensor = "l0.norm"},
+                                  {.role = "output", .tensor = "l0.out"},
+                                  {.role = "q_a", .tensor = "l0.q_a"},
+                                  {.role = "q_a_norm", .tensor = "l0.q_a_norm"},
+                                  {.role = "q_b", .tensor = "l0.q_b"},
+                                  {.role = "v_b", .tensor = "l0.v_b"},
+                              },
+                      }}});
+  spec.stages.push_back(std::move(stage));
+
+  const auto make_t = [](std::string name, llmp::format::Encoding enc,
+                         std::initializer_list<std::uint64_t> dims) {
+    return co::BoundTensor{.name = std::move(name), .format = ir::Dense(enc, ir::ShapeOf(dims))};
+  };
+  const std::vector<co::BoundTensor> tensors = {
+      make_t("emb", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+      make_t("final_norm", llmp::format::Encoding::kF32, {kWidth}),
+      make_t("lm_head", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+      make_t("l0.norm", llmp::format::Encoding::kF32, {kWidth}),
+      make_t("l0.q_a", llmp::format::Encoding::kF16, {kWidth, kQLora}),
+      make_t("l0.q_a_norm", llmp::format::Encoding::kF32, {kQLora}),
+      make_t("l0.q_b", llmp::format::Encoding::kF16, {kQLora, kHeads * (kNope + kRope)}),
+      make_t("l0.kv_a", llmp::format::Encoding::kF16, {kWidth, kKvLora + kRope}),
+      make_t("l0.kv_a_norm", llmp::format::Encoding::kF32, {kKvLora}),
+      make_t("l0.k_b", llmp::format::Encoding::kF16, {kNope, kKvLora, kHeads}),
+      make_t("l0.v_b", llmp::format::Encoding::kF16, {kKvLora, kVDim, kHeads}),
+      make_t("l0.out", llmp::format::Encoding::kF16, {kHeads * kVDim, kWidth}),
+      make_t("l0.idx_q", llmp::format::Encoding::kF16, {kQLora, kIdxHeads * kIdxDim}),
+      make_t("l0.idx_k", llmp::format::Encoding::kF16, {kWidth, kIdxDim}),
+      make_t("l0.idx_kn", llmp::format::Encoding::kF32, {kIdxDim}),
+      make_t("l0.idx_knb", llmp::format::Encoding::kF32, {kIdxDim}),
+      make_t("l0.idx_w", llmp::format::Encoding::kF16, {kWidth, kIdxHeads}),
+      make_t("l0.idx_gate", llmp::format::Encoding::kF16, {kWidth, kIdxDim}),
+      make_t("l0.idx_ape", llmp::format::Encoding::kF32, {kIdxDim, kIdxKPool}),
+  };
+
+  sp::ModelSpec fp8_spec = spec;
+  const auto budget = co::KvCacheEncodingBytes(fp8_spec, llmp::format::Encoding::kF8E4M3);
+  ASSERT_TRUE(budget.has_value()) << budget.error();
+  const auto applied = co::ApplyKvCacheEncoding(fp8_spec, llmp::format::Encoding::kF8E4M3, *budget);
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+
+  const auto fp8_layout =
+      co::StageLayoutUniform(fp8_spec, 0, kSparseContext, kSparseMaxRows, kExtent);
+  ASSERT_TRUE(fp8_layout.has_value()) << fp8_layout.error();
+  EXPECT_EQ(fp8_layout->items[0].contract.cell_bytes, 656U);
+
+  const std::vector<std::span<const co::BoundTensor>> tables{tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&*fp8_layout};
+  const auto plan_and_check = [&](const pl::StepShape& shape, bool want_mma_mla,
+                                  bool want_mla_fp8) {
+    auto step = co::BuildStep(
+        fp8_spec, 0, shape,
+        {.tensors = tables.at(0), .state = &*fp8_layout, .stages = stages, .artifacts = tables},
+        {.mla_prefill = co::MlaPrefill::kMeasured, .device_arch = 121});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
+    pl::PlanOptions opts{.capturable = true,
+                         .staged = staged,
+                         .written = &kg::WrittenBytes,
+                         .within = &kg::WithinRoot,
+                         .shape = &shape};
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), {}, std::move(opts));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    bool has_mma_mla = false;
+    bool has_mla_fp8 = false;
+    for (const auto& s : plan->steps) {
+      const std::string_view name = registry.at(s.implementation).name;
+      if (name == "ggml.flash_attn_ext.mma_mla") has_mma_mla = true;
+      if (name == "llmp.flash_attn_ext.mla_fp8") has_mla_fp8 = true;
+    }
+    EXPECT_EQ(has_mma_mla, want_mma_mla);
+    EXPECT_EQ(has_mla_fp8, want_mla_fp8);
+  };
+
+  // Sparse DSA prefill above index_topk (past=8192, rows=3495, read=11776):
+  // routes to absorbed ggml.flash_attn_ext.mma_mla instead of ExpandedPrefill.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kPrefill,
+                  .segments = {{.slot = 0,
+                                .rows = 3495,
+                                .past = 8192,
+                                .read_cells = 11776,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_mma_mla=*/true, /*want_mla_fp8=*/false);
+  // Dense prefill below index_topk (past=0, rows=512, read=512): stays ExpandedPrefill.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kPrefill,
+                  .segments = {{.slot = 0,
+                                .rows = 512,
+                                .past = 0,
+                                .read_cells = 512,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_mma_mla=*/false, /*want_mla_fp8=*/false);
+  // Multi-row sparse verify (past=8192, rows=16, read=8448): direct llmp.flash_attn_ext.mla_fp8.
+  plan_and_check({.stage = 0,
+                  .phase = pl::Phase::kVerify,
+                  .segments = {{.slot = 0,
+                                .rows = 16,
+                                .past = 8192,
+                                .read_cells = 8448,
+                                .outputs = 1,
+                                .want_head = true}}},
+                 /*want_mma_mla=*/false, /*want_mla_fp8=*/true);
 }
 
 TEST(GgmlLowerQwen38Test, HcBf16ResidualCompactionGatedAndRespectsBoundaries) {

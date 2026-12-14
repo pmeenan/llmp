@@ -140,7 +140,7 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   if (!shape_576 && !shape_512 && !shape_320) {
     return Rejected("FP8 MLA attention supports D576/512, NoPE D512/512, and D320/256");
   }
-  const std::int64_t max_rows = shape_512 ? 65535 : 4;
+  const std::int64_t max_rows = shape_512 ? 65535 : 64;
   if (q->ne[1] < 1 || q->ne[1] > max_rows || k->ne[2] != 1 || v->ne[2] != 1 || q->ne[3] != 1 ||
       k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != k->ne[1] || q->ne[2] <= 0 ||
       q->ne[2] > 65535 || k->ne[1] <= 0 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max ||

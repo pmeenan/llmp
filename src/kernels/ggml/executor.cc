@@ -928,22 +928,26 @@ bool IsSmallFloatWeightTensor(const ggml_tensor* w) {
   return ggml_is_contiguous(w);
 }
 
-bool IsSingleDecodeRow(const ggml_tensor* x) {
-  return x != nullptr && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1;
+bool IsSmallDecodeOrVerifyBatch(const ggml_tensor* x) {
+  return x != nullptr && x->ne[1] >= 1 && x->ne[1] <= kL2PrefetchMaxBatchRows && x->ne[2] == 1 &&
+         x->ne[3] == 1;
 }
 
 bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_tensor* const> nodes,
+                                       std::uint64_t max_weight_bytes,
                                        std::vector<L2PrefetchSpan>& out,
                                        std::vector<const ggml_tensor*>& storages) {
   out.clear();
   storages.clear();
-  if (nodes.empty() || nodes[0] == nullptr) return false;
+  if (nodes.empty() || nodes[0] == nullptr || max_weight_bytes < kL2PrefetchMinWeightBytes) {
+    return false;
+  }
 
   std::uint64_t total_bytes = 0;
   const auto add_weight = [&](const ggml_tensor* w) -> bool {
     if (!IsSmallFloatWeightTensor(w)) return false;
     const std::size_t bytes = ggml_nbytes(w);
-    if (bytes == 0 || total_bytes + bytes > kL2PrefetchMaxWeightBytes) return false;
+    if (bytes == 0 || total_bytes + bytes > max_weight_bytes) return false;
     total_bytes += bytes;
     out.push_back(L2PrefetchSpan{.data = w->data, .bytes = bytes});
     storages.push_back(StorageOf(w));
@@ -951,24 +955,25 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
   };
 
   if (name == kMulMatBf16Vec || name == kMulMatAddBf16Vec || name == kMulMatVector ||
-      name == kMulMatAddFused || name == kGemmBf16Name || name == kGemvBf16HcLoName) {
+      name == kMulMatAddFused || name == kMulMatTensorCore || name == kGemmBf16Name ||
+      name == kGemmBf16LtName || name == kGemvBf16HcLoName) {
     const ggml_tensor* node = nodes[0];
-    if (!IsSingleDecodeRow(node->src[1]) || !add_weight(node->src[0])) return false;
+    if (!IsSmallDecodeOrVerifyBatch(node->src[1]) || !add_weight(node->src[0])) return false;
   } else if (name == kMulMatGluFused || name == kMulMatGeGluFused) {
     if (nodes.size() < 2 || nodes[1] == nullptr) return false;
-    if (!IsSingleDecodeRow(nodes[0]->src[1])) return false;
+    if (!IsSmallDecodeOrVerifyBatch(nodes[0]->src[1])) return false;
     if (!add_weight(nodes[0]->src[0]) || !add_weight(nodes[1]->src[0])) return false;
   } else if (name == kMulMatBf16Siblings) {
     const ggml_tensor* node = nodes[0];
     const int count = static_cast<int>(LlmpOpInt(node, 0));
     if (count < 2 || count >= GGML_MAX_SRC) return false;
-    if (!IsSingleDecodeRow(node->src[count])) return false;
+    if (!IsSmallDecodeOrVerifyBatch(node->src[count])) return false;
     for (int k = 0; k < count; ++k) {
       if (!add_weight(node->src[k])) return false;
     }
   } else if (name == kGdnGateProductsName) {
     const ggml_tensor* node = nodes[0];
-    if (!IsSingleDecodeRow(node->src[0])) return false;
+    if (!IsSmallDecodeOrVerifyBatch(node->src[0])) return false;
     if (!add_weight(node->src[1]) || !add_weight(node->src[2])) return false;
   } else if (name == kSinkhornPreCorridorName) {
     const ggml_tensor* node = nodes[0];
@@ -978,13 +983,13 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
   } else if (name == kSinkhornPostPreCorridorName) {
     const ggml_tensor* node = nodes[0];
     const ggml_tensor* y = node->src[0];
-    if (y == nullptr || y->ne[1] != 1 || y->ne[2] != 1 || y->ne[3] != 1) return false;
+    if (!IsSmallDecodeOrVerifyBatch(y)) return false;
     if (!add_weight(node->src[4])) return false;
   } else {
     return false;
   }
 
-  return total_bytes >= kL2PrefetchMinWeightBytes && total_bytes <= kL2PrefetchMaxWeightBytes;
+  return total_bytes >= kL2PrefetchMinWeightBytes && total_bytes <= max_weight_bytes;
 }
 
 bool IsPrefetchLookaheadBarrier(std::string_view name) {
@@ -1030,6 +1035,8 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       }
     }
   }
+  const std::uint64_t max_prefetch_bytes =
+      allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
@@ -1039,8 +1046,8 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
-        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
-                                              prefetch_storages)) {
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
+                                              prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
           for (std::size_t k = i; k < j && !clobbered; ++k) {
             for (const ggml_tensor* n : steps_[k].nodes) {
@@ -1100,6 +1107,8 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       }
     }
   }
+  const std::uint64_t max_prefetch_bytes =
+      allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
@@ -1115,8 +1124,8 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       for (std::size_t j = i + 1; j < limit; ++j) {
         if (std::ranges::binary_search(skip, j)) continue;
         const std::string_view next_name = step_name(j);
-        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
-                                              prefetch_storages)) {
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
+                                              prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
           for (std::size_t k = i; k < j && !clobbered; ++k) {
             if (k != i && std::ranges::binary_search(skip, k)) continue;
@@ -1179,6 +1188,8 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       }
     }
   }
+  const std::uint64_t max_prefetch_bytes =
+      allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
@@ -1188,8 +1199,8 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
-        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
-                                              prefetch_storages)) {
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
+                                              prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
           for (std::size_t k = i; k < j && !clobbered; ++k) {
             for (const ggml_tensor* n : steps_[k].nodes) {
@@ -1335,6 +1346,8 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
       }
     }
   }
+  const std::uint64_t max_prefetch_bytes =
+      allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   constexpr std::size_t kMaxLookahead = 4;
   std::expected<void, KernelFailure> result;
   for (std::size_t i = first; i < end && result; ++i) {
@@ -1373,8 +1386,8 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
             region < regions_.size() && j >= regions_[region].first && j <= regions_[region].last;
         if (j_in_region) break;
         const std::string_view next_name = step_name(j);
-        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
-                                              prefetch_storages)) {
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
+                                              prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
           for (std::size_t k = i; k < j && !clobbered; ++k) {
             for (const ggml_tensor* n : steps_[k].nodes) {

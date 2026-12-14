@@ -1288,12 +1288,25 @@ std::expected<void, KernelFailure> LaunchFlashAttnMlaDecode(LaunchContext& launc
 
     const auto dispatch_split = [&]<bool kOutF16>() {
       if (head_k == 576) {
+        const bool compact = (cfg.splits == 1 && n_rows >= 16 && n_kv >= 128);
         if (cfg.groups == 1) {
-          launch_split.template operator()<576, 512, 1, false, kOutF16>();
+          if (compact) {
+            launch_split.template operator()<576, 512, 1, true, kOutF16>();
+          } else {
+            launch_split.template operator()<576, 512, 1, false, kOutF16>();
+          }
         } else if (cfg.groups == 2) {
-          launch_split.template operator()<576, 512, 2, false, kOutF16>();
+          if (compact) {
+            launch_split.template operator()<576, 512, 2, true, kOutF16>();
+          } else {
+            launch_split.template operator()<576, 512, 2, false, kOutF16>();
+          }
         } else {
-          launch_split.template operator()<576, 512, 4, false, kOutF16>();
+          if (compact) {
+            launch_split.template operator()<576, 512, 4, true, kOutF16>();
+          } else {
+            launch_split.template operator()<576, 512, 4, false, kOutF16>();
+          }
         }
       } else if (head_k == 512) {
         const bool compact = (cfg.splits == 1 && n_rows >= 16 && n_kv >= 128);
@@ -1377,7 +1390,7 @@ bool SupportsMlaSplitKvDecode(const ggml_tensor* node) {
   const bool shape_512 = q->ne[0] == 512 && k->ne[0] == 512 && v->ne[0] == 512;
   const bool shape_320 = q->ne[0] == 320 && k->ne[0] == 320 && v->ne[0] == 256;
   if (!shape_576 && !shape_512 && !shape_320) return false;
-  const std::int64_t max_rows = shape_512 ? 65535 : 4;
+  const std::int64_t max_rows = (shape_512 || shape_576) ? 65535 : 64;
   if (q->ne[1] < 1 || q->ne[1] > max_rows || q->ne[2] < 1 || q->ne[2] > 65535 || k->ne[2] != 1 ||
       q->ne[3] != 1 || k->ne[3] != 1) {
     return false;

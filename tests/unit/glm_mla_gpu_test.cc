@@ -4655,5 +4655,415 @@ TEST(GlmMlaAttentionGpuTest, Wave10CIndexerSparseMaskBitExactAndBench) {
   }
 }
 
+// Encodes [576, cells] F32 K/V latents into split-precision D=576/512 FP8 cells
+// (656 B/cell: 512 OCP E4M3 + 64 F16 RoPE + 4 x F32 per-128-ch scales) and
+// returns both raw bytes and the exact dequantized F32 values for reference.
+void EncodeMla576Fp8Cells(const std::vector<float>& kv_f32, std::uint64_t cells,
+                          std::vector<std::uint8_t>& raw_out, std::vector<float>& deq_out) {
+  constexpr std::uint64_t kDk = 576;
+  constexpr std::uint64_t kDv = 512;
+  constexpr std::uint64_t kRope = 64;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kDv, kRope);
+  static_assert(kCellBytes == 656);
+  raw_out.assign(static_cast<std::size_t>(cells * kCellBytes), 0U);
+  deq_out.resize(static_cast<std::size_t>(cells * kDk));
+  for (std::uint64_t c = 0; c < cells; ++c) {
+    std::uint8_t* cell = raw_out.data() + (c * kCellBytes);
+    for (std::uint64_t blk = 0; blk < 4; ++blk) {
+      float amax = 0.0F;
+      for (std::uint64_t i = 0; i < 128; ++i) {
+        amax = std::max(amax, std::fabs(kv_f32[(c * kDk) + (blk * 128) + i]));
+      }
+      const float sc = amax > 0.0F ? (amax / 448.0F) : 1.0F;
+      const float inv_sc = 1.0F / sc;
+      std::memcpy(cell + kDv + (2 * kRope) + (blk * 4), &sc, sizeof(sc));
+      for (std::uint64_t i = 0; i < 128; ++i) {
+        const std::size_t idx = static_cast<std::size_t>((c * kDk) + (blk * 128) + i);
+        const std::uint8_t code = EncodeE4M3(kv_f32[idx] * inv_sc);
+        cell[(blk * 128) + i] = code;
+        deq_out[idx] = DecodeE4M3(code) * sc;
+      }
+    }
+    for (std::uint64_t i = 0; i < kRope; ++i) {
+      const std::size_t idx = static_cast<std::size_t>((c * kDk) + kDv + i);
+      const ggml_fp16_t h = ggml_fp32_to_fp16(kv_f32[idx]);
+      std::memcpy(cell + kDv + (2 * i), &h, sizeof(h));
+      deq_out[idx] = ggml_fp16_to_fp32(h);
+    }
+  }
+}
+
+std::vector<double> RefMla576Attention(const std::vector<float>& q, const std::vector<float>& kv,
+                                       const std::vector<float>& mask, std::uint64_t rows,
+                                       std::uint64_t heads, std::uint64_t cells, float scale) {
+  constexpr std::uint64_t kDk = 576;
+  constexpr std::uint64_t kDv = 512;
+  std::vector<double> out(static_cast<std::size_t>(kDv * heads * rows), 0.0);
+  std::vector<double> scores(static_cast<std::size_t>(cells));
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t h = 0; h < heads; ++h) {
+      const float* q_ptr = q.data() + (((h * rows) + r) * kDk);
+      double m = -std::numeric_limits<double>::infinity();
+      for (std::uint64_t c = 0; c < cells; ++c) {
+        const float mb = mask[(r * cells) + c];
+        if (std::isinf(mb) && mb < 0.0F) {
+          scores[c] = -std::numeric_limits<double>::infinity();
+          continue;
+        }
+        const float* k_ptr = kv.data() + (c * kDk);
+        double dot = 0.0;
+        for (std::uint64_t i = 0; i < kDk; ++i) {
+          dot += static_cast<double>(q_ptr[i]) * static_cast<double>(k_ptr[i]);
+        }
+        const double s = (dot * static_cast<double>(scale)) + static_cast<double>(mb);
+        scores[c] = s;
+        m = std::max(m, s);
+      }
+      double l = 0.0;
+      for (std::uint64_t c = 0; c < cells; ++c) {
+        if (scores[c] > -std::numeric_limits<double>::infinity()) {
+          const double p = std::exp(scores[c] - m);
+          scores[c] = p;
+          l += p;
+        } else {
+          scores[c] = 0.0;
+        }
+      }
+      double* out_ptr = out.data() + (((r * heads) + h) * kDv);
+      if (l > 0.0) {
+        const double inv_l = 1.0 / l;
+        for (std::uint64_t c = 0; c < cells; ++c) {
+          const double w = scores[c] * inv_l;
+          if (w == 0.0) continue;
+          const float* v_ptr = kv.data() + (c * kDk);
+          for (std::uint64_t i = 0; i < kDv; ++i) {
+            out_ptr[i] += w * static_cast<double>(v_ptr[i]);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Item 2: Verify llmp.flash_attn_ext.mla_fp8 for D=576/512 at multi-row counts
+// (rows = 5, 8, 16, 32) for both dense and sparse DSA masks against exact FP64
+// reference over the dequantized split-precision FP8 KV cells.
+TEST(GlmMlaAttentionGpuTest, MlaFp8D576MultiRowParity) {
+  auto& gpu = Gpu::Instance();
+  if ((execution::FeaturesForArch(gpu.arch()) & execution::kF16Mma) == 0U) {
+    GTEST_SKIP() << "requires execution::kF16Mma";
+  }
+
+  constexpr std::uint64_t kDk = 576;
+  constexpr std::uint64_t kDv = 512;
+  constexpr std::uint64_t kRope = 64;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kCells = 512;
+  constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kDv, kRope);
+  const float scale = 1.0F / std::sqrt(256.0F);
+
+  std::mt19937 rng(20261214U);
+  std::uniform_real_distribution<float> dist(-0.35F, 0.35F);
+  const auto values = [&](std::size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+
+  const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kDk * kCells));
+  std::vector<std::uint8_t> raw_fp8;
+  std::vector<float> deq_fp8;
+  EncodeMla576Fp8Cells(kv_f32, kCells, raw_fp8, deq_fp8);
+
+  for (const std::uint64_t rows : {5ULL, 8ULL, 16ULL, 32ULL}) {
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kDk * rows * kHeads));
+    for (const bool sparse : {false, true}) {
+      const std::vector<float> mask = MakeNopeMask(rows, kCells, sparse);
+      const std::vector<double> ref =
+          RefMla576Attention(q_f32, deq_fp8, mask, rows, kHeads, kCells, scale);
+
+      Device mem;
+      auto arena = kg::TensorArena::Create(32);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+
+      auto* q = PlaceDirectTensor(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kDk),
+                             static_cast<std::int64_t>(rows), static_cast<std::int64_t>(kHeads)),
+          q_f32);
+      auto* k_cache = PlaceDirectTensor(
+          mem,
+          ggml_new_tensor_2d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(kCellBytes),
+                             static_cast<std::int64_t>(kCells)),
+          raw_fp8);
+      auto* k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDk),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      auto* v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDv),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      auto* mask_dev = PlaceMaskTensor(mem, ctx, rows, kCells, mask, /*misalign_mask=*/false);
+      auto* out = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      kg::SetMlaFp8Split(out);
+
+      ASSERT_TRUE(kg::CheckFlashAttnMlaFp8(out).has_value())
+          << "rows=" << rows << " sparse=" << sparse;
+      ASSERT_TRUE(kg::FlashAttnMlaFp8(gpu.launch(), out).has_value())
+          << "rows=" << rows << " sparse=" << sparse;
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      gpu.Finish();
+
+      std::vector<float> got(ref.size());
+      EXPECT_EQ(
+          cudaMemcpy(got.data(), out->data, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+
+      double max_abs = 0.0;
+      double err_sq = 0.0;
+      double ref_sq = 0.0;
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double d = static_cast<double>(got[i]) - ref[i];
+        max_abs = std::max(max_abs, std::fabs(d));
+        err_sq += d * d;
+        ref_sq += ref[i] * ref[i];
+      }
+      const double rel_l2 = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : 0.0;
+      EXPECT_LE(max_abs, 2e-3) << "rows=" << rows << " sparse=" << sparse;
+      EXPECT_LE(rel_l2, 2e-3) << "rows=" << rows << " sparse=" << sparse;
+      std::println("MlaFp8 D=576/512 rows={:2} {:6}: max_abs={:.2e} rel_l2={:.2e}", rows,
+                   sparse ? "sparse" : "dense", max_abs, rel_l2);
+    }
+  }
+}
+
+// Item 5: Verify sparse DSA absorbed mma_mla fires for qk_rope_dim == 64
+// (D=576/512, heads=64, past=8192, rows=3495, topk=2048), matches ExpandedPrefill
+// numerically, and measure its kernel time vs ExpandedPrefill.
+TEST(GlmMlaAttentionGpuTest, SparseDsaAbsorbedMmaMlaD576ParityAndSpeed) {
+  auto& gpu = Gpu::Instance();
+  if ((execution::FeaturesForArch(gpu.arch()) & execution::kF16Mma) == 0U) {
+    GTEST_SKIP() << "requires execution::kF16Mma";
+  }
+
+  // Part 1: Planner check + numerical parity between sparse DSA absorbed mma_mla
+  // and ExpandedPrefill on D=576/512 (heads=64, kv_lora_rank=512, qk_rope_dim=64).
+  {
+    constexpr std::uint64_t kDk = 576;
+    constexpr std::uint64_t kDv = 512;
+    constexpr std::uint64_t kHeads = 64;
+    constexpr std::uint64_t kRows = 512;
+    constexpr std::uint64_t kCells = 2048;  // multiple of 256 for mma_mla
+    const float scale = 1.0F / std::sqrt(256.0F);
+
+    std::mt19937 rng(20261215U);
+    std::uniform_real_distribution<float> dist(-0.3F, 0.3F);
+    const auto values = [&](std::size_t n) {
+      std::vector<float> v(n);
+      for (float& x : v) x = dist(rng);
+      return v;
+    };
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kDk * kRows * kHeads));
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kDk * kCells));
+    std::vector<ggml_fp16_t> kv_f16(kv_f32.size());
+    for (std::size_t i = 0; i < kv_f32.size(); ++i) kv_f16[i] = ggml_fp32_to_fp16(kv_f32[i]);
+
+    // Sparse DSA mask: 256 active keys per row (87.5% sparse).
+    std::vector<float> mask(static_cast<std::size_t>(kRows * kCells),
+                            -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      for (std::uint64_t j = 0; j < 256; ++j) {
+        const std::uint64_t c = ((r * 7) + (j * 5)) % kCells;
+        mask[(r * kCells) + c] = 0.0F;
+      }
+    }
+
+    Device mem;
+    auto arena = kg::TensorArena::Create(32);
+    ASSERT_TRUE(arena) << arena.error().detail;
+    ggml_context* ctx = arena->context();
+    auto* q = PlaceDirectTensor(
+        mem,
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kDk),
+                           static_cast<std::int64_t>(kRows), static_cast<std::int64_t>(kHeads)),
+        q_f32);
+    auto* k_cache =
+        PlaceDirectTensor(mem,
+                          ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kDk),
+                                             static_cast<std::int64_t>(kCells)),
+                          kv_f16);
+    auto* k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDk),
+                              static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                              k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+    auto* v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDv),
+                              static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                              k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+    kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+    kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+    auto* mask_dev = PlaceMaskTensor(mem, ctx, kRows, kCells, mask, /*misalign_mask=*/false);
+    auto* out = PlaceDirectTensor<float>(
+        mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+
+    ASSERT_TRUE(kg::CheckFlashAttnMmaMla(out).has_value());
+    ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out).has_value());
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    gpu.Finish();
+
+    // Check first 8 rows against exact FP64 reference over F16-rounded KV.
+    std::vector<float> kv_f16_f32(kv_f32.size());
+    for (std::size_t i = 0; i < kv_f32.size(); ++i) kv_f16_f32[i] = ggml_fp16_to_fp32(kv_f16[i]);
+    std::vector<float> got(static_cast<std::size_t>(kDv * kHeads * kRows));
+    EXPECT_EQ(cudaMemcpy(got.data(), out->data, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    constexpr std::uint64_t kCheckRows = 8;
+    std::vector<float> q_sub(static_cast<std::size_t>(kDk * kCheckRows * kHeads));
+    for (std::uint64_t h = 0; h < kHeads; ++h) {
+      for (std::uint64_t r = 0; r < kCheckRows; ++r) {
+        std::copy_n(q_f32.data() + (((h * kRows) + r) * kDk), kDk,
+                    q_sub.data() + (((h * kCheckRows) + r) * kDk));
+      }
+    }
+    std::vector<float> mask_sub(mask.begin(),
+                                mask.begin() + static_cast<std::ptrdiff_t>(kCheckRows * kCells));
+    const std::vector<double> ref =
+        RefMla576Attention(q_sub, kv_f16_f32, mask_sub, kCheckRows, kHeads, kCells, scale);
+    double max_abs = 0.0;
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      const double d = static_cast<double>(got[i]) - ref[i];
+      max_abs = std::max(max_abs, std::fabs(d));
+      err_sq += d * d;
+      ref_sq += ref[i] * ref[i];
+    }
+    const double rel_l2 = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : 0.0;
+    EXPECT_LE(max_abs, 2e-3);
+    EXPECT_LE(rel_l2, 2e-3);
+    std::println(
+        "Sparse DSA mma_mla D=576/512 parity (rows=512, cells=2048): max_abs={:.2e} "
+        "rel_l2={:.2e}",
+        max_abs, rel_l2);
+  }
+
+  // Part 2: Target GLM-5 / DeepSeek-V3.2 sparse DSA shape timing:
+  // D=576/512, heads=64, past=8192, rows=3495, cells=11776 (padded to 256), topk=2048.
+  {
+    constexpr std::uint64_t kDk = 576;
+    constexpr std::uint64_t kDv = 512;
+    constexpr std::uint64_t kExpD = 256;
+    constexpr std::uint64_t kHeads = 64;
+    constexpr std::uint64_t kPast = 8192;
+    constexpr std::uint64_t kRows = 3495;
+    constexpr std::uint64_t kCells = 11776;  // ceil((8192 + 3495) / 256) * 256
+    constexpr std::uint64_t kTopK = 2048;
+    const float scale = 1.0F / std::sqrt(256.0F);
+
+    // Build realistic sparse DSA mask (kTopK active keys per row distributed across [0, past+r]),
+    // padded to 16 rows for mma_mla's rows >= 1024 mask pre-pass.
+    constexpr std::uint64_t kMaskRows = ((kRows + 15U) / 16U) * 16U;
+    std::vector<float> mask(static_cast<std::size_t>(kMaskRows * kCells),
+                            -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < kRows; ++r) {
+      const std::uint64_t limit = kPast + r + 1;
+      const std::uint64_t step = std::max<std::uint64_t>(1, limit / kTopK);
+      for (std::uint64_t j = 0; j < kTopK; ++j) {
+        const std::uint64_t c = ((r * 3) + (j * step)) % limit;
+        mask[(r * kCells) + c] = 0.0F;
+      }
+    }
+
+    auto time_kernel = [&](auto&& fn) -> double {
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      EXPECT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+      EXPECT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+      for (int w = 0; w < 2; ++w) fn();
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_EQ(
+          cudaEventRecord(ev0, static_cast<cudaStream_t>(gpu.launch().native_stream().handle)),
+          cudaSuccess);
+      constexpr int kIters = 5;
+      for (int it = 0; it < kIters; ++it) fn();
+      EXPECT_EQ(
+          cudaEventRecord(ev1, static_cast<cudaStream_t>(gpu.launch().native_stream().handle)),
+          cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      float ms = 0.0F;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+      EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+      EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+      return static_cast<double>(ms) / kIters;
+    };
+
+    double abs_ms = 0.0;
+    {
+      Device mem;
+      auto arena = kg::TensorArena::Create(32);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+      auto* q = PlaceDirectTensor<float>(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kDk),
+                             static_cast<std::int64_t>(kRows), static_cast<std::int64_t>(kHeads)));
+      auto* k_cache = PlaceDirectTensor<ggml_fp16_t>(
+          mem, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kDk),
+                                  static_cast<std::int64_t>(kCells)));
+      auto* k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDk),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      auto* v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kDv),
+                                static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+      kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      auto* mask_dev = PlaceMaskTensor(mem, ctx, kMaskRows, kCells, mask, /*misalign_mask=*/false);
+      auto* out = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      ASSERT_TRUE(kg::CheckFlashAttnMmaMla(out).has_value());
+      abs_ms =
+          time_kernel([&] { ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out).has_value()); });
+    }
+
+    double exp_ms = 0.0;
+    {
+      Device mem;
+      auto arena = kg::TensorArena::Create(32);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+      auto* q = PlaceDirectTensor<float>(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kExpD),
+                             static_cast<std::int64_t>(kRows), static_cast<std::int64_t>(kHeads)));
+      auto* k_3d = PlaceDirectTensor<ggml_fp16_t>(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kExpD),
+                             static_cast<std::int64_t>(kCells), static_cast<std::int64_t>(kHeads)));
+      auto* v_3d = PlaceDirectTensor<ggml_fp16_t>(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kExpD),
+                             static_cast<std::int64_t>(kCells), static_cast<std::int64_t>(kHeads)));
+      auto* mask_dev = PlaceMaskTensor(mem, ctx, kMaskRows, kCells, mask, /*misalign_mask=*/false);
+      auto* out = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      ASSERT_TRUE(kg::CheckFlashAttnFa2(out).has_value());
+      exp_ms = time_kernel([&] { ASSERT_TRUE(kg::FlashAttnFa2(gpu.launch(), out).has_value()); });
+    }
+
+    std::println(
+        "Bench Sparse DSA D=576/512 (H=64 past=8192 rows=3495 cells=11776 topk=2048): "
+        "expanded_fa2={:.2f} ms absorbed_mma_mla={:.2f} ms delta={:+.2f} ms (40L={:+.1f} ms)",
+        exp_ms, abs_ms, abs_ms - exp_ms, (abs_ms - exp_ms) * 40.0);
+  }
+}
+
 }  // namespace
 }  // namespace llmp

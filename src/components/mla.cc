@@ -723,16 +723,20 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
   if (!ExpandedStrideFits(d, read, d.heads, kvb_kind)) return false;
   // Sparse DSA prefill with index_kpool > 1 (e.g. kpool=4) distributes selected
   // blocks across query rows so expanded FA2 still computes over almost every
-  // non-hidden tile up to avg_dense_keys, whereas compacted absorbed D512/512
+  // non-hidden tile up to avg_dense_keys, whereas absorbed sparse attention
   // (via llmp.flash_attn_ext.mla_fp8 for rows <= 64, or decode-to-F16 +
   // ggml.flash_attn_ext.mma_mla for rows > 64) evaluates only the
   // causal-clamped average active top-k keys (<= min(avg_dense_keys, index_topk))
   // per row and avoids materializing expanded per-head KV. Switch back to
   // absorbed whenever sparse absorbed FLOPs do not exceed expanded FLOPs.
   const format::Encoding kv_enc = KvEncodingOf(d.kv_encoding);
-  if (d.indexer && read > d.index_topk && d.qk_rope_dim == 0 && d.kv_lora_rank == 512 &&
+  const bool sparse_absorbed_supported =
+      d.kv_lora_rank == 512 &&
+      (d.qk_rope_dim == 0 || (d.qk_rope_dim == 64 && (d.heads % 32U) == 0U));
+  if (d.indexer && read > d.index_topk && sparse_absorbed_supported &&
       (kv_enc == format::Encoding::kF8E4M3 || kv_enc == format::Encoding::kF16) &&
       seg.rows <= 65535) {
+    const std::uint64_t sparse_absorbed_width = (2 * d.kv_lora_rank) + d.qk_rope_dim;
     const std::uint64_t past = read > seg.rows ? (read - seg.rows) : 0;
     const std::uint64_t avg_dense_keys = (past + 1 + read) / 2;
     std::uint64_t avg_effective_topk = d.index_topk;
@@ -749,7 +753,7 @@ bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const Segme
           (static_cast<unsigned __int128>(seg.rows) * avg_dense_keys * (d.qk_dim() + d.v_dim));
       const unsigned __int128 absorbed_flops =
           (static_cast<unsigned __int128>(seg.rows) * d.kv_lora_rank * expanded_width) +
-          (static_cast<unsigned __int128>(seg.rows) * avg_effective_topk * absorbed_width);
+          (static_cast<unsigned __int128>(seg.rows) * avg_effective_topk * sparse_absorbed_width);
       if (absorbed_flops <= expanded_flops) return false;
     }
   }
@@ -1741,6 +1745,24 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w);
         if (!sparse) return std::unexpected(sparse.error());
         attn_mask = *sparse;
+        // Upstream ggml.flash_attn_ext.mma_mla (D=576/512 and D=320/256) runs a
+        // mask pre-pass for rows >= 1024 that reads whole 16-row query tiles.
+        // Pad the sparse mask from the causal mask's padded tail rows when
+        // needed so non-16-aligned sparse prefill chunks route to mma_mla.
+        if (groups[s] == 0 && d.qk_rope_dim != 0 && seg.rows >= 1024) {
+          const std::uint64_t padded_rows = ((std::uint64_t{seg.rows} + 15ULL) / 16ULL) * 16ULL;
+          const ir::TensorDesc cm_d = Desc(b, *mask);
+          const std::uint64_t cur_rows = b.tensor(attn_mask).ne(1);
+          if (cur_rows < padded_rows && cm_d.ne(1) >= padded_rows &&
+              cm_d.ne(0) == b.tensor(attn_mask).ne(0)) {
+            const std::uint64_t pad_rows = padded_rows - cur_rows;
+            const format::Shape pad_sh = Shape({cm_d.ne(0), pad_rows});
+            const ir::TensorId pad_view =
+                b.View(*mask, pad_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, pad_sh),
+                       cur_rows * cm_d.nb[1]);
+            attn_mask = b.Concat(attn_mask, pad_view, 1);
+          }
+        }
       }
       if (groups[s] != 0) {
         outputs.push_back(expanded_attention(s, groups[s], read, attn_mask, attn_params));
@@ -1752,15 +1774,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       // (656 B for D576/512, 528 B for NoPE D512/512, 400 B for D320/256) use
       // the direct absorbed-MLA Tensor-Core split-KV kernel
       // (llmp.flash_attn_ext.mla_fp8) on F16-MMA GPUs for small row counts
-      // (1..4 decode rows for D576/512 and D320/256, and <= 64 rows for NoPE
-      // D512/512). Above 64 rows at NoPE D512/512, decode once into a transient
-      // F16 tensor via llmp.mla.kv_decode_fp8_f16 so FA2 prefill or vectorized
-      // Ldsm4 F16 split-MLA runs without per-tile FP8 unpacking.
+      // (<= 64 rows for D576/512, NoPE D512/512, and D320/256). Above 64 rows,
+      // decode once into a transient F16 tensor via llmp.mla.kv_decode_fp8_f16
+      // so FA2 prefill or mma_mla runs without per-tile FP8 unpacking.
       const bool direct_fp8_mla =
           kv_enc == format::Encoding::kF8E4M3 &&
-          (f.step.device_features() & execution::kF16Mma) != 0U &&
-          ((kd == 512 && vd == 512 && seg.rows <= 64) ||
-           (seg.rows <= 4 && ((kd == 576 && vd == 512) || (kd == 320 && vd == 256))));
+          (f.step.device_features() & execution::kF16Mma) != 0U && seg.rows <= 64 &&
+          ((kd == 512 && vd == 512) || (kd == 576 && vd == 512) || (kd == 320 && vd == 256));
       const bool decode_to_f16 = kv_enc == format::Encoding::kQ8_0 ||
                                  (kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_mla);
       ir::TensorId latents = f.State(s, 0);

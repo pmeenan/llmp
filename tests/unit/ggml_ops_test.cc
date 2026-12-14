@@ -3861,4 +3861,124 @@ TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
+TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (100 * major) + (10 * minor);
+  const Bytes lt_bytes = llmp::kernels::ggml::CublasHandle::UpstreamWorkspace(cc);
+  void* lt_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&lt_ws, lt_bytes.value()), cudaSuccess);
+  malloced_.push_back(lt_ws);
+  auto cublas = llmp::kernels::ggml::CublasHandle::Create(
+      0, *execution_, stream_, {.base = reinterpret_cast<std::uintptr_t>(lt_ws), .size = lt_bytes});
+  ASSERT_TRUE(cublas.has_value()) << cublas.error().detail;
+  auto launch_res =
+      LaunchContext::Create(0, *execution_, stream_, {.base = 0, .size = Bytes(0)}, cublas->get());
+  ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
+  auto launch = std::move(*launch_res);
+  const std::uint64_t l2_bytes = llmp::kernels::ggml::QueryL2PrefetchCacheBytes(launch->device());
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+  const std::uint64_t max_bytes = llmp::kernels::ggml::L2PrefetchMaxWeightBytes(launch->device());
+  const std::uint64_t expected_max =
+      eligible
+          ? std::min<std::uint64_t>(l2_bytes / 2, llmp::kernels::ggml::kL2PrefetchMaxWeightCapBytes)
+          : 0U;
+  EXPECT_EQ(max_bytes, expected_max);
+
+  auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  // Test kVerify batch sizes M in {4, 6, 8, 16} (must fork when eligible and
+  // weight_bytes <= max_bytes) and M = 17 (above kL2PrefetchMaxBatchRows, must
+  // not fork). Use a 6.25 MiB F16 weight (5120 x 640 x 2 B) to also verify the
+  // capability-scaled cap above the old 4 MiB limit on >= 16 MiB L2 devices.
+  constexpr std::int64_t kK = 5120;
+  constexpr std::int64_t kN = 640;  // 5120 * 640 * 2 = 6,553,600 B (6.25 MiB)
+  constexpr std::int64_t kExperts = 256;
+  constexpr std::int64_t kUsed = 8;
+
+  for (const std::int64_t rows : {4, 6, 8, 16, 17}) {
+    auto arena = TensorArena::Create(32).value();
+    ggml_context* ctx = arena.context();
+
+    const auto logits_h = Values(901ULL + static_cast<std::uint64_t>(rows),
+                                 static_cast<std::size_t>(kExperts * rows), 1.0F);
+    const auto bias_h = Values(902, static_cast<std::size_t>(kExperts), 0.1F);
+    const auto x_h = Values(903ULL + static_cast<std::uint64_t>(rows),
+                            static_cast<std::size_t>(kK * rows), 0.25F);
+    const auto w_h = Halves(904, static_cast<std::size_t>(kK * kN), 0.25F);
+
+    ggml_tensor* logits = Place(Memory::kCudaMalloc,
+                                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, rows), logits_h);
+    ggml_tensor* bias =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+    ggml_tensor* route = Place(Memory::kCudaMalloc,
+                               llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr,
+                                                              kUsed, true, 0.0F, 1.0F));
+    ggml_tensor* w =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+    ggml_tensor* x =
+        rows <= 16
+            ? Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, rows), x_h)
+            : Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, rows),
+                    Halves(903ULL + static_cast<std::uint64_t>(rows),
+                           static_cast<std::size_t>(kK * rows), 0.25F));
+    ggml_tensor* y =
+        Place(Memory::kCudaMalloc,
+              rows <= 16 ? ggml_mul_mat(ctx, w, x) : llmp::kernels::ggml::GemmBf16(ctx, w, x));
+    ASSERT_NE(route, nullptr);
+    ASSERT_NE(y, nullptr);
+    Finish();
+
+    llmp::kernels::ggml::GraphPlan plan;
+    plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+        .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+        .implementation = llmp::kernels::ggml::kDsv4RouteName,
+        .nodes = {route},
+    });
+    plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+        .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+        .implementation = rows <= 4 ? llmp::kernels::ggml::kMulMatBf16Vec
+                                    : (rows <= 16 ? llmp::kernels::ggml::kMulMatTensorCore
+                                                  : llmp::kernels::ggml::kGemmBf16Name),
+        .nodes = {y},
+    });
+    auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan);
+    ASSERT_TRUE(bound.has_value()) << "rows=" << rows << ": " << bound.error().detail;
+
+    // Eager run never forks.
+    llmp::kernels::ggml::ResetL2PrefetchForkCount();
+    auto eager_run = bound->Run(*launch);
+    ASSERT_TRUE(eager_run.has_value()) << "rows=" << rows << ": " << eager_run.error().detail;
+    Finish();
+    EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), 0U) << "rows=" << rows;
+    const std::vector<float> eager_y = Download(y);
+
+    // CUDA-graph capture forks for rows <= 16 when weight fits capability-scaled L2 cap.
+    llmp::kernels::ggml::ResetL2PrefetchForkCount();
+    auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+    ASSERT_TRUE(graph.has_value()) << "rows=" << rows << ": " << graph.error().detail;
+    const std::uint64_t forks = llmp::kernels::ggml::L2PrefetchForkCount();
+    const bool expect_fork = eligible && rows <= llmp::kernels::ggml::kL2PrefetchMaxBatchRows &&
+                             ggml_nbytes(w) <= max_bytes;
+    EXPECT_EQ(forks, expect_fork ? 1U : 0U)
+        << "rows=" << rows << " l2_bytes=" << l2_bytes << " max_bytes=" << max_bytes;
+
+    ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+    ASSERT_TRUE(launch->Launch(*graph).has_value()) << "rows=" << rows;
+    Finish();
+    const std::vector<float> graph_y = Download(y);
+    ASSERT_EQ(graph_y.size(), eager_y.size());
+    for (std::size_t idx = 0; idx < eager_y.size(); ++idx) {
+      ASSERT_EQ(graph_y[idx], eager_y[idx]) << "rows=" << rows << " mismatch at idx=" << idx;
+    }
+    std::cout << "L2Prefetch kVerify rows=" << rows
+              << " weight_mib=" << (static_cast<double>(ggml_nbytes(w)) / (1024.0 * 1024.0))
+              << " max_mib=" << (static_cast<double>(max_bytes) / (1024.0 * 1024.0))
+              << " forks=" << forks << "\n";
+  }
+}
+
 }  // namespace

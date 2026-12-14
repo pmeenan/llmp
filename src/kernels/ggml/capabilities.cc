@@ -7893,7 +7893,7 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
       p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
       p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
     return false;
-  const std::uint64_t max_rows = nope512 ? 65535 : 4;
+  const std::uint64_t max_rows = nope512 ? 65535 : 64;
   if (query->ne[1] < 1 || query->ne[1] > max_rows || key->ne[2] != 1 || value->ne[2] != 1 ||
       query->ne[3] != 1 || key->ne[3] != 1 || value->ne[3] != 1)
     return false;

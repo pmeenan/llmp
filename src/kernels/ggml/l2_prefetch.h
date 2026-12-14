@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Capability-gated CUDA-graph L2 side-stream prefetch for C1 decode.
+// Capability-gated CUDA-graph L2 side-stream prefetch for C1 decode and small
+// verify batches (M <= 16).
 //
-// Pre-warms immediately upcoming small F16/BF16/F32 weight matrices (<= 4 MiB)
-// into a large L2 cache (>= 16 MiB) during near-zero-DRAM-BW compute / 1-SM
-// windows using a 2-CTA side-stream prefetch kernel (prefetch.global.L2 at
-// 128-byte cache-line stride, zero global writes, zero PDL wait).
+// Pre-warms immediately upcoming small F16/BF16/F32 weight matrices (bounded by
+// min(l2_cache_bytes / 2, 16 MiB)) into a large L2 cache (>= 16 MiB) during
+// near-zero-DRAM-BW compute / 1-SM windows using a 2-CTA side-stream prefetch
+// kernel (prefetch.global.L2 at 128-byte cache-line stride, zero global writes,
+// zero PDL wait).
 //
 // Strictly gated on queried `DeviceFacts::l2_cache_bytes` — never on GPU
 // architecture or SKU.
@@ -29,11 +31,13 @@ class LaunchContext;
 // weight prefetch (16 MiB).
 inline constexpr std::uint64_t kL2PrefetchMinL2Bytes = 16ULL << 20;
 
-// Weight-matrix byte bounds for side-stream L2 prefetch during C1 decode:
+// Weight-matrix byte bounds for side-stream L2 prefetch during decode/verify:
 // skip tiny vectors (< 64 KiB) whose fetch cost is below fork/join overhead,
-// and cap at 4 MiB so prefetches never thrash L2 or saturate DRAM.
+// and cap at min(l2_cache_bytes / 2, 16 MiB) so prefetches scale with queried
+// L2 capacity without thrashing L2 or saturating DRAM.
 inline constexpr std::uint64_t kL2PrefetchMinWeightBytes = 64ULL << 10;
-inline constexpr std::uint64_t kL2PrefetchMaxWeightBytes = 4ULL << 20;
+inline constexpr std::uint64_t kL2PrefetchMaxWeightCapBytes = 16ULL << 20;
+inline constexpr std::int64_t kL2PrefetchMaxBatchRows = 16;
 
 // Contiguous device memory range to pre-warm into L2.
 struct L2PrefetchSpan {
@@ -47,6 +51,10 @@ std::uint64_t QueryL2PrefetchCacheBytes(int device);
 
 // True when `device` reports at least `kL2PrefetchMinL2Bytes` of L2 cache.
 bool L2PrefetchDeviceEligible(int device);
+
+// Capability-scaled maximum weight bytes to prefetch into L2 on `device`:
+// min(l2_cache_bytes / 2, kL2PrefetchMaxWeightCapBytes), or 0 if ineligible.
+std::uint64_t L2PrefetchMaxWeightBytes(int device);
 
 // Lazily creates a non-blocking CUDA side stream and fork/join events for
 // `owner` on `device` (outside capture and submit regions). No-op if `device`

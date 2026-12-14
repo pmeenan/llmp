@@ -86,6 +86,14 @@ bool L2PrefetchDeviceEligible(int device) {
   return QueryL2PrefetchCacheBytes(device) >= kL2PrefetchMinL2Bytes;
 }
 
+std::uint64_t L2PrefetchMaxWeightBytes(int device) {
+  const std::uint64_t l2_bytes = QueryL2PrefetchCacheBytes(device);
+  if (l2_bytes < kL2PrefetchMinL2Bytes) {
+    return 0;
+  }
+  return std::min<std::uint64_t>(l2_bytes / 2, kL2PrefetchMaxWeightCapBytes);
+}
+
 void EnsureL2PrefetchSideStream(const LaunchContext* owner, int device) {
   if (owner == nullptr || !L2PrefetchDeviceEligible(device)) {
     return;
