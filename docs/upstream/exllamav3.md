@@ -198,6 +198,19 @@
   `REG:40 STACK:0`), and `PromptDownFp8Kernel` (`M=128`, `256` threads,
   `2 CTAs/SM`, `REG:127 STACK:0`), running in `n_waves = 1` within `644.5 MiB`
   scratch at 8K prefill. Candidate upstream prefill MoE improvement.
+  Patch `0032-llmp-exl3-w8a-roofline.patch` adds Wave 8A dense 6-bpw and MoE
+  decode roofline optimizations (`quant/exl3_gemv_128_pdl.cuh`,
+  `llmp/llmp_exl3_kernels.cu`, `llmp/llmp_exl3_moe.cu`): replaces the
+  SMEM-staged `bits == 6` path in `exl3_gemv_128_pdl_kernel` (`StageSmem<6>`,
+  3 KiB/CTA, 3 CTAs/SM, `REG:79`) with zero-SMEM `uint2` register-shuffle
+  dequant (`dq8_regs_6bits`, 24 `uint2` loads/tile, `kLocalPf = 3` at
+  `M_MODE == 0`), reaching 4 CTAs/SM (`REG:64`, `SHARED:1024`, `wave_slots =
+  192`); enables L2-streamed `a_global` in `Gemv128PdlLaunch` when
+  `total_groups >= 256` (avoiding redundant per-CTA Hadamard rotation on wide
+  projections like `lm_head`); and relaxes `MoeCoopLaunch`'s `PickKsplit`
+  early `ks = 1` threshold to `base >= wave_slots && base_bal >= 0.85f`
+  (eliminating split-K overhead at `T = 2` while keeping `T = 1` at `ks = 3`).
+  Candidate upstream decode GEMV and MoE improvements.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

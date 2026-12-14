@@ -1,0 +1,257 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index a05d009..b7209b2 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -48,16 +48,6 @@ constexpr int kFold = 4;
+ constexpr int kThreads = kWk * 32;  // 256
+ constexpr float kRScale = 0.088388347648f;  // 1/sqrt(128)
+ 
+-template <int bits>
+-struct StageSmem {
+-    uint32_t dummy[1];
+-};
+-
+-template <>
+-struct StageSmem<6> {
+-    uint32_t data[kWk][96];  // 8 warps x 96 uint32 (2 tiles x 48 words) = 3 KiB
+-};
+-
+ template <int cb>
+ __device__ __forceinline__ void dq8_regs_5bits(
+     uint32_t u0, uint32_t u1, uint32_t u2, int sh, FragB& f0, FragB& f1)
+@@ -78,6 +68,26 @@ __device__ __forceinline__ void dq8_regs_5bits(
+     exl3_gemv_ns::decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
+ }
+ 
++template <int cb>
++__device__ __forceinline__ void dq8_regs_6bits(
++    uint32_t u0, uint32_t u1, uint32_t u2, int sh, FragB& f0, FragB& f1)
++{
++    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
++    const uint32_t mid = __funnelshift_r(u1, u0, sh);
++    uint32_t m0;
++    FSHF_IMM(m0, lo, mid, 18);
++    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
++    w7 = lo & 0xffffu;
++    BFE16_IMM(w6, lo, 6);
++    BFE16_IMM(w5, lo, 12);
++    w4 = m0 & 0xffffu;
++    BFE16_IMM(w3, m0, 6);
++    BFE16_IMM(w2, m0, 12);
++    BFE16_IMM(w1, mid, 4);
++    BFE16_IMM(w0, mid, 10);
++    exl3_gemv_ns::decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
++}
++
+ template <int cb>
+ __device__ __forceinline__ void dq8_regs_8bits(uint32_t u0, uint32_t u1, uint32_t u2,
+                                                FragB& f0, FragB& f1)
+@@ -183,8 +193,7 @@ void exl3_gemv_128_pdl_rot_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ 
+ // M_MODE: 0 -> M=1, 1 -> M=2..8, 2 -> M=9..16 (1x m16), 3 -> M=17..32 (2x m16).
+ template <int bits, int cb, bool c_fp32, int M_MODE>
+-__global__ __launch_bounds__(kThreads,
+-                            (bits == 5 && M_MODE == 0) ? 4 : ((bits == 6 && M_MODE == 0) ? 3 : 2))
++__global__ __launch_bounds__(kThreads, ((bits == 5 || bits == 6) && M_MODE == 0) ? 4 : 2)
+ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ {
+     static_assert(bits == 8 || bits == 6 || bits == 5,
+@@ -225,17 +234,11 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     const int myn = max(0, min(chunk, k_end - ks0));
+ 
+     const int ntiles = sib_n >> 4;
+-    constexpr size_t kTileWords32 = static_cast<size_t>(bits) * 8u;  // 40 (K=5), 48 (K=6)
+     const size_t slice_stride2 = (size_t)ntiles * 32;   // K = 8: 32 uint2 per 16x16 tile
+-    const size_t slice_stride32 = (size_t)ntiles * kTileWords32;
+     const uint2* bp2 = reinterpret_cast<const uint2*>(sib_trellis)
+                      + (size_t)ks0 * slice_stride2
+                      + (size_t)(group * 8 + wn * kWnt) * 32
+                      + lane;
+-    const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(sib_trellis)
+-                         + (size_t)ks0 * slice_stride32
+-                         + (size_t)(group * 8 + wn * kWnt) * kTileWords32
+-                         + lane;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+     // Prefetch initial weight cache lines (CCTL, not LDG -> 0 PDL violations) while predecessor finishes.
+@@ -278,15 +281,21 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     }
+     else
+     {
+-        if (lane < 3)
++        if ((lane & 15) == 0)
+         {
++            const uint2* bp2_k6 = reinterpret_cast<const uint2*>(sib_trellis)
++                                 + (size_t)ks0 * ((size_t)ntiles * 24u)
++                                 + (size_t)(group * 8 + wn * kWnt) * 24u
++                                 + lane;
++            const size_t stride2_k6 = (size_t)ntiles * 24u;
+             #pragma unroll
+             for (int d = 0; d < kPf; ++d)
+             {
+                 if (d < myn)
+                 {
+-                    const uint32_t* p0 = bp32 + (size_t)d * slice_stride32;
+-                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + lane * 32));
++                    const uint2* p0 = bp2_k6 + (size_t)d * stride2_k6;
++                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0));
++                    asm volatile("prefetch.global.L2 [%0];" : : "l"(p0 + 24));
+                 }
+             }
+         }
+@@ -297,7 +306,6 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ 
+     extern __shared__ uint32_t smem_dyn[];
+     half* sh_A = reinterpret_cast<half*>(smem_dyn);
+-    __shared__ StageSmem<bits> sh_stage_box;
+     __shared__ int sh_is_last;
+ 
+     const int m_rows = kMultiRow ? p.size_m : 1;
+@@ -623,62 +631,62 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     }
+     else  // bits == 6
+     {
+-        auto ld_b32 = [&](int i, int l) -> uint32_t
++        constexpr int kLocalPf = (M_MODE == 3) ? 2 : (M_MODE == 0 ? 3 : kPf);
++        const size_t stride2_k6 = (size_t)ntiles * 24u;
++        const uint2* bp2_k6 = reinterpret_cast<const uint2*>(sib_trellis)
++                             + (size_t)ks0 * stride2_k6
++                             + (size_t)(group * 8 + wn * kWnt) * 24u
++                             + lane;
++        auto ld_b2_k6 = [&](int i, int t) -> uint2
+         {
+-            const uint32_t* ptr = bp32 + (size_t)i * slice_stride32 + l * 32;
++            if (lane >= 24) return make_uint2(0u, 0u);
++            const uint2* ptr = bp2_k6 + (size_t)i * stride2_k6 + (size_t)t * 24u;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+-            uint32_t v;
+-            asm volatile("ld.global.cs.L2::cache_hint.b32 %0, [%1], %2;\n"
+-                         : "=r"(v) : "l"(ptr), "l"(l2_evict_policy));
++            uint2 v;
++            asm volatile("ld.global.cs.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;\n"
++                         : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_evict_policy));
+             return v;
+ #else
+             return __ldcs(ptr);
+ #endif
+         };
+ 
+-        uint32_t pf[kPf][3];
++        uint2 pf[kLocalPf][kWnt];
+         #pragma unroll
+-        for (int d = 0; d < kPf; ++d)
++        for (int d = 0; d < kLocalPf; ++d)
+             if (d < myn)
+                 #pragma unroll
+-                for (int l = 0; l < 3; ++l)
+-                    pf[d][l] = ld_b32(d, l);
++                for (int t = 0; t < kWnt; ++t)
++                    pf[d][t] = ld_b2_k6(d, t);
+ 
+-        const DqLaneMeta<bits, false> dq_meta(lane);
+-        uint32_t* stage = sh_stage_box.data[warp];
++        const uint32_t idx2 = ((48u * lane + 1583u) >> 5) - 48u;
++        const uint32_t idx1 = idx2 - 1u;
++        const uint32_t idx0 = idx1 ? (idx1 - 1u) : 47u;
++        const uint32_t k0_init = idx0 >> 1;
++        const uint32_t k1_init = (k0_init + 1u) < 24u ? (k0_init + 1u) : 0u;
++        const uint32_t sh6_bit = (lane & 1) ? 0u : 1u;
++        const uint32_t k6_meta = (k0_init & 31u) | ((k1_init & 31u) << 5) |
++                                 (sh6_bit << 10) | ((idx0 & 1u) << 11);
+ 
+-        for (int ib = 0; ib < myn; ib += kPf)
++        for (int ib = 0; ib < myn; ib += kLocalPf)
+         {
+             #pragma unroll
+-            for (int d = 0; d < kPf; ++d)
++            for (int d = 0; d < kLocalPf; ++d)
+             {
+                 const int i = ib + d;
+                 if (i >= myn) break;
+ 
+-                uint32_t bw[3];
++                uint2 bw[kWnt];
+                 #pragma unroll
+-                for (int l = 0; l < 3; ++l)
+-                    bw[l] = pf[d][l];
++                for (int t = 0; t < kWnt; ++t)
++                    bw[t] = pf[d][t];
+ 
+-                if (i + kPf < myn)
++                if (i + kLocalPf < myn)
+                 {
+                     #pragma unroll
+-                    for (int l = 0; l < 3; ++l)
+-                        pf[d][l] = ld_b32(i + kPf, l);
+-                }
+-
+-                __syncwarp();
+-                stage[lane] = bw[0];
+-                stage[lane + 32] = bw[1];
+-                if constexpr (bits == 6)
+-                {
+-                    stage[lane + 64] = bw[2];
+-                }
+-                else
+-                {
+-                    if (lane < 16) stage[lane + 64] = bw[2];
++                    for (int t = 0; t < kWnt; ++t)
++                        pf[d][t] = ld_b2_k6(i + kLocalPf, t);
+                 }
+-                __syncwarp();
+ 
+                 const size_t k_off = static_cast<size_t>((ks0 + i - a_k_base) * 8 + (lane & 3));
+                 FragB a01[kMTiles], a23[kMTiles];
+@@ -699,11 +707,22 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                     }
+                 }
+ 
++                const uint32_t k0 = k6_meta & 31u;
++                const uint32_t k1 = (k6_meta >> 5) & 31u;
++                const int sh6 = (k6_meta & (1u << 10)) ? 16 : 0;
++                const bool odd0 = (k6_meta & (1u << 11)) != 0u;
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
+                 {
++                    const uint32_t px = __shfl_sync(0xffffffffu, bw[t].x, k0);
++                    const uint32_t py = __shfl_sync(0xffffffffu, bw[t].y, k0);
++                    const uint32_t qx = __shfl_sync(0xffffffffu, bw[t].x, k1);
++                    const uint32_t qy = __shfl_sync(0xffffffffu, bw[t].y, k1);
++                    const uint32_t u0 = odd0 ? py : px;
++                    const uint32_t u1 = odd0 ? qx : py;
++                    const uint32_t u2 = odd0 ? qy : qx;
+                     FragB f0, f1;
+-                    dq_dispatch_pre<bits, cb, false>(stage + t * kTileWords32, dq_meta, f0, f1);
++                    dq8_regs_6bits<cb>(u0, u1, u2, sh6, f0, f1);
+                     #pragma unroll
+                     for (int mt = 0; mt < kMTiles; ++mt)
+                     {
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index b75e6bf..c3dc8bb 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -434,8 +434,9 @@ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool
+     const size_t smem_red = static_cast<size_t>(exl3_gemv_128_pdl_ns::kWkk) *
+                             static_cast<size_t>(p.size_m) * 128u * sizeof(float);
+     // Use L2-streamed pre-rotated A2 whenever a_had is provided and either M > 1
+-    // (avoiding N/128x redundant Hadamard compute) or sh_A would exceed 16 KiB.
+-    p.a_global = (p.a_had != nullptr) && (p.size_m > 1 || smem_a > 16384u);
++    // (avoiding N/128x redundant Hadamard compute), sh_A would exceed 16 KiB, or
++    // the output width is large (e.g., lm_head, avoiding >256x redundant rotation).
++    p.a_global = (p.a_had != nullptr) && (p.size_m > 1 || smem_a > 16384u || total_groups >= 256);
+     if (!p.a_global && smem_a > 32768u) {
+         return 1;
+     }
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index 1b8ac50..c6f7000 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -148,7 +148,7 @@ int PickKsplit(int base, int kslices, int max_split, int sms, int per_sm, int mi
+   if (limit == 1) return 1;
+   const int base_waves = (base + wave_slots - 1) / wave_slots;
+   const float base_bal = static_cast<float>(base) / static_cast<float>(base_waves * wave_slots);
+-  if (base >= 3 * wave_slots && base_bal >= 0.85f) return 1;
++  if (base >= wave_slots && base_bal >= 0.85f) return 1;
+   int best_ks = 1;
+   float best_score = -1.0f;
+   for (int ks = 1; ks <= limit; ++ks) {
