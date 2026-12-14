@@ -14551,6 +14551,239 @@ TEST(PlannerPlacementTest, InPlaceConcatAxis1AliasesInputsIntoOutput) {
   }
 }
 
+TEST(PlannerPlacementTest, CompactSinkhornCorridorHonorsSmallerWrittenSize) {
+  const auto make_steps = [](const ir::Graph& g) {
+    std::vector<Selected> steps;
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+      if (!LaunchesNothing(g.nodes()[i].key)) steps.push_back({.nodes = {ir::NodeId{i}}});
+    }
+    return steps;
+  };
+  const auto f32 = [](std::initializer_list<std::uint64_t> dims) {
+    return ir::Dense(Encoding::kF32, ir::ShapeOf(dims));
+  };
+
+  constexpr std::uint64_t kW = 128;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kT = 4;
+  ir::Builder b;
+  const auto y = b.Input(f32({kW, kT}));
+  const auto x = b.Input(f32({kW, kHc, kT}));
+  const auto post_in = b.Input(f32({kHc, kT}));
+  const auto comb_in = b.Input(f32({kHc, kHc, kT}));
+  const auto fn = b.Input(f32({kW * kHc, (2 + kHc) * kHc}));
+  const auto scale = b.Input(f32({3}));
+  const auto base = b.Input(f32({(2 + kHc) * kHc}));
+  const auto norm = b.Input(f32({kW}));
+  const ir::SinkhornPreParams params{
+      .streams = kHc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 4};
+  const auto outs = b.Emit(ir::Fused(FusedKind::kSinkhornHcPostPre), ir::ToBytes(params),
+                           std::array{y, x, post_in, comb_in, fn, scale, base, norm});
+  ASSERT_EQ(outs.n, 4U);
+  const ir::TensorId h_out = outs[0];   // F32 [128, 4, 4] -> RootBytes = 8192 B
+  const ir::TensorId normed = outs[1];  // mapped within h_out
+  const ir::TensorId post = outs[2];    // mapped within h_out
+  const ir::TensorId comb = outs[3];    // mapped within h_out
+  // Normal op with the same logical F32 size (8192 B): smaller written() must NOT shrink it.
+  const auto normal = b.Scale(x, 2.0F);
+  b.Output(h_out);
+  b.Output(normed);
+  b.Output(normal);
+  const auto g = Finish(b);
+  const std::array staged{y, x, post_in, comb_in, fn, scale, base, norm};
+  const auto steps = make_steps(g);
+
+  const RootWithin within = [&](const ir::Graph&, ir::TensorId t) -> ir::TensorId {
+    return (t == normed || t == post || t == comb) ? h_out : ir::TensorId{};
+  };
+
+  // Baseline: uncompacted F32 corridor blob (e.g. 10752 B > 8192 B).
+  constexpr std::uint64_t kUncompacted = 10752U;
+  constexpr std::uint64_t kCompacted = 6144U;  // BF16 h_out + normed/post/comb < RootBytes(h_out)
+  const RootBytesOf uncompacted_written = [&](const ir::Graph&, ir::TensorId t) -> std::uint64_t {
+    if (t == h_out) return kUncompacted;
+    if (t == normal) return 4096U;  // smaller than RootBytes(normal), must be ignored
+    return 0U;
+  };
+  const RootBytesOf compacted_written = [&](const ir::Graph&, ir::TensorId t) -> std::uint64_t {
+    if (t == h_out) return kCompacted;
+    if (t == normal) return 4096U;  // smaller than RootBytes(normal), must be ignored
+    return 0U;
+  };
+  const RootBytesOf zero_written = [&](const ir::Graph&, ir::TensorId) -> std::uint64_t {
+    return 0U;
+  };
+
+  const auto p_uncompacted =
+      PlaceActivations(g, steps, {}, staged, 256, uncompacted_written, within);
+  ASSERT_TRUE(p_uncompacted) << p_uncompacted.error();
+  const auto p_compacted = PlaceActivations(g, steps, {}, staged, 256, compacted_written, within);
+  ASSERT_TRUE(p_compacted) << p_compacted.error();
+  const auto p_zero = PlaceActivations(g, steps, {}, staged, 256, zero_written, within);
+  ASSERT_TRUE(p_zero) << p_zero.error();
+
+  // Compacted blob drops peak extent by (10752 - 6144) = 4608 B vs uncompacted,
+  // and by (8192 - 6144) = 2048 B vs RootBytes(h_out) (when written returns 0).
+  EXPECT_EQ(p_uncompacted->extent - p_compacted->extent, kUncompacted - kCompacted);
+  EXPECT_EQ(p_zero->extent - p_compacted->extent, 8192U - kCompacted);
+}
+
+TEST(PlannerPlacementTest, InPlaceConcatAxis1UnwrapsZeroOffsetReshapeViews) {
+  const auto offset_of = [](const Placement& p, ir::TensorId t) -> std::uint64_t {
+    const auto it = std::ranges::find_if(p.offsets, [t](const auto& kv) { return kv.first == t; });
+    EXPECT_NE(it, p.offsets.end());
+    return it == p.offsets.end() ? ~std::uint64_t{0} : it->second;
+  };
+  const auto range_of = [&](const ir::Graph& g, const Placement& p,
+                            ir::TensorId t) -> std::pair<std::uint64_t, std::uint64_t> {
+    const std::uint64_t off = offset_of(p, t);
+    const auto bytes = RootBytes(g.tensor(t));
+    EXPECT_TRUE(bytes.has_value());
+    return {off, off + (bytes ? *bytes : 0U)};
+  };
+  const auto disjoint = [](std::pair<std::uint64_t, std::uint64_t> a,
+                           std::pair<std::uint64_t, std::uint64_t> b) {
+    return a.second <= b.first || b.second <= a.first;
+  };
+  const auto make_steps = [](const ir::Graph& g) {
+    std::vector<Selected> steps;
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+      if (!LaunchesNothing(g.nodes()[i].key)) steps.push_back({.nodes = {ir::NodeId{i}}});
+    }
+    return steps;
+  };
+  const auto f16 = [](std::initializer_list<std::uint64_t> dims) {
+    return ir::Dense(Encoding::kF16, ir::ShapeOf(dims));
+  };
+
+  // 1. Positive control: MLA JoinSegmentOutputs shape
+  //    Reshape([512, 64, 2048] -> [32768, 2048]) + Reshape([512, 64, 6144] -> [32768, 6144])
+  //    -> Concat(..., axis=1) -> [32768, 8192].
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({512, 64, 2048}));
+    const auto in_b = b.Input(f16({512, 64, 6144}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto a = b.Reshape(ra, ir::ShapeOf({32768, 2048}));
+    const auto bv = b.Reshape(rb, ir::ShapeOf({32768, 6144}));
+    const auto dst = b.Concat(a, bv, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    const std::uint64_t bytes_a = 512ULL * 64ULL * 2048ULL * 2ULL;
+    const std::uint64_t bytes_b = 512ULL * 64ULL * 6144ULL * 2ULL;
+    const std::uint64_t off_dst = offset_of(*p, dst);
+    EXPECT_EQ(offset_of(*p, ra), off_dst);
+    EXPECT_EQ(offset_of(*p, rb), off_dst + bytes_a);
+    EXPECT_EQ(p->extent, bytes_a + bytes_b + (bytes_a + bytes_b));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, in_a)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, in_b)));
+  }
+
+  // 2. Negative control: non-zero view_offset prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 8}));
+    const auto in_b = b.Input(f16({128, 4}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto& rtd = b.tensor(ra);
+    const auto a = b.View(ra, ir::ShapeOf({128, 4}), rtd.nb, 4ULL * rtd.nb[1]);
+    const auto dst = b.Concat(a, rb, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, ra)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, rb)));
+  }
+
+  // 3. Negative control: zero-offset partial slice (*view_bytes < *root_bytes) prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({128, 8}));
+    const auto in_b = b.Input(f16({128, 4}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto& rtd = b.tensor(ra);
+    const auto a = b.View(ra, ir::ShapeOf({128, 4}), rtd.nb, 0U);
+    const auto dst = b.Concat(a, rb, 1);
+    b.Output(dst);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, ra)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, rb)));
+  }
+
+  // 4. Negative control: second reader on the reshaped view prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({64, 4, 2}));
+    const auto in_b = b.Input(f16({64, 4, 6}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto a = b.Reshape(ra, ir::ShapeOf({256, 2}));
+    const auto bv = b.Reshape(rb, ir::ShapeOf({256, 6}));
+    const auto dst = b.Concat(a, bv, 1);
+    const auto extra = b.Scale(a, 5.0F);
+    b.Output(dst);
+    b.Output(extra);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, ra)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, rb)));
+  }
+
+  // 5. Negative control: second reader on the underlying root prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({64, 4, 2}));
+    const auto in_b = b.Input(f16({64, 4, 6}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto a = b.Reshape(ra, ir::ShapeOf({256, 2}));
+    const auto bv = b.Reshape(rb, ir::ShapeOf({256, 6}));
+    const auto dst = b.Concat(a, bv, 1);
+    const auto extra = b.Scale(ra, 5.0F);
+    b.Output(dst);
+    b.Output(extra);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, ra)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, rb)));
+  }
+
+  // 6. Negative control: escaping view prevents aliasing.
+  {
+    ir::Builder b;
+    const auto in_a = b.Input(f16({64, 4, 2}));
+    const auto in_b = b.Input(f16({64, 4, 6}));
+    const auto ra = b.Scale(in_a, 2.0F);
+    const auto rb = b.Scale(in_b, 3.0F);
+    const auto a = b.Reshape(ra, ir::ShapeOf({256, 2}));
+    const auto bv = b.Reshape(rb, ir::ShapeOf({256, 6}));
+    const auto dst = b.Concat(a, bv, 1);
+    b.Output(dst);
+    b.Output(a);
+    const auto g = Finish(b);
+    const std::array staged{in_a, in_b};
+    const auto p = PlaceActivations(g, make_steps(g), {}, staged, 256);
+    ASSERT_TRUE(p) << p.error();
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, ra)));
+    EXPECT_TRUE(disjoint(range_of(g, *p, dst), range_of(g, *p, rb)));
+  }
+}
+
 TEST(PlannerPatternTest, F16TrellisGluRunsBeforeTrellisSiblingProducts) {
   std::vector<execution::Implementation> impls{
       Fake("t.mm", Any(ir::Primitive(Op::kMatMul))),

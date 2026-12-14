@@ -213,7 +213,14 @@ std::expected<Placement, std::string> PlaceActivations(
       return std::unexpected(bytes.error());
     }
     if (written) {
-      bytes = std::max(*bytes, written(graph, t));
+      const std::uint64_t physical_bytes = written(graph, t);
+      const ir::NodeId prod = graph.producer(t);
+      const bool compact_blob =
+          physical_bytes > 0 && prod.valid() && graph.node(prod).nout > 0 &&
+          graph.node(prod).out[0] == t &&
+          (graph.node(prod).key == ir::Fused(ir::FusedKind::kSinkhornHcPostPre) ||
+           graph.node(prod).key == ir::Fused(ir::FusedKind::kHcPrep));
+      bytes = compact_blob ? physical_bytes : std::max(*bytes, physical_bytes);
     }
     if (*bytes > kMax - (alignment - 1)) {
       return Error("an activation's rounded size overflows");
@@ -748,6 +755,21 @@ std::expected<Placement, std::string> PlaceActivations(
         has_inner[inside[t].v] = true;
       }
     }
+    const auto unwrap_root = [&](ir::TensorId t) -> std::optional<ir::TensorId> {
+      const ir::TensorDesc& td_in = graph.tensor(t);
+      if (!td_in.is_view()) return t;
+      const ir::TensorId root = root_of[t.v];
+      if (!root.valid() || root == t) return std::nullopt;
+      const ir::TensorDesc& tr = graph.tensor(root);
+      if (tr.is_view() || td_in.view_offset != 0 || td_in.format.encoding != tr.format.encoding ||
+          !ir::IsContiguous(td_in) || !ir::IsContiguous(tr)) {
+        return std::nullopt;
+      }
+      const auto view_bytes = RootBytes(td_in);
+      const auto root_bytes = RootBytes(tr);
+      if (!view_bytes || !root_bytes || *view_bytes != *root_bytes) return std::nullopt;
+      return root;
+    };
     for (std::size_t s = 0; s < steps.size(); ++s) {
       if (steps[s].nodes.size() != 1) continue;
       const ir::NodeId id = steps[s].nodes[0];
@@ -759,23 +781,29 @@ std::expected<Placement, std::string> PlaceActivations(
       const ir::TensorId a = n.src[0];
       const ir::TensorId b = n.src[1];
       const ir::TensorId dst = n.out[0];
-      if (!a.valid() || !b.valid() || !dst.valid() || a == b || a == dst || b == dst) continue;
+      if (!a.valid() || !b.valid() || !dst.valid()) continue;
+      const auto ra = unwrap_root(a);
+      const auto rb = unwrap_root(b);
+      if (!ra || !rb || *ra == *rb || *ra == dst || *rb == dst) continue;
       const ir::TensorDesc& ta = graph.tensor(a);
       const ir::TensorDesc& tb = graph.tensor(b);
+      const ir::TensorDesc& tra = graph.tensor(*ra);
+      const ir::TensorDesc& trb = graph.tensor(*rb);
       const ir::TensorDesc& td = graph.tensor(dst);
-      if (ta.is_view() || tb.is_view() || td.is_view() || ta.role != ir::Role::kActivation ||
-          tb.role != ir::Role::kActivation || !Placed(td)) {
+      if (td.is_view() || tra.role != ir::Role::kActivation || trb.role != ir::Role::kActivation ||
+          !Placed(td)) {
         continue;
       }
-      const std::size_t ia = index.at(a.v);
-      const std::size_t ib = index.at(b.v);
+      const std::size_t ia = index.at(ra->v);
+      const std::size_t ib = index.at(rb->v);
       const std::size_t idst = index.at(dst.v);
       if (ia == ~std::size_t{0} || ib == ~std::size_t{0} || idst == ~std::size_t{0} ||
           aliased[ia] || aliased[ib] || aliased[idst]) {
         continue;
       }
-      if (root_readers[a.v] != 1 || only_reader[a.v] != id || escaped[a.v] || has_inner[a.v] ||
-          root_readers[b.v] != 1 || only_reader[b.v] != id || escaped[b.v] || has_inner[b.v]) {
+      if (root_readers[ra->v] != 1 || only_reader[ra->v] != id || escaped[ra->v] ||
+          has_inner[ra->v] || root_readers[rb->v] != 1 || only_reader[rb->v] != id ||
+          escaped[rb->v] || has_inner[rb->v]) {
         continue;
       }
       if (ta.ne(2) != 1 || ta.ne(3) != 1 || tb.ne(2) != 1 || tb.ne(3) != 1 || td.ne(2) != 1 ||
@@ -792,15 +820,15 @@ std::expected<Placement, std::string> PlaceActivations(
       if (!ba || !bb || !bd || *ba > kMax - *bb || *ba + *bb != *bd || (*ba % alignment) != 0) {
         continue;
       }
-      if (written && (written(graph, a) > *ba || written(graph, b) > *bb)) continue;
+      if (written && (written(graph, *ra) > *ba || written(graph, *rb) > *bb)) continue;
       const auto step = static_cast<std::int64_t>(s);
       if (lives[ia].first >= step || lives[ib].first >= step) continue;
       lives[idst].first = std::min({lives[idst].first, lives[ia].first, lives[ib].first});
       lives[idst].last = std::max({lives[idst].last, lives[ia].last, lives[ib].last});
       aliased[ia] = true;
       aliased[ib] = true;
-      sub_slice[a.v] = {.parent = dst, .delta = 0};
-      sub_slice[b.v] = {.parent = dst, .delta = *ba};
+      sub_slice[ra->v] = {.parent = dst, .delta = 0};
+      sub_slice[rb->v] = {.parent = dst, .delta = *ba};
     }
   }
   const auto resolve_aliased = [&]() {
