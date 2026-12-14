@@ -567,7 +567,7 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
               "completed generation exceeded its funded token bound");
   position_ += static_cast<std::uint32_t>(kept.size());
   all_.insert(all_.end(), kept.begin(), kept.end());
-  constexpr std::size_t kLiveCrossPublishStride = 256U;
+  constexpr std::size_t kLiveCrossPublishStride = 32U;
   if (position_ >= branch_.cross_published_len_ + kLiveCrossPublishStride) {
     model_.PublishCrossHistory(branch_, std::span<const std::int32_t>(all_).first(position_));
   }

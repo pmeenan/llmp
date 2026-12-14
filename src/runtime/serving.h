@@ -2416,6 +2416,14 @@ class Llm : public Served {
   std::array<std::vector<execution::TokenScores>, kMaxBranches> verified_scores_{};
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
+  static constexpr double kDefaultRawConfEma = 0.75;
+  std::array<std::array<double, execution::AcceptanceProfile::kMaxDepth>, kMaxBranches>
+      draft_raw_conf_ema_{[]() {
+        std::array<std::array<double, execution::AcceptanceProfile::kMaxDepth>, kMaxBranches> out{};
+        for (auto& row : out) row.fill(kDefaultRawConfEma);
+        return out;
+      }()};
+  std::array<bool, kMaxBranches> draft_conf_is_history_{};
   std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;
   struct CloseFile {
     void operator()(std::FILE* file) const noexcept { (void)std::fclose(file); }

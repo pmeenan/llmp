@@ -279,11 +279,14 @@ Status Llm::Setup() {
   auto composer = en::WaveComposer::For(caps_, runner_->slots());
   if (!composer) return Error(std::format("model {}: {}", name_, composer.error()));
   auto& comp = composer_.emplace(std::move(*composer));
+  for (auto& row : draft_raw_conf_ema_) row.fill(kDefaultRawConfEma);
+  draft_conf_is_history_.fill(false);
   // A plain step's policy reads back the head rows of refused device choices.
   auto plain_policy = Policy();
   plain_policy.propose = {};
   plain_policy.history_propose = {};
   plain_policy.history_propose_match = {};
+  plain_policy.replace_with_history = {};
   plain_policy.judge = {};
   plain_policy.admit = {};
   plain_policy.depth = {};
@@ -526,8 +529,10 @@ Status Llm::Prewarm() {
 
   const auto add_primary_prefill = [&]() {
     if (max_rows_ == 0) return;
-    add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
-                 en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+    for (std::uint32_t slot = 0U; slot < slots_; ++slot) {
+      add_composed(0, planner::Phase::kPrefill, 1U, max_rows_, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U, slot);
+    }
   };
   const auto add_doubled_prefill = [&]() -> std::uint32_t {
     if (max_rows_ == 0) return 0U;
@@ -1211,7 +1216,7 @@ Status Llm::Prewarm() {
     // all C=2 pairs (b in {1..5} draft, {0..5} verify) and C=3 triples (b in
     // {1..2} draft, {0..2} verify) plus kCommit and kDecode so C4 tail-drain
     // hits zero live graph captures.
-    if (moe_block_drafter && slots_ >= 3U) {
+    if (moe_block_drafter && slots_ >= 2U) {
       const std::uint32_t drain_slots = std::min<std::uint32_t>(slots_, 4U);
       const auto buckets = speculative_->verify_width().buckets();
       const auto& draft = mode.drafters[0];
@@ -1246,6 +1251,20 @@ Status Llm::Prewarm() {
           const bool invariant = mode.row_invariant && (rows > 1U || slot_ids.size() > 1U);
           add_composed_slots(0, planner::Phase::kVerify, slot_ids, rows, rows, device_greedy_,
                              false, invariant, en::ModelRunner::PrewarmItem::Capture::kFull);
+        }
+        if (slot_ids.size() == 2U) {
+          const std::uint32_t mixed_cap = std::min<std::uint32_t>(max_bucket, 3U);
+          for (std::uint32_t b0 = 1U; b0 <= mixed_cap; ++b0) {
+            if (std::ranges::find(buckets, b0) == buckets.end()) continue;
+            for (std::uint32_t b1 = 1U; b1 <= mixed_cap; ++b1) {
+              if (b0 == b1 || std::ranges::find(buckets, b1) == buckets.end()) continue;
+              const std::array<std::uint32_t, 2> seg_rows{1U + b0, 1U + b1};
+              add_composed_rows_slots(0, planner::Phase::kVerify, seg_rows, slot_ids,
+                                      /*all_outputs=*/true, /*fixed_outputs=*/0U, device_greedy_,
+                                      /*sampled=*/false, mode.row_invariant,
+                                      en::ModelRunner::PrewarmItem::Capture::kFull);
+            }
+          }
         }
       };
       for (std::uint32_t s0 = 0U; s0 < drain_slots; ++s0) {
@@ -1709,6 +1728,14 @@ en::DecodingPolicy Llm::Policy() {
       history_source_.at(slot) = given.source;
       return given;
     };
+    policy.replace_with_history = [this](std::uint32_t slot, std::size_t count, float confidence,
+                                         execution::ProposalSource source) {
+      history_given_.at(slot) = static_cast<std::uint32_t>(count);
+      history_source_.at(slot) = source;
+      draft_proposals_.at(slot).clear();
+      draft_confidences_.at(slot).assign(count, confidence);
+      draft_conf_is_history_.at(slot) = true;
+    };
   }
   policy.trim_drafts = [this](std::uint32_t slot, std::size_t keep) {
     if (draft_proposals_.at(slot).size() > keep) {
@@ -1716,6 +1743,9 @@ en::DecodingPolicy Llm::Policy() {
     }
     if (draft_confidences_.at(slot).size() > keep) {
       draft_confidences_.at(slot).resize(keep);
+    }
+    if (draft_conf_is_history_.at(slot) && history_given_.at(slot) > keep) {
+      history_given_.at(slot) = static_cast<std::uint32_t>(keep);
     }
   };
   // A drafter's proposal a row: its head's most likely token (or sampled draft
@@ -1729,6 +1759,7 @@ en::DecodingPolicy Llm::Policy() {
     // A drafter is handling this slot (any earlier hybrid preemption probe did
     // not fire), so clear history_given_ before judge classifies the source.
     history_given_.at(slot) = 0;
+    draft_conf_is_history_.at(slot) = false;
     const auto b = this->branch(slot);
     // The drafter's per-row confidences of `rows` proposals, from the step's
     // typed confidence output (none: the drafter has no confidence head).
@@ -1945,10 +1976,42 @@ en::DecodingPolicy Llm::Policy() {
                                  speculative_->mode().drafters[0].adaptive_verify;
     if (costs == nullptr && !live_moe_budget && min_draft_confidence_ <= 0.0f) return;
     std::vector<std::span<const float>> confs(width);
-    for (std::size_t i = 0; i < width; ++i) {
-      const auto& c = draft_confidences_.at(slots[i]);
-      if (c.size() < keep[i]) return;
-      confs[i] = std::span<const float>(c).first(keep[i]);
+    std::vector<std::vector<float>> cal_storage;
+    if (live_moe_budget) {
+      cal_storage.resize(width);
+      constexpr std::size_t kMaxD = execution::AcceptanceProfile::kMaxDepth;
+      const auto logit = [](double p) { return std::log(p / (1.0 - p)); };
+      const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+      for (std::size_t i = 0; i < width; ++i) {
+        const auto& c = draft_confidences_.at(slots[i]);
+        if (c.size() < keep[i]) return;
+        cal_storage[i].resize(keep[i]);
+        const auto b = this->branch(slots[i]);
+        if (draft_conf_is_history_.at(slots[i]) || !b) {
+          for (std::size_t d = 0; d < keep[i]; ++d) cal_storage[i][d] = c[d];
+        } else {
+          const auto& prof = BranchDecoding(**b).profile();
+          const auto& raw_ema = draft_raw_conf_ema_.at(slots[i]);
+          for (std::size_t d = 0; d < keep[i]; ++d) {
+            const std::uint64_t seen =
+                prof.Seen(execution::ProposalSource::kLearnedDrafter, d + 1U);
+            const double w = static_cast<double>(seen) / (static_cast<double>(seen) + 4.0);
+            const double emp = std::clamp(
+                prof.Conditional(execution::ProposalSource::kLearnedDrafter, d + 1U), 0.02, 0.98);
+            const double raw_m = std::clamp(raw_ema[std::min(d, kMaxD - 1U)], 0.02, 0.98);
+            const double raw_c = std::clamp(static_cast<double>(c[d]), 0.01, 0.99);
+            cal_storage[i][d] = static_cast<float>(
+                std::clamp(sigmoid(logit(raw_c) + (w * (logit(emp) - logit(raw_m)))), 0.01, 0.99));
+          }
+        }
+        confs[i] = std::span<const float>(cal_storage[i]);
+      }
+    } else {
+      for (std::size_t i = 0; i < width; ++i) {
+        const auto& c = draft_confidences_.at(slots[i]);
+        if (c.size() < keep[i]) return;
+        confs[i] = std::span<const float>(c).first(keep[i]);
+      }
     }
     std::vector<std::uint32_t> admitted(width);
     if (costs != nullptr) {
@@ -1979,8 +2042,25 @@ en::DecodingPolicy Llm::Policy() {
         if (block_drafter && b > moe_cap) continue;
         allowed_buckets.push_back(b);
       }
-      admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,
-                                                               min_draft_confidence_);
+      if (width == 2U && block_drafter && moe_cap >= 1U) {
+        const std::uint32_t mixed_cap = std::min<std::uint32_t>(moe_cap, 3U);
+        const auto snapped = execution::ChooseSnappedWaveConfidenceBudgets(
+            confs, live_costs, allowed_buckets, min_draft_confidence_);
+        if (snapped[0] == 0U) {
+          admitted.assign(width, 0U);
+        } else if (snapped[0] <= mixed_cap) {
+          admitted =
+              execution::ChooseWaveConfidenceBudgets(confs, live_costs, min_draft_confidence_);
+          for (std::size_t i = 0; i < width; ++i) {
+            admitted[i] = std::clamp(admitted[i], 1U, mixed_cap);
+          }
+        } else {
+          admitted = snapped;
+        }
+      } else {
+        admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,
+                                                                 min_draft_confidence_);
+      }
     } else {
       for (std::size_t i = 0; i < width; ++i)
         admitted[i] = execution::AdmitDraftsByConfidence(confs[i], min_draft_confidence_);
@@ -1991,6 +2071,9 @@ en::DecodingPolicy Llm::Policy() {
       if (c.size() > keep[i]) c.resize(keep[i]);
       auto& proposals = draft_proposals_.at(slots[i]);
       if (proposals.size() > keep[i]) proposals.resize(keep[i]);
+      if (draft_conf_is_history_.at(slots[i]) && history_given_.at(slots[i]) > keep[i]) {
+        history_given_.at(slots[i]) = keep[i];
+      }
       counts_.budget_trimmed += confs[i].size() - keep[i];
     }
   };
@@ -2011,10 +2094,29 @@ en::DecodingPolicy Llm::Policy() {
       ~ClearDraftProposalsGuard() {
         self.draft_proposals_.at(slot).clear();
         self.draft_confidences_.at(slot).clear();
+        self.draft_conf_is_history_.at(slot) = false;
       }
     } clear_guard{*this, slot};
     auto branch = this->branch(slot);
     if (!branch) return std::unexpected(branch.error());
+    // Update the per-slot reached-depth raw confidence EMA causally (only for
+    // reached depths d <= min(neural_k, neural_acc + 1)) with the same memory
+    // horizon as AcceptanceProfile, skipping history-substituted steps.
+    const auto update_raw_conf_ema = [&](std::size_t neural_k, std::size_t neural_acc) {
+      const auto& confs = draft_confidences_.at(slot);
+      if (neural_k == 0 || confs.empty() || draft_conf_is_history_.at(slot)) return;
+      const auto& prof = BranchDecoding(**branch).profile();
+      const std::size_t max_d = std::min(
+          {neural_k, neural_acc + 1U, confs.size(), execution::AcceptanceProfile::kMaxDepth});
+      for (std::size_t d = 0; d < max_d; ++d) {
+        if (!std::isfinite(confs[d])) continue;
+        const std::uint64_t seen = prof.Seen(execution::ProposalSource::kLearnedDrafter, d + 1U);
+        const double alpha = 1.0 / std::min(16.0, static_cast<double>(seen) + 1.0);
+        const double c = std::clamp(static_cast<double>(confs[d]), 0.01, 0.99);
+        double& ema = draft_raw_conf_ema_.at(slot)[d];
+        ema += alpha * (c - ema);
+      }
+    };
     // The calibration screen's record (a diagnostic, set_draft_calibration_log):
     // the drafter's confidences of the judged draft rows and how many the
     // target kept. Not taught by a branch-depth verify (its rows are a tree).
@@ -2109,6 +2211,7 @@ en::DecodingPolicy Llm::Policy() {
           BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
                                                  static_cast<std::uint32_t>(neural_k),
                                                  static_cast<std::uint32_t>(neural_acc));
+          update_raw_conf_ema(neural_k, neural_acc);
           record_calibration(neural_k, neural_acc);
           const std::size_t chained_b = drafts - neural_k;
           if (chained_b > 0 && accepted_drafts >= neural_k) {
@@ -2210,6 +2313,7 @@ en::DecodingPolicy Llm::Policy() {
         BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
                                                static_cast<std::uint32_t>(neural_k),
                                                static_cast<std::uint32_t>(neural_acc));
+        update_raw_conf_ema(neural_k, neural_acc);
         record_calibration(neural_k, neural_acc);
         const std::size_t chained_b = drafts - neural_k;
         if (chained_b > 0 && accepted >= neural_k) {
@@ -2230,6 +2334,7 @@ en::DecodingPolicy Llm::Policy() {
     }
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
+    draft_conf_is_history_.at(slot) = false;
     en::Verdict verdict{.keep = m + 1, .tokens = {}};
     verdict.tokens.assign(verified.begin() + 1, verified.begin() + 1 + m);
     verdict.tokens.push_back(next);
@@ -2788,6 +2893,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     verified_scores_.at(slot).clear();
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
+    draft_conf_is_history_.at(slot) = false;
     anchor_only_[slot] = unit.anchor_only;
     history_given_.at(slot) = 0;
     work.push_back(
@@ -2854,6 +2960,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     bool all_ok = true;
     bool all_drafter_free = true;
     bool any_history_chained = false;
+    std::uint32_t min_verified_rows = std::numeric_limits<std::uint32_t>::max();
     std::uint32_t max_verified_rows = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t i = 0; i < units.size(); ++i) {
@@ -2870,6 +2977,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       if (out.history_chained > 0U) {
         any_history_chained = true;
       }
+      min_verified_rows = std::min(min_verified_rows, out.verified_rows);
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       max_past = std::max(max_past, units[i].step.position);
     }
@@ -2883,11 +2991,12 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       // Observe multi-row waves using max_verified_rows - 1 so multi-slot
       // VerifyWidthSelector never starves total_pos_obs at 0, except for
       // autoregressive drafters when history chaining inflated verified_rows
-      // without running extra drafter passes.
+      // without running extra drafter passes, or ragged heterogeneous waves.
       if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(units.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
+      } else if (track_adaptive_verify && min_verified_rows == max_verified_rows &&
+                 !(autoregressive_drafter && any_history_chained)) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(units.size()), max_past,
                                         max_verified_rows - 1U, step_ms);
       }
@@ -2920,6 +3029,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       verified_scores_.at(slot).clear();
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
+      draft_conf_is_history_.at(slot) = false;
       continue;
     }
     // A full verify (en::DecodeOutcome::full: every drafter's whole depth
@@ -4111,6 +4221,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       verified_scores_.at(slot).clear();
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
+      draft_conf_is_history_.at(slot) = false;
       anchor_only_[slot] = unit.anchor_only;
       history_given_.at(slot) = 0;
       spec_work.push_back({.slot = slot,
@@ -4366,6 +4477,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     bool all_ok = true;
     bool all_drafter_free = true;
     bool any_history_chained = false;
+    std::uint32_t min_verified_rows = std::numeric_limits<std::uint32_t>::max();
     std::uint32_t max_verified_rows = 0U;
     std::uint32_t max_past = 0U;
     for (std::size_t k = 0; k < spec_work.size(); ++k) {
@@ -4383,6 +4495,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       if (out.history_chained > 0U) {
         any_history_chained = true;
       }
+      min_verified_rows = std::min(min_verified_rows, out.verified_rows);
       max_verified_rows = std::max(max_verified_rows, out.verified_rows);
       max_past = std::max(max_past, unit.step.position);
     }
@@ -4393,7 +4506,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       if (all_drafter_free) {
         speculative_->ObserveVerifyOnlyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                             max_verified_rows - 1U, step_ms);
-      } else if (track_adaptive_verify && !(autoregressive_drafter && any_history_chained)) {
+      } else if (track_adaptive_verify && min_verified_rows == max_verified_rows &&
+                 !(autoregressive_drafter && any_history_chained)) {
         speculative_->ObserveVerifyCost(static_cast<std::uint32_t>(spec_work.size()), max_past,
                                         max_verified_rows - 1U, step_ms);
       }
@@ -4423,6 +4537,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       verified_rows_.at(slot).clear();
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
+      draft_conf_is_history_.at(slot) = false;
       continue;
     }
     // A full verify that joined its wave: unlike RunSpeculative's count,
@@ -4809,6 +4924,8 @@ void Llm::ResetDecodingFor(Branch& branch) {
   // has dropped it already; dropping it here keeps the boundary exact).
   DropHistoryIndex(branch);
   const std::uint32_t slot = Slot(branch);
+  draft_raw_conf_ema_.at(slot).fill(kDefaultRawConfEma);
+  draft_conf_is_history_.at(slot) = false;
   PersistAdaptivePriorForSlot(slot);
   if (speculative_) speculative_->ResetAdaptive(slot, adaptive_draft_prior_);
   const auto& now = BranchDecoding(branch);
