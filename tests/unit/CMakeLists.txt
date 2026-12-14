@@ -527,6 +527,15 @@ if(LLMP_CUDA)
                                                              llmp_test_golden llmp_test_v1_frozen)
   llmp_gpu_gtest(dsv4_engine_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # GLM-5.3-Flash EXL3 + DFlash2 through the server on the shared engine:
+  # zero missing/unqualified numerical qualifications, greedy sanity, and
+  # DFlash2 speculative decode parity vs plain decode (skips cleanly if
+  # staged artifacts are absent).
+  add_executable(glm53_models_gpu_test glm53_models_gpu_test.cc)
+  target_link_libraries(glm53_models_gpu_test PRIVATE llmp_runtime_serving llmp_json
+                                                      llmp_test_v1_frozen)
+  llmp_gpu_gtest(glm53_models_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   add_executable(image_generation_gpu_test image_generation_gpu_test.cc)
   target_link_libraries(image_generation_gpu_test PRIVATE llmp_ggml_kernels llmp_runtime_serving llmp_test_v1_frozen)
   llmp_gpu_gtest(image_generation_gpu_test MODELS

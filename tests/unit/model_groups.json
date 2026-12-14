@@ -9,6 +9,7 @@
      "artifacts": ["qwen-image", "qwen-image-text-encoder", "qwen-image-transformer", "qwen-image-vae"], "peak_gb": 54},
     {"name": "importer", "match": "Import|SpecModels|Exl3Trellis|DecodeProof", "artifacts": [], "peak_gb": 8},
     {"name": "dsv4", "match": "Dsv4", "artifacts": ["deepseek", "dspark", "deepseek-iq2xxs"], "peak_gb": 119},
+    {"name": "glm53", "match": "Glm53|GlmModels", "artifacts": [], "peak_gb": null, "needs_gb": 110},
     {"name": "qwen38", "match": "Qwen38", "artifacts": ["qwen38-gguf", "qwen38-modelopt", "qwen38-modelopt-mtp"], "peak_gb": null, "needs_gb": 110},
     {"name": "gemma4", "match": "Gemma4|Gemma26|Gemma31|GemmaAssistantV1",
      "artifacts": ["gemma26", "gemma26-assistant", "gemma31", "gemma31-assistant"], "peak_gb": 88},

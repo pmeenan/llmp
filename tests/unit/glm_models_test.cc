@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <span>
@@ -32,6 +33,7 @@
 #include "import/reader.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission_internal.h"
+#include "spec/mapping.h"
 #include "spec/spec.h"
 
 namespace llmp::import {
@@ -235,6 +237,76 @@ TEST(MistralExl3KvbSplitModelsTest, NormalizedSpecBindsTheSplitPairAndRecordsIts
   EXPECT_GT(mla, 0U);
   for (const auto& t : plan->canonical().tensors)
     EXPECT_EQ(t.name.find("kv_b"), std::string::npos) << t.name;
+}
+
+TEST(Glm53Exl3ModelsTest, StagedExl3AndDflash2NormalizeAndMatchApproval) {
+  auto find_dir = [](std::string_view rel_staged,
+                     std::string_view archive) -> std::filesystem::path {
+    std::error_code ec;
+    if (const char* home = std::getenv("HOME");  // NOLINT(concurrency-mt-unsafe)
+        home != nullptr && home[0] != '\0') {
+      const std::filesystem::path staged = std::filesystem::path(home) / rel_staged;
+      if (std::filesystem::is_directory(staged, ec)) return staged;
+    }
+    const std::filesystem::path archived(archive);
+    if (std::filesystem::is_directory(archived, ec)) return archived;
+    return {};
+  };
+  const std::filesystem::path target_path =
+      find_dir(".local/share/llmp/models/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw@f286c77a",
+               "/mnt/llm/checkpoints/hf/Mia-AiLab/"
+               "GLM-5.3-Flash-EXL3-2.5bpw@f286c77acef9b5bfe7db601b137a4c496afd6bd8");
+  const std::filesystem::path drafter_path =
+      find_dir(".local/share/llmp/models/incoai/GLM-5.3-Flash-DFlash2@bf582e4e",
+               "/mnt/llm/checkpoints/hf/incoai/"
+               "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a");
+  if (target_path.empty() || drafter_path.empty()) {
+    GTEST_SKIP() << "staged/archived GLM-5.3-Flash EXL3 or DFlash2 checkpoint absent";
+  }
+
+  auto t_ckpt = ReadCheckpoint(target_path);
+  ASSERT_TRUE(t_ckpt) << t_ckpt.error().ToString();
+  auto t_bound = NormalizationBound(*t_ckpt);
+  ASSERT_TRUE(t_bound) << t_bound.error().ToString();
+  auto t_plan = Normalize(std::move(*t_ckpt), {t_bound->metadata_bytes, t_bound->work_units});
+  ASSERT_TRUE(t_plan) << t_plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> t_tables{t_plan->canonical().tensors};
+  auto t_valid = components::ValidateSpec(t_plan->spec(), t_tables);
+  ASSERT_TRUE(t_valid) << t_valid.error();
+
+  const auto* t_approval = runtime::FindApprovalNamed("glm-5.3-flash-exl3-2.5bpw");
+  ASSERT_NE(t_approval, nullptr);
+  EXPECT_EQ(t_approval->architecture, t_plan->canonical().architecture);
+  EXPECT_EQ(t_approval->container, t_plan->canonical().container);
+  EXPECT_EQ(t_approval->tensors, t_plan->canonical().tensors.size());
+  EXPECT_TRUE(std::ranges::equal(t_approval->folds, t_plan->canonical().folds));
+  const auto t_inv = runtime::internal::CheckInventory(t_plan->canonical(), *t_approval);
+  EXPECT_TRUE(t_inv) << (t_inv ? "" : t_inv.error());
+  EXPECT_EQ(base::ToHex(t_plan->spec().Digest()), t_approval->spec);
+
+  const NormalizationTarget norm_target{
+      spec::FindMapping(t_plan->canonical().architecture, t_plan->canonical().container),
+      t_plan->spec(), t_plan->canonical()};
+  auto d_ckpt = ReadCheckpoint(drafter_path);
+  ASSERT_TRUE(d_ckpt) << d_ckpt.error().ToString();
+  auto d_bound = NormalizationBound(*d_ckpt, {.component = "dflash2"});
+  ASSERT_TRUE(d_bound) << d_bound.error().ToString();
+  auto d_plan = Normalize(std::move(*d_ckpt), {d_bound->metadata_bytes, d_bound->work_units},
+                          &norm_target, {.component = "dflash2"});
+  ASSERT_TRUE(d_plan) << d_plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 2> d_tables{t_plan->canonical().tensors,
+                                                                    d_plan->canonical().tensors};
+  auto d_valid = components::ValidateSpec(d_plan->spec(), d_tables);
+  ASSERT_TRUE(d_valid) << d_valid.error();
+
+  const auto* d_approval = runtime::FindApprovalNamed("dflash2-glm-5.3-flash");
+  ASSERT_NE(d_approval, nullptr);
+  EXPECT_EQ(d_approval->architecture, d_plan->canonical().architecture);
+  EXPECT_EQ(d_approval->container, d_plan->canonical().container);
+  EXPECT_EQ(d_approval->tensors, d_plan->canonical().tensors.size());
+  const auto d_inv = runtime::internal::CheckInventory(d_plan->canonical(), *d_approval);
+  EXPECT_TRUE(d_inv) << (d_inv ? "" : d_inv.error());
+  EXPECT_EQ(base::ToHex(d_plan->spec().Digest()), d_approval->spec);
 }
 
 }  // namespace
