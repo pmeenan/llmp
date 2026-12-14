@@ -128,6 +128,44 @@ TEST(ConfidenceBudgetTest, ChooseWaveConfidenceBudgetsLooksPastALosingRow) {
             (std::vector<std::uint32_t>{1}));
 }
 
+TEST(ConfidenceBudgetTest, ChooseSnappedWaveConfidenceBudgetsSnapsC1AndUniformMultiSlot) {
+  using llmp::execution::ChooseSnappedWaveConfidenceBudgets;
+  constexpr std::array<std::uint32_t, 7> kC1Buckets{0U, 1U, 2U, 3U, 4U, 5U, 7U};
+  // C1 high-confidence (0.95^d) with gentle slope expands to b=7 (never unprewarmed b=6).
+  const std::vector<float> high(7, 0.95F);
+  const std::array<std::span<const float>, 1> c1_high{high};
+  const std::vector<double> gentle = {1.0, 1.12, 1.24, 1.36, 1.48, 1.60, 1.72, 1.84};
+  EXPECT_EQ(ChooseSnappedWaveConfidenceBudgets(c1_high, gentle, kC1Buckets),
+            (std::vector<std::uint32_t>{7U}));
+
+  // C1 where unsnapped would pick b=6 (6th token 0.9, 7th token 0.05) snaps to b=5 (not 6!).
+  const std::vector<float> drop_at_7 = {0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.05F};
+  const std::array<std::span<const float>, 1> c1_drop{drop_at_7};
+  const std::vector<double> steep_at_7 = {1.0, 1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 2.20};
+  const auto snapped_c1 = ChooseSnappedWaveConfidenceBudgets(c1_drop, steep_at_7, kC1Buckets);
+  ASSERT_EQ(snapped_c1.size(), 1U);
+  EXPECT_NE(snapped_c1[0], 6U);
+  EXPECT_EQ(snapped_c1[0], 5U);
+
+  // C1 low-confidence tail trims BEFORE steep M=3->4->5 MoE cliff.
+  const std::vector<float> low_tail = {0.90F, 0.85F, 0.30F, 0.20F, 0.20F, 0.20F, 0.20F};
+  const std::array<std::span<const float>, 1> c1_low{low_tail};
+  const std::vector<double> moe_cliff = {50.0, 54.0, 58.0, 75.0, 95.0, 110.0, 120.0, 130.0};
+  EXPECT_EQ(ChooseSnappedWaveConfidenceBudgets(c1_low, moe_cliff, kC1Buckets),
+            (std::vector<std::uint32_t>{2U}));
+
+  // C2 with asymmetric slot confidences ALWAYS returns a uniform per-owner bucket!
+  constexpr std::array<std::uint32_t, 5> kC2Buckets{0U, 1U, 2U, 3U, 4U};
+  const std::vector<float> s0 = {0.95F, 0.95F, 0.95F, 0.95F};
+  const std::vector<float> s1 = {0.95F, 0.10F, 0.10F, 0.10F};
+  const std::array<std::span<const float>, 2> c2_asym{s0, s1};
+  const std::vector<double> c2_costs = {60.0, 65.0, 70.0, 82.0, 94.0, 110.0, 126.0, 142.0, 158.0};
+  const auto snapped_c2 = ChooseSnappedWaveConfidenceBudgets(c2_asym, c2_costs, kC2Buckets);
+  ASSERT_EQ(snapped_c2.size(), 2U);
+  EXPECT_EQ(snapped_c2[0], snapped_c2[1]);
+  EXPECT_LE(snapped_c2[0], 4U);
+}
+
 // A width's costs by total draft rows from its measured waves: linear
 // between them, the first's below it, none past the last.
 TEST(ConfidenceBudgetTest, BudgetCostsByTotalRowsInterpolates) {

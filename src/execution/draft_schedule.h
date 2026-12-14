@@ -132,6 +132,13 @@ class VerifyWidthSelector {
   static constexpr double kHighAcceptanceRate = 0.80;
   static constexpr double kHighAcceptanceE3 = 3.4;
   static constexpr std::uint8_t kMaxPlainProbeAttempts = 5;
+  // Plain-fallback hysteresis: stay on the narrowest profitable speculative
+  // bucket (e.g. b = 1..2) when plain decode is within 5% of speculation, and
+  // require kPlainHysteresisSteps consecutive >=5% plain wins before exiting
+  // active speculation unless plain wins clearly (>= 9%).
+  static constexpr double kPlainHysteresisMargin = 1.05;
+  static constexpr double kPlainImmediateMargin = 1.09;
+  static constexpr std::uint32_t kPlainHysteresisSteps = 3;
 
   struct LinearCost {
     double plain_ms = 0.85;         // w == 0 cost (drafter skipped, plain 1-row target decode)
@@ -179,6 +186,13 @@ class VerifyWidthSelector {
                     std::size_t context_band) const noexcept {
     return CostModel(wave_width, context_band).At(width);
   }
+
+  // Per-total-draft-row wave cost table `costs[r]` (`r` in
+  // `0 .. wave_width * max_rows_per_slot`) for ChooseWaveConfidenceBudgets /
+  // ChooseSnappedWaveConfidenceBudgets, built from live observed per-bucket
+  // EMA timings with CostModel fallback.
+  std::vector<double> WaveRowCosts(std::uint32_t wave_width, std::size_t context_band,
+                                   std::uint32_t max_rows_per_slot) const;
 
   bool IsHopeless(std::span<const AcceptanceProfile* const> profiles, std::uint32_t current,
                   std::uint32_t wider, std::uint32_t wave_width,
@@ -241,6 +255,7 @@ class VerifyWidthSelector {
     std::uint32_t backoff_interval = kBaseProbeInterval;
     std::uint32_t last_best_width = 0;
     std::uint32_t ceiling_hits = 0;
+    std::uint32_t plain_win_streak = 0;
   };
 
   std::uint32_t EffectiveCap(std::span<const AcceptanceProfile* const> profiles,
@@ -249,6 +264,9 @@ class VerifyWidthSelector {
   std::uint32_t BestBucket(std::span<const AcceptanceProfile* const> profiles,
                            std::uint32_t wave_width, std::size_t context_band,
                            std::uint32_t cap, bool allow_plain = true) const noexcept;
+  double PlainAdvantageRatio(std::span<const AcceptanceProfile* const> profiles,
+                             std::uint32_t wave_width, std::size_t context_band,
+                             std::uint32_t best_pos_w) const noexcept;
 
   std::uint32_t max_depth_;
   bool autoregressive_ = false;

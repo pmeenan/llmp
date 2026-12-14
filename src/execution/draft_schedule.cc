@@ -7,6 +7,9 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <utility>
+
+#include "execution/confidence_budget.h"
 
 namespace llmp::execution {
 
@@ -385,6 +388,32 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   return direct;
 }
 
+std::vector<double> VerifyWidthSelector::WaveRowCosts(std::uint32_t wave_width,
+                                                      std::size_t context_band,
+                                                      std::uint32_t max_rows_per_slot) const {
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  const std::size_t band = std::min(context_band, kContextBands - 1U);
+  const std::uint32_t max_b = std::min(max_rows_per_slot, max_depth_);
+  const LinearCost cost = CostModel(c, band);
+  if (!std::isfinite(cost.c0) || !(cost.c0 > 1e-6)) return {};
+  const CostCell& cell = costs_[WaveIndex(c)][band];
+
+  std::vector<std::pair<std::uint32_t, double>> points;
+  points.reserve(std::size_t{max_b} + 1U);
+  // Post-draft admission already paid the fixed drafter pass, so verifying 0
+  // draft rows (1 anchor row per owner) still pays the draft + base-verify floor c0.
+  points.emplace_back(0U, cost.c0);
+  for (std::uint32_t b = 1U; b <= max_b; ++b) {
+    const double cb = (b < cell.timings.size() && cell.timings[b].count > 0U &&
+                       std::isfinite(cell.timings[b].mean_ms) && cell.timings[b].mean_ms > 1e-6)
+                          ? cell.timings[b].mean_ms
+                          : cost.At(b);
+    if (!std::isfinite(cb) || !(cb > 1e-6)) continue;
+    points.emplace_back(b * c, cb);
+  }
+  return BudgetCostsByTotalRows(points);
+}
+
 bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> profiles,
                                      std::uint32_t current, std::uint32_t wider,
                                      std::uint32_t wave_width,
@@ -458,6 +487,27 @@ std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile*
   return best_w;
 }
 
+double VerifyWidthSelector::PlainAdvantageRatio(std::span<const AcceptanceProfile* const> profiles,
+                                                std::uint32_t wave_width, std::size_t context_band,
+                                                std::uint32_t best_pos_w) const noexcept {
+  if (best_pos_w == 0U) return std::numeric_limits<double>::infinity();
+  const LinearCost cost = CostModel(wave_width, context_band);
+  const CostCell& cell = costs_[WaveIndex(wave_width)][std::min(context_band, kContextBands - 1U)];
+  const auto bucket_cost = [&](std::uint32_t w) noexcept -> double {
+    if (w < cell.timings.size() && cell.timings[w].count > 0U &&
+        std::isfinite(cell.timings[w].mean_ms) && cell.timings[w].mean_ms > 1e-6) {
+      return cell.timings[w].mean_ms;
+    }
+    return cost.At(w);
+  };
+  const double plain_c = bucket_cost(0U);
+  const double pos_c = bucket_cost(best_pos_w);
+  if (!(plain_c > 0.0) || !(pos_c > 0.0)) return std::numeric_limits<double>::infinity();
+  const double plain_rate = 1.0 / plain_c;
+  const double pos_rate = AvgExpectedTokens(profiles, best_pos_w) / pos_c;
+  return pos_rate > 0.0 ? (plain_rate / pos_rate) : std::numeric_limits<double>::infinity();
+}
+
 VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     std::span<const AcceptanceProfile* const> profiles, std::uint32_t max_past_positions,
     std::uint32_t max_allowed_width, bool allow_plain) const {
@@ -520,17 +570,11 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
                 : std::min(max_depth_, max_allowed_width);
     }
     if (is_moe_ && !autoregressive_) {
-      // Parallel block drafters pay a fixed draft cost regardless of verify
-      // width `b`, and on MoE models C >= 3 enters the M = 16..32 Tensor-Core
-      // GEMM + MoeCoop amortization plateau instead of the slower M = 8 GEMV
-      // regime. Never clamp C >= 3 cold-start down to 1U; start cold-start
-      // probing at up to 7U (bounded by `cap` / `compact_wave_cap()`).
-      std::uint32_t moe_cold_cap = 4U;
-      if (wave_width == 2U) {
-        moe_cold_cap = 3U;
-      } else if (wave_width >= 3U) {
-        moe_cold_cap = std::min<std::uint32_t>(cap, 7U);
-      }
+      // Parallel block drafters on MoE models cap cold-start to b=4 at C=1
+      // (M=5) and b=3 at C>=2 (M=8 at C=2, M=16 at C=4), avoiding cold M=32
+      // waves (256 expert picks) while still allowing upward probing when
+      // acceptance is high.
+      const std::uint32_t moe_cold_cap = (wave_width >= 2U) ? 3U : 4U;
       cap = std::min(cap, moe_cold_cap);
     }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
@@ -569,7 +613,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   }
 
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_allowed_width);
-  const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
+  std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
 
   // Intermediate-bucket exploration before plain fallback: when cold-start
@@ -613,6 +657,23 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
         if (candidate) {
           return Selection{.width = *candidate, .probing = true, .cold_start = false};
         }
+      }
+    }
+  }
+
+  // Plain-fallback hysteresis: when speculative decode is only slightly noisy
+  // (plain within kPlainHysteresisMargin, or 5%..25% faster without a sustained
+  // streak while actively speculating), prefer trimming to the best narrow
+  // positive bucket (e.g. b = 1..2) rather than dropping to w == 0 plain decode.
+  if (allow_plain && best_w == 0U && cap > 0U) {
+    const std::uint32_t best_pos_w = BestBucket(profiles, wave_width, band, cap,
+                                                /*allow_plain=*/false);
+    if (best_pos_w > 0U) {
+      const double ratio = PlainAdvantageRatio(profiles, wave_width, band, best_pos_w);
+      if (ratio < kPlainHysteresisMargin ||
+          (ratio < kPlainImmediateMargin && state.last_best_width > 0U &&
+           state.plain_win_streak < kPlainHysteresisSteps)) {
+        best_w = best_pos_w;
       }
     }
   }
@@ -674,8 +735,27 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
     ++cell.plain_probe_attempts;
   }
   const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_depth_);
-  const std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap, allow_plain);
+  std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap, allow_plain);
   ProbeState& state = probes_[WaveIndex(wave_width)];
+  if (allow_plain && new_best == 0U && cap > 0U) {
+    const std::uint32_t best_pos_w = BestBucket(profiles, wave_width, band, cap,
+                                                /*allow_plain=*/false);
+    const double ratio = PlainAdvantageRatio(profiles, wave_width, band, best_pos_w);
+    if (ratio >= kPlainImmediateMargin) {
+      state.plain_win_streak = kPlainHysteresisSteps;
+    } else if (ratio >= kPlainHysteresisMargin) {
+      state.plain_win_streak = std::min(state.plain_win_streak + 1U, kPlainHysteresisSteps);
+    } else {
+      state.plain_win_streak = 0U;
+    }
+    if (best_pos_w > 0U && (ratio < kPlainHysteresisMargin ||
+                            (ratio < kPlainImmediateMargin && state.last_best_width > 0U &&
+                             state.plain_win_streak < kPlainHysteresisSteps))) {
+      new_best = best_pos_w;
+    }
+  } else {
+    state.plain_win_streak = 0U;
+  }
   constexpr std::uint32_t kCeilingProbeTrigger = 3U;
   if (chosen.probing) {
     state.steps_since_probe = 0U;
@@ -850,6 +930,7 @@ void VerifyWidthSelector::ResetProbeState() noexcept {
     if (probes_[i].last_best_width == 0U) {
       probes_[i].steps_since_probe = 0U;
       probes_[i].ceiling_hits = 0U;
+      probes_[i].plain_win_streak = 0U;
     } else {
       probes_[i] = ProbeState{};
     }

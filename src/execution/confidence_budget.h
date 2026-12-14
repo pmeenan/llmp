@@ -47,6 +47,20 @@ std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
     std::span<const std::span<const float>> slot_confidences,
     std::span<const double> wave_row_costs, float min_cumulative_confidence = 0.0F);
 
+// Confidence-budgeted verification snapped to prewarmed verify buckets:
+// - C == 1: picks `b` in `allowed_buckets` (b <= admissible prefix) maximizing
+//   `(1 + sum_{d < b} C_d) / wave_row_costs[b]`.
+// - C >= 2: picks a uniform per-owner `b` in `allowed_buckets`
+//   (b <= min_s slot_confidences[s].size()) maximizing
+//   `(C + sum_{s, d < b} C_{s,d}) / wave_row_costs[b * C]`, so confidence
+//   trimming never creates mixed or unprewarmed verify shapes mid-decode.
+// Ties keep fewer rows; empty `allowed_buckets` falls back to unsnapped
+// ChooseWaveConfidenceBudgets.
+std::vector<std::uint32_t> ChooseSnappedWaveConfidenceBudgets(
+    std::span<const std::span<const float>> slot_confidences,
+    std::span<const double> wave_row_costs, std::span<const std::uint32_t> allowed_buckets,
+    float min_cumulative_confidence = 0.0F);
+
 // One width's wave_row_costs for ChooseWaveConfidenceBudgets from measured
 // waves: `points` holds (draft rows verified in all, the wave's cost). The
 // result has (most rows) + 1 entries, linear in total rows between the

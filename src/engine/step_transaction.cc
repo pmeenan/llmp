@@ -3449,9 +3449,12 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   std::vector<ModelRunner::Plans::Entry*> entries(k, nullptr);
   std::vector<std::vector<std::uint64_t>> head_out_addr(k,
                                                         std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<std::uint64_t>> conf_out_addr(k,
+                                                        std::vector<std::uint64_t>(seg_count, 0));
   std::vector<std::vector<std::uint64_t>> tok_in_addr(k, std::vector<std::uint64_t>(seg_count, 0));
   std::vector<std::vector<std::uint64_t>> feat_out_bytes(k,
                                                          std::vector<std::uint64_t>(seg_count, 0));
+  bool any_confidence = false;
   for (std::size_t p = 0; p < k; ++p) {
     auto planned = runner.Planned(passes[p].shape);
     if (!planned) return fallback();
@@ -3459,12 +3462,16 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     const auto& program = *entries[p]->planned->program;
     if (program.routed() != nullptr || entries[p]->planned->positioned) return fallback();
     for (const kn::OutputSlot& out : program.outputs()) {
-      if (out.kind == kn::OutputKind::kConfidence || out.kind == kn::OutputKind::kHidden) {
+      if (out.kind == kn::OutputKind::kHidden) {
         return fallback();
       }
       if (out.kind == kn::OutputKind::kHead) {
         if (out.segment >= seg_count || out.bytes != sizeof(std::int32_t)) return fallback();
         head_out_addr[p][out.segment] = out.device_address;
+      } else if (out.kind == kn::OutputKind::kConfidence) {
+        if (out.segment >= seg_count || out.bytes != sizeof(float)) return fallback();
+        conf_out_addr[p][out.segment] = out.device_address;
+        any_confidence = true;
       } else if (out.kind == kn::OutputKind::kFeatures) {
         if (out.segment >= seg_count) return fallback();
         feat_out_bytes[p][out.segment] = out.bytes;
@@ -3507,15 +3514,33 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     }
   }
 
+  bool all_confidence = any_confidence;
+  if (any_confidence) {
+    for (std::size_t p = 0; p < k && all_confidence; ++p) {
+      for (std::size_t s = 0; s < seg_count; ++s) {
+        if (conf_out_addr[p][s] == 0) {
+          all_confidence = false;
+          break;
+        }
+      }
+    }
+    if (!all_confidence) return fallback();
+  }
+
   std::uint64_t total_tok_bytes = 0;
   if (__builtin_mul_overflow(std::uint64_t{k}, std::uint64_t{seg_count}, &total_tok_bytes) ||
       __builtin_mul_overflow(total_tok_bytes, std::uint64_t{sizeof(std::int32_t)},
-                             &total_tok_bytes) ||
-      total_tok_bytes > runner.outputs_staging_bytes_) {
+                             &total_tok_bytes)) {
+    return fallback();
+  }
+  const std::uint64_t total_conf_bytes = all_confidence ? total_tok_bytes : 0;
+  std::uint64_t total_out_bytes = 0;
+  if (__builtin_add_overflow(total_tok_bytes, total_conf_bytes, &total_out_bytes) ||
+      total_out_bytes > runner.outputs_staging_bytes_) {
     return fallback();
   }
   const bool use_dev_relay = runner.carry_.base != 0 && runner.carry_.bytes > runner.carry_used_ &&
-                             total_tok_bytes <= runner.carry_.bytes - runner.carry_used_;
+                             total_out_bytes <= runner.carry_.bytes - runner.carry_used_;
   const std::uint64_t relay_dev_base = use_dev_relay ? runner.carry_.base + runner.carry_used_ : 0;
 
   // Stage all k passes' host inputs into disjoint 256-byte-aligned slices of
@@ -3899,6 +3924,22 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
               unknown = true;
               return sc::JobResult::kUnknown;
             }
+            if (all_confidence) {
+              const std::uint64_t conf_off = total_tok_bytes + elem_off;
+              const auto conf_copied =
+                  use_dev_relay
+                      ? providers::CopyAsync(native, support::Pointer(relay_dev_base + conf_off),
+                                             support::Pointer(conf_out_addr[p][s]), sizeof(float),
+                                             providers::CopyKind::kDeviceToDevice)
+                      : providers::CopyAsync(native, runner.outputs_staging_ + conf_off,
+                                             support::Pointer(conf_out_addr[p][s]), sizeof(float),
+                                             providers::CopyKind::kDeviceToHost);
+              if (!conf_copied.ok()) {
+                failure = std::format("a chained draft's confidence save: {}", conf_copied.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+            }
           }
           for (const auto& [to, from, bytes] : pass_carries[p]) {
             const auto copied =
@@ -3914,7 +3955,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
 
         if (use_dev_relay) {
           const auto copied = providers::CopyAsync(
-              native, runner.outputs_staging_, support::Pointer(relay_dev_base), total_tok_bytes,
+              native, runner.outputs_staging_, support::Pointer(relay_dev_base), total_out_bytes,
               providers::CopyKind::kDeviceToHost);
           if (!copied.ok()) {
             failure = std::format("a chained draft's token readback: {}", copied.text());
@@ -3983,6 +4024,11 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   ChainedDraftReport report;
   report.tokens.resize(k * seg_count);
   std::memcpy(report.tokens.data(), runner.outputs_staging_, total_tok_bytes);
+  if (all_confidence) {
+    report.confidences.resize(k * seg_count);
+    std::memcpy(report.confidences.data(), runner.outputs_staging_ + total_tok_bytes,
+                total_conf_bytes);
+  }
   report.steps = static_cast<std::uint32_t>(k);
   report.paths = std::move(paths);
   return report;

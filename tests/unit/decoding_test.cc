@@ -6561,8 +6561,8 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   Prefill(prompts, &o);
 
   // Calibrate plain baselines; for max_depth=7 (verify_rows=8) + is_moe=true,
-  // C=1 cold-starts at w=4 (5 draft/verify rows) and C=4 cold-starts at w=7
-  // (8 rows/slot = 32 total verify rows <= 32) on the GEMM/MoeCoop plateau.
+  // C=1 cold-starts at w=4 (5 draft/verify rows) and C=4 cold-starts at w=3
+  // (4 rows/slot = 16 total verify rows, avoiding cold M=32 MoE waves).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   accept_ = {4U, 1U, 1U, 1U};
@@ -6572,27 +6572,27 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   EXPECT_EQ(verify_rows_[0].size(), 5U);
   EXPECT_EQ(draft_row_counts[0], 4U);
 
-  accept_ = {7U, 7U, 7U, 7U};
+  accept_ = {3U, 3U, 3U, 3U};
   const std::size_t built_before = source_->built().size();
   const auto c4_step = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     if (const auto& r = c4_step.outcomes[slot].refusal; r.has_value()) FAIL() << r->what;
-    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 7U);
-    EXPECT_EQ(verify_rows_[slot].size(), 8U);
-    EXPECT_EQ(draft_row_counts[slot], 7U);
+    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 3U);
+    EXPECT_EQ(verify_rows_[slot].size(), 4U);
+    EXPECT_EQ(draft_row_counts[slot], 3U);
   }
-  bool saw_full_c4_draft = false;
+  bool saw_c4_draft = false;
   for (std::size_t i = built_before; i < source_->built().size(); ++i) {
     const auto& b = source_->built()[i];
     if (b.measuring || b.shape.phase != pl::Phase::kDraft) continue;
-    saw_full_c4_draft = true;
+    saw_c4_draft = true;
     ASSERT_EQ(b.shape.segments.size(), 4U);
     for (const auto& seg : b.shape.segments) {
-      EXPECT_EQ(seg.rows, 8U);
-      EXPECT_EQ(seg.outputs, 7U);
+      EXPECT_EQ(seg.rows, 4U);
+      EXPECT_EQ(seg.outputs, 3U);
     }
   }
-  EXPECT_TRUE(saw_full_c4_draft);
+  EXPECT_TRUE(saw_c4_draft);
 }
 
 TEST_F(DenseVerifyDecodingTest,

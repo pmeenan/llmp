@@ -98,6 +98,60 @@ std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
   return budgets;
 }
 
+std::vector<std::uint32_t> ChooseSnappedWaveConfidenceBudgets(
+    std::span<const std::span<const float>> slot_confidences,
+    std::span<const double> wave_row_costs, std::span<const std::uint32_t> allowed_buckets,
+    float min_cumulative_confidence) {
+  if (allowed_buckets.empty()) {
+    return ChooseWaveConfidenceBudgets(slot_confidences, wave_row_costs, min_cumulative_confidence);
+  }
+  const std::size_t slots = slot_confidences.size();
+  std::vector<std::uint32_t> budgets(slots, 0);
+  if (slots == 0 || wave_row_costs.empty() || !(wave_row_costs[0] > 0.0)) return budgets;
+  const double floor = std::clamp(static_cast<double>(min_cumulative_confidence), 0.0, 1.0);
+
+  std::vector<std::vector<double>> prefix_sum(slots);
+  std::size_t max_uniform = std::numeric_limits<std::size_t>::max();
+  std::size_t min_admissible = std::numeric_limits<std::size_t>::max();
+  for (std::size_t s = 0; s < slots; ++s) {
+    max_uniform = std::min(max_uniform, slot_confidences[s].size());
+    prefix_sum[s].push_back(0.0);
+    double p = 1.0;
+    double acc = 0.0;
+    for (const float c : slot_confidences[s]) {
+      if (!std::isfinite(c) || c < 0.0F || c > 1.0F) break;
+      p *= static_cast<double>(c);
+      if (p < floor) break;
+      acc += p;
+      prefix_sum[s].push_back(acc);
+    }
+    min_admissible = std::min(min_admissible, prefix_sum[s].size() - 1U);
+  }
+
+  std::uint32_t best_b = 0;
+  double best_rate = static_cast<double>(slots) / wave_row_costs[0];
+  for (const std::uint32_t b : allowed_buckets) {
+    if (b == 0U || b > max_uniform) continue;
+    if ((slots == 1U || floor > 0.0) && b > min_admissible) continue;
+    const std::size_t total_rows = std::size_t{b} * slots;
+    if (total_rows >= wave_row_costs.size()) continue;
+    const double cost = wave_row_costs[total_rows];
+    if (!(cost > 0.0)) continue;
+    auto tokens = static_cast<double>(slots);
+    for (std::size_t s = 0; s < slots; ++s) {
+      const std::size_t take = std::min<std::size_t>(b, prefix_sum[s].size() - 1U);
+      tokens += prefix_sum[s][take];
+    }
+    const double rate = tokens / cost;
+    if (rate > best_rate || (rate == best_rate && b < best_b)) {
+      best_rate = rate;
+      best_b = b;
+    }
+  }
+  std::ranges::fill(budgets, best_b);
+  return budgets;
+}
+
 namespace {
 constexpr std::uint32_t kMaxBudgetRows = 65536;
 }  // namespace

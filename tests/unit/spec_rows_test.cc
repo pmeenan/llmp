@@ -704,6 +704,39 @@ TEST_F(SpecRowsTest, PlainHostGreedyMatchesMaxElementForOddRowsAndNonFiniteValue
   EXPECT_EQ(Download<std::int32_t>(native)[0], 512);
 }
 
+TEST_F(SpecRowsTest, ArgmaxProbabilityMatchesCpuSoftmaxAcrossLargeVocabAndFlavors) {
+  constexpr std::int64_t kVocab = 151936;
+  constexpr std::int64_t kRows = 7;
+  std::vector<float> x = Normal(97, static_cast<std::size_t>(kVocab * kRows));
+  // Vary row peaks from sharp (high confidence) to flat (low confidence).
+  for (std::int64_t r = 0; r < kRows; ++r) {
+    const std::size_t peak = static_cast<std::size_t>((r * 21317 + 17) % kVocab);
+    x[static_cast<std::size_t>(r * kVocab) + peak] = 8.0F + (static_cast<float>(r) * 1.5F);
+  }
+  ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kVocab, kRows), x);
+  for (const kg::ArgmaxFlavor flavor : {kg::ArgmaxFlavor::kNative, kg::ArgmaxFlavor::kHostGreedy}) {
+    ggml_tensor* out = Place(kg::Argmax(c(), input, /*probability=*/true, flavor));
+    Launched(kg::RunArgmax(launch(), out), "large-vocab argmax probability");
+    const std::vector<std::int32_t> got = Download<std::int32_t>(out);
+    ASSERT_EQ(got.size(), static_cast<std::size_t>(kRows * 2));
+    for (std::int64_t r = 0; r < kRows; ++r) {
+      const auto row =
+          std::span<const float>(x).subspan(static_cast<std::size_t>(r * kVocab), kVocab);
+      const auto top = std::ranges::max_element(row);
+      EXPECT_EQ(got[static_cast<std::size_t>(r)], static_cast<std::int32_t>(top - row.begin()))
+          << r;
+      double sum = 0.0;
+      for (const float v : row) sum += std::exp(static_cast<double>(v - *top));
+      const double want_p = 1.0 / sum;
+      float p = 0.0F;
+      std::memcpy(&p, &got[static_cast<std::size_t>(kRows + r)], sizeof(p));
+      EXPECT_GT(p, 0.0F) << r;
+      EXPECT_LE(p, 1.0F) << r;
+      EXPECT_NEAR(p, want_p, 1e-5) << r;
+    }
+  }
+}
+
 TEST_F(SpecRowsTest, RangeCopiesCopyExactlyTheRangesNamed) {
   constexpr std::size_t kBytes = std::size_t{64} * 1024;
   std::vector<std::uint8_t> source(kBytes);

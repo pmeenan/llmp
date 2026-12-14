@@ -517,6 +517,24 @@ Status Llm::Prewarm() {
     }
     return max_rows_;
   };
+  const auto add_tail_prefill = [&]() {
+    constexpr std::uint32_t kTailRows = 4096U;
+    std::uint32_t layout_max = std::min(context_, runner_->slots().layout(0).max_rows);
+    if (caps_.max_segment_rows != 0) {
+      layout_max = std::min(layout_max, caps_.max_segment_rows);
+    }
+    if (kTailRows > layout_max) return;
+    // Plan-only (0 graph bytes): eliminates first-hit tail lowering on 4K
+    // remainder chunks in long-context chunked prefill (e.g. 8K + 4K = 12K).
+    if (max_rows_ != kTailRows) {
+      add_composed(0, planner::Phase::kPrefill, 1U, kTailRows, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/0U);
+    }
+    if (context_ >= 8192U + kTailRows) {
+      add_composed(0, planner::Phase::kPrefill, 1U, kTailRows, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kNone, /*past=*/8192U);
+    }
+  };
 
   constexpr std::array<std::uint32_t, 3> kWidths{1U, 2U, 4U};
   if (!speculate_ || (!drafted_ && !has_history_) || !speculative_ || verify_rows_ <= 1) {
@@ -525,6 +543,7 @@ Status Llm::Prewarm() {
     // lazy lowering) and capture C=1/2/4 decode graphs.
     add_primary_prefill();
     (void)add_doubled_prefill();
+    add_tail_prefill();
     for (const std::uint32_t w : {1U, 2U, 3U, 4U}) {
       if (w <= slots_) {
         add_composed(0, planner::Phase::kDecode, w, 1U, 1U, device_greedy_, false, false,
@@ -646,7 +665,7 @@ Status Llm::Prewarm() {
           if (!sampled && compact_cap > 3U) {
             const std::uint32_t w_cap = std::min(max_b, compact_cap);
             add_bucket(w, w_cap, verify_capture);
-            for (std::uint32_t b = w_cap; b-- > 4U;) {
+            for (std::uint32_t b = w_cap; b-- > 3U;) {
               add_bucket(w, b, verify_capture);
             }
           }
@@ -1003,14 +1022,23 @@ Status Llm::Prewarm() {
         }
       };
       add_long_context(long_past, /*include_secondary=*/true);
+      const std::uint32_t long_cells =
+          execution::ReadCellsFor(long_past + 1U, align0, buckets0, ctx);
+      std::uint32_t below_cells = 0U;
       if (align0 < 8192U) {
         const std::uint32_t below_past = 8192U - 256U;
-        const std::uint32_t long_cells =
-            execution::ReadCellsFor(long_past + 1U, align0, buckets0, ctx);
-        const std::uint32_t below_cells =
-            execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
+        below_cells = execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
         if (below_cells != base_cells && below_cells != long_cells) {
           add_long_context(below_past, /*include_secondary=*/!adaptive_verify);
+        }
+      }
+      if (ctx >= 16384U) {
+        const std::uint32_t past_16k =
+            ctx > margin ? std::min<std::uint32_t>(16384U - 256U, ctx - margin) : 1U;
+        const std::uint32_t cells_16k =
+            execution::ReadCellsFor(past_16k + 1U, align0, buckets0, ctx);
+        if (cells_16k != base_cells && cells_16k != long_cells && cells_16k != below_cells) {
+          add_long_context(past_16k, /*include_secondary=*/true);
         }
       }
     }
@@ -1059,6 +1087,7 @@ Status Llm::Prewarm() {
   // decode/verify/long-context plans so they never starve captured plans under
   // tight plan_floor_bytes headroom.
   const std::uint32_t prewarmed_chunk = add_doubled_prefill();
+  add_tail_prefill();
   for (const auto& draft : mode.drafters) {
     if (!draft.catch_up || draft.shape != en::DrafterSpec::Shape::kAutoregressive ||
         draft.anchored || draft.borrows_target) {
@@ -1691,7 +1720,11 @@ en::DecodingPolicy Llm::Policy() {
     const std::vector<double>* costs = width < budget_costs_.size() && !budget_costs_[width].empty()
                                            ? &budget_costs_[width]
                                            : nullptr;
-    if (costs == nullptr && min_draft_confidence_ <= 0.0f) return;
+    const bool live_moe_budget = costs == nullptr && speculative_ &&
+                                 speculative_->verify_width().is_moe() &&
+                                 speculative_->mode().drafters.size() == 1U &&
+                                 speculative_->mode().drafters[0].adaptive_verify;
+    if (costs == nullptr && !live_moe_budget && min_draft_confidence_ <= 0.0f) return;
     std::vector<std::span<const float>> confs(width);
     for (std::size_t i = 0; i < width; ++i) {
       const auto& c = draft_confidences_.at(slots[i]);
@@ -1701,6 +1734,38 @@ en::DecodingPolicy Llm::Policy() {
     std::vector<std::uint32_t> admitted(width);
     if (costs != nullptr) {
       admitted = execution::ChooseWaveConfidenceBudgets(confs, *costs, min_draft_confidence_);
+    } else if (live_moe_budget) {
+      std::uint32_t max_past = 0U;
+      std::uint32_t max_keep = 0U;
+      for (std::size_t i = 0; i < width; ++i) {
+        if (runner_) max_past = std::max(max_past, runner_->slots().positions(slots[i]));
+        max_keep = std::max(max_keep, keep[i]);
+      }
+      const auto& selector = speculative_->verify_width();
+      const std::size_t band = execution::VerifyWidthSelector::ContextBand(max_past);
+      const std::vector<double> live_costs =
+          selector.WaveRowCosts(static_cast<std::uint32_t>(width), band, max_keep);
+      if (live_costs.empty()) return;
+      // Snap to prewarmed kVerify buckets so confidence trimming never
+      // triggers an unprewarmed plan lower mid-decode.
+      const auto& mode = speculative_->mode();
+      const bool block_drafter = mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
+      const std::uint32_t compact_cap = selector.compact_wave_cap();
+      const std::uint32_t moe_verify_budget =
+          block_drafter ? std::min<std::uint32_t>(
+                              32U, static_cast<std::uint32_t>(width) * drafter_verify_rows_)
+                        : verify_rows_;
+      std::vector<std::uint32_t> allowed_buckets;
+      allowed_buckets.reserve(selector.buckets().size());
+      for (const std::uint32_t b : selector.buckets()) {
+        if (width >= 4U && b > compact_cap) continue;
+        if (width >= 4U && (1U + b) * static_cast<std::uint32_t>(width) > moe_verify_budget) {
+          continue;
+        }
+        allowed_buckets.push_back(b);
+      }
+      admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,
+                                                               min_draft_confidence_);
     } else {
       for (std::size_t i = 0; i < width; ++i)
         admitted[i] = execution::AdmitDraftsByConfidence(confs[i], min_draft_confidence_);

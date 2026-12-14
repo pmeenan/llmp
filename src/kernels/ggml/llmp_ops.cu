@@ -2498,81 +2498,12 @@ __device__ __forceinline__ Best Better(Best a, Best b) {
   return a;
 }
 
-constexpr int kArgmaxThreads = 256;
-
-// One block a row. Each thread scans a strided part of the row, then the
-// block reduces; Better is commutative and associative over non-NaN
-// candidates, so the order of either step never changes the answer. With
-// kProbability, a second pass sums exp(v - max) over the row (each thread
-// its part in order, then the block in a fixed tree) and the row's
-// probability of its highest value, 1 / sum, follows the indices.
-// Rows `row_stride` floats apart (n for packed rows).
-template <bool kProbability, bool kHostGreedy = false>
-__global__ void __launch_bounds__(kArgmaxThreads)
-    ArgmaxKernel(const float* __restrict__ x, std::int32_t* __restrict__ out, int n,
-                 std::int64_t row_stride) {
-  const float* row = x + static_cast<std::int64_t>(blockIdx.x) * row_stride;
-  Best best{0.0f, -1};
-  for (int i = static_cast<int>(threadIdx.x); i < n; i += kArgmaxThreads) {
-    const float v = row[i];
-    if (!isnan(v)) {
-      best = Better(best, Best{v, i});
-    }
-  }
-  __shared__ float values[kArgmaxThreads];
-  __shared__ int indices[kArgmaxThreads];
-  values[threadIdx.x] = best.value;
-  indices[threadIdx.x] = best.index;
-  __syncthreads();
-  for (int stride = kArgmaxThreads / 2; stride > 0; stride /= 2) {
-    if (static_cast<int>(threadIdx.x) < stride) {
-      const Best other{values[threadIdx.x + stride], indices[threadIdx.x + stride]};
-      best = Better(Best{values[threadIdx.x], indices[threadIdx.x]}, other);
-      values[threadIdx.x] = best.value;
-      indices[threadIdx.x] = best.index;
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    // A row of NaN gives 0, never -1: the index feeds unchecked row
-    // lookups (the Markov head's, the verify's embedding rows).
-    out[blockIdx.x] = (kHostGreedy && isnan(row[0])) || indices[0] < 0 ? 0 : indices[0];
-  }
-  if constexpr (kProbability) {
-    const bool none = indices[0] < 0;
-    const float top = values[0];
-    __syncthreads();
-    float sum = 0.0f;
-    if (!none) {
-      for (int i = static_cast<int>(threadIdx.x); i < n; i += kArgmaxThreads) {
-        const float v = row[i];
-        if (!isnan(v)) {
-          sum += expf(v - top);
-        }
-      }
-    }
-    values[threadIdx.x] = sum;
-    __syncthreads();
-    for (int stride = kArgmaxThreads / 2; stride > 0; stride /= 2) {
-      if (static_cast<int>(threadIdx.x) < stride) {
-        values[threadIdx.x] += values[threadIdx.x + stride];
-      }
-      __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-      const float p = none || !(values[0] > 0.0f) ? 0.0f : 1.0f / values[0];
-      out[gridDim.x + blockIdx.x] = __float_as_int(p);
-    }
-  }
-}
-
-// The index flavours' row maximum (XM6): the same answer as ArgmaxKernel
-// (Better is commutative and associative, so neither the threads' parts
-// nor the reduction's order changes it), with more of the row in flight. A
-// row was latency-bound at 256 threads and one scalar load each: 60 us for
-// 128,256 logits and 100 us for 201,088 on the GB10, beside a 1-2.5 ms
-// head product. Here 1,024 threads read aligned rows four floats a load,
-// kArgmaxFastUnroll loads in flight, then reduce by warp shuffles.
+// One block a row, 1,024 threads reading aligned rows four floats a load with
+// kArgmaxFastUnroll loads in flight, then warp-shuffle reduction. Better is
+// commutative and associative over non-NaN candidates, so the order of scans
+// never changes the argmax. With kProbability, a single-pass online softmax
+// (max, sum exp(v - max)) runs in the same pass with zero extra DRAM read and
+// writes top1_prob = 1 / sum (packed as float bits in I32) after the indices.
 constexpr int kArgmaxFastThreads = 1024;
 constexpr int kArgmaxFastUnroll = 4;
 
@@ -2585,15 +2516,57 @@ __device__ __forceinline__ Best WarpBest(Best b) {
   return b;
 }
 
-template <bool kHostGreedy>
+struct BestProb {
+  Best best;
+  float sum;
+};
+
+__device__ __forceinline__ BestProb CombineBestProb(BestProb a, BestProb b) {
+  if (a.best.index < 0) return b;
+  if (b.best.index < 0) return a;
+  const Best merged = Better(a.best, b.best);
+  const float m = merged.value;
+  const float sa = (a.best.value == m) ? a.sum : (a.sum * expf(a.best.value - m));
+  const float sb = (b.best.value == m) ? b.sum : (b.sum * expf(b.best.value - m));
+  return BestProb{merged, sa + sb};
+}
+
+__device__ __forceinline__ BestProb WarpBestProb(BestProb bp) {
+  for (int o = 16; o > 0; o >>= 1) {
+    const BestProb other{Best{__shfl_xor_sync(0xffffffffU, bp.best.value, o),
+                              __shfl_xor_sync(0xffffffffU, bp.best.index, o)},
+                         __shfl_xor_sync(0xffffffffU, bp.sum, o)};
+    bp = CombineBestProb(bp, other);
+  }
+  return bp;
+}
+
+template <bool kHostGreedy, bool kProbability = false>
 __global__ void __launch_bounds__(kArgmaxFastThreads)
     ArgmaxFastKernel(const float* __restrict__ x, std::int32_t* __restrict__ out, int n,
                      std::int64_t row_stride) {
   const float* row = x + static_cast<std::int64_t>(blockIdx.x) * row_stride;
   const int tid = static_cast<int>(threadIdx.x);
   Best best{0.0f, -1};
+  float sum = 0.0f;
   const auto take = [&](float v, int i) {
-    if (!isnan(v)) best = Better(best, Best{v, i});
+    if (isnan(v)) return;
+    if constexpr (kProbability) {
+      if (best.index < 0) {
+        best = Best{v, i};
+        sum = 1.0f;
+      } else if (v > best.value) {
+        sum = (sum * expf(best.value - v)) + 1.0f;
+        best = Best{v, i};
+      } else if (v == best.value) {
+        sum += 1.0f;
+        if (i < best.index) best.index = i;
+      } else {
+        sum += expf(v - best.value);
+      }
+    } else {
+      best = Better(best, Best{v, i});
+    }
   };
   // The aligned head of the row four at a time (block-uniform: the row's
   // address decides), the rest one at a time.
@@ -2626,19 +2599,42 @@ __global__ void __launch_bounds__(kArgmaxFastThreads)
     scalar_from = 4 * quads;
   }
   for (int i = scalar_from + tid; i < n; i += kArgmaxFastThreads) take(row[i], i);
-  best = WarpBest(best);
   __shared__ float values[kArgmaxFastThreads / 32];
   __shared__ int indices[kArgmaxFastThreads / 32];
-  if ((tid & 31) == 0) {
-    values[tid >> 5] = best.value;
-    indices[tid >> 5] = best.index;
-  }
-  __syncthreads();
-  if (tid < 32) {
-    best = WarpBest(Best{values[tid], indices[tid]});
-    if (tid == 0) {
-      // A row of NaN gives 0, never -1, as ArgmaxKernel.
-      out[blockIdx.x] = (kHostGreedy && isnan(row[0])) || best.index < 0 ? 0 : best.index;
+  __shared__ float sums[kArgmaxFastThreads / 32];
+  if constexpr (kProbability) {
+    BestProb bp = WarpBestProb(BestProb{best, sum});
+    if ((tid & 31) == 0) {
+      values[tid >> 5] = bp.best.value;
+      indices[tid >> 5] = bp.best.index;
+      sums[tid >> 5] = bp.sum;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      bp = WarpBestProb(BestProb{Best{values[tid], indices[tid]}, sums[tid]});
+      if (tid == 0) {
+        const bool host_nan = kHostGreedy && isnan(row[0]);
+        out[blockIdx.x] = (host_nan || bp.best.index < 0) ? 0 : bp.best.index;
+        const float p = (host_nan || bp.best.index < 0 || !(bp.sum > 0.0f) || !isfinite(bp.sum))
+                            ? 0.0f
+                            : (1.0f / bp.sum);
+        out[gridDim.x + blockIdx.x] = __float_as_int(p);
+      }
+    }
+  } else {
+    best = WarpBest(best);
+    if ((tid & 31) == 0) {
+      values[tid >> 5] = best.value;
+      indices[tid >> 5] = best.index;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      best = WarpBest(Best{values[tid], indices[tid]});
+      if (tid == 0) {
+        // A row of NaN gives 0, never -1: the index feeds unchecked row
+        // lookups (the Markov head's, the verify's embedding rows).
+        out[blockIdx.x] = (kHostGreedy && isnan(row[0])) || best.index < 0 ? 0 : best.index;
+      }
     }
   }
 }
@@ -4084,17 +4080,26 @@ std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor*
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const auto stride = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
-    if (LlmpOpInt(node, 0) == 1) {
-      ArgmaxKernel<true><<<static_cast<unsigned>(x->ne[1]), kArgmaxThreads, 0, context.stream()>>>(
-          static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
-          static_cast<int>(x->ne[0]), stride);
-    } else if (LlmpOpInt(node, 1) == static_cast<std::int32_t>(ArgmaxFlavor::kHostGreedy)) {
-      ArgmaxFastKernel<true>
+    const bool probability = LlmpOpInt(node, 0) == 1;
+    const bool host_greedy =
+        LlmpOpInt(node, 1) == static_cast<std::int32_t>(ArgmaxFlavor::kHostGreedy);
+    if (probability && host_greedy) {
+      ArgmaxFastKernel<true, true>
+          <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
+              static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
+              static_cast<int>(x->ne[0]), stride);
+    } else if (probability) {
+      ArgmaxFastKernel<false, true>
+          <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
+              static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
+              static_cast<int>(x->ne[0]), stride);
+    } else if (host_greedy) {
+      ArgmaxFastKernel<true, false>
           <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
               static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
               static_cast<int>(x->ne[0]), stride);
     } else {
-      ArgmaxFastKernel<false>
+      ArgmaxFastKernel<false, false>
           <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
               static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
               static_cast<int>(x->ne[0]), stride);

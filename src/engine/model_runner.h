@@ -546,6 +546,9 @@ struct ChainedDraftReport {
   // Proposed int32_t token for each (pass, segment) in row-major order:
   // tokens[pass * segments + segment], in the shape's ascending slot order.
   std::vector<std::int32_t> tokens;
+  // Optional top-1 confidence (F32) per (pass, segment) in the same order when
+  // every pass emits OutputKind::kConfidence; empty otherwise.
+  std::vector<float> confidences;
   std::uint32_t steps = 0;
   std::vector<RunPath> paths;
 };

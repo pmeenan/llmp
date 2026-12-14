@@ -1451,9 +1451,9 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     const std::array<const AcceptanceProfile*, 2> c2{profs.data(), &profs[1]};
     const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
 
-    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=7 (parallel block drafter
-    // never clamps C4 to 1U; enters the M=16..32 GEMM/MoeCoop plateau).
-    const std::uint32_t expected_c4 = 7U;
+    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=3 (M=16, avoiding cold
+    // M=32 MoE waves while still allowing upward probing when acceptance is high).
+    const std::uint32_t expected_c4 = 3U;
     const auto s1 = sel.Choose(c1, 256U, max_depth);
     EXPECT_TRUE(s1.cold_start);
     EXPECT_EQ(s1.width, 4U);
@@ -1583,6 +1583,91 @@ TEST(VerifyWidthSelectorTest, IntermediateBucketProbedBeforePlainFallbackAtC1And
   const auto fallback_c4 = sel_c4.Choose(c4, 256U, 7U);
   EXPECT_EQ(fallback_c4.width, 0U);
   EXPECT_FALSE(fallback_c4.probing);
+}
+
+TEST(VerifyWidthSelectorTest, WaveRowCostsReflectsLiveObservedMoeTimings) {
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  // Seed C1 with a steep M=3->4->5 MoE cliff (b=2 -> b=3 -> b=4).
+  sel.ObserveCost(1U, 0U, 1U, 50.0);
+  sel.ObserveCost(1U, 0U, 2U, 56.0);
+  sel.ObserveCost(1U, 0U, 3U, 64.0);
+  sel.ObserveCost(1U, 0U, 4U, 95.0);
+  sel.ObserveCost(1U, 0U, 5U, 110.0);
+  sel.ObserveCost(1U, 0U, 7U, 130.0);
+
+  const std::vector<double> c1_costs = sel.WaveRowCosts(1U, 0U, 7U);
+  ASSERT_EQ(c1_costs.size(), 8U);
+  EXPECT_GT(c1_costs[0], 0.0);
+  EXPECT_NEAR(c1_costs[1], 50.0, 1e-6);
+  EXPECT_NEAR(c1_costs[2], 56.0, 1e-6);
+  EXPECT_NEAR(c1_costs[3], 64.0, 1e-6);
+  EXPECT_NEAR(c1_costs[4], 95.0, 1e-6);
+  EXPECT_NEAR(c1_costs[5], 110.0, 1e-6);
+  EXPECT_NEAR(c1_costs[7], 130.0, 1e-6);
+
+  // C2: total draft rows = 2 * b, interpolated for odd total rows.
+  sel.ObserveCost(2U, 0U, 1U, 60.0);
+  sel.ObserveCost(2U, 0U, 2U, 72.0);
+  sel.ObserveCost(2U, 0U, 3U, 88.0);
+  const std::vector<double> c2_costs = sel.WaveRowCosts(2U, 0U, 3U);
+  ASSERT_EQ(c2_costs.size(), 7U);
+  EXPECT_NEAR(c2_costs[2], 60.0, 1e-6);
+  EXPECT_NEAR(c2_costs[3], 66.0, 1e-6);
+  EXPECT_NEAR(c2_costs[4], 72.0, 1e-6);
+  EXPECT_NEAR(c2_costs[6], 88.0, 1e-6);
+}
+
+TEST(VerifyWidthSelectorTest, PlainFallbackHysteresisHoldsNarrowSpeculationOnNoise) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  // Active C2 speculation at w=2 before a noisy dip.
+  sel.ObserveCost(2U, 0U, 0U, 50.0);
+  sel.ObserveCost(2U, 0U, 1U, 72.0);
+  sel.ObserveCost(2U, 0U, 2U, 88.0);
+  sel.ObserveCost(2U, 0U, 3U, 108.0);
+
+  std::array<AcceptanceProfile, 2> hot{};
+  for (auto& p : hot) {
+    for (int i = 0; i < 8; ++i) p.Observe(ProposalSource::kLearnedDrafter, 3U, 3U);
+  }
+  const std::array<const AcceptanceProfile*, 2> c2_hot{&hot[0], &hot[1]};
+  const auto active = sel.Choose(c2_hot, 256U, 7U);
+  ASSERT_GT(active.width, 0U);
+  sel.ObserveStep(c2_hot, 256U, active);
+
+  // Mildly noisy profile: E(1) ~ 1.41 at 72 ms (0.01958 tok/ms) vs plain 1/50 = 0.0200 tok/ms
+  // (plain wins by only ~2.1% < 5% hysteresis margin -> must stay speculative at w=1..2).
+  std::array<AcceptanceProfile, 2> noisy{};
+  for (auto& p : noisy) {
+    for (int i = 0; i < 10; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 2U, (i % 5 < 2) ? 1U : 0U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 2> c2_noisy{&noisy[0], &noisy[1]};
+  for (int step = 0; step < 5; ++step) {
+    const auto choice = sel.Choose(c2_noisy, 256U, 7U);
+    EXPECT_GE(choice.width, 1U) << "step=" << step;
+    sel.ObserveStep(c2_noisy, 256U, choice);
+  }
+
+  // Sustained ~7.5% plain win (plain=47.5 ms -> 0.02105 vs E(1)/72 ~ 0.01958, ratio ~1.075 in
+  // [1.05, 1.09)): holds speculative during kPlainHysteresisSteps - 1 steps, then cleanly exits to
+  // plain.
+  sel.ObserveCost(2U, 0U, 0U, 45.0);  // EMA moves plain_ms to 47.5 ms
+  for (std::uint32_t step = 0; step + 1U < VerifyWidthSelector::kPlainHysteresisSteps; ++step) {
+    const auto held = sel.Choose(c2_noisy, 256U, 7U);
+    EXPECT_GE(held.width, 1U) << "held step=" << step;
+    sel.ObserveStep(c2_noisy, 256U, held);
+  }
+  const auto last_held = sel.Choose(c2_noisy, 256U, 7U);
+  sel.ObserveStep(c2_noisy, 256U, last_held);
+  const auto exited = sel.Choose(c2_noisy, 256U, 7U);
+  EXPECT_EQ(exited.width, 0U);
 }
 
 }  // namespace

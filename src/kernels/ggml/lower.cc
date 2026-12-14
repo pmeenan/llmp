@@ -574,6 +574,15 @@ class Lowering {
   TensorId Within(TensorId root);
   std::uint64_t Written(TensorId root);
   std::uint8_t& Known(TensorId root);
+  bool IsDraftGreedyProb(TensorId planned_tensor) const {
+    if (!in_.token || in_.token->shape.phase != planner::Phase::kDraft ||
+        in_.token->step.confidence.valid() || !in_.token->step.greedy.valid() ||
+        !planned_tensor.valid() || plan_.tensors.at(in_.token->step.greedy.v) != planned_tensor) {
+      return false;
+    }
+    const NodeId prod = p_.producer(planned_tensor);
+    return prod.valid() && p_.node(prod).key == ir::Primitive(Op::kArgmax);
+  }
   ggml_tensor* Part(TensorId planned, format::PartRole role) const;
   ggml_tensor* StoredInto(const ggml_tensor* leaf) const;
   void Inside(ggml_tensor* t, TensorId root, std::uint64_t offset);
@@ -2385,11 +2394,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     }
     case Op::kSumRows:
       return ggml_sum_rows(c_, s[0]);
-    case Op::kArgmax:
-      return Argmax(c_, s[0], false,
+    case Op::kArgmax: {
+      const bool prob = (&graph == &p_) && IsDraftGreedyProb(n.out[0]);
+      return Argmax(c_, s[0], prob,
                     n.Params<ir::ArgmaxParams>().nan == ir::ArgmaxNan::kFirstColumn
                         ? ArgmaxFlavor::kHostGreedy
                         : ArgmaxFlavor::kNative);
+    }
     case Op::kArgsort:
       return ggml_argsort(
           c_, s[0],
@@ -3210,7 +3221,13 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
   // A prepared input is QuantizeQ8's padded bytes (WrittenBytes), which
   // its place holds (Bind); everything else the IR's tensor exactly.
   if (n.key != ir::Primitive(Op::kPrepare)) {
-    if (auto m = Matches(p_.tensor(n.out[0]), *t, ir::OpKeyName(n.key)); !m) {
+    if (IsDraftGreedyProb(n.out[0])) {
+      const ir::TensorDesc& desc = p_.tensor(n.out[0]);
+      if ((*t)->type != GGML_TYPE_I32 || std::cmp_not_equal((*t)->ne[0], 2 * desc.ne(0)) ||
+          ggml_nrows(*t) != 1) {
+        return Refused("the draft argmax probability tensor does not match its outputs");
+      }
+    } else if (auto m = Matches(p_.tensor(n.out[0]), *t, ir::OpKeyName(n.key)); !m) {
       return std::unexpected(m.error());
     }
   }
@@ -9258,7 +9275,10 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         if (!sampled && greedy) {
           row = sizeof(std::int32_t);
         }
-        if (std::cmp_not_equal(greedy && !sampled ? t->ne[0] : t->ne[1], shape.outputs()))
+        const bool greedy_prob = !sampled && greedy && IsDraftGreedyProb(planned) &&
+                                 std::cmp_equal(t->ne[0], 2 * shape.outputs());
+        if (!greedy_prob &&
+            std::cmp_not_equal(greedy && !sampled ? t->ne[0] : t->ne[1], shape.outputs()))
           return Refused("the step's result does not hold its outputs");
         out_.outputs.push_back({.device_address = static_cast<std::uint64_t>(
                                                       reinterpret_cast<std::uintptr_t>(t->data)) +
@@ -9322,6 +9342,30 @@ std::expected<void, KernelFailure> Lowering::Slots() {
             rows_out(in_.token->step.confidence, kernels::OutputKind::kConfidence, "confidences");
         !made)
       return made;
+    if (!in_.token->step.confidence.valid() && in_.token->step.greedy.valid() &&
+        shape.outputs() != 0) {
+      const TensorId planned = plan_.tensors.at(in_.token->step.greedy.v);
+      if (IsDraftGreedyProb(planned)) {
+        const ggml_tensor* t = made_.at(planned.v);
+        if (t == nullptr || t->data == nullptr || !ggml_is_contiguous(t) ||
+            t->type != GGML_TYPE_I32 || std::cmp_not_equal(t->ne[0], 2 * shape.outputs())) {
+          return Refused("the draft step's argmax confidences were not made whole");
+        }
+        std::uint64_t first = 0;
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+          const std::uint32_t n = shape.segments[i].outputs;
+          if (n == 0) continue;
+          out_.outputs.push_back({.device_address = static_cast<std::uint64_t>(
+                                                        reinterpret_cast<std::uintptr_t>(t->data)) +
+                                                    ((shape.outputs() + first) * sizeof(float)),
+                                  .bytes = n * sizeof(float),
+                                  .tensor = in_.token->step.greedy,
+                                  .segment = static_cast<std::uint8_t>(i),
+                                  .kind = kernels::OutputKind::kConfidence});
+          first += n;
+        }
+      }
+    }
     if (auto made = rows_out(in_.token->step.hidden, kernels::OutputKind::kHidden, "hidden rows");
         !made)
       return made;
@@ -9659,6 +9703,9 @@ std::uint64_t Lowering::Written(TensorId root) {
   auto& known = Known(root);
   if ((known & 2U) == 0) {
     written_[root.v] = WrittenBytes(p_, root);
+    if (IsDraftGreedyProb(root)) {
+      written_[root.v] *= 2U;
+    }
     if (root.valid()) {
       const NodeId prod = p_.producer(root);
       if (prod.valid() && norm_gate_mxfp8_.contains(prod.v)) {

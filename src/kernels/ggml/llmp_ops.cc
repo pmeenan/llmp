@@ -514,9 +514,8 @@ std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node) {
   const auto flavor = LlmpOpInt(node, 1);
   if ((probability != 0 && probability != 1) ||
       (flavor != static_cast<std::int32_t>(ArgmaxFlavor::kNative) &&
-       flavor != static_cast<std::int32_t>(ArgmaxFlavor::kHostGreedy)) ||
-      (probability != 0 && flavor != static_cast<std::int32_t>(ArgmaxFlavor::kNative))) {
-    return Rejected("known argmax flavor, with probabilities only in the native flavor");
+       flavor != static_cast<std::int32_t>(ArgmaxFlavor::kHostGreedy))) {
+    return Rejected("known argmax flavor and probability flag");
   }
   const std::int64_t per_row = LlmpOpInt(node, 0) == 1 ? 2 : 1;
   if (!IsF32(x) || node->type != GGML_TYPE_I32 || AnyEmpty({x, node}) || !AllSane({x, node}) ||

@@ -2209,9 +2209,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 DraftRun& run = report.outcomes[i].drafts[u.run[d]];
                 ++run.steps;
                 if (p == 0 && spec.catch_up) u.caught_up[d] = true;
-                const std::int32_t tok = chained->tokens[(std::size_t{p} * seg_count) + s];
-                auto proposed = policy_.propose(work[i].slot, d, std::as_bytes(std::span(&tok, 1)),
-                                                1U, {});
+                const std::size_t elem_idx = (std::size_t{p} * seg_count) + s;
+                const std::int32_t tok = chained->tokens[elem_idx];
+                const std::span<const float> conf =
+                    chained->confidences.size() == chained->tokens.size()
+                        ? std::span<const float>(&chained->confidences[elem_idx], 1)
+                        : std::span<const float>{};
+                auto proposed =
+                    policy_.propose(work[i].slot, d, std::as_bytes(std::span(&tok, 1)), 1U, conf);
                 if (!proposed) {
                   run.refusal = Refusal(proposed.error(), work[i].slot);
                   drafting[i] = false;
