@@ -1656,6 +1656,16 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       }
     }
     if (wave_preempted) {
+      // Harmonize history take across all live slots so wave-level preemption
+      // always emits a uniform verify shape instead of mixed per-slot rows.
+      std::size_t uniform_take = std::numeric_limits<std::size_t>::max();
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        if (!units[i].live) continue;
+        const std::size_t raw_avail =
+            std::min<std::size_t>(history_cache[i]->tokens.size(), history_want_cache[i]);
+        uniform_take = std::min(uniform_take, snap_history_take(i, raw_avail));
+      }
+      if (uniform_take == std::numeric_limits<std::size_t>::max()) uniform_take = 0U;
       for (std::size_t i = 0; i < work.size(); ++i) {
         Unit& u = units[i];
         if (!u.live) continue;
@@ -1665,16 +1675,16 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         u.ema_paused.assign(drafters, false);
         u.alternative.reset();
         const auto& given = history_cache[i]->tokens;
-        const std::size_t raw_avail = std::min<std::size_t>(given.size(), history_want_cache[i]);
-        const auto take = static_cast<std::ptrdiff_t>(snap_history_take(i, raw_avail));
+        const auto take = static_cast<std::ptrdiff_t>(uniform_take);
         u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
         if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
       }
-    } else if (live_units >= 2U && policy_.history_propose_match) {
-      // Per-slot preemption at C >= 2: when wave-level preemption did not fire,
-      // allow any individual slot with a strong match (match_len >= 8 and
-      // avail > drafter_max_rows) to skip the drafter and verify its history
-      // proposals directly while peer slots continue drafting.
+    } else if (live_units >= 2U && !has_block && policy_.history_propose_match) {
+      // Per-slot preemption at C >= 2 (non-block drafters only; parallel block
+      // drafters still run for peer slots anyway, so single-slot preemption
+      // saves zero draft time while shattering kDraft and kVerify into mixed
+      // un-prewarmed compositions): allow an individual slot with a strong
+      // match to verify its history proposals directly while peer slots draft.
       for (std::size_t i = 0; i < work.size(); ++i) {
         Unit& u = units[i];
         if (!u.live || history_want_cache[i] <= drafter_max_rows) continue;
@@ -2672,11 +2682,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         return u.live && (u.history_used || u.chained_count > 0U);
       });
   // Precompute the wave's uniform power-of-two fill width for multi-slot greedy
-  // waves (drafterless or hybrid history at C >= 3) so slots pad to one uniform
+  // waves (drafterless or hybrid history at C >= 2) so slots pad to one uniform
   // shape instead of creating mixed per-slot compositions.
   std::uint64_t wave_fill_width = 1U;
-  if (live_units > 1U &&
-      (drafters == 0 || (hybrid_any_history && live_units >= 3U && !mode_.row_invariant))) {
+  if (live_units > 1U && (drafters == 0 || (hybrid_any_history && !mode_.row_invariant))) {
     std::uint64_t max_live_rows = 1U;
     for (std::size_t i = 0; i < work.size(); ++i) {
       const Unit& u = units[i];
@@ -2775,13 +2784,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         if (target_history) u.slot_padded = true;
       }
     } else if (hybrid_any_history && work[i].greedy && !mode_.row_invariant) {
-      // At C >= 3, pad hybrid waves to the wave's single uniform power-of-two
+      // At C >= 2, pad hybrid waves to the wave's single uniform power-of-two
       // width (`wave_fill_width`, clamped to `multi_slot_setup_verify_rows` and
-      // each slot's remaining context) so C4 waves reuse prewarmed uniform CUDA
-      // graphs instead of mixed per-slot compositions. At C == 2, keep per-slot
-      // canonical power-of-two widths.
-      const std::uint64_t target_width =
-          live_units >= 3U ? wave_fill_width : std::bit_ceil(std::uint64_t{rows.size()});
+      // each slot's remaining context) so C2/C3/C4 waves reuse prewarmed
+      // uniform CUDA graphs instead of mixed per-slot compositions.
+      const std::uint64_t target_width = wave_fill_width;
       const auto fill = std::min<std::uint64_t>(
           {target_width, target_context - u.positions, multi_slot_setup_verify_rows});
       if (fill > rows.size()) {

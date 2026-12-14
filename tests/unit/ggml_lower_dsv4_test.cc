@@ -144,16 +144,21 @@ TEST(GgmlLowerDsv4Test, PlanKeysFollowCompressorDimensionsAndPreserveReuse) {
   pl::StepShape b = a;
   b.segments[0].past = 127;
   ASSERT_EQ(a, b);  // The positional data alone remains outside shape equality.
-  EXPECT_NE(f.Key(a), f.Key(b));
+  EXPECT_EQ(f.Key(a), f.Key(b));  // Position-invariant CompressorBlockParameter.
   b.segments[0].past = 1;
   EXPECT_EQ(f.Key(a), f.Key(b));
-  // A compressed read's 256-cell boundary falls inside one raw read envelope.
+  // A compressed read's 256-cell boundary falls inside one raw read envelope
+  // when read_align is unset, and aligns to read_align when set.
   a.segments[0] = {.rows = 1, .past = 1026, .read_cells = 2048, .outputs = 1};
   b = a;
   b.segments[0].past = 1027;
   ASSERT_EQ(a, b);
   EXPECT_NE(f.Key(a), f.Key(b));
   a.read_align = b.read_align = 2048;
+  EXPECT_EQ(f.Key(a), f.Key(b));  // read_align=2048 aligns cell_pad to 512 (2048 tokens).
+  a.segments[0] = {.rows = 1, .past = 2050, .read_cells = 4096, .outputs = 1};
+  b = a;
+  b.segments[0].past = 2051;
   EXPECT_NE(f.Key(a), f.Key(b));
   a.segments[0] = {.rows = 1, .past = 8194, .read_cells = 10240, .outputs = 1};
   b = a;
@@ -163,7 +168,9 @@ TEST(GgmlLowerDsv4Test, PlanKeysFollowCompressorDimensionsAndPreserveReuse) {
   a.segments.push_back({.slot = 1, .rows = 130, .past = 0, .read_cells = 512, .outputs = 1});
   b = a;
   b.segments[1].past = 127;
-  EXPECT_NE(f.Key(a), f.Key(b));
+  EXPECT_EQ(f.Key(a), f.Key(b));  // CompressorBlockParameter is position-invariant per owner.
+  b.segments[1].past = 2051;
+  EXPECT_NE(f.Key(a), f.Key(b));  // Compressed read boundary still distinguishes owners.
   // The window-only injected drafter has no position-dependent dimensions.
   a.stage = b.stage = 1;
   const auto parameters = f.Key(a).parameters;
@@ -189,20 +196,17 @@ TEST(GgmlLowerDsv4Test, CanonicalProviderFindsNonPowerOfTwoBoundariesWithoutChan
   ASSERT_TRUE(f.Init());
   pl::StepShape shape{.segments = {{.rows = 130, .past = 0, .read_cells = 512, .outputs = 1}}};
   const auto before = f.source->ShapeParameters(shape);
+  // CompressorBlockParameter is position-invariant (always ceil(rows / ratio)),
+  // so `past` within the same read_cells bucket never changes ShapeParameters.
   const auto change = f.source->NextSpecializationChange(
       {.shape = shape, .owner = 0, .after = 0, .through = 256, .context = 65536});
   ASSERT_TRUE(change);
   EXPECT_EQ(change->coverage, en::SpecializationChange::Coverage::kComplete);
-  ASSERT_TRUE(change->next);
-  EXPECT_EQ(change->next->position, 126U);  // The actual HCA plans its second 128-row block.
-  for (std::uint32_t past = 1; past < change->next->position; ++past) {
+  EXPECT_FALSE(change->next);
+  for (std::uint32_t past = 1; past <= 256; ++past) {
     shape.segments.front().past = past;
     EXPECT_EQ(f.source->ShapeParameters(shape), before);
   }
-  shape.segments.front().past = change->next->position;
-  EXPECT_NE(f.source->ShapeParameters(shape), before);
-  shape.segments.front().past = 128;
-  EXPECT_EQ(f.source->ShapeParameters(shape), before);  // The provider fact is not monotone.
 }
 
 TEST(GgmlLowerDsv4Test, CanonicalProviderSeparatesOwnerReadCutoffsAndProvesValueOnlyReuse) {
@@ -245,26 +249,36 @@ TEST(GgmlLowerDsv4Test, CanonicalProviderSeparatesOwnerReadCutoffsAndProvesValue
   EXPECT_FALSE(frozen->next);
 }
 
-TEST(GgmlLowerDsv4Test, CanonicalCompressorIntervalsMatchTheOriginalDimensionFormula) {
-  for (const auto ratio : {3U, 7U, 128U}) {
-    for (const auto rows : {1U, ratio, ratio + 1, 2 * ratio - 1}) {
-      for (const auto past : {0U, 1U, ratio - 1, ratio, ratio + 1}) {
+TEST(GgmlLowerDsv4Test, CanonicalCompressorIntervalsArePositionInvariantAndReadPadAligns) {
+  // Position-invariant CompressorBlockParameter across past % ratio for all
+  // rows (including ratio=4, rows=1..16 where rows=5,6,7 previously oscillated).
+  for (const auto ratio : {1U, 3U, 4U, 7U, 128U}) {
+    for (std::uint32_t rows = 1; rows <= 16; ++rows) {
+      const std::uint64_t expected = (std::uint64_t{rows} + ratio - 1) / ratio;
+      for (const auto past : {0U, 1U, 2U, 3U, ratio - 1, ratio, ratio + 1, 2 * ratio + 3}) {
         for (const bool overlap : {false, true}) {
           const auto fact = co::CompressorBlockParameter(rows, past, ratio, overlap);
-          const auto legacy = [&](std::uint32_t at) {
-            return overlap ? (std::uint64_t{rows} + ratio - 1) / ratio
-                           : std::max(std::uint64_t{1},
-                                      (std::uint64_t{at} + rows) / ratio - at / ratio);
-          };
-          EXPECT_EQ(fact.value, legacy(past));
-          const auto through = fact.next.value_or(std::uint64_t{past} + 2 * ratio + 1);
-          for (auto at = std::uint64_t{past} + 1; at < through; ++at)
-            EXPECT_EQ(legacy(static_cast<std::uint32_t>(at)), fact.value);
-          if (fact.next) EXPECT_NE(legacy(static_cast<std::uint32_t>(*fact.next)), fact.value);
+          EXPECT_EQ(fact.value, expected) << "ratio=" << ratio << " rows=" << rows
+                                          << " past=" << past << " overlap=" << overlap;
+          EXPECT_FALSE(fact.next) << "ratio=" << ratio << " rows=" << rows << " past=" << past;
         }
       }
     }
   }
+  EXPECT_EQ(co::CompressorBlockParameter(0, 0, 4, false).value, 0U);
+  EXPECT_EQ(co::CompressorBlockParameter(5, 0, 0, false).value, 0U);
+
+  // CompressedReadCellPad aligns compressed reads with KV read_align so
+  // read_align=2048 at ratio=4 steps at 2048 tokens (512 cells) rather than 1024.
+  EXPECT_EQ(co::CompressedReadCellPad(256, 0, 4), 256U);
+  EXPECT_EQ(co::CompressedReadCellPad(256, 256, 4), 256U);
+  EXPECT_EQ(co::CompressedReadCellPad(256, 1024, 4), 256U);
+  EXPECT_EQ(co::CompressedReadCellPad(256, 2048, 4), 512U);
+  const auto aligned =
+      co::CompressedReadParameter(1028, 4, co::CompressedReadCellPad(256, 2048, 4));
+  EXPECT_EQ(aligned.value, 512U);
+  EXPECT_EQ(aligned.next, 2052U);
+
   const auto read = co::CompressedReadParameter(20, 3, 7);
   EXPECT_EQ(read.value, 7U);
   EXPECT_EQ(read.next, 24U);
@@ -727,9 +741,9 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
 // the lowering placed them before F16 made placement faster
 // (PlacementDigest).
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "ad3403b56afbdaf8ad0da96a58098d06dc1a726e37151cd5e141f3fffeeb461f";
+    "884302a07415392a97472a82994896abbc444a26d05a752ccc01c8de9b0305c3";
 constexpr std::string_view kFrozenLocalFormPlacements =
-    "cd4b016596a21a3159907acda7877fa52500430d5b187ea99e739f597817c64e";
+    "915779a483425c52d34ec1b8c0ca6ee05ff1655d3d83f84f42d03fc1290e60d2";
 
 TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
   Fixture f;

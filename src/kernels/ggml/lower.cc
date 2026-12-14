@@ -4267,8 +4267,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         (device_.vector_float_node && device_.vector_float_node(node));
     if (node->type == GGML_TYPE_F16 && CheckMulMatCublasOperands(node)) return kMulMatCublas;
     // Strided-batched F16 products (e.g. MLA W_kb/W_vb [512, 128, 64]) at
-    // M >= 9 bypass mul_mat_f<__half2> to cuBLAS strided-batched F16
-    // Tensor-Core GEMM.
+    // M >= 2 bypass mul_mat_f<__half2> / mul_mat_vec_f to cuBLAS
+    // strided-batched F16 Tensor-Core GEMM.
     if (!explicit_vector_float && node->src[0]->type == GGML_TYPE_F16 && node->src[1] &&
         node->src[0]->ne[3] == 1 && ggml_is_contiguous(node) && CheckMulMatCublasOperands(node)) {
       const ggml_tensor* w = node->src[0];
@@ -4277,7 +4277,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       const std::size_t x_row = static_cast<std::size_t>(x->ne[0]) * ggml_type_size(x->type);
       const bool strides_ok =
           (w->ne[1] <= 1 || w->nb[1] >= w_row) && (x->ne[1] <= 1 || x->nb[1] >= x_row);
-      const bool batched_f16_gemm = w->ne[2] > 1 && x->ne[1] >= 9;
+      const bool batched_f16_gemm = w->ne[2] > 1 && x->ne[1] >= 2;
       if (strides_ok && batched_f16_gemm) return kMulMatCublas;
     }
     if ((explicit_vector_float ||

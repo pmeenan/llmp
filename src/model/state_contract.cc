@@ -199,8 +199,10 @@ std::uint64_t UsedCells(const StateLayoutDerived& layout, const Item& item, std:
       return t.ring_reads_whole ? item.cells : std::min(item.cells, aligned);
     case CellRule::kPerBlock:
       if (t.basis == BlockBasis::kPositions) {
+        const std::uint64_t pad =
+            std::max<std::uint64_t>(t.cell_pad, CeilDiv(align, t.block_ratio));
         const std::uint64_t blocks = std::max<std::uint64_t>(1, CeilDiv(positions, t.block_ratio));
-        return std::min(item.cells, CeilDiv(blocks, t.cell_pad) * t.cell_pad);
+        return std::min(item.cells, CeilDiv(blocks, pad) * pad);
       } else {
         const std::uint64_t base = CeilDiv(layout.context, t.cell_pad) * t.cell_pad;
         const std::uint64_t need = CeilDiv(layout.context, t.block_ratio) * t.block_ratio;

@@ -626,6 +626,9 @@ Status Llm::Prewarm() {
             add_bucket(w, compact_cap, verify_capture);
           }
           add_bucket(w, 4U, verify_capture);  // MoE C1 cold-start / optimal verify bucket
+          if (!sampled && block_drafter) {
+            add_bucket(w, 5U, verify_capture);  // block-drafter b=4 -> b=5 cold-start transition
+          }
           add_bucket(w, 3U, verify_capture);  // prose/moderate sweet spot
           add_bucket(w, 2U, verify_capture);
         } else {
@@ -655,6 +658,12 @@ Status Llm::Prewarm() {
       for (const std::uint32_t w : kWidths) {
         for (const std::uint32_t b : std::views::reverse(buckets)) {
           add_bucket(w, b, en::ModelRunner::PrewarmItem::Capture::kNone);
+        }
+      }
+      if (slots_ >= 4U) {
+        for (const std::uint32_t b : std::views::reverse(buckets)) {
+          if (b > compact_cap) continue;
+          add_bucket(3U, b, en::ModelRunner::PrewarmItem::Capture::kNone);
         }
       }
       if (mode.history_depth != 0) {
@@ -785,6 +794,7 @@ Status Llm::Prewarm() {
       for (const std::uint32_t w : kWidths) {
         if (w == 1U) {
           add_draft_bucket(w, 4U);
+          add_draft_bucket(w, 5U);
           add_draft_bucket(w, draft.max_depth);
           add_draft_bucket(w, 3U);
           add_draft_bucket(w, 2U);
@@ -913,6 +923,7 @@ Status Llm::Prewarm() {
                   past_pos);
             };
             add_long_draft(4U);
+            add_long_draft(5U);
             if (include_secondary) add_long_draft(draft.max_depth);
             add_long_draft(3U);
             add_long_draft(2U);
@@ -954,7 +965,10 @@ Status Llm::Prewarm() {
               add_long_bucket(compact_cap, long_tier1_cap);
             }
           }
+          const bool long_block_drafter = mode.drafters.size() == 1U &&
+                                          mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
           add_long_bucket(4U, long_tier1_cap);
+          if (long_block_drafter) add_long_bucket(5U, long_tier1_cap);
           add_long_bucket(3U, long_tier1_cap);
           add_long_bucket(2U, long_tier1_cap);
           if (include_secondary) {
@@ -1027,6 +1041,12 @@ Status Llm::Prewarm() {
       if (w > slots_) continue;
       for (const std::uint32_t b : std::views::reverse(buckets)) {
         add_draft_bucket(w, b);
+      }
+    }
+    if (slots_ >= 4U) {
+      for (const std::uint32_t b : std::views::reverse(buckets)) {
+        if (b > compact_cap) continue;
+        add_draft_bucket(3U, b);
       }
     }
   }

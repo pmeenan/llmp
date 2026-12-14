@@ -1291,11 +1291,12 @@ ShapeGeometry ShapeGeometryOf(const Instance& in) {
 }
 
 void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t past,
-                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+                     std::uint32_t read_align, model::ShapeParameterSink& out) {
   const auto ratio = static_cast<std::uint32_t>(g[0]);
   if (ratio == 0) return;
   out.push_back(CompressorBlockParameter(rows, past, ratio, g[1] != 0));
-  auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, CompressedCellPad());
+  const std::uint32_t cell_pad = CompressedReadCellPad(CompressedCellPad(), read_align, ratio);
+  auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, cell_pad);
   if (read.next) *read.next -= rows;  // The same end cutoff, in candidate past coordinates.
   out.push_back(read);
 }
@@ -1371,22 +1372,23 @@ const ComponentDef& AttentionMqa() {
 
 namespace llmp::components {
 
-model::ShapeParameterFact CompressorBlockParameter(std::uint32_t rows, std::uint32_t past,
-                                                   std::uint32_t ratio, bool overlap) {
+model::ShapeParameterFact CompressorBlockParameter(std::uint32_t rows, std::uint32_t /*past*/,
+                                                   std::uint32_t ratio, bool /*overlap*/) {
   if (ratio == 0 || rows == 0) return {};
-  if (overlap) return {.value = (std::uint64_t{rows} + ratio - 1) / ratio};
-  const auto quotient = rows / ratio;
-  const auto remainder = rows % ratio;
-  const auto position = past % ratio;
-  const auto threshold = ratio - remainder;
-  const auto blocks = std::uint64_t{quotient} + (position >= threshold ? 1U : 0U);
-  model::ShapeParameterFact result{.value = std::max(blocks, std::uint64_t{1})};
-  // A zero/one complete block always plans the same one dummy/real block.
-  // Otherwise the two exact values alternate at these residue cutoffs.
-  if (quotient != 0 && remainder != 0)
-    result.next =
-        std::uint64_t{past} + (position < threshold ? threshold - position : ratio - position);
-  return result;
+  // Always plan ceil(rows / ratio) blocks regardless of `past % ratio`. When
+  // `rows % ratio != 0` and fewer than ceil(rows / ratio) blocks complete,
+  // EmitCompressor appends one dummy block to `cache - 1` (safe because
+  // `dummy_last` guarantees `end / ratio < cache` whenever a partial block
+  // remains), keeping the plan key position-invariant across all `past`.
+  return {.value = (std::uint64_t{rows} + ratio - 1) / ratio};
+}
+
+std::uint32_t CompressedReadCellPad(std::uint32_t cell_pad, std::uint32_t read_align,
+                                    std::uint32_t ratio) {
+  if (read_align == 0 || ratio == 0) return cell_pad;
+  const auto align_cells =
+      static_cast<std::uint32_t>((std::uint64_t{read_align} + ratio - 1) / ratio);
+  return std::max(cell_pad, align_cells);
 }
 
 std::uint64_t CompressorBlocks(std::uint32_t rows, std::uint32_t past, std::uint32_t ratio,

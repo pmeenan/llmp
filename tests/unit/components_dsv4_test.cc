@@ -568,14 +568,15 @@ TEST(ComponentsDsv4Test, FirstAndCachedCompressorAssembliesKeepTheirOwner) {
 TEST(ComponentsDsv4Test, CompressorPositionDependenceIsInItsPlanKeyWords) {
   std::set<std::uint32_t> pasts;
   for (std::uint32_t p = 0; p <= 13; ++p) pasts.insert(p);
-  // HCA: ten rows complete one block of eight, or two from a past of six.
+  // HCA: ten rows always plan ceil(10 / 8) = 2 blocks (with a dummy block when
+  // only one completes), so the plan key is position-invariant across `past`.
   auto hca = MakeInstance(Mqa("ring", 8), kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(hca) << (hca ? "" : hca.error());
   const std::array<std::uint64_t, 4> hca_cells{16, 16, 8, 8};
   const auto blocks = test_past::EmitAtPasts(*hca, {.segments = {Seg(0, 10, 0, 16, 10)}},
                                              MqaFormats(Encoding::kF32, 1), hca_cells, {}, pasts);
   EXPECT_GT(blocks.compared, 0U);
-  EXPECT_GT(blocks.distinct, 1U);  // the dependence is real, and declared
+  EXPECT_EQ(blocks.distinct, 1U);  // position-invariant compressor blocks
   // CSA (overlapping, with its indexer): one block per four rows anywhere.
   auto csa = MakeInstance(
       Mqa("ring", 4,

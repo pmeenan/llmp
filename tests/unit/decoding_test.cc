@@ -5415,8 +5415,10 @@ TEST_F(DenseVerifyDecodingTest, PerSlotPreemptionAtC2PreemptsStrongSlotWhilePeer
   EXPECT_FALSE(rep.outcomes[1].drafts.empty());
   EXPECT_EQ(rep.outcomes[1].proposed.size(), 3U);
 
+  // Uniform C2 padding: both slots pad verify rows to wave_fill_width (8U) so
+  // C2 waves reuse prewarmed uniform graphs, while slot 1 only judges its 4 real rows.
   EXPECT_EQ(verify_wave_rows[0], 8U);
-  EXPECT_EQ(verify_wave_rows[1], 4U);
+  EXPECT_EQ(verify_wave_rows[1], 8U);
   EXPECT_EQ(judged_row_counts[0], 8U);
   EXPECT_EQ(judged_row_counts[1], 4U);
 }
@@ -6591,6 +6593,100 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
     }
   }
   EXPECT_TRUE(saw_full_c4_draft);
+}
+
+TEST_F(DenseVerifyDecodingTest,
+       BlockDrafterDisablesPerSlotPreemptionAndHarmonizesWavePreemptionAtC2) {
+  en::DrafterSpec block_spec;
+  block_spec.stage = 1;
+  block_spec.shape = en::DrafterSpec::Shape::kBlock;
+  block_spec.max_depth = 3;
+  block_spec.adaptive = false;
+  block_spec.adaptive_ema = false;
+  block_spec.adaptive_verify = false;
+  block_spec.catch_up = false;
+  block_spec.anchor_row = true;
+
+  bool slot1_matches = false;
+  std::array<std::uint32_t, 2> verify_wave_rows{0U, 0U};
+  auto policy = Policy();
+  policy.propose =
+      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
+         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    return std::vector<std::int32_t>(want, 33);
+  };
+  policy.history_propose_match = [&](std::uint32_t slot, std::span<const std::int32_t>,
+                                     std::span<const std::int32_t> drafted, std::size_t want,
+                                     std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    if (slot == 0U) {
+      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(7U, want), 77),
+              .match_len = 12U,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    }
+    if (slot1_matches) {
+      return {.tokens = std::vector<std::int32_t>(std::min<std::size_t>(3U, want), 88),
+              .match_len = 12U,
+              .source = llmp::execution::ProposalSource::kHistoryCopy};
+    }
+    return {};
+  };
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    return en::Verdict{.keep = 1U, .tokens = {11}};
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block_spec},
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 2> prompts{32, 32};
+  Prefill(prompts, &o);
+
+  const auto run_step = [&]() {
+    verify_wave_rows = {0U, 0U};
+    const std::array<en::DecodeWork, 2> step_work{
+        en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true},
+        en::DecodeWork{.slot = 1, .history = history_[1], .left = 200, .greedy = true}};
+    return o.Step(step_work,
+                  [&](std::span<const en::PendingWork> pending,
+                      std::span<const en::SegmentWork> segments, const en::WaveReadback& readback) {
+                    for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
+                    return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false,
+                                       {}, {}, {}, readback);
+                  });
+  };
+
+  // Case 1: Only slot 0 matches history -> per-slot preemption is disabled for
+  // block drafters at C >= 2 so both slots draft uniformly.
+  slot1_matches = false;
+  const auto rep1 = run_step();
+  ASSERT_FALSE(rep1.outcomes[0].refusal) << rep1.outcomes[0].refusal->what;
+  ASSERT_FALSE(rep1.outcomes[1].refusal) << rep1.outcomes[1].refusal->what;
+  EXPECT_FALSE(rep1.outcomes[0].history_proposed);
+  EXPECT_FALSE(rep1.outcomes[1].history_proposed);
+  EXPECT_EQ(rep1.outcomes[0].proposed.size(), 3U);
+  EXPECT_EQ(rep1.outcomes[1].proposed.size(), 3U);
+  EXPECT_EQ(verify_wave_rows[0], 4U);
+  EXPECT_EQ(verify_wave_rows[1], 4U);
+  for (std::size_t s = 0; s < 2U; ++s) {
+    history_[s].insert(history_[s].end(), rep1.outcomes[s].tokens.begin(),
+                       rep1.outcomes[s].tokens.end());
+  }
+
+  // Case 2: Both slots match history with different lengths (7 vs 3) ->
+  // wave-level preemption fires and harmonizes take to the uniform minimum (3).
+  slot1_matches = true;
+  const auto rep2 = run_step();
+  ASSERT_FALSE(rep2.outcomes[0].refusal) << rep2.outcomes[0].refusal->what;
+  ASSERT_FALSE(rep2.outcomes[1].refusal) << rep2.outcomes[1].refusal->what;
+  EXPECT_TRUE(rep2.outcomes[0].history_proposed);
+  EXPECT_TRUE(rep2.outcomes[1].history_proposed);
+  EXPECT_EQ(rep2.outcomes[0].proposed.size(), 3U);
+  EXPECT_EQ(rep2.outcomes[1].proposed.size(), 3U);
+  EXPECT_EQ(verify_wave_rows[0], 4U);
+  EXPECT_EQ(verify_wave_rows[1], 4U);
 }
 
 }  // namespace

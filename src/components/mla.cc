@@ -2410,7 +2410,8 @@ void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t p
   const auto ratio = static_cast<std::uint32_t>(g[1]);
   if (ratio != 0) {
     out.push_back(CompressorBlockParameter(rows, past, ratio, /*overlap=*/false));
-    auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, IndexCellPad());
+    const std::uint32_t cell_pad = CompressedReadCellPad(IndexCellPad(), read_align, ratio);
+    auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, cell_pad);
     if (read.next) *read.next -= rows;
     out.push_back(read);
     const std::uint64_t topk = g[2] & 0xFFFFFFFFULL;

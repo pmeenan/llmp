@@ -695,8 +695,9 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   parts.config.row_tables = std::move(built.rows);
   parts.config.row_table_budget = built.row_table_budget;
   parts.config.row_table_host_budget = built.row_table_host_budget;
-  if (options.capture_first_verify)
-    parts.config.capture_first_phases = 1U << static_cast<unsigned>(planner::Phase::kVerify);
+  parts.config.capture_first_phases = (1U << static_cast<unsigned>(planner::Phase::kVerify)) |
+                                      (1U << static_cast<unsigned>(planner::Phase::kDraft)) |
+                                      (1U << static_cast<unsigned>(planner::Phase::kDecode));
   parts.config.automatic_capture_phases &= ~(1U << static_cast<unsigned>(planner::Phase::kPrefill));
   if (speculate) {
     parts.config.slots.stages.push_back(

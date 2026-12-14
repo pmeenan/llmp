@@ -5768,12 +5768,23 @@ TEST_F(EngineLlmTest, PrewarmDeepBlockDrafterIncludesCompactCapAcrossWavesAndLon
   std::optional<std::size_t> first_sampled_verify_idx;
   bool saw_c1_rows16 = false;
   bool saw_c1_rows8 = false;
+  bool saw_c1_rows6 = false;
+  bool saw_c1_draft_b5 = false;
   bool saw_c2_rows8 = false;
+  bool saw_c3_verify = false;
+  bool saw_c3_draft = false;
   bool saw_c4_rows8 = false;
   bool saw_8k_rows8 = false;
+  bool saw_8k_rows6 = false;
   for (std::size_t i = 0; i < prewarm_built.size(); ++i) {
     const auto& shape = prewarm_built[i].shape;
-    if (shape.phase != pl::Phase::kVerify || shape.segments.empty()) continue;
+    if (shape.segments.empty()) continue;
+    if (shape.phase == pl::Phase::kDraft) {
+      if (shape.segments.size() == 1U && shape.segments[0].outputs == 5U) saw_c1_draft_b5 = true;
+      if (shape.segments.size() == 3U) saw_c3_draft = true;
+      continue;
+    }
+    if (shape.phase != pl::Phase::kVerify) continue;
     const bool any_sampled =
         std::ranges::any_of(shape.segments, [](const auto& seg) { return seg.sampled; });
     if (any_sampled) {
@@ -5786,19 +5797,29 @@ TEST_F(EngineLlmTest, PrewarmDeepBlockDrafterIncludesCompactCapAcrossWavesAndLon
     const bool uniform_rows8 =
         std::ranges::all_of(shape.segments, [](const auto& seg) { return seg.rows == 8U; });
     if (shape.segments.size() == 1U && shape.segments[0].rows == 16U) saw_c1_rows16 = true;
+    if (shape.segments.size() == 1U && shape.segments[0].rows == 6U) {
+      saw_c1_rows6 = true;
+      if (shape.segments[0].past >= 8192U) saw_8k_rows6 = true;
+    }
     if (shape.segments.size() == 1U && shape.segments[0].rows == 8U) {
       saw_c1_rows8 = true;
       if (shape.segments[0].past >= 8192U) saw_8k_rows8 = true;
     }
     if (uniform_rows8 && shape.segments.size() == 2U) saw_c2_rows8 = true;
+    if (shape.segments.size() == 3U) saw_c3_verify = true;
     if (uniform_rows8 && shape.segments.size() == 4U) saw_c4_rows8 = true;
   }
   EXPECT_TRUE(first_sampled_verify_idx.has_value());
   EXPECT_TRUE(saw_c1_rows16);
   EXPECT_TRUE(saw_c1_rows8);
+  EXPECT_TRUE(saw_c1_rows6);
+  EXPECT_TRUE(saw_c1_draft_b5);
   EXPECT_TRUE(saw_c2_rows8);
+  EXPECT_TRUE(saw_c3_verify);
+  EXPECT_TRUE(saw_c3_draft);
   EXPECT_TRUE(saw_c4_rows8);
   EXPECT_TRUE(saw_8k_rows8);
+  EXPECT_TRUE(saw_8k_rows6);
 }
 
 }  // namespace

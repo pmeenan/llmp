@@ -280,14 +280,19 @@ struct CellKey {
 };
 
 // A compressor's blocks in a segment of `rows` rows after `past` (DeepSeek
-// V4's compressors, llama.cpp's dsv4_build_comp_plan): each block of
-// `ratio` positions its rows complete, in order; then, with `overlap` (a
-// block pools the previous block's positions too), one more where they
-// complete fewer than ceil(rows / ratio), and without it one where they
-// complete none: a dummy block, written to the compressed cache's last
-// cell, which no mask shows.
+// V4's compressors, llama.cpp's dsv4_build_comp_plan): always ceil(rows / ratio)
+// blocks, position-invariant so the plan key never oscillates with `past % ratio`.
+// Each block of `ratio` positions its rows complete is written in order; when
+// fewer than ceil(rows / ratio) blocks complete, one dummy block is written to
+// the compressed cache's last cell, which no mask shows.
 model::ShapeParameterFact CompressorBlockParameter(std::uint32_t rows, std::uint32_t past,
                                                    std::uint32_t ratio, bool overlap);
+// Effective block-cell padding for a positions-basis compressed cache: at least
+// `cell_pad`, and at least ceil(read_align / ratio) when `read_align != 0` so
+// compressed reads step in lockstep with the KV `read_align` bucket rather than
+// splitting a KV bucket in half.
+std::uint32_t CompressedReadCellPad(std::uint32_t cell_pad, std::uint32_t read_align,
+                                    std::uint32_t ratio);
 // Its next coordinate is an end position, not a past position.
 model::ShapeParameterFact CompressedReadParameter(std::uint64_t end, std::uint32_t ratio,
                                                   std::uint32_t cell_pad);

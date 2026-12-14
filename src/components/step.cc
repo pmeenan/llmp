@@ -1476,10 +1476,11 @@ std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) 
   const std::uint64_t read = seg.read_cells;
   if (const auto chunk = ChunkCells(seg, cells, read_align_)) return chunk->count;
   // A positions-basis block tensor's: the blocks its positions complete,
-  // at the state contract's cell padding.
+  // aligned to both the state contract's cell padding and `read_align_ / block`.
   if (cells.block != 0 && cells.positions) {
     const std::uint64_t end = std::uint64_t{seg.past} + (cells.frozen ? 0 : seg.rows);
-    return std::min(cells.capacity, CompressedReadCells(end, cells.block, cells.cell_pad));
+    const std::uint32_t pad = CompressedReadCellPad(cells.cell_pad, read_align_, cells.block);
+    return std::min(cells.capacity, CompressedReadCells(end, cells.block, pad));
   }
   // A block tensor's cells are blocks of the read cells.
   if (cells.block != 0)

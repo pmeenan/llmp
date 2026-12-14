@@ -8704,4 +8704,51 @@ TEST(GgmlLowerTest, SinkhornCorridorF16AndDualMxfp8Lowering) {
   }
 }
 
+TEST(GgmlLowerTest, BatchedF16MulMatRoutesToCublasFromTwoRows) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kN = 512;
+  constexpr std::uint64_t kBatch = 64;
+
+  for (const std::uint64_t m : {1ULL, 2ULL, 4ULL, 6ULL, 8ULL, 9ULL}) {
+    SCOPED_TRACE("m=" + std::to_string(m));
+    ir::Builder b;
+    b.SetOwner(0);
+    const ir::WeightRef ref{.component = 1, .role = 0};
+    const auto w = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kK, kN, kBatch})), ref);
+    const std::array<co::StepWeight, 1> weights = {co::StepWeight{
+        .tensor = w,
+        .ref = ref,
+        .parts = {{"w_vb", PartRole::kData}},
+    }};
+    const auto x = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kK, m, kBatch})));
+    const auto y = b.MatMul(w, x);
+    b.Output(y);
+    const auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    const pl::PlanOptions opts{
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .activation_alignment = 256,
+    };
+    const auto plan = pl::Plan(graph->Clone(), registry, Gb10(), pl::Policy{}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), weights};
+    auto dev = Device();
+    dev.mul_mat = [](const ggml_tensor*) { return kg::MulMatPath::kVector; };
+    const auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, dev);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    if (m >= 2ULL) {
+      EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kMulMatCublas);
+    } else {
+      EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kMulMatVector);
+    }
+  }
+}
+
 }  // namespace
