@@ -1346,23 +1346,50 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     ir::TensorId q_full{};
     ir::TensorId q_resid{};
     if (f.stream_needed) {
+      const bool f16_kb_in =
+          (f.step.device_features() & execution::kF16Mma) != 0U && !f.step.row_invariant() &&
+          rows >= 32 &&
+          b.tensor(d.split_kv_b ? w_kb : merged_kb_t).format.encoding == format::Encoding::kF16;
+      const ir::TensorId q_weight = d.q_lora_rank > 0 ? w(kQb) : w(kQ);
+      const ir::TensorDesc q_wdesc = b.tensor(q_weight);
+      const bool f16_q_out =
+          d.qk_rope_dim == 0 && any_absorbed && !any_expanded && f16_kb_in && rows >= 128 &&
+          (f.step.device_features() & (execution::kHwFp8 | execution::kBlockScaledMma)) ==
+              (execution::kHwFp8 | execution::kBlockScaledMma) &&
+          q_wdesc.format.encoding == format::Encoding::kExl3Trellis && q_wdesc.ne(0) >= 128 &&
+          q_wdesc.ne(1) >= 128 && (q_wdesc.ne(0) % 128 == 0) && (q_wdesc.ne(1) % 128 == 0);
       ir::TensorId q_raw{};
       if (d.q_lora_rank > 0) {
         q_resid = b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
-        q_raw = b.MatMul(w(kQb), q_resid);
+        if (f16_q_out) {
+          ir::TensorDesc f16_req;
+          f16_req.format.encoding = format::Encoding::kF16;
+          f16_req.format.layout = format::Layout::kDense;
+          const ir::ProductParams prod{};
+          q_raw = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod),
+                         std::array{w(kQb), q_resid}, std::span(&f16_req, 1))[0];
+        } else {
+          q_raw = b.MatMul(w(kQb), q_resid);
+        }
       } else {
-        q_raw = b.MatMul(w(kQ), in_stream);
+        if (f16_q_out) {
+          ir::TensorDesc f16_req;
+          f16_req.format.encoding = format::Encoding::kF16;
+          f16_req.format.layout = format::Layout::kDense;
+          const ir::ProductParams prod{};
+          q_raw = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod),
+                         std::array{w(kQ), in_stream}, std::span(&f16_req, 1))[0];
+        } else {
+          q_raw = b.MatMul(w(kQ), in_stream);
+        }
       }
 
       // Emit the transposed k_b view immediately before its sole MatMul so
       // lowering fuses Cont(Permute(kb_t)) + MatMul into zero-copy CUBLAS_OP_N.
       const auto project_q_abs = [&](ir::TensorId q_nope) {
-        const bool f16_kb_in =
-            (f.step.device_features() & execution::kF16Mma) != 0U && !f.step.row_invariant() &&
-            rows >= 32 &&
-            b.tensor(d.split_kv_b ? w_kb : merged_kb_t).format.encoding == format::Encoding::kF16;
+        const bool q_nope_is_f16 = b.tensor(q_nope).format.encoding == format::Encoding::kF16;
         const ir::TensorId q_nope_in =
-            f16_kb_in ? b.Convert(q_nope, format::Encoding::kF16) : q_nope;
+            (!q_nope_is_f16 && f16_kb_in) ? b.Convert(q_nope, format::Encoding::kF16) : q_nope;
         const ir::TensorId kb_mat =
             d.split_kv_b ? w_kb : b.Cont(b.Permute(merged_kb_t, {1, 0, 2, 3}));
         return b.MatMul(kb_mat, b.Permute(q_nope_in, {0, 2, 1, 3}));

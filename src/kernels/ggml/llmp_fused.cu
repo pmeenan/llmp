@@ -12441,26 +12441,29 @@ __device__ __forceinline__ void TransposedWUnpack8<nv_bfloat16>(uint4 pack, floa
 #endif
 }
 
-template <typename TWeight, typename TX, int kNMax>
+template <typename TWeight, typename TX, int kNMax, int kBm = 128>
 __global__ void __launch_bounds__(128, 4)
     MulMatTransposedWGemvPdlKernel(const TWeight* w, const TX* x, float* mul, int m, int n, int k,
                                    int lda, std::int64_t sma, std::int64_t x_col_stride,
                                    std::int64_t smb, int tile_k_cap) {
+  static_assert(kBm == 128 || kBm == 256);
   ggml_cuda_pdl_sync();
 
   constexpr int kThreads = 128;
-  constexpr int kBm = 128;
+  constexpr int kLanesM = kBm / 8;
+  constexpr int kSlices = kThreads / kLanesM;
 
   // Dynamic shared memory aliases x[kNMax][tile_k_cap] across the K pass and red[4][kNMax][kBm]
-  // during final block reduction. With kBm=128 (16 lanes x 8 elems = 256 B contiguous per
-  // half-warp) and grid=(m_tiles, batch), one head's rows coalesce in L2 before advancing heads.
+  // during final block reduction. With kBm=256 (32 lanes x 8 elems = 512 B contiguous = 4 full
+  // 128 B L2 lines per warp, zero half-warp split) for m >= 256 and kBm=128 otherwise, one head's
+  // rows coalesce in L2 before advancing heads.
   extern __shared__ float smem_raw[];
   float* const smem_x = smem_raw;
   auto* const smem_red = reinterpret_cast<float (*)[kNMax][kBm]>(smem_raw);
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane_m = tid & 15;
-  const int k_slice = tid >> 4;
+  const int lane_m = tid & (kLanesM - 1);
+  const int k_slice = tid / kLanesM;
   const int m_base = static_cast<int>(blockIdx.x) * kBm;
   const int m_idx = m_base + (lane_m * 8);
   const int head = static_cast<int>(blockIdx.y);
@@ -12526,9 +12529,9 @@ __global__ void __launch_bounds__(128, 4)
         }
       };
 
-      const int full_k = tile_k & ~7;
+      const int full_k = tile_k & ~(kSlices - 1);
 #pragma unroll 4
-      for (int kk = 0; kk < full_k; kk += 8) {
+      for (int kk = 0; kk < full_k; kk += kSlices) {
         accum_slice(kk);
       }
       if (full_k + k_slice < tile_k) {
@@ -12537,26 +12540,42 @@ __global__ void __launch_bounds__(128, 4)
     }
   }
 
-  for (int c = 0; c < kNMax; ++c) {
-    if (c < n) {
-#pragma unroll
-      for (int r = 0; r < 8; ++r) {
-        float v = acc[c][r];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-        acc[c][r] = v;
-      }
-    }
-  }
-  __syncthreads();
-
-  if ((tid & 31) < 16 && valid_m) {
-    const int warp = tid >> 5;
-    const int m_off = lane_m * 8;
+  if constexpr (kBm == 128) {
     for (int c = 0; c < kNMax; ++c) {
       if (c < n) {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          smem_red[warp][c][m_off + r] = acc[c][r];
+          float v = acc[c][r];
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+          acc[c][r] = v;
+        }
+      }
+    }
+    __syncthreads();
+
+    if ((tid & 31) < 16 && valid_m) {
+      const int warp = tid >> 5;
+      const int m_off = lane_m * 8;
+      for (int c = 0; c < kNMax; ++c) {
+        if (c < n) {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            smem_red[warp][c][m_off + r] = acc[c][r];
+          }
+        }
+      }
+    }
+  } else {
+    __syncthreads();
+
+    if (valid_m) {
+      const int m_off = lane_m * 8;
+      for (int c = 0; c < kNMax; ++c) {
+        if (c < n) {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            smem_red[k_slice][c][m_off + r] = acc[c][r];
+          }
         }
       }
     }
@@ -12581,26 +12600,47 @@ template <typename TWeight, typename TX>
 void LaunchMulMatTransposedWGemvPdl(cudaStream_t stream, const TWeight* w, const TX* x, float* mul,
                                     int m, int n, int k, int batch, int lda, std::int64_t sma,
                                     std::int64_t x_col_stride, std::int64_t smb) {
-  const dim3 grid(static_cast<unsigned>((m + 127) / 128), static_cast<unsigned>(batch), 1U);
-  const dim3 block(128U, 1U, 1U);
   const int tile_k_cap = (k <= 256) ? 256 : 512;
   const int k_n_max = (n == 1) ? 1 : (n == 2) ? 2 : (n <= 4) ? 4 : 8;
-  const std::size_t smem_bytes =
-      std::max(static_cast<std::size_t>(4 * k_n_max * 128) * sizeof(float),
-               static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
-  const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
-  if (n == 1) {
-    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb, tile_k_cap);
-  } else if (n == 2) {
-    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb, tile_k_cap);
-  } else if (n <= 4) {
-    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb, tile_k_cap);
+  const dim3 block(128U, 1U, 1U);
+  if (m >= 256) {
+    const dim3 grid(static_cast<unsigned>((m + 255) / 256), static_cast<unsigned>(batch), 1U);
+    const std::size_t smem_bytes =
+        std::max(static_cast<std::size_t>(4 * k_n_max * 256) * sizeof(float),
+                 static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
+    const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
+    if (n == 1) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1, 256>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else if (n == 2) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2, 256>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else if (n <= 4) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4, 256>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8, 256>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    }
   } else {
-    ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8>, lp, w, x, mul, m, n, k,
-                            lda, sma, x_col_stride, smb, tile_k_cap);
+    const dim3 grid(static_cast<unsigned>((m + 127) / 128), static_cast<unsigned>(batch), 1U);
+    const std::size_t smem_bytes =
+        std::max(static_cast<std::size_t>(4 * k_n_max * 128) * sizeof(float),
+                 static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
+    const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
+    if (n == 1) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1, 128>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else if (n == 2) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2, 128>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else if (n <= 4) {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4, 128>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    } else {
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8, 128>, lp, w, x, mul, m,
+                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }

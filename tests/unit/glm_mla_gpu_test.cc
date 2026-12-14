@@ -4322,5 +4322,159 @@ TEST(GlmMlaAttentionGpuTest, Wave7CF16CublasGemmOverridesGpuParity) {
   }
 }
 
+TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
+  namespace cp = llmp::components;
+  namespace sp = llmp::spec;
+  const auto p_val = [](std::string name, auto val) {
+    return sp::Param{.name = std::move(name), .value = val};
+  };
+
+  // 1. attention.mla (NoPE, absorbed prefill, EXL3 q_b, F16 kv_b): q_b emits directly in F16
+  // with no F32->F16 convert into w_kb.
+  {
+    std::vector<sp::Param> params{
+        p_val("cache", std::string("latent")),
+        p_val("eps", 1e-5),
+        p_val("heads", std::int64_t{4}),
+        p_val("kv_encoding", std::string("fp8")),
+        p_val("kv_lora_rank", std::int64_t{512}),
+        p_val("nope", true),
+        p_val("placement", std::string("pre")),
+        p_val("q_lora_rank", std::int64_t{128}),
+        p_val("qk_nope_dim", std::int64_t{128}),
+        p_val("qk_rope_dim", std::int64_t{0}),
+        p_val("split_kv_b", false),
+        p_val("v_dim", std::int64_t{128}),
+    };
+    std::sort(params.begin(), params.end(),
+              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    const sp::ComponentRef cref{.kind = "attention.mla", .version = 1, .params = std::move(params)};
+    const cp::StageFacts facts{.width = 256, .context = 8192};
+    auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+    std::vector<format::TensorFormat> formats(in->def->roles.size(),
+                                              ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})));
+    for (const cp::RoleShape& r : *shapes) {
+      const std::string_view name = in->def->roles[r.role].name;
+      if (name == "q_b") {
+        format::TensorFormat tf{};
+        tf.encoding = format::Encoding::kExl3Trellis;
+        tf.layout = format::Layout::kExl3Tiles;
+        tf.shape = format::Shape{.ne = r.ne, .rank = r.rank};
+        tf.params.k_bits = 4;
+        tf.params.codebook = format::Codebook::kMcg;
+        formats[r.role] = tf;
+      } else if (name == "kv_b") {
+        formats[r.role] =
+            ir::Dense(format::Encoding::kF16, format::Shape{.ne = r.ne, .rank = r.rank});
+      } else {
+        formats[r.role] =
+            ir::Dense(format::Encoding::kF32, format::Shape{.ne = r.ne, .rank = r.rank});
+      }
+    }
+    const planner::StepShape shape{
+        .segments = {planner::Segment{
+            .slot = 0, .rows = 256, .past = 4096, .read_cells = 4352, .outputs = 256}}};
+    const model::StateContract contract = in->def->state(*in);
+    const std::vector<std::uint64_t> cells(contract.tensors.size(), 8192);
+    const cp::ComponentInputs ci{.mla_prefill = cp::MlaPrefill::kAbsorbed, .device_arch = 121};
+    auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
+    ASSERT_TRUE(built.has_value()) << built.error();
+    bool saw_f16_qb = false;
+    bool saw_qb_convert = false;
+    ir::TensorId qb_out{};
+    for (const ir::Node& n : built->step.graph.nodes()) {
+      if (n.key == ir::Primitive(ir::Op::kMatMul) && n.nsrc == 2 && n.nout == 1) {
+        const auto& wd = built->step.graph.tensor(n.src[0]);
+        if (wd.format.encoding == format::Encoding::kExl3Trellis) {
+          qb_out = n.out[0];
+          saw_f16_qb = built->step.graph.tensor(qb_out).format.encoding == format::Encoding::kF16;
+        }
+      }
+    }
+    ASSERT_TRUE(saw_f16_qb) << "q_b MatMul should emit F16 directly under MXFP8 capabilities";
+    for (const ir::Node& n : built->step.graph.nodes()) {
+      if (n.key == ir::Primitive(ir::Op::kConvert) && n.nsrc == 1) {
+        const ir::TensorId src_root = built->step.graph.root(n.src[0]);
+        if (src_root == built->step.graph.root(qb_out)) saw_qb_convert = true;
+      }
+    }
+    EXPECT_FALSE(saw_qb_convert) << "q_b F16 output should feed w_kb without Convert";
+  }
+
+  // 2. attention.kda (fused_qkv, EXL3 qkv, rows >= 128): qkv emits directly in F16 into
+  // kGdnConv and kGdnHistory.
+  {
+    std::vector<sp::Param> params{
+        p_val("a_log", false),
+        p_val("conv", std::int64_t{4}),
+        p_val("eps", 1e-5),
+        p_val("f_rank", std::int64_t{128}),
+        p_val("fused_qkv", true),
+        p_val("g_rank", std::int64_t{128}),
+        p_val("head_dim", std::int64_t{128}),
+        p_val("heads", std::int64_t{4}),
+        p_val("output_gate", std::string("sigmoid")),
+        p_val("placement", std::string("pre")),
+    };
+    std::sort(params.begin(), params.end(),
+              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    const sp::ComponentRef cref{.kind = "attention.kda", .version = 1, .params = std::move(params)};
+    const std::array<std::string, 1> kda_folds{"ssm.a_neg_exp"};
+    const cp::StageFacts facts{.width = 256, .context = 8192, .folds = kda_folds};
+    auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+    std::vector<format::TensorFormat> formats(in->def->roles.size(),
+                                              ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})));
+    for (const cp::RoleShape& r : *shapes) {
+      const std::string_view name = in->def->roles[r.role].name;
+      if (name == "qkv") {
+        format::TensorFormat tf{};
+        tf.encoding = format::Encoding::kExl3Trellis;
+        tf.layout = format::Layout::kExl3Tiles;
+        tf.shape = format::Shape{.ne = r.ne, .rank = r.rank};
+        tf.params.k_bits = 4;
+        tf.params.codebook = format::Codebook::kMcg;
+        formats[r.role] = tf;
+      } else {
+        formats[r.role] =
+            ir::Dense(format::Encoding::kF32, format::Shape{.ne = r.ne, .rank = r.rank});
+      }
+    }
+    const planner::StepShape shape{
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 256, .past = 0, .read_cells = 1, .outputs = 256}}};
+    const model::StateContract contract = in->def->state(*in);
+    const std::vector<std::uint64_t> cells(contract.tensors.size(), 1);
+    const cp::ComponentInputs ci{.device_arch = 121};
+    auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
+    ASSERT_TRUE(built.has_value()) << built.error();
+    bool saw_f16_qkv = false;
+    bool saw_f16_gdn_conv = false;
+    bool saw_f16_gdn_hist = false;
+    for (const ir::Node& n : built->step.graph.nodes()) {
+      if (n.key == ir::Primitive(ir::Op::kMatMul) && n.nsrc == 2 && n.nout == 1) {
+        if (built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kExl3Trellis) {
+          saw_f16_qkv =
+              built->step.graph.tensor(n.out[0]).format.encoding == format::Encoding::kF16;
+        }
+      } else if (n.key == ir::Fused(ir::FusedKind::kGdnConv)) {
+        saw_f16_gdn_conv =
+            built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kF16;
+      } else if (n.key == ir::Fused(ir::FusedKind::kGdnHistory)) {
+        saw_f16_gdn_hist =
+            built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kF16;
+      }
+    }
+    EXPECT_TRUE(saw_f16_qkv) << "qkv MatMul should emit F16 directly under MXFP8 capabilities";
+    EXPECT_TRUE(saw_f16_gdn_conv) << "kGdnConv should consume F16 qkv directly";
+    EXPECT_TRUE(saw_f16_gdn_hist) << "kGdnHistory should consume F16 qkv directly";
+  }
+}
+
 }  // namespace
 }  // namespace llmp

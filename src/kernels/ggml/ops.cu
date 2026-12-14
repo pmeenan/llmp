@@ -167,6 +167,24 @@ __global__ void Copy4dContigDim0Vec4Kernel(const char* __restrict__ src, float4*
   }
 }
 
+__global__ void Copy4dContigDim0U16Vec8Kernel(const char* __restrict__ src, uint4* __restrict__ dst,
+                                              std::int64_t ne0_vec, std::int64_t ne1,
+                                              std::int64_t ne2, std::size_t nb1, std::size_t nb2,
+                                              std::size_t nb3) {
+  const std::int64_t i1 = static_cast<std::int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (i1 >= ne1) return;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
+  const auto* row = reinterpret_cast<const uint4*>(src + static_cast<std::size_t>(i1) * nb1 +
+                                                   static_cast<std::size_t>(i2) * nb2 +
+                                                   static_cast<std::size_t>(i3) * nb3);
+  uint4* out = dst + ne0_vec * (i1 + ne1 * i23);
+  for (std::int64_t i0 = threadIdx.x; i0 < ne0_vec; i0 += blockDim.x) {
+    out[i0] = row[i0];
+  }
+}
+
 __global__ void Copy4dDim0ToF16Vec4Kernel(const char* __restrict__ src, half2* __restrict__ dst,
                                           std::int64_t ne0_vec, std::int64_t ne1, std::int64_t ne2,
                                           std::size_t nb1, std::size_t nb2, std::size_t nb3) {
@@ -583,19 +601,59 @@ std::expected<void, KernelFailure> Cont(LaunchContext& launch, ggml_tensor* node
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* src = node->src[0];
-    if (src->type == GGML_TYPE_BF16) {
-      if (ggml_is_contiguous(src)) {
+    if ((src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_BF16) && node->type == src->type &&
+        ggml_is_contiguous(node)) {
+      const CollapsedCont c = CollapseF32Cont(src);
+      cudaStream_t stream = context.stream();
+      if (c.dims == 1 && c.nb[0] == sizeof(std::uint16_t)) {
         CUDA_CHECK(cudaMemcpyAsync(node->data, src->data, ggml_nbytes(node),
-                                   cudaMemcpyDeviceToDevice, context.stream()));
-      } else {
+                                   cudaMemcpyDeviceToDevice, stream));
+        return;
+      }
+      if (c.dims == 2 && c.nb[0] == sizeof(std::uint16_t) &&
+          c.nb[1] >= static_cast<std::size_t>(c.ne[0]) * sizeof(std::uint16_t)) {
+        const std::size_t width = static_cast<std::size_t>(c.ne[0]) * sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(node->data, width, src->data, c.nb[1], width,
+                                     static_cast<std::size_t>(c.ne[1]), cudaMemcpyDeviceToDevice,
+                                     stream));
+        return;
+      }
+      if ((c.dims == 3 || c.dims == 4) && c.nb[0] == sizeof(std::uint16_t)) {
+        const std::int64_t ne2 = c.ne[2];
+        const std::int64_t ne3 = c.dims == 4 ? c.ne[3] : 1;
+        const std::size_t nb3 = c.dims == 4 ? c.nb[3] : 0;
+        const std::int64_t n23 = ne2 * ne3;
+        const bool vec8 = (c.ne[0] & 7) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(src->data) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(node->data) & 15U) == 0 &&
+                          (c.nb[1] & 15U) == 0 && (c.nb[2] & 15U) == 0 && (nb3 & 15U) == 0;
+        if (vec8 && n23 <= 65535) {
+          const std::int64_t ne0_vec = c.ne[0] >> 3;
+          const unsigned bx = ne0_vec <= 8 ? 8U : (ne0_vec <= 16 ? 16U : 32U);
+          const unsigned by = 256U / bx;
+          if (((c.ne[1] + static_cast<std::int64_t>(by) - 1) / static_cast<std::int64_t>(by)) <=
+              65535) {
+            const dim3 grid(1U,
+                            static_cast<unsigned>((c.ne[1] + static_cast<std::int64_t>(by) - 1) /
+                                                  static_cast<std::int64_t>(by)),
+                            static_cast<unsigned>(n23));
+            Copy4dContigDim0U16Vec8Kernel<<<grid, dim3(bx, by), 0, stream>>>(
+                static_cast<const char*>(src->data), static_cast<uint4*>(node->data), ne0_vec,
+                c.ne[1], ne2, c.nb[1], c.nb[2], nb3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+          }
+        }
+      }
+      if (src->type == GGML_TYPE_BF16) {
         const auto count = ggml_nelements(src);
         const auto blocks = static_cast<unsigned>((count + 63) / 64);
-        CopyU16ContKernel<<<blocks, 64, 0, context.stream()>>>(
+        CopyU16ContKernel<<<blocks, 64, 0, stream>>>(
             static_cast<const char*>(src->data), static_cast<std::uint16_t*>(node->data), count,
             src->ne[0], src->ne[1], src->ne[2], src->nb[0], src->nb[1], src->nb[2], src->nb[3]);
         CUDA_CHECK(cudaGetLastError());
+        return;
       }
-      return;
     }
     if (src->type == GGML_TYPE_I32) {
       if (ggml_is_contiguous(src)) {

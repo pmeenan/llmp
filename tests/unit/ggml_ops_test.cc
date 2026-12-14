@@ -3332,4 +3332,290 @@ TEST_F(GgmlOpsTest, F16Vec128K128ParityAndBenchmark) {
   ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
 }
 
+TEST_F(GgmlOpsTest, ContPermutedU16ParityAndBenchmark) {
+  auto launch = Launcher();
+  ASSERT_NE(launch, nullptr);
+
+  // 1. Bit-exact parity for F16 and BF16 across aligned 3D/4D and unaligned fallback shapes.
+  struct ShapeCase {
+    const char* name;
+    ggml_type type;
+    std::int64_t ne0;
+    std::int64_t ne1;
+    std::int64_t ne2;
+    std::int64_t ne3;
+  };
+  const std::array<ShapeCase, 6> cases{{
+      {"f16_256x64x32", GGML_TYPE_F16, 256, 64, 32, 1},
+      {"bf16_256x64x32", GGML_TYPE_BF16, 256, 64, 32, 1},
+      {"f16_64x16x16", GGML_TYPE_F16, 64, 16, 16, 1},
+      {"bf16_128x8x4x3", GGML_TYPE_BF16, 128, 8, 4, 3},
+      {"f16_128x8x4x3", GGML_TYPE_F16, 128, 8, 4, 3},
+      {"f16_24x8x4_fallback", GGML_TYPE_F16, 24, 8, 4, 1},
+  }};
+  for (const ShapeCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    auto arena = TensorArena::Create(16).value();
+    ggml_context* ctx = arena.context();
+    const std::size_t total = static_cast<std::size_t>(tc.ne0 * tc.ne1 * tc.ne2 * tc.ne3);
+    std::vector<std::uint16_t> host_src(total);
+    for (std::size_t i = 0; i < total; ++i) {
+      host_src[i] = static_cast<std::uint16_t>((i * 2654435761ULL) >> 16U);
+    }
+    // Source stored as [ne0, ne2, ne1, ne3], permuted {0, 2, 1, 3} -> [ne0, ne1, ne2, ne3].
+    ggml_tensor* raw =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_4d(ctx, tc.type, tc.ne0, tc.ne2, tc.ne1, tc.ne3),
+              host_src);
+    ggml_tensor* perm = ggml_permute(ctx, raw, 0, 2, 1, 3);
+    ggml_tensor* dst = Place(Memory::kCudaMalloc, ggml_cont(ctx, perm),
+                             std::vector<std::uint16_t>(total, 0xDEADU));
+    Launched(llmp::kernels::ggml::Cont(*launch, dst), tc.name);
+    Finish();
+    std::vector<std::uint16_t> got(total);
+    ASSERT_EQ(
+        cudaMemcpy(got.data(), dst->data, total * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    for (std::int64_t i3 = 0; i3 < tc.ne3; ++i3) {
+      for (std::int64_t i2 = 0; i2 < tc.ne2; ++i2) {
+        for (std::int64_t i1 = 0; i1 < tc.ne1; ++i1) {
+          for (std::int64_t i0 = 0; i0 < tc.ne0; ++i0) {
+            const std::size_t dst_idx =
+                static_cast<std::size_t>(i0 + (tc.ne0 * (i1 + (tc.ne1 * (i2 + (tc.ne2 * i3))))));
+            const std::size_t src_idx =
+                static_cast<std::size_t>(i0 + (tc.ne0 * (i2 + (tc.ne2 * (i1 + (tc.ne1 * i3))))));
+            ASSERT_EQ(got[dst_idx], host_src[src_idx])
+                << "mismatch at (" << i0 << "," << i1 << "," << i2 << "," << i3 << ")";
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Benchmark [256, 64, 8192] permuted F16 contiguous copy (MLA w_vb 8K PF).
+  constexpr std::int64_t kNe0 = 256;
+  constexpr std::int64_t kNe1 = 64;
+  constexpr std::int64_t kNe2 = 8192;
+  const std::size_t bytes = static_cast<std::size_t>(kNe0 * kNe1 * kNe2) * sizeof(std::uint16_t);
+  auto arena = TensorArena::Create(16).value();
+  ggml_context* ctx = arena.context();
+  void* d_src = nullptr;
+  void* d_dst = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_src, bytes), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_dst, bytes), cudaSuccess);
+  malloced_.push_back(d_src);
+  malloced_.push_back(d_dst);
+  ASSERT_EQ(cudaMemset(d_src, 0x3C, bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_dst, 0x00, bytes), cudaSuccess);
+  ggml_tensor* raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kNe0, kNe2, kNe1, 1);
+  raw->data = d_src;
+  ggml_tensor* perm = ggml_permute(ctx, raw, 0, 2, 1, 3);
+  ggml_tensor* dst = ggml_cont(ctx, perm);
+  dst->data = d_dst;
+
+  for (int i = 0; i < 3; ++i) {
+    Launched(llmp::kernels::ggml::Cont(*launch, dst), "cont_f16_warmup");
+  }
+  Finish();
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  auto cu_stream = static_cast<cudaStream_t>(launch->native_stream().handle);
+  constexpr int kIters = 10;
+  ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    Launched(llmp::kernels::ggml::Cont(*launch, dst), "cont_f16_bench");
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+  Finish();
+  float ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+  const double avg_ms = static_cast<double>(ms) / static_cast<double>(kIters);
+  const double gbps = (2.0 * static_cast<double>(bytes) / 1e9) / (avg_ms / 1e3);
+  std::cout << "Bench Cont Permuted F16 [256, 64, 8192] : " << avg_ms << " ms (" << gbps
+            << " GB/s)\n";
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
+TEST_F(GgmlOpsTest, MulMatTransposedW512x128x64ColdBenchmark) {
+  int major = 0;
+  int minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const int cc = (100 * major) + (10 * minor);
+  if (cc < 800) GTEST_SKIP() << "requires sm_80+";
+
+  const Bytes lt_bytes = llmp::kernels::ggml::CublasHandle::UpstreamWorkspace(cc);
+  void* lt_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&lt_ws, lt_bytes.value()), cudaSuccess);
+  malloced_.push_back(lt_ws);
+  auto cublas = llmp::kernels::ggml::CublasHandle::Create(
+      0, *execution_, stream_, {.base = reinterpret_cast<std::uintptr_t>(lt_ws), .size = lt_bytes});
+  ASSERT_TRUE(cublas.has_value()) << cublas.error().detail;
+
+  const Bytes scratch_bytes = Bytes(8ULL << 20U);
+  void* scratch_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&scratch_ws, scratch_bytes.value()), cudaSuccess);
+  malloced_.push_back(scratch_ws);
+  auto launch_res = LaunchContext::Create(
+      0, *execution_, stream_,
+      {.base = reinterpret_cast<std::uintptr_t>(scratch_ws), .size = scratch_bytes}, cublas->get());
+  ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
+  auto& launch = *launch_res;
+
+  // 1. Parity checks for m >= 256 (exact multiple and tail) across F16/BF16 and n=1,2,4.
+  struct ParityCase {
+    const char* name;
+    ggml_type w_type;
+    ggml_type x_type;
+    std::int64_t m;
+    std::int64_t k;
+    std::int64_t heads;
+    std::int64_t n;
+    double tol;
+  };
+  const std::array<ParityCase, 5> pcases{{
+      {"f16_f32_512x128x64_n1", GGML_TYPE_F16, GGML_TYPE_F32, 512, 128, 64, 1, 1e-2},
+      {"f16_f32_512x128x64_n4", GGML_TYPE_F16, GGML_TYPE_F32, 512, 128, 64, 4, 1e-2},
+      {"f16_f16_512x128x64_n2", GGML_TYPE_F16, GGML_TYPE_F16, 512, 128, 64, 2, 1e-2},
+      {"bf16_f32_320x128x8_n1", GGML_TYPE_BF16, GGML_TYPE_F32, 320, 128, 8, 1, 5e-2},
+      {"f16_f32_256x512x64_n1", GGML_TYPE_F16, GGML_TYPE_F32, 256, 512, 64, 1, 2e-2},
+  }};
+  std::uint64_t seed = 512;
+  for (const ParityCase& tc : pcases) {
+    SCOPED_TRACE(tc.name);
+    auto arena = TensorArena::Create(16).value();
+    ggml_context* ctx = arena.context();
+    const std::size_t w_elems = static_cast<std::size_t>(tc.m * tc.k * tc.heads);
+    const std::vector<float> wf = Values(seed++, w_elems, 0.2f);
+    std::vector<double> w_ref(w_elems);
+    ggml_tensor* w_raw = ggml_new_tensor_3d(ctx, tc.w_type, tc.m, tc.k, tc.heads);
+    if (tc.w_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> wh(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        wh[i] = ggml_fp32_to_fp16(wf[i]);
+        w_ref[i] = static_cast<double>(ggml_fp16_to_fp32(wh[i]));
+      }
+      Place(Memory::kCudaMalloc, w_raw, wh);
+    } else {
+      std::vector<ggml_bf16_t> wb(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        wb[i] = ggml_fp32_to_bf16(wf[i]);
+        w_ref[i] = static_cast<double>(ggml_bf16_to_fp32(wb[i]));
+      }
+      Place(Memory::kCudaMalloc, w_raw, wb);
+    }
+    ggml_tensor* perm_w = ggml_permute(ctx, w_raw, 1, 0, 2, 3);
+    ggml_tensor* cont = Place(Memory::kCudaMalloc, ggml_cont(ctx, perm_w),
+                              std::vector<std::uint16_t>(w_elems, kPoisonHalf));
+
+    const std::size_t x_elems = static_cast<std::size_t>(tc.k * tc.heads * tc.n);
+    const std::vector<float> xf = Values(seed++, x_elems, 0.25f);
+    std::vector<double> x_ref(x_elems);
+    ggml_tensor* x_raw = ggml_new_tensor_3d(ctx, tc.x_type, tc.k, tc.heads, tc.n);
+    if (tc.x_type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> xh(x_elems);
+      for (std::size_t i = 0; i < x_elems; ++i) {
+        xh[i] = ggml_fp32_to_fp16(xf[i]);
+        x_ref[i] = static_cast<double>(ggml_fp16_to_fp32(xh[i]));
+      }
+      Place(Memory::kCudaMalloc, x_raw, xh);
+    } else {
+      for (std::size_t i = 0; i < x_elems; ++i) x_ref[i] = static_cast<double>(xf[i]);
+      Place(Memory::kCudaMalloc, x_raw, xf);
+    }
+    ggml_tensor* x = ggml_permute(ctx, x_raw, 0, 2, 1, 3);
+    ggml_tensor* mul = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, cont, x));
+    Launched(llmp::kernels::ggml::RunMulMatTransposedW(*launch, cont, mul), tc.name);
+    Finish();
+
+    const std::vector<float> got = Download(mul);
+    for (std::int64_t h = 0; h < tc.heads; ++h) {
+      for (std::int64_t col = 0; col < tc.n; ++col) {
+        for (std::int64_t row = 0; row < tc.m; ++row) {
+          double acc = 0.0;
+          for (std::int64_t d = 0; d < tc.k; ++d) {
+            const double wv = w_ref[static_cast<std::size_t>(row + (tc.m * (d + (tc.k * h))))];
+            const double xv = x_ref[static_cast<std::size_t>(d + (tc.k * (h + (tc.heads * col))))];
+            acc += wv * xv;
+          }
+          const std::size_t idx = static_cast<std::size_t>(row + (tc.m * (col + (tc.n * h))));
+          ASSERT_NEAR(got[idx], static_cast<float>(acc), tc.tol) << "idx=" << idx;
+        }
+      }
+    }
+  }
+
+  // 2. COLD benchmark on [512, 128, 64] x [128, 1, 64] and [256, 512, 64] x [512, 1, 64].
+  struct BenchShape {
+    const char* name;
+    std::int64_t m;
+    std::int64_t k;
+    std::int64_t heads;
+    int ring;
+  };
+  const std::array<BenchShape, 2> bshapes{{
+      {"[512, 128, 64] x [128, 1, 64]", 512, 128, 64, 8},
+      {"[256, 512, 64] x [512, 1, 64]", 256, 512, 64, 4},
+  }};
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  for (const BenchShape& bs : bshapes) {
+    auto arena = TensorArena::Create(128).value();
+    ggml_context* ctx = arena.context();
+    const std::size_t w_elems = static_cast<std::size_t>(bs.m * bs.k * bs.heads);
+    const std::size_t x_elems = static_cast<std::size_t>(bs.k * bs.heads);
+    const std::vector<float> xf = Values(seed++, x_elems, 0.25f);
+    ggml_tensor* x_raw =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bs.k, bs.heads, 1), xf);
+    ggml_tensor* x = ggml_permute(ctx, x_raw, 0, 2, 1, 3);
+    std::vector<ggml_tensor*> conts(static_cast<std::size_t>(bs.ring));
+    std::vector<ggml_tensor*> muls(static_cast<std::size_t>(bs.ring));
+    const std::size_t w_bytes = w_elems * sizeof(std::uint16_t);
+    void* d_c = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_c, w_bytes), cudaSuccess);
+    malloced_.push_back(d_c);
+    for (int r = 0; r < bs.ring; ++r) {
+      void* d_w = nullptr;
+      ASSERT_EQ(cudaMalloc(&d_w, w_bytes), cudaSuccess);
+      malloced_.push_back(d_w);
+      ASSERT_EQ(cudaMemset(d_w, 0x38, w_bytes), cudaSuccess);
+      ggml_tensor* w_raw = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, bs.m, bs.k, bs.heads);
+      w_raw->data = d_w;
+      ggml_tensor* perm_w = ggml_permute(ctx, w_raw, 1, 0, 2, 3);
+      ggml_tensor* cont = ggml_cont(ctx, perm_w);
+      cont->data = d_c;
+      conts[static_cast<std::size_t>(r)] = cont;
+      muls[static_cast<std::size_t>(r)] = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, cont, x));
+    }
+    for (int i = 0; i < bs.ring; ++i) {
+      Launched(llmp::kernels::ggml::RunMulMatTransposedW(
+                   *launch, conts[static_cast<std::size_t>(i)], muls[static_cast<std::size_t>(i)]),
+               "mmtw_warmup");
+    }
+    Finish();
+    constexpr int kIters = 64;
+    auto cu_stream = static_cast<cudaStream_t>(launch->native_stream().handle);
+    ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    for (int i = 0; i < kIters; ++i) {
+      const auto slot = static_cast<std::size_t>(i % bs.ring);
+      Launched(llmp::kernels::ggml::RunMulMatTransposedW(*launch, conts[slot], muls[slot]),
+               "mmtw_bench");
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    Finish();
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    const double us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
+    const double gbps = (static_cast<double>(w_bytes) / 1e9) / (us / 1e6);
+    std::cout << "Bench COLD MulMatTransposedW " << bs.name << " : " << us << " us (" << gbps
+              << " GB/s)\n";
+  }
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
 }  // namespace
