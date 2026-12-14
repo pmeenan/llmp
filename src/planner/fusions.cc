@@ -2392,8 +2392,9 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
   const std::uint64_t owners = xd.ne(1) / n;
   if (owners > 255 || (lone && owners != 1)) return std::nullopt;
   // Decode rows (n == 1, write) or verify rows (1 <= n <= 16, read-only) with
-  // several owners: alone, an owner's chain keeps its own kernels.
-  if (owners < 2 || n > 16) return std::nullopt;
+  // several owners, plus single-owner T == 1 KDA decode (g_dim == head,
+  // checked once g_dim is known below).
+  if (owners == 0 || n > 16) return std::nullopt;
   Building b(c);
   std::vector<NodeId> views(owners);
   if (lone) {
@@ -2605,6 +2606,7 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     own.attn = st.out[0];
   }
   const std::uint64_t g_dim = gate.valid() ? c.tensor(gate).ne(0) : 0;
+  if (owners < 2 && (n != 1 || !cohort_write || g_dim != head)) return std::nullopt;
   if (grouped < 0 || (g_dim != 1 && g_dim != head) ||
       c.tensor(gate).shape().ne != ir::ShapeOf({g_dim, hv, owners * n, 1}).ne ||
       c.tensor(beta).shape().ne != ir::ShapeOf({1, hv, owners * n, 1}).ne)

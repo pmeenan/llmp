@@ -3206,4 +3206,130 @@ TEST_F(GgmlOpsTest, Router288GemvBenchmark) {
   ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
 }
 
+TEST_F(GgmlOpsTest, F16Vec128K128ParityAndBenchmark) {
+  auto launch = Launcher();
+  auto* stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  constexpr std::int64_t kK = 128;
+
+  // 1. Bit-exact 0.0F parity across M = 1..8 vs M = 1 for both N = 8192 (KDA f_b/g_b)
+  //    and non-multiple-of-8 N = 131, both unfused (MulMatVecFRows) and fused bias
+  //    (RunMulMatF16VecBias), plus FP64 accuracy check.
+  for (const std::int64_t kN : {std::int64_t{8192}, std::int64_t{131}}) {
+    auto arena = TensorArena::Create(256).value();
+    auto* ctx = arena.context();
+    const std::vector<float> wf = Values(961, static_cast<std::size_t>(kK * kN), 0.25f);
+    std::vector<ggml_fp16_t> wh(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) wh[i] = ggml_fp32_to_fp16(wf[i]);
+    const std::vector<float> xf = Values(962, static_cast<std::size_t>(kK * 8), 0.35f);
+    const std::vector<float> bf = Values(963, static_cast<std::size_t>(kN), 0.15f);
+
+    ggml_tensor* tw =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), wh);
+    ggml_tensor* tb = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kN, 1), bf);
+
+    // Reference M = 1 outputs for each individual row 0..7.
+    std::vector<float> ref_no_bias(static_cast<std::size_t>(kN * 8));
+    std::vector<float> ref_bias(static_cast<std::size_t>(kN * 8));
+    for (int r = 0; r < 8; ++r) {
+      std::vector<float> x1(xf.begin() + (r * kK), xf.begin() + ((r + 1) * kK));
+      ggml_tensor* tx1 =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x1);
+      ggml_tensor* mm1 = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx1));
+      Launched(llmp::kernels::ggml::MulMatVecFRows(*launch, mm1), "f16_k128_m1");
+      Finish();
+      const auto got1 = Download(mm1);
+      std::ranges::copy(got1, ref_no_bias.begin() + (r * kN));
+
+      ggml_tensor* mm1b = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx1));
+      ggml_tensor* add1 = Place(Memory::kCudaMalloc, ggml_add(ctx, mm1b, tb));
+      Launched(llmp::kernels::ggml::RunMulMatF16VecBias(*launch, mm1b, add1), "f16_k128_m1_bias");
+      Finish();
+      const auto got1b = Download(add1);
+      std::ranges::copy(got1b, ref_bias.begin() + (r * kN));
+    }
+
+    // FP64 check on row 0.
+    for (std::int64_t n = 0; n < kN; ++n) {
+      double acc = 0.0;
+      for (std::int64_t k = 0; k < kK; ++k) {
+        acc += static_cast<double>(ggml_fp16_to_fp32(wh[static_cast<std::size_t>((n * kK) + k)])) *
+               static_cast<double>(xf[static_cast<std::size_t>(k)]);
+      }
+      ASSERT_NEAR(ref_no_bias[static_cast<std::size_t>(n)], static_cast<float>(acc), 1e-4f);
+      ASSERT_NEAR(ref_bias[static_cast<std::size_t>(n)],
+                  static_cast<float>(acc) + bf[static_cast<std::size_t>(n)], 1e-4f);
+    }
+
+    // Bit-exact 0.0F parity for M = 2..8 against M = 1.
+    for (int m = 2; m <= 8; ++m) {
+      std::vector<float> xm(xf.begin(), xf.begin() + (m * kK));
+      ggml_tensor* txm =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, m), xm);
+      ggml_tensor* mmm = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, txm));
+      Launched(llmp::kernels::ggml::MulMatVecFRows(*launch, mmm), "f16_k128_multi");
+      Finish();
+      const auto gotm = Download(mmm);
+      for (std::size_t i = 0; i < gotm.size(); ++i) {
+        ASSERT_EQ(gotm[i], ref_no_bias[i]) << "N=" << kN << " M=" << m << " idx=" << i;
+      }
+
+      ggml_tensor* mmmb = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, txm));
+      ggml_tensor* addm = Place(Memory::kCudaMalloc, ggml_add(ctx, mmmb, tb));
+      Launched(llmp::kernels::ggml::RunMulMatF16VecBias(*launch, mmmb, addm),
+               "f16_k128_multi_bias");
+      Finish();
+      const auto gotmb = Download(addm);
+      for (std::size_t i = 0; i < gotmb.size(); ++i) {
+        ASSERT_EQ(gotmb[i], ref_bias[i]) << "bias N=" << kN << " M=" << m << " idx=" << i;
+      }
+    }
+  }
+
+  // 2. COLD benchmark on KDA f_b/g_b shape [128, 8192] F16 x F32 -> F32 for M = 1, 2, 4, 5, 8.
+  constexpr std::int64_t kN = 8192;
+  constexpr int kRing = 24;  // 24 * 2 MiB = 48 MiB > L2
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  for (const std::int64_t rows : {1, 2, 4, 5, 8}) {
+    auto arena = TensorArena::Create(256).value();
+    auto* ctx = arena.context();
+    const std::vector<float> wf = Values(971, static_cast<std::size_t>(kK * kN), 0.1f);
+    std::vector<ggml_fp16_t> wh(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) wh[i] = ggml_fp32_to_fp16(wf[i]);
+    const std::vector<float> xf = Values(972, static_cast<std::size_t>(kK * rows), 0.25f);
+    ggml_tensor* tx =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, rows), xf);
+    std::vector<ggml_tensor*> mms(kRing);
+    for (int r = 0; r < kRing; ++r) {
+      ggml_tensor* tw =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), wh);
+      mms[static_cast<std::size_t>(r)] = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx));
+    }
+    for (int i = 0; i < kRing; ++i) {
+      Launched(llmp::kernels::ggml::MulMatVecFRows(*launch, mms[static_cast<std::size_t>(i)]),
+               "f16_k128_warmup");
+    }
+    Finish();
+    constexpr int kIters = 96;
+    ASSERT_EQ(cudaEventRecord(ev0, stream), cudaSuccess);
+    for (int i = 0; i < kIters; ++i) {
+      Launched(
+          llmp::kernels::ggml::MulMatVecFRows(*launch, mms[static_cast<std::size_t>(i % kRing)]),
+          "f16_k128_bench");
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, stream), cudaSuccess);
+    Finish();
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    const double us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
+    const double gbps = (static_cast<double>(kK * kN * 2) / 1e9) / (us / 1e6);
+    std::cout << "Bench COLD F16Vec128 K=128 N=8192 M=" << rows << " : " << us << " us (" << gbps
+              << " GB/s)\n";
+  }
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
 }  // namespace

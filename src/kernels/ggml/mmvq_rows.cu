@@ -1123,9 +1123,57 @@ __global__ void F16Vec128TwoRowKernel(const half* __restrict__ weights,
   }
 }
 
+// Exact K == 128 multi-row F16 * F32 -> F32 kernel: 1 warp per output row
+// (4 elements/lane across K = 128), 8 warps (8 output rows) per CTA so
+// grid = ceil(N / 8) instead of N / 2 with 7/8 idle threads. Every row j in
+// 0..kRows-1 executes the identical per-lane FMA + warp shuffle reduction order
+// as kRows == 1, guaranteeing bit-exact 0.0F parity across M = 1..8.
+template <int kRows>
+__global__ __launch_bounds__(256) void F16Vec128K128Kernel(const half* __restrict__ weights,
+                                                           const float* __restrict__ input,
+                                                           const float* __restrict__ bias,
+                                                           float* __restrict__ dst, int n) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = (static_cast<int>(blockIdx.x) * 8) + warp;
+  if (row >= n) {
+    return;
+  }
+
+  const auto* w4 = reinterpret_cast<const uint2*>(weights + (static_cast<std::int64_t>(row) * 128));
+  const uint2 uw = w4[lane];
+  const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&uw.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&uw.y));
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  const float b_val = (lane == 0 && bias != nullptr) ? bias[row] : 0.0F;
+
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    const float4 yv = __ldg(y4 + (static_cast<std::int64_t>(j) * 32) + lane);
+    float s = 0.0F;
+    s = fmaf(f0.x, yv.x, s);
+    s = fmaf(f0.y, yv.y, s);
+    s = fmaf(f1.x, yv.z, s);
+    s = fmaf(f1.y, yv.w, s);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      s += __shfl_xor_sync(0xffffffffU, s, off);
+    }
+    if (lane == 0) {
+      dst[(static_cast<std::int64_t>(j) * n) + row] = s + b_val;
+    }
+  }
+}
+
 template <int kRows>
 void LaunchF16Vec128(const half* weights, const float* input, const float* bias, float* dst, int k,
                      int n, cudaStream_t stream) {
+  if (k == 128) {
+    const auto grid = static_cast<unsigned int>((n + 7) / 8);
+    F16Vec128K128Kernel<kRows><<<grid, 256, 0, stream>>>(weights, input, bias, dst, n);
+    return;
+  }
   if ((n & 1) == 0 && n <= 16384) {
     if (k <= 2048) {
       F16Vec128TwoRowKernel<kRows, 128>
