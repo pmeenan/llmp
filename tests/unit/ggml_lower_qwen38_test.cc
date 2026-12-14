@@ -6312,3 +6312,253 @@ TEST(GgmlLowerQwen38Test, KdaFusedStepCapabilityParityRejectsGroupedAndBadStateO
   EXPECT_FALSE(has_candidate({.write = true, .state_only = false, .grouped = false}, 8, 8,
                              big_tokens, max_i32_floats, kg::kKdaFusedStepName));
 }
+
+TEST(GgmlLowerQwen38Test, Wave7CMlaF16OutAndF16GemmRouting) {
+  const ex::Registry registry = PlanningRegistry();
+
+  // 1. KDA g_b ([128, 4096] F16 at M=6) -> ggml.mul_mat.cublas (not llmp.mul_mat.mmvf_rows).
+  // 2. Strided-batched F16 W_vb ([512, 128, 64] F16 at M=16) -> ggml.mul_mat.cublas (not mmf).
+  const auto lower_matmul_impl = [&](llmp::format::Shape w_shape, llmp::format::Shape x_shape,
+                                     kg::MulMatPath fake_path) -> std::string {
+    ir::Builder b;
+    const auto w = b.Weight(ir::Dense(llmp::format::Encoding::kF16, w_shape), ir::WeightRef{}, "w");
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, x_shape), "x");
+    b.Output(b.MatMul(w, x));
+    auto g = std::move(b).Finish();
+    EXPECT_TRUE(g.has_value()) << g.error().detail;
+    pl::PlanOptions opts{.written = &kg::WrittenBytes, .within = &kg::WithinRoot};
+    auto plan = pl::Plan(g->Clone(), registry, Gb10(), {}, std::move(opts));
+    EXPECT_TRUE(plan.has_value()) << plan.error().detail;
+    kg::DeviceChoices dev = Device();
+    dev.mul_mat =
+        [fake_path](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+      return fake_path;
+    };
+    co::StepGraph step{
+        std::move(*g),
+        {co::StepInput{.tensor = x}},
+        {co::StepWeight{
+            .tensor = w, .ref = ir::WeightRef{}, .parts = {{"w", llmp::format::PartRole::kData}}}},
+        {}};
+    const pl::StepShape shape{};
+    const kn::Addresses addresses{};
+    const kn::LowerInput input{*plan, step, shape, addresses, kContext};
+    auto lowered = kg::LowerStep(input, registry, dev);
+    EXPECT_TRUE(lowered.has_value()) << (lowered ? "" : lowered.error().detail);
+    if (!lowered) return {};
+    for (const auto& s : lowered->plan.steps) {
+      if (s.operation == ir::Primitive(ir::Op::kMatMul)) {
+        return std::string(s.implementation);
+      }
+    }
+    return {};
+  };
+  EXPECT_EQ(
+      lower_matmul_impl(ir::ShapeOf({128, 4096}), ir::ShapeOf({128, 6}), kg::MulMatPath::kVector),
+      "ggml.mul_mat.cublas");
+  EXPECT_EQ(lower_matmul_impl(ir::ShapeOf({512, 128, 64}), ir::ShapeOf({512, 16, 64}),
+                              kg::MulMatPath::kTensorCore),
+            "ggml.mul_mat.cublas");
+
+  // 3. Absorbed NoPE D=512/512 split-prefix prefill (rows=4096, index_topk=2048):
+  //    both Op::kAttention emit Encoding::kF16, join in F16 before ONE w_vb MatMul,
+  //    and C1 decode fuses idx_k + idx_gate into llmp.mul_mat.bf16_siblings.
+  constexpr std::uint64_t kMlaContext = 8192;
+  constexpr std::uint64_t kMlaMaxRows = 4096;
+  constexpr std::uint64_t kMlaExtent = 256;
+  constexpr std::uint64_t kWidth = 4096;
+  constexpr std::uint64_t kVocab = 256;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kQLora = 256;
+  constexpr std::uint64_t kKvLora = 512;
+  constexpr std::uint64_t kNope = 128;
+  constexpr std::uint64_t kVDim = 128;
+  constexpr std::uint64_t kIdxHeads = 32;
+  constexpr std::uint64_t kIdxDim = 128;
+  constexpr std::uint64_t kIdxTopK = 2048;
+  constexpr std::uint64_t kIdxKPool = 4;
+
+  sp::ModelSpec spec;
+  spec.version = 1;
+  spec.pipeline = sp::PipelineKind::kLlm;
+  sp::Stage stage;
+  stage.role = sp::StageRole::kTarget;
+  stage.context = kMlaContext;
+  stage.stream.width = kWidth;
+  stage.embedding = sp::ComponentRef{
+      .kind = "embedding.token", .version = 1, .weights = {{.role = "table", .tensor = "emb"}}};
+  stage.heads.final_norm =
+      sp::ComponentRef{.kind = "norm.rms",
+                       .version = 1,
+                       .params = {{.name = "eps", .value = 1e-6}},
+                       .weights = {{.role = "weight", .tensor = "final_norm"}}};
+  stage.heads.output = sp::ComponentRef{
+      .kind = "head.linear", .version = 1, .weights = {{.role = "weight", .tensor = "lm_head"}}};
+  stage.layers
+      .push_back(
+          sp::Layer{
+              .components =
+                  {
+                      sp::ComponentRef{
+                          .kind = "attention.mla",
+                          .version = 1,
+                          .params =
+                              {
+                                  {.name = "eps", .value = 1e-6},
+                                  {.name = "heads", .value = static_cast<std::int64_t>(kHeads)},
+                                  {.name = "index_dim",
+                                   .value = static_cast<std::int64_t>(kIdxDim)},
+                                  {.name = "index_heads",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxHeads)},
+                                  {.name = "index_kpool",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxKPool)},
+                                  {.name = "index_select_tail", .value = true},
+                                  {.name = "index_topk",
+                                   .value =
+                                       static_cast<std::int64_t>(kIdxTopK)},
+                                  {.name = "indexer", .value = true},
+                                  {.name = "kv_lora_rank",
+                                   .value =
+                                       static_cast<std::int64_t>(kKvLora)},
+                                  {.name = "placement", .value = std::string("pre")},
+                                  {.name = "q_lora_rank",
+                                   .value =
+                                       static_cast<std::int64_t>(kQLora)},
+                                  {.name = "qk_nope_dim",
+                                   .value =
+                                       static_cast<std::int64_t>(kNope)},
+                                  {.name = "qk_rope_dim", .value = std::int64_t{0}},
+                                  {.name = "split_kv_b", .value = true},
+                                  {.name = "v_dim", .value = static_cast<std::int64_t>(kVDim)},
+                              },
+                          .weights =
+                              {
+                                  {.role = "idx_ape", .tensor = "l0.idx_ape"},
+                                  {.role = "idx_gate", .tensor = "l0.idx_gate"},
+                                  {.role = "idx_k", .tensor = "l0.idx_k"},
+                                  {.role = "idx_k_norm", .tensor = "l0.idx_kn"},
+                                  {.role = "idx_k_norm_bias", .tensor = "l0.idx_knb"},
+                                  {.role = "idx_q", .tensor = "l0.idx_q"},
+                                  {.role = "idx_weights", .tensor = "l0.idx_w"},
+                                  {.role = "k_b", .tensor = "l0.k_b"},
+                                  {.role = "kv_a", .tensor = "l0.kv_a"},
+                                  {.role = "kv_a_norm", .tensor = "l0.kv_a_norm"},
+                                  {.role = "norm", .tensor = "l0.norm"},
+                                  {.role = "output", .tensor = "l0.out"},
+                                  {.role = "q_a", .tensor = "l0.q_a"},
+                                  {.role = "q_a_norm", .tensor = "l0.q_a_norm"},
+                                  {.role = "q_b", .tensor = "l0.q_b"},
+                                  {.role = "v_b", .tensor = "l0.v_b"},
+                              },
+                      }}});
+  spec.stages.push_back(std::move(stage));
+
+  const auto make_t = [](std::string name, llmp::format::Encoding enc,
+                         std::initializer_list<std::uint64_t> dims) {
+    return co::BoundTensor{.name = std::move(name), .format = ir::Dense(enc, ir::ShapeOf(dims))};
+  };
+  const std::vector<co::BoundTensor> tensors = {
+      make_t("emb", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+      make_t("final_norm", llmp::format::Encoding::kF32, {kWidth}),
+      make_t("lm_head", llmp::format::Encoding::kF16, {kWidth, kVocab}),
+      make_t("l0.norm", llmp::format::Encoding::kF32, {kWidth}),
+      make_t("l0.q_a", llmp::format::Encoding::kF16, {kWidth, kQLora}),
+      make_t("l0.q_a_norm", llmp::format::Encoding::kF32, {kQLora}),
+      make_t("l0.q_b", llmp::format::Encoding::kF16, {kQLora, kHeads * kNope}),
+      make_t("l0.kv_a", llmp::format::Encoding::kF16, {kWidth, kKvLora}),
+      make_t("l0.kv_a_norm", llmp::format::Encoding::kF32, {kKvLora}),
+      make_t("l0.k_b", llmp::format::Encoding::kF16, {kNope, kKvLora, kHeads}),
+      make_t("l0.v_b", llmp::format::Encoding::kF16, {kKvLora, kVDim, kHeads}),
+      make_t("l0.out", llmp::format::Encoding::kF16, {kHeads * kVDim, kWidth}),
+      make_t("l0.idx_q", llmp::format::Encoding::kF16, {kQLora, kIdxHeads * kIdxDim}),
+      make_t("l0.idx_k", llmp::format::Encoding::kF16, {kWidth, kIdxDim}),
+      make_t("l0.idx_kn", llmp::format::Encoding::kF32, {kIdxDim}),
+      make_t("l0.idx_knb", llmp::format::Encoding::kF32, {kIdxDim}),
+      make_t("l0.idx_w", llmp::format::Encoding::kF16, {kWidth, kIdxHeads}),
+      make_t("l0.idx_gate", llmp::format::Encoding::kF16, {kWidth, kIdxDim}),
+      make_t("l0.idx_ape", llmp::format::Encoding::kF32, {kIdxDim, kIdxKPool}),
+  };
+  const auto layout = co::StageLayoutUniform(spec, 0, kMlaContext, kMlaMaxRows, kMlaExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const std::vector<std::span<const co::BoundTensor>> tables{tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&*layout};
+
+  // 3a. Absorbed split-prefix prefill (R=4096, index_topk=2048): 2 F16-output Attention nodes,
+  //     1 F16 Concat, and 1 w_vb MatMul (no F32->F16 Convert on attention output).
+  {
+    const pl::StepShape shape{.stage = 0,
+                              .phase = pl::Phase::kPrefill,
+                              .segments = {{.slot = 0,
+                                            .rows = 4096,
+                                            .past = 0,
+                                            .read_cells = 4096,
+                                            .outputs = 1,
+                                            .want_head = true}}};
+    auto step = co::BuildStep(
+        spec, 0, shape,
+        {.tensors = tables.at(0), .state = &*layout, .stages = stages, .artifacts = tables},
+        {.mla_prefill = co::MlaPrefill::kAbsorbed, .device_arch = 121});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    int f16_attn_count = 0;
+    int vb_matmul_count = 0;
+    for (const ir::Node& n : step->graph.nodes()) {
+      if (n.key == ir::Primitive(ir::Op::kAttention)) {
+        EXPECT_EQ(step->graph.tensor(n.out[0]).format.encoding, llmp::format::Encoding::kF16);
+        ++f16_attn_count;
+      }
+      if (n.key == ir::Primitive(ir::Op::kMatMul)) {
+        const auto& wt = step->graph.tensor(n.src[0]);
+        const auto& xt = step->graph.tensor(n.src[1]);
+        if (wt.ne(0) == kKvLora && wt.ne(1) == kVDim && wt.ne(2) == kHeads) {
+          EXPECT_EQ(xt.format.encoding, llmp::format::Encoding::kF16);
+          ++vb_matmul_count;
+        }
+      }
+    }
+    EXPECT_EQ(f16_attn_count, 2);
+    EXPECT_EQ(vb_matmul_count, 1);
+
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
+    pl::PlanOptions opts{.capturable = true,
+                         .staged = staged,
+                         .written = &kg::WrittenBytes,
+                         .within = &kg::WithinRoot,
+                         .shape = &shape};
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), {}, std::move(opts));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+  }
+
+  // 3b. C1 decode: idx_k + idx_gate fuse into llmp.mul_mat.bf16_siblings.
+  {
+    const pl::StepShape shape{.stage = 0,
+                              .phase = pl::Phase::kDecode,
+                              .segments = {{.slot = 0,
+                                            .rows = 1,
+                                            .past = 256,
+                                            .read_cells = 512,
+                                            .outputs = 1,
+                                            .want_head = true}}};
+    auto step = co::BuildStep(
+        spec, 0, shape,
+        {.tensors = tables.at(0), .state = &*layout, .stages = stages, .artifacts = tables},
+        {.mla_prefill = co::MlaPrefill::kMeasured, .device_arch = 121});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) staged.push_back(in.tensor);
+    pl::PlanOptions opts{.capturable = true,
+                         .staged = staged,
+                         .written = &kg::WrittenBytes,
+                         .within = &kg::WithinRoot,
+                         .shape = &shape};
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), {}, std::move(opts));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    int siblings_count = 0;
+    for (const auto& s : plan->steps) {
+      if (registry.at(s.implementation).name == kg::kMulMatBf16Siblings) ++siblings_count;
+    }
+    EXPECT_GE(siblings_count, 2);  // kv_a+q_a and idx_k+idx_gate
+  }
+}

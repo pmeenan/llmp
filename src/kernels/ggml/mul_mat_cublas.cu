@@ -733,6 +733,21 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
     return true;
   }
   const std::int64_t ne11 = src1->ne[1];
+  // Match lower.cc's Wave 7C F16 Tensor-Core GEMM overrides:
+  // - small-K, wide-N F16 projections (e.g. KDA g_b [128, 4096]) at M >= 5
+  // - strided-batched F16 products (e.g. MLA W_kb/W_vb [512, 128, 64]) at M >= 9
+  if (src0->type == GGML_TYPE_F16 && src0->ne[3] == 1 && ggml_is_contiguous(node)) {
+    const std::size_t w_row = static_cast<std::size_t>(src0->ne[0]) * ggml_type_size(src0->type);
+    const std::size_t x_row = static_cast<std::size_t>(src1->ne[0]) * ggml_type_size(src1->type);
+    const bool strides_ok =
+        (src0->ne[1] <= 1 || src0->nb[1] >= w_row) && (ne11 <= 1 || src1->nb[1] >= x_row);
+    const bool small_k_wide_n =
+        src0->ne[2] == 1 && src0->ne[0] <= 256 && src0->ne[1] >= 1024 && ne11 >= 5;
+    const bool batched_f16_gemm = src0->ne[2] > 1 && ne11 >= 9;
+    if (strides_ok && (small_k_wide_n || batched_f16_gemm)) {
+      return true;
+    }
+  }
   if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id=*/false)) {
     return false;
   }

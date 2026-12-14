@@ -2263,9 +2263,9 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node)
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const ggml_tensor* mask = node->src[3];
-  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
-      node->src[4] != nullptr) {
-    return Rejected("F32 Q, F16 K and V into F32, without sinks");
+  if (!IsF32(q) || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) ||
+      k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || node->src[4] != nullptr) {
+    return Rejected("F32 Q, F16 K and V into F32 or F16, without sinks");
   }
   if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
       ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {
@@ -2280,6 +2280,15 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node)
     return Rejected(
         "absorbed MLA is Q and K of 576 with V of 512, Q/K/V of 512 (NoPE), or Q and K of 320 "
         "with V of 256");
+  }
+  if (node->type == GGML_TYPE_F16) {
+    const std::int64_t max_f16_rows = shape_512 ? 65535 : 4;
+    if (k->ne[2] != 1 || q->ne[1] < 1 || q->ne[1] > max_f16_rows || q->ne[2] < 1 ||
+        q->ne[2] > 65535 || v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1]) {
+      return Rejected(
+          "F16 output on absorbed MLA requires the split-KV/FA2 path (1 KV head, V prefix view of "
+          "K, <= 65535 rows for NoPE 512 or <= 4 rows for 576/320)");
+    }
   }
   const bool v_is_k_view = shape_576 || shape_512;
   if (!shape_512 && k->ne[1] % 256 != 0) {

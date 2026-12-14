@@ -126,9 +126,10 @@ std::expected<void, KernelFailure> CheckFlashAttnMlaFp8(const ggml_tensor* node)
   if (!Bound(q) || !Bound(k) || !Bound(v) || !Bound(mask) || node->src[4] != nullptr) {
     return Rejected("FP8 MLA attention requires bound Q, K, V, mask and no sinks");
   }
-  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_I8 || v->type != GGML_TYPE_I8 ||
-      mask->type != GGML_TYPE_F16) {
-    return Rejected("FP8 MLA attention takes F32 Q, E4M3 (I8) K/V, F16 mask, and writes F32");
+  if (!IsF32(q) || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) ||
+      k->type != GGML_TYPE_I8 || v->type != GGML_TYPE_I8 || mask->type != GGML_TYPE_F16) {
+    return Rejected(
+        "FP8 MLA attention takes F32 Q, E4M3 (I8) K/V, F16 mask, and writes F32 or F16");
   }
   if (AnyEmpty({node, q, k, v, mask}) || !AllSane({node, q, k, v, mask})) {
     return Rejected("FP8 MLA attention over an empty or unmeasurable tensor");

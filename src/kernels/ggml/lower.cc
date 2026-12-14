@@ -2303,6 +2303,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       const bool packed_f32 = s[3] != nullptr && s[3]->type == GGML_TYPE_F32;
       ggml_tensor* t = ggml_flash_attn_ext(c_, s[0], s[1], s[2], packed_f32 ? nullptr : s[3],
                                            p.scale, p.max_bias, p.softcap);
+      if (out.format.encoding == Encoding::kF16) {
+        t->type = GGML_TYPE_F16;
+        t->nb[0] = sizeof(ggml_fp16_t);
+        t->nb[1] = t->nb[0] * static_cast<std::size_t>(t->ne[0]);
+        t->nb[2] = t->nb[1] * static_cast<std::size_t>(t->ne[1]);
+        t->nb[3] = t->nb[2] * static_cast<std::size_t>(t->ne[2]);
+      }
       if (packed_f32) t->src[3] = s[3];
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(t, GGML_PREC_F32);
       if (s[4] != nullptr) ggml_flash_attn_ext_set_sinks(t, s[4]);
@@ -4184,8 +4191,28 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                                                                      : kMulMatIdQ;
     }
     constexpr std::int64_t kOrdinaryFloatVectorMaxColumns = 8;
-    if (((products.vector_floats || device_.vector_floats ||
-          (device_.vector_float_node && device_.vector_float_node(node))) ||
+    const bool explicit_vector_float =
+        products.vector_floats || device_.vector_floats ||
+        (device_.vector_float_node && device_.vector_float_node(node));
+    // Small-K, wide-N F16 projections (e.g. KDA g_b [128, 4096]) at M >= 5
+    // under-utilize 128-thread 2-row GEMV (1 half/thread); route to cuBLAS
+    // F16 Tensor-Core GEMM. Strided-batched F16 products (e.g. MLA W_kb/W_vb
+    // [512, 128, 64]) at M >= 9 bypass mul_mat_f<__half2> to cuBLAS strided-
+    // batched F16 Tensor-Core GEMM.
+    if (!explicit_vector_float && node->src[0]->type == GGML_TYPE_F16 && node->src[1] &&
+        node->src[0]->ne[3] == 1 && ggml_is_contiguous(node) && CheckMulMatCublasOperands(node)) {
+      const ggml_tensor* w = node->src[0];
+      const ggml_tensor* x = node->src[1];
+      const std::size_t w_row = static_cast<std::size_t>(w->ne[0]) * ggml_type_size(w->type);
+      const std::size_t x_row = static_cast<std::size_t>(x->ne[0]) * ggml_type_size(x->type);
+      const bool strides_ok =
+          (w->ne[1] <= 1 || w->nb[1] >= w_row) && (x->ne[1] <= 1 || x->nb[1] >= x_row);
+      const bool small_k_wide_n =
+          w->ne[2] == 1 && w->ne[0] <= 256 && w->ne[1] >= 1024 && x->ne[1] >= 5;
+      const bool batched_f16_gemm = w->ne[2] > 1 && x->ne[1] >= 9;
+      if (strides_ok && (small_k_wide_n || batched_f16_gemm)) return kMulMatCublas;
+    }
+    if ((explicit_vector_float ||
          (node->src[0]->type == GGML_TYPE_F16 && node->src[1] && node->src[1]->ne[1] >= 2)) &&
         node->src[1] && node->src[1]->ne[1] <= kOrdinaryFloatVectorMaxColumns &&
         CheckMulMatVecFRows(node))

@@ -227,6 +227,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   if (SupportsMlaSplitKvDecode(node) && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE) {
     return PlanFlashAttnMlaDecode(launch, node);
   }
+  if (node->type != GGML_TYPE_F32) {
+    return detail::Rejected("upstream MMA MLA fallback requires F32 output");
+  }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {

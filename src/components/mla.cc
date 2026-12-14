@@ -961,11 +961,13 @@ void EmitIndexerCompressor(Fragment& f, const Dims& d, F32Parameters<kRoles.size
   const std::uint64_t dim = d.index_dim;
 
   b.SetJoined();
+  // Emit idx_k and idx_gate back-to-back before idx_k's LayerNorm consumer so
+  // BF16/F16 sibling-product fusion merges them into one PDL launch.
   const ir::TensorId k_raw = b.MatMul(f.Weight(kIdxK), in_stream);
+  const ir::TensorId idx_gate = b.MatMul(f.Weight(kIdxGate), in_stream);
   const ir::TensorId idx_kv =
       b.Add(b.Mul(b.LayerNorm(k_raw, 1e-6F), parameters.Get(kIdxKNorm, false)),
             parameters.Get(kIdxKNormBias, false));
-  const ir::TensorId idx_gate = b.MatMul(f.Weight(kIdxGate), in_stream);
   const ir::TensorId idx_ape =
       b.GetRows(parameters.Get(kIdxApe, false),
                 f.step.HostInput({.def = &CompressorPhasesInput(), .ratio = ratio}));
@@ -1686,32 +1688,45 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // [v_dim x heads, rows] (only when segments of both forms join).
     const auto project_latent = [&](ir::TensorId att, std::uint64_t seg_rows) {
       const ir::TensorId att_4d = b.Reshape(att, Shape({vd, d.heads, seg_rows, 1}));
+      const bool att_is_f16 = b.tensor(att_4d).format.encoding == format::Encoding::kF16;
       const bool f16_vb_in = (f.step.device_features() & execution::kF16Mma) != 0U &&
                              !f.step.row_invariant() && seg_rows >= 32 &&
                              b.tensor(w_vb).format.encoding == format::Encoding::kF16;
-      const ir::TensorId att_in = f16_vb_in ? b.Convert(att_4d, format::Encoding::kF16) : att_4d;
+      const ir::TensorId att_in =
+          (!att_is_f16 && f16_vb_in) ? b.Convert(att_4d, format::Encoding::kF16) : att_4d;
       const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att_in, {0, 2, 1, 3}));
       const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
       return b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, seg_rows}));
     };
 
-    bool any_split_prefix = false;
-    if (f.stream_needed && d.indexer && d.index_select_tail && kd == 512 && vd == 512 &&
-        (f.step.device_features() & execution::kF16Mma) != 0U) {
-      for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
-        const SegmentRows& seg = f.step.segments()[s];
-        const std::uint64_t read = f.step.ReadCells(s, cells);
-        if (groups[s] == 0 && !seg.spans && read > d.index_topk && seg.past < d.index_topk) {
-          const std::uint64_t prefix_rows =
-              std::min<std::uint64_t>(seg.rows, d.index_topk - seg.past);
-          if (prefix_rows >= 64 && seg.rows > prefix_rows) {
-            any_split_prefix = true;
-            break;
-          }
-        }
+    const bool project_per_segment = any_expanded;
+    // On F16-MMA devices with F16 W_vb, absorbed NoPE D=512/512 prefill
+    // (rows > 64) writes attention output directly in F16 from both FA2 and
+    // MlaMmaSplitKernel, so split prefix/suffix join in F16 and feed one F16
+    // W_vb strided-batched GEMM without F32ToF16 conversion.
+    const bool f16_attn_out_base =
+        f.stream_needed && (f.step.device_features() & execution::kF16Mma) != 0U &&
+        !f.step.row_invariant() && kd == 512 && vd == 512 &&
+        b.tensor(w_vb).format.encoding == format::Encoding::kF16 &&
+        (kv_enc == format::Encoding::kF16 || kv_enc == format::Encoding::kF8E4M3 ||
+         kv_enc == format::Encoding::kQ8_0);
+    const bool joined_f16_attn_out =
+        !project_per_segment && f16_attn_out_base && rows > 64 && rows <= 65535;
+    const auto emit_absorbed_attn =
+        [&](ir::TensorId queries, ir::TensorId keys, ir::TensorId values, ir::TensorId mask,
+            const ir::AttnParams& params, std::uint64_t seg_rows, bool out_f16) -> ir::TensorId {
+      if (!out_f16) {
+        return EmitSegmentAttention(b, queries, keys, values, mask, {}, params, vd, d.heads,
+                                    seg_rows);
       }
-    }
-    const bool project_per_segment = any_expanded || any_split_prefix;
+      ir::TensorDesc f16_req;
+      f16_req.format.encoding = format::Encoding::kF16;
+      f16_req.format.layout = format::Layout::kDense;
+      const ir::TensorId attention =
+          b.Emit(ir::Primitive(ir::Op::kAttention), ir::ToBytes(params),
+                 std::array{queries, keys, values, mask}, std::span(&f16_req, 1))[0];
+      return b.Reshape(attention, Shape({vd * d.heads, seg_rows}));
+    };
 
     std::vector<ir::TensorId> outputs;
     for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
@@ -1830,10 +1845,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                         {.kind = ir::MaskKind::kCausal}, format::Encoding::kF16);
         const ir::TensorId prefix_q =
             EmitSegmentQueries(b, q_lat, kd, d.heads, prefix_seg, false, true);
-        const ir::TensorId att_prefix =
-            EmitSegmentAttention(b, prefix_q, keys, values, prefix_mask, {}, attn_params, vd,
-                                 d.heads, dense_prefix_rows);
-        outputs.push_back(project_latent(att_prefix, dense_prefix_rows));
+        const bool prefix_out_f16 =
+            joined_f16_attn_out || (project_per_segment && f16_attn_out_base &&
+                                    dense_prefix_rows > 64 && dense_prefix_rows <= 65535);
+        ir::TensorId att_prefix = emit_absorbed_attn(
+            prefix_q, keys, values, prefix_mask, attn_params, dense_prefix_rows, prefix_out_f16);
+        if (project_per_segment) att_prefix = project_latent(att_prefix, dense_prefix_rows);
+        outputs.push_back(att_prefix);
 
         const std::uint64_t suffix_rows = seg.rows - dense_prefix_rows;
         SegmentRows suffix_seg = seg;
@@ -1845,16 +1863,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         if (!sparse) return std::unexpected(sparse.error());
         const ir::TensorId suffix_q =
             EmitSegmentQueries(b, q_lat, kd, d.heads, suffix_seg, false, true);
-        const ir::TensorId att_suffix = EmitSegmentAttention(b, suffix_q, keys, values, *sparse, {},
-                                                             attn_params, vd, d.heads, suffix_rows);
-        outputs.push_back(project_latent(att_suffix, suffix_rows));
+        const bool suffix_out_f16 =
+            joined_f16_attn_out ||
+            (project_per_segment && f16_attn_out_base && suffix_rows > 64 && suffix_rows <= 65535);
+        ir::TensorId att_suffix = emit_absorbed_attn(suffix_q, keys, values, *sparse, attn_params,
+                                                     suffix_rows, suffix_out_f16);
+        if (project_per_segment) att_suffix = project_latent(att_suffix, suffix_rows);
+        outputs.push_back(att_suffix);
         b.SetJoined();
         continue;
       }
 
       const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
-      ir::TensorId att = EmitSegmentAttention(b, queries, keys, values, attn_mask, {}, attn_params,
-                                              vd, d.heads, seg.rows);
+      const bool seg_out_f16 = joined_f16_attn_out || (project_per_segment && f16_attn_out_base &&
+                                                       seg.rows > 64 && seg.rows <= 65535);
+      ir::TensorId att =
+          emit_absorbed_attn(queries, keys, values, attn_mask, attn_params, seg.rows, seg_out_f16);
       if (project_per_segment) att = project_latent(att, seg.rows);
       outputs.push_back(att);
       b.SetJoined();

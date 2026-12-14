@@ -311,6 +311,12 @@ constexpr std::array<Rule, 5> kCommonF16Attention = {
      kF16Attention[2],
      kF16Attention[3],
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kMlaF16Attention = {
+    {kF16Attention[0],
+     kF16Attention[1],
+     kF16Attention[2],
+     kF16Attention[3],
+     {.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
 // The group-one MMA's: the mask optional (no mask: bidirectional over every
 // cell), checked as F16 by CommonAttention when present.
 constexpr std::array<Rule, 4> kCommonMaskOptionalAttention = {
@@ -338,6 +344,12 @@ constexpr std::array<Rule, 4> kFp8Attention = {
      {.operand = 1, .encodings = kFp8, .layouts = kDense},
      {.operand = 2, .encodings = kFp8, .layouts = kDense},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kMlaFp8Attention = {
+    {kFp8Attention[0],
+     kFp8Attention[1],
+     kFp8Attention[2],
+     kFp8Attention[3],
+     {.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
 // Products (w, x).
 constexpr std::array kCublasQWeights = {
     Encoding::kQ1_0,    Encoding::kIQ1_M,   Encoding::kTQ1_0,  Encoding::kTQ2_0,
@@ -2454,6 +2466,7 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
   const bool wide = q.k == 576 && q.n == 512;
   const bool nope512 = q.k == 512 && q.n == 512;
   const bool narrow = q.k == 320 && q.n == 256;
@@ -2462,6 +2475,16 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
       p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
       p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
     return false;
+  if (out && out->encoding == Encoding::kF16) {
+    const std::uint64_t max_f16_rows = nope512 ? 65535ULL : 4ULL;
+    if ((q.features & ex::kF16Mma) == 0U || key->ne[2] != 1 || query->ne[1] < 1 ||
+        query->ne[1] > max_f16_rows || query->ne[2] < 1 || query->ne[2] > 65535ULL ||
+        !key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
+        key->memory->nb[1] != value->memory->nb[1] ||
+        key->memory->view_offset != value->memory->view_offset) {
+      return false;
+    }
+  }
   // At 576 and NoPE 512, V reads K's tile: the same cells at the same stride and offset, as views.
   const bool v_is_k_view = wide || nope512;
   if (v_is_k_view &&
@@ -7783,6 +7806,8 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (out && out->encoding != Encoding::kF32 && out->encoding != Encoding::kF16) return false;
   const bool wide = q.k == 576 && q.n == 512;
   const bool nope512 = q.k == 512 && q.n == 512;
   const bool narrow = q.k == 320 && q.n == 256;
@@ -8818,10 +8843,9 @@ const std::array kEntries = {
               kAttentionGroup, 1),
           "; FA2 prefill directly over F16 queries and F16 K/V, F16 mask or none"},
     Entry{"ggml.flash_attn_ext.mma_mla",
-          Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup,
-              1),
+          Cap(P(Op::kAttention), kMlaF16Attention, &AcceptsMlaAttention, false, kAttentionGroup, 1),
           "; compiled D576/512 and NoPE D512/512 (V read from K) and D320/256 (GQA ratio a "
-          "multiple of 32) absorbed-MLA MMA, F16 KV/mask"},
+          "multiple of 32) absorbed-MLA MMA, F16 KV/mask, F32 or F16 output"},
     Entry{"ggml.flash_attn_ext.vec_common",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsCommonVectorAttention, false,
               kAttentionGroup),
@@ -9211,7 +9235,7 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures at head size 64, 128, 256 or 512, "
           "with optional softcap and F32 sinks"},
     Entry{kFlashAttnMlaFp8Name,
-          Cap(P(Op::kAttention), kFp8Attention, &AcceptsMlaFp8Attention, false),
+          Cap(P(Op::kAttention), kMlaFp8Attention, &AcceptsMlaFp8Attention, false),
           "; selectable on Ampere+ for absorbed-MLA D576/512, D320/256 (1..4 rows), and NoPE "
           "D512/512 (1..65535 rows) E4M3 KV attention (V a prefix view of K)"},
     Entry{kSetRowsFp8Name, Cap(P(Op::kCacheStore), kFp8Store, &AcceptsFp8Store, true),

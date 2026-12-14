@@ -4028,5 +4028,300 @@ TEST(GlmMlaAttentionGpuTest, LightningIndexerPrefillParityAndBenchmark) {
   }
 }
 
+TEST(GlmMlaAttentionGpuTest, Nope512DirectF16OutputParityAndBenchmark) {
+  constexpr std::uint64_t kD = 512;
+  constexpr std::uint64_t kHeads = 64;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+  std::mt19937 random(5120016);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float s) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * s;
+    return out;
+  };
+  auto& gpu = Gpu::Instance();
+
+  const auto make_f16_out = [&](Device& mem, ggml_context* ctx, ggml_tensor* q, ggml_tensor* k,
+                                ggml_tensor* v, ggml_tensor* mask) {
+    ggml_tensor* out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0F, 0.0F);
+    out->type = GGML_TYPE_F16;
+    out->nb[0] = sizeof(ggml_fp16_t);
+    out->nb[1] = out->nb[0] * static_cast<std::size_t>(out->ne[0]);
+    out->nb[2] = out->nb[1] * static_cast<std::size_t>(out->ne[1]);
+    out->nb[3] = out->nb[2] * static_cast<std::size_t>(out->ne[2]);
+    return PlaceDirectTensor<ggml_fp16_t>(mem, out);
+  };
+
+  // 1. Parity across all three kernel paths (MlaMmaSplitKernel single-split,
+  //    MlaDecodeCombineKernel multi-split, and LaunchFa2Nope512Prefill),
+  //    for both F16 KV (ggml.flash_attn_ext.mma_mla) and FP8 KV (llmp.flash_attn_ext.mla_fp8).
+  struct Case {
+    const char* label;
+    std::uint64_t rows;
+    std::uint64_t cells;
+    bool causal;
+    bool sparse;
+  };
+  const std::array<Case, 3> cases{{
+      {.label = "MlaMmaSplit(single)", .rows = 32, .cells = 512, .causal = false, .sparse = true},
+      {.label = "MlaDecodeCombine(split-K)",
+       .rows = 1,
+       .cells = 4096,
+       .causal = false,
+       .sparse = false},
+      {.label = "Fa2Nope512Prefill", .rows = 128, .cells = 512, .causal = true, .sparse = false},
+  }};
+
+  for (const Case& c : cases) {
+    const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * c.rows * kHeads), 0.35F);
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * c.cells), 0.35F);
+    const std::vector<float> mask = MakeNopeMask(c.rows, c.cells, c.sparse);
+    std::vector<ggml_fp16_t> kv_f16(kv_f32.size());
+    for (std::size_t i = 0; i < kv_f32.size(); ++i) kv_f16[i] = ggml_fp32_to_fp16(kv_f32[i]);
+    std::vector<std::uint8_t> raw_fp8;
+    std::vector<float> deq_fp8;
+    EncodeNope512Fp8Cells(kv_f32, c.cells, raw_fp8, deq_fp8);
+
+    for (const bool fp8 : {false, true}) {
+      Device mem;
+      auto arena = kg::TensorArena::Create(32);
+      ASSERT_TRUE(arena) << arena.error().detail;
+      ggml_context* ctx = arena->context();
+
+      auto* q = PlaceDirectTensor(
+          mem,
+          ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                             static_cast<std::int64_t>(c.rows), static_cast<std::int64_t>(kHeads)),
+          q_f32);
+      ggml_tensor* k_3d = nullptr;
+      ggml_tensor* v_3d = nullptr;
+      if (fp8) {
+        constexpr std::uint64_t kCellBytes = kg::MlaFp8CellBytes(kD, 0);
+        auto* k_cache = PlaceDirectTensor(
+            mem,
+            ggml_new_tensor_2d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(kCellBytes),
+                               static_cast<std::int64_t>(c.cells)),
+            raw_fp8);
+        k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                            static_cast<std::int64_t>(c.cells), 1, k_cache->nb[1],
+                            k_cache->nb[1] * static_cast<std::size_t>(c.cells), 0);
+        v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                            static_cast<std::int64_t>(c.cells), 1, k_cache->nb[1],
+                            k_cache->nb[1] * static_cast<std::size_t>(c.cells), 0);
+        kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+        kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      } else {
+        auto* k_cache =
+            PlaceDirectTensor(mem,
+                              ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kD),
+                                                 static_cast<std::int64_t>(c.cells)),
+                              kv_f16);
+        k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                            static_cast<std::int64_t>(c.cells), 1, k_cache->nb[1],
+                            k_cache->nb[1] * static_cast<std::size_t>(c.cells), 0);
+        v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                            static_cast<std::int64_t>(c.cells), 1, k_cache->nb[1],
+                            k_cache->nb[1] * static_cast<std::size_t>(c.cells), 0);
+        kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+        kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+      }
+      auto* mask_dev = PlaceMaskTensor(mem, ctx, c.rows, c.cells, mask, /*misalign_mask=*/false);
+      auto* out_f32 = PlaceDirectTensor<float>(
+          mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+      auto* out_f16 = make_f16_out(mem, ctx, q, k_3d, v_3d, mask_dev);
+      for (ggml_tensor* o : {out_f32, out_f16}) {
+        ggml_prec_set_acc(o, GGML_PREC_F32);
+        if (fp8) kg::SetMlaFp8Split(o);
+        if (c.causal) kg::SetFlashAttnCausalMask(o);
+      }
+
+      if (fp8) {
+        ASSERT_TRUE(kg::CheckFlashAttnMlaFp8(out_f32).has_value());
+        ASSERT_TRUE(kg::CheckFlashAttnMlaFp8(out_f16).has_value());
+        ASSERT_TRUE(kg::FlashAttnMlaFp8(gpu.launch(), out_f32).has_value());
+        ASSERT_TRUE(kg::FlashAttnMlaFp8(gpu.launch(), out_f16).has_value());
+      } else {
+        ASSERT_TRUE(kg::CheckFlashAttnMmaMla(out_f32).has_value());
+        ASSERT_TRUE(kg::CheckFlashAttnMmaMla(out_f16).has_value());
+        ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out_f32).has_value());
+        ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out_f16).has_value());
+      }
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      gpu.Finish();
+
+      const std::size_t total = static_cast<std::size_t>(kD * kHeads * c.rows);
+      std::vector<float> got_f32(total);
+      std::vector<ggml_fp16_t> got_f16(total);
+      EXPECT_EQ(
+          cudaMemcpy(got_f32.data(), out_f32->data, total * sizeof(float), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(got_f16.data(), out_f16->data, total * sizeof(ggml_fp16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      double worst = 0.0;
+      for (std::size_t i = 0; i < total; ++i) {
+        const double ref_f16 =
+            static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(got_f32[i])));
+        const double act_f16 = static_cast<double>(ggml_fp16_to_fp32(got_f16[i]));
+        worst = std::max(worst, std::abs(act_f16 - ref_f16));
+      }
+      EXPECT_LE(worst, 1e-3) << c.label << (fp8 ? " FP8" : " F16");
+      std::printf("Nope512 kOutF16 parity %-26s %s: max_abs_vs_f32_rounded=%.2e\n", c.label,
+                  fp8 ? "FP8" : "F16", worst);
+    }
+  }
+
+  // 2. 8K prefill split timing: 2048 dense causal prefix (FA2) + 6144 sparse suffix (MlaMmaSplit),
+  //    F32 output vs direct F16 output (kOutF16 = true).
+  {
+    constexpr std::uint64_t kCells = 8192;
+    const std::vector<float> kv_f32 = values(static_cast<std::size_t>(kD * kCells), 0.35F);
+    std::vector<ggml_fp16_t> kv_f16(kv_f32.size());
+    for (std::size_t i = 0; i < kv_f32.size(); ++i) kv_f16[i] = ggml_fp32_to_fp16(kv_f32[i]);
+
+    for (const bool prefix : {true, false}) {
+      const std::uint64_t rows = prefix ? 2048 : 6144;
+      const std::vector<float> q_f32 = values(static_cast<std::size_t>(kD * rows * kHeads), 0.35F);
+      const std::vector<float> mask = MakeNopeMask(rows, kCells, /*sparse=*/!prefix);
+      for (const bool out_f16_flag : {false, true}) {
+        Device mem;
+        auto arena = kg::TensorArena::Create(32);
+        ASSERT_TRUE(arena) << arena.error().detail;
+        ggml_context* ctx = arena->context();
+        auto* q = PlaceDirectTensor(
+            mem,
+            ggml_new_tensor_3d(ctx, GGML_TYPE_F32, static_cast<std::int64_t>(kD),
+                               static_cast<std::int64_t>(rows), static_cast<std::int64_t>(kHeads)),
+            q_f32);
+        auto* k_cache =
+            PlaceDirectTensor(mem,
+                              ggml_new_tensor_2d(ctx, GGML_TYPE_F16, static_cast<std::int64_t>(kD),
+                                                 static_cast<std::int64_t>(kCells)),
+                              kv_f16);
+        auto* k_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                                  static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                  k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+        auto* v_3d = ggml_view_3d(ctx, k_cache, static_cast<std::int64_t>(kD),
+                                  static_cast<std::int64_t>(kCells), 1, k_cache->nb[1],
+                                  k_cache->nb[1] * static_cast<std::size_t>(kCells), 0);
+        kg::TensorArena::Bind(k_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+        kg::TensorArena::Bind(v_3d, reinterpret_cast<std::uintptr_t>(k_cache->data));
+        auto* mask_dev = PlaceMaskTensor(mem, ctx, rows, kCells, mask, /*misalign_mask=*/false);
+        ggml_tensor* out =
+            out_f16_flag
+                ? make_f16_out(mem, ctx, q, k_3d, v_3d, mask_dev)
+                : PlaceDirectTensor<float>(
+                      mem, ggml_flash_attn_ext(ctx, q, k_3d, v_3d, mask_dev, scale, 0.0F, 0.0F));
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        if (prefix) kg::SetFlashAttnCausalMask(out);
+        ASSERT_TRUE(kg::CheckFlashAttnMmaMla(out).has_value());
+
+        for (int i = 0; i < 2; ++i) {
+          ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out).has_value());
+        }
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<double> times_ms;
+        for (int s = 0; s < 5; ++s) {
+          const auto t0 = std::chrono::steady_clock::now();
+          ASSERT_TRUE(kg::FlashAttnMmaMla(gpu.launch(), out).has_value());
+          EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto t1 = std::chrono::steady_clock::now();
+          times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        gpu.Finish();
+        std::sort(times_ms.begin(), times_ms.end());
+        std::printf("Bench Nope512 F16KV T=%lu KV=%lu %s out=%s: %.3f ms\n",
+                    static_cast<unsigned long>(rows), static_cast<unsigned long>(kCells),
+                    prefix ? "causal    " : "sparse2048", out_f16_flag ? "F16" : "F32",
+                    times_ms[times_ms.size() / 2]);
+      }
+    }
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, Wave7CF16CublasGemmOverridesGpuParity) {
+  auto& gpu = Gpu::Instance();
+  std::mt19937 random(7070016);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto fill_f32 = [&](std::size_t n) {
+    std::vector<float> out(n);
+    for (float& v : out) v = normal(random) * 0.25F;
+    return out;
+  };
+  const auto to_f16 = [](const std::vector<float>& src) {
+    std::vector<ggml_fp16_t> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) dst[i] = ggml_fp32_to_fp16(src[i]);
+    return dst;
+  };
+
+  struct Case {
+    const char* label;
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t m;
+    std::int64_t batch;
+  };
+  const std::array<Case, 2> cases{{
+      {.label = "KDA g_b [128,4096]x[128,6]", .k = 128, .n = 4096, .m = 6, .batch = 1},
+      {.label = "MLA W_vb [512,128,64]x[512,16,64]", .k = 512, .n = 128, .m = 16, .batch = 64},
+  }};
+
+  for (const Case& c : cases) {
+    const std::vector<float> w_f32 = fill_f32(static_cast<std::size_t>(c.k * c.n * c.batch));
+    const std::vector<ggml_fp16_t> w_f16 = to_f16(w_f32);
+    const std::vector<float> x_f32 = fill_f32(static_cast<std::size_t>(c.k * c.m * c.batch));
+
+    Device mem;
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena) << arena.error().detail;
+    ggml_context* ctx = arena->context();
+    ggml_tensor* w =
+        PlaceDirectTensor(mem, ggml_new_tensor_3d(ctx, GGML_TYPE_F16, c.k, c.n, c.batch), w_f16);
+    ggml_tensor* x =
+        PlaceDirectTensor(mem, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.k, c.m, c.batch), x_f32);
+    ggml_tensor* dst = PlaceDirectTensor<float>(mem, ggml_mul_mat(ctx, w, x));
+
+    const auto plan = kg::PlanMulMatCublas(gpu.launch(), dst);
+    ASSERT_TRUE(plan.has_value()) << c.label << ": " << plan.error().detail;
+    const auto status = kg::MulMatCublas(gpu.launch(), dst);
+    ASSERT_TRUE(status.has_value()) << c.label << ": " << status.error().detail;
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    gpu.Finish();
+
+    const std::size_t total = static_cast<std::size_t>(c.n * c.m * c.batch);
+    std::vector<float> got(total);
+    EXPECT_EQ(cudaMemcpy(got.data(), dst->data, total * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    double worst = 0.0;
+    for (std::int64_t b = 0; b < c.batch; ++b) {
+      for (std::int64_t col = 0; col < c.m; ++col) {
+        for (std::int64_t row = 0; row < c.n; ++row) {
+          double acc = 0.0;
+          const std::size_t w_off = static_cast<std::size_t>((b * c.n + row) * c.k);
+          const std::size_t x_off = static_cast<std::size_t>((b * c.m + col) * c.k);
+          for (std::int64_t kk = 0; kk < c.k; ++kk) {
+            acc += static_cast<double>(
+                       ggml_fp16_to_fp32(w_f16[w_off + static_cast<std::size_t>(kk)])) *
+                   static_cast<double>(x_f32[x_off + static_cast<std::size_t>(kk)]);
+          }
+          const double act =
+              static_cast<double>(got[static_cast<std::size_t>((b * c.m + col) * c.n + row)]);
+          const double diff = act - acc;
+          err_sq += diff * diff;
+          ref_sq += acc * acc;
+          worst = std::max(worst, std::abs(diff));
+        }
+      }
+    }
+    const double nmse = ref_sq > 0.0 ? err_sq / ref_sq : err_sq;
+    EXPECT_LE(nmse, 1e-5) << c.label;
+    EXPECT_LE(worst, 5e-2) << c.label;
+    std::printf("Wave7C F16 cuBLAS override %-36s: worst=%.2e nmse=%.2e\n", c.label, worst, nmse);
+  }
+}
+
 }  // namespace
 }  // namespace llmp
