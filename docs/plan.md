@@ -581,6 +581,16 @@ quantized drafters matched to EXL3 targets (M3.5's EXL3 work).
    192E pruned, 72.1 GB backbone), `unsloth/DeepSeek-V4.1-Flash-1017-GGUF@dfcee0ec`
    (`dspark` Q8_0 7.98 GB), and `Plus-Ten/DeepSeek-V4.1-Flash-1017-TensorFold-EXL3-2.9bpw@3273823e`
    (210.8 GB) + `deepseek-ai/DeepSeek-V4.1-Flash-1017@08c8657f` Engram shards 47–48.
+   *Owner update, 2026-12-14:* prefer the newer
+   [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+   (`@8108c1f4`, MIT; same `deepseek_v41` architecture and tensor layout as
+   `1017`, 763B total / 510.3 GB base checkpoint including ~203 GB FP8 Engram
+   shards 47–48, with parallel tool calling and large agent/coding gains). At
+   M4 entry, pin and archive calibrated 1-Spark and 2-Spark `1214` quants
+   (EXL3 / GGUF / GSQ-RCO + `1214` Engram shards 47–48 + `1214` DSpark drafter
+   and `mmproj`; day-one `PixelML/DeepSeek-V4.1-Flash-1214-EXL3-3bpw` is
+   223.0 GB uncalibrated), keeping the archived `1017` lineup only as a
+   fallback.
 3. **Amazon Ergo** (`Amazon-FMR/Ergo@5700ec7d`, *owner addition 2026-12-01*,
    candidate to evaluate at M4 entry once Spark-fitting quants appear): a
    ~1.1T-total / 55B-active coding MoE (`ErgoForCausalLM`, `model_type: "ergo"`,
