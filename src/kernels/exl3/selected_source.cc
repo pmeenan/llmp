@@ -2217,8 +2217,12 @@ bool AcceptsSibling(const execution::CapabilityQuery& q) {
   // Q35-C6 measured 2 huge equal matrices (e.g. 5120x17408 gate+up) as neutral/slightly
   // slower when fused because each already saturates 48 SMs; 3 siblings (Q+K+V),
   // small/mid pairs (shared MLP gate+up), and unequal Q+K pairs (min_n <= 4096) win.
+  // W10-A measured M=1 under PDL at 4096x12288 (5-bpw: 267.93 vs 2x140.27 us;
+  // 6-bpw: 313.99 vs 2x163.38 us) as strictly faster when fused into 1 sibling launch,
+  // while 4096x24576 remains slower (539.71 vs 2x264.55 us).
   if constexpr (Count == 2) {
-    if (min_n > 4096) return false;
+    const int max_min_n = (q.rows == 1 && (q.features & execution::kPdl) != 0U) ? 12288 : 4096;
+    if (min_n > max_min_n) return false;
   }
   auto& devices = GenericPacked();
   const std::scoped_lock lock(devices.mutex);

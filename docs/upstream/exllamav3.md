@@ -222,6 +222,14 @@
   128-bit `uint4` (`ld.global.cs.L2::cache_hint.v4.b32`, `lanes < 20`) with
   `kLocalPf = 4 == kFold` (50% fewer `LDG`s and zero runtime modulo).
   Candidate upstream decode GEMV and MoE improvements.
+  Patch `0034-llmp-exl3-w10a-pdl-sync.patch` fixes a latent PDL completion
+  hazard in `llmp/llmp_exl3_prompt_moe.cu` and `llmp/llmp_exl3_prompt_moe.cuh`
+  by inserting `__syncthreads()` immediately before
+  `cudaTriggerProgrammaticLaunchCompletion()` in `BuildPromptItemsFastKernel`
+  (`0029`) and the four FP8 PromptMoE kernels (`PromptRotInItemFp8Kernel`,
+  `PromptRequantXdFp8Kernel`, `PromptGuFp8Kernel`, `PromptDownFp8Kernel`,
+  `0031`) so all threads in the CTA complete global writes before signaling
+  dependent grids. Candidate upstream prefill MoE correctness fix.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

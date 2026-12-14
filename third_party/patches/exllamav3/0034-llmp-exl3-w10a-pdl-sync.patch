@@ -1,0 +1,46 @@
+diff --git a/llmp/llmp_exl3_prompt_moe.cu b/llmp/llmp_exl3_prompt_moe.cu
+--- a/llmp/llmp_exl3_prompt_moe.cu
++++ b/llmp/llmp_exl3_prompt_moe.cu
+@@ -125,6 +125,7 @@ __global__ void BuildPromptItemsFastKernel(const std::int64_t* count, const std:
+     }
+   }
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  __syncthreads();
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ }
+@@ -402,6 +403,7 @@ __global__ void __launch_bounds__(256, 4) PromptRotInItemFp8Kernel(
+   }
+ #endif  // __CUDA_ARCH__ >= 890
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  __syncthreads();
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ }
+@@ -533,6 +535,7 @@ __global__ void __launch_bounds__(256, 4) PromptRequantXdFp8Kernel(
+   }
+ #endif  // __CUDA_ARCH__ >= 890
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  __syncthreads();
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ }
+diff --git a/llmp/llmp_exl3_prompt_moe.cuh b/llmp/llmp_exl3_prompt_moe.cuh
+--- a/llmp/llmp_exl3_prompt_moe.cuh
++++ b/llmp/llmp_exl3_prompt_moe.cuh
+@@ -1216,6 +1216,7 @@ __global__ void __launch_bounds__(512, 1) PromptGuFp8Kernel(
+   }
+ #endif  // __CUDA_ARCH__ >= 890
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  __syncthreads();
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ }
+@@ -1513,6 +1514,7 @@ __global__ void __launch_bounds__(256, 2) PromptDownFp8Kernel(
+   }
+ #endif  // __CUDA_ARCH__ >= 890
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  __syncthreads();
+   cudaTriggerProgrammaticLaunchCompletion();
+ #endif
+ }

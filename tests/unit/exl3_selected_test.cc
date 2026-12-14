@@ -1000,17 +1000,19 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
     EXPECT_EQ(default_plan->steps.size(), rows == 1 ? 2U : 3U);
     if (rows == 1)
       EXPECT_EQ(ordinary_backend.registry->at(default_plan->steps.front().implementation).name,
-                "exl3.pinned.40g.multi_linear.mgemm");
+                "exl3.device.sibling2_linear.mgemm");
     auto default_direct = graph(rows, true);
     ASSERT_TRUE(default_direct);
     const auto default_typed = pl::Plan(std::move(*default_direct), *ordinary_backend.registry,
                                         ordinary_backend.device, {});
     ASSERT_TRUE(default_typed) << default_typed.error().detail;
     ASSERT_EQ(default_typed->steps.size(), 1U);
-    // The multi-GEMM's row tiles to D2's measured 144 rows.
-    const std::string paired = rows >= 17 && rows <= 144
-                                   ? "exl3.device.multi_linear.mgemm.row_tiles"
-                                   : "exl3.device.multi_linear.mgemm";
+    // At rows == 1 under PDL, 2-sibling PDL GEMV (min_n <= 12288) wins;
+    // the multi-GEMM's row tiles cover 17..144 rows.
+    const std::string paired =
+        rows == 1 ? "exl3.device.sibling2_linear.mgemm"
+                  : (rows >= 17 && rows <= 144 ? "exl3.device.multi_linear.mgemm.row_tiles"
+                                               : "exl3.device.multi_linear.mgemm");
     EXPECT_EQ(ordinary_backend.registry->at(default_typed->steps.front().implementation).name,
               paired);
     if (rows == 1) {
@@ -3841,6 +3843,74 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
                     .bytes = sib_sb});
     EXPECT_FALSE(bad_w_bound.has_value());
   }
+}
+
+TEST(Exl3SelectedTest, Sibling2AcceptsDense12288AtM1UnderPdlOnly) {
+  namespace execution = llmp::execution;
+  namespace fmt = llmp::format;
+  ex::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto* table : {&capacity.gemm, &capacity.multi})
+    for (auto& output : *table)
+      for (auto& rate : output) rate.fill(capacity.sms);
+  const auto source = ex::SelectedSource(ex::FrozenCache::k40G, {}, capacity, /*generic=*/true);
+  ASSERT_TRUE(source) << (source ? "" : source.error());
+  auto registry = execution::Registry::Create((*source)->Implementations());
+  ASSERT_TRUE(registry);
+
+  const auto has_sibling2 = [&](std::uint64_t rows, std::uint64_t n, std::uint32_t features) {
+    fmt::EncodingParams wp{};
+    wp.k_bits = 5;
+    wp.codebook = fmt::Codebook::kMul1;
+    std::array<execution::OperandFormat, 5> operands{{
+        {.operand = 0,
+         .encoding = fmt::Encoding::kExl3Trellis,
+         .layout = fmt::Layout::kExl3Tiles,
+         .params = wp,
+         .ne = {4096, n, 1, 1}},
+        {.operand = 1,
+         .encoding = fmt::Encoding::kExl3Trellis,
+         .layout = fmt::Layout::kExl3Tiles,
+         .params = wp,
+         .ne = {4096, n, 1, 1}},
+        {.operand = 2,
+         .encoding = fmt::Encoding::kF16,
+         .layout = fmt::Layout::kDense,
+         .ne = {4096, rows, 1, 1}},
+        {.operand = execution::kOutputOperand,
+         .encoding = fmt::Encoding::kF16,
+         .layout = fmt::Layout::kDense,
+         .ne = {n, rows, 1, 1}},
+        {.operand = static_cast<std::uint8_t>(execution::kOutputOperand + 1),
+         .encoding = fmt::Encoding::kF16,
+         .layout = fmt::Layout::kDense,
+         .ne = {n, rows, 1, 1}},
+    }};
+    ir::ProductParams params{};
+    execution::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kPreparedProducts),
+                                 .operands = operands,
+                                 .rows = rows,
+                                 .k = 4096,
+                                 .n = n,
+                                 .arch = 121,
+                                 .features = features,
+                                 .params = std::as_bytes(std::span(&params, 1))};
+    const auto candidates = execution::Candidates(*registry, q);
+    return std::ranges::any_of(candidates, [&](std::size_t idx) {
+      return registry->at(idx).name == "exl3.device.sibling2_linear.mgemm";
+    });
+  };
+
+  const std::uint32_t with_pdl = execution::kF16Mma | execution::kPdl;
+  const std::uint32_t without_pdl = execution::kF16Mma;
+  // M=1 with PDL accepts 4096x12288 dense FFN gate+up sibling fusion.
+  EXPECT_TRUE(has_sibling2(1, 12288, with_pdl));
+  // Without PDL or at M>1 or wider than 12288, 2-sibling fusion stays gated at min_n <= 4096.
+  EXPECT_FALSE(has_sibling2(1, 12288, without_pdl));
+  EXPECT_FALSE(has_sibling2(2, 12288, with_pdl));
+  EXPECT_FALSE(has_sibling2(1, 16384, with_pdl));
+  // Mid/small pairs (min_n <= 4096) remain accepted with or without PDL.
+  EXPECT_TRUE(has_sibling2(1, 4096, without_pdl));
+  EXPECT_TRUE(has_sibling2(2, 4096, with_pdl));
 }
 
 }  // namespace
