@@ -651,8 +651,10 @@ class Call final : public SelectedCall {
     }
     if (kind == Kind::kDenseMxfp8 || kind == Kind::kDenseMxfp8Glu) {
       const int slice_n = std::min(n, kReconstructSliceColumns);
-      return Align(DenseMxfp8InputScratchBytes(rows, k)) +
-             Align(DenseMxfp8WeightScratchBytes(slice_n, k)) + Align(mxfp8_ws_bytes);
+      const std::uint64_t x_scratch = (kind == Kind::kDenseMxfp8 && x_prequantized)
+                                          ? 0U
+                                          : Align(DenseMxfp8InputScratchBytes(rows, k));
+      return x_scratch + Align(DenseMxfp8WeightScratchBytes(slice_n, k)) + Align(mxfp8_ws_bytes);
     }
     if (kind == Kind::kDenseMxfp8Sibling) {
       int max_slice_n = 0;
@@ -661,8 +663,9 @@ class Call final : public SelectedCall {
         max_slice_n = std::max(max_slice_n, std::min(s.n, kReconstructSliceColumns));
         max_ws = std::max(max_ws, s.ws_bytes);
       }
-      return Align(DenseMxfp8InputScratchBytes(rows, k)) +
-             Align(DenseMxfp8WeightScratchBytes(max_slice_n, k)) + Align(max_ws);
+      const std::uint64_t x_scratch =
+          x_prequantized ? 0U : Align(DenseMxfp8InputScratchBytes(rows, k));
+      return x_scratch + Align(DenseMxfp8WeightScratchBytes(max_slice_n, k)) + Align(max_ws);
     }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
@@ -733,11 +736,12 @@ class Call final : public SelectedCall {
       return 2U + (convert_input ? 1U : 0U) +
              ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
     if (kind == Kind::kDenseMxfp8 || kind == Kind::kDenseMxfp8Glu) {
-      return 2U + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
-                                              kReconstructSliceColumns));
+      const std::uint64_t base = (kind == Kind::kDenseMxfp8 && x_prequantized) ? 1U : 2U;
+      return base + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
+                                                kReconstructSliceColumns));
     }
     if (kind == Kind::kDenseMxfp8Sibling) {
-      std::uint64_t total = 2U;
+      std::uint64_t total = x_prequantized ? 1U : 2U;
       for (const auto& s : mxfp8_siblings) {
         total += 2U * static_cast<unsigned>((s.n + kReconstructSliceColumns - 1) /
                                             kReconstructSliceColumns);
@@ -1096,8 +1100,16 @@ class Call final : public SelectedCall {
     if (kind == Kind::kDenseMxfp8) {
       const auto xf = x ? x.facts() : TensorFacts{};
       const auto yf = y ? y.facts() : TensorFacts{};
-      if (!x || !y || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
-          xf.ne[0] != k || xf.ne[1] != rows || xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous ||
+      const std::uint64_t expected_mxfp8 = DenseMxfp8InputScratchBytes(rows, k);
+      const bool x_ok = x_prequantized
+                            ? (expected_mxfp8 > 0 && xf.type == StorageType::kI8 && xf.contiguous &&
+                               xf.bytes == expected_mxfp8 &&
+                               xf.ne[0] == static_cast<std::int64_t>(expected_mxfp8) &&
+                               xf.ne[1] == 1 && xf.ne[2] == 1 && xf.ne[3] == 1)
+                            : (xf.type == (convert_input ? StorageType::kF32 : StorageType::kF16) &&
+                               xf.ne[0] == k && xf.ne[1] == rows && xf.ne[2] == 1 &&
+                               xf.ne[3] == 1 && xf.contiguous);
+      if (!x || !y || !x_ok ||
           yf.type != (output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
           yf.ne[0] != n || yf.ne[1] != rows || yf.ne[2] != 1 || yf.ne[3] != 1 || !yf.contiguous) {
         return Reject("EXL3 dense MXFP8 operand descriptors changed before Bind");
@@ -1114,7 +1126,7 @@ class Call final : public SelectedCall {
                       .codebook = codebook,
                       .half_bit = half_bit};
       const int slice_n = std::min(n, kReconstructSliceColumns);
-      const std::uint64_t x_bytes = Align(DenseMxfp8InputScratchBytes(rows, k));
+      const std::uint64_t x_bytes = x_prequantized ? 0U : Align(expected_mxfp8);
       const std::uint64_t w_bytes = Align(DenseMxfp8WeightScratchBytes(slice_n, k));
       const std::uint64_t needed_ws = DenseMxfp8WorkspaceBytes(
           rows, n, k, output, runtime.launch->sm_count(), runtime.launch->device());
@@ -1122,8 +1134,8 @@ class Call final : public SelectedCall {
         return Reject("EXL3 dense MXFP8 CUTLASS workspace exceeds declared scratch");
       }
       bound->dense_mxfp8 = {.weights = weights,
-                            .x = Address(x),
-                            .x_mxfp8 = scratch.base,
+                            .x = x_prequantized ? 0U : Address(x),
+                            .x_mxfp8 = x_prequantized ? Address(x) : scratch.base,
                             .w_mxfp8 = scratch.base + x_bytes,
                             .y = Address(y),
                             .workspace = mxfp8_ws_bytes > 0 ? scratch.base + x_bytes + w_bytes : 0,
@@ -1131,7 +1143,7 @@ class Call final : public SelectedCall {
                             .output = output,
                             .m = rows,
                             .x_is_f32 = convert_input,
-                            .x_already_quantized = false};
+                            .x_already_quantized = x_prequantized};
       if (auto checked = CheckDenseMxfp8(bound->dense_mxfp8); !checked) {
         return std::unexpected(Convert(checked.error()));
       }
@@ -1211,8 +1223,16 @@ class Call final : public SelectedCall {
         return Reject("EXL3 dense MXFP8 sibling count out of bounds");
       }
       const auto xf = x ? x.facts() : TensorFacts{};
-      if (!x || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
-          xf.ne[0] != k || xf.ne[1] != rows || xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous) {
+      const std::uint64_t expected_mxfp8 = DenseMxfp8InputScratchBytes(rows, k);
+      const bool x_ok = x_prequantized
+                            ? (expected_mxfp8 > 0 && xf.type == StorageType::kI8 && xf.contiguous &&
+                               xf.bytes == expected_mxfp8 &&
+                               xf.ne[0] == static_cast<std::int64_t>(expected_mxfp8) &&
+                               xf.ne[1] == 1 && xf.ne[2] == 1 && xf.ne[3] == 1)
+                            : (xf.type == (convert_input ? StorageType::kF32 : StorageType::kF16) &&
+                               xf.ne[0] == k && xf.ne[1] == rows && xf.ne[2] == 1 &&
+                               xf.ne[3] == 1 && xf.contiguous);
+      if (!x || !x_ok) {
         return Reject("EXL3 dense MXFP8 sibling input descriptor changed before Bind");
       }
       if (!disjoint(x)) {
@@ -1224,7 +1244,7 @@ class Call final : public SelectedCall {
         max_slice_n = std::max(max_slice_n, std::min(s.n, kReconstructSliceColumns));
         max_ws = std::max(max_ws, s.ws_bytes);
       }
-      const std::uint64_t x_bytes = Align(DenseMxfp8InputScratchBytes(rows, k));
+      const std::uint64_t x_bytes = x_prequantized ? 0U : Align(expected_mxfp8);
       const std::uint64_t w_bytes = Align(DenseMxfp8WeightScratchBytes(max_slice_n, k));
       bound->dense_mxfp8_siblings.reserve(mxfp8_siblings.size());
       for (std::size_t i = 0; i < mxfp8_siblings.size(); ++i) {
@@ -1253,8 +1273,8 @@ class Call final : public SelectedCall {
                         .half_bit = s.half_bit};
         DenseMxfp8Operands op{
             .weights = weights,
-            .x = Address(x),
-            .x_mxfp8 = scratch.base,
+            .x = x_prequantized ? 0U : Address(x),
+            .x_mxfp8 = x_prequantized ? Address(x) : scratch.base,
             .w_mxfp8 = scratch.base + x_bytes,
             .y = Address(s.y),
             .workspace = max_ws > 0 ? scratch.base + x_bytes + w_bytes : 0,
@@ -1262,7 +1282,7 @@ class Call final : public SelectedCall {
             .output = s.output,
             .m = rows,
             .x_is_f32 = convert_input,
-            .x_already_quantized = (i > 0U),
+            .x_already_quantized = x_prequantized || (i > 0U),
         };
         if (auto checked = CheckDenseMxfp8(op); !checked) {
           return std::unexpected(Convert(checked.error()));
@@ -1518,6 +1538,7 @@ class Call final : public SelectedCall {
   bool fp8_prefill = false;
   std::uint64_t mxfp8_ws_bytes = 0;
   Mxfp8GluKind mxfp8_glu_kind = Mxfp8GluKind::kSwiGluClamp;
+  bool x_prequantized = false;
   TensorRef up;
   struct DenseMxfp8SiblingSpec {
     std::vector<TensorRef> parts;
@@ -1578,6 +1599,14 @@ bool Dense(const SelectedOperand& operand, format::Encoding encoding) {
          operand.desc.format.encoding == encoding &&
          operand.desc.format.layout == format::Layout::kDense && ir::IsContiguous(operand.desc) &&
          operand.desc.ne(2) == 1 && operand.desc.ne(3) == 1;
+}
+bool IsPrequantizedMxfp8(const TensorRef& tensor, int rows, int k) {
+  if (!tensor) return false;
+  const auto xf = tensor.facts();
+  const std::uint64_t expected = DenseMxfp8InputScratchBytes(rows, k);
+  return expected > 0 && xf.type == StorageType::kI8 && xf.contiguous && xf.bytes == expected &&
+         xf.ne[0] == static_cast<std::int64_t>(expected) && xf.ne[1] == 1 && xf.ne[2] == 1 &&
+         xf.ne[3] == 1;
 }
 constexpr std::array kF16 = {format::Encoding::kF16};
 constexpr std::array kOutputs = {format::Encoding::kF16, format::Encoding::kF32};
@@ -3289,6 +3318,7 @@ class Source final : public kernels::SelectedSource {
     call->parts = *parts;
     if (kind == Kind::kDenseMxfp8) {
       if (!defaults_) return Reject("EXL3 dense MXFP8 requires device defaults");
+      call->x_prequantized = IsPrequantizedMxfp8(x.tensor, call->rows, call->k);
       call->mxfp8_ws_bytes =
           DenseMxfp8WorkspaceBytes(call->rows, call->n, call->k, call->output, defaults_->sms);
       return call;
@@ -3879,6 +3909,7 @@ class Source final : public kernels::SelectedSource {
     call->rows = static_cast<int>(x.desc.ne(1));
     call->k = static_cast<int>(x.desc.ne(0));
     call->x = x.tensor;
+    call->x_prequantized = IsPrequantizedMxfp8(x.tensor, call->rows, call->k);
     call->mxfp8_siblings.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
       const auto idx = static_cast<std::size_t>(i);

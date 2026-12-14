@@ -54,11 +54,13 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/common/lower.h"
+#include "kernels/common/selected_operation.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
@@ -7542,7 +7544,7 @@ TEST(GgmlLowerTest, KdaDecayChunkAndNormGateLowering) {
     };
     const pl::StepShape shape{
         .phase = pl::Phase::kPrefill,
-        .segments = {{.rows = kT, .outputs = 1}},
+        .segments = {{.rows = static_cast<std::uint32_t>(kT), .outputs = 1}},
     };
     const pl::PlanOptions opts{
         .staged = std::move(staged),
@@ -7703,7 +7705,7 @@ TEST(GgmlLowerTest, KdaConvDecayChunkAndNormGateLowering) {
     };
     const pl::StepShape shape{
         .phase = pl::Phase::kPrefill,
-        .segments = {{.rows = kT, .outputs = 1}},
+        .segments = {{.rows = static_cast<std::uint32_t>(kT), .outputs = 1}},
     };
     const pl::PlanOptions opts{
         .staged = std::move(staged),
@@ -7986,6 +7988,489 @@ TEST(GgmlLowerTest, StridedBatchedCublasElidesPermuteCont) {
   ASSERT_NE(reshape_out, nullptr);
   EXPECT_NE(mm_node->data, nullptr);
   EXPECT_EQ(mm_node->data, reshape_out->data);
+}
+
+namespace {
+
+class MockExl3Mxfp8Call final : public kn::SelectedCall {
+ public:
+  explicit MockExl3Mxfp8Call(const kn::SelectedSource* owner) : SelectedCall(owner) {}
+  std::uint64_t scratch_bytes() const override { return 0; }
+  std::uint64_t host_bytes() const override { return 64; }
+  std::uint64_t launches() const override { return 1; }
+  std::expected<std::unique_ptr<kn::BoundSelectedCall>, kn::KernelFailure> Bind(
+      const llmp::execution::Implementation& /*impl*/, kn::SelectedLaunch& /*launch*/,
+      kn::SelectedWorkspace /*scratch*/) const override {
+    return std::unexpected(kn::KernelFailure{.detail = "mock call does not bind"});
+  }
+};
+
+class MockExl3Mxfp8Source final : public kn::SelectedSource {
+ public:
+  struct RecordedInput {
+    std::string impl;
+    kn::StorageType type = kn::StorageType::kOther;
+    std::uint64_t bytes = 0;
+  };
+  mutable std::vector<RecordedInput> recorded;
+
+  std::vector<llmp::execution::Implementation> Implementations() const override {
+    using llmp::execution::Capability;
+    using llmp::execution::Implementation;
+    using llmp::execution::OperandRule;
+    using llmp::format::Encoding;
+    using llmp::format::Layout;
+    static constexpr std::array kTrellis = {Encoding::kExl3Trellis};
+    static constexpr std::array kTiles = {Layout::kExl3Tiles};
+    static constexpr std::array kF32 = {Encoding::kF32};
+    static constexpr std::array kDense = {Layout::kDense};
+    static constexpr std::array<OperandRule, 3> kLinearRules = {{
+        {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+        {.operand = 1, .encodings = kF32, .layouts = kDense},
+        {.operand = llmp::execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+    }};
+    static constexpr std::array<OperandRule, 4> kSib2Rules = {{
+        {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+        {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+        {.operand = 2, .encodings = kF32, .layouts = kDense},
+        {.operand = llmp::execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+    }};
+    auto accepts_mxfp8 = +[](const llmp::execution::CapabilityQuery& q) {
+      if (q.params.size() < sizeof(ir::ProductParams)) return false;
+      ir::ProductParams pp{};
+      std::memcpy(&pp, q.params.data(), sizeof(pp));
+      return pp.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+    };
+    Implementation lin;
+    lin.name = "exl3.device.linear.mxfp8.f32_input";
+    lin.operation = ir::Primitive(ir::Op::kMatMul);
+    lin.source = "exl3";
+    lin.revision = "mock";
+    lin.variant = "mock exl3 mxfp8 linear";
+    lin.capability = Capability{
+        .op = ir::Primitive(ir::Op::kMatMul),
+        .operands = kLinearRules,
+        .device = {.needs = llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma},
+        .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+        .priority = 100,
+        .accepts = accepts_mxfp8,
+        .product_arithmetic =
+            +[](const llmp::execution::CapabilityQuery&) {
+              return ir::ProductArithmetic::kMxfp8F32;
+            },
+    };
+    Implementation sib2;
+    sib2.name = "exl3.device.sibling2_linear.mxfp8";
+    sib2.operation = ir::Fused(ir::FusedKind::kPreparedProducts);
+    sib2.source = "exl3";
+    sib2.revision = "mock";
+    sib2.variant = "mock exl3 mxfp8 sibling2";
+    sib2.capability = Capability{
+        .op = ir::Fused(ir::FusedKind::kPreparedProducts),
+        .operands = kSib2Rules,
+        .device = {.needs = llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma},
+        .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+        .priority = 110,
+        .accepts = accepts_mxfp8,
+        .product_arithmetic =
+            +[](const llmp::execution::CapabilityQuery&) {
+              return ir::ProductArithmetic::kMxfp8F32;
+            },
+    };
+    Implementation fallback;
+    fallback.name = "exl3.device.linear.f32_input";
+    fallback.operation = ir::Primitive(ir::Op::kMatMul);
+    fallback.source = "exl3";
+    fallback.revision = "mock";
+    fallback.variant = "mock exl3 f16 fallback";
+    fallback.capability = Capability{
+        .op = ir::Primitive(ir::Op::kMatMul),
+        .operands = kLinearRules,
+        .priority = 50,
+    };
+    return {std::move(lin), std::move(sib2), std::move(fallback)};
+  }
+  std::vector<llmp::execution::TunedShape> Tuning(std::uint32_t /*arch*/) const override {
+    return {};
+  }
+  bool Owns(std::string_view implementation) const override {
+    return implementation == "exl3.device.linear.mxfp8.f32_input" ||
+           implementation == "exl3.device.sibling2_linear.mxfp8" ||
+           implementation == "exl3.device.linear.f32_input";
+  }
+  std::uint64_t persistent_bytes() const override { return 0; }
+  std::expected<std::unique_ptr<kn::SelectedCall>, kn::KernelFailure> Lower(
+      const llmp::execution::Implementation& impl, const ir::Node& /*node*/,
+      std::span<const kn::SelectedOperand> inputs,
+      std::span<const kn::SelectedOperand> /*outputs*/) const override {
+    const auto& x = inputs.back();
+    const auto xf = x.tensor.facts();
+    recorded.push_back(RecordedInput{
+        .impl = impl.name,
+        .type = xf.type,
+        .bytes = xf.bytes,
+    });
+    return std::make_unique<MockExl3Mxfp8Call>(this);
+  }
+  std::expected<std::unique_ptr<kn::SelectedLaunch>, kn::KernelFailure> Launch(
+      int /*device*/, llmp::providers::DeviceExecution& /*execution*/,
+      llmp::providers::StreamId /*stream*/, kn::SelectedWorkspace /*persistent*/) const override {
+    return std::unexpected(kn::KernelFailure{.detail = "mock source does not launch"});
+  }
+};
+
+llmp::format::TensorFormat Exl3WeightFormat(std::uint64_t k, std::uint64_t n) {
+  return llmp::format::TensorFormat{
+      .encoding = llmp::format::Encoding::kExl3Trellis,
+      .params = {.k_bits = 4, .codebook = llmp::format::Codebook::kMul1},
+      .layout = llmp::format::Layout::kExl3Tiles,
+      .shape = ir::ShapeOf({k, n}),
+  };
+}
+
+std::vector<std::pair<std::string, llmp::format::PartRole>> Exl3WeightParts(
+    const llmp::format::TensorFormat& fmt, std::string_view prefix) {
+  std::vector<std::pair<std::string, llmp::format::PartRole>> parts;
+  const auto extents = llmp::format::PartsOf(fmt);
+  if (extents) {
+    for (const auto& extent : extents->parts()) {
+      parts.emplace_back(std::format("{}.{}", prefix, static_cast<unsigned>(extent.role)),
+                         extent.role);
+    }
+  }
+  return parts;
+}
+
+}  // namespace
+
+TEST(GgmlLowerTest, KdaConvDecayChunkNormGateMxfp8Lowering) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  MockExl3Mxfp8Source mock_source;
+  auto decls = kg::PlanningImplementations();
+  for (auto& impl : mock_source.Implementations()) decls.push_back(std::move(impl));
+  const auto registry = llmp::execution::Registry::Create(std::move(decls)).value();
+
+  constexpr std::uint64_t kD = 128;
+  constexpr std::uint64_t kH = 4;
+  constexpr std::uint64_t kW = kH * kD;
+  constexpr std::uint64_t kC = 3 * kW;
+  constexpr std::uint64_t kQk = 2 * kW;
+  constexpr std::uint64_t kOutN = 256;
+
+  enum class Case { kMxfp8Elided, kSmallRows, kEscapingNg };
+  for (const Case tc : {Case::kMxfp8Elided, Case::kSmallRows, Case::kEscapingNg}) {
+    mock_source.recorded.clear();
+    const std::uint64_t kT = tc == Case::kSmallRows ? 64 : 128;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kC, kT})));
+    const auto conv_w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({4, kC})),
+                                 ir::WeightRef{.component = 1, .role = 0});
+    const auto alpha = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto dt_b = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, 1})),
+                               ir::WeightRef{.component = 1, .role = 1});
+    const auto a_in = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({1, kH, 1})),
+                               ir::WeightRef{.component = 1, .role = 2});
+    const auto beta_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, kH, kT})));
+    const auto ng_w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kD})),
+                               ir::WeightRef{.component = 1, .role = 3});
+    const auto ng_z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto wo = b.Weight(Exl3WeightFormat(kW, kOutN), ir::WeightRef{.component = 1, .role = 4});
+    const auto state_row = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const ir::StateRef conv_state_ref{.stage = 0, .tensor = 0, .layer = 0, .segment = 0};
+    const ir::StateRef rec_state_ref{.stage = 0, .tensor = 1, .layer = 0, .segment = 0};
+    const auto conv_state =
+        b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({3 * kC, 1})), conv_state_ref);
+    const auto rec_state =
+        b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({kD * kD * kH, 1})), rec_state_ref);
+
+    const auto conv =
+        b.Fused(ir::FusedKind::kGdnConv, std::array{x, conv_state, conv_w},
+                ir::GdnConvParams{
+                    .eps = 1e-6F, .scale = 1.0F / 11.313708F, .qk_channels = kQk, .head = kD})[0];
+    const auto hist =
+        b.Fused(ir::FusedKind::kGdnHistory, std::array{x}, ir::GdnHistoryParams{.taps = 3})[0];
+    b.CacheStore(conv_state, hist, state_row);
+
+    const std::uint64_t el = 4;
+    const auto nb = std::array<std::uint64_t, 4>{el, kD * el, kC * el, kC * kT * el};
+    const auto q = b.View(conv, ir::ShapeOf({kD, kH, kT, 1}), nb, 0);
+    const auto k = b.View(conv, ir::ShapeOf({kD, kH, kT, 1}), nb, kW * el);
+    const auto v = b.View(conv, ir::ShapeOf({kD, kH, kT, 1}), nb, 2 * kW * el);
+
+    const auto decay = b.Fused(ir::FusedKind::kKdaDecayGate, std::array{alpha, dt_b, a_in},
+                               ir::KdaDecayGateParams{.out_scale = -5.0F, .a_scale = -1.0F})[0];
+    const auto beta = b.Unary(beta_in, ir::UnaryFn::kSigmoid);
+    const auto step_out =
+        b.Fused(ir::FusedKind::kGdnStep, std::array{q, k, v, decay, beta, rec_state, state_row},
+                ir::GdnStepParams{.write = true})[0];
+    const auto ng = b.Fused(ir::FusedKind::kNormGate, std::array{step_out, ng_w, ng_z},
+                            ir::NormGateParams{.eps = 1e-5F, .gate = ir::NormGateFn::kSigmoid})[0];
+    const auto ng_flat = b.Reshape(ng, ir::ShapeOf({kW, kT}));
+    const auto y = b.MatMul(wo, ng_flat);
+    b.Output(y);
+    if (tc == Case::kEscapingNg) {
+      b.Output(ng);
+    }
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                   {.tensor = alpha, .kind = co::InputKind::kFeatures},
+                   {.tensor = beta_in, .kind = co::InputKind::kFeatures},
+                   {.tensor = ng_z, .kind = co::InputKind::kFeatures},
+                   {.tensor = state_row, .kind = co::InputKind::kPositions}},
+        .weights = {{.tensor = conv_w,
+                     .ref = {.component = 1, .role = 0},
+                     .parts = {{"cw", PartRole::kData}}},
+                    {.tensor = dt_b,
+                     .ref = {.component = 1, .role = 1},
+                     .parts = {{"dt", PartRole::kData}}},
+                    {.tensor = a_in,
+                     .ref = {.component = 1, .role = 2},
+                     .parts = {{"ai", PartRole::kData}}},
+                    {.tensor = ng_w,
+                     .ref = {.component = 1, .role = 3},
+                     .parts = {{"nw", PartRole::kData}}},
+                    {.tensor = wo,
+                     .ref = {.component = 1, .role = 4},
+                     .parts = Exl3WeightParts(Exl3WeightFormat(kW, kOutN), "wo")}},
+        .state = {{.tensor = conv_state, .ref = conv_state_ref},
+                  {.tensor = rec_state, .ref = rec_state_ref}},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(kT), .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x, alpha, beta_in, ng_z, state_row},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy{};
+    policy.numerical_candidates.push_back(pl::NumericalChange::kMxfp8ProductInput);
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole role) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL) +
+             (static_cast<std::uint64_t>(role) * 0x100000ULL);
+    };
+    addr.state = [](const ir::StateRef& ref) -> std::uint64_t {
+      return 0x80000000ULL + (static_cast<std::uint64_t>(ref.tensor) * 0x1000000ULL);
+    };
+    const kg::LowerOptions lower_opts{.selected_source = &mock_source};
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device(), lower_opts);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const ggml_tensor* ng_tensor = nullptr;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kKdaConvDecayChunkNormGateName) {
+        ASSERT_FALSE(s.nodes.empty());
+        ng_tensor = s.nodes.back();
+      }
+    }
+    ASSERT_NE(ng_tensor, nullptr);
+    ASSERT_EQ(mock_source.recorded.size(), 1U);
+    const std::uint64_t expected_mxfp8 = kg::mxfp8::RowsLayout{.k = kW, .rows = kT}.bytes();
+    if (tc == Case::kMxfp8Elided) {
+      EXPECT_EQ(ng_tensor->type, GGML_TYPE_I8);
+      EXPECT_EQ(ggml_nbytes(ng_tensor), expected_mxfp8);
+      EXPECT_EQ(mock_source.recorded[0].impl, "exl3.device.linear.mxfp8.f32_input");
+      EXPECT_EQ(mock_source.recorded[0].type, kn::StorageType::kI8);
+      EXPECT_EQ(mock_source.recorded[0].bytes, expected_mxfp8);
+    } else {
+      EXPECT_EQ(ng_tensor->type, GGML_TYPE_F32);
+      EXPECT_EQ(mock_source.recorded[0].type, kn::StorageType::kF32);
+    }
+  }
+}
+
+TEST(GgmlLowerTest, SinkhornCorridorMxfp8Lowering) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  MockExl3Mxfp8Source mock_source;
+  auto decls = kg::PlanningImplementations();
+  for (auto& impl : mock_source.Implementations()) decls.push_back(std::move(impl));
+  const auto registry = llmp::execution::Registry::Create(std::move(decls)).value();
+
+  constexpr std::uint64_t kW = 512;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr std::uint64_t kN = 256;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+  enum class Case { kMxfp8OnlyLinear, kMxfp8OnlySibling2, kDualMxfp8, kSmallRows, kEscapingOnly };
+  for (const Case tc : {Case::kMxfp8OnlyLinear, Case::kMxfp8OnlySibling2, Case::kDualMxfp8,
+                        Case::kSmallRows, Case::kEscapingOnly}) {
+    mock_source.recorded.clear();
+    const std::uint64_t kRows = tc == Case::kSmallRows ? 64 : 128;
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto y0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})),
+                             ir::WeightRef{.component = 1, .role = 0});
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})),
+                                ir::WeightRef{.component = 1, .role = 1});
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})),
+                               ir::WeightRef{.component = 1, .role = 2});
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})),
+                               ir::WeightRef{.component = 1, .role = 3});
+    const auto w0 = b.Weight(Exl3WeightFormat(kW, kN), ir::WeightRef{.component = 1, .role = 4});
+    const auto w1 = b.Weight(Exl3WeightFormat(kW, kN), ir::WeightRef{.component = 1, .role = 5});
+
+    // Corridor 0: kSinkhornHcInit
+    const auto init_outs =
+        b.Fused(ir::FusedKind::kSinkhornHcInit, std::array{x0, fn, scale, base, norm}, kParams);
+    const auto normed0 = init_outs[0];
+    const auto post0 = init_outs[1];
+    const auto comb0 = init_outs[2];
+    // Corridor 1: kSinkhornHcPostPre
+    const auto post_outs =
+        b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                std::array{y0, x0, post0, comb0, fn, scale, base, norm}, kParams);
+    const auto h1 = post_outs[0];
+    const auto normed1 = post_outs[1];
+    b.Output(h1);
+
+    std::vector<co::StepWeight> weights{
+        {.tensor = fn, .ref = {.component = 1, .role = 0}, .parts = {{"fn", PartRole::kData}}},
+        {.tensor = scale, .ref = {.component = 1, .role = 1}, .parts = {{"sc", PartRole::kData}}},
+        {.tensor = base, .ref = {.component = 1, .role = 2}, .parts = {{"ba", PartRole::kData}}},
+        {.tensor = norm, .ref = {.component = 1, .role = 3}, .parts = {{"no", PartRole::kData}}},
+    };
+    const auto add_exl3_weight = [&](ir::TensorId tid, std::uint16_t role, const char* prefix) {
+      weights.push_back({.tensor = tid,
+                         .ref = {.component = 1, .role = role},
+                         .parts = Exl3WeightParts(Exl3WeightFormat(kW, kN), prefix)});
+    };
+
+    if (tc == Case::kEscapingOnly) {
+      b.Output(normed0);
+      b.Output(normed1);
+    } else if (tc == Case::kMxfp8OnlySibling2) {
+      add_exl3_weight(w0, 4, "w0");
+      add_exl3_weight(w1, 5, "w1");
+      const auto prod0 = b.Fused(ir::FusedKind::kPreparedProducts, std::array{w0, w1, normed0},
+                                 ir::ProductParams{.arithmetic = ir::ProductArithmetic::kMxfp8F32});
+      const auto prod1 = b.Fused(ir::FusedKind::kPreparedProducts, std::array{w0, w1, normed1},
+                                 ir::ProductParams{.arithmetic = ir::ProductArithmetic::kMxfp8F32});
+      b.Output(prod0[0]);
+      b.Output(prod0[1]);
+      b.Output(prod1[0]);
+      b.Output(prod1[1]);
+    } else {
+      add_exl3_weight(w0, 4, "w0");
+      b.Output(b.MatMul(w0, normed0));
+      b.Output(b.MatMul(w0, normed1));
+      if (tc == Case::kDualMxfp8) {
+        b.Output(b.Unary(normed0, ir::UnaryFn::kSilu));
+        b.Output(b.Unary(normed1, ir::UnaryFn::kSilu));
+      }
+    }
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x0, .kind = co::InputKind::kFeatures},
+                   {.tensor = y0, .kind = co::InputKind::kFeatures}},
+        .weights = std::move(weights),
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(kRows), .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x0, y0},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy{};
+    policy.numerical_candidates.push_back(pl::NumericalChange::kMxfp8ProductInput);
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole role) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL) +
+             (static_cast<std::uint64_t>(role) * 0x100000ULL);
+    };
+    const kg::LowerOptions lower_opts{.selected_source = &mock_source};
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device(), lower_opts);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const ggml_tensor* init_blob = nullptr;
+    const ggml_tensor* post_blob = nullptr;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kSinkhornPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        init_blob = s.nodes[0];
+      }
+      if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        post_blob = s.nodes[0];
+      }
+    }
+    ASSERT_NE(init_blob, nullptr);
+    ASSERT_NE(post_blob, nullptr);
+
+    std::uint32_t expected_mode = 0U;
+    if (tc == Case::kMxfp8OnlyLinear || tc == Case::kMxfp8OnlySibling2) {
+      expected_mode = 1U;
+    } else if (tc == Case::kDualMxfp8) {
+      expected_mode = 2U;
+    }
+    const auto init_layout =
+        kg::SinkhornCorridorShape(kW, kHc, kRows, false, false, false, false, expected_mode);
+    const auto post_layout =
+        kg::SinkhornCorridorShape(kW, kHc, kRows, true, false, false, false, expected_mode);
+    ASSERT_TRUE(init_layout.has_value());
+    ASSERT_TRUE(post_layout.has_value());
+
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(init_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(ggml_nbytes(init_blob), init_layout->output_bytes);
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(post_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(ggml_nbytes(post_blob), post_layout->output_bytes);
+
+    if (tc != Case::kEscapingOnly) {
+      ASSERT_EQ(mock_source.recorded.size(), 2U);
+      const std::uint64_t expected_mxfp8 = kg::mxfp8::RowsLayout{.k = kW, .rows = kRows}.bytes();
+      for (const auto& rec : mock_source.recorded) {
+        if (expected_mode != 0U) {
+          EXPECT_EQ(rec.type, kn::StorageType::kI8);
+          EXPECT_EQ(rec.bytes, expected_mxfp8);
+        } else {
+          EXPECT_EQ(rec.type, kn::StorageType::kF32);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

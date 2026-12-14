@@ -698,6 +698,43 @@ class Lowering {
   // physical buffer (D-126 kBf16ResidualCarry), while the IR stays F32.
   std::set<std::uint32_t> sinkhorn_bf16_h_out_;
   std::set<const ggml_tensor*> bf16_hc_residuals_;
+  // Pre-quantized MXFP8 producer elisions: kNormGate nodes writing MXFP8
+  // RowsLayout directly (GGML_TYPE_I8), SinkhornCorridor nodes writing
+  // MXFP8-only (1U) or Dual F32+MXFP8 (2U), and the Dual-mode MXFP8 view by
+  // planned TensorId.v.
+  std::set<std::uint32_t> norm_gate_mxfp8_;
+  std::set<std::uint32_t> mxfp8_passthrough_reshapes_;
+  std::map<std::uint32_t, std::uint32_t> sinkhorn_mxfp8_normed_;
+  std::map<std::uint32_t, ggml_tensor*> mxfp8_view_;
+  bool IsExl3Mxfp8XInput(const ir::Node& n, std::string_view impl, std::size_t src_idx) const {
+    if (!options_.selected_source || !options_.selected_source->Owns(impl)) return false;
+    if (n.key == ir::Primitive(Op::kMatMul)) {
+      return impl.contains(".linear.mxfp8") && n.nsrc == 2U && src_idx == 1U;
+    }
+    if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
+      return impl.contains(".sibling") && impl.ends_with(".mxfp8") && n.nsrc == n.nout + 1U &&
+             src_idx == n.nout;
+    }
+    return false;
+  }
+  bool IsExl3Mxfp8Consumer(NodeId r, TensorId t) const {
+    if (!r.valid() || r.v >= p_.nodes().size() || !needed_[r.v]) return false;
+    const ir::Node& rn = p_.node(r);
+    const std::string_view impl = Selected(r);
+    std::size_t x_idx = rn.nsrc;
+    if (rn.key == ir::Primitive(Op::kMatMul)) {
+      x_idx = 1U;
+    } else if (rn.key == ir::Fused(FusedKind::kPreparedProducts)) {
+      x_idx = rn.nout;
+    } else {
+      return false;
+    }
+    if (!IsExl3Mxfp8XInput(rn, impl, x_idx) || rn.src[x_idx] != t) return false;
+    for (std::size_t j = 0; j < rn.nsrc; ++j) {
+      if (j != x_idx && rn.src[j] == t) return false;
+    }
+    return true;
+  }
   // A multi-part weight's parts' tensors, by planned tensor.
   std::map<std::uint32_t, std::map<format::PartRole, ggml_tensor*>> parts_;
   std::vector<std::tuple<ggml_tensor*, const co::StepWeight*, format::PartRole>> part_leaves_;
@@ -2777,6 +2814,11 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       continue;
     }
     ggml_tensor* made = made_.at(tensor.v);
+    if (IsExl3Mxfp8XInput(n, implementation.name, i)) {
+      if (const auto mv = mxfp8_view_.find(tensor.v); mv != mxfp8_view_.end()) {
+        made = mv->second;
+      }
+    }
     SelectedOperand operand{
         .id = tensor, .desc = p_.tensor(tensor), .tensor = Ref(made), .parts = {}};
     if (made == nullptr) return Refused("a selected-source input was not made");
@@ -2979,6 +3021,13 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
     return MakeSelected(id, n);
   switch (n.key.op) {
     case Op::kReshape: {
+      if (mxfp8_passthrough_reshapes_.contains(id.v)) {
+        ggml_tensor* src = made_.at(n.src[0].v);
+        if (src == nullptr) return Refused("an MXFP8 passthrough reshape source was not made");
+        made_.at(n.out[0].v) = src;
+        quiet_.at(id.v) = true;
+        return {};
+      }
       if (n.nsrc == 1 && n.nout == 1 &&
           (parts_.contains(n.src[0].v) || ir::UnitBytes(p_.tensor(n.out[0]).format) == 0)) {
         const auto whole = WholeWeightReshape(n.out[0]);
@@ -9612,18 +9661,31 @@ std::uint64_t Lowering::Written(TensorId root) {
     written_[root.v] = WrittenBytes(p_, root);
     if (root.valid()) {
       const NodeId prod = p_.producer(root);
-      if (prod.valid() && sinkhorn_bf16_h_out_.contains(prod.v)) {
+      if (prod.valid() && norm_gate_mxfp8_.contains(prod.v)) {
         const ir::Node& made = p_.node(prod);
-        if (made.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && made.nout >= 4 &&
-            made.out[0] == root) {
+        if (made.key == ir::Fused(FusedKind::kNormGate) && made.nout == 1U && made.out[0] == root) {
+          const ir::TensorDesc& o = p_.tensor(made.src[0]);
+          written_[root.v] = mxfp8::RowsLayout{.k = o.ne(0) * o.ne(1), .rows = o.ne(2)}.bytes();
+        }
+      } else if (prod.valid() && (sinkhorn_bf16_h_out_.contains(prod.v) ||
+                                  sinkhorn_mxfp8_normed_.contains(prod.v))) {
+        const ir::Node& made = p_.node(prod);
+        if ((made.key == ir::Fused(FusedKind::kSinkhornHcInit) ||
+             made.key == ir::Fused(FusedKind::kSinkhornHcPostPre)) &&
+            made.nout >= 3U && made.out[0] == root) {
+          const bool has_post = made.key.fused == FusedKind::kSinkhornHcPostPre;
           const auto p = made.Params<ir::SinkhornPreParams>();
-          const ir::TensorDesc& x = p_.tensor(made.src[1]);
-          const bool dual_normed = p.dual_normed && made.nout == 5U;
-          const bool f16_normed =
-              !dual_normed && p_.tensor(made.out[1]).format.encoding == Encoding::kF16;
-          if (const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2),
-                                                        /*has_post=*/true, f16_normed, dual_normed,
-                                                        /*bf16_h_out=*/true)) {
+          const ir::TensorDesc& x = p_.tensor(made.src[has_post ? 1 : 0]);
+          const std::size_t normed_idx = has_post ? 1U : 0U;
+          const bool dual_normed = p.dual_normed && made.nout == (has_post ? 5U : 4U);
+          const bool f16_normed = !dual_normed && made.nout > normed_idx &&
+                                  p_.tensor(made.out[normed_idx]).format.encoding == Encoding::kF16;
+          const bool bf16_h_out = has_post && sinkhorn_bf16_h_out_.contains(prod.v);
+          const std::uint32_t mxfp8_normed =
+              sinkhorn_mxfp8_normed_.contains(prod.v) ? sinkhorn_mxfp8_normed_.at(prod.v) : 0U;
+          if (const auto layout =
+                  SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed,
+                                        dual_normed, bf16_h_out, mxfp8_normed)) {
             written_[root.v] = layout->output_bytes;
           }
         }
@@ -9771,6 +9833,9 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
     const auto role = p_.tensor(fact.root).role;
     if (role == ir::Role::kActivation || role == ir::Role::kOutput || role == ir::Role::kInput)
       alignment = std::max(alignment, fact.alignment);
+  }
+  if (!norm_gate_mxfp8_.empty() || !sinkhorn_mxfp8_normed_.empty()) {
+    alignment = std::max<std::uint64_t>(alignment, 256U);
   }
   const auto steps = scheduled_ ? std::span<const planner::Selected>(physical_steps_)
                                 : std::span<const planner::Selected>(plan_.steps);
@@ -10365,9 +10430,11 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         norm_mode = 1U;
       }
       const bool bf16_h_out = has_post && sinkhorn_bf16_h_out_.contains(id.v);
+      const std::uint32_t mxfp8_normed =
+          sinkhorn_mxfp8_normed_.contains(id.v) ? sinkhorn_mxfp8_normed_.at(id.v) : 0U;
       const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
                                                 static_cast<std::uint64_t>(tokens), has_post,
-                                                f16_normed, dual_normed, bf16_h_out);
+                                                f16_normed, dual_normed, bf16_h_out, mxfp8_normed);
       if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
       const SinkhornCorridorParams cp{.rms_eps = p.eps,
                                       .hc_eps = p.hc_eps,
@@ -10375,12 +10442,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                                       .iterations = p.iterations,
                                       .has_post = has_post ? 1U : 0U,
                                       .f16_normed = norm_mode,
-                                      .bf16_h_out = bf16_h_out ? 1U : 0U};
+                                      .bf16_h_out = bf16_h_out ? 1U : 0U,
+                                      .mxfp8_normed = mxfp8_normed};
       ggml_tensor* y_add = (has_post && n.nsrc > 8 && n.src[8].valid()) ? src(8) : nullptr;
       ggml_tensor* blob =
           has_post ? SinkhornCorridorPostCompact(c_, src(0), src(1), src(2), src(3), src(4), src(5),
                                                  src(6), src(7), cp, y_add)
-                   : SinkhornCorridorInit(c_, src(0), src(1), src(2), src(3), src(4), cp);
+                   : SinkhornCorridorInitCompact(c_, src(0), src(1), src(2), src(3), src(4), cp);
       if (!blob) return Refused("Sinkhorn corridor descriptors");
       Node(blob, id);
       placed_root_[n.out[0].v] = blob;
@@ -10393,16 +10461,35 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(h_out, id);
         set(out_idx++, h_out);
       }
-      ggml_tensor* normed = TypedView(c_, blob, f16_normed ? GGML_TYPE_F16 : GGML_TYPE_F32, width,
-                                      tokens, static_cast<std::size_t>(layout->normed_off));
+      if (mxfp8_normed == 1U) {
+        const mxfp8::RowsLayout mxfp8_rows{.k = static_cast<std::uint64_t>(width),
+                                           .rows = static_cast<std::uint64_t>(tokens)};
+        ggml_tensor* normed_mxfp8 =
+            TypedView(c_, blob, GGML_TYPE_I8, static_cast<std::int64_t>(mxfp8_rows.bytes()), 1,
+                      static_cast<std::size_t>(layout->normed_mxfp8_off));
+        Node(normed_mxfp8, id);
+        set(out_idx++, normed_mxfp8);
+      } else {
+        ggml_tensor* normed = TypedView(c_, blob, f16_normed ? GGML_TYPE_F16 : GGML_TYPE_F32, width,
+                                        tokens, static_cast<std::size_t>(layout->normed_off));
+        Node(normed, id);
+        set(out_idx++, normed);
+        if (mxfp8_normed == 2U) {
+          const mxfp8::RowsLayout mxfp8_rows{.k = static_cast<std::uint64_t>(width),
+                                             .rows = static_cast<std::uint64_t>(tokens)};
+          ggml_tensor* normed_mxfp8 =
+              TypedView(c_, blob, GGML_TYPE_I8, static_cast<std::int64_t>(mxfp8_rows.bytes()), 1,
+                        static_cast<std::size_t>(layout->normed_mxfp8_off));
+          Node(normed_mxfp8, id);
+          mxfp8_view_[n.out[normed_ir_idx].v] = normed_mxfp8;
+        }
+      }
       ggml_tensor* post = TypedView(c_, blob, GGML_TYPE_F32, hc, tokens,
                                     static_cast<std::size_t>(layout->post_off));
       ggml_tensor* comb = TypedView3D(c_, blob, GGML_TYPE_F32, hc, hc, tokens,
                                       static_cast<std::size_t>(layout->comb_off));
-      Node(normed, id);
       Node(post, id);
       Node(comb, id);
-      set(out_idx++, normed);
       set(out_idx++, post);
       set(out_idx++, comb);
       if (dual_normed) {
@@ -10967,7 +11054,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       } else if (out_enc == format::Encoding::kF16) {
         out_type = GGML_TYPE_F16;
       }
-      const ggml_type type = into.valid() ? GGML_TYPE_I8 : out_type;
+      const ggml_type type =
+          (into.valid() || norm_gate_mxfp8_.contains(id.v)) ? GGML_TYPE_I8 : out_type;
       ggml_tensor* t =
           GdnNormGate(c_, src(0), src(1), z, p.eps, type, static_cast<std::int32_t>(p.gate));
       Node(t, id);
@@ -13228,6 +13316,112 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       }
       if (all_ok) {
         sinkhorn_bf16_h_out_.insert(made.v);
+      }
+    }
+  }
+  if (options_.selected_source != nullptr &&
+      (in_.addresses.measuring() || (in_.addresses.activations % 256U) == 0U)) {
+    std::set<std::uint32_t> saved_tensors;
+    if (in_.token) {
+      for (const co::CommitSave& s : in_.token->step.saves) {
+        if (s.tensor.valid() && s.tensor.v < plan_.tensors.size() &&
+            plan_.tensors[s.tensor.v].valid()) {
+          saved_tensors.insert(plan_.tensors[s.tensor.v].v);
+        }
+        if (s.rows.valid() && s.rows.v < plan_.tensors.size() && plan_.tensors[s.rows.v].valid()) {
+          saved_tensors.insert(plan_.tensors[s.rows.v].v);
+        }
+      }
+    }
+    std::set<std::uint32_t> folded_producers;
+    for (const auto& [prepare, producer] : folded_) {
+      (void)prepare;
+      if (producer.valid()) folded_producers.insert(producer.v);
+    }
+    const auto escapes = [&](TensorId t) {
+      return std::ranges::contains(p_.outputs(), t) || std::ranges::contains(p_.keep(), t) ||
+             saved_tensors.contains(t.v);
+    };
+    for (std::uint32_t i = 0; i < p_.nodes().size(); ++i) {
+      if (!needed_[i]) continue;
+      const NodeId id{i};
+      const ir::Node& n = p_.node(id);
+      const std::string_view impl = Selected(id);
+      if (n.key == ir::Fused(FusedKind::kNormGate) && impl == kGdnNormGateName && n.nout == 1U &&
+          n.nsrc == 3U && !folded_producers.contains(i)) {
+        const ir::TensorDesc& o = p_.tensor(n.src[0]);
+        const ir::TensorDesc& z = p_.tensor(n.src[2]);
+        const TensorId ng = n.out[0];
+        if (o.format.encoding == Encoding::kF32 && o.ne(0) == 128U && o.ne(2) >= 128U &&
+            o.ne(3) == 1U &&
+            (z.format.encoding == Encoding::kF32 || z.format.encoding == Encoding::kBF16)) {
+          std::vector<std::uint32_t> reshapes;
+          auto all_mxfp8 = [&](auto&& self, TensorId t) -> bool {
+            if (escapes(t)) return false;
+            const auto& readers = readers_.at(t.v);
+            if (readers.empty()) return false;
+            for (const NodeId r : readers) {
+              if (IsExl3Mxfp8Consumer(r, t)) continue;
+              if (r.valid() && r.v < p_.nodes().size() && needed_[r.v]) {
+                const ir::Node& rn = p_.node(r);
+                if (rn.key == ir::Primitive(Op::kReshape) && rn.nsrc == 1U && rn.nout == 1U &&
+                    rn.src[0] == t && self(self, rn.out[0])) {
+                  reshapes.push_back(r.v);
+                  continue;
+                }
+              }
+              return false;
+            }
+            return true;
+          };
+          if (all_mxfp8(all_mxfp8, ng)) {
+            norm_gate_mxfp8_.insert(i);
+            for (const std::uint32_t r : reshapes) mxfp8_passthrough_reshapes_.insert(r);
+          }
+        }
+        continue;
+      }
+      const bool is_init =
+          n.key == ir::Fused(FusedKind::kSinkhornHcInit) && impl == kSinkhornPreCorridorName;
+      const bool is_post =
+          n.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && impl == kSinkhornPostPreCorridorName;
+      if (!is_init && !is_post) continue;
+      const std::size_t normed_ir_idx = is_post ? 1U : 0U;
+      if (n.nout <= normed_ir_idx || !n.out[normed_ir_idx].valid()) continue;
+      const auto p = n.Params<ir::SinkhornPreParams>();
+      const bool dual_normed = p.dual_normed && n.nout == (is_post ? 5U : 4U);
+      const bool f16_normed =
+          !dual_normed && p_.tensor(n.out[normed_ir_idx]).format.encoding == Encoding::kF16;
+      if (dual_normed || f16_normed) continue;
+      const TensorId x_id = n.src[is_post ? 1U : 0U];
+      const ir::TensorDesc& x = p_.tensor(x_id);
+      if ((x.ne(0) % 128U) != 0U || x.ne(2) < 128U) continue;
+      const auto aligned16 = [&](TensorId tid) {
+        return !tid.valid() || (p_.tensor(tid).view_offset % 16U) == 0U;
+      };
+      bool ops_aligned = aligned16(x_id) && aligned16(n.src[is_post ? 4U : 1U]) &&
+                         aligned16(n.src[is_post ? 7U : 4U]);
+      if (is_post) {
+        ops_aligned = ops_aligned && aligned16(n.src[0U]) &&
+                      (n.nsrc <= 8U || !n.src[8U].valid() || aligned16(n.src[8U]));
+      }
+      if (!ops_aligned) continue;
+      const TensorId normed = n.out[normed_ir_idx];
+      std::size_t mxfp8_readers = 0;
+      std::size_t other_readers = 0;
+      for (const NodeId r : readers_.at(normed.v)) {
+        if (IsExl3Mxfp8Consumer(r, normed)) {
+          ++mxfp8_readers;
+        } else {
+          ++other_readers;
+        }
+      }
+      if (mxfp8_readers == 0U) continue;
+      const std::uint32_t mode = (other_readers == 0U && !escapes(normed)) ? 1U : 2U;
+      const bool bf16_h_out = is_post && sinkhorn_bf16_h_out_.contains(i);
+      if (SinkhornCorridorShape(x.ne(0), p.streams, x.ne(2), is_post, /*f16_normed=*/false,
+                                /*dual_normed=*/false, bf16_h_out, mode)) {
+        sinkhorn_mxfp8_normed_[i] = mode;
       }
     }
   }
