@@ -2192,11 +2192,6 @@ Checked ValidateMoeExperts(const Ctx& c) {
   LLMP_TRY(Bool(c, 17));
   return Zero(c, 18, 2);
 }
-// The other kinds of MoeExpertsParams: no scale_input (bytes 16-19 zero).
-Checked ValidateMoeParams(const Ctx& c) {
-  LLMP_TRY(ValidateFlag1Reserved2(c));
-  return Zero(c, 16, 4);
-}
 Checked ValidateMatMulIdGlu(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Zero(c, 3, 1));
@@ -2206,6 +2201,17 @@ Checked ValidateMatMulIdGlu(const Ctx& c) {
       p.glu.arithmetic != ProductArithmetic::kBf16F32) {
     return Fail(GraphError::kParams, c,
                 "mul_mat_id_glu arithmetic must be implementation, block32_q8_sum_f32 or bf16_f32");
+  }
+  return Zero(c, 16, 4);
+}
+Checked ValidateRoutedExperts(const Ctx& c) {
+  LLMP_TRY(Bool(c, 1));
+  LLMP_TRY(Zero(c, 3, 1));
+  const auto p = c.params<MoeExpertsParams>();
+  if (p.glu.arithmetic != ProductArithmetic::kImplementation &&
+      p.glu.arithmetic != ProductArithmetic::kMxfp8F32) {
+    return Fail(GraphError::kParams, c,
+                "routed_experts arithmetic must be implementation or mxfp8_f32");
   }
   return Zero(c, 16, 4);
 }

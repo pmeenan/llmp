@@ -1611,6 +1611,58 @@ void SelectedMxfp8ProductRewrite(RewriteContext& c, const Match& m, std::size_t 
   c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
 }
 
+// W75-Glue: Dense trellis products (Op::kMatMul) quantize activations and
+// reconstructed tiles to MXFP8 E4M3 when D-126 product.mxfp8_input is qualified
+// (or candidate_numerics mxfp8_product_input) and a capable backend
+// (kHwFp8 | kBlockScaledMma, m >= 128, 128-aligned) exists.
+std::optional<Match> TrellisMxfp8ProductMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || p.nsrc != 2 || p.nout != 1 || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  auto params = p.Params<ir::ProductParams>();
+  if (params.accumulate != ir::Accumulate::kDefault ||
+      params.arithmetic != ir::ProductArithmetic::kImplementation ||
+      params.hint != ir::ProductHint::kNone) {
+    return std::nullopt;
+  }
+  if (!c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), p) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates,
+                             NumericalChange::kMxfp8ProductInput)) {
+    return std::nullopt;
+  }
+  const auto& w = c.tensor(p.src[0]);
+  const auto& x = c.tensor(p.src[1]);
+  const auto& y = c.tensor(p.out[0]);
+  if (!std::holds_alternative<ir::WeightRef>(w.binding) ||
+      w.format.encoding != format::Encoding::kExl3Trellis ||
+      w.format.layout != format::Layout::kExl3Tiles ||
+      (x.format.encoding != format::Encoding::kF32 &&
+       x.format.encoding != format::Encoding::kF16) ||
+      (y.format.encoding != format::Encoding::kF32 &&
+       y.format.encoding != format::Encoding::kF16)) {
+    return std::nullopt;
+  }
+  params.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+  const std::array<const ir::TensorDesc*, 2> src{&w, &x};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, p.key, src, out, std::as_bytes(std::span(&params, 1)))) {
+    return std::nullopt;
+  }
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void TrellisMxfp8ProductRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& p = c.original().node(m.nodes.front());
+  ContextOf(c, p);
+  auto params = p.Params<ir::ProductParams>();
+  params.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+  const std::array src{c.Map(p.src[0]), c.Map(p.src[1])};
+  const std::array out{c.original().tensor(p.out[0])};
+  c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
+}
+
 // VEncFA: a maskless F32 attention (the encoder towers' bidirectional
 // attention.spatial) reads its K and V rounded to F16, so a flash kernel
 // (F32 query, F16 K/V, F32 result) computes it instead of the quadratic
@@ -5649,6 +5701,13 @@ constexpr std::array kPatterns = {
             .match = &SelectedMxfp8ProductMatch,
             .own_checks = true,
             .rewrite = &SelectedMxfp8ProductRewrite,
+            .numerical_change = NumericalChange::kMxfp8ProductInput},
+    Pattern{.name = "trellis_mxfp8_inputs",
+            .result = ir::Primitive(Op::kMatMul),
+            .anchors = kProductAnchors,
+            .match = &TrellisMxfp8ProductMatch,
+            .own_checks = true,
+            .rewrite = &TrellisMxfp8ProductRewrite,
             .numerical_change = NumericalChange::kMxfp8ProductInput},
     // Round 1: over round 0's fused nodes.
     Pattern{.name = "hc_fold_inputs",

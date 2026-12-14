@@ -2867,12 +2867,16 @@ Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
     return b.Fused(FusedKind::kAddId, sources)[0];
   };
   const TensorId x = pad_dim0(b.Reshape(d.Packed(d.s(3)), S(width, 1, rows)), stored_width);
-  TensorId gate = slice_dim0(b.MatMulId(d.s(0), x, d.s(4)), p.hidden);
-  TensorId up = slice_dim0(b.MatMulId(d.s(1), x, d.s(4)), p.hidden);
+  ProductParams mm_params{};
+  mm_params.arithmetic = p.glu.arithmetic;
+  GluParams glu_params = p.glu;
+  glu_params.arithmetic = ProductArithmetic::kImplementation;
+  TensorId gate = slice_dim0(b.MatMulId(d.s(0), x, d.s(4), mm_params), p.hidden);
+  TensorId up = slice_dim0(b.MatMulId(d.s(1), x, d.s(4), mm_params), p.hidden);
   gate = add_bias(gate, d.s(7));
   up = add_bias(up, d.s(8));
-  const TensorId act = pad_dim0(b.Glu(gate, up, p.glu), stored_hidden);
-  TensorId down = slice_dim0(b.MatMulId(d.s(2), act, d.s(4)), width);
+  const TensorId act = pad_dim0(b.Glu(gate, up, glu_params), stored_hidden);
+  TensorId down = slice_dim0(b.MatMulId(d.s(2), act, d.s(4), mm_params), width);
   down = add_bias(down, d.s(9));
   if (!b.ok() || !d.check(d.t(gate).ne(0) == p.hidden, GraphError::kShape,
                           "gate and up of the hidden width")) {

@@ -1634,6 +1634,14 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_FALSE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, 9U);
+    } else if (native_name == "exl3.device.linear.mxfp8") {
+      // Dense EXL3 MXFP8 prefill (W75-Glue): gated on kHwFp8 | kBlockScaledMma and kMxfp8F32.
+      EXPECT_EQ(impl.capability->priority, 6);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_FALSE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.min_rows, 128U);
+      EXPECT_EQ(impl.capability->device.needs,
+                llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma);
     } else if (native_name == "exl3.device.sibling2_linear.mgemm" ||
                native_name == "exl3.device.sibling3_linear.mgemm") {
       // Column-sliced decode multi-GEMM for 2 or 3 sibling projections.
@@ -3177,6 +3185,406 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
   }
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+}
+
+TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(facts);
+  const std::uint32_t arch = facts->architecture / 10U;
+  const std::uint32_t features = llmp::execution::FeaturesForArch(arch);
+  if ((features & (llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma)) !=
+      (llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma)) {
+    GTEST_SKIP() << "device lacks HW FP8 + block-scaled MMA";
+  }
+  if (!ex::CompiledForDevice(arch)) {
+    GTEST_SKIP() << "EXL3 kernels not compiled for this device";
+  }
+  auto source = ex::DeviceSelectedSource(0);
+  ASSERT_TRUE(source) << source.error();
+  namespace pl = llmp::planner;
+  auto declarations = (*source)->Implementations();
+  for (auto& impl : kg::Implementations()) declarations.push_back(std::move(impl));
+  const auto registry = llmp::execution::Registry::Create(std::move(declarations)).value();
+  const pl::DeviceFacts device{.device_class = std::format("sm_{}", arch), .arch = arch};
+
+  auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free_dev)>> allocations;
+  const auto alloc = [&](std::uint64_t bytes) -> void* {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    allocations.emplace_back(p, free_dev);
+    return p;
+  };
+  const auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) {
+    EXPECT_EQ(a.size(), b.size());
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      EXPECT_TRUE(std::isfinite(a[i]));
+      EXPECT_TRUE(std::isfinite(b[i]));
+      dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+      na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+      nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return (na == 0.0 || nb == 0.0) ? 0.0 : dot / (std::sqrt(na) * std::sqrt(nb));
+  };
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto submission = execution->Submission(stream).value();
+  const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  void* persist_dev = alloc(persist_bytes);
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+       .bytes = persist_bytes});
+  ASSERT_TRUE(launch);
+
+  std::uint64_t rng = 0x517cc1b727220a95ULL;
+  const auto next_u64 = [&]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 0x2545F4914F6CDD1DULL;
+  };
+
+  pl::Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(ir::NumericalChange::kMxfp8ProductInput);
+
+  // Part 1: Dense EXL3 linear (m = 128, k = 512, n = 512, mul1 K=4).
+  {
+    constexpr int kM = 128;
+    constexpr int kK = 512;
+    constexpr int kN = 512;
+    const auto build_dense = [&](int m) {
+      ir::Builder b;
+      fmt::TensorFormat w_fmt{
+          .encoding = Encoding::kExl3Trellis,
+          .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+          .layout = fmt::Layout::kExl3Tiles,
+          .shape = ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(kN)})};
+      const auto w = b.Weight(w_fmt, ir::WeightRef{.component = 1, .role = 0});
+      const auto x = b.Input(ir::Dense(
+          Encoding::kF32, ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(m)})));
+      const auto y = b.MatMul(w, x);
+      b.Output(y);
+      return std::move(b).Finish().value();
+    };
+
+    // m = 64 (< 128) must fall back to F16 even with candidate_numerics.
+    {
+      const auto small_plan = pl::Plan(build_dense(64), registry, device, with_mxfp8);
+      ASSERT_TRUE(small_plan) << small_plan.error().detail;
+      for (const auto& step : small_plan->steps) {
+        if (!step.nodes.empty() &&
+            small_plan->graph.node(step.nodes.front()).key == ir::Primitive(ir::Op::kMatMul)) {
+          EXPECT_FALSE(registry.at(step.implementation).name.contains(".mxfp8"));
+        }
+      }
+    }
+
+    const auto f16_plan = pl::Plan(build_dense(kM), registry, device, pl::Policy{});
+    ASSERT_TRUE(f16_plan) << f16_plan.error().detail;
+    const auto mxfp8_plan = pl::Plan(build_dense(kM), registry, device, with_mxfp8);
+    ASSERT_TRUE(mxfp8_plan) << mxfp8_plan.error().detail;
+
+    const auto find_matmul_step = [](const pl::StepPlan& p) -> std::size_t {
+      for (std::size_t i = 0; i < p.steps.size(); ++i) {
+        if (!p.steps[i].nodes.empty() &&
+            p.graph.node(p.steps[i].nodes.front()).key == ir::Primitive(ir::Op::kMatMul)) {
+          return i;
+        }
+      }
+      return p.steps.size();
+    };
+    const std::size_t f16_step = find_matmul_step(*f16_plan);
+    const std::size_t mxfp8_step = find_matmul_step(*mxfp8_plan);
+    ASSERT_LT(f16_step, f16_plan->steps.size());
+    ASSERT_LT(mxfp8_step, mxfp8_plan->steps.size());
+    const auto& f16_impl = registry.at(f16_plan->steps[f16_step].implementation);
+    const auto& mxfp8_impl = registry.at(mxfp8_plan->steps[mxfp8_step].implementation);
+    const auto& f16_node = f16_plan->graph.node(f16_plan->steps[f16_step].nodes.front());
+    const auto& mxfp8_node = mxfp8_plan->graph.node(mxfp8_plan->steps[mxfp8_step].nodes.front());
+    EXPECT_FALSE(f16_impl.name.contains(".mxfp8"));
+    EXPECT_EQ(mxfp8_impl.name, "exl3.device.linear.mxfp8.f32_input");
+    EXPECT_EQ(mxfp8_node.Params<ir::ProductParams>().arithmetic, ir::ProductArithmetic::kMxfp8F32);
+
+    // Lower, bind, and execute both F16 baseline and MXFP8 candidate on GPU.
+    auto arena = kg::TensorArena::Create(16).value();
+    kg::SelectedOperand w_op;
+    w_op.desc.format = {
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+        .layout = fmt::Layout::kExl3Tiles,
+        .shape = ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(kN)})};
+    const auto extents = fmt::PartsOf(w_op.desc.format);
+    for (const auto& extent : extents->parts()) {
+      auto* t = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                   static_cast<std::int64_t>(extent.readable));
+      void* dev = alloc(extent.readable);
+      t->data = dev;
+      std::vector<std::uint16_t> host(extent.readable / 2U);
+      if (extent.role == fmt::PartRole::kCodes) {
+        for (auto& v : host) v = static_cast<std::uint16_t>(next_u64());
+      } else {
+        const float mag = extent.role == fmt::PartRole::kInputSigns
+                              ? (1.0F / std::sqrt(static_cast<float>(kK)))
+                              : 1.0F;
+        for (auto& v : host) {
+          v = ggml_fp32_to_fp16((next_u64() & 1ULL) != 0ULL ? mag : -mag);
+        }
+      }
+      ASSERT_EQ(cudaMemcpy(dev, host.data(), extent.readable, cudaMemcpyHostToDevice), cudaSuccess);
+      w_op.parts.push_back({extent.role, kg::Ref(t)});
+    }
+    w_op.tensor = w_op.parts[0].tensor;
+
+    std::vector<float> x_f32_host(static_cast<std::size_t>(kM * kK));
+    std::vector<ggml_fp16_t> x_f16_host(static_cast<std::size_t>(kM * kK));
+    for (std::size_t i = 0; i < x_f32_host.size(); ++i) {
+      x_f32_host[i] = (static_cast<float>(next_u64() & 0xffffULL) / 32768.0F - 1.0F) * 2.0F;
+      x_f16_host[i] = ggml_fp32_to_fp16(x_f32_host[i]);
+    }
+    void* x_f32_dev = alloc(x_f32_host.size() * sizeof(float));
+    void* x_f16_dev = alloc(x_f16_host.size() * sizeof(ggml_fp16_t));
+    ASSERT_EQ(cudaMemcpy(x_f32_dev, x_f32_host.data(), x_f32_host.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(x_f16_dev, x_f16_host.data(), x_f16_host.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const auto make_dense_op = [&](int d0, int d1, Encoding enc, ggml_type gtype, void* dev) {
+      kg::SelectedOperand op;
+      op.desc.format =
+          ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+      op.desc.nb = ir::NaturalStrides(op.desc.format);
+      auto* t = ggml_new_tensor_2d(arena.context(), gtype, d0, d1);
+      t->data = dev;
+      op.tensor = kg::Ref(t);
+      return op;
+    };
+    const auto run_dense = [&](const llmp::execution::Implementation& impl, const ir::Node& node,
+                               bool x_is_f32) -> std::vector<float> {
+      void* y_dev = alloc(static_cast<std::uint64_t>(kM * kN) * sizeof(float));
+      std::array<kg::SelectedOperand, 2> ins{
+          w_op,
+          x_is_f32 ? make_dense_op(kK, kM, Encoding::kF32, GGML_TYPE_F32, x_f32_dev)
+                   : make_dense_op(kK, kM, Encoding::kF16, GGML_TYPE_F16, x_f16_dev),
+      };
+      kg::SelectedOperand out_op = make_dense_op(kN, kM, Encoding::kF32, GGML_TYPE_F32, y_dev);
+      auto call =
+          (*source)->Lower(impl, node, ins, std::span<const kg::SelectedOperand>(&out_op, 1));
+      EXPECT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+      const std::uint64_t sb = (*call)->scratch_bytes();
+      void* s_dev = alloc(sb);
+      auto bound = (*call)->Bind(
+          impl, **launch,
+          {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(s_dev)),
+           .bytes = sb});
+      EXPECT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+      auto ran = (*bound)->Run(submission);
+      EXPECT_TRUE(ran) << llmp::test_support::Failed(ran)->detail;
+      EXPECT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+      std::vector<float> host(static_cast<std::size_t>(kM * kN));
+      EXPECT_EQ(cudaMemcpy(host.data(), y_dev, host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return host;
+    };
+
+    const bool f16_takes_f32 = f16_impl.name.ends_with(".f32_input");
+    const std::vector<float> ref_y = run_dense(f16_impl, f16_node, f16_takes_f32);
+    const std::vector<float> mxfp8_y = run_dense(mxfp8_impl, mxfp8_node, true);
+    EXPECT_GE(cosine(ref_y, mxfp8_y), 0.995);
+  }
+
+  // Part 2: Fused MoE EXL3 (m = 128, experts = 8, topk = 4, W = 512, F = 256, mul1 K=4).
+  {
+    constexpr int kTokens = 128;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 4;
+    constexpr int kWidth = 512;
+    constexpr int kHidden = 256;
+    const auto build_moe = [&]() {
+      ir::Builder b;
+      fmt::TensorFormat gu_fmt{
+          .encoding = Encoding::kExl3Trellis,
+          .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+          .layout = fmt::Layout::kExl3Tiles,
+          .shape = ir::ShapeOf({static_cast<unsigned>(kWidth), static_cast<unsigned>(kHidden),
+                                static_cast<unsigned>(kExperts)})};
+      fmt::TensorFormat d_fmt = gu_fmt;
+      d_fmt.shape = ir::ShapeOf({static_cast<unsigned>(kHidden), static_cast<unsigned>(kWidth),
+                                 static_cast<unsigned>(kExperts)});
+      const auto wg =
+          b.Weight(gu_fmt, ir::WeightRef{.component = 2, .role = 0, .expert_array = true});
+      const auto wu =
+          b.Weight(gu_fmt, ir::WeightRef{.component = 2, .role = 1, .expert_array = true});
+      const auto wd =
+          b.Weight(d_fmt, ir::WeightRef{.component = 2, .role = 2, .expert_array = true});
+      const auto x = b.Input(
+          ir::Dense(Encoding::kF16,
+                    ir::ShapeOf({static_cast<unsigned>(kWidth), static_cast<unsigned>(kTokens)})));
+      const auto ids = b.Input(
+          ir::Dense(Encoding::kI32,
+                    ir::ShapeOf({static_cast<unsigned>(kTopK), static_cast<unsigned>(kTokens)})));
+      const auto rw = b.Input(
+          ir::Dense(Encoding::kF32,
+                    ir::ShapeOf({static_cast<unsigned>(kTopK), static_cast<unsigned>(kTokens)})));
+      const auto x3 = b.Reshape(
+          x, ir::ShapeOf({static_cast<unsigned>(kWidth), 1U, static_cast<unsigned>(kTokens)}));
+      const auto g = b.MatMulId(wg, x3, ids);
+      const auto u = b.MatMulId(wu, x3, ids);
+      const auto act = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+      const auto d = b.MatMulId(wd, act, ids);
+      const auto y = b.ExpertReduce(d, rw, ids, {});
+      b.Output(y);
+      return std::move(b).Finish().value();
+    };
+
+    const auto f16_plan = pl::Plan(build_moe(), registry, device, pl::Policy{});
+    ASSERT_TRUE(f16_plan) << f16_plan.error().detail;
+    const auto fp8_plan = pl::Plan(build_moe(), registry, device, with_mxfp8);
+    ASSERT_TRUE(fp8_plan) << fp8_plan.error().detail;
+
+    const auto find_moe_step = [](const pl::StepPlan& p) -> std::size_t {
+      for (std::size_t i = 0; i < p.steps.size(); ++i) {
+        if (!p.steps[i].nodes.empty() && p.graph.node(p.steps[i].nodes.front()).key ==
+                                             ir::Fused(ir::FusedKind::kRoutedExperts)) {
+          return i;
+        }
+      }
+      return p.steps.size();
+    };
+    const std::size_t f16_step = find_moe_step(*f16_plan);
+    const std::size_t fp8_step = find_moe_step(*fp8_plan);
+    ASSERT_LT(f16_step, f16_plan->steps.size());
+    ASSERT_LT(fp8_step, fp8_plan->steps.size());
+    const auto& f16_impl = registry.at(f16_plan->steps[f16_step].implementation);
+    const auto& fp8_impl = registry.at(fp8_plan->steps[fp8_step].implementation);
+    const auto& f16_node = f16_plan->graph.node(f16_plan->steps[f16_step].nodes.front());
+    const auto& fp8_node = fp8_plan->graph.node(fp8_plan->steps[fp8_step].nodes.front());
+    EXPECT_EQ(f16_impl.name, "exl3.device.moe.fused");
+    EXPECT_EQ(fp8_impl.name, "exl3.device.moe.fused");
+    EXPECT_EQ(f16_node.Params<ir::MoeExpertsParams>().glu.arithmetic,
+              ir::ProductArithmetic::kImplementation);
+    EXPECT_EQ(fp8_node.Params<ir::MoeExpertsParams>().glu.arithmetic,
+              ir::ProductArithmetic::kMxfp8F32);
+
+    auto arena = kg::TensorArena::Create(32).value();
+    const auto make_trellis = [&](int k_dim, int n_dim) {
+      kg::SelectedOperand op;
+      op.desc.format = {
+          .encoding = Encoding::kExl3Trellis,
+          .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+          .layout = fmt::Layout::kExl3Tiles,
+          .shape = ir::ShapeOf({static_cast<unsigned>(k_dim), static_cast<unsigned>(n_dim),
+                                static_cast<unsigned>(kExperts)})};
+      const auto extents = fmt::PartsOf(op.desc.format);
+      for (const auto& extent : extents->parts()) {
+        auto* t = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                     static_cast<std::int64_t>(extent.readable));
+        void* dev = alloc(extent.readable);
+        t->data = dev;
+        std::vector<std::uint16_t> host(extent.readable / 2U);
+        if (extent.role == fmt::PartRole::kCodes) {
+          for (auto& v : host) v = static_cast<std::uint16_t>(next_u64());
+        } else {
+          const float mag = extent.role == fmt::PartRole::kInputSigns
+                                ? (1.0F / std::sqrt(static_cast<float>(k_dim)))
+                                : 1.0F;
+          for (auto& v : host) {
+            v = ggml_fp32_to_fp16((next_u64() & 1ULL) != 0ULL ? mag : -mag);
+          }
+        }
+        EXPECT_EQ(cudaMemcpy(dev, host.data(), extent.readable, cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        op.parts.push_back({extent.role, kg::Ref(t)});
+      }
+      op.tensor = op.parts[0].tensor;
+      return op;
+    };
+    const auto make_dense_op = [&](int d0, int d1, Encoding enc, ggml_type gtype, void* dev) {
+      kg::SelectedOperand op;
+      op.desc.format =
+          ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+      op.desc.nb = ir::NaturalStrides(op.desc.format);
+      auto* t = ggml_new_tensor_2d(arena.context(), gtype, d0, d1);
+      t->data = dev;
+      op.tensor = kg::Ref(t);
+      return op;
+    };
+
+    std::vector<ggml_fp16_t> x_host(static_cast<std::size_t>(kTokens * kWidth));
+    for (auto& v : x_host) {
+      v = ggml_fp32_to_fp16((static_cast<float>(next_u64() & 0xffffULL) / 32768.0F - 1.0F) * 2.0F);
+    }
+    void* x_dev = alloc(x_host.size() * sizeof(ggml_fp16_t));
+    ASSERT_EQ(cudaMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(ggml_fp16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    std::vector<std::int32_t> ids_host(static_cast<std::size_t>(kTokens * kTopK));
+    std::vector<float> rw_host(static_cast<std::size_t>(kTokens * kTopK));
+    for (int t = 0; t < kTokens; ++t) {
+      for (int u = 0; u < kTopK; ++u) {
+        ids_host[static_cast<std::size_t>((t * kTopK) + u)] = (t + u) % kExperts;
+        rw_host[static_cast<std::size_t>((t * kTopK) + u)] = 0.25F;
+      }
+    }
+    void* ids_dev = alloc(ids_host.size() * sizeof(std::int32_t));
+    void* rw_dev = alloc(rw_host.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(ids_dev, ids_host.data(), ids_host.size() * sizeof(std::int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(rw_dev, rw_host.data(), rw_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+
+    std::array<kg::SelectedOperand, 6> ins{
+        make_trellis(kWidth, kHidden),
+        make_trellis(kWidth, kHidden),
+        make_trellis(kHidden, kWidth),
+        make_dense_op(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16, x_dev),
+        make_dense_op(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32, ids_dev),
+        make_dense_op(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32, rw_dev),
+    };
+
+    const auto run_moe = [&](const llmp::execution::Implementation& impl,
+                             const ir::Node& node) -> std::vector<float> {
+      void* y_dev = alloc(static_cast<std::uint64_t>(kTokens * kWidth) * sizeof(float));
+      kg::SelectedOperand out_op =
+          make_dense_op(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32, y_dev);
+      auto call =
+          (*source)->Lower(impl, node, ins, std::span<const kg::SelectedOperand>(&out_op, 1));
+      EXPECT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+      const std::uint64_t sb = (*call)->scratch_bytes();
+      void* s_dev = alloc(sb);
+      auto bound = (*call)->Bind(
+          impl, **launch,
+          {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(s_dev)),
+           .bytes = sb});
+      EXPECT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+      auto ran = (*bound)->Run(submission);
+      EXPECT_TRUE(ran) << llmp::test_support::Failed(ran)->detail;
+      EXPECT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+      std::vector<float> host(static_cast<std::size_t>(kTokens * kWidth));
+      EXPECT_EQ(cudaMemcpy(host.data(), y_dev, host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return host;
+    };
+
+    const std::vector<float> ref_y = run_moe(f16_impl, f16_node);
+    const std::vector<float> fp8_y = run_moe(fp8_impl, fp8_node);
+    EXPECT_GE(cosine(ref_y, fp8_y), 0.995);
+  }
 }
 
 }  // namespace

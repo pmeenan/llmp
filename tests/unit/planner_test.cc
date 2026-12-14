@@ -423,6 +423,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"hc_bf16_residual", kElidesNothing},
     {"mxfp8_inputs", kElidesNothing},
     {"selected_mxfp8_inputs", kElidesNothing},
+    {"trellis_mxfp8_inputs", kElidesNothing},
     {"split_gated_residual_modulate", kElidesNothing},
     {"trellis_products", kElidesNothing},
     // Not yet harnessed (a follow-up): their positive controls plan with
@@ -11884,6 +11885,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"selected_mxfp8_inputs",
        "PlannerPatternCoverageTest.SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs",
        "PlannerPatternCoverageTest.SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs"},
+      {"trellis_mxfp8_inputs", "PlannerTest.Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities",
+       "PlannerTest.Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities"},
       {"hc_fold_inputs", "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding",
        "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding"},
       {"qk_attention", "PlannerPatternCoverageTest.QkAttentionKeepsMaskSemanticsAndProductReaders",
@@ -13893,6 +13896,274 @@ TEST(PlannerTest, BlockMixDualRmsNormConcatExtendsLivenessForFusion) {
     b.Output(bf16);
     const auto planned = PlanOf(Finish(b), registry);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+}
+
+TEST(PlannerTest, Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities) {
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kDenseOnly = {format::Layout::kDense};
+  static constexpr std::array kF16OrF32 = {Encoding::kF16, Encoding::kF32};
+  static constexpr std::array<ex::OperandRule, 3> kExl3Rules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  auto impls = Everything();
+  impls.push_back(
+      Fake("exl3.dense.f16",
+           ex::Capability{
+               .op = ir::Primitive(Op::kMatMul),
+               .operands = kExl3Rules,
+               .device = {.needs = ex::kF16Mma},
+               .shape = {.min_rows = 1, .max_rows = 65536, .k_multiple = 128, .n_multiple = 128},
+               .rung = ex::Rung::kOnChipDecode,
+               .priority = 3}));
+  impls.push_back(
+      Fake("exl3.dense.mxfp8",
+           ex::Capability{
+               .op = ir::Primitive(Op::kMatMul),
+               .operands = kExl3Rules,
+               .device = {.needs = ex::kHwFp8 | ex::kBlockScaledMma},
+               .shape = {.min_rows = 128, .max_rows = 65536, .k_multiple = 128, .n_multiple = 128},
+               .rung = ex::Rung::kOnChipDecode,
+               .priority = 6,
+               .accepts =
+                   +[](const ex::CapabilityQuery& q) {
+                     if (q.params.size() < sizeof(ir::ProductParams)) return false;
+                     ir::ProductParams p{};
+                     std::memcpy(&p, q.params.data(), sizeof(p));
+                     return p.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+                   },
+               .product_arithmetic =
+                   +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kMxfp8F32; }}));
+  const ex::Registry registry = Registry(std::move(impls));
+
+  const auto build_graph = [](std::uint64_t rows) {
+    ir::Builder b;
+    format::TensorFormat w_fmt{.encoding = Encoding::kExl3Trellis,
+                               .layout = format::Layout::kExl3Tiles,
+                               .shape = ir::ShapeOf({256, 256})};
+    w_fmt.params.k_bits = 4;
+    w_fmt.params.codebook = format::Codebook::kMul1;
+    const auto w = b.Weight(w_fmt, ir::WeightRef{.component = 1, .role = 0});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto y = b.MatMul(w, x);
+    b.Output(y);
+    return Finish(b);
+  };
+  const auto selected_matmul = [&](const StepPlan& plan) -> std::string {
+    for (const auto& step : plan.steps) {
+      if (!step.nodes.empty() &&
+          plan.graph.node(step.nodes.front()).key == ir::Primitive(Op::kMatMul)) {
+        return registry.at(step.implementation).name;
+      }
+    }
+    return {};
+  };
+
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  const DeviceFacts sm86{.device_class = "sm_86", .arch = 86};
+  Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(NumericalChange::kMxfp8ProductInput);
+
+  // 1. GB10 (kBlockScaledMma | kHwFp8), m = 128, candidate_numerics -> selects MXFP8.
+  {
+    const auto planned = Plan(build_graph(128), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(selected_matmul(*planned), "exl3.dense.mxfp8");
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_inputs", &Applied::pattern), 1);
+  }
+  // 2. GB10, m = 64 (< 128), candidate_numerics -> falls back to F16.
+  {
+    const auto planned = Plan(build_graph(64), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(selected_matmul(*planned), "exl3.dense.f16");
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_inputs", &Applied::pattern), 0);
+  }
+  // 3. GB10, m = 128, default policy (no D-126 grant / candidate) -> falls back to F16.
+  {
+    const auto planned = Plan(build_graph(128), registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(selected_matmul(*planned), "exl3.dense.f16");
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_inputs", &Applied::pattern), 0);
+  }
+  // 4. sm_86 (!kBlockScaledMma), m = 128, candidate_numerics -> falls back to F16.
+  {
+    const auto planned = Plan(build_graph(128), registry, sm86, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(selected_matmul(*planned), "exl3.dense.f16");
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_inputs", &Applied::pattern), 0);
+  }
+}
+
+TEST(PlannerTest, Exl3RoutedExpertsFp8PrefillRequiresAllThreeLinearsAndHwFp8) {
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kDenseOnly = {format::Layout::kDense};
+  static constexpr std::array kF16OrF32 = {Encoding::kF16, Encoding::kF32};
+  static constexpr std::array kI32Only = {Encoding::kI32};
+  static constexpr std::array kF32Only = {Encoding::kF32};
+  static constexpr std::array<ex::OperandRule, 7> kRoutedRules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 2, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 3, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = 4, .encodings = kI32Only, .layouts = kDenseOnly},
+      {.operand = 5, .encodings = kF32Only, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF32Only, .layouts = kDenseOnly},
+  }};
+  auto impls = Everything();
+  impls.push_back(
+      Fake("exl3.moe.fused",
+           ex::Capability{
+               .op = ir::Fused(FusedKind::kRoutedExperts),
+               .operands = kRoutedRules,
+               .device = {.needs = ex::kF16Mma},
+               .shape = {.min_rows = 9, .max_rows = 65536, .k_multiple = 1, .n_multiple = 128},
+               .rung = ex::Rung::kOnChipDecode,
+               .priority = 3,
+               .accepts =
+                   +[](const ex::CapabilityQuery& q) {
+                     if (q.params.size() < sizeof(ir::MoeExpertsParams)) return false;
+                     ir::MoeExpertsParams p{};
+                     std::memcpy(&p, q.params.data(), sizeof(p));
+                     if (p.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32) {
+                       return (q.features & ex::kHwFp8) != 0U && q.rows >= 128U;
+                     }
+                     return p.glu.arithmetic == ir::ProductArithmetic::kImplementation;
+                   },
+               .product_arithmetic =
+                   +[](const ex::CapabilityQuery& q) {
+                     if (q.params.size() >= sizeof(ir::MoeExpertsParams)) {
+                       ir::MoeExpertsParams p{};
+                       std::memcpy(&p, q.params.data(), sizeof(p));
+                       if (p.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32) {
+                         return ir::ProductArithmetic::kMxfp8F32;
+                       }
+                     }
+                     return ir::ProductArithmetic::kImplementation;
+                   }}));
+  // Fallback for unfused MatMulId (including kMxfp8F32 when partial fusion is refused).
+  impls.push_back(Fake("exl3.moe.matmul_id.fallback",
+                       ex::Capability{.op = ir::Primitive(Op::kMatMulId),
+                                      .device = {.needs = ex::kF16Mma},
+                                      .priority = 1,
+                                      .product_arithmetic = +[](const ex::CapabilityQuery& q) {
+                                        if (q.params.size() >= sizeof(ir::ProductParams)) {
+                                          ir::ProductParams p{};
+                                          std::memcpy(&p, q.params.data(), sizeof(p));
+                                          return p.arithmetic;
+                                        }
+                                        return ir::ProductArithmetic::kImplementation;
+                                      }}));
+  const ex::Registry registry = Registry(std::move(impls));
+
+  const auto build_moe = [](std::uint64_t rows, ir::ProductArithmetic g_arith,
+                            ir::ProductArithmetic u_arith, ir::ProductArithmetic d_arith) {
+    ir::Builder b;
+    constexpr std::uint64_t kW = 128;
+    constexpr std::uint64_t kF = 128;
+    constexpr std::uint64_t kE = 4;
+    constexpr std::uint64_t kU = 2;
+    format::TensorFormat gu_fmt{.encoding = Encoding::kExl3Trellis,
+                                .layout = format::Layout::kExl3Tiles,
+                                .shape = ir::ShapeOf({kW, kF, kE})};
+    gu_fmt.params.k_bits = 4;
+    gu_fmt.params.codebook = format::Codebook::kMul1;
+    format::TensorFormat d_fmt = gu_fmt;
+    d_fmt.shape = ir::ShapeOf({kF, kW, kE});
+    const auto wg =
+        b.Weight(gu_fmt, ir::WeightRef{.component = 2, .role = 0, .expert_array = true});
+    const auto wu =
+        b.Weight(gu_fmt, ir::WeightRef{.component = 2, .role = 1, .expert_array = true});
+    const auto wd = b.Weight(d_fmt, ir::WeightRef{.component = 2, .role = 2, .expert_array = true});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, rows})));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kU, rows})));
+    const auto rw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kU, rows})));
+    const auto x3 = b.Reshape(x, ir::ShapeOf({kW, 1, rows}));
+    const auto emit_id = [&](ir::TensorId w, ir::TensorId in, ir::ProductArithmetic arith) {
+      ir::ProductParams p{};
+      p.arithmetic = arith;
+      return b.MatMulId(w, in, ids, p);
+    };
+    const auto g = emit_id(wg, x3, g_arith);
+    const auto u = emit_id(wu, x3, u_arith);
+    const auto act = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+    const auto d = emit_id(wd, act, d_arith);
+    const auto y = b.ExpertReduce(d, rw, ids, {});
+    b.Output(y);
+    return Finish(b);
+  };
+  const auto fused_arithmetic = [](const StepPlan& plan) -> std::optional<ir::ProductArithmetic> {
+    for (const auto& node : plan.graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        return node.Params<ir::MoeExpertsParams>().glu.arithmetic;
+      }
+    }
+    return std::nullopt;
+  };
+
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  const DeviceFacts sm86{.device_class = "sm_86", .arch = 86};
+  Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(NumericalChange::kMxfp8ProductInput);
+
+  // 1. All 3 selected linears carry kMxfp8F32 on GB10 (kHwFp8) at rows >= 128 -> fused kMxfp8F32.
+  {
+    const auto planned =
+        Plan(build_moe(128, ir::ProductArithmetic::kMxfp8F32, ir::ProductArithmetic::kMxfp8F32,
+                       ir::ProductArithmetic::kMxfp8F32),
+             registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), ir::ProductArithmetic::kMxfp8F32);
+  }
+  // 2. Partial kMxfp8F32 (down lacks kMxfp8F32) -> does NOT fuse to kRoutedExperts kMxfp8F32.
+  {
+    const auto planned =
+        Plan(build_moe(128, ir::ProductArithmetic::kMxfp8F32, ir::ProductArithmetic::kMxfp8F32,
+                       ir::ProductArithmetic::kImplementation),
+             registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), std::nullopt);
+  }
+  // 3. Component-style IR (kImplementation) + candidate_numerics on GB10 at rows = 128 ->
+  // kMxfp8F32.
+  {
+    const auto planned = Plan(
+        build_moe(128, ir::ProductArithmetic::kImplementation,
+                  ir::ProductArithmetic::kImplementation, ir::ProductArithmetic::kImplementation),
+        registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), ir::ProductArithmetic::kMxfp8F32);
+  }
+  // 4. Component-style IR + candidate_numerics on GB10 at rows = 64 (< 128) -> F16 kImplementation.
+  {
+    const auto planned = Plan(
+        build_moe(64, ir::ProductArithmetic::kImplementation,
+                  ir::ProductArithmetic::kImplementation, ir::ProductArithmetic::kImplementation),
+        registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), ir::ProductArithmetic::kImplementation);
+  }
+  // 5. Component-style IR + candidate_numerics on sm_86 (!kHwFp8) at rows = 128 -> F16
+  // kImplementation.
+  {
+    const auto planned = Plan(
+        build_moe(128, ir::ProductArithmetic::kImplementation,
+                  ir::ProductArithmetic::kImplementation, ir::ProductArithmetic::kImplementation),
+        registry, sm86, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), ir::ProductArithmetic::kImplementation);
+  }
+  // 6. Component-style IR without candidate_numerics on GB10 at rows = 128 -> F16 kImplementation.
+  {
+    const auto planned = Plan(
+        build_moe(128, ir::ProductArithmetic::kImplementation,
+                  ir::ProductArithmetic::kImplementation, ir::ProductArithmetic::kImplementation),
+        registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(fused_arithmetic(*planned), ir::ProductArithmetic::kImplementation);
   }
 }
 

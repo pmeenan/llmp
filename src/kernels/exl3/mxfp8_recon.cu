@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -454,24 +455,97 @@ std::expected<void, KernelFailure> LaunchReconstructHadMxfp8(void* stream, const
   return {};
 }
 
+std::expected<void, KernelFailure> CheckDenseMxfp8(const DenseMxfp8Operands& o) {
+  if (auto checked = CheckWeights(o.weights); !checked) {
+    return checked;
+  }
+  if (o.m < 1 || o.m > kMaxRows) {
+    return Rejected(std::format("CheckDenseMxfp8: {} rows; expected 1 to {}", o.m, kMaxRows));
+  }
+  const auto m = static_cast<std::uint64_t>(o.m);
+  const auto k = static_cast<std::uint64_t>(o.weights.k);
+  const auto n = static_cast<std::uint64_t>(o.weights.n);
+  if (m * k > static_cast<std::uint64_t>(INT32_MAX) ||
+      m * n > static_cast<std::uint64_t>(INT32_MAX)) {
+    return Rejected("CheckDenseMxfp8: operand extents overflow int32 indexing");
+  }
+  struct Range {
+    const char* name;
+    std::uint64_t base;
+    std::uint64_t bytes;
+  };
+  const auto check_range = [](const Range& r,
+                              std::uint64_t align) -> std::expected<void, KernelFailure> {
+    if (r.base == 0) {
+      return Rejected(std::format("CheckDenseMxfp8: {} is null", r.name));
+    }
+    if (r.base % align != 0) {
+      return Rejected(std::format("CheckDenseMxfp8: {} at {:#x} is not {}-byte aligned", r.name,
+                                  r.base, align));
+    }
+    if (r.base + r.bytes < r.base) {
+      return Rejected(std::format("CheckDenseMxfp8: {} wraps the address space", r.name));
+    }
+    return {};
+  };
+  const auto overlap = [](const Range& a, const Range& b) {
+    return a.bytes > 0 && b.bytes > 0 && a.base < b.base + b.bytes && b.base < a.base + a.bytes;
+  };
+  const auto disjoint =
+      [&](const Range& written,
+          std::initializer_list<Range> others) -> std::expected<void, KernelFailure> {
+    for (const Range& other : others) {
+      if (overlap(written, other)) {
+        return Rejected(std::format("CheckDenseMxfp8: {} overlaps {}", written.name, other.name));
+      }
+    }
+    return {};
+  };
+
+  const int slice_n = std::min(o.weights.n, kReconstructSliceColumns);
+  const Range x_range{"x", o.x, o.x_already_quantized ? 0ULL : m * k * (o.x_is_f32 ? 4ULL : 2ULL)};
+  const Range x_mxfp8{"x_mxfp8", o.x_mxfp8, DenseMxfp8InputScratchBytes(o.m, o.weights.k)};
+  const Range w_mxfp8{"w_mxfp8", o.w_mxfp8, DenseMxfp8WeightScratchBytes(slice_n, o.weights.k)};
+  const Range y_range{"y", o.y, m * n * static_cast<std::uint64_t>(OutputBytes(o.output))};
+  const Range ws_range{"workspace", o.workspace, o.workspace_bytes};
+  const Range trellis{"the trellis", o.weights.trellis, TrellisBytes(o.weights)};
+  const Range suh{"suh", o.weights.suh, k * 2ULL};
+  const Range svh{"svh", o.weights.svh, n * 2ULL};
+
+  if (!o.x_already_quantized) {
+    if (auto ok = check_range(x_range, 16); !ok) return ok;
+  }
+  if (auto ok = check_range(x_mxfp8, 256); !ok) return ok;
+  if (auto ok = check_range(w_mxfp8, 256); !ok) return ok;
+  if (auto ok = check_range(y_range, 16); !ok) return ok;
+  if (o.workspace_bytes > 0) {
+    if (auto ok = check_range(ws_range, 256); !ok) return ok;
+  }
+  if (auto ok = disjoint(x_mxfp8, {w_mxfp8, ws_range, x_range, y_range, trellis, suh, svh}); !ok) {
+    return ok;
+  }
+  if (auto ok = disjoint(w_mxfp8, {ws_range, x_range, y_range, trellis, suh, svh}); !ok) {
+    return ok;
+  }
+  if (o.workspace_bytes > 0) {
+    if (auto ok = disjoint(ws_range, {x_range, y_range, trellis, suh, svh}); !ok) {
+      return ok;
+    }
+  }
+  return disjoint(y_range, {x_range, trellis, suh, svh});
+}
+
 std::expected<void, KernelFailure> LaunchDenseMxfp8(void* stream, int device, int sms,
                                                     std::uint32_t device_features,
                                                     const DenseMxfp8Operands& o) {
   if (!DenseMxfp8Supported(device_features)) {
     return Rejected("LaunchDenseMxfp8: device lacks HW FP8 / block-scaled MMA or MXFP8 kernels");
   }
-  if (auto checked = CheckWeights(o.weights); !checked) {
+  if (sms <= 0) {
+    return Rejected("LaunchDenseMxfp8: invalid sm count");
+  }
+  if (auto checked = CheckDenseMxfp8(o); !checked) {
     return checked;
-  }
-  if (o.m <= 0 || o.m > kMaxRows || sms <= 0) {
-    return Rejected("LaunchDenseMxfp8: invalid m or sm count");
-  }
-  if (o.x_mxfp8 == 0 || o.x_mxfp8 % 256 != 0 || o.w_mxfp8 == 0 || o.w_mxfp8 % 256 != 0 ||
-      o.y == 0 || o.y % 16 != 0) {
-    return Rejected("LaunchDenseMxfp8: null or unaligned operands");
-  }
-  if (!o.x_already_quantized && (o.x == 0 || o.x % 16 != 0)) {
-    return Rejected("LaunchDenseMxfp8: null or unaligned x");
   }
   const std::vector<int> slices = ReconstructSlices(o.weights.n);
   const std::uint64_t needed_ws =

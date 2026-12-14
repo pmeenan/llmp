@@ -278,20 +278,20 @@ class Building {
   template <class Emit>
   std::optional<Match> Finish(std::span<const std::pair<NodeId, int>> places, Emit&& emit,
                               std::span<const TensorId> sources = {}, bool allow_bf16_seal = false,
-                              bool in_place = false) {
+                              bool in_place = false, bool allow_mxfp8_seal = false) {
     // These compound substitutions have no transfer proof for an already
     // constrained product recipe. Keep its explicit preparation/product chain;
     // neither another fusion nor a different decomposition may erase the seal.
-    // Callers that preserve an existing kBf16F32 seal verbatim opt in via
-    // `allow_bf16_seal`.
+    // Callers that preserve an existing kBf16F32 or kMxfp8F32 seal verbatim opt
+    // in via `allow_bf16_seal` / `allow_mxfp8_seal`.
     for (const auto id : nodes_) {
       const auto& node = c_.node(id);
       if (node.key.op == Op::kMatMul || node.key.op == Op::kMatMulId ||
           node.key == ir::Fused(FusedKind::kGroupedMatMul)) {
         const auto arith = node.Params<ir::ProductParams>().arithmetic;
-        if (arith != ir::ProductArithmetic::kImplementation &&
-            !(allow_bf16_seal && arith == ir::ProductArithmetic::kBf16F32))
-          return std::nullopt;
+        const bool preserved = (allow_bf16_seal && arith == ir::ProductArithmetic::kBf16F32) ||
+                               (allow_mxfp8_seal && arith == ir::ProductArithmetic::kMxfp8F32);
+        if (arith != ir::ProductArithmetic::kImplementation && !preserved) return std::nullopt;
       }
     }
     std::ranges::sort(nodes_);
@@ -5604,12 +5604,21 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
       c.node(mg).src[1] != c.node(mu).src[1]) {
     return std::nullopt;
   }
-  const auto default_product = [&](NodeId n) {
+  const auto product_kind = [&](NodeId n) -> std::optional<ir::ProductArithmetic> {
     const auto params = c.node(n).Params<ir::ProductParams>();
-    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
-           params.arithmetic == ir::ProductArithmetic::kImplementation;
+    if (params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone) {
+      return std::nullopt;
+    }
+    if (params.arithmetic != ir::ProductArithmetic::kImplementation &&
+        params.arithmetic != ir::ProductArithmetic::kMxfp8F32) {
+      return std::nullopt;
+    }
+    return params.arithmetic;
   };
-  if (!default_product(mg) || !default_product(mu) || !default_product(md)) {
+  const auto ag = product_kind(mg);
+  const auto au = product_kind(mu);
+  const auto ad = product_kind(md);
+  if (!ag || !au || !ad || *ag != *au || *ag != *ad) {
     return std::nullopt;
   }
   TensorId in_src = c.node(mg).src[1];
@@ -5665,7 +5674,7 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Closed(outs)) {
     return std::nullopt;
   }
-  const ir::MoeExpertsParams params{
+  ir::MoeExpertsParams params{
       .glu = c.node(gl).Params<ir::GluParams>(),
       .hidden = static_cast<std::uint32_t>(c.tensor(c.node(gl).out[0]).ne(0))};
   const std::array<TensorId, 10> all = {
@@ -5677,8 +5686,32 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   }
   const std::span<const TensorId> s(all.data(), count);
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
-  if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
-    return std::nullopt;
+  bool upgraded_mxfp8 = false;
+  if (*ag == ir::ProductArithmetic::kMxfp8F32) {
+    params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+    if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+  } else {
+    const bool mxfp8_candidate = std::ranges::contains(c.view().policy().numerical_candidates,
+                                                       NumericalChange::kMxfp8ProductInput);
+    const bool all_qualified =
+        mxfp8_candidate ||
+        (c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mg)) &&
+         c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mu)) &&
+         c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(md)));
+    if (all_qualified) {
+      ir::MoeExpertsParams fp8_params = params;
+      fp8_params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+      if (Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(fp8_params))) {
+        params = fp8_params;
+        upgraded_mxfp8 = true;
+      }
+    }
+    if (!upgraded_mxfp8 &&
+        !Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
   }
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
@@ -5691,7 +5724,14 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
           r.builder().Fused(FusedKind::kRoutedExperts, std::span<const TensorId>(src.data(), count),
                             params)[0]);
   };
-  return b.Finish({{anchor, 0}}, std::move(emit));
+  const std::array<std::pair<NodeId, int>, 1> place{{{anchor, 0}}};
+  auto match =
+      b.Finish(place, std::move(emit), {}, false, false, *ag == ir::ProductArithmetic::kMxfp8F32);
+  if (match && upgraded_mxfp8) {
+    match->numerical_change = NumericalChange::kMxfp8ProductInput;
+    match->numerical_sites = {mg, mu, md};
+  }
+  return match;
 }
 
 // moe_glu: the experts' products times their scales and the GLU (GGML's
@@ -7548,6 +7588,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
   }
   const auto trellis_product = [&](const ir::Node& q) {
     return q.key == Prim(Op::kMatMul) && q.src[1] == x && Weight(c, q.src[0]) &&
+           q.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kImplementation &&
            c.tensor(q.src[0]).format.encoding == Encoding::kExl3Trellis &&
            c.tensor(q.src[0]).format.layout == format::Layout::kExl3Tiles &&
            c.tensor(q.out[0]).format.encoding == Encoding::kF32;

@@ -57,6 +57,11 @@ struct DenseMxfp8Operands {
   bool x_already_quantized = false;  // true: x_mxfp8 already holds quantized X
 };
 
+// Host-side operand, alignment, scratch-size, and disjointness checks for
+// DenseMxfp8Operands (honoring DenseMxfp8InputScratchBytes(m, k) and verifying
+// x_mxfp8, w_mxfp8, workspace, x, y, and weights are mutually disjoint).
+std::expected<void, KernelFailure> CheckDenseMxfp8(const DenseMxfp8Operands& operands);
+
 // Quantizes X [m, k] (F16 or F32) to device::mxfp8::RowsLayout at `x_mxfp8`.
 std::expected<void, KernelFailure> LaunchQuantizeInputMxfp8(void* stream, std::uint64_t x,
                                                             std::uint64_t x_mxfp8, int m, int k,

@@ -348,4 +348,43 @@ TEST(Exl3Mxfp8GpuTest, DenseMxfp8ParityAndSpeed) {
   ASSERT_TRUE((*exec)->DestroyStream(*stream_id));
 }
 
+TEST(Exl3Mxfp8GpuTest, CheckDenseMxfp8EnforcesDisjointScratchAndInputSizing) {
+  exl3::Weights w{.trellis = 0x10000000ULL,
+                  .suh = 0x20000000ULL,
+                  .svh = 0x21000000ULL,
+                  .k = 256,
+                  .n = 256,
+                  .bits = 4,
+                  .codebook = llmp::format::Codebook::kMul1,
+                  .half_bit = false};
+  // Even for m = 1 (< 4), x_mxfp8 must be sized with DenseMxfp8InputScratchBytes(m, k)
+  // (padded rows + swizzled scales > m * k * 2), never aliased to F16 xh.
+  const std::uint64_t x_mxfp8_bytes = exl3::DenseMxfp8InputScratchBytes(1, w.k);
+  const std::uint64_t xh_bytes = static_cast<std::uint64_t>(1 * w.k * 2);
+  EXPECT_GT(x_mxfp8_bytes, xh_bytes);
+
+  exl3::DenseMxfp8Operands op{.weights = w,
+                              .x = 0x30000000ULL,
+                              .x_mxfp8 = 0x40000000ULL,
+                              .w_mxfp8 = 0x50000000ULL,
+                              .y = 0x60000000ULL,
+                              .workspace = 0x70000000ULL,
+                              .workspace_bytes = 4096,
+                              .output = exl3::Output::kF16,
+                              .m = 1,
+                              .x_is_f32 = false,
+                              .x_already_quantized = false};
+  EXPECT_TRUE(exl3::CheckDenseMxfp8(op).has_value());
+
+  // Placing w_mxfp8 right after F16 xh_bytes overlaps x_mxfp8's padded scales!
+  exl3::DenseMxfp8Operands bad_small_m = op;
+  bad_small_m.w_mxfp8 = op.x_mxfp8 + ((xh_bytes + 255ULL) & ~255ULL);
+  EXPECT_FALSE(exl3::CheckDenseMxfp8(bad_small_m).has_value());
+
+  // Overlapping w_mxfp8 and workspace must be rejected.
+  exl3::DenseMxfp8Operands bad_ws = op;
+  bad_ws.workspace = op.w_mxfp8;
+  EXPECT_FALSE(exl3::CheckDenseMxfp8(bad_ws).has_value());
+}
+
 }  // namespace

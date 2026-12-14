@@ -63,6 +63,7 @@
 #include <thread>
 
 #include "kernels/exl3/launch_contract.h"
+#include "kernels/exl3/mxfp8_recon.h"
 #include "kernels/exl3/upstream_gemv.h"
 #include "kernels/exl3/validate.h"
 #include "providers/device_execution.h"
@@ -145,6 +146,9 @@ class LaunchContext {
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.
   std::expected<void, KernelFailure> Reconstruct(const ReconstructOperands& operands);
+  // Dense EXL3 MXFP8 reconstruction + CUTLASS block-scaled GEMM (mxfp8_recon.h),
+  // gated on execution::kHwFp8 | execution::kBlockScaledMma.
+  std::expected<void, KernelFailure> DenseMxfp8(const DenseMxfp8Operands& operands);
   // had_{hf,ff}_r_128_kernel (grid rows × columns / 128, 32 threads), as
   // had_r_128 launches it with scale 1.
   std::expected<void, KernelFailure> Hadamard(const HadamardOperands& operands);

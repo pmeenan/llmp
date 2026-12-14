@@ -514,8 +514,8 @@ LLMP_FUSED(kMatMulIdCombine, "mul_mat_id_combine", 0, 4, 6, InferFused, Validate
 // down_bias[ids]), [W, T] (components/moe.cc EmitExperts' unscaled-product
 // form; W <= W_pad and F <= F_pad allow 128-padded trellis weights).
 LLMP_FUSED(kRoutedExperts, "routed_experts", sizeof(MoeExpertsParams), 6, 10, InferFused,
-           ValidateMoeParams, kFixed, kWhole, true, DecomposeRoutedExperts, kDecomposition, 0, -1,
-           -1)
+           ValidateRoutedExperts, kFixed, kWhole, true, DecomposeRoutedExperts, kDecomposition, 0,
+           -1, -1)
 // (state_kv [C, S], state_score [C, S], kv [C, T], score [C, T],
 // read_idxs [ratio * B * (overlap ? 2 : 1)] I32): CompressorParams:
 // each block's rows from [state | current] softmax pooled per channel.

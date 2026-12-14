@@ -210,7 +210,8 @@ bool Computes(const Capability& c, const CapabilityQuery& q) {
     if (glu.arithmetic != ir::ProductArithmetic::kImplementation &&
         (!c.product_arithmetic || c.product_arithmetic(q) != glu.arithmetic))
       return false;
-  } else if (q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu)) {
+  } else if (q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+             q.op == ir::Fused(ir::FusedKind::kRoutedExperts)) {
     ir::MoeExpertsParams experts{};
     if (q.params.size() >= sizeof(experts)) std::memcpy(&experts, q.params.data(), sizeof(experts));
     if (experts.glu.arithmetic != ir::ProductArithmetic::kImplementation &&

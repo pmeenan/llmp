@@ -1038,6 +1038,24 @@ std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructO
                                 dim3(256), args.data(), 0, static_cast<cudaStream_t>(*stream))));
 }
 
+std::expected<void, KernelFailure> LaunchContext::DenseMxfp8(const DenseMxfp8Operands& o) {
+  if (!DenseMxfp8Supported(features_)) {
+    return Rejected("dense EXL3 MXFP8 requires hardware FP8 and block-scaled MMA");
+  }
+  if (auto checked = CheckDenseMxfp8(o); !checked) {
+    return checked;
+  }
+  const std::uint64_t needed_ws =
+      DenseMxfp8WorkspaceBytes(o.m, o.weights.n, o.weights.k, o.output, sm_count_, device_);
+  if (needed_ws > o.workspace_bytes ||
+      (needed_ws > 0 && (o.workspace == 0 || o.workspace % 256 != 0))) {
+    return Rejected(
+        std::format("dense EXL3 MXFP8 workspace {} < required {}", o.workspace_bytes, needed_ws));
+  }
+  return Run(
+      [&](void* stream) { return LaunchDenseMxfp8(stream, device_, sm_count_, features_, o); });
+}
+
 std::expected<void, KernelFailure> LaunchContext::Hadamard(const HadamardOperands& o) {
   if (auto checked = CheckHadamard(o); !checked) {
     return checked;

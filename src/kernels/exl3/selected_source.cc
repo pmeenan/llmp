@@ -35,6 +35,7 @@
 #include "kernels/exl3/implementations.h"
 #include "kernels/exl3/input_conversion.h"
 #include "kernels/exl3/launch.h"
+#include "kernels/exl3/mxfp8_recon.h"
 #include "kernels/exl3/recon_gemm.h"
 #include "kernels/exl3/reconstruction_tuning.h"
 #include "llmp_exl3_kernels.h"
@@ -306,6 +307,7 @@ enum class Kind : std::uint8_t {
   kSibling,
   kReconstruct,
   kFused,
+  kDenseMxfp8,
   kBias,
   kRouted,
   kCoop,
@@ -386,6 +388,9 @@ class Bound final : public BoundSelectedCall {
       case Kind::kFused:
         ran = kernel_.Run(*runtime_.launch, *runtime_.gemm, recon, algorithms);
         break;
+      case Kind::kDenseMxfp8:
+        ran = runtime_.launch->DenseMxfp8(dense_mxfp8);
+        break;
       case Kind::kBias:
         ran = kernel_.Run(*runtime_.launch, bias);
         break;
@@ -430,6 +435,7 @@ class Bound final : public BoundSelectedCall {
   LinearOperands linear{};
   GemmPlan plan{};
   ReconstructedOperands recon{};
+  DenseMxfp8Operands dense_mxfp8{};
   std::vector<LtAlgorithm> algorithms;
   BiasOperands bias{};
 
@@ -521,7 +527,7 @@ int HeavyExpertRows(format::Codebook codebook, int width, int hidden, std::uint6
 }
 
 FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidden, bool f32,
-                         int groups, int heavy_rows) {
+                         int groups, int heavy_rows, bool fp8_prefill = false) {
   const auto a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto e = static_cast<std::uint64_t>(experts);
   const auto w = static_cast<std::uint64_t>(width);
@@ -553,10 +559,9 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
   }
   if (l.has_slots) l.slots = take(a * w * 2ULL);
   if (use_prompt) {
-    const std::uint64_t prompt_rows = MoeFusedPromptRowCap(tokens, used);
     l.prompt_item_cap = MoeFusedPromptItemCap(tokens, used, experts);
-    l.prompt_xgu = take(prompt_rows * 2ULL * w * 2ULL);
-    l.prompt_xd = take(prompt_rows * f * 2ULL);
+    l.prompt_xgu = take(MoeFusedPromptXguBytes(tokens, used, width, fp8_prefill));
+    l.prompt_xd = take(MoeFusedPromptXdBytes(tokens, used, hidden, fp8_prefill));
     l.prompt_items = take(static_cast<std::uint64_t>(l.prompt_item_cap) * 16ULL);
     l.prompt_waves = take(256ULL);
     l.prompt_counts = take(256ULL);
@@ -599,7 +604,7 @@ class Call final : public SelectedCall {
     if (kind == Kind::kMoeFused) {
       const int lw = logical_k > 0 ? logical_k : k;
       return FusedScratch(experts, used, SubTokens(), k, n, convert_input || lw < k, groups,
-                          heavy_rows)
+                          heavy_rows, fp8_prefill)
                  .total +
              HeavyScratch();
     }
@@ -614,6 +619,11 @@ class Call final : public SelectedCall {
       const auto pair_input = Align(pairs * static_cast<unsigned>(k) * 2U);
       const bool needs_x_prep = convert_input || (tokens > 1 && x_lanes == 1);
       return (3 * table_stride) + (needs_x_prep ? pair_input : 0) + pair_input;
+    }
+    if (kind == Kind::kDenseMxfp8) {
+      const int slice_n = std::min(n, kReconstructSliceColumns);
+      return Align(DenseMxfp8InputScratchBytes(rows, k)) +
+             Align(DenseMxfp8WeightScratchBytes(slice_n, k)) + Align(mxfp8_ws_bytes);
     }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
@@ -649,7 +659,8 @@ class Call final : public SelectedCall {
           (static_cast<std::uint64_t>(tokens) + static_cast<std::uint64_t>(sub) - 1U) /
           static_cast<std::uint64_t>(sub);
       const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(sub);
-      const auto prompt_waves = static_cast<std::uint64_t>(MoeFusedPromptWaveCount(sub, used));
+      const auto prompt_waves =
+          static_cast<std::uint64_t>(MoeFusedPromptWaveCount(sub, used, fp8_prefill));
       const std::uint64_t base_launches =
           experts <= kPromptMaxExperts ? (3U + (3U * prompt_waves)) : 5U;
       const std::uint64_t per_chunk =
@@ -673,6 +684,10 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2U + (convert_input ? 1U : 0U) +
              ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
+    if (kind == Kind::kDenseMxfp8) {
+      return 2U + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
+                                              kReconstructSliceColumns));
+    }
     return 1U + (convert_input ? 1U : 0U) +
            (2U *
             static_cast<unsigned>((n + kReconstructSliceColumns - 1) / kReconstructSliceColumns)) +
@@ -794,7 +809,8 @@ class Call final : public SelectedCall {
           return Reject("the fused prefill MoE's expert groups exceed the device's");
         const bool need_x_half = convert_input || lw < k;
         const int sub = SubTokens();
-        const auto l = FusedScratch(experts, used, sub, k, n, need_x_half, groups, heavy_rows);
+        const auto l =
+            FusedScratch(experts, used, sub, k, n, need_x_half, groups, heavy_rows, fp8_prefill);
         auto& o = bound->moe_fused;
         common(o);
         o.tables = scratch.base + l.tables;
@@ -819,6 +835,7 @@ class Call final : public SelectedCall {
         o.groups = groups;
         o.rows_max = kMoeFusedRows;
         o.heavy_rows = heavy_rows;
+        o.fp8_prefill = fp8_prefill;
         if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
         if (heavy_rows > 0) {
@@ -1012,6 +1029,50 @@ class Call final : public SelectedCall {
       if (!resident) return std::unexpected(Convert(resident.error()));
       auto checked = CheckRoutedGemm(bound->routed, multi_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
+      return bound;
+    }
+    if (kind == Kind::kDenseMxfp8) {
+      const auto xf = x ? x.facts() : TensorFacts{};
+      const auto yf = y ? y.facts() : TensorFacts{};
+      if (!x || !y || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
+          xf.ne[0] != k || xf.ne[1] != rows || xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous ||
+          yf.type != (output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
+          yf.ne[0] != n || yf.ne[1] != rows || yf.ne[2] != 1 || yf.ne[3] != 1 || !yf.contiguous) {
+        return Reject("EXL3 dense MXFP8 operand descriptors changed before Bind");
+      }
+      if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint)) {
+        return Reject("EXL3 dense MXFP8 scratch overlaps an actual operand");
+      }
+      Weights weights{.trellis = Address(parts[0]),
+                      .suh = Address(parts[1]),
+                      .svh = Address(parts[2]),
+                      .k = k,
+                      .n = n,
+                      .bits = bits,
+                      .codebook = codebook,
+                      .half_bit = half_bit};
+      const int slice_n = std::min(n, kReconstructSliceColumns);
+      const std::uint64_t x_bytes = Align(DenseMxfp8InputScratchBytes(rows, k));
+      const std::uint64_t w_bytes = Align(DenseMxfp8WeightScratchBytes(slice_n, k));
+      const std::uint64_t needed_ws = DenseMxfp8WorkspaceBytes(
+          rows, n, k, output, runtime.launch->sm_count(), runtime.launch->device());
+      if (needed_ws > mxfp8_ws_bytes) {
+        return Reject("EXL3 dense MXFP8 CUTLASS workspace exceeds declared scratch");
+      }
+      bound->dense_mxfp8 = {.weights = weights,
+                            .x = Address(x),
+                            .x_mxfp8 = scratch.base,
+                            .w_mxfp8 = scratch.base + x_bytes,
+                            .y = Address(y),
+                            .workspace = mxfp8_ws_bytes > 0 ? scratch.base + x_bytes + w_bytes : 0,
+                            .workspace_bytes = mxfp8_ws_bytes,
+                            .output = output,
+                            .m = rows,
+                            .x_is_f32 = convert_input,
+                            .x_already_quantized = false};
+      if (auto checked = CheckDenseMxfp8(bound->dense_mxfp8); !checked) {
+        return std::unexpected(Convert(checked.error()));
+      }
       return bound;
     }
     std::uint64_t product_input = Address(x);
@@ -1235,6 +1296,8 @@ class Call final : public SelectedCall {
   // and its heavy-expert bound (0: no heavy tier; HeavyExpertRows).
   int groups = 0;
   int heavy_rows = 0;
+  bool fp8_prefill = false;
+  std::uint64_t mxfp8_ws_bytes = 0;
   std::uint64_t l2_cache_bytes = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing;
@@ -1490,8 +1553,19 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
     return false;
   ir::MoeExpertsParams params{};
   std::memcpy(&params, query.params.data(), sizeof(params));
+  const bool fp8_prefill = params.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+  if (params.glu.arithmetic != ir::ProductArithmetic::kImplementation && !fp8_prefill) {
+    return false;
+  }
+  if (fp8_prefill &&
+      (!prefill || (query.features & execution::kHwFp8) == 0U || query.rows < 128U)) {
+    return false;
+  }
   if (prefill && (query.features & execution::kF16Mma) == 0U) return false;
-  const std::uint64_t min_tokens = prefill ? 9U : 1U;
+  std::uint64_t min_tokens = 1U;
+  if (prefill) {
+    min_tokens = fp8_prefill ? 128U : 9U;
+  }
   const std::uint64_t max_tokens = prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
                                            : static_cast<std::uint64_t>(kMoeCoopMaxTokens);
   if (CoopActivation(params.glu) < 0 || query.rows < min_tokens || query.rows > max_tokens)
@@ -1560,8 +1634,10 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   };
   if (!side(width) || !side(hidden) || logical_width < 1 || logical_width > width ||
       (!prefill && logical_width % 4U != 0U) || logical_hidden < 1 || logical_hidden > hidden ||
-      experts < 1 || experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || g->ne[3] != 1 ||
-      u->ne != g->ne || d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
+      experts < 1 ||
+      std::cmp_greater(experts, fp8_prefill ? kPromptMaxExperts : kMaxRoutedExperts) ||
+      g->ne[3] != 1 || u->ne != g->ne ||
+      d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
       tokens < min_tokens || tokens > max_tokens ||
       (!prefill && used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
       (prefill &&
@@ -1614,6 +1690,74 @@ bool AcceptsCoop(const execution::CapabilityQuery& query) {
 }
 bool AcceptsMoeFused(const execution::CapabilityQuery& query) {
   return AcceptsRoutedExperts(query, true);
+}
+ir::ProductArithmetic MoeFusedProductArithmetic(const execution::CapabilityQuery& q) {
+  if (q.params.size() >= sizeof(ir::MoeExpertsParams)) {
+    ir::MoeExpertsParams params{};
+    std::memcpy(&params, q.params.data(), sizeof(params));
+    if (params.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32) {
+      return ir::ProductArithmetic::kMxfp8F32;
+    }
+  }
+  return ir::ProductArithmetic::kImplementation;
+}
+bool AcceptsDenseMxfp8(const execution::CapabilityQuery& q) {
+  if (!DenseMxfp8Supported(q.features) || q.op != ir::Primitive(ir::Op::kMatMul) ||
+      q.params.size() < sizeof(ir::ProductParams)) {
+    return false;
+  }
+  ir::ProductParams params{};
+  std::memcpy(&params, q.params.data(), sizeof(params));
+  if (params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone ||
+      params.arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
+      params.reserved != decltype(params.reserved){} ||
+      params.arithmetic_reserved != decltype(params.arithmetic_reserved){}) {
+    return false;
+  }
+  const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto at = std::ranges::find(q.operands, id, &execution::OperandFormat::operand);
+    return at == q.operands.end() ? nullptr : &*at;
+  };
+  const auto packed = [](const execution::OperandFormat& o, std::uint64_t element) {
+    if (!o.memory) return true;
+    std::uint64_t stride = element;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || __builtin_mul_overflow(stride, o.ne[d], &stride)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto* w = operand(0);
+  if (!w || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
+      (w->params.half_bit && (w->params.codebook != format::Codebook::kMul1 ||
+                              w->params.k_bits < 1 || w->params.k_bits > 3)) ||
+      !RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) {
+    return false;
+  }
+  if (w->ne[0] != 0) {
+    const auto* x = operand(1);
+    const auto* y = operand(execution::kOutputOperand);
+    if (w->ne[2] != 1 || w->ne[3] != 1 || !x || x->ne[0] != w->ne[0] || x->ne[1] != q.rows ||
+        x->ne[2] != 1 || x->ne[3] != 1 ||
+        !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2)) {
+      return false;
+    }
+    if (y && (y->ne != std::array{w->ne[1], x->ne[1], std::uint64_t{1}, std::uint64_t{1}} ||
+              !packed(*y, y->encoding == format::Encoding::kF32 ? 4 : 2))) {
+      return false;
+    }
+  }
+  constexpr auto kIntMax = static_cast<std::uint64_t>(INT32_MAX);
+  constexpr auto kSideMin = static_cast<std::uint64_t>(kHadamardBlock);
+  constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
+  return q.rows >= 128U && q.rows <= static_cast<std::uint64_t>(kMaxRows) && q.k >= kSideMin &&
+         q.n >= kSideMin && q.k <= kSideMax && q.n <= kSideMax && q.k % kSideMin == 0 &&
+         q.n % kSideMin == 0 &&
+         (q.k / 16) * (q.n / 16) *
+                 ((16ULL * w->params.k_bits) + (w->params.half_bit ? 8ULL : 0ULL)) <=
+             kIntMax &&
+         q.rows * q.k <= kIntMax && q.rows * q.n <= kIntMax;
 }
 bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
@@ -2278,10 +2422,48 @@ class Source final : public kernels::SelectedSource {
           fused_decl.capability->capturable = false;
           fused_decl.capability->priority = 3;
           fused_decl.capability->accepts = &AcceptsMoeFused;
+          fused_decl.capability->product_arithmetic = &MoeFusedProductArithmetic;
           canonical_.push_back(std::move(coop_canonical));
           declarations_.push_back(std::move(coop_decl));
           canonical_.push_back(std::move(fused_canonical));
           declarations_.push_back(std::move(fused_decl));
+          // Dense EXL3 MXFP8 reconstruction + CUTLASS block-scaled GEMM
+          // (mxfp8_recon.h): strictly gated on ProductArithmetic::kMxfp8F32
+          // (D-126) and queried device capabilities (kHwFp8 | kBlockScaledMma)
+          // for prefill shapes (m >= 128, k % 128 == 0, n % 128 == 0).
+          const auto recon_fused = std::ranges::find(canonical_, "exl3.linear.reconstruct_fused",
+                                                     &execution::Implementation::name);
+          if (recon_fused != canonical_.end()) {
+            execution::Implementation mxfp8_canonical = *recon_fused;
+            execution::Implementation mxfp8_decl =
+                declarations_[static_cast<std::size_t>(recon_fused - canonical_.begin())];
+            mxfp8_decl.name = "exl3.device.linear.mxfp8";
+            mxfp8_decl.operation = ir::Primitive(ir::Op::kMatMul);
+            mxfp8_decl.variant = std::format(
+                "reconstruct_had_mxfp8_kernel + CUTLASS {} MXFP8 E4M3 block-scaled GEMM "
+                "(m >= 128, k/n multiples of 128, D-126 kMxfp8F32); default occupancy arch{} SMs{}",
+                LLMP_EXL3_CUTLASS_TREE, defaults_->arch, defaults_->sms);
+            mxfp8_decl.capability = execution::Capability{
+                .op = ir::Primitive(ir::Op::kMatMul),
+                .operands = kLinearRules,
+                .device = {.needs = execution::kHwFp8 | execution::kBlockScaledMma},
+                .shape = {.min_rows = 128,
+                          .max_rows = static_cast<std::uint64_t>(kMaxRows),
+                          .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                          .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
+                .rung = execution::Rung::kOnChipDecode,
+                .expansion = execution::Expansion::kTransientWorkspace,
+                .row_invariant = false,
+                .capturable = false,
+                .priority = 6,
+                .needs_tuning = false,
+                .accepts = &AcceptsDenseMxfp8,
+                .product_arithmetic = +[](const execution::CapabilityQuery&) {
+                  return ir::ProductArithmetic::kMxfp8F32;
+                }};
+            canonical_.push_back(std::move(mxfp8_canonical));
+            declarations_.push_back(std::move(mxfp8_decl));
+          }
           // Register packed capacity for AcceptsSibling<2/3>.
           {
             auto& devices = GenericPacked();
@@ -2382,9 +2564,13 @@ class Source final : public kernels::SelectedSource {
       if (!canonical_[i].name.starts_with("exl3.linear.") && !is_routed) continue;
       auto companion = declarations_[i];
       companion.name += ".f32_input";
-      companion.variant += std::format(
-          "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
-          InputConversionSourceIdentity());
+      if (declarations_[i].name.ends_with(".linear.mxfp8")) {
+        companion.variant += "; original packed F32 input; direct F32 -> MXFP8 E4M3 quantization";
+      } else {
+        companion.variant += std::format(
+            "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
+            InputConversionSourceIdentity());
+      }
       if (companion.capability) {
         const bool is_grouped = declarations_[i].name.ends_with(".moe.matmul_id.grouped");
         companion.capability->operands =
@@ -2559,13 +2745,31 @@ class Source final : public kernels::SelectedSource {
         w.desc.ne(1) > kMaxDimension)
       return Reject("EXL3 product's logical format or physical shape is unsupported");
     const auto pp = node.Params<ir::ProductParams>();
-    if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
-        pp.arithmetic != ir::ProductArithmetic::kImplementation ||
-        pp.reserved != decltype(pp.reserved){} ||
-        pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){})
+    const bool is_dense_mxfp8 = implementation.name.contains(".linear.mxfp8");
+    if (is_dense_mxfp8) {
+      if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+          pp.arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
+          pp.reserved != decltype(pp.reserved){} ||
+          pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
+        return Reject("EXL3 dense MXFP8 product requires ProductArithmetic::kMxfp8F32");
+      }
+      if (!defaults_ || !DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
+        return Reject("EXL3 dense MXFP8 requires hardware FP8 and block-scaled MMA");
+      }
+      if (x.desc.ne(1) < 128U || (w.desc.ne(0) % kHadamardBlock) != 0 ||
+          (w.desc.ne(1) % kHadamardBlock) != 0) {
+        return Reject("EXL3 dense MXFP8 requires m >= 128 and 128-aligned k, n");
+      }
+    } else if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+               pp.arithmetic != ir::ProductArithmetic::kImplementation ||
+               pp.reserved != decltype(pp.reserved){} ||
+               pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
       return Reject("EXL3 product requires its native accumulation and no hint");
+    }
     Kind kind = Kind::kFused;
-    if (name == "exl3.linear.gemv") {
+    if (is_dense_mxfp8) {
+      kind = Kind::kDenseMxfp8;
+    } else if (name == "exl3.linear.gemv") {
       kind = Kind::kGemv;
     } else if (name == "exl3.linear.gemm") {
       kind = Kind::kGemm;
@@ -2587,6 +2791,12 @@ class Source final : public kernels::SelectedSource {
     const auto parts = PhysicalParts(w);
     if (!parts) return std::unexpected(parts.error());
     call->parts = *parts;
+    if (kind == Kind::kDenseMxfp8) {
+      if (!defaults_) return Reject("EXL3 dense MXFP8 requires device defaults");
+      call->mxfp8_ws_bytes =
+          DenseMxfp8WorkspaceBytes(call->rows, call->n, call->k, call->output, defaults_->sms);
+      return call;
+    }
     if (kind == Kind::kGemv) {
       if (!GemvRateCompiled(call->codebook, call->bits, call->half_bit))
         return Reject("the EXL3 GEMV does not support this rate");
@@ -2841,6 +3051,14 @@ class Source final : public kernels::SelectedSource {
       return Reject("the fused EXL3 MoE requires six to ten inputs, one output and defaults");
     const bool prefill = call->kind == Kind::kMoeFused;
     const auto params = node.Params<ir::MoeExpertsParams>();
+    const bool fp8_prefill = params.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+    if (params.glu.arithmetic != ir::ProductArithmetic::kImplementation && !fp8_prefill) {
+      return Reject("the fused EXL3 MoE supports only native or kMxfp8F32 arithmetic");
+    }
+    if (fp8_prefill &&
+        (!prefill || (execution::FeaturesForArch(defaults_->arch) & execution::kHwFp8) == 0U)) {
+      return Reject("EXL3 FP8 prefill MoE requires fused prefill and hardware FP8 support");
+    }
     const int activation = CoopActivation(params.glu);
     if (activation < 0)
       return Reject("the fused EXL3 MoE has SiLU, tanh GELU and swiglu_oai GLUs only");
@@ -2971,9 +3189,15 @@ class Source final : public kernels::SelectedSource {
       const int d = (2 * call->bits_down) + (call->half_down ? 1 : 0);
       if (cb == 0 || !llmp_exl3::MoeFusedSupported(gu, gu, d, cb, call->k, call->n))
         return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
+      if (fp8_prefill &&
+          (tokens < 128U || experts > static_cast<std::uint64_t>(kPromptMaxExperts))) {
+        return Reject("EXL3 FP8 prefill MoE requires rows >= 128 and experts <= kPromptMaxExperts");
+      }
+      call->fp8_prefill = fp8_prefill;
       call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
       if (call->groups < 1) return Reject("the device holds no fused prefill MoE expert group");
-      const int rows = HeavyExpertRows(call->codebook, call->k, call->n, call->l2_cache_bytes);
+      const int rows =
+          fp8_prefill ? 0 : HeavyExpertRows(call->codebook, call->k, call->n, call->l2_cache_bytes);
       const std::uint64_t sub_tokens = static_cast<std::uint64_t>(call->SubTokens());
       // The heavy tier runs where an expert can pass its bound (a router's top-k
       // experts are distinct, so an expert holds at most one row a token; were
