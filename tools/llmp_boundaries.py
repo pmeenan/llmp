@@ -86,6 +86,7 @@ KERNEL_SOURCE_HOMES = tuple(f"src/kernels/{source}/" for source in KERNEL_SOURCE
 CUDA_HOMES = ("src/providers/cuda/",) + KERNEL_SOURCE_HOMES + ("src/kernels/device/",
                                                               "src/kernels/compose/")
 KERNEL_HOMES = KERNEL_SOURCE_HOMES + (
+    "src/kernels/device/",
     "src/kernels/compose/",
     "src/artifact/",
     "src/format/",
@@ -396,7 +397,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
     },
     "src/kernels/ggml/llmp_moe.cu": {0x7fc00000: "F32 quiet NaN bit pattern"},
-    "src/kernels/ggml/mxfp8_quant.cuh": {
+    "src/kernels/device/mxfp8_quant.cuh": {
         0x7fffff: "F32 mantissa mask",
         253: "largest E8M0 scale code the quantizer emits (keeps the inverse scale finite)",
         254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",

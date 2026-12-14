@@ -146,9 +146,9 @@ if(LLMP_CUDA)
   # their own, device code for sm_121a only (the SM120 block-scaled kernels
   # build for no other target; a plan names them only on that device), with
   # the flags CUTLASS's examples build with.
-  add_library(llmp_ggml_cutlass STATIC moe_cutlass.cu mxfp8_cutlass.cu nvfp4_cutlass.cu)
+  add_library(llmp_ggml_cutlass STATIC moe_cutlass.cu nvfp4_cutlass.cu)
   target_include_directories(llmp_ggml_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
-  target_link_libraries(llmp_ggml_cutlass PRIVATE llmp_cutlass_headers)
+  target_link_libraries(llmp_ggml_cutlass PUBLIC llmp_device_mxfp8 PRIVATE llmp_cutlass_headers)
   if(cutlass_architectures)
     set_target_properties(llmp_ggml_cutlass PROPERTIES CUDA_ARCHITECTURES "${cutlass_architectures}")
   else()
@@ -218,7 +218,7 @@ if(LLMP_CUDA)
   # build's configure (CONFIGURE_DEPENDS), so none escapes the identity;
   # editors' hidden, backup and autosave files (.x, x~, #x#, x.orig, x.rej)
   # are not sources and are skipped (as in ggml_module_digest_test.cmake).
-  set(module_files measured_ranks.h ../device/cuda_smem_cache.cuh ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
+  set(module_files measured_ranks.h ../device/cuda_smem_cache.cuh ../device/float_formats.cuh ../device/mxfp8_cutlass.cu ../device/mxfp8_cutlass.h ../device/mxfp8_quant.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
                    step_program.h cublas.cc cublas.h vecq.cu vecq.h rope_scaled.cuh binary_shift.h mqa_fast.cu mqa_sparse.cu
                    weighted_reduce.h weighted_reduce.cc weighted_reduce.cu
                    topk_moe.h topk_moe.cc topk_moe.cu
@@ -249,7 +249,7 @@ if(LLMP_CUDA)
                    llmp_ops.h rounded_index_score.h launch.cu launch.h scratch_stack.h
                    mmvq_rows.cu module_digest.cmake imrope_section.cuh rms_norm_order.cuh moe_cutlass.cu moe_cutlass.h moe_layout.h
                    nvfp4_grouped_mma.cuh nvfp4_grouped_mma.cu
-                   mxfp8_cutlass.cu mxfp8_cutlass.h mxfp8_quant.cuh nvfp4_cutlass.cu nvfp4_cutlass.h
+                   mxfp8_cutlass.h mxfp8_quant.cuh nvfp4_cutlass.cu nvfp4_cutlass.h
                    conv2d_tiled.h conv2d_tiled.cc conv2d_tiled.cu mul_mat_cublas_internal.h
                    attention_f32.h attention_f32.cc attention_f32.cu
                    mul_mat_cublas.cu mul_mat_q.cu mul_mat_q2_d2r.cu ops.cu ops.h ops_ext.cu qsa_sparse.cu

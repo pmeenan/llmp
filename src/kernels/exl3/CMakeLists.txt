@@ -28,13 +28,15 @@ target_include_directories(llmp_exl3 PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_exl3 PUBLIC llmp_exl3_headers llmp_execution PRIVATE llmp_warnings)
 
 if(LLMP_CUDA)
-  add_library(llmp_exl3_kernels STATIC implementations.cc launch.cc linear.cc recon_gemm.cc pointer_table.cu input_conversion.cu)
+  add_library(llmp_exl3_kernels STATIC implementations.cc launch.cc linear.cc mxfp8_recon.cu recon_gemm.cc pointer_table.cu input_conversion.cu)
+  set_source_files_properties(mxfp8_recon.cu PROPERTIES COMPILE_OPTIONS
+                              "--use_fast_math;--expt-relaxed-constexpr")
   target_include_directories(llmp_exl3_kernels SYSTEM PUBLIC
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_exl3_kernels
                         PUBLIC llmp_exl3 llmp_exl3_cuda llmp_device_memory llmp_cublaslt
                                llmp_execution
-                        PRIVATE llmp_ggml_cuda llmp_ggml_support llmp_warnings)
+                        PRIVATE llmp_device_mxfp8 llmp_ggml_cuda llmp_ggml_support llmp_warnings)
   # What each implementation's identity records of the build (D-053): the
   # prepared ExLlamaV3 tree the build used, as the source receipt records
   # it (D-057), the SDK, the target, the kernels' device architectures, the
@@ -90,8 +92,9 @@ if(LLMP_CUDA)
   # hashed at build time into a generated source (module_digest.cmake), as
   # the GGML module does. A file added here without being listed fails the
   # next configure.
-  set(module_files CMakeLists.txt implementations.cc implementations.h launch.cc launch.h
-                   launch_contract.h linear.cc linear.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h heavy_moe.cu heavy_moe.h
+  set(module_files ../device/mxfp8_cutlass.cu ../device/mxfp8_cutlass.h ../device/mxfp8_quant.cuh
+                   CMakeLists.txt implementations.cc implementations.h launch.cc launch.h
+                   launch_contract.h linear.cc linear.h mxfp8_recon.cu mxfp8_recon.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h heavy_moe.cu heavy_moe.h
                    recon_gemm.cc recon_gemm.h reconstruction_tuning.cc reconstruction_tuning.h upstream_gemv.cc upstream_gemv.h validate.cc
                    validate.h packed_tuning.cc packed_tuning.h selected_source.cc selected_source.h)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

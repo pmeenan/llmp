@@ -1,0 +1,525 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 Turboderp
+// SPDX-License-Identifier: MIT AND Apache-2.0
+
+// Dense EXL3 MXFP8 reconstruction + CUTLASS block-scaled GEMM (mxfp8_recon.h).
+// `reconstruct_had_mxfp8_kernel` adapts ExLlamaV3's `reconstruct_had_tile`
+// (quant/reconstruct.cu, MIT, Copyright (c) 2023-2026 Turboderp) to quantize
+// each reconstructed 128x128 tile directly into MXFP8 [N, K] E4M3 codes and
+// swizzled E8M0 scales in shared memory, avoiding the 2 B/weight F16 buffer.
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "execution/registry.h"
+#include "kernels/device/mxfp8_cutlass.h"
+#include "kernels/device/mxfp8_quant.cuh"
+#include "kernels/exl3/mxfp8_recon.h"
+#include "kernels/exl3/validate.h"
+// ExLlamaV3 device headers require upstream's exact include order.
+// clang-format off
+#include "util.h"
+#include "util.cuh"
+#include "ptx.cuh"
+#include "quant/exl3_dq.cuh"
+#include "quant/hadamard_inner.cuh"
+// clang-format on
+
+namespace llmp::kernels::exl3 {
+namespace {
+
+constexpr int kReconThreads = 256;
+constexpr int kQuantThreads = 256;
+
+std::unexpected<KernelFailure> Rejected(std::string detail) {
+  return std::unexpected(
+      KernelFailure{.error = KernelError::kRejected, .detail = std::move(detail)});
+}
+
+std::unexpected<KernelFailure> Fault(std::string detail) {
+  return std::unexpected(
+      KernelFailure{.error = KernelError::kUnknown, .detail = std::move(detail)});
+}
+
+constexpr std::uint64_t Round256(std::uint64_t bytes) { return (bytes + 255ULL) / 256ULL * 256ULL; }
+
+__device__ __forceinline__ void Load32Values(const float* __restrict__ p, float v[32]) {
+  const auto* q = reinterpret_cast<const float4*>(p);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float4 f = q[i];
+    v[(4 * i) + 0] = f.x;
+    v[(4 * i) + 1] = f.y;
+    v[(4 * i) + 2] = f.z;
+    v[(4 * i) + 3] = f.w;
+  }
+}
+
+__device__ __forceinline__ void Load32Values(const half* __restrict__ p, float v[32]) {
+  const auto* q = reinterpret_cast<const uint4*>(p);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 u = q[i];
+    const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const half2 h2 = *reinterpret_cast<const half2*>(&words[w]);
+      const float2 f2 = __half22float2(h2);
+      v[(8 * i) + (2 * w) + 0] = f2.x;
+      v[(8 * i) + (2 * w) + 1] = f2.y;
+    }
+  }
+}
+
+// Quantizes X [rows, k] (F16 or F32, row-major) into device::mxfp8::RowsLayout:
+// `rows` rows of `k` E4M3 codes followed by swizzled E8M0 scales for
+// PaddedRows(rows) rows (padding rows' scales zeroed).
+template <typename T>
+__global__ void QuantizeInputMxfp8Kernel(const T* __restrict__ x, std::uint8_t* __restrict__ codes,
+                                         std::uint8_t* __restrict__ scales, int k, int rows,
+                                         std::int64_t items) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i >= items) {
+    return;
+  }
+  const int blocks = k / 32;
+  const auto r = static_cast<int>(i / blocks);
+  const auto b = static_cast<int>(i % blocks);
+  const std::uint64_t at =
+      device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                              static_cast<std::uint64_t>(blocks));
+  if (r >= rows) {
+    scales[at] = 0;
+    return;
+  }
+  float v[32];
+  Load32Values(x + (static_cast<std::int64_t>(r) * k) + (b * 32), v);
+  float amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    amax = fmaxf(amax, fabsf(v[j]));
+  }
+  const std::uint32_t e = device::mxfp8::ScaleCode(amax);
+  const float inverse = device::mxfp8::InverseScale(e);
+  std::uint32_t packed[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    packed[j] = device::mxfp8::Pack4(v[(4 * j) + 0], v[(4 * j) + 1], v[(4 * j) + 2], v[(4 * j) + 3],
+                                     inverse);
+  }
+  auto* out = reinterpret_cast<uint4*>(codes + (static_cast<std::int64_t>(r) * k) + (b * 32));
+  out[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+  out[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+  scales[at] = static_cast<std::uint8_t>(e);
+}
+
+// Reconstructs a 128 (K) x 128 (N) EXL3 tile with both 128-point Hadamard
+// transforms and suh/svh scales, then quantizes each 32-K segment of every N
+// row directly to MXFP8 [columns, k_total] E4M3 codes + swizzled E8M0 scales.
+template <int K, int cb, bool HALF = false>
+__global__ __launch_bounds__(kReconThreads) void reconstruct_had_mxfp8_kernel(
+    std::uint8_t* __restrict__ b_codes, std::uint8_t* __restrict__ b_scales,
+    const std::uint16_t* __restrict__ g_packed, const half* __restrict__ suh,
+    const half* __restrict__ svh, int packed_blocks_n, int packed_n_offset, int k_total) {
+  constexpr int packed_size = (16 * K) + (HALF ? 8 : 0);
+
+  const int t = static_cast<int>(threadIdx.x);
+  const int lane_id = t & 31;
+  const int warp_id = t >> 5;
+  const int kb = static_cast<int>(blockIdx.y);
+  const int nb = static_cast<int>(blockIdx.x);
+  const int n = nb * 8;
+
+  __shared__ std::uint32_t s_packed[8][8][packed_size / 2];
+  __shared__ half2 stile[128 * 64];
+
+  const auto tix = [](int R, int q, int p) { return (R * 64) + ((q ^ ((R >> 2) & 31)) * 2) + p; };
+
+  constexpr unsigned j_int4 = packed_size / 8;
+  for (unsigned u = static_cast<unsigned>(t); u < 64U * j_int4; u += kReconThreads) {
+    const unsigned j = u / (8U * j_int4);
+    const unsigned r = u % (8U * j_int4);
+    const std::uint16_t* gp =
+        g_packed + (static_cast<std::size_t>(((kb * 8) + static_cast<int>(j)) * packed_blocks_n +
+                                             packed_n_offset + n) *
+                    packed_size);
+    reinterpret_cast<int4*>(s_packed[j])[r] = reinterpret_cast<const int4*>(gp)[r];
+  }
+  __syncthreads();
+
+  const DqLaneMeta<K, HALF> dq_meta(lane_id);
+  const int r0_base = (lane_id & 3) << 1;
+  const int c0 = lane_id >> 3;
+  const int wn = warp_id & 7;
+  const int q0 = ((wn * 8) + c0) >> 1;
+  const int p0 = c0 & 1;
+  const int q1 = ((wn * 8) + c0 + 4) >> 1;
+  const int p1 = c0 & 1;
+
+  for (int jj = 0; jj < 8; ++jj) {
+    const int j = jj;
+    FragB frag[2];
+    dq_dispatch_pre<K, cb, HALF>(s_packed[j][wn], dq_meta, frag[0], frag[1]);
+
+    const half2 n0 = __shfl_down_sync(0xFFFFFFFFU, frag[0][0], 4, 32);
+    const half2 n1 = __shfl_down_sync(0xFFFFFFFFU, frag[0][1], 4, 32);
+    const half2 n2 = __shfl_down_sync(0xFFFFFFFFU, frag[1][0], 4, 32);
+    const half2 n3 = __shfl_down_sync(0xFFFFFFFFU, frag[1][1], 4, 32);
+
+    if ((lane_id & 4) == 0) {
+      const half2 m0 = __halves2half2(__low2half(frag[0][0]), __low2half(n0));
+      const half2 m1 = __halves2half2(__high2half(frag[0][0]), __high2half(n0));
+      const half2 m2 = __halves2half2(__low2half(frag[0][1]), __low2half(n1));
+      const half2 m3 = __halves2half2(__high2half(frag[0][1]), __high2half(n1));
+      const half2 m4 = __halves2half2(__low2half(frag[1][0]), __low2half(n2));
+      const half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
+      const half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
+      const half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
+      const int r0 = (j << 4) + r0_base;
+      const int r1 = r0 + 1;
+      const int r2 = r0 + 8;
+      const int r3 = r0 + 9;
+      stile[tix(r0, q0, p0)] = m0;
+      stile[tix(r1, q0, p0)] = m1;
+      stile[tix(r2, q0, p0)] = m2;
+      stile[tix(r3, q0, p0)] = m3;
+      stile[tix(r0, q1, p1)] = m4;
+      stile[tix(r1, q1, p1)] = m5;
+      stile[tix(r2, q1, p1)] = m6;
+      stile[tix(r3, q1, p1)] = m7;
+    }
+  }
+  __syncthreads();
+
+  const half2 rs2 = __float2half2_rn(kHadamardScale);
+  constexpr int kChunksPerWarp = 32 / (kReconThreads / 32);
+#pragma unroll
+  for (int qq = 0; qq < kChunksPerWarp; ++qq) {
+    const int q = (warp_id * kChunksPerWarp) + qq;
+    const int qs = q ^ lane_id;
+    half2 a[4];
+    half2 b[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const half4 v =
+          *reinterpret_cast<const half4*>(stile + (((lane_id * 4) + i) * 64) + (qs * 2));
+      a[i] = v.x;
+      b[i] = v.y;
+    }
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+      half2* v = x == 0 ? a : b;
+      const half2 s0 = __hadd2(v[0], v[1]);
+      const half2 d0 = __hsub2(v[0], v[1]);
+      const half2 s1 = __hadd2(v[2], v[3]);
+      const half2 d1 = __hsub2(v[2], v[3]);
+      v[0] = __hmul2(__hadd2(s0, s1), rs2);
+      v[1] = __hmul2(__hadd2(d0, d1), rs2);
+      v[2] = __hmul2(__hsub2(s0, s1), rs2);
+      v[3] = __hmul2(__hsub2(d0, d1), rs2);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        v[i] = shuffle_had_h2x32(v[i], lane_id);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      half4 v;
+      v.x = a[i];
+      v.y = b[i];
+      *reinterpret_cast<half4*>(stile + (((lane_id * 4) + i) * 64) + (qs * 2)) = v;
+    }
+  }
+  __syncthreads();
+
+  // Row Hadamard + suh/svh scale, stored back into stile at the same swizzled
+  // slot (each warp owns 16 disjoint K-rows R, so there is no race).
+  constexpr int kRowsPerWarp = 128 / (kReconThreads / 32);
+  const half4 sv4 = reinterpret_cast<const half4*>(svh)[(nb * 32) + lane_id];
+#pragma unroll
+  for (int rr = 0; rr < kRowsPerWarp; ++rr) {
+    const int R = (warp_id * kRowsPerWarp) + rr;
+    const int base = (R * 64) + ((lane_id ^ ((R >> 2) & 31)) * 2);
+    const half2 v01 = stile[base];
+    const half2 v23 = stile[base + 1];
+    const float v0 = __low2float(v01);
+    const float v1 = __high2float(v01);
+    const float v2 = __low2float(v23);
+    const float v3 = __high2float(v23);
+    const float s0 = v0 + v1;
+    const float d0 = v0 - v1;
+    const float s1 = v2 + v3;
+    const float d1 = v2 - v3;
+    half2 h01 = __hmul2(__floats2half2_rn(s0 + s1, d0 + d1), rs2);
+    half2 h23 = __hmul2(__floats2half2_rn(s0 - s1, d0 - d1), rs2);
+    h01 = shuffle_had_h2x32(h01, lane_id);
+    h23 = shuffle_had_h2x32(h23, lane_id);
+    const half2 su2 = __half2half2(suh[(kb * 128) + R]);
+    stile[base] = __hmul2(__hmul2(h01, su2), sv4.x);
+    stile[base + 1] = __hmul2(__hmul2(h23, su2), sv4.y);
+  }
+  __syncthreads();
+
+  // Quantize each 32-K segment of every N row directly from stile into MXFP8:
+  // 4 consecutive lanes (k_blk = 0..3) cover one N row's 128 K elements so
+  // global code stores coalesce into 128-byte cache lines.
+  const int k_blk = lane_id & 3;
+  const int n_in_group = lane_id >> 2;
+  const auto k_blocks_total = static_cast<std::uint64_t>(k_total / 32);
+#pragma unroll
+  for (int nn = 0; nn < 2; ++nn) {
+    const int n_local = (warp_id * 16) + (nn * 8) + n_in_group;
+    const int col_group = n_local >> 2;
+    const int col_pair = (n_local >> 1) & 1;
+    const int col_half = n_local & 1;
+
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int r_off = 0; r_off < 32; ++r_off) {
+      const int R = (k_blk * 32) + r_off;
+      const half2 h2 = stile[(R * 64) + ((col_group ^ ((R >> 2) & 31)) * 2) + col_pair];
+      const float val = col_half == 0 ? __low2float(h2) : __high2float(h2);
+      v[r_off] = val;
+      amax = fmaxf(amax, fabsf(val));
+    }
+    const std::uint32_t e = device::mxfp8::ScaleCode(amax);
+    const float inverse = device::mxfp8::InverseScale(e);
+    std::uint32_t packed[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      packed[j] = device::mxfp8::Pack4(v[(4 * j) + 0], v[(4 * j) + 1], v[(4 * j) + 2],
+                                       v[(4 * j) + 3], inverse);
+    }
+    const int n_out = (nb * 128) + n_local;
+    auto* out = reinterpret_cast<uint4*>(b_codes + (static_cast<std::size_t>(n_out) * k_total) +
+                                         (kb * 128) + (k_blk * 32));
+    out[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    out[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    b_scales[device::mxfp8::SfOffset(static_cast<std::uint64_t>(n_out),
+                                     static_cast<std::uint64_t>((kb * 4) + k_blk),
+                                     k_blocks_total)] = static_cast<std::uint8_t>(e);
+  }
+}
+
+using ReconMxfp8KernelFn = void (*)(std::uint8_t*, std::uint8_t*, const std::uint16_t*, const half*,
+                                    const half*, int, int, int);
+
+ReconMxfp8KernelFn LookupReconMxfp8Kernel(format::Codebook codebook, int bits, bool half_bit) {
+  if (half_bit) {
+    if (codebook != format::Codebook::kMul1) return nullptr;
+    switch (bits) {
+      case 1:
+        return reconstruct_had_mxfp8_kernel<1, 2, true>;
+      case 2:
+        return reconstruct_had_mxfp8_kernel<2, 2, true>;
+      case 3:
+        return reconstruct_had_mxfp8_kernel<3, 2, true>;
+      default:
+        return nullptr;
+    }
+  }
+  const int cb = UpstreamCodebook(codebook);
+  if (cb < 0 || cb > 2 || bits < 1 || bits > 8) return nullptr;
+  static constexpr ReconMxfp8KernelFn kTable[3][8] = {
+      {reconstruct_had_mxfp8_kernel<1, 0>, reconstruct_had_mxfp8_kernel<2, 0>,
+       reconstruct_had_mxfp8_kernel<3, 0>, reconstruct_had_mxfp8_kernel<4, 0>,
+       reconstruct_had_mxfp8_kernel<5, 0>, reconstruct_had_mxfp8_kernel<6, 0>,
+       reconstruct_had_mxfp8_kernel<7, 0>, reconstruct_had_mxfp8_kernel<8, 0>},
+      {reconstruct_had_mxfp8_kernel<1, 1>, reconstruct_had_mxfp8_kernel<2, 1>,
+       reconstruct_had_mxfp8_kernel<3, 1>, reconstruct_had_mxfp8_kernel<4, 1>,
+       reconstruct_had_mxfp8_kernel<5, 1>, reconstruct_had_mxfp8_kernel<6, 1>,
+       reconstruct_had_mxfp8_kernel<7, 1>, reconstruct_had_mxfp8_kernel<8, 1>},
+      {reconstruct_had_mxfp8_kernel<1, 2>, reconstruct_had_mxfp8_kernel<2, 2>,
+       reconstruct_had_mxfp8_kernel<3, 2>, reconstruct_had_mxfp8_kernel<4, 2>,
+       reconstruct_had_mxfp8_kernel<5, 2>, reconstruct_had_mxfp8_kernel<6, 2>,
+       reconstruct_had_mxfp8_kernel<7, 2>, reconstruct_had_mxfp8_kernel<8, 2>},
+  };
+  return kTable[cb][bits - 1];
+}
+
+// NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
+template <typename T>
+T* DevicePtr(std::uint64_t address) {
+  return reinterpret_cast<T*>(address);
+}
+// NOLINTEND(performance-no-int-to-ptr)
+
+}  // namespace
+
+bool DenseMxfp8Supported(std::uint32_t device_features) {
+  constexpr std::uint32_t kRequired = execution::kHwFp8 | execution::kBlockScaledMma;
+  return (device_features & kRequired) == kRequired && device::mxfp8::Available();
+}
+
+std::uint64_t DenseMxfp8InputScratchBytes(int m, int k) {
+  if (m <= 0 || k <= 0 || k % static_cast<int>(device::mxfp8::kBlock) != 0) return 0;
+  return device::mxfp8::RowsLayout{.k = static_cast<std::uint64_t>(k),
+                                   .rows = static_cast<std::uint64_t>(m)}
+      .bytes();
+}
+
+std::uint64_t DenseMxfp8WeightScratchBytes(int columns, int k) {
+  if (columns <= 0 || k <= 0 || k % static_cast<int>(device::mxfp8::kBlock) != 0) return 0;
+  const std::uint64_t code_bytes =
+      Round256(static_cast<std::uint64_t>(columns) * static_cast<std::uint64_t>(k));
+  return code_bytes + device::mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(columns),
+                                                        static_cast<std::uint64_t>(k));
+}
+
+std::uint64_t DenseMxfp8WorkspaceBytes(int m, int n, int k, Output output, int sms, int device) {
+  if (!device::mxfp8::Available() || m <= 0 || n <= 0 || k <= 0 || sms <= 0) return 0;
+  const int slice_n = std::min(n, kReconstructSliceColumns);
+  const device::mxfp8::Gemm gemm{
+      .m = m,
+      .n = slice_n,
+      .k = k,
+      .f16 = (output == Output::kF16),
+      .ldd = n,
+  };
+  return static_cast<std::uint64_t>(device::mxfp8::Scratch(gemm, sms, device));
+}
+
+std::expected<void, KernelFailure> LaunchQuantizeInputMxfp8(void* stream, std::uint64_t x,
+                                                            std::uint64_t x_mxfp8, int m, int k,
+                                                            bool x_is_f32) {
+  if (x == 0 || x_mxfp8 == 0 || x % 16 != 0 || x_mxfp8 % 256 != 0) {
+    return Rejected("LaunchQuantizeInputMxfp8: null or unaligned input/scratch pointer");
+  }
+  if (m <= 0 || k <= 0 || k % kHadamardBlock != 0) {
+    return Rejected("LaunchQuantizeInputMxfp8: invalid dimensions");
+  }
+  const device::mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(k),
+                                         .rows = static_cast<std::uint64_t>(m)};
+  const std::int64_t items =
+      static_cast<std::int64_t>(device::mxfp8::PaddedRows(layout.rows)) * (k / 32);
+  const auto grid = static_cast<unsigned>((items + kQuantThreads - 1) / kQuantThreads);
+  auto* cuda_stream = static_cast<cudaStream_t>(stream);
+  auto* codes = DevicePtr<std::uint8_t>(x_mxfp8 + layout.codes());
+  auto* scales = DevicePtr<std::uint8_t>(x_mxfp8 + layout.scales());
+  if (x_is_f32) {
+    QuantizeInputMxfp8Kernel<float><<<grid, kQuantThreads, 0, cuda_stream>>>(
+        DevicePtr<const float>(x), codes, scales, k, m, items);
+  } else {
+    QuantizeInputMxfp8Kernel<half><<<grid, kQuantThreads, 0, cuda_stream>>>(
+        DevicePtr<const half>(x), codes, scales, k, m, items);
+  }
+  if (const cudaError_t error = cudaGetLastError(); error != cudaSuccess) {
+    return Fault(std::string("LaunchQuantizeInputMxfp8 failed: ") + cudaGetErrorString(error));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchReconstructHadMxfp8(void* stream, const Weights& weights,
+                                                             std::uint64_t w_mxfp8, int column,
+                                                             int columns) {
+  if (auto checked = CheckWeights(weights); !checked) {
+    return checked;
+  }
+  if (w_mxfp8 == 0 || w_mxfp8 % 256 != 0) {
+    return Rejected("LaunchReconstructHadMxfp8: weight scratch must be 256-byte aligned");
+  }
+  if (column < 0 || columns <= 0 || column % kHadamardBlock != 0 || columns % kHadamardBlock != 0 ||
+      column + columns > weights.n) {
+    return Rejected("LaunchReconstructHadMxfp8: invalid column slice");
+  }
+  const ReconMxfp8KernelFn kernel =
+      LookupReconMxfp8Kernel(weights.codebook, weights.bits, weights.half_bit);
+  if (kernel == nullptr) {
+    return Rejected("LaunchReconstructHadMxfp8: unsupported EXL3 codebook/bitrate");
+  }
+  const std::uint64_t code_bytes =
+      Round256(static_cast<std::uint64_t>(columns) * static_cast<std::uint64_t>(weights.k));
+  auto* b_codes = DevicePtr<std::uint8_t>(w_mxfp8);
+  auto* b_scales = DevicePtr<std::uint8_t>(w_mxfp8 + code_bytes);
+  const auto* g_packed = DevicePtr<const std::uint16_t>(weights.trellis);
+  const auto* suh = DevicePtr<const half>(weights.suh);
+  const auto* svh = DevicePtr<const half>(weights.svh) + column;
+  const dim3 grid(static_cast<unsigned>(columns / kHadamardBlock),
+                  static_cast<unsigned>(weights.k / kHadamardBlock));
+  kernel<<<grid, kReconThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+      b_codes, b_scales, g_packed, suh, svh, weights.n / 16, column / 16, weights.k);
+  if (const cudaError_t error = cudaGetLastError(); error != cudaSuccess) {
+    return Fault(std::string("LaunchReconstructHadMxfp8 failed: ") + cudaGetErrorString(error));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchDenseMxfp8(void* stream, int device, int sms,
+                                                    std::uint32_t device_features,
+                                                    const DenseMxfp8Operands& o) {
+  if (!DenseMxfp8Supported(device_features)) {
+    return Rejected("LaunchDenseMxfp8: device lacks HW FP8 / block-scaled MMA or MXFP8 kernels");
+  }
+  if (auto checked = CheckWeights(o.weights); !checked) {
+    return checked;
+  }
+  if (o.m <= 0 || o.m > kMaxRows || sms <= 0) {
+    return Rejected("LaunchDenseMxfp8: invalid m or sm count");
+  }
+  if (o.x_mxfp8 == 0 || o.x_mxfp8 % 256 != 0 || o.w_mxfp8 == 0 || o.w_mxfp8 % 256 != 0 ||
+      o.y == 0 || o.y % 16 != 0) {
+    return Rejected("LaunchDenseMxfp8: null or unaligned operands");
+  }
+  if (!o.x_already_quantized && (o.x == 0 || o.x % 16 != 0)) {
+    return Rejected("LaunchDenseMxfp8: null or unaligned x");
+  }
+  const std::vector<int> slices = ReconstructSlices(o.weights.n);
+  const std::uint64_t needed_ws =
+      DenseMxfp8WorkspaceBytes(o.m, o.weights.n, o.weights.k, o.output, sms, device);
+  if (needed_ws > o.workspace_bytes ||
+      (needed_ws > 0 && (o.workspace == 0 || o.workspace % 256 != 0))) {
+    return Rejected(
+        std::format("LaunchDenseMxfp8: workspace {} < required {}", o.workspace_bytes, needed_ws));
+  }
+
+  if (!o.x_already_quantized) {
+    if (auto q = LaunchQuantizeInputMxfp8(stream, o.x, o.x_mxfp8, o.m, o.weights.k, o.x_is_f32);
+        !q) {
+      return q;
+    }
+  }
+
+  const device::mxfp8::RowsLayout a_layout{.k = static_cast<std::uint64_t>(o.weights.k),
+                                           .rows = static_cast<std::uint64_t>(o.m)};
+  const auto out_bytes = static_cast<std::uint64_t>(OutputBytes(o.output));
+  int column = 0;
+  for (const int columns : slices) {
+    if (auto recon = LaunchReconstructHadMxfp8(stream, o.weights, o.w_mxfp8, column, columns);
+        !recon) {
+      return Fault(recon.error().detail);
+    }
+    const std::uint64_t b_code_bytes =
+        Round256(static_cast<std::uint64_t>(columns) * static_cast<std::uint64_t>(o.weights.k));
+    const device::mxfp8::Gemm gemm{
+        .m = o.m,
+        .n = columns,
+        .k = o.weights.k,
+        .a = DevicePtr<const void>(o.x_mxfp8 + a_layout.codes()),
+        .a_scales = DevicePtr<const void>(o.x_mxfp8 + a_layout.scales()),
+        .b = DevicePtr<const void>(o.w_mxfp8),
+        .b_scales = DevicePtr<const void>(o.w_mxfp8 + b_code_bytes),
+        .d = DevicePtr<void>(o.y + (static_cast<std::uint64_t>(column) * out_bytes)),
+        .scratch = DevicePtr<void>(o.workspace),
+        .f16 = (o.output == Output::kF16),
+        .ldd = o.weights.n,
+    };
+    const int status = device::mxfp8::Run(gemm, sms, stream, device);
+    if (status != 0) {
+      return Fault(std::format("LaunchDenseMxfp8: mxfp8::Run failed with status {}", status));
+    }
+    column += columns;
+  }
+  return {};
+}
+
+}  // namespace llmp::kernels::exl3

@@ -20,6 +20,7 @@
 
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/numerics.h"
 #include "components/step.h"
 #include "format/encoding.h"
 #include "ir/graph.h"
@@ -516,8 +517,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
   const auto segments = f.step.segments();
   const bool runtime_keep =
       f.step.row_invariant() && !segments.empty() && d.fused_qkv && d.head_dim == 128 &&
-      hist == 3 &&
-      std::ranges::all_of(segments, [&](const SegmentRows& seg) {
+      hist == 3 && std::ranges::all_of(segments, [&](const SegmentRows& seg) {
         return seg.rows == segments.front().rows && seg.rows > 0 && seg.rows <= 16;
       });
   if (runtime_keep) {
@@ -589,11 +589,12 @@ std::expected<void, std::string> Commit(Fragment& f) {
             Shape({hist, hd, 1}));
       };
       const auto qkv_part = [&](std::uint64_t idx) {
-        return b.Cont(b.View(qkv, Shape({hd, n, 1}), {el, ch * el, ch * n * el, ch * n * el},
-                             idx * hd * el));
+        return b.Cont(
+            b.View(qkv, Shape({hd, n, 1}), {el, ch * el, ch * n * el, ch * n * el}, idx * hd * el));
       };
       const auto tail_part = [&](std::uint64_t idx) {
-        const ir::TensorId in_part = b.Concat(hist_part(idx), b.Cont(b.Transpose(qkv_part(idx))), 0);
+        const ir::TensorId in_part =
+            b.Concat(hist_part(idx), b.Cont(b.Transpose(qkv_part(idx))), 0);
         const ir::TensorDesc it = Desc(b, in_part);
         const ir::TensorId tail =
             b.View(in_part, Shape({hist, hd, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
@@ -807,11 +808,24 @@ std::expected<void, std::string> Reference(RefIO& io) {
 }  // namespace
 
 const ComponentDef& AttentionKda() {
+  static constexpr std::array kNumericalProductRoles{
+      std::string_view{"q"},     std::string_view{"k"},   std::string_view{"v"},
+      std::string_view{"qkv"},   std::string_view{"f_a"}, std::string_view{"f_b"},
+      std::string_view{"beta"},  std::string_view{"g_a"}, std::string_view{"g_b"},
+      std::string_view{"output"}};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.mxfp8_input",
+                    .change = ir::NumericalChange::kMxfp8ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kTrellisEncoding},
+  };
   static const ComponentDef def{
       .kind = "attention.kda",
       .version = 1,
       .params = kParams,
       .roles = kRoles,
+      .numerical = kNumericalSites,
       .shapes = Shapes,
       .state = State,
       .max_state_tensors = 2,

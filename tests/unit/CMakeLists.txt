@@ -1725,6 +1725,12 @@ if(LLMP_CUDA)
   add_executable(exl3_linear_test exl3_linear_test.cc)
   target_link_libraries(exl3_linear_test PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
                                               llmp_cuda_device_runtime)
+
+  add_executable(exl3_mxfp8_gpu_test exl3_mxfp8_gpu_test.cc)
+  target_link_libraries(exl3_mxfp8_gpu_test PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                                    llmp_cuda_device_runtime)
+  llmp_gpu_gtest(exl3_mxfp8_gpu_test
+                 DISCRETE Exl3Mxfp8GpuTest.RefusesUnsupportedCapabilities)
   # On a discrete GPU too (`gpu-discrete`, D-082): the reconstruction GEMM runs
   # the GB10's pinned cuBLASLt algorithms there and cuBLASLt's own choice
   # elsewhere (RE-077).

@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES
 // SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
 
-// The dense MXFP8 products (mxfp8_cutlass.h): CUTLASS 4.8.1's SM120
-// block-scaled tensor-op GEMM (the kernel CUTLASS's example 79c builds, both
-// operands MXFP8 E4M3, no source operand), for sm_121a, with an F32 and a
-// BF16 output. The CUTLASS kernel collective configuration adapts NVIDIA
-// CUTLASS 4.7.1 example 79c under BSD-3-Clause (LICENSES/BSD-3-Clause.txt,
-// NOTICE). The tile (128 x 128 x 128, ping-pong schedule) and the tile
-// swizzle were chosen by a quick A/B at Qwen3.8's shapes
+// The dense and grouped MXFP8 products (mxfp8_cutlass.h): CUTLASS 4.8.1's
+// SM120 block-scaled tensor-op GEMM (the kernel CUTLASS's example 79c builds,
+// both operands MXFP8 E4M3, optional F32 residual), with F32, BF16, and F16
+// outputs. The CUTLASS kernel collective configuration adapts NVIDIA CUTLASS
+// 4.7.1 example 79c under BSD-3-Clause (LICENSES/BSD-3-Clause.txt, NOTICE).
+// The tile (128 x 128 x 128, ping-pong schedule) and the tile swizzle were
+// chosen by a quick A/B at Qwen3.8's shapes
 // (docs/experiments/qwen38-native/README.md).
 
 #include <cuda_runtime.h>
@@ -26,9 +26,9 @@
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
 #include "kernels/device/cuda_smem_cache.cuh"
-#include "kernels/ggml/mxfp8_cutlass.h"
+#include "kernels/device/mxfp8_cutlass.h"
 
-namespace llmp::kernels::ggml::mxfp8 {
+namespace llmp::kernels::device::mxfp8 {
 
 #if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED)
 
@@ -80,6 +80,7 @@ typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gem
   const int m = gemm.m;
   const int n = gemm.n;
   const int k = gemm.k;
+  const int ldd = gemm.ldd > 0 ? gemm.ldd : n;
   const float beta = std::is_same_v<ElementC, void> ? 0.0f : 1.0f;
   typename G::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
@@ -94,9 +95,9 @@ typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gem
        ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1))},
       {{1.0f, beta},
        static_cast<const ElementC*>(gemm.c),
-       cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {m, n, 1}),
+       cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {m, ldd, 1}),
        static_cast<ElementD*>(gemm.d),
-       cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, n, 1})}};
+       cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, ldd, 1})}};
   arguments.hw_info.device_id = device;
   arguments.hw_info.sm_count = sms;
   if (m > kSwizzleRows) {
@@ -259,24 +260,41 @@ typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int 
 bool Available() { return true; }
 
 std::size_t Scratch(const Gemm& gemm, int sms, int device) {
+  if (gemm.bf16 && gemm.f16) return 0;
   if (gemm.c != nullptr) {
-    if (gemm.bf16) return 0;
+    if (gemm.bf16 || gemm.f16) return 0;
     const std::size_t bytes = ScratchOf<float, float>(gemm, sms, device);
     return (bytes + 255) / 256 * 256;
   }
-  const std::size_t bytes = gemm.bf16 ? ScratchOf<cutlass::bfloat16_t>(gemm, sms, device)
-                                      : ScratchOf<float>(gemm, sms, device);
+  std::size_t bytes = 0;
+  if (gemm.bf16) {
+    bytes = ScratchOf<cutlass::bfloat16_t>(gemm, sms, device);
+  } else if (gemm.f16) {
+    bytes = ScratchOf<cutlass::half_t>(gemm, sms, device);
+  } else {
+    bytes = ScratchOf<float>(gemm, sms, device);
+  }
   return (bytes + 255) / 256 * 256;
 }
 
 int Run(const Gemm& gemm, int sms, void* stream, int device) {
+  if (gemm.bf16 && gemm.f16) {
+    return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
+  }
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   if (gemm.c != nullptr) {
-    if (gemm.bf16) return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
+    if (gemm.bf16 || gemm.f16) {
+      return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
+    }
     return RunOf<float, float>(gemm, sms, cuda_stream, device);
   }
-  return gemm.bf16 ? RunOf<cutlass::bfloat16_t>(gemm, sms, cuda_stream, device)
-                   : RunOf<float>(gemm, sms, cuda_stream, device);
+  if (gemm.bf16) {
+    return RunOf<cutlass::bfloat16_t>(gemm, sms, cuda_stream, device);
+  }
+  if (gemm.f16) {
+    return RunOf<cutlass::half_t>(gemm, sms, cuda_stream, device);
+  }
+  return RunOf<float>(gemm, sms, cuda_stream, device);
 }
 
 bool GroupedGemmAvailable() { return true; }
@@ -332,6 +350,6 @@ int RunGroupedGemm(const GroupedGemm& /*gemm*/, int /*sms*/, void* /*stream*/, i
   return 1;
 }
 
-#endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+#endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED)
 
-}  // namespace llmp::kernels::ggml::mxfp8
+}  // namespace llmp::kernels::device::mxfp8

@@ -8,6 +8,7 @@
 # product templates (decode/, D-108); and the vendor-free step interface
 # they lower to (common/, D-107).
 add_subdirectory(common)
+add_subdirectory(device)
 add_subdirectory(reference)
 add_subdirectory(decode)
 add_subdirectory(ggml)

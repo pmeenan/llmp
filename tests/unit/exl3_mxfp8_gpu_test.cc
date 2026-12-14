@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// GPU parity and speed tests for dense EXL3 MXFP8 reconstruction + CUTLASS
+// block-scaled GEMM (kernels/exl3/mxfp8_recon.h) against the F16
+// `reconstruct_had_kernel` + cuBLASLt reference.
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <print>
+#include <random>
+#include <vector>
+
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "kernels/exl3/launch.h"
+#include "kernels/exl3/linear.h"
+#include "kernels/exl3/mxfp8_recon.h"
+#include "kernels/exl3/recon_gemm.h"
+#include "kernels/exl3/validate.h"
+#include "providers/cuda/cuda_device_execution.h"
+#include "providers/device_execution.h"
+
+namespace {
+
+namespace exl3 = llmp::kernels::exl3;
+
+struct DeviceBuffer {
+  void* ptr = nullptr;
+  std::uint64_t bytes = 0;
+
+  DeviceBuffer() = default;
+  explicit DeviceBuffer(std::uint64_t n) : bytes(n) {
+    if (n > 0) {
+      EXPECT_EQ(cudaMalloc(&ptr, n), cudaSuccess);
+    }
+  }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  DeviceBuffer(DeviceBuffer&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+    o.ptr = nullptr;
+    o.bytes = 0;
+  }
+  DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
+    if (this != &o) {
+      if (ptr != nullptr) cudaFree(ptr);
+      ptr = o.ptr;
+      bytes = o.bytes;
+      o.ptr = nullptr;
+      o.bytes = 0;
+    }
+    return *this;
+  }
+  ~DeviceBuffer() {
+    if (ptr != nullptr) cudaFree(ptr);
+  }
+  std::uint64_t addr() const { return reinterpret_cast<std::uint64_t>(ptr); }
+};
+
+std::uint32_t QueryDeviceFeatures(int device, int& sms) {
+  int major = 0;
+  int minor = 0;
+  sms = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+    return 0;
+  }
+  return llmp::execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor));
+}
+
+double CosineSimilarity(const std::vector<float>& a, const std::vector<float>& b) {
+  EXPECT_EQ(a.size(), b.size());
+  double dot = 0.0;
+  double na = 0.0;
+  double nb = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    EXPECT_TRUE(std::isfinite(a[i])) << "non-finite reference at " << i;
+    EXPECT_TRUE(std::isfinite(b[i])) << "non-finite mxfp8 at " << i;
+    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+    nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+  }
+  if (na == 0.0 || nb == 0.0) return 0.0;
+  return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+struct SyntheticExl3 {
+  DeviceBuffer trellis;
+  DeviceBuffer suh;
+  DeviceBuffer svh;
+  exl3::Weights weights;
+};
+
+SyntheticExl3 MakeWeights(int k, int n, int bits, llmp::format::Codebook codebook,
+                          std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  const std::uint64_t trellis_words = (static_cast<std::uint64_t>(k) / 16ULL) *
+                                      (static_cast<std::uint64_t>(n) / 16ULL) *
+                                      static_cast<std::uint64_t>(16 * bits);
+  std::vector<std::uint16_t> h_trellis(trellis_words);
+  for (auto& w : h_trellis) {
+    w = static_cast<std::uint16_t>(rng());
+  }
+  std::vector<__half> h_suh(static_cast<std::size_t>(k));
+  std::vector<__half> h_svh(static_cast<std::size_t>(n));
+  for (auto& s : h_suh) s = __float2half((rng() & 1U) != 0U ? 1.0f : -1.0f);
+  for (auto& s : h_svh) s = __float2half((rng() & 1U) != 0U ? 1.0f : -1.0f);
+
+  SyntheticExl3 out;
+  out.trellis = DeviceBuffer(trellis_words * sizeof(std::uint16_t));
+  out.suh = DeviceBuffer(static_cast<std::uint64_t>(k) * sizeof(__half));
+  out.svh = DeviceBuffer(static_cast<std::uint64_t>(n) * sizeof(__half));
+  EXPECT_EQ(
+      cudaMemcpy(out.trellis.ptr, h_trellis.data(), out.trellis.bytes, cudaMemcpyHostToDevice),
+      cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(out.suh.ptr, h_suh.data(), out.suh.bytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(out.svh.ptr, h_svh.data(), out.svh.bytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  out.weights = exl3::Weights{
+      .trellis = out.trellis.addr(),
+      .suh = out.suh.addr(),
+      .svh = out.svh.addr(),
+      .k = k,
+      .n = n,
+      .bits = bits,
+      .codebook = codebook,
+      .half_bit = false,
+  };
+  return out;
+}
+
+TEST(Exl3Mxfp8GpuTest, RefusesUnsupportedCapabilities) {
+  EXPECT_FALSE(exl3::DenseMxfp8Supported(0U));
+  EXPECT_FALSE(exl3::DenseMxfp8Supported(llmp::execution::kHwFp8));
+  EXPECT_FALSE(exl3::DenseMxfp8Supported(llmp::execution::kBlockScaledMma));
+
+  const exl3::DenseMxfp8Operands empty{};
+  auto res = exl3::LaunchDenseMxfp8(nullptr, 0, 48, 0U, empty);
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().error, exl3::KernelError::kRejected);
+}
+
+TEST(Exl3Mxfp8GpuTest, DenseMxfp8ParityAndSpeed) {
+  int sms = 0;
+  const std::uint32_t features = QueryDeviceFeatures(0, sms);
+  if (!exl3::DenseMxfp8Supported(features)) {
+    GTEST_SKIP() << "device lacks HW FP8 + block-scaled MMA or MXFP8 kernels";
+  }
+
+  auto exec = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(exec) << exec.error().detail;
+  auto stream_id = (*exec)->CreateStream();
+  ASSERT_TRUE(stream_id) << stream_id.error().detail;
+  DeviceBuffer locks(exl3::kLockBytes);
+  auto launch = exl3::LaunchContext::Create(0, **exec, *stream_id, locks.addr());
+  ASSERT_TRUE(launch) << launch.error().detail;
+  auto recon_gemm = exl3::ReconGemm::Create();
+  ASSERT_TRUE(recon_gemm) << recon_gemm.error().detail;
+
+  struct Case {
+    int m;
+    int k;
+    int n;
+    int bits;
+    llmp::format::Codebook cb;
+    exl3::Output output;
+    bool x_is_f32;
+    int iters;
+  };
+  const std::vector<Case> cases{
+      {512, 4096, 4096, 5, llmp::format::Codebook::kMcg, exl3::Output::kF16, false, 10},
+      {512, 4096, 4096, 5, llmp::format::Codebook::kMcg, exl3::Output::kF32, true, 10},
+      {2048, 4096, 4096, 5, llmp::format::Codebook::kMcg, exl3::Output::kF16, false, 10},
+      {8192, 4096, 4096, 5, llmp::format::Codebook::kMcg, exl3::Output::kF16, false, 10},
+      {512, 4096, 24576, 5, llmp::format::Codebook::kMcg, exl3::Output::kF16, false, 5},
+      {8192, 4096, 24576, 5, llmp::format::Codebook::kMcg, exl3::Output::kF16, false, 5},
+  };
+
+  for (const auto& c : cases) {
+    SyntheticExl3 w = MakeWeights(c.k, c.n, c.bits, c.cb, 42U + static_cast<std::uint32_t>(c.m));
+    const std::uint32_t x_seed = 123U + static_cast<std::uint32_t>(c.n);
+    std::mt19937 rng(x_seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    const std::size_t x_elems = static_cast<std::size_t>(c.m) * static_cast<std::size_t>(c.k);
+    std::vector<__half> h_x_f16(x_elems);
+    std::vector<float> h_x_f32(x_elems);
+    for (std::size_t i = 0; i < x_elems; ++i) {
+      const float v = dist(rng);
+      h_x_f16[i] = __float2half(v);
+      h_x_f32[i] = __half2float(h_x_f16[i]);
+    }
+    DeviceBuffer d_x_f16(x_elems * sizeof(__half));
+    DeviceBuffer d_x_f32(c.x_is_f32 ? x_elems * sizeof(float) : 0ULL);
+    ASSERT_EQ(cudaMemcpy(d_x_f16.ptr, h_x_f16.data(), d_x_f16.bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    if (c.x_is_f32) {
+      ASSERT_EQ(cudaMemcpy(d_x_f32.ptr, h_x_f32.data(), d_x_f32.bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    const auto out_elem_bytes = static_cast<std::uint64_t>(exl3::OutputBytes(c.output));
+    const std::uint64_t y_bytes =
+        static_cast<std::uint64_t>(c.m) * static_cast<std::uint64_t>(c.n) * out_elem_bytes;
+    DeviceBuffer d_y_ref(y_bytes);
+    DeviceBuffer d_y_mxfp8(y_bytes);
+    DeviceBuffer d_w_f16(exl3::ReconstructScratchBytes(w.weights));
+    DeviceBuffer d_ws(exl3::kReconWorkspaceBytes);
+
+    // Reference: F16 reconstruct_had_kernel + cuBLASLt heuristic GEMM.
+    const std::vector<int> slices = exl3::ReconstructSlices(c.n);
+    std::vector<exl3::LtAlgorithm> algos;
+    algos.reserve(slices.size());
+    for (const int cols : slices) {
+      algos.push_back(exl3::LtAlgorithm{
+          .config = {}, .m = c.m, .k = c.k, .n = cols, .ldc = c.n, .output = c.output});
+    }
+    const exl3::ReconstructedOperands ref_op{
+        .weights = w.weights,
+        .x = d_x_f16.addr(),
+        .xh = 0,
+        .w = d_w_f16.addr(),
+        .y = d_y_ref.addr(),
+        .output = c.output,
+        .m = c.m,
+        .bias = 0,
+        .workspace = d_ws.addr(),
+    };
+    auto ref_run = exl3::ReconstructedLinear(**launch, **recon_gemm, ref_op, /*fused=*/true, algos);
+    ASSERT_TRUE(ref_run) << ref_run.error().detail;
+
+    // Candidate: LaunchDenseMxfp8.
+    const std::uint64_t x_mxfp8_bytes = exl3::DenseMxfp8InputScratchBytes(c.m, c.k);
+    const std::uint64_t w_mxfp8_bytes =
+        exl3::DenseMxfp8WeightScratchBytes(std::min(c.n, exl3::kReconstructSliceColumns), c.k);
+    const std::uint64_t ws_mxfp8_bytes =
+        exl3::DenseMxfp8WorkspaceBytes(c.m, c.n, c.k, c.output, sms, 0);
+    EXPECT_LT(w_mxfp8_bytes, exl3::ReconstructScratchBytes(w.weights));
+    DeviceBuffer d_x_mxfp8(x_mxfp8_bytes);
+    DeviceBuffer d_w_mxfp8(w_mxfp8_bytes);
+    DeviceBuffer d_ws_mxfp8(ws_mxfp8_bytes);
+
+    const exl3::DenseMxfp8Operands mxfp8_op{
+        .weights = w.weights,
+        .x = c.x_is_f32 ? d_x_f32.addr() : d_x_f16.addr(),
+        .x_mxfp8 = d_x_mxfp8.addr(),
+        .w_mxfp8 = d_w_mxfp8.addr(),
+        .y = d_y_mxfp8.addr(),
+        .workspace = d_ws_mxfp8.addr(),
+        .workspace_bytes = d_ws_mxfp8.bytes,
+        .output = c.output,
+        .m = c.m,
+        .x_is_f32 = c.x_is_f32,
+        .x_already_quantized = false,
+    };
+    auto cand_run = (*launch)->Run(
+        [&](void* stream) { return exl3::LaunchDenseMxfp8(stream, 0, sms, features, mxfp8_op); });
+    ASSERT_TRUE(cand_run) << cand_run.error().detail;
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Compare outputs on a strided sample (or full when small) to keep host readback fast.
+    const std::size_t total_out = static_cast<std::size_t>(c.m) * static_cast<std::size_t>(c.n);
+    std::vector<float> ref_f(total_out);
+    std::vector<float> mxfp8_f(total_out);
+    if (c.output == exl3::Output::kF32) {
+      ASSERT_EQ(cudaMemcpy(ref_f.data(), d_y_ref.ptr, y_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(mxfp8_f.data(), d_y_mxfp8.ptr, y_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    } else {
+      std::vector<__half> ref_h(total_out);
+      std::vector<__half> mxfp8_h(total_out);
+      ASSERT_EQ(cudaMemcpy(ref_h.data(), d_y_ref.ptr, y_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(mxfp8_h.data(), d_y_mxfp8.ptr, y_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (std::size_t i = 0; i < total_out; ++i) {
+        ref_f[i] = __half2float(ref_h[i]);
+        mxfp8_f[i] = __half2float(mxfp8_h[i]);
+      }
+    }
+    const double cos = CosineSimilarity(ref_f, mxfp8_f);
+    EXPECT_GE(cos, 0.999) << "M=" << c.m << " K=" << c.k << " N=" << c.n;
+
+    // Timed comparison via CUDA events on the same stream.
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+    auto native = (*exec)->Submission(*stream_id);
+    ASSERT_TRUE(native);
+    auto* cu_stream = static_cast<cudaStream_t>(native->handle);
+
+    // Warmup
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(exl3::ReconstructedLinear(**launch, **recon_gemm, ref_op, true, algos));
+      ASSERT_TRUE((*launch)->Run(
+          [&](void* s) { return exl3::LaunchDenseMxfp8(s, 0, sms, features, mxfp8_op); }));
+    }
+    ASSERT_EQ(cudaStreamSynchronize(cu_stream), cudaSuccess);
+
+    ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    for (int i = 0; i < c.iters; ++i) {
+      ASSERT_TRUE(exl3::ReconstructedLinear(**launch, **recon_gemm, ref_op, true, algos));
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float f16_ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&f16_ms, ev0, ev1), cudaSuccess);
+    f16_ms /= static_cast<float>(c.iters);
+
+    ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    for (int i = 0; i < c.iters; ++i) {
+      ASSERT_TRUE((*launch)->Run(
+          [&](void* s) { return exl3::LaunchDenseMxfp8(s, 0, sms, features, mxfp8_op); }));
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float mxfp8_ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&mxfp8_ms, ev0, ev1), cudaSuccess);
+    mxfp8_ms /= static_cast<float>(c.iters);
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+
+    std::println(
+        "ReconMxfp8 M={} K={} N={} bits={} out={} x_f32={}: cosine={:.6f} "
+        "f16_ms={:.3f} mxfp8_ms={:.3f} speedup={:.2f}x",
+        c.m, c.k, c.n, c.bits, c.output == exl3::Output::kF16 ? "F16" : "F32", c.x_is_f32 ? 1 : 0,
+        cos, f16_ms, mxfp8_ms, f16_ms / mxfp8_ms);
+  }
+
+  auto fence = (*exec)->Record(*stream_id);
+  ASSERT_TRUE(fence) << fence.error().detail;
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  while ((*exec)->Query(*fence).value() == llmp::providers::FenceState::kPending) {
+  }
+  ASSERT_TRUE((*exec)->Release(*fence));
+  launch->reset();
+  ASSERT_TRUE((*exec)->DestroyStream(*stream_id));
+}
+
+}  // namespace

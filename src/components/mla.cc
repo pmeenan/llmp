@@ -24,6 +24,7 @@
 #include "components/attention_core.h"
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/numerics.h"
 #include "components/rotation_reference.h"
 #include "components/step.h"
 #include "format/encoding.h"
@@ -560,8 +561,7 @@ model::StateContract State(const Instance& in) {
   } else {
     const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
     const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
-    base::Check(k_cells.has_value() && v_cells.has_value(),
-                "validated mla expanded cell geometry");
+    base::Check(k_cells.has_value() && v_cells.has_value(), "validated mla expanded cell geometry");
     c.tensors.push_back(model::StateTensorContract{
         .name = "k",
         .kind = model::StateKind::kKv,
@@ -999,8 +999,8 @@ void EmitIndexerCompressor(Fragment& f, const Dims& d, F32Parameters<kRoles.size
       const ir::TensorId joined = b.Concat(whole, seg_rows, 1);
       const ir::TensorId picked = b.GetRows(
           joined,
-          f.step.HostInput(
-              {.def = &CompressorPoolReadsInput(), .ratio = ratio, .overlap = false}, s, ring_key));
+          f.step.HostInput({.def = &CompressorPoolReadsInput(), .ratio = ratio, .overlap = false},
+                           s, ring_key));
       return b.Reshape(picked, Shape({dim, ratio, blocks}));
     };
     const ir::TensorId seg_kv = seg_slice(idx_kv, seg);
@@ -1014,7 +1014,8 @@ void EmitIndexerCompressor(Fragment& f, const Dims& d, F32Parameters<kRoles.size
         f.step.HostInput({.def = &CompressorBlockCellsInput(), .ratio = ratio, .overlap = false}, s,
                          cache_key),
         format::Encoding::kF16);
-    const ir::TensorId kept_rows = f.step.HostInput({.def = &CompressorKeptRowsInput()}, s, ring_key);
+    const ir::TensorId kept_rows =
+        f.step.HostInput({.def = &CompressorKeptRowsInput()}, s, ring_key);
     const ir::TensorId kept_cells =
         f.step.HostInput({.def = &CompressorKeptCellsInput()}, s, ring_key);
     b.CacheStore(f.State(s, idx_ring_kv), b.GetRows(seg_kv, kept_rows), kept_cells);
@@ -1128,10 +1129,9 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
 
 // Reference DSA kpool indexer: updates compressed index cache and rings for
 // each segment, and populates `visible_per_row` (1 = attended, 0 = masked).
-void RunIndexerReference(const RefIO& io, const Dims& d,
-                         const std::vector<double>& in_stream, const std::vector<double>& q_resid,
-                         std::span<const float> w_idx_q, std::span<const float> w_idx_k,
-                         std::span<const float> w_idx_knorm,
+void RunIndexerReference(const RefIO& io, const Dims& d, const std::vector<double>& in_stream,
+                         const std::vector<double>& q_resid, std::span<const float> w_idx_q,
+                         std::span<const float> w_idx_k, std::span<const float> w_idx_knorm,
                          std::span<const float> w_idx_knorm_bias,
                          std::span<const float> w_idx_weights, std::span<const float> w_idx_gate,
                          std::span<const float> w_idx_ape,
@@ -1217,8 +1217,7 @@ void RunIndexerReference(const RefIO& io, const Dims& d,
       for (std::uint64_t i = 0; i < dim; ++i) {
         ring_kv[(slot * dim) + i] =
             Stored(format::Encoding::kF32, k_all[((cur_row + t) * dim) + i]);
-        ring_score[(slot * dim) + i] =
-            Stored(format::Encoding::kF32, seg_scores[(t * dim) + i]);
+        ring_score[(slot * dim) + i] = Stored(format::Encoding::kF32, seg_scores[(t * dim) + i]);
       }
     }
 
@@ -1512,8 +1511,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           }
         }
         if (any_sparse) {
-          idx_q = b.Reshape(b.MatMul(w(kIdxQ), q_resid),
-                            Shape({d.index_dim, d.index_heads, rows, 1}));
+          idx_q =
+              b.Reshape(b.MatMul(w(kIdxQ), q_resid), Shape({d.index_dim, d.index_heads, rows, 1}));
           idx_w = b.Scale(b.MatMul(w(kIdxWeights), in_stream),
                           1.0F / std::sqrt(static_cast<float>(d.index_dim * d.index_heads)));
         }
@@ -1789,9 +1788,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (decode_to_f16) {
         format::TensorFormat cell_format = b.tensor(latents).format;
         cell_format.shape = Shape({kd, 1, read});
-        const std::uint64_t fp8_cell =
-            kv_enc == format::Encoding::kF8E4M3 ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
-                                                : 0;
+        const std::uint64_t fp8_cell = kv_enc == format::Encoding::kF8E4M3
+                                           ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
+                                           : 0;
         const std::array<std::uint64_t, format::kMaxDims> view_nb =
             kv_enc == format::Encoding::kF8E4M3
                 ? std::array<std::uint64_t, format::kMaxDims>{1, fp8_cell, fp8_cell,
@@ -1800,12 +1799,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         latents = b.Convert(b.View(latents, cell_format.shape, view_nb, 0), format::Encoding::kF16);
       }
       const std::uint64_t h16 = 2;
-      const std::uint64_t cell_stride =
-          decode_to_f16
-              ? kd * h16
-              : (kv_enc == format::Encoding::kF8E4M3
-                     ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
-                     : model::CellBytes(kv_enc, kd).value_or(0));
+      const std::uint64_t cell_stride = decode_to_f16
+                                            ? kd * h16
+                                            : (kv_enc == format::Encoding::kF8E4M3
+                                                   ? MlaFp8CellBytes(d.kv_lora_rank, d.qk_rope_dim)
+                                                   : model::CellBytes(kv_enc, kd).value_or(0));
       base::Check(cell_stride != 0, "cell bytes validated in Shapes");
       ir::TensorId keys{};
       if (decode_to_f16) {
@@ -1997,8 +1995,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         }
       }
       if (any_sparse) {
-        idx_q = b.Reshape(b.MatMul(w(kIdxQ), q_resid),
-                          Shape({d.index_dim, d.index_heads, rows, 1}));
+        idx_q =
+            b.Reshape(b.MatMul(w(kIdxQ), q_resid), Shape({d.index_dim, d.index_heads, rows, 1}));
         idx_w = b.Scale(b.MatMul(w(kIdxWeights), in_stream),
                         1.0F / std::sqrt(static_cast<float>(d.index_dim * d.index_heads)));
       }
@@ -2033,9 +2031,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       attn_mask = *sparse;
     }
     const ir::TensorId queries = EmitSegmentQueries(b, q, qk_dim, d.heads, seg, false, true);
-    const bool direct_fp8_vec =
-        kv_enc == format::Encoding::kF8E4M3 && seg.rows == 1 && qk_dim == d.v_dim &&
-        (qk_dim == 64 || qk_dim == 128 || qk_dim == 256 || qk_dim == 512);
+    const bool direct_fp8_vec = kv_enc == format::Encoding::kF8E4M3 && seg.rows == 1 &&
+                                qk_dim == d.v_dim &&
+                                (qk_dim == 64 || qk_dim == 128 || qk_dim == 256 || qk_dim == 512);
     const bool decode_f16 = kv_enc == format::Encoding::kF8E4M3 && !direct_fp8_vec;
     const ir::TensorId keys =
         EmitKvCacheView(b, f.State(s, 0), qk_dim, d.heads, read, false, 0, decode_f16);
@@ -2452,11 +2450,24 @@ void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t p
 }  // namespace
 
 const ComponentDef& AttentionMla() {
+  static constexpr std::array kNumericalProductRoles{
+      std::string_view{"q"},     std::string_view{"q_a"},         std::string_view{"q_b"},
+      std::string_view{"kv_a"},  std::string_view{"kv_b"},        std::string_view{"k_b"},
+      std::string_view{"v_b"},   std::string_view{"output"},      std::string_view{"idx_q"},
+      std::string_view{"idx_k"}, std::string_view{"idx_weights"}, std::string_view{"idx_gate"}};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.mxfp8_input",
+                    .change = ir::NumericalChange::kMxfp8ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kTrellisEncoding},
+  };
   static const ComponentDef def{
       .kind = "attention.mla",
       .version = 1,
       .params = kParams,
       .roles = kRoles,
+      .numerical = kNumericalSites,
       .shapes = Shapes,
       .state = State,
       .max_state_tensors = 5,

@@ -420,6 +420,8 @@ const ComponentDef& FfnGlu() {
       format::Encoding::kF32,   format::Encoding::kF16,    format::Encoding::kBF16,
       format::Encoding::kNvfp4, format::Encoding::kAffine, format::Encoding::kFp8Scaled};
   static constexpr std::array kAffineEncodings{format::Encoding::kAffine};
+  static constexpr std::array kMxfp8InputEncodings{
+      format::Encoding::kMxfp8, format::Encoding::kNvfp4, format::Encoding::kExl3Trellis};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -430,7 +432,7 @@ const ComponentDef& FfnGlu() {
                     .change = ir::NumericalChange::kMxfp8ProductInput,
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
-                    .encodings = numerics::kPreparedWeightEncodings},
+                    .encodings = kMxfp8InputEncodings},
       NumericalSite{.semantic = "product.bf16_input_and_result",
                     .change = ir::NumericalChange::kBf16ProductInputAndResult,
                     .anchors = numerics::kProductAnchors,
