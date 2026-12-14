@@ -261,7 +261,7 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   };
   const auto fit_direct = [&](std::size_t b) noexcept -> LinearCost {
     const double base_slope = (is_moe_ && !autoregressive_)
-                                  ? (0.16 + (0.005 * static_cast<double>(c - 1U)))
+                                  ? (0.16 * static_cast<double>(c))
                                   : (0.11 + (0.005 * static_cast<double>(c - 1U)));
     const double b_prior_c1 = base_slope * (1.0 + (0.15 * static_cast<double>(b)));
     const CostCell& cell = costs_[WaveIndex(c)][b];
@@ -327,10 +327,24 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
         c1 = cell.seeded_c1;
         calibrated = true;
       } else if (n_pos > 0U) {
-        const double anchored_c0 = anchor_c0_sum / static_cast<double>(n_pos);
-        if (std::isfinite(anchored_c0) && anchored_c0 > 1e-6) {
-          c0 = anchored_c0;
-          c1 = anchored_c0 * b_prior_c1;
+        bool anchored = false;
+        if (is_moe_ && !autoregressive_ && has_plain) {
+          const double plain_c0 = observed_plain_ms / prior_plain_ratio;
+          const double mean_pos_w = sum_w / static_cast<double>(n_pos);
+          const double mean_pos_y = sum_y / static_cast<double>(n_pos);
+          if (std::isfinite(plain_c0) && std::isfinite(mean_pos_y) && plain_c0 > 1e-6 &&
+              mean_pos_y > plain_c0 * 1.05 && mean_pos_w > 0.0) {
+            c0 = plain_c0;
+            c1 = (mean_pos_y - plain_c0) / mean_pos_w;
+            anchored = true;
+          }
+        }
+        if (!anchored) {
+          const double anchored_c0 = anchor_c0_sum / static_cast<double>(n_pos);
+          if (std::isfinite(anchored_c0) && anchored_c0 > 1e-6) {
+            c0 = anchored_c0;
+            c1 = anchored_c0 * b_prior_c1;
+          }
         }
       } else if (has_plain) {
         c0 = observed_plain_ms / prior_plain_ratio;

@@ -6736,18 +6736,18 @@ TEST_F(DecodingTest4, MoeBlockDrafterConfidenceBudgetsCapAndTrimAcrossC1C2C4) {
   }
   EXPECT_GT(budget_trimmed, trimmed_before_c2_low);
 
-  // C4: high-confidence drafts & verifies b=3 (4 rows/slot) and reports out.full = true;
+  // C4: cold-start high-confidence drafts & verifies b=2 (3 rows/slot, MoeColdStartCap(4, 0) == 2);
   // low-confidence trims down via live_moe_budget.
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
   const auto c4_high = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     ASSERT_FALSE(c4_high.outcomes[slot].refusal.has_value())
         << c4_high.outcomes[slot].refusal->what;
-    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 3U);
-    EXPECT_EQ(verify_rows_[slot].size(), 4U);
-    EXPECT_TRUE(c4_high.outcomes[slot].full);
+    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 2U);
+    EXPECT_EQ(verify_rows_[slot].size(), 3U);
+    EXPECT_FALSE(c4_high.outcomes[slot].full);
   }
-  EXPECT_EQ(last_draft_rows, 3U);
+  EXPECT_EQ(last_draft_rows, 2U);
 
   const std::uint64_t trimmed_before_c4_low = budget_trimmed;
   next_confs = {0.95F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};

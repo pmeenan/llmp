@@ -673,16 +673,28 @@ __global__ void __launch_bounds__(kGroups * 128, kGroups >= 4 ? 1 : 2)
         s_mask[stage][tid] =
             (tid < rem) ? (__half2float(mask_row[tile_kv + tid]) * kLog2E) : -INFINITY;
       }
-#pragma unroll
-      for (int chunk = tid; chunk < kTileChunks; chunk += kThreads) {
-        const int j = chunk / kChunksPerCell;
-        const int c = chunk % kChunksPerCell;
+      if constexpr (kFp8 && kDk == 512 && kDv == 512 && kGroups == 4) {
+        const int j = warp_id;
         const bool cell_valid = ((valid_bits >> j) & 1u) != 0u;
         const int src_bytes = cell_valid ? 16 : 0;
-        const char* src = cell_valid ? (k_ptr + static_cast<std::size_t>(tile_kv + j) * k_nb1 +
-                                        static_cast<std::size_t>(c) * 16U)
-                                     : k_ptr;
-        CpAsync16Pred(&s_kv[stage][j][c * kElemsPerChunk], src, src_bytes);
+        const char* cell_ptr =
+            cell_valid ? (k_ptr + static_cast<std::size_t>(tile_kv + j) * k_nb1) : k_ptr;
+        CpAsync16Pred(&s_kv[stage][j][lane * 16], cell_ptr + lane * 16, src_bytes);
+        if (lane == 0) {
+          CpAsync16Pred(&s_kv[stage][j][kScaleByteOff], cell_ptr + kScaleByteOff, src_bytes);
+        }
+      } else {
+#pragma unroll
+        for (int chunk = tid; chunk < kTileChunks; chunk += kThreads) {
+          const int j = chunk / kChunksPerCell;
+          const int c = chunk % kChunksPerCell;
+          const bool cell_valid = ((valid_bits >> j) & 1u) != 0u;
+          const int src_bytes = cell_valid ? 16 : 0;
+          const char* src = cell_valid ? (k_ptr + static_cast<std::size_t>(tile_kv + j) * k_nb1 +
+                                          static_cast<std::size_t>(c) * 16U)
+                                       : k_ptr;
+          CpAsync16Pred(&s_kv[stage][j][c * kElemsPerChunk], src, src_bytes);
+        }
       }
       CpAsyncCommit();
     };
