@@ -1449,9 +1449,9 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     const std::array<const AcceptanceProfile*, 2> c2{profs.data(), &profs[1]};
     const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
 
-    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=2 for max_depth=15 (12 <= 16 rows)
-    // and w=1 for max_depth=7 (8 <= 8 rows).
-    const std::uint32_t expected_c4 = (max_depth == 7U) ? 1U : 2U;
+    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=7 (parallel block drafter
+    // never clamps C4 to 1U; enters the M=16..32 GEMM/MoeCoop plateau).
+    const std::uint32_t expected_c4 = 7U;
     const auto s1 = sel.Choose(c1, 256U, max_depth);
     EXPECT_TRUE(s1.cold_start);
     EXPECT_EQ(s1.width, 4U);
@@ -1485,6 +1485,44 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     const std::array<const AcceptanceProfile*, 1> c1_hot{&hot_c1};
     EXPECT_GE(sel.Choose(c1_hot, 256U, max_depth).width, 7U);
   }
+}
+
+TEST(VerifyWidthSelectorTest, BestBucketUsesDirectObservedTimingsOverOlsOnNonLinearMoe) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  VerifyWidthSelector sel(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  // Plain C4 = 69 ms. Non-linear MoE timings across GEMV->GEMM / MoeCoop:
+  // w=1 (M=8, GEMV) is slower than w=3 (M=16) and w=7 (M=32, MoeCoop)!
+  sel.ObserveCost(4U, 0U, 0U, 69.0);
+  sel.ObserveCost(4U, 0U, 1U, 110.0);
+  sel.ObserveCost(4U, 0U, 3U, 78.0);
+  sel.ObserveCost(4U, 0U, 7U, 75.0);
+
+  // Moderate acceptance (~2.5 tokens/step at w=7) where w=7 @ 75ms beats plain @ 69ms
+  // and beats w=3 @ 78ms, whereas OLS would flatten/distort the cost curve.
+  std::array<AcceptanceProfile, 4> profs{};
+  for (auto& p : profs) {
+    for (int i = 0; i < 8; ++i) {
+      p.Observe(ProposalSource::kLearnedDrafter, 7U, 2U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
+  const auto choice = sel.Choose(c4, 256U, 7U);
+  EXPECT_FALSE(choice.cold_start);
+  EXPECT_EQ(choice.width, 7U);
+
+  // When w=3 is observed faster than w=7 AND w=4 is unobserved (uses OLS),
+  // direct observed w=3 wins over OLS-distorted alternatives.
+  VerifyWidthSelector sel2(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  sel2.ObserveCost(4U, 0U, 0U, 69.0);
+  sel2.ObserveCost(4U, 0U, 1U, 120.0);
+  sel2.ObserveCost(4U, 0U, 3U, 70.0);
+  sel2.ObserveCost(4U, 0U, 7U, 130.0);
+  const auto choice2 = sel2.Choose(c4, 256U, 7U);
+  EXPECT_FALSE(choice2.cold_start);
+  EXPECT_EQ(choice2.width, 3U);
 }
 
 }  // namespace

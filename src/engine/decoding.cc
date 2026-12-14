@@ -685,10 +685,16 @@ bool DecodingOrchestrator::VerifyWidthPrefersPlain(std::span<const DecodeWork> w
       return std::min(mode_.verify_rows(), cap);
     }();
     const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
-    const std::uint32_t cap = multi_slot_setup_verify_rows > 1U
-                                  ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
-                                                            multi_slot_setup_verify_rows - 1U)
-                                  : 4U;
+    std::uint32_t cap = multi_slot_setup_verify_rows > 1U
+                            ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
+                                                      multi_slot_setup_verify_rows - 1U)
+                            : 4U;
+    if (mode_.is_moe) {
+      const std::uint32_t total_verify_rows = std::min<std::uint32_t>(
+          32U, static_cast<std::uint32_t>(live_units) * (1U + spec.max_depth));
+      const std::uint32_t per_slot = total_verify_rows / static_cast<std::uint32_t>(live_units);
+      cap = std::min<std::uint32_t>(cap, per_slot > 1U ? per_slot - 1U : 1U);
+    }
     max_allowed = std::min(max_allowed, cap);
   }
   const auto sel =
@@ -1762,16 +1768,17 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           mode_.drafters[0].max_depth > 4U && live_units >= 4U) {
         // Align multi-slot block-drafter verify width at C >= 4 with
         // compact_wave_cap() / multi_slot_setup_verify_rows (and on MoE models,
-        // keep total verify rows <= mode_.verify_rows() so Prewarm and Decoding
-        // agree for both max_depth=7 and max_depth=15).
+        // allow up to 32 total verify rows so C4 can reach b=4..7 / M=20..32
+        // while keeping C >= 8 bounded, agreeing with PrewarmHotPlans).
         const std::uint32_t compact_cap = verify_width_.compact_wave_cap();
         std::uint32_t cap = multi_slot_setup_verify_rows > 1U
                                 ? std::min<std::uint32_t>(compact_cap > 0U ? compact_cap : 4U,
                                                           multi_slot_setup_verify_rows - 1U)
                                 : 4U;
         if (mode_.is_moe) {
-          const std::uint32_t per_slot =
-              mode_.verify_rows() / static_cast<std::uint32_t>(live_units);
+          const std::uint32_t total_verify_rows = std::min<std::uint32_t>(
+              32U, static_cast<std::uint32_t>(live_units) * (1U + mode_.drafters[0].max_depth));
+          const std::uint32_t per_slot = total_verify_rows / static_cast<std::uint32_t>(live_units);
           cap = std::min<std::uint32_t>(cap, per_slot > 1U ? per_slot - 1U : 1U);
         }
         max_allowed = std::min(max_allowed, cap);

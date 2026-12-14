@@ -597,6 +597,8 @@ Status Llm::Prewarm() {
       // buckets exhaust graph headroom.
       const auto buckets = speculative_->verify_width().buckets();
       const auto compact_cap = speculative_->verify_width().compact_wave_cap();
+      const bool block_drafter =
+          mode.drafters.size() == 1U && mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
       const auto verify_capture = sampled ? en::ModelRunner::PrewarmItem::Capture::kNone
                                           : en::ModelRunner::PrewarmItem::Capture::kFull;
       const auto add_bucket = [&](std::uint32_t w, std::uint32_t b,
@@ -604,7 +606,11 @@ Status Llm::Prewarm() {
         if (std::ranges::find(buckets, b) == buckets.end()) return;
         if (w >= 4U && b > compact_cap) return;
         const std::uint32_t rows = 1U + b;
-        if (w >= 4U && speculative_->verify_width().is_moe() && rows * w > verify_rows_) return;
+        const std::uint32_t moe_verify_budget =
+            block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_) : verify_rows_;
+        if (w >= 4U && speculative_->verify_width().is_moe() && rows * w > moe_verify_budget) {
+          return;
+        }
         const bool invariant = mode.row_invariant && (rows > 1 || w > 1);
         add_composed(0, planner::Phase::kVerify, w, rows, rows, device_greedy_, sampled, invariant,
                      cap);
@@ -626,9 +632,10 @@ Status Llm::Prewarm() {
           // Include compact_wave_cap() (e.g. 7 on parallel block drafters) in
           // Tier 1 for C>=2 so C=4 cold-start shapes prewarm alongside b=2,3
           // before sampled plans consume graph headroom. When total verify rows
-          // at w>=4 are constrained (e.g. max_depth==7 -> verify_rows_==8),
-          // include b=1 in Tier 1 as well.
-          if (w >= 4U && speculative_->verify_width().is_moe() && verify_rows_ < w * 3U) {
+          // at w>=4 are constrained, include b=1 in Tier 1 as well.
+          const std::uint32_t moe_verify_budget =
+              block_drafter ? std::min<std::uint32_t>(32U, w * drafter_verify_rows_) : verify_rows_;
+          if (w >= 4U && speculative_->verify_width().is_moe() && moe_verify_budget < w * 3U) {
             add_bucket(w, 1U, verify_capture);
           }
           add_bucket(w, 2U, verify_capture);  // C>=2 initial / prose sweet spot
@@ -765,7 +772,11 @@ Status Llm::Prewarm() {
         if (b == 0U || b > draft.max_depth) return;
         if (std::ranges::find(buckets, b) == buckets.end()) return;
         if (w >= 4U && b > compact_cap) return;
-        if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > verify_rows_) return;
+        const std::uint32_t moe_verify_budget =
+            std::min<std::uint32_t>(32U, w * (1U + draft.max_depth));
+        if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > moe_verify_budget) {
+          return;
+        }
         add_composed(draft.stage, planner::Phase::kDraft, w, b + anchor, b, greedy, false, false,
                      capture);
       };
@@ -778,8 +789,13 @@ Status Llm::Prewarm() {
           add_draft_bucket(w, 3U);
           add_draft_bucket(w, 2U);
         } else {
-          if (w >= 4U && speculative_->verify_width().is_moe() && verify_rows_ < w * 3U) {
+          const std::uint32_t moe_verify_budget =
+              std::min<std::uint32_t>(32U, w * (1U + draft.max_depth));
+          if (w >= 4U && speculative_->verify_width().is_moe() && moe_verify_budget < w * 3U) {
             add_draft_bucket(w, 1U);
+          }
+          if (compact_cap > 3U) {
+            add_draft_bucket(w, std::min(draft.max_depth, compact_cap));
           }
           add_draft_bucket(w, 2U);
           add_draft_bucket(w, 3U);
@@ -999,7 +1015,11 @@ Status Llm::Prewarm() {
       if (b == 0U || b > draft.max_depth) return;
       if (std::ranges::find(buckets, b) == buckets.end()) return;
       if (w >= 4U && b > compact_cap) return;
-      if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > verify_rows_) return;
+      const std::uint32_t moe_verify_budget =
+          std::min<std::uint32_t>(32U, w * (1U + draft.max_depth));
+      if (w >= 4U && speculative_->verify_width().is_moe() && (1U + b) * w > moe_verify_budget) {
+        return;
+      }
       add_composed(draft.stage, planner::Phase::kDraft, w, b + anchor, b, greedy, false, false,
                    en::ModelRunner::PrewarmItem::Capture::kNone);
     };

@@ -391,8 +391,16 @@ bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> p
                                      std::size_t context_band) const noexcept {
   if (wider <= current) return true;
   const LinearCost cost = CostModel(wave_width, context_band);
-  const double cost_cur = cost.At(current);
-  const double cost_wide = cost.At(wider);
+  const CostCell& cell = costs_[WaveIndex(wave_width)][std::min(context_band, kContextBands - 1U)];
+  const auto bucket_cost = [&](std::uint32_t w) noexcept -> double {
+    if (w < cell.timings.size() && cell.timings[w].count > 0U &&
+        std::isfinite(cell.timings[w].mean_ms) && cell.timings[w].mean_ms > 1e-6) {
+      return cell.timings[w].mean_ms;
+    }
+    return cost.At(w);
+  };
+  const double cost_cur = bucket_cost(current);
+  const double cost_wide = bucket_cost(wider);
   if (cost_cur <= 0.0 || cost_wide <= 0.0) return false;
   const double e_cur = AvgExpectedTokens(profiles, current);
   const double surv = AvgPrefixSurvival(profiles, current);
@@ -420,12 +428,19 @@ std::uint32_t VerifyWidthSelector::BestBucket(std::span<const AcceptanceProfile*
                                               std::uint32_t cap,
                                               bool allow_plain) const noexcept {
   const LinearCost cost = CostModel(wave_width, context_band);
+  const CostCell& cell = costs_[WaveIndex(wave_width)][std::min(context_band, kContextBands - 1U)];
   std::uint32_t best_w = 0;
   double best_rate = -1.0;
   for (const std::uint32_t w : buckets_) {
     if (w > cap) break;
     if (!allow_plain && w == 0U) continue;
-    const double c = cost.At(w);
+    // Use direct observed mean for any bucket with >= 1 observation (M = 8 ->
+    // 12 -> 16 -> 32 is non-linear across GEMV->GEMM and MoeCoop transitions);
+    // fall back to the 2-parameter OLS line only for unobserved buckets.
+    const double c = (w < cell.timings.size() && cell.timings[w].count > 0U &&
+                      std::isfinite(cell.timings[w].mean_ms) && cell.timings[w].mean_ms > 1e-6)
+                         ? cell.timings[w].mean_ms
+                         : cost.At(w);
     if (c <= 0.0) continue;
     const double rate = AvgExpectedTokens(profiles, w) / c;
     // Strict > breaks ties in favour of the narrower width (less compute/memory).
@@ -505,16 +520,16 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
                 : std::min(max_depth_, max_allowed_width);
     }
     if (is_moe_ && !autoregressive_) {
-      // MoE verify scales steeply per verify row; cap cold-start by active wave
-      // width (`w=4` at B=1, `w=3` at B=2, `w=2` at B>=3 clamped within the
-      // 1-slot verify budget `1 + max_depth_`, e.g. `w=1` at B=4 when max_depth=7)
-      // so Expand steps up only once empirical acceptance proves headroom.
+      // Parallel block drafters pay a fixed draft cost regardless of verify
+      // width `b`, and on MoE models C >= 3 enters the M = 16..32 Tensor-Core
+      // GEMM + MoeCoop amortization plateau instead of the slower M = 8 GEMV
+      // regime. Never clamp C >= 3 cold-start down to 1U; start cold-start
+      // probing at up to 7U (bounded by `cap` / `compact_wave_cap()`).
       std::uint32_t moe_cold_cap = 4U;
       if (wave_width == 2U) {
         moe_cold_cap = 3U;
       } else if (wave_width >= 3U) {
-        const std::uint32_t per_slot = (1U + max_depth_) / wave_width;
-        moe_cold_cap = std::min<std::uint32_t>(2U, per_slot > 1U ? per_slot - 1U : 1U);
+        moe_cold_cap = std::min<std::uint32_t>(cap, 7U);
       }
       cap = std::min(cap, moe_cold_cap);
     }
@@ -534,7 +549,10 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
       for (const std::uint32_t b : buckets_) {
         if (b == 0U) continue;
         if (b > cap) break;
-        const double cb = cost.At(b);
+        const double cb = (b < cell.timings.size() && cell.timings[b].count > 0U &&
+                           std::isfinite(cell.timings[b].mean_ms) && cell.timings[b].mean_ms > 1e-6)
+                              ? cell.timings[b].mean_ms
+                              : cost.At(b);
         if (cb > 0.0 && (AvgEmpiricalExpectedTokens(profiles, b) / cb) > plain_rate) {
           early_plain_exit = false;
           break;

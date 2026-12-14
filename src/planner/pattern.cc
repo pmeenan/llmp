@@ -4606,6 +4606,10 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
     }
     return p.src[0];
   };
+  const auto supported_kv_encoding = [](const ir::TensorDesc& d) {
+    return d.format.encoding == format::Encoding::kF16 ||
+           (d.format.encoding == format::Encoding::kF8E4M3 && d.format.params.mla_fp8_split);
+  };
   const auto direct_cache_view = [&](TensorId t, NodeId reader,
                                      NodeId& view) -> std::optional<TensorId> {
     if (c.OnlyReader(t) != reader) {
@@ -4616,10 +4620,15 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
       return std::nullopt;
     }
     const ir::TensorDesc& d = c.tensor(t);
-    if (d.format.encoding != format::Encoding::kF16 || d.format.layout != format::Layout::kDense ||
-        !d.is_view() || d.view_offset != 0 || d.ne(3) != 1 || d.nb[0] != 2 ||
-        d.nb[2] != d.ne(0) * 2 || d.nb[1] != d.ne(0) * d.ne(2) * 2 ||
-        c.producer(d.view_of).key != Prim(Op::kState)) {
+    if (!supported_kv_encoding(d) || d.format.layout != format::Layout::kDense || !d.is_view() ||
+        d.view_offset != 0 || d.ne(3) != 1 || c.producer(d.view_of).key != Prim(Op::kState)) {
+      return std::nullopt;
+    }
+    if (d.format.encoding == format::Encoding::kF16) {
+      if (d.nb[0] != 2 || d.nb[2] != d.ne(0) * 2 || d.nb[1] != d.ne(0) * d.ne(2) * 2) {
+        return std::nullopt;
+      }
+    } else if (d.nb[0] != 1 || d.ne(2) != 1 || d.nb[1] < d.ne(0) || d.nb[2] != d.nb[1] * d.ne(1)) {
       return std::nullopt;
     }
     return t;
@@ -4657,9 +4666,8 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
   // The caches: [D, Hk, C_o] from the start of a state leaf.
   for (const TensorId cache : {o.k, o.v}) {
     const ir::TensorDesc& d = c.tensor(cache);
-    if (d.format.encoding != format::Encoding::kF16 || d.format.layout != format::Layout::kDense ||
-        !d.is_view() || d.view_offset != 0 || d.ne(3) != 1 ||
-        c.producer(d.view_of).key != Prim(Op::kState)) {
+    if (!supported_kv_encoding(d) || d.format.layout != format::Layout::kDense || !d.is_view() ||
+        d.view_offset != 0 || d.ne(3) != 1 || c.producer(d.view_of).key != Prim(Op::kState)) {
       return std::nullopt;
     }
   }
@@ -4711,10 +4719,16 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
       for (const auto* caches : {&layer.k, &layer.v}) {
         for (std::uint32_t o = first; o < first + active; ++o) {
           const ir::TensorDesc& view = c.tensor(caches->at(o));
+          if (!bounded && view.format.encoding == format::Encoding::kF8E4M3 &&
+              view.format.params.mla_fp8_split) {
+            return false;
+          }
           const std::uint64_t kv_cells = layer.direct_kv ? view.ne(1) : view.ne(2);
           const std::uint64_t kv_heads = layer.direct_kv ? view.ne(2) : view.ne(1);
-          add(DescOf(view.format.encoding,
-                     {view.ne(0), bounded ? kv_cells : kind.cells, kv_heads, 1}));
+          ir::TensorDesc kv_desc = DescOf(
+              view.format.encoding, {view.ne(0), bounded ? kv_cells : kind.cells, kv_heads, 1});
+          kv_desc.format.params = view.format.params;
+          add(kv_desc);
         }
       }
       if (layer.sinks.valid()) add(DescOf(format::Encoding::kF32, {plan.heads}));
@@ -4891,7 +4905,16 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
   const Policy& policy = c.view().policy();
   const bool prefill = n == 2 && plan->rows > 1 && Disabled(policy, "owner_solo_prompts") &&
                        std::ranges::all_of(plan->kinds, equal_reads);
-  if (!decode && !prefill) {
+  const bool mla_layers = std::ranges::all_of(plan->layers, [](const OwnerPlan::Layer& layer) {
+    return layer.kv_heads == 1 &&
+           ((layer.kd == 576 && layer.vd == 512) || (layer.kd == 512 && layer.vd == 512) ||
+            (layer.kd == 320 && layer.vd == 256));
+  });
+  const bool verify =
+      mla_layers && plan->rows >= 2 && plan->rows <= 8 && shape != nullptr &&
+      shape->segments.size() == n &&
+      std::ranges::all_of(shape->segments, [&](const Segment& s) { return s.rows == plan->rows; });
+  if (!decode && !prefill && !verify) {
     return std::nullopt;
   }
   // The policy's forms (the option patterns).

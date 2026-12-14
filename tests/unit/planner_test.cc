@@ -9047,6 +9047,68 @@ TEST(PlannerPatternTest, OwnerAttentionMultiCarrierCohortRewritesIntoGroups) {
   CheckRegisteredRewrite("owner_attention", graph, registry, true, &shape);
 }
 
+TEST(PlannerPatternTest, OwnerAttentionFusesFp8MlaDecodeAndVerifyCohorts) {
+  const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
+  constexpr std::uint32_t kOwners = 4;
+  constexpr std::uint64_t kKd = 576;
+  constexpr std::uint64_t kVd = 512;
+  constexpr std::uint64_t kHeads = 8;
+  constexpr std::uint64_t kFp8CellBytes = 656;
+
+  const auto run_case = [&](std::uint32_t rows, Phase phase, bool mla_fp8_split,
+                            bool expect_fused) {
+    ir::Builder b;
+    b.SetJoined();
+    const auto joined = b.Input(F32({kKd, kHeads, static_cast<std::uint64_t>(rows) * kOwners}));
+    std::vector<TensorId> outputs(kOwners), masks(kOwners);
+    const std::array<std::uint64_t, kOwners> reads = {16, 24, 32, 20};
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      const auto qpos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})));
+      const auto cells = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({reads[owner]})));
+      masks[owner] = b.MaskBuild(qpos, cells, rows, {.exact_rows = true});
+    }
+    const auto q_nb = b.tensor(joined).nb;
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      format::TensorFormat cache_format =
+          ir::Dense(Encoding::kF8E4M3, ir::ShapeOf({kFp8CellBytes, 1, reads[owner]}));
+      cache_format.params.mla_fp8_split = mla_fp8_split;
+      const auto latents = b.State(cache_format, {.tensor = 0, .segment = owner});
+      const auto qview = b.View(joined, ir::ShapeOf({kKd, kHeads, rows}), q_nb,
+                                static_cast<std::uint64_t>(owner) * rows * q_nb[2]);
+      const std::array<std::uint64_t, format::kMaxDims> k_nb = {1, kKd, kFp8CellBytes,
+                                                                kFp8CellBytes * reads[owner]};
+      const std::array<std::uint64_t, format::kMaxDims> v_nb = {1, kVd, kFp8CellBytes,
+                                                                kFp8CellBytes * reads[owner]};
+      const auto key = b.View(latents, ir::ShapeOf({kKd, 1, reads[owner], 1}), k_nb, 0);
+      const auto value = b.View(latents, ir::ShapeOf({kVd, 1, reads[owner], 1}), v_nb, 0);
+      const auto q = b.Permute(qview, {0, 2, 1, 3});
+      const auto attention =
+          b.Attention(q, b.Permute(key, {0, 2, 1, 3}), b.Permute(value, {0, 2, 1, 3}), masks[owner],
+                      {}, {.scale = 0.125F});
+      outputs[owner] = b.Reshape(attention, ir::ShapeOf({kVd * kHeads, rows}));
+    }
+    b.SetJoined();
+    TensorId cat = outputs[0];
+    for (std::size_t i = 1; i < kOwners; ++i) cat = b.Concat(cat, outputs[i], 1);
+    b.Output(cat);
+    auto graph = Finish(b);
+    StepShape shape;
+    shape.phase = phase;
+    for (std::uint32_t i = 0; i < kOwners; ++i) {
+      shape.segments.push_back(
+          {.slot = static_cast<std::uint8_t>(i), .rows = rows, .outputs = rows});
+    }
+    CheckRegisteredRewrite("owner_attention", graph, registry, expect_fused, &shape);
+  };
+
+  run_case(/*rows=*/1U, Phase::kDecode, /*mla_fp8_split=*/true, /*expect_fused=*/true);
+  run_case(/*rows=*/4U, Phase::kVerify, /*mla_fp8_split=*/true, /*expect_fused=*/true);
+  run_case(/*rows=*/8U, Phase::kVerify, /*mla_fp8_split=*/true, /*expect_fused=*/true);
+  run_case(/*rows=*/4U, Phase::kVerify, /*mla_fp8_split=*/false, /*expect_fused=*/false);
+}
+
 TEST(PlannerPatternTest, OwnerAttentionHybridSwaAndGlobalLayersIsolatePerLayerParams) {
   std::vector<ex::Implementation> impls = Everything();
   impls.push_back(Fake("t.mask", Any(ir::Primitive(Op::kMaskBuild))));
