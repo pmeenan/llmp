@@ -920,7 +920,11 @@ std::optional<NumericalQualification> SelectionView::Qualification(
                                  change == NumericalChange::kTf32ProductInput ||
                                  change == NumericalChange::kBf16VectorProductInput) &&
                                 product_node;
-  const auto weight = ResolveWeightOperand(graph, node, weight_operand);
+  const std::uint8_t resolved_operand =
+      (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && weight_operand == 0)
+          ? 4
+          : weight_operand;
+  const auto weight = ResolveWeightOperand(graph, node, resolved_operand);
   const bool viewed_weight = product_node && weight_operand < node.nsrc &&
                              node.source(weight_operand).valid() &&
                              graph.tensor(node.source(weight_operand)).is_view();

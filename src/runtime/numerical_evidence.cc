@@ -19,6 +19,7 @@ constexpr std::array kFurtherI16Rows{std::uint64_t{9},  std::uint64_t{10}, std::
                                      std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14},
                                      std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kF32{Encoding::kF32};
+constexpr std::array kF16{Encoding::kF16};
 constexpr std::array kBf16{Encoding::kBF16};
 constexpr std::array kMxfp8{Encoding::kMxfp8};
 constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
@@ -112,6 +113,13 @@ constexpr std::string_view kW75TrellisFp8PrefillReport =
     "docs/experiments/glm53-w75-exl3-fp8-prefill-qgate.md";
 constexpr std::string_view kW75TrellisFp8PrefillDigest =
     "4c7ed7b8a33ca2064937d50722dc59e8eadb31f3a7ac7a370487dff7023fba0f";
+// Wave 10: Sinkhorn HC BF16 residual carry (hc.sinkhorn_bf16_residual_carry) and
+// F16 MoE router TF32 prefill (product.tf32, [4096, 288]) on sm_121
+// (docs/experiments/glm53-w10-bf16-corridor-tf32-router-qgate.md).
+constexpr std::string_view kW10Bf16CorridorTf32RouterReport =
+    "docs/experiments/glm53-w10-bf16-corridor-tf32-router-qgate.md";
+constexpr std::string_view kW10Bf16CorridorTf32RouterDigest =
+    "4b994eb9999abac2bb510e388d8435c1ecaf208ea6959db8d81275f766ffed13";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -292,6 +300,10 @@ constexpr std::array<std::string_view, 4> kExperts{"gate_up_experts", "gate_expe
                                                    "down_experts"};
 constexpr std::array<std::string_view, 1> kDownExperts{"down_experts"};
 constexpr std::array<std::string_view, 1> kHcNorm{"norm"};
+constexpr std::array<std::string_view, 1> kHcFn{"fn"};
+constexpr std::array kHcFnScope{Scope{"hc.mix", Roles(kHcFn)}};
+constexpr std::array kTf32F16RouterScope{Scope{"ffn.moe", Roles(kTf32Router)}};
+constexpr std::array kTf32F16RouterShapes{NumericalEvidenceShape{.k = 4096, .n = 288}};
 // product.mxfp8_input: every component's product site.
 constexpr std::array kProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
                                    Scope{"attention.borrowed", Roles(kQkvo)},
@@ -530,6 +542,34 @@ constexpr std::array kEvidence{
                                .rows_per_owner = 8192,
                                .owners = 4,
                                .stream_rows = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ResidualCarry,
+                               .semantic = "hc.sinkhorn_bf16_residual_carry",
+                               .report = kW10Bf16CorridorTf32RouterReport,
+                               .digest = kW10Bf16CorridorTf32RouterDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kHcFnScope,
+                               .rows_per_owner = 8192,
+                               .owners = 4,
+                               .stream_rows = true,
+                               .pipeline = NumericalPipeline::kLlm},
+    ComponentNumericalEvidence{.change = NumericalChange::kTf32ProductInput,
+                               .semantic = "product.tf32",
+                               .report = kW10Bf16CorridorTf32RouterReport,
+                               .digest = kW10Bf16CorridorTf32RouterDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF16,
+                               .scope = kTf32F16RouterScope,
+                               .rows_per_owner = 8192,
+                               .owners = 4,
+                               .pipeline = NumericalPipeline::kLlm,
+                               .weight_shapes = kTf32F16RouterShapes},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "gdn.product_bf16_intermediates",
                                .report = kNativeReport,
