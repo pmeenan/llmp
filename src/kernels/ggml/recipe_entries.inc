@@ -2174,6 +2174,14 @@ LLMP_GGML_RECIPE(kMlaKvPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kMlaKvPrep
                  1, ([](ConstNodes n) { return CheckMlaKvPrep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMlaKvPrep(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kIndexerSparseMaskName, llmp::ir::Fused(llmp::ir::FusedKind::kIndexerSparseMask),
+                 "IndexerSparseMaskKernel: fused MLA DSA indexer sparse mask expansion into F16 "
+                 "[read, rows] with SMEM group bitmask and uint4 vectorized output",
+                 1, ([](ConstNodes n) { return CheckIndexerSparseMask(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunIndexerSparseMask(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
                  "SsmScan recurrence over [sk, sv] state per head (optional fused dt * A)", 1,
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),

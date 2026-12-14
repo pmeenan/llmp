@@ -991,6 +991,17 @@ struct MlaKvPrepParams {
   std::array<std::uint8_t, 2> reserved{};
 };
 
+// Fused MLA DSA indexer sparse mask expansion (kIndexerSparseMask):
+// expands best I32 [top_groups, rows] + gmask F16 [read_groups|1, rows] +
+// cm_rows F16 [read|1, rows] (+ optional tail_ids I32 [ratio - 1, rows])
+// into F16 [read, rows].
+struct IndexerSparseMaskParams {
+  std::uint32_t ratio = 0;
+  std::uint32_t read = 0;
+  std::uint32_t read_groups = 0;
+  std::uint32_t select_tail = 0;
+};
+
 // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
 // multi-owner decode conv/scan cohorts (up to 5 owners within kMaxSources = 11
 // when kSsmOwnersScan carries its optional fused-dt A parameter at slot 5).

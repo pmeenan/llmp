@@ -9099,6 +9099,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnOwnersCommitHist:
     case FusedKind::kGdnOwnersCommitStep:
     case FusedKind::kMlaKvPrep:
+    case FusedKind::kIndexerSparseMask:
     case FusedKind::kGdnChunk:
     case FusedKind::kGdnGates:
     case FusedKind::kGdnGateProducts:
@@ -10428,6 +10429,20 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       Node(t, id);
       set(0, t);
       for (std::size_t o = 0; o < owners; ++o) stores_[pairs[2 * o]] = t;
+      return {};
+    }
+    case FusedKind::kIndexerSparseMask: {
+      const auto p = n.Params<ir::IndexerSparseMaskParams>();
+      if ((p.select_tail != 0 && n.nsrc != 4) || (p.select_tail == 0 && n.nsrc != 3)) {
+        return Refused("indexer_sparse_mask operand count mismatch");
+      }
+      ggml_tensor* tail = p.select_tail != 0 ? src(3) : nullptr;
+      ggml_tensor* t = IndexerSparseMask(
+          c_, src(0), src(1), src(2), tail, static_cast<std::int32_t>(p.ratio),
+          static_cast<std::int32_t>(p.read), static_cast<std::int32_t>(p.read_groups));
+      if (!t) return Refused("indexer_sparse_mask node creation failed");
+      Node(t, id);
+      set(0, t);
       return {};
     }
     case FusedKind::kGdnOwnersStep: {
@@ -12420,6 +12435,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kMlaKvPrep:
             valid = CheckMlaKvPrep(node);
             break;
+          case LlmpOp::kIndexerSparseMask:
+            valid = CheckIndexerSparseMask(node);
+            break;
           case LlmpOp::kGdnChunk:
             valid = CheckGdnChunk(node);
             break;
@@ -12745,6 +12763,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts)) {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kMxfp8SiblingsName;
+      }
+      if (n.key == ir::Fused(FusedKind::kIndexerSparseMask)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kIndexerSparseMaskName;
       }
       if (n.key != ir::Primitive(n.key.op)) return false;
       if (n.key.op == Op::kPrepare) {

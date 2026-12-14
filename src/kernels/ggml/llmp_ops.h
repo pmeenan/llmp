@@ -226,6 +226,7 @@ enum class LlmpOp : std::uint8_t {
   kQ16_0Decode,
   kQ16_0Store,
   kMlaKvPrep,
+  kIndexerSparseMask,
   kKdaFusedStep,
   kKdaOwnersStep,
   kKdaOwnersCommitStep,
@@ -1193,6 +1194,19 @@ ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_
                        std::int32_t qk_rope_dim = -1);
 std::expected<void, KernelFailure> CheckMlaKvPrep(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMlaKvPrep(LaunchContext& launch, ggml_tensor* node);
+
+// Fused MLA DSA indexer sparse mask expansion (ir kIndexerSparseMask):
+// expands best I32 [top_groups, rows] + gmask F16 [read_groups|1, rows] +
+// cm_rows F16 [read|1, rows] (+ optional tail_ids I32 [ratio - 1, rows])
+// into packed F16 [read, rows].
+inline constexpr std::string_view kIndexerSparseMaskName = "llmp.mla.indexer_sparse_mask";
+inline constexpr std::int64_t kIndexerSparseMaskMaxGroups = 65536;
+inline constexpr std::int64_t kIndexerSparseMaskMaxRatio = 64;
+ggml_tensor* IndexerSparseMask(ggml_context* context, ggml_tensor* best, ggml_tensor* gmask,
+                               ggml_tensor* cm_rows, ggml_tensor* tail_ids, std::int32_t ratio,
+                               std::int32_t read, std::int32_t read_groups);
+std::expected<void, KernelFailure> CheckIndexerSparseMask(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunIndexerSparseMask(LaunchContext& launch, ggml_tensor* node);
 
 // Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
 inline constexpr int kSsmOwnersMax = 5;

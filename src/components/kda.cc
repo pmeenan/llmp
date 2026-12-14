@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
-#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -322,73 +321,44 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     return b.View(t, shape, nb, segments[s].first_row * td.nb.at(dim));
   };
 
+  std::vector<ir::TensorId> history(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    history[s] =
+        b.Reshape(f.State(s, 0), d.fused_qkv ? Shape({hist, ch, 1}) : Shape({hist, 3, hd, 1}));
+    b.SetJoined();
+  }
+
   const std::uint64_t el = 4;
   std::vector<ir::TensorId> in_q(segments.size());
   std::vector<ir::TensorId> in_k(segments.size());
   std::vector<ir::TensorId> in_v(segments.size());
   std::vector<ir::TensorId> conv_inputs(segments.size());
-  bool any_seg_verify = verify;
-  bool all_segs_gdn_conv_fit = true;
-  for (const SegmentRows& seg : segments) {
-    if (seg.origin_phase == planner::Phase::kVerify) any_seg_verify = true;
-    if (seg.rows == 0 || seg.rows > 65535 ||
-        ch > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) / seg.rows) {
-      all_segs_gdn_conv_fit = false;
-    }
-  }
-  const ir::TensorDesc qkv_wd = d.fused_qkv ? Desc(b, w(kQkv)) : ir::TensorDesc{};
-  const bool f16_qkv_out =
-      d.fused_qkv && !any_seg_verify && all_segs_gdn_conv_fit && !f.step.row_invariant() &&
-      rows >= 128 && d.conv == 4 && d.head_dim == 128 && (ch % 128 == 0) &&
-      (f.step.device_features() & (execution::kHwFp8 | execution::kBlockScaledMma)) ==
-          (execution::kHwFp8 | execution::kBlockScaledMma) &&
-      qkv_wd.format.encoding == format::Encoding::kExl3Trellis && qkv_wd.ne(0) >= 128 &&
-      qkv_wd.ne(1) >= 128 && (qkv_wd.ne(0) % 128 == 0) && (qkv_wd.ne(1) % 128 == 0);
-  std::vector<ir::TensorId> history(segments.size());
-  if (!f16_qkv_out) {
+  // Keep F32 qkv output for EXL3 weights: rounding to F16 compounds with EXL3
+  // MXFP8 reconstruction and regresses long-context PPL.
+  if (d.fused_qkv) {
+    // Emit fused QKV in channel-major [ch, rows, 1] and flat [hist, ch, 1] conv history so
+    // GdnHistoryMatch / GdnConvMatch fuse Transpose + Concat + SsmConv + SiLU + Q/K L2 norms.
+    const ir::TensorId qkv = b.Reshape(b.MatMul(w(kQkv), in_stream), Shape({ch, rows, 1}));
     for (std::size_t s = 0; s < segments.size(); ++s) {
       b.SetOwner(static_cast<std::uint8_t>(s));
-      history[s] =
-          b.Reshape(f.State(s, 0), d.fused_qkv ? Shape({hist, ch, 1}) : Shape({hist, 3, hd, 1}));
-      b.SetJoined();
-    }
-  }
-  ir::TensorId qkv_f16{};
-  if (d.fused_qkv) {
-    if (f16_qkv_out) {
-      // Emit F16 QKV directly from EXL3 MXFP8 prefill into kGdnConv / kGdnHistory.
-      ir::TensorDesc f16_req;
-      f16_req.format.encoding = format::Encoding::kF16;
-      f16_req.format.layout = format::Layout::kDense;
-      const ir::ProductParams prod{};
-      const ir::TensorId qkv_mat =
-          b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod), std::array{w(kQkv), in_stream},
-                 std::span(&f16_req, 1))[0];
-      qkv_f16 = b.Reshape(qkv_mat, Shape({ch, rows, 1}));
-    } else {
-      // Emit fused QKV in channel-major [ch, rows, 1] and flat [hist, ch, 1] conv history so
-      // GdnHistoryMatch / GdnConvMatch fuse Transpose + Concat + SsmConv + SiLU + Q/K L2 norms.
-      const ir::TensorId qkv = b.Reshape(b.MatMul(w(kQkv), in_stream), Shape({ch, rows, 1}));
-      for (std::size_t s = 0; s < segments.size(); ++s) {
-        b.SetOwner(static_cast<std::uint8_t>(s));
-        const std::uint64_t n = segments[s].rows;
-        const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
-        if (seg_verify) {
-          f.step.Save(in, "qkv", b.Reshape(rows_of(qkv, s, 1), Shape({ch, n})),
-                      static_cast<std::uint8_t>(s));
-        }
-        const ir::TensorId cols = b.Cont(b.Transpose(rows_of(qkv, s, 1)));
-        conv_inputs[s] = b.Concat(history[s], cols, 0);
-        if (!seg_verify) {
-          const ir::TensorDesc it = Desc(b, conv_inputs[s]);
-          const ir::TensorId tail =
-              b.View(conv_inputs[s], Shape({hist, ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
-                     (it.ne(0) - hist) * it.nb[0]);
-          const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * ch, 1}));
-          b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
-        }
-        b.SetJoined();
+      const std::uint64_t n = segments[s].rows;
+      const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+      if (seg_verify) {
+        f.step.Save(in, "qkv", b.Reshape(rows_of(qkv, s, 1), Shape({ch, n})),
+                    static_cast<std::uint8_t>(s));
       }
+      const ir::TensorId cols = b.Cont(b.Transpose(rows_of(qkv, s, 1)));
+      conv_inputs[s] = b.Concat(history[s], cols, 0);
+      if (!seg_verify) {
+        const ir::TensorDesc it = Desc(b, conv_inputs[s]);
+        const ir::TensorId tail =
+            b.View(conv_inputs[s], Shape({hist, ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                   (it.ne(0) - hist) * it.nb[0]);
+        const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * ch, 1}));
+        b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
+      }
+      b.SetJoined();
     }
   } else {
     const ir::TensorId q_proj = b.Reshape(b.MatMul(w(kQ), in_stream), Shape({hd, rows, 1}));
@@ -467,47 +437,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     ir::TensorId k{};
     ir::TensorId v{};
     if (d.fused_qkv) {
-      if (f16_qkv_out) {
-        const ir::TensorId seg_rows = b.Reshape(rows_of(qkv_f16, s, 1), Shape({ch, n}));
-        const auto dims = static_cast<float>(d.head_dim);
-        const ir::GdnConvParams conv_params{.eps = d.qk_eps / dims,
-                                            .scale = 1.0F / std::sqrt(dims),
-                                            .qk_channels = static_cast<std::uint32_t>(2 * hd),
-                                            .head = static_cast<std::uint32_t>(d.head_dim)};
-        const ir::TensorId conv = b.Fused(
-            ir::FusedKind::kGdnConv, std::array{seg_rows, f.State(s, 0), w(kConv)}, conv_params)[0];
-        const ir::GdnHistoryParams hist_params{.taps = static_cast<std::uint32_t>(hist)};
-        const bool with_history = n < hist;
-        const ir::TensorId kept = b.Fused(
-            ir::FusedKind::kGdnHistory,
-            std::array{seg_rows, with_history ? f.State(s, 0) : ir::TensorId{}}, hist_params)[0];
-        b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
-        const auto head = [&](std::uint64_t first) {
-          const format::Shape shape = Shape({d.head_dim, d.heads, n, 1});
-          return b.View(conv, shape, {el, d.head_dim * el, ch * el, ch * n * el}, first * el);
-        };
-        q = head(0);
-        k = head(hd);
-        v = head(2 * hd);
-      } else {
-        const ir::TensorId conv = b.Unary(b.SsmConv(conv_inputs[s], w(kConv)), ir::UnaryFn::kSilu);
-        const auto head = [&](std::uint64_t first) {
-          const format::Shape shape = Shape({d.head_dim, d.heads, n, 1});
-          return b.View(conv, shape, {el, d.head_dim * el, ch * el, ch * n * el}, first * el);
-        };
-        q = l2(head(0));
-        k = l2(head(hd));
-        v = head(2 * hd);
-        if (seg_verify) {
-          const ir::TensorId q_rows = b.Reshape(q, Shape({hd, n}));
-          const ir::TensorId k_rows = b.Reshape(k, Shape({hd, n}));
-          const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
-          const format::Shape v_shape = Shape({hd, n});
-          const ir::TensorId v_view =
-              b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), 2 * hd * el);
-          const ir::TensorId v_rows = b.Cont(v_view);
-          f.step.Save(in, "conv", b.Concat(both, v_rows, 0), static_cast<std::uint8_t>(s));
-        }
+      const ir::TensorId conv = b.Unary(b.SsmConv(conv_inputs[s], w(kConv)), ir::UnaryFn::kSilu);
+      const auto head = [&](std::uint64_t first) {
+        const format::Shape shape = Shape({d.head_dim, d.heads, n, 1});
+        return b.View(conv, shape, {el, d.head_dim * el, ch * el, ch * n * el}, first * el);
+      };
+      q = l2(head(0));
+      k = l2(head(hd));
+      v = head(2 * hd);
+      if (seg_verify) {
+        const ir::TensorId q_rows = b.Reshape(q, Shape({hd, n}));
+        const ir::TensorId k_rows = b.Reshape(k, Shape({hd, n}));
+        const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
+        const format::Shape v_shape = Shape({hd, n});
+        const ir::TensorId v_view =
+            b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), 2 * hd * el);
+        const ir::TensorId v_rows = b.Cont(v_view);
+        f.step.Save(in, "conv", b.Concat(both, v_rows, 0), static_cast<std::uint8_t>(s));
       }
     } else {
       const ir::TensorId conv_q = b.Unary(b.SsmConv(in_q[s], w(kQConv)), ir::UnaryFn::kSilu);

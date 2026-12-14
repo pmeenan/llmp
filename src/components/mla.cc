@@ -1062,49 +1062,19 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
   const ir::TensorId scores = b.IndexScore(q_seg, keys, w_seg, gmask);
   const std::uint64_t top_groups = std::min(read_groups, d.index_topk / ratio);
   const ir::TensorId best = b.Cont(b.TopK(scores, static_cast<std::uint32_t>(top_groups)));
-  const ir::TensorDesc bd = Desc(b, best);
-  const ir::TensorId best3 =
-      b.View(best, Shape({top_groups, rows, 1, 1}), {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
 
-  const float neg_inf = -std::numeric_limits<float>::infinity();
-  const ir::TensorId zeros = b.Fill(Shape({1, top_groups, rows, 1}), 0.0F, format::Encoding::kF16);
-  const ir::TensorId all = b.Fill(Shape({read_groups, rows}), neg_inf, format::Encoding::kF16);
-  const ir::TensorDesc ad = Desc(b, all);
-  const ir::TensorId all4 =
-      b.View(all, Shape({1, read_groups, rows, 1}), {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
-  const ir::TensorId masked = b.CacheStore(all4, zeros, best3);
-  const ir::TensorDesc md = Desc(b, masked);
-  const ir::TensorId group_rows =
-      b.View(masked, Shape({read_groups, rows, 1, 1}), {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
-  const ir::TensorId group_sel = b.Add(group_rows, gmask);
+  const ir::TensorDesc cm_d = Desc(b, causal_mask);
+  const format::Shape cm_sh = Shape({cm_d.ne(0), rows});
+  const ir::TensorId cm_rows = b.View(
+      causal_mask, cm_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, cm_sh), row_offset * cm_d.nb[1]);
 
-  // Expand each group selection into `ratio` contiguous token positions.
-  // ggml.repeat operates on F32 tensors, so widen around the repeat.
-  const ir::TensorId g3 =
-      b.Convert(b.Reshape(group_sel, Shape({1, read_groups, rows, 1})), format::Encoding::kF32);
-  const ir::TensorId rep =
-      b.Convert(b.Repeat(g3, Shape({ratio, read_groups, rows, 1})), format::Encoding::kF16);
-  const std::uint64_t exp_cols = read_groups * ratio;
-  const ir::TensorId exp2 = b.Reshape(rep, Shape({exp_cols, rows}));
-
-  ir::TensorId tok = exp2;
-  if (exp_cols < read) {
-    tok =
-        b.Concat(exp2, b.Fill(Shape({read - exp_cols, rows}), neg_inf, format::Encoding::kF16), 0);
-  } else if (exp_cols > read) {
-    const ir::TensorDesc ed = Desc(b, exp2);
-    const format::Shape sh = Shape({read, rows});
-    tok = b.Cont(b.View(exp2, sh, ViewStrides(ed.nb[0], ed.nb[1], 0, sh), 0));
-  }
-
+  const ir::IndexerSparseMaskParams mask_params{
+      .ratio = ratio,
+      .read = static_cast<std::uint32_t>(read),
+      .read_groups = static_cast<std::uint32_t>(read_groups),
+      .select_tail = d.index_select_tail ? 1U : 0U,
+  };
   if (d.index_select_tail) {
-    const ir::TensorId padded =
-        b.Concat(b.Fill(Shape({1, rows}), neg_inf, format::Encoding::kF16), tok, 0);
-    const ir::TensorDesc pd = Desc(b, padded);
-    const ir::TensorId pad4 =
-        b.View(padded, Shape({1, 1 + read, rows, 1}), {pd.nb[0], pd.nb[0], pd.nb[1], pd.nb[2]}, 0);
-    const ir::TensorId tail_zeros =
-        b.Fill(Shape({1, ratio - 1, rows, 1}), 0.0F, format::Encoding::kF16);
     const ir::TensorId full_tail =
         b.Reshape(f.step.HostInput({.def = &CompressorTailCellsInput(), .ratio = ratio}, s),
                   Shape({ratio - 1, seg.rows, 1, 1}));
@@ -1114,17 +1084,11 @@ std::expected<ir::TensorId, std::string> EmitIndexerSparseMask(
       tail_ids = b.View(full_tail, Shape({ratio - 1, rows, 1, 1}),
                         {td.nb[0], td.nb[1], td.nb[2], td.nb[3]}, row_offset * td.nb[1]);
     }
-    const ir::TensorId with_tail = b.CacheStore(pad4, tail_zeros, tail_ids);
-    const ir::TensorDesc wt_d = Desc(b, with_tail);
-    tok = b.Cont(b.View(with_tail, Shape({read, rows, 1, 1}),
-                        {wt_d.nb[1], wt_d.nb[2], wt_d.nb[3], wt_d.nb[3]}, wt_d.nb[1]));
+    return b.Fused(ir::FusedKind::kIndexerSparseMask, std::array{best, gmask, cm_rows, tail_ids},
+                   mask_params)[0];
   }
-
-  const ir::TensorDesc cm_d = Desc(b, causal_mask);
-  const format::Shape cm_sh = Shape({cm_d.ne(0), rows});
-  const ir::TensorId cm_rows = b.View(
-      causal_mask, cm_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, cm_sh), row_offset * cm_d.nb[1]);
-  return b.Add(tok, cm_rows);
+  return b.Fused(ir::FusedKind::kIndexerSparseMask, std::array{best, gmask, cm_rows},
+                 mask_params)[0];
 }
 
 // Reference DSA kpool indexer: updates compressed index cache and rings for
@@ -1350,38 +1314,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           (f.step.device_features() & execution::kF16Mma) != 0U && !f.step.row_invariant() &&
           rows >= 32 &&
           b.tensor(d.split_kv_b ? w_kb : merged_kb_t).format.encoding == format::Encoding::kF16;
-      const ir::TensorId q_weight = d.q_lora_rank > 0 ? w(kQb) : w(kQ);
-      const ir::TensorDesc q_wdesc = b.tensor(q_weight);
-      const bool f16_q_out =
-          d.qk_rope_dim == 0 && any_absorbed && !any_expanded && f16_kb_in && rows >= 128 &&
-          (f.step.device_features() & (execution::kHwFp8 | execution::kBlockScaledMma)) ==
-              (execution::kHwFp8 | execution::kBlockScaledMma) &&
-          q_wdesc.format.encoding == format::Encoding::kExl3Trellis && q_wdesc.ne(0) >= 128 &&
-          q_wdesc.ne(1) >= 128 && (q_wdesc.ne(0) % 128 == 0) && (q_wdesc.ne(1) % 128 == 0);
+      // Keep F32 q_b/q output for EXL3 weights: rounding to F16 compounds with EXL3
+      // MXFP8 reconstruction and regresses long-context PPL.
       ir::TensorId q_raw{};
       if (d.q_lora_rank > 0) {
         q_resid = b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
-        if (f16_q_out) {
-          ir::TensorDesc f16_req;
-          f16_req.format.encoding = format::Encoding::kF16;
-          f16_req.format.layout = format::Layout::kDense;
-          const ir::ProductParams prod{};
-          q_raw = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod),
-                         std::array{w(kQb), q_resid}, std::span(&f16_req, 1))[0];
-        } else {
-          q_raw = b.MatMul(w(kQb), q_resid);
-        }
+        q_raw = b.MatMul(w(kQb), q_resid);
       } else {
-        if (f16_q_out) {
-          ir::TensorDesc f16_req;
-          f16_req.format.encoding = format::Encoding::kF16;
-          f16_req.format.layout = format::Layout::kDense;
-          const ir::ProductParams prod{};
-          q_raw = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod),
-                         std::array{w(kQ), in_stream}, std::span(&f16_req, 1))[0];
-        } else {
-          q_raw = b.MatMul(w(kQ), in_stream);
-        }
+        q_raw = b.MatMul(w(kQ), in_stream);
       }
 
       // Emit the transposed k_b view immediately before its sole MatMul so
@@ -1925,8 +1865,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (!f.stream_needed) return FragmentOut{.stream = x};
     const ir::TensorId out = JoinSegmentOutputs(b, outputs);
     const auto out_w_enc = b.tensor(w(kOutput)).format.encoding;
-    const bool f16_vb_out = !project_per_segment && (out_w_enc == format::Encoding::kExl3Trellis ||
-                                                     out_w_enc == format::Encoding::kF16);
+    // Keep F32 w_vb output when w_o is EXL3: rounding to F16 compounds with EXL3
+    // MXFP8 reconstruction and regresses long-context PPL.
+    const bool f16_vb_out = !project_per_segment && out_w_enc == format::Encoding::kF16;
     ir::TensorId v_flat = project_per_segment ? out : project_latent(out, rows, f16_vb_out);
     ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
     if (d.placement == "sandwich") {

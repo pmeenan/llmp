@@ -12441,17 +12441,18 @@ __device__ __forceinline__ void TransposedWUnpack8<nv_bfloat16>(uint4 pack, floa
 #endif
 }
 
-template <typename TWeight, typename TX, int kNMax, int kBm = 128>
-__global__ void __launch_bounds__(128, 4)
+template <typename TWeight, typename TX, int kNMax, int kBm = 128, int kThreads = 128>
+__global__ void __launch_bounds__(kThreads, kThreads == 256 ? 3 : 4)
     MulMatTransposedWGemvPdlKernel(const TWeight* w, const TX* x, float* mul, int m, int n, int k,
                                    int lda, std::int64_t sma, std::int64_t x_col_stride,
                                    std::int64_t smb, int tile_k_cap) {
   static_assert(kBm == 128 || kBm == 256);
+  static_assert(kThreads == 128 || (kBm == 256 && kThreads == 256));
   ggml_cuda_pdl_sync();
 
-  constexpr int kThreads = 128;
   constexpr int kLanesM = kBm / 8;
   constexpr int kSlices = kThreads / kLanesM;
+  constexpr int kRedSlots = (kBm == 128) ? 4 : kSlices;
 
   // Dynamic shared memory aliases x[kNMax][tile_k_cap] across the K pass and red[4][kNMax][kBm]
   // during final block reduction. With kBm=256 (32 lanes x 8 elems = 512 B contiguous = 4 full
@@ -12589,8 +12590,11 @@ __global__ void __launch_bounds__(128, 4)
     const int c = idx / kBm;
     const int gm = m_base + m_off;
     if (gm < m) {
-      const float sum = smem_red[0][c][m_off] + smem_red[1][c][m_off] + smem_red[2][c][m_off] +
-                        smem_red[3][c][m_off];
+      float sum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kRedSlots; ++s) {
+        sum += smem_red[s][c][m_off];
+      }
       mul_head[(static_cast<std::int64_t>(c) * m) + gm] = sum;
     }
   }
@@ -12605,22 +12609,29 @@ void LaunchMulMatTransposedWGemvPdl(cudaStream_t stream, const TWeight* w, const
   const dim3 block(128U, 1U, 1U);
   if (m >= 256) {
     const dim3 grid(static_cast<unsigned>((m + 255) / 256), static_cast<unsigned>(batch), 1U);
-    const std::size_t smem_bytes =
-        std::max(static_cast<std::size_t>(4 * k_n_max * 256) * sizeof(float),
-                 static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
-    const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
-    if (n == 1) {
-      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1, 256>, lp, w, x, mul, m,
-                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
-    } else if (n == 2) {
-      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2, 256>, lp, w, x, mul, m,
-                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
-    } else if (n <= 4) {
-      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4, 256>, lp, w, x, mul, m,
-                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+    if (n <= 4) {
+      const dim3 block256(256U, 1U, 1U);
+      const std::size_t smem_bytes =
+          std::max(static_cast<std::size_t>(8 * k_n_max * 256) * sizeof(float),
+                   static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
+      const auto lp = ggml_cuda_kernel_launch_params(grid, block256, smem_bytes, stream);
+      if (n == 1) {
+        ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 1, 256, 256>, lp, w, x,
+                                mul, m, n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+      } else if (n == 2) {
+        ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 2, 256, 256>, lp, w, x,
+                                mul, m, n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+      } else {
+        ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 4, 256, 256>, lp, w, x,
+                                mul, m, n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+      }
     } else {
-      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8, 256>, lp, w, x, mul, m,
-                              n, k, lda, sma, x_col_stride, smb, tile_k_cap);
+      const std::size_t smem_bytes =
+          std::max(static_cast<std::size_t>(4 * k_n_max * 256) * sizeof(float),
+                   static_cast<std::size_t>(k_n_max * tile_k_cap) * sizeof(float));
+      const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, stream);
+      ggml_cuda_kernel_launch(MulMatTransposedWGemvPdlKernel<TWeight, TX, 8, 256, 128>, lp, w, x,
+                              mul, m, n, k, lda, sma, x_col_stride, smb, tile_k_cap);
     }
   } else {
     const dim3 grid(static_cast<unsigned>((m + 127) / 128), static_cast<unsigned>(batch), 1U);
@@ -13934,6 +13945,193 @@ std::expected<void, KernelFailure> RunQkvBiasRope(LaunchContext& launch,
     } else {
       QkvBiasRopeKernel<false>
           <<<total_blocks, static_cast<unsigned>(threads), 0, ctx.stream()>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+namespace {
+
+template <int kRatio>
+__global__ void __launch_bounds__(256)
+    IndexerSparseMaskKernel(const std::int32_t* __restrict__ best, std::int64_t best_stride_el,
+                            int top_groups, const __half* __restrict__ gmask,
+                            std::int64_t gmask_stride_el, int gmask_ne0,
+                            const __half* __restrict__ cm_rows, std::int64_t cm_stride_el,
+                            int cm_ne0, const std::int32_t* __restrict__ tail_ids,
+                            std::int64_t tail_stride_el, int tail_count, __half* __restrict__ out,
+                            int read, int read_groups, int ratio_rt) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int row = static_cast<int>(blockIdx.x);
+  const int ratio = (kRatio > 0) ? kRatio : ratio_rt;
+  const int mask_words = (read_groups + 31) >> 5;
+
+  extern __shared__ std::uint32_t smem_mask[];
+  for (int w = tid; w < mask_words; w += 256) {
+    smem_mask[w] = 0u;
+  }
+  int* const smem_tail = reinterpret_cast<int*>(smem_mask + mask_words);
+
+  ggml_cuda_pdl_sync();
+  __syncthreads();
+
+  const std::int32_t* const best_row = best + (static_cast<std::int64_t>(row) * best_stride_el);
+  for (int i = tid; i < top_groups; i += 256) {
+    const int g = best_row[i];
+    if (static_cast<unsigned>(g) < static_cast<unsigned>(read_groups)) {
+      atomicOr(&smem_mask[g >> 5], 1u << (g & 31));
+    }
+  }
+
+  if (tail_count > 0 && tid == 0) {
+    const std::int32_t* const tail_row =
+        tail_ids + (static_cast<std::int64_t>(row) * tail_stride_el);
+    int min_t = read;
+    int max_t = -1;
+    for (int j = 0; j < tail_count; ++j) {
+      const int raw = tail_row[j];
+      const int pos = (raw >= 1 && raw <= read) ? (raw - 1) : -1;
+      smem_tail[j] = pos;
+      if (pos >= 0) {
+        if (pos < min_t) min_t = pos;
+        if (pos > max_t) max_t = pos;
+      }
+    }
+    smem_tail[tail_count] = min_t;
+    smem_tail[tail_count + 1] = max_t;
+  }
+  __syncthreads();
+
+  const int min_tail = tail_count > 0 ? smem_tail[tail_count] : read;
+  const int max_tail = tail_count > 0 ? smem_tail[tail_count + 1] : -1;
+  const __half* const gmask_row = gmask + (static_cast<std::int64_t>(row) * gmask_stride_el);
+  const __half* const cm_row = cm_rows + (static_cast<std::int64_t>(row) * cm_stride_el);
+  __half* const out_row = out + (static_cast<std::int64_t>(row) * read);
+  const int exp_cols = read_groups * ratio;
+
+  const auto is_tail_pos = [&](int t) -> bool {
+    if (tail_count == 0 || t < min_tail || t > max_tail) return false;
+    for (int j = 0; j < tail_count; ++j) {
+      if (smem_tail[j] == t) return true;
+    }
+    return false;
+  };
+
+  const auto group_val = [&](int g) -> float {
+    if (g >= read_groups) return -INFINITY;
+    const bool sel = ((smem_mask[g >> 5] >> (g & 31)) & 1u) != 0u;
+    const float base = sel ? 0.0f : -INFINITY;
+    const float gm = __half2float(gmask_row[gmask_ne0 == 1 ? 0 : g]);
+    return __half2float(__float2half(base + gm));
+  };
+
+  const bool vec8_ok = (cm_ne0 == read) &&
+                       ((reinterpret_cast<std::uintptr_t>(out_row) & 15u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(cm_row) & 15u) == 0u);
+  const int vec8_end = vec8_ok ? (read & ~7) : 0;
+
+  if (vec8_end > 0) {
+    for (int t0 = tid * 8; t0 < vec8_end; t0 += 256 * 8) {
+      const uint4 cm_pack = *reinterpret_cast<const uint4*>(cm_row + t0);
+      __half cm_h[8];
+      *reinterpret_cast<uint4*>(cm_h) = cm_pack;
+      __half out_h[8];
+      const bool check_tail = (tail_count > 0) && (t0 <= max_tail) && (t0 + 7 >= min_tail);
+
+      if constexpr (kRatio == 4) {
+        const int g0 = t0 >> 2;
+        const float tv0 = group_val(g0);
+        const float tv1 = group_val(g0 + 1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float tok = (check_tail && is_tail_pos(t0 + j)) ? 0.0f : tv0;
+          out_h[j] = __float2half(tok + __half2float(cm_h[j]));
+        }
+#pragma unroll
+        for (int j = 4; j < 8; ++j) {
+          const float tok = (check_tail && is_tail_pos(t0 + j)) ? 0.0f : tv1;
+          out_h[j] = __float2half(tok + __half2float(cm_h[j]));
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int t = t0 + j;
+          float tok = -INFINITY;
+          if (check_tail && is_tail_pos(t)) {
+            tok = 0.0f;
+          } else if (t < exp_cols) {
+            tok = group_val(t / ratio);
+          }
+          out_h[j] = __float2half(tok + __half2float(cm_h[j]));
+        }
+      }
+      *reinterpret_cast<uint4*>(out_row + t0) = *reinterpret_cast<const uint4*>(out_h);
+    }
+  }
+
+  for (int t = vec8_end + tid; t < read; t += 256) {
+    float tok = -INFINITY;
+    if (is_tail_pos(t)) {
+      tok = 0.0f;
+    } else if (t < exp_cols) {
+      tok = group_val(t / ratio);
+    }
+    const float cm = __half2float(cm_row[cm_ne0 == 1 ? 0 : t]);
+    out_row[t] = __float2half(tok + cm);
+  }
+  ggml_cuda_pdl_lc();
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunIndexerSparseMask(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckIndexerSparseMask(node); !checked) {
+    return checked;
+  }
+  const int ratio = static_cast<int>(LlmpOpInt(node, 0));
+  const int read = static_cast<int>(LlmpOpInt(node, 1));
+  const int read_groups = static_cast<int>(LlmpOpInt(node, 2));
+  const int select_tail = static_cast<int>(LlmpOpInt(node, 3));
+  const ggml_tensor* best = node->src[0];
+  const ggml_tensor* gmask = node->src[1];
+  const ggml_tensor* cm_rows = node->src[2];
+  const ggml_tensor* tail_ids = select_tail != 0 ? node->src[3] : nullptr;
+
+  const int top_groups = static_cast<int>(best->ne[0]);
+  const int rows = static_cast<int>(best->ne[1]);
+  const std::int64_t best_stride_el = static_cast<std::int64_t>(best->nb[1] / sizeof(std::int32_t));
+  const std::int64_t gmask_stride_el = static_cast<std::int64_t>(gmask->nb[1] / sizeof(__half));
+  const std::int64_t cm_stride_el = static_cast<std::int64_t>(cm_rows->nb[1] / sizeof(__half));
+  const std::int64_t tail_stride_el =
+      tail_ids != nullptr ? static_cast<std::int64_t>(tail_ids->nb[1] / sizeof(std::int32_t)) : 0;
+  const int gmask_ne0 = static_cast<int>(gmask->ne[0]);
+  const int cm_ne0 = static_cast<int>(cm_rows->ne[0]);
+  const int tail_count = tail_ids != nullptr ? static_cast<int>(tail_ids->ne[0]) : 0;
+  const std::size_t mask_words = static_cast<std::size_t>((read_groups + 31) >> 5);
+  const std::size_t tail_words = tail_count > 0 ? static_cast<std::size_t>(tail_count + 2) : 0U;
+  const std::size_t smem_bytes = (mask_words + tail_words) * sizeof(std::uint32_t);
+
+  const auto* best_ptr = static_cast<const std::int32_t*>(best->data);
+  const auto* gmask_ptr = static_cast<const __half*>(gmask->data);
+  const auto* cm_ptr = static_cast<const __half*>(cm_rows->data);
+  const auto* tail_ptr =
+      tail_ids != nullptr ? static_cast<const std::int32_t*>(tail_ids->data) : nullptr;
+  auto* out_ptr = static_cast<__half*>(node->data);
+
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    const dim3 grid(static_cast<unsigned>(rows), 1U, 1U);
+    const dim3 block(256U, 1U, 1U);
+    const auto lp = ggml_cuda_kernel_launch_params(grid, block, smem_bytes, ctx.stream());
+    if (ratio == 4) {
+      ggml_cuda_kernel_launch(IndexerSparseMaskKernel<4>, lp, best_ptr, best_stride_el, top_groups,
+                              gmask_ptr, gmask_stride_el, gmask_ne0, cm_ptr, cm_stride_el, cm_ne0,
+                              tail_ptr, tail_stride_el, tail_count, out_ptr, read, read_groups,
+                              ratio);
+    } else {
+      ggml_cuda_kernel_launch(IndexerSparseMaskKernel<0>, lp, best_ptr, best_stride_el, top_groups,
+                              gmask_ptr, gmask_stride_el, gmask_ne0, cm_ptr, cm_stride_el, cm_ne0,
+                              tail_ptr, tail_stride_el, tail_count, out_ptr, read, read_groups,
+                              ratio);
     }
     CUDA_CHECK(cudaGetLastError());
   });

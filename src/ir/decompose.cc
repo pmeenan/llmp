@@ -3901,6 +3901,89 @@ Outputs DecomposePrimitivePad(D& d, const ParamBytes& params) {
   return Pad(d, Get<PadParams>(params));
 }
 
+Outputs DecomposeIndexerSparseMask(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  const auto p = Get<IndexerSparseMaskParams>(params);
+  const std::size_t expected_srcs = p.select_tail != 0 ? 4 : 3;
+  if (!d.need(expected_srcs, expected_srcs)) return {};
+  const TensorId best = d.s(0);
+  const TensorId gmask = d.s(1);
+  const TensorId cm_rows = d.s(2);
+  const TensorDesc bd = d.t(best);
+  const TensorDesc gmd = d.t(gmask);
+  const TensorDesc cmd = d.t(cm_rows);
+  const std::uint64_t top_groups = bd.ne(0);
+  const std::uint64_t rows = bd.ne(1);
+  if (!d.check(bd.format.encoding == format::Encoding::kI32 && top_groups > 0 && rows > 0 &&
+                   bd.ne(2) == 1 && bd.ne(3) == 1,
+               GraphError::kShape, "I32 best [top_groups, rows]") ||
+      !d.check(gmd.format.encoding == format::Encoding::kF16 &&
+                   (gmd.ne(0) == p.read_groups || gmd.ne(0) == 1) && gmd.ne(1) == rows &&
+                   gmd.ne(2) == 1 && gmd.ne(3) == 1,
+               GraphError::kShape, "F16 gmask [read_groups|1, rows]") ||
+      !d.check(cmd.format.encoding == format::Encoding::kF16 &&
+                   (cmd.ne(0) == p.read || cmd.ne(0) == 1) && cmd.ne(1) == rows && cmd.ne(2) == 1 &&
+                   cmd.ne(3) == 1,
+               GraphError::kShape, "F16 cm_rows [read|1, rows]")) {
+    return {};
+  }
+  if (p.select_tail != 0) {
+    const TensorDesc td = d.t(d.s(3));
+    if (!d.check(td.format.encoding == format::Encoding::kI32 && td.ne(0) == p.ratio - 1 &&
+                     td.ne(1) == rows && td.ne(2) == 1 && td.ne(3) == 1,
+                 GraphError::kShape, "I32 tail_ids [ratio - 1, rows]")) {
+      return {};
+    }
+  }
+
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const TensorId best3 =
+      b.View(best, ShapeOf({top_groups, rows, 1, 1}), {bd.nb[0], bd.nb[1], bd.nb[2], bd.nb[3]}, 0);
+  const TensorId zeros = b.Fill(ShapeOf({1, top_groups, rows, 1}), 0.0F, format::Encoding::kF16);
+  const TensorId all = b.Fill(ShapeOf({p.read_groups, rows}), neg_inf, format::Encoding::kF16);
+  const TensorDesc ad = b.tensor(all);
+  const TensorId all4 = b.View(all, ShapeOf({1, p.read_groups, rows, 1}),
+                               {ad.nb[0], ad.nb[0], ad.nb[1], ad.nb[2]}, 0);
+  const TensorId masked = b.CacheStore(all4, zeros, best3);
+  const TensorDesc md = b.tensor(masked);
+  const TensorId group_rows = b.View(masked, ShapeOf({p.read_groups, rows, 1, 1}),
+                                     {md.nb[0], md.nb[2], md.nb[3], md.nb[3]}, 0);
+  const TensorId group_sel = b.Add(group_rows, gmask);
+
+  const TensorId g3 =
+      b.Convert(b.Reshape(group_sel, ShapeOf({1, p.read_groups, rows, 1})), format::Encoding::kF32);
+  const TensorId rep =
+      b.Convert(b.Repeat(g3, ShapeOf({p.ratio, p.read_groups, rows, 1})), format::Encoding::kF16);
+  const std::uint64_t exp_cols = std::uint64_t{p.read_groups} * std::uint64_t{p.ratio};
+  const TensorId exp2 = b.Reshape(rep, ShapeOf({exp_cols, rows}));
+
+  TensorId tok = exp2;
+  if (exp_cols < p.read) {
+    tok = b.Concat(exp2,
+                   b.Fill(ShapeOf({p.read - exp_cols, rows}), neg_inf, format::Encoding::kF16), 0);
+  } else if (exp_cols > p.read) {
+    const TensorDesc ed = b.tensor(exp2);
+    const format::Shape sh = ShapeOf({p.read, rows});
+    tok = b.Cont(b.View(exp2, sh, {ed.nb[0], ed.nb[1], ed.nb[1] * rows, ed.nb[1] * rows}, 0));
+  }
+
+  if (p.select_tail != 0) {
+    const TensorId padded =
+        b.Concat(b.Fill(ShapeOf({1, rows}), neg_inf, format::Encoding::kF16), tok, 0);
+    const TensorDesc pd = b.tensor(padded);
+    const TensorId pad4 = b.View(padded, ShapeOf({1, 1 + std::uint64_t{p.read}, rows, 1}),
+                                 {pd.nb[0], pd.nb[0], pd.nb[1], pd.nb[2]}, 0);
+    const TensorId tail_zeros =
+        b.Fill(ShapeOf({1, p.ratio - 1, rows, 1}), 0.0F, format::Encoding::kF16);
+    const TensorId with_tail = b.CacheStore(pad4, tail_zeros, d.s(3));
+    const TensorDesc wt_d = b.tensor(with_tail);
+    tok = b.Cont(b.View(with_tail, ShapeOf({p.read, rows, 1, 1}),
+                        {wt_d.nb[1], wt_d.nb[2], wt_d.nb[3], wt_d.nb[3]}, wt_d.nb[1]));
+  }
+
+  return One(b.Add(tok, cm_rows));
+}
+
 Outputs DecomposeMlaKvPrep(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(5, 3 + (2 * kMlaKvPrepOwnersMax))) {

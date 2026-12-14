@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <print>
 #include <random>
 #include <set>
 #include <span>
@@ -2314,8 +2315,8 @@ TEST(GlmMlaAttentionGpuTest, Nope512ZeroCopyF16ExpandedComponentAndExecution) {
       params.push_back(p_val("index_topk", static_cast<std::int64_t>(topk)));
       params.push_back(p_val("indexer", true));
     }
-    std::sort(params.begin(), params.end(),
-              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    std::ranges::sort(params,
+                      [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
     const sp::ComponentRef cref{.kind = "attention.mla", .version = 1, .params = std::move(params)};
     const cp::StageFacts facts{.width = 64, .context = static_cast<std::uint32_t>(ctx)};
     auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
@@ -4329,8 +4330,8 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
     return sp::Param{.name = std::move(name), .value = val};
   };
 
-  // 1. attention.mla (NoPE, absorbed prefill, EXL3 q_b, F16 kv_b): q_b emits directly in F16
-  // with no F32->F16 convert into w_kb.
+  // 1. attention.mla (NoPE, absorbed prefill, EXL3 q_b & output, F16 kv_b): q_b and w_vb keep F32
+  // output when consuming/producing weight is EXL3 (F16 compounds with EXL3 MXFP8 reconstruction).
   {
     std::vector<sp::Param> params{
         p_val("cache", std::string("latent")),
@@ -4346,8 +4347,8 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
         p_val("split_kv_b", false),
         p_val("v_dim", std::int64_t{128}),
     };
-    std::sort(params.begin(), params.end(),
-              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    std::ranges::sort(params,
+                      [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
     const sp::ComponentRef cref{.kind = "attention.mla", .version = 1, .params = std::move(params)};
     const cp::StageFacts facts{.width = 256, .context = 8192};
     auto in = cp::MakeInstance(cref, facts, cp::Site::kLayer, 0, 1);
@@ -4358,7 +4359,7 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
                                               ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})));
     for (const cp::RoleShape& r : *shapes) {
       const std::string_view name = in->def->roles[r.role].name;
-      if (name == "q_b") {
+      if (name == "q_b" || name == "output") {
         format::TensorFormat tf{};
         tf.encoding = format::Encoding::kExl3Trellis;
         tf.layout = format::Layout::kExl3Tiles;
@@ -4382,30 +4383,30 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
     const cp::ComponentInputs ci{.mla_prefill = cp::MlaPrefill::kAbsorbed, .device_arch = 121};
     auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
     ASSERT_TRUE(built.has_value()) << built.error();
-    bool saw_f16_qb = false;
-    bool saw_qb_convert = false;
-    ir::TensorId qb_out{};
+    int exl3_matmuls = 0;
+    bool all_exl3_f32 = true;
+    bool o_in_f32 = false;
     for (const ir::Node& n : built->step.graph.nodes()) {
       if (n.key == ir::Primitive(ir::Op::kMatMul) && n.nsrc == 2 && n.nout == 1) {
         const auto& wd = built->step.graph.tensor(n.src[0]);
         if (wd.format.encoding == format::Encoding::kExl3Trellis) {
-          qb_out = n.out[0];
-          saw_f16_qb = built->step.graph.tensor(qb_out).format.encoding == format::Encoding::kF16;
+          ++exl3_matmuls;
+          if (built->step.graph.tensor(n.out[0]).format.encoding != format::Encoding::kF32) {
+            all_exl3_f32 = false;
+          }
+          // Output projection `o` takes v_flat (w_vb output) as src[1]; verify it stays F32.
+          if (wd.ne(0) == 512 && wd.ne(1) == 256) {
+            o_in_f32 = built->step.graph.tensor(n.src[1]).format.encoding == format::Encoding::kF32;
+          }
         }
       }
     }
-    ASSERT_TRUE(saw_f16_qb) << "q_b MatMul should emit F16 directly under MXFP8 capabilities";
-    for (const ir::Node& n : built->step.graph.nodes()) {
-      if (n.key == ir::Primitive(ir::Op::kConvert) && n.nsrc == 1) {
-        const ir::TensorId src_root = built->step.graph.root(n.src[0]);
-        if (src_root == built->step.graph.root(qb_out)) saw_qb_convert = true;
-      }
-    }
-    EXPECT_FALSE(saw_qb_convert) << "q_b F16 output should feed w_kb without Convert";
+    EXPECT_EQ(exl3_matmuls, 2);
+    EXPECT_TRUE(all_exl3_f32) << "EXL3 q_b and o MatMuls should keep F32 outputs";
+    EXPECT_TRUE(o_in_f32) << "w_vb output feeding EXL3 o should stay F32";
   }
 
-  // 2. attention.kda (fused_qkv, EXL3 qkv, rows >= 128): qkv emits directly in F16 into
-  // kGdnConv and kGdnHistory.
+  // 2. attention.kda (fused_qkv, EXL3 qkv, rows >= 128): qkv keeps F32 output.
   {
     std::vector<sp::Param> params{
         p_val("a_log", false),
@@ -4419,8 +4420,8 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
         p_val("output_gate", std::string("sigmoid")),
         p_val("placement", std::string("pre")),
     };
-    std::sort(params.begin(), params.end(),
-              [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
+    std::ranges::sort(params,
+                      [](const sp::Param& a, const sp::Param& b) { return a.name < b.name; });
     const sp::ComponentRef cref{.kind = "attention.kda", .version = 1, .params = std::move(params)};
     const std::array<std::string, 1> kda_folds{"ssm.a_neg_exp"};
     const cp::StageFacts facts{.width = 256, .context = 8192, .folds = kda_folds};
@@ -4453,26 +4454,204 @@ TEST(GlmMlaAttentionGpuTest, Wave9CF16Mxfp8ComponentEmissionAndPlanning) {
     const cp::ComponentInputs ci{.device_arch = 121};
     auto built = cp::BuildComponent(*in, shape, formats, cells, ci);
     ASSERT_TRUE(built.has_value()) << built.error();
-    bool saw_f16_qkv = false;
-    bool saw_f16_gdn_conv = false;
-    bool saw_f16_gdn_hist = false;
+    bool saw_f32_qkv = false;
     for (const ir::Node& n : built->step.graph.nodes()) {
       if (n.key == ir::Primitive(ir::Op::kMatMul) && n.nsrc == 2 && n.nout == 1) {
         if (built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kExl3Trellis) {
-          saw_f16_qkv =
-              built->step.graph.tensor(n.out[0]).format.encoding == format::Encoding::kF16;
+          saw_f32_qkv =
+              built->step.graph.tensor(n.out[0]).format.encoding == format::Encoding::kF32;
         }
-      } else if (n.key == ir::Fused(ir::FusedKind::kGdnConv)) {
-        saw_f16_gdn_conv =
-            built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kF16;
-      } else if (n.key == ir::Fused(ir::FusedKind::kGdnHistory)) {
-        saw_f16_gdn_hist =
-            built->step.graph.tensor(n.src[0]).format.encoding == format::Encoding::kF16;
       }
     }
-    EXPECT_TRUE(saw_f16_qkv) << "qkv MatMul should emit F16 directly under MXFP8 capabilities";
-    EXPECT_TRUE(saw_f16_gdn_conv) << "kGdnConv should consume F16 qkv directly";
-    EXPECT_TRUE(saw_f16_gdn_hist) << "kGdnHistory should consume F16 qkv directly";
+    EXPECT_TRUE(saw_f32_qkv) << "EXL3 qkv MatMul should keep F32 output";
+  }
+}
+
+TEST(GlmMlaAttentionGpuTest, Wave10CIndexerSparseMaskBitExactAndBench) {
+  struct Case {
+    const char* name;
+    std::uint32_t rows;
+    std::uint32_t read;
+    std::uint32_t read_groups;
+    std::uint32_t top_groups;
+    std::uint32_t ratio;
+    bool select_tail;
+  };
+  const std::array<Case, 6> cases{{
+      {"C1_8k_tail", 1, 8192, 2048, 512, 4, true},
+      {"PF_8k_tail", 8192, 8192, 2048, 512, 4, true},
+      {"PF_8k_notail", 8192, 8192, 2048, 512, 4, false},
+      {"unaligned_exp_lt_read", 7, 37, 9, 4, 4, true},
+      {"unaligned_exp_gt_read", 7, 35, 9, 4, 4, true},
+      {"generic_ratio3_tail", 5, 29, 10, 4, 3, true},
+  }};
+
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (const Case& c : cases) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto best =
+        b.Input(ir::Dense(format::Encoding::kI32, ir::ShapeOf({c.top_groups, c.rows})), "best");
+    const auto gmask =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.read_groups, c.rows})), "gmask");
+    const auto cm_rows =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.read, c.rows})), "cm_rows");
+    ir::TensorId tail_ids{};
+    if (c.select_tail) {
+      tail_ids = b.Input(ir::Dense(format::Encoding::kI32, ir::ShapeOf({c.ratio - 1, c.rows})),
+                         "tail_ids");
+    }
+    const ir::IndexerSparseMaskParams params{
+        .ratio = c.ratio,
+        .read = c.read,
+        .read_groups = c.read_groups,
+        .select_tail = c.select_tail ? 1U : 0U,
+    };
+    const ir::TensorId mask = c.select_tail
+                                  ? b.Fused(ir::FusedKind::kIndexerSparseMask,
+                                            std::array{best, gmask, cm_rows, tail_ids}, params)[0]
+                                  : b.Fused(ir::FusedKind::kIndexerSparseMask,
+                                            std::array{best, gmask, cm_rows}, params)[0];
+    b.Output(b.Convert(mask, format::Encoding::kF32));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << c.name << ": " << graph.error().detail;
+
+    std::mt19937 rng(1000U + c.rows + c.read + c.ratio);  // NOLINT(bugprone-random-generator-seed)
+    std::vector<std::int64_t> best_data(static_cast<std::size_t>(c.top_groups) * c.rows);
+    for (std::uint32_t r = 0; r < c.rows; ++r) {
+      for (std::uint32_t i = 0; i < c.top_groups; ++i) {
+        best_data[(static_cast<std::size_t>(r) * c.top_groups) + i] =
+            static_cast<std::int64_t>(rng() % c.read_groups);
+      }
+    }
+    std::vector<float> gmask_data(static_cast<std::size_t>(c.read_groups) * c.rows, 0.0F);
+    for (std::uint32_t r = 0; r < c.rows; ++r) {
+      const std::uint32_t lim = std::min(c.read_groups, (r / c.ratio) + 1U);
+      for (std::uint32_t g = lim; g < c.read_groups; ++g) {
+        gmask_data[(static_cast<std::size_t>(r) * c.read_groups) + g] = neg_inf;
+      }
+    }
+    std::vector<float> cm_data(static_cast<std::size_t>(c.read) * c.rows, 0.0F);
+    for (std::uint32_t r = 0; r < c.rows; ++r) {
+      const std::uint32_t pos = std::min(c.read - 1U, r);
+      for (std::uint32_t t = pos + 1U; t < c.read; ++t) {
+        cm_data[(static_cast<std::size_t>(r) * c.read) + t] = neg_inf;
+      }
+    }
+    std::vector<std::int64_t> tail_data;
+    if (c.select_tail) {
+      tail_data.resize(static_cast<std::size_t>(c.ratio - 1) * c.rows, 0);
+      for (std::uint32_t r = 0; r < c.rows; ++r) {
+        const std::uint32_t pos = std::min(c.read - 1U, r);
+        const std::uint32_t base = ((pos + 1U) / c.ratio) * c.ratio;
+        for (std::uint32_t j = 0; j < c.ratio - 1; ++j) {
+          const std::uint32_t t = base + j;
+          tail_data[(static_cast<std::size_t>(r) * (c.ratio - 1)) + j] =
+              (t <= pos && t < c.read) ? static_cast<std::int64_t>(t + 1U) : 0;
+        }
+      }
+    }
+
+    Bindings bind;
+    bind.ints.emplace_back(best, best_data);
+    bind.values.emplace_back(gmask, gmask_data);
+    bind.values.emplace_back(cm_rows, cm_data);
+    if (c.select_tail) bind.ints.emplace_back(tail_ids, tail_data);
+
+    const auto fused = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(fused) << c.name << ": " << fused.error();
+    EXPECT_TRUE(fused->implementations.contains("llmp.mla.indexer_sparse_mask")) << c.name;
+
+    auto expanded = ir::ExpandWithMap(*graph, true);
+    ASSERT_TRUE(expanded) << c.name << ": " << expanded.error().detail;
+    Bindings moved;
+    for (const auto& [id, vals] : bind.values) moved.values.emplace_back(expanded->map[id.v], vals);
+    for (const auto& [id, ints] : bind.ints) moved.ints.emplace_back(expanded->map[id.v], ints);
+    const auto unfused = RunOnGpu(expanded->graph, moved);
+    ASSERT_TRUE(unfused) << c.name << ": " << unfused.error();
+    EXPECT_FALSE(unfused->implementations.contains("llmp.mla.indexer_sparse_mask")) << c.name;
+
+    ASSERT_EQ(fused->values.size(), unfused->values.size()) << c.name;
+    std::size_t diffs = 0;
+    for (std::size_t i = 0; i < fused->values.size(); ++i) {
+      std::uint32_t a = 0;
+      std::uint32_t d = 0;
+      std::memcpy(&a, &fused->values[i], sizeof(a));
+      std::memcpy(&d, &unfused->values[i], sizeof(d));
+      if (a != d) {
+        if (diffs == 0) {
+          ADD_FAILURE() << c.name << " first bit mismatch at idx=" << i
+                        << " fused=" << fused->values[i] << " unfused=" << unfused->values[i];
+        }
+        ++diffs;
+      }
+    }
+    EXPECT_EQ(diffs, 0U) << c.name << " bit-exact parity failed with " << diffs << " mismatches";
+  }
+
+  // Benchmark 8K prefill (rows=8192, read=8192, kpool=4, topk=2048, select_tail=true):
+  // fused llmp.mla.indexer_sparse_mask vs unfused 10-kernel decomposition.
+  {
+    constexpr std::uint32_t kRows = 8192;
+    constexpr std::uint32_t kRead = 8192;
+    constexpr std::uint32_t kRatio = 4;
+    constexpr std::uint32_t kReadGroups = kRead / kRatio;
+    constexpr std::uint32_t kTopGroups = 2048 / kRatio;
+    ir::Builder b;
+    b.SetOwner(0);
+    // Use State tensors so repeated TimeOnGpu iterations never recycle the input slots.
+    const auto best = b.State(ir::Dense(format::Encoding::kI32, ir::ShapeOf({kTopGroups, kRows})),
+                              {.tensor = 0, .segment = 0}, "best");
+    const auto gmask = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kReadGroups, kRows})),
+                               {.tensor = 1, .segment = 0}, "gmask");
+    const auto cm_rows = b.State(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kRead, kRows})),
+                                 {.tensor = 2, .segment = 0}, "cm_rows");
+    const auto tail_ids =
+        b.State(ir::Dense(format::Encoding::kI32, ir::ShapeOf({kRatio - 1, kRows})),
+                {.tensor = 3, .segment = 0}, "tail_ids");
+    const ir::IndexerSparseMaskParams params{
+        .ratio = kRatio, .read = kRead, .read_groups = kReadGroups, .select_tail = 1U};
+    b.Output(b.Fused(ir::FusedKind::kIndexerSparseMask, std::array{best, gmask, cm_rows, tail_ids},
+                     params)[0]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    std::vector<std::int64_t> best_data(static_cast<std::size_t>(kTopGroups) * kRows, 0);
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      for (std::uint32_t i = 0; i < kTopGroups; ++i) {
+        best_data[(static_cast<std::size_t>(r) * kTopGroups) + i] =
+            static_cast<std::int64_t>(i % kReadGroups);
+      }
+    }
+    std::vector<float> gmask_data(static_cast<std::size_t>(kReadGroups) * kRows, 0.0F);
+    std::vector<float> cm_data(static_cast<std::size_t>(kRead) * kRows, 0.0F);
+    std::vector<std::int64_t> tail_data(static_cast<std::size_t>(kRatio - 1) * kRows, 0);
+
+    Bindings bind;
+    bind.ints.emplace_back(best, best_data);
+    bind.values.emplace_back(gmask, gmask_data);
+    bind.values.emplace_back(cm_rows, cm_data);
+    bind.ints.emplace_back(tail_ids, tail_data);
+
+    std::set<std::string> fused_impls;
+    const auto fused_ms = TimeOnGpu(*graph, bind, 3, 10, &fused_impls);
+    ASSERT_TRUE(fused_ms) << fused_ms.error();
+    EXPECT_TRUE(fused_impls.contains("llmp.mla.indexer_sparse_mask"));
+
+    auto expanded = ir::ExpandWithMap(*graph, true);
+    ASSERT_TRUE(expanded) << expanded.error().detail;
+    Bindings moved;
+    for (const auto& [id, vals] : bind.values) moved.values.emplace_back(expanded->map[id.v], vals);
+    for (const auto& [id, ints] : bind.ints) moved.ints.emplace_back(expanded->map[id.v], ints);
+    std::set<std::string> unfused_impls;
+    const auto unfused_ms = TimeOnGpu(expanded->graph, moved, 2, 5, &unfused_impls);
+    ASSERT_TRUE(unfused_ms) << unfused_ms.error();
+    EXPECT_FALSE(unfused_impls.contains("llmp.mla.indexer_sparse_mask"));
+
+    std::println(
+        "Bench IndexerSparseMask 8K (T=8192 KV=8192 kpool=4 tail=1): unfused={:.3f} ms (11L={:.2f}"
+        " ms) fused={:.3f} ms (11L={:.2f} ms) speedup={:.2f}x",
+        *unfused_ms, *unfused_ms * 11.0, *fused_ms, *fused_ms * 11.0, *unfused_ms / *fused_ms);
   }
 }
 

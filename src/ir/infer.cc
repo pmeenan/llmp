@@ -1939,6 +1939,26 @@ Checked ValidateMlaKvPrep(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateIndexerSparseMask(const Ctx& c) {
+  const auto p = c.params<IndexerSparseMaskParams>();
+  if (p.ratio == 0 || p.read == 0 || p.read_groups == 0 || p.select_tail > 1) {
+    return Fail(GraphError::kParams, c,
+                "positive ratio, read, read_groups and select_tail in {0, 1}");
+  }
+  if (p.select_tail != 0 && p.ratio < 2) {
+    return Fail(GraphError::kParams, c, "select_tail requires ratio >= 2");
+  }
+  const std::size_t expected = p.select_tail != 0 ? 4 : 3;
+  if (c.count() != expected) {
+    return Fail(GraphError::kArity, c, "expected 3 operands (4 with select_tail)");
+  }
+  for (std::size_t i = 0; i < expected; ++i) {
+    if (c.src(i) == nullptr) {
+      return Fail(GraphError::kArity, c, "every indexer sparse mask operand must be present");
+    }
+  }
+  return {};
+}
 Checked ValidateGdnOwnersStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 12));
   LLMP_TRY(Bool(c, 13));

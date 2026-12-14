@@ -597,6 +597,11 @@ constexpr std::array<Rule, 3> kMlaKvPrepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kIndexerSparseMaskRules = {
+    {{.operand = 0, .encodings = kI32, .layouts = kDense},
+     {.operand = 1, .encodings = kF16, .layouts = kDense},
+     {.operand = 2, .encodings = kF16, .layouts = kDense},
+     {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kGdnOwnersStepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -5130,6 +5135,46 @@ bool AcceptsMlaKvPrep(const ex::CapabilityQuery& q) {
          total_owner_rows == rows;
 }
 
+bool AcceptsIndexerSparseMask(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::IndexerSparseMaskParams>(q);
+  const auto* best = Operand(q, 0);
+  const auto* gmask = Operand(q, 1);
+  const auto* cm_rows = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || best == nullptr || gmask == nullptr || cm_rows == nullptr || out == nullptr ||
+      Has(q, kOut + 1)) {
+    return false;
+  }
+  if (p->ratio == 0 || p->ratio > kIndexerSparseMaskMaxRatio || p->read == 0 ||
+      p->read > static_cast<std::uint64_t>(INT32_MAX) || p->read_groups == 0 ||
+      p->read_groups > kIndexerSparseMaskMaxGroups || p->select_tail > 1 ||
+      (p->select_tail != 0 && p->ratio < 2)) {
+    return false;
+  }
+  const std::uint64_t rows = best->ne[1];
+  if (best->ne[0] == 0 || rows == 0 || rows > static_cast<std::uint64_t>(INT32_MAX) ||
+      best->ne[2] != 1 || best->ne[3] != 1 ||
+      (gmask->ne[0] != p->read_groups && gmask->ne[0] != 1) || gmask->ne[1] != rows ||
+      gmask->ne[2] != 1 || gmask->ne[3] != 1 ||
+      (cm_rows->ne[0] != p->read && cm_rows->ne[0] != 1) || cm_rows->ne[1] != rows ||
+      cm_rows->ne[2] != 1 || cm_rows->ne[3] != 1 || out->ne[0] != p->read || out->ne[1] != rows ||
+      out->ne[2] != 1 || out->ne[3] != 1) {
+    return false;
+  }
+  if (p->select_tail != 0) {
+    const auto* tail = Operand(q, 3);
+    if (tail == nullptr || tail->encoding != Encoding::kI32 || tail->layout != Layout::kDense ||
+        tail->ne[0] != p->ratio - 1 || tail->ne[1] != rows || tail->ne[2] != 1 ||
+        tail->ne[3] != 1 || Has(q, 4)) {
+      return false;
+    }
+  } else if (Has(q, 3)) {
+    return false;
+  }
+  return true;
+}
+
 // llmp.gdn.owners_step / llmp.kda.owners_step: 128-wide heads, up to
 // kGatedDeltaNetLanesTokens tokens an owner over the joined convolution,
 // 1 to kGdnOwnersMax owners, each state written in place.
@@ -9089,6 +9134,10 @@ const std::array kEntries = {
           "owners of equal rows"},
     Entry{kMlaKvPrepName, Cap(F(FusedKind::kMlaKvPrep), kMlaKvPrepRules, &AcceptsMlaKvPrep, true),
           "; fused MLA latent RMSNorm * gamma + RoPE directly into 1 to 4 owners' F16 caches"},
+    Entry{kIndexerSparseMaskName,
+          Cap(F(FusedKind::kIndexerSparseMask), kIndexerSparseMaskRules, &AcceptsIndexerSparseMask,
+              true),
+          "; fused MLA DSA indexer sparse mask expansion into F16 [read, rows]"},
     Entry{kGdnOwnersStepName,
           Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, true),
           "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "

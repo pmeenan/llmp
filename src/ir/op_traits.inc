@@ -860,6 +860,12 @@ LLMP_FUSED(kStatelessAttention, "stateless_attention", sizeof(StatelessAttnParam
 LLMP_FUSED(kMlaKvPrep, "mla_kv_prep", sizeof(MlaKvPrepParams), 5, 11, InferFused,
            ValidateMlaKvPrep, kFixed, kWhole, true, DecomposeMlaKvPrep, kDecomposition, 0x2A8, -1,
            -1)
+// (best I32 [top_groups, R], gmask F16 [read_groups|1, R], cm_rows F16 [read|1, R],
+// tail_ids? I32 [ratio - 1, R]): IndexerSparseMaskParams: expands group-level TopK
+// selections + group mask + optional tail token IDs + causal mask into F16 [read, R].
+LLMP_FUSED(kIndexerSparseMask, "indexer_sparse_mask", sizeof(IndexerSparseMaskParams), 3, 4,
+           InferFused, ValidateIndexerSparseMask, kFixed, kWhole, true, DecomposeIndexerSparseMask,
+           kDecomposition, 0, -1, -1)
 // (positions I32 [R], history_0 [taps * C], qkv_0 [C, max_rows], ...,
 // history_{O-1}, qkv_{O-1}): GdnOwnersCommitHistParams: multi-owner GDN commit
 // history update with runtime per-owner keep count. Writes histories at slots

@@ -208,6 +208,7 @@ constinit std::array kTagSsmOwnersScan = std::to_array("llmp.ssm.owners_scan");
 constinit std::array kTagGdnRect = std::to_array("llmp.gdn.rect");
 constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 constinit std::array kTagMlaKvPrep = std::to_array("llmp.mla.kv_prep");
+constinit std::array kTagIndexerSparseMask = std::to_array("llmp.mla.indexer_sparse_mask");
 constinit std::array kTagKdaFusedStep = std::to_array("llmp.kda.fused_step");
 constinit std::array kTagKdaOwnersStep = std::to_array("llmp.kda.owners_step");
 constinit std::array kTagKdaOwnersCommitStep = std::to_array("llmp.kda.owners_commit_step");
@@ -371,6 +372,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagQ16_0Decode.data(), LlmpOp::kQ16_0Decode},
       {kTagQ16_0Store.data(), LlmpOp::kQ16_0Store},
       {kTagMlaKvPrep.data(), LlmpOp::kMlaKvPrep},
+      {kTagIndexerSparseMask.data(), LlmpOp::kIndexerSparseMask},
       {kTagSinkhornCorridor.data(), LlmpOp::kSinkhornCorridor},
       {kTagGdnChunk.data(), LlmpOp::kGdnChunk},
       {kTagGdnGateProducts.data(), LlmpOp::kGdnGateProducts},
@@ -1111,6 +1113,30 @@ ggml_tensor* MlaKvPrep(ggml_context* context, ggml_tensor* kva, ggml_tensor* kv_
   put_f32(5, corr_lo);
   put_f32(6, corr_hi);
   put_i32(7, flags);
+  return t;
+}
+
+ggml_tensor* IndexerSparseMask(ggml_context* context, ggml_tensor* best, ggml_tensor* gmask,
+                               ggml_tensor* cm_rows, ggml_tensor* tail_ids, std::int32_t ratio,
+                               std::int32_t read, std::int32_t read_groups) {
+  if (best == nullptr || gmask == nullptr || cm_rows == nullptr || ratio <= 0 || read <= 0 ||
+      read_groups <= 0 || best->ne[1] <= 0) {
+    return nullptr;
+  }
+  std::array<ggml_tensor*, 4> list{best, gmask, cm_rows, tail_ids};
+  const int n = tail_ids != nullptr ? 4 : 3;
+  ggml_tensor* t = ggml_custom_4d(context, GGML_TYPE_F16, read, best->ne[1], 1, 1, list.data(), n,
+                                  &LlmpCustomTag, 1, kTagIndexerSparseMask.data());
+  if (t == nullptr) return nullptr;
+  const auto put_i32 = [&](int index, std::int32_t v) {
+    std::memcpy(reinterpret_cast<char*>(t->op_params) + kEpsOffset +
+                    (static_cast<std::size_t>(index) * sizeof(v)),
+                &v, sizeof(v));
+  };
+  put_i32(0, ratio);
+  put_i32(1, read);
+  put_i32(2, read_groups);
+  put_i32(3, tail_ids != nullptr ? 1 : 0);
   return t;
 }
 
@@ -4532,6 +4558,71 @@ std::expected<void, KernelFailure> CheckQ16_0Store(const ggml_tensor* node) {
       !Aligned(idx, ggml_type_size(idx->type)) || !Disjoint(cache, src, false) ||
       !Disjoint(cache, idx, false)) {
     return Rejected("llmp.q16_0.store shape, alignment, or overlap violation");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckIndexerSparseMask(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kIndexerSparseMask || !Bound(node)) {
+    return Rejected("llmp.mla.indexer_sparse_mask: not a bound node of this operation");
+  }
+  const std::int32_t ratio = LlmpOpInt(node, 0);
+  const std::int32_t read = LlmpOpInt(node, 1);
+  const std::int32_t read_groups = LlmpOpInt(node, 2);
+  const std::int32_t select_tail = LlmpOpInt(node, 3);
+  if (ratio <= 0 || ratio > kIndexerSparseMaskMaxRatio || read <= 0 || read_groups <= 0 ||
+      read_groups > kIndexerSparseMaskMaxGroups || (select_tail != 0 && select_tail != 1) ||
+      (select_tail != 0 && ratio < 2)) {
+    return Rejected("llmp.mla.indexer_sparse_mask: invalid parameters");
+  }
+  const int nsrc = select_tail != 0 ? 4 : 3;
+  if (auto checked = CheckCustom(node, LlmpOp::kIndexerSparseMask, nsrc); !checked) {
+    return checked;
+  }
+  const ggml_tensor* best = node->src[0];
+  const ggml_tensor* gmask = node->src[1];
+  const ggml_tensor* cm_rows = node->src[2];
+  const ggml_tensor* tail_ids = select_tail != 0 ? node->src[3] : nullptr;
+  if (AnyEmpty({best, gmask, cm_rows, node}) || !AllSane({best, gmask, cm_rows, node}) ||
+      !AllCurrent({best, gmask, cm_rows, node}) ||
+      (tail_ids != nullptr &&
+       (AnyEmpty({tail_ids}) || !AllSane({tail_ids}) || !AllCurrent({tail_ids})))) {
+    return Rejected("llmp.mla.indexer_sparse_mask: invalid tensor state");
+  }
+  if (best->type != GGML_TYPE_I32 || gmask->type != GGML_TYPE_F16 ||
+      cm_rows->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F16 ||
+      (tail_ids != nullptr && tail_ids->type != GGML_TYPE_I32)) {
+    return Rejected("llmp.mla.indexer_sparse_mask: unexpected tensor types");
+  }
+  const std::int64_t top_groups = best->ne[0];
+  const std::int64_t rows = best->ne[1];
+  if (top_groups <= 0 || rows <= 0 || std::cmp_greater(rows, kInt32Max) || best->ne[2] != 1 ||
+      best->ne[3] != 1 || (gmask->ne[0] != read_groups && gmask->ne[0] != 1) ||
+      gmask->ne[1] != rows || gmask->ne[2] != 1 || gmask->ne[3] != 1 ||
+      (cm_rows->ne[0] != read && cm_rows->ne[0] != 1) || cm_rows->ne[1] != rows ||
+      cm_rows->ne[2] != 1 || cm_rows->ne[3] != 1 || node->ne[0] != read || node->ne[1] != rows ||
+      node->ne[2] != 1 || node->ne[3] != 1) {
+    return Rejected("llmp.mla.indexer_sparse_mask: shape mismatch");
+  }
+  if (tail_ids != nullptr && (tail_ids->ne[0] != ratio - 1 || tail_ids->ne[1] != rows ||
+                              tail_ids->ne[2] != 1 || tail_ids->ne[3] != 1)) {
+    return Rejected("llmp.mla.indexer_sparse_mask: tail_ids shape mismatch");
+  }
+  const auto check_row_contig = [](const ggml_tensor* t, std::size_t elem_bytes) {
+    return t->nb[0] == elem_bytes && t->nb[1] >= static_cast<std::size_t>(t->ne[0]) * elem_bytes &&
+           t->nb[1] % elem_bytes == 0 && Aligned(t, elem_bytes);
+  };
+  if (!Packed(node) || !Aligned(node, sizeof(std::uint16_t)) ||
+      !check_row_contig(best, sizeof(std::int32_t)) ||
+      !check_row_contig(gmask, sizeof(std::uint16_t)) ||
+      !check_row_contig(cm_rows, sizeof(std::uint16_t)) ||
+      (tail_ids != nullptr && !check_row_contig(tail_ids, sizeof(std::int32_t)))) {
+    return Rejected("llmp.mla.indexer_sparse_mask: alignment or stride mismatch");
+  }
+  if (!Disjoint(node, best, false) || !Disjoint(node, gmask, false) ||
+      !Disjoint(node, cm_rows, false) ||
+      (tail_ids != nullptr && !Disjoint(node, tail_ids, false))) {
+    return Rejected("llmp.mla.indexer_sparse_mask: output must be disjoint from inputs");
   }
   return {};
 }
