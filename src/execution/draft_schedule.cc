@@ -569,13 +569,12 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
                 ? std::min({max_depth_, max_allowed_width, compact_wave_cap()})
                 : std::min(max_depth_, max_allowed_width);
     }
-    if (is_moe_ && !autoregressive_) {
+    if (is_moe_ && !autoregressive_ && wave_width == 1U) {
       // Parallel block drafters on MoE models cap cold-start to b=4 at C=1
-      // (M=5) and b=3 at C>=2 (M=8 at C=2, M=16 at C=4), avoiding cold M=32
-      // waves (256 expert picks) while still allowing upward probing when
-      // acceptance is high.
-      const std::uint32_t moe_cold_cap = (wave_width >= 2U) ? 3U : 4U;
-      cap = std::min(cap, moe_cold_cap);
+      // (M=5) while letting C>=2 use full compact_wave_cap() (moving C2 onto
+      // Tensor-Core GEMM at M>=9 and letting C4 reach b=7 / M=32).
+      constexpr std::uint32_t kMoeC1ColdCap = 4U;
+      cap = std::min(cap, kMoeC1ColdCap);
     }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
     // 2 verify steps (`min_profile_steps >= 2U` and `>= 4` slot-steps) have

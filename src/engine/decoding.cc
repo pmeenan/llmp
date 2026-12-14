@@ -1759,6 +1759,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   std::vector<const execution::AcceptanceProfile*> verify_width_profiles;
   std::uint32_t verify_width_max_past = 0;
   std::optional<execution::VerifyWidthSelector::Selection> verify_width_sel;
+  bool c1_block_confidence = false;
   if (!wave_preempted && drafters == 1 && mode_.drafters[0].adaptive_verify) {
     std::uint32_t max_allowed = 0;
     for (std::size_t i = 0; i < work.size(); ++i) {
@@ -1799,15 +1800,21 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       for (const std::size_t i : verify_width_units) {
         units[i].verify_width_managed = true;
       }
+      c1_block_confidence = live_units == 1U && mode_.is_moe &&
+                            mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
+                            static_cast<bool>(policy_.admit);
       if (verify_width_sel->width == 0U) {
         for (const std::size_t i : verify_width_units) {
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
         }
-      } else {
+      } else if (!c1_block_confidence) {
         // Trim pre-draft depth for both autoregressive and block drafters so
         // kDraft never proposes/computes more rows per slot than Verify needs
-        // (`1 + chosen_verify_width` for anchored block drafters).
+        // (`1 + chosen_verify_width` for anchored block drafters). For C1
+        // parallel block drafters with confidence budgeting, keep the full
+        // block width so kDraft proposes all tokens + confidences in one pass
+        // and ChooseSnappedWaveConfidenceBudgets snaps each round dynamically.
         for (const std::size_t i : verify_width_units) {
           if (verify_width_sel->width < units[i].depth[0]) {
             units[i].depth[0] = verify_width_sel->width;
@@ -2446,8 +2453,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
 
   // Post-draft verify prefix truncation for adaptive_verify: when the drafter
-  // ran (width > 0 or probing), trim proposals to the chosen verify bucket.
-  if (verify_width_sel && verify_width_sel->width > 0U) {
+  // ran (width > 0 or probing), trim proposals to the chosen verify bucket,
+  // unless C1 parallel-block confidence budgeting already snapped the verify
+  // width from live per-token confidences.
+  if (verify_width_sel && verify_width_sel->width > 0U && !c1_block_confidence) {
     for (const std::size_t i : verify_width_units) {
       Unit& u = units[i];
       if (verify_width_sel->width < u.proposed.size()) {

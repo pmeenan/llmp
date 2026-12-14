@@ -53,6 +53,7 @@
 #include "engine/prompt_wave.h"
 #include "engine/step_transaction.h"
 #include "engine/wave_composer.h"
+#include "execution/confidence_budget.h"
 #include "expected_error.h"
 #include "fake_step_source.h"
 #include "ir/graph.h"
@@ -6561,8 +6562,8 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   Prefill(prompts, &o);
 
   // Calibrate plain baselines; for max_depth=7 (verify_rows=8) + is_moe=true,
-  // C=1 cold-starts at w=4 (5 draft/verify rows) and C=4 cold-starts at w=3
-  // (4 rows/slot = 16 total verify rows, avoiding cold M=32 MoE waves).
+  // C=1 cold-starts at w=4 (5 draft/verify rows without confidence budgeting)
+  // while C=4 uses full compact_wave_cap()=7 (8 rows/slot = 32 verify rows).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   accept_ = {4U, 1U, 1U, 1U};
@@ -6572,14 +6573,14 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   EXPECT_EQ(verify_rows_[0].size(), 5U);
   EXPECT_EQ(draft_row_counts[0], 4U);
 
-  accept_ = {3U, 3U, 3U, 3U};
+  accept_ = {7U, 7U, 7U, 7U};
   const std::size_t built_before = source_->built().size();
   const auto c4_step = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     if (const auto& r = c4_step.outcomes[slot].refusal; r.has_value()) FAIL() << r->what;
-    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 3U);
-    EXPECT_EQ(verify_rows_[slot].size(), 4U);
-    EXPECT_EQ(draft_row_counts[slot], 3U);
+    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 7U);
+    EXPECT_EQ(verify_rows_[slot].size(), 8U);
+    EXPECT_EQ(draft_row_counts[slot], 7U);
   }
   bool saw_c4_draft = false;
   for (std::size_t i = built_before; i < source_->built().size(); ++i) {
@@ -6588,11 +6589,99 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
     saw_c4_draft = true;
     ASSERT_EQ(b.shape.segments.size(), 4U);
     for (const auto& seg : b.shape.segments) {
-      EXPECT_EQ(seg.rows, 4U);
-      EXPECT_EQ(seg.outputs, 3U);
+      EXPECT_EQ(seg.rows, 8U);
+      EXPECT_EQ(seg.outputs, 7U);
     }
   }
   EXPECT_TRUE(saw_c4_draft);
+}
+
+TEST_F(DecodingTest4, MoeC1BlockDrafterUnclampedDraftsAndConfidenceBudgetsTrimAndBurst) {
+  en::DrafterSpec block = Block(7);
+  block.anchor_row = true;
+  block.draft_before_limit = true;
+  block.adaptive_verify = true;
+
+  std::vector<float> next_confs;
+  std::uint64_t budget_trimmed = 0;
+  std::size_t last_draft_rows = 0;
+  en::DecodingOrchestrator* orch_ptr = nullptr;
+
+  auto policy = Policy();
+  policy.propose =
+      [this, &last_draft_rows](
+          std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+          std::uint32_t want,
+          std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
+    const auto rows = Rows(out);
+    last_draft_rows = rows.size();
+    auto& kept = draft_rows_[{slot, drafter}];
+    kept.insert(kept.end(), rows.begin(), rows.end());
+    std::vector<std::int32_t> proposed;
+    proposed.reserve(rows.size());
+    for (const auto& row : rows) proposed.push_back(Truth(row.position));
+    if (proposed.size() > want) proposed.resize(want);
+    return proposed;
+  };
+  policy.admit = [&next_confs, &budget_trimmed, &orch_ptr](std::span<const std::uint32_t>,
+                                                           std::span<std::uint32_t> keep) {
+    ASSERT_NE(orch_ptr, nullptr);
+    ASSERT_EQ(keep.size(), 1U);
+    ASSERT_GE(next_confs.size(), keep[0]);
+    const std::array<std::span<const float>, 1> confs{
+        std::span<const float>(next_confs).first(keep[0])};
+    const auto& sel = orch_ptr->verify_width();
+    const std::vector<double> live_costs = sel.WaveRowCosts(1U, 0U, keep[0]);
+    ASSERT_FALSE(live_costs.empty());
+    const std::vector<std::uint32_t> admitted =
+        llmp::execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, sel.buckets(), 0.0f);
+    ASSERT_EQ(admitted.size(), 1U);
+    const std::uint32_t before = keep[0];
+    keep[0] = std::min(keep[0], admitted[0]);
+    budget_trimmed += before - keep[0];
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false,
+                 .is_moe = true},
+                std::move(policy));
+  orch_ptr = &o;
+  const std::array<std::uint32_t, 4> prompts = {40, 41, 42, 43};
+  Prefill(prompts, &o);
+
+  // Seed MoE C1 verify costs so low-confidence tails trim to b<=2 while
+  // high-confidence tails burst all the way to b=7 even during cold-start
+  // (when VerifyWidthSelector's C1 cold cap is w=4).
+  o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
+  o.ObserveVerifyCost(1U, 43U, 1U, 50.0);
+  o.ObserveVerifyCost(1U, 43U, 2U, 56.0);
+  o.ObserveVerifyCost(1U, 43U, 3U, 64.0);
+  o.ObserveVerifyCost(1U, 43U, 4U, 78.0);
+  o.ObserveVerifyCost(1U, 43U, 5U, 92.0);
+  o.ObserveVerifyCost(1U, 43U, 7U, 110.0);
+
+  // Round 1: low-confidence tail -> kDraft still runs full block (7 rows),
+  // ChooseSnappedWaveConfidenceBudgets trims verify down and increments budget_trimmed.
+  next_confs = {0.95F, 0.90F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
+  accept_ = {7U, 1U, 1U, 1U};
+  const auto low_step = Unit(o, {0});
+  ASSERT_FALSE(low_step.outcomes[0].refusal.has_value()) << low_step.outcomes[0].refusal->what;
+  EXPECT_EQ(last_draft_rows, 7U);
+  EXPECT_LE(low_step.outcomes[0].proposed.size(), 2U);
+  EXPECT_GT(budget_trimmed, 0U);
+
+  // Round 2: high-confidence tail -> kDraft runs full block (7 rows) and
+  // bursts past C1 cold cap (4) all the way to b=7 (8 verify rows)!
+  const std::uint64_t trimmed_before_high = budget_trimmed;
+  next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
+  const auto high_step = Unit(o, {0});
+  ASSERT_FALSE(high_step.outcomes[0].refusal.has_value()) << high_step.outcomes[0].refusal->what;
+  EXPECT_EQ(last_draft_rows, 7U);
+  EXPECT_EQ(high_step.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(verify_rows_[0].size(), 8U);
+  EXPECT_EQ(budget_trimmed, trimmed_before_high);
 }
 
 TEST_F(DenseVerifyDecodingTest,

@@ -1029,7 +1029,7 @@ Status Llm::Prewarm() {
         const std::uint32_t below_past = 8192U - 256U;
         below_cells = execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
         if (below_cells != base_cells && below_cells != long_cells) {
-          add_long_context(below_past, /*include_secondary=*/!adaptive_verify);
+          add_long_context(below_past, /*include_secondary=*/true);
         }
       }
       if (ctx >= 16384U) {
@@ -1053,7 +1053,8 @@ Status Llm::Prewarm() {
     const auto buckets = speculative_->verify_width().buckets();
     const auto compact_cap = speculative_->verify_width().compact_wave_cap();
     const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
-    const auto add_draft_bucket = [&](std::uint32_t w, std::uint32_t b) {
+    const auto add_draft_bucket = [&](std::uint32_t w, std::uint32_t b,
+                                      en::ModelRunner::PrewarmItem::Capture cap) {
       if (b == 0U || b > draft.max_depth) return;
       if (std::ranges::find(buckets, b) == buckets.end()) return;
       if (w >= 4U && b > compact_cap) return;
@@ -1063,18 +1064,18 @@ Status Llm::Prewarm() {
         return;
       }
       add_composed(draft.stage, planner::Phase::kDraft, w, b + anchor, b, greedy, false, false,
-                   en::ModelRunner::PrewarmItem::Capture::kNone);
+                   cap);
     };
     for (const std::uint32_t w : kWidths) {
       if (w > slots_) continue;
       for (const std::uint32_t b : std::views::reverse(buckets)) {
-        add_draft_bucket(w, b);
+        add_draft_bucket(w, b, en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
     if (slots_ >= 4U) {
       for (const std::uint32_t b : std::views::reverse(buckets)) {
         if (b > compact_cap) continue;
-        add_draft_bucket(3U, b);
+        add_draft_bucket(3U, b, en::ModelRunner::PrewarmItem::Capture::kNone);
       }
     }
   }

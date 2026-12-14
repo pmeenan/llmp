@@ -1451,16 +1451,17 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     const std::array<const AcceptanceProfile*, 2> c2{profs.data(), &profs[1]};
     const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
 
-    // Cold-start caps: C1 -> w=4, C2 -> w=3, C4 -> w=3 (M=16, avoiding cold
-    // M=32 MoE waves while still allowing upward probing when acceptance is high).
-    const std::uint32_t expected_c4 = 3U;
+    // Cold-start caps: C1 -> w=4 (M=5), while C2 and C4 use full
+    // compact_wave_cap() (w=7: C2 onto Tensor-Core GEMM at M>=9, C4 at M=32).
+    const std::uint32_t expected_c2 = sel.compact_wave_cap();
+    const std::uint32_t expected_c4 = sel.compact_wave_cap();
     const auto s1 = sel.Choose(c1, 256U, max_depth);
     EXPECT_TRUE(s1.cold_start);
     EXPECT_EQ(s1.width, 4U);
 
     const auto s2 = sel.Choose(c2, 256U, max_depth);
     EXPECT_TRUE(s2.cold_start);
-    EXPECT_EQ(s2.width, 3U);
+    EXPECT_EQ(s2.width, expected_c2);
 
     const auto s4_0 = sel.Choose(c4, 256U, max_depth);
     EXPECT_TRUE(s4_0.cold_start);
