@@ -5875,10 +5875,12 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
 
   bool saw_noncontig_c2_verify = false;
   bool saw_noncontig_c2_draft = false;
+  bool saw_noncontig_c2_verify_b5 = false;
   bool saw_noncontig_c3_verify = false;
   bool saw_noncontig_c3_draft = false;
-  bool saw_slot3_c1_draft_b1 = false;
-  bool saw_slot3_c1_verify_b1 = false;
+  bool saw_slot3_c1_draft_b5 = false;
+  bool saw_slot3_c1_verify_b5 = false;
+  bool saw_c4_verify_b3 = false;
   for (const auto& built : prewarm_built) {
     const auto& shape = built.shape;
     if (shape.segments.empty()) continue;
@@ -5886,13 +5888,13 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
     if (shape.phase == pl::Phase::kDraft) {
       const std::uint32_t b = shape.segments[0].outputs;
       if (w == 1U) {
-        EXPECT_LE(b, shape.segments[0].past >= 8192U ? 3U : 4U);
-        if (shape.segments[0].slot == 3U && b == 1U && shape.segments[0].past < 8192U) {
-          saw_slot3_c1_draft_b1 = true;
+        EXPECT_LE(b, shape.segments[0].past >= 8192U ? 3U : 5U);
+        if (shape.segments[0].slot == 3U && b == 5U && shape.segments[0].past < 8192U) {
+          saw_slot3_c1_draft_b5 = true;
         }
       } else if (w == 2U) {
-        EXPECT_LE(b, 3U);
-        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && b == 2U) {
+        EXPECT_LE(b, 5U);
+        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && b == 5U) {
           saw_noncontig_c2_draft = true;
         }
       } else if (w == 3U) {
@@ -5902,19 +5904,22 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
           saw_noncontig_c3_draft = true;
         }
       } else if (w == 4U) {
-        EXPECT_LE(b, 2U);
+        EXPECT_LE(b, 3U);
       }
     } else if (shape.phase == pl::Phase::kVerify) {
       const std::uint32_t rows = shape.segments[0].rows;
       if (w == 1U) {
-        EXPECT_LE(rows, shape.segments[0].past >= 8192U ? 4U : 5U);
-        if (shape.segments[0].slot == 3U && rows == 2U && shape.segments[0].past < 8192U) {
-          saw_slot3_c1_verify_b1 = true;
+        EXPECT_LE(rows, shape.segments[0].past >= 8192U ? 4U : 6U);
+        if (shape.segments[0].slot == 3U && rows == 6U && shape.segments[0].past < 8192U) {
+          saw_slot3_c1_verify_b5 = true;
         }
       } else if (w == 2U) {
-        EXPECT_LE(rows, 4U);
+        EXPECT_LE(rows, 6U);
         if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && rows == 3U) {
           saw_noncontig_c2_verify = true;
+        }
+        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && rows == 6U) {
+          saw_noncontig_c2_verify_b5 = true;
         }
       } else if (w == 3U) {
         EXPECT_LE(rows, 3U);
@@ -5923,16 +5928,93 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
           saw_noncontig_c3_verify = true;
         }
       } else if (w == 4U) {
-        EXPECT_LE(rows, 3U);
+        EXPECT_LE(rows, 4U);
+        if (rows == 4U) saw_c4_verify_b3 = true;
       }
     }
   }
-  EXPECT_TRUE(saw_slot3_c1_draft_b1);
-  EXPECT_TRUE(saw_slot3_c1_verify_b1);
+  EXPECT_TRUE(saw_slot3_c1_draft_b5);
+  EXPECT_TRUE(saw_slot3_c1_verify_b5);
   EXPECT_TRUE(saw_noncontig_c2_draft);
   EXPECT_TRUE(saw_noncontig_c2_verify);
+  EXPECT_TRUE(saw_noncontig_c2_verify_b5);
   EXPECT_TRUE(saw_noncontig_c3_draft);
   EXPECT_TRUE(saw_noncontig_c3_verify);
+  EXPECT_TRUE(saw_c4_verify_b3);
+}
+
+TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterKeepsC1HistoryVerifyAcrossAllSlots) {
+  slot_count_ = 4;
+  context_rows_ = 16384;
+  native_outputs_ = true;
+  retained_rows_ = true;
+  device_sampling_ = false;
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 4, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+
+  auto build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    parts->config.max_verify_rows = 16;
+    parts->mode.is_moe = true;
+    parts->mode.history_depth = 15;
+    for (auto& shape : parts->config.setup_shapes) {
+      if (shape.phase == pl::Phase::kVerify && shape.stage == 0U && !shape.segments.empty()) {
+        const bool g = shape.segments.front().greedy;
+        const bool samp = shape.segments.front().sampled;
+        shape = Wide(0, pl::Phase::kVerify, 16, 256, context_rows_, slot_count_);
+        for (auto& seg : shape.segments) {
+          seg.greedy = g;
+          seg.sampled = samp;
+        }
+      }
+    }
+    for (auto& d : parts->mode.drafters) {
+      d.shape = en::DrafterSpec::Shape::kBlock;
+      d.adaptive = false;
+      d.adaptive_verify = true;
+      d.max_depth = 7;
+    }
+    return parts;
+  };
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(true), roles_, 0, std::move(build));
+  auto setup = llm_->Setup();
+  ASSERT_TRUE(setup) << Why(setup);
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (512 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  const std::size_t built_before = source_->built().size();
+  ASSERT_TRUE(llm_->Prewarm());
+  const auto prewarm_built = std::span(source_->built()).subspan(built_before);
+
+  bool saw_slot0_short_rows16 = false;
+  bool saw_slot0_8k_rows16 = false;
+  bool saw_slot3_short_rows16 = false;
+  bool saw_slot3_8k_rows8 = false;
+  bool saw_slot3_8k_rows16 = false;
+  for (const auto& built : prewarm_built) {
+    const auto& shape = built.shape;
+    if (shape.phase != pl::Phase::kVerify || shape.segments.size() != 1U) continue;
+    const auto& seg = shape.segments[0];
+    if (seg.slot == 0U && seg.rows == 16U && seg.past < 8192U) saw_slot0_short_rows16 = true;
+    if (seg.slot == 0U && seg.rows == 16U && seg.past >= 8192U) saw_slot0_8k_rows16 = true;
+    if (seg.slot == 3U && seg.rows == 16U && seg.past < 8192U) saw_slot3_short_rows16 = true;
+    if (seg.slot == 3U && seg.rows == 8U && seg.past >= 8192U) saw_slot3_8k_rows8 = true;
+    if (seg.slot == 3U && seg.rows == 16U && seg.past >= 8192U) saw_slot3_8k_rows16 = true;
+  }
+  EXPECT_TRUE(saw_slot0_short_rows16);
+  EXPECT_TRUE(saw_slot0_8k_rows16);
+  EXPECT_TRUE(saw_slot3_short_rows16);
+  EXPECT_TRUE(saw_slot3_8k_rows8);
+  EXPECT_TRUE(saw_slot3_8k_rows16);
 }
 
 }  // namespace

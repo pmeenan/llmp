@@ -636,7 +636,7 @@ Status Llm::Prewarm() {
     std::uint32_t w_cap = (w == 1U) ? verify_rows_
                                     : ((w == 2U) ? std::min<std::uint32_t>(verify_rows_, 8U)
                                                  : std::min<std::uint32_t>(verify_rows_, 4U));
-    if (moe_block_drafter) {
+    if (moe_block_drafter && w >= 2U) {
       const std::size_t band = execution::VerifyWidthSelector::ContextBand(past);
       w_cap = std::min(w_cap, 1U + execution::VerifyWidthSelector::MoeBlockCap(w, band));
     }
@@ -1154,7 +1154,7 @@ Status Llm::Prewarm() {
                          false, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos, slot);
           };
           if (moe_block_drafter) {
-            for (const std::uint32_t b : {4U, 3U, 2U, 1U}) {
+            for (const std::uint32_t b : {5U, 4U, 3U, 2U, 1U}) {
               add_slot_draft(b, /*past_pos=*/1U);
             }
           } else {
@@ -1177,7 +1177,7 @@ Status Llm::Prewarm() {
                        en::ModelRunner::PrewarmItem::Capture::kFull, past_pos, slot);
         };
         if (moe_block_drafter) {
-          for (const std::uint32_t b : {0U, 4U, 3U, 2U, 1U}) {
+          for (const std::uint32_t b : {0U, 5U, 4U, 3U, 2U, 1U}) {
             add_slot_verify(b, /*past_pos=*/1U);
           }
         } else {
@@ -1192,10 +1192,23 @@ Status Llm::Prewarm() {
           }
         }
       }
+      if (mode.history_depth != 0) {
+        const auto add_slot_history_verify = [&](std::uint32_t past_pos) {
+          for (const std::uint32_t rows : {8U, 16U}) {
+            if (rows > verify_rows_) continue;
+            const bool invariant = mode.row_invariant && rows > 1U;
+            add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false,
+                         invariant, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos, slot);
+          }
+        };
+        add_slot_history_verify(/*past_pos=*/1U);
+        if (long_past_opt) add_slot_history_verify(*long_past_opt);
+        if (below_past_opt) add_slot_history_verify(*below_past_opt);
+      }
     }
     // Multi-slot C=2 & C=3 drain combinations on MoE parallel block drafters
     // when slots_ >= 3: using shared_plans (0 extra lowered plans), pre-capture
-    // all C=2 pairs (b in {1..3} draft, {0..3} verify) and C=3 triples (b in
+    // all C=2 pairs (b in {1..5} draft, {0..5} verify) and C=3 triples (b in
     // {1..2} draft, {0..2} verify) plus kCommit and kDecode so C4 tail-drain
     // hits zero live graph captures.
     if (moe_block_drafter && slots_ >= 3U) {

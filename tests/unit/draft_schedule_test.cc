@@ -1440,19 +1440,32 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     VerifyWidthSelector dense_sel(max_depth, /*autoregressive=*/false, /*is_moe=*/false);
     VerifyWidthSelector ar_moe_sel(max_depth, /*autoregressive=*/true, /*is_moe=*/true);
     EXPECT_TRUE(sel.is_moe());
-    // MoE-aware base slope prior (0.20 + 0.02*(c-1)) applies only to MoE block
+    // MoE-aware base slope prior (0.16 + 0.005*(c-1)) applies only to MoE block
     // drafters; dense models and MoE + autoregressive drafters keep the dense prior.
-    EXPECT_NEAR(sel.CostModel(1U, 0U).c1, 0.20, 1e-6);
-    EXPECT_NEAR(sel.CostModel(4U, 0U).c1, 0.26, 1e-6);
-    EXPECT_NEAR(sel.CostModel(1U, 2U).c1, 0.20 * 1.30, 1e-6);
+    EXPECT_NEAR(sel.CostModel(1U, 0U).c1, 0.16, 1e-6);
+    EXPECT_NEAR(sel.CostModel(4U, 0U).c1, 0.175, 1e-6);
+    EXPECT_NEAR(sel.CostModel(1U, 2U).c1, 0.16 * 1.30, 1e-6);
     EXPECT_NEAR(ar_moe_sel.CostModel(1U, 0U).c1, dense_sel.CostModel(1U, 0U).c1, 1e-6);
     EXPECT_NEAR(ar_moe_sel.CostModel(4U, 0U).c1, dense_sel.CostModel(4U, 0U).c1, 1e-6);
     EXPECT_GT(sel.CostModel(1U, 0U).c1, dense_sel.CostModel(1U, 0U).c1);
     EXPECT_GT(sel.CostModel(4U, 0U).c1, dense_sel.CostModel(4U, 0U).c1);
 
+    // Explicit MoeBlockCap vs MoeColdStartCap table check.
+    EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(1U, 0U), 5U);
+    EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(1U, 2U), 3U);
+    EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(2U, 0U), 5U);
+    EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(3U, 0U), 2U);
+    EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(4U, 0U), 3U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(1U, 0U), 4U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(1U, 2U), 3U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(2U, 0U), 3U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(3U, 0U), 2U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(4U, 0U), 3U);
+
     sel.ObserveCost(1U, 0U, 0U, 46.0);
     sel.ObserveCost(1U, 2U, 0U, 54.0);
     sel.ObserveCost(2U, 0U, 0U, 52.0);
+    sel.ObserveCost(3U, 0U, 0U, 60.0);
     sel.ObserveCost(4U, 0U, 0U, 69.0);
     // Steep MoE verify slope where plain beats low acceptance.
     sel.ObserveCost(4U, 0U, 1U, 100.0);
@@ -1462,13 +1475,15 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     std::array<AcceptanceProfile, 4> profs{};
     const std::array<const AcceptanceProfile*, 1> c1{profs.data()};
     const std::array<const AcceptanceProfile*, 2> c2{profs.data(), &profs[1]};
+    const std::array<const AcceptanceProfile*, 3> c3{profs.data(), &profs[1], &profs[2]};
     const std::array<const AcceptanceProfile*, 4> c4{profs.data(), &profs[1], &profs[2], &profs[3]};
 
-    // Cold-start caps across all 4 MoE regimes:
+    // Cold-start caps across all MoE regimes (MoeColdStartCap):
     // - C1 short (band <= 1): b=4 (M=5)
     // - C1 8K+ (band >= 2):   b=3 (M=4)
     // - C2:                   b=3 (M=8)
-    // - C4 (C >= 3):          b=2 (M=12)
+    // - C3:                   b=2 (M=9)
+    // - C4:                   b=3 (M=16)
     const auto s1_short = sel.Choose(c1, 256U, max_depth);
     EXPECT_TRUE(s1_short.cold_start);
     EXPECT_EQ(s1_short.width, 4U);
@@ -1481,32 +1496,35 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     EXPECT_TRUE(s2.cold_start);
     EXPECT_EQ(s2.width, 3U);
 
+    const auto s3 = sel.Choose(c3, 256U, max_depth);
+    EXPECT_TRUE(s3.cold_start);
+    EXPECT_EQ(s3.width, 2U);
+
     const auto s4_0 = sel.Choose(c4, 256U, max_depth);
     EXPECT_TRUE(s4_0.cold_start);
-    EXPECT_EQ(s4_0.width, 2U);
+    EXPECT_EQ(s4_0.width, 3U);
 
     // After 1 bad C4 verify wave, must NOT trigger early_plain_exit yet!
-    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 2U, 0U);
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
     const auto s4_1 = sel.Choose(c4, 256U, max_depth);
     EXPECT_TRUE(s4_1.cold_start);
-    EXPECT_EQ(s4_1.width, 2U);
+    EXPECT_EQ(s4_1.width, 3U);
 
     // After 2 consecutive bad C4 verify waves, early_plain_exit triggers.
-    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 2U, 0U);
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
     const auto s4_2 = sel.Choose(c4, 256U, max_depth);
     EXPECT_FALSE(s4_2.cold_start);
     EXPECT_EQ(s4_2.width, 0U);
 
-    // Post-cold-start EffectiveCap across all 4 MoE regimes when !flat_calibrated:
-    // 1. C1 short (band <= 1): hard-capped to b <= 4 even on high acceptance.
+    // Post-cold-start EffectiveCap across all MoE regimes when !flat_calibrated:
+    // 1. C1 short (band <= 1): hard-capped to b <= 5 even on high acceptance.
     AcceptanceProfile hot_c1;
     for (int i = 0; i < 8; ++i) hot_c1.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
-    sel.ObserveCost(1U, 0U, 4U, 75.0);
+    sel.ObserveCost(1U, 0U, 5U, 75.0);
     sel.ObserveCost(1U, 0U, 7U, 95.0);
     if (max_depth == 15U) sel.ObserveCost(1U, 0U, 15U, 160.0);
     const std::array<const AcceptanceProfile*, 1> c1_hot{&hot_c1};
-    EXPECT_LE(sel.Choose(c1_hot, 256U, max_depth).width, 4U);
-    EXPECT_GT(sel.Choose(c1_hot, 256U, max_depth).width, 0U);
+    EXPECT_EQ(sel.Choose(c1_hot, 256U, max_depth).width, 5U);
 
     // 2. C1 8K (band >= 2): hard-capped to b <= 3 even on high acceptance.
     AcceptanceProfile mod_c1_8k;
@@ -1518,7 +1536,7 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     EXPECT_LE(sel.Choose(c1_hot, 8192U, max_depth).width, 3U);
     EXPECT_GT(sel.Choose(c1_hot, 8192U, max_depth).width, 0U);
 
-    // 3. C2: hard-capped to b <= 3 even on high acceptance.
+    // 3. C2: hard-capped to b <= 5 even on high acceptance.
     std::array<AcceptanceProfile, 2> mod_c2{};
     std::array<AcceptanceProfile, 2> hot_c2{};
     for (auto& p : mod_c2) {
@@ -1527,15 +1545,15 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     for (auto& p : hot_c2) {
       for (int i = 0; i < 8; ++i) p.Observe(ProposalSource::kLearnedDrafter, 7U, 7U);
     }
-    sel.ObserveCost(2U, 0U, 3U, 70.0);
+    sel.ObserveCost(2U, 0U, 5U, 70.0);
     sel.ObserveCost(2U, 0U, 7U, 71.0);
     const std::array<const AcceptanceProfile*, 2> c2_mod{&mod_c2[0], &mod_c2[1]};
     const std::array<const AcceptanceProfile*, 2> c2_hot{&hot_c2[0], &hot_c2[1]};
-    EXPECT_LE(sel.Choose(c2_mod, 256U, max_depth).width, 3U);
-    EXPECT_LE(sel.Choose(c2_hot, 256U, max_depth).width, 3U);
+    EXPECT_LE(sel.Choose(c2_mod, 256U, max_depth).width, 5U);
+    EXPECT_LE(sel.Choose(c2_hot, 256U, max_depth).width, 5U);
     EXPECT_GT(sel.Choose(c2_hot, 256U, max_depth).width, 0U);
 
-    // 4. C4: hard-capped to b <= 2 even on high acceptance.
+    // 4. C4: hard-capped to b <= 3 even on high acceptance.
     std::array<AcceptanceProfile, 4> mod_c4{};
     std::array<AcceptanceProfile, 4> hot_c4{};
     for (auto& p : mod_c4) {
@@ -1546,14 +1564,14 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     }
     VerifyWidthSelector sel_c4(max_depth, /*autoregressive=*/false, /*is_moe=*/true);
     sel_c4.ObserveCost(4U, 0U, 0U, 69.0);
-    sel_c4.ObserveCost(4U, 0U, 2U, 80.0);
+    sel_c4.ObserveCost(4U, 0U, 3U, 80.0);
     sel_c4.ObserveCost(4U, 0U, 7U, 81.0);
     const std::array<const AcceptanceProfile*, 4> c4_mod{&mod_c4[0], &mod_c4[1], &mod_c4[2],
                                                          &mod_c4[3]};
     const std::array<const AcceptanceProfile*, 4> c4_hot{&hot_c4[0], &hot_c4[1], &hot_c4[2],
                                                          &hot_c4[3]};
-    EXPECT_LE(sel_c4.Choose(c4_mod, 256U, max_depth).width, 2U);
-    EXPECT_LE(sel_c4.Choose(c4_hot, 256U, max_depth).width, 2U);
+    EXPECT_LE(sel_c4.Choose(c4_mod, 256U, max_depth).width, 3U);
+    EXPECT_LE(sel_c4.Choose(c4_hot, 256U, max_depth).width, 3U);
     EXPECT_GT(sel_c4.Choose(c4_hot, 256U, max_depth).width, 0U);
 
     // 5. Flat-slope calibrated MoE (c1 / c0 < 0.08, e.g. small-expert MoE or
@@ -1640,8 +1658,8 @@ TEST(VerifyWidthSelectorTest, IntermediateBucketProbedBeforePlainFallbackAtC1And
   EXPECT_FALSE(adopted_c1.probing);
 
   // C4 MoE: when w=7 was observed (340 ms) leaving narrower buckets unobserved
-  // and plain (69 ms) beats w=7 under C4's effective cap (b <= 2), Choose()
-  // probes the closest unobserved intermediate bucket within cap (w=2) once
+  // and plain (69 ms) beats w=7 under C4's effective cap (b <= 3), Choose()
+  // probes the closest unobserved intermediate bucket within cap (w=3) once
   // before plain.
   VerifyWidthSelector sel_c4(7U, /*autoregressive=*/false, /*is_moe=*/true);
   std::array<AcceptanceProfile, 4> profs_c4{};
@@ -1656,12 +1674,12 @@ TEST(VerifyWidthSelectorTest, IntermediateBucketProbedBeforePlainFallbackAtC1And
   sel_c4.ObserveCost(4U, 0U, 7U, 340.0);
 
   const auto probe_c4 = sel_c4.Choose(c4, 256U, 7U);
-  EXPECT_EQ(probe_c4.width, 2U);
+  EXPECT_EQ(probe_c4.width, 3U);
   EXPECT_TRUE(probe_c4.probing);
   EXPECT_FALSE(probe_c4.cold_start);
 
-  // If w=2 also loses to plain (200 ms), plain fallback is now allowed.
-  sel_c4.ObserveCost(4U, 0U, 2U, 200.0);
+  // If w=3 also loses to plain (200 ms), plain fallback is now allowed.
+  sel_c4.ObserveCost(4U, 0U, 3U, 200.0);
   sel_c4.ObserveStep(c4, 256U, probe_c4);
   const auto fallback_c4 = sel_c4.Choose(c4, 256U, 7U);
   EXPECT_EQ(fallback_c4.width, 0U);

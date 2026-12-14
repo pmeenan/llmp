@@ -6563,7 +6563,7 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
 
   // Calibrate plain baselines; for max_depth=7 (verify_rows=8) + is_moe=true,
   // C=1 short cold-starts at w=4 (5 draft/verify rows without confidence
-  // budgeting) while C=4 cold-starts at w=2 (3 rows/slot = 12 verify rows).
+  // budgeting) while C=4 cold-starts at w=3 (4 rows/slot = 16 verify rows).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   accept_ = {4U, 1U, 1U, 1U};
@@ -6578,9 +6578,9 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   const auto c4_step = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     if (const auto& r = c4_step.outcomes[slot].refusal; r.has_value()) FAIL() << r->what;
-    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 2U);
-    EXPECT_EQ(verify_rows_[slot].size(), 3U);
-    EXPECT_EQ(draft_row_counts[slot], 2U);
+    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 3U);
+    EXPECT_EQ(verify_rows_[slot].size(), 4U);
+    EXPECT_EQ(draft_row_counts[slot], 3U);
   }
   bool saw_c4_draft = false;
   for (std::size_t i = built_before; i < source_->built().size(); ++i) {
@@ -6589,8 +6589,8 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
     saw_c4_draft = true;
     ASSERT_EQ(b.shape.segments.size(), 4U);
     for (const auto& seg : b.shape.segments) {
-      EXPECT_EQ(seg.rows, 3U);
-      EXPECT_EQ(seg.outputs, 2U);
+      EXPECT_EQ(seg.rows, 4U);
+      EXPECT_EQ(seg.outputs, 3U);
     }
   }
   EXPECT_TRUE(saw_c4_draft);
@@ -6665,45 +6665,59 @@ TEST_F(DecodingTest4, MoeBlockDrafterConfidenceBudgetsCapAndTrimAcrossC1C2C4) {
   Prefill(prompts, &o);
 
   // Seed MoE C1/C2/C4 verify costs so low-confidence tails trim while
-  // high-confidence tails use the wave's MoeBlockCap (C1: b<=4, C2: b<=3, C4: b<=2).
+  // high-confidence tails use the wave's MoeBlockCap (C1: b<=5, C2: b<=5, C4: b<=3).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(1U, 43U, 1U, 50.0);
   o.ObserveVerifyCost(1U, 43U, 2U, 56.0);
   o.ObserveVerifyCost(1U, 43U, 3U, 64.0);
-  o.ObserveVerifyCost(1U, 43U, 4U, 78.0);
+  o.ObserveVerifyCost(1U, 43U, 4U, 74.0);
+  o.ObserveVerifyCost(1U, 43U, 5U, 82.0);
   o.ObserveVerifyCost(2U, 43U, 0U, 52.0);
   o.ObserveVerifyCost(2U, 43U, 1U, 60.0);
   o.ObserveVerifyCost(2U, 43U, 2U, 70.0);
   o.ObserveVerifyCost(2U, 43U, 3U, 82.0);
+  o.ObserveVerifyCost(2U, 43U, 4U, 94.0);
+  o.ObserveVerifyCost(2U, 43U, 5U, 106.0);
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   o.ObserveVerifyCost(4U, 43U, 1U, 82.0);
-  o.ObserveVerifyCost(4U, 43U, 2U, 98.0);
+  o.ObserveVerifyCost(4U, 43U, 2U, 96.0);
+  o.ObserveVerifyCost(4U, 43U, 3U, 110.0);
 
-  // C1 Round 1: low-confidence tail -> kDraft is capped to 4 outputs, and
-  // ChooseSnappedWaveConfidenceBudgets trims verify down and increments budget_trimmed.
+  // C1 Round 1 (cold-start): kDraft is capped to MoeColdStartCap(1, 0) = 4,
+  // and ChooseSnappedWaveConfidenceBudgets trims verify down on low-confidence tail.
   next_confs = {0.95F, 0.90F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
   accept_ = {7U, 7U, 7U, 7U};
   const auto low_step = Unit(o, {0});
   ASSERT_FALSE(low_step.outcomes[0].refusal.has_value()) << low_step.outcomes[0].refusal->what;
   EXPECT_EQ(last_draft_rows, 4U);
   EXPECT_LE(low_step.outcomes[0].proposed.size(), 2U);
+  EXPECT_FALSE(low_step.outcomes[0].full);
   EXPECT_GT(budget_trimmed, 0U);
 
-  // C1 Round 2..5 (through and past cold start): high-confidence tail stays
-  // hard-capped to b=4 (5 verify rows) with zero trim.
+  // C1 Round 2..4 (remaining cold-start steps): capped to MoeColdStartCap = 4.
   const std::uint64_t trimmed_before_high = budget_trimmed;
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 3; ++i) {
+    const auto cold_step = Unit(o, {0});
+    ASSERT_FALSE(cold_step.outcomes[0].refusal.has_value()) << cold_step.outcomes[0].refusal->what;
+    EXPECT_EQ(last_draft_rows, 4U);
+    EXPECT_EQ(cold_step.outcomes[0].proposed.size(), 4U);
+    EXPECT_EQ(verify_rows_[0].size(), 5U);
+  }
+  // C1 Round 5..6 (post-cold-start): expands to MoeBlockCap(1, 0) = 5 (6 verify
+  // rows) with zero trim and reports out.full = true.
+  for (int i = 0; i < 2; ++i) {
     const auto high_step = Unit(o, {0});
     ASSERT_FALSE(high_step.outcomes[0].refusal.has_value()) << high_step.outcomes[0].refusal->what;
-    EXPECT_EQ(last_draft_rows, 4U);
-    EXPECT_EQ(high_step.outcomes[0].proposed.size(), 4U);
-    EXPECT_EQ(verify_rows_[0].size(), 5U);
+    EXPECT_EQ(last_draft_rows, 5U);
+    EXPECT_EQ(high_step.outcomes[0].proposed.size(), 5U);
+    EXPECT_EQ(verify_rows_[0].size(), 6U);
+    EXPECT_TRUE(high_step.outcomes[0].full);
   }
   EXPECT_EQ(budget_trimmed, trimmed_before_high);
 
-  // C2: high-confidence drafts & verifies b=3 (4 rows/slot); low-confidence
-  // trims down via live_moe_budget.
+  // C2: cold-start drafts & verifies MoeColdStartCap(2, 0) = 3 (4 rows/slot);
+  // low-confidence trims down via live_moe_budget.
   const auto c2_high = Unit(o, {0, 1});
   for (const std::uint32_t slot : {0U, 1U}) {
     ASSERT_FALSE(c2_high.outcomes[slot].refusal.has_value())
@@ -6722,17 +6736,18 @@ TEST_F(DecodingTest4, MoeBlockDrafterConfidenceBudgetsCapAndTrimAcrossC1C2C4) {
   }
   EXPECT_GT(budget_trimmed, trimmed_before_c2_low);
 
-  // C4: high-confidence drafts & verifies b=2 (3 rows/slot); low-confidence
-  // trims down via live_moe_budget.
+  // C4: high-confidence drafts & verifies b=3 (4 rows/slot) and reports out.full = true;
+  // low-confidence trims down via live_moe_budget.
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
   const auto c4_high = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     ASSERT_FALSE(c4_high.outcomes[slot].refusal.has_value())
         << c4_high.outcomes[slot].refusal->what;
-    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 2U);
-    EXPECT_EQ(verify_rows_[slot].size(), 3U);
+    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 3U);
+    EXPECT_EQ(verify_rows_[slot].size(), 4U);
+    EXPECT_TRUE(c4_high.outcomes[slot].full);
   }
-  EXPECT_EQ(last_draft_rows, 2U);
+  EXPECT_EQ(last_draft_rows, 3U);
 
   const std::uint64_t trimmed_before_c4_low = budget_trimmed;
   next_confs = {0.95F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
@@ -6774,20 +6789,20 @@ TEST_F(DenseVerifyDecodingTest4, MoeBlockDrafterClampsHybridHistoryPreemptionToM
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   accept_ = {16U, 16U, 16U, 16U};
 
-  // Even with history_depth=15 and a 16-token match, MoE block drafter clamps
-  // hybrid_history preemption to MoeBlockCap (<= 4 on short C1, <= 2 on C4) so
-  // it never launches a 16-row MoE wave.
+  // On C1, MoE block drafter keeps full 16-row hybrid_history prompt-copy
+  // preemption (15 proposals + 1 anchor). On C >= 2, it clamps hybrid_history
+  // preemption to MoeBlockCap (<= 3 on C4) so multi-slot waves stay bounded.
   const auto c1_step = Unit(o, {0});
   ASSERT_FALSE(c1_step.outcomes[0].refusal.has_value()) << c1_step.outcomes[0].refusal->what;
-  EXPECT_LE(c1_step.outcomes[0].proposed.size(), 4U);
-  EXPECT_LE(verify_rows_[0].size(), 5U);
+  EXPECT_EQ(c1_step.outcomes[0].proposed.size(), 15U);
+  EXPECT_EQ(verify_rows_[0].size(), 16U);
 
   const auto c4_step = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     ASSERT_FALSE(c4_step.outcomes[slot].refusal.has_value())
         << c4_step.outcomes[slot].refusal->what;
-    EXPECT_LE(c4_step.outcomes[slot].proposed.size(), 2U);
-    EXPECT_LE(verify_rows_[slot].size(), 3U);
+    EXPECT_LE(c4_step.outcomes[slot].proposed.size(), 3U);
+    EXPECT_LE(verify_rows_[slot].size(), 4U);
   }
 }
 

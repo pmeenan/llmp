@@ -261,7 +261,7 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
   };
   const auto fit_direct = [&](std::size_t b) noexcept -> LinearCost {
     const double base_slope = (is_moe_ && !autoregressive_)
-                                  ? (0.20 + (0.02 * static_cast<double>(c - 1U)))
+                                  ? (0.16 + (0.005 * static_cast<double>(c - 1U)))
                                   : (0.11 + (0.005 * static_cast<double>(c - 1U)));
     const double b_prior_c1 = base_slope * (1.0 + (0.15 * static_cast<double>(b)));
     const CostCell& cell = costs_[WaveIndex(c)][b];
@@ -581,8 +581,8 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     if (is_moe_ && !autoregressive_) {
       // Parallel block drafters on MoE models cap cold-start by wave width and
       // context band: C1 short -> b=4 (M=5), C1 8K+ -> b=3 (M=4), C2 -> b=3
-      // (M=8), C>=3 -> b=2 (M=12 at C4).
-      cap = std::min(cap, MoeBlockCap(wave_width, band));
+      // (M=8), C3 -> b=2 (M=9), C>=4 -> b=3 (M=16 at C4).
+      cap = std::min(cap, MoeColdStartCap(wave_width, band));
     }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
     // 2 verify steps (`min_profile_steps >= 2U` and `>= 4` slot-steps) have

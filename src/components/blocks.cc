@@ -739,11 +739,15 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
     joined = joined.valid() ? b.Concat(joined, walked, 0) : walked;
   }
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
-  // Temperature-sharpened full-vocab softmax (scale = 1.5, T = 2/3) calibrates
-  // greedy block-drafter confidence against empirical target acceptance.
-  constexpr float kSelectorConfidenceScale = 1.5F;
+  // Vocabulary-entropy-normalized softmax scale calibrates greedy block-drafter
+  // confidence across vocabulary sizes (1.5 for small vocabs <= 64, ~1.99 for
+  // 154,880-token vocabs).
+  const double selector_scale = std::clamp(
+      std::log(static_cast<double>(std::max<std::size_t>(static_cast<std::size_t>(vocab), 2U))) /
+          6.0,
+      1.5, 2.25);
   const ir::TensorId full_probs =
-      b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = kSelectorConfidenceScale});
+      b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = static_cast<float>(selector_scale)});
   const ir::TensorId chosen_idx = b.Reshape(joined, Shape({1, outputs}));
   const ir::TensorId joined_conf =
       b.Reshape(b.GetRows(b.Reshape(full_probs, Shape({1, vocab, outputs})), chosen_idx),
@@ -1585,14 +1589,14 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
             chosen = t;
           }
         }
-        constexpr double kSelectorConfidenceScale = 1.5;
+        const double selector_scale = std::clamp(
+            std::log(static_cast<double>(std::max<std::size_t>(row.size(), 2U))) / 6.0, 1.5, 2.25);
         double max_logit = row[0];
         for (const double v : row) max_logit = std::max(max_logit, v);
         double denom = 0.0;
-        for (const double v : row) denom += std::exp((v - max_logit) * kSelectorConfidenceScale);
+        for (const double v : row) denom += std::exp((v - max_logit) * selector_scale);
         io.confidence_out.push_back(
-            denom > 0.0 ? (std::exp((row[chosen] - max_logit) * kSelectorConfidenceScale) / denom)
-                        : 0.0);
+            denom > 0.0 ? (std::exp((row[chosen] - max_logit) * selector_scale) / denom) : 0.0);
         prev = static_cast<std::int64_t>(chosen);
         io.tokens_out.push_back(static_cast<std::int32_t>(chosen));
       }
