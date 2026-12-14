@@ -3110,7 +3110,10 @@ TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
     for (const bool broadcast_bias : {true, false}) {
       run_case(w_type, 128, 64, broadcast_bias);
       run_case(w_type, 2048, 256, broadcast_bias);
-      if (w_type != GGML_TYPE_F32) run_case(w_type, 4096, 512, broadcast_bias);
+      if (w_type != GGML_TYPE_F32) {
+        run_case(w_type, 4096, 288, broadcast_bias);
+        run_case(w_type, 4096, 512, broadcast_bias);
+      }
     }
   }
 
@@ -3138,6 +3141,69 @@ TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
     auto* add_too_many = Place(Memory::kCudaMalloc, ggml_add(ctx, mm_too_many, b1));
     EXPECT_FALSE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mm_too_many, add_too_many).has_value());
   }
+}
+
+TEST_F(GgmlOpsTest, Router288GemvBenchmark) {
+  auto launch = Launcher();
+  auto* stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  constexpr std::int64_t kK = 4096;
+  constexpr std::int64_t kN = 288;
+  constexpr int kRing = 24;  // 24 * 2.25 MiB = 54 MiB > L2
+
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  for (const std::int64_t rows : {1, 4}) {
+    auto arena = TensorArena::Create(256).value();
+    auto* ctx = arena.context();
+    const std::vector<float> wf = Values(951, static_cast<std::size_t>(kK * kN), 0.1f);
+    std::vector<ggml_bf16_t> wb(wf.size());
+    for (std::size_t i = 0; i < wf.size(); ++i) wb[i] = ggml_fp32_to_bf16(wf[i]);
+    const std::vector<float> xf = Values(952, static_cast<std::size_t>(kK * rows), 0.25f);
+    const std::vector<float> bf = Values(953, static_cast<std::size_t>(kN), 0.3f);
+
+    ggml_tensor* tx =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, rows), xf);
+    ggml_tensor* tb = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kN, 1), bf);
+    std::vector<ggml_tensor*> mms(kRing);
+    std::vector<ggml_tensor*> adds(kRing);
+    for (int r = 0; r < kRing; ++r) {
+      ggml_tensor* tw =
+          Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, kK, kN), wb);
+      mms[static_cast<std::size_t>(r)] = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, tw, tx));
+      adds[static_cast<std::size_t>(r)] =
+          Place(Memory::kCudaMalloc, ggml_add(ctx, mms[static_cast<std::size_t>(r)], tb));
+      ASSERT_TRUE(llmp::kernels::ggml::CheckMulMatAddBf16Vec(mms[static_cast<std::size_t>(r)],
+                                                             adds[static_cast<std::size_t>(r)])
+                      .has_value());
+    }
+    for (int i = 0; i < kRing; ++i) {
+      Launched(llmp::kernels::ggml::MulMatAddBf16Vec(*launch, mms[static_cast<std::size_t>(i)],
+                                                     adds[static_cast<std::size_t>(i)]),
+               "router288_warmup");
+    }
+    Finish();
+    constexpr int kIters = 96;
+    ASSERT_EQ(cudaEventRecord(ev0, stream), cudaSuccess);
+    for (int i = 0; i < kIters; ++i) {
+      Launched(
+          llmp::kernels::ggml::MulMatAddBf16Vec(*launch, mms[static_cast<std::size_t>(i % kRing)],
+                                                adds[static_cast<std::size_t>(i % kRing)]),
+          "router288_bench");
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, stream), cudaSuccess);
+    Finish();
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    const double us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
+    const double gbps = (static_cast<double>(kK * kN * 2) / 1e9) / (us / 1e6);
+    std::printf("Bench COLD Router288 BF16 K=4096 N=288 C%lld : %6.2f us (%5.1f GB/s)\n",
+                static_cast<long long>(rows), us, gbps);
+  }
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
 }
 
 }  // namespace

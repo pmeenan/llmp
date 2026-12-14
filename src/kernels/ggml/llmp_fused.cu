@@ -2925,6 +2925,27 @@ __device__ float RowScale128(float v, float eps, float* shared) {
   return RmsNormScale(tmp, 128, eps, RmsNormOrderOf(128, true));
 }
 
+// Batched 4-token RowScale128: all 4 warps of the 128-thread block reduce one
+// token each in parallel in the exact same float4 order as RowScale128,
+// cutting __syncthreads() barriers by 6x (2 barriers per 4 tokens vs 12).
+__device__ __forceinline__ void RowScale128x4(float v0, float v1, float v2, float v3, float eps,
+                                              float (*shared4)[128], float* scale_s) {
+  const int tid = static_cast<int>(threadIdx.x);
+  shared4[0][tid] = v0;
+  shared4[1][tid] = v1;
+  shared4[2][tid] = v2;
+  shared4[3][tid] = v3;
+  __syncthreads();
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float4 q = reinterpret_cast<const float4*>(shared4[warp])[lane];
+  const float tmp = WarpSum(RmsNormAdd4(0.0f, q));
+  if (lane == 0) {
+    scale_s[warp] = RmsNormScale(tmp, 128, eps, RmsNormOrderOf(128, true));
+  }
+  __syncthreads();
+}
+
 // One head of one token a block, a channel a thread: the 4-tap causal
 // convolution over the history then the rows (ssm_conv's multiply-add chain
 // and its zero bias), silu, and for the query and key heads the L2 norm
@@ -2939,7 +2960,8 @@ __global__ void __launch_bounds__(128)
                   const float* __restrict__ weight, float* __restrict__ out, int channels,
                   int qk_channels, int tokens, float eps, float scale, float bias) {
   ggml_cuda_pdl_sync();
-  __shared__ __align__(16) float shared[128];
+  __shared__ __align__(16) float shared4[4][128];
+  __shared__ float scale_s[4];
   __shared__ __align__(16) float sh_hist[128 * 3];
   const int tid = static_cast<int>(threadIdx.x);
   const int c0 = static_cast<int>(blockIdx.x) * 128;
@@ -2972,17 +2994,51 @@ __global__ void __launch_bounds__(128)
                     : Load(x + (static_cast<std::int64_t>(tau - 3) * channels) + c);
   }
 
-  for (int t = t0; t < t_end; ++t) {
-    in[3] = Load(x + (static_cast<std::int64_t>(t) * channels) + c);
-    float sum = fmaf(in[0], w4.x, 0.0f);
-    sum = fmaf(in[1], w4.y, sum);
-    sum = fmaf(in[2], w4.z, sum);
-    sum = fmaf(in[3], w4.w, sum);
+  const bool is_qk = (c0 < qk_channels);
+  const auto conv_silu = [&](float a, float b, float d, float e) __attribute__((always_inline)) {
+    float sum = fmaf(a, w4.x, 0.0f);
+    sum = fmaf(b, w4.y, sum);
+    sum = fmaf(d, w4.z, sum);
+    sum = fmaf(e, w4.w, sum);
     sum = sum + bias;
-    const float v = sum / (1.0f + expf(-sum));  // ggml_cuda_op_silu_single
+    return sum / (1.0f + expf(-sum));  // ggml_cuda_op_silu_single
+  };
+
+  int t = t0;
+  for (; t + 3 < t_end; t += 4) {
+    const float x0 = Load(x + (static_cast<std::int64_t>(t + 0) * channels) + c);
+    const float x1 = Load(x + (static_cast<std::int64_t>(t + 1) * channels) + c);
+    const float x2 = Load(x + (static_cast<std::int64_t>(t + 2) * channels) + c);
+    const float x3 = Load(x + (static_cast<std::int64_t>(t + 3) * channels) + c);
+    const float v0 = conv_silu(in[0], in[1], in[2], x0);
+    const float v1 = conv_silu(in[1], in[2], x0, x1);
+    const float v2 = conv_silu(in[2], x0, x1, x2);
+    const float v3 = conv_silu(x0, x1, x2, x3);
+    float y0 = v0;
+    float y1 = v1;
+    float y2 = v2;
+    float y3 = v3;
+    if (is_qk) {  // a whole head: uniform
+      RowScale128x4(v0, v1, v2, v3, eps, shared4, scale_s);
+      y0 = Scale(scale_s[0] * v0, scale, bias);
+      y1 = Scale(scale_s[1] * v1, scale, bias);
+      y2 = Scale(scale_s[2] * v2, scale, bias);
+      y3 = Scale(scale_s[3] * v3, scale, bias);
+    }
+    out[(static_cast<std::int64_t>(t + 0) * channels) + c] = y0;
+    out[(static_cast<std::int64_t>(t + 1) * channels) + c] = y1;
+    out[(static_cast<std::int64_t>(t + 2) * channels) + c] = y2;
+    out[(static_cast<std::int64_t>(t + 3) * channels) + c] = y3;
+    in[0] = x1;
+    in[1] = x2;
+    in[2] = x3;
+  }
+  for (; t < t_end; ++t) {
+    in[3] = Load(x + (static_cast<std::int64_t>(t) * channels) + c);
+    const float v = conv_silu(in[0], in[1], in[2], in[3]);
     float y = v;
-    if (c0 < qk_channels) {  // a whole head: uniform
-      const float s = RowScale128(v, eps, shared);
+    if (is_qk) {  // a whole head: uniform
+      const float s = RowScale128(v, eps, shared4[0]);
       y = Scale(s * v, scale, bias);
     }
     out[(static_cast<std::int64_t>(t) * channels) + c] = y;

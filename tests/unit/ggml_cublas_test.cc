@@ -275,7 +275,7 @@ class GgmlCublasTest : public ::testing::Test {
   void RunMulMatTransposedWCase(LaunchContext& launch, const char* label, ggml_type w_type,
                                 ggml_type x_type, std::int64_t k, std::int64_t m,
                                 std::int64_t batch, std::int64_t n, std::int64_t extra_m,
-                                bool strided_x, bool bench) {
+                                bool strided_x, bool bench, std::int64_t head_stride_mult = 1) {
     SCOPED_TRACE(label);
     const cudaStream_t stream =
         reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
@@ -286,10 +286,10 @@ class GgmlCublasTest : public ::testing::Test {
     const std::size_t w_elem = ggml_type_size(w_type);
     const std::size_t x_elem = ggml_type_size(x_type);
 
-    ggml_tensor* kvb_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * batch);
+    ggml_tensor* kvb_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * head_stride_mult * batch);
     const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(kvb_raw));
     TensorArena::Bind(kvb_raw, w_addr);
-    const std::size_t w_count = static_cast<std::size_t>(lda * k * batch);
+    const auto w_count = static_cast<std::size_t>(lda * k * head_stride_mult * batch);
     std::vector<double> w_ref(w_count);
     if (w_type == GGML_TYPE_F16) {
       std::vector<ggml_fp16_t> w_h(w_count);
@@ -310,7 +310,7 @@ class GgmlCublasTest : public ::testing::Test {
     }
 
     const std::size_t row_bytes = static_cast<std::size_t>(lda) * w_elem;
-    const std::size_t head_bytes = static_cast<std::size_t>(k) * row_bytes;
+    const std::size_t head_bytes = static_cast<std::size_t>(k * head_stride_mult) * row_bytes;
     ggml_tensor* merged = ggml_view_4d(ctx, kvb_raw, m, k, batch, 1, row_bytes, head_bytes,
                                        head_bytes * static_cast<std::size_t>(batch), 0);
     ggml_tensor* perm_w = ggml_permute(ctx, merged, 1, 0, 2, 3);
@@ -357,7 +357,8 @@ class GgmlCublasTest : public ::testing::Test {
         for (std::int64_t row = 0; row < m; ++row) {
           double acc = 0.0;
           for (std::int64_t d = 0; d < k; ++d) {
-            const double wv = w_ref[static_cast<std::size_t>(row + (d + h * k) * lda)];
+            const double wv =
+                w_ref[static_cast<std::size_t>(row + ((d + (h * k * head_stride_mult)) * lda))];
             const std::size_t x_idx = strided_x
                                           ? static_cast<std::size_t>(d + (h + col * batch) * k)
                                           : static_cast<std::size_t>(d + (col + h * n) * k);
@@ -377,7 +378,7 @@ class GgmlCublasTest : public ::testing::Test {
       std::vector<ggml_tensor*> conts(kRing, cont);
       std::vector<ggml_tensor*> muls(kRing, mul);
       for (int r = 1; r < kRing; ++r) {
-        ggml_tensor* r_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * batch);
+        ggml_tensor* r_raw = ggml_new_tensor_2d(ctx, w_type, lda, k * head_stride_mult * batch);
         const std::uint64_t r_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(r_raw));
         TensorArena::Bind(r_raw, r_addr);
         EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(r_addr), reinterpret_cast<const void*>(w_addr),
@@ -2290,6 +2291,13 @@ TEST_F(GgmlCublasTest, MulMatTransposedWGemvBenchmark) {
                   static_cast<long long>(n));
     RunMulMatTransposedWCase(*launch, name_kb, GGML_TYPE_F16, GGML_TYPE_F32, 256, 512, 64, n, 0,
                              true, true);
+  }
+  for (const std::int64_t n : {1, 2, 4, 8}) {
+    std::array<char, 64> name_kb{};
+    (void)std::snprintf(name_kb.data(), name_kb.size(), "W_kb_512KiB_F16_K256_M512_H64_n%lld",
+                        static_cast<long long>(n));
+    RunMulMatTransposedWCase(*launch, name_kb.data(), GGML_TYPE_F16, GGML_TYPE_F32, 256, 512, 64, n,
+                             0, true, true, 2);
   }
   for (const std::int64_t n : {1, 2, 4, 8}) {
     char name_vb[64];

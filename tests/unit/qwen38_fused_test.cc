@@ -2069,6 +2069,52 @@ TEST_F(Qwen38FusedTest, GdnConvIsTheUnfusedNodes) {
   }
 }
 
+TEST_F(Qwen38FusedTest, GdnConvPrefill8KBenchmark) {
+  constexpr std::int64_t kD = 128;
+  constexpr std::int64_t kQk = std::int64_t{32} * kD;
+  constexpr std::int64_t kC = kQk + (48 * kD);
+  constexpr std::int64_t kT = 8192;
+  const float eps = kEps / static_cast<float>(kD);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  const auto x_h = Normal(311, static_cast<std::size_t>(kC * kT));
+  const auto hist_h = Normal(312, static_cast<std::size_t>(3 * kC));
+  const auto w_h = Normal(313, static_cast<std::size_t>(4 * kC), 0.5f);
+  ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kC, kT), x_h);
+  ggml_tensor* hist = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kC, 1), hist_h);
+  ggml_tensor* w = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kC), w_h);
+  ggml_tensor* fused = kg::GdnConv(c(), x, hist, w, kQk, kD, eps, scale);
+  ASSERT_NE(fused, nullptr);
+  TensorArena::Bind(fused, Allocate(ggml_nbytes(fused)));
+
+  auto* stream = static_cast<cudaStream_t>(launch().native_stream().handle);
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(kg::RunGdnConv(launch(), fused).has_value());
+  }
+  Finish();
+  constexpr int kIters = 10;
+  ASSERT_EQ(cudaEventRecord(ev0, stream), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_TRUE(kg::RunGdnConv(launch(), fused).has_value());
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, stream), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+  const double call_ms = static_cast<double>(ms) / static_cast<double>(kIters);
+  const double bytes = 2.0 * static_cast<double>(kC * kT) * sizeof(float);
+  const double gbps = (bytes / 1e9) / (call_ms / 1e3);
+  std::printf("Bench GdnConv 8K PF (C=10240, QK=4096, T=8192, F32) : %.3f ms/call (%.1f GB/s)\n",
+              call_ms, gbps);
+}
+
 // Llmpalooza's gated norm is the graph's rms_norm, weight, sigmoid and mul bit
 // for bit (and rounded to nearest in BF16), at 48 heads of 128.
 TEST_F(Qwen38FusedTest, GdnNormGateIsTheUnfusedNodes) {
