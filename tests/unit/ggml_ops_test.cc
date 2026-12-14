@@ -4131,4 +4131,108 @@ TEST_F(GgmlOpsTest, L2PrefetchForksWithRowInvariantStepAndSelectedCall) {
   Finish();
 }
 
+TEST_F(GgmlOpsTest, L2PrefetchDeferredJoinAcrossIntermediateStepBitExact) {
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+
+  auto arena = TensorArena::Create(32).value();
+  ggml_context* ctx = arena.context();
+  constexpr std::int64_t kK = 1024;
+  constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 4;
+
+  const auto logits_h = Values(941, static_cast<std::size_t>(kExperts), 1.0F);
+  const auto bias_h = Values(942, static_cast<std::size_t>(kExperts), 0.1F);
+  const auto x_h = Values(943, static_cast<std::size_t>(kK), 0.25F);
+  const auto w_h = Halves(944, static_cast<std::size_t>(kK * kN), 0.25F);
+
+  ggml_tensor* logits =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, 1), logits_h);
+  ggml_tensor* bias =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+  ggml_tensor* route = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x_h);
+  ggml_tensor* x_norm = Place(Memory::kCudaMalloc, ggml_rms_norm(ctx, x, 1e-5F));
+  ggml_tensor* w = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+  ggml_tensor* y = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w, x_norm));
+  ggml_tensor* y_out = Place(Memory::kCudaMalloc, ggml_rms_norm(ctx, y, 1e-5F));
+  ASSERT_NE(route, nullptr);
+  ASSERT_NE(x_norm, nullptr);
+  ASSERT_NE(y, nullptr);
+  ASSERT_NE(y_out, nullptr);
+  Finish();
+
+  auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+  // Step 0: Dsv4Route (low-BW window) -> looks ahead past step 1 (rms_norm) to step 2 (bf16_vec)
+  // and defers JoinL2Prefetch until after step 2 completes, before step 3.
+  llmp::kernels::ggml::GraphPlan plan;
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+      .implementation = "ggml.rms_norm",
+      .nodes = {x_norm},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = llmp::kernels::ggml::kMulMatBf16Vec,
+      .nodes = {y},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+      .implementation = "ggml.rms_norm",
+      .nodes = {y_out},
+  });
+  auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+  ASSERT_TRUE(bound->Run(*launch).has_value());
+  Finish();
+  const std::vector<float> eager_y = Download(y_out);
+
+  // BoundGraph::Run capture + replay.
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
+  ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(y_out->data, 0, ggml_nbytes(y_out)), cudaSuccess);
+  ASSERT_TRUE(launch->Launch(*graph).has_value());
+  Finish();
+  const std::vector<float> graph_y = Download(y_out);
+  ASSERT_EQ(graph_y.size(), eager_y.size());
+  for (std::size_t idx = 0; idx < eager_y.size(); ++idx) {
+    ASSERT_EQ(graph_y[idx], eager_y[idx]) << "Run bit-exact mismatch at idx=" << idx;
+  }
+
+  // BoundGraph::RunSkipping capture + replay (skip trailing step 3).
+  const std::array<std::size_t, 1> skip{3};
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto skip_graph =
+      launch->Capture([&](LaunchContext& lc) { return bound->RunSkipping(lc, skip); });
+  ASSERT_TRUE(skip_graph.has_value()) << skip_graph.error().detail;
+  EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
+  ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+  ASSERT_TRUE(launch->Launch(*skip_graph).has_value());
+  Finish();
+  const std::vector<float> skip_y = Download(y);
+  const std::vector<float> eager_raw_y = [&] {
+    EXPECT_TRUE(bound->RunSkipping(*launch, skip).has_value());
+    Finish();
+    return Download(y);
+  }();
+  ASSERT_EQ(skip_y.size(), eager_raw_y.size());
+  for (std::size_t idx = 0; idx < eager_raw_y.size(); ++idx) {
+    ASSERT_EQ(skip_y[idx], eager_raw_y[idx]) << "RunSkipping bit-exact mismatch at idx=" << idx;
+  }
+}
+
 }  // namespace

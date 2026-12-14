@@ -425,7 +425,7 @@ class Bound final : public BoundSelectedCall {
       return 0;
     }
     constexpr std::uint64_t kMaxTotalTrellisBytes = 64ULL << 20;
-    constexpr std::uint64_t kPerSiteCapBytes = 8ULL << 20;
+    constexpr std::uint64_t kPerSiteCapBytes = 4ULL << 20;
     int rows = 0;
     std::array<const Weights*, kMaxSiblings> ws{};
     std::size_t w_count = 0;

@@ -4595,7 +4595,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
   };
 
   constexpr std::uint64_t kBudget12M = 12ULL << 20;
-  constexpr std::uint64_t kCap8M = 8ULL << 20;
+  constexpr std::uint64_t kCap4M = 4ULL << 20;
 
   // 1. Kind::kGemv (m = 1, 896 x 896 @ 4-bit = 401,408 B).
   {
@@ -4617,7 +4617,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
     EXPECT_EQ((*bound)->PrefetchSpans(0, kBudget12M, spans), 0U);
   }
 
-  // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) is prefix-clamped to 8
+  // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) is prefix-clamped to 4
   // MiB.
   {
     auto arena = kg::TensorArena::Create(32).value();
@@ -4634,7 +4634,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
     std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
     EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 1U);
     EXPECT_EQ(spans[0].data, kg::TensorOf(p.inputs[0].parts[0].tensor)->data);
-    EXPECT_EQ(spans[0].bytes, kCap8M);
+    EXPECT_EQ(spans[0].bytes, kCap4M);
     // Respects max_batch_rows (m = 4 > 3).
     EXPECT_EQ((*bound)->PrefetchSpans(3, kBudget12M, spans), 0U);
   }

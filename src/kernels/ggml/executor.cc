@@ -957,7 +957,8 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
 
   if (name == kMulMatBf16Vec || name == kMulMatAddBf16Vec || name == kMulMatVector ||
       name == kMulMatAddFused || name == kMulMatTensorCore || name == kGemmBf16Name ||
-      name == kGemmBf16LtName || name == kGemvBf16HcLoName || name == "llmp.mul_mat.f16_vec128") {
+      name == kGemmBf16LtName || name == kGemvBf16HcLoName || name == kMulMatF16VecBiasName ||
+      name == kMulMatVecFRows || name == kGemvBf16InvariantName) {
     const ggml_tensor* node = nodes[0];
     if (!IsSmallDecodeOrVerifyBatch(node->src[1]) || !add_weight(node->src[0])) return false;
   } else if (name == kMulMatGluFused || name == kMulMatGeGluFused) {
@@ -1055,9 +1056,9 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
+  std::optional<std::size_t> prefetch_join_at;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
-    bool forked = false;
-    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+    if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
       const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
@@ -1066,7 +1067,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
           if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1085,7 +1086,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
           if (!clobbered) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1093,13 +1094,19 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       }
     }
     auto r = RunStep(launch, i);
-    if (forked) {
+    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
       auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
       if (!r) return r;
       if (!joined) return joined;
     } else if (!r) {
       return r;
     }
+  }
+  if (prefetch_join_at.has_value()) {
+    auto joined = JoinL2Prefetch(launch);
+    prefetch_join_at.reset();
+    if (!joined) return joined;
   }
   return {};
 }
@@ -1128,14 +1135,14 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
+  std::optional<std::size_t> prefetch_join_at;
   std::size_t at = 0;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     if (at < skip.size() && skip[at] == i) {
       ++at;
       continue;
     }
-    bool forked = false;
-    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+    if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
       const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         if (std::ranges::binary_search(skip, j)) continue;
@@ -1145,7 +1152,7 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
           if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1165,7 +1172,7 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
           if (!clobbered) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1173,13 +1180,19 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       }
     }
     auto r = RunStep(launch, i);
-    if (forked) {
+    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
       auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
       if (!r) return r;
       if (!joined) return joined;
     } else if (!r) {
       return r;
     }
+  }
+  if (prefetch_join_at.has_value()) {
+    auto joined = JoinL2Prefetch(launch);
+    prefetch_join_at.reset();
+    if (!joined) return joined;
   }
   return {};
 }
@@ -1210,9 +1223,9 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
   std::vector<L2PrefetchSpan> prefetch_spans;
   std::vector<const ggml_tensor*> prefetch_storages;
   constexpr std::size_t kMaxLookahead = 4;
+  std::optional<std::size_t> prefetch_join_at;
   for (auto i = first; i != end; ++i) {
-    bool forked = false;
-    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+    if (allow_prefetch && !prefetch_join_at.has_value() && IsLowBwPrefetchWindow(step_name(i))) {
       const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
@@ -1221,7 +1234,7 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
           if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1240,7 +1253,7 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
           if (!clobbered) {
             auto f = ForkL2Prefetch(launch, prefetch_spans);
             if (!f) return std::unexpected(f.error());
-            forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1248,13 +1261,19 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       }
     }
     auto r = RunStep(launch, i);
-    if (forked) {
+    if (prefetch_join_at.has_value() && (!r || i == *prefetch_join_at)) {
       auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
       if (!r) return r;
       if (!joined) return joined;
     } else if (!r) {
       return r;
     }
+  }
+  if (prefetch_join_at.has_value()) {
+    auto joined = JoinL2Prefetch(launch);
+    prefetch_join_at.reset();
+    if (!joined) return joined;
   }
   return {};
 }
@@ -1367,6 +1386,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   constexpr std::size_t kMaxLookahead = 4;
+  std::optional<std::size_t> prefetch_join_at;
   std::expected<void, KernelFailure> result;
   for (std::size_t i = first; i < end && result; ++i) {
     while (region < regions_.size() && regions_[region].last < i) {
@@ -1375,6 +1395,14 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
     const bool inside =
         region < regions_.size() && i >= regions_[region].first && i <= regions_[region].last;
     if (inside && !open) {
+      if (prefetch_join_at.has_value()) {
+        launch.SelectLane(0);
+        result = JoinL2Prefetch(launch);
+        prefetch_join_at.reset();
+        if (!result) {
+          break;
+        }
+      }
       result = fork();
       if (!result) {
         break;
@@ -1396,8 +1424,8 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         break;
       }
     }
-    bool prefetch_forked = false;
-    if (allow_prefetch && !open && lane == 0 && IsLowBwPrefetchWindow(step_name(i))) {
+    if (allow_prefetch && !open && lane == 0 && !prefetch_join_at.has_value() &&
+        IsLowBwPrefetchWindow(step_name(i))) {
       const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const bool j_in_region =
@@ -1412,7 +1440,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
               result = std::unexpected(f.error());
               break;
             }
-            prefetch_forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1434,7 +1462,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
               result = std::unexpected(f.error());
               break;
             }
-            prefetch_forked = *f;
+            if (*f) prefetch_join_at = j;
           }
           break;
         }
@@ -1443,8 +1471,9 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
     }
     if (!result) break;
     result = RunStep(launch, i);
-    if (prefetch_forked) {
+    if (prefetch_join_at.has_value() && i == *prefetch_join_at) {
       auto joined = JoinL2Prefetch(launch);
+      prefetch_join_at.reset();
       if (result && !joined) result = std::move(joined);
     }
     if (open) {
@@ -1467,6 +1496,11 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
     }
   }
   launch.SelectLane(0);
+  if (prefetch_join_at.has_value()) {
+    auto joined = JoinL2Prefetch(launch);
+    prefetch_join_at.reset();
+    if (result && !joined) result = std::move(joined);
+  }
   return result;
 }
 
