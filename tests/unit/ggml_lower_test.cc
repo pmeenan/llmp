@@ -7226,4 +7226,101 @@ TEST(GgmlLowerTest, OwnerAttentionRejectsPermutedQueryOutsideMla) {
   }
 }
 
+TEST(GgmlLowerTest, Wave8CTf32HalfWeightRouterCapabilityAndLowering) {
+  const ex::Registry registry = PlanningRegistry();
+
+  struct Case {
+    std::string_view name;
+    llmp::format::Encoding w_enc;
+    std::uint64_t rows;
+    ir::Accumulate acc;
+    bool expect_tf32;
+  };
+  const std::array<Case, 7> cases = {{
+      {.name = "f16_router_f32_n8192_accepted",
+       .w_enc = llmp::format::Encoding::kF16,
+       .rows = 8192,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = true},
+      {.name = "f16_router_f32_n17_accepted",
+       .w_enc = llmp::format::Encoding::kF16,
+       .rows = 17,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = true},
+      {.name = "f16_router_f32_n16_rejected_keeps_mmf",
+       .w_enc = llmp::format::Encoding::kF16,
+       .rows = 16,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = false},
+      {.name = "bf16_router_f32_n8192_accepted",
+       .w_enc = llmp::format::Encoding::kBF16,
+       .rows = 8192,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = true},
+      {.name = "f16_router_f32_n8_rejected_keeps_mmvf",
+       .w_enc = llmp::format::Encoding::kF16,
+       .rows = 8,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = false},
+      {.name = "f16_default_acc_n8192_rejected",
+       .w_enc = llmp::format::Encoding::kF16,
+       .rows = 8192,
+       .acc = ir::Accumulate::kDefault,
+       .expect_tf32 = false},
+      {.name = "f32_router_n8192_accepted",
+       .w_enc = llmp::format::Encoding::kF32,
+       .rows = 8192,
+       .acc = ir::Accumulate::kF32,
+       .expect_tf32 = true},
+  }};
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    ir::Builder b;
+    b.SetOwner(0);
+    const ir::WeightRef ref{.component = 1, .role = 0};
+    const auto w = b.Weight(ir::Dense(tc.w_enc, ir::ShapeOf({4096, 288})), ref);
+    const std::array<co::StepWeight, 1> weights = {co::StepWeight{
+        .tensor = w,
+        .ref = ref,
+        .parts = {{"router", llmp::format::PartRole::kData}},
+    }};
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({4096, tc.rows})));
+    const ir::ProductParams params{.accumulate = tc.acc};
+    const auto y = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(params), std::array{w, x})[0];
+    b.Output(y);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    pl::Policy policy{};
+    policy.numerical_candidates.push_back(ir::NumericalChange::kTf32ProductInput);
+    pl::Canonicalize(policy);
+    const pl::PlanOptions opts{
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .activation_alignment = 256,
+    };
+    const auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto matmul_node = std::ranges::find_if(plan->graph.nodes(), [](const ir::Node& node) {
+      return node.key == ir::Primitive(ir::Op::kMatMul);
+    });
+    ASSERT_NE(matmul_node, plan->graph.nodes().end());
+    EXPECT_EQ(
+        matmul_node->Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kTf32F32,
+        tc.expect_tf32);
+
+    if (tc.expect_tf32) {
+      const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), weights};
+      auto dev = Device();
+      dev.mul_mat = [](const ggml_tensor*) { return kg::MulMatPath::kTensorCore; };
+      const auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, dev);
+      ASSERT_TRUE(lowered) << lowered.error().detail;
+      ASSERT_EQ(lowered->plan.steps.size(), 1U);
+      EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kMulMatCublas);
+      EXPECT_TRUE(kg::Tf32Product(lowered->plan.steps[0].nodes[0]));
+    }
+  }
+}
+
 }  // namespace

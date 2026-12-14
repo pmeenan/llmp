@@ -746,6 +746,12 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
       return true;
     }
   }
+  // Match lower.cc's D-126 TF32 cuBLAS routing for F16/BF16 weights under
+  // GGML_PREC_F32 at M >= 17 (above MMVF's 8-column and MMF's 16-column caps;
+  // MMF rejects Tf32Product).
+  if (Tf32Product(node) && ne11 >= 17) {
+    return true;
+  }
   if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id=*/false)) {
     return false;
   }

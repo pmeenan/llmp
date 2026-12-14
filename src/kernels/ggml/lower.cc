@@ -4213,6 +4213,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         node->src[1] && node->src[1]->ne[1] <= kOrdinaryFloatVectorMaxColumns &&
         CheckMulMatVecFRows(node))
       return kMulMatVecFRows;
+    // D-126 TF32 products (F32 or F16/BF16 under GGML_PREC_F32) at M >= 17
+    // (above MMF's 16-column cap) route to cuBLAS rather than MMF (validate.cc
+    // restricts TF32 to cuBLAS).
+    if (Tf32Product(node) && node->src[1] && node->src[1]->ne[1] >= 17 &&
+        CheckMulMatCublasOperands(node))
+      return kMulMatCublas;
     if (!device_.mul_mat) return Refused("a selected float product group lacks device routing");
     const auto path = device_.mul_mat(node);
     if (!path) return std::unexpected(path.error());

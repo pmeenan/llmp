@@ -7962,11 +7962,11 @@ ir::ProductArithmetic Bf16ProductArithmetic(const ex::CapabilityQuery& q) {
 }
 // G5: the cuBLAS F32 product with TF32 multiplicands (mul_mat_cublas.cu,
 // kTf32F32: CUBLAS_COMPUTE_32F_FAST_TF32), claimed only when the request asks
-// for it and the product reaches cuBLAS in the F32 compute type with F32
-// weights, F32 input and output, one matrix each, on an architecture with
-// TF32 tensor cores. (The launcher also honours F16/BF16 weights under F32
-// accumulation; this claim does not offer them, below.)
-// MMVF (1-3 columns of F32 weights) keeps exact F32 and claims nothing.
+// for it and the product reaches cuBLAS in the F32 compute type (F32 weights,
+// or F16/BF16 weights under F32 accumulation at n >= 17 above MMVF/MMF), F32
+// input and output, one matrix each, on an architecture with TF32 tensor cores.
+// MMVF (1-3 columns of F32 weights) and small-batch half-weight decode/verify
+// (1-16 columns) keep their exact/native paths and claim nothing.
 ir::ProductArithmetic Tf32ProductArithmetic(const ex::CapabilityQuery& q) {
   const auto* weight = Operand(q, 0);
   const auto* input = Operand(q, 1);
@@ -7977,11 +7977,16 @@ ir::ProductArithmetic Tf32ProductArithmetic(const ex::CapabilityQuery& q) {
       weight->ne[0] == 0 || !weight->memory || p->hint != ir::ProductHint::kNone ||
       p->reserved[0] || p->reserved[1] || (q.features & ex::kF16Mma) == 0U || !CompiledFor(q.arch))
     return unknown;
-  // F32 weights only, for now: float_route.cc's MMVF mirror is not refreshed
-  // for b12318's BF16 branch (its header), so for F16/BF16 weights under F32
-  // accumulation it may report cuBLAS where the launcher takes MMVF. No
-  // granted role has such weights (G5 review N2).
-  if (weight->encoding != Encoding::kF32 || weight->layout != Layout::kDense ||
+  // F32 weights stay exact F32 on MMVF (FloatProductUsesCublas rejects small
+  // batches); F16/BF16 weights under F32 accumulation (e.g. router_f32) also
+  // compute in the F32 compute type and unconditionally route to cuBLAS at
+  // n >= 17 (above MMVF's 8-column and MMF's 16-column caps, keeping Expands
+  // and D-108 max_decode_rows consistent across all shapes).
+  const bool f32_weight = weight->encoding == Encoding::kF32;
+  const bool widened_half_weight =
+      (weight->encoding == Encoding::kF16 || weight->encoding == Encoding::kBF16) &&
+      p->accumulate == ir::Accumulate::kF32 && input->ne[1] >= 17;
+  if ((!f32_weight && !widened_half_weight) || weight->layout != Layout::kDense ||
       input->encoding != Encoding::kF32 || input->layout != Layout::kDense ||
       output->encoding != Encoding::kF32 || output->layout != Layout::kDense ||
       weight->ne[2] != 1 || weight->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
