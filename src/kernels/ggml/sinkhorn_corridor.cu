@@ -14,6 +14,8 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/device/mxfp8_cutlass.h"
+#include "kernels/device/mxfp8_quant.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/sinkhorn_corridor.h"
@@ -205,11 +207,44 @@ __device__ __forceinline__ void StoreOutScalar<__half>(__half* dst, float v) {
 template <int kNormMode>
 __device__ __forceinline__ void StoreNormOut4(float* f32_dst, __half* f16_dst, float4 v,
                                               bool streaming) {
-  if constexpr (kNormMode != 1) {
+  if constexpr (kNormMode == 0 || kNormMode == 2 || kNormMode == 4) {
     StoreOut4<float>(f32_dst, v, streaming);
   }
-  if constexpr (kNormMode != 0) {
+  if constexpr (kNormMode == 1 || kNormMode == 2) {
     StoreOut4<__half>(f16_dst, v, streaming);
+  }
+}
+
+template <int kNormMode>
+__device__ __forceinline__ void StoreNormMxfp8(std::uint8_t* mxfp8_codes,
+                                               std::uint8_t* mxfp8_scales, std::int64_t tok, int d4,
+                                               int width, float4 v, bool streaming) {
+  if constexpr (kNormMode == 3 || kNormMode == 4) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
+    const std::uint32_t e = device::mxfp8::ScaleCode(amax);
+    const float inverse = device::mxfp8::InverseScale(e);
+    const std::uint32_t packed = device::mxfp8::Pack4(v.x, v.y, v.z, v.w, inverse);
+    const std::int64_t elem_off =
+        (tok * static_cast<std::int64_t>(width)) + (static_cast<std::int64_t>(d4) * 4);
+    auto* code_dst = reinterpret_cast<std::uint32_t*>(mxfp8_codes + elem_off);
+    if (streaming) {
+      __stcs(code_dst, packed);
+    } else {
+      *code_dst = packed;
+    }
+    const std::uint32_t e1 = __shfl_down_sync(0xFFFFFFFFU, e, 8);
+    const std::uint32_t e2 = __shfl_down_sync(0xFFFFFFFFU, e, 16);
+    const std::uint32_t e3 = __shfl_down_sync(0xFFFFFFFFU, e, 24);
+    if ((threadIdx.x & 31U) == 0U) {
+      const std::uint32_t packed_scales = e | (e1 << 8U) | (e2 << 16U) | (e3 << 24U);
+      const std::uint64_t b_idx = static_cast<std::uint64_t>(d4) >> 3U;
+      const std::uint64_t at = device::mxfp8::SfOffset(static_cast<std::uint64_t>(tok), b_idx,
+                                                       static_cast<std::uint64_t>(width >> 5));
+      *reinterpret_cast<std::uint32_t*>(mxfp8_scales + at) = packed_scales;
+    }
   }
 }
 
@@ -362,9 +397,10 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     const YT* y_ptr, const void* y_add_ptr, bool y_add_f16, const HInT* residual_ptr,
     const float* post_in_ptr, const float* comb_in_ptr, const WeightT* fn_ptr,
     const float* scale_ptr, const float* base_ptr, const float* norm_ptr, HOutT* h_out_ptr,
-    float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, float* post_out_ptr,
-    float* comb_out_ptr, int width, int tokens, std::int64_t post_nb1, std::int64_t comb_nb1,
-    std::int64_t comb_nb2, float rms_eps, float hc_eps, int iterations, bool stream_norm_st) {
+    float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, std::uint8_t* mxfp8_codes_ptr,
+    std::uint8_t* mxfp8_scales_ptr, float* post_out_ptr, float* comb_out_ptr, int width, int tokens,
+    std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2, float rms_eps,
+    float hc_eps, int iterations, bool stream_norm_st) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
   const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
@@ -378,6 +414,8 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
   HOutT* GGML_CUDA_RESTRICT h_out = h_out_ptr;
   float* GGML_CUDA_RESTRICT stream_normed_f32 = stream_normed_f32_ptr;
   __half* GGML_CUDA_RESTRICT stream_normed_f16 = stream_normed_f16_ptr;
+  std::uint8_t* GGML_CUDA_RESTRICT mxfp8_codes = mxfp8_codes_ptr;
+  std::uint8_t* GGML_CUDA_RESTRICT mxfp8_scales = mxfp8_scales_ptr;
   float* GGML_CUDA_RESTRICT post_out = post_out_ptr;
   float* GGML_CUDA_RESTRICT comb_out = comb_out_ptr;
   constexpr int kTileW4 = (kStrip == 4) ? 64 : 32;  // 16 KiB (kStrip=4,8) or 32 KiB (kStrip=16)
@@ -634,11 +672,14 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     __syncthreads();
 
     // Step D: float4 vectorized HcPre + RmsNorm(W) * norm with single multi-token BlockReduce.
+    constexpr bool kHasF32Norm = (kNormMode == 0 || kNormMode == 2 || kNormMode == 4);
+    constexpr bool kHasF16Norm = (kNormMode == 1 || kNormMode == 2);
     auto store_out4 = [&](std::int64_t tok, int d4, float4 v) {
       const std::int64_t elem_off = tok * w64 + static_cast<std::int64_t>(d4) * 4;
-      float* f32_dst = (kNormMode != 1) ? (stream_normed_f32 + elem_off) : nullptr;
-      __half* f16_dst = (kNormMode != 0) ? (stream_normed_f16 + elem_off) : nullptr;
+      float* f32_dst = kHasF32Norm ? (stream_normed_f32 + elem_off) : nullptr;
+      __half* f16_dst = kHasF16Norm ? (stream_normed_f16 + elem_off) : nullptr;
       StoreNormOut4<kNormMode>(f32_dst, f16_dst, v, stream_norm_st);
+      StoreNormMxfp8<kNormMode>(mxfp8_codes, mxfp8_scales, tok, d4, width, v, stream_norm_st);
     };
     auto reduce_multi_ss = [&](float* ss_f) {
       for (int b = 0; b < m; ++b) {
@@ -669,7 +710,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
         const float p2 = pre_s[b][2];
         const float p3 = pre_s[b][3];
         const HSrcT* h_tok = h_src + static_cast<std::int64_t>(t_base + b) * (4 * w64);
-        float* out_f32 = (kNormMode != 1)
+        float* out_f32 = kHasF32Norm
                              ? (stream_normed_f32 + static_cast<std::int64_t>(t_base + b) * w64)
                              : nullptr;
         for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
@@ -682,7 +723,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
                                        fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
                                        fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
                                        fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
-          if constexpr (kNormMode != 1) {
+          if constexpr (kHasF32Norm) {
             reinterpret_cast<float4*>(out_f32)[d4] = v;
           }
           ss_f[b] += SumSq4(v);
@@ -692,7 +733,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
       for (int b = 0; b < m; ++b) {
         const float inv_rms_f = inv_rms_s[b];
         const HSrcT* h_tok = h_src + static_cast<std::int64_t>(t_base + b) * (4 * w64);
-        float* out_f32 = (kNormMode != 1)
+        float* out_f32 = kHasF32Norm
                              ? (stream_normed_f32 + static_cast<std::int64_t>(t_base + b) * w64)
                              : nullptr;
         const float p0 = pre_s[b][0];
@@ -701,7 +742,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
         const float p3 = pre_s[b][3];
         for (int d4 = tid; d4 < width4; d4 += kPrefillThreads) {
           float4 fv{};
-          if constexpr (kNormMode != 1) {
+          if constexpr (kHasF32Norm) {
             fv = reinterpret_cast<float4*>(out_f32)[d4];
           } else {
             const std::int64_t off = static_cast<std::int64_t>(d4) * 4;
@@ -767,6 +808,26 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
       run_two_pass_d();
     }
     __syncthreads();
+  }
+  if constexpr (kNormMode == 3 || kNormMode == 4) {
+    if (blockIdx.x == 0U) {
+      const auto padded_rows =
+          static_cast<int>(device::mxfp8::PaddedRows(static_cast<std::uint64_t>(tokens)));
+      const int pad_rows = padded_rows - tokens;
+      if (pad_rows > 0) {
+        const int blocks_per_row = width >> 5;
+        const int scale_words_per_row = blocks_per_row >> 2;
+        const int total_words = pad_rows * scale_words_per_row;
+        for (int idx = tid; idx < total_words; idx += kPrefillThreads) {
+          const int r = tokens + (idx / scale_words_per_row);
+          const int b4 = idx % scale_words_per_row;
+          const std::uint64_t at = device::mxfp8::SfOffset(
+              static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b4) * 4ULL,
+              static_cast<std::uint64_t>(blocks_per_row));
+          *reinterpret_cast<std::uint32_t*>(mxfp8_scales + at) = 0U;
+        }
+      }
+    }
   }
   ggml_cuda_pdl_lc();
 }
@@ -2016,13 +2077,22 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
 
   auto* out_bytes = static_cast<std::byte*>(node->data);
   HOutT* h_out = kHasPost ? reinterpret_cast<HOutT*>(out_bytes + layout.h_off) : nullptr;
+  constexpr bool kHasF32Norm = (kNormMode == 0 || kNormMode == 2 || kNormMode == 4);
+  constexpr bool kHasF16Norm = (kNormMode == 1 || kNormMode == 2);
+  constexpr bool kHasMxfp8Norm = (kNormMode == 3 || kNormMode == 4);
   float* stream_normed_f32 =
-      (kNormMode != 1) ? reinterpret_cast<float*>(out_bytes + layout.normed_off) : nullptr;
+      kHasF32Norm ? reinterpret_cast<float*>(out_bytes + layout.normed_off) : nullptr;
   __half* stream_normed_f16 =
       (kNormMode == 1)
           ? reinterpret_cast<__half*>(out_bytes + layout.normed_off)
           : ((kNormMode == 2) ? reinterpret_cast<__half*>(out_bytes + layout.normed_f16_off)
                               : nullptr);
+  std::uint8_t* mxfp8_codes =
+      kHasMxfp8Norm ? reinterpret_cast<std::uint8_t*>(out_bytes + layout.normed_mxfp8_off)
+                    : nullptr;
+  std::uint8_t* mxfp8_scales =
+      kHasMxfp8Norm ? reinterpret_cast<std::uint8_t*>(out_bytes + layout.normed_mxfp8_scales_off)
+                    : nullptr;
   float* post_out = reinterpret_cast<float*>(out_bytes + layout.post_off);
   float* comb_out = reinterpret_cast<float*>(out_bytes + layout.comb_off);
 
@@ -2035,8 +2105,8 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
   const std::uintptr_t h_in_align = sizeof(HInT) * 4;
   const std::uintptr_t h_out_align = sizeof(HOutT) * 4;
   const std::uintptr_t y_add_align = y_add_f16 ? 8 : 16;
-  const bool norm_f32_aligned = (kNormMode == 1) || AlignedPtr(stream_normed_f32, 16);
-  const bool norm_f16_aligned = (kNormMode == 0) || AlignedPtr(stream_normed_f16, 8);
+  const bool norm_f32_aligned = !kHasF32Norm || AlignedPtr(stream_normed_f32, 16);
+  const bool norm_f16_aligned = !kHasF16Norm || AlignedPtr(stream_normed_f16, 8);
   const bool y_add_aligned =
       !kHasPost || y_add_ptr == nullptr || AlignedPtr(y_add_ptr, y_add_align);
   const bool vec4 = ((width & 3) == 0) && AlignedPtr(residual, h_in_align) &&
@@ -2044,10 +2114,13 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
                     norm_f16_aligned && y_add_aligned &&
                     (!kHasPost || (AlignedPtr(y, y_align) && AlignedPtr(h_out, h_out_align)));
 
-  if (sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
+  if (kHasMxfp8Norm || sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip8 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip16) {
-    const std::int64_t norm_bytes_per_elem = (kNormMode == 2) ? 6LL : (kNormMode == 1 ? 2LL : 4LL);
+    const std::int64_t norm_bytes_per_elem =
+        (kNormMode == 4)
+            ? 5LL
+            : (kNormMode == 3 ? 1LL : (kNormMode == 2 ? 6LL : (kNormMode == 1 ? 2LL : 4LL)));
     const bool stream_norm_st =
         l2_bytes > 0 && static_cast<std::int64_t>(tokens) * width * norm_bytes_per_elem >
                             (static_cast<std::int64_t>(l2_bytes) / 2);
@@ -2067,12 +2140,20 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
       }
       const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(grid_strips)),
                                               dim3(kPrefillThreads), 0, stream);
-      if (vec4) {
+      if constexpr (kHasMxfp8Norm) {
         ggml_cuda_kernel_launch(
             CorridorPrefillVec4Kernel<WeightT, YT, HInT, HOutT, kNormMode, kHasPost, kStrip>, lp, y,
             y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, scale, base, norm, h_out,
-            stream_normed_f32, stream_normed_f16, post_out, comb_out, width, tokens, post_nb1,
-            comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters, stream_norm_st);
+            stream_normed_f32, stream_normed_f16, mxfp8_codes, mxfp8_scales, post_out, comb_out,
+            width, tokens, post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters,
+            stream_norm_st);
+      } else if (vec4) {
+        ggml_cuda_kernel_launch(
+            CorridorPrefillVec4Kernel<WeightT, YT, HInT, HOutT, kNormMode, kHasPost, kStrip>, lp, y,
+            y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, scale, base, norm, h_out,
+            stream_normed_f32, stream_normed_f16, nullptr, nullptr, post_out, comb_out, width,
+            tokens, post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters,
+            stream_norm_st);
       } else {
         ggml_cuda_kernel_launch(
             CorridorPrefillScalarKernel<WeightT, YT, HInT, HOutT, kNormMode, kHasPost, kStrip>, lp,
@@ -2091,89 +2172,91 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
     return;
   }
 
-  const SplitKGeometry geom = ComputeSplitKGeometry(nsm, width, tokens);
-  float* partials = reinterpret_cast<float*>(scratch_base + geom.partials_off);
-  float* pre_scratch = reinterpret_cast<float*>(scratch_base + geom.pre_off);
-  float* ss_partial = reinterpret_cast<float*>(scratch_base + geom.ss_partial_off);
-  using HSrcT = std::conditional_t<kHasPost, HOutT, HInT>;
-  const HSrcT* h_src = nullptr;
-  if constexpr (kHasPost) {
-    h_src = h_out;
-  } else {
-    h_src = residual;
-  }
+  if constexpr (!kHasMxfp8Norm) {
+    const SplitKGeometry geom = ComputeSplitKGeometry(nsm, width, tokens);
+    float* partials = reinterpret_cast<float*>(scratch_base + geom.partials_off);
+    float* pre_scratch = reinterpret_cast<float*>(scratch_base + geom.pre_off);
+    float* ss_partial = reinterpret_cast<float*>(scratch_base + geom.ss_partial_off);
+    using HSrcT = std::conditional_t<kHasPost, HOutT, HInT>;
+    const HSrcT* h_src = nullptr;
+    if constexpr (kHasPost) {
+      h_src = h_out;
+    } else {
+      h_src = residual;
+    }
 
-  const ggml_cuda_kernel_launch_params mix_lp(dim3(static_cast<unsigned>(geom.chunks)),
-                                              dim3(kDecodeMixThreads), 0, stream);
-  if (vec4) {
-    if (tokens == 1) {
-      ggml_cuda_kernel_launch(CorridorDecodeMixVec4Kernel<WeightT, YT, HInT, HOutT, kHasPost, true>,
+    const ggml_cuda_kernel_launch_params mix_lp(dim3(static_cast<unsigned>(geom.chunks)),
+                                                dim3(kDecodeMixThreads), 0, stream);
+    if (vec4) {
+      if (tokens == 1) {
+        ggml_cuda_kernel_launch(
+            CorridorDecodeMixVec4Kernel<WeightT, YT, HInT, HOutT, kHasPost, true>, mix_lp, y,
+            y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out, partials, width, tokens,
+            geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
+      } else {
+        ggml_cuda_kernel_launch(
+            CorridorDecodeMixVec4Kernel<WeightT, YT, HInT, HOutT, kHasPost, false>, mix_lp, y,
+            y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out, partials, width, tokens,
+            geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
+      }
+    } else {
+      ggml_cuda_kernel_launch(CorridorDecodeMixScalarKernel<WeightT, YT, HInT, HOutT, kHasPost>,
                               mix_lp, y, y_add_ptr, y_add_f16, residual, post_in, comb_in, fn,
                               h_out, partials, width, tokens, geom.chunk_w, geom.chunks, post_nb1,
                               comb_nb1, comb_nb2);
-    } else {
-      ggml_cuda_kernel_launch(
-          CorridorDecodeMixVec4Kernel<WeightT, YT, HInT, HOutT, kHasPost, false>, mix_lp, y,
-          y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out, partials, width, tokens,
-          geom.chunk_w, geom.chunks, post_nb1, comb_nb1, comb_nb2);
     }
-  } else {
-    ggml_cuda_kernel_launch(CorridorDecodeMixScalarKernel<WeightT, YT, HInT, HOutT, kHasPost>,
-                            mix_lp, y, y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, h_out,
-                            partials, width, tokens, geom.chunk_w, geom.chunks, post_nb1, comb_nb1,
-                            comb_nb2);
-  }
 
-  if (sched == SinkhornCorridorSchedule::kSplitKSingleFinish) {
-    if (vec4) {
-      if (width <= 1024) {
-        const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(256), 0,
-                                                stream);
-        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 256, true, kNormMode>, lp,
-                                partials, h_src, scale, base, norm, stream_normed_f32,
-                                stream_normed_f16, post_out, comb_out, width, geom.chunks,
-                                params.rms_eps, params.hc_eps, iters);
+    if (sched == SinkhornCorridorSchedule::kSplitKSingleFinish) {
+      if (vec4) {
+        if (width <= 1024) {
+          const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(256), 0,
+                                                  stream);
+          ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 256, true, kNormMode>, lp,
+                                  partials, h_src, scale, base, norm, stream_normed_f32,
+                                  stream_normed_f16, post_out, comb_out, width, geom.chunks,
+                                  params.rms_eps, params.hc_eps, iters);
+        } else {
+          const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024),
+                                                  0, stream);
+          ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 1024, true, kNormMode>,
+                                  lp, partials, h_src, scale, base, norm, stream_normed_f32,
+                                  stream_normed_f16, post_out, comb_out, width, geom.chunks,
+                                  params.rms_eps, params.hc_eps, iters);
+        }
       } else {
         const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
                                                 stream);
-        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 1024, true, kNormMode>, lp,
+        ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 1024, false, kNormMode>, lp,
                                 partials, h_src, scale, base, norm, stream_normed_f32,
                                 stream_normed_f16, post_out, comb_out, width, geom.chunks,
                                 params.rms_eps, params.hc_eps, iters);
       }
-    } else {
-      const ggml_cuda_kernel_launch_params lp(dim3(static_cast<unsigned>(tokens)), dim3(1024), 0,
-                                              stream);
-      ggml_cuda_kernel_launch(CorridorDecodeFinishSingleKernel<HSrcT, 1024, false, kNormMode>, lp,
-                              partials, h_src, scale, base, norm, stream_normed_f32,
-                              stream_normed_f16, post_out, comb_out, width, geom.chunks,
-                              params.rms_eps, params.hc_eps, iters);
+      return;
     }
-    return;
-  }
 
-  ggml_cuda_kernel_launch(
-      CorridorDecodeSinkhornKernel,
-      ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(tokens)), dim3(128), 0, stream),
-      partials, scale, base, pre_scratch, post_out, comb_out, width, geom.chunks, params.rms_eps,
-      params.hc_eps, iters);
-  const ggml_cuda_kernel_launch_params pre_lp(
-      dim3(static_cast<unsigned>(geom.chunks_pre), static_cast<unsigned>(tokens)),
-      dim3(kDecodePreThreads), 0, stream);
-  if (vec4) {
-    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<HSrcT, true, kNormMode>, pre_lp, h_src,
-                            pre_scratch, stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
-                            geom.chunks_pre);
-    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<HSrcT, true, kNormMode>, pre_lp, h_src,
-                            pre_scratch, ss_partial, norm, stream_normed_f32, stream_normed_f16,
-                            width, geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
-  } else {
-    ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<HSrcT, false, kNormMode>, pre_lp, h_src,
-                            pre_scratch, stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
-                            geom.chunks_pre);
-    ggml_cuda_kernel_launch(CorridorDecodeNormKernel<HSrcT, false, kNormMode>, pre_lp, h_src,
-                            pre_scratch, ss_partial, norm, stream_normed_f32, stream_normed_f16,
-                            width, geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
+    ggml_cuda_kernel_launch(
+        CorridorDecodeSinkhornKernel,
+        ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(tokens)), dim3(128), 0, stream),
+        partials, scale, base, pre_scratch, post_out, comb_out, width, geom.chunks, params.rms_eps,
+        params.hc_eps, iters);
+    const ggml_cuda_kernel_launch_params pre_lp(
+        dim3(static_cast<unsigned>(geom.chunks_pre), static_cast<unsigned>(tokens)),
+        dim3(kDecodePreThreads), 0, stream);
+    if (vec4) {
+      ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<HSrcT, true, kNormMode>, pre_lp, h_src,
+                              pre_scratch, stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
+                              geom.chunks_pre);
+      ggml_cuda_kernel_launch(CorridorDecodeNormKernel<HSrcT, true, kNormMode>, pre_lp, h_src,
+                              pre_scratch, ss_partial, norm, stream_normed_f32, stream_normed_f16,
+                              width, geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
+    } else {
+      ggml_cuda_kernel_launch(CorridorDecodeFoldKernel<HSrcT, false, kNormMode>, pre_lp, h_src,
+                              pre_scratch, stream_normed_f32, ss_partial, width, geom.chunk_pre_w,
+                              geom.chunks_pre);
+      ggml_cuda_kernel_launch(CorridorDecodeNormKernel<HSrcT, false, kNormMode>, pre_lp, h_src,
+                              pre_scratch, ss_partial, norm, stream_normed_f32, stream_normed_f16,
+                              width, geom.chunk_pre_w, geom.chunks_pre, params.rms_eps);
+    }
   }
 }
 
@@ -2192,6 +2275,9 @@ std::expected<std::uint64_t, KernelFailure> PlanSinkhornCorridor(const LaunchCon
     return std::unexpected(checked.error());
   }
   const auto params = SinkhornCorridorParamsOf(node);
+  if (params.mxfp8_normed != 0U) {
+    return std::uint64_t{0};
+  }
   const bool has_post = params.has_post != 0U;
   const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
   const int width = static_cast<int>(x->ne[0]);
@@ -2216,21 +2302,27 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
   const bool f16_normed = params.f16_normed == 1U;
   const bool dual_normed = params.f16_normed == 2U;
   const bool bf16_h_out = params.bf16_h_out == 1U;
+  const std::uint32_t mxfp8_normed = params.mxfp8_normed;
   const bool y_f16 = has_post && node->src[0]->type == GGML_TYPE_F16;
   const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
   const bool bf16_h_in = has_post && x->type == GGML_TYPE_BF16;
   const ggml_tensor* fn = has_post ? node->src[4] : node->src[1];
   const auto layout = *SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
                                              static_cast<std::uint64_t>(x->ne[2]), has_post,
-                                             f16_normed, dual_normed, bf16_h_out);
+                                             f16_normed, dual_normed, bf16_h_out, mxfp8_normed);
   const int width = static_cast<int>(layout.width);
   const int tokens = static_cast<int>(layout.rows);
   const int device = launch.device();
   const int nsm = Device(launch).nsm;
   const int l2_bytes = QueryL2CacheBytes(device);
 
-  const SinkhornCorridorSchedule resolved =
+  SinkhornCorridorSchedule resolved =
       schedule == SinkhornCorridorSchedule::kAuto ? ResolveAutoSchedule(nsm, tokens) : schedule;
+  if (mxfp8_normed != 0U && resolved != SinkhornCorridorSchedule::kPrefillStrip4 &&
+      resolved != SinkhornCorridorSchedule::kPrefillStrip8 &&
+      resolved != SinkhornCorridorSchedule::kPrefillStrip16) {
+    resolved = SinkhornCorridorSchedule::kPrefillStrip4;
+  }
 
   const std::uint64_t scratch_bytes = (resolved == SinkhornCorridorSchedule::kSplitKSingleFinish ||
                                        resolved == SinkhornCorridorSchedule::kSplitKMultiSmFinish)
@@ -2251,7 +2343,13 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
       using HInT = decltype(hin_tag);
       using HOutT = decltype(hout_tag);
       constexpr bool kPost = decltype(has_post_tag)::value;
-      if (dual_normed) {
+      if (mxfp8_normed == 1U) {
+        DispatchTyped<WeightT, YT, HInT, HOutT, 3, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                          node, scratch_ptr, stream);
+      } else if (mxfp8_normed == 2U) {
+        DispatchTyped<WeightT, YT, HInT, HOutT, 4, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                          node, scratch_ptr, stream);
+      } else if (dual_normed) {
         DispatchTyped<WeightT, YT, HInT, HOutT, 2, kPost>(layout, params, resolved, nsm, l2_bytes,
                                                           node, scratch_ptr, stream);
       } else if (f16_normed) {

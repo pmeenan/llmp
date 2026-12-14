@@ -45,10 +45,11 @@ struct SinkhornCorridorParams {
   std::uint32_t streams = kSinkhornCorridorStreams;
   std::uint32_t iterations = 0;
   std::uint32_t has_post = 0;
-  std::uint32_t f16_normed = 0;  // 0: F32, 1: F16, 2: Dual (F32 + F16)
-  std::uint32_t bf16_h_out = 0;  // 0: F32 h_out, 1: BF16 h_out (only valid when has_post != 0)
+  std::uint32_t f16_normed = 0;    // 0: F32, 1: F16, 2: Dual (F32 + F16)
+  std::uint32_t bf16_h_out = 0;    // 0: F32 h_out, 1: BF16 h_out (only valid when has_post != 0)
+  std::uint32_t mxfp8_normed = 0;  // 0: off, 1: MXFP8-only, 2: Dual (F32 + MXFP8)
 };
-static_assert(sizeof(SinkhornCorridorParams) == 28);
+static_assert(sizeof(SinkhornCorridorParams) == 32);
 
 struct SinkhornCorridorLayout {
   std::uint64_t width = 0;
@@ -59,11 +60,15 @@ struct SinkhornCorridorLayout {
   bool f16_normed = false;
   bool dual_normed = false;
   bool bf16_h_out = false;
+  bool mxfp8_normed = false;
+  bool dual_mxfp8_normed = false;
   std::uint64_t h_off = 0;           // [W, 4, T] F32 or BF16 (only valid when has_post == true)
   std::uint64_t normed_off = 0;      // [W, T] F32 or F16 (256-byte aligned)
   std::uint64_t normed_f16_off = 0;  // [W, T] F16 when dual_normed == true (256-byte aligned)
-  std::uint64_t post_off = 0;        // [4, T] F32
-  std::uint64_t comb_off = 0;        // [4, 4, T] F32
+  std::uint64_t normed_mxfp8_off = 0;         // MXFP8 RowsLayout codes (256-byte aligned)
+  std::uint64_t normed_mxfp8_scales_off = 0;  // MXFP8 RowsLayout swizzled E8M0 scales
+  std::uint64_t post_off = 0;                 // [4, T] F32
+  std::uint64_t comb_off = 0;                 // [4, 4, T] F32
   std::uint64_t output_bytes = 0;
 };
 
@@ -82,7 +87,8 @@ enum class SinkhornCorridorSchedule : std::uint8_t {
 // overflowing dimensions. Supports any positive width, rows, and 4 streams.
 std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
     std::uint64_t width, std::uint64_t streams, std::uint64_t rows, bool has_post,
-    bool f16_normed = false, bool dual_normed = false, bool bf16_h_out = false);
+    bool f16_normed = false, bool dual_normed = false, bool bf16_h_out = false,
+    std::uint32_t mxfp8_normed = 0);
 
 bool SinkhornCorridorWeightType(ggml_type type);
 
@@ -98,8 +104,14 @@ ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_te
                                   const SinkhornCorridorParams& params,
                                   ggml_tensor* y_add = nullptr);
 
+// Wrapper around SinkhornCorridorInit that sizes an unallocated blob tensor
+// to match `params.mxfp8_normed` when direct MXFP8 normed output is active.
+ggml_tensor* SinkhornCorridorInitCompact(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
+                                         ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
+                                         const SinkhornCorridorParams& params);
+
 // Wrapper around SinkhornCorridorPost that sizes an unallocated blob tensor
-// to match `params.bf16_h_out` when BF16 residual carry is active.
+// to match `params.bf16_h_out` and `params.mxfp8_normed` when active.
 ggml_tensor* SinkhornCorridorPostCompact(ggml_context* context, ggml_tensor* y,
                                          ggml_tensor* residual, ggml_tensor* post_in,
                                          ggml_tensor* comb_in, ggml_tensor* fn, ggml_tensor* scale,

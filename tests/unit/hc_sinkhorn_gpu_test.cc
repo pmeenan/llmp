@@ -29,6 +29,7 @@
 
 #include "base/bytes.h"
 #include "ggml.h"
+#include "kernels/device/mxfp8_cutlass.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/launch.h"
@@ -2043,6 +2044,300 @@ TEST_F(HcSinkhornGpuTest, Bf16ResidualCarryParityAndBench) {
 
   ASSERT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
   ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
+}
+
+TEST_F(HcSinkhornGpuTest, CorridorPrefillDirectMxfp8BitExactParityAndBench) {
+  constexpr std::int64_t kW = 4096;
+  constexpr std::int64_t kFlat = kW * 4;
+  constexpr float kRmsEps = 1e-6F;
+  constexpr float kHcEps = 1e-6F;
+  constexpr int kIterations = 20;
+
+  const auto to_bf16 = [](const std::vector<float>& src) {
+    std::vector<std::uint16_t> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &src[i], sizeof(bits));
+      const std::uint32_t round_bias = 0x7FFFU + ((bits >> 16U) & 1U);
+      dst[i] = static_cast<std::uint16_t>((bits + round_bias) >> 16U);
+    }
+    return dst;
+  };
+
+  struct ParityCase {
+    std::int64_t tokens;
+    bool has_post;
+    bool bf16_carry;
+    std::uint32_t mxfp8_mode;  // 1: MXFP8-only, 2: Dual F32 + MXFP8
+  };
+  const std::vector<ParityCase> cases{
+      {300, true, true, 1U},    // non-128-multiple (padding-row scale zeroing), BF16 carry, MXFP8
+      {300, true, false, 2U},   // non-128-multiple, F32 carry, Dual F32 + MXFP8
+      {512, true, true, 1U},    // 128-multiple, BF16 carry, MXFP8-only
+      {300, false, false, 1U},  // Init (no post), MXFP8-only
+      {300, false, false, 2U},  // Init (no post), Dual F32 + MXFP8
+  };
+
+  for (const auto& tc : cases) {
+    auto next_arena = TensorArena::Create(4096);
+    ASSERT_TRUE(next_arena.has_value());
+    arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+    std::vector<void*> temps;
+
+    const auto y_h = NormalF32(801, static_cast<std::size_t>(kW * tc.tokens), 0.5F);
+    const auto h_h = NormalF32(802, static_cast<std::size_t>(kFlat * tc.tokens), 0.5F);
+    const auto h_bf16 = to_bf16(h_h);
+    const auto pin_h = NormalF32(803, static_cast<std::size_t>(4 * tc.tokens), 0.5F);
+    const auto cin_h = NormalF32(804, static_cast<std::size_t>(16 * tc.tokens), 0.25F);
+    const auto fn_bf16 = to_bf16(NormalF32(805, static_cast<std::size_t>(kFlat * 24), 0.02F));
+    const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+    const auto b_h = NormalF32(806, 24, 0.3F);
+    const auto n_h = NormalF32(807, kW, 0.4F);
+
+    auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, tc.tokens), y_h, &temps);
+    ggml_tensor* h_t =
+        (tc.has_post && tc.bf16_carry)
+            ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kW, 4, tc.tokens), h_bf16, &temps)
+            : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, tc.tokens), h_h, &temps);
+    auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tc.tokens), pin_h, &temps);
+    auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tc.tokens), cin_h, &temps);
+    auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps);
+    auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+    auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+    auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
+
+    // Reference: unfused CorridorPrefillVec4Kernel (F32 normed) + Mxfp8Quantize.
+    const SinkhornCorridorParams ref_p{.rms_eps = kRmsEps,
+                                       .hc_eps = kHcEps,
+                                       .streams = 4,
+                                       .iterations = kIterations,
+                                       .has_post = tc.has_post ? 1U : 0U,
+                                       .f16_normed = 0U,
+                                       .bf16_h_out = (tc.has_post && tc.bf16_carry) ? 1U : 0U,
+                                       .mxfp8_normed = 0U};
+    ggml_tensor* ref_corr =
+        tc.has_post ? Place(kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t,
+                                                            b_t, n_t, ref_p),
+                            {}, &temps)
+                    : Place(kg::SinkhornCorridorInitCompact(c(), h_t, fn_t, s_t, b_t, n_t, ref_p),
+                            {}, &temps);
+    ASSERT_NE(ref_corr, nullptr);
+    const auto ref_layout =
+        kg::SinkhornCorridorShape(kW, 4, static_cast<std::uint64_t>(tc.tokens), tc.has_post, false,
+                                  false, tc.has_post && tc.bf16_carry, 0U);
+    ASSERT_TRUE(ref_layout.has_value());
+
+    ggml_tensor* ref_normed_view =
+        ggml_view_2d(c(), ref_corr, kW, tc.tokens, static_cast<std::size_t>(kW) * sizeof(float),
+                     static_cast<std::size_t>(ref_layout->normed_off));
+    ggml_tensor* ref_q = Place(kg::Mxfp8Quantize(c(), ref_normed_view), {}, &temps);
+    ASSERT_NE(ref_q, nullptr);
+
+    // Fused: CorridorPrefillVec4Kernel with direct MXFP8 output.
+    const SinkhornCorridorParams fused_p{.rms_eps = kRmsEps,
+                                         .hc_eps = kHcEps,
+                                         .streams = 4,
+                                         .iterations = kIterations,
+                                         .has_post = tc.has_post ? 1U : 0U,
+                                         .f16_normed = 0U,
+                                         .bf16_h_out = (tc.has_post && tc.bf16_carry) ? 1U : 0U,
+                                         .mxfp8_normed = tc.mxfp8_mode};
+    ggml_tensor* fused_corr =
+        tc.has_post ? Place(kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t,
+                                                            b_t, n_t, fused_p),
+                            {}, &temps)
+                    : Place(kg::SinkhornCorridorInitCompact(c(), h_t, fn_t, s_t, b_t, n_t, fused_p),
+                            {}, &temps);
+    ASSERT_NE(fused_corr, nullptr);
+    const auto fused_layout =
+        kg::SinkhornCorridorShape(kW, 4, static_cast<std::uint64_t>(tc.tokens), tc.has_post, false,
+                                  false, tc.has_post && tc.bf16_carry, tc.mxfp8_mode);
+    ASSERT_TRUE(fused_layout.has_value());
+    EXPECT_EQ(ggml_nbytes(fused_corr), fused_layout->output_bytes);
+
+    // Poison both output blobs before launch so padding-row zeroing is actually verified.
+    ASSERT_EQ(cudaMemset(ref_q->data, 0xAA, ggml_nbytes(ref_q)), cudaSuccess);
+    ASSERT_EQ(cudaMemset(fused_corr->data, 0x55, ggml_nbytes(fused_corr)), cudaSuccess);
+
+    ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), ref_corr,
+                                                    SinkhornCorridorSchedule::kPrefillStrip4)
+                    .has_value());
+    ASSERT_TRUE(kg::RunMxfp8Quantize(launch(), ref_q).has_value());
+    ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), fused_corr,
+                                                    SinkhornCorridorSchedule::kPrefillStrip4)
+                    .has_value());
+    ASSERT_TRUE(Finish());
+
+    const llmp::kernels::device::mxfp8::RowsLayout rows_layout{
+        .k = static_cast<std::uint64_t>(kW), .rows = static_cast<std::uint64_t>(tc.tokens)};
+    ASSERT_EQ(ggml_nbytes(ref_q), rows_layout.bytes());
+
+    std::vector<std::uint8_t> h_ref_q(rows_layout.bytes());
+    std::vector<std::uint8_t> h_fused_blob(fused_layout->output_bytes);
+    std::vector<std::uint8_t> h_ref_blob(ref_layout->output_bytes);
+    ASSERT_EQ(cudaMemcpy(h_ref_q.data(), ref_q->data, h_ref_q.size(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_fused_blob.data(), fused_corr->data, h_fused_blob.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(h_ref_blob.data(), ref_corr->data, h_ref_blob.size(), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+
+    // 1. Bit-exact MXFP8 codes [tokens * W] and swizzled E8M0 scales [PaddedRows(tokens) * W/32].
+    const std::size_t code_bytes =
+        static_cast<std::size_t>(tc.tokens) * static_cast<std::size_t>(kW);
+    const std::size_t scale_bytes = rows_layout.bytes() - rows_layout.scales();
+    EXPECT_EQ(std::memcmp(h_ref_q.data(), h_fused_blob.data() + fused_layout->normed_mxfp8_off,
+                          code_bytes),
+              0)
+        << "MXFP8 codes not bit-exact for T=" << tc.tokens << " post=" << tc.has_post
+        << " mode=" << tc.mxfp8_mode;
+    EXPECT_EQ(std::memcmp(h_ref_q.data() + rows_layout.scales(),
+                          h_fused_blob.data() + fused_layout->normed_mxfp8_scales_off, scale_bytes),
+              0)
+        << "MXFP8 scales not bit-exact for T=" << tc.tokens << " post=" << tc.has_post
+        << " mode=" << tc.mxfp8_mode;
+
+    // 2. Bit-exact post_out and comb_out (and F32 normed when mxfp8_mode == 2).
+    EXPECT_EQ(std::memcmp(h_ref_blob.data() + ref_layout->post_off,
+                          h_fused_blob.data() + fused_layout->post_off,
+                          static_cast<std::size_t>(4 * tc.tokens) * sizeof(float)),
+              0);
+    EXPECT_EQ(std::memcmp(h_ref_blob.data() + ref_layout->comb_off,
+                          h_fused_blob.data() + fused_layout->comb_off,
+                          static_cast<std::size_t>(16 * tc.tokens) * sizeof(float)),
+              0);
+    if (tc.mxfp8_mode == 2U) {
+      EXPECT_EQ(std::memcmp(h_ref_blob.data() + ref_layout->normed_off,
+                            h_fused_blob.data() + fused_layout->normed_off,
+                            static_cast<std::size_t>(kW * tc.tokens) * sizeof(float)),
+                0);
+    }
+
+    FreeTemporary(temps);
+  }
+
+  // Benchmark W=4096, T=8192 (BF16 residual carry, matching GLM-5.3 8K prefill):
+  // Unfused (Corridor F32 + Mxfp8Quantize) vs Fused MXFP8-only (mode 1) vs Fused Dual (mode 2).
+  constexpr std::int64_t kTokens = 8192;
+  auto next_arena = TensorArena::Create(4096);
+  ASSERT_TRUE(next_arena.has_value());
+  arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+  std::vector<void*> temps;
+  const auto y_h = NormalF32(901, static_cast<std::size_t>(kW * kTokens), 0.5F);
+  const auto h_bf16 = to_bf16(NormalF32(902, static_cast<std::size_t>(kFlat * kTokens), 0.5F));
+  const auto pin_h = NormalF32(903, static_cast<std::size_t>(4 * kTokens), 0.5F);
+  const auto cin_h = NormalF32(904, static_cast<std::size_t>(16 * kTokens), 0.25F);
+  const auto fn_bf16 = to_bf16(NormalF32(905, static_cast<std::size_t>(kFlat * 24), 0.02F));
+  const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+  const auto b_h = NormalF32(906, 24, 0.3F);
+  const auto n_h = NormalF32(907, kW, 0.4F);
+
+  auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kTokens), y_h, &temps);
+  auto* h_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kW, 4, kTokens), h_bf16, &temps);
+  auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kTokens), pin_h, &temps);
+  auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, kTokens), cin_h, &temps);
+  auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps);
+  auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+  auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+  auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
+
+  const SinkhornCorridorParams p_f32{.rms_eps = kRmsEps,
+                                     .hc_eps = kHcEps,
+                                     .streams = 4,
+                                     .iterations = kIterations,
+                                     .has_post = 1,
+                                     .f16_normed = 0,
+                                     .bf16_h_out = 1,
+                                     .mxfp8_normed = 0};
+  const SinkhornCorridorParams p_mxfp8{.rms_eps = kRmsEps,
+                                       .hc_eps = kHcEps,
+                                       .streams = 4,
+                                       .iterations = kIterations,
+                                       .has_post = 1,
+                                       .f16_normed = 0,
+                                       .bf16_h_out = 1,
+                                       .mxfp8_normed = 1};
+  const SinkhornCorridorParams p_dual{.rms_eps = kRmsEps,
+                                      .hc_eps = kHcEps,
+                                      .streams = 4,
+                                      .iterations = kIterations,
+                                      .has_post = 1,
+                                      .f16_normed = 0,
+                                      .bf16_h_out = 1,
+                                      .mxfp8_normed = 2};
+
+  auto* corr_f32 = Place(
+      kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, p_f32), {},
+      &temps);
+  const auto l_f32 = kg::SinkhornCorridorShape(kW, 4, kTokens, true, false, false, true, 0U);
+  ASSERT_TRUE(l_f32.has_value());
+  auto* normed_view =
+      ggml_view_2d(c(), corr_f32, kW, kTokens, static_cast<std::size_t>(kW) * sizeof(float),
+                   static_cast<std::size_t>(l_f32->normed_off));
+  auto* q_node = Place(kg::Mxfp8Quantize(c(), normed_view), {}, &temps);
+  auto* corr_mxfp8 = Place(
+      kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, p_mxfp8),
+      {}, &temps);
+  auto* corr_dual = Place(
+      kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, p_dual), {},
+      &temps);
+  ASSERT_NE(corr_f32, nullptr);
+  ASSERT_NE(q_node, nullptr);
+  ASSERT_NE(corr_mxfp8, nullptr);
+  ASSERT_NE(corr_dual, nullptr);
+
+  cudaStream_t raw_stream = static_cast<cudaStream_t>(launch().native_stream().handle);
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  const auto time_fn = [&](auto&& fn) -> double {
+    for (int i = 0; i < 3; ++i) fn();
+    EXPECT_TRUE(Finish());
+    constexpr int kReps = 10;
+    EXPECT_EQ(cudaEventRecord(ev0, raw_stream), cudaSuccess);
+    for (int i = 0; i < kReps; ++i) fn();
+    EXPECT_EQ(cudaEventRecord(ev1, raw_stream), cudaSuccess);
+    EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float ms = 0.0F;
+    EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    return static_cast<double>(ms) / static_cast<double>(kReps);
+  };
+
+  const double unfused_ms = time_fn([&]() {
+    ASSERT_TRUE(
+        kg::RunSinkhornCorridorWithSchedule(launch(), corr_f32, SinkhornCorridorSchedule::kAuto)
+            .has_value());
+    ASSERT_TRUE(kg::RunMxfp8Quantize(launch(), q_node).has_value());
+  });
+  const double mxfp8_only_ms = time_fn([&]() {
+    ASSERT_TRUE(
+        kg::RunSinkhornCorridorWithSchedule(launch(), corr_mxfp8, SinkhornCorridorSchedule::kAuto)
+            .has_value());
+  });
+  const double dual_ms = time_fn([&]() {
+    ASSERT_TRUE(
+        kg::RunSinkhornCorridorWithSchedule(launch(), corr_dual, SinkhornCorridorSchedule::kAuto)
+            .has_value());
+  });
+
+  std::println(
+      "Bench CorridorPrefill MXFP8 W=4096 T=8192 BF16->BF16: "
+      "Unfused(F32+Quantize)={:.3f} ms (85x={:.1f} ms) | "
+      "Fused(MXFP8-only)={:.3f} ms (85x={:.1f} ms, delta={:+.1f} ms, blob={:.1f} MiB) | "
+      "Fused(Dual F32+MXFP8)={:.3f} ms (85x={:.1f} ms, delta={:+.1f} ms, blob={:.1f} MiB)",
+      unfused_ms, unfused_ms * 85.0, mxfp8_only_ms, mxfp8_only_ms * 85.0,
+      (mxfp8_only_ms - unfused_ms) * 85.0,
+      static_cast<double>(ggml_nbytes(corr_mxfp8)) / (1024.0 * 1024.0), dual_ms, dual_ms * 85.0,
+      (dual_ms - unfused_ms) * 85.0,
+      static_cast<double>(ggml_nbytes(corr_dual)) / (1024.0 * 1024.0));
+
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+  FreeTemporary(temps);
 }
 
 }  // namespace

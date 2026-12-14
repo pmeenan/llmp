@@ -4317,7 +4317,8 @@ std::optional<ResidualAdd> ResidualOf(const MatchContext& c, TensorId product) {
 // implementation takes that too. The anchor is the product.
 std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& p = c.node(anchor);
-  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p) || !p.src[1].valid())
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p) || !p.src[1].valid() ||
+      c.tensor(p.src[0]).format.encoding == format::Encoding::kExl3Trellis)
     return std::nullopt;
   const NodeId glu = c.graph().producer(p.src[1]);
   if (!glu.valid() || c.taken(glu)) return std::nullopt;
@@ -4409,6 +4410,67 @@ std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
   auto m = Fusion(c, nodes, sources, params);
   if (!m || !Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources, p.outputs(), m->params))
     return std::nullopt;
+  return m;
+}
+
+// W12-A: A dense EXL3 MXFP8 product (already sealed with kMxfp8F32 by round 0's
+// trellis_mxfp8_inputs under D-126 kMxfp8ProductInput) reading a private
+// Op::kGlu(gate, up) fuses into FusedKind::kGluMatMul so GluToMxfp8Kernel
+// quantizes GLU(gate, up) directly into MXFP8 scratch without materializing an
+// intermediate activation buffer in DRAM.
+std::optional<Match> TrellisMxfp8GluProductMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || p.nsrc != 2 || p.nout != 1 || c.taken(anchor) ||
+      !p.src[1].valid()) {
+    return std::nullopt;
+  }
+  const auto pp = p.Params<ir::ProductParams>();
+  if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+      pp.arithmetic != ir::ProductArithmetic::kMxfp8F32 || pp.reserved != decltype(pp.reserved){} ||
+      pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
+    return std::nullopt;
+  }
+  const auto& w = c.tensor(p.src[0]);
+  const auto& y = c.tensor(p.out[0]);
+  if (w.format.encoding != format::Encoding::kExl3Trellis ||
+      w.format.layout != format::Layout::kExl3Tiles || w.is_view() || w.view_offset != 0 ||
+      w.ne(0) < 128 || (w.ne(0) % 128U) != 0U || w.ne(1) < 128 || (w.ne(1) % 128U) != 0U ||
+      w.ne(2) != 1 || w.ne(3) != 1 ||
+      (y.format.encoding != format::Encoding::kF16 &&
+       y.format.encoding != format::Encoding::kF32) ||
+      y.format.layout != format::Layout::kDense || !ir::IsContiguous(y)) {
+    return std::nullopt;
+  }
+  const NodeId glu = c.graph().producer(p.src[1]);
+  if (!glu.valid() || c.taken(glu)) return std::nullopt;
+  const ir::Node& g = c.node(glu);
+  if (g.key != Prim(Op::kGlu) || g.nsrc != 2 || !g.src[0].valid() || !g.src[1].valid() ||
+      g.src[0] == g.src[1] || g.out[0] != p.src[1] || c.OnlyReader(g.out[0]) != anchor) {
+    return std::nullopt;
+  }
+  const auto gp = g.Params<ir::GluParams>();
+  if (gp.swapped || gp.arithmetic != ir::ProductArithmetic::kImplementation || gp.reserved != 0U) {
+    return std::nullopt;
+  }
+  const TensorId gate = g.src[0];
+  const TensorId up = g.src[1];
+  if (c.graph().root(gate) == c.graph().root(up)) return std::nullopt;
+  const auto& gd = c.tensor(gate);
+  const auto& ud = c.tensor(up);
+  if ((gd.format.encoding != format::Encoding::kF16 &&
+       gd.format.encoding != format::Encoding::kF32) ||
+      gd.format.encoding != ud.format.encoding || gd.format.layout != format::Layout::kDense ||
+      ud.format.layout != format::Layout::kDense || !ir::IsContiguous(gd) ||
+      !ir::IsContiguous(ud) || gd.shape().ne != ud.shape().ne || gd.ne(0) != w.ne(0) ||
+      gd.ne(1) < 128 || gd.ne(2) != 1 || gd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const std::array nodes{glu, anchor};
+  const std::array sources{p.src[0], gate, up};
+  auto m = Fusion(c, nodes, sources, gp);
+  if (!m || !Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources, p.outputs(), m->params)) {
+    return std::nullopt;
+  }
   return m;
 }
 
@@ -6091,6 +6153,12 @@ constexpr std::array kPatterns = {
             .match = &TrellisMxfp8SiblingProductsMatch,
             .own_checks = true,
             .rewrite = &TrellisMxfp8SiblingProductsRewrite,
+            .round = 4},
+    Pattern{.name = "trellis_mxfp8_glu_product",
+            .result = ir::Fused(FusedKind::kGluMatMul),
+            .anchors = kProductAnchors,
+            .match = &TrellisMxfp8GluProductMatch,
+            .rewrite = &Fused<FusedKind::kGluMatMul>,
             .round = 4},
     Pattern{.name = "f16_trellis_glu",
             .result = ir::Primitive(Op::kGlu),

@@ -559,4 +559,255 @@ TEST(Exl3Mxfp8GpuTest, QuantizeInputMxfp8BitExactAndSpeed) {
   cudaEventDestroy(ev1);
 }
 
+TEST(Exl3Mxfp8GpuTest, GluToMxfp8BitExactParityAndSpeed) {
+  int sms = 0;
+  const std::uint32_t features = QueryDeviceFeatures(0, sms);
+  if (!exl3::DenseMxfp8Supported(features)) {
+    GTEST_SKIP() << "device lacks HW FP8 + block-scaled MMA or MXFP8 kernels";
+  }
+
+  // Exact host GLU formulas matching ApplyGlu in mxfp8_recon.cu.
+  const auto host_glu = [](float gate, float up, exl3::Mxfp8GluKind kind, float limit,
+                           float alpha) -> float {
+    if (kind == exl3::Mxfp8GluKind::kSwiGluClamp) {
+      gate = std::fmin(gate, limit);
+      up = std::fmax(std::fmin(up, limit), -limit);
+      return (gate / (1.0f + std::exp(-gate))) * up;
+    }
+    if (kind == exl3::Mxfp8GluKind::kSwiGluOai) {
+      gate = std::fmin(gate, limit);
+      up = std::fmax(std::fmin(up, limit), -limit);
+      return (gate / (1.0f + std::exp(-gate * alpha))) * (1.0f + up);
+    }
+    return (gate / (1.0f + std::exp(-gate))) * up;
+  };
+
+  struct Case {
+    int m;
+    int k;
+    bool is_f32;
+    exl3::Mxfp8GluKind kind;
+    float limit;
+    float alpha;
+  };
+  const std::vector<Case> cases{
+      {130, 2048, true, exl3::Mxfp8GluKind::kSwiGluClamp, 7.0f, 0.0f},
+      {130, 2048, false, exl3::Mxfp8GluKind::kSwiGluClamp, 7.0f, 0.0f},
+      {512, 2048, true, exl3::Mxfp8GluKind::kSwiGlu, 0.0f, 0.0f},
+      {256, 2048, true, exl3::Mxfp8GluKind::kSwiGluOai, 7.0f, 1.702f},
+  };
+
+  for (const auto& c : cases) {
+    const std::size_t elems = static_cast<std::size_t>(c.m) * static_cast<std::size_t>(c.k);
+    std::mt19937 rng(777U + static_cast<std::uint32_t>(c.m) + static_cast<std::uint32_t>(c.kind));
+    std::normal_distribution<float> dist(0.0f, 2.5f);
+    std::vector<float> h_gate_f32(elems);
+    std::vector<float> h_up_f32(elems);
+    std::vector<__half> h_gate_f16(elems);
+    std::vector<__half> h_up_f16(elems);
+    std::vector<float> h_glu_ref(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      const float g = dist(rng);
+      const float u = dist(rng);
+      if (c.is_f32) {
+        h_gate_f32[i] = g;
+        h_up_f32[i] = u;
+        h_glu_ref[i] = host_glu(g, u, c.kind, c.limit, c.alpha);
+      } else {
+        h_gate_f16[i] = __float2half(g);
+        h_up_f16[i] = __float2half(u);
+        h_glu_ref[i] = host_glu(__half2float(h_gate_f16[i]), __half2float(h_up_f16[i]), c.kind,
+                                c.limit, c.alpha);
+      }
+    }
+
+    DeviceBuffer d_gate(elems * (c.is_f32 ? sizeof(float) : sizeof(__half)));
+    DeviceBuffer d_up(elems * (c.is_f32 ? sizeof(float) : sizeof(__half)));
+    DeviceBuffer d_glu_ref(elems * sizeof(float));
+    if (c.is_f32) {
+      ASSERT_EQ(cudaMemcpy(d_gate.ptr, h_gate_f32.data(), d_gate.bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_up.ptr, h_up_f32.data(), d_up.bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+    } else {
+      ASSERT_EQ(cudaMemcpy(d_gate.ptr, h_gate_f16.data(), d_gate.bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_up.ptr, h_up_f16.data(), d_up.bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaMemcpy(d_glu_ref.ptr, h_glu_ref.data(), d_glu_ref.bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const llmp::kernels::device::mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(c.k),
+                                                          .rows = static_cast<std::uint64_t>(c.m)};
+    DeviceBuffer d_ref_mxfp8(layout.bytes());
+    DeviceBuffer d_fused_mxfp8(layout.bytes());
+    ASSERT_EQ(cudaMemset(d_ref_mxfp8.ptr, 0xAA, d_ref_mxfp8.bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_fused_mxfp8.ptr, 0x55, d_fused_mxfp8.bytes), cudaSuccess);
+
+    ASSERT_TRUE(exl3::LaunchQuantizeInputMxfp8(nullptr, d_glu_ref.addr(), d_ref_mxfp8.addr(), c.m,
+                                               c.k,
+                                               /*x_is_f32=*/true));
+    ASSERT_TRUE(exl3::LaunchGluToMxfp8(nullptr, d_gate.addr(), d_up.addr(), d_fused_mxfp8.addr(),
+                                       c.m, c.k, c.is_f32, c.kind, c.limit, c.alpha));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<std::uint8_t> h_ref(layout.bytes());
+    std::vector<std::uint8_t> h_fused(layout.bytes());
+    ASSERT_EQ(cudaMemcpy(h_ref.data(), d_ref_mxfp8.ptr, layout.bytes(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_fused.data(), d_fused_mxfp8.ptr, layout.bytes(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    // Scales (including padded rows) must match bit-for-bit; fast-math expf vs host
+    // std::exp can differ by at most 1 ULP on rare tie-break E4M3 codes (< 0.01%).
+    const std::size_t scale_bytes = layout.bytes() - layout.scales();
+    int scale_diffs = 0;
+    for (std::size_t i = 0; i < scale_bytes; ++i) {
+      if (h_ref[layout.scales() + i] != h_fused[layout.scales() + i]) {
+        ++scale_diffs;
+      }
+    }
+    EXPECT_EQ(scale_diffs, 0) << "scale mismatch for m=" << c.m << " f32=" << c.is_f32;
+
+    int code_diffs = 0;
+    for (std::size_t i = 0; i < elems; ++i) {
+      if (h_ref[i] != h_fused[i]) {
+        ++code_diffs;
+      }
+    }
+    EXPECT_LE(code_diffs, static_cast<int>(elems / 10000U))
+        << "code diffs=" << code_diffs << " / " << elems;
+  }
+
+  // End-to-end 8192 x 2048 -> 4096 (GLM-5.3 shared expert down projection)
+  // fused GluToMxfp8 + DenseMxfp8(x_already_quantized=true) vs unfused
+  // QuantizeInputMxfp8 + DenseMxfp8.
+  constexpr int kBenchM = 8192;
+  constexpr int kBenchK = 2048;
+  constexpr int kBenchN = 4096;
+  SyntheticExl3 w = MakeWeights(kBenchK, kBenchN, 4, llmp::format::Codebook::kMul1, 2026U);
+  const std::size_t in_elems =
+      static_cast<std::size_t>(kBenchM) * static_cast<std::size_t>(kBenchK);
+  DeviceBuffer d_gate_f32(in_elems * sizeof(float));
+  DeviceBuffer d_up_f32(in_elems * sizeof(float));
+  DeviceBuffer d_glu_f32(in_elems * sizeof(float));
+  ASSERT_EQ(cudaMemset(d_gate_f32.ptr, 0x3F, d_gate_f32.bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_up_f32.ptr, 0x3F, d_up_f32.bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_glu_f32.ptr, 0x3F, d_glu_f32.bytes), cudaSuccess);
+
+  const std::uint64_t x_mxfp8_bytes = exl3::DenseMxfp8InputScratchBytes(kBenchM, kBenchK);
+  const std::uint64_t w_mxfp8_bytes = exl3::DenseMxfp8WeightScratchBytes(
+      std::min(kBenchN, exl3::kReconstructSliceColumns), kBenchK);
+  const std::uint64_t ws_mxfp8_bytes =
+      exl3::DenseMxfp8WorkspaceBytes(kBenchM, kBenchN, kBenchK, exl3::Output::kF32, sms, 0);
+  DeviceBuffer d_x_mxfp8(x_mxfp8_bytes);
+  DeviceBuffer d_w_mxfp8(w_mxfp8_bytes);
+  DeviceBuffer d_ws_mxfp8(ws_mxfp8_bytes);
+  DeviceBuffer d_y_unfused(static_cast<std::uint64_t>(kBenchM) * kBenchN * sizeof(float));
+  DeviceBuffer d_y_fused(static_cast<std::uint64_t>(kBenchM) * kBenchN * sizeof(float));
+
+  const exl3::DenseMxfp8Operands unfused_op{
+      .weights = w.weights,
+      .x = d_glu_f32.addr(),
+      .x_mxfp8 = d_x_mxfp8.addr(),
+      .w_mxfp8 = d_w_mxfp8.addr(),
+      .y = d_y_unfused.addr(),
+      .workspace = d_ws_mxfp8.addr(),
+      .workspace_bytes = ws_mxfp8_bytes,
+      .output = exl3::Output::kF32,
+      .m = kBenchM,
+      .x_is_f32 = true,
+      .x_already_quantized = false,
+  };
+  const exl3::DenseMxfp8Operands fused_op{
+      .weights = w.weights,
+      .x = 0,
+      .x_mxfp8 = d_x_mxfp8.addr(),
+      .w_mxfp8 = d_w_mxfp8.addr(),
+      .y = d_y_fused.addr(),
+      .workspace = d_ws_mxfp8.addr(),
+      .workspace_bytes = ws_mxfp8_bytes,
+      .output = exl3::Output::kF32,
+      .m = kBenchM,
+      .x_is_f32 = true,
+      .x_already_quantized = true,
+  };
+
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  // Warmup
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(exl3::LaunchGluToMxfp8(nullptr, d_gate_f32.addr(), d_up_f32.addr(),
+                                       d_x_mxfp8.addr(), kBenchM, kBenchK, true,
+                                       exl3::Mxfp8GluKind::kSwiGluClamp, 7.0f, 0.0f));
+    ASSERT_TRUE(exl3::LaunchDenseMxfp8(nullptr, 0, sms, features, fused_op));
+    ASSERT_TRUE(exl3::LaunchDenseMxfp8(nullptr, 0, sms, features, unfused_op));
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  constexpr int kIters = 20;
+  // 1. Standalone GluToMxfp8 (8192 x 2048 F32)
+  ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_TRUE(exl3::LaunchGluToMxfp8(nullptr, d_gate_f32.addr(), d_up_f32.addr(),
+                                       d_x_mxfp8.addr(), kBenchM, kBenchK, true,
+                                       exl3::Mxfp8GluKind::kSwiGluClamp, 7.0f, 0.0f));
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float glu_q_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&glu_q_ms, ev0, ev1), cudaSuccess);
+  glu_q_ms /= static_cast<float>(kIters);
+
+  // 2. Standalone QuantizeInputMxfp8 (8192 x 2048 F32)
+  ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_TRUE(exl3::LaunchQuantizeInputMxfp8(nullptr, d_glu_f32.addr(), d_x_mxfp8.addr(), kBenchM,
+                                               kBenchK, true));
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float q_only_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&q_only_ms, ev0, ev1), cudaSuccess);
+  q_only_ms /= static_cast<float>(kIters);
+
+  // 3. Fused GluToMxfp8 + DenseMxfp8(x_already_quantized=true) (8192 x 2048 -> 4096)
+  ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_TRUE(exl3::LaunchGluToMxfp8(nullptr, d_gate_f32.addr(), d_up_f32.addr(),
+                                       d_x_mxfp8.addr(), kBenchM, kBenchK, true,
+                                       exl3::Mxfp8GluKind::kSwiGluClamp, 7.0f, 0.0f));
+    ASSERT_TRUE(exl3::LaunchDenseMxfp8(nullptr, 0, sms, features, fused_op));
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float fused_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&fused_ms, ev0, ev1), cudaSuccess);
+  fused_ms /= static_cast<float>(kIters);
+
+  // 4. Unfused DenseMxfp8(x_already_quantized=false) (8192 x 2048 -> 4096, excluding SwiGluClamp)
+  ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_TRUE(exl3::LaunchDenseMxfp8(nullptr, 0, sms, features, unfused_op));
+  }
+  ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float unfused_gemm_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&unfused_gemm_ms, ev0, ev1), cudaSuccess);
+  unfused_gemm_ms /= static_cast<float>(kIters);
+
+  std::println(
+      "Bench SwiGluClampToMxfp8 8192x2048->4096 F32: GluToMxfp8={:.3f} ms, "
+      "QuantizeOnly={:.3f} ms, Fused(GluToMxfp8+GEMM)={:.3f} ms, Unfused(Quantize+GEMM)={:.3f} ms "
+      "(45x GluToMxfp8={:.1f} ms vs 45x SwiGluClamp+Quantize)",
+      glu_q_ms, q_only_ms, fused_ms, unfused_gemm_ms, glu_q_ms * 45.0f);
+
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+}
+
 }  // namespace

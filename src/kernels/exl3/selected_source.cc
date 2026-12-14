@@ -309,6 +309,7 @@ enum class Kind : std::uint8_t {
   kFused,
   kDenseMxfp8,
   kDenseMxfp8Sibling,
+  kDenseMxfp8Glu,
   kBias,
   kRouted,
   kCoop,
@@ -399,6 +400,17 @@ class Bound final : public BoundSelectedCall {
           if (!ran) break;
         }
         break;
+      case Kind::kDenseMxfp8Glu:
+        ran = runtime_.launch->Run([&](void* native) -> std::expected<void, KernelFailure> {
+          return LaunchGluToMxfp8(native, dense_mxfp8_glu.gate, dense_mxfp8_glu.up,
+                                  dense_mxfp8.x_mxfp8, dense_mxfp8.m, dense_mxfp8.weights.k,
+                                  dense_mxfp8.x_is_f32, dense_mxfp8_glu.kind, dense_mxfp8_glu.limit,
+                                  dense_mxfp8_glu.alpha);
+        });
+        if (ran) {
+          ran = runtime_.launch->AfterQueued(runtime_.launch->DenseMxfp8(dense_mxfp8));
+        }
+        break;
       case Kind::kBias:
         ran = kernel_.Run(*runtime_.launch, bias);
         break;
@@ -444,6 +456,14 @@ class Bound final : public BoundSelectedCall {
   GemmPlan plan{};
   ReconstructedOperands recon{};
   DenseMxfp8Operands dense_mxfp8{};
+  struct DenseMxfp8GluInfo {
+    std::uint64_t gate = 0;
+    std::uint64_t up = 0;
+    Mxfp8GluKind kind = Mxfp8GluKind::kSwiGluClamp;
+    float limit = 0.0F;
+    float alpha = 0.0F;
+  };
+  DenseMxfp8GluInfo dense_mxfp8_glu{};
   std::vector<DenseMxfp8Operands> dense_mxfp8_siblings;
   std::vector<LtAlgorithm> algorithms;
   BiasOperands bias{};
@@ -629,7 +649,7 @@ class Call final : public SelectedCall {
       const bool needs_x_prep = convert_input || (tokens > 1 && x_lanes == 1);
       return (3 * table_stride) + (needs_x_prep ? pair_input : 0) + pair_input;
     }
-    if (kind == Kind::kDenseMxfp8) {
+    if (kind == Kind::kDenseMxfp8 || kind == Kind::kDenseMxfp8Glu) {
       const int slice_n = std::min(n, kReconstructSliceColumns);
       return Align(DenseMxfp8InputScratchBytes(rows, k)) +
              Align(DenseMxfp8WeightScratchBytes(slice_n, k)) + Align(mxfp8_ws_bytes);
@@ -712,7 +732,7 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2U + (convert_input ? 1U : 0U) +
              ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
-    if (kind == Kind::kDenseMxfp8) {
+    if (kind == Kind::kDenseMxfp8 || kind == Kind::kDenseMxfp8Glu) {
       return 2U + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
                                               kReconstructSliceColumns));
     }
@@ -1117,6 +1137,75 @@ class Call final : public SelectedCall {
       }
       return bound;
     }
+    if (kind == Kind::kDenseMxfp8Glu) {
+      const auto gf = x ? x.facts() : TensorFacts{};
+      const auto uf = up ? up.facts() : TensorFacts{};
+      const auto yf = y ? y.facts() : TensorFacts{};
+      const StorageType expected_in = convert_input ? StorageType::kF32 : StorageType::kF16;
+      if (!x || !up || !y || gf.type != expected_in || uf.type != expected_in || gf.ne[0] != k ||
+          gf.ne[1] != rows || gf.ne[2] != 1 || gf.ne[3] != 1 || !gf.contiguous || uf.ne[0] != k ||
+          uf.ne[1] != rows || uf.ne[2] != 1 || uf.ne[3] != 1 || !uf.contiguous ||
+          yf.type != (output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
+          yf.ne[0] != n || yf.ne[1] != rows || yf.ne[2] != 1 || yf.ne[3] != 1 || !yf.contiguous) {
+        return Reject("EXL3 dense MXFP8 GLU operand descriptors changed before Bind");
+      }
+      if (!disjoint(x) || !disjoint(up) || !disjoint(y) || !std::ranges::all_of(parts, disjoint)) {
+        return Reject("EXL3 dense MXFP8 GLU scratch overlaps an actual operand");
+      }
+      const auto apart = [](const TensorRef& a, const TensorRef& b) {
+        const auto af = a.facts();
+        const auto bf = b.facts();
+        const std::uint64_t ab = Address(a);
+        const std::uint64_t bb = Address(b);
+        return ab + af.bytes <= bb || bb + bf.bytes <= ab;
+      };
+      if (!apart(y, x) || !apart(y, up)) {
+        return Reject("EXL3 dense MXFP8 GLU output overlaps gate or up input");
+      }
+      const std::uint64_t gate_addr = Address(x);
+      const std::uint64_t up_addr = Address(up);
+      if (gate_addr == 0 || up_addr == 0 || gate_addr % 16 != 0 || up_addr % 16 != 0) {
+        return Reject("EXL3 dense MXFP8 GLU gate/up pointer is null or unaligned");
+      }
+      Weights weights{.trellis = Address(parts[0]),
+                      .suh = Address(parts[1]),
+                      .svh = Address(parts[2]),
+                      .k = k,
+                      .n = n,
+                      .bits = bits,
+                      .codebook = codebook,
+                      .half_bit = half_bit};
+      const int slice_n = std::min(n, kReconstructSliceColumns);
+      const std::uint64_t x_bytes = Align(DenseMxfp8InputScratchBytes(rows, k));
+      const std::uint64_t w_bytes = Align(DenseMxfp8WeightScratchBytes(slice_n, k));
+      const std::uint64_t needed_ws = DenseMxfp8WorkspaceBytes(
+          rows, n, k, output, runtime.launch->sm_count(), runtime.launch->device());
+      if (needed_ws > mxfp8_ws_bytes) {
+        return Reject("EXL3 dense MXFP8 GLU CUTLASS workspace exceeds declared scratch");
+      }
+      bound->dense_mxfp8 = {.weights = weights,
+                            .x = 0,
+                            .x_mxfp8 = scratch.base,
+                            .w_mxfp8 = scratch.base + x_bytes,
+                            .y = Address(y),
+                            .workspace = mxfp8_ws_bytes > 0 ? scratch.base + x_bytes + w_bytes : 0,
+                            .workspace_bytes = mxfp8_ws_bytes,
+                            .output = output,
+                            .m = rows,
+                            .x_is_f32 = convert_input,
+                            .x_already_quantized = true};
+      bound->dense_mxfp8_glu = {
+          .gate = gate_addr,
+          .up = up_addr,
+          .kind = mxfp8_glu_kind,
+          .limit = act_limit,
+          .alpha = mxfp8_glu_kind == Mxfp8GluKind::kSwiGluOai ? ir::kSwiGluOaiAlpha : 0.0F,
+      };
+      if (auto checked = CheckDenseMxfp8(bound->dense_mxfp8); !checked) {
+        return std::unexpected(Convert(checked.error()));
+      }
+      return bound;
+    }
     if (kind == Kind::kDenseMxfp8Sibling) {
       if (mxfp8_siblings.size() < 2U || mxfp8_siblings.size() > 4U) {
         return Reject("EXL3 dense MXFP8 sibling count out of bounds");
@@ -1428,6 +1517,8 @@ class Call final : public SelectedCall {
   int heavy_rows = 0;
   bool fp8_prefill = false;
   std::uint64_t mxfp8_ws_bytes = 0;
+  Mxfp8GluKind mxfp8_glu_kind = Mxfp8GluKind::kSwiGluClamp;
+  TensorRef up;
   struct DenseMxfp8SiblingSpec {
     std::vector<TensorRef> parts;
     TensorRef y;
@@ -1580,6 +1671,12 @@ constexpr std::array<execution::OperandRule, 9> kMxfp8Sibling4Rules = {{
     {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
     {.operand = execution::kOutputOperand + 2, .encodings = kOutputs, .layouts = kDense},
     {.operand = execution::kOutputOperand + 3, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 4> kMxfp8GluRules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kOutputs, .layouts = kDense},
+    {.operand = 2, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
 }};
 constexpr std::array<execution::OperandRule, 3> kBiasRules = {{
     {.operand = 0, .encodings = kF16, .layouts = kDense},
@@ -1921,6 +2018,76 @@ bool AcceptsDenseMxfp8(const execution::CapabilityQuery& q) {
     }
     if (y && (y->ne != std::array{w->ne[1], x->ne[1], std::uint64_t{1}, std::uint64_t{1}} ||
               !packed(*y, y->encoding == format::Encoding::kF32 ? 4 : 2))) {
+      return false;
+    }
+  }
+  constexpr auto kIntMax = static_cast<std::uint64_t>(INT32_MAX);
+  constexpr auto kSideMin = static_cast<std::uint64_t>(kHadamardBlock);
+  constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
+  return q.rows >= 128U && q.rows <= static_cast<std::uint64_t>(kMaxRows) && q.k >= kSideMin &&
+         q.n >= kSideMin && q.k <= kSideMax && q.n <= kSideMax && q.k % kSideMin == 0 &&
+         q.n % kSideMin == 0 &&
+         (q.k / 16) * (q.n / 16) *
+                 ((16ULL * w->params.k_bits) + (w->params.half_bit ? 8ULL : 0ULL)) <=
+             kIntMax &&
+         q.rows * q.k <= kIntMax && q.rows * q.n <= kIntMax;
+}
+bool AcceptsDenseMxfp8Glu(const execution::CapabilityQuery& q) {
+  if (!DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kGluMatMul) ||
+      q.params.size() < sizeof(ir::GluParams)) {
+    return false;
+  }
+  ir::GluParams params{};
+  std::memcpy(&params, q.params.data(), sizeof(params));
+  if (params.swapped || params.arithmetic != ir::ProductArithmetic::kImplementation ||
+      params.reserved != 0U) {
+    return false;
+  }
+  if (params.kind != ir::GluKind::kSwiGlu && params.kind != ir::GluKind::kSwiGluClamp &&
+      params.kind != ir::GluKind::kSwiGluOai) {
+    return false;
+  }
+  if ((params.kind == ir::GluKind::kSwiGluClamp || params.kind == ir::GluKind::kSwiGluOai) &&
+      (!std::isfinite(params.limit) || params.limit < 0.0F)) {
+    return false;
+  }
+  const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto at = std::ranges::find(q.operands, id, &execution::OperandFormat::operand);
+    return at == q.operands.end() ? nullptr : &*at;
+  };
+  if (operand(3) != nullptr) {
+    return false;  // No residual add epilogue in dense MXFP8 GLU yet.
+  }
+  const auto packed = [](const execution::OperandFormat& o, std::uint64_t element) {
+    if (!o.memory) return true;
+    std::uint64_t stride = element;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || __builtin_mul_overflow(stride, o.ne[d], &stride)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto* w = operand(0);
+  const auto* gate = operand(1);
+  const auto* up = operand(2);
+  const auto* y = operand(execution::kOutputOperand);
+  if (!w || !gate || !up || gate->encoding != up->encoding ||
+      (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
+      (w->params.half_bit && (w->params.codebook != format::Codebook::kMul1 ||
+                              w->params.k_bits < 1 || w->params.k_bits > 3)) ||
+      !RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) {
+    return false;
+  }
+  if (w->ne[0] != 0) {
+    const std::uint64_t in_elem = gate->encoding == format::Encoding::kF32 ? 4ULL : 2ULL;
+    if (w->ne[2] != 1 || w->ne[3] != 1 || gate->ne[0] != w->ne[0] || gate->ne[1] != q.rows ||
+        gate->ne[2] != 1 || gate->ne[3] != 1 || up->ne != gate->ne || !packed(*gate, in_elem) ||
+        !packed(*up, in_elem)) {
+      return false;
+    }
+    if (y && (y->ne != std::array{w->ne[1], gate->ne[1], std::uint64_t{1}, std::uint64_t{1}} ||
+              !packed(*y, y->encoding == format::Encoding::kF32 ? 4ULL : 2ULL))) {
       return false;
     }
   }
@@ -2709,6 +2876,39 @@ class Source final : public kernels::SelectedSource {
                 }};
             canonical_.push_back(std::move(mxfp8_canonical));
             declarations_.push_back(std::move(mxfp8_decl));
+
+            const auto recon_fused_glu = std::ranges::find(
+                canonical_, "exl3.linear.reconstruct_fused", &execution::Implementation::name);
+            execution::Implementation glu_mxfp8_canonical = *recon_fused_glu;
+            execution::Implementation glu_mxfp8_decl =
+                declarations_[static_cast<std::size_t>(recon_fused_glu - canonical_.begin())];
+            glu_mxfp8_decl.name = "exl3.device.glu_linear.mxfp8";
+            glu_mxfp8_decl.operation = ir::Fused(ir::FusedKind::kGluMatMul);
+            glu_mxfp8_decl.variant = std::format(
+                "GluToMxfp8Kernel + reconstruct_had_mxfp8_kernel + CUTLASS {} MXFP8 E4M3 "
+                "block-scaled GEMM (m >= 128, k/n multiples of 128, D-126 kMxfp8F32); default "
+                "occupancy arch{} SMs{}",
+                LLMP_EXL3_CUTLASS_TREE, defaults_->arch, defaults_->sms);
+            glu_mxfp8_decl.capability = execution::Capability{
+                .op = ir::Fused(ir::FusedKind::kGluMatMul),
+                .operands = kMxfp8GluRules,
+                .device = {.needs = execution::kHwFp8 | execution::kBlockScaledMma},
+                .shape = {.min_rows = 128,
+                          .max_rows = static_cast<std::uint64_t>(kMaxRows),
+                          .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                          .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
+                .rung = execution::Rung::kOnChipDecode,
+                .expansion = execution::Expansion::kTransientWorkspace,
+                .row_invariant = false,
+                .capturable = false,
+                .priority = 0,
+                .needs_tuning = false,
+                .accepts = &AcceptsDenseMxfp8Glu,
+                .product_arithmetic = +[](const execution::CapabilityQuery&) {
+                  return ir::ProductArithmetic::kMxfp8F32;
+                }};
+            canonical_.push_back(std::move(glu_mxfp8_canonical));
+            declarations_.push_back(std::move(glu_mxfp8_decl));
           }
           // Register packed capacity for AcceptsSibling<2/3>.
           {
@@ -2849,7 +3049,9 @@ class Source final : public kernels::SelectedSource {
     for (std::size_t i = 0; i < native_count; ++i) {
       const bool is_routed = declarations_[i].name.ends_with(".moe.matmul_id") ||
                              declarations_[i].name.ends_with(".moe.matmul_id.grouped");
-      if (!canonical_[i].name.starts_with("exl3.linear.") && !is_routed) continue;
+      if ((!canonical_[i].name.starts_with("exl3.linear.") && !is_routed) ||
+          declarations_[i].operation == ir::Fused(ir::FusedKind::kGluMatMul))
+        continue;
       auto companion = declarations_[i];
       companion.name += ".f32_input";
       if (declarations_[i].name.ends_with(".linear.mxfp8")) {
@@ -2989,6 +3191,9 @@ class Source final : public kernels::SelectedSource {
       return Coop(
           node, inputs, outputs,
           make(implementation.name.ends_with(".moe.fused") ? Kind::kMoeFused : Kind::kCoop));
+    }
+    if (selected->operation == ir::Fused(ir::FusedKind::kGluMatMul)) {
+      return DenseMxfp8Glu(node, inputs, outputs, make(Kind::kDenseMxfp8Glu));
     }
     if (name == "exl3.multi_linear.mgemm") {
       if (implementation.name.ends_with(".mxfp8")) {
@@ -3709,6 +3914,79 @@ class Source final : public kernels::SelectedSource {
           .ws_bytes = ws,
       });
     }
+    return call;
+  }
+  std::expected<std::unique_ptr<SelectedCall>, Failure> DenseMxfp8Glu(
+      const ir::Node& node, std::span<const SelectedOperand> inputs,
+      std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {
+    if (node.key != ir::Fused(ir::FusedKind::kGluMatMul) || inputs.size() != 3 ||
+        outputs.size() != 1 || !defaults_) {
+      return Reject(
+          "EXL3 dense MXFP8 GLU product requires weight, gate, up, one output and defaults");
+    }
+    if (!DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
+      return Reject("EXL3 dense MXFP8 GLU requires hardware FP8 and block-scaled MMA");
+    }
+    const auto gp = node.Params<ir::GluParams>();
+    if (gp.swapped || gp.arithmetic != ir::ProductArithmetic::kImplementation ||
+        gp.reserved != 0U) {
+      return Reject("EXL3 dense MXFP8 GLU parameters are unsupported");
+    }
+    Mxfp8GluKind glu_kind = Mxfp8GluKind::kSwiGluClamp;
+    if (gp.kind == ir::GluKind::kSwiGlu) {
+      glu_kind = Mxfp8GluKind::kSwiGlu;
+    } else if (gp.kind == ir::GluKind::kSwiGluClamp) {
+      glu_kind = Mxfp8GluKind::kSwiGluClamp;
+    } else if (gp.kind == ir::GluKind::kSwiGluOai) {
+      glu_kind = Mxfp8GluKind::kSwiGluOai;
+    } else {
+      return Reject("EXL3 dense MXFP8 GLU supports SwiGLU, SwiGLU-clamp, and SwiGLU-OAI only");
+    }
+    if ((glu_kind == Mxfp8GluKind::kSwiGluClamp || glu_kind == Mxfp8GluKind::kSwiGluOai) &&
+        (!std::isfinite(gp.limit) || gp.limit < 0.0F)) {
+      return Reject("EXL3 dense MXFP8 GLU requires finite non-negative limit");
+    }
+    const auto& w = inputs[0];
+    const auto& gate = inputs[1];
+    const auto& up = inputs[2];
+    const auto& out = outputs[0];
+    const bool in_f32 = gate.desc.format.encoding == format::Encoding::kF32;
+    const format::Encoding in_enc = in_f32 ? format::Encoding::kF32 : format::Encoding::kF16;
+    const bool out_f32 = out.desc.format.encoding == format::Encoding::kF32;
+    if (!Dense(gate, in_enc) || !Dense(up, in_enc) ||
+        !Dense(out, out_f32 ? format::Encoding::kF32 : format::Encoding::kF16) ||
+        w.desc.format.encoding != format::Encoding::kExl3Trellis ||
+        w.desc.format.layout != format::Layout::kExl3Tiles || !format::Validate(w.desc.format) ||
+        w.desc.ne(2) != 1 || w.desc.ne(3) != 1 ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
+                      w.desc.format.params.half_bit) ||
+        gate.desc.ne(0) != w.desc.ne(0) || up.desc.ne(0) != w.desc.ne(0) ||
+        gate.desc.ne(1) != up.desc.ne(1) || out.desc.ne(0) != w.desc.ne(1) ||
+        out.desc.ne(1) != gate.desc.ne(1) || gate.desc.ne(1) < 128U || gate.desc.ne(1) > kMaxRows ||
+        w.desc.ne(0) < static_cast<std::uint64_t>(kHadamardBlock) || w.desc.ne(0) > kMaxDimension ||
+        (w.desc.ne(0) % kHadamardBlock) != 0 ||
+        w.desc.ne(1) < static_cast<std::uint64_t>(kHadamardBlock) || w.desc.ne(1) > kMaxDimension ||
+        (w.desc.ne(1) % kHadamardBlock) != 0) {
+      return Reject("EXL3 dense MXFP8 GLU operand shape or format is unsupported");
+    }
+    const auto parts = PhysicalParts(w);
+    if (!parts) return std::unexpected(parts.error());
+    call->convert_input = in_f32;
+    call->rows = static_cast<int>(gate.desc.ne(1));
+    call->k = static_cast<int>(w.desc.ne(0));
+    call->n = static_cast<int>(w.desc.ne(1));
+    call->bits = w.desc.format.params.k_bits;
+    call->codebook = w.desc.format.params.codebook;
+    call->half_bit = w.desc.format.params.half_bit;
+    call->output = out_f32 ? Output::kF32 : Output::kF16;
+    call->mxfp8_glu_kind = glu_kind;
+    call->act_limit = gp.limit;
+    call->x = gate.tensor;
+    call->up = up.tensor;
+    call->y = out.tensor;
+    call->parts = *parts;
+    call->mxfp8_ws_bytes =
+        DenseMxfp8WorkspaceBytes(call->rows, call->n, call->k, call->output, defaults_->sms);
     return call;
   }
   base::Sha256Digest identity_{};

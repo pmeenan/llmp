@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -106,6 +107,80 @@ __global__ __launch_bounds__(kQuantThreads) void QuantizeInputMxfp8Kernel(
                                    (static_cast<std::int64_t>(b) * 32) +
                                    (static_cast<std::int64_t>(group_lane) * 4);
   const float4 v = Load4Values(x + elem_offset);
+  float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1));
+  const std::uint32_t e = device::mxfp8::ScaleCode(amax);
+  const float inverse = device::mxfp8::InverseScale(e);
+  const std::uint32_t packed = device::mxfp8::Pack4(v.x, v.y, v.z, v.w, inverse);
+  *reinterpret_cast<std::uint32_t*>(codes + elem_offset) = packed;
+  const std::uint32_t e1 = __shfl_down_sync(0xffffffffU, e, 8);
+  const std::uint32_t e2 = __shfl_down_sync(0xffffffffU, e, 16);
+  const std::uint32_t e3 = __shfl_down_sync(0xffffffffU, e, 24);
+  if ((threadIdx.x & 31U) == 0U) {
+    const std::uint32_t packed_scales = e | (e1 << 8U) | (e2 << 16U) | (e3 << 24U);
+    const std::uint64_t at =
+        device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                                static_cast<std::uint64_t>(blocks_per_row));
+    *reinterpret_cast<std::uint32_t*>(scales + at) = packed_scales;
+  }
+}
+
+__device__ __forceinline__ float SiluSingle(float x) { return x / (1.0f + expf(-x)); }
+
+template <Mxfp8GluKind kKind>
+__device__ __forceinline__ float ApplyGlu(float gate, float up, float limit, float alpha) {
+  if constexpr (kKind == Mxfp8GluKind::kSwiGluClamp) {
+    gate = fminf(gate, limit);
+    up = fmaxf(fminf(up, limit), -limit);
+    return SiluSingle(gate) * up;
+  } else if constexpr (kKind == Mxfp8GluKind::kSwiGluOai) {
+    gate = fminf(gate, limit);
+    up = fmaxf(fminf(up, limit), -limit);
+    const float out_glu = gate / (1.0f + expf(-gate * alpha));
+    return out_glu * (1.0f + up);
+  } else {
+    return SiluSingle(gate) * up;
+  }
+}
+
+// Fuses GLU(gate, up) [rows, k] (F16 or F32, row-major, k multiple of 128)
+// directly into device::mxfp8::RowsLayout (E4M3 codes + swizzled E8M0 scales
+// for PaddedRows(rows) rows, padding rows' scales zeroed). Uses the same
+// 8-lane-per-32-element-block coalesced layout as QuantizeInputMxfp8Kernel,
+// eliminating the intermediate activation buffer DRAM round-trip.
+template <typename T, Mxfp8GluKind kKind>
+__global__ __launch_bounds__(kQuantThreads) void GluToMxfp8Kernel(
+    const T* __restrict__ gate, const T* __restrict__ up, std::uint8_t* __restrict__ codes,
+    std::uint8_t* __restrict__ scales, int k, int rows, std::int64_t total_blocks, float limit,
+    float alpha) {
+  const std::int64_t tid = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  const std::int64_t block_idx = tid >> 3;
+  if (block_idx >= total_blocks) {
+    return;
+  }
+  const int group_lane = static_cast<int>(tid & 7);
+  const int blocks_per_row = k >> 5;
+  const auto r = static_cast<int>(block_idx / blocks_per_row);
+  const auto b = static_cast<int>(block_idx % blocks_per_row);
+  if (r >= rows) {
+    if ((threadIdx.x & 31U) == 0U) {
+      const std::uint64_t at =
+          device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                                  static_cast<std::uint64_t>(blocks_per_row));
+      *reinterpret_cast<std::uint32_t*>(scales + at) = 0U;
+    }
+    return;
+  }
+  const std::int64_t elem_offset = (static_cast<std::int64_t>(r) * k) +
+                                   (static_cast<std::int64_t>(b) * 32) +
+                                   (static_cast<std::int64_t>(group_lane) * 4);
+  const float4 g = Load4Values(gate + elem_offset);
+  const float4 u = Load4Values(up + elem_offset);
+  const float4 v =
+      make_float4(ApplyGlu<kKind>(g.x, u.x, limit, alpha), ApplyGlu<kKind>(g.y, u.y, limit, alpha),
+                  ApplyGlu<kKind>(g.z, u.z, limit, alpha), ApplyGlu<kKind>(g.w, u.w, limit, alpha));
   float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
   amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4));
   amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2));
@@ -420,6 +495,66 @@ std::expected<void, KernelFailure> LaunchQuantizeInputMxfp8(void* stream, std::u
   }
   if (const cudaError_t error = cudaGetLastError(); error != cudaSuccess) {
     return Fault(std::string("LaunchQuantizeInputMxfp8 failed: ") + cudaGetErrorString(error));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchGluToMxfp8(void* stream, std::uint64_t gate,
+                                                    std::uint64_t up, std::uint64_t x_mxfp8, int m,
+                                                    int k, bool inputs_are_f32,
+                                                    Mxfp8GluKind glu_kind, float limit,
+                                                    float alpha) {
+  if (gate == 0 || up == 0 || x_mxfp8 == 0 || gate % 16 != 0 || up % 16 != 0 ||
+      x_mxfp8 % 256 != 0) {
+    return Rejected("LaunchGluToMxfp8: null or unaligned input/scratch pointer");
+  }
+  if (m <= 0 || k <= 0 || k % kHadamardBlock != 0 ||
+      static_cast<std::uint64_t>(m) * static_cast<std::uint64_t>(k) >
+          static_cast<std::uint64_t>(INT32_MAX)) {
+    return Rejected("LaunchGluToMxfp8: invalid dimensions");
+  }
+  if ((glu_kind == Mxfp8GluKind::kSwiGluClamp || glu_kind == Mxfp8GluKind::kSwiGluOai) &&
+      (!std::isfinite(limit) || limit < 0.0f)) {
+    return Rejected("LaunchGluToMxfp8: clamped GLU requires finite non-negative limit");
+  }
+  if (glu_kind == Mxfp8GluKind::kSwiGluOai && !std::isfinite(alpha)) {
+    return Rejected("LaunchGluToMxfp8: swiglu_oai requires finite alpha");
+  }
+  const device::mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(k),
+                                         .rows = static_cast<std::uint64_t>(m)};
+  const std::int64_t total_blocks =
+      static_cast<std::int64_t>(device::mxfp8::PaddedRows(layout.rows)) * (k / 32);
+  const std::int64_t total_threads = total_blocks * 8;
+  const auto grid = static_cast<unsigned>((total_threads + kQuantThreads - 1) / kQuantThreads);
+  auto* cuda_stream = static_cast<cudaStream_t>(stream);
+  auto* codes = DevicePtr<std::uint8_t>(x_mxfp8 + layout.codes());
+  auto* scales = DevicePtr<std::uint8_t>(x_mxfp8 + layout.scales());
+  const auto dispatch_kind = [&](auto type_tag) {
+    using T = decltype(type_tag);
+    const auto* g_ptr = DevicePtr<const T>(gate);
+    const auto* u_ptr = DevicePtr<const T>(up);
+    switch (glu_kind) {
+      case Mxfp8GluKind::kSwiGluClamp:
+        GluToMxfp8Kernel<T, Mxfp8GluKind::kSwiGluClamp><<<grid, kQuantThreads, 0, cuda_stream>>>(
+            g_ptr, u_ptr, codes, scales, k, m, total_blocks, limit, alpha);
+        break;
+      case Mxfp8GluKind::kSwiGluOai:
+        GluToMxfp8Kernel<T, Mxfp8GluKind::kSwiGluOai><<<grid, kQuantThreads, 0, cuda_stream>>>(
+            g_ptr, u_ptr, codes, scales, k, m, total_blocks, limit, alpha);
+        break;
+      case Mxfp8GluKind::kSwiGlu:
+        GluToMxfp8Kernel<T, Mxfp8GluKind::kSwiGlu><<<grid, kQuantThreads, 0, cuda_stream>>>(
+            g_ptr, u_ptr, codes, scales, k, m, total_blocks, limit, alpha);
+        break;
+    }
+  };
+  if (inputs_are_f32) {
+    dispatch_kind(float{});
+  } else {
+    dispatch_kind(half{});
+  }
+  if (const cudaError_t error = cudaGetLastError(); error != cudaSuccess) {
+    return Fault(std::string("LaunchGluToMxfp8 failed: ") + cudaGetErrorString(error));
   }
   return {};
 }

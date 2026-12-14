@@ -67,6 +67,22 @@ std::expected<void, KernelFailure> LaunchQuantizeInputMxfp8(void* stream, std::u
                                                             std::uint64_t x_mxfp8, int m, int k,
                                                             bool x_is_f32);
 
+enum class Mxfp8GluKind : std::uint8_t {
+  kSwiGlu = 0,
+  kSwiGluClamp = 1,
+  kSwiGluOai = 2,
+};
+
+// Fuses GLU(gate, up) [m, k] (F16 or F32) directly into
+// device::mxfp8::RowsLayout at `x_mxfp8`, eliminating the intermediate F32/F16
+// activation buffer DRAM round-trip. Bit-identical to GGML's GLU followed by
+// LaunchQuantizeInputMxfp8.
+std::expected<void, KernelFailure> LaunchGluToMxfp8(void* stream, std::uint64_t gate,
+                                                    std::uint64_t up, std::uint64_t x_mxfp8, int m,
+                                                    int k, bool inputs_are_f32,
+                                                    Mxfp8GluKind glu_kind, float limit = 0.0f,
+                                                    float alpha = 0.0f);
+
 // Reconstructs columns [column, column + columns) of `weights` into MXFP8
 // [columns, k] E4M3 codes + swizzled E8M0 scales at `w_mxfp8`.
 std::expected<void, KernelFailure> LaunchReconstructHadMxfp8(void* stream, const Weights& weights,

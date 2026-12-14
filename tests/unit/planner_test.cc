@@ -405,6 +405,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_stacked_siblings", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
     {"trellis_mxfp8_sibling_products", kElidesNothing},
+    {"trellis_mxfp8_glu_product", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
     {"bf16_glu_inputs", kElidesNothing},
@@ -11891,6 +11892,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"trellis_mxfp8_sibling_products",
        "PlannerTest.Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput",
        "PlannerTest.Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput"},
+      {"trellis_mxfp8_glu_product",
+       "PlannerTest.Exl3DenseMxfp8GluProductFusesPrivateGluAndRequiresMxfp8Seal",
+       "PlannerTest.Exl3DenseMxfp8GluProductFusesPrivateGluAndRequiresMxfp8Seal"},
       {"hc_fold_inputs", "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding",
        "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding"},
       {"qk_attention", "PlannerPatternCoverageTest.QkAttentionKeepsMaskSemanticsAndProductReaders",
@@ -14207,6 +14211,146 @@ TEST(PlannerTest, Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput) {
     EXPECT_EQ(
         std::ranges::count(planned->applied, "trellis_mxfp8_sibling_products", &Applied::pattern),
         0);
+  }
+}
+
+TEST(PlannerTest, Exl3DenseMxfp8GluProductFusesPrivateGluAndRequiresMxfp8Seal) {
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kDenseOnly = {format::Layout::kDense};
+  static constexpr std::array kF16OrF32 = {Encoding::kF16, Encoding::kF32};
+  static constexpr std::array<ex::OperandRule, 3> kLinearRules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  static constexpr std::array<ex::OperandRule, 3> kGluRules = {{
+      {.operand = 0, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  static constexpr std::array<ex::OperandRule, 4> kGluLinearRules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = 2, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  const auto accepts_mxfp8 = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() < sizeof(ir::ProductParams)) return false;
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+  };
+  const auto accepts_default = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() < sizeof(ir::ProductParams)) return false;
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.arithmetic == ir::ProductArithmetic::kImplementation;
+  };
+  const auto accepts_glu_mxfp8 = +[](const ex::CapabilityQuery& q) {
+    if (q.op != ir::Fused(FusedKind::kGluMatMul) || q.params.size() < sizeof(ir::GluParams)) {
+      return false;
+    }
+    ir::GluParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return !p.swapped && p.arithmetic == ir::ProductArithmetic::kImplementation &&
+           (p.kind == ir::GluKind::kSwiGluClamp || p.kind == ir::GluKind::kSwiGlu);
+  };
+  auto impls = Everything();
+  impls.push_back(
+      Fake("ggml.swiglu_clamp",
+           ex::Capability{.op = ir::Primitive(Op::kGlu), .operands = kGluRules, .priority = 1}));
+  impls.push_back(
+      Fake("exl3.device.linear.reconstruct_fused", ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                                                                  .operands = kLinearRules,
+                                                                  .rung = ex::Rung::kOnChipDecode,
+                                                                  .priority = 2,
+                                                                  .accepts = accepts_default}));
+  impls.push_back(
+      Fake("exl3.device.linear.mxfp8",
+           ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                          .operands = kLinearRules,
+                          .device = {.needs = ex::kHwFp8 | ex::kBlockScaledMma},
+                          .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+                          .rung = ex::Rung::kOnChipDecode,
+                          .priority = 6,
+                          .accepts = accepts_mxfp8,
+                          .product_arithmetic = +[](const ex::CapabilityQuery&) {
+                            return ir::ProductArithmetic::kMxfp8F32;
+                          }}));
+  impls.push_back(
+      Fake("exl3.device.glu_linear.mxfp8",
+           ex::Capability{.op = ir::Fused(FusedKind::kGluMatMul),
+                          .operands = kGluLinearRules,
+                          .device = {.needs = ex::kHwFp8 | ex::kBlockScaledMma},
+                          .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+                          .rung = ex::Rung::kOnChipDecode,
+                          .priority = 6,
+                          .accepts = accepts_glu_mxfp8,
+                          .product_arithmetic = +[](const ex::CapabilityQuery&) {
+                            return ir::ProductArithmetic::kMxfp8F32;
+                          }}));
+  const ex::Registry registry = Registry(std::move(impls));
+
+  const auto build_glu_down = [](std::uint64_t rows, bool keep_glu) {
+    ir::Builder b;
+    format::TensorFormat wf{.encoding = Encoding::kExl3Trellis,
+                            .layout = format::Layout::kExl3Tiles,
+                            .shape = ir::ShapeOf({256, 512})};
+    wf.params.k_bits = 4;
+    wf.params.codebook = format::Codebook::kMul1;
+    const auto w_down = b.Weight(wf, ir::WeightRef{.component = 1, .role = 0});
+    const auto gate = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto up = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto glu = b.Glu(gate, up, {.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F});
+    const auto y = b.MatMul(w_down, glu);
+    if (keep_glu) b.Output(glu);
+    b.Output(y);
+    return Finish(b);
+  };
+
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(NumericalChange::kMxfp8ProductInput);
+
+  // Positive: private SwiGluClamp -> EXL3 MXFP8 MatMul at m = 128 fuses into kGluMatMul.
+  {
+    const auto planned = Plan(build_glu_down(128, /*keep_glu=*/false), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_glu_product", &Applied::pattern),
+              1);
+    int glu_mm_steps = 0;
+    for (const auto& step : planned->steps) {
+      if (!step.nodes.empty() &&
+          planned->graph.node(step.nodes.front()).key == ir::Fused(FusedKind::kGluMatMul)) {
+        EXPECT_EQ(registry.at(step.implementation).name, "exl3.device.glu_linear.mxfp8");
+        ++glu_mm_steps;
+      }
+    }
+    EXPECT_EQ(glu_mm_steps, 1);
+  }
+  // Negative 1: escaping GLU output does not fuse.
+  {
+    const auto planned = Plan(build_glu_down(128, /*keep_glu=*/true), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_glu_product", &Applied::pattern),
+              0);
+  }
+  // Negative 2: m = 64 (< 128) does not fuse.
+  {
+    const auto planned = Plan(build_glu_down(64, /*keep_glu=*/false), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_glu_product", &Applied::pattern),
+              0);
+  }
+  // Negative 3: without D-126 kMxfp8ProductInput, neither glu_product nor
+  // trellis_mxfp8_glu_product may hijack the EXL3 MatMul.
+  {
+    const auto planned = Plan(build_glu_down(128, /*keep_glu=*/false), registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_glu_product", &Applied::pattern),
+              0);
+    EXPECT_EQ(std::ranges::count(planned->applied, "glu_product", &Applied::pattern), 0);
   }
 }
 

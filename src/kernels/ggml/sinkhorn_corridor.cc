@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "ggml.h"
+#include "kernels/device/mxfp8_cutlass.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -56,15 +57,14 @@ bool StridedF32MatrixOr3D(const ggml_tensor* t, std::int64_t ne0, std::int64_t n
 
 }  // namespace
 
-std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
-                                                            std::uint64_t streams,
-                                                            std::uint64_t rows, bool has_post,
-                                                            bool f16_normed, bool dual_normed,
-                                                            bool bf16_h_out) {
+std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
+    std::uint64_t width, std::uint64_t streams, std::uint64_t rows, bool has_post, bool f16_normed,
+    bool dual_normed, bool bf16_h_out, std::uint32_t mxfp8_normed) {
   constexpr std::uint64_t kMaxF32Elems =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
   if (width == 0 || streams != kSinkhornCorridorStreams || rows == 0 ||
-      (f16_normed && dual_normed) || (!has_post && bf16_h_out) ||
+      (f16_normed && dual_normed) || (!has_post && bf16_h_out) || mxfp8_normed > 2U ||
+      (mxfp8_normed != 0U && (f16_normed || dual_normed || (width % 128ULL) != 0ULL)) ||
       width > static_cast<std::uint64_t>(detail::kInt32Max) / streams ||
       rows > static_cast<std::uint64_t>(detail::kInt32Max)) {
     return std::nullopt;
@@ -84,17 +84,26 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
     if (!rounded) return std::nullopt;
     h_aligned = *rounded;
   }
+  const bool mxfp8_only = mxfp8_normed == 1U;
+  const bool dual_mxfp8 = mxfp8_normed == 2U;
   const std::uint64_t norm_elem_bytes = f16_normed ? sizeof(std::uint16_t) : sizeof(float);
-  const auto normed_aligned = Round256(norm_elems * norm_elem_bytes);
+  const auto normed_aligned =
+      mxfp8_only ? std::optional<std::uint64_t>{0} : Round256(norm_elems * norm_elem_bytes);
   const auto normed_f16_aligned =
       dual_normed ? Round256(norm_elems * sizeof(std::uint16_t)) : std::optional<std::uint64_t>{0};
+  const device::mxfp8::RowsLayout mxfp8_rows{.k = width, .rows = rows};
+  const auto normed_mxfp8_aligned =
+      mxfp8_normed != 0U ? Round256(mxfp8_rows.bytes()) : std::optional<std::uint64_t>{0};
   const auto post_aligned = Round256(streams * rows * sizeof(float));
   const auto comb_aligned = Round256(streams * streams * rows * sizeof(float));
-  if (!normed_aligned || !normed_f16_aligned || !post_aligned || !comb_aligned) {
+  if (!normed_aligned || !normed_f16_aligned || !normed_mxfp8_aligned || !post_aligned ||
+      !comb_aligned) {
     return std::nullopt;
   }
   std::uint64_t normed_off = h_aligned;
   std::uint64_t normed_f16_off = 0;
+  std::uint64_t normed_mxfp8_off = 0;
+  std::uint64_t normed_mxfp8_scales_off = 0;
   std::uint64_t after_norm = 0;
   std::uint64_t post_off = 0;
   std::uint64_t comb_off = 0;
@@ -105,6 +114,12 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
   if (dual_normed) {
     normed_f16_off = after_norm;
     if (__builtin_add_overflow(normed_f16_off, *normed_f16_aligned, &post_off)) {
+      return std::nullopt;
+    }
+  } else if (mxfp8_normed != 0U) {
+    normed_mxfp8_off = after_norm;
+    if (__builtin_add_overflow(normed_mxfp8_off, mxfp8_rows.scales(), &normed_mxfp8_scales_off) ||
+        __builtin_add_overflow(normed_mxfp8_off, *normed_mxfp8_aligned, &post_off)) {
       return std::nullopt;
     }
   } else {
@@ -124,9 +139,13 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
                                 .f16_normed = f16_normed,
                                 .dual_normed = dual_normed,
                                 .bf16_h_out = bf16_h_out,
+                                .mxfp8_normed = mxfp8_only,
+                                .dual_mxfp8_normed = dual_mxfp8,
                                 .h_off = 0,
                                 .normed_off = normed_off,
                                 .normed_f16_off = normed_f16_off,
+                                .normed_mxfp8_off = normed_mxfp8_off,
+                                .normed_mxfp8_scales_off = normed_mxfp8_scales_off,
                                 .post_off = post_off,
                                 .comb_off = comb_off,
                                 .output_bytes = total};
@@ -136,26 +155,55 @@ bool SinkhornCorridorWeightType(ggml_type type) {
   return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
-ggml_tensor* SinkhornCorridorPostCompact(ggml_context* context, ggml_tensor* y,
-                                         ggml_tensor* residual, ggml_tensor* post_in,
-                                         ggml_tensor* comb_in, ggml_tensor* fn, ggml_tensor* scale,
-                                         ggml_tensor* base, ggml_tensor* norm,
-                                         const SinkhornCorridorParams& params, ggml_tensor* y_add) {
-  if (params.bf16_h_out > 1U) {
+ggml_tensor* SinkhornCorridorInitCompact(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
+                                         ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
+                                         const SinkhornCorridorParams& params) {
+  if (params.bf16_h_out != 0U || params.mxfp8_normed > 2U ||
+      (params.mxfp8_normed != 0U && params.f16_normed != 0U)) {
     return nullptr;
   }
-  ggml_tensor* node = SinkhornCorridorPost(context, y, residual, post_in, comb_in, fn, scale, base,
-                                           norm, params, y_add);
-  if (node == nullptr || params.bf16_h_out == 0U) {
+  ggml_tensor* node = SinkhornCorridorInit(context, x, fn, scale, base, norm, params);
+  if (node == nullptr || params.mxfp8_normed == 0U) {
     return node;
   }
   if (node->data != nullptr) {
     return nullptr;
   }
-  const auto layout =
-      SinkhornCorridorShape(static_cast<std::uint64_t>(residual->ne[0]), params.streams,
-                            static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true,
-                            params.f16_normed == 1U, params.f16_normed == 2U, /*bf16_h_out=*/true);
+  const auto layout = SinkhornCorridorShape(
+      static_cast<std::uint64_t>(x->ne[0]), params.streams, static_cast<std::uint64_t>(x->ne[2]),
+      /*has_post=*/false, /*f16_normed=*/false, /*dual_normed=*/false, /*bf16_h_out=*/false,
+      params.mxfp8_normed);
+  if (!layout) {
+    return nullptr;
+  }
+  node->ne[0] = static_cast<std::int64_t>(layout->output_bytes / sizeof(float));
+  node->nb[1] = static_cast<std::size_t>(layout->output_bytes);
+  node->nb[2] = static_cast<std::size_t>(layout->output_bytes);
+  node->nb[3] = static_cast<std::size_t>(layout->output_bytes);
+  return node;
+}
+
+ggml_tensor* SinkhornCorridorPostCompact(ggml_context* context, ggml_tensor* y,
+                                         ggml_tensor* residual, ggml_tensor* post_in,
+                                         ggml_tensor* comb_in, ggml_tensor* fn, ggml_tensor* scale,
+                                         ggml_tensor* base, ggml_tensor* norm,
+                                         const SinkhornCorridorParams& params, ggml_tensor* y_add) {
+  if (params.bf16_h_out > 1U || params.mxfp8_normed > 2U ||
+      (params.mxfp8_normed != 0U && params.f16_normed != 0U)) {
+    return nullptr;
+  }
+  ggml_tensor* node = SinkhornCorridorPost(context, y, residual, post_in, comb_in, fn, scale, base,
+                                           norm, params, y_add);
+  if (node == nullptr || (params.bf16_h_out == 0U && params.mxfp8_normed == 0U)) {
+    return node;
+  }
+  if (node->data != nullptr) {
+    return nullptr;
+  }
+  const auto layout = SinkhornCorridorShape(
+      static_cast<std::uint64_t>(residual->ne[0]), params.streams,
+      static_cast<std::uint64_t>(residual->ne[2]), /*has_post=*/true, params.f16_normed == 1U,
+      params.f16_normed == 2U, params.bf16_h_out == 1U, params.mxfp8_normed);
   if (!layout) {
     return nullptr;
   }
@@ -174,6 +222,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   const bool has_post = params.has_post != 0U;
   if ((params.has_post != 0U && params.has_post != 1U) || params.f16_normed > 2U ||
       params.bf16_h_out > 1U || (!has_post && params.bf16_h_out != 0U) ||
+      params.mxfp8_normed > 2U || (params.mxfp8_normed != 0U && params.f16_normed != 0U) ||
       params.streams != kSinkhornCorridorStreams || params.iterations == 0 ||
       params.iterations > static_cast<std::uint32_t>(detail::kInt32Max) ||
       !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F || !std::isfinite(params.hc_eps) ||
@@ -214,14 +263,15 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   const auto width = static_cast<std::uint64_t>(x->ne[0]);
   const auto rows = static_cast<std::uint64_t>(x->ne[2]);
   const auto layout = SinkhornCorridorShape(width, params.streams, rows, has_post, f16_normed,
-                                            dual_normed, bf16_h_out);
+                                            dual_normed, bf16_h_out, params.mxfp8_normed);
   if (!layout) {
     return detail::Rejected("Sinkhorn corridor extents exceed addressable bounds");
   }
+  const std::size_t node_align = params.mxfp8_normed != 0U ? 256U : sizeof(float);
   if (!detail::IsF32(node) || !detail::Packed(node) ||
       node->ne[0] != static_cast<std::int64_t>(layout->output_bytes / sizeof(float)) ||
       node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1 ||
-      !detail::Aligned(node, sizeof(float)) || !Backed(node)) {
+      !detail::Aligned(node, node_align) || !Backed(node)) {
     return detail::Rejected("Sinkhorn corridor output must match packed aligned blob layout");
   }
 
@@ -267,6 +317,22 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
         !StridedF32MatrixOr3D(comb_in, 4, 4, r_i64) || !detail::Aligned(post_in, sizeof(float)) ||
         !detail::Aligned(comb_in, sizeof(float)) || !Backed(post_in) || !Backed(comb_in)) {
       return detail::Rejected("Sinkhorn corridor post operands do not match shape/stride contract");
+    }
+  }
+
+  if (params.mxfp8_normed != 0U) {
+    const std::size_t x_align = ggml_type_size(x->type) * 4U;
+    const std::size_t fn_align = ggml_type_size(fn->type) * 4U;
+    if (!detail::Aligned(x, x_align) || !detail::Aligned(fn, fn_align) ||
+        !detail::Aligned(norm, 16U)) {
+      return detail::Rejected("Sinkhorn corridor MXFP8 mode requires vec4-aligned operands");
+    }
+    if (has_post) {
+      const ggml_tensor* y = node->src[0];
+      if (!detail::Aligned(y, ggml_type_size(y->type) * 4U) ||
+          (has_y_add && !detail::Aligned(node->src[8], ggml_type_size(node->src[8]->type) * 4U))) {
+        return detail::Rejected("Sinkhorn corridor MXFP8 mode requires vec4-aligned post inputs");
+      }
     }
   }
 
