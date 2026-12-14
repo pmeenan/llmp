@@ -159,10 +159,13 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
   // unpacks F16/BF16/F32 activations in registers for F32 accumulation.
   const bool mixed_vec_input =
       bf16_vec && (input->type == GGML_TYPE_F16 || input->type == GGML_TYPE_BF16);
+  const bool f16_cublas_out = cublas && node == out && node->type == GGML_TYPE_F16 &&
+                              weights != nullptr && weights->type == GGML_TYPE_F16 &&
+                              input != nullptr && input->type == GGML_TYPE_F16;
   const bool input_type = IsF32(input) || mixed_vec_input ||
                           (cublas && input->type == GGML_TYPE_F16 && weights != nullptr &&
                            weights->type == GGML_TYPE_F16);
-  if (!input_type || !IsF32(node) || !IsF32(out) ||
+  if (!input_type || (!f16_cublas_out && (!IsF32(node) || !IsF32(out))) ||
       (weights->type != GGML_TYPE_F16 && weights->type != GGML_TYPE_F32 &&
        weights->type != GGML_TYPE_BF16)) {
     return Rejected("F16, BF16 or F32 weights with F32 activations and output");
@@ -178,7 +181,7 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
     return Rejected("the fused output has the product's shape");
   }
   if (input->ne[3] != node->ne[3] || weights->nb[0] != ggml_type_size(weights->type) ||
-      input->nb[0] != ggml_type_size(input->type) || out->nb[0] != sizeof(float) ||
+      input->nb[0] != ggml_type_size(input->type) || out->nb[0] != ggml_type_size(out->type) ||
       !ElementStrides(weights) || !ElementStrides(input) || !ElementStrides(out)) {
     return Rejected("mul_mat needs contiguous rows and matching samples");
   }
@@ -235,7 +238,7 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
   // base alignment and count.
   const auto weights_alignment = (cublas ? 1U : 2U) * ggml_type_size(weights->type);
   const auto input_alignment = cublas ? ggml_type_size(input->type) : 8U;
-  const auto output_alignment = sizeof(float);
+  const auto output_alignment = ggml_type_size(out->type);
   if (!AlignedEverywhere(weights, weights_alignment) ||
       !AlignedEverywhere(input, input_alignment) || !AlignedEverywhere(out, output_alignment)) {
     return Rejected("mul_mat operands at misaligned addresses or strides");
@@ -559,6 +562,10 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
   if (src1->type == GGML_TYPE_F16 && compute != GGML_TYPE_F16) {
     return Rejected("F16 activations are read only with the F16 compute type");
   }
+  const bool f16_dst = node->type == GGML_TYPE_F16;
+  if (f16_dst && compute != GGML_TYPE_F16) {
+    return Rejected("F16 outputs are written only with the F16 compute type");
+  }
   // The launcher asserts a contiguous output and indexes it as packed.
   if (!Packed(node)) {
     return Rejected("cuBLAS writes a packed output");
@@ -644,7 +651,7 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
       src1_cont_2 = true;
     }
   }
-  if (!f32_output && compute != GGML_TYPE_F32) {
+  if (!f32_output && !f16_dst && compute != GGML_TYPE_F32) {
     if (!contiguous_conversion_fits(static_cast<std::uint64_t>(ggml_nelements(node)), 256,
                                     compute_size, reinterpret_cast<std::uintptr_t>(node->data),
                                     sizeof(float)))
@@ -672,12 +679,18 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
           {plan.s01, plan.s02, plan.s03});
   operand(src1, plan.input, plan.input == CublasOperand::kDirect ? ts1 : compute_size,
           {plan.s11, plan.s12, plan.s13});
-  const bool output_direct = f32_output || compute == GGML_TYPE_F32;
-  const std::uint64_t output_size = output_direct ? sizeof(float) : compute_size;
+  const bool output_direct = f32_output || f16_dst || compute == GGML_TYPE_F32;
+  const std::uint64_t node_el_size = ggml_type_size(node->type);
+  std::uint64_t output_size = compute_size;
+  if (f16_dst) {
+    output_size = sizeof(ggml_fp16_t);
+  } else if (output_direct) {
+    output_size = sizeof(float);
+  }
   align(output_direct ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(node->data))
                       : 256);
   for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-    align(node->nb[i] / sizeof(float) * output_size);
+    align(node->nb[i] / node_el_size * output_size);
   }
 
   // cuBLAS reads the weights transposed: each of its columns is a weight

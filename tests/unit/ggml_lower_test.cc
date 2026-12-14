@@ -7323,4 +7323,143 @@ TEST(GgmlLowerTest, Wave8CTf32HalfWeightRouterCapabilityAndLowering) {
   }
 }
 
+TEST(GgmlLowerTest, KdaDecayChunkAndNormGateLowering) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kD = 128;
+  constexpr std::uint64_t kH = 4;
+  constexpr std::uint64_t kT = 64;
+
+  enum class Mode { kDecayChunkNormGate, kDecayChunkOnly, kDecayAsOutput, kDecayMultiConsumer };
+  for (const Mode mode : {Mode::kDecayChunkNormGate, Mode::kDecayChunkOnly, Mode::kDecayAsOutput,
+                          Mode::kDecayMultiConsumer}) {
+    ir::Builder b;
+    const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto k = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto v = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto alpha = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+    const auto dt_b = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, 1})),
+                               ir::WeightRef{.component = 1, .role = 0});
+    const auto a_in = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({1, kH, 1})),
+                               ir::WeightRef{.component = 1, .role = 1});
+    const auto beta_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, kH, kT})));
+    const ir::StateRef state_ref{.stage = 0, .tensor = 0, .layer = 0, .segment = 0};
+    const auto state = b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kD, kH})), state_ref);
+
+    const auto decay = b.Fused(ir::FusedKind::kKdaDecayGate, std::array{alpha, dt_b, a_in},
+                               ir::KdaDecayGateParams{.out_scale = -5.0F, .a_scale = -1.0F})[0];
+    // Intervening unrelated op between kKdaDecayGate and kGdnStep to exercise non-adjacent sinking.
+    const auto beta = b.Unary(beta_in, ir::UnaryFn::kSigmoid);
+    const auto step_out = b.Fused(ir::FusedKind::kGdnStep, std::array{q, k, v, decay, beta, state},
+                                  ir::GdnStepParams{.write = false})[0];
+
+    std::vector<co::StepWeight> weights{
+        {.tensor = dt_b, .ref = {.component = 1, .role = 0}, .parts = {{"dt", PartRole::kData}}},
+        {.tensor = a_in, .ref = {.component = 1, .role = 1}, .parts = {{"ai", PartRole::kData}}},
+    };
+    std::vector<co::StepInput> inputs{
+        {.tensor = q, .kind = co::InputKind::kFeatures},
+        {.tensor = k, .kind = co::InputKind::kFeatures},
+        {.tensor = v, .kind = co::InputKind::kFeatures},
+        {.tensor = alpha, .kind = co::InputKind::kFeatures},
+        {.tensor = beta_in, .kind = co::InputKind::kFeatures},
+    };
+    std::vector<ir::TensorId> staged{q, k, v, alpha, beta_in};
+
+    if (mode == Mode::kDecayChunkNormGate) {
+      const auto ng_w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kD})),
+                                 ir::WeightRef{.component = 1, .role = 2});
+      const auto ng_z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kD, kH, kT})));
+      weights.push_back(
+          {.tensor = ng_w, .ref = {.component = 1, .role = 2}, .parts = {{"nw", PartRole::kData}}});
+      inputs.push_back({.tensor = ng_z, .kind = co::InputKind::kFeatures});
+      staged.push_back(ng_z);
+      const auto ng =
+          b.Fused(ir::FusedKind::kNormGate, std::array{step_out, ng_w, ng_z},
+                  ir::NormGateParams{.eps = 1e-5F, .gate = ir::NormGateFn::kSigmoid})[0];
+      b.Output(ng);
+    } else {
+      b.Output(step_out);
+      if (mode == Mode::kDecayAsOutput) {
+        b.Output(decay);
+      } else if (mode == Mode::kDecayMultiConsumer) {
+        b.Output(b.Scale(decay, 2.0F));
+      }
+    }
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = std::move(inputs),
+        .weights = std::move(weights),
+        .state = {{.tensor = state, .ref = state_ref}},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = kT, .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::move(staged),
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy{};
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL);
+    };
+    addr.state = [](const ir::StateRef& ref) -> std::uint64_t {
+      return 0x80000000ULL + (static_cast<std::uint64_t>(ref.tensor) * 0x1000000ULL);
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    int decay_gates = 0;
+    int fused_chunks = 0;
+    int norm_gates = 0;
+    int decay_chunks = 0;
+    int decay_chunk_norm_gates = 0;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kKdaDecayGateName) ++decay_gates;
+      if (s.implementation == kg::kKdaFusedChunkName) ++fused_chunks;
+      if (s.implementation == kg::kGdnNormGateName) ++norm_gates;
+      if (s.implementation == kg::kKdaDecayChunkName) ++decay_chunks;
+      if (s.implementation == kg::kKdaDecayChunkNormGateName) ++decay_chunk_norm_gates;
+    }
+
+    if (mode == Mode::kDecayChunkNormGate) {
+      EXPECT_EQ(decay_gates, 0);
+      EXPECT_EQ(fused_chunks, 0);
+      EXPECT_EQ(norm_gates, 0);
+      EXPECT_EQ(decay_chunks, 0);
+      EXPECT_EQ(decay_chunk_norm_gates, 1);
+    } else if (mode == Mode::kDecayChunkOnly) {
+      EXPECT_EQ(decay_gates, 0);
+      EXPECT_EQ(fused_chunks, 0);
+      EXPECT_EQ(decay_chunks, 1);
+      EXPECT_EQ(decay_chunk_norm_gates, 0);
+    } else {
+      EXPECT_EQ(decay_gates, 1);
+      EXPECT_EQ(fused_chunks, 1);
+      EXPECT_EQ(decay_chunks, 0);
+      EXPECT_EQ(decay_chunk_norm_gates, 0);
+    }
+  }
+}
+
 }  // namespace

@@ -2675,4 +2675,70 @@ TEST_F(GgmlCublasTest, Tf32HalfWeightRouterParityAndRouting) {
   }
 }
 
+TEST_F(GgmlCublasMemoryTest, StridedBatchedF16ToF16MatchesF32Output) {
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kM = 256;
+  constexpr std::int64_t kN = 64;
+  constexpr std::int64_t kBatchHeads = 64;
+
+  auto arena = TensorArena::Create(16).value();
+  ggml_context* ctx = arena.context();
+  ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
+  ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kN, kBatchHeads);
+  const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(w));
+  const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(x));
+  TensorArena::Bind(w, w_addr);
+  TensorArena::Bind(x, x_addr);
+
+  std::vector<ggml_fp16_t> w_h(static_cast<std::size_t>(ggml_nelements(w)));
+  for (std::size_t i = 0; i < w_h.size(); ++i) w_h[i] = ggml_fp32_to_fp16(Value(701, i) * 0.05f);
+  std::vector<ggml_fp16_t> x_h(static_cast<std::size_t>(ggml_nelements(x)));
+  for (std::size_t i = 0; i < x_h.size(); ++i) x_h[i] = ggml_fp32_to_fp16(Value(709, i) * 0.1f);
+  Upload(w_addr, w_h.data(), ggml_nbytes(w));
+  Upload(x_addr, x_h.data(), ggml_nbytes(x));
+
+  ggml_tensor* mul_f32 = ggml_mul_mat(ctx, w, x);
+  const std::uint64_t out_f32_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul_f32));
+  TensorArena::Bind(mul_f32, out_f32_addr);
+
+  ggml_tensor* mul_f16 = ggml_mul_mat(ctx, w, x);
+  mul_f16->type = GGML_TYPE_F16;
+  mul_f16->nb[0] = sizeof(ggml_fp16_t);
+  mul_f16->nb[1] = mul_f16->nb[0] * static_cast<std::size_t>(mul_f16->ne[0]);
+  mul_f16->nb[2] = mul_f16->nb[1] * static_cast<std::size_t>(mul_f16->ne[1]);
+  mul_f16->nb[3] = mul_f16->nb[2] * static_cast<std::size_t>(mul_f16->ne[2]);
+  const std::uint64_t out_f16_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul_f16));
+  TensorArena::Bind(mul_f16, out_f16_addr);
+
+  const auto plan_f16 = llmp::kernels::ggml::PlanMulMatCublas(*launch, mul_f16);
+  ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+  EXPECT_EQ(plan_f16->gemm, llmp::kernels::ggml::CublasGemm::kGemmStridedBatchedEx);
+  EXPECT_EQ(plan_f16->compute, GGML_TYPE_F16);
+  EXPECT_EQ(plan_f16->scratch, 0U);
+
+  ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul_f32).has_value());
+  ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul_f16).has_value());
+  Finish();
+
+  const std::size_t total = static_cast<std::size_t>(ggml_nelements(mul_f32));
+  const std::vector<float> got_f32 = Download(out_f32_addr, total);
+  std::vector<ggml_fp16_t> got_f16_raw(total);
+  ASSERT_EQ(cudaMemcpy(got_f16_raw.data(), reinterpret_cast<const void*>(out_f16_addr),
+                       total * sizeof(ggml_fp16_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+  double worst = 0.0;
+  for (std::size_t i = 0; i < total; ++i) {
+    const double ref = static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(got_f32[i])));
+    const double got = static_cast<double>(ggml_fp16_to_fp32(got_f16_raw[i]));
+    worst = std::max(worst, std::abs(got - ref));
+  }
+  EXPECT_LT(worst, 2e-3);
+}
+
 }  // namespace

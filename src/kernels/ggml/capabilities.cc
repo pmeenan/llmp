@@ -368,7 +368,7 @@ constexpr std::array<Rule, 2> kFloatProduct = {
 constexpr std::array<Rule, 3> kCublasProduct = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
      {.operand = 1, .encodings = kF32F16, .layouts = kDense},
-     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+     {.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
 // The explicitly tuned vector product keeps F32 activation values.
 constexpr std::array<Rule, 3> kBf16VectorProduct = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
@@ -1167,7 +1167,9 @@ bool AcceptsCublasProduct(const ex::CapabilityQuery& q) {
   if (!AcceptsFloatProduct(q)) return false;
   const auto* input = Operand(q, 1);
   if (!input) return false;
-  if (input->encoding == Encoding::kF32) return true;
+  const auto* out = Operand(q, ex::kOutputOperand);
+  const bool f16_out = out != nullptr && out->encoding == Encoding::kF16;
+  if (input->encoding == Encoding::kF32) return !f16_out;
   if (input->encoding != Encoding::kF16) return false;
   const auto* weight = Operand(q, 0);
   const auto p = ParamsOf<ir::ProductParams>(q);

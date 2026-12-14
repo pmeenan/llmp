@@ -402,6 +402,27 @@ std::expected<Placement, std::string> PlaceActivations(
         read_all_sources(id0, step + 1);
       }
     }
+    // 6b. KdaDecayGate -> ... -> GdnStep|GatedDeltaNet [-> NormGate] ->
+    // llmp.kda.decay_chunk[_norm_gate].
+    if (n0.key == ir::Fused(ir::FusedKind::kKdaDecayGate)) {
+      for (std::size_t k = s + 1; k < steps.size(); ++k) {
+        const ir::Node* nk = single_same_lane(k, lane);
+        if (nk == nullptr) continue;
+        if ((nk->key == ir::Fused(ir::FusedKind::kGdnStep) ||
+             nk->key == ir::Primitive(ir::Op::kGatedDeltaNet)) &&
+            reads_output_at(*nk, n0, 3)) {
+          auto until = static_cast<std::int64_t>(k);
+          if (const ir::Node* ng = single_same_lane(k + 1, lane);
+              ng != nullptr && ng->key == ir::Fused(ir::FusedKind::kNormGate) &&
+              reads_output_at(*ng, *nk, 0)) {
+            until = static_cast<std::int64_t>(k + 1);
+            read_all_sources(steps[k].nodes[0], until);
+          }
+          read_all_sources(id0, until);
+          break;
+        }
+      }
+    }
     // 7. RmsNormMulAdd -> [Mul] -> RmsNormMul -> Convert -> llmp.norm_add_norm_f32 (F16 epilogue).
     if (n0.key == ir::Fused(ir::FusedKind::kRmsNormMulAdd)) {
       if (const ir::Node* n1 = single_same_lane(s + 1, lane); n1 != nullptr) {

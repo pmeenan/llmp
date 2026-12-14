@@ -2140,6 +2140,22 @@ LLMP_GGML_RECIPE(kKdaChunkNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNo
                    return RunKdaChunkNormGate(launch, n[0], n[1]);
                  }))
 
+LLMP_GGML_RECIPE(kKdaDecayChunkName, llmp::ir::Fused(llmp::ir::FusedKind::kGdnStep),
+                 "KdaChunkKernel: fused KDA decay_gate + chunked prefill, 1 CTA per head; "
+                 "paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckKdaDecayChunk(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunKdaDecayChunk(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kKdaDecayChunkNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
+                 "KdaChunkKernel<128>: fused KDA decay_gate + chunked prefill + gated output "
+                 "RMSNorm (F32/BF16/F16), 1 CTA per head; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckKdaDecayChunkNormGate(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunKdaDecayChunkNormGate(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Q16_0DecodeKernel: decode 128-element symmetric 16-bit blocks (FP32 scale + 128 "
                  "I16) to F32",

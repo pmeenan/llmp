@@ -1685,7 +1685,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     };
     // An absorbed segment's attention projected out of the latent by W_vb:
     // [v_dim x heads, rows] (only when segments of both forms join).
-    const auto project_latent = [&](ir::TensorId att, std::uint64_t seg_rows) {
+    const auto project_latent = [&](ir::TensorId att, std::uint64_t seg_rows,
+                                    bool f16_out = false) {
       const ir::TensorId att_4d = b.Reshape(att, Shape({vd, d.heads, seg_rows, 1}));
       const bool att_is_f16 = b.tensor(att_4d).format.encoding == format::Encoding::kF16;
       const bool f16_vb_in = (f.step.device_features() & execution::kF16Mma) != 0U &&
@@ -1693,7 +1694,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                              b.tensor(w_vb).format.encoding == format::Encoding::kF16;
       const ir::TensorId att_in =
           (!att_is_f16 && f16_vb_in) ? b.Convert(att_4d, format::Encoding::kF16) : att_4d;
-      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att_in, {0, 2, 1, 3}));
+      const ir::TensorId perm_in = b.Permute(att_in, {0, 2, 1, 3});
+      ir::TensorId v_out{};
+      if (f16_out && f16_vb_in) {
+        ir::TensorDesc f16_req;
+        f16_req.format.encoding = format::Encoding::kF16;
+        f16_req.format.layout = format::Layout::kDense;
+        const ir::ProductParams prod{};
+        v_out = b.Emit(ir::Primitive(ir::Op::kMatMul), ir::ToBytes(prod), std::array{w_vb, perm_in},
+                       std::span(&f16_req, 1))[0];
+      } else {
+        v_out = b.MatMul(w_vb, perm_in);
+      }
       const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
       return b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, seg_rows}));
     };
@@ -1885,7 +1897,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // 4. Output projection
     if (!f.stream_needed) return FragmentOut{.stream = x};
     const ir::TensorId out = JoinSegmentOutputs(b, outputs);
-    ir::TensorId v_flat = project_per_segment ? out : project_latent(out, rows);
+    const auto out_w_enc = b.tensor(w(kOutput)).format.encoding;
+    const bool f16_vb_out = !project_per_segment && (out_w_enc == format::Encoding::kExl3Trellis ||
+                                                     out_w_enc == format::Encoding::kF16);
+    ir::TensorId v_flat = project_per_segment ? out : project_latent(out, rows, f16_vb_out);
     ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
     if (d.placement == "sandwich") {
       projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));

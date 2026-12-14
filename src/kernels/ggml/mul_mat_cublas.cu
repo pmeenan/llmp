@@ -763,6 +763,12 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
                                    static_cast<int>(ne11), /*mul_mat_id=*/false);
 }
 
+bool LaunchHeuristicStridedBatchedF16OutF16(ggml_backend_cuda_context& context,
+                                            std::uintptr_t ws_base, std::size_t ws_bytes, int m,
+                                            int n, int k, int lda, long long sma, int ldb,
+                                            long long smb, int ldc, long long smc, int batch_count,
+                                            const void* weights, const void* x, void* out_f16);
+
 // ggml_cuda_mul_mat_cublas_impl, following `plan`.
 template <ggml_type kCompute>
 void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml_tensor* src0,
@@ -817,7 +823,14 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
   if constexpr (kCompute == GGML_TYPE_F32) {
     if (plan.tf32) cu_compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
   }
-  if (plan.f32_output) {
+  const bool f16_dst = dst->type == GGML_TYPE_F16;
+  if (f16_dst) {
+    // F16 x F16 -> F16 with FP32 accumulation (CUBLAS_COMPUTE_32F), writing directly to dst->data.
+    cu_compute_type = Traits<GGML_TYPE_F32>::compute_type;
+    cu_data_type = CUDA_R_16F;
+    alpha = Traits<GGML_TYPE_F32>::alpha();
+    beta = Traits<GGML_TYPE_F32>::beta();
+  } else if (plan.f32_output) {
     cu_compute_type = Traits<GGML_TYPE_F32>::compute_type;
     cu_data_type = Traits<GGML_TYPE_F32>::data_type;
     alpha = Traits<GGML_TYPE_F32>::alpha();
@@ -927,7 +940,12 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
       break;
     case CublasGemm::kGemmEx:
       if constexpr (kCompute == GGML_TYPE_F16) {
-        if (plan.f32_output && lt_ws_base != 0 && lda == k && ldb == k && ldc == m &&
+        if (f16_dst && lt_ws_base != 0 && lda == k && ldb == k && ldc == m &&
+            internal::TryHeuristicF16GemmOutF16(ctx, lt_ws_base, lt_ws_bytes, m, n, k, src0_ptr,
+                                                src1_ptr, nullptr, dst_ptr)) {
+          break;
+        }
+        if (!f16_dst && plan.f32_output && lt_ws_base != 0 && lda == k && ldb == k && ldc == m &&
             internal::TryHeuristicF16Gemm(ctx, lt_ws_base, lt_ws_bytes, m, n, k, src0_ptr, src1_ptr,
                                           nullptr, dst_ptr)) {
           break;
@@ -948,10 +966,19 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
       // strides come from dimension 3.
       const long long sma = src0->ne[2] == 1 ? plan.s03 : plan.s02;
       const long long smb = ne12 == 1 ? plan.s13 : plan.s12;
+      const long long smc = static_cast<long long>(dst->ne[1]) * dst->ne[0];
+      const int batch_count = static_cast<int>(ne12 * ne13);
+      if constexpr (kCompute == GGML_TYPE_F16) {
+        if (f16_dst && lt_ws_base != 0 &&
+            LaunchHeuristicStridedBatchedF16OutF16(ctx, lt_ws_base, lt_ws_bytes, m, n, k, lda, sma,
+                                                   ldb, smb, ldc, smc, batch_count, src0_ptr,
+                                                   src1_ptr, dst_ptr)) {
+          break;
+        }
+      }
       CUBLAS_CHECK(cublasGemmStridedBatchedEx(
           cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, alpha, src0_ptr, cu_data_type_a, lda, sma,
-          src1_ptr, cu_data_type_b, ldb, smb, beta, dst_ptr, cu_data_type, ldc,
-          static_cast<long long>(dst->ne[1]) * dst->ne[0], static_cast<int>(ne12 * ne13),
+          src1_ptr, cu_data_type_b, ldb, smb, beta, dst_ptr, cu_data_type, ldc, smc, batch_count,
           cu_compute_type, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       break;
     }
@@ -985,7 +1012,7 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
   }
 
   // The compute-type output, converted to the node's F32.
-  if (cu_data_type != CUDA_R_32F) {
+  if (!f16_dst && cu_data_type != CUDA_R_32F) {
     const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(kCompute);
     to_fp32_cuda(dst_temp.get(), static_cast<float*>(dst->data), ne_dst, main_stream);
   }
@@ -1194,6 +1221,163 @@ bool LaunchHeuristicHalf(ggml_backend_cuda_context& context, std::uintptr_t ws_b
   }
   return cublasLtMatmul(lt_h, entry->op, &alpha, weights, entry->a, x, entry->b, &beta, out,
                         entry->d, out, entry->d, &entry->algo, ws_ptr, entry->workspace,
+                        context.stream()) == CUBLAS_STATUS_SUCCESS;
+}
+
+struct LtCachedStridedHalf {
+  int device = -1;
+  cublasLtHandle_t lt_h = nullptr;
+  int m = 0;
+  int n = 0;
+  int k = 0;
+  int lda = 0;
+  long long sma = 0;
+  int ldb = 0;
+  long long smb = 0;
+  int ldc = 0;
+  long long smc = 0;
+  int batch_count = 0;
+  std::size_t max_ws = 0;
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t a = nullptr;
+  cublasLtMatrixLayout_t b = nullptr;
+  cublasLtMatrixLayout_t d = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  std::size_t workspace = 0;
+  bool valid = false;
+
+  LtCachedStridedHalf() = default;
+  LtCachedStridedHalf(const LtCachedStridedHalf&) = delete;
+  LtCachedStridedHalf& operator=(const LtCachedStridedHalf&) = delete;
+  ~LtCachedStridedHalf() {
+    if (d != nullptr) (void)cublasLtMatrixLayoutDestroy(d);
+    if (b != nullptr) (void)cublasLtMatrixLayoutDestroy(b);
+    if (a != nullptr) (void)cublasLtMatrixLayoutDestroy(a);
+    if (op != nullptr) (void)cublasLtMatmulDescDestroy(op);
+  }
+};
+
+struct LtStridedHalfCache {
+  std::mutex mu;
+  std::vector<std::unique_ptr<LtCachedStridedHalf>> entries;
+};
+
+void BuildStridedHalfHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, int lda,
+                               long long sma, int ldb, long long smb, int ldc, long long smc,
+                               int batch_count, std::size_t max_ws, LtCachedStridedHalf& entry) {
+  entry.device = device;
+  entry.lt_h = lt_h;
+  entry.m = m;
+  entry.n = n;
+  entry.k = k;
+  entry.lda = lda;
+  entry.sma = sma;
+  entry.ldb = ldb;
+  entry.smb = smb;
+  entry.ldc = ldc;
+  entry.smc = smc;
+  entry.batch_count = batch_count;
+  entry.max_ws = max_ws;
+  const cublasOperation_t transa = CUBLAS_OP_T;
+  cublasStatus_t s = cublasLtMatmulDescCreate(&entry.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
+                                       sizeof(transa));
+  }
+  const auto set_batch = [&](cublasLtMatrixLayout_t layout, long long stride) {
+    const std::int64_t stride64 = stride;
+    if (s == CUBLAS_STATUS_SUCCESS) {
+      s = cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count,
+                                           sizeof(batch_count));
+    }
+    if (s == CUBLAS_STATUS_SUCCESS) {
+      s = cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride64, sizeof(stride64));
+    }
+  };
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.a, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(m), lda);
+    set_batch(entry.a, sma);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.b, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(n), ldb);
+    set_batch(entry.b, smb);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.d, CUDA_R_16F, static_cast<std::uint64_t>(m),
+                                   static_cast<std::uint64_t>(n), ldc);
+    set_batch(entry.d, smc);
+  }
+  if (s != CUBLAS_STATUS_SUCCESS) return;
+  cublasLtMatmulPreference_t pref = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+  (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &max_ws, sizeof(max_ws));
+  std::array<cublasLtMatmulHeuristicResult_t, 16> results{};
+  int found = 0;
+  s = cublasLtMatmulAlgoGetHeuristic(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, pref,
+                                     static_cast<int>(results.size()), results.data(), &found);
+  (void)cublasLtMatmulPreferenceDestroy(pref);
+  if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
+
+  const auto count = std::min(static_cast<std::size_t>(found), results.size());
+  const std::size_t pick = PickBestHeuristicAlgo(results, count, max_ws);
+  if (pick == results.size()) return;
+  entry.algo = results[pick].algo;
+  entry.workspace = results[pick].workspaceSize;
+  entry.valid = true;
+}
+
+bool LaunchHeuristicStridedBatchedF16OutF16(ggml_backend_cuda_context& context,
+                                            std::uintptr_t ws_base, std::size_t ws_bytes, int m,
+                                            int n, int k, int lda, long long sma, int ldb,
+                                            long long smb, int ldc, long long smc, int batch_count,
+                                            const void* weights, const void* x, void* out_f16) {
+  const auto& device = ggml_cuda_info().devices[context.device];
+  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc <= 0 ||
+      (execution::FeaturesForArch(static_cast<std::uint32_t>(device.cc / 10)) &
+       execution::kF16Mma) == 0U ||
+      n < 16 || batch_count <= 0) {
+    return false;
+  }
+  if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(out_f16) % 16 != 0 || (lda % 8) != 0 || (ldb % 8) != 0 ||
+      (ldc % 8) != 0 || (sma % 8) != 0 || (smb % 8) != 0 || (smc % 8) != 0) {
+    return false;
+  }
+  // Immortal heap-allocated cache (no count cap per D-055; avoids teardown race).
+  static auto* const cache = new LtStridedHalfCache();
+  auto* lt_h = reinterpret_cast<cublasLtHandle_t>(context.cublas_handle());
+  LtCachedStridedHalf* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(cache->mu);
+    for (const auto& item : cache->entries) {
+      if (item->device == context.device && item->lt_h == lt_h && item->m == m && item->n == n &&
+          item->k == k && item->lda == lda && item->sma == sma && item->ldb == ldb &&
+          item->smb == smb && item->ldc == ldc && item->smc == smc &&
+          item->batch_count == batch_count && item->max_ws == ws_bytes) {
+        entry = item.get();
+        break;
+      }
+    }
+    if (entry == nullptr) {
+      auto created = std::make_unique<LtCachedStridedHalf>();
+      BuildStridedHalfHeuristic(context.device, lt_h, m, n, k, lda, sma, ldb, smb, ldc, smc,
+                                batch_count, ws_bytes, *created);
+      cache->entries.push_back(std::move(created));
+      entry = cache->entries.back().get();
+    }
+  }
+  if (!entry->valid || entry->workspace > ws_bytes) return false;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  void* ws_ptr = entry->workspace > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
+  return cublasLtMatmul(lt_h, entry->op, &alpha, weights, entry->a, x, entry->b, &beta, out_f16,
+                        entry->d, out_f16, entry->d, &entry->algo, ws_ptr, entry->workspace,
                         context.stream()) == CUBLAS_STATUS_SUCCESS;
 }
 

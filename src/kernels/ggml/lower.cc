@@ -2029,6 +2029,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
         return MmvqPrepared(c_, s[0], s[1], raw);
       }
       ggml_tensor* t = ggml_mul_mat(c_, s[0], s[1]);
+      if (out.format.encoding == Encoding::kF16) {
+        t->type = GGML_TYPE_F16;
+        t->nb[0] = sizeof(ggml_fp16_t);
+        t->nb[1] = t->nb[0] * static_cast<std::size_t>(t->ne[0]);
+        t->nb[2] = t->nb[1] * static_cast<std::size_t>(t->ne[1]);
+        t->nb[3] = t->nb[2] * static_cast<std::size_t>(t->ne[2]);
+      }
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(t, GGML_PREC_F32);
       // G5: TF32 multiplicands in the F32 compute type, which F16/BF16
       // weights reach only under F32 accumulation (mul_mat_cublas.cu).
@@ -4194,6 +4201,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     const bool explicit_vector_float =
         products.vector_floats || device_.vector_floats ||
         (device_.vector_float_node && device_.vector_float_node(node));
+    if (node->type == GGML_TYPE_F16 && CheckMulMatCublasOperands(node)) return kMulMatCublas;
     // Strided-batched F16 products (e.g. MLA W_kb/W_vb [512, 128, 64]) at
     // M >= 9 bypass mul_mat_f<__half2> to cuBLAS strided-batched F16
     // Tensor-Core GEMM.
@@ -4486,6 +4494,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                      leaf.second.kind == InputKind::kMaskF32);
            }) == 1;
   };
+  std::vector<std::optional<std::size_t>> deferred_kda_decay(plan_.steps.size());
   for (std::size_t i = 0; i < plan_.steps.size(); ++i) {
     if (consumed[i]) continue;
     const auto& s = plan_.steps[i];
@@ -7203,6 +7212,97 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
+    }
+    if (impl.name == kKdaDecayGateName && want.size() == 1 && want[0] != nullptr) {
+      ggml_tensor* const decay = want[0];
+      const ggml_tensor* alpha = decay->src[0];
+      const ggml_tensor* dt_b = decay->src[1];
+      const ggml_tensor* a_in = decay->src[2];
+      const auto aligned16_meta = [](const ggml_tensor* t) {
+        return t != nullptr &&
+               (t->data == nullptr || (reinterpret_cast<std::uintptr_t>(t->data) % 16) == 0) &&
+               (t->view_offs % 16) == 0 && (t->nb[1] % 16) == 0 && (t->nb[2] % 16) == 0 &&
+               (t->nb[3] % 16) == 0;
+      };
+      if (aligned16_meta(alpha) && dt_b != nullptr && (dt_b->ne[0] == 1 || aligned16_meta(dt_b)) &&
+          a_in != nullptr && (a_in->ne[0] == 1 || aligned16_meta(a_in))) {
+        std::optional<std::size_t> target_chunk;
+        for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+          if (consumed[j] || !same_context(i, j) || wanted[j].size() != 1 ||
+              wanted[j][0] == nullptr) {
+            continue;
+          }
+          const std::string_view jname = registry_.at(plan_.steps[j].implementation).name;
+          if ((jname == kKdaFusedChunkName || jname == kKdaChunkName) &&
+              KdaDecayChunkPairs(decay, wanted[j][0]) && dead_tensor(decay, wanted[j][0])) {
+            target_chunk = j;
+            break;
+          }
+        }
+        if (target_chunk) {
+          const ggml_tensor* chunk = wanted[*target_chunk][0];
+          const ggml_tensor* st = chunk->src[5];
+          bool safe = true;
+          for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
+            if (overlaps(chunk, inp, false) || overlaps(st, inp, false)) {
+              safe = false;
+              break;
+            }
+          }
+          for (std::size_t k = i + 1; safe && k < *target_chunk; ++k) {
+            for (const NodeId nid : plan_.steps[k].nodes) {
+              ir::ForEachWrite(p_, p_.node(nid), [&](TensorId r) {
+                const ggml_tensor* w = r.valid() && r.v < made_.size() ? made_[r.v] : nullptr;
+                if (w == nullptr) return;
+                for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
+                  if (overlaps(w, inp, false)) safe = false;
+                }
+              });
+            }
+            for (const ggml_tensor* n : wanted[k]) {
+              if (n == nullptr) continue;
+              for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
+                if (overlaps(n, inp, false)) safe = false;
+              }
+            }
+          }
+          if (safe) {
+            deferred_kda_decay[*target_chunk] = i;
+            continue;
+          }
+        }
+      }
+    }
+    if ((impl.name == kKdaFusedChunkName || impl.name == kKdaChunkName) && want.size() == 1 &&
+        deferred_kda_decay[i].has_value()) {
+      const std::size_t decay_idx = *deferred_kda_decay[i];
+      ggml_tensor* const decay = wanted[decay_idx][0];
+      ggml_tensor* const chunk = want[0];
+      if (impl.name == kKdaFusedChunkName) {
+        if (const auto next = next_real(i);
+            next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
+            wanted[*next].size() == 1 && dead_tensor(chunk, wanted[*next][0]) &&
+            KdaDecayChunkNormGatePairs(decay, chunk, wanted[*next][0])) {
+          ggml_tensor* const ng = wanted[*next][0];
+          const ggml_tensor* st = chunk->src[5];
+          const bool disjoint =
+              !overlaps(ng, chunk->src[0], false) && !overlaps(ng, chunk->src[1], false) &&
+              !overlaps(ng, chunk->src[2], false) && !overlaps(ng, chunk->src[3], false) &&
+              !overlaps(ng, chunk->src[4], false) && !overlaps(ng, st, false) &&
+              !overlaps(st, ng->src[1], false) && !overlaps(st, ng->src[2], false) &&
+              !overlaps(ng, decay->src[0], false) && !overlaps(ng, decay->src[1], false) &&
+              !overlaps(ng, decay->src[2], false);
+          if (disjoint) {
+            const std::array origins{decay_idx, i, *next};
+            if (auto e = emit(kKdaDecayChunkNormGateName, {decay, chunk, ng}, origins); !e)
+              return e;
+            continue;
+          }
+        }
+      }
+      const std::array origins{decay_idx, i};
+      if (auto e = emit(kKdaDecayChunkName, {decay, chunk}, origins); !e) return e;
+      continue;
     }
     const bool pair_gdn = impl.name == kGdnStepName;
     const bool pair_kda = impl.name == kKdaFusedChunkName;
@@ -12120,6 +12220,14 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a KDA chunk/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckKdaChunkNormGate(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kKdaDecayChunkName) {
+      if (step.nodes.size() != 2) return Refused("a KDA decay/chunk pair without its two nodes");
+      if (!measuring) valid = CheckKdaDecayChunk(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kKdaDecayChunkNormGateName) {
+      if (step.nodes.size() != 3)
+        return Refused("a KDA decay/chunk/norm_gate triple without its three nodes");
+      if (!measuring)
+        valid = CheckKdaDecayChunkNormGate(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kMoeCombineAddName) {
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/add pair without its two nodes");

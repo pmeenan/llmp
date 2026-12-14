@@ -694,12 +694,21 @@ class Call final : public SelectedCall {
       const int batch = grouped::BatchExperts(experts, k, n, l2_cache_bytes);
       return 4U + (3U * static_cast<unsigned>((experts + batch - 1) / batch));
     }
+    std::uint64_t pdl_groups = 0;
+    if (kind == Kind::kSibling) {
+      for (int s = 0; s < sibling_count; ++s) {
+        pdl_groups += static_cast<std::uint64_t>(sibling_n[static_cast<std::size_t>(s)]) / 128ULL;
+      }
+    } else {
+      pdl_groups = (kind == Kind::kMulti ? 2ULL : 1ULL) * (static_cast<std::uint64_t>(n) / 128ULL);
+    }
     const bool pdl_rot =
         !half_bit && (bits == 8 || bits == 6 || bits == 5) && rows >= 1 && rows <= 32 &&
         (rows > 1 ||
-         static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k) * 2ULL > 16384ULL);
+         static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k) * 2ULL > 16384ULL ||
+         pdl_groups >= 256ULL);
     if (kind == Kind::kMulti || kind == Kind::kSibling || kind == Kind::kRouted)
-      return 3U + ((kind == Kind::kMulti && pdl_rot) ? 1U : 0U);
+      return 3U + (((kind == Kind::kMulti || kind == Kind::kSibling) && pdl_rot) ? 1U : 0U);
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2U + (convert_input ? 1U : 0U) +
              ((kind == Kind::kGemm && pdl_rot) ? 1U : 0U);  // includes lazy lock zeroing
