@@ -166,6 +166,23 @@
   (`-637.5 MiB` at 8K) under any routing skew while preserving `1.0x` expert
   weight reads and CUDA graph capture. Candidate upstream decode, GEMV, and
   prefill MoE improvements.
+  Patch `0030-llmp-exl3-w7a-roofline.patch` adds Wave 7A roofline improvements
+  (`quant/exl3_gemv_128_pdl.cuh`, `quant/exl3_moe_coop_kernel.cuh`,
+  `llmp/llmp_exl3_kernels.cu`, `llmp/llmp_exl3_moe.cu`,
+  `llmp/llmp_exl3_moe_fused.cu`): packs `(k0, k1, sh5, odd0)` into one `k5_meta`
+  word and recomputes sibling epilogue indices after the K-loop in
+  `exl3_gemv_128_pdl_kernel` so `bits == 5, M_MODE == 0` reaches 4 CTAs/SM
+  (`REG:64`, 0 spill, `kLocalPf = 3`, `wave_slots = 192`) and `bits == 6,
+  M_MODE == 0` reaches 3 CTAs/SM (`REG:79`, 0 spill, `wave_slots = 144`),
+  allowing `PickGemv128Ksplit` to revert `0029`'s `ks > 8` special case;
+  updates `MoeCoopLaunch`'s `PickKsplit` to query per-SM occupancy via a
+  lock-free `cudaOccupancyMaxActiveBlocksPerMultiprocessor` cache (keeping
+  6 CTAs/SM `REG:80, STACK:0` on `exl3_moe_coop_{a,b}_kernel` after measuring
+  8 CTAs/SM spilling and slower on GB10) while making `build_runs` and
+  `exl3_moe_coop_rot_kernel` `blockDim.x`-aware (shrinking `!p.a_global &&
+  p.bsz == 1` to `grid=1, block=256`); and trims per-wave `PromptMoE` launch
+  grids in `TryLaunchPromptMoe` to the tight per-wave item upper bound.
+  Candidate upstream decode, GEMV, and prefill MoE improvements.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

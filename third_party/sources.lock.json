@@ -525,9 +525,13 @@
         {
           "path": "patches/exllamav3/0029-llmp-exl3-w6a-roofline.patch",
           "sha256": "9610bb6914c9f278960ca04dd7ca17f4abcee91a982ab4a6ca39757f9676ec72"
+        },
+        {
+          "path": "patches/exllamav3/0030-llmp-exl3-w7a-roofline.patch",
+          "sha256": "a23e6d9ba19d697232cd0ded7a3282f68f8435b899ca4ed5951f5810bc732c5e"
         }
       ],
-      "tree_sha256": "a93f5d15590c0d3b4a86579001a17456e56984826e098ace772a858446f90ee2",
+      "tree_sha256": "c29f29c831808742c23a69bc3f0a10828a8e3683db76b1bfc0dcfc863b090e3b",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
