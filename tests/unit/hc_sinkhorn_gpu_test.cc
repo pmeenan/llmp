@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <print>
 #include <random>
 #include <string>
 #include <thread>
@@ -1601,62 +1602,94 @@ TEST_F(HcSinkhornGpuTest, BenchmarkDecodeColdAndPrefill8K) {
     FreeTemporary(temps);
   }
 
-  // 2) Prefill T=4096 and T=8192 (BF16 fn, F32 y/h): Auto vs Strip4.
-  for (const std::int64_t tokens : {4096, 8192}) {
-    auto next_arena = TensorArena::Create(4096);
-    ASSERT_TRUE(next_arena.has_value());
-    arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
-    std::vector<void*> temps;
-    const auto y_h = NormalF32(301, static_cast<std::size_t>(kW * tokens), 0.5F);
-    const auto h_h = NormalF32(302, static_cast<std::size_t>(kFlat * tokens), 0.5F);
-    const auto pin_h = NormalF32(303, static_cast<std::size_t>(4 * tokens), 0.5F);
-    const auto cin_h = NormalF32(304, static_cast<std::size_t>(16 * tokens), 0.25F);
-    const auto fn_h = NormalF32(305, static_cast<std::size_t>(kFlat * 24), 0.02F);
-    std::vector<ggml_bf16_t> fn_bf16(fn_h.size());
-    for (std::size_t i = 0; i < fn_h.size(); ++i) fn_bf16[i] = ggml_fp32_to_bf16(fn_h[i]);
-    const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
-    const auto b_h = NormalF32(306, 24, 0.3F);
-    const auto n_h = NormalF32(307, kW, 0.4F);
-
-    auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, tokens), y_h, &temps);
-    auto* h_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, tokens), h_h, &temps);
-    auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens), pin_h, &temps);
-    auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens), cin_h, &temps);
-    auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps);
-    auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
-    auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
-    auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
-    const SinkhornCorridorParams cp{.rms_eps = kRmsEps,
-                                    .hc_eps = kHcEps,
-                                    .streams = 4,
-                                    .iterations = kIterations,
-                                    .has_post = 1};
-    auto* corr = Place(
-        kg::SinkhornCorridorPost(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, cp), {}, &temps);
-
-    auto time_sched = [&](SinkhornCorridorSchedule sched) {
-      for (int i = 0; i < 3; ++i) {
-        EXPECT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr, sched).has_value());
+  // 2) Prefill T=4096 and T=8192 (BF16 and F32 fn, F32 y/h): Auto (reg-resident) vs Strip4.
+  for (const ggml_type fn_type : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+    for (const std::int64_t tokens : {4096, 8192}) {
+      auto next_arena = TensorArena::Create(4096);
+      ASSERT_TRUE(next_arena.has_value());
+      arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+      std::vector<void*> temps;
+      const auto y_h = NormalF32(301, static_cast<std::size_t>(kW * tokens), 0.5F);
+      const auto h_h = NormalF32(302, static_cast<std::size_t>(kFlat * tokens), 0.5F);
+      const auto pin_h = NormalF32(303, static_cast<std::size_t>(4 * tokens), 0.5F);
+      const auto cin_h = NormalF32(304, static_cast<std::size_t>(16 * tokens), 0.25F);
+      const auto fn_h = NormalF32(305, static_cast<std::size_t>(kFlat * 24), 0.02F);
+      std::vector<ggml_bf16_t> fn_bf16;
+      if (fn_type == GGML_TYPE_BF16) {
+        fn_bf16.resize(fn_h.size());
+        for (std::size_t i = 0; i < fn_h.size(); ++i) fn_bf16[i] = ggml_fp32_to_bf16(fn_h[i]);
       }
-      EXPECT_TRUE(Finish());
-      constexpr int kReps = 10;
-      EXPECT_EQ(cudaEventRecord(ev_start, raw_stream), cudaSuccess);
-      for (int i = 0; i < kReps; ++i) {
-        EXPECT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr, sched).has_value());
+      const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+      const auto b_h = NormalF32(306, 24, 0.3F);
+      const auto n_h = NormalF32(307, kW, 0.4F);
+
+      auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, tokens), y_h, &temps);
+      auto* h_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, tokens), h_h, &temps);
+      auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tokens), pin_h, &temps);
+      auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tokens), cin_h, &temps);
+      ggml_tensor* fn_t =
+          (fn_type == GGML_TYPE_BF16)
+              ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps)
+              : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kFlat, 24), fn_h, &temps);
+      auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+      auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+      auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
+      const SinkhornCorridorParams cp{.rms_eps = kRmsEps,
+                                      .hc_eps = kHcEps,
+                                      .streams = 4,
+                                      .iterations = kIterations,
+                                      .has_post = 1};
+      auto* corr =
+          Place(kg::SinkhornCorridorPost(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, cp), {},
+                &temps);
+
+      // Verify numerical parity (<= 1e-5) between Auto (reg-resident) and Strip4 (general).
+      ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr,
+                                                      SinkhornCorridorSchedule::kPrefillStrip4)
+                      .has_value());
+      ASSERT_TRUE(Finish());
+      const std::size_t out_floats = ggml_nbytes(corr) / sizeof(float);
+      std::vector<float> ref_out(out_floats);
+      ASSERT_EQ(cudaMemcpy(ref_out.data(), corr->data, ggml_nbytes(corr), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_TRUE(
+          kg::RunSinkhornCorridorWithSchedule(launch(), corr, SinkhornCorridorSchedule::kAuto)
+              .has_value());
+      ASSERT_TRUE(Finish());
+      std::vector<float> auto_out(out_floats);
+      ASSERT_EQ(cudaMemcpy(auto_out.data(), corr->data, ggml_nbytes(corr), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      float max_abs = 0.0F;
+      for (std::size_t i = 0; i < out_floats; ++i) {
+        max_abs = std::max(max_abs, std::fabs(auto_out[i] - ref_out[i]));
       }
-      EXPECT_EQ(cudaEventRecord(ev_stop, raw_stream), cudaSuccess);
-      EXPECT_EQ(cudaEventSynchronize(ev_stop), cudaSuccess);
-      float ms = 0.0F;
-      EXPECT_EQ(cudaEventElapsedTime(&ms, ev_start, ev_stop), cudaSuccess);
-      return static_cast<double>(ms) / static_cast<double>(kReps);
-    };
-    const double auto_ms = time_sched(SinkhornCorridorSchedule::kAuto);
-    const double strip4_ms = time_sched(SinkhornCorridorSchedule::kPrefillStrip4);
-    std::printf(
-        "Bench CorridorPrefill W=4096 T=%lld BF16 : Auto=%.3f ms (90x=%.1f ms) | Strip4=%.3f ms "
-        "(90x=%.1f ms)\n",
-        static_cast<long long>(tokens), auto_ms, auto_ms * 90.0, strip4_ms, strip4_ms * 90.0);
-    FreeTemporary(temps);
+      EXPECT_LE(max_abs, 1e-5F) << "T=" << tokens << " fn_type=" << fn_type;
+
+      auto time_sched = [&](SinkhornCorridorSchedule sched) {
+        for (int i = 0; i < 3; ++i) {
+          EXPECT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr, sched).has_value());
+        }
+        EXPECT_TRUE(Finish());
+        constexpr int kReps = 10;
+        EXPECT_EQ(cudaEventRecord(ev_start, raw_stream), cudaSuccess);
+        for (int i = 0; i < kReps; ++i) {
+          EXPECT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr, sched).has_value());
+        }
+        EXPECT_EQ(cudaEventRecord(ev_stop, raw_stream), cudaSuccess);
+        EXPECT_EQ(cudaEventSynchronize(ev_stop), cudaSuccess);
+        float ms = 0.0F;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, ev_start, ev_stop), cudaSuccess);
+        return static_cast<double>(ms) / static_cast<double>(kReps);
+      };
+      const double auto_ms = time_sched(SinkhornCorridorSchedule::kAuto);
+      const double strip4_ms = time_sched(SinkhornCorridorSchedule::kPrefillStrip4);
+      std::println(
+          "Bench CorridorPrefill W=4096 T={} {:4} : Auto={:.3f} ms (90x={:.1f} ms) | "
+          "Strip4={:.3f} ms (90x={:.1f} ms) | max_abs={:.2e}",
+          tokens, fn_type == GGML_TYPE_BF16 ? "BF16" : "F32", auto_ms, auto_ms * 90.0, strip4_ms,
+          strip4_ms * 90.0, max_abs);
+      FreeTemporary(temps);
+    }
   }
   ASSERT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
   ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);

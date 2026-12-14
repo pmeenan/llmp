@@ -174,8 +174,16 @@ struct KdaStepArgs {
   const float* norm_w;
   const void* z;
   void* norm_dst;
+  const float* decay_dt_b;
+  const float* decay_a_in;
   float norm_eps;
+  float decay_out_scale;
+  float decay_a_scale;
   bool gate_silu;
+  bool decay_dt_b_d1;
+  bool decay_dt_b_t1;
+  bool decay_a_d1;
+  bool decay_a_t1;
   int heads;
   int qk_heads;
   int rq3;
@@ -399,16 +407,23 @@ __device__ __forceinline__ KdaCommitOwnerDesc PickKdaCommitDesc(const KdaCommitD
   }
 }
 
-template <int kD, bool kStateAligned16, bool kVecAligned16, bool kWrite, bool kSingleToken>
-__global__ void __launch_bounds__(256)
+template <int kD, bool kStateAligned16, bool kVecAligned16, bool kWrite, bool kSingleToken,
+          int kWarps = 8>
+__global__ void __launch_bounds__(32 * kWarps)
     KdaOwnersStepKernel(const float* __restrict__ conv, const float* __restrict__ g,
                         const float* __restrict__ beta, KdaOwnerPointers<float> states,
                         float* __restrict__ dst, int heads, int k_heads, bool grouped, int n,
                         int channels, float scale) {
-  constexpr int kWarps = 8;
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
   const int dv0 = ((static_cast<int>(blockIdx.x) * kWarps) + warp) * 4;
+  if constexpr (kD % (kWarps * 4) != 0) {
+    if (dv0 >= kD) {
+      ggml_cuda_pdl_sync();
+      ggml_cuda_pdl_lc();
+      return;
+    }
+  }
   const int h = static_cast<int>(blockIdx.y);
   const int o = static_cast<int>(blockIdx.z);
   const int hq = (k_heads == heads) ? h : (grouped ? h / (heads / k_heads) : h % k_heads);
@@ -790,7 +805,8 @@ __device__ __forceinline__ void KdaStateUpdate(float (&hs)[kD / 8][4], const Kda
 }
 #endif
 
-template <int kD, bool kFusedNormGate = false, typename DstT = float, typename ZT = float>
+template <int kD, bool kFusedNormGate = false, typename DstT = float, typename ZT = float,
+          bool kFusedDecayGate = false>
 __global__ void __launch_bounds__(kD * 2, 2) KdaChunkKernel(const KdaStepArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kWarps = kD / 16;
@@ -865,6 +881,44 @@ __global__ void __launch_bounds__(kD * 2, 2) KdaChunkKernel(const KdaStepArgs a)
         const std::int64_t g_off =
             ((gb_head + (static_cast<std::int64_t>(t0 + tok) * a.heads)) * kD) + (4 * c4);
         gv = __ldg(reinterpret_cast<const float4*>(a.g + g_off));
+        if constexpr (kFusedDecayGate) {
+          const int t_abs = t0 + tok;
+          float4 db{};
+          if (a.decay_dt_b_d1) {
+            const std::int64_t off = a.decay_dt_b_t1
+                                         ? static_cast<std::int64_t>(h)
+                                         : (static_cast<std::int64_t>(t_abs) * a.heads) + h;
+            const float sv = __ldg(a.decay_dt_b + off);
+            db = make_float4(sv, sv, sv, sv);
+          } else {
+            const std::int64_t off =
+                a.decay_dt_b_t1
+                    ? (static_cast<std::int64_t>(h) * kD) + (4 * c4)
+                    : (((static_cast<std::int64_t>(t_abs) * a.heads) + h) * kD) + (4 * c4);
+            db = __ldg(reinterpret_cast<const float4*>(a.decay_dt_b + off));
+          }
+          float4 av{};
+          if (a.decay_a_d1) {
+            const std::int64_t off = a.decay_a_t1
+                                         ? static_cast<std::int64_t>(h)
+                                         : (static_cast<std::int64_t>(t_abs) * a.heads) + h;
+            const float sv = __ldg(a.decay_a_in + off) * a.decay_a_scale;
+            av = make_float4(sv, sv, sv, sv);
+          } else {
+            const std::int64_t off =
+                a.decay_a_t1 ? (static_cast<std::int64_t>(h) * kD) + (4 * c4)
+                             : (((static_cast<std::int64_t>(t_abs) * a.heads) + h) * kD) + (4 * c4);
+            const float4 rv = __ldg(reinterpret_cast<const float4*>(a.decay_a_in + off));
+            av = make_float4(rv.x * a.decay_a_scale, rv.y * a.decay_a_scale, rv.z * a.decay_a_scale,
+                             rv.w * a.decay_a_scale);
+          }
+          const auto decay_eval = [&](float xv, float dbv, float avv) {
+            const float z = (xv + dbv) * avv;
+            return a.decay_out_scale * (1.0f / (1.0f + expf(-z)));
+          };
+          gv = make_float4(decay_eval(gv.x, db.x, av.x), decay_eval(gv.y, db.y, av.y),
+                           decay_eval(gv.z, db.z, av.z), decay_eval(gv.w, db.w, av.w));
+        }
       }
       s.a_buf.gc_stage[tok][(4 * c4) + 0] = gv.x;
       s.a_buf.gc_stage[tok][(4 * c4) + 1] = gv.y;
@@ -1313,11 +1367,12 @@ bool EnsureKernelSmem(int device, KernelFn fn, int smem_bytes,
   return ok[static_cast<std::size_t>(device)];
 }
 
-template <int kD, bool kFusedNormGate = false, typename DstT = float, typename ZT = float>
+template <int kD, bool kFusedNormGate = false, typename DstT = float, typename ZT = float,
+          bool kFusedDecayGate = false>
 bool RaisedSmemChunk(int device) {
   static std::array<std::once_flag, PerDeviceOnce::kDevices> once;
   static std::array<bool, PerDeviceOnce::kDevices> ok{};
-  return EnsureKernelSmem(device, KdaChunkKernel<kD, kFusedNormGate, DstT, ZT>,
+  return EnsureKernelSmem(device, KdaChunkKernel<kD, kFusedNormGate, DstT, ZT, kFusedDecayGate>,
                           static_cast<int>(sizeof(KdaChunkSmem<kD>)), ok, once);
 }
 
@@ -1540,6 +1595,129 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
       });
 }
 
+void PopulateDecayArgs(KdaStepArgs& args, const ggml_tensor* decay) {
+  const ggml_tensor* alpha = decay->src[0];
+  const ggml_tensor* dt_b = decay->src[1];
+  const ggml_tensor* a_in = decay->src[2];
+  args.g = static_cast<const float*>(alpha->data);
+  args.decay_dt_b = static_cast<const float*>(dt_b->data);
+  args.decay_a_in = static_cast<const float*>(a_in->data);
+  args.decay_out_scale = LlmpOpFloat(decay, 0);
+  args.decay_a_scale = LlmpOpFloat(decay, 1);
+  args.decay_dt_b_d1 = dt_b->ne[0] == 1;
+  args.decay_dt_b_t1 = dt_b->ne[2] == 1;
+  args.decay_a_d1 = a_in->ne[0] == 1;
+  args.decay_a_t1 = a_in->ne[2] == 1;
+}
+
+std::expected<void, KernelFailure> RunKdaDecayChunk(LaunchContext& launch, ggml_tensor* decay,
+                                                    ggml_tensor* chunk) {
+  if (auto checked = CheckKdaDecayChunk(decay, chunk); !checked) {
+    return checked;
+  }
+  const int device = launch.device();
+  if (!DeviceSupportsBf16Mma(device)) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llmp.kda.decay_chunk requires kBf16Mma",
+    });
+  }
+  const int d = static_cast<int>(chunk->src[2]->ne[0]);
+  const bool raised = (d == 128) ? RaisedSmemChunk<128, false, float, float, true>(device)
+                                 : RaisedSmemChunk<64, false, float, float, true>(device);
+  if (!raised) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llmp.kda.decay_chunk dynamic shared memory refused by device",
+    });
+  }
+  const int heads = static_cast<int>(chunk->src[2]->ne[1]);
+  const int seqs = static_cast<int>(chunk->src[2]->ne[3]);
+  const bool is_fused = LlmpOpOf(chunk) == LlmpOp::kKdaFusedStep;
+  KdaStepArgs args = MakeArgs(chunk, is_fused);
+  PopulateDecayArgs(args, decay);
+  return launch.Run(base::Bytes(0), [args, d, heads, seqs](ggml_backend_cuda_context& context) {
+    const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
+    if (d == 128) {
+      const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
+                                              context.stream());
+      ggml_cuda_kernel_launch(KdaChunkKernel<128, false, float, float, true>, lp, args);
+    } else {
+      const ggml_cuda_kernel_launch_params lp(grid, dim3(128), sizeof(KdaChunkSmem<64>),
+                                              context.stream());
+      ggml_cuda_kernel_launch(KdaChunkKernel<64, false, float, float, true>, lp, args);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunKdaDecayChunkNormGate(LaunchContext& launch,
+                                                            ggml_tensor* decay, ggml_tensor* chunk,
+                                                            ggml_tensor* norm_gate) {
+  if (auto checked = CheckKdaDecayChunkNormGate(decay, chunk, norm_gate); !checked) {
+    return checked;
+  }
+  const int device = launch.device();
+  if (!DeviceSupportsBf16Mma(device)) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llmp.kda.decay_chunk_norm_gate requires kBf16Mma",
+    });
+  }
+  const ggml_type dst_type = norm_gate->type;
+  const bool z_bf16 = norm_gate->src[2]->type == GGML_TYPE_BF16;
+  const bool raised =
+      dst_type == GGML_TYPE_F16
+          ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16, true>(device)
+                    : RaisedSmemChunk<128, true, __half, float, true>(device))
+          : (dst_type == GGML_TYPE_BF16
+                 ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16, true>(device)
+                           : RaisedSmemChunk<128, true, __nv_bfloat16, float, true>(device))
+                 : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16, true>(device)
+                           : RaisedSmemChunk<128, true, float, float, true>(device)));
+  if (!raised) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "llmp.kda.decay_chunk_norm_gate dynamic shared memory refused by device",
+    });
+  }
+  const int heads = static_cast<int>(chunk->src[2]->ne[1]);
+  const int seqs = static_cast<int>(chunk->src[2]->ne[3]);
+  KdaStepArgs args = MakeArgs(chunk, /*fused=*/true);
+  PopulateDecayArgs(args, decay);
+  args.dst = nullptr;
+  args.norm_dst = norm_gate->data;
+  args.norm_w = static_cast<const float*>(norm_gate->src[1]->data);
+  args.z = norm_gate->src[2]->data;
+  args.norm_eps = LlmpOpEps(norm_gate);
+  args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
+  return launch.Run(base::Bytes(0), [args, heads, seqs, dst_type,
+                                     z_bf16](ggml_backend_cuda_context& context) {
+    const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
+                                            context.stream());
+    if (dst_type == GGML_TYPE_F16) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16, true>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, float, true>, lp, args);
+      }
+    } else if (dst_type == GGML_TYPE_BF16) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, __nv_bfloat16, true>, lp,
+                                args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __nv_bfloat16, float, true>, lp, args);
+      }
+    } else {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, __nv_bfloat16, true>, lp, args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, float, float, true>, lp, args);
+      }
+    }
+  });
+}
+
 std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckKdaOwnersStep(node); !checked) {
     return checked;
@@ -1566,15 +1744,19 @@ std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_
     }
     const bool vec_aligned16 = IsAligned16(conv) && IsAligned16(g) && IsAligned16(node);
 
-    const ggml_cuda_kernel_launch_params lp(
-        dim3(static_cast<unsigned>(kD / 32), static_cast<unsigned>(heads),
-             static_cast<unsigned>(owners)),
-        dim3(32, 8), 0, context.stream());
+    const bool single_token = (n == 1);
     const auto launch_with = [&]<bool kSA, bool kVA, bool kW, bool kSingle>() {
+      constexpr int kWarps = kSingle ? 12 : 8;
+      constexpr int kGridX = (kD + (kWarps * 4) - 1) / (kWarps * 4);
+      const ggml_cuda_kernel_launch_params lp(
+          dim3(static_cast<unsigned>(kGridX), static_cast<unsigned>(heads),
+               static_cast<unsigned>(owners)),
+          dim3(32, static_cast<unsigned>(kWarps)), 0, context.stream());
       ggml_cuda_kernel_launch(
-          KdaOwnersStepKernel<kD, kSA, kVA, kW, kSingle>, lp, static_cast<const float*>(conv->data),
-          static_cast<const float*>(g->data), static_cast<const float*>(beta->data), states,
-          static_cast<float*>(node->data), heads, k_heads, grouped, n, channels, scale);
+          KdaOwnersStepKernel<kD, kSA, kVA, kW, kSingle, kWarps>, lp,
+          static_cast<const float*>(conv->data), static_cast<const float*>(g->data),
+          static_cast<const float*>(beta->data), states, static_cast<float*>(node->data), heads,
+          k_heads, grouped, n, channels, scale);
     };
     const auto launch_write = [&]<bool kW, bool kSingle>() {
       if (state_aligned16 && vec_aligned16) {
@@ -1585,7 +1767,6 @@ std::expected<void, KernelFailure> RunKdaOwnersStep(LaunchContext& launch, ggml_
         launch_with.template operator()<false, false, kW, kSingle>();
       }
     };
-    const bool single_token = (n == 1);
     if (write) {
       if (single_token) {
         launch_write.template operator()<true, true>();

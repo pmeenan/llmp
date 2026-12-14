@@ -21,6 +21,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <print>
 #include <random>
 #include <span>
 #include <string>
@@ -2176,6 +2177,239 @@ TEST_F(KdaGpuTest, GdnNormGateF16OutMatchesF32ConvertedBits) {
         ASSERT_EQ(got_bits[i], FloatToF16(ref_f32[i])) << "mismatch at element " << i;
       }
     }
+  }
+}
+
+TEST_F(KdaGpuTest, GdnConvPrefill8KBenchmark) {
+  constexpr std::int64_t kC = 24576;
+  constexpr std::int64_t kQk = 16384;
+  constexpr std::int64_t kT = 8192;
+
+  std::mt19937 rng(9400U);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::vector<float> xv(static_cast<std::size_t>(kC * kT));
+  std::vector<float> hv(static_cast<std::size_t>(3 * kC));
+  std::vector<float> wv(static_cast<std::size_t>(4 * kC));
+  for (float& v : xv) v = dist(rng);
+  for (float& v : hv) v = dist(rng);
+  for (float& v : wv) v = dist(rng) * 0.25f;
+
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+
+  for (const ggml_type x_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+    ggml_tensor* raw_x = ggml_new_tensor_2d(ctx, x_type, kC, kT);
+    ggml_tensor* tx = x_type == GGML_TYPE_F16 ? LeafF16(raw_x, xv) : Leaf(raw_x, xv);
+    ggml_tensor* th = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kC), hv);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, kC), wv);
+    ggml_tensor* node = Place(kg::GdnConv(ctx, tx, th, tw, kQk, 128, 1e-6f, 1.0f));
+    ASSERT_NE(node, nullptr);
+
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(kg::RunGdnConv(*launch_, node).has_value());
+    }
+    Finish();
+    constexpr int kReps = 10;
+    ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    for (int i = 0; i < kReps; ++i) {
+      ASSERT_TRUE(kg::RunGdnConv(*launch_, node).has_value());
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    const double avg_ms = static_cast<double>(ms) / static_cast<double>(kReps);
+    const double bytes =
+        (static_cast<double>(ggml_nbytes(tx)) + static_cast<double>(ggml_nbytes(node))) / 1e9;
+    std::println("Bench GdnConvPrefill8K C={} T={} x={:3} : {:.3f} ms (36x={:.1f} ms, {:.1f} GB/s)",
+                 kC, kT, x_type == GGML_TYPE_F16 ? "F16" : "F32", avg_ms, avg_ms * 36.0,
+                 bytes / (avg_ms * 1e-3));
+    arena_.reset();
+    for (void* p : device_) {
+      ASSERT_EQ(cudaFree(p), cudaSuccess);
+    }
+    device_.clear();
+  }
+
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
+TEST_F(KdaGpuTest, DecayChunkAndNormGateParityAndBench8K) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  if (!facts || !facts->bf16_mma) {
+    GTEST_SKIP() << "Requires BF16 MMA";
+  }
+
+  std::mt19937 rng(9500U);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::uniform_real_distribution<float> b_dist(0.05f, 0.95f);
+  auto rand_vec = [&](std::size_t n, float scale = 1.0f) {
+    std::vector<float> out(n);
+    for (float& x : out) x = dist(rng) * scale;
+    return out;
+  };
+
+  // 1) Exact parity across D=64/128 and broadcast modes (both DecayChunk and DecayChunkNormGate).
+  for (const std::int64_t d : {std::int64_t{64}, std::int64_t{128}}) {
+    for (const bool dt_d1 : {true, false}) {
+      for (const bool a_d1 : {true, false}) {
+        constexpr std::int64_t kH = 4;
+        constexpr std::int64_t kT = 64;
+        arena_ = std::make_unique<TensorArena>(TensorArena::Create(64).value());
+        ggml_context* ctx = arena_->context();
+
+        const auto qv = rand_vec(static_cast<std::size_t>(d * kH * kT), 0.3f);
+        const auto kv = rand_vec(static_cast<std::size_t>(d * kH * kT), 0.3f);
+        const auto vv = rand_vec(static_cast<std::size_t>(d * kH * kT), 0.5f);
+        const auto av = rand_vec(static_cast<std::size_t>(d * kH * kT), 1.0f);
+        std::vector<float> bv(static_cast<std::size_t>(kH * kT));
+        for (float& x : bv) x = b_dist(rng);
+        const auto s0 = rand_vec(static_cast<std::size_t>(d * d * kH), 0.2f);
+        const auto dtb_v = rand_vec(static_cast<std::size_t>((dt_d1 ? 1 : d) * kH), 0.5f);
+        const auto ain_v = rand_vec(static_cast<std::size_t>((a_d1 ? 1 : d) * kH), 0.5f);
+
+        ggml_tensor* tq = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, kH, kT, 1), qv);
+        ggml_tensor* tk = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, kH, kT, 1), kv);
+        ggml_tensor* tv = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, kH, kT, 1), vv);
+        ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, kH, kT), av);
+        ggml_tensor* tdt =
+            Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dt_d1 ? 1 : d, kH, 1), dtb_v);
+        ggml_tensor* tain =
+            Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, a_d1 ? 1 : d, kH, 1), ain_v);
+        ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kH, kT, 1), bv);
+        ggml_tensor* ts_ref = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, kH, 1), s0);
+        ggml_tensor* ts_fus = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, kH, 1), s0);
+
+        ggml_tensor* decay_ref = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 0.7f));
+        ggml_tensor* decay_fus = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 0.7f));
+        ggml_tensor* chunk_ref =
+            Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay_ref, tb, ts_ref, true, false));
+        ggml_tensor* chunk_fus =
+            Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay_fus, tb, ts_fus, true, false));
+
+        ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, decay_ref).has_value());
+        ASSERT_TRUE(kg::RunKdaFusedChunk(*launch_, chunk_ref).has_value());
+        ASSERT_TRUE(kg::RunKdaDecayChunk(*launch_, decay_fus, chunk_fus).has_value());
+
+        const auto out_ref = Download(chunk_ref);
+        const auto out_fus = Download(chunk_fus);
+        const auto st_ref = Download(ts_ref);
+        const auto st_fus = Download(ts_fus);
+        for (std::size_t i = 0; i < out_ref.size(); ++i) {
+          ASSERT_NEAR(out_fus[i], out_ref[i], 1e-6f) << "d=" << d << " i=" << i;
+        }
+        for (std::size_t i = 0; i < st_ref.size(); ++i) {
+          ASSERT_NEAR(st_fus[i], st_ref[i], 1e-6f) << "state d=" << d << " i=" << i;
+        }
+
+        if (d == 128) {
+          const auto nw = rand_vec(static_cast<std::size_t>(d), 1.0f);
+          const auto zv = rand_vec(static_cast<std::size_t>(d * kH * kT), 1.0f);
+          ggml_tensor* tnw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d), nw);
+          ggml_tensor* tz = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d * kH, kT), zv);
+          ggml_tensor* ts_ng_ref = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, kH, 1), s0);
+          ggml_tensor* ts_ng_fus = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, d, kH, 1), s0);
+          ggml_tensor* c_ng_ref =
+              Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay_ref, tb, ts_ng_ref, true, false));
+          ggml_tensor* c_ng_fus =
+              Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay_fus, tb, ts_ng_fus, true, false));
+          ggml_tensor* ng_ref =
+              Place(kg::GdnNormGate(ctx, c_ng_ref, tnw, tz, 1e-5f, GGML_TYPE_F32, 1));
+          ggml_tensor* ng_fus =
+              Place(kg::GdnNormGate(ctx, c_ng_fus, tnw, tz, 1e-5f, GGML_TYPE_F32, 1));
+          ASSERT_TRUE(kg::RunKdaChunkNormGate(*launch_, c_ng_ref, ng_ref).has_value());
+          ASSERT_TRUE(
+              kg::RunKdaDecayChunkNormGate(*launch_, decay_fus, c_ng_fus, ng_fus).has_value());
+          const auto n_ref = Download(ng_ref);
+          const auto n_fus = Download(ng_fus);
+          for (std::size_t i = 0; i < n_ref.size(); ++i) {
+            ASSERT_NEAR(n_fus[i], n_ref[i], 1e-6f) << "norm_gate i=" << i;
+          }
+        }
+        arena_.reset();
+        for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+        device_.clear();
+      }
+    }
+  }
+
+  // 2) 8K prefill benchmark: unfused (KdaDecayGate + KdaChunkNormGate) vs fused
+  //    (KdaDecayChunkNormGate) at H=64, D=128, T=8192.
+  {
+    constexpr std::int64_t kD = 128;
+    constexpr std::int64_t kH = 64;
+    constexpr std::int64_t kT = 8192;
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+
+    const auto qv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.1f);
+    const auto kv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.1f);
+    const auto vv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.5f);
+    const auto av = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.5f);
+    std::vector<float> bv(static_cast<std::size_t>(kH * kT), 0.25f);
+    std::vector<float> s0(static_cast<std::size_t>(kD * kD * kH), 0.0f);
+    std::vector<float> dtb_v(static_cast<std::size_t>(kD * kH), 0.1f);
+    std::vector<float> ain_v(static_cast<std::size_t>(kH), 1.0f);
+    std::vector<float> nw(static_cast<std::size_t>(kD), 1.0f);
+    const auto zv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.5f);
+
+    ggml_tensor* tq = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kH, kT, 1), qv);
+    ggml_tensor* tk = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kH, kT, 1), kv);
+    ggml_tensor* tv = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kH, kT, 1), vv);
+    ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, kT), av);
+    ggml_tensor* tdt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, 1), dtb_v);
+    ggml_tensor* tain = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kH, 1), ain_v);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kH, kT, 1), bv);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+    ggml_tensor* tnw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), nw);
+    ggml_tensor* tz = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kD * kH, kT), zv);
+
+    ggml_tensor* decay = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 1.0f));
+    ggml_tensor* chunk = Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts, true, false));
+    ggml_tensor* ng = Place(kg::GdnNormGate(ctx, chunk, tnw, tz, 1e-5f, GGML_TYPE_F16, 1));
+
+    cudaEvent_t ev0{};
+    cudaEvent_t ev1{};
+    ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+
+    auto time_fn = [&](auto&& fn) -> double {
+      for (int i = 0; i < 2; ++i) EXPECT_TRUE(fn());
+      Finish();
+      constexpr int kReps = 5;
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (int i = 0; i < kReps; ++i) EXPECT_TRUE(fn());
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      float ms = 0.0f;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+      return static_cast<double>(ms) / static_cast<double>(kReps);
+    };
+
+    const double unfused_ms = time_fn([&]() {
+      return kg::RunKdaDecayGate(*launch_, decay).has_value() &&
+             kg::RunKdaChunkNormGate(*launch_, chunk, ng).has_value();
+    });
+    const double fused_ms = time_fn(
+        [&]() { return kg::RunKdaDecayChunkNormGate(*launch_, decay, chunk, ng).has_value(); });
+    std::println(
+        "Bench KdaDecayChunkNormGate H=64 D=128 T=8192 : Unfused={:.3f} ms (36x={:.1f} ms) | "
+        "Fused={:.3f} ms (36x={:.1f} ms) | delta={:.3f} ms (36x={:.1f} ms)",
+        unfused_ms, unfused_ms * 36.0, fused_ms, fused_ms * 36.0, fused_ms - unfused_ms,
+        (fused_ms - unfused_ms) * 36.0);
+
+    ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+    arena_.reset();
+    for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+    device_.clear();
   }
 }
 

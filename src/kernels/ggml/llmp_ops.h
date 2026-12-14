@@ -1142,6 +1142,24 @@ std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chun
                                                          const ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, ggml_tensor* chunk,
                                                        ggml_tensor* norm_gate);
+// Fused KdaDecayGate + KDA chunked prefill (with optional gated output RMSNorm),
+// computing g = out_scale * sigmoid((alpha + dt_b) * (a_scale * a_in)) inline
+// during KdaChunkKernel's gc_stage load to elide the F32 [D, H, T] g buffer.
+inline constexpr std::string_view kKdaDecayChunkName = "llmp.kda.decay_chunk";
+inline constexpr std::string_view kKdaDecayChunkNormGateName = "llmp.kda.decay_chunk_norm_gate";
+bool KdaDecayChunkPairs(const ggml_tensor* decay, const ggml_tensor* chunk);
+std::expected<void, KernelFailure> CheckKdaDecayChunk(const ggml_tensor* decay,
+                                                      const ggml_tensor* chunk);
+std::expected<void, KernelFailure> RunKdaDecayChunk(LaunchContext& launch, ggml_tensor* decay,
+                                                    ggml_tensor* chunk);
+bool KdaDecayChunkNormGatePairs(const ggml_tensor* decay, const ggml_tensor* chunk,
+                                const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> CheckKdaDecayChunkNormGate(const ggml_tensor* decay,
+                                                              const ggml_tensor* chunk,
+                                                              const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunKdaDecayChunkNormGate(LaunchContext& launch,
+                                                            ggml_tensor* decay, ggml_tensor* chunk,
+                                                            ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

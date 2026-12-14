@@ -4429,6 +4429,70 @@ std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chun
   return {};
 }
 
+bool KdaDecayChunkPairs(const ggml_tensor* decay, const ggml_tensor* chunk) {
+  if (decay == nullptr || chunk == nullptr || LlmpOpOf(decay) != LlmpOp::kKdaDecayGate ||
+      chunk->src[3] != decay) {
+    return false;
+  }
+  const bool is_fused = LlmpOpOf(chunk) == LlmpOp::kKdaFusedStep;
+  const bool is_plain = chunk->op == GGML_OP_GATED_DELTA_NET && KdaChunkFits(chunk);
+  if (!is_fused && !is_plain) return false;
+  const ggml_tensor* v = chunk->src[2];
+  return v != nullptr && (v->ne[0] == 64 || v->ne[0] == 128) && v->ne[2] >= kKdaChunkTokens &&
+         v->ne[3] == 1;
+}
+
+std::expected<void, KernelFailure> CheckKdaDecayChunk(const ggml_tensor* decay,
+                                                      const ggml_tensor* chunk) {
+  if (auto checked = CheckKdaDecayGate(decay); !checked) return checked;
+  if (chunk == nullptr) {
+    return Rejected("llmp.kda.decay_chunk requires non-null chunk");
+  }
+  const bool is_fused = LlmpOpOf(chunk) == LlmpOp::kKdaFusedStep;
+  if (is_fused) {
+    if (auto checked = CheckKdaFusedChunk(chunk); !checked) return checked;
+  } else {
+    if (auto checked = CheckKdaChunk(chunk); !checked) return checked;
+  }
+  if (!KdaDecayChunkPairs(decay, chunk)) {
+    return Rejected(
+        "llmp.kda.decay_chunk requires paired kda.decay_gate feeding a 64/128-wide kda chunk");
+  }
+  const ggml_tensor* alpha = decay->src[0];
+  const ggml_tensor* dt_b = decay->src[1];
+  const ggml_tensor* a_in = decay->src[2];
+  if (!AlignedEverywhere(alpha, 16) || (dt_b->ne[0] != 1 && !AlignedEverywhere(dt_b, 16)) ||
+      (a_in->ne[0] != 1 && !AlignedEverywhere(a_in, 16))) {
+    return Rejected(
+        "llmp.kda.decay_chunk requires 16-byte aligned alpha and non-broadcast dt_b/a_in");
+  }
+  const ggml_tensor* st = chunk->src[5];
+  for (const ggml_tensor* t : {alpha, dt_b, a_in}) {
+    if (!Disjoint(chunk, t, false) || !Disjoint(st, t, false)) {
+      return Rejected("llmp.kda.decay_chunk output or state overlaps decay_gate operand");
+    }
+  }
+  return {};
+}
+
+bool KdaDecayChunkNormGatePairs(const ggml_tensor* decay, const ggml_tensor* chunk,
+                                const ggml_tensor* norm_gate) {
+  return KdaDecayChunkPairs(decay, chunk) && KdaChunkNormGatePairs(chunk, norm_gate);
+}
+
+std::expected<void, KernelFailure> CheckKdaDecayChunkNormGate(const ggml_tensor* decay,
+                                                              const ggml_tensor* chunk,
+                                                              const ggml_tensor* norm_gate) {
+  if (auto checked = CheckKdaDecayChunk(decay, chunk); !checked) return checked;
+  if (auto checked = CheckKdaChunkNormGate(chunk, norm_gate); !checked) return checked;
+  for (const ggml_tensor* t : {decay->src[0], decay->src[1], decay->src[2]}) {
+    if (!Disjoint(norm_gate, t, false)) {
+      return Rejected("llmp.kda.decay_chunk_norm_gate output overlaps decay_gate operand");
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Decode, 1); !checked) return checked;
   const ggml_tensor* src = node->src[0];

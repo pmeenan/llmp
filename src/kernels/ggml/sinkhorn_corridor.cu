@@ -647,72 +647,45 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
       }
     };
 
-    constexpr int kFRegCols = (kStrip <= 4) ? 4 : 2;
-    if constexpr (kStrip <= 8) {
-      if (width4 <= kPrefillThreads * kFRegCols) {
-        float4 f_reg[kStrip][kFRegCols];
-        float ss_f[kStrip]{};
-        auto fold_strip_tok = [&](int b) {
-          const float p0 = pre_s[b][0];
-          const float p1 = pre_s[b][1];
-          const float p2 = pre_s[b][2];
-          const float p3 = pre_s[b][3];
-          const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
+    constexpr int kFRegCols = 4;
+    if (width4 <= kPrefillThreads * kFRegCols) {
+      float4 f_reg[kFRegCols];
+      for (int b = 0; b < m; ++b) {
+        const float p0 = pre_s[b][0];
+        const float p1 = pre_s[b][1];
+        const float p2 = pre_s[b][2];
+        const float p3 = pre_s[b][3];
+        const float4* h_tok = h_src4 + static_cast<std::int64_t>(t_base + b) * (4 * w4_64);
+        float ss_f = 0.0F;
 #pragma unroll
-          for (int it = 0; it < kFRegCols; ++it) {
-            const int d4 = tid + it * kPrefillThreads;
-            if (d4 < width4) {
-              const float4 h0 = __ldcs(&h_tok[d4]);
-              const float4 h1 = __ldcs(&h_tok[d4 + w4_64]);
-              const float4 h2 = __ldcs(&h_tok[d4 + 2 * w4_64]);
-              const float4 h3 = __ldcs(&h_tok[d4 + 3 * w4_64]);
-              const float4 v =
-                  make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
-                              fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
-                              fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
-                              fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
-              f_reg[b][it] = v;
-              ss_f[b] += SumSq4(v);
-            }
-          }
-        };
-        if (m == kStrip) {
-#pragma unroll
-          for (int b = 0; b < kStrip; ++b) {
-            fold_strip_tok(b);
-          }
-        } else {
-          for (int b = 0; b < m; ++b) {
-            fold_strip_tok(b);
+        for (int it = 0; it < kFRegCols; ++it) {
+          const int d4 = tid + it * kPrefillThreads;
+          if (d4 < width4) {
+            const float4 h0 = __ldcs(&h_tok[d4]);
+            const float4 h1 = __ldcs(&h_tok[d4 + w4_64]);
+            const float4 h2 = __ldcs(&h_tok[d4 + 2 * w4_64]);
+            const float4 h3 = __ldcs(&h_tok[d4 + 3 * w4_64]);
+            const float4 v = make_float4(fmaf(p0, h0.x, fmaf(p1, h1.x, fmaf(p2, h2.x, p3 * h3.x))),
+                                         fmaf(p0, h0.y, fmaf(p1, h1.y, fmaf(p2, h2.y, p3 * h3.y))),
+                                         fmaf(p0, h0.z, fmaf(p1, h1.z, fmaf(p2, h2.z, p3 * h3.z))),
+                                         fmaf(p0, h0.w, fmaf(p1, h1.w, fmaf(p2, h2.w, p3 * h3.w))));
+            f_reg[it] = v;
+            ss_f += SumSq4(v);
           }
         }
-        reduce_multi_ss(ss_f);
-        auto store_strip_tok = [&](int b) {
-          const float inv_rms_f = inv_rms_s[b];
+        const float total_ss = BlockReduceSum<kPrefillThreads>(ss_f, warp_ss_multi[b]);
+        const float inv_rms_f = rsqrtf(total_ss / static_cast<float>(width) + rms_eps);
 #pragma unroll
-          for (int it = 0; it < kFRegCols; ++it) {
-            const int d4 = tid + it * kPrefillThreads;
-            if (d4 < width4) {
-              const float4 fv = f_reg[b][it];
-              const float4 nv = __ldg(&norm4[d4]);
-              store_out4(static_cast<std::int64_t>(t_base + b), d4,
-                         make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
-                                     fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
-            }
-          }
-        };
-        if (m == kStrip) {
-#pragma unroll
-          for (int b = 0; b < kStrip; ++b) {
-            store_strip_tok(b);
-          }
-        } else {
-          for (int b = 0; b < m; ++b) {
-            store_strip_tok(b);
+        for (int it = 0; it < kFRegCols; ++it) {
+          const int d4 = tid + it * kPrefillThreads;
+          if (d4 < width4) {
+            const float4 fv = f_reg[it];
+            const float4 nv = __ldg(&norm4[d4]);
+            store_out4(static_cast<std::int64_t>(t_base + b), d4,
+                       make_float4(fv.x * inv_rms_f * nv.x, fv.y * inv_rms_f * nv.y,
+                                   fv.z * inv_rms_f * nv.z, fv.w * inv_rms_f * nv.w));
           }
         }
-      } else {
-        run_two_pass_d();
       }
     } else {
       run_two_pass_d();
