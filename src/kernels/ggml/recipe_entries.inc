@@ -2156,6 +2156,55 @@ LLMP_GGML_RECIPE(kKdaDecayChunkNormGateName, llmp::ir::Fused(llmp::ir::FusedKind
                    return RunKdaDecayChunkNormGate(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE(
+    kKdaConvDecayChunkName, llmp::ir::Fused(llmp::ir::FusedKind::kGdnStep),
+    "KdaChunkKernel<128>: fused GdnConv + optional KdaDecayGate + chunked prefill, 1 CTA per "
+    "head; paired by lowering only",
+    0, ([](ConstNodes n) {
+      if (n.size() == 2) return CheckKdaConvDecayChunk(n[0], nullptr, n[1]);
+      if (n.size() == 3) return CheckKdaConvDecayChunk(n[0], n[1], n[2]);
+      return CheckKdaConvDecayChunk(nullptr, nullptr, nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      if (n.size() == 2) return RunKdaConvDecayChunk(launch, n[0], nullptr, n[1]);
+      return RunKdaConvDecayChunk(launch, n[0], n[1], n[2]);
+    }))
+
+LLMP_GGML_RECIPE(
+    kKdaConvDecayChunkNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
+    "KdaChunkKernel<128>: fused GdnConv + optional KdaDecayGate + chunked prefill + gated output "
+    "RMSNorm (F32/BF16/F16), 1 CTA per head; paired by lowering only",
+    0, ([](ConstNodes n) {
+      if (n.size() == 3) return CheckKdaConvDecayChunkNormGate(n[0], nullptr, n[1], n[2]);
+      if (n.size() == 4) return CheckKdaConvDecayChunkNormGate(n[0], n[1], n[2], n[3]);
+      return CheckKdaConvDecayChunkNormGate(nullptr, nullptr, nullptr, nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      if (n.size() == 3) return RunKdaConvDecayChunkNormGate(launch, n[0], nullptr, n[1], n[2]);
+      return RunKdaConvDecayChunkNormGate(launch, n[0], n[1], n[2], n[3]);
+    }))
+
+LLMP_GGML_RECIPE(
+    kKdaOwnersStepFusedName, llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersStep),
+    "KdaOwnersStepKernel<128>: single-token KDA recurrence with inline KdaDecayGate and/or "
+    "sigmoid(beta) over 1..7 owners; paired by lowering only",
+    0, ([](ConstNodes n) {
+      if (n.size() == 2) {
+        const bool is_decay = n[0] != nullptr && LlmpOpOf(n[0]) == LlmpOp::kKdaDecayGate;
+        return CheckKdaOwnersStepFused(is_decay ? n[0] : nullptr, is_decay ? nullptr : n[0], n[1]);
+      }
+      if (n.size() == 3) return CheckKdaOwnersStepFused(n[0], n[1], n[2]);
+      return CheckKdaOwnersStepFused(nullptr, nullptr, nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      if (n.size() == 2) {
+        const bool is_decay = n[0] != nullptr && LlmpOpOf(n[0]) == LlmpOp::kKdaDecayGate;
+        return RunKdaOwnersStepFused(launch, is_decay ? n[0] : nullptr, is_decay ? nullptr : n[0],
+                                     n[1]);
+      }
+      return RunKdaOwnersStepFused(launch, n[0], n[1], n[2]);
+    }))
+
 LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Q16_0DecodeKernel: decode 128-element symmetric 16-bit blocks (FP32 scale + 128 "
                  "I16) to F32",

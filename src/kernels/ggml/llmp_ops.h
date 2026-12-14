@@ -1161,6 +1161,38 @@ std::expected<void, KernelFailure> CheckKdaDecayChunkNormGate(const ggml_tensor*
 std::expected<void, KernelFailure> RunKdaDecayChunkNormGate(LaunchContext& launch,
                                                             ggml_tensor* decay, ggml_tensor* chunk,
                                                             ggml_tensor* norm_gate);
+// Fused GdnConv + optional KdaDecayGate + KDA chunked prefill (with optional
+// gated output RMSNorm), computing the 4-tap causal conv + SiLU (+ Q/K L2 norm)
+// directly inside KdaChunkKernel<128> to eliminate the F32 [C, T] conv buffer.
+inline constexpr std::string_view kKdaConvDecayChunkName = "llmp.kda.conv_decay_chunk";
+inline constexpr std::string_view kKdaConvDecayChunkNormGateName =
+    "llmp.kda.conv_decay_chunk_norm_gate";
+bool KdaConvChunkPairs(const ggml_tensor* conv, const ggml_tensor* chunk);
+std::expected<void, KernelFailure> CheckKdaConvDecayChunk(const ggml_tensor* conv,
+                                                          const ggml_tensor* decay,
+                                                          const ggml_tensor* chunk);
+std::expected<void, KernelFailure> RunKdaConvDecayChunk(LaunchContext& launch, ggml_tensor* conv,
+                                                        ggml_tensor* decay, ggml_tensor* chunk);
+std::expected<void, KernelFailure> CheckKdaConvDecayChunkNormGate(const ggml_tensor* conv,
+                                                                  const ggml_tensor* decay,
+                                                                  const ggml_tensor* chunk,
+                                                                  const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunKdaConvDecayChunkNormGate(LaunchContext& launch,
+                                                                ggml_tensor* conv,
+                                                                ggml_tensor* decay,
+                                                                ggml_tensor* chunk,
+                                                                ggml_tensor* norm_gate);
+// Fused single-token KdaOwnersStep (n == 1) with inline KdaDecayGate and/or
+// inline sigmoid(beta), paired by lowering when g and/or beta are single-consumer
+// dead tensors.
+inline constexpr std::string_view kKdaOwnersStepFusedName = "llmp.kda.owners_step_fused";
+bool KdaOwnersStepDecayPairs(const ggml_tensor* decay, const ggml_tensor* step);
+bool KdaOwnersStepBetaSigmoidPairs(const ggml_tensor* beta_sig, const ggml_tensor* step);
+std::expected<void, KernelFailure> CheckKdaOwnersStepFused(const ggml_tensor* decay,
+                                                           const ggml_tensor* beta_sig,
+                                                           const ggml_tensor* step);
+std::expected<void, KernelFailure> RunKdaOwnersStepFused(LaunchContext& launch, ggml_tensor* decay,
+                                                         ggml_tensor* beta_sig, ggml_tensor* step);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

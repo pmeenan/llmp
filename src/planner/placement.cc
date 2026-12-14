@@ -408,8 +408,8 @@ std::expected<Placement, std::string> PlaceActivations(
         read_all_sources(id0, step + 1);
       }
     }
-    // 6b. KdaDecayGate -> ... -> GdnStep|GatedDeltaNet [-> NormGate] ->
-    // llmp.kda.decay_chunk[_norm_gate].
+    // 6b. KdaDecayGate -> ... -> GdnStep|GatedDeltaNet [-> NormGate] or single-token
+    // GdnOwnersStep -> llmp.kda.decay_chunk[_norm_gate] / llmp.kda.owners_step_fused.
     if (n0.key == ir::Fused(ir::FusedKind::kKdaDecayGate)) {
       for (std::size_t k = s + 1; k < steps.size(); ++k) {
         const ir::Node* nk = single_same_lane(k, lane);
@@ -425,6 +425,62 @@ std::expected<Placement, std::string> PlaceActivations(
             read_all_sources(steps[k].nodes[0], until);
           }
           read_all_sources(id0, until);
+          break;
+        }
+        if (nk->key == ir::Fused(ir::FusedKind::kGdnOwnersStep) && reads_output_at(*nk, n0, 1)) {
+          const auto p = nk->Params<ir::GdnOwnersStepParams>();
+          if (p.owners >= 1 && nk->nsrc >= 1 && nk->src[0].valid() &&
+              graph.tensor(nk->src[0]).ne(1) == p.owners) {
+            read_all_sources(id0, static_cast<std::int64_t>(k));
+          }
+          break;
+        }
+      }
+    }
+    // 6c. Unary(Sigmoid) -> ... -> single-token GdnOwnersStep -> llmp.kda.owners_step_fused.
+    if (n0.key == ir::Primitive(ir::Op::kUnary) &&
+        n0.Params<ir::UnaryParams>().fn == ir::UnaryFn::kSigmoid) {
+      for (std::size_t k = s + 1; k < steps.size(); ++k) {
+        const ir::Node* nk = single_same_lane(k, lane);
+        if (nk == nullptr) continue;
+        if (nk->key == ir::Fused(ir::FusedKind::kGdnOwnersStep) && reads_output_at(*nk, n0, 2)) {
+          const auto p = nk->Params<ir::GdnOwnersStepParams>();
+          if (p.owners >= 1 && nk->nsrc >= 1 && nk->src[0].valid() &&
+              graph.tensor(nk->src[0]).ne(1) == p.owners) {
+            read_all_sources(id0, static_cast<std::int64_t>(k));
+          }
+          break;
+        }
+      }
+    }
+    // 6d. GdnConv -> ... -> GdnStep|GatedDeltaNet [-> NormGate] ->
+    // llmp.kda.conv_decay_chunk[_norm_gate], including any intervening CacheStore of conv_state.
+    if (n0.key == ir::Fused(ir::FusedKind::kGdnConv)) {
+      for (std::size_t k = s + 1; k < steps.size(); ++k) {
+        const ir::Node* nk = single_same_lane(k, lane);
+        if (nk == nullptr) continue;
+        if ((nk->key == ir::Fused(ir::FusedKind::kGdnStep) ||
+             nk->key == ir::Primitive(ir::Op::kGatedDeltaNet)) &&
+            reads_output_at(*nk, n0, 0) && reads_output_at(*nk, n0, 1) &&
+            reads_output_at(*nk, n0, 2)) {
+          auto until = static_cast<std::int64_t>(k);
+          if (const ir::Node* ng = single_same_lane(k + 1, lane);
+              ng != nullptr && ng->key == ir::Fused(ir::FusedKind::kNormGate) &&
+              reads_output_at(*ng, *nk, 0)) {
+            until = static_cast<std::int64_t>(k + 1);
+            read_all_sources(steps[k].nodes[0], until);
+          }
+          read_all_sources(id0, until);
+          if (n0.nsrc >= 2 && n0.src[1].valid()) {
+            const ir::TensorId hist_root = root_of[n0.src[1].v];
+            for (std::size_t m = s + 1; m < k; ++m) {
+              const ir::Node* nm = single_same_lane(m, lane);
+              if (nm != nullptr && nm->key == ir::Primitive(ir::Op::kCacheStore) && nm->nsrc >= 3 &&
+                  nm->src[0].valid() && root_of[nm->src[0].v] == hist_root) {
+                read_all_sources(steps[m].nodes[0], until);
+              }
+            }
+          }
           break;
         }
       }

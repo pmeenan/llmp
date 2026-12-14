@@ -4501,6 +4501,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
            }) == 1;
   };
   std::vector<std::optional<std::size_t>> deferred_kda_decay(plan_.steps.size());
+  std::vector<std::optional<std::size_t>> deferred_kda_conv(plan_.steps.size());
+  std::vector<std::optional<std::size_t>> deferred_kda_conv_store(plan_.steps.size());
+  std::vector<std::optional<std::size_t>> deferred_kda_beta_sig(plan_.steps.size());
   for (std::size_t i = 0; i < plan_.steps.size(); ++i) {
     if (consumed[i]) continue;
     const auto& s = plan_.steps[i];
@@ -7219,6 +7222,165 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
+    if (impl.name == kGdnConvName && want.size() == 1 && want[0] != nullptr) {
+      ggml_tensor* const conv = want[0];
+      const ggml_tensor* x = conv->src[0];
+      const ggml_tensor* hist = conv->src[1];
+      const ggml_tensor* w = conv->src[2];
+      const std::size_t elem_bytes = x != nullptr ? ggml_type_size(x->type) : 0;
+      const std::size_t x_align = 4 * elem_bytes;
+      const bool x_aligned =
+          x != nullptr && x_align > 0 &&
+          (x->data == nullptr || (reinterpret_cast<std::uintptr_t>(x->data) % x_align) == 0) &&
+          (x->view_offs % x_align) == 0 && (x->nb[1] % x_align) == 0;
+      if (x_aligned && hist != nullptr && w != nullptr) {
+        std::optional<std::size_t> target_chunk;
+        for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+          if (consumed[j] || !same_context(i, j) || wanted[j].size() != 1 ||
+              wanted[j][0] == nullptr) {
+            continue;
+          }
+          const std::string_view jname = registry_.at(plan_.steps[j].implementation).name;
+          if ((jname == kKdaFusedChunkName || jname == kKdaChunkName) &&
+              KdaConvChunkPairs(conv, wanted[j][0]) && dead_tensor(conv, wanted[j][0])) {
+            target_chunk = j;
+            break;
+          }
+        }
+        if (target_chunk) {
+          const ggml_tensor* chunk = wanted[*target_chunk][0];
+          const ggml_tensor* st = chunk->src[5];
+          const std::string_view jname =
+              registry_.at(plan_.steps[*target_chunk].implementation).name;
+          const ggml_tensor* write_out = chunk;
+          if (jname == kKdaFusedChunkName) {
+            if (const auto next = next_real(*target_chunk);
+                next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
+                wanted[*next].size() == 1 && dead_tensor(chunk, wanted[*next][0]) &&
+                KdaChunkNormGatePairs(chunk, wanted[*next][0])) {
+              const ggml_tensor* ng = wanted[*next][0];
+              if (!overlaps(ng, chunk->src[4], false) && !overlaps(ng, st, false) &&
+                  !overlaps(st, ng->src[1], false) && !overlaps(st, ng->src[2], false) &&
+                  !overlaps(ng, chunk->src[3], false)) {
+                write_out = ng;
+              }
+            }
+          }
+          bool safe = true;
+          for (const ggml_tensor* inp : {x, hist, w}) {
+            if (overlaps(write_out, inp, false) || overlaps(st, inp, false)) {
+              safe = false;
+              break;
+            }
+          }
+          std::optional<std::size_t> hist_store;
+          auto step_writes_tensor = [&](std::size_t k, const ggml_tensor* target) {
+            bool hit = false;
+            for (const NodeId nid : plan_.steps[k].nodes) {
+              ir::ForEachWrite(p_, p_.node(nid), [&](TensorId r) {
+                const ggml_tensor* wt = r.valid() && r.v < made_.size() ? made_[r.v] : nullptr;
+                if (wt != nullptr && overlaps(wt, target, false)) hit = true;
+              });
+            }
+            for (const ggml_tensor* n : wanted[k]) {
+              if (n != nullptr && overlaps(n, target, false)) hit = true;
+            }
+            return hit;
+          };
+          for (std::size_t k = i + 1; safe && k < *target_chunk; ++k) {
+            if (step_writes_tensor(k, x) || step_writes_tensor(k, w)) {
+              safe = false;
+              break;
+            }
+            if (step_writes_tensor(k, hist)) {
+              const bool is_set_rows =
+                  !consumed[k] && !hist_store.has_value() && same_context(k, *target_chunk) &&
+                  wanted[k].size() == 1 && wanted[k][0] != nullptr &&
+                  wanted[k][0]->op == GGML_OP_SET_ROWS && wanted[k][0]->src[0] != nullptr &&
+                  wanted[k][0]->src[1] != nullptr && wanted[k][0]->src[2] != nullptr &&
+                  storage(wanted[k][0]->src[2]) == storage(hist);
+              if (!is_set_rows) {
+                safe = false;
+                break;
+              }
+              const ggml_tensor* sr = wanted[k][0];
+              if (overlaps(write_out, sr->src[0], false) ||
+                  overlaps(write_out, sr->src[1], false) || overlaps(st, sr->src[0], false) ||
+                  overlaps(st, sr->src[1], false)) {
+                safe = false;
+                break;
+              }
+              hist_store = k;
+            }
+          }
+          if (safe && hist_store.has_value()) {
+            const ggml_tensor* sr = wanted[*hist_store][0];
+            for (std::size_t m = *hist_store + 1; safe && m < *target_chunk; ++m) {
+              if (step_writes_tensor(m, sr->src[0]) || step_writes_tensor(m, sr->src[1])) {
+                safe = false;
+                break;
+              }
+              for (const ggml_tensor* n : wanted[m]) {
+                if (n == nullptr) continue;
+                for (const ggml_tensor* sn : n->src) {
+                  if (sn != nullptr && overlaps(sn, sr->src[2], false)) safe = false;
+                }
+              }
+            }
+          }
+          if (safe) {
+            deferred_kda_conv[*target_chunk] = i;
+            if (hist_store.has_value()) {
+              deferred_kda_conv_store[*target_chunk] = *hist_store;
+              consumed[*hist_store] = true;
+            }
+            continue;
+          }
+        }
+      }
+    }
+    if (impl.name == kUnaryName && want.size() == 1 && want[0] != nullptr &&
+        want[0]->op == GGML_OP_UNARY && ggml_get_unary_op(want[0]) == GGML_UNARY_OP_SIGMOID &&
+        want[0]->src[0] != nullptr) {
+      ggml_tensor* const beta_sig = want[0];
+      const ggml_tensor* beta_raw = beta_sig->src[0];
+      std::optional<std::size_t> target_step;
+      for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+        if (consumed[j] || !same_context(i, j) || wanted[j].size() != 1 ||
+            wanted[j][0] == nullptr) {
+          continue;
+        }
+        if (registry_.at(plan_.steps[j].implementation).name == kKdaOwnersStepName &&
+            KdaOwnersStepBetaSigmoidPairs(beta_sig, wanted[j][0]) &&
+            dead_tensor(beta_sig, wanted[j][0])) {
+          target_step = j;
+          break;
+        }
+      }
+      if (target_step) {
+        const ggml_tensor* step = wanted[*target_step][0];
+        const int owners = LlmpOpInt(step, 0);
+        bool safe = !overlaps(step, beta_raw, false);
+        for (int o = 0; safe && o < owners; ++o) {
+          if (overlaps(step->src[3 + o], beta_raw, false)) safe = false;
+        }
+        for (std::size_t k = i + 1; safe && k < *target_step; ++k) {
+          for (const NodeId nid : plan_.steps[k].nodes) {
+            ir::ForEachWrite(p_, p_.node(nid), [&](TensorId r) {
+              const ggml_tensor* w = r.valid() && r.v < made_.size() ? made_[r.v] : nullptr;
+              if (w != nullptr && overlaps(w, beta_raw, false)) safe = false;
+            });
+          }
+          for (const ggml_tensor* n : wanted[k]) {
+            if (n != nullptr && overlaps(n, beta_raw, false)) safe = false;
+          }
+        }
+        if (safe) {
+          deferred_kda_beta_sig[*target_step] = i;
+          continue;
+        }
+      }
+    }
     if (impl.name == kKdaDecayGateName && want.size() == 1 && want[0] != nullptr) {
       ggml_tensor* const decay = want[0];
       const ggml_tensor* alpha = decay->src[0];
@@ -7230,83 +7392,178 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                (t->view_offs % 16) == 0 && (t->nb[1] % 16) == 0 && (t->nb[2] % 16) == 0 &&
                (t->nb[3] % 16) == 0;
       };
-      if (aligned16_meta(alpha) && dt_b != nullptr && (dt_b->ne[0] == 1 || aligned16_meta(dt_b)) &&
-          a_in != nullptr && (a_in->ne[0] == 1 || aligned16_meta(a_in))) {
-        std::optional<std::size_t> target_chunk;
-        for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
-          if (consumed[j] || !same_context(i, j) || wanted[j].size() != 1 ||
-              wanted[j][0] == nullptr) {
-            continue;
-          }
-          const std::string_view jname = registry_.at(plan_.steps[j].implementation).name;
-          if ((jname == kKdaFusedChunkName || jname == kKdaChunkName) &&
-              KdaDecayChunkPairs(decay, wanted[j][0]) && dead_tensor(decay, wanted[j][0])) {
-            target_chunk = j;
-            break;
-          }
+      const bool chunk_aligned = aligned16_meta(alpha) && dt_b != nullptr &&
+                                 (dt_b->ne[0] == 1 || aligned16_meta(dt_b)) && a_in != nullptr &&
+                                 (a_in->ne[0] == 1 || aligned16_meta(a_in));
+      std::optional<std::size_t> target_chunk;
+      bool target_is_owners = false;
+      for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+        if (consumed[j] || !same_context(i, j) || wanted[j].size() != 1 ||
+            wanted[j][0] == nullptr) {
+          continue;
         }
-        if (target_chunk) {
-          const ggml_tensor* chunk = wanted[*target_chunk][0];
-          const ggml_tensor* st = chunk->src[5];
-          bool safe = true;
+        const std::string_view jname = registry_.at(plan_.steps[j].implementation).name;
+        if (chunk_aligned && (jname == kKdaFusedChunkName || jname == kKdaChunkName) &&
+            KdaDecayChunkPairs(decay, wanted[j][0]) && dead_tensor(decay, wanted[j][0])) {
+          target_chunk = j;
+          break;
+        }
+        if (jname == kKdaOwnersStepName && KdaOwnersStepDecayPairs(decay, wanted[j][0]) &&
+            dead_tensor(decay, wanted[j][0])) {
+          target_chunk = j;
+          target_is_owners = true;
+          break;
+        }
+      }
+      if (target_chunk) {
+        const ggml_tensor* target = wanted[*target_chunk][0];
+        bool safe = true;
+        if (target_is_owners) {
+          const int owners = LlmpOpInt(target, 0);
           for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
-            if (overlaps(chunk, inp, false) || overlaps(st, inp, false)) {
+            if (overlaps(target, inp, false)) {
+              safe = false;
+              break;
+            }
+            for (int o = 0; safe && o < owners; ++o) {
+              if (overlaps(target->src[3 + o], inp, false)) safe = false;
+            }
+          }
+        } else {
+          const ggml_tensor* st = target->src[5];
+          const ggml_tensor* paired_ng = nullptr;
+          if (deferred_kda_conv[*target_chunk].has_value() &&
+              registry_.at(plan_.steps[*target_chunk].implementation).name == kKdaFusedChunkName) {
+            if (const auto next = next_real(*target_chunk);
+                next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
+                wanted[*next].size() == 1 && dead_tensor(target, wanted[*next][0]) &&
+                KdaChunkNormGatePairs(target, wanted[*next][0])) {
+              paired_ng = wanted[*next][0];
+            }
+          }
+          for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
+            if (overlaps(target, inp, false) || overlaps(st, inp, false) ||
+                (paired_ng != nullptr && overlaps(paired_ng, inp, false))) {
               safe = false;
               break;
             }
           }
-          for (std::size_t k = i + 1; safe && k < *target_chunk; ++k) {
-            for (const NodeId nid : plan_.steps[k].nodes) {
-              ir::ForEachWrite(p_, p_.node(nid), [&](TensorId r) {
-                const ggml_tensor* w = r.valid() && r.v < made_.size() ? made_[r.v] : nullptr;
-                if (w == nullptr) return;
-                for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
-                  if (overlaps(w, inp, false)) safe = false;
-                }
-              });
-            }
-            for (const ggml_tensor* n : wanted[k]) {
-              if (n == nullptr) continue;
+        }
+        for (std::size_t k = i + 1; safe && k < *target_chunk; ++k) {
+          for (const NodeId nid : plan_.steps[k].nodes) {
+            ir::ForEachWrite(p_, p_.node(nid), [&](TensorId r) {
+              const ggml_tensor* w = r.valid() && r.v < made_.size() ? made_[r.v] : nullptr;
+              if (w == nullptr) return;
               for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
-                if (overlaps(n, inp, false)) safe = false;
+                if (overlaps(w, inp, false)) safe = false;
               }
+            });
+          }
+          for (const ggml_tensor* n : wanted[k]) {
+            if (n == nullptr) continue;
+            for (const ggml_tensor* inp : {alpha, dt_b, a_in}) {
+              if (overlaps(n, inp, false)) safe = false;
             }
           }
-          if (safe) {
-            deferred_kda_decay[*target_chunk] = i;
-            continue;
-          }
+        }
+        if (safe) {
+          deferred_kda_decay[*target_chunk] = i;
+          continue;
         }
       }
     }
+    if (impl.name == kKdaOwnersStepName && want.size() == 1 &&
+        (deferred_kda_decay[i].has_value() || deferred_kda_beta_sig[i].has_value())) {
+      std::vector<ggml_tensor*> nodes;
+      std::vector<std::size_t> origins;
+      if (deferred_kda_decay[i].has_value()) {
+        nodes.push_back(wanted[*deferred_kda_decay[i]][0]);
+        origins.push_back(*deferred_kda_decay[i]);
+      }
+      if (deferred_kda_beta_sig[i].has_value()) {
+        nodes.push_back(wanted[*deferred_kda_beta_sig[i]][0]);
+        origins.push_back(*deferred_kda_beta_sig[i]);
+      }
+      nodes.push_back(want[0]);
+      origins.push_back(i);
+      if (auto e = emit(kKdaOwnersStepFusedName, std::move(nodes), origins); !e) return e;
+      continue;
+    }
     if ((impl.name == kKdaFusedChunkName || impl.name == kKdaChunkName) && want.size() == 1 &&
-        deferred_kda_decay[i].has_value()) {
-      const std::size_t decay_idx = *deferred_kda_decay[i];
-      ggml_tensor* const decay = wanted[decay_idx][0];
+        (deferred_kda_conv[i].has_value() || deferred_kda_decay[i].has_value())) {
+      ggml_tensor* const conv =
+          deferred_kda_conv[i].has_value() ? wanted[*deferred_kda_conv[i]][0] : nullptr;
+      ggml_tensor* const decay =
+          deferred_kda_decay[i].has_value() ? wanted[*deferred_kda_decay[i]][0] : nullptr;
       ggml_tensor* const chunk = want[0];
+      auto emit_deferred_store = [&]() -> std::expected<void, KernelFailure> {
+        if (!deferred_kda_conv_store[i].has_value()) return {};
+        const std::size_t store_idx = *deferred_kda_conv_store[i];
+        consumed[store_idx] = false;
+        const std::array store_origin{store_idx};
+        return emit(registry_.at(plan_.steps[store_idx].implementation).name, wanted[store_idx],
+                    store_origin);
+      };
       if (impl.name == kKdaFusedChunkName) {
         if (const auto next = next_real(i);
             next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
             wanted[*next].size() == 1 && dead_tensor(chunk, wanted[*next][0]) &&
-            KdaDecayChunkNormGatePairs(decay, chunk, wanted[*next][0])) {
+            KdaChunkNormGatePairs(chunk, wanted[*next][0])) {
           ggml_tensor* const ng = wanted[*next][0];
           const ggml_tensor* st = chunk->src[5];
-          const bool disjoint =
-              !overlaps(ng, chunk->src[0], false) && !overlaps(ng, chunk->src[1], false) &&
-              !overlaps(ng, chunk->src[2], false) && !overlaps(ng, chunk->src[3], false) &&
-              !overlaps(ng, chunk->src[4], false) && !overlaps(ng, st, false) &&
-              !overlaps(st, ng->src[1], false) && !overlaps(st, ng->src[2], false) &&
-              !overlaps(ng, decay->src[0], false) && !overlaps(ng, decay->src[1], false) &&
-              !overlaps(ng, decay->src[2], false);
+          bool disjoint = !overlaps(ng, chunk->src[4], false) && !overlaps(ng, st, false) &&
+                          !overlaps(st, ng->src[1], false) && !overlaps(st, ng->src[2], false);
+          if (decay != nullptr) {
+            disjoint = disjoint && !overlaps(ng, decay->src[0], false) &&
+                       !overlaps(ng, decay->src[1], false) && !overlaps(ng, decay->src[2], false);
+          } else {
+            disjoint = disjoint && !overlaps(ng, chunk->src[3], false);
+          }
+          if (conv != nullptr) {
+            disjoint = disjoint && !overlaps(ng, conv->src[0], false) &&
+                       !overlaps(ng, conv->src[1], false) && !overlaps(ng, conv->src[2], false);
+          } else {
+            disjoint = disjoint && !overlaps(ng, chunk->src[0], false) &&
+                       !overlaps(ng, chunk->src[1], false) && !overlaps(ng, chunk->src[2], false);
+          }
           if (disjoint) {
-            const std::array origins{decay_idx, i, *next};
+            if (conv != nullptr) {
+              std::vector<ggml_tensor*> nodes{conv};
+              std::vector<std::size_t> origins{*deferred_kda_conv[i]};
+              if (decay != nullptr) {
+                nodes.push_back(decay);
+                origins.push_back(*deferred_kda_decay[i]);
+              }
+              nodes.push_back(chunk);
+              nodes.push_back(ng);
+              origins.push_back(i);
+              origins.push_back(*next);
+              if (auto e = emit(kKdaConvDecayChunkNormGateName, std::move(nodes), origins); !e)
+                return e;
+              if (auto e = emit_deferred_store(); !e) return e;
+              continue;
+            }
+            const std::array origins{*deferred_kda_decay[i], i, *next};
             if (auto e = emit(kKdaDecayChunkNormGateName, {decay, chunk, ng}, origins); !e)
               return e;
             continue;
           }
         }
       }
-      const std::array origins{decay_idx, i};
+      if (conv != nullptr) {
+        std::vector<ggml_tensor*> nodes{conv};
+        std::vector<std::size_t> origins{*deferred_kda_conv[i]};
+        if (decay != nullptr) {
+          nodes.push_back(decay);
+          origins.push_back(*deferred_kda_decay[i]);
+        }
+        nodes.push_back(chunk);
+        origins.push_back(i);
+        if (auto e = emit(kKdaConvDecayChunkName, std::move(nodes), origins); !e) return e;
+        if (auto e = emit_deferred_store(); !e) return e;
+        continue;
+      }
+      const std::array origins{*deferred_kda_decay[i], i};
       if (auto e = emit(kKdaDecayChunkName, {decay, chunk}, origins); !e) return e;
       continue;
     }
@@ -12272,6 +12529,37 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("a KDA decay/chunk/norm_gate triple without its three nodes");
       if (!measuring)
         valid = CheckKdaDecayChunkNormGate(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kKdaConvDecayChunkName) {
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a KDA conv/decay/chunk step without its two or three nodes");
+      if (!measuring) {
+        valid = step.nodes.size() == 2
+                    ? CheckKdaConvDecayChunk(step.nodes[0], nullptr, step.nodes[1])
+                    : CheckKdaConvDecayChunk(step.nodes[0], step.nodes[1], step.nodes[2]);
+      }
+    } else if (step.implementation == kKdaConvDecayChunkNormGateName) {
+      if (step.nodes.size() != 3 && step.nodes.size() != 4)
+        return Refused("a KDA conv/decay/chunk/norm_gate step without its three or four nodes");
+      if (!measuring) {
+        valid = step.nodes.size() == 3
+                    ? CheckKdaConvDecayChunkNormGate(step.nodes[0], nullptr, step.nodes[1],
+                                                     step.nodes[2])
+                    : CheckKdaConvDecayChunkNormGate(step.nodes[0], step.nodes[1], step.nodes[2],
+                                                     step.nodes[3]);
+      }
+    } else if (step.implementation == kKdaOwnersStepFusedName) {
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a fused KDA owners step without its two or three nodes");
+      if (!measuring) {
+        if (step.nodes.size() == 2) {
+          const bool is_decay =
+              step.nodes[0] != nullptr && LlmpOpOf(step.nodes[0]) == LlmpOp::kKdaDecayGate;
+          valid = CheckKdaOwnersStepFused(is_decay ? step.nodes[0] : nullptr,
+                                          is_decay ? nullptr : step.nodes[0], step.nodes[1]);
+        } else {
+          valid = CheckKdaOwnersStepFused(step.nodes[0], step.nodes[1], step.nodes[2]);
+        }
+      }
     } else if (step.implementation == kMoeCombineAddName) {
       if (step.nodes.size() != 2)
         return Refused("a MoE combine/add pair without its two nodes");

@@ -2413,4 +2413,377 @@ TEST_F(KdaGpuTest, DecayChunkAndNormGateParityAndBench8K) {
   }
 }
 
+TEST_F(KdaGpuTest, ConvDecayChunkAndNormGateParityAndBench8K) {
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  if (!facts || !facts->bf16_mma) {
+    GTEST_SKIP() << "Requires BF16 MMA";
+  }
+
+  std::mt19937 rng(9600U);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::uniform_real_distribution<float> b_dist(0.05f, 0.95f);
+  auto rand_vec = [&](std::size_t n, float scale = 1.0f) {
+    std::vector<float> out(n);
+    for (float& x : out) x = dist(rng) * scale;
+    return out;
+  };
+
+  // 1) Exact parity across F32/F16 x, with/without decay, normal and fallback decay paths,
+  //    and with/without fused NormGate epilogue.
+  for (const ggml_type x_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+    for (const float out_scale : {-1.5f, -10.0f}) {  // -10.0f exercises !fast fallback path
+      constexpr std::int64_t kD = 128;
+      constexpr std::int64_t kH = 4;
+      constexpr std::int64_t kC = 3 * kH * kD;
+      constexpr std::int64_t kQk = 2 * kH * kD;
+      constexpr std::int64_t kT = 64;
+      arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+      ggml_context* ctx = arena_->context();
+
+      const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.5f);
+      const auto hv = rand_vec(static_cast<std::size_t>(3 * kC), 0.5f);
+      const auto wv = rand_vec(static_cast<std::size_t>(4 * kC), 0.25f);
+      const auto av = rand_vec(static_cast<std::size_t>(kD * kH * kT), 1.0f);
+      std::vector<float> bv(static_cast<std::size_t>(kH * kT));
+      for (float& x : bv) x = b_dist(rng);
+      const auto s0 = rand_vec(static_cast<std::size_t>(kD * kD * kH), 0.2f);
+      const auto dtb_v = rand_vec(static_cast<std::size_t>(kD * kH), 0.5f);
+      const auto ain_v = rand_vec(static_cast<std::size_t>(kH), 0.5f);
+      const auto nw = rand_vec(static_cast<std::size_t>(kD), 1.0f);
+      const auto zv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.8f);
+
+      ggml_tensor* raw_x = ggml_new_tensor_2d(ctx, x_type, kC, kT);
+      ggml_tensor* tx = x_type == GGML_TYPE_F16 ? LeafF16(raw_x, xv) : Leaf(raw_x, xv);
+      ggml_tensor* th = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kC), hv);
+      ggml_tensor* tw = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, kC), wv);
+      ggml_tensor* conv =
+          Place(kg::GdnConv(ctx, tx, th, tw, kQk, kD, 1e-6f, 1.0f / std::sqrt(128.0f)));
+      ASSERT_NE(conv, nullptr);
+
+      const std::size_t nb1 = static_cast<std::size_t>(kD) * sizeof(float);
+      const std::size_t nb2 = static_cast<std::size_t>(kC) * sizeof(float);
+      const std::size_t nb3 = static_cast<std::size_t>(kC * kT) * sizeof(float);
+      ggml_tensor* tq = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3, 0);
+      ggml_tensor* tk = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3,
+                                     static_cast<std::size_t>(kH * kD) * sizeof(float));
+      ggml_tensor* tv = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3,
+                                     static_cast<std::size_t>(2 * kH * kD) * sizeof(float));
+
+      ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, kT), av);
+      ggml_tensor* tdt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, 1), dtb_v);
+      ggml_tensor* tain = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kH, 1), ain_v);
+      ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kH, kT, 1), bv);
+      ggml_tensor* tnw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), nw);
+      ggml_tensor* tz = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kD * kH, kT), zv);
+
+      ggml_tensor* decay = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, out_scale, 1.0f));
+      ggml_tensor* ts_ref = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+      ggml_tensor* ts_fus = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+      ggml_tensor* c_ref = Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts_ref, true, false));
+      ggml_tensor* c_fus = Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts_fus, true, false));
+      ggml_tensor* ng_ref = Place(kg::GdnNormGate(ctx, c_ref, tnw, tz, 1e-5f, GGML_TYPE_F32, 1));
+      ggml_tensor* ng_fus = Place(kg::GdnNormGate(ctx, c_fus, tnw, tz, 1e-5f, GGML_TYPE_F32, 1));
+
+      ASSERT_TRUE(kg::RunGdnConv(*launch_, conv).has_value());
+      ASSERT_TRUE(kg::RunKdaDecayChunkNormGate(*launch_, decay, c_ref, ng_ref).has_value());
+      ASSERT_TRUE(
+          kg::RunKdaConvDecayChunkNormGate(*launch_, conv, decay, c_fus, ng_fus).has_value());
+
+      const auto out_ref = Download(ng_ref);
+      const auto out_fus = Download(ng_fus);
+      const auto st_ref = Download(ts_ref);
+      const auto st_fus = Download(ts_fus);
+      double max_out = 0.0;
+      double max_st = 0.0;
+      for (std::size_t i = 0; i < out_ref.size(); ++i) {
+        max_out = std::max(max_out, std::abs(static_cast<double>(out_fus[i]) - out_ref[i]));
+      }
+      for (std::size_t i = 0; i < st_ref.size(); ++i) {
+        max_st = std::max(max_st, std::abs(static_cast<double>(st_fus[i]) - st_ref[i]));
+      }
+      EXPECT_LE(max_out, 1e-5) << "x_type=" << x_type << " out_scale=" << out_scale;
+      EXPECT_LE(max_st, 1e-5) << "x_type=" << x_type << " out_scale=" << out_scale;
+
+      // Also test ConvDecayChunk without NormGate and without DecayGate.
+      ggml_tensor* ts2_ref = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+      ggml_tensor* ts2_fus = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+      ggml_tensor* c2_ref =
+          Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts2_ref, true, false));
+      ggml_tensor* c2_fus =
+          Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts2_fus, true, false));
+      ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, decay).has_value());
+      ASSERT_TRUE(kg::RunKdaFusedChunk(*launch_, c2_ref).has_value());
+      ASSERT_TRUE(kg::RunKdaConvDecayChunk(*launch_, conv, nullptr, c2_fus).has_value());
+      const auto o2_ref = Download(c2_ref);
+      const auto o2_fus = Download(c2_fus);
+      double max_o2 = 0.0;
+      for (std::size_t i = 0; i < o2_ref.size(); ++i) {
+        max_o2 = std::max(max_o2, std::abs(static_cast<double>(o2_fus[i]) - o2_ref[i]));
+      }
+      EXPECT_LE(max_o2, 1e-5) << "no-decay x_type=" << x_type << " out_scale=" << out_scale;
+
+      arena_.reset();
+      for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+      device_.clear();
+    }
+  }
+
+  // 2) 8K Prefill benchmark: H=64, D=128, T=8192, C=24576 (34 layers for GLM-5.3).
+  for (const ggml_type x_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+    constexpr std::int64_t kD = 128;
+    constexpr std::int64_t kH = 64;
+    constexpr std::int64_t kC = 3 * kH * kD;
+    constexpr std::int64_t kQk = 2 * kH * kD;
+    constexpr std::int64_t kT = 8192;
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+
+    const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.3f);
+    std::vector<float> hv(static_cast<std::size_t>(3 * kC), 0.0f);
+    std::vector<float> wv(static_cast<std::size_t>(4 * kC), 0.25f);
+    const auto av = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.5f);
+    std::vector<float> bv(static_cast<std::size_t>(kH * kT), 0.25f);
+    std::vector<float> s0(static_cast<std::size_t>(kD * kD * kH), 0.0f);
+    std::vector<float> dtb_v(static_cast<std::size_t>(kD * kH), 0.1f);
+    std::vector<float> ain_v(static_cast<std::size_t>(kH), 1.0f);
+    std::vector<float> nw(static_cast<std::size_t>(kD), 1.0f);
+    const auto zv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.5f);
+
+    ggml_tensor* raw_x = ggml_new_tensor_2d(ctx, x_type, kC, kT);
+    ggml_tensor* tx = x_type == GGML_TYPE_F16 ? LeafF16(raw_x, xv) : Leaf(raw_x, xv);
+    ggml_tensor* th = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * kC), hv);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, kC), wv);
+    ggml_tensor* conv =
+        Place(kg::GdnConv(ctx, tx, th, tw, kQk, kD, 1e-6f, 1.0f / std::sqrt(128.0f)));
+
+    const std::size_t nb1 = static_cast<std::size_t>(kD) * sizeof(float);
+    const std::size_t nb2 = static_cast<std::size_t>(kC) * sizeof(float);
+    const std::size_t nb3 = static_cast<std::size_t>(kC * kT) * sizeof(float);
+    ggml_tensor* tq = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3, 0);
+    ggml_tensor* tk = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3,
+                                   static_cast<std::size_t>(kH * kD) * sizeof(float));
+    ggml_tensor* tv = ggml_view_4d(ctx, conv, kD, kH, kT, 1, nb1, nb2, nb3,
+                                   static_cast<std::size_t>(2 * kH * kD) * sizeof(float));
+
+    ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, kT), av);
+    ggml_tensor* tdt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, 1), dtb_v);
+    ggml_tensor* tain = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kH, 1), ain_v);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kH, kT, 1), bv);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1), s0);
+    ggml_tensor* tnw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), nw);
+    ggml_tensor* tz = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kD * kH, kT), zv);
+
+    ggml_tensor* decay = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 1.0f));
+    ggml_tensor* chunk = Place(kg::KdaFusedStep(ctx, tq, tk, tv, decay, tb, ts, true, false));
+    ggml_tensor* ng = Place(kg::GdnNormGate(ctx, chunk, tnw, tz, 1e-5f, GGML_TYPE_F16, 1));
+
+    cudaEvent_t ev0{};
+    cudaEvent_t ev1{};
+    ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+
+    auto time_fn = [&](auto&& fn) -> double {
+      for (int i = 0; i < 2; ++i) EXPECT_TRUE(fn());
+      Finish();
+      constexpr int kReps = 5;
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (int i = 0; i < kReps; ++i) EXPECT_TRUE(fn());
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      float ms = 0.0f;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+      return static_cast<double>(ms) / static_cast<double>(kReps);
+    };
+
+    const double unfused_ms = time_fn([&]() {
+      return kg::RunGdnConv(*launch_, conv).has_value() &&
+             kg::RunKdaDecayChunkNormGate(*launch_, decay, chunk, ng).has_value();
+    });
+    const double fused_ms = time_fn([&]() {
+      return kg::RunKdaConvDecayChunkNormGate(*launch_, conv, decay, chunk, ng).has_value();
+    });
+    std::println(
+        "Bench KdaConvDecayChunkNormGate x={:3} H=64 D=128 T=8192 : Unfused={:.3f} ms "
+        "(34x={:.1f} ms) | Fused={:.3f} ms (34x={:.1f} ms) | delta={:.3f} ms (34x={:.1f} ms)",
+        x_type == GGML_TYPE_F16 ? "F16" : "F32", unfused_ms, unfused_ms * 34.0, fused_ms,
+        fused_ms * 34.0, fused_ms - unfused_ms, (fused_ms - unfused_ms) * 34.0);
+
+    ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+    arena_.reset();
+    for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+    device_.clear();
+  }
+}
+
+TEST_F(KdaGpuTest, OwnersStepFusedDecayAndBetaSigmoidParityAndBench) {
+  std::mt19937 rng(9700U);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  auto rand_vec = [&](std::size_t n, float scale = 1.0f) {
+    std::vector<float> out(n);
+    for (float& x : out) x = dist(rng) * scale;
+    return out;
+  };
+
+  // 1) Exact parity (<= 1e-6) for owners=1,2,4 across decay-only, beta-only, and both.
+  constexpr std::int64_t kD = 128;
+  constexpr std::int64_t kH = 4;
+  constexpr std::int64_t kC = 3 * kH * kD;
+  for (const int owners : {1, 2, 4}) {
+    for (const bool dt_d1 : {true, false}) {
+      for (const bool a_d1 : {true, false}) {
+        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        ggml_context* ctx = arena_->context();
+
+        const auto cv = rand_vec(static_cast<std::size_t>(kC * owners), 0.4f);
+        const auto av = rand_vec(static_cast<std::size_t>(kD * kH * owners), 1.0f);
+        const auto bv_raw = rand_vec(static_cast<std::size_t>(kH * owners), 1.0f);
+        const auto dtb_v = rand_vec(static_cast<std::size_t>((dt_d1 ? 1 : kD) * kH), 0.5f);
+        const auto ain_v = rand_vec(static_cast<std::size_t>((a_d1 ? 1 : kD) * kH), 0.5f);
+        std::vector<std::vector<float>> s0s(static_cast<std::size_t>(owners));
+        for (int o = 0; o < owners; ++o) {
+          s0s[static_cast<std::size_t>(o)] = rand_vec(static_cast<std::size_t>(kD * kD * kH), 0.2f);
+        }
+
+        ggml_tensor* tconv = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kC, owners), cv);
+        ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, owners), av);
+        ggml_tensor* tdt =
+            Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dt_d1 ? 1 : kD, kH, 1), dtb_v);
+        ggml_tensor* tain =
+            Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, a_d1 ? 1 : kD, kH, 1), ain_v);
+        ggml_tensor* tb_raw =
+            Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kH, owners, 1), bv_raw);
+        ggml_tensor* tb_sig = Place(ggml_sigmoid(ctx, tb_raw));
+        ggml_tensor* decay = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 0.7f));
+
+        auto make_states = [&]() {
+          std::vector<ggml_tensor*> st(static_cast<std::size_t>(owners));
+          for (int o = 0; o < owners; ++o) {
+            st[static_cast<std::size_t>(o)] =
+                Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kH, 1),
+                     s0s[static_cast<std::size_t>(o)]);
+          }
+          return st;
+        };
+
+        auto st_ref = make_states();
+        auto st_both = make_states();
+        auto st_dec = make_states();
+        auto st_sig = make_states();
+
+        ggml_tensor* step_ref =
+            Place(kg::KdaOwnersStep(ctx, tconv, decay, tb_sig, st_ref, kH, false, true));
+        ggml_tensor* step_both =
+            Place(kg::KdaOwnersStep(ctx, tconv, decay, tb_sig, st_both, kH, false, true));
+        ggml_tensor* step_dec =
+            Place(kg::KdaOwnersStep(ctx, tconv, decay, tb_sig, st_dec, kH, false, true));
+        ggml_tensor* step_sig =
+            Place(kg::KdaOwnersStep(ctx, tconv, decay, tb_sig, st_sig, kH, false, true));
+
+        ASSERT_TRUE(kg::RunKdaDecayGate(*launch_, decay).has_value());
+        ASSERT_TRUE(kg::Unary(*launch_, tb_sig).has_value());
+        ASSERT_TRUE(kg::RunKdaOwnersStep(*launch_, step_ref).has_value());
+        ASSERT_TRUE(kg::RunKdaOwnersStepFused(*launch_, decay, tb_sig, step_both).has_value());
+        ASSERT_TRUE(kg::RunKdaOwnersStepFused(*launch_, decay, nullptr, step_dec).has_value());
+        ASSERT_TRUE(kg::RunKdaOwnersStepFused(*launch_, nullptr, tb_sig, step_sig).has_value());
+
+        const auto o_ref = Download(step_ref);
+        for (const auto& [name, st_t, o_t] : std::array{
+                 std::tuple{"both", &st_both, step_both}, std::tuple{"decay", &st_dec, step_dec},
+                 std::tuple{"beta_sig", &st_sig, step_sig}}) {
+          const auto o_got = Download(o_t);
+          for (std::size_t i = 0; i < o_ref.size(); ++i) {
+            ASSERT_NEAR(o_got[i], o_ref[i], 1e-6f) << name << " owners=" << owners << " i=" << i;
+          }
+          for (int o = 0; o < owners; ++o) {
+            const auto sr = Download(st_ref[static_cast<std::size_t>(o)]);
+            const auto sg = Download((*st_t)[static_cast<std::size_t>(o)]);
+            for (std::size_t i = 0; i < sr.size(); ++i) {
+              ASSERT_NEAR(sg[i], sr[i], 1e-6f)
+                  << name << " state owners=" << owners << " o=" << o << " i=" << i;
+            }
+          }
+        }
+        arena_.reset();
+        for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+        device_.clear();
+      }
+    }
+  }
+
+  // 2) C1 decode cold-HBM microbench: H=64, D=128, C=1, n=1 (34 layers).
+  {
+    constexpr std::int64_t kBH = 64;
+    constexpr std::int64_t kBC = 3 * kBH * kD;
+    constexpr int kCopies = 16;
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    ggml_context* ctx = arena_->context();
+
+    const auto cv = rand_vec(static_cast<std::size_t>(kBC), 0.3f);
+    const auto av = rand_vec(static_cast<std::size_t>(kD * kBH), 0.5f);
+    const auto bv = rand_vec(static_cast<std::size_t>(kBH), 0.5f);
+    std::vector<float> dtb_v(static_cast<std::size_t>(kD * kBH), 0.1f);
+    std::vector<float> ain_v(static_cast<std::size_t>(kBH), 1.0f);
+    std::vector<float> s0(static_cast<std::size_t>(kD * kD * kBH), 0.01f);
+
+    ggml_tensor* tconv = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kBC, 1), cv);
+    ggml_tensor* ta = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kBH, 1), av);
+    ggml_tensor* tdt = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kBH, 1), dtb_v);
+    ggml_tensor* tain = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kBH, 1), ain_v);
+    ggml_tensor* tb_raw = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, kBH, 1, 1), bv);
+    ggml_tensor* tb_sig = Place(ggml_sigmoid(ctx, tb_raw));
+    ggml_tensor* decay = Place(kg::KdaDecayGate(ctx, ta, tdt, tain, -1.5f, 1.0f));
+
+    std::vector<ggml_tensor*> steps(kCopies);
+    for (int c = 0; c < kCopies; ++c) {
+      ggml_tensor* st = Leaf(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kD, kD, kBH, 1), s0);
+      std::array<ggml_tensor*, 1> sts{st};
+      steps[static_cast<std::size_t>(c)] =
+          Place(kg::KdaOwnersStep(ctx, tconv, decay, tb_sig, sts, kBH, false, true));
+    }
+
+    cudaEvent_t ev0{};
+    cudaEvent_t ev1{};
+    ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
+
+    auto time_cold = [&](auto&& fn) -> double {
+      for (int c = 0; c < kCopies; ++c) EXPECT_TRUE(fn(steps[static_cast<std::size_t>(c)]));
+      Finish();
+      constexpr int kRounds = 4;
+      EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+      for (int r = 0; r < kRounds; ++r) {
+        for (int c = 0; c < kCopies; ++c) EXPECT_TRUE(fn(steps[static_cast<std::size_t>(c)]));
+      }
+      EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+      float ms = 0.0f;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+      return (static_cast<double>(ms) * 1000.0) / static_cast<double>(kRounds * kCopies);
+    };
+
+    const double unfused_us = time_cold([&](ggml_tensor* st) {
+      return kg::RunKdaDecayGate(*launch_, decay).has_value() &&
+             kg::Unary(*launch_, tb_sig).has_value() &&
+             kg::RunKdaOwnersStep(*launch_, st).has_value();
+    });
+    const double fused_us = time_cold([&](ggml_tensor* st) {
+      return kg::RunKdaOwnersStepFused(*launch_, decay, tb_sig, st).has_value();
+    });
+    std::println(
+        "Bench KdaOwnersStepFused C=1 n=1 H=64 D=128 : Unfused={:.1f} us (34x={:.3f} ms) | "
+        "Fused={:.1f} us (34x={:.3f} ms) | delta={:.1f} us (34x={:.3f} ms)",
+        unfused_us, unfused_us * 34.0 * 1e-3, fused_us, fused_us * 34.0 * 1e-3,
+        fused_us - unfused_us, (fused_us - unfused_us) * 34.0 * 1e-3);
+
+    ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+    arena_.reset();
+    for (void* p : device_) ASSERT_EQ(cudaFree(p), cudaSuccess);
+    device_.clear();
+  }
+}
+
 }  // namespace

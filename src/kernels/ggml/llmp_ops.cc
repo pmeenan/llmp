@@ -4519,6 +4519,215 @@ std::expected<void, KernelFailure> CheckKdaDecayChunkNormGate(const ggml_tensor*
   return {};
 }
 
+bool KdaConvChunkPairs(const ggml_tensor* conv, const ggml_tensor* chunk) {
+  if (conv == nullptr || chunk == nullptr || LlmpOpOf(conv) != LlmpOp::kGdnConv) {
+    return false;
+  }
+  const bool is_fused = LlmpOpOf(chunk) == LlmpOp::kKdaFusedStep;
+  const bool is_plain = chunk->op == GGML_OP_GATED_DELTA_NET && KdaChunkFits(chunk);
+  if (!is_fused && !is_plain) return false;
+  const ggml_tensor* q = chunk->src[0];
+  const ggml_tensor* k = chunk->src[1];
+  const ggml_tensor* v = chunk->src[2];
+  if (q == nullptr || k == nullptr || v == nullptr) return false;
+  if (v->ne[0] != 128 || v->ne[2] < kKdaChunkTokens || v->ne[3] != 1 || q->ne[3] != 1 ||
+      k->ne[3] != 1) {
+    return false;
+  }
+  const std::int64_t hk = q->ne[1];
+  const std::int64_t hv = v->ne[1];
+  const std::int64_t t = v->ne[2];
+  const std::int64_t ch = conv->ne[0];
+  const std::int64_t qk_channels = LlmpOpInt(conv, 0);
+  const std::int64_t head = LlmpOpInt(conv, 1);
+  if (head != 128 || hk <= 0 || hv <= 0 || qk_channels != 2 * hk * 128 || conv->ne[1] != t ||
+      ch < (2 * hk + hv) * 128) {
+    return false;
+  }
+  if (q->view_src != conv || k->view_src != conv || v->view_src != conv || !IsF32(q) || !IsF32(k) ||
+      !IsF32(v)) {
+    return false;
+  }
+  const auto check_nb = [ch](const ggml_tensor* u) {
+    return u->nb[0] == sizeof(float) && u->nb[1] == 128 * sizeof(float) &&
+           u->nb[2] == static_cast<std::size_t>(ch) * sizeof(float);
+  };
+  if (!check_nb(q) || !check_nb(k) || !check_nb(v)) return false;
+  if (q->view_offs != 0 || k->view_offs != static_cast<std::size_t>(hk * 128) * sizeof(float) ||
+      v->view_offs != static_cast<std::size_t>(2 * hk * 128) * sizeof(float)) {
+    return false;
+  }
+  return q->ne[0] == 128 && q->ne[2] == t && k->ne[0] == 128 && k->ne[1] == hk && k->ne[2] == t;
+}
+
+namespace {
+
+std::expected<void, KernelFailure> CheckKdaConvDecayChunkImpl(const ggml_tensor* conv,
+                                                              const ggml_tensor* decay,
+                                                              const ggml_tensor* chunk,
+                                                              bool check_chunk_out) {
+  if (auto checked = CheckGdnConv(conv); !checked) return checked;
+  if (chunk == nullptr) {
+    return Rejected("llmp.kda.conv_decay_chunk requires non-null chunk");
+  }
+  if (decay != nullptr) {
+    if (auto checked = CheckKdaDecayChunk(decay, chunk); !checked) return checked;
+  } else {
+    const bool is_fused = LlmpOpOf(chunk) == LlmpOp::kKdaFusedStep;
+    if (is_fused) {
+      if (auto checked = CheckKdaFusedChunk(chunk); !checked) return checked;
+    } else {
+      if (auto checked = CheckKdaChunk(chunk); !checked) return checked;
+    }
+  }
+  if (!KdaConvChunkPairs(conv, chunk)) {
+    return Rejected(
+        "llmp.kda.conv_decay_chunk requires paired gdn.conv feeding a 128-wide kda chunk");
+  }
+  const ggml_tensor* x = conv->src[0];
+  const std::size_t elem_bytes = ggml_type_size(x->type);
+  if (!AlignedEverywhere(x, 4 * elem_bytes)) {
+    return Rejected("llmp.kda.conv_decay_chunk requires 4-element-aligned conv input");
+  }
+  const ggml_tensor* st = chunk->src[5];
+  for (const ggml_tensor* t : {conv->src[0], conv->src[1], conv->src[2]}) {
+    if ((check_chunk_out && !Disjoint(chunk, t, false)) || !Disjoint(st, t, false)) {
+      return Rejected("llmp.kda.conv_decay_chunk output or state overlaps conv operand");
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> CheckKdaConvDecayChunk(const ggml_tensor* conv,
+                                                          const ggml_tensor* decay,
+                                                          const ggml_tensor* chunk) {
+  return CheckKdaConvDecayChunkImpl(conv, decay, chunk, /*check_chunk_out=*/true);
+}
+
+std::expected<void, KernelFailure> CheckKdaConvDecayChunkNormGate(const ggml_tensor* conv,
+                                                                  const ggml_tensor* decay,
+                                                                  const ggml_tensor* chunk,
+                                                                  const ggml_tensor* norm_gate) {
+  if (auto checked = CheckKdaConvDecayChunkImpl(conv, decay, chunk, /*check_chunk_out=*/false);
+      !checked) {
+    return checked;
+  }
+  if (auto checked = CheckGdnNormGate(norm_gate); !checked) return checked;
+  if (!KdaChunkNormGatePairs(chunk, norm_gate)) {
+    return Rejected(
+        "llmp.kda.conv_decay_chunk_norm_gate requires paired non-state-only kda.fused_chunk "
+        "(d=128) and F32/BF16/F16 norm_gate");
+  }
+  const ggml_tensor* st = chunk->src[5];
+  if (!Disjoint(norm_gate, chunk->src[4], false) || !Disjoint(norm_gate, st, false) ||
+      !Disjoint(st, norm_gate->src[1], false) || !Disjoint(st, norm_gate->src[2], false)) {
+    return Rejected("llmp.kda.conv_decay_chunk_norm_gate output/state overlaps operand");
+  }
+  for (const ggml_tensor* t : {conv->src[0], conv->src[1], conv->src[2]}) {
+    if (!Disjoint(norm_gate, t, false)) {
+      return Rejected("llmp.kda.conv_decay_chunk_norm_gate output overlaps conv operand");
+    }
+  }
+  if (decay != nullptr) {
+    for (const ggml_tensor* t : {decay->src[0], decay->src[1], decay->src[2]}) {
+      if (!Disjoint(norm_gate, t, false)) {
+        return Rejected("llmp.kda.conv_decay_chunk_norm_gate output overlaps decay_gate operand");
+      }
+    }
+  } else if (!Disjoint(norm_gate, chunk->src[3], false)) {
+    return Rejected("llmp.kda.conv_decay_chunk_norm_gate output overlaps gate operand");
+  }
+  return {};
+}
+
+bool KdaOwnersStepDecayPairs(const ggml_tensor* decay, const ggml_tensor* step) {
+  if (decay == nullptr || step == nullptr || LlmpOpOf(decay) != LlmpOp::kKdaDecayGate ||
+      LlmpOpOf(step) != LlmpOp::kKdaOwnersStep) {
+    return false;
+  }
+  const int owners = LlmpOpInt(step, 0);
+  const ggml_tensor* conv = step->src[0];
+  const ggml_tensor* g = step->src[1];
+  if (owners < 1 || conv == nullptr || g == nullptr || conv->ne[1] != owners) return false;
+  const bool feeds_g =
+      g == decay || (g->view_src == decay && g->view_offs == 0 && ggml_is_contiguous(g) &&
+                     ggml_nelements(g) == ggml_nelements(decay));
+  return feeds_g && decay->ne[0] == 128 && decay->ne[1] == g->ne[1] && decay->ne[2] == owners;
+}
+
+bool KdaOwnersStepBetaSigmoidPairs(const ggml_tensor* beta_sig, const ggml_tensor* step) {
+  if (beta_sig == nullptr || step == nullptr || beta_sig->op != GGML_OP_UNARY ||
+      ggml_get_unary_op(beta_sig) != GGML_UNARY_OP_SIGMOID ||
+      LlmpOpOf(step) != LlmpOp::kKdaOwnersStep) {
+    return false;
+  }
+  const ggml_tensor* beta_raw = beta_sig->src[0];
+  if (beta_raw == nullptr || !IsF32(beta_sig) || !IsF32(beta_raw) ||
+      !ggml_is_contiguous(beta_sig) || !ggml_is_contiguous(beta_raw) ||
+      ggml_nelements(beta_raw) != ggml_nelements(beta_sig)) {
+    return false;
+  }
+  const int owners = LlmpOpInt(step, 0);
+  const ggml_tensor* conv = step->src[0];
+  const ggml_tensor* beta = step->src[2];
+  if (owners < 1 || conv == nullptr || beta == nullptr || conv->ne[1] != owners) return false;
+  const bool feeds_beta = beta == beta_sig || (beta->view_src == beta_sig && beta->view_offs == 0 &&
+                                               ggml_is_contiguous(beta) &&
+                                               ggml_nelements(beta) == ggml_nelements(beta_sig));
+  return feeds_beta;
+}
+
+std::expected<void, KernelFailure> CheckKdaOwnersStepFused(const ggml_tensor* decay,
+                                                           const ggml_tensor* beta_sig,
+                                                           const ggml_tensor* step) {
+  if (decay == nullptr && beta_sig == nullptr) {
+    return Rejected("llmp.kda.owners_step_fused requires decay_gate and/or sigmoid(beta)");
+  }
+  if (auto checked = CheckKdaOwnersStep(step); !checked) return checked;
+  const int owners = LlmpOpInt(step, 0);
+  if (decay != nullptr) {
+    if (auto checked = CheckKdaDecayGate(decay); !checked) return checked;
+    if (!KdaOwnersStepDecayPairs(decay, step)) {
+      return Rejected(
+          "llmp.kda.owners_step_fused requires paired kda.decay_gate feeding single-token "
+          "owners_step");
+    }
+    for (const ggml_tensor* t : {decay->src[0], decay->src[1], decay->src[2]}) {
+      if (!Disjoint(step, t, false)) {
+        return Rejected("llmp.kda.owners_step_fused output overlaps decay_gate operand");
+      }
+      for (int o = 0; o < owners; ++o) {
+        if (!Disjoint(step->src[3 + o], t, false)) {
+          return Rejected("llmp.kda.owners_step_fused state overlaps decay_gate operand");
+        }
+      }
+    }
+  }
+  if (beta_sig != nullptr) {
+    if (!KdaOwnersStepBetaSigmoidPairs(beta_sig, step)) {
+      return Rejected(
+          "llmp.kda.owners_step_fused requires paired contiguous F32 sigmoid feeding single-token "
+          "owners_step");
+    }
+    const ggml_tensor* beta_raw = beta_sig->src[0];
+    if (AnyEmpty({beta_sig, beta_raw}) || !AllSane({beta_sig, beta_raw}) ||
+        !AllCurrent({beta_raw}) || !Aligned(beta_raw, sizeof(float))) {
+      return Rejected("llmp.kda.owners_step_fused beta_raw must be backed and aligned");
+    }
+    if (!Disjoint(step, beta_raw, false)) {
+      return Rejected("llmp.kda.owners_step_fused output overlaps beta_raw");
+    }
+    for (int o = 0; o < owners; ++o) {
+      if (!Disjoint(step->src[3 + o], beta_raw, false)) {
+        return Rejected("llmp.kda.owners_step_fused state overlaps beta_raw");
+      }
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Decode, 1); !checked) return checked;
   const ggml_tensor* src = node->src[0];
