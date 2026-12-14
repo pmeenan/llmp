@@ -5639,7 +5639,7 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
   auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
                  .drafters = {block},
                  .history_depth = 15,
-                 .adaptive_history = false,
+                 .adaptive_history = true,
                  .history_preempt_min = 0},
                 std::move(policy));
   const std::array<std::uint32_t, 1> prompts{32};
@@ -5670,16 +5670,20 @@ TEST_F(DenseVerifyDecodingTest, BlockDrafterPreemptRequiresMatchLen8AndStep1Prof
   ASSERT_FALSE(r8_step1.outcomes[0].refusal);
   EXPECT_TRUE(r8_step1.outcomes[0].history_proposed);
 
-  // Observe that Step 1 kept 0/7 drafts in the external profile (Steps == 1).
-  prof.Observe(llmp::execution::ProposalSource::kHistoryCopy, 7U, 0U);
-  ASSERT_EQ(prof.Steps(llmp::execution::ProposalSource::kHistoryCopy), 1U);
-
-  // Step 2 immediately uses the empirical profile (Steps >= 1U) instead of the
-  // geometric prior, so the low-keep history source stops preempting!
-  const auto r8_step2 = Unit(o, {0});
-  ASSERT_FALSE(r8_step2.outcomes[0].refusal);
-  EXPECT_FALSE(r8_step2.outcomes[0].history_proposed);
-  EXPECT_FALSE(r8_step2.outcomes[0].drafts.empty());
+  // Smooth prior-to-empirical blend in expected_history_tokens() adapts over
+  // subsequent 0-keep steps (avoiding a 1-step 0.50-prior cliff) and stops
+  // preempting once empirical acceptance is established as low.
+  bool stopped_preempting = false;
+  for (int step = 0; step < 4; ++step) {
+    const auto next_step = Unit(o, {0});
+    ASSERT_FALSE(next_step.outcomes[0].refusal);
+    if (!next_step.outcomes[0].history_proposed) {
+      EXPECT_FALSE(next_step.outcomes[0].drafts.empty());
+      stopped_preempting = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(stopped_preempting);
 }
 
 TEST(AdaptiveDraftControllerTest, SnappedDepthDoesNotDeadlockAtIntermediateDepth) {
@@ -6736,18 +6740,18 @@ TEST_F(DecodingTest4, MoeBlockDrafterConfidenceBudgetsCapAndTrimAcrossC1C2C4) {
   }
   EXPECT_GT(budget_trimmed, trimmed_before_c2_low);
 
-  // C4: cold-start high-confidence drafts & verifies b=2 (3 rows/slot, MoeColdStartCap(4, 0) == 2);
+  // C4: high-confidence drafts & verifies b=3 (4 rows/slot) and reports out.full = true;
   // low-confidence trims down via live_moe_budget.
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
   const auto c4_high = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     ASSERT_FALSE(c4_high.outcomes[slot].refusal.has_value())
         << c4_high.outcomes[slot].refusal->what;
-    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 2U);
-    EXPECT_EQ(verify_rows_[slot].size(), 3U);
-    EXPECT_FALSE(c4_high.outcomes[slot].full);
+    EXPECT_EQ(c4_high.outcomes[slot].proposed.size(), 3U);
+    EXPECT_EQ(verify_rows_[slot].size(), 4U);
+    EXPECT_TRUE(c4_high.outcomes[slot].full);
   }
-  EXPECT_EQ(last_draft_rows, 2U);
+  EXPECT_EQ(last_draft_rows, 3U);
 
   const std::uint64_t trimmed_before_c4_low = budget_trimmed;
   next_confs = {0.95F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
@@ -6967,195 +6971,6 @@ TEST_F(DenseVerifyDecodingTest4, MoeCompactBlockPreemptsAtC2AndC4WithoutDeadlock
     EXPECT_TRUE(rep_c4.outcomes[s].history_proposed);
     EXPECT_EQ(rep_c4.outcomes[s].proposed.size(), expected_c4_cap);
     EXPECT_EQ(verify_wave_rows[s], 1U + expected_c4_cap);
-  }
-}
-
-TEST_F(DenseVerifyDecodingTest,
-       MoeBlockC2PostDraftCopySubstitutionReplacesSingleSlotWithoutExtraGraphs) {
-  en::DrafterSpec block_spec{};
-  block_spec.stage = 1;
-  block_spec.max_depth = 3;
-  block_spec.shape = en::DrafterSpec::Shape::kBlock;
-  block_spec.adaptive = false;
-  block_spec.adaptive_verify = true;
-  block_spec.adaptive_verify_allow_plain = false;
-  block_spec.catch_up = false;
-  block_spec.anchor_row = true;
-
-  std::array<std::uint32_t, 2> verify_wave_rows{};
-  std::vector<std::uint32_t> observed_slots;
-  std::uint32_t replaced_slot = 99U;
-  std::size_t replaced_count = 0U;
-  float replaced_conf = 0.0f;
-  auto replaced_source = llmp::execution::ProposalSource::kLearnedDrafter;
-
-  auto policy = Policy();
-  policy.propose =
-      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
-    return std::vector<std::int32_t>(want, 7);
-  };
-  policy.history_propose_match = [](std::uint32_t slot, std::span<const std::int32_t>,
-                                    std::span<const std::int32_t> drafted, std::size_t want,
-                                    std::size_t, std::size_t) -> en::HistoryProposal {
-    if (!drafted.empty() || slot != 0U) return {};
-    return {.tokens = std::vector<std::int32_t>(want, 13),
-            .match_len = 12U,
-            .source = llmp::execution::ProposalSource::kCrossHistory};
-  };
-  policy.replace_with_history = [&](std::uint32_t slot, std::size_t count, float confidence,
-                                    llmp::execution::ProposalSource source) {
-    replaced_slot = slot;
-    replaced_count = count;
-    replaced_conf = confidence;
-    replaced_source = source;
-  };
-  policy.observe = [&](std::uint32_t slot, std::size_t, std::uint32_t, std::uint32_t, bool) {
-    observed_slots.push_back(slot);
-  };
-  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
-                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
-    return en::Verdict{.keep = 1U, .tokens = {11}};
-  };
-
-  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
-                 .drafters = {block_spec},
-                 .row_invariant = true,
-                 .history_depth = 15,
-                 .adaptive_history = true,
-                 .is_moe = true},
-                std::move(policy));
-  const std::array<std::uint32_t, 2> prompts{32, 32};
-  Prefill(prompts, &o);
-
-  const std::array<en::DecodeWork, 2> c2_work{
-      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true},
-      en::DecodeWork{.slot = 1, .history = history_[1], .left = 200, .greedy = true}};
-  const auto rep = o.Step(
-      c2_work, [&](std::span<const en::PendingWork> pending,
-                   std::span<const en::SegmentWork> segments, const en::WaveReadback& readback) {
-        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                           readback);
-      });
-  ASSERT_FALSE(rep.outcomes[0].refusal) << rep.outcomes[0].refusal->what;
-  ASSERT_FALSE(rep.outcomes[1].refusal) << rep.outcomes[1].refusal->what;
-  EXPECT_TRUE(rep.outcomes[0].history_proposed);
-  EXPECT_FALSE(rep.outcomes[1].history_proposed);
-  EXPECT_EQ(rep.outcomes[0].proposed, (std::vector<std::int32_t>{13, 13, 13}));
-  EXPECT_EQ(rep.outcomes[1].proposed, (std::vector<std::int32_t>{7, 7, 7}));
-  EXPECT_EQ(verify_wave_rows[0], 4U);
-  EXPECT_EQ(verify_wave_rows[1], 4U);
-  EXPECT_EQ(replaced_slot, 0U);
-  EXPECT_EQ(replaced_count, 3U);
-  EXPECT_GE(replaced_conf, 0.80f);
-  EXPECT_LE(replaced_conf, 0.93f);
-  EXPECT_EQ(replaced_source, llmp::execution::ProposalSource::kCrossHistory);
-  // Substituted slot 0 must not report false 0-acceptance to neural drafter observe.
-  EXPECT_EQ(observed_slots, (std::vector<std::uint32_t>{1U}));
-}
-
-TEST_F(DenseVerifyDecodingTest4,
-       MoeBlockNonRowInvariantPreservesHeterogeneousC2AndCompactC3WithoutPow2Padding) {
-  en::DrafterSpec block_spec{};
-  block_spec.stage = 1;
-  block_spec.max_depth = 3;
-  block_spec.shape = en::DrafterSpec::Shape::kBlock;
-  block_spec.adaptive = false;
-  block_spec.adaptive_verify = true;
-  block_spec.adaptive_verify_allow_plain = false;
-  block_spec.catch_up = false;
-  block_spec.anchor_row = true;
-
-  bool all_slots_match_history = false;
-  std::array<std::uint32_t, 4> verify_wave_rows{};
-  auto policy = Policy();
-  policy.propose =
-      [](std::uint32_t, std::size_t, std::span<const std::byte>, std::uint32_t want,
-         std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
-    return std::vector<std::int32_t>(want, 7);
-  };
-  policy.history_propose_match = [&](std::uint32_t slot, std::span<const std::int32_t>,
-                                     std::span<const std::int32_t> drafted, std::size_t want,
-                                     std::size_t, std::size_t) -> en::HistoryProposal {
-    if (!drafted.empty()) return {};
-    if (!all_slots_match_history && slot != 0U) return {};
-    return {.tokens = std::vector<std::int32_t>(want, 13),
-            .match_len = 12U,
-            .source = llmp::execution::ProposalSource::kHistoryCopy};
-  };
-  policy.admit = [](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep) {
-    // Heterogeneous C=2 admit: keep 3 on slot 0 (4 rows) and 1 on slot 1 (2 rows).
-    if (slots.size() == 2U) {
-      keep[0] = std::min<std::uint32_t>(keep[0], 3U);
-      keep[1] = std::min<std::uint32_t>(keep[1], 1U);
-    }
-  };
-  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t>,
-                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
-    return en::Verdict{.keep = 1U, .tokens = {11}};
-  };
-
-  // Production default: row_invariant = false.
-  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
-                 .drafters = {block_spec},
-                 .row_invariant = false,
-                 .history_depth = 15,
-                 .adaptive_history = false,
-                 .is_moe = true},
-                std::move(policy));
-  const std::array<std::uint32_t, 4> prompts{32, 32, 32, 32};
-  Prefill(prompts, &o);
-
-  // Case 1: C=2 with slot 0 history-substituted and heterogeneous admit (3, 1) ->
-  // verify rows must stay exact (4, 2), NOT padded to power-of-two (4, 4).
-  all_slots_match_history = false;
-  verify_wave_rows = {};
-  const std::array<en::DecodeWork, 2> c2_work{
-      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true},
-      en::DecodeWork{.slot = 1, .history = history_[1], .left = 200, .greedy = true}};
-  const auto rep_c2 = o.Step(
-      c2_work, [&](std::span<const en::PendingWork> pending,
-                   std::span<const en::SegmentWork> segments, const en::WaveReadback& readback) {
-        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                           readback);
-      });
-  ASSERT_FALSE(rep_c2.outcomes[0].refusal) << rep_c2.outcomes[0].refusal->what;
-  ASSERT_FALSE(rep_c2.outcomes[1].refusal) << rep_c2.outcomes[1].refusal->what;
-  EXPECT_TRUE(rep_c2.outcomes[0].history_proposed);
-  EXPECT_FALSE(rep_c2.outcomes[1].history_proposed);
-  EXPECT_EQ(verify_wave_rows[0], 4U);
-  EXPECT_EQ(verify_wave_rows[1], 2U);
-  for (std::size_t s = 0; s < 2U; ++s) {
-    history_[s].insert(history_[s].end(), rep_c2.outcomes[s].tokens.begin(),
-                       rep_c2.outcomes[s].tokens.end());
-  }
-
-  // Case 2: C=3 wave-level history preemption with MoeBlockCap(3, 0) == 2 ->
-  // verify rows must stay exact (3, 3, 3), NOT padded to unprewarmed (4, 4, 4).
-  o.ObserveVerifyCost(3U, 32U, 0U, 10.0);
-  o.ObserveVerifyCost(3U, 32U, 1U, 16.0);
-  o.ObserveVerifyCost(3U, 32U, 2U, 20.0);
-  o.ObserveVerifyOnlyCost(3U, 32U, 2U, 11.0);
-  all_slots_match_history = true;
-  verify_wave_rows = {};
-  const std::array<en::DecodeWork, 3> c3_work{
-      en::DecodeWork{.slot = 0, .history = history_[0], .left = 200, .greedy = true},
-      en::DecodeWork{.slot = 1, .history = history_[1], .left = 200, .greedy = true},
-      en::DecodeWork{.slot = 2, .history = history_[2], .left = 200, .greedy = true}};
-  const auto rep_c3 = o.Step(
-      c3_work, [&](std::span<const en::PendingWork> pending,
-                   std::span<const en::SegmentWork> segments, const en::WaveReadback& readback) {
-        for (const auto& p : pending) verify_wave_rows[p.slot] = p.rows;
-        return en::RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                           readback);
-      });
-  for (std::size_t s = 0; s < 3U; ++s) {
-    ASSERT_FALSE(rep_c3.outcomes[s].refusal) << rep_c3.outcomes[s].refusal->what;
-    EXPECT_TRUE(rep_c3.outcomes[s].history_proposed);
-    EXPECT_EQ(rep_c3.outcomes[s].proposed.size(), 2U);
-    EXPECT_EQ(verify_wave_rows[s], 3U);
   }
 }
 

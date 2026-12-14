@@ -706,6 +706,8 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
   const ir::TensorDesc sd = Desc(b, successors);
   const ir::TensorDesc ud = Desc(b, unary);
   ir::TensorId joined{};
+  ir::TensorId all_scores{};
+  ir::TensorId all_best{};
   std::uint64_t col = 0;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];
@@ -717,6 +719,8 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
     ir::TensorId prev =
         b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
     ir::TensorId walked{};
+    ir::TensorId seg_scores{};
+    ir::TensorId seg_best{};
     for (std::uint32_t i = 0; i < seg.outputs; ++i, ++col) {
       const format::Shape one = Shape({rank, 1});
       const ir::TensorId gate =
@@ -734,24 +738,34 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
       const ir::TensorId best = b.Argmax(scores, ir::ArgmaxNan::kIgnore);
       prev = b.Reshape(b.GetRows(cand_i, best), Shape({1}));
       walked = walked.valid() ? b.Concat(walked, prev, 0) : prev;
+      if (k >= 2U) {
+        seg_scores = seg_scores.valid() ? b.Concat(seg_scores, scores, 1) : scores;
+        seg_best = seg_best.valid() ? b.Concat(seg_best, best, 0) : best;
+      }
     }
     b.SetJoined();
     joined = joined.valid() ? b.Concat(joined, walked, 0) : walked;
+    if (k >= 2U) {
+      all_scores = all_scores.valid() ? b.Concat(all_scores, seg_scores, 1) : seg_scores;
+      all_best = all_best.valid() ? b.Concat(all_best, seg_best, 0) : seg_best;
+    }
   }
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
-  // Vocabulary-entropy-normalized softmax scale calibrates greedy block-drafter
-  // confidence across vocabulary sizes (1.5 for small vocabs <= 64, ~1.99 for
-  // 154,880-token vocabs).
-  const double selector_scale = std::clamp(
-      std::log(static_cast<double>(std::max<std::size_t>(static_cast<std::size_t>(vocab), 2U))) /
-          6.0,
-      1.5, 2.25);
-  const ir::TensorId full_probs =
-      b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = static_cast<float>(selector_scale)});
-  const ir::TensorId chosen_idx = b.Reshape(joined, Shape({1, outputs}));
-  const ir::TensorId joined_conf =
-      b.Reshape(b.GetRows(b.Reshape(full_probs, Shape({1, vocab, outputs})), chosen_idx),
-                Shape({1, outputs}));
+  ir::TensorId joined_conf{};
+  if (k >= 2U) {
+    constexpr float kSelectorScoreScale = 0.70F;
+    const ir::TensorId cond_probs =
+        b.SoftMax(all_scores, {}, {}, ir::SoftMaxParams{.scale = kSelectorScoreScale});
+    const ir::TensorId best_idx = b.Reshape(all_best, Shape({1, outputs}));
+    joined_conf = b.Reshape(b.GetRows(b.Reshape(cond_probs, Shape({1, k, outputs})), best_idx),
+                            Shape({1, outputs}));
+  } else {
+    const ir::TensorId full_probs = b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorId chosen_idx = b.Reshape(joined, Shape({1, outputs}));
+    joined_conf =
+        b.Reshape(b.GetRows(b.Reshape(full_probs, Shape({1, vocab, outputs})), chosen_idx),
+                  Shape({1, outputs}));
+  }
   return SelectorOut{.greedy = joined, .confidence = joined_conf};
 }
 
@@ -1576,6 +1590,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
                           });
         double best = -std::numeric_limits<double>::infinity();
         std::size_t chosen = order[0];
+        std::vector<double> cand_scores(k);
         for (std::uint64_t c = 0; c < k; ++c) {
           const std::size_t t = order[c];
           double score = row[t];
@@ -1584,19 +1599,27 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
                 static_cast<double>(prev_table[(static_cast<std::uint64_t>(prev) * rank) + j]) *
                 gates[(col * rank) + j] * static_cast<double>(next_table[(t * rank) + j]);
           }
+          cand_scores[c] = score;
           if (score > best || (score == best && t < chosen)) {
             best = score;
             chosen = t;
           }
         }
-        const double selector_scale = std::clamp(
-            std::log(static_cast<double>(std::max<std::size_t>(row.size(), 2U))) / 6.0, 1.5, 2.25);
-        double max_logit = row[0];
-        for (const double v : row) max_logit = std::max(max_logit, v);
-        double denom = 0.0;
-        for (const double v : row) denom += std::exp((v - max_logit) * selector_scale);
-        io.confidence_out.push_back(
-            denom > 0.0 ? (std::exp((row[chosen] - max_logit) * selector_scale) / denom) : 0.0);
+        if (k >= 2U) {
+          constexpr double kSelectorScoreScale = 0.70;
+          double denom = 0.0;
+          for (const double s_val : cand_scores) {
+            denom += std::exp((s_val - best) * kSelectorScoreScale);
+          }
+          io.confidence_out.push_back(denom > 0.0 ? (1.0 / denom) : 0.0);
+        } else {
+          double max_logit = row[0];
+          for (const double v : row) max_logit = std::max(max_logit, v);
+          double denom = 0.0;
+          for (const double v : row) denom += std::exp(v - max_logit);
+          io.confidence_out.push_back(denom > 0.0 ? (std::exp(row[chosen] - max_logit) / denom)
+                                                  : 0.0);
+        }
         prev = static_cast<std::int64_t>(chosen);
         io.tokens_out.push_back(static_cast<std::int32_t>(chosen));
       }

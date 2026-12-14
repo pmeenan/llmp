@@ -1459,10 +1459,10 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
     EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(3U, 0U), 2U);
     EXPECT_EQ(VerifyWidthSelector::MoeBlockCap(4U, 0U), 3U);
     EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(1U, 0U), 4U);
-    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(1U, 2U), 2U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(1U, 2U), 3U);
     EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(2U, 0U), 3U);
     EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(3U, 0U), 2U);
-    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(4U, 0U), 2U);
+    EXPECT_EQ(VerifyWidthSelector::MoeColdStartCap(4U, 0U), 3U);
 
     sel.ObserveCost(1U, 0U, 0U, 46.0);
     sel.ObserveCost(1U, 2U, 0U, 54.0);
@@ -1482,17 +1482,17 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
 
     // Cold-start caps across all MoE regimes (MoeColdStartCap):
     // - C1 short (band <= 1): b=4 (M=5)
-    // - C1 8K+ (band >= 2):   b=2 (M=3)
+    // - C1 8K+ (band >= 2):   b=3 (M=4)
     // - C2:                   b=3 (M=8)
     // - C3:                   b=2 (M=9)
-    // - C4:                   b=2 (M=12)
+    // - C4:                   b=3 (M=16)
     const auto s1_short = sel.Choose(c1, 256U, max_depth);
     EXPECT_TRUE(s1_short.cold_start);
     EXPECT_EQ(s1_short.width, 4U);
 
     const auto s1_8k = sel.Choose(c1, 8192U, max_depth);
     EXPECT_TRUE(s1_8k.cold_start);
-    EXPECT_EQ(s1_8k.width, 2U);
+    EXPECT_EQ(s1_8k.width, 3U);
 
     const auto s2 = sel.Choose(c2, 256U, max_depth);
     EXPECT_TRUE(s2.cold_start);
@@ -1504,16 +1504,16 @@ TEST(VerifyWidthSelectorTest, MoeBlockColdStartCapsByBatchExpandsAndRequiresTwoS
 
     const auto s4_0 = sel.Choose(c4, 256U, max_depth);
     EXPECT_TRUE(s4_0.cold_start);
-    EXPECT_EQ(s4_0.width, 2U);
+    EXPECT_EQ(s4_0.width, 3U);
 
     // After 1 bad C4 verify wave, must NOT trigger early_plain_exit yet!
-    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 2U, 0U);
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
     const auto s4_1 = sel.Choose(c4, 256U, max_depth);
     EXPECT_TRUE(s4_1.cold_start);
-    EXPECT_EQ(s4_1.width, 2U);
+    EXPECT_EQ(s4_1.width, 3U);
 
     // After 2 consecutive bad C4 verify waves, early_plain_exit triggers.
-    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 2U, 0U);
+    for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 0U);
     const auto s4_2 = sel.Choose(c4, 256U, max_depth);
     EXPECT_FALSE(s4_2.cold_start);
     EXPECT_EQ(s4_2.width, 0U);

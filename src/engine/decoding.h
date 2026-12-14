@@ -322,14 +322,6 @@ struct DecodingPolicy {
   // drafter proposals before verification (e.g. adaptive verify-width trim or
   // prefix-rollback tail splice) so policy-owned proposal metadata stays aligned.
   std::function<void(std::uint32_t slot, std::size_t keep)> trim_drafts;
-  // Optional notification when the orchestrator replaces a slot's neural
-  // drafter proposals with a high-confidence history copy of the same width
-  // before `admit` (zero extra verify graphs): sets history accounting, clears
-  // neural proposal metadata so `judge` credits `source`, and supplies flat
-  // history confidence without neural log-odds calibration.
-  std::function<void(std::uint32_t slot, std::size_t count, float confidence,
-                     execution::ProposalSource source)>
-      replace_with_history;
   // A drafterless speculative mode's proposals (DecodingMode::history_depth):
   // for the unit on `slot`, whose `history` is every token through its anchor
   // (generated tokens included), up to `want` tokens that may follow it

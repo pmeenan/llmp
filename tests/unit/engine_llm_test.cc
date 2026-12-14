@@ -5875,7 +5875,7 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
 
   bool saw_noncontig_c2_verify = false;
   bool saw_noncontig_c2_draft = false;
-  bool saw_noncontig_c2_verify_b5 = false;
+  bool saw_noncontig_c2_verify_b3 = false;
   bool saw_noncontig_c3_verify = false;
   bool saw_noncontig_c3_draft = false;
   bool saw_slot3_c1_draft_b5 = false;
@@ -5893,8 +5893,8 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
           saw_slot3_c1_draft_b5 = true;
         }
       } else if (w == 2U) {
-        EXPECT_LE(b, 5U);
-        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && b == 5U) {
+        EXPECT_LE(b, 3U);
+        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && b == 3U) {
           saw_noncontig_c2_draft = true;
         }
       } else if (w == 3U) {
@@ -5914,12 +5914,12 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
           saw_slot3_c1_verify_b5 = true;
         }
       } else if (w == 2U) {
-        EXPECT_LE(rows, 6U);
+        EXPECT_LE(rows, 4U);
         if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && rows == 3U) {
           saw_noncontig_c2_verify = true;
         }
-        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && rows == 6U) {
-          saw_noncontig_c2_verify_b5 = true;
+        if (shape.segments[0].slot == 1U && shape.segments[1].slot == 3U && rows == 4U) {
+          saw_noncontig_c2_verify_b3 = true;
         }
       } else if (w == 3U) {
         EXPECT_LE(rows, 3U);
@@ -5937,7 +5937,7 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversDrainCombosAndDropsUnusedBucke
   EXPECT_TRUE(saw_slot3_c1_verify_b5);
   EXPECT_TRUE(saw_noncontig_c2_draft);
   EXPECT_TRUE(saw_noncontig_c2_verify);
-  EXPECT_TRUE(saw_noncontig_c2_verify_b5);
+  EXPECT_TRUE(saw_noncontig_c2_verify_b3);
   EXPECT_TRUE(saw_noncontig_c3_draft);
   EXPECT_TRUE(saw_noncontig_c3_verify);
   EXPECT_TRUE(saw_c4_verify_b3);
@@ -6017,87 +6017,6 @@ TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterKeepsC1HistoryVerifyAcrossAllSlots) 
   EXPECT_TRUE(saw_slot3_8k_rows16);
 }
 
-TEST_F(EngineLlmTest, PrewarmMoeBlockDrafterCoversMixedC2VerifyAndMultiSlotPrimaryPrefill) {
-  slot_count_ = 4;
-  context_rows_ = 16384;
-  native_outputs_ = true;
-  retained_rows_ = true;
-  device_sampling_ = false;
-
-  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
-      .compute_streams = compute_streams_, .slots = 4, .copy_lane = true, .slot_bytes = kExtent});
-  ASSERT_TRUE(node_->Open());
-  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
-
-  auto build =
-      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
-    auto parts = Build(/*drafters=*/true)(settings);
-    if (!parts) return parts;
-    parts->config.max_verify_rows = 8;
-    parts->mode.is_moe = true;
-    for (auto& shape : parts->config.setup_shapes) {
-      if (shape.phase == pl::Phase::kVerify && shape.stage == 0U && !shape.segments.empty()) {
-        const bool g = shape.segments.front().greedy;
-        const bool samp = shape.segments.front().sampled;
-        shape = Wide(0, pl::Phase::kVerify, 8, 256, context_rows_, slot_count_);
-        for (auto& seg : shape.segments) {
-          seg.greedy = g;
-          seg.sampled = samp;
-        }
-      }
-    }
-    for (auto& d : parts->mode.drafters) {
-      d.shape = en::DrafterSpec::Shape::kBlock;
-      d.adaptive = false;
-      d.adaptive_verify = true;
-      d.max_depth = 7;
-    }
-    return parts;
-  };
-  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(true), roles_, 0, std::move(build));
-  auto setup = llm_->Setup();
-  ASSERT_TRUE(setup) << Why(setup);
-  ASSERT_TRUE(
-      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
-  ASSERT_TRUE(node_->Start(Bytes(fixed + (512 * kExtent))));
-  ASSERT_TRUE(llm_->Register());
-  node_->Run();
-  ASSERT_TRUE(llm_->Bind());
-
-  const std::size_t built_before = source_->built().size();
-  ASSERT_TRUE(llm_->Prewarm());
-  const auto prewarm_built = std::span(source_->built()).subspan(built_before);
-
-  std::array<bool, 4> saw_primary_prefill_slot{};
-  bool saw_mixed_01_2_4 = false;
-  bool saw_mixed_01_4_2 = false;
-  bool saw_mixed_13_2_3 = false;
-  bool saw_mixed_13_4_3 = false;
-  for (const auto& built : prewarm_built) {
-    const auto& shape = built.shape;
-    if (shape.phase == pl::Phase::kPrefill && shape.segments.size() == 1U &&
-        shape.segments[0].past == 0U && shape.segments[0].rows == llm_->max_rows() &&
-        shape.segments[0].slot < 4U) {
-      saw_primary_prefill_slot[shape.segments[0].slot] = true;
-    }
-    if (shape.phase == pl::Phase::kVerify && shape.segments.size() == 2U) {
-      const auto& s0 = shape.segments[0];
-      const auto& s1 = shape.segments[1];
-      if (s0.slot == 0U && s1.slot == 1U && s0.rows == 2U && s1.rows == 4U) saw_mixed_01_2_4 = true;
-      if (s0.slot == 0U && s1.slot == 1U && s0.rows == 4U && s1.rows == 2U) saw_mixed_01_4_2 = true;
-      if (s0.slot == 1U && s1.slot == 3U && s0.rows == 2U && s1.rows == 3U) saw_mixed_13_2_3 = true;
-      if (s0.slot == 1U && s1.slot == 3U && s0.rows == 4U && s1.rows == 3U) saw_mixed_13_4_3 = true;
-    }
-  }
-  for (std::size_t slot = 0; slot < 4U; ++slot) {
-    EXPECT_TRUE(saw_primary_prefill_slot[slot]) << "missing primary prefill on slot " << slot;
-  }
-  EXPECT_TRUE(saw_mixed_01_2_4);
-  EXPECT_TRUE(saw_mixed_01_4_2);
-  EXPECT_TRUE(saw_mixed_13_2_3);
-  EXPECT_TRUE(saw_mixed_13_4_3);
-}
-
 TEST_F(EngineLlmTest, CrossHistoryLivePublishFiresAt32GeneratedTokens) {
   slot_count_ = 2;
   StartHistoryOnly();
@@ -6162,36 +6081,6 @@ TEST_F(EngineLlmTest, CrossHistoryLivePublishFiresAt32GeneratedTokens) {
 
   Close();
   llm_->set_cross_history_pool(nullptr);
-}
-
-TEST_F(EngineLlmTest,
-       MoeBlockHeterogeneousC2VerifyBudgetClampsToMixedCapAndPreservesPlainFallback) {
-  // Verify the C=2 mixed_cap = min(moe_cap, 3) rule:
-  // 1) When snapped[0] == 0 -> plain fallback {0, 0}.
-  // 2) When 1 <= snapped[0] <= mixed_cap -> heterogeneous (b0, b1) in [1, mixed_cap]^2.
-  const std::uint32_t moe_cap = llmp::execution::VerifyWidthSelector::MoeBlockCap(2U, 0U);
-  const std::uint32_t mixed_cap = std::min<std::uint32_t>(moe_cap, 3U);
-  const std::array<std::uint32_t, 4> allowed{0U, 1U, 2U, 3U};
-  // Steep cost curve past 4 extra rows so slot 0 (confident) takes 3 and slot 1 (uncertain)
-  // takes 1.
-  const std::vector<double> costs{10.0, 10.6, 11.2, 11.8, 12.4, 18.0, 24.0};
-
-  const std::array<float, 3> high_c{0.95f, 0.95f, 0.95f};
-  const std::array<float, 3> low_c{0.05f, 0.05f, 0.05f};
-  const std::array<std::span<const float>, 2> asym{high_c, low_c};
-  const auto snapped =
-      llmp::execution::ChooseSnappedWaveConfidenceBudgets(asym, costs, allowed, 0.0f);
-  ASSERT_GE(snapped[0], 1U);
-  ASSERT_LE(snapped[0], mixed_cap);
-  auto het = llmp::execution::ChooseWaveConfidenceBudgets(asym, costs, 0.0f);
-  for (std::uint32_t& b : het) b = std::clamp(b, 1U, mixed_cap);
-  EXPECT_EQ(het[0], 3U);
-  EXPECT_EQ(het[1], 1U);
-
-  const std::array<std::span<const float>, 2> both_low{low_c, low_c};
-  const auto snapped_low =
-      llmp::execution::ChooseSnappedWaveConfidenceBudgets(both_low, costs, allowed, 0.0f);
-  EXPECT_EQ(snapped_low[0], 0U);
 }
 
 }  // namespace

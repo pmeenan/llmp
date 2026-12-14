@@ -188,10 +188,10 @@ class VerifyWidthSelector {
   }
 
   static constexpr std::uint32_t MoeColdStartCap(std::uint32_t width, std::size_t band) noexcept {
-    if (width <= 1U) return band >= 2U ? 2U : 4U;
+    if (width <= 1U) return band >= 2U ? 3U : 4U;
     if (width == 2U) return 3U;
     if (width == 3U) return 2U;
-    return 2U;
+    return 3U;
   }
 
   LinearCost CostModel(std::uint32_t wave_width, std::size_t context_band) const noexcept;

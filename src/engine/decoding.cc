@@ -1649,10 +1649,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
               execution::VerifyBucketCosts::BucketIndex(static_cast<std::uint32_t>(verify_drafts));
           double verify_only_ms = verify_buckets_.EstimateMs(
               preempt_wave_c, preempt_band, verify_bucket, preempt_cost.plain_ms, preempt_cost.c1);
-          const double hist_expected =
-              prof->Steps(source) >= 1U
-                  ? ExpectedTokensExtended(*prof, source, avail)
-                  : expected_history_tokens(slot, avail, match_len, source);
+          const double hist_expected = expected_history_tokens(slot, avail, match_len, source);
           if (!mode_.drafters.empty() && mode_.drafters[0].catch_up &&
               !mode_.drafters[0].anchored) {
             const double catchup_per_tok =
@@ -2463,59 +2460,6 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
-  // Zero-extra-graph per-slot post-draft copy substitution: on MoE block
-  // drafters at C >= 2 when wave-level preemption did not fire (e.g. only one
-  // slot has a strong history match), substitute that slot's K neural drafts
-  // with its history-copy match of the same width K before `policy_.admit`,
-  // preserving the exact prewarmed verify graph shape.
-  if (hybrid_history && !wave_preempted && live_units >= 2U && mode_.is_moe && has_block &&
-      policy_.history_propose_match) {
-    constexpr std::size_t kMinSubMatch = 8U;
-    for (std::size_t i = 0; i < work.size(); ++i) {
-      Unit& u = units[i];
-      if (!u.live || u.proposed.empty() || u.history_used) continue;
-      const std::size_t k = u.proposed.size();
-      const std::uint32_t slot = work[i].slot;
-      const HistoryProposal* given_ptr = nullptr;
-      if (i < history_cache.size() && history_cache[i] &&
-          history_cache[i]->match_len >= kMinSubMatch && history_cache[i]->tokens.size() >= k) {
-        given_ptr = &*history_cache[i];
-      } else {
-        auto queried = query_history(slot, work[i].history, {}, static_cast<std::uint32_t>(k),
-                                     kMinSubMatch, kMinSubMatch);
-        if (queried.match_len >= kMinSubMatch && queried.tokens.size() >= k &&
-            i < history_cache.size()) {
-          history_cache[i] = std::move(queried);
-          given_ptr = &*history_cache[i];
-        }
-      }
-      if (given_ptr == nullptr) continue;
-      if (mode_.adaptive_history && slot < history_profile_.size() &&
-          history_profile_[slot].Steps(given_ptr->source) >= 2U &&
-          history_profile_[slot].Conditional(given_ptr->source, 1U) < 0.60) {
-        continue;
-      }
-      for (std::size_t d = 0; d < k; ++d) {
-        u.proposed[d] = given_ptr->tokens[d];
-      }
-      if (any_history && u.history.size() >= k) {
-        const std::size_t base = u.history.size() - k;
-        for (std::size_t d = 0; d < k; ++d) {
-          u.history[base + d] = given_ptr->tokens[d];
-        }
-      }
-      u.history_used = true;
-      u.history_source = given_ptr->source;
-      const double m = static_cast<double>(given_ptr->match_len);
-      constexpr double kMatchOffset = 7.0;
-      const auto p_hist =
-          static_cast<float>(std::clamp((m - kMatchOffset) / (m - kMatchOffset + 1.2), 0.80, 0.93));
-      if (policy_.replace_with_history) {
-        policy_.replace_with_history(slot, k, p_hist, given_ptr->source);
-      }
-    }
-  }
-
   // The wave's admission: the policy may verify fewer of each unit's
   // proposals (a prefix of them).
   if (policy_.admit) {
@@ -2781,28 +2725,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
 
   // One verify of every slot's anchor and proposals.
   const bool hybrid_any_history =
-      hybrid_history && live_units > 1U &&
-      std::ranges::any_of(units, [](const Unit& u) {
+      hybrid_history && live_units > 1U && std::ranges::any_of(units, [](const Unit& u) {
         return u.live && (u.history_used || u.chained_count > 0U);
-      });
-  // On MoE parallel block drafters, every integer verify width in
-  // [1..MoeBlockCap] (plus C=2 mixed {1,2,3}^2) is prewarmed directly; do not
-  // pad these waves up to power-of-two widths (which would pad C=3 rows=3 -> 4
-  // or defeat heterogeneous C=2 (2, 4) shapes).
-  const std::uint32_t moe_block_wave_cap =
-      (mode_.is_moe && has_block) ? execution::VerifyWidthSelector::MoeBlockCap(
-                                        static_cast<std::uint32_t>(live_units), wave_band)
-                                  : 0U;
-  const bool moe_block_exact_wave =
-      mode_.is_moe && has_block && std::ranges::all_of(units, [moe_block_wave_cap](const Unit& u) {
-        return !u.live || u.proposed.size() <= moe_block_wave_cap;
       });
   // Precompute the wave's uniform power-of-two fill width for multi-slot greedy
   // waves (drafterless or hybrid history at C >= 2) so slots pad to one uniform
   // shape instead of creating mixed per-slot compositions.
   std::uint64_t wave_fill_width = 1U;
-  if (live_units > 1U &&
-      (drafters == 0 || (hybrid_any_history && !mode_.row_invariant && !moe_block_exact_wave))) {
+  if (live_units > 1U && (drafters == 0 || (hybrid_any_history && !mode_.row_invariant))) {
     std::uint64_t max_live_rows = 1U;
     for (std::size_t i = 0; i < work.size(); ++i) {
       const Unit& u = units[i];
@@ -2904,8 +2834,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         while (rows.size() < fill) rows.push_back(rows.back());
         if (target_history) u.slot_padded = true;
       }
-    } else if (hybrid_any_history && work[i].greedy && !mode_.row_invariant &&
-               !moe_block_exact_wave) {
+    } else if (hybrid_any_history && work[i].greedy && !mode_.row_invariant) {
       // At C >= 2, pad hybrid waves to the wave's single uniform power-of-two
       // width (`wave_fill_width`, clamped to `multi_slot_setup_verify_rows` and
       // each slot's remaining context) so C2/C3/C4 waves reuse prewarmed
@@ -3114,7 +3043,6 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     // never judged), and only a complete step teaches its depth.
     const std::uint32_t accepted = verdict->keep - 1;
     for (std::size_t d = 0; d < drafters; ++d) {
-      if (u.history_used) continue;
       if (u.depth[d] == 0) {
         if (u.ema_paused[d] && mode_.drafters[d].adaptive_ema && !policy_.observe) {
           ema_draft_.at(At(slot, d)).TickPaused();

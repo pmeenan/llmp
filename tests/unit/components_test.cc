@@ -7244,7 +7244,7 @@ TEST(ComponentsTest, DsparkMarkovMatchesReferenceAtSingleAndMultiSlot) {
   }
 }
 
-TEST(ComponentsTest, SelectorWalkEmitsExactFullVocabSoftmaxConfidence) {
+TEST(ComponentsTest, SelectorWalkEmitsExactConditionedSoftmaxConfidence) {
   const std::uint64_t width = 16;
   const std::uint64_t rank = 8;
   const std::int64_t top_k = 8;
@@ -7380,34 +7380,25 @@ TEST(ComponentsTest, SelectorWalkEmitsExactFullVocabSoftmaxConfidence) {
           EXPECT_LE(c, 1.0F);
         }
         EXPECT_LE(Gap(*got_conf, ref_io.confidence_out), 1e-5);
-        // Verify vocabulary-entropy-normalized temperature sharpening differs
-        // from unscaled (1.0) softmax (and for vocab=16384 differs from 1.5).
+        // Verify conditioned top-k softmax (scale = 0.70 over conditioned scores)
+        // differs from unconditioned full-vocab softmax.
         auto got_logits = exec->Values(emitted->logits);
         ASSERT_TRUE(got_logits.has_value());
-        double max_unscaled_diff = 0.0;
-        double max_fixed15_diff = 0.0;
+        double max_uncond_diff = 0.0;
         for (std::size_t col = 0; col < total_outputs; ++col) {
           const auto row = std::span(*got_logits).subspan(col * vocab, vocab);
           double m = row[0];
           for (const float v : row) m = std::max(m, static_cast<double>(v));
           double denom_1 = 0.0;
-          double denom_15 = 0.0;
           for (const float v : row) {
             denom_1 += std::exp(static_cast<double>(v) - m);
-            denom_15 += std::exp((static_cast<double>(v) - m) * 1.5);
           }
           const auto chosen = static_cast<std::size_t>((*got_tokens)[col]);
           const double p1 = std::exp(static_cast<double>(row[chosen]) - m) / denom_1;
-          const double p15 = std::exp((static_cast<double>(row[chosen]) - m) * 1.5) / denom_15;
-          max_unscaled_diff =
-              std::max(max_unscaled_diff, std::abs(static_cast<double>((*got_conf)[col]) - p1));
-          max_fixed15_diff =
-              std::max(max_fixed15_diff, std::abs(static_cast<double>((*got_conf)[col]) - p15));
+          max_uncond_diff =
+              std::max(max_uncond_diff, std::abs(static_cast<double>((*got_conf)[col]) - p1));
         }
-        EXPECT_GT(max_unscaled_diff, 1e-5);
-        if (vocab > 64U) {
-          EXPECT_GT(max_fixed15_diff, 1e-6);
-        }
+        EXPECT_GT(max_uncond_diff, 1e-4);
       }
     }
   }
