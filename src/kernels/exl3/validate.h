@@ -404,6 +404,8 @@ struct MoeFusedOperands {
   // Experts above this many rows are left to the heavy-expert tier
   // (heavy_moe.h, LaunchContext::MoeFused); 0, every expert fused.
   int heavy_rows = 0;
+  // Opt-in FP8 E4M3 m16n8k32 PromptMoE path (requires execution::kHwFp8).
+  bool fp8_prefill = false;
 };
 // Maximum experts supported by the single-wave 64-row-item prompt MoE kernels.
 inline constexpr int kPromptMaxExperts = 1024;
@@ -414,15 +416,40 @@ inline constexpr int kPromptMaxExperts = 1024;
 inline constexpr int kPromptTwoWaveMinAssignments = 4096;
 inline constexpr int kPromptItemMaxRows = 128;
 
-constexpr int MoeFusedPromptWaveCount(int tokens, int used) {
+constexpr int MoeFusedPromptWaveCount(int tokens, int used, bool fp8_prefill = false) {
+  if (fp8_prefill) return 1;
   const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
   return a > static_cast<std::uint64_t>(kPromptTwoWaveMinAssignments) ? 2 : 1;
 }
 
-constexpr std::uint64_t MoeFusedPromptRowCap(int tokens, int used) {
+constexpr std::uint64_t MoeFusedPromptRowCap(int tokens, int used, bool fp8_prefill = false) {
   const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
-  if (a <= static_cast<std::uint64_t>(kPromptTwoWaveMinAssignments)) return a;
+  if (fp8_prefill || a <= static_cast<std::uint64_t>(kPromptTwoWaveMinAssignments)) return a;
   return (a / 2ULL) + static_cast<std::uint64_t>(kPromptItemMaxRows);
+}
+
+constexpr std::uint64_t MoeFusedPromptXguBytes(int tokens, int used, int width,
+                                               bool fp8_prefill = false) {
+  const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
+  const auto w = static_cast<std::uint64_t>(width);
+  if (fp8_prefill) {
+    const std::uint64_t data = ((a * 2ULL * w) + 255ULL) & ~255ULL;
+    const std::uint64_t scales = a * 2ULL * 4ULL;
+    return data + scales;
+  }
+  return MoeFusedPromptRowCap(tokens, used, false) * 2ULL * w * 2ULL;
+}
+
+constexpr std::uint64_t MoeFusedPromptXdBytes(int tokens, int used, int hidden,
+                                              bool fp8_prefill = false) {
+  const auto a = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(used);
+  const auto f = static_cast<std::uint64_t>(hidden);
+  if (fp8_prefill) {
+    const std::uint64_t data = ((a * f) + 255ULL) & ~255ULL;
+    const std::uint64_t scales = a * (f / 128ULL) * 4ULL;
+    return data + scales;
+  }
+  return MoeFusedPromptRowCap(tokens, used, false) * f * 2ULL;
 }
 
 // Maximum 64-row prompt items produced across all active experts for a call.

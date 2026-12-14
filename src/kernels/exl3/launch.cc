@@ -895,6 +895,7 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.prompt_waves = o.prompt_waves != 0 ? Pointer(o.prompt_waves) : nullptr;
   a.prompt_counts = o.prompt_counts != 0 ? static_cast<int*>(Pointer(o.prompt_counts)) : nullptr;
   a.prompt_item_cap = o.prompt_item_cap;
+  a.fp8_prefill = o.fp8_prefill;
   return a;
 }
 }  // namespace
@@ -929,6 +930,9 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   if ((features_ & execution::kF16Mma) == 0U &&
       (o.state_g == 0 || o.state_u == 0 || o.interm_g == 0 || o.interm_u == 0 || o.slots == 0))
     return Rejected("the fused prefill MoE fallback requires F16 MMA or legacy scratch buffers");
+  const bool has_hw_fp8 = (features_ & execution::kHwFp8) != 0U;
+  if (o.fp8_prefill && !has_hw_fp8)
+    return Rejected("the FP8 prefill MoE requires hardware FP8 support");
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
   const int lw = o.logical_width > 0 ? o.logical_width : o.width;
@@ -972,7 +976,7 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
     bool direct_out = false;
     int status = llmp_exl3::MoeFusedLaunch(FusedArgs(sub_o, locks_), gu, gu, d,
                                            UpstreamCodebook(sub_o.codebook), sm_count_, *stream,
-                                           has_pdl, has_f16_mma, &direct_out);
+                                           has_pdl, has_f16_mma, &direct_out, has_hw_fp8);
     if (status == 0 && chunk_heavy) {
       bool queued = false;
       // The prepare and fused launches are queued: any failure here is a fault.

@@ -2921,4 +2921,171 @@ TEST_F(Exl3LinearTest, MoeFusedPromptMultiItemBiasesAndLogicalDimsMatchReference
   }
 }
 
+TEST_F(Exl3LinearTest, MoeFusedPromptFp8MatchesF16Reference) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+
+  constexpr int kWidth = 4096;
+  constexpr int kHidden = 2048;
+  constexpr int kExperts = 32;
+  constexpr int kTopk = 8;
+  constexpr int kFp8Bits = 2;
+  constexpr bool kHalf = true;
+  constexpr llmp::format::Codebook kCb = llmp::format::Codebook::kMul1;
+  constexpr float kActLimit = 10.0F;
+
+  const auto w = static_cast<std::uint64_t>(kWidth);
+  const auto f = static_cast<std::uint64_t>(kHidden);
+  const auto e = static_cast<std::uint64_t>(kExperts);
+  const auto u = static_cast<std::uint64_t>(kTopk);
+
+  const exl3::Weights gu_proto{
+      .k = kWidth, .n = kHidden, .bits = kFp8Bits, .codebook = kCb, .half_bit = kHalf};
+  const exl3::Weights d_proto{
+      .k = kHidden, .n = kWidth, .bits = kFp8Bits, .codebook = kCb, .half_bit = kHalf};
+  const std::uint64_t gu_t_bytes = exl3::TrellisBytes(gu_proto);
+  const std::uint64_t d_t_bytes = exl3::TrellisBytes(d_proto);
+
+  std::uint32_t rng = 0x51a7f319U;
+  auto next_u32 = [&]() {
+    rng = (rng * 1664525U) + 1013904223U;
+    return rng;
+  };
+  auto make_trellis = [&](std::uint64_t bytes) {
+    std::vector<std::uint8_t> buf(bytes);
+    for (std::size_t i = 0; i < bytes; i += 4) {
+      const std::uint32_t v = next_u32();
+      std::memcpy(buf.data() + i, &v, std::min<std::size_t>(4, bytes - i));
+    }
+    return buf;
+  };
+  auto make_halves = [&](std::size_t count, float amp) {
+    std::vector<__half> out(count);
+    for (auto& h : out) {
+      const float v =
+          (static_cast<float>(static_cast<int>(next_u32() & 1023U) - 512) / 512.0F) * amp;
+      h = __float2half_rn(v);
+    }
+    return out;
+  };
+
+  std::array<std::uint64_t, 3> t_dev{};
+  std::array<std::uint64_t, 3> suh_dev{};
+  std::array<std::uint64_t, 3> svh_dev{};
+  for (std::size_t j = 0; j < 3; ++j) {
+    const bool down = (j == 2);
+    t_dev[j] = Upload(Placement::kCudaMalloc, make_trellis(e * (down ? d_t_bytes : gu_t_bytes)));
+    suh_dev[j] = Upload(Placement::kCudaMalloc, make_halves(e * (down ? f : w), 1.0F));
+    svh_dev[j] = Upload(Placement::kCudaMalloc, make_halves(e * (down ? w : f), 0.25F));
+  }
+
+  for (const int tokens : {512, 1024}) {
+    const auto tok = static_cast<std::uint64_t>(tokens);
+    const std::uint64_t assign = tok * u;
+    const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, make_halves(tok * w, 0.5F));
+
+    std::vector<std::int32_t> ids(assign);
+    std::vector<float> rw(assign);
+    for (int t = 0; t < tokens; ++t) {
+      for (int k = 0; k < kTopk; ++k) {
+        const std::size_t idx = (static_cast<std::size_t>(t) * u) + static_cast<std::size_t>(k);
+        ids[idx] = ((t * 7) + (k * 3)) % kExperts;
+        rw[idx] = 0.05F + (0.02F * static_cast<float>(k));
+      }
+    }
+    const std::uint64_t ids_dev = Upload(Placement::kCudaMalloc, ids);
+    const std::uint64_t weights_dev = Upload(Placement::kCudaMalloc, rw);
+
+    const std::uint64_t y_f16_dev = Allocate(Placement::kCudaMalloc, tok * w * 4ULL);
+    const std::uint64_t y_fp8_dev = Allocate(Placement::kCudaMalloc, tok * w * 4ULL);
+
+    exl3::MoeFusedOperands o{};
+    o.codebook = kCb;
+    o.bits_gu = kFp8Bits;
+    o.bits_d = kFp8Bits;
+    o.half_gu = kHalf;
+    o.half_d = kHalf;
+    o.experts = kExperts;
+    o.used = kTopk;
+    o.tokens = tokens;
+    o.width = kWidth;
+    o.hidden = kHidden;
+    o.act = 6;  // kSwiGluClamp
+    o.act_limit = kActLimit;
+    o.x = x_dev;
+    o.ids = ids_dev;
+    o.ids_stride = u * 4ULL;
+    o.weights = weights_dev;
+    o.weights_stride = u * 4ULL;
+    for (std::size_t j = 0; j < 3; ++j) {
+      o.trellis[j] = t_dev[j];
+      o.trellis_pitch[j] = (j == 2) ? d_t_bytes : gu_t_bytes;
+      o.suh[j] = suh_dev[j];
+      o.suh_pitch[j] = ((j == 2) ? f : w) * 2ULL;
+      o.svh[j] = svh_dev[j];
+      o.svh_pitch[j] = ((j == 2) ? w : f) * 2ULL;
+    }
+    o.groups = 1;
+    o.rows_max = exl3::kMoeFusedRows;
+    o.tables = Allocate(Placement::kCudaMalloc, 9ULL * e * 8ULL);
+    o.count = Allocate(Placement::kCudaMalloc, (e + 1ULL) * 8ULL);
+    o.slot_base = Allocate(Placement::kCudaMalloc, e * 8ULL);
+    o.token_sorted = Allocate(Placement::kCudaMalloc, assign * 8ULL);
+    o.weight_sorted = Allocate(Placement::kCudaMalloc, assign * 2ULL);
+    o.slot_of = Allocate(Placement::kCudaMalloc, assign * 4ULL);
+    o.order = Allocate(Placement::kCudaMalloc, e * 4ULL);
+    o.prompt_item_cap = exl3::MoeFusedPromptItemCap(tokens, kTopk, kExperts);
+    const std::uint64_t xgu_bytes =
+        std::max(exl3::MoeFusedPromptXguBytes(tokens, kTopk, kWidth, false),
+                 exl3::MoeFusedPromptXguBytes(tokens, kTopk, kWidth, true));
+    const std::uint64_t xd_bytes =
+        std::max(exl3::MoeFusedPromptXdBytes(tokens, kTopk, kHidden, false),
+                 exl3::MoeFusedPromptXdBytes(tokens, kTopk, kHidden, true));
+    o.prompt_xgu = Allocate(Placement::kCudaMalloc, xgu_bytes);
+    o.prompt_xd = Allocate(Placement::kCudaMalloc, xd_bytes);
+    o.prompt_items =
+        Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(o.prompt_item_cap) * 16ULL);
+    o.prompt_waves = Allocate(Placement::kCudaMalloc, 256ULL);
+    o.prompt_counts = Allocate(Placement::kCudaMalloc, 256ULL);
+
+    o.y = y_f16_dev;
+    o.fp8_prefill = false;
+    ASSERT_TRUE(launch->PrepareMoeFused(o).has_value());
+    ASSERT_TRUE(launch->MoeFused(o).has_value());
+    Finish(stream_);
+
+    o.y = y_fp8_dev;
+    o.fp8_prefill = true;
+    const auto fp8_res = launch->MoeFused(o);
+    if (!fp8_res.has_value() && fp8_res.error().error == exl3::KernelError::kRejected) {
+      GTEST_SKIP() << "device lacks hardware FP8 (kHwFp8): " << fp8_res.error().detail;
+    }
+    ASSERT_TRUE(fp8_res.has_value()) << fp8_res.error().detail;
+    Finish(stream_);
+    ASSERT_FALSE(launch->faulted());
+
+    const std::size_t n_out = tok * w;
+    const auto rb = Download(y_f16_dev, n_out * 4ULL);
+    const auto gb = Download(y_fp8_dev, n_out * 4ULL);
+    std::vector<float> ref(n_out);
+    std::vector<float> got(n_out);
+    std::memcpy(ref.data(), rb.data(), rb.size());
+    std::memcpy(got.data(), gb.data(), gb.size());
+    double dot = 0.0;
+    double n0 = 0.0;
+    double n1 = 0.0;
+    for (std::size_t i = 0; i < n_out; ++i) {
+      ASSERT_TRUE(std::isfinite(got[i]));
+      const auto a0 = static_cast<double>(ref[i]);
+      const auto a1 = static_cast<double>(got[i]);
+      dot += a0 * a1;
+      n0 += a0 * a0;
+      n1 += a1 * a1;
+    }
+    const double cosine = (n0 > 0.0 && n1 > 0.0) ? (dot / std::sqrt(n0 * n1)) : 0.0;
+    EXPECT_GE(cosine, 0.999) << std::format("PromptMoE FP8 tokens={} cosine={:.6f}", tokens,
+                                            cosine);
+  }
+}
+
 }  // namespace

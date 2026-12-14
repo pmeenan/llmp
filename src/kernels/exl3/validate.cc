@@ -1186,6 +1186,9 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
   const bool prompt_capable =
       has_all_prompt && o.experts <= kPromptMaxExperts &&
       (o.codebook == format::Codebook::kMcg || o.codebook == format::Codebook::kMul1);
+  if (o.fp8_prefill && !prompt_capable)
+    return Rejected(
+        "FP8 prefill MoE requires prompt scratch and a supported codebook/expert count");
   const bool has_any_temp = o.state_g != 0 || o.state_u != 0 || o.interm_g != 0 || o.interm_u != 0;
   const bool need_temp = !prompt_capable || has_any_temp;
   const bool need_slots = !prompt_capable || o.heavy_rows > 0 || o.slots != 0;
@@ -1195,7 +1198,9 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
       (need_temp && temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX)))
     return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
   const auto item_cap = static_cast<std::uint64_t>(o.prompt_item_cap);
-  const auto prompt_rows = MoeFusedPromptRowCap(static_cast<int>(t), o.used);
+  const auto xgu_bytes =
+      MoeFusedPromptXguBytes(static_cast<int>(t), o.used, o.width, o.fp8_prefill);
+  const auto xd_bytes = MoeFusedPromptXdBytes(static_cast<int>(t), o.used, o.hidden, o.fp8_prefill);
   const auto min_items = (a + (63U * std::min(a, e))) / 64U;
   if (has_all_prompt && item_cap < min_items)
     return Rejected(
@@ -1214,8 +1219,8 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std:
       {"interm_g", o.interm_g, need_temp ? temp * f * 2U : 0U},
       {"interm_u", o.interm_u, need_temp ? temp * f * 2U : 0U},
       {"the slots", o.slots, need_slots ? a * w * 2U : 0U},
-      {"prompt_xgu", o.prompt_xgu, has_all_prompt ? prompt_rows * 2U * w * 2U : 0U},
-      {"prompt_xd", o.prompt_xd, has_all_prompt ? prompt_rows * f * 2U : 0U},
+      {"prompt_xgu", o.prompt_xgu, has_all_prompt ? xgu_bytes : 0U},
+      {"prompt_xd", o.prompt_xd, has_all_prompt ? xd_bytes : 0U},
       {"prompt_items", o.prompt_items, has_all_prompt ? item_cap * 16U : 0U},
       {"prompt_waves", o.prompt_waves, has_all_prompt ? 256U : 0U},
       {"prompt_counts", o.prompt_counts, has_all_prompt ? 256U : 0U},

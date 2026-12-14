@@ -183,6 +183,21 @@
   p.bsz == 1` to `grid=1, block=256`); and trims per-wave `PromptMoE` launch
   grids in `TryLaunchPromptMoe` to the tight per-wave item upper bound.
   Candidate upstream decode, GEMV, and prefill MoE improvements.
+  Patch `0031-llmp-exl3-w75a-bsz1-fp8moe.patch` adds Wave 7.5A capability-gated
+  FP8 E4M3 `m16n8k32` prefill PromptMoE (`llmp/llmp_exl3_kernels.h`,
+  `llmp/llmp_exl3_prompt_moe.cuh`, `llmp/llmp_exl3_prompt_moe.cu`,
+  `llmp/llmp_exl3_moe_fused.cu`): adds opt-in `MoeFusedArgs::fp8_prefill` +
+  `hw_fp8` capability gate on `MoeFusedLaunch` (compiled for `__CUDA_ARCH__ >=
+  890`, keeping the F16 path 100% intact for non-`kHwFp8` devices and default
+  calls); adds `PromptRotInItemFp8Kernel` (per-row FP8 E4M3 quantization of
+  post-WHT-128 `Xgu` in a single register pass for `H <= 4096`, `REG:64
+  STACK:0`), `PromptGuFp8Kernel` (`M=128`, `TBK=64`, `ST=4`, `REG:128 STACK:0`,
+  `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` with `kWScale=64`
+  pre-scaled decoded trellis weights, emitting `int8` intermediate `Xd`),
+  `PromptRequantXdFp8Kernel` (in-place `int8` -> per-row FP8 E4M3 re-quantizer,
+  `REG:40 STACK:0`), and `PromptDownFp8Kernel` (`M=128`, `256` threads,
+  `2 CTAs/SM`, `REG:127 STACK:0`), running in `n_waves = 1` within `644.5 MiB`
+  scratch at 8K prefill. Candidate upstream prefill MoE improvement.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

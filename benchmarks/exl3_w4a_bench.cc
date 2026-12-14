@@ -730,9 +730,14 @@ void RunPromptMoeBench(cudaStream_t native, ex::LaunchContext& launch, const Moe
   const std::uint64_t off_interm_g = take(temp * f * 2ULL);
   const std::uint64_t off_interm_u = take(temp * f * 2ULL);
   const std::uint64_t off_slots = take(a * w * 2ULL);
-  const std::uint64_t prompt_rows = ex::MoeFusedPromptRowCap(max_sub, MoeWeightPool::kUsed);
-  const std::uint64_t off_pxgu = take(prompt_rows * 2ULL * w * 2ULL);
-  const std::uint64_t off_pxd = take(prompt_rows * f * 2ULL);
+  const std::uint64_t xgu_bytes = std::max(
+      ex::MoeFusedPromptXguBytes(max_sub, MoeWeightPool::kUsed, MoeWeightPool::kWidth, false),
+      ex::MoeFusedPromptXguBytes(max_sub, MoeWeightPool::kUsed, MoeWeightPool::kWidth, true));
+  const std::uint64_t xd_bytes = std::max(
+      ex::MoeFusedPromptXdBytes(max_sub, MoeWeightPool::kUsed, MoeWeightPool::kHidden, false),
+      ex::MoeFusedPromptXdBytes(max_sub, MoeWeightPool::kUsed, MoeWeightPool::kHidden, true));
+  const std::uint64_t off_pxgu = take(xgu_bytes);
+  const std::uint64_t off_pxd = take(xd_bytes);
   const std::uint64_t off_pitems = take(static_cast<std::uint64_t>(item_cap) * 16ULL);
   const std::uint64_t off_pwaves = take(256ULL);
   const std::uint64_t off_pcounts = take(256ULL);
@@ -837,12 +842,41 @@ void RunPromptMoeBench(cudaStream_t native, ex::LaunchContext& launch, const Moe
       CheckResult(launch.PrepareMoeFused(o), "PrepareMoeFused");
       CheckResult(launch.MoeFused(o), "MoeFused sanity");
       Cuda(cudaStreamSynchronize(native));
+      const std::vector<float> y_f16 =
+          y.ReadF32(static_cast<std::size_t>(tokens) * MoeWeightPool::kWidth);
 
       const auto stats = TimeKernelUs(
           native, 2, 3, 5, [&](int) { CheckResult(launch.MoeFused(o), "MoeFused bench"); });
       std::println("{},{},{},{},{:.3f},{:.3f},{:.3f},{:.1f}", skewed ? "zipf" : "uniform", tokens,
                    sub, groups, stats[0] / 1000.0, stats[1] / 1000.0, stats[2] / 1000.0,
                    stats[0] * kLayers / 1000.0);
+
+      ex::MoeFusedOperands o_fp8 = o;
+      o_fp8.fp8_prefill = true;
+      const auto fp8_sanity = launch.MoeFused(o_fp8);
+      if (fp8_sanity.has_value()) {
+        Cuda(cudaStreamSynchronize(native));
+        const std::vector<float> y_fp8 =
+            y.ReadF32(static_cast<std::size_t>(tokens) * MoeWeightPool::kWidth);
+        double dot = 0.0;
+        double n0 = 0.0;
+        double n1 = 0.0;
+        for (std::size_t i = 0; i < y_f16.size(); ++i) {
+          const auto a0 = static_cast<double>(y_f16[i]);
+          const auto a1 = static_cast<double>(y_fp8[i]);
+          dot += a0 * a1;
+          n0 += a0 * a0;
+          n1 += a1 * a1;
+        }
+        const double cos_sim = (n0 > 0.0 && n1 > 0.0) ? (dot / std::sqrt(n0 * n1)) : 0.0;
+        const auto fp8_stats = TimeKernelUs(native, 2, 3, 5, [&](int) {
+          CheckResult(launch.MoeFused(o_fp8), "MoeFused FP8 bench");
+        });
+        std::println("{}_fp8,{},{},{},{:.3f},{:.3f},{:.3f},{:.1f},cos={:.6f}",
+                     skewed ? "zipf" : "uniform", tokens, sub, groups, fp8_stats[0] / 1000.0,
+                     fp8_stats[1] / 1000.0, fp8_stats[2] / 1000.0, fp8_stats[0] * kLayers / 1000.0,
+                     cos_sim);
+      }
     }
   }
 }
