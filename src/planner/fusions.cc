@@ -2519,7 +2519,10 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       return true;
     }
     const NodeId v = Made(c, t);
-    if (!Is(c, v, Op::kView) || only(t) != step || !b.Add(v)) return false;
+    if (!Is(c, v, Op::kView)) return false;
+    if (only(t) == step && !c.external(t) && !c.kept(t)) {
+      if (!b.Add(v)) return false;
+    }
     const TensorId joined = c.node(v).src[0];
     if (root.valid() && root != joined) return false;
     root = joined;

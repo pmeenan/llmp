@@ -7930,6 +7930,103 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
   }
 }
 
+// Multi-owner kVerify (read_only = true, n > 1) exports each owner's gate/beta
+// Op::kView (and conv output) for kCommit. GdnOwnersMatch must fuse the cohort
+// into kGdnOwnersConv + kGdnOwnersStep while leaving the exported gate/beta
+// views intact in the graph.
+TEST(PlannerPatternCoverageTest, GdnOwnersFusesMultiOwnerVerifyWithExportedGateAndBetaViews) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.owners_conv", Any(ir::Fused(FusedKind::kGdnOwnersConv))));
+  implementations.push_back(Fake("t.owners_step", Any(ir::Fused(FusedKind::kGdnOwnersStep))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
+  for (const std::uint64_t owners : {2U, 4U}) {
+    for (const std::uint64_t g_dim : {std::uint64_t{1}, d}) {
+      SCOPED_TRACE(std::format("owners={}, g_dim={}", owners, g_dim));
+      ir::Builder b;
+      const std::uint64_t rows = owners * n;
+      const TensorId x = b.Reshape(b.Input(F32({ch, rows})), ir::ShapeOf({ch, rows, 1}));
+      const TensorId w = b.Weight(F32({4, ch}), W(0));
+      const TensorId gate = b.Input(F32({g_dim, hv, rows, 1}));
+      const TensorId beta = b.Input(F32({1, hv, rows, 1}));
+      std::vector<TensorId> attn;
+      std::vector<TensorId> exported_gates;
+      std::vector<TensorId> exported_betas;
+      for (std::uint64_t o = 0; o < owners; ++o) {
+        const auto seg = static_cast<std::uint8_t>(o);
+        const TensorId history =
+            b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = 0, .segment = seg});
+        const TensorId state =
+            b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1, .segment = seg});
+        const TensorId mine =
+            b.View(x, ir::ShapeOf({ch, n, 1}), {4, ch * 4, ch * n * 4, ch * n * 4}, o * n * ch * 4);
+        const TensorId r = b.Reshape(mine, ir::ShapeOf({ch, n}));
+        const TensorId conv =
+            b.Fused(FusedKind::kGdnConv, std::array{r, history, w},
+                    ir::GdnConvParams{
+                        .eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d})[0];
+        b.Output(conv);
+        const std::array<std::uint64_t, 4> nb{4, d * 4, ch * 4, ch * n * 4};
+        const TensorId q = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, 0);
+        const TensorId k = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, hk * d * 4);
+        const TensorId v = b.View(conv, ir::ShapeOf({d, hv, n, 1}), nb, 2 * hk * d * 4);
+        const TensorId g_view =
+            b.View(gate, ir::ShapeOf({g_dim, hv, n, 1}),
+                   {4, g_dim * 4, g_dim * hv * 4, g_dim * hv * n * 4}, o * n * g_dim * hv * 4);
+        const TensorId b_view =
+            b.View(beta, ir::ShapeOf({1, hv, n, 1}), {4, 4, hv * 4, hv * n * 4}, o * n * hv * 4);
+        // Export each owner's gate and beta views as kVerify does for kCommit.
+        b.Output(g_view);
+        b.Output(b_view);
+        exported_gates.push_back(g_view);
+        exported_betas.push_back(b_view);
+        const ir::Outputs step =
+            b.Fused(FusedKind::kGdnStep, std::array{q, k, v, g_view, b_view, state},
+                    ir::GdnStepParams{.write = false});
+        attn.push_back(step[0]);
+      }
+      TensorId out = attn[0];
+      for (std::size_t o = 1; o < attn.size(); ++o) out = b.Concat(out, attn[o], 2);
+      b.Output(out);
+      const auto g = Finish(b);
+
+      CheckRegisteredRewrite("gdn_owners", g, registry, true);
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
+      auto rewritten = ApplyPatternTable(std::span(FindPattern("gdn_owners"), 1), g, view, nullptr);
+      ASSERT_TRUE(rewritten) << rewritten.error().detail;
+
+      std::size_t convs = 0, steps = 0, per_owner = 0;
+      for (const ir::Node& node : rewritten->graph.nodes()) {
+        if (node.key == ir::Fused(FusedKind::kGdnOwnersConv)) {
+          ++convs;
+          EXPECT_TRUE(node.Params<ir::GdnOwnersConvParams>().read_only);
+        } else if (node.key == ir::Fused(FusedKind::kGdnOwnersStep)) {
+          ++steps;
+          EXPECT_TRUE(node.Params<ir::GdnOwnersStepParams>().read_only);
+        } else if (node.key == ir::Fused(FusedKind::kGdnConv) ||
+                   node.key == ir::Fused(FusedKind::kGdnStep)) {
+          ++per_owner;
+        }
+      }
+      EXPECT_EQ(convs, 1U);
+      EXPECT_EQ(steps, 1U);
+      EXPECT_EQ(per_owner, 0U);
+      // Every exported gate/beta view must remain a live Op::kView output in the rewritten graph.
+      std::size_t gate_beta_view_outputs = 0;
+      for (const TensorId out_t : rewritten->graph.outputs()) {
+        const ir::Node& prod = rewritten->graph.node(rewritten->graph.producer(out_t));
+        if (prod.key == ir::Primitive(Op::kView) &&
+            (rewritten->graph.tensor(out_t).shape().ne == ir::ShapeOf({g_dim, hv, n, 1}).ne ||
+             rewritten->graph.tensor(out_t).shape().ne == ir::ShapeOf({1, hv, n, 1}).ne)) {
+          ++gate_beta_view_outputs;
+        }
+      }
+      EXPECT_EQ(gate_beta_view_outputs, 2 * owners);
+    }
+  }
+}
+
 // gdn_chunk: a Gated DeltaNet prefill's chain as round 0 leaves it
 // (gdn_conv's convolution and history store, the convolution's q, k and v
 // views, q and k repeated when key-grouped, the recurrence) becomes

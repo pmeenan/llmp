@@ -4549,4 +4549,243 @@ TEST(Exl3SelectedTest, Mxfp8PrequantizedDirectProducerParity) {
   }
 }
 
+TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop) {
+  auto packed = ex::QueryPackedCapacity(0);
+  auto gemv = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(packed) << packed.error();
+  ASSERT_TRUE(gemv) << gemv.error();
+  auto created = ex::SelectedSource(ex::FrozenCache::k40G, *gemv, *packed, true);
+  ASSERT_TRUE(created) << created.error();
+  const auto source = *created;
+  const auto declarations = source->Implementations();
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  DeviceBuffers buffers;
+  const auto persistent = source->persistent_bytes();
+  const auto locks = buffers.Take(persistent, 0xFF);
+  auto launch = source->Launch(0, *execution, stream, {.base = locks, .bytes = persistent});
+  ASSERT_TRUE(launch) << launch.error().detail;
+
+  const auto find_impl = [&](std::string_view name) {
+    const auto it = std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
+    EXPECT_NE(it, declarations.end()) << name;
+    return it;
+  };
+
+  // Helper to assign non-overlapping 256-byte-aligned fake device addresses
+  // (Bind validates alignment and range non-overlap without dereferencing GPU memory).
+  std::uint64_t next_addr = 0x1'0000'0000ULL;
+  const auto place = [&](std::uint64_t bytes) {
+    const std::uint64_t addr = next_addr;
+    const std::uint64_t step =
+        ((std::max<std::uint64_t>(bytes, 256ULL) + 255ULL) / 256ULL) * 256ULL;
+    next_addr += step + 256ULL;
+    return addr;
+  };
+  const auto assign_parts = [&](auto& prod) {
+    for (auto& part : prod.inputs[0].parts) {
+      auto* t = kg::TensorOf(part.tensor);
+      t->data = reinterpret_cast<void*>(place(static_cast<std::uint64_t>(ggml_nbytes(t))));
+    }
+    auto* x = kg::TensorOf(prod.inputs[1].tensor);
+    x->data = reinterpret_cast<void*>(place(static_cast<std::uint64_t>(ggml_nbytes(x))));
+    auto* y = kg::TensorOf(prod.output.tensor);
+    y->data = reinterpret_cast<void*>(place(static_cast<std::uint64_t>(ggml_nbytes(y))));
+  };
+
+  constexpr std::uint64_t kBudget12M = 12ULL << 20;
+  constexpr std::uint64_t kCap8M = 8ULL << 20;
+
+  // 1. Kind::kGemv (m = 1, 896 x 896 @ 4-bit = 401,408 B).
+  {
+    auto arena = kg::TensorArena::Create(32).value();
+    auto p = Make(arena.context(), 1, 896, 896, Encoding::kF32, 4);
+    assign_parts(p);
+    const auto impl = find_impl("exl3.device.linear.gemv");
+    auto call = source->Lower(*impl, p.node, p.inputs, p.output);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 1U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(p.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, 401'408U);
+    EXPECT_EQ((*bound)->PrefetchSpans(0, kBudget12M, spans), 0U);
+  }
+
+  // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) is prefix-clamped to 8
+  // MiB.
+  {
+    auto arena = kg::TensorArena::Create(32).value();
+    auto p = Make(arena.context(), 4, 4096, 6144, Encoding::kF32, 4);
+    assign_parts(p);
+    const auto impl = find_impl("exl3.device.linear.gemm");
+    auto call = source->Lower(*impl, p.node, p.inputs, p.output);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 1U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(p.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, kCap8M);
+    // Respects max_batch_rows (m = 4 > 3).
+    EXPECT_EQ((*bound)->PrefetchSpans(3, kBudget12M, spans), 0U);
+  }
+
+  // 3. Kind::kGemm huge vocab lm_head (4096 x 65536 @ 4-bit = 128 MiB > 64 MiB) is skipped.
+  {
+    auto arena = kg::TensorArena::Create(32).value();
+    auto p = Make(arena.context(), 1, 4096, 65536, Encoding::kF32, 4);
+    assign_parts(p);
+    const auto impl = find_impl("exl3.device.linear.gemm");
+    auto call = source->Lower(*impl, p.node, p.inputs, p.output);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 0U);
+  }
+
+  // 4. Kind::kMulti (2 x 896 x 896 @ 4-bit).
+  {
+    auto arena = kg::TensorArena::Create(64).value();
+    auto a1 = Make(arena.context(), 2, 896, 896, Encoding::kF32, 4);
+    auto a2 = Make(arena.context(), 2, 896, 896, Encoding::kF32, 4);
+    assign_parts(a1);
+    assign_parts(a2);
+    const std::uint64_t one_out = 2ULL * 896ULL * 4ULL;
+    const std::uint64_t out_base = place(2 * one_out);
+    kg::TensorOf(a1.output.tensor)->data = reinterpret_cast<void*>(out_base);
+    kg::TensorOf(a2.output.tensor)->data = reinterpret_cast<void*>(out_base + one_out);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+    node.nsrc = 3;
+    node.nout = 2;
+    const std::array ins{a1.inputs[0], a2.inputs[0], a1.inputs[1]};
+    const std::array outs{a1.output, a2.output};
+    const auto impl = find_impl("exl3.device.multi_linear.mgemm");
+    auto call = source->Lower(*impl, node, ins, outs);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 2U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(a1.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, 401'408U);
+    EXPECT_EQ(spans[1].data, kg::TensorOf(a2.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[1].bytes, 401'408U);
+    // Clamps cumulative spans to max_weight_bytes.
+    EXPECT_EQ((*bound)->PrefetchSpans(16, 500'000U, spans), 2U);
+    EXPECT_EQ(spans[0].bytes, 401'408U);
+    EXPECT_EQ(spans[1].bytes, 500'000U - 401'408U);
+  }
+
+  // 5. Kind::kSibling (3 x 896 x {896, 128, 128} @ 4-bit).
+  {
+    auto arena = kg::TensorArena::Create(96).value();
+    auto q = Make(arena.context(), 4, 896, 896, Encoding::kF32, 4);
+    auto k = Make(arena.context(), 4, 896, 128, Encoding::kF32, 4);
+    auto v = Make(arena.context(), 4, 896, 128, Encoding::kF32, 4);
+    assign_parts(q);
+    assign_parts(k);
+    assign_parts(v);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+    node.nsrc = 4;
+    node.nout = 3;
+    const std::array ins{q.inputs[0], k.inputs[0], v.inputs[0], q.inputs[1]};
+    const std::array outs{q.output, k.output, v.output};
+    const auto impl = find_impl("exl3.device.sibling3_linear.mgemm");
+    auto call = source->Lower(*impl, node, ins, outs);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 3U);
+    EXPECT_EQ(spans[0].data, kg::TensorOf(q.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[0].bytes, 401'408U);
+    EXPECT_EQ(spans[1].data, kg::TensorOf(k.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[1].bytes, 57'344U);
+    EXPECT_EQ(spans[2].data, kg::TensorOf(v.inputs[0].parts[0].tensor)->data);
+    EXPECT_EQ(spans[2].bytes, 57'344U);
+  }
+
+  // 6. Kind::kCoop (exl3.device.moe.coop) returns 0 spans.
+  {
+    auto arena = kg::TensorArena::Create(64).value();
+    constexpr int kWidth = 256, kHidden = 256, kExperts = 4, kTopK = 2, kTokens = 1;
+    const auto make_trellis = [&](int k_dim, int n_dim) {
+      kg::SelectedOperand op;
+      op.desc.format = {
+          .encoding = Encoding::kExl3Trellis,
+          .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+          .layout = fmt::Layout::kExl3Tiles,
+          .shape = ir::ShapeOf({static_cast<unsigned>(k_dim), static_cast<unsigned>(n_dim),
+                                static_cast<unsigned>(kExperts)})};
+      const auto extents = fmt::PartsOf(op.desc.format);
+      for (const auto& extent : extents->parts()) {
+        auto* t = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                     static_cast<std::int64_t>(extent.readable));
+        t->data = reinterpret_cast<void*>(place(extent.readable));
+        op.parts.push_back({extent.role, kg::Ref(t)});
+      }
+      op.tensor = op.parts[0].tensor;
+      return op;
+    };
+    const auto make_dense = [&](int d0, int d1, Encoding enc, ggml_type gtype) {
+      kg::SelectedOperand op;
+      op.desc.format =
+          ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+      op.desc.nb = ir::NaturalStrides(op.desc.format);
+      auto* t = ggml_new_tensor_2d(arena.context(), gtype, d0, d1);
+      t->data = reinterpret_cast<void*>(place(static_cast<std::uint64_t>(ggml_nbytes(t))));
+      op.tensor = kg::Ref(t);
+      return op;
+    };
+    const auto wg = make_trellis(kWidth, kHidden);
+    const auto wu = make_trellis(kWidth, kHidden);
+    const auto wd = make_trellis(kHidden, kWidth);
+    const auto x_op = make_dense(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16);
+    const auto ids_op = make_dense(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32);
+    const auto rw_op = make_dense(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32);
+    const auto y_op = make_dense(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+    node.nsrc = 6;
+    node.nout = 1;
+    ir::MoeExpertsParams mp{};
+    mp.hidden = kHidden;
+    mp.glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu};
+    node.params = ir::ToBytes(mp);
+    const std::array ins{wg, wu, wd, x_op, ids_op, rw_op};
+    const std::array outs{y_op};
+    const auto impl = find_impl("exl3.device.moe.coop");
+    auto call = source->Lower(*impl, node, ins, outs);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t scratch = place((*call)->scratch_bytes());
+    auto bound =
+        (*call)->Bind(*impl, **launch, {.base = scratch, .bytes = (*call)->scratch_bytes()});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+
+    std::array<llmp::kernels::SelectedPrefetchSpan, 4> spans{};
+    EXPECT_EQ((*bound)->PrefetchSpans(16, kBudget12M, spans), 0U);
+  }
+}
+
 }  // namespace

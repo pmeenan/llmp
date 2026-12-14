@@ -58,6 +58,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "kernels/common/device_backend.h"
+#include "kernels/common/selected_operation.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
@@ -3979,6 +3980,155 @@ TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
               << " max_mib=" << (static_cast<double>(max_bytes) / (1024.0 * 1024.0))
               << " forks=" << forks << "\n";
   }
+}
+
+TEST_F(GgmlOpsTest, L2PrefetchForksWithRowInvariantStepAndSelectedCall) {
+  auto launch_res = LaunchContext::Create(0, *execution_, stream_, {.base = 0, .size = Bytes(0)});
+  ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
+  auto launch = std::move(*launch_res);
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+
+  struct MockBoundSelected final : llmp::kernels::BoundSelectedCall {
+    const void* span_ptr = nullptr;
+    std::size_t span_bytes = 0;
+    std::expected<void, KernelFailure> Run(llmp::providers::NativeStream) const override {
+      return {};
+    }
+    std::size_t PrefetchSpans(std::int64_t, std::uint64_t max_weight_bytes,
+                              std::span<llmp::kernels::SelectedPrefetchSpan> out) const override {
+      if (span_ptr == nullptr || span_bytes == 0 || out.empty()) return 0;
+      out[0] = {
+          .data = span_ptr,
+          .bytes = static_cast<std::size_t>(std::min<std::uint64_t>(span_bytes, max_weight_bytes))};
+      return 1;
+    }
+  };
+  struct MockSelectedCall final : llmp::kernels::SelectedCall {
+    const void* span_ptr = nullptr;
+    std::size_t span_bytes = 0;
+    MockSelectedCall(const void* p, std::size_t b)
+        : llmp::kernels::SelectedCall(nullptr), span_ptr(p), span_bytes(b) {}
+    std::uint64_t scratch_bytes() const override { return 0; }
+    std::uint64_t host_bytes() const override { return 0; }
+    std::uint64_t launches() const override { return 0; }
+    bool capturable(const llmp::kernels::SelectedLaunch&) const override { return true; }
+    std::expected<std::unique_ptr<llmp::kernels::BoundSelectedCall>, KernelFailure> Bind(
+        const llmp::execution::Implementation&, llmp::kernels::SelectedLaunch&,
+        llmp::kernels::SelectedWorkspace) const override {
+      auto b = std::make_unique<MockBoundSelected>();
+      b->span_ptr = span_ptr;
+      b->span_bytes = span_bytes;
+      return b;
+    }
+  };
+  struct MockSelectedLaunch final : llmp::kernels::SelectedLaunch {
+    explicit MockSelectedLaunch(llmp::providers::NativeStream s)
+        : llmp::kernels::SelectedLaunch(nullptr, s) {}
+    bool faulted() const override { return false; }
+    bool capturable() const override { return true; }
+    bool capturable(const llmp::kernels::SelectedCall&) const override { return true; }
+  };
+
+  auto impls = llmp::kernels::ggml::Implementations();
+  llmp::execution::Implementation fake_sel;
+  fake_sel.name = "test.selected.mock";
+  fake_sel.operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul);
+  fake_sel.capability = llmp::execution::Capability{.capturable = true};
+  impls.push_back(fake_sel);
+  auto registry = llmp::execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+  const auto fake_sel_idx = registry->Find("test.selected.mock");
+  ASSERT_TRUE(fake_sel_idx.has_value());
+  const llmp::execution::Implementation* fake_sel_ptr = &registry->at(*fake_sel_idx);
+
+  constexpr std::int64_t kK = 256;
+  constexpr std::int64_t kN = 256;
+  constexpr std::int64_t kTestRows = 4;
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 4;
+
+  auto arena = TensorArena::Create(32).value();
+  ggml_context* ctx = arena.context();
+  const auto logits_h = Values(911, static_cast<std::size_t>(kExperts * kTestRows), 1.0F);
+  const auto bias_h = Values(912, static_cast<std::size_t>(kExperts), 0.1F);
+  const auto x_h = Values(913, static_cast<std::size_t>(kK * kTestRows), 0.25F);
+  const auto w_h = Halves(914, static_cast<std::size_t>(kK * kN), 0.25F);
+
+  ggml_tensor* logits = Place(
+      Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, kTestRows), logits_h);
+  ggml_tensor* bias =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+  ggml_tensor* route1 = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* route2 = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* w = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+  ggml_tensor* x =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, kTestRows), x_h);
+  ggml_tensor* y_rows = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w, x));
+  ggml_tensor* sel_out_hit =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kN, kTestRows));
+  ggml_tensor* sel_out_skip =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kN, kTestRows));
+  Finish();
+
+  // Graph has:
+  //   0: kMulMatVecFRows (row-invariant step — must NOT disable graph-wide prefetch!)
+  //   1: kDsv4RouteName (low-BW window)
+  //   2: selected step returning 128 KiB span (must fork 1 prefetch!)
+  //   3: kDsv4RouteName (low-BW window)
+  //   4: selected step returning 0 spans (lookahead barrier, must NOT fork!)
+  llmp::kernels::ggml::GraphPlan plan;
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = llmp::kernels::ggml::kMulMatVecFRows,
+      .nodes = {y_rows},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route1},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = "test.selected.mock",
+      .nodes = {sel_out_hit},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+      .implementation = llmp::kernels::ggml::kDsv4RouteName,
+      .nodes = {route2},
+  });
+  plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .implementation = "test.selected.mock",
+      .nodes = {sel_out_skip},
+  });
+
+  std::vector<llmp::kernels::ggml::SelectedNode> selected;
+  selected.push_back(llmp::kernels::ggml::SelectedNode{
+      .tensor = sel_out_hit,
+      .implementation = fake_sel_ptr,
+      .call = std::make_unique<MockSelectedCall>(w->data, ggml_nbytes(w)),
+  });
+  selected.push_back(llmp::kernels::ggml::SelectedNode{
+      .tensor = sel_out_skip,
+      .implementation = fake_sel_ptr,
+      .call = std::make_unique<MockSelectedCall>(nullptr, 0),
+  });
+  MockSelectedLaunch mock_launch(execution_->Submission(stream_).value());
+
+  auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan, selected, &mock_launch);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
+  ASSERT_TRUE(launch->Launch(*graph).has_value());
+  Finish();
 }
 
 }  // namespace

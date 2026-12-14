@@ -3548,18 +3548,31 @@ Outputs DecomposeGdnStep(D& d, const ParamBytes& params) {
 // order.
 Outputs DecomposeGdnOwnersConv(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(4, kMaxSources)) {
+  if (!d.need(2, kMaxSources) ||
+      !d.check(d.count() >= 4, GraphError::kArity, "a history for each of its owners")) {
     return {};
   }
   const auto p = Get<GdnOwnersConvParams>(params);
   const std::size_t owners = d.count() - 3;
+  if (owners == 0) {
+    return {};
+  }
   const TensorDesc rt = d.t(d.s(0));
   const TensorDesc wt = d.t(d.s(1));
   const std::uint64_t c = rt.ne(0);
   const std::uint64_t total = rt.ne(1);
   if (!d.check(p.owners == owners && owners <= kGdnOwnersMax, GraphError::kArity,
                "a history for each of its owners") ||
-      !d.check(
+      !d.check(p.read_only ? !d.s(2).valid() : d.s(2).valid(), GraphError::kArity,
+               "source 2 (idx) present iff !read_only")) {
+    return {};
+  }
+  for (std::size_t o = 0; o < owners; ++o) {
+    if (!d.check(d.s(3 + o).valid(), GraphError::kArity, "a history for each of its owners")) {
+      return {};
+    }
+  }
+  if (!d.check(
           total % owners == 0 && rt.ne(2) == 1 && rt.ne(3) == 1 && wt.ne(0) >= 2 && wt.ne(1) == c,
           GraphError::kShape, "equal rows for every owner, a weight of its channels")) {
     return {};
@@ -3603,14 +3616,25 @@ Outputs DecomposeGdnOwnersConv(D& d, const ParamBytes& params) {
 // kGdnStep writing its state; the attention joined in owner order.
 Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(5, kMaxSources)) {
+  if (!d.need(3, kMaxSources) ||
+      !d.check(d.count() >= 5, GraphError::kArity, "a state for each of its owners")) {
     return {};
   }
   const auto p = Get<GdnOwnersStepParams>(params);
   const std::size_t owners = d.count() - 4;
-  if (!d.check(p.owners == owners && owners <= kGdnOwnersMax, GraphError::kArity,
-               "a state for each of its owners")) {
+  if (owners == 0) {
     return {};
+  }
+  if (!d.check(p.owners == owners && owners <= kGdnOwnersMax, GraphError::kArity,
+               "a state for each of its owners") ||
+      !d.check(p.read_only ? !d.s(3).valid() : d.s(3).valid(), GraphError::kArity,
+               "source 3 (idx) present iff !read_only")) {
+    return {};
+  }
+  for (std::size_t o = 0; o < owners; ++o) {
+    if (!d.check(d.s(4 + o).valid(), GraphError::kArity, "a state for each of its owners")) {
+      return {};
+    }
   }
   const TensorId conv = d.Packed(d.s(0));
   const TensorId g = d.Packed(d.s(1));

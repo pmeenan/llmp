@@ -125,6 +125,12 @@ class SelectedLaunch {
   std::vector<providers::NativeStream> lane_streams_;
 };
 
+// Contiguous device-memory weight span eligible for side-stream L2 prefetch.
+struct SelectedPrefetchSpan {
+  const void* data = nullptr;
+  std::size_t bytes = 0;
+};
+
 // Kernel binding checks identity and every physical operand without queueing
 // work. Run is ordered with the other selected steps on exactly this stream.
 class BoundSelectedCall {
@@ -139,6 +145,14 @@ class BoundSelectedCall {
   // protocol and manage invalidation themselves; all other steps trigger
   // InvalidateScratchCache() before running.
   virtual bool PreservesScratchCache() const { return false; }
+  // Emits contiguous read-only weight memory spans eligible for side-stream L2
+  // prefetch when the bound call runs with batch rows in [1, max_batch_rows].
+  // Returns the number of spans written into `out` (0 when ineligible).
+  virtual std::size_t PrefetchSpans(std::int64_t /*max_batch_rows*/,
+                                    std::uint64_t /*max_weight_bytes*/,
+                                    std::span<SelectedPrefetchSpan> /*out*/) const {
+    return 0;
+  }
 
  protected:
   BoundSelectedCall() = default;

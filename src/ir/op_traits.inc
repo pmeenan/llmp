@@ -433,7 +433,7 @@ LLMP_FUSED(kGdnGateProducts, "gdn_gate_products", 0, 5, 5, InferFused, ValidateN
 // kGdnConv(rows, hist_o, w); and each history written in place with its
 // owner's next history (kGdnHistory's, stored at idx as the per-owner
 // chain's cache store). At most kGdnOwnersMax owners.
-LLMP_FUSED(kGdnOwnersConv, "gdn_owners_conv", sizeof(GdnOwnersConvParams), 4, 11, InferFused,
+LLMP_FUSED(kGdnOwnersConv, "gdn_owners_conv", sizeof(GdnOwnersConvParams), 2, 11, InferFused,
            ValidateGdnOwnersConv, kFixed, kWhole, true, DecomposeGdnOwnersConv, kDecomposition,
            0x7F8, -1, -1)
 // (conv [C, O · n], g [1, H, O · n], beta [1, H, O · n], idx [1], state_0 ..
@@ -441,7 +441,7 @@ LLMP_FUSED(kGdnOwnersConv, "gdn_owners_conv", sizeof(GdnOwnersConvParams), 4, 11
 // kGdnOwnersConv's output (q at channel 0, k at k_heads · head, v at 2 ·
 // k_heads · head): [head, H, O · n, 1], owner o's rows at o · n, each its
 // kGdnStep (write) over state_o, every state written in place.
-LLMP_FUSED(kGdnOwnersStep, "gdn_owners_step", sizeof(GdnOwnersStepParams), 5, 11, InferFused,
+LLMP_FUSED(kGdnOwnersStep, "gdn_owners_step", sizeof(GdnOwnersStepParams), 3, 11, InferFused,
            ValidateGdnOwnersStep, kFixed, kWhole, true, DecomposeGdnOwnersStep, kDecomposition,
            0x7F0, -1, -1)
 // (rows [C, T], history [(K - 1) · C], w [K, C], g [1, H, T, 1], beta [1,

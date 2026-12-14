@@ -419,6 +419,65 @@ class Bound final : public BoundSelectedCall {
     if (!ran) return std::unexpected(Convert(ran.error()));
     return {};
   }
+  std::size_t PrefetchSpans(std::int64_t max_batch_rows, std::uint64_t max_weight_bytes,
+                            std::span<SelectedPrefetchSpan> out) const override {
+    if (out.empty() || max_batch_rows <= 0 || max_weight_bytes == 0) {
+      return 0;
+    }
+    constexpr std::uint64_t kMaxTotalTrellisBytes = 64ULL << 20;
+    constexpr std::uint64_t kPerSiteCapBytes = 8ULL << 20;
+    int rows = 0;
+    std::array<const Weights*, kMaxSiblings> ws{};
+    std::size_t w_count = 0;
+    switch (kind_) {
+      case Kind::kGemv:
+      case Kind::kGemm:
+        rows = linear.m;
+        ws[0] = &linear.weights;
+        w_count = 1;
+        break;
+      case Kind::kMulti:
+        rows = multi.m;
+        ws[0] = &multi.first;
+        ws[1] = &multi.second;
+        w_count = 2;
+        break;
+      case Kind::kSibling:
+        rows = sibling.m;
+        w_count = static_cast<std::size_t>(std::clamp(sibling.count, 0, kMaxSiblings));
+        for (std::size_t i = 0; i < w_count; ++i) {
+          ws[i] = &sibling.weights[i];
+        }
+        break;
+      default:
+        return 0;
+    }
+    if (rows < 1 || static_cast<std::int64_t>(rows) > max_batch_rows || w_count == 0) {
+      return 0;
+    }
+    std::uint64_t total_trellis_bytes = 0;
+    for (std::size_t i = 0; i < w_count; ++i) {
+      if (ws[i]->trellis == 0) return 0;
+      const std::uint64_t bytes = TrellisBytes(*ws[i]);
+      if (bytes == 0) return 0;
+      total_trellis_bytes += bytes;
+    }
+    if (total_trellis_bytes == 0 || total_trellis_bytes > kMaxTotalTrellisBytes) {
+      return 0;
+    }
+    std::uint64_t remaining = std::min<std::uint64_t>(max_weight_bytes, kPerSiteCapBytes);
+    std::size_t emitted = 0;
+    for (std::size_t i = 0; i < w_count && emitted < out.size() && remaining > 0; ++i) {
+      const std::uint64_t bytes = TrellisBytes(*ws[i]);
+      const std::uint64_t take = std::min<std::uint64_t>(bytes, remaining);
+      out[emitted++] = SelectedPrefetchSpan{
+          .data = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(ws[i]->trellis)),
+          .bytes = static_cast<std::size_t>(take),
+      };
+      remaining -= take;
+    }
+    return emitted;
+  }
   // The heavy-expert tier (heavy_moe.h), inside the fused prefill MoE's launches.
   static std::string PlanHeavy(const void* context, int tokens, std::uint64_t x_half, void* stream,
                                bool* queued) {

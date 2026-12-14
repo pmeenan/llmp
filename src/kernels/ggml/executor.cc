@@ -917,7 +917,8 @@ bool IsLowBwPrefetchWindow(std::string_view name) {
          name == kDsv4HcMixName || name == kFlashAttnOwnersMlaName ||
          name == kFlashAttnMlaFp8Name || name == "ggml.flash_attn_ext.mma_mla" ||
          name == kDsv4RouteName || name == kMoeRouteName || name == kMoeRouterName ||
-         name == kGdnOwnersConvName || name == kSsmOwnersConvName;
+         name == kGdnOwnersConvName || name == kSsmOwnersConvName || name == kKdaStepName ||
+         name == kKdaOwnersStepName || name == kKdaOwnersStepFusedName;
 }
 
 bool IsSmallFloatWeightTensor(const ggml_tensor* w) {
@@ -956,7 +957,7 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
 
   if (name == kMulMatBf16Vec || name == kMulMatAddBf16Vec || name == kMulMatVector ||
       name == kMulMatAddFused || name == kMulMatTensorCore || name == kGemmBf16Name ||
-      name == kGemmBf16LtName || name == kGemvBf16HcLoName) {
+      name == kGemmBf16LtName || name == kGemvBf16HcLoName || name == "llmp.mul_mat.f16_vec128") {
     const ggml_tensor* node = nodes[0];
     if (!IsSmallDecodeOrVerifyBatch(node->src[1]) || !add_weight(node->src[0])) return false;
   } else if (name == kMulMatGluFused || name == kMulMatGeGluFused) {
@@ -990,6 +991,28 @@ bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_ten
   }
 
   return total_bytes >= kL2PrefetchMinWeightBytes && total_bytes <= max_weight_bytes;
+}
+
+bool ExtractUpcomingSelectedWeights(const BoundSelectedCall& call, std::uint64_t max_weight_bytes,
+                                    std::vector<L2PrefetchSpan>& out) {
+  out.clear();
+  if (max_weight_bytes < kL2PrefetchMinWeightBytes) {
+    return false;
+  }
+  std::array<SelectedPrefetchSpan, 8> raw{};
+  const std::size_t count = call.PrefetchSpans(kL2PrefetchMaxBatchRows, max_weight_bytes, raw);
+  if (count == 0) {
+    return false;
+  }
+  const std::size_t capped = std::min(count, raw.size());
+  std::uint64_t total_bytes = 0;
+  for (std::size_t k = 0; k < capped; ++k) {
+    if (raw[k].data == nullptr || raw[k].bytes == 0) continue;
+    if (total_bytes + raw[k].bytes > max_weight_bytes) break;
+    total_bytes += raw[k].bytes;
+    out.push_back(L2PrefetchSpan{.data = raw[k].data, .bytes = raw[k].bytes});
+  }
+  return total_bytes >= kL2PrefetchMinWeightBytes && !out.empty();
 }
 
 bool IsPrefetchLookaheadBarrier(std::string_view name) {
@@ -1026,15 +1049,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
         },
         steps_[idx].kernel);
   };
-  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
-  if (allow_prefetch) {
-    for (std::size_t idx = 0; idx < steps_.size(); ++idx) {
-      if (IsRowInvariantStepName(step_name(idx))) {
-        allow_prefetch = false;
-        break;
-      }
-    }
-  }
+  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1046,6 +1061,15 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
       const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
+        if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
+            native != nullptr && *native != nullptr) {
+          if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
         if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
                                               prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
@@ -1098,15 +1122,7 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
         },
         steps_[idx].kernel);
   };
-  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
-  if (allow_prefetch) {
-    for (std::size_t idx = 0; idx < steps_.size(); ++idx) {
-      if (IsRowInvariantStepName(step_name(idx))) {
-        allow_prefetch = false;
-        break;
-      }
-    }
-  }
+  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1124,6 +1140,15 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
       for (std::size_t j = i + 1; j < limit; ++j) {
         if (std::ranges::binary_search(skip, j)) continue;
         const std::string_view next_name = step_name(j);
+        if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
+            native != nullptr && *native != nullptr) {
+          if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
         if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
                                               prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
@@ -1179,15 +1204,7 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
         },
         steps_[idx].kernel);
   };
-  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
-  if (allow_prefetch) {
-    for (std::size_t idx = first; idx < end; ++idx) {
-      if (IsRowInvariantStepName(step_name(idx))) {
-        allow_prefetch = false;
-        break;
-      }
-    }
-  }
+  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   std::vector<L2PrefetchSpan> prefetch_spans;
@@ -1199,6 +1216,15 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
       const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
       for (std::size_t j = i + 1; j < limit; ++j) {
         const std::string_view next_name = step_name(j);
+        if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
+            native != nullptr && *native != nullptr) {
+          if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
         if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
                                               prefetch_spans, prefetch_storages)) {
           bool clobbered = false;
@@ -1337,15 +1363,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         },
         steps_[idx].kernel);
   };
-  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
-  if (allow_prefetch) {
-    for (std::size_t idx = first; idx < end; ++idx) {
-      if (IsRowInvariantStepName(step_name(idx))) {
-        allow_prefetch = false;
-        break;
-      }
-    }
-  }
+  const bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
   const std::uint64_t max_prefetch_bytes =
       allow_prefetch ? L2PrefetchMaxWeightBytes(launch.device()) : 0U;
   constexpr std::size_t kMaxLookahead = 4;
@@ -1386,6 +1404,18 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
             region < regions_.size() && j >= regions_[region].first && j <= regions_[region].last;
         if (j_in_region) break;
         const std::string_view next_name = step_name(j);
+        if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&steps_[j].kernel);
+            native != nullptr && *native != nullptr) {
+          if (ExtractUpcomingSelectedWeights(**native, max_prefetch_bytes, prefetch_spans)) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) {
+              result = std::unexpected(f.error());
+              break;
+            }
+            prefetch_forked = *f;
+          }
+          break;
+        }
         if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, max_prefetch_bytes,
                                               prefetch_spans, prefetch_storages)) {
           bool clobbered = false;

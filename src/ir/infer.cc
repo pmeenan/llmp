@@ -1911,6 +1911,14 @@ Checked ValidateGdnOwnersConv(const Ctx& c) {
   if (p.owners == 0 || p.owners > kGdnOwnersMax || c.count() != 3 + std::size_t{p.owners}) {
     return Fail(GraphError::kArity, c, "a history for each of its owners");
   }
+  if (p.read_only ? (c.src(2) != nullptr) : (c.src(2) == nullptr)) {
+    return Fail(GraphError::kArity, c, "source 2 (idx) present iff !read_only");
+  }
+  for (std::size_t o = 0; o < p.owners; ++o) {
+    if (c.src(3 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "a history for each of its owners");
+    }
+  }
   return {};
 }
 Checked ValidateMlaKvPrep(const Ctx& c) {
@@ -1969,6 +1977,14 @@ Checked ValidateGdnOwnersStep(const Ctx& c) {
   }
   if (p.owners == 0 || p.owners > kGdnOwnersMax || c.count() != 4 + std::size_t{p.owners}) {
     return Fail(GraphError::kArity, c, "a state for each of its owners");
+  }
+  if (p.read_only ? (c.src(3) != nullptr) : (c.src(3) == nullptr)) {
+    return Fail(GraphError::kArity, c, "source 3 (idx) present iff !read_only");
+  }
+  for (std::size_t o = 0; o < p.owners; ++o) {
+    if (c.src(4 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "a state for each of its owners");
+    }
   }
   return {};
 }
