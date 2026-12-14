@@ -3913,4 +3913,271 @@ TEST(Exl3SelectedTest, Sibling2AcceptsDense12288AtM1UnderPdlOnly) {
   EXPECT_TRUE(has_sibling2(2, 4096, with_pdl));
 }
 
+TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(facts);
+  const std::uint32_t arch = facts->architecture / 10U;
+  if (!ex::CompiledForDevice(arch)) {
+    GTEST_SKIP() << "EXL3 kernels not compiled for this device";
+  }
+  auto source = ex::DeviceSelectedSource(0);
+  ASSERT_TRUE(source) << source.error();
+  const auto registry = llmp::execution::Registry::Create((*source)->Implementations()).value();
+
+  constexpr int kWidth = 256;
+  constexpr int kHidden = 128;
+  constexpr int kExperts = 4;
+  constexpr int kTopK = 2;
+  constexpr int kTokens = 160;
+
+  // 1. Capability check: exl3.device.moe.coop rejects operand 10 (y_init),
+  //    while exl3.device.moe.fused accepts it.
+  {
+    ir::MoeExpertsParams params{};
+    params.glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu};
+    params.hidden = kHidden;
+    fmt::EncodingParams w_params{};
+    w_params.k_bits = 4;
+    w_params.codebook = fmt::Codebook::kMul1;
+    const auto make_operands = [&](std::uint64_t rows) {
+      return std::vector<llmp::execution::OperandFormat>{
+          {.operand = 0,
+           .encoding = Encoding::kExl3Trellis,
+           .layout = fmt::Layout::kExl3Tiles,
+           .params = w_params,
+           .ne = {kWidth, kHidden, kExperts, 1}},
+          {.operand = 1,
+           .encoding = Encoding::kExl3Trellis,
+           .layout = fmt::Layout::kExl3Tiles,
+           .params = w_params,
+           .ne = {kWidth, kHidden, kExperts, 1}},
+          {.operand = 2,
+           .encoding = Encoding::kExl3Trellis,
+           .layout = fmt::Layout::kExl3Tiles,
+           .params = w_params,
+           .ne = {kHidden, kWidth, kExperts, 1}},
+          {.operand = 3,
+           .encoding = Encoding::kF16,
+           .layout = fmt::Layout::kDense,
+           .ne = {kWidth, rows, 1, 1}},
+          {.operand = 4,
+           .encoding = Encoding::kI32,
+           .layout = fmt::Layout::kDense,
+           .ne = {kTopK, rows, 1, 1}},
+          {.operand = 5,
+           .encoding = Encoding::kF32,
+           .layout = fmt::Layout::kDense,
+           .ne = {kTopK, rows, 1, 1}},
+          {.operand = 10,
+           .encoding = Encoding::kF32,
+           .layout = fmt::Layout::kDense,
+           .ne = {kWidth, rows, 1, 1}},
+          {.operand = llmp::execution::kOutputOperand,
+           .encoding = Encoding::kF32,
+           .layout = fmt::Layout::kDense,
+           .ne = {kWidth, rows, 1, 1}},
+      };
+    };
+    const auto has_impl = [&](std::uint64_t rows, std::string_view name) {
+      const auto ops = make_operands(rows);
+      const llmp::execution::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kRoutedExperts),
+                                               .operands = ops,
+                                               .rows = rows,
+                                               .k = kWidth,
+                                               .n = kWidth,
+                                               .arch = arch,
+                                               .features = llmp::execution::FeaturesForArch(arch),
+                                               .params = std::as_bytes(std::span(&params, 1))};
+      const auto cands = llmp::execution::Candidates(registry, q);
+      return std::ranges::any_of(cands,
+                                 [&](std::size_t idx) { return registry.at(idx).name == name; });
+    };
+    EXPECT_FALSE(has_impl(4, "exl3.device.moe.coop"));
+    EXPECT_TRUE(has_impl(kTokens, "exl3.device.moe.fused"));
+  }
+
+  // 2. End-to-end SelectedSource parity for 11-source aliased kRoutedExperts
+  //    vs 6-source kRoutedExperts + y_init.
+  auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free_dev)>> allocations;
+  const auto alloc = [&](std::uint64_t bytes) -> void* {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    allocations.emplace_back(p, free_dev);
+    return p;
+  };
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto submission = execution->Submission(stream).value();
+  const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  void* persist_dev = alloc(persist_bytes);
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+       .bytes = persist_bytes});
+  ASSERT_TRUE(launch) << llmp::test_support::Failed(launch)->detail;
+
+  std::uint64_t rng = 0x123456789abcdef0ULL;
+  const auto next_u64 = [&]() {
+    rng ^= rng >> 12U;
+    rng ^= rng << 25U;
+    rng ^= rng >> 27U;
+    return rng * 2685821657736338717ULL;
+  };
+
+  auto arena = kg::TensorArena::Create(32).value();
+  const auto make_trellis = [&](int k_dim, int n_dim) {
+    kg::SelectedOperand op;
+    op.desc.format = {
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+        .layout = fmt::Layout::kExl3Tiles,
+        .shape = ir::ShapeOf({static_cast<unsigned>(k_dim), static_cast<unsigned>(n_dim),
+                              static_cast<unsigned>(kExperts)})};
+    const auto extents = fmt::PartsOf(op.desc.format);
+    for (const auto& extent : extents->parts()) {
+      auto* t = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                   static_cast<std::int64_t>(extent.readable));
+      void* dev = alloc(extent.readable);
+      t->data = dev;
+      std::vector<std::uint16_t> host(extent.readable / 2U);
+      if (extent.role == fmt::PartRole::kCodes) {
+        for (auto& v : host) v = static_cast<std::uint16_t>(next_u64());
+      } else {
+        const float mag = extent.role == fmt::PartRole::kInputSigns
+                              ? (1.0F / std::sqrt(static_cast<float>(k_dim)))
+                              : 1.0F;
+        for (auto& v : host) {
+          v = ggml_fp32_to_fp16((next_u64() & 1ULL) != 0ULL ? mag : -mag);
+        }
+      }
+      EXPECT_EQ(cudaMemcpy(dev, host.data(), extent.readable, cudaMemcpyHostToDevice), cudaSuccess);
+      op.parts.push_back({extent.role, kg::Ref(t)});
+    }
+    op.tensor = op.parts[0].tensor;
+    return op;
+  };
+  const auto make_dense_op = [&](int d0, int d1, Encoding enc, ggml_type gtype, void* dev) {
+    kg::SelectedOperand op;
+    op.desc.format =
+        ir::Dense(enc, ir::ShapeOf({static_cast<unsigned>(d0), static_cast<unsigned>(d1)}));
+    op.desc.nb = ir::NaturalStrides(op.desc.format);
+    auto* t = ggml_new_tensor_2d(arena.context(), gtype, d0, d1);
+    t->data = dev;
+    op.tensor = kg::Ref(t);
+    return op;
+  };
+
+  const auto wg_op = make_trellis(kWidth, kHidden);
+  const auto wu_op = make_trellis(kWidth, kHidden);
+  const auto wd_op = make_trellis(kHidden, kWidth);
+
+  std::vector<std::uint16_t> x_host(static_cast<std::size_t>(kTokens) * kWidth);
+  for (auto& v : x_host) {
+    v = ggml_fp32_to_fp16((static_cast<float>(next_u64() % 1000U) / 1000.0F) - 0.5F);
+  }
+  void* x_dev = alloc(x_host.size() * sizeof(std::uint16_t));
+  ASSERT_EQ(cudaMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(std::uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  std::vector<std::int32_t> ids_host(static_cast<std::size_t>(kTokens) * kTopK);
+  std::vector<float> rw_host(static_cast<std::size_t>(kTokens) * kTopK);
+  for (int t = 0; t < kTokens; ++t) {
+    for (int k = 0; k < kTopK; ++k) {
+      const std::size_t idx = (static_cast<std::size_t>(t) * kTopK) + static_cast<std::size_t>(k);
+      ids_host[idx] = (t + k) % kExperts;
+      rw_host[idx] = 0.25F + (0.25F * static_cast<float>(k));
+    }
+  }
+  void* ids_dev = alloc(ids_host.size() * sizeof(std::int32_t));
+  void* rw_dev = alloc(rw_host.size() * sizeof(float));
+  ASSERT_EQ(cudaMemcpy(ids_dev, ids_host.data(), ids_host.size() * sizeof(std::int32_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(rw_dev, rw_host.data(), rw_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+      cudaSuccess);
+
+  const std::size_t out_elems = static_cast<std::size_t>(kTokens) * kWidth;
+  std::vector<float> y_init_host(out_elems);
+  for (std::size_t i = 0; i < out_elems; ++i) {
+    y_init_host[i] = (static_cast<float>(next_u64() % 2000U) / 500.0F) - 2.0F;
+  }
+  void* y_ref_dev = alloc(out_elems * sizeof(float));
+  void* y_acc_dev = alloc(out_elems * sizeof(float));
+  ASSERT_EQ(
+      cudaMemcpy(y_acc_dev, y_init_host.data(), out_elems * sizeof(float), cudaMemcpyHostToDevice),
+      cudaSuccess);
+
+  const auto x_op = make_dense_op(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16, x_dev);
+  const auto ids_op = make_dense_op(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32, ids_dev);
+  const auto rw_op = make_dense_op(kTopK, kTokens, Encoding::kF32, GGML_TYPE_F32, rw_dev);
+  const auto y_ref_op = make_dense_op(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32, y_ref_dev);
+  const auto y_acc_op = make_dense_op(kWidth, kTokens, Encoding::kF32, GGML_TYPE_F32, y_acc_dev);
+
+  const llmp::execution::Implementation* fused_impl = nullptr;
+  for (std::size_t i = 0; i < registry.size(); ++i) {
+    if (registry.at(i).name == "exl3.device.moe.fused") {
+      fused_impl = &registry.at(i);
+      break;
+    }
+  }
+  ASSERT_NE(fused_impl, nullptr);
+
+  const auto run_call = [&](std::span<const kg::SelectedOperand> ins,
+                            const kg::SelectedOperand& out_op) {
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kRoutedExperts);
+    node.nsrc = static_cast<std::uint8_t>(ins.size());
+    node.nout = 1;
+    ir::MoeExpertsParams p{};
+    p.glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu};
+    p.hidden = kHidden;
+    node.params = ir::ToBytes(p);
+    const std::array<kg::SelectedOperand, 1> outs{out_op};
+    auto call = (*source)->Lower(*fused_impl, node, ins, outs);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    const std::uint64_t sb = (*call)->scratch_bytes();
+    void* scratch_dev = sb > 0 ? alloc(sb) : nullptr;
+    auto bound = (*call)->Bind(
+        *fused_impl, **launch,
+        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(scratch_dev)),
+         .bytes = sb});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+    auto ran = (*bound)->Run(submission);
+    ASSERT_TRUE(ran) << llmp::test_support::Failed(ran)->detail;
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  };
+
+  const std::array<kg::SelectedOperand, 6> ins_ref{wg_op, wu_op, wd_op, x_op, ids_op, rw_op};
+  run_call(ins_ref, y_ref_op);
+
+  const kg::SelectedOperand empty_op{};
+  const std::array<kg::SelectedOperand, 11> ins_acc{
+      wg_op, wu_op, wd_op, x_op, ids_op, rw_op, empty_op, empty_op, empty_op, empty_op, y_acc_op};
+  run_call(ins_acc, y_acc_op);
+
+  std::vector<float> routed_host(out_elems);
+  std::vector<float> acc_host(out_elems);
+  ASSERT_EQ(
+      cudaMemcpy(routed_host.data(), y_ref_dev, out_elems * sizeof(float), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(acc_host.data(), y_acc_dev, out_elems * sizeof(float), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+
+  float max_err = 0.0F;
+  for (std::size_t i = 0; i < out_elems; ++i) {
+    ASSERT_TRUE(std::isfinite(acc_host[i]));
+    max_err = std::max(max_err, std::fabs(acc_host[i] - (y_init_host[i] + routed_host[i])));
+  }
+  EXPECT_LE(max_err, 1e-4F) << "max_err=" << max_err;
+}
+
 }  // namespace

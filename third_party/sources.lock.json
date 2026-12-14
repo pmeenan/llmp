@@ -545,9 +545,13 @@
         {
           "path": "patches/exllamav3/0034-llmp-exl3-w10a-pdl-sync.patch",
           "sha256": "cddddaf1e26e86aae26a5ddb917c279725dfd93eb7d12565caee2190b5dfde84"
+        },
+        {
+          "path": "patches/exllamav3/0035-llmp-exl3-w11a-prompt-accum.patch",
+          "sha256": "8d31950a5d21d6d93fc845b577abd9affe51447d79b9208cb12cea8a16373833"
         }
       ],
-      "tree_sha256": "b140b85c9064f31240e1220ea95749f49c225550ac4d946286ac838521bdca68",
+      "tree_sha256": "ecfb8a60c283c193a38e0504e8b30997e52d13a59a2ec7ba76f53878419d12bb",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

@@ -14829,5 +14829,137 @@ TEST(PlannerPatternTest, F16TrellisGluRunsBeforeTrellisSiblingProducts) {
   EXPECT_EQ(fused_siblings, 1);
 }
 
+TEST(PlannerTest, RoutedExpertsFusesSingleConsumerAddInPlaceAndGuardsAliasing) {
+  constexpr std::uint64_t kW = 128;
+  constexpr std::uint64_t kF = 128;
+  constexpr std::uint64_t kE = 4;
+  constexpr std::uint64_t kU = 2;
+  constexpr std::uint64_t kT = 64;
+
+  const auto make_registry = [](bool accept_y_init) {
+    ex::Capability routed_cap = Any(ir::Fused(FusedKind::kRoutedExperts));
+    routed_cap.accepts =
+        accept_y_init ? [](const ex::CapabilityQuery&) { return true; }
+                      : [](const ex::CapabilityQuery& q) {
+                          return std::ranges::none_of(q.operands, [](const ex::OperandFormat& o) {
+                            return o.operand == 10U;
+                          });
+                        };
+    return Registry({Fake("test.routed", routed_cap),
+                     Fake("test.mm", Any(ir::Primitive(Op::kMatMul))),
+                     Fake("test.add", Any(ir::Primitive(Op::kAdd)))});
+  };
+
+  const auto build_graph = [&](bool multi_consumer_shexp, bool escape_shexp) {
+    ir::Builder b;
+    const auto w_fmt = ir::Dense(Encoding::kF16, ir::ShapeOf({kW, kF, kE}));
+    const auto d_fmt = ir::Dense(Encoding::kF16, ir::ShapeOf({kF, kW, kE}));
+    const auto s_fmt = ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kW}));
+    const auto wg = b.Weight(w_fmt, ir::WeightRef{.component = 0, .role = 0});
+    const auto wu = b.Weight(w_fmt, ir::WeightRef{.component = 0, .role = 1});
+    const auto wd = b.Weight(d_fmt, ir::WeightRef{.component = 0, .role = 2});
+    const auto ws = b.Weight(s_fmt, ir::WeightRef{.component = 0, .role = 3});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kT})));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kU, kT})));
+    const auto rw = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kU, kT})));
+    const auto x3 = b.Reshape(x, ir::ShapeOf({kW, 1, kT}));
+    const auto g = b.MatMulId(wg, x3, ids);
+    const auto u = b.MatMulId(wu, x3, ids);
+    const auto act = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+    const auto d = b.MatMulId(wd, act, ids);
+    const auto routed = b.ExpertReduce(d, rw, ids, {});
+    const auto shexp = b.MatMul(ws, x);
+    const auto sum = b.Add(routed, shexp);
+    if (multi_consumer_shexp) {
+      b.Output(b.Add(sum, shexp));
+    } else {
+      b.Output(sum);
+    }
+    if (escape_shexp) b.Output(shexp);
+    return Finish(b);
+  };
+
+  // 1. Single-consumer, non-escaping shexp + implementation accepts source 10:
+  //    Add(routed, shexp) fuses into 11-source kRoutedExperts aliased onto shexp.
+  {
+    const auto reg = make_registry(true);
+    const StepPlan p = PlanOf(build_graph(false, false), reg);
+    int routed_nodes = 0;
+    int add_nodes = 0;
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        ++routed_nodes;
+        ASSERT_EQ(n.nsrc, 11U);
+        ASSERT_TRUE(n.src[10].valid());
+        const auto& out_desc = p.graph.tensor(n.out[0]);
+        EXPECT_TRUE(out_desc.is_view());
+        EXPECT_EQ(out_desc.view_of, p.graph.root(n.src[10]));
+        EXPECT_EQ(out_desc.view_offset, 0U);
+      } else if (n.key == ir::Primitive(Op::kAdd)) {
+        ++add_nodes;
+      }
+    }
+    EXPECT_EQ(routed_nodes, 1);
+    EXPECT_EQ(add_nodes, 0);
+  }
+
+  // 2. Multi-consumer shexp: does NOT overwrite shexp in place; falls back to 6-source + Add.
+  {
+    const auto reg = make_registry(true);
+    const StepPlan p = PlanOf(build_graph(true, false), reg);
+    int routed_nodes = 0;
+    int add_nodes = 0;
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        ++routed_nodes;
+        EXPECT_EQ(n.nsrc, 6U);
+        EXPECT_FALSE(p.graph.tensor(n.out[0]).is_view());
+      } else if (n.key == ir::Primitive(Op::kAdd)) {
+        ++add_nodes;
+      }
+    }
+    EXPECT_EQ(routed_nodes, 1);
+    EXPECT_EQ(add_nodes, 2);
+  }
+
+  // 3. Escaping shexp (graph output): does NOT overwrite shexp in place.
+  {
+    const auto reg = make_registry(true);
+    const StepPlan p = PlanOf(build_graph(false, true), reg);
+    int routed_nodes = 0;
+    int add_nodes = 0;
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        ++routed_nodes;
+        EXPECT_EQ(n.nsrc, 6U);
+        EXPECT_FALSE(p.graph.tensor(n.out[0]).is_view());
+      } else if (n.key == ir::Primitive(Op::kAdd)) {
+        ++add_nodes;
+      }
+    }
+    EXPECT_EQ(routed_nodes, 1);
+    EXPECT_EQ(add_nodes, 1);
+  }
+
+  // 4. Implementation rejects source 10 (decode coop): falls back cleanly to 6-source + Add.
+  {
+    const auto reg = make_registry(false);
+    const StepPlan p = PlanOf(build_graph(false, false), reg);
+    int routed_nodes = 0;
+    int add_nodes = 0;
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kRoutedExperts)) {
+        ++routed_nodes;
+        EXPECT_EQ(n.nsrc, 6U);
+        EXPECT_FALSE(p.graph.tensor(n.out[0]).is_view());
+      } else if (n.key == ir::Primitive(Op::kAdd)) {
+        ++add_nodes;
+      }
+    }
+    EXPECT_EQ(routed_nodes, 1);
+    EXPECT_EQ(add_nodes, 1);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::planner

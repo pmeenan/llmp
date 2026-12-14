@@ -2830,7 +2830,7 @@ Outputs DecomposeMatMulIdCombine(D& d, const ParamBytes& /*params*/) {
 
 Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(6, 10)) {
+  if (!d.need(6, 11)) {
     return {};
   }
   const auto p = Get<MoeExpertsParams>(params);
@@ -2883,7 +2883,18 @@ Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
     return {};
   }
   const TensorId scale = d.s(6).valid() ? ScaleRows(d, d.s(6), d.s(4)) : TensorId{};
-  return One(b.ExpertReduce(down, d.s(5), d.s(4), scale));
+  TensorId out = b.ExpertReduce(down, d.s(5), d.s(4), scale);
+  if (const TensorId y_init = d.s(10); y_init.valid()) {
+    const TensorDesc yid = d.t(y_init);
+    if (!d.check(yid.format.encoding == format::Encoding::kF32 &&
+                     yid.format.layout == format::Layout::kDense &&
+                     yid.shape().ne == S(width, rows).ne,
+                 GraphError::kShape, "routed_experts y_init must be F32 [width, rows]")) {
+      return {};
+    }
+    out = b.Add(out, y_init);
+  }
+  return One(out);
 }
 
 Outputs DecomposeOwnerAttention(D& d, const ParamBytes& params) {
@@ -4172,7 +4183,8 @@ Outputs Decompose(Builder& b, OpKey key, const ParamBytes& params,
     return {};
   }
   for (std::size_t i = 0; i < o.n && i < encodings.size(); ++i) {
-    if (AliasedSource(key, i)) {
+    if (const auto alias = AliasedSource(key, i);
+        alias && *alias < sources.size() && sources[*alias].valid()) {
       continue;
     }
     const format::Encoding have = b.tensor(o.ids.at(i)).format.encoding;

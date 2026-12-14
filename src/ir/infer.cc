@@ -2498,7 +2498,10 @@ detail::FusedResult DecomposedOutputs(const detail::FusedQuery& q) {
   Inferred r;
   r.nout = outs.n;
   for (std::size_t i = 0; i < outs.n; ++i) {
-    if (AliasedSource(q.key, i)) continue;
+    if (const auto alias = AliasedSource(q.key, i);
+        alias && *alias < q.count && q.sources.at(*alias).present) {
+      continue;
+    }
     const TensorDesc t = b.tensor(outs[i]);
     r.out.at(i) = Fresh(t.shape(), t.format.encoding);
     if (PreparedRows(t.format)) {
@@ -2748,7 +2751,8 @@ Out InferFused(const Ctx& c) {
   auto r = CachedDecomposition(q);
   if (!r) return std::unexpected(std::move(r.error()));
   for (std::size_t i = 0; i < r->nout; ++i) {
-    if (const auto alias = AliasedSource(c.key(), i); alias) {
+    if (const auto alias = AliasedSource(c.key(), i);
+        alias && *alias < c.count() && c.src(*alias) != nullptr) {
       LLMP_TRY(Writable(c, *alias));
       const TensorDesc& s = *c.src(*alias);
       r->out.at(i) = ViewOf(c, *alias, s.format, s.nb, s.view_offset);

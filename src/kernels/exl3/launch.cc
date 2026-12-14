@@ -896,6 +896,7 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.prompt_counts = o.prompt_counts != 0 ? static_cast<int*>(Pointer(o.prompt_counts)) : nullptr;
   a.prompt_item_cap = o.prompt_item_cap;
   a.fp8_prefill = o.fp8_prefill;
+  a.accumulate_out = o.accumulate_out;
   return a;
 }
 }  // namespace
@@ -989,7 +990,7 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
           static_cast<float*>(Pointer(sub_o.y)), Pointer(sub_o.slots),
           // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
           reinterpret_cast<const int*>(sub_o.slot_of), bt, sub_o.used, sub_o.width, *stream, lw,
-          has_pdl && !chunk_heavy);
+          has_pdl && !chunk_heavy, sub_o.accumulate_out);
     }
     if (status == 1)
       return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));

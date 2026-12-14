@@ -230,6 +230,14 @@
   `PromptRequantXdFp8Kernel`, `PromptGuFp8Kernel`, `PromptDownFp8Kernel`,
   `0031`) so all threads in the CTA complete global writes before signaling
   dependent grids. Candidate upstream prefill MoE correctness fix.
+  Patch `0035-llmp-exl3-w11a-prompt-accum.patch` adds an optional
+  `accumulate_out` flag to `MoeFusedArgs` and `MoeFusedGather` in
+  `llmp/llmp_exl3_kernels.h` and `llmp/llmp_exl3_moe_fused.cu` so `PromptMoE`
+  can skip `cudaMemsetAsync(out, 0, ...)` and accumulate directly onto a
+  pre-populated output buffer (e.g. `shexp_out` aliased in-place) via
+  `red.global.add.v2.f32`, while `GatherKernel` adds onto `out` when the
+  non-direct / heavy-expert gather path runs. Llmpalooza-specific fusion
+  wrapper; nothing to send upstream.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

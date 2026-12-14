@@ -406,6 +406,9 @@ struct MoeFusedOperands {
   int heavy_rows = 0;
   // Opt-in FP8 E4M3 m16n8k32 PromptMoE path (requires execution::kHwFp8).
   bool fp8_prefill = false;
+  // When true, skip zeroing `y` and accumulate directly onto its existing F32
+  // contents (in-place add, e.g. `shexp_out` aliased as `y_init`).
+  bool accumulate_out = false;
 };
 // Maximum experts supported by the single-wave 64-row-item prompt MoE kernels.
 inline constexpr int kPromptMaxExperts = 1024;

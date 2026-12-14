@@ -1,0 +1,123 @@
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -218,6 +218,7 @@
+   int* prompt_counts = nullptr;   // int[4]
+   int prompt_item_cap = 0;
+   bool fp8_prefill = false;       // opt-in FP8 E4M3 m16n8k32 PromptMoE (requires hw_fp8)
++  bool accumulate_out = false;    // skip out memset and accumulate onto existing out
+ };
+ // Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
+ int MoeFusedGroups(int sms);
+@@ -235,9 +236,10 @@
+ // out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
+ // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
+ // int32, -1 for a dropped assignment; scratch fp16 (assignments, H), accumulated in fp32;
+-// out fp32 (tokens, H), written, not accumulated.
++// out fp32 (tokens, H), written unless accumulate_out is true (in-place add).
+ int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream, int H_out = 0, bool pdl = false);
++                   int H, void* stream, int H_out = 0, bool pdl = false,
++                   bool accumulate_out = false);
+ 
+ }  // namespace llmp_exl3
+ 
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -132,7 +132,7 @@
+ // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
+ constexpr int kGatherMaxTopk = 32;
+ __global__ void GatherKernel(float* __restrict__ out, const __half* scratch, const int* slot_of,
+-                             int topk, int H, int H_out) {
++                             int topk, int H, int H_out, int accumulate_out) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+   cudaGridDependencySynchronize();
+   asm volatile("" ::: "memory");
+@@ -178,6 +178,18 @@
+           s6 += f3.x;
+           s7 += f3.y;
+         }
++        if (accumulate_out) {
++          const float4 p0 = out4[2 * v];
++          const float4 p1 = out4[2 * v + 1];
++          s0 += p0.x;
++          s1 += p0.y;
++          s2 += p0.z;
++          s3 += p0.w;
++          s4 += p1.x;
++          s5 += p1.y;
++          s6 += p1.z;
++          s7 += p1.w;
++        }
+         out4[2 * v] = make_float4(s0, s1, s2, s3);
+         out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
+       }
+@@ -200,6 +212,18 @@
+           s6 += f3.x;
+           s7 += f3.y;
+         }
++        if (accumulate_out) {
++          const float4 p0 = out4[2 * v];
++          const float4 p1 = out4[2 * v + 1];
++          s0 += p0.x;
++          s1 += p0.y;
++          s2 += p0.z;
++          s3 += p0.w;
++          s4 += p1.x;
++          s5 += p1.y;
++          s6 += p1.z;
++          s7 += p1.w;
++        }
+         out4[2 * v] = make_float4(s0, s1, s2, s3);
+         out4[2 * v + 1] = make_float4(s4, s5, s6, s7);
+       }
+@@ -221,6 +245,13 @@
+         s2 += f1.x;
+         s3 += f1.y;
+       }
++      if (accumulate_out) {
++        const float4 p0 = out4[v];
++        s0 += p0.x;
++        s1 += p0.y;
++        s2 += p0.z;
++        s3 += p0.w;
++      }
+       out4[v] = make_float4(s0, s1, s2, s3);
+     }
+   } else {
+@@ -228,6 +259,9 @@
+       float sum = 0.0f;
+       for (int k = 0; k < n; ++k)
+         sum += __half2float(__ldcs(scratch + static_cast<long long>(slots[k]) * H + col));
++      if (accumulate_out) {
++        sum += out[static_cast<long long>(token) * H_out + col];
++      }
+       out[static_cast<long long>(token) * H_out + col] = sum;
+     }
+   }
+@@ -514,7 +548,7 @@
+     return 0;
+   }
+   int logical_H = a.H_logical > 0 ? a.H_logical : a.H;
+-  if (use_atomic_out) {
++  if (use_atomic_out && !a.accumulate_out) {
+     if (cudaMemsetAsync(a.out, 0,
+                         static_cast<std::size_t>(a.tokens) * static_cast<std::size_t>(logical_H) *
+                             sizeof(float),
+@@ -822,14 +856,15 @@
+ }
+ 
+ int MoeFusedGather(float* out, const void* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream_handle, int H_out, bool pdl) {
++                   int H, void* stream_handle, int H_out, bool pdl, bool accumulate_out) {
+   int out_w = H_out > 0 ? H_out : H;
+   if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
+       out_w < 1 || out_w > H)
+     return 1;
+   const int threads = ((H & 3) == 0 && (out_w & 3) == 0) ? 256 : std::max(std::min(out_w, 1024), 32);
+   const auto* scr_h = static_cast<const __half*>(scratch);
+-  void* g_args[] = {&out, &scr_h, &slot_of, &topk, &H, &out_w};
++  int accum_flag = accumulate_out ? 1 : 0;
++  void* g_args[] = {&out, &scr_h, &slot_of, &topk, &H, &out_w, &accum_flag};
+   const bool gather_pdl = pdl && EnsureUtilPdl(2, reinterpret_cast<const void*>(GatherKernel));
+   if (LaunchWithPdlFlag(reinterpret_cast<const void*>(GatherKernel), dim3(tokens), dim3(threads), 0,
+                         static_cast<cudaStream_t>(stream_handle), g_args, gather_pdl) != cudaSuccess)

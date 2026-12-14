@@ -508,14 +508,16 @@ LLMP_FUSED(kMatMulIdCombine, "mul_mat_id_combine", 0, 4, 6, InferFused, Validate
            kWhole, true, DecomposeMatMulIdCombine, kDecomposition, 0, -1, -1)
 // (gate [W_pad, F_pad, E], up [W_pad, F_pad, E], down [F_pad, W_pad, E],
 // x [W, T], ids [U, T], weights [U, T], scale? [E], gate_bias? [F, E],
-// up_bias? [F, E], down_bias? [W, E]): MoeExpertsParams: the routed experts
-// with separate gate and up, Σ_u weights · scale[ids] · (down[ids] ·
-// glu(gate[ids] · x + gate_bias[ids], up[ids] · x + up_bias[ids]) +
-// down_bias[ids]), [W, T] (components/moe.cc EmitExperts' unscaled-product
-// form; W <= W_pad and F <= F_pad allow 128-padded trellis weights).
-LLMP_FUSED(kRoutedExperts, "routed_experts", sizeof(MoeExpertsParams), 6, 10, InferFused,
+// up_bias? [F, E], down_bias? [W, E], y_init? [W, T]): MoeExpertsParams: the
+// routed experts with separate gate and up, Σ_u weights · scale[ids] ·
+// (down[ids] · glu(gate[ids] · x + gate_bias[ids], up[ids] · x +
+// up_bias[ids]) + down_bias[ids]) [+ y_init], [W, T] (components/moe.cc
+// EmitExperts' unscaled-product form; W <= W_pad and F <= F_pad allow
+// 128-padded trellis weights; when optional y_init is present, output 0
+// aliases y_init in place).
+LLMP_FUSED(kRoutedExperts, "routed_experts", sizeof(MoeExpertsParams), 6, 11, InferFused,
            ValidateRoutedExperts, kFixed, kWhole, true, DecomposeRoutedExperts, kDecomposition, 0,
-           -1, -1)
+           10, -1)
 // (state_kv [C, S], state_score [C, S], kv [C, T], score [C, T],
 // read_idxs [ratio * B * (overlap ? 2 : 1)] I32): CompressorParams:
 // each block's rows from [state | current] softmax pooled per channel.

@@ -872,6 +872,12 @@ class Call final : public SelectedCall {
         o.rows_max = kMoeFusedRows;
         o.heavy_rows = heavy_rows;
         o.fp8_prefill = fp8_prefill;
+        if (y_init) {
+          if (Address(y_init) != o.y) {
+            return Reject("the fused prefill MoE's y_init must alias its output");
+          }
+          o.accumulate_out = true;
+        }
         if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
         if (heavy_rows > 0) {
@@ -1438,6 +1444,7 @@ class Call final : public SelectedCall {
   TensorRef routing;
   TensorRef scale;
   TensorRef g_bias, u_bias, d_bias;
+  TensorRef y_init;
   bool bias_f32 = false;
   std::uint64_t routing_stride = 0;
   int bits_down = 0, activation = 0;
@@ -1756,6 +1763,7 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   const auto* g_bias = operand(7);
   const auto* u_bias = operand(8);
   const auto* d_bias = operand(9);
+  const auto* y_init = operand(10);
   const auto* y = operand(execution::kOutputOperand);
   if (!g || !u || !d || !x || !ids || !w) return false;
   for (const auto* weight : {g, u, d}) {
@@ -1831,6 +1839,12 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   };
   if (!check_bias(g_bias, logical_hidden) || !check_bias(u_bias, logical_hidden) ||
       !check_bias(d_bias, logical_width))
+    return false;
+  if (y_init &&
+      (!prefill || y_init->encoding != format::Encoding::kF32 ||
+       y_init->layout != format::Layout::kDense ||
+       y_init->ne != std::array{logical_width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
+       !packed(*y_init, 4)))
     return false;
   if (y && y->ne[0] != 0 &&
       (y->ne != std::array{logical_width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
@@ -3323,9 +3337,9 @@ class Source final : public kernels::SelectedSource {
   std::expected<std::unique_ptr<SelectedCall>, Failure> Coop(
       const ir::Node& node, std::span<const SelectedOperand> inputs,
       std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {
-    if (node.key != ir::Fused(ir::FusedKind::kRoutedExperts) || node.nsrc < 6 || node.nsrc > 10 ||
+    if (node.key != ir::Fused(ir::FusedKind::kRoutedExperts) || node.nsrc < 6 || node.nsrc > 11 ||
         inputs.size() != node.nsrc || outputs.size() != 1 || !defaults_)
-      return Reject("the fused EXL3 MoE requires six to ten inputs, one output and defaults");
+      return Reject("the fused EXL3 MoE requires six to eleven inputs, one output and defaults");
     const bool prefill = call->kind == Kind::kMoeFused;
     const auto params = node.Params<ir::MoeExpertsParams>();
     const bool fp8_prefill = params.glu.arithmetic == ir::ProductArithmetic::kMxfp8F32;
@@ -3427,6 +3441,17 @@ class Source final : public kernels::SelectedSource {
         !take_bias(8, logical_hidden, call->u_bias) || !take_bias(9, logical_width, call->d_bias))
       return Reject("the fused EXL3 MoE's bias is not contiguous F16/F32 [dim, experts]");
     call->bias_f32 = bias_enc && *bias_enc == format::Encoding::kF32;
+    if (node.nsrc > 10 && inputs[10].tensor) {
+      if (!prefill) {
+        return Reject("the fused decode EXL3 MoE does not support in-place y_init accumulation");
+      }
+      const auto& yi = inputs[10];
+      if (!dense(yi, format::Encoding::kF32) || !ir::IsContiguous(yi.desc) ||
+          yi.desc.ne(0) != logical_width || yi.desc.ne(1) != tokens) {
+        return Reject("the fused EXL3 MoE's y_init is not contiguous F32 [width, tokens]");
+      }
+      call->y_init = yi.tensor;
+    }
     for (std::size_t j = 0; j < 3; ++j) {
       const auto parts = RoutedPhysicalParts(inputs[j]);
       if (!parts) return std::unexpected(parts.error());

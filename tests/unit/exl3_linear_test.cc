@@ -3088,4 +3088,196 @@ TEST_F(Exl3LinearTest, MoeFusedPromptFp8MatchesF16Reference) {
   }
 }
 
+TEST_F(Exl3LinearTest, MoeFusedAccumulateOutMatchesReferenceAndSkipsMemset) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+
+  constexpr int kWidth = 512;
+  constexpr int kHidden = 256;
+  constexpr int kExperts = 8;
+  constexpr int kTopk = 4;
+  constexpr int kTokens = 160;
+  constexpr int kTestBits = 4;
+  constexpr llmp::format::Codebook kCb = llmp::format::Codebook::kMul1;
+
+  const auto w = static_cast<std::uint64_t>(kWidth);
+  const auto f = static_cast<std::uint64_t>(kHidden);
+  const auto e = static_cast<std::uint64_t>(kExperts);
+  const auto u = static_cast<std::uint64_t>(kTopk);
+  const auto tok = static_cast<std::uint64_t>(kTokens);
+  const std::uint64_t assign = tok * u;
+
+  const exl3::Weights gu_proto{.k = kWidth, .n = kHidden, .bits = kTestBits, .codebook = kCb};
+  const exl3::Weights d_proto{.k = kHidden, .n = kWidth, .bits = kTestBits, .codebook = kCb};
+  const std::uint64_t gu_t_bytes = exl3::TrellisBytes(gu_proto);
+  const std::uint64_t d_t_bytes = exl3::TrellisBytes(d_proto);
+
+  std::uint32_t rng = 0x71c3a509U;
+  auto next_u32 = [&]() {
+    rng = (rng * 1664525U) + 1013904223U;
+    return rng;
+  };
+  auto make_trellis = [&](std::uint64_t bytes) {
+    std::vector<std::uint8_t> buf(bytes);
+    for (std::size_t i = 0; i < bytes; i += 4) {
+      const std::uint32_t v = next_u32();
+      std::memcpy(buf.data() + i, &v, std::min<std::size_t>(4, bytes - i));
+    }
+    return buf;
+  };
+  auto make_halves = [&](std::size_t count, float amp) {
+    std::vector<__half> out(count);
+    for (auto& h : out) {
+      const float v =
+          (static_cast<float>(static_cast<int>(next_u32() & 1023U) - 512) / 512.0F) * amp;
+      h = __float2half_rn(v);
+    }
+    return out;
+  };
+
+  std::array<std::uint64_t, 3> t_dev{};
+  std::array<std::uint64_t, 3> suh_dev{};
+  std::array<std::uint64_t, 3> svh_dev{};
+  for (std::size_t j = 0; j < 3; ++j) {
+    const bool down = (j == 2);
+    t_dev[j] = Upload(Placement::kCudaMalloc, make_trellis(e * (down ? d_t_bytes : gu_t_bytes)));
+    suh_dev[j] = Upload(Placement::kCudaMalloc, make_halves(e * (down ? f : w), 1.0F));
+    svh_dev[j] = Upload(Placement::kCudaMalloc, make_halves(e * (down ? w : f), 0.25F));
+  }
+  const std::uint64_t x_dev = Upload(Placement::kCudaMalloc, make_halves(tok * w, 0.5F));
+
+  // Token 0 has all-zero routing weights so PromptDown/Gather adds 0.0 to it;
+  // preserving y_init bit-for-bit on token 0 proves cudaMemsetAsync was skipped.
+  std::vector<std::int32_t> ids(assign);
+  std::vector<float> rw(assign);
+  for (int t = 0; t < kTokens; ++t) {
+    for (int k = 0; k < kTopk; ++k) {
+      const std::size_t idx = (static_cast<std::size_t>(t) * u) + static_cast<std::size_t>(k);
+      ids[idx] = ((t * 5) + (k * 2)) % kExperts;
+      rw[idx] = (t == 0) ? 0.0F : (0.1F + (0.05F * static_cast<float>(k)));
+    }
+  }
+  const std::uint64_t ids_dev = Upload(Placement::kCudaMalloc, ids);
+  const std::uint64_t weights_dev = Upload(Placement::kCudaMalloc, rw);
+
+  const std::size_t n_out = tok * w;
+  std::vector<float> y_init(n_out);
+  for (std::size_t i = 0; i < n_out; ++i) {
+    y_init[i] = (static_cast<float>(static_cast<int>(next_u32() & 2047U) - 1024) / 256.0F) + 0.125F;
+  }
+
+  exl3::MoeFusedOperands o{};
+  o.codebook = kCb;
+  o.bits_gu = kTestBits;
+  o.bits_d = kTestBits;
+  o.experts = kExperts;
+  o.used = kTopk;
+  o.tokens = kTokens;
+  o.width = kWidth;
+  o.hidden = kHidden;
+  o.act = 0;  // SiLU
+  o.x = x_dev;
+  o.ids = ids_dev;
+  o.ids_stride = u * 4ULL;
+  o.weights = weights_dev;
+  o.weights_stride = u * 4ULL;
+  for (std::size_t j = 0; j < 3; ++j) {
+    o.trellis[j] = t_dev[j];
+    o.trellis_pitch[j] = (j == 2) ? d_t_bytes : gu_t_bytes;
+    o.suh[j] = suh_dev[j];
+    o.suh_pitch[j] = ((j == 2) ? f : w) * 2ULL;
+    o.svh[j] = svh_dev[j];
+    o.svh_pitch[j] = ((j == 2) ? w : f) * 2ULL;
+  }
+  o.groups = 1;
+  o.rows_max = exl3::kMoeFusedRows;
+  o.tables = Allocate(Placement::kCudaMalloc, 9ULL * e * 8ULL);
+  o.count = Allocate(Placement::kCudaMalloc, (e + 1ULL) * 8ULL);
+  o.slot_base = Allocate(Placement::kCudaMalloc, e * 8ULL);
+  o.token_sorted = Allocate(Placement::kCudaMalloc, assign * 8ULL);
+  o.weight_sorted = Allocate(Placement::kCudaMalloc, assign * 2ULL);
+  o.slot_of = Allocate(Placement::kCudaMalloc, assign * 4ULL);
+  o.order = Allocate(Placement::kCudaMalloc, e * 4ULL);
+  const std::uint64_t temp_rows =
+      static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(exl3::kMoeFusedRows);
+  const std::uint64_t state_g = Allocate(Placement::kCudaMalloc, temp_rows * w * 2ULL);
+  const std::uint64_t state_u = Allocate(Placement::kCudaMalloc, temp_rows * w * 2ULL);
+  const std::uint64_t interm_g = Allocate(Placement::kCudaMalloc, temp_rows * f * 2ULL);
+  const std::uint64_t interm_u = Allocate(Placement::kCudaMalloc, temp_rows * f * 2ULL);
+  const std::uint64_t slots = Allocate(Placement::kCudaMalloc, assign * w * 2ULL);
+  const int item_cap = exl3::MoeFusedPromptItemCap(kTokens, kTopk, kExperts);
+  const std::uint64_t xgu_bytes =
+      std::max(exl3::MoeFusedPromptXguBytes(kTokens, kTopk, kWidth, false),
+               exl3::MoeFusedPromptXguBytes(kTokens, kTopk, kWidth, true));
+  const std::uint64_t xd_bytes =
+      std::max(exl3::MoeFusedPromptXdBytes(kTokens, kTopk, kHidden, false),
+               exl3::MoeFusedPromptXdBytes(kTokens, kTopk, kHidden, true));
+  const std::uint64_t prompt_xgu = Allocate(Placement::kCudaMalloc, xgu_bytes);
+  const std::uint64_t prompt_xd = Allocate(Placement::kCudaMalloc, xd_bytes);
+  const std::uint64_t prompt_items =
+      Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(item_cap) * 16ULL);
+  const std::uint64_t prompt_waves = Allocate(Placement::kCudaMalloc, 256ULL);
+  const std::uint64_t prompt_counts = Allocate(Placement::kCudaMalloc, 256ULL);
+
+  const auto check_mode = [&](const char* label, bool use_prompt, bool use_fp8) {
+    exl3::MoeFusedOperands cfg = o;
+    cfg.fp8_prefill = use_fp8;
+    if (use_prompt) {
+      cfg.prompt_xgu = prompt_xgu;
+      cfg.prompt_xd = prompt_xd;
+      cfg.prompt_items = prompt_items;
+      cfg.prompt_waves = prompt_waves;
+      cfg.prompt_counts = prompt_counts;
+      cfg.prompt_item_cap = item_cap;
+    } else {
+      cfg.state_g = state_g;
+      cfg.state_u = state_u;
+      cfg.interm_g = interm_g;
+      cfg.interm_u = interm_u;
+      cfg.slots = slots;
+    }
+    const std::uint64_t y_ref_dev = Allocate(Placement::kCudaMalloc, n_out * 4ULL);
+    cfg.y = y_ref_dev;
+    cfg.accumulate_out = false;
+    ASSERT_TRUE(launch->PrepareMoeFused(cfg).has_value()) << label;
+    const auto ref_res = launch->MoeFused(cfg);
+    if (use_fp8 && !ref_res.has_value() && ref_res.error().error == exl3::KernelError::kRejected) {
+      return;
+    }
+    ASSERT_TRUE(ref_res.has_value()) << label << ": " << ref_res.error().detail;
+    Finish(stream_);
+
+    const std::uint64_t y_acc_dev = Upload(Placement::kCudaMalloc, y_init);
+    cfg.y = y_acc_dev;
+    cfg.accumulate_out = true;
+    const auto acc_res = launch->MoeFused(cfg);
+    ASSERT_TRUE(acc_res.has_value()) << label << ": " << acc_res.error().detail;
+    Finish(stream_);
+    ASSERT_FALSE(launch->faulted()) << label;
+
+    const auto rb = Download(y_ref_dev, n_out * 4ULL);
+    const auto ab = Download(y_acc_dev, n_out * 4ULL);
+    std::vector<float> routed(n_out);
+    std::vector<float> got(n_out);
+    std::memcpy(routed.data(), rb.data(), rb.size());
+    std::memcpy(got.data(), ab.data(), ab.size());
+
+    float max_err = 0.0F;
+    for (std::size_t i = 0; i < n_out; ++i) {
+      ASSERT_TRUE(std::isfinite(got[i])) << label;
+      const float expected = y_init[i] + routed[i];
+      max_err = std::max(max_err, std::fabs(got[i] - expected));
+    }
+    EXPECT_LE(max_err, 1e-4F) << label << " max_err=" << max_err;
+    // Token 0 has all-zero routing weights: y_init must survive intact (no memset).
+    for (std::size_t c = 0; c < w; ++c) {
+      EXPECT_FLOAT_EQ(got[c], y_init[c]) << label << " token0 col=" << c;
+    }
+  };
+
+  check_mode("GatherFallback", /*use_prompt=*/false, /*use_fp8=*/false);
+  check_mode("PromptF16", /*use_prompt=*/true, /*use_fp8=*/false);
+  check_mode("PromptFp8", /*use_prompt=*/true, /*use_fp8=*/true);
+}
+
 }  // namespace

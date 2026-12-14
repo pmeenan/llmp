@@ -5732,68 +5732,110 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
       !b.Add(ri)) {
     return std::nullopt;
   }
-  const std::array<TensorId, 1> outs = {er.out[0]};
-  if (!b.Closed(outs)) {
-    return std::nullopt;
-  }
-  ir::MoeExpertsParams params{
-      .glu = c.node(gl).Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(gl).out[0]).ne(0))};
-  const std::array<TensorId, 10> all = {
-      c.node(mg).src[0], c.node(mu).src[0],           c.node(md).src[0], x,       ids,
-      er.src[1],         gd ? gd->scale : TensorId{}, gate_bias,         up_bias, down_bias};
-  std::size_t count = 6;
-  for (std::size_t i = 6; i < all.size(); ++i) {
-    if (all[i].valid()) count = i + 1;
-  }
-  const std::span<const TensorId> s(all.data(), count);
-  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
-  bool upgraded_mxfp8 = false;
-  if (*ag == ir::ProductArithmetic::kMxfp8F32) {
-    params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
-    if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+  const auto try_build = [&](Building b_try, NodeId out_node,
+                             TensorId y_init) -> std::optional<Match> {
+    const std::array<TensorId, 1> outs = {c.node(out_node).out[0]};
+    if (!b_try.Closed(outs)) {
       return std::nullopt;
     }
-  } else {
-    const bool mxfp8_candidate = std::ranges::contains(c.view().policy().numerical_candidates,
-                                                       NumericalChange::kMxfp8ProductInput);
-    const bool all_qualified =
-        mxfp8_candidate ||
-        (c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mg)) &&
-         c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mu)) &&
-         c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(md)));
-    if (all_qualified) {
-      ir::MoeExpertsParams fp8_params = params;
-      fp8_params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
-      if (Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(fp8_params))) {
-        params = fp8_params;
-        upgraded_mxfp8 = true;
+    ir::MoeExpertsParams params{
+        .glu = c.node(gl).Params<ir::GluParams>(),
+        .hidden = static_cast<std::uint32_t>(c.tensor(c.node(gl).out[0]).ne(0))};
+    const std::array<TensorId, 11> all = {c.node(mg).src[0],
+                                          c.node(mu).src[0],
+                                          c.node(md).src[0],
+                                          x,
+                                          ids,
+                                          er.src[1],
+                                          gd ? gd->scale : TensorId{},
+                                          gate_bias,
+                                          up_bias,
+                                          down_bias,
+                                          y_init};
+    std::size_t count = 6;
+    for (std::size_t i = 6; i < all.size(); ++i) {
+      if (all[i].valid()) count = i + 1;
+    }
+    const std::span<const TensorId> s(all.data(), count);
+    const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+    bool upgraded_mxfp8 = false;
+    if (*ag == ir::ProductArithmetic::kMxfp8F32) {
+      params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+      if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+        return std::nullopt;
+      }
+    } else {
+      const bool mxfp8_candidate = std::ranges::contains(c.view().policy().numerical_candidates,
+                                                         NumericalChange::kMxfp8ProductInput);
+      const bool all_qualified =
+          mxfp8_candidate ||
+          (c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mg)) &&
+           c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(mu)) &&
+           c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), c.node(md)));
+      if (all_qualified) {
+        ir::MoeExpertsParams fp8_params = params;
+        fp8_params.glu.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+        if (Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(fp8_params))) {
+          params = fp8_params;
+          upgraded_mxfp8 = true;
+        }
+      }
+      if (!upgraded_mxfp8 &&
+          !Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+        return std::nullopt;
       }
     }
-    if (!upgraded_mxfp8 &&
-        !Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
-      return std::nullopt;
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(out_node));
+      std::array<TensorId, 11> src{};
+      for (std::size_t i = 0; i < count; ++i) {
+        src.at(i) = all.at(i).valid() ? r.Map(all.at(i)) : TensorId{};
+      }
+      r.Set(g.node(out_node).out[0],
+            r.builder().Fused(FusedKind::kRoutedExperts,
+                              std::span<const TensorId>(src.data(), count), params)[0]);
+    };
+    const std::array<std::pair<NodeId, int>, 1> place{{{out_node, 0}}};
+    auto match = b_try.Finish(place, std::move(emit), {}, false, false,
+                              *ag == ir::ProductArithmetic::kMxfp8F32);
+    if (match && upgraded_mxfp8) {
+      match->numerical_change = NumericalChange::kMxfp8ProductInput;
+      match->numerical_sites = {mg, mu, md};
     }
-  }
-  auto emit = [=](RewriteContext& r, int) {
-    const ir::Graph& g = r.original();
-    ContextOf(r, g.node(anchor));
-    std::array<TensorId, 10> src{};
-    for (std::size_t i = 0; i < count; ++i) {
-      src.at(i) = all.at(i).valid() ? r.Map(all.at(i)) : TensorId{};
-    }
-    r.Set(g.node(anchor).out[0],
-          r.builder().Fused(FusedKind::kRoutedExperts, std::span<const TensorId>(src.data(), count),
-                            params)[0]);
+    return match;
   };
-  const std::array<std::pair<NodeId, int>, 1> place{{{anchor, 0}}};
-  auto match =
-      b.Finish(place, std::move(emit), {}, false, false, *ag == ir::ProductArithmetic::kMxfp8F32);
-  if (match && upgraded_mxfp8) {
-    match->numerical_change = NumericalChange::kMxfp8ProductInput;
-    match->numerical_sites = {mg, mu, md};
+  // Prefer in-place accumulation onto a single-consumer, non-escaping F32
+  // addend (e.g. `Add(routed, shexp)`): emitting `kRoutedExperts` at `add`
+  // schedules `shexp` first into `out` and lets fused prefill skip zeroing
+  // `out` and eliminate downstream `y_add` reads. Falls back to the 10-source
+  // form when no implementation accepts source 10 (e.g. decode coop).
+  if (const auto add = OnlyOf(c, er.out[0], Op::kAdd)) {
+    const ir::Node& an = c.node(*add);
+    if (an.nsrc == 2 && an.batch == er.batch) {
+      const TensorId other = (an.src[0] == er.out[0]) ? an.src[1] : an.src[0];
+      if ((an.src[0] == er.out[0] || an.src[1] == er.out[0]) && other.valid() &&
+          other != er.out[0] && !b.Has(Made(c, other)) && Only(c, other) == *add &&
+          !c.external(other)) {
+        const ir::TensorDesc& od = c.tensor(other);
+        const ir::TensorDesc& ed = c.tensor(er.out[0]);
+        const ir::TensorDesc& add_out_d = c.tensor(an.out[0]);
+        if (od.role == ir::Role::kActivation && !od.is_view() &&
+            od.format.encoding == Encoding::kF32 && od.format.layout == format::Layout::kDense &&
+            ir::IsContiguous(od) && od.shape().ne == ed.shape().ne &&
+            add_out_d.format.encoding == Encoding::kF32 && add_out_d.shape().ne == ed.shape().ne &&
+            od.segment == ed.segment && add_out_d.segment == ed.segment) {
+          Building b_accum = b;
+          if (b_accum.Add(*add)) {
+            if (auto match = try_build(std::move(b_accum), *add, other)) {
+              return match;
+            }
+          }
+        }
+      }
+    }
   }
-  return match;
+  return try_build(std::move(b), anchor, TensorId{});
 }
 
 // moe_glu: the experts' products times their scales and the GLU (GGML's
