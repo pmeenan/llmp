@@ -63,6 +63,7 @@
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
+#include "kernels/ggml/l2_prefetch.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
@@ -3616,6 +3617,248 @@ TEST_F(GgmlOpsTest, MulMatTransposedW512x128x64ColdBenchmark) {
   }
   ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
   ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
+TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  const std::uint64_t l2_bytes = llmp::kernels::ggml::QueryL2PrefetchCacheBytes(launch->device());
+  const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
+  EXPECT_EQ(eligible, l2_bytes >= llmp::kernels::ggml::kL2PrefetchMinL2Bytes);
+
+  // Part A: End-to-end BoundGraph executor test (low-BW RouteKernel window
+  // followed by 2.45 MB F16 Float16Vec256 GEMV, rows == 1).
+  {
+    auto arena = TensorArena::Create(32).value();
+    ggml_context* ctx = arena.context();
+    constexpr std::int64_t kK = 5120;
+    constexpr std::int64_t kN = 240;  // 5120 * 240 * 2 = 2,457,600 B (~2.34 MiB)
+    constexpr std::int64_t kExperts = 256;
+    constexpr std::int64_t kUsed = 8;
+
+    const auto logits_h = Values(701, static_cast<std::size_t>(kExperts), 1.0F);
+    const auto bias_h = Values(702, static_cast<std::size_t>(kExperts), 0.1F);
+    const auto x_h = Values(703, static_cast<std::size_t>(kK), 0.25F);
+    const auto w_h = Halves(704, static_cast<std::size_t>(kK * kN), 0.25F);
+
+    ggml_tensor* logits =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, 1), logits_h);
+    ggml_tensor* bias =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+    ggml_tensor* route = Place(Memory::kCudaMalloc,
+                               llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr,
+                                                              kUsed, true, 0.0F, 1.0F));
+    ggml_tensor* w =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+    ggml_tensor* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x_h);
+    ggml_tensor* y = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, w, x));
+    ASSERT_NE(route, nullptr);
+    ASSERT_NE(y, nullptr);
+    Finish();
+
+    auto registry = llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations());
+    ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+    llmp::kernels::ggml::GraphPlan plan;
+    plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+        .operation = llmp::ir::Primitive(llmp::ir::Op::kRoute),
+        .implementation = llmp::kernels::ggml::kDsv4RouteName,
+        .nodes = {route},
+    });
+    plan.steps.push_back(llmp::kernels::ggml::PlanStep{
+        .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+        .implementation = llmp::kernels::ggml::kMulMatBf16Vec,
+        .nodes = {y},
+    });
+    auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+    // Eager run must not fork side-stream prefetch.
+    llmp::kernels::ggml::ResetL2PrefetchForkCount();
+    ASSERT_TRUE(bound->Run(*launch).has_value());
+    Finish();
+    EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), 0U);
+    const std::vector<float> eager_y = Download(y);
+
+    // CUDA-graph capture must fork once when L2 >= 16 MiB and match bit-for-bit.
+    llmp::kernels::ggml::ResetL2PrefetchForkCount();
+    auto graph = launch->Capture([&](LaunchContext& lc) { return bound->Run(lc); });
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+    const std::uint64_t executor_forks = llmp::kernels::ggml::L2PrefetchForkCount();
+    EXPECT_EQ(executor_forks, eligible ? 1U : 0U);
+
+    ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+    ASSERT_TRUE(launch->Launch(*graph).has_value());
+    Finish();
+    const std::vector<float> graph_y = Download(y);
+    ASSERT_EQ(graph_y.size(), eager_y.size());
+    for (std::size_t idx = 0; idx < eager_y.size(); ++idx) {
+      ASSERT_EQ(graph_y[idx], eager_y[idx]) << "bit-exact mismatch at idx=" << idx;
+    }
+    std::cout << "L2Prefetch executor test: l2_bytes=" << l2_bytes
+              << " eligible=" << (eligible ? 1 : 0) << " forks=" << executor_forks
+              << " graph_nodes=" << graph->nodes() << "\n";
+  }
+
+  // Part B: Standalone cold-ring CUDA-graph microbenchmark simulating a ~10 us
+  // low-BW compute window followed by a 2.45 MB F16 Float16Vec256 GEMV.
+  constexpr std::int64_t kK = 5120;
+  constexpr std::int64_t kN = 240;  // 2,457,600 B per weight matrix
+  constexpr std::int64_t kExperts = 256;
+  constexpr std::int64_t kUsed = 8;
+  constexpr int kRing = 16;  // 16 * 2.45 MB = 39.3 MB > 24 MiB L2 (strictly cold)
+  constexpr int kWindowOps = 3;
+  constexpr int kReplays = 16;
+
+  auto arena = TensorArena::Create(128).value();
+  ggml_context* ctx = arena.context();
+
+  const auto logits_h = Values(801, static_cast<std::size_t>(kExperts), 1.0F);
+  const auto bias_h = Values(802, static_cast<std::size_t>(kExperts), 0.1F);
+  const auto x_h = Values(803, static_cast<std::size_t>(kK), 0.25F);
+  ggml_tensor* logits =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExperts, 1), logits_h);
+  ggml_tensor* bias =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kExperts), bias_h);
+  ggml_tensor* route = Place(
+      Memory::kCudaMalloc,
+      llmp::kernels::ggml::Dsv4Route(ctx, logits, bias, nullptr, nullptr, kUsed, true, 0.0F, 1.0F));
+  ggml_tensor* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kK, 1), x_h);
+
+  std::vector<ggml_tensor*> weights(static_cast<std::size_t>(kRing));
+  std::vector<ggml_tensor*> outputs_base(static_cast<std::size_t>(kRing));
+  std::vector<ggml_tensor*> outputs_pref(static_cast<std::size_t>(kRing));
+  for (int r = 0; r < kRing; ++r) {
+    const auto w_h =
+        Halves(900ULL + static_cast<std::uint64_t>(r), static_cast<std::size_t>(kK * kN), 0.25F);
+    weights[static_cast<std::size_t>(r)] =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kK, kN), w_h);
+    outputs_base[static_cast<std::size_t>(r)] =
+        Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, weights[static_cast<std::size_t>(r)], x));
+    outputs_pref[static_cast<std::size_t>(r)] =
+        Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, weights[static_cast<std::size_t>(r)], x));
+  }
+  Finish();
+
+  auto run_window = [&](LaunchContext& lc) -> std::expected<void, KernelFailure> {
+    for (int w = 0; w < kWindowOps; ++w) {
+      if (auto r = llmp::kernels::ggml::RunDsv4Route(lc, route); !r) return r;
+    }
+    return {};
+  };
+
+  auto window_graph = launch->Capture([&](LaunchContext& lc) -> std::expected<void, KernelFailure> {
+    for (int r = 0; r < kRing; ++r) {
+      if (auto res = run_window(lc); !res) return res;
+    }
+    return {};
+  });
+  ASSERT_TRUE(window_graph.has_value()) << window_graph.error().detail;
+
+  auto baseline_graph =
+      launch->Capture([&](LaunchContext& lc) -> std::expected<void, KernelFailure> {
+        for (int r = 0; r < kRing; ++r) {
+          if (auto res = run_window(lc); !res) return res;
+          if (auto res =
+                  llmp::kernels::ggml::MulMatBf16Vec(lc, outputs_base[static_cast<std::size_t>(r)]);
+              !res) {
+            return res;
+          }
+        }
+        return {};
+      });
+  ASSERT_TRUE(baseline_graph.has_value()) << baseline_graph.error().detail;
+
+  llmp::kernels::ggml::ResetL2PrefetchForkCount();
+  auto prefetch_graph =
+      launch->Capture([&](LaunchContext& lc) -> std::expected<void, KernelFailure> {
+        for (int r = 0; r < kRing; ++r) {
+          const ggml_tensor* w_t = weights[static_cast<std::size_t>(r)];
+          const std::array<llmp::kernels::ggml::L2PrefetchSpan, 1> spans{
+              llmp::kernels::ggml::L2PrefetchSpan{.data = w_t->data, .bytes = ggml_nbytes(w_t)},
+          };
+          auto forked = llmp::kernels::ggml::ForkL2Prefetch(lc, spans);
+          if (!forked) return std::unexpected(forked.error());
+          auto res = run_window(lc);
+          if (*forked) {
+            auto joined = llmp::kernels::ggml::JoinL2Prefetch(lc);
+            if (!res) return res;
+            if (!joined) return joined;
+          } else if (!res) {
+            return res;
+          }
+          if (auto mm =
+                  llmp::kernels::ggml::MulMatBf16Vec(lc, outputs_pref[static_cast<std::size_t>(r)]);
+              !mm) {
+            return mm;
+          }
+        }
+        return {};
+      });
+  ASSERT_TRUE(prefetch_graph.has_value()) << prefetch_graph.error().detail;
+  const std::uint64_t bench_forks = llmp::kernels::ggml::L2PrefetchForkCount();
+  EXPECT_EQ(bench_forks, eligible ? static_cast<std::uint64_t>(kRing) : 0U);
+
+  // Verify exact bit-for-bit output match across all kRing slots.
+  ASSERT_TRUE(launch->Launch(*baseline_graph).has_value());
+  ASSERT_TRUE(launch->Launch(*prefetch_graph).has_value());
+  Finish();
+  for (int r = 0; r < kRing; ++r) {
+    const std::vector<float> ref = Download(outputs_base[static_cast<std::size_t>(r)]);
+    const std::vector<float> got = Download(outputs_pref[static_cast<std::size_t>(r)]);
+    ASSERT_EQ(got.size(), ref.size());
+    for (std::size_t idx = 0; idx < ref.size(); ++idx) {
+      ASSERT_EQ(got[idx], ref[idx]) << "slot=" << r << " idx=" << idx;
+    }
+  }
+
+  // Warmup + interleaved ABBA CUDA-graph timing.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(launch->Launch(*window_graph).has_value());
+    ASSERT_TRUE(launch->Launch(*baseline_graph).has_value());
+    ASSERT_TRUE(launch->Launch(*prefetch_graph).has_value());
+  }
+  Finish();
+
+  cudaEvent_t ev0{};
+  cudaEvent_t ev1{};
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  auto* const cu_stream = static_cast<cudaStream_t>(launch->native_stream().handle);
+
+  auto measure_us = [&](const llmp::kernels::ggml::CapturedGraph& g) -> double {
+    EXPECT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    for (int i = 0; i < kReplays; ++i) {
+      EXPECT_TRUE(launch->Launch(g).has_value());
+    }
+    EXPECT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    Finish();
+    float ms = 0.0F;
+    EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(kReplays * kRing);
+  };
+
+  const double window_us = measure_us(*window_graph);
+  const double base_a = measure_us(*baseline_graph);
+  const double pref_a = measure_us(*prefetch_graph);
+  const double pref_b = measure_us(*prefetch_graph);
+  const double base_b = measure_us(*baseline_graph);
+  const double base_total_us = 0.5 * (base_a + base_b);
+  const double pref_total_us = 0.5 * (pref_a + pref_b);
+  const double base_gemv_us = std::max(0.01, base_total_us - window_us);
+  const double pref_gemv_us = std::max(0.01, pref_total_us - window_us);
+  const double gemv_speedup_pct = ((base_gemv_us - pref_gemv_us) / base_gemv_us) * 100.0;
+  const double total_speedup_pct = ((base_total_us - pref_total_us) / base_total_us) * 100.0;
+
+  std::cout << std::format(
+      "Bench COLD CUDA-Graph L2Prefetch (2.45 MB F16 Float16Vec256, ring={}, forks={}): "
+      "window={:.2f} us | baseline={:.2f} us (gemv={:.2f} us) | prefetch={:.2f} us "
+      "(gemv={:.2f} us) | gemv_speedup={:.1f}% | total_speedup={:.1f}%\n",
+      kRing, bench_forks, window_us, base_total_us, base_gemv_us, pref_total_us, pref_gemv_us,
+      gemv_speedup_pct, total_speedup_pct);
+
+  ASSERT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
 }  // namespace

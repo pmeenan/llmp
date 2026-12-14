@@ -33,6 +33,7 @@
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
+#include "kernels/ggml/l2_prefetch.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
@@ -902,6 +903,98 @@ struct ScratchCacheBoundaryGuard {
     if (launch != nullptr) launch->InvalidateScratchCache();
   }
 };
+
+// Capability-gated CUDA-graph L2 side-stream prefetch helpers for C1 decode.
+// Only near-zero-DRAM-BW compute / 1-SM windows fork the 2-CTA prefetcher;
+// heavy GEMV / MoE / selected-source steps never overlap with it.
+bool IsRowInvariantStepName(std::string_view name) {
+  return name == kMulMatVecFRows || name == kMulMatVecQRows || name == kMulMatIdVecQRows ||
+         name == kGemvBf16InvariantName;
+}
+
+bool IsLowBwPrefetchWindow(std::string_view name) {
+  return name == kSinkhornPreCorridorName || name == kSinkhornPostPreCorridorName ||
+         name == kDsv4HcMixName || name == kFlashAttnOwnersMlaName ||
+         name == kFlashAttnMlaFp8Name || name == "ggml.flash_attn_ext.mma_mla" ||
+         name == kDsv4RouteName || name == kMoeRouteName || name == kMoeRouterName ||
+         name == kGdnOwnersConvName || name == kSsmOwnersConvName;
+}
+
+bool IsSmallFloatWeightTensor(const ggml_tensor* w) {
+  if (w == nullptr || w->data == nullptr) return false;
+  if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) {
+    return false;
+  }
+  return ggml_is_contiguous(w);
+}
+
+bool IsSingleDecodeRow(const ggml_tensor* x) {
+  return x != nullptr && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1;
+}
+
+bool ExtractUpcomingSmallDecodeWeights(std::string_view name, std::span<ggml_tensor* const> nodes,
+                                       std::vector<L2PrefetchSpan>& out,
+                                       std::vector<const ggml_tensor*>& storages) {
+  out.clear();
+  storages.clear();
+  if (nodes.empty() || nodes[0] == nullptr) return false;
+
+  std::uint64_t total_bytes = 0;
+  const auto add_weight = [&](const ggml_tensor* w) -> bool {
+    if (!IsSmallFloatWeightTensor(w)) return false;
+    const std::size_t bytes = ggml_nbytes(w);
+    if (bytes == 0 || total_bytes + bytes > kL2PrefetchMaxWeightBytes) return false;
+    total_bytes += bytes;
+    out.push_back(L2PrefetchSpan{.data = w->data, .bytes = bytes});
+    storages.push_back(StorageOf(w));
+    return true;
+  };
+
+  if (name == kMulMatBf16Vec || name == kMulMatAddBf16Vec || name == kMulMatVector ||
+      name == kMulMatAddFused || name == kGemmBf16Name || name == kGemvBf16HcLoName) {
+    const ggml_tensor* node = nodes[0];
+    if (!IsSingleDecodeRow(node->src[1]) || !add_weight(node->src[0])) return false;
+  } else if (name == kMulMatGluFused || name == kMulMatGeGluFused) {
+    if (nodes.size() < 2 || nodes[1] == nullptr) return false;
+    if (!IsSingleDecodeRow(nodes[0]->src[1])) return false;
+    if (!add_weight(nodes[0]->src[0]) || !add_weight(nodes[1]->src[0])) return false;
+  } else if (name == kMulMatBf16Siblings) {
+    const ggml_tensor* node = nodes[0];
+    const int count = static_cast<int>(LlmpOpInt(node, 0));
+    if (count < 2 || count >= GGML_MAX_SRC) return false;
+    if (!IsSingleDecodeRow(node->src[count])) return false;
+    for (int k = 0; k < count; ++k) {
+      if (!add_weight(node->src[k])) return false;
+    }
+  } else if (name == kGdnGateProductsName) {
+    const ggml_tensor* node = nodes[0];
+    if (!IsSingleDecodeRow(node->src[0])) return false;
+    if (!add_weight(node->src[1]) || !add_weight(node->src[2])) return false;
+  } else if (name == kSinkhornPreCorridorName) {
+    const ggml_tensor* node = nodes[0];
+    const ggml_tensor* x = node->src[0];
+    if (x == nullptr || x->ne[2] != 1 || x->ne[3] != 1) return false;
+    if (!add_weight(node->src[1])) return false;
+  } else if (name == kSinkhornPostPreCorridorName) {
+    const ggml_tensor* node = nodes[0];
+    const ggml_tensor* y = node->src[0];
+    if (y == nullptr || y->ne[1] != 1 || y->ne[2] != 1 || y->ne[3] != 1) return false;
+    if (!add_weight(node->src[4])) return false;
+  } else {
+    return false;
+  }
+
+  return total_bytes >= kL2PrefetchMinWeightBytes && total_bytes <= kL2PrefetchMaxWeightBytes;
+}
+
+bool IsPrefetchLookaheadBarrier(std::string_view name) {
+  return name == "selected" || IsLowBwPrefetchWindow(name) || IsRowInvariantStepName(name) ||
+         name == kMulMatVecQ || name == kMulMatIdVecQ || name == kMulMatQ || name == kMulMatIdQ ||
+         name == kMulMatCublas || name == kMulMatCublasQ || name == kMoeGemvName ||
+         name == kMoeGemmName || name == kMxfp8MoeGemvName || name == kMxfp8MoeGemmName ||
+         name == kMxfp8MulMatVecName || name == kMxfp8SiblingsName;
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const {
@@ -916,8 +1009,66 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
     return RunLanes(launch);
   }
   const ScratchCacheBoundaryGuard guard(native_launch_);
+  const auto step_name = [this](std::size_t idx) -> std::string_view {
+    return std::visit(
+        [](const auto& k) -> std::string_view {
+          using T = std::decay_t<decltype(k)>;
+          if constexpr (std::is_same_v<T, std::unique_ptr<BoundSelectedCall>>) {
+            return "selected";
+          } else {
+            return k.name();
+          }
+        },
+        steps_[idx].kernel);
+  };
+  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  if (allow_prefetch) {
+    for (std::size_t idx = 0; idx < steps_.size(); ++idx) {
+      if (IsRowInvariantStepName(step_name(idx))) {
+        allow_prefetch = false;
+        break;
+      }
+    }
+  }
+  std::vector<L2PrefetchSpan> prefetch_spans;
+  std::vector<const ggml_tensor*> prefetch_storages;
+  constexpr std::size_t kMaxLookahead = 4;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
-    if (auto r = RunStep(launch, i); !r) return r;
+    bool forked = false;
+    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+      const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        const std::string_view next_name = step_name(j);
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
+                                              prefetch_storages)) {
+          bool clobbered = false;
+          for (std::size_t k = i; k < j && !clobbered; ++k) {
+            for (const ggml_tensor* n : steps_[k].nodes) {
+              if (n != nullptr && !Names(n) &&
+                  std::ranges::find(prefetch_storages, StorageOf(n)) != prefetch_storages.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+          }
+          if (!clobbered) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
+        if (IsPrefetchLookaheadBarrier(next_name)) break;
+      }
+    }
+    auto r = RunStep(launch, i);
+    if (forked) {
+      auto joined = JoinL2Prefetch(launch);
+      if (!r) return r;
+      if (!joined) return joined;
+    } else if (!r) {
+      return r;
+    }
   }
   return {};
 }
@@ -928,13 +1079,73 @@ std::expected<void, KernelFailure> BoundGraph::RunSkipping(
   if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_)
     return Rejected("a graph with lanes runs whole");
   const ScratchCacheBoundaryGuard guard(native_launch_);
+  const auto step_name = [this](std::size_t idx) -> std::string_view {
+    return std::visit(
+        [](const auto& k) -> std::string_view {
+          using T = std::decay_t<decltype(k)>;
+          if constexpr (std::is_same_v<T, std::unique_ptr<BoundSelectedCall>>) {
+            return "selected";
+          } else {
+            return k.name();
+          }
+        },
+        steps_[idx].kernel);
+  };
+  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  if (allow_prefetch) {
+    for (std::size_t idx = 0; idx < steps_.size(); ++idx) {
+      if (IsRowInvariantStepName(step_name(idx))) {
+        allow_prefetch = false;
+        break;
+      }
+    }
+  }
+  std::vector<L2PrefetchSpan> prefetch_spans;
+  std::vector<const ggml_tensor*> prefetch_storages;
+  constexpr std::size_t kMaxLookahead = 4;
   std::size_t at = 0;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     if (at < skip.size() && skip[at] == i) {
       ++at;
       continue;
     }
-    if (auto r = RunStep(launch, i); !r) return r;
+    bool forked = false;
+    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+      const std::size_t limit = std::min(steps_.size(), i + 1 + kMaxLookahead);
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        if (std::ranges::binary_search(skip, j)) continue;
+        const std::string_view next_name = step_name(j);
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
+                                              prefetch_storages)) {
+          bool clobbered = false;
+          for (std::size_t k = i; k < j && !clobbered; ++k) {
+            if (k != i && std::ranges::binary_search(skip, k)) continue;
+            for (const ggml_tensor* n : steps_[k].nodes) {
+              if (n != nullptr && !Names(n) &&
+                  std::ranges::find(prefetch_storages, StorageOf(n)) != prefetch_storages.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+          }
+          if (!clobbered) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
+        if (IsPrefetchLookaheadBarrier(next_name)) break;
+      }
+    }
+    auto r = RunStep(launch, i);
+    if (forked) {
+      auto joined = JoinL2Prefetch(launch);
+      if (!r) return r;
+      if (!joined) return joined;
+    } else if (!r) {
+      return r;
+    }
   }
   return {};
 }
@@ -947,8 +1158,67 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
     return RunLanesRange(launch, first, end);
   }
   const ScratchCacheBoundaryGuard guard(native_launch_);
-  for (auto i = first; i != end; ++i)
-    if (auto r = RunStep(launch, i); !r) return r;
+  const auto step_name = [this](std::size_t idx) -> std::string_view {
+    return std::visit(
+        [](const auto& k) -> std::string_view {
+          using T = std::decay_t<decltype(k)>;
+          if constexpr (std::is_same_v<T, std::unique_ptr<BoundSelectedCall>>) {
+            return "selected";
+          } else {
+            return k.name();
+          }
+        },
+        steps_[idx].kernel);
+  };
+  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  if (allow_prefetch) {
+    for (std::size_t idx = first; idx < end; ++idx) {
+      if (IsRowInvariantStepName(step_name(idx))) {
+        allow_prefetch = false;
+        break;
+      }
+    }
+  }
+  std::vector<L2PrefetchSpan> prefetch_spans;
+  std::vector<const ggml_tensor*> prefetch_storages;
+  constexpr std::size_t kMaxLookahead = 4;
+  for (auto i = first; i != end; ++i) {
+    bool forked = false;
+    if (allow_prefetch && IsLowBwPrefetchWindow(step_name(i))) {
+      const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        const std::string_view next_name = step_name(j);
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
+                                              prefetch_storages)) {
+          bool clobbered = false;
+          for (std::size_t k = i; k < j && !clobbered; ++k) {
+            for (const ggml_tensor* n : steps_[k].nodes) {
+              if (n != nullptr && !Names(n) &&
+                  std::ranges::find(prefetch_storages, StorageOf(n)) != prefetch_storages.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+          }
+          if (!clobbered) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) return std::unexpected(f.error());
+            forked = *f;
+          }
+          break;
+        }
+        if (IsPrefetchLookaheadBarrier(next_name)) break;
+      }
+    }
+    auto r = RunStep(launch, i);
+    if (forked) {
+      auto joined = JoinL2Prefetch(launch);
+      if (!r) return r;
+      if (!joined) return joined;
+    } else if (!r) {
+      return r;
+    }
+  }
   return {};
 }
 
@@ -1042,6 +1312,30 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
     }
     return {};
   };
+  std::vector<L2PrefetchSpan> prefetch_spans;
+  std::vector<const ggml_tensor*> prefetch_storages;
+  const auto step_name = [this](std::size_t idx) -> std::string_view {
+    return std::visit(
+        [](const auto& k) -> std::string_view {
+          using T = std::decay_t<decltype(k)>;
+          if constexpr (std::is_same_v<T, std::unique_ptr<BoundSelectedCall>>) {
+            return "selected";
+          } else {
+            return k.name();
+          }
+        },
+        steps_[idx].kernel);
+  };
+  bool allow_prefetch = launch.capturing() && L2PrefetchDeviceEligible(launch.device());
+  if (allow_prefetch) {
+    for (std::size_t idx = first; idx < end; ++idx) {
+      if (IsRowInvariantStepName(step_name(idx))) {
+        allow_prefetch = false;
+        break;
+      }
+    }
+  }
+  constexpr std::size_t kMaxLookahead = 4;
   std::expected<void, KernelFailure> result;
   for (std::size_t i = first; i < end && result; ++i) {
     while (region < regions_.size() && regions_[region].last < i) {
@@ -1071,7 +1365,45 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         break;
       }
     }
+    bool prefetch_forked = false;
+    if (allow_prefetch && !open && lane == 0 && IsLowBwPrefetchWindow(step_name(i))) {
+      const std::size_t limit = std::min(end, i + 1 + kMaxLookahead);
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        const bool j_in_region =
+            region < regions_.size() && j >= regions_[region].first && j <= regions_[region].last;
+        if (j_in_region) break;
+        const std::string_view next_name = step_name(j);
+        if (ExtractUpcomingSmallDecodeWeights(next_name, steps_[j].nodes, prefetch_spans,
+                                              prefetch_storages)) {
+          bool clobbered = false;
+          for (std::size_t k = i; k < j && !clobbered; ++k) {
+            for (const ggml_tensor* n : steps_[k].nodes) {
+              if (n != nullptr && !Names(n) &&
+                  std::ranges::find(prefetch_storages, StorageOf(n)) != prefetch_storages.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+          }
+          if (!clobbered) {
+            auto f = ForkL2Prefetch(launch, prefetch_spans);
+            if (!f) {
+              result = std::unexpected(f.error());
+              break;
+            }
+            prefetch_forked = *f;
+          }
+          break;
+        }
+        if (IsPrefetchLookaheadBarrier(next_name)) break;
+      }
+    }
+    if (!result) break;
     result = RunStep(launch, i);
+    if (prefetch_forked) {
+      auto joined = JoinL2Prefetch(launch);
+      if (result && !joined) result = std::move(joined);
+    }
     if (open) {
       order.Queued(lane, reads, writes);
     }

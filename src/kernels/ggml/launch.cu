@@ -22,6 +22,7 @@
 #include "common.cuh"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/ggml_support.h"
+#include "kernels/ggml/l2_prefetch.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/scratch_stack.h"
@@ -312,6 +313,7 @@ LaunchContext::~LaunchContext() {
     --cublas_->borrowers_;
   }
   ReleaseLanes();
+  ReleaseL2PrefetchSideStream(this);
   if (ssm_arrival_counters_ != nullptr) {
     (void)cudaFree(ssm_arrival_counters_);
     ssm_arrival_counters_ = nullptr;
@@ -621,6 +623,7 @@ std::expected<void, KernelFailure> LaunchContext::BeginCapture() {
     (void)cudaGetLastError();
     return Rejected("the stream is being captured, or its capture state cannot be read");
   }
+  EnsureL2PrefetchSideStream(this, device_);
   // Thread-local: a call on this thread that a capture cannot hold (a
   // synchronization, an allocation) fails and invalidates the capture
   // instead of running; other threads' calls are unaffected.

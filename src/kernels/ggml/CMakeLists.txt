@@ -116,7 +116,7 @@ if(LLMP_CUDA)
                                                  llmp_cuda_device_memory llmp_warnings)
   set_target_properties(llmp_ggml_support PROPERTIES CUDA_ARCHITECTURES "${architectures}")
 
-  add_library(llmp_ggml_objects OBJECT conv2d_tiled.cu attention_f32.cu launch.cu ops.cu mul_mat_cublas.cu
+  add_library(llmp_ggml_objects OBJECT conv2d_tiled.cu attention_f32.cu l2_prefetch.cu launch.cu ops.cu mul_mat_cublas.cu
                                          fattn.cu ops_ext.cu mul_mat_q.cu mul_mat_q2_d2r.cu hca_tokentile.cu mmvq_rows.cu fattn_mma.cu
                                          fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d192.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_group4.cu fattn_mma_mla.cu fattn_mla_decode.cu mla_kv_prep.cu
                                          llmp_ops.cu llmp_fused.cu llmp_moe.cu vecq.cu mqa_fast.cu mqa_sparse.cu
@@ -246,7 +246,7 @@ if(LLMP_CUDA)
                    fattn_mma_shape.cuh fattn_mma_shape_body.cuh fattn_owner.h fattn_owner.cc fattn_owner.cu fattn_owner_common.h fattn_owner_common.cc fattn_owner_common.cu fattn_owner_kernel.cuh fattn_owner_partial_kernel.cuh fattn_owner_range.cuh fusion.cc
                    fusion.h ggml_support.cu ggml_support.h plan_step.h implementations.cc legacy_row_geometry.h
                    implementations.h llmp_fused.cu gdn_chunked.cu kda.cu ssm_chunked.cu llmp_moe.cu llmp_ops.cc llmp_ops.cu
-                   llmp_ops.h rounded_index_score.h launch.cu launch.h scratch_stack.h
+                   llmp_ops.h rounded_index_score.h l2_prefetch.h l2_prefetch.cu launch.cu launch.h scratch_stack.h
                    mmvq_rows.cu module_digest.cmake imrope_section.cuh rms_norm_order.cuh moe_cutlass.cu moe_cutlass.h moe_layout.h
                    nvfp4_grouped_mma.cuh nvfp4_grouped_mma.cu
                    mxfp8_cutlass.h mxfp8_quant.cuh nvfp4_cutlass.cu nvfp4_cutlass.h
