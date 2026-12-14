@@ -414,6 +414,43 @@ void ExpectPlacedDisjoint(const StepPlan& p) {
     for (const ir::TensorId o : g.nodes()[i].outputs()) read(o, end);
     break;
   }
+  // Track verified in-place contiguous dim-1 Concat sub-slices (child -> parent)
+  // so PlaceActivations's zero-copy Concat aliasing is accepted only when the
+  // exact sub-slice geometry and non-overlapping partition hold.
+  std::map<std::uint32_t, std::uint32_t> concat_parent;
+  for (std::size_t s = 0; s < p.steps.size(); ++s) {
+    if (p.steps[s].nodes.size() != 1) continue;
+    const ir::Node& n = g.node(p.steps[s].nodes[0]);
+    if (n.key != ir::Primitive(ir::Op::kConcat) || n.nsrc != 2 || n.nout != 1 ||
+        n.Params<ir::ConcatParams>().dim != 1) {
+      continue;
+    }
+    const ir::TensorId ra = g.root(n.src[0]);
+    const ir::TensorId rb = g.root(n.src[1]);
+    const ir::TensorId dst = n.out[0];
+    const auto ia = life.find(ra.v);
+    const auto ib = life.find(rb.v);
+    const auto idst = life.find(dst.v);
+    if (ia == life.end() || ib == life.end() || idst == life.end()) continue;
+    const auto ba = RootBytes(g.tensor(n.src[0]));
+    const auto bb = RootBytes(g.tensor(n.src[1]));
+    const auto bd = RootBytes(g.tensor(dst));
+    if (!ba || !bb || !bd || *ba + *bb != *bd) continue;
+    const auto step = static_cast<std::int64_t>(s);
+    if (ia->second.offset == idst->second.offset &&
+        ib->second.offset == idst->second.offset + *ba && ia->second.last == step &&
+        ib->second.last == step && idst->second.first == step) {
+      concat_parent[ra.v] = dst.v;
+      concat_parent[rb.v] = dst.v;
+    }
+  }
+  const auto is_concat_ancestor = [&](std::uint32_t child, std::uint32_t parent) {
+    for (auto it = concat_parent.find(child); it != concat_parent.end();
+         it = concat_parent.find(it->second)) {
+      if (it->second == parent) return true;
+    }
+    return false;
+  };
   std::vector<std::pair<std::uint32_t, Life>> order(life.begin(), life.end());
   for (auto& [t, l] : order) {
     ASSERT_LE(l.first, end) << "tensor " << t << " is computed by no step";
@@ -424,6 +461,7 @@ void ExpectPlacedDisjoint(const StepPlan& p) {
   for (const auto& [t, l] : order) {
     std::erase_if(live, [&](const auto& e) { return e.second.last < l.first; });
     for (const auto& [u, m] : live) {
+      if (is_concat_ancestor(u, t) || is_concat_ancestor(t, u)) continue;
       ASSERT_TRUE(l.offset + l.bytes <= m.offset || m.offset + m.bytes <= l.offset)
           << "tensors " << t << " and " << u << " share bytes while both live";
     }

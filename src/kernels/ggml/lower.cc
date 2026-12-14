@@ -9704,7 +9704,11 @@ std::uint64_t Lowering::Written(TensorId root) {
   if ((known & 2U) == 0) {
     written_[root.v] = WrittenBytes(p_, root);
     if (IsDraftGreedyProb(root)) {
-      written_[root.v] *= 2U;
+      const auto own = planner::RootBytes(p_.tensor(root));
+      const std::uint64_t base = std::max(written_[root.v], own.value_or(0));
+      written_[root.v] = base <= std::numeric_limits<std::uint64_t>::max() / 2U
+                             ? base * 2U
+                             : std::numeric_limits<std::uint64_t>::max();
     }
     if (root.valid()) {
       const NodeId prod = p_.producer(root);

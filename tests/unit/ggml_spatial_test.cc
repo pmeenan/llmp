@@ -551,7 +551,9 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     }
     EXPECT_EQ(sectioned, 2U);
     EXPECT_EQ(fused_norms, 0U);
-    EXPECT_EQ(sibling_products, 2U);
+    // M = 6 exceeds AcceptsBf16Siblings's rows <= 4 SIMT cutoff, so projections
+    // route to tensor-core GEMM rather than SIMT bf16_sibling_products.
+    EXPECT_EQ(sibling_products, 0U);
     std::ranges::sort(planned_keys);
     planned_keys.erase(std::unique(planned_keys.begin(), planned_keys.end()), planned_keys.end());
     std::string keys;
@@ -616,7 +618,7 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
     }
     EXPECT_EQ(norms, 2U);
     EXPECT_EQ(rotations, 6U);
-    EXPECT_EQ(sibling_steps, 2U);
+    EXPECT_EQ(sibling_steps, 0U);
     EXPECT_EQ(products, 13U);  // eleven source projections and QK/AV
     EXPECT_EQ(softmax, 1U);
     for (const auto& slot : lowered->inputs) EXPECT_EQ(slot.kind, kn::InputKind::kStepBytes);
@@ -989,7 +991,8 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     }
     EXPECT_EQ(sectioned, 64U);
     EXPECT_EQ(fused_norms, 1U);
-    EXPECT_EQ(sibling_products, 64U);
+    // M = 6 (2 text + 4 image) exceeds AcceptsBf16Siblings's rows <= 4 SIMT cutoff.
+    EXPECT_EQ(sibling_products, 0U);
     std::ranges::sort(planned_keys);
     planned_keys.erase(std::unique(planned_keys.begin(), planned_keys.end()), planned_keys.end());
     std::string keys;
@@ -1038,7 +1041,7 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
     }
     EXPECT_EQ(norms, 65U);
     EXPECT_EQ(rotations, 192U);
-    EXPECT_EQ(sibling_steps, 64U);
+    EXPECT_EQ(sibling_steps, 0U);
     EXPECT_EQ(products, 296U);  // 232 source projections and 64 QK/AV
     EXPECT_EQ(softmax, 32U);
     for (const auto& slot : lowered->inputs) EXPECT_EQ(slot.kind, kn::InputKind::kStepBytes);

@@ -10357,6 +10357,20 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
   };
   constexpr std::string_view kDelta = "aaaa";
 
+  // Warm glibc's per-thread tcache bins for <= 1 KiB SSE strings before
+  // sampling mallinfo2().uordblks; otherwise, when CTest runs this test in
+  // isolation, freed temporary strings from Start() and delta 0 stay counted
+  // in uordblks as tcache fill rather than live allocations.
+  {
+    api::StreamEncoder warmup(api::StreamRoute::kResponses);
+    auto noop_sink = [](std::string_view) {};
+    ASSERT_TRUE(warmup.Start(identity, std::nullopt, noop_sink).has_value());
+    ASSERT_TRUE(warmup.Text(identity, api::StreamText::kContent, kDelta, noop_sink).has_value());
+    ASSERT_TRUE(warmup.Text(identity, api::StreamText::kContent, kDelta, noop_sink).has_value());
+    ASSERT_TRUE(
+        warmup.End(identity, api::StreamStop::kStop, api::Usage{}, true, noop_sink).has_value());
+  }
+
   auto run_queued = [&](int queued_deltas, bool finish_after) {
     const std::size_t heap_base = ::mallinfo2().uordblks;
     api::StreamEncoder encoder(api::StreamRoute::kResponses);

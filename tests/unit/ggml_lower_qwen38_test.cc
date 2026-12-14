@@ -587,11 +587,11 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "752e7c7c08ea237a60ae9daea6c5e8f0701ca01d137fa0338a10dab18584d8de";
+      return "50aa7eea91f7c556303a7ed0fdef2b22de6b50f96a089bd97b6b30ace3319f7c";
     case fx::Form::kGgmlExperts:
-      return "188261f06d1e296c1f0dc32552045e645ae0e6455368abfa7c4f24bf239d1380";
+      return "473caed35ba0ee96bf05db4b33216584f173a36d0e097c8838b29892f2bc9ff9";
     case fx::Form::kGguf:
-      return "f76c8181ee3b92a5a52de8cdbadb670b808035ef433f070c6dc4684adb840b2c";
+      return "c33de2fe5479c8d508c36778447ed7cca6e64176468cf337765d3f04c381d59a";
   }
   return "";
 }
@@ -6269,8 +6269,12 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
 
     struct Counts {
       std::size_t kda_step = 0;
+      std::size_t kda_owners_step_fused = 0;
       std::size_t kda_chunk_norm_gate = 0;
+      std::size_t kda_decay_chunk_norm_gate = 0;
+      std::size_t kda_conv_decay_chunk_norm_gate = 0;
       std::size_t gdn_conv = 0;
+      std::size_t gdn_owners_conv = 0;
       std::size_t gdn_history = 0;
       std::size_t gdn_norm_gate = 0;
       std::size_t bf16_siblings = 0;
@@ -6323,14 +6327,31 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
             c.kda_write_flag = kg::LlmpOpInt(ls.nodes[0], 0);
             c.kda_state_only_flag = kg::LlmpOpInt(ls.nodes[0], 1);
           }
+        } else if (name == kg::kKdaOwnersStepFusedName) {
+          ++c.kda_owners_step_fused;
         } else if (name == kg::kKdaChunkNormGateName) {
           ++c.kda_chunk_norm_gate;
           if (!ls.nodes.empty()) {
             c.kda_write_flag = kg::LlmpOpInt(ls.nodes[0], 0);
             c.kda_state_only_flag = kg::LlmpOpInt(ls.nodes[0], 1);
           }
+        } else if (name == kg::kKdaDecayChunkNormGateName) {
+          ++c.kda_decay_chunk_norm_gate;
+          if (ls.nodes.size() >= 2U) {
+            c.kda_write_flag = kg::LlmpOpInt(ls.nodes[1], 0);
+            c.kda_state_only_flag = kg::LlmpOpInt(ls.nodes[1], 1);
+          }
+        } else if (name == kg::kKdaConvDecayChunkNormGateName) {
+          ++c.kda_conv_decay_chunk_norm_gate;
+          if (ls.nodes.size() >= 3U) {
+            const ggml_tensor* chunk = ls.nodes[ls.nodes.size() - 2U];
+            c.kda_write_flag = kg::LlmpOpInt(chunk, 0);
+            c.kda_state_only_flag = kg::LlmpOpInt(chunk, 1);
+          }
         } else if (name == kg::kGdnConvName) {
           ++c.gdn_conv;
+        } else if (name == kg::kGdnOwnersConvName) {
+          ++c.gdn_owners_conv;
         } else if (name == kg::kGdnHistoryName) {
           ++c.gdn_history;
         } else if (name == kg::kGdnNormGateName) {
@@ -6342,7 +6363,9 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       return c;
     };
 
-    // 1. Decode (T=1): direct fused_step, [f_a | beta | g_a] siblings, norm_gate, gdn.conv.
+    // 1. Decode (T=1): fused_qkv uses owners_conv (in-place conv state, 0 set_rows) +
+    //    kda.owners_step_fused; unfused QKV uses direct fused_step + 1 set_rows. Both keep
+    //    [f_a | beta | g_a] siblings and norm_gate.
     {
       const pl::StepShape decode_shape{
           .stage = 0,
@@ -6351,21 +6374,27 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       auto step = co::BuildStep(spec, 0, decode_shape, bindings);
       ASSERT_TRUE(step.has_value()) << step.error();
       const Counts c = lower_and_count(*step, decode_shape);
-      EXPECT_EQ(c.kda_step, 1U);
-      EXPECT_EQ(c.kda_write_flag, 0);
-      EXPECT_EQ(c.kda_state_only_flag, 0);
       EXPECT_EQ(c.gdn_norm_gate, 1U);
       EXPECT_EQ(c.bf16_siblings, 1U);
       EXPECT_EQ(c.bf16_sibling_outputs, 3U);
       EXPECT_EQ(c.recurrent_state_set_rows, 0U);
-      EXPECT_EQ(c.set_rows, 1U);
       if (fused_qkv) {
-        EXPECT_EQ(c.gdn_conv, 1U);
+        EXPECT_EQ(c.kda_owners_step_fused, 1U);
+        EXPECT_EQ(c.kda_step, 0U);
+        EXPECT_EQ(c.gdn_owners_conv, 1U);
+        EXPECT_EQ(c.gdn_conv, 0U);
+        EXPECT_EQ(c.set_rows, 0U);
         EXPECT_EQ(c.ssm_conv, 0U);
+      } else {
+        EXPECT_EQ(c.kda_step, 1U);
+        EXPECT_EQ(c.kda_write_flag, 0);
+        EXPECT_EQ(c.kda_state_only_flag, 0);
+        EXPECT_EQ(c.set_rows, 1U);
       }
     }
 
-    // 2. Prefill (T=64): fused llmp.kda.chunk_norm_gate replaces fused_chunk + gdn.norm_gate.
+    // 2. Prefill (T=64): fused_qkv lowers gdn.conv + kda.decay_gate + chunk + norm_gate into
+    //    llmp.kda.conv_decay_chunk_norm_gate; unfused QKV uses llmp.kda.decay_chunk_norm_gate.
     {
       const pl::StepShape prefill_shape{
           .stage = 0,
@@ -6374,15 +6403,21 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       auto step = co::BuildStep(spec, 0, prefill_shape, bindings);
       ASSERT_TRUE(step.has_value()) << step.error();
       const Counts c = lower_and_count(*step, prefill_shape);
-      EXPECT_EQ(c.kda_chunk_norm_gate, 1U);
       EXPECT_EQ(c.kda_write_flag, 0);
       EXPECT_EQ(c.kda_state_only_flag, 0);
       EXPECT_EQ(c.gdn_norm_gate, 0U);
       EXPECT_EQ(c.recurrent_state_set_rows, 0U);
       EXPECT_EQ(c.set_rows, 1U);
       if (fused_qkv) {
-        EXPECT_EQ(c.gdn_conv, 1U);
+        EXPECT_EQ(c.kda_conv_decay_chunk_norm_gate, 1U);
+        EXPECT_EQ(c.kda_decay_chunk_norm_gate, 0U);
+        EXPECT_EQ(c.kda_chunk_norm_gate, 0U);
+        EXPECT_EQ(c.gdn_conv, 0U);
         EXPECT_EQ(c.ssm_conv, 0U);
+      } else {
+        EXPECT_EQ(c.kda_decay_chunk_norm_gate, 1U);
+        EXPECT_EQ(c.kda_conv_decay_chunk_norm_gate, 0U);
+        EXPECT_EQ(c.kda_chunk_norm_gate, 0U);
       }
     }
 
