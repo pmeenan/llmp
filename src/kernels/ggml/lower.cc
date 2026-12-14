@@ -2908,9 +2908,18 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     return Refused("a paired selected product lacks its shared placement contract");
   std::array<std::int64_t, 4> ne{};
   for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::int64_t>(desc.ne(d));
-  ggml_tensor* marker =
-      paired ? ggml_new_tensor_1d(c_, *type, ne[0] * ne[1] * 2)
-             : ggml_new_tensor(c_, *type, std::max<int>(1, desc.shape().rank), ne.data());
+  ggml_tensor* marker = nullptr;
+  if (paired) {
+    marker = ggml_new_tensor_1d(c_, *type, ne[0] * ne[1] * 2);
+  } else if (desc.is_view()) {
+    ggml_tensor* base = desc.view_of.valid() ? made_.at(desc.view_of.v) : nullptr;
+    if (base == nullptr) return Refused("a selected-source aliased output base was not made");
+    marker = ggml_view_4d(c_, base, ne[0], ne[1], ne[2], ne[3], desc.nb[1], desc.nb[2], desc.nb[3],
+                          desc.view_offset);
+    for (std::size_t i = 0; i < GGML_MAX_SRC; ++i) marker->src[i] = nullptr;
+  } else {
+    marker = ggml_new_tensor(c_, *type, std::max<int>(1, desc.shape().rank), ne.data());
+  }
   marker->op = GGML_OP_CUSTOM;
   for (std::size_t i = 0; i < dependencies.size(); ++i) marker->src[i] = dependencies[i];
   std::vector<SelectedOperand> outputs;
