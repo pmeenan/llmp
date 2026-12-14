@@ -106,6 +106,12 @@ constexpr std::string_view kHcBf16ResidualDigest =
 constexpr std::string_view kW4bBf16SwiGluReport = "docs/experiments/glm53-w4b-bf16-swiglu-qgate.md";
 constexpr std::string_view kW4bBf16SwiGluDigest =
     "dc3e84f26593deb9b3b693247d239dd2b244112ad6f074dab712fe80f1434295";
+// Wave 7.5: trellis dense MXFP8 (ReconMxfp8 + CUTLASS SM120) and PromptMoE FP8 E4M3
+// m16n8k32 prefill on sm_121 (docs/experiments/glm53-w75-exl3-fp8-prefill-qgate.md).
+constexpr std::string_view kW75TrellisFp8PrefillReport =
+    "docs/experiments/glm53-w75-exl3-fp8-prefill-qgate.md";
+constexpr std::string_view kW75TrellisFp8PrefillDigest =
+    "4c7ed7b8a33ca2064937d50722dc59e8eadb31f3a7ac7a370487dff7023fba0f";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -311,6 +317,13 @@ constexpr std::array kQ8ProductScope{Scope{"attention.dense", Roles(kDenseProduc
                                      Scope{"residual.ple", Roles(kPle)}};
 constexpr std::array kHeadLinearScope{Scope{"head.linear", Roles(kHeadProducts)}};
 constexpr std::array kSelectedScope{Scope{"ffn.moe", Roles(kExperts)}};
+constexpr std::array<std::string_view, 2> kTrellisFp8KdaRoles{"qkv", "output"};
+constexpr std::array<std::string_view, 5> kTrellisFp8MlaRoles{"q_a", "q_b", "kv_a", "output",
+                                                              "idx_q"};
+constexpr std::array kTrellisFp8DenseScope{Scope{"attention.kda", Roles(kTrellisFp8KdaRoles)},
+                                           Scope{"attention.mla", Roles(kTrellisFp8MlaRoles)},
+                                           Scope{"ffn.glu", Roles(kGlu)},
+                                           Scope{"ffn.moe", Roles(kGlu)}};
 constexpr std::array kNvfp4ExpertScope{Scope{"ffn.moe", Roles(kDownExperts)}};
 constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
 constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
@@ -723,6 +736,34 @@ constexpr std::array kEvidence{
                                .rows_per_owner = 4096,
                                .owners = 4,
                                .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,
+                               .semantic = "product.mxfp8_input",
+                               .report = kW75TrellisFp8PrefillReport,
+                               .digest = kW75TrellisFp8PrefillDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = components::numerics::kTrellisEncoding,
+                               .scope = kTrellisFp8DenseScope,
+                               .rows_per_owner = 8192,
+                               .owners = 4,
+                               .pipeline = NumericalPipeline::kLlm,
+                               .generalize_scope = false},
+    ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,
+                               .semantic = "product.selected_mxfp8_input",
+                               .report = kW75TrellisFp8PrefillReport,
+                               .digest = kW75TrellisFp8PrefillDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = components::numerics::kTrellisEncoding,
+                               .scope = kSelectedScope,
+                               .rows_per_owner = 8192,
+                               .owners = 4,
+                               .pipeline = NumericalPipeline::kLlm,
+                               .generalize_scope = false},
     ComponentNumericalEvidence{.change = NumericalChange::kNvfp4ExpertIntermediates,
                                .semantic = "experts.nvfp4_intermediates",
                                .report = kNativeReport,
