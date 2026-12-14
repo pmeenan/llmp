@@ -12,12 +12,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <print>
 #include <random>
 #include <vector>
 
 #include "execution/registry.h"
 #include "format/encoding.h"
+#include "kernels/device/mxfp8_cutlass.h"
 #include "kernels/exl3/launch.h"
 #include "kernels/exl3/linear.h"
 #include "kernels/exl3/mxfp8_recon.h"
@@ -385,6 +387,176 @@ TEST(Exl3Mxfp8GpuTest, CheckDenseMxfp8EnforcesDisjointScratchAndInputSizing) {
   exl3::DenseMxfp8Operands bad_ws = op;
   bad_ws.workspace = op.w_mxfp8;
   EXPECT_FALSE(exl3::CheckDenseMxfp8(bad_ws).has_value());
+}
+
+TEST(Exl3Mxfp8GpuTest, QuantizeInputMxfp8BitExactAndSpeed) {
+  int sms = 0;
+  const std::uint32_t features = QueryDeviceFeatures(0, sms);
+  if (!exl3::DenseMxfp8Supported(features)) {
+    GTEST_SKIP() << "device lacks HW FP8 + block-scaled MMA or MXFP8 kernels";
+  }
+
+  // Host reference matching device::mxfp8::ScaleCode / InverseScale.
+  const auto ref_scale_code = [](float amax) -> std::uint8_t {
+    const float scaled = amax * (1.0f / 448.0f);
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &scaled, sizeof(bits));
+    std::uint32_t e = (bits >> 23U) & 0xffU;
+    if ((bits & 0x7fffffU) != 0U) ++e;
+    return static_cast<std::uint8_t>(e > 253U ? 253U : e);
+  };
+  const auto decode_e4m3 = [](std::uint8_t code) -> float {
+    const float sign = (code & 0x80U) != 0U ? -1.0f : 1.0f;
+    const int exp = static_cast<int>((code >> 3U) & 0x0fU);
+    const int mant = static_cast<int>(code & 0x07U);
+    if (exp == 0) return sign * std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+    return sign * std::ldexp(1.0f + (static_cast<float>(mant) / 8.0f), exp - 7);
+  };
+
+  // Correctness across non-aligned row counts (verifies padded tail zeroing + scales + codes).
+  struct Shape {
+    int m;
+    int k;
+  };
+  for (const Shape s :
+       std::vector<Shape>{{1, 128}, {13, 256}, {127, 512}, {128, 256}, {129, 128}}) {
+    const std::size_t elems = static_cast<std::size_t>(s.m) * static_cast<std::size_t>(s.k);
+    std::mt19937 rng(991U + static_cast<std::uint32_t>(s.m * 31 + s.k));
+    std::normal_distribution<float> dist(0.0f, 1.5f);
+    std::vector<float> h_f32(elems);
+    std::vector<__half> h_f16(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      h_f16[i] = __float2half(dist(rng));
+      h_f32[i] = __half2float(h_f16[i]);
+    }
+    DeviceBuffer d_f32(elems * sizeof(float));
+    DeviceBuffer d_f16(elems * sizeof(__half));
+    ASSERT_EQ(cudaMemcpy(d_f32.ptr, h_f32.data(), d_f32.bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_f16.ptr, h_f16.data(), d_f16.bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const llmp::kernels::device::mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(s.k),
+                                                          .rows = static_cast<std::uint64_t>(s.m)};
+    DeviceBuffer d_out_f32(layout.bytes());
+    DeviceBuffer d_out_f16(layout.bytes());
+    // Poison output buffers to ensure padded tail scales are explicitly zeroed.
+    ASSERT_EQ(cudaMemset(d_out_f32.ptr, 0xAA, d_out_f32.bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_f16.ptr, 0xAA, d_out_f16.bytes), cudaSuccess);
+
+    ASSERT_TRUE(
+        exl3::LaunchQuantizeInputMxfp8(nullptr, d_f32.addr(), d_out_f32.addr(), s.m, s.k, true));
+    ASSERT_TRUE(
+        exl3::LaunchQuantizeInputMxfp8(nullptr, d_f16.addr(), d_out_f16.addr(), s.m, s.k, false));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<std::uint8_t> h_out_f32(layout.bytes());
+    std::vector<std::uint8_t> h_out_f16(layout.bytes());
+    ASSERT_EQ(cudaMemcpy(h_out_f32.data(), d_out_f32.ptr, layout.bytes(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_out_f16.data(), d_out_f16.ptr, layout.bytes(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    // Since h_f32 holds exact values of h_f16, F32 and F16 quantization outputs must be bit-exact.
+    EXPECT_EQ(h_out_f32, h_out_f16) << "F32 vs F16 mismatch for m=" << s.m << " k=" << s.k;
+
+    const int blocks = s.k / 32;
+    const auto padded = static_cast<int>(llmp::kernels::device::mxfp8::PaddedRows(layout.rows));
+    const std::uint8_t* codes = h_out_f32.data() + layout.codes();
+    const std::uint8_t* scales = h_out_f32.data() + layout.scales();
+    for (int r = 0; r < padded; ++r) {
+      for (int b = 0; b < blocks; ++b) {
+        const auto at = llmp::kernels::device::mxfp8::SfOffset(static_cast<std::uint64_t>(r),
+                                                               static_cast<std::uint64_t>(b),
+                                                               static_cast<std::uint64_t>(blocks));
+        if (r >= s.m) {
+          ASSERT_EQ(scales[at], 0U) << "non-zero padded scale at r=" << r << " b=" << b;
+          continue;
+        }
+        const std::size_t row_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(s.k);
+        const std::size_t blk_off = row_off + (static_cast<std::size_t>(b) * 32U);
+        float amax = 0.0f;
+        for (std::size_t j = 0; j < 32U; ++j) {
+          amax = std::max(amax, std::fabs(h_f32[blk_off + j]));
+        }
+        const std::uint8_t expected_e = ref_scale_code(amax);
+        ASSERT_EQ(scales[at], expected_e) << "scale mismatch at r=" << r << " b=" << b;
+        const float scale = std::ldexp(1.0f, static_cast<int>(expected_e) - 127);
+        for (std::size_t j = 0; j < 32U; ++j) {
+          const float orig = h_f32[blk_off + j];
+          const float deq = decode_e4m3(codes[blk_off + j]) * scale;
+          // E4M3 has 3 mantissa bits (step <= 1/8 = 12.5% of magnitude, max rounding error <= 6.25%
+          // + subnormal).
+          const float tol = std::max(0.07f * std::fabs(orig), 0.02f * scale);
+          ASSERT_LE(std::fabs(orig - deq), tol)
+              << "code mismatch at r=" << r << " b=" << b << " j=" << j;
+        }
+      }
+    }
+  }
+
+  // Standalone 8192 x 4096 benchmark (F32 and F16, cold + warm).
+  constexpr int kBenchM = 8192;
+  constexpr int kBenchK = 4096;
+  const std::size_t bench_elems =
+      static_cast<std::size_t>(kBenchM) * static_cast<std::size_t>(kBenchK);
+  DeviceBuffer d_x_f32(bench_elems * sizeof(float));
+  DeviceBuffer d_x_f16(bench_elems * sizeof(__half));
+  const llmp::kernels::device::mxfp8::RowsLayout bench_layout{
+      .k = static_cast<std::uint64_t>(kBenchK), .rows = static_cast<std::uint64_t>(kBenchM)};
+  DeviceBuffer d_out(bench_layout.bytes());
+  ASSERT_EQ(cudaMemset(d_x_f32.ptr, 0x3F, d_x_f32.bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_x_f16.ptr, 0x3C, d_x_f16.bytes), cudaSuccess);
+
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+
+  const auto bench_dtype = [&](bool is_f32) {
+    const std::uint64_t x_addr = is_f32 ? d_x_f32.addr() : d_x_f16.addr();
+    const double total_bytes = static_cast<double>(bench_elems) * (is_f32 ? 4.0 : 2.0) +
+                               static_cast<double>(bench_layout.bytes());
+
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+    ASSERT_TRUE(
+        exl3::LaunchQuantizeInputMxfp8(nullptr, x_addr, d_out.addr(), kBenchM, kBenchK, is_f32));
+    ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float cold_ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&cold_ms, ev0, ev1), cudaSuccess);
+
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_TRUE(
+          exl3::LaunchQuantizeInputMxfp8(nullptr, x_addr, d_out.addr(), kBenchM, kBenchK, is_f32));
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    constexpr int kIters = 50;
+    ASSERT_EQ(cudaEventRecord(ev0, nullptr), cudaSuccess);
+    for (int i = 0; i < kIters; ++i) {
+      ASSERT_TRUE(
+          exl3::LaunchQuantizeInputMxfp8(nullptr, x_addr, d_out.addr(), kBenchM, kBenchK, is_f32));
+    }
+    ASSERT_EQ(cudaEventRecord(ev1, nullptr), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float warm_ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&warm_ms, ev0, ev1), cudaSuccess);
+    warm_ms /= static_cast<float>(kIters);
+
+    const double warm_us = static_cast<double>(warm_ms) * 1000.0;
+    const double cold_us = static_cast<double>(cold_ms) * 1000.0;
+    const double gb_s = (total_bytes / 1e9) / (static_cast<double>(warm_ms) / 1e3);
+    std::println("QuantizeInputMxfp8 {}x{} {}: cold={:.1f} us warm={:.1f} us bw={:.1f} GB/s",
+                 kBenchM, kBenchK, is_f32 ? "F32" : "F16", cold_us, warm_us, gb_s);
+  };
+
+  bench_dtype(true);
+  bench_dtype(false);
+
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
 }
 
 }  // namespace

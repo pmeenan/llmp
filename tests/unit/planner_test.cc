@@ -404,6 +404,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"mxfp8_sibling_products", kElidesNothing},
     {"bf16_stacked_siblings", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
+    {"trellis_mxfp8_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
     {"bf16_glu_inputs", kElidesNothing},
@@ -11887,6 +11888,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs"},
       {"trellis_mxfp8_inputs", "PlannerTest.Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities",
        "PlannerTest.Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities"},
+      {"trellis_mxfp8_sibling_products",
+       "PlannerTest.Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput",
+       "PlannerTest.Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput"},
       {"hc_fold_inputs", "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding",
        "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding"},
       {"qk_attention", "PlannerPatternCoverageTest.QkAttentionKeepsMaskSemanticsAndProductReaders",
@@ -13994,6 +13998,140 @@ TEST(PlannerTest, Exl3DenseMxfp8GatedOnArithmeticRowsAndCapabilities) {
     ASSERT_TRUE(planned) << planned.error().detail;
     EXPECT_EQ(selected_matmul(*planned), "exl3.dense.f16");
     EXPECT_EQ(std::ranges::count(planned->applied, "trellis_mxfp8_inputs", &Applied::pattern), 0);
+  }
+}
+
+TEST(PlannerTest, Exl3DenseMxfp8SiblingProductsDeduplicateSharedInput) {
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kDenseOnly = {format::Layout::kDense};
+  static constexpr std::array kF16OrF32 = {Encoding::kF16, Encoding::kF32};
+  static constexpr std::array<ex::OperandRule, 3> kLinearRules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  static constexpr std::array<ex::OperandRule, 7> kSibling3Rules = {{
+      {.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 1, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 2, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      {.operand = 3, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand + 1, .encodings = kF16OrF32, .layouts = kDenseOnly},
+      {.operand = ex::kOutputOperand + 2, .encodings = kF16OrF32, .layouts = kDenseOnly},
+  }};
+  const auto accepts_mxfp8 = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() < sizeof(ir::ProductParams)) return false;
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.arithmetic == ir::ProductArithmetic::kMxfp8F32;
+  };
+  auto impls = Everything();
+  impls.push_back(
+      Fake("exl3.dense.f16",
+           ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                          .operands = kLinearRules,
+                          .device = {.needs = ex::kF16Mma},
+                          .shape = {.min_rows = 1, .k_multiple = 128, .n_multiple = 128},
+                          .rung = ex::Rung::kOnChipDecode,
+                          .priority = 4}));
+  impls.push_back(
+      Fake("exl3.dense.mxfp8",
+           ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                          .operands = kLinearRules,
+                          .device = {.needs = ex::kHwFp8 | ex::kBlockScaledMma},
+                          .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+                          .rung = ex::Rung::kOnChipDecode,
+                          .priority = 6,
+                          .accepts = accepts_mxfp8,
+                          .product_arithmetic = +[](const ex::CapabilityQuery&) {
+                            return ir::ProductArithmetic::kMxfp8F32;
+                          }}));
+  impls.push_back(
+      Fake("exl3.device.sibling3_linear.mxfp8",
+           ex::Capability{.op = ir::Fused(FusedKind::kPreparedProducts),
+                          .operands = kSibling3Rules,
+                          .device = {.needs = ex::kHwFp8 | ex::kBlockScaledMma},
+                          .shape = {.min_rows = 128, .k_multiple = 128, .n_multiple = 128},
+                          .rung = ex::Rung::kOnChipDecode,
+                          .priority = 6,
+                          .accepts = accepts_mxfp8,
+                          .product_arithmetic = +[](const ex::CapabilityQuery&) {
+                            return ir::ProductArithmetic::kMxfp8F32;
+                          }}));
+  const ex::Registry registry = Registry(std::move(impls));
+
+  const auto build_siblings = [](std::uint64_t rows, bool shared_input) {
+    ir::Builder b;
+    const auto make_w = [&](std::uint64_t n, std::uint16_t role) {
+      format::TensorFormat wf{.encoding = Encoding::kExl3Trellis,
+                              .layout = format::Layout::kExl3Tiles,
+                              .shape = ir::ShapeOf({256, n})};
+      wf.params.k_bits = 4;
+      wf.params.codebook = format::Codebook::kMul1;
+      return b.Weight(wf, ir::WeightRef{.component = 1, .role = role});
+    };
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto x1 =
+        shared_input ? x0 : b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto x2 =
+        shared_input ? x0 : b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+    const auto y0 = b.MatMul(make_w(256, 0), x0);
+    const auto y1 = b.MatMul(make_w(512, 1), x1);
+    const auto y2 = b.MatMul(make_w(384, 2), x2);
+    b.Output(y0);
+    b.Output(y1);
+    b.Output(y2);
+    return Finish(b);
+  };
+
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(NumericalChange::kMxfp8ProductInput);
+
+  // Positive: 3 siblings sharing x at m = 128 fuse into one kPreparedProducts step.
+  {
+    const auto planned =
+        Plan(build_siblings(128, /*shared_input=*/true), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(
+        std::ranges::count(planned->applied, "trellis_mxfp8_sibling_products", &Applied::pattern),
+        1);
+    int sibling_steps = 0;
+    for (const auto& step : planned->steps) {
+      if (!step.nodes.empty() &&
+          planned->graph.node(step.nodes.front()).key == ir::Fused(FusedKind::kPreparedProducts)) {
+        EXPECT_EQ(registry.at(step.implementation).name, "exl3.device.sibling3_linear.mxfp8");
+        ++sibling_steps;
+      }
+    }
+    EXPECT_EQ(sibling_steps, 1);
+  }
+  // Negative 1: distinct inputs do not fuse.
+  {
+    const auto planned =
+        Plan(build_siblings(128, /*shared_input=*/false), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(
+        std::ranges::count(planned->applied, "trellis_mxfp8_sibling_products", &Applied::pattern),
+        0);
+  }
+  // Negative 2: m = 64 (< 128) does not fuse.
+  {
+    const auto planned =
+        Plan(build_siblings(64, /*shared_input=*/true), registry, gb10, with_mxfp8);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(
+        std::ranges::count(planned->applied, "trellis_mxfp8_sibling_products", &Applied::pattern),
+        0);
+  }
+  // Negative 3: without D-126 kMxfp8ProductInput, does not fuse.
+  {
+    const auto planned = Plan(build_siblings(128, /*shared_input=*/true), registry, gb10, Policy{});
+    ASSERT_TRUE(planned) << planned.error().detail;
+    EXPECT_EQ(
+        std::ranges::count(planned->applied, "trellis_mxfp8_sibling_products", &Applied::pattern),
+        0);
   }
 }
 

@@ -3095,6 +3095,117 @@ void TrellisSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_
     c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
 }
 
+// Two to four dense EXL3 MXFP8 prefill projections sharing one F16/F32 input
+// (e.g. gate/up, Q/K/V, MLA q_a/kv_a/idx_q) merged into one
+// FusedKind::kPreparedProducts launch so `x_mxfp8` is quantized once and
+// reused across all sibling projections (100% CUDA-graph safe, zero runtime
+// pointer cache).
+std::optional<Match> TrellisMxfp8SiblingProductsMatch(const MatchContext& c, NodeId anchor) {
+  constexpr std::size_t kMaxTrellisMxfp8Siblings = 4;
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || first.nsrc != 2 || first.nout != 1 || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const auto p0 = first.Params<ir::ProductParams>();
+  if (p0.accumulate != ir::Accumulate::kDefault || p0.hint != ir::ProductHint::kNone ||
+      p0.arithmetic != ir::ProductArithmetic::kMxfp8F32 || p0.reserved != decltype(p0.reserved){} ||
+      p0.arithmetic_reserved != decltype(p0.arithmetic_reserved){}) {
+    return std::nullopt;
+  }
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  if ((xd.format.encoding != format::Encoding::kF16 &&
+       xd.format.encoding != format::Encoding::kF32) ||
+      xd.format.layout != format::Layout::kDense || !ir::IsContiguous(xd) || xd.ne(0) < 128 ||
+      (xd.ne(0) % 128U) != 0U || xd.ne(1) < 128 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto valid_trellis_weight = [&](const ir::TensorDesc& w) {
+    return w.format.encoding == format::Encoding::kExl3Trellis &&
+           w.format.layout == format::Layout::kExl3Tiles && !w.is_view() && w.view_offset == 0 &&
+           w.ne(0) == xd.ne(0) && w.ne(1) >= 128 && (w.ne(1) % 128U) == 0U && w.ne(2) == 1 &&
+           w.ne(3) == 1;
+  };
+  const auto valid_output = [](const ir::TensorDesc& o) {
+    return (o.format.encoding == format::Encoding::kF16 ||
+            o.format.encoding == format::Encoding::kF32) &&
+           o.format.layout == format::Layout::kDense && ir::IsContiguous(o);
+  };
+  if (!valid_trellis_weight(c.tensor(first.src[0])) || !valid_output(c.tensor(first.out[0]))) {
+    return std::nullopt;
+  }
+  Match match;
+  match.nodes.push_back(anchor);
+  match.sources.push_back(first.src[0]);
+  match.params = ir::ToBytes(p0);
+  std::vector<TensorId> outs{first.out[0]};
+  for (const auto reader : c.readers(x)) {
+    if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
+    if (match.nodes.size() >= kMaxTrellisMxfp8Siblings) break;
+    const auto& prod = c.node(reader);
+    if (c.taken(reader) || prod.key != Prim(Op::kMatMul) || prod.nsrc != 2 || prod.nout != 1 ||
+        prod.src[1] != x) {
+      continue;
+    }
+    const auto pi = prod.Params<ir::ProductParams>();
+    if (pi.accumulate != p0.accumulate || pi.hint != p0.hint || pi.arithmetic != p0.arithmetic ||
+        pi.reserved != p0.reserved || pi.arithmetic_reserved != p0.arithmetic_reserved) {
+      continue;
+    }
+    if (!valid_trellis_weight(c.tensor(prod.src[0])) || !valid_output(c.tensor(prod.out[0]))) {
+      continue;
+    }
+    bool unwritten = true;
+    const TensorId x_root = c.graph().root(x);
+    const TensorId w_root = c.graph().root(prod.src[0]);
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i) {
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+        unwritten = unwritten && root != x_root && root != w_root;
+      });
+    }
+    if (!unwritten) continue;
+    bool blocked_by_consumer = false;
+    for (const TensorId out : outs) {
+      if (std::ranges::any_of(c.readers(out), [&](NodeId r) { return r < reader; })) {
+        blocked_by_consumer = true;
+        break;
+      }
+    }
+    if (blocked_by_consumer) break;
+    match.nodes.push_back(reader);
+    if (!KeepsOrder(c, match)) {
+      match.nodes.pop_back();
+      break;
+    }
+    match.sources.push_back(prod.src[0]);
+    outs.push_back(prod.out[0]);
+  }
+  if (match.nodes.size() < 2) return std::nullopt;
+  match.sources.push_back(x);
+  if (!KeepsOrder(c, match) ||
+      !Implemented(c, ir::Fused(FusedKind::kPreparedProducts), match.sources, outs, match.params)) {
+    return std::nullopt;
+  }
+  return match;
+}
+
+void TrellisMxfp8SiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index + 1 != m.nodes.size()) return;
+  ContextOf(c, c.original().node(m.nodes.back()));
+  std::array<TensorId, ir::kMaxSources> sources{};
+  for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
+  std::array<format::Encoding, 4> encodings{};
+  for (std::size_t i = 0; i < m.nodes.size(); ++i) {
+    encodings[i] = c.original().tensor(c.original().node(m.nodes[i]).out[0]).format.encoding;
+  }
+  const auto outputs = c.builder().FusedBytes(FusedKind::kPreparedProducts,
+                                              std::span(sources).first(m.sources.size()), m.params,
+                                              std::span(encodings).first(m.nodes.size()));
+  for (std::size_t i = 0; i < m.nodes.size(); ++i) {
+    c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
+  }
+}
+
 // rms_norm_prepare_fp8 / rms_norm_prepare_fp4 (round 3): fuse
 // fused.rms_norm_mul(x, w) + fused.prepare_fp{8,4}_rows(y) into one launch.
 // When y has no reader besides prepare and prepared products (and is not a
@@ -5974,6 +6085,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &TrellisSiblingProductsRewrite,
             .round = 3},
+    Pattern{.name = "trellis_mxfp8_sibling_products",
+            .result = ir::Fused(FusedKind::kPreparedProducts),
+            .anchors = kProductAnchors,
+            .match = &TrellisMxfp8SiblingProductsMatch,
+            .own_checks = true,
+            .rewrite = &TrellisMxfp8SiblingProductsRewrite,
+            .round = 4},
     Pattern{.name = "f16_trellis_glu",
             .result = ir::Primitive(Op::kGlu),
             .anchors = kGluAnchors,

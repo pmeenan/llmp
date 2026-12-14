@@ -53,74 +53,77 @@ std::unexpected<KernelFailure> Fault(std::string detail) {
 
 constexpr std::uint64_t Round256(std::uint64_t bytes) { return (bytes + 255ULL) / 256ULL * 256ULL; }
 
-__device__ __forceinline__ void Load32Values(const float* __restrict__ p, float v[32]) {
-  const auto* q = reinterpret_cast<const float4*>(p);
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const float4 f = q[i];
-    v[(4 * i) + 0] = f.x;
-    v[(4 * i) + 1] = f.y;
-    v[(4 * i) + 2] = f.z;
-    v[(4 * i) + 3] = f.w;
-  }
+__device__ __forceinline__ float4 Load4Values(const float* __restrict__ p) {
+  return *reinterpret_cast<const float4*>(p);
 }
 
-__device__ __forceinline__ void Load32Values(const half* __restrict__ p, float v[32]) {
-  const auto* q = reinterpret_cast<const uint4*>(p);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 u = q[i];
-    const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const half2 h2 = *reinterpret_cast<const half2*>(&words[w]);
-      const float2 f2 = __half22float2(h2);
-      v[(8 * i) + (2 * w) + 0] = f2.x;
-      v[(8 * i) + (2 * w) + 1] = f2.y;
-    }
-  }
+__device__ __forceinline__ float4 Load4Values(const half* __restrict__ p) {
+  const uint2 u = *reinterpret_cast<const uint2*>(p);
+  const half2 h0 = *reinterpret_cast<const half2*>(&u.x);
+  const half2 h1 = *reinterpret_cast<const half2*>(&u.y);
+  const float2 f0 = __half22float2(h0);
+  const float2 f1 = __half22float2(h1);
+  return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-// Quantizes X [rows, k] (F16 or F32, row-major) into device::mxfp8::RowsLayout:
-// `rows` rows of `k` E4M3 codes followed by swizzled E8M0 scales for
-// PaddedRows(rows) rows (padding rows' scales zeroed).
+// Quantizes X [rows, k] (F16 or F32, row-major, k multiple of 128) into
+// device::mxfp8::RowsLayout: `rows` rows of `k` E4M3 codes followed by
+// swizzled E8M0 scales for PaddedRows(rows) rows (padding rows' scales
+// zeroed).
+//
+// 8 consecutive lanes cooperatively quantize one 32-element MXFP8 block
+// (4 blocks = 128 contiguous elements per warp):
+//   - Each lane loads 4 contiguous elements (float4 for F32, uint2 for F16),
+//     achieving 100% coalesced warp loads.
+//   - 3 butterfly warp shuffles reduce amax across the 8 lanes.
+//   - Each lane packs 4 E4M3 bytes into one uint32_t and stores coalesced
+//     (128 contiguous bytes = 1 full cache line per warp).
+//   - Lane 0 of each warp packs the 4 blocks' E8M0 scale bytes into one
+//     aligned uint32_t store to the 128x4 SfAtom.
 template <typename T>
-__global__ void QuantizeInputMxfp8Kernel(const T* __restrict__ x, std::uint8_t* __restrict__ codes,
-                                         std::uint8_t* __restrict__ scales, int k, int rows,
-                                         std::int64_t items) {
-  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-  if (i >= items) {
+__global__ __launch_bounds__(kQuantThreads) void QuantizeInputMxfp8Kernel(
+    const T* __restrict__ x, std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
+    int k, int rows, std::int64_t total_blocks) {
+  const std::int64_t tid = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  const std::int64_t block_idx = tid >> 3;
+  if (block_idx >= total_blocks) {
     return;
   }
-  const int blocks = k / 32;
-  const auto r = static_cast<int>(i / blocks);
-  const auto b = static_cast<int>(i % blocks);
-  const std::uint64_t at =
-      device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
-                              static_cast<std::uint64_t>(blocks));
+  const int group_lane = static_cast<int>(tid & 7);
+  const int blocks_per_row = k >> 5;
+  const auto r = static_cast<int>(block_idx / blocks_per_row);
+  const auto b = static_cast<int>(block_idx % blocks_per_row);
   if (r >= rows) {
-    scales[at] = 0;
+    if ((threadIdx.x & 31U) == 0U) {
+      const std::uint64_t at =
+          device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                                  static_cast<std::uint64_t>(blocks_per_row));
+      *reinterpret_cast<std::uint32_t*>(scales + at) = 0U;
+    }
     return;
   }
-  float v[32];
-  Load32Values(x + (static_cast<std::int64_t>(r) * k) + (b * 32), v);
-  float amax = 0.0f;
-#pragma unroll
-  for (int j = 0; j < 32; ++j) {
-    amax = fmaxf(amax, fabsf(v[j]));
-  }
+  const std::int64_t elem_offset = (static_cast<std::int64_t>(r) * k) +
+                                   (static_cast<std::int64_t>(b) * 32) +
+                                   (static_cast<std::int64_t>(group_lane) * 4);
+  const float4 v = Load4Values(x + elem_offset);
+  float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1));
   const std::uint32_t e = device::mxfp8::ScaleCode(amax);
   const float inverse = device::mxfp8::InverseScale(e);
-  std::uint32_t packed[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    packed[j] = device::mxfp8::Pack4(v[(4 * j) + 0], v[(4 * j) + 1], v[(4 * j) + 2], v[(4 * j) + 3],
-                                     inverse);
+  const std::uint32_t packed = device::mxfp8::Pack4(v.x, v.y, v.z, v.w, inverse);
+  *reinterpret_cast<std::uint32_t*>(codes + elem_offset) = packed;
+  const std::uint32_t e1 = __shfl_down_sync(0xffffffffU, e, 8);
+  const std::uint32_t e2 = __shfl_down_sync(0xffffffffU, e, 16);
+  const std::uint32_t e3 = __shfl_down_sync(0xffffffffU, e, 24);
+  if ((threadIdx.x & 31U) == 0U) {
+    const std::uint32_t packed_scales = e | (e1 << 8U) | (e2 << 16U) | (e3 << 24U);
+    const std::uint64_t at =
+        device::mxfp8::SfOffset(static_cast<std::uint64_t>(r), static_cast<std::uint64_t>(b),
+                                static_cast<std::uint64_t>(blocks_per_row));
+    *reinterpret_cast<std::uint32_t*>(scales + at) = packed_scales;
   }
-  auto* out = reinterpret_cast<uint4*>(codes + (static_cast<std::int64_t>(r) * k) + (b * 32));
-  out[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-  out[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
-  scales[at] = static_cast<std::uint8_t>(e);
 }
 
 // Reconstructs a 128 (K) x 128 (N) EXL3 tile with both 128-point Hadamard
@@ -401,18 +404,19 @@ std::expected<void, KernelFailure> LaunchQuantizeInputMxfp8(void* stream, std::u
   }
   const device::mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(k),
                                          .rows = static_cast<std::uint64_t>(m)};
-  const std::int64_t items =
+  const std::int64_t total_blocks =
       static_cast<std::int64_t>(device::mxfp8::PaddedRows(layout.rows)) * (k / 32);
-  const auto grid = static_cast<unsigned>((items + kQuantThreads - 1) / kQuantThreads);
+  const std::int64_t total_threads = total_blocks * 8;
+  const auto grid = static_cast<unsigned>((total_threads + kQuantThreads - 1) / kQuantThreads);
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   auto* codes = DevicePtr<std::uint8_t>(x_mxfp8 + layout.codes());
   auto* scales = DevicePtr<std::uint8_t>(x_mxfp8 + layout.scales());
   if (x_is_f32) {
     QuantizeInputMxfp8Kernel<float><<<grid, kQuantThreads, 0, cuda_stream>>>(
-        DevicePtr<const float>(x), codes, scales, k, m, items);
+        DevicePtr<const float>(x), codes, scales, k, m, total_blocks);
   } else {
     QuantizeInputMxfp8Kernel<half><<<grid, kQuantThreads, 0, cuda_stream>>>(
-        DevicePtr<const half>(x), codes, scales, k, m, items);
+        DevicePtr<const half>(x), codes, scales, k, m, total_blocks);
   }
   if (const cudaError_t error = cudaGetLastError(); error != cudaSuccess) {
     return Fault(std::string("LaunchQuantizeInputMxfp8 failed: ") + cudaGetErrorString(error));

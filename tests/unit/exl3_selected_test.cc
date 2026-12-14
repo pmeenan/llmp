@@ -1634,8 +1634,12 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_FALSE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, 9U);
-    } else if (native_name == "exl3.device.linear.mxfp8") {
-      // Dense EXL3 MXFP8 prefill (W75-Glue): gated on kHwFp8 | kBlockScaledMma and kMxfp8F32.
+    } else if (native_name == "exl3.device.linear.mxfp8" ||
+               native_name == "exl3.device.sibling2_linear.mxfp8" ||
+               native_name == "exl3.device.sibling3_linear.mxfp8" ||
+               native_name == "exl3.device.sibling4_linear.mxfp8") {
+      // Dense EXL3 MXFP8 prefill (W75-Glue / W8-B): gated on kHwFp8 | kBlockScaledMma and
+      // kMxfp8F32.
       EXPECT_EQ(impl.capability->priority, 6);
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_FALSE(impl.capability->capturable);
@@ -3584,6 +3588,258 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
     const std::vector<float> ref_y = run_moe(f16_impl, f16_node);
     const std::vector<float> fp8_y = run_moe(fp8_impl, fp8_node);
     EXPECT_GE(cosine(ref_y, fp8_y), 0.995);
+  }
+}
+
+TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(facts);
+  const std::uint32_t arch = facts->architecture / 10U;
+  const std::uint32_t features = llmp::execution::FeaturesForArch(arch);
+  if ((features & (llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma)) !=
+      (llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma)) {
+    GTEST_SKIP() << "device lacks HW FP8 + block-scaled MMA";
+  }
+  if (!ex::CompiledForDevice(arch)) {
+    GTEST_SKIP() << "EXL3 kernels not compiled for this device";
+  }
+  auto source = ex::DeviceSelectedSource(0);
+  ASSERT_TRUE(source) << source.error();
+  namespace pl = llmp::planner;
+  auto declarations = (*source)->Implementations();
+  for (auto& impl : kg::Implementations()) declarations.push_back(std::move(impl));
+  const auto registry = llmp::execution::Registry::Create(std::move(declarations)).value();
+  const pl::DeviceFacts device{.device_class = std::format("sm_{}", arch), .arch = arch};
+
+  auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
+  std::vector<std::unique_ptr<void, decltype(free_dev)>> allocations;
+  const auto alloc = [&](std::uint64_t bytes) -> void* {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    allocations.emplace_back(p, free_dev);
+    return p;
+  };
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto submission = execution->Submission(stream).value();
+  const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
+  const std::uint64_t persist_bytes = (*source)->persistent_bytes();
+  void* persist_dev = alloc(persist_bytes);
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+       .bytes = persist_bytes});
+  ASSERT_TRUE(launch);
+
+  constexpr int kM = 128;
+  constexpr int kK = 512;
+  constexpr std::array<int, 3> kNs{512, 256, 384};
+  ir::Builder b;
+  const auto x = b.Input(ir::Dense(
+      Encoding::kF32, ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(kM)})));
+  for (std::size_t i = 0; i < kNs.size(); ++i) {
+    fmt::TensorFormat wf{
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+        .layout = fmt::Layout::kExl3Tiles,
+        .shape = ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(kNs[i])})};
+    const auto w =
+        b.Weight(wf, ir::WeightRef{.component = 1, .role = static_cast<std::uint16_t>(i)});
+    b.Output(b.MatMul(w, x));
+  }
+  auto graph = std::move(b).Finish().value();
+
+  pl::Policy with_mxfp8;
+  with_mxfp8.numerical_candidates.push_back(ir::NumericalChange::kMxfp8ProductInput);
+  const auto sib_plan = pl::Plan(std::move(graph), registry, device, with_mxfp8);
+  ASSERT_TRUE(sib_plan) << sib_plan.error().detail;
+
+  std::size_t sib_step = sib_plan->steps.size();
+  for (std::size_t i = 0; i < sib_plan->steps.size(); ++i) {
+    if (!sib_plan->steps[i].nodes.empty() &&
+        sib_plan->graph.node(sib_plan->steps[i].nodes.front()).key ==
+            ir::Fused(ir::FusedKind::kPreparedProducts)) {
+      sib_step = i;
+      break;
+    }
+  }
+  ASSERT_LT(sib_step, sib_plan->steps.size());
+  const auto& sib_impl = registry.at(sib_plan->steps[sib_step].implementation);
+  const auto& sib_node = sib_plan->graph.node(sib_plan->steps[sib_step].nodes.front());
+  EXPECT_EQ(sib_impl.name, "exl3.device.sibling3_linear.mxfp8");
+
+  // Also find the standalone single-linear MXFP8 impl to compare bit-exact outputs.
+  const auto source_impls = (*source)->Implementations();
+  const auto single_it = std::ranges::find(source_impls, "exl3.device.linear.mxfp8.f32_input",
+                                           &llmp::execution::Implementation::name);
+  ASSERT_NE(single_it, source_impls.end());
+  const auto& single_impl = *single_it;
+
+  std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  const auto next_u64 = [&]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 0x2545F4914F6CDD1DULL;
+  };
+
+  auto arena = kg::TensorArena::Create(32).value();
+  std::array<kg::SelectedOperand, 3> w_ops{};
+  void* w1_trellis_dev = nullptr;
+  for (std::size_t i = 0; i < kNs.size(); ++i) {
+    w_ops[i].desc.format = {
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1},
+        .layout = fmt::Layout::kExl3Tiles,
+        .shape = ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(kNs[i])})};
+    const auto extents = fmt::PartsOf(w_ops[i].desc.format);
+    for (const auto& extent : extents->parts()) {
+      auto* t = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                   static_cast<std::int64_t>(extent.readable));
+      void* dev = alloc(extent.readable);
+      if (i == 1U && extent.role == fmt::PartRole::kCodes) w1_trellis_dev = dev;
+      t->data = dev;
+      std::vector<std::uint16_t> host(extent.readable / 2U);
+      if (extent.role == fmt::PartRole::kCodes) {
+        for (auto& v : host) v = static_cast<std::uint16_t>(next_u64());
+      } else {
+        const float mag = extent.role == fmt::PartRole::kInputSigns
+                              ? (1.0F / std::sqrt(static_cast<float>(kK)))
+                              : 1.0F;
+        for (auto& v : host) {
+          v = ggml_fp32_to_fp16((next_u64() & 1ULL) != 0ULL ? mag : -mag);
+        }
+      }
+      ASSERT_EQ(cudaMemcpy(dev, host.data(), extent.readable, cudaMemcpyHostToDevice), cudaSuccess);
+      w_ops[i].parts.push_back({extent.role, kg::Ref(t)});
+    }
+    w_ops[i].tensor = w_ops[i].parts[0].tensor;
+  }
+
+  std::vector<float> x_host(static_cast<std::size_t>(kM * kK));
+  for (float& v : x_host) {
+    v = (static_cast<float>(next_u64() & 0xffffU) / 32768.0F) - 1.0F;
+  }
+  void* x_dev = alloc(x_host.size() * sizeof(float));
+  ASSERT_EQ(cudaMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  const auto make_dense = [&](int ne0, int ne1, void* dev) {
+    auto* t = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, ne0, ne1);
+    t->data = dev;
+    kg::SelectedOperand op;
+    op.desc.format = ir::Dense(
+        Encoding::kF32, ir::ShapeOf({static_cast<unsigned>(ne0), static_cast<unsigned>(ne1)}));
+    op.desc.nb = ir::NaturalStrides(op.desc.format);
+    op.tensor = kg::Ref(t);
+    return op;
+  };
+  kg::SelectedOperand x_op = make_dense(kK, kM, x_dev);
+
+  // Run fused 3-sibling MXFP8 call.
+  std::array<void*, 3> sib_y_devs{};
+  std::array<kg::SelectedOperand, 3> sib_outs{};
+  for (std::size_t i = 0; i < kNs.size(); ++i) {
+    sib_y_devs[i] = alloc(static_cast<std::uint64_t>(kM * kNs[i]) * sizeof(float));
+    sib_outs[i] = make_dense(kNs[i], kM, sib_y_devs[i]);
+  }
+  const std::array<kg::SelectedOperand, 4> sib_ins{w_ops[0], w_ops[1], w_ops[2], x_op};
+  auto sib_call = (*source)->Lower(sib_impl, sib_node, sib_ins, sib_outs);
+  ASSERT_TRUE(sib_call) << llmp::test_support::Failed(sib_call)->detail;
+  const std::uint64_t sib_sb = (*sib_call)->scratch_bytes();
+  void* sib_s_dev = alloc(sib_sb);
+  auto sib_bound = (*sib_call)->Bind(
+      sib_impl, **launch,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sib_s_dev)),
+       .bytes = sib_sb});
+  ASSERT_TRUE(sib_bound) << llmp::test_support::Failed(sib_bound)->detail;
+  auto sib_ran = (*sib_bound)->Run(submission);
+  ASSERT_TRUE(sib_ran) << llmp::test_support::Failed(sib_ran)->detail;
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+  // Run 3 standalone single-linear MXFP8 calls and compare bit-exact outputs.
+  std::uint64_t standalone_launches = 0;
+  for (std::size_t i = 0; i < kNs.size(); ++i) {
+    ir::Node single_node{};
+    single_node.key = ir::Primitive(ir::Op::kMatMul);
+    single_node.nsrc = 2;
+    single_node.nout = 1;
+    ir::ProductParams pp{};
+    pp.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+    single_node.params = ir::ToBytes(pp);
+
+    void* ref_y_dev = alloc(static_cast<std::uint64_t>(kM * kNs[i]) * sizeof(float));
+    kg::SelectedOperand ref_out = make_dense(kNs[i], kM, ref_y_dev);
+    const std::array<kg::SelectedOperand, 2> ins{w_ops[i], x_op};
+    auto single_call = (*source)->Lower(single_impl, single_node, ins,
+                                        std::span<const kg::SelectedOperand>(&ref_out, 1));
+    ASSERT_TRUE(single_call) << llmp::test_support::Failed(single_call)->detail;
+    standalone_launches += (*single_call)->launches();
+    const std::uint64_t sb = (*single_call)->scratch_bytes();
+    void* s_dev = alloc(sb);
+    auto single_bound =
+        (*single_call)
+            ->Bind(single_impl, **launch,
+                   {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(s_dev)),
+                    .bytes = sb});
+    ASSERT_TRUE(single_bound) << llmp::test_support::Failed(single_bound)->detail;
+    auto ran = (*single_bound)->Run(submission);
+    ASSERT_TRUE(ran) << llmp::test_support::Failed(ran)->detail;
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+    std::vector<float> sib_host(static_cast<std::size_t>(kM * kNs[i]));
+    std::vector<float> ref_host(static_cast<std::size_t>(kM * kNs[i]));
+    ASSERT_EQ(cudaMemcpy(sib_host.data(), sib_y_devs[i], sib_host.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_host.data(), ref_y_dev, ref_host.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(sib_host, ref_host) << "sibling " << i << " output diverged from standalone MXFP8";
+  }
+  EXPECT_LT((*sib_call)->launches(), standalone_launches);
+
+  // Negative checks: Bind must reject cross-sibling aliasing (y0 == y1, y1 == x, y0 == w1).
+  {
+    // 1. Aliased sibling outputs: y1 points to y0's device buffer.
+    auto aliased_outs = sib_outs;
+    aliased_outs[1] = make_dense(kNs[1], kM, sib_y_devs[0]);
+    auto bad_call = (*source)->Lower(sib_impl, sib_node, sib_ins, aliased_outs);
+    ASSERT_TRUE(bad_call) << llmp::test_support::Failed(bad_call)->detail;
+    auto bad_bound = (*bad_call)->Bind(
+        sib_impl, **launch,
+        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sib_s_dev)),
+         .bytes = sib_sb});
+    EXPECT_FALSE(bad_bound.has_value());
+
+    // 2. Sibling i > 0 output overlapping input x (where x_already_quantized == true).
+    auto x_overlap_outs = sib_outs;
+    x_overlap_outs[1] = make_dense(kNs[1], kM, x_dev);
+    auto bad_x_call = (*source)->Lower(sib_impl, sib_node, sib_ins, x_overlap_outs);
+    ASSERT_TRUE(bad_x_call) << llmp::test_support::Failed(bad_x_call)->detail;
+    auto bad_x_bound =
+        (*bad_x_call)
+            ->Bind(sib_impl, **launch,
+                   {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sib_s_dev)),
+                    .bytes = sib_sb});
+    EXPECT_FALSE(bad_x_bound.has_value());
+
+    // 3. Sibling 0 output overlapping sibling 1's weight buffer.
+    auto w_overlap_outs = sib_outs;
+    w_overlap_outs[0] = make_dense(kNs[0], kM, w1_trellis_dev);
+    auto bad_w_call = (*source)->Lower(sib_impl, sib_node, sib_ins, w_overlap_outs);
+    ASSERT_TRUE(bad_w_call) << llmp::test_support::Failed(bad_w_call)->detail;
+    auto bad_w_bound =
+        (*bad_w_call)
+            ->Bind(sib_impl, **launch,
+                   {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sib_s_dev)),
+                    .bytes = sib_sb});
+    EXPECT_FALSE(bad_w_bound.has_value());
   }
 }
 

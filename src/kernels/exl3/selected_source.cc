@@ -308,6 +308,7 @@ enum class Kind : std::uint8_t {
   kReconstruct,
   kFused,
   kDenseMxfp8,
+  kDenseMxfp8Sibling,
   kBias,
   kRouted,
   kCoop,
@@ -391,6 +392,13 @@ class Bound final : public BoundSelectedCall {
       case Kind::kDenseMxfp8:
         ran = runtime_.launch->DenseMxfp8(dense_mxfp8);
         break;
+      case Kind::kDenseMxfp8Sibling:
+        for (std::size_t i = 0; i < dense_mxfp8_siblings.size(); ++i) {
+          ran = runtime_.launch->DenseMxfp8(dense_mxfp8_siblings[i]);
+          if (i > 0) ran = runtime_.launch->AfterQueued(std::move(ran));
+          if (!ran) break;
+        }
+        break;
       case Kind::kBias:
         ran = kernel_.Run(*runtime_.launch, bias);
         break;
@@ -436,6 +444,7 @@ class Bound final : public BoundSelectedCall {
   GemmPlan plan{};
   ReconstructedOperands recon{};
   DenseMxfp8Operands dense_mxfp8{};
+  std::vector<DenseMxfp8Operands> dense_mxfp8_siblings;
   std::vector<LtAlgorithm> algorithms;
   BiasOperands bias{};
 
@@ -625,6 +634,16 @@ class Call final : public SelectedCall {
       return Align(DenseMxfp8InputScratchBytes(rows, k)) +
              Align(DenseMxfp8WeightScratchBytes(slice_n, k)) + Align(mxfp8_ws_bytes);
     }
+    if (kind == Kind::kDenseMxfp8Sibling) {
+      int max_slice_n = 0;
+      std::uint64_t max_ws = 0;
+      for (const auto& s : mxfp8_siblings) {
+        max_slice_n = std::max(max_slice_n, std::min(s.n, kReconstructSliceColumns));
+        max_ws = std::max(max_ws, s.ws_bytes);
+      }
+      return Align(DenseMxfp8InputScratchBytes(rows, k)) +
+             Align(DenseMxfp8WeightScratchBytes(max_slice_n, k)) + Align(max_ws);
+    }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
     if (kind == Kind::kMulti) return 256 + (input * 2);
@@ -687,6 +706,14 @@ class Call final : public SelectedCall {
     if (kind == Kind::kDenseMxfp8) {
       return 2U + (2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
                                               kReconstructSliceColumns));
+    }
+    if (kind == Kind::kDenseMxfp8Sibling) {
+      std::uint64_t total = 2U;
+      for (const auto& s : mxfp8_siblings) {
+        total += 2U * static_cast<unsigned>((s.n + kReconstructSliceColumns - 1) /
+                                            kReconstructSliceColumns);
+      }
+      return total;
     }
     return 1U + (convert_input ? 1U : 0U) +
            (2U *
@@ -1075,6 +1102,94 @@ class Call final : public SelectedCall {
       }
       return bound;
     }
+    if (kind == Kind::kDenseMxfp8Sibling) {
+      if (mxfp8_siblings.size() < 2U || mxfp8_siblings.size() > 4U) {
+        return Reject("EXL3 dense MXFP8 sibling count out of bounds");
+      }
+      const auto xf = x ? x.facts() : TensorFacts{};
+      if (!x || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
+          xf.ne[0] != k || xf.ne[1] != rows || xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous) {
+        return Reject("EXL3 dense MXFP8 sibling input descriptor changed before Bind");
+      }
+      if (!disjoint(x)) {
+        return Reject("EXL3 dense MXFP8 sibling scratch overlaps input");
+      }
+      int max_slice_n = 0;
+      std::uint64_t max_ws = 0;
+      for (const auto& s : mxfp8_siblings) {
+        max_slice_n = std::max(max_slice_n, std::min(s.n, kReconstructSliceColumns));
+        max_ws = std::max(max_ws, s.ws_bytes);
+      }
+      const std::uint64_t x_bytes = Align(DenseMxfp8InputScratchBytes(rows, k));
+      const std::uint64_t w_bytes = Align(DenseMxfp8WeightScratchBytes(max_slice_n, k));
+      bound->dense_mxfp8_siblings.reserve(mxfp8_siblings.size());
+      for (std::size_t i = 0; i < mxfp8_siblings.size(); ++i) {
+        const auto& s = mxfp8_siblings[i];
+        const auto yf = s.y ? s.y.facts() : TensorFacts{};
+        if (!s.y || yf.type != (s.output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
+            yf.ne[0] != s.n || yf.ne[1] != rows || yf.ne[2] != 1 || yf.ne[3] != 1 ||
+            !yf.contiguous) {
+          return Reject("EXL3 dense MXFP8 sibling output descriptor changed before Bind");
+        }
+        if (!disjoint(s.y) || !std::ranges::all_of(s.parts, disjoint)) {
+          return Reject("EXL3 dense MXFP8 sibling scratch overlaps an operand or weight");
+        }
+        const std::uint64_t needed_ws = DenseMxfp8WorkspaceBytes(
+            rows, s.n, k, s.output, runtime.launch->sm_count(), runtime.launch->device());
+        if (needed_ws > max_ws) {
+          return Reject("EXL3 dense MXFP8 sibling CUTLASS workspace exceeds declared scratch");
+        }
+        Weights weights{.trellis = Address(s.parts[0]),
+                        .suh = Address(s.parts[1]),
+                        .svh = Address(s.parts[2]),
+                        .k = k,
+                        .n = s.n,
+                        .bits = s.bits,
+                        .codebook = s.codebook,
+                        .half_bit = s.half_bit};
+        DenseMxfp8Operands op{
+            .weights = weights,
+            .x = Address(x),
+            .x_mxfp8 = scratch.base,
+            .w_mxfp8 = scratch.base + x_bytes,
+            .y = Address(s.y),
+            .workspace = max_ws > 0 ? scratch.base + x_bytes + w_bytes : 0,
+            .workspace_bytes = max_ws,
+            .output = s.output,
+            .m = rows,
+            .x_is_f32 = convert_input,
+            .x_already_quantized = (i > 0U),
+        };
+        if (auto checked = CheckDenseMxfp8(op); !checked) {
+          return std::unexpected(Convert(checked.error()));
+        }
+        bound->dense_mxfp8_siblings.push_back(op);
+      }
+      const auto apart = [](const TensorRef& a, const TensorRef& b) {
+        const auto af = a.facts();
+        const auto bf = b.facts();
+        const std::uint64_t ab = Address(a);
+        const std::uint64_t bb = Address(b);
+        return ab + af.bytes <= bb || bb + bf.bytes <= ab;
+      };
+      for (std::size_t i = 0; i < mxfp8_siblings.size(); ++i) {
+        const auto& si = mxfp8_siblings[i];
+        if (!apart(si.y, x)) {
+          return Reject("EXL3 dense MXFP8 sibling output overlaps input");
+        }
+        for (std::size_t j = 0; j < mxfp8_siblings.size(); ++j) {
+          if (j < i && !apart(si.y, mxfp8_siblings[j].y)) {
+            return Reject("EXL3 dense MXFP8 sibling outputs overlap each other");
+          }
+          if (j != i && !std::ranges::all_of(mxfp8_siblings[j].parts, [&](const TensorRef& part) {
+                return apart(si.y, part);
+              })) {
+            return Reject("EXL3 dense MXFP8 sibling output overlaps another sibling's weights");
+          }
+        }
+      }
+      return bound;
+    }
     std::uint64_t product_input = Address(x);
     if (convert_input) {
       const auto xf = x ? x.facts() : TensorFacts{};
@@ -1298,6 +1413,17 @@ class Call final : public SelectedCall {
   int heavy_rows = 0;
   bool fp8_prefill = false;
   std::uint64_t mxfp8_ws_bytes = 0;
+  struct DenseMxfp8SiblingSpec {
+    std::vector<TensorRef> parts;
+    TensorRef y;
+    int n = 0;
+    int bits = 0;
+    format::Codebook codebook = format::Codebook::kNone;
+    bool half_bit = false;
+    Output output = Output::kF16;
+    std::uint64_t ws_bytes = 0;
+  };
+  std::vector<DenseMxfp8SiblingSpec> mxfp8_siblings;
   std::uint64_t l2_cache_bytes = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing;
@@ -1411,6 +1537,33 @@ constexpr std::array<execution::OperandRule, 7> kSibling3Rules = {{
     {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
     {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
     {.operand = execution::kOutputOperand + 2, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 5> kMxfp8Sibling2Rules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 2, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 7> kMxfp8Sibling3Rules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 2, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 3, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 2, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 9> kMxfp8Sibling4Rules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 2, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 3, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 4, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 2, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 3, .encodings = kOutputs, .layouts = kDense},
 }};
 constexpr std::array<execution::OperandRule, 3> kBiasRules = {{
     {.operand = 0, .encodings = kF16, .layouts = kDense},
@@ -1758,6 +1911,72 @@ bool AcceptsDenseMxfp8(const execution::CapabilityQuery& q) {
                  ((16ULL * w->params.k_bits) + (w->params.half_bit ? 8ULL : 0ULL)) <=
              kIntMax &&
          q.rows * q.k <= kIntMax && q.rows * q.n <= kIntMax;
+}
+template <int Count>
+bool AcceptsDenseMxfp8Sibling(const execution::CapabilityQuery& q) {
+  static_assert(Count >= 2 && Count <= 4);
+  if (!DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) ||
+      q.params.size() < sizeof(ir::ProductParams)) {
+    return false;
+  }
+  ir::ProductParams params{};
+  std::memcpy(&params, q.params.data(), sizeof(params));
+  if (params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone ||
+      params.arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
+      params.reserved != decltype(params.reserved){} ||
+      params.arithmetic_reserved != decltype(params.arithmetic_reserved){}) {
+    return false;
+  }
+  constexpr auto kIntMax = static_cast<std::uint64_t>(INT32_MAX);
+  constexpr auto kSideMin = static_cast<std::uint64_t>(kHadamardBlock);
+  constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
+  if (q.rows < 128U || q.rows > static_cast<std::uint64_t>(kMaxRows)) {
+    return false;
+  }
+  const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto at = std::ranges::find(q.operands, id, &execution::OperandFormat::operand);
+    return at == q.operands.end() ? nullptr : &*at;
+  };
+  const auto packed = [](const execution::OperandFormat& o, std::uint64_t element) {
+    if (!o.memory) return true;
+    std::uint64_t stride = element;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || __builtin_mul_overflow(stride, o.ne[d], &stride)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto* x = operand(static_cast<std::uint8_t>(Count));
+  if (!x || (x->encoding != format::Encoding::kF16 && x->encoding != format::Encoding::kF32) ||
+      !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2)) {
+    return false;
+  }
+  const std::uint64_t k = x->ne[0];
+  if (k < kSideMin || k > kSideMax || (k % kSideMin) != 0 || x->ne[1] != q.rows || x->ne[2] != 1 ||
+      x->ne[3] != 1 || q.rows * k > kIntMax) {
+    return false;
+  }
+  for (int i = 0; i < Count; ++i) {
+    const auto* wi = operand(static_cast<std::uint8_t>(i));
+    const auto* yi = operand(static_cast<std::uint8_t>(execution::kOutputOperand + i));
+    if (!wi || !yi || (wi->memory && (wi->memory->is_view || wi->memory->view_offset != 0)) ||
+        (wi->params.half_bit && (wi->params.codebook != format::Codebook::kMul1 ||
+                                 wi->params.k_bits < 1 || wi->params.k_bits > 3)) ||
+        !RateCompiled(wi->params.codebook, wi->params.k_bits, wi->params.half_bit) ||
+        wi->ne[0] != k || wi->ne[1] < kSideMin || wi->ne[1] > kSideMax ||
+        (wi->ne[1] % kSideMin) != 0 || wi->ne[2] != 1 || wi->ne[3] != 1 ||
+        (k / 16) * (wi->ne[1] / 16) *
+                ((16ULL * wi->params.k_bits) + (wi->params.half_bit ? 8ULL : 0ULL)) >
+            kIntMax ||
+        q.rows * wi->ne[1] > kIntMax ||
+        (yi->encoding != format::Encoding::kF16 && yi->encoding != format::Encoding::kF32) ||
+        yi->ne != std::array{wi->ne[1], q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
+        !packed(*yi, yi->encoding == format::Encoding::kF32 ? 4 : 2)) {
+      return false;
+    }
+  }
+  return true;
 }
 bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
@@ -2507,6 +2726,48 @@ class Source final : public kernels::SelectedSource {
           };
           add_sibling(2, "exl3.device.sibling2_linear.mgemm", kSibling2Rules, &AcceptsSibling<2>);
           add_sibling(3, "exl3.device.sibling3_linear.mgemm", kSibling3Rules, &AcceptsSibling<3>);
+          const auto add_mxfp8_sibling = [&](int count, std::string_view decl_name,
+                                             std::span<const execution::OperandRule> rules,
+                                             bool (*accepts)(const execution::CapabilityQuery&)) {
+            const auto mg = std::ranges::find(canonical_, "exl3.multi_linear.mgemm",
+                                              &execution::Implementation::name);
+            execution::Implementation sib_canonical = *mg;
+            execution::Implementation sib_decl =
+                declarations_[static_cast<std::size_t>(mg - canonical_.begin())];
+            sib_decl.name = std::string(decl_name);
+            sib_decl.operation = ir::Fused(ir::FusedKind::kPreparedProducts);
+            sib_decl.variant = std::format(
+                "reconstruct_had_mxfp8_kernel + CUTLASS {} MXFP8 E4M3 {}-sibling shared-input "
+                "block-scaled GEMM (m >= 128, k/n multiples of 128, D-126 kMxfp8F32); default "
+                "occupancy arch{} SMs{}",
+                LLMP_EXL3_CUTLASS_TREE, count, defaults_->arch, defaults_->sms);
+            sib_decl.capability = execution::Capability{
+                .op = ir::Fused(ir::FusedKind::kPreparedProducts),
+                .operands = rules,
+                .device = {.needs = execution::kHwFp8 | execution::kBlockScaledMma},
+                .shape = {.min_rows = 128,
+                          .max_rows = static_cast<std::uint64_t>(kMaxRows),
+                          .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                          .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
+                .rung = execution::Rung::kOnChipDecode,
+                .expansion = execution::Expansion::kTransientWorkspace,
+                .row_invariant = false,
+                .capturable = false,
+                .priority = 6,
+                .needs_tuning = false,
+                .accepts = accepts,
+                .product_arithmetic = +[](const execution::CapabilityQuery&) {
+                  return ir::ProductArithmetic::kMxfp8F32;
+                }};
+            canonical_.push_back(std::move(sib_canonical));
+            declarations_.push_back(std::move(sib_decl));
+          };
+          add_mxfp8_sibling(2, "exl3.device.sibling2_linear.mxfp8", kMxfp8Sibling2Rules,
+                            &AcceptsDenseMxfp8Sibling<2>);
+          add_mxfp8_sibling(3, "exl3.device.sibling3_linear.mxfp8", kMxfp8Sibling3Rules,
+                            &AcceptsDenseMxfp8Sibling<3>);
+          add_mxfp8_sibling(4, "exl3.device.sibling4_linear.mxfp8", kMxfp8Sibling4Rules,
+                            &AcceptsDenseMxfp8Sibling<4>);
         }
       }
     }
@@ -2703,6 +2964,9 @@ class Source final : public kernels::SelectedSource {
           make(implementation.name.ends_with(".moe.fused") ? Kind::kMoeFused : Kind::kCoop));
     }
     if (name == "exl3.multi_linear.mgemm") {
+      if (implementation.name.ends_with(".mxfp8")) {
+        return DenseMxfp8Sibling(node, inputs, outputs, make(Kind::kDenseMxfp8Sibling));
+      }
       if (implementation.name.contains(".sibling")) {
         return Sibling(node, inputs, outputs, make(Kind::kSibling));
       }
@@ -3339,6 +3603,74 @@ class Source final : public kernels::SelectedSource {
                                    call->bits, call->output, call->half_bit);
     if (!plan) return Reject(plan.error());
     call->sibling_plan = *plan;
+    return call;
+  }
+  std::expected<std::unique_ptr<SelectedCall>, Failure> DenseMxfp8Sibling(
+      const ir::Node& node, std::span<const SelectedOperand> inputs,
+      std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {
+    const int count = static_cast<int>(outputs.size());
+    if (node.key != ir::Fused(ir::FusedKind::kPreparedProducts) || count < 2 || count > 4 ||
+        inputs.size() != static_cast<std::size_t>(count) + 1 || !defaults_) {
+      return Reject(
+          "EXL3 dense MXFP8 sibling product requires 2 to 4 weights, one input and defaults");
+    }
+    const auto pp = node.Params<ir::ProductParams>();
+    if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+        pp.arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
+        pp.reserved != decltype(pp.reserved){} ||
+        pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
+      return Reject("EXL3 dense MXFP8 sibling product requires ProductArithmetic::kMxfp8F32");
+    }
+    if (!DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
+      return Reject("EXL3 dense MXFP8 sibling requires hardware FP8 and block-scaled MMA");
+    }
+    const auto& x = inputs[static_cast<std::size_t>(count)];
+    const bool x_is_f32 = x.desc.format.encoding == format::Encoding::kF32;
+    if (!Dense(x, x_is_f32 ? format::Encoding::kF32 : format::Encoding::kF16) ||
+        x.desc.ne(1) < 128U || x.desc.ne(1) > kMaxRows ||
+        x.desc.ne(0) < static_cast<std::uint64_t>(kHadamardBlock) || x.desc.ne(0) > kMaxDimension ||
+        (x.desc.ne(0) % kHadamardBlock) != 0) {
+      return Reject("EXL3 dense MXFP8 sibling input encoding or shape is unsupported");
+    }
+    call->convert_input = x_is_f32;
+    call->rows = static_cast<int>(x.desc.ne(1));
+    call->k = static_cast<int>(x.desc.ne(0));
+    call->x = x.tensor;
+    call->mxfp8_siblings.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      const auto idx = static_cast<std::size_t>(i);
+      const auto& wi = inputs[idx];
+      const auto& yi = outputs[idx];
+      const bool y_f32 = yi.desc.format.encoding == format::Encoding::kF32;
+      if (!Dense(yi, y_f32 ? format::Encoding::kF32 : format::Encoding::kF16) ||
+          wi.desc.format.encoding != format::Encoding::kExl3Trellis ||
+          wi.desc.format.layout != format::Layout::kExl3Tiles ||
+          !format::Validate(wi.desc.format) || wi.desc.ne(0) != x.desc.ne(0) ||
+          wi.desc.ne(1) < static_cast<std::uint64_t>(kHadamardBlock) ||
+          wi.desc.ne(1) > kMaxDimension || (wi.desc.ne(1) % kHadamardBlock) != 0 ||
+          wi.desc.ne(2) != 1 || wi.desc.ne(3) != 1 || yi.desc.ne(0) != wi.desc.ne(1) ||
+          yi.desc.ne(1) != x.desc.ne(1) ||
+          !RateCompiled(wi.desc.format.params.codebook, wi.desc.format.params.k_bits,
+                        wi.desc.format.params.half_bit)) {
+        return Reject("EXL3 dense MXFP8 sibling weight or output descriptor is unsupported");
+      }
+      const auto parts = PhysicalParts(wi);
+      if (!parts) return std::unexpected(parts.error());
+      const int ni = static_cast<int>(wi.desc.ne(1));
+      const Output out_type = y_f32 ? Output::kF32 : Output::kF16;
+      const std::uint64_t ws =
+          DenseMxfp8WorkspaceBytes(call->rows, ni, call->k, out_type, defaults_->sms);
+      call->mxfp8_siblings.push_back(Call::DenseMxfp8SiblingSpec{
+          .parts = *parts,
+          .y = yi.tensor,
+          .n = ni,
+          .bits = wi.desc.format.params.k_bits,
+          .codebook = wi.desc.format.params.codebook,
+          .half_bit = wi.desc.format.params.half_bit,
+          .output = out_type,
+          .ws_bytes = ws,
+      });
+    }
     return call;
   }
   base::Sha256Digest identity_{};
