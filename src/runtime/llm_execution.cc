@@ -1939,7 +1939,7 @@ en::DecodingPolicy Llm::Policy() {
     const std::vector<double>* costs = width < budget_costs_.size() && !budget_costs_[width].empty()
                                            ? &budget_costs_[width]
                                            : nullptr;
-    const bool live_moe_budget = width >= 1U && costs == nullptr && speculative_ &&
+    const bool live_moe_budget = width == 1U && costs == nullptr && speculative_ &&
                                  speculative_->verify_width().is_moe() &&
                                  speculative_->mode().drafters.size() == 1U &&
                                  speculative_->mode().drafters[0].adaptive_verify;

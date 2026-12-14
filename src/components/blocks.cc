@@ -753,7 +753,7 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
   ir::TensorId joined_conf{};
   if (k >= 2U) {
-    constexpr float kSelectorScoreScale = 0.70F;
+    constexpr float kSelectorScoreScale = 1.0F;
     const ir::TensorId cond_probs =
         b.SoftMax(all_scores, {}, {}, ir::SoftMaxParams{.scale = kSelectorScoreScale});
     const ir::TensorId best_idx = b.Reshape(all_best, Shape({1, outputs}));
@@ -1606,7 +1606,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
           }
         }
         if (k >= 2U) {
-          constexpr double kSelectorScoreScale = 0.70;
+          constexpr double kSelectorScoreScale = 1.0;
           double denom = 0.0;
           for (const double s_val : cand_scores) {
             denom += std::exp((s_val - best) * kSelectorScoreScale);

@@ -7380,7 +7380,7 @@ TEST(ComponentsTest, SelectorWalkEmitsExactConditionedSoftmaxConfidence) {
           EXPECT_LE(c, 1.0F);
         }
         EXPECT_LE(Gap(*got_conf, ref_io.confidence_out), 1e-5);
-        // Verify conditioned top-k softmax (scale = 0.70 over conditioned scores)
+        // Verify conditioned top-k softmax (scale = 1.0 over conditioned scores)
         // differs from unconditioned full-vocab softmax.
         auto got_logits = exec->Values(emitted->logits);
         ASSERT_TRUE(got_logits.has_value());
