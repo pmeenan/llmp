@@ -8024,15 +8024,16 @@ class MockExl3Mxfp8Source final : public kn::SelectedSource {
     static constexpr std::array kTiles = {Layout::kExl3Tiles};
     static constexpr std::array kF32 = {Encoding::kF32};
     static constexpr std::array kDense = {Layout::kDense};
+    static constexpr std::array<Encoding, 2> kF32OrF16 = {Encoding::kF32, Encoding::kF16};
     static constexpr std::array<OperandRule, 3> kLinearRules = {{
         {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
-        {.operand = 1, .encodings = kF32, .layouts = kDense},
+        {.operand = 1, .encodings = kF32OrF16, .layouts = kDense},
         {.operand = llmp::execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
     }};
     static constexpr std::array<OperandRule, 4> kSib2Rules = {{
         {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
         {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
-        {.operand = 2, .encodings = kF32, .layouts = kDense},
+        {.operand = 2, .encodings = kF32OrF16, .layouts = kDense},
         {.operand = llmp::execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
     }};
     auto accepts_mxfp8 = +[](const llmp::execution::CapabilityQuery& q) {
@@ -8077,6 +8078,11 @@ class MockExl3Mxfp8Source final : public kn::SelectedSource {
               return ir::ProductArithmetic::kMxfp8F32;
             },
     };
+    static constexpr std::array<OperandRule, 3> kLinearF32Rules = {{
+        {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+        {.operand = 1, .encodings = kF32, .layouts = kDense},
+        {.operand = llmp::execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
+    }};
     Implementation fallback;
     fallback.name = "exl3.device.linear.f32_input";
     fallback.operation = ir::Primitive(ir::Op::kMatMul);
@@ -8085,7 +8091,7 @@ class MockExl3Mxfp8Source final : public kn::SelectedSource {
     fallback.variant = "mock exl3 f16 fallback";
     fallback.capability = Capability{
         .op = ir::Primitive(ir::Op::kMatMul),
-        .operands = kLinearRules,
+        .operands = kLinearF32Rules,
         .priority = 50,
     };
     return {std::move(lin), std::move(sib2), std::move(fallback)};
@@ -8469,6 +8475,231 @@ TEST(GgmlLowerTest, SinkhornCorridorMxfp8Lowering) {
           EXPECT_EQ(rec.type, kn::StorageType::kF32);
         }
       }
+    }
+  }
+}
+
+TEST(GgmlLowerTest, SinkhornCorridorF16AndDualMxfp8Lowering) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  MockExl3Mxfp8Source mock_source;
+  auto decls = kg::PlanningImplementations();
+  for (auto& impl : mock_source.Implementations()) decls.push_back(std::move(impl));
+  const auto registry = llmp::execution::Registry::Create(std::move(decls)).value();
+
+  constexpr std::uint64_t kW = 512;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr std::uint64_t kN = 256;
+  constexpr std::uint64_t kRows = 128;
+
+  enum class Case {
+    kF16Mxfp8OnlyLinear,
+    kF16Mxfp8OnlySibling2,
+    kF16DualMxfp8,
+    kDualNormedF32Mxfp8Only,
+    kDualNormedF32DualMxfp8,
+    kDualNormedF16Mxfp8Only,
+    kDualNormedF16DualMxfp8,
+  };
+  for (const Case tc : {Case::kF16Mxfp8OnlyLinear, Case::kF16Mxfp8OnlySibling2, Case::kF16DualMxfp8,
+                        Case::kDualNormedF32Mxfp8Only, Case::kDualNormedF32DualMxfp8,
+                        Case::kDualNormedF16Mxfp8Only, Case::kDualNormedF16DualMxfp8}) {
+    mock_source.recorded.clear();
+    const bool is_dual = tc == Case::kDualNormedF32Mxfp8Only ||
+                         tc == Case::kDualNormedF32DualMxfp8 ||
+                         tc == Case::kDualNormedF16Mxfp8Only || tc == Case::kDualNormedF16DualMxfp8;
+    const bool is_f16 = !is_dual;
+    const ir::SinkhornPreParams params{
+        .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10, .dual_normed = is_dual};
+
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto y0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})),
+                             ir::WeightRef{.component = 1, .role = 0});
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})),
+                                ir::WeightRef{.component = 1, .role = 1});
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})),
+                               ir::WeightRef{.component = 1, .role = 2});
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})),
+                               ir::WeightRef{.component = 1, .role = 3});
+    const auto w0 = b.Weight(Exl3WeightFormat(kW, kN), ir::WeightRef{.component = 1, .role = 4});
+    const auto w1 = b.Weight(Exl3WeightFormat(kW, kN), ir::WeightRef{.component = 1, .role = 5});
+
+    const std::vector<Encoding> init_encs =
+        is_dual
+            ? std::vector<Encoding>{Encoding::kF32, Encoding::kF32, Encoding::kF32, Encoding::kF16}
+            : std::vector<Encoding>{Encoding::kF16, Encoding::kF32, Encoding::kF32};
+    const std::vector<Encoding> post_encs =
+        is_dual
+            ? std::vector<Encoding>{Encoding::kF32, Encoding::kF32, Encoding::kF32, Encoding::kF32,
+                                    Encoding::kF16}
+            : std::vector<Encoding>{Encoding::kF32, Encoding::kF16, Encoding::kF32, Encoding::kF32};
+
+    const auto init_outs = b.Fused(ir::FusedKind::kSinkhornHcInit,
+                                   std::array{x0, fn, scale, base, norm}, params, init_encs);
+    const auto normed0 = init_outs[0];
+    const auto post0 = init_outs[1];
+    const auto comb0 = init_outs[2];
+    const auto normed0_f16 = is_dual ? init_outs[3] : ir::TensorId{};
+
+    const auto post_outs =
+        b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                std::array{y0, x0, post0, comb0, fn, scale, base, norm}, params, post_encs);
+    const auto h1 = post_outs[0];
+    const auto normed1 = post_outs[1];
+    const auto normed1_f16 = is_dual ? post_outs[4] : ir::TensorId{};
+    b.Output(h1);
+
+    std::vector<co::StepWeight> weights{
+        {.tensor = fn, .ref = {.component = 1, .role = 0}, .parts = {{"fn", PartRole::kData}}},
+        {.tensor = scale, .ref = {.component = 1, .role = 1}, .parts = {{"sc", PartRole::kData}}},
+        {.tensor = base, .ref = {.component = 1, .role = 2}, .parts = {{"ba", PartRole::kData}}},
+        {.tensor = norm, .ref = {.component = 1, .role = 3}, .parts = {{"no", PartRole::kData}}},
+    };
+    const auto add_exl3_weight = [&](ir::TensorId tid, std::uint16_t role, const char* prefix) {
+      weights.push_back({.tensor = tid,
+                         .ref = {.component = 1, .role = role},
+                         .parts = Exl3WeightParts(Exl3WeightFormat(kW, kN), prefix)});
+    };
+
+    if (tc == Case::kF16Mxfp8OnlySibling2) {
+      add_exl3_weight(w0, 4, "w0");
+      add_exl3_weight(w1, 5, "w1");
+      const auto prod0 = b.Fused(ir::FusedKind::kPreparedProducts, std::array{w0, w1, normed0},
+                                 ir::ProductParams{.arithmetic = ir::ProductArithmetic::kMxfp8F32});
+      const auto prod1 = b.Fused(ir::FusedKind::kPreparedProducts, std::array{w0, w1, normed1},
+                                 ir::ProductParams{.arithmetic = ir::ProductArithmetic::kMxfp8F32});
+      b.Output(prod0[0]);
+      b.Output(prod0[1]);
+      b.Output(prod1[0]);
+      b.Output(prod1[1]);
+    } else if (tc == Case::kF16Mxfp8OnlyLinear || tc == Case::kF16DualMxfp8) {
+      add_exl3_weight(w0, 4, "w0");
+      b.Output(b.MatMul(w0, normed0));
+      b.Output(b.MatMul(w0, normed1));
+      if (tc == Case::kF16DualMxfp8) {
+        b.Output(b.Convert(normed0, Encoding::kF32));
+        b.Output(b.Convert(normed1, Encoding::kF32));
+      }
+    } else if (tc == Case::kDualNormedF32Mxfp8Only || tc == Case::kDualNormedF32DualMxfp8) {
+      add_exl3_weight(w0, 4, "w0");
+      b.Output(b.MatMul(w0, normed0));
+      b.Output(b.MatMul(w0, normed1));
+      // Non-MXFP8 F16 reader keeps normed_f16 alive.
+      b.Output(b.Convert(normed0_f16, Encoding::kF32));
+      b.Output(b.Convert(normed1_f16, Encoding::kF32));
+      if (tc == Case::kDualNormedF32DualMxfp8) {
+        b.Output(b.Unary(normed0, ir::UnaryFn::kSilu));
+        b.Output(b.Unary(normed1, ir::UnaryFn::kSilu));
+      }
+    } else {
+      // DualNormedF16Mxfp8Only (mode 3) or DualNormedF16DualMxfp8 (mode 4):
+      // F32 normed has a non-MXFP8 reader; EXL3 MXFP8 reads normed_f16.
+      add_exl3_weight(w0, 4, "w0");
+      b.Output(b.Unary(normed0, ir::UnaryFn::kSilu));
+      b.Output(b.Unary(normed1, ir::UnaryFn::kSilu));
+      b.Output(b.MatMul(w0, normed0_f16));
+      b.Output(b.MatMul(w0, normed1_f16));
+      if (tc == Case::kDualNormedF16DualMxfp8) {
+        b.Output(b.Convert(normed0_f16, Encoding::kF32));
+        b.Output(b.Convert(normed1_f16, Encoding::kF32));
+      }
+    }
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x0, .kind = co::InputKind::kFeatures},
+                   {.tensor = y0, .kind = co::InputKind::kFeatures}},
+        .weights = std::move(weights),
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(kRows), .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x0, y0},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy{};
+    policy.numerical_candidates.push_back(pl::NumericalChange::kMxfp8ProductInput);
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole role) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL) +
+             (static_cast<std::uint64_t>(role) * 0x100000ULL);
+    };
+    const kg::LowerOptions lower_opts{.selected_source = &mock_source};
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device(), lower_opts);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const ggml_tensor* init_blob = nullptr;
+    const ggml_tensor* post_blob = nullptr;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kSinkhornPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        init_blob = s.nodes[0];
+      }
+      if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        post_blob = s.nodes[0];
+      }
+    }
+    ASSERT_NE(init_blob, nullptr);
+    ASSERT_NE(post_blob, nullptr);
+
+    std::uint32_t expected_mode = 0U;
+    switch (tc) {
+      case Case::kF16Mxfp8OnlyLinear:
+      case Case::kF16Mxfp8OnlySibling2:
+      case Case::kDualNormedF32Mxfp8Only:
+        expected_mode = 1U;
+        break;
+      case Case::kF16DualMxfp8:
+      case Case::kDualNormedF32DualMxfp8:
+        expected_mode = 2U;
+        break;
+      case Case::kDualNormedF16Mxfp8Only:
+        expected_mode = 3U;
+        break;
+      case Case::kDualNormedF16DualMxfp8:
+        expected_mode = 4U;
+        break;
+    }
+    const auto init_layout =
+        kg::SinkhornCorridorShape(kW, kHc, kRows, false, is_f16, is_dual, false, expected_mode);
+    const auto post_layout =
+        kg::SinkhornCorridorShape(kW, kHc, kRows, true, is_f16, is_dual, false, expected_mode);
+    ASSERT_TRUE(init_layout.has_value());
+    ASSERT_TRUE(post_layout.has_value());
+
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(init_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(ggml_nbytes(init_blob), init_layout->output_bytes);
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(post_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(ggml_nbytes(post_blob), post_layout->output_bytes);
+
+    ASSERT_EQ(mock_source.recorded.size(), 2U);
+    const std::uint64_t expected_mxfp8 = kg::mxfp8::RowsLayout{.k = kW, .rows = kRows}.bytes();
+    for (const auto& rec : mock_source.recorded) {
+      EXPECT_EQ(rec.type, kn::StorageType::kI8);
+      EXPECT_EQ(rec.bytes, expected_mxfp8);
     }
   }
 }

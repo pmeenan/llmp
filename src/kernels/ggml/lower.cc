@@ -10461,27 +10461,24 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(h_out, id);
         set(out_idx++, h_out);
       }
-      if (mxfp8_normed == 1U) {
+      const auto make_mxfp8_view = [&]() {
         const mxfp8::RowsLayout mxfp8_rows{.k = static_cast<std::uint64_t>(width),
                                            .rows = static_cast<std::uint64_t>(tokens)};
         ggml_tensor* normed_mxfp8 =
             TypedView(c_, blob, GGML_TYPE_I8, static_cast<std::int64_t>(mxfp8_rows.bytes()), 1,
                       static_cast<std::size_t>(layout->normed_mxfp8_off));
         Node(normed_mxfp8, id);
-        set(out_idx++, normed_mxfp8);
+        return normed_mxfp8;
+      };
+      if (mxfp8_normed == 1U) {
+        set(out_idx++, make_mxfp8_view());
       } else {
         ggml_tensor* normed = TypedView(c_, blob, f16_normed ? GGML_TYPE_F16 : GGML_TYPE_F32, width,
                                         tokens, static_cast<std::size_t>(layout->normed_off));
         Node(normed, id);
         set(out_idx++, normed);
         if (mxfp8_normed == 2U) {
-          const mxfp8::RowsLayout mxfp8_rows{.k = static_cast<std::uint64_t>(width),
-                                             .rows = static_cast<std::uint64_t>(tokens)};
-          ggml_tensor* normed_mxfp8 =
-              TypedView(c_, blob, GGML_TYPE_I8, static_cast<std::int64_t>(mxfp8_rows.bytes()), 1,
-                        static_cast<std::size_t>(layout->normed_mxfp8_off));
-          Node(normed_mxfp8, id);
-          mxfp8_view_[n.out[normed_ir_idx].v] = normed_mxfp8;
+          mxfp8_view_[n.out[normed_ir_idx].v] = make_mxfp8_view();
         }
       }
       ggml_tensor* post = TypedView(c_, blob, GGML_TYPE_F32, hc, tokens,
@@ -10493,10 +10490,17 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(out_idx++, post);
       set(out_idx++, comb);
       if (dual_normed) {
-        ggml_tensor* normed_f16 = TypedView(c_, blob, GGML_TYPE_F16, width, tokens,
-                                            static_cast<std::size_t>(layout->normed_f16_off));
-        Node(normed_f16, id);
-        set(out_idx++, normed_f16);
+        if (mxfp8_normed == 3U) {
+          set(out_idx++, make_mxfp8_view());
+        } else {
+          ggml_tensor* normed_f16 = TypedView(c_, blob, GGML_TYPE_F16, width, tokens,
+                                              static_cast<std::size_t>(layout->normed_f16_off));
+          Node(normed_f16, id);
+          set(out_idx++, normed_f16);
+          if (mxfp8_normed == 4U) {
+            mxfp8_view_[n.out[n.nout - 1U].v] = make_mxfp8_view();
+          }
+        }
       }
       return {};
     }
@@ -13392,7 +13396,6 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       const bool dual_normed = p.dual_normed && n.nout == (is_post ? 5U : 4U);
       const bool f16_normed =
           !dual_normed && p_.tensor(n.out[normed_ir_idx]).format.encoding == Encoding::kF16;
-      if (dual_normed || f16_normed) continue;
       const TensorId x_id = n.src[is_post ? 1U : 0U];
       const ir::TensorDesc& x = p_.tensor(x_id);
       if ((x.ne(0) % 128U) != 0U || x.ne(2) < 128U) continue;
@@ -13406,21 +13409,37 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
                       (n.nsrc <= 8U || !n.src[8U].valid() || aligned16(n.src[8U]));
       }
       if (!ops_aligned) continue;
-      const TensorId normed = n.out[normed_ir_idx];
-      std::size_t mxfp8_readers = 0;
-      std::size_t other_readers = 0;
-      for (const NodeId r : readers_.at(normed.v)) {
-        if (IsExl3Mxfp8Consumer(r, normed)) {
-          ++mxfp8_readers;
-        } else {
-          ++other_readers;
+      const auto count_readers = [&](TensorId tid) {
+        std::pair<std::size_t, std::size_t> counts{0U, 0U};
+        for (const NodeId r : readers_.at(tid.v)) {
+          if (IsExl3Mxfp8Consumer(r, tid)) {
+            ++counts.first;
+          } else {
+            ++counts.second;
+          }
         }
+        return counts;
+      };
+      const TensorId normed = n.out[normed_ir_idx];
+      const auto [primary_mxfp8, primary_other] = count_readers(normed);
+      std::uint32_t mode = 0U;
+      if (dual_normed) {
+        const TensorId normed_f16 = n.out[n.nout - 1U];
+        const auto [f16_mxfp8, f16_other] = normed_f16.valid()
+                                                ? count_readers(normed_f16)
+                                                : std::pair<std::size_t, std::size_t>{0U, 0U};
+        if (f16_mxfp8 > 0U && f16_mxfp8 >= primary_mxfp8) {
+          mode = (f16_other == 0U && !escapes(normed_f16)) ? 3U : 4U;
+        } else if (primary_mxfp8 > 0U) {
+          mode = (primary_other == 0U && !escapes(normed)) ? 1U : 2U;
+        }
+      } else if (primary_mxfp8 > 0U) {
+        mode = (primary_other == 0U && !escapes(normed)) ? 1U : 2U;
       }
-      if (mxfp8_readers == 0U) continue;
-      const std::uint32_t mode = (other_readers == 0U && !escapes(normed)) ? 1U : 2U;
+      if (mode == 0U) continue;
       const bool bf16_h_out = is_post && sinkhorn_bf16_h_out_.contains(i);
-      if (SinkhornCorridorShape(x.ne(0), p.streams, x.ne(2), is_post, /*f16_normed=*/false,
-                                /*dual_normed=*/false, bf16_h_out, mode)) {
+      if (SinkhornCorridorShape(x.ne(0), p.streams, x.ne(2), is_post, f16_normed, dual_normed,
+                                bf16_h_out, mode)) {
         sinkhorn_mxfp8_normed_[i] = mode;
       }
     }

@@ -45,9 +45,14 @@ struct SinkhornCorridorParams {
   std::uint32_t streams = kSinkhornCorridorStreams;
   std::uint32_t iterations = 0;
   std::uint32_t has_post = 0;
-  std::uint32_t f16_normed = 0;    // 0: F32, 1: F16, 2: Dual (F32 + F16)
-  std::uint32_t bf16_h_out = 0;    // 0: F32 h_out, 1: BF16 h_out (only valid when has_post != 0)
-  std::uint32_t mxfp8_normed = 0;  // 0: off, 1: MXFP8-only, 2: Dual (F32 + MXFP8)
+  std::uint32_t f16_normed = 0;  // 0: F32, 1: F16, 2: Dual (F32 + F16)
+  std::uint32_t bf16_h_out = 0;  // 0: F32 h_out, 1: BF16 h_out (only valid when has_post != 0)
+  // 0: off
+  // 1: replace primary `normed` with MXFP8 (F16-rounded source when f16_normed == 1, else F32)
+  // 2: keep primary `normed` and add MXFP8 (same quantization source as 1)
+  // 3: dual_normed only: replace `normed_f16` with MXFP8 (F16-rounded source)
+  // 4: dual_normed only: keep `normed` + `normed_f16` and add MXFP8 (F16-rounded source)
+  std::uint32_t mxfp8_normed = 0;
 };
 static_assert(sizeof(SinkhornCorridorParams) == 32);
 
@@ -62,10 +67,10 @@ struct SinkhornCorridorLayout {
   bool bf16_h_out = false;
   bool mxfp8_normed = false;
   bool dual_mxfp8_normed = false;
-  std::uint64_t h_off = 0;           // [W, 4, T] F32 or BF16 (only valid when has_post == true)
-  std::uint64_t normed_off = 0;      // [W, T] F32 or F16 (256-byte aligned)
-  std::uint64_t normed_f16_off = 0;  // [W, T] F16 when dual_normed == true (256-byte aligned)
-  std::uint64_t normed_mxfp8_off = 0;         // MXFP8 RowsLayout codes (256-byte aligned)
+  std::uint64_t h_off = 0;             // [W, 4, T] F32 or BF16 (only valid when has_post == true)
+  std::uint64_t normed_off = 0;        // [W, T] F32 or F16 (256-byte aligned)
+  std::uint64_t normed_f16_off = 0;    // [W, T] F16 when dual_normed == true (256-byte aligned)
+  std::uint64_t normed_mxfp8_off = 0;  // MXFP8 RowsLayout codes (256-byte aligned)
   std::uint64_t normed_mxfp8_scales_off = 0;  // MXFP8 RowsLayout swizzled E8M0 scales
   std::uint64_t post_off = 0;                 // [4, T] F32
   std::uint64_t comb_off = 0;                 // [4, 4, T] F32

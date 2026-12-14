@@ -207,10 +207,10 @@ __device__ __forceinline__ void StoreOutScalar<__half>(__half* dst, float v) {
 template <int kNormMode>
 __device__ __forceinline__ void StoreNormOut4(float* f32_dst, __half* f16_dst, float4 v,
                                               bool streaming) {
-  if constexpr (kNormMode == 0 || kNormMode == 2 || kNormMode == 4) {
+  if constexpr (kNormMode == 0 || kNormMode == 2 || kNormMode == 4 || kNormMode == 6) {
     StoreOut4<float>(f32_dst, v, streaming);
   }
-  if constexpr (kNormMode == 1 || kNormMode == 2) {
+  if constexpr (kNormMode == 1 || kNormMode == 2 || kNormMode == 5 || kNormMode == 6) {
     StoreOut4<__half>(f16_dst, v, streaming);
   }
 }
@@ -218,8 +218,16 @@ __device__ __forceinline__ void StoreNormOut4(float* f32_dst, __half* f16_dst, f
 template <int kNormMode>
 __device__ __forceinline__ void StoreNormMxfp8(std::uint8_t* mxfp8_codes,
                                                std::uint8_t* mxfp8_scales, std::int64_t tok, int d4,
-                                               int width, float4 v, bool streaming) {
-  if constexpr (kNormMode == 3 || kNormMode == 4) {
+                                               int width, float4 v, bool streaming,
+                                               bool mxfp8_from_f16) {
+  if constexpr (kNormMode >= 3) {
+    if (mxfp8_from_f16) {
+      const __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+      const __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+      const float2 f0 = __half22float2(h0);
+      const float2 f1 = __half22float2(h1);
+      v = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 4));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));
@@ -400,7 +408,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     float* stream_normed_f32_ptr, __half* stream_normed_f16_ptr, std::uint8_t* mxfp8_codes_ptr,
     std::uint8_t* mxfp8_scales_ptr, float* post_out_ptr, float* comb_out_ptr, int width, int tokens,
     std::int64_t post_nb1, std::int64_t comb_nb1, std::int64_t comb_nb2, float rms_eps,
-    float hc_eps, int iterations, bool stream_norm_st) {
+    float hc_eps, int iterations, bool stream_norm_st, bool mxfp8_from_f16) {
   ggml_cuda_pdl_sync();
   const YT* GGML_CUDA_RESTRICT y = y_ptr;
   const void* GGML_CUDA_RESTRICT y_add = y_add_ptr;
@@ -672,14 +680,17 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     __syncthreads();
 
     // Step D: float4 vectorized HcPre + RmsNorm(W) * norm with single multi-token BlockReduce.
-    constexpr bool kHasF32Norm = (kNormMode == 0 || kNormMode == 2 || kNormMode == 4);
-    constexpr bool kHasF16Norm = (kNormMode == 1 || kNormMode == 2);
+    constexpr bool kHasF32Norm =
+        (kNormMode == 0 || kNormMode == 2 || kNormMode == 4 || kNormMode == 6);
+    constexpr bool kHasF16Norm =
+        (kNormMode == 1 || kNormMode == 2 || kNormMode == 5 || kNormMode == 6);
     auto store_out4 = [&](std::int64_t tok, int d4, float4 v) {
       const std::int64_t elem_off = tok * w64 + static_cast<std::int64_t>(d4) * 4;
       float* f32_dst = kHasF32Norm ? (stream_normed_f32 + elem_off) : nullptr;
       __half* f16_dst = kHasF16Norm ? (stream_normed_f16 + elem_off) : nullptr;
       StoreNormOut4<kNormMode>(f32_dst, f16_dst, v, stream_norm_st);
-      StoreNormMxfp8<kNormMode>(mxfp8_codes, mxfp8_scales, tok, d4, width, v, stream_norm_st);
+      StoreNormMxfp8<kNormMode>(mxfp8_codes, mxfp8_scales, tok, d4, width, v, stream_norm_st,
+                                mxfp8_from_f16);
     };
     auto reduce_multi_ss = [&](float* ss_f) {
       for (int b = 0; b < m; ++b) {
@@ -809,7 +820,7 @@ __global__ __launch_bounds__(kPrefillThreads) void CorridorPrefillVec4Kernel(
     }
     __syncthreads();
   }
-  if constexpr (kNormMode == 3 || kNormMode == 4) {
+  if constexpr (kNormMode >= 3) {
     if (blockIdx.x == 0U) {
       const auto padded_rows =
           static_cast<int>(device::mxfp8::PaddedRows(static_cast<std::uint64_t>(tokens)));
@@ -2077,16 +2088,20 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
 
   auto* out_bytes = static_cast<std::byte*>(node->data);
   HOutT* h_out = kHasPost ? reinterpret_cast<HOutT*>(out_bytes + layout.h_off) : nullptr;
-  constexpr bool kHasF32Norm = (kNormMode == 0 || kNormMode == 2 || kNormMode == 4);
-  constexpr bool kHasF16Norm = (kNormMode == 1 || kNormMode == 2);
-  constexpr bool kHasMxfp8Norm = (kNormMode == 3 || kNormMode == 4);
+  constexpr bool kHasF32Norm =
+      (kNormMode == 0 || kNormMode == 2 || kNormMode == 4 || kNormMode == 6);
+  constexpr bool kHasF16Norm =
+      (kNormMode == 1 || kNormMode == 2 || kNormMode == 5 || kNormMode == 6);
+  constexpr bool kHasMxfp8Norm = (kNormMode >= 3);
+  const bool mxfp8_from_f16 =
+      layout.f16_normed || (layout.dual_normed && params.mxfp8_normed >= 3U);
   float* stream_normed_f32 =
       kHasF32Norm ? reinterpret_cast<float*>(out_bytes + layout.normed_off) : nullptr;
   __half* stream_normed_f16 =
-      (kNormMode == 1)
-          ? reinterpret_cast<__half*>(out_bytes + layout.normed_off)
-          : ((kNormMode == 2) ? reinterpret_cast<__half*>(out_bytes + layout.normed_f16_off)
-                              : nullptr);
+      kHasF16Norm
+          ? reinterpret_cast<__half*>(
+                out_bytes + (layout.dual_normed ? layout.normed_f16_off : layout.normed_off))
+          : nullptr;
   std::uint8_t* mxfp8_codes =
       kHasMxfp8Norm ? reinterpret_cast<std::uint8_t*>(out_bytes + layout.normed_mxfp8_off)
                     : nullptr;
@@ -2117,10 +2132,8 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
   if (kHasMxfp8Norm || sched == SinkhornCorridorSchedule::kPrefillStrip4 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip8 ||
       sched == SinkhornCorridorSchedule::kPrefillStrip16) {
-    const std::int64_t norm_bytes_per_elem =
-        (kNormMode == 4)
-            ? 5LL
-            : (kNormMode == 3 ? 1LL : (kNormMode == 2 ? 6LL : (kNormMode == 1 ? 2LL : 4LL)));
+    constexpr std::int64_t norm_bytes_per_elem =
+        (kHasF32Norm ? 4LL : 0LL) + (kHasF16Norm ? 2LL : 0LL) + (kHasMxfp8Norm ? 1LL : 0LL);
     const bool stream_norm_st =
         l2_bytes > 0 && static_cast<std::int64_t>(tokens) * width * norm_bytes_per_elem >
                             (static_cast<std::int64_t>(l2_bytes) / 2);
@@ -2146,14 +2159,14 @@ void DispatchTyped(const SinkhornCorridorLayout& layout, const SinkhornCorridorP
             y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, scale, base, norm, h_out,
             stream_normed_f32, stream_normed_f16, mxfp8_codes, mxfp8_scales, post_out, comb_out,
             width, tokens, post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters,
-            stream_norm_st);
+            stream_norm_st, mxfp8_from_f16);
       } else if (vec4) {
         ggml_cuda_kernel_launch(
             CorridorPrefillVec4Kernel<WeightT, YT, HInT, HOutT, kNormMode, kHasPost, kStrip>, lp, y,
             y_add_ptr, y_add_f16, residual, post_in, comb_in, fn, scale, base, norm, h_out,
             stream_normed_f32, stream_normed_f16, nullptr, nullptr, post_out, comb_out, width,
             tokens, post_nb1, comb_nb1, comb_nb2, params.rms_eps, params.hc_eps, iters,
-            stream_norm_st);
+            stream_norm_st, false);
       } else {
         ggml_cuda_kernel_launch(
             CorridorPrefillScalarKernel<WeightT, YT, HInT, HOutT, kNormMode, kHasPost, kStrip>, lp,
@@ -2343,12 +2356,24 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
       using HInT = decltype(hin_tag);
       using HOutT = decltype(hout_tag);
       constexpr bool kPost = decltype(has_post_tag)::value;
-      if (mxfp8_normed == 1U) {
-        DispatchTyped<WeightT, YT, HInT, HOutT, 3, kPost>(layout, params, resolved, nsm, l2_bytes,
-                                                          node, scratch_ptr, stream);
-      } else if (mxfp8_normed == 2U) {
-        DispatchTyped<WeightT, YT, HInT, HOutT, 4, kPost>(layout, params, resolved, nsm, l2_bytes,
-                                                          node, scratch_ptr, stream);
+      if (mxfp8_normed != 0U) {
+        const bool has_f32 = (!f16_normed && !dual_normed && mxfp8_normed == 2U) ||
+                             (dual_normed && mxfp8_normed != 1U);
+        const bool has_f16 =
+            (f16_normed && mxfp8_normed == 2U) || (dual_normed && mxfp8_normed != 3U);
+        if (!has_f32 && !has_f16) {
+          DispatchTyped<WeightT, YT, HInT, HOutT, 3, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                            node, scratch_ptr, stream);
+        } else if (has_f32 && !has_f16) {
+          DispatchTyped<WeightT, YT, HInT, HOutT, 4, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                            node, scratch_ptr, stream);
+        } else if (!has_f32 && has_f16) {
+          DispatchTyped<WeightT, YT, HInT, HOutT, 5, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                            node, scratch_ptr, stream);
+        } else {
+          DispatchTyped<WeightT, YT, HInT, HOutT, 6, kPost>(layout, params, resolved, nsm, l2_bytes,
+                                                            node, scratch_ptr, stream);
+        }
       } else if (dual_normed) {
         DispatchTyped<WeightT, YT, HInT, HOutT, 2, kPost>(layout, params, resolved, nsm, l2_bytes,
                                                           node, scratch_ptr, stream);
