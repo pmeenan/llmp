@@ -259,7 +259,7 @@ class VerifyWidthSelector {
   };
 
   std::uint32_t EffectiveCap(std::span<const AcceptanceProfile* const> profiles,
-                             std::uint32_t wave_width,
+                             std::uint32_t wave_width, std::size_t context_band,
                              std::uint32_t max_allowed_width) const noexcept;
   std::uint32_t BestBucket(std::span<const AcceptanceProfile* const> profiles,
                            std::uint32_t wave_width, std::size_t context_band,

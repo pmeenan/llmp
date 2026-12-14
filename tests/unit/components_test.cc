@@ -7372,6 +7372,22 @@ TEST(ComponentsTest, SelectorWalkEmitsExactFullVocabSoftmaxConfidence) {
         EXPECT_LE(c, 1.0F);
       }
       EXPECT_LE(Gap(*got_conf, ref_io.confidence_out), 1e-5);
+      // Verify temperature sharpening (scale = 1.5) differs from unscaled (1.0) softmax.
+      auto got_logits = exec->Values(emitted->logits);
+      ASSERT_TRUE(got_logits.has_value());
+      double max_unscaled_diff = 0.0;
+      for (std::size_t col = 0; col < total_outputs; ++col) {
+        const auto row = std::span(*got_logits).subspan(col * vocab, vocab);
+        double m = row[0];
+        for (const float v : row) m = std::max(m, static_cast<double>(v));
+        double denom_1 = 0.0;
+        for (const float v : row) denom_1 += std::exp(static_cast<double>(v) - m);
+        const auto chosen = static_cast<std::size_t>((*got_tokens)[col]);
+        const double p1 = std::exp(static_cast<double>(row[chosen]) - m) / denom_1;
+        max_unscaled_diff =
+            std::max(max_unscaled_diff, std::abs(static_cast<double>((*got_conf)[col]) - p1));
+      }
+      EXPECT_GT(max_unscaled_diff, 1e-4);
     }
   }
 }

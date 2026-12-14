@@ -444,56 +444,55 @@ Status Llm::Prewarm() {
     }
     items.push_back({.shape = std::move(shape), .capture = capture});
   };
-  const auto add_composed_rows = [&](std::uint16_t stage, planner::Phase phase,
-                                     std::span<const std::uint32_t> seg_rows, bool all_outputs,
-                                     std::uint32_t fixed_outputs, bool greedy, bool sampled,
-                                     bool row_invariant,
-                                     en::ModelRunner::PrewarmItem::Capture capture,
-                                     std::uint32_t past = 1U) {
-    const auto width = static_cast<std::uint32_t>(seg_rows.size());
-    if (width == 0 || width > slots_ || width > caps_.max_segments) return;
-    if (stage >= runner_->slots().stages()) return;
-    const auto& layout = runner_->slots().layout(stage);
-    std::uint64_t total_rows = 0;
-    for (const std::uint32_t r : seg_rows) {
-      if (r == 0 || r > layout.max_rows) return;
-      if (caps_.max_segment_rows != 0 && r > caps_.max_segment_rows) return;
-      total_rows += r;
-    }
-    if (caps_.max_step_rows != 0 && total_rows > caps_.max_step_rows) return;
-    if (phase == planner::Phase::kVerify && row_invariant) {
-      constexpr std::uint32_t kRowInvariantMaxRows = 32;
-      if (total_rows > kRowInvariantMaxRows) return;
-    }
-    std::vector<en::PendingWork> work;
-    work.reserve(width);
-    for (std::uint32_t i = 0; i < width; ++i) {
-      const std::uint32_t outputs = all_outputs ? seg_rows[i] : fixed_outputs;
-      work.push_back({.slot = i,
-                      .stage = stage,
-                      .phase = phase,
-                      .past = past,
-                      .rows = seg_rows[i],
-                      .outputs = outputs,
-                      .want_head = outputs != 0,
-                      .greedy = greedy,
-                      .sampled = sampled,
-                      .row_invariant = row_invariant});
-    }
-    auto composed = composer_->Compose(work);
-    if (!composed.refused.empty() || composed.steps.size() != 1) return;
-    push_unique(std::move(composed.steps.front().shape), capture);
-  };
+  const auto add_composed_rows =
+      [&](std::uint16_t stage, planner::Phase phase, std::span<const std::uint32_t> seg_rows,
+          bool all_outputs, std::uint32_t fixed_outputs, bool greedy, bool sampled,
+          bool row_invariant, en::ModelRunner::PrewarmItem::Capture capture,
+          std::uint32_t past = 1U, std::uint32_t first_slot = 0U) {
+        const auto width = static_cast<std::uint32_t>(seg_rows.size());
+        if (width == 0 || first_slot + width > slots_ || width > caps_.max_segments) return;
+        if (stage >= runner_->slots().stages()) return;
+        const auto& layout = runner_->slots().layout(stage);
+        std::uint64_t total_rows = 0;
+        for (const std::uint32_t r : seg_rows) {
+          if (r == 0 || r > layout.max_rows) return;
+          if (caps_.max_segment_rows != 0 && r > caps_.max_segment_rows) return;
+          total_rows += r;
+        }
+        if (caps_.max_step_rows != 0 && total_rows > caps_.max_step_rows) return;
+        if (phase == planner::Phase::kVerify && row_invariant) {
+          constexpr std::uint32_t kRowInvariantMaxRows = 32;
+          if (total_rows > kRowInvariantMaxRows) return;
+        }
+        std::vector<en::PendingWork> work;
+        work.reserve(width);
+        for (std::uint32_t i = 0; i < width; ++i) {
+          const std::uint32_t outputs = all_outputs ? seg_rows[i] : fixed_outputs;
+          work.push_back({.slot = first_slot + i,
+                          .stage = stage,
+                          .phase = phase,
+                          .past = past,
+                          .rows = seg_rows[i],
+                          .outputs = outputs,
+                          .want_head = outputs != 0,
+                          .greedy = greedy,
+                          .sampled = sampled,
+                          .row_invariant = row_invariant});
+        }
+        auto composed = composer_->Compose(work);
+        if (!composed.refused.empty() || composed.steps.size() != 1) return;
+        push_unique(std::move(composed.steps.front().shape), capture);
+      };
   const auto add_composed = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t width,
                                 std::uint32_t rows, std::uint32_t outputs, bool greedy,
                                 bool sampled, bool row_invariant,
                                 en::ModelRunner::PrewarmItem::Capture capture,
-                                std::uint32_t past = 1U) {
+                                std::uint32_t past = 1U, std::uint32_t first_slot = 0U) {
     std::array<std::uint32_t, 4> seg_rows{};
     if (width == 0 || width > seg_rows.size()) return;
     for (std::uint32_t i = 0; i < width; ++i) seg_rows[i] = rows;
     add_composed_rows(stage, phase, std::span(seg_rows).first(width), false, outputs, greedy,
-                      sampled, row_invariant, capture, past);
+                      sampled, row_invariant, capture, past, first_slot);
   };
 
   const auto add_primary_prefill = [&]() {
@@ -550,6 +549,10 @@ Status Llm::Prewarm() {
                      en::ModelRunner::PrewarmItem::Capture::kFull);
       }
     }
+    for (std::uint32_t slot = 1U; slot < slots_; ++slot) {
+      add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kFull, /*past=*/1U, slot);
+    }
     if (const std::uint32_t ctx = runner_->slots().context(0); ctx > 8192U) {
       const std::uint32_t align0 = runner_->slots().read_align(0);
       const std::uint32_t buckets0 = runner_->slots().read_buckets();
@@ -558,15 +561,19 @@ Status Llm::Prewarm() {
       const std::uint32_t long_cells =
           execution::ReadCellsFor(long_past + 1U, align0, buckets0, ctx);
       if (execution::ReadCellsFor(8193U, align0, buckets0, ctx) != base_cells) {
-        add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
-                     en::ModelRunner::PrewarmItem::Capture::kFull, long_past);
+        for (std::uint32_t slot = 0U; slot < slots_; ++slot) {
+          add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                       en::ModelRunner::PrewarmItem::Capture::kFull, long_past, slot);
+        }
         if (align0 < 8192U) {
           const std::uint32_t below_past = 8192U - 256U;
           const std::uint32_t below_cells =
               execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
           if (below_cells != base_cells && below_cells != long_cells) {
-            add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
-                         en::ModelRunner::PrewarmItem::Capture::kFull, below_past);
+            for (std::uint32_t slot = 0U; slot < slots_; ++slot) {
+              add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                           en::ModelRunner::PrewarmItem::Capture::kFull, below_past, slot);
+            }
           }
         }
       }
@@ -910,6 +917,8 @@ Status Llm::Prewarm() {
   // request avoids cold lowering/capture. Placed ahead of sampled/mixed verify
   // shapes so greedy 8K plans land before secondary verify shapes exhaust
   // prewarm headroom.
+  std::optional<std::uint32_t> long_past_opt;
+  std::optional<std::uint32_t> below_past_opt;
   if (const std::uint32_t ctx = runner_->slots().context(0); ctx > 8192U) {
     const std::uint32_t align0 = runner_->slots().read_align(0);
     const std::uint32_t buckets0 = runner_->slots().read_buckets();
@@ -918,6 +927,7 @@ Status Llm::Prewarm() {
       const std::uint32_t margin = std::max<std::uint32_t>(verify_rows_, 1U);
       const std::uint32_t long_past =
           ctx > margin ? std::min<std::uint32_t>(8192U + 256U, ctx - margin) : 1U;
+      long_past_opt = long_past;
       const auto add_long_context = [&](std::uint32_t past_pos, bool include_secondary) {
         add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
                      en::ModelRunner::PrewarmItem::Capture::kFull, past_pos);
@@ -1031,6 +1041,7 @@ Status Llm::Prewarm() {
         const std::uint32_t below_past = 8192U - 256U;
         below_cells = execution::ReadCellsFor(below_past + 1U, align0, buckets0, ctx);
         if (below_cells != base_cells && below_cells != long_cells) {
+          below_past_opt = below_past;
           add_long_context(below_past, /*include_secondary=*/true);
         }
       }
@@ -1041,6 +1052,77 @@ Status Llm::Prewarm() {
             execution::ReadCellsFor(past_16k + 1U, align0, buckets0, ctx);
         if (cells_16k != base_cells && cells_16k != long_cells && cells_16k != below_cells) {
           add_long_context(past_16k, /*include_secondary=*/true);
+        }
+      }
+    }
+  }
+  // Per-slot C=1 graph pre-capture for slots 1..slots_-1: with shared_plans on,
+  // peer slots share slot 0's lowered plan (0 extra plan_host_bytes) so
+  // pre-capturing primary C=1 graphs eliminates live mid-serve captures when a
+  // single-request turn lands on slot > 0.
+  if (slots_ > 1U) {
+    const std::uint32_t ctx = runner_->slots().context(0);
+    const bool runtime_commit = runner_->has_commit_places(0) && runner_->can_batch_commit(0);
+    const std::uint32_t max_b = hi > 0U ? hi - 1U : 0U;
+    for (std::uint32_t slot = 1U; slot < slots_; ++slot) {
+      if (runtime_commit) {
+        planner::StepShape shape{.stage = 0,
+                                 .phase = planner::Phase::kCommit,
+                                 .segments = {{.slot = static_cast<std::uint8_t>(slot),
+                                               .rows = verify_rows_,
+                                               .past = 1U,
+                                               .read_cells = ctx,
+                                               .want_head = false}},
+                                 .row_invariant = true};
+        push_unique(std::move(shape), en::ModelRunner::PrewarmItem::Capture::kFull);
+      }
+      add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                   en::ModelRunner::PrewarmItem::Capture::kFull, /*past=*/1U, slot);
+      if (long_past_opt) {
+        add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kFull, *long_past_opt, slot);
+      }
+      if (below_past_opt) {
+        add_composed(0, planner::Phase::kDecode, 1U, 1U, 1U, device_greedy_, false, false,
+                     en::ModelRunner::PrewarmItem::Capture::kFull, *below_past_opt, slot);
+      }
+      if (adaptive_verify) {
+        const auto buckets = speculative_->verify_width().buckets();
+        for (const auto& draft : mode.drafters) {
+          if (draft.shape != en::DrafterSpec::Shape::kBlock) continue;
+          const bool greedy = draft.device_tokens && device_greedy_;
+          const std::uint32_t anchor = draft.anchor_row ? 1U : 0U;
+          const auto add_slot_draft = [&](std::uint32_t b, std::uint32_t past_pos) {
+            if (b == 0U || b > draft.max_depth) return;
+            if (std::ranges::find(buckets, b) == buckets.end()) return;
+            add_composed(draft.stage, planner::Phase::kDraft, 1U, b + anchor, b, greedy, false,
+                         false, en::ModelRunner::PrewarmItem::Capture::kFull, past_pos, slot);
+          };
+          for (const std::uint32_t b : {4U, 3U, draft.max_depth}) {
+            add_slot_draft(b, /*past_pos=*/1U);
+          }
+          for (const std::optional<std::uint32_t> past_opt : {long_past_opt, below_past_opt}) {
+            if (!past_opt) continue;
+            for (const std::uint32_t b : {3U, 2U, 1U}) {
+              add_slot_draft(b, *past_opt);
+            }
+          }
+        }
+        const auto add_slot_verify = [&](std::uint32_t b, std::uint32_t past_pos) {
+          if (std::ranges::find(buckets, b) == buckets.end()) return;
+          const std::uint32_t rows = 1U + b;
+          const bool invariant = mode.row_invariant && rows > 1U;
+          add_composed(0, planner::Phase::kVerify, 1U, rows, rows, device_greedy_, false, invariant,
+                       en::ModelRunner::PrewarmItem::Capture::kFull, past_pos, slot);
+        };
+        for (const std::uint32_t b : {0U, 4U, 3U, 2U, 5U, max_b}) {
+          add_slot_verify(b, /*past_pos=*/1U);
+        }
+        for (const std::optional<std::uint32_t> past_opt : {long_past_opt, below_past_opt}) {
+          if (!past_opt) continue;
+          for (const std::uint32_t b : {0U, 3U, 2U, 1U}) {
+            add_slot_verify(b, *past_opt);
+          }
         }
       }
     }
@@ -1750,14 +1832,15 @@ en::DecodingPolicy Llm::Policy() {
           selector.WaveRowCosts(static_cast<std::uint32_t>(width), band, max_keep);
       if (live_costs.empty()) return;
       // Snap to prewarmed kVerify buckets so confidence trimming never
-      // triggers an unprewarmed plan lower mid-decode. On C1 MoE block
-      // drafters, cap allowed verify buckets to b <= 4 (M <= 5).
+      // triggers an unprewarmed plan lower mid-decode. On short C1 (band <= 1),
+      // allow all prewarmed buckets (e.g. b in {0, 1, 2, 3, 4, 5, 7}); on 8K+
+      // C1 (band >= 2) MoE block drafters, cap allowed verify buckets to b <= 3.
       const auto& mode = speculative_->mode();
       const bool block_drafter = mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
       std::vector<std::uint32_t> allowed_buckets;
       allowed_buckets.reserve(selector.buckets().size());
       for (const std::uint32_t b : selector.buckets()) {
-        if (block_drafter && b > 4U) continue;
+        if (block_drafter && band >= 2U && b > 3U) continue;
         allowed_buckets.push_back(b);
       }
       admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,

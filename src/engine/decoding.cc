@@ -1809,17 +1809,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           units[i].full_cut = true;
         }
       } else if (c1_block_confidence) {
-        // Cap C1 MoE block-drafter draft depth to 4 (5 rows / 4 outputs) so
-        // kDraft avoids running 8 rows / 7 outputs when C1 verify is capped at
-        // b <= 4; on cold start with a tighter selector cap, respect that too.
-        const std::uint32_t c1_cap = verify_width_sel->cold_start
-                                         ? std::min(verify_width_sel->width, std::uint32_t{4U})
-                                         : std::uint32_t{4U};
-        for (const std::size_t i : verify_width_units) {
-          const std::uint32_t capped = std::min(units[i].depth[0], c1_cap);
-          if (capped < units[i].depth[0]) {
-            units[i].depth[0] = capped;
-            if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
+        // On short C1 (past < 8192, band <= 1), let kDraft propose the full
+        // block (u.full[0] = true) unless VerifyWidthSelector is in cold start
+        // (respecting verify_width_sel->width, e.g. b = 4); post-draft
+        // ChooseSnappedWaveConfidenceBudgets then chooses b in {0..max_depth}.
+        // On 8K+ C1 (past >= 8192, band >= 2), cap kDraft to b <= 3 (M <= 4)
+        // (or tighter cold-start width).
+        const bool long_c1 =
+            execution::VerifyWidthSelector::ContextBand(verify_width_max_past) >= 2U;
+        std::optional<std::uint32_t> c1_cap;
+        if (long_c1) {
+          c1_cap = verify_width_sel->cold_start
+                       ? std::min(verify_width_sel->width, std::uint32_t{3U})
+                       : std::uint32_t{3U};
+        } else if (verify_width_sel->cold_start) {
+          c1_cap = verify_width_sel->width;
+        }
+        if (c1_cap) {
+          for (const std::size_t i : verify_width_units) {
+            const std::uint32_t capped = std::min(units[i].depth[0], *c1_cap);
+            if (capped < units[i].depth[0]) {
+              units[i].depth[0] = capped;
+              if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
+            }
           }
         }
       } else {

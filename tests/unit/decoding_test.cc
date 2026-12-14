@@ -6562,8 +6562,8 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   Prefill(prompts, &o);
 
   // Calibrate plain baselines; for max_depth=7 (verify_rows=8) + is_moe=true,
-  // C=1 cold-starts at w=4 (5 draft/verify rows without confidence budgeting)
-  // while C=4 uses full compact_wave_cap()=7 (8 rows/slot = 32 verify rows).
+  // C=1 short cold-starts at w=4 (5 draft/verify rows without confidence
+  // budgeting) while C=4 cold-starts at w=2 (3 rows/slot = 12 verify rows).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(4U, 43U, 0U, 69.0);
   accept_ = {4U, 1U, 1U, 1U};
@@ -6578,9 +6578,9 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
   const auto c4_step = Unit(o, {0, 1, 2, 3});
   for (std::uint32_t slot = 0; slot < 4U; ++slot) {
     if (const auto& r = c4_step.outcomes[slot].refusal; r.has_value()) FAIL() << r->what;
-    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 7U);
-    EXPECT_EQ(verify_rows_[slot].size(), 8U);
-    EXPECT_EQ(draft_row_counts[slot], 7U);
+    EXPECT_EQ(c4_step.outcomes[slot].proposed.size(), 2U);
+    EXPECT_EQ(verify_rows_[slot].size(), 3U);
+    EXPECT_EQ(draft_row_counts[slot], 2U);
   }
   bool saw_c4_draft = false;
   for (std::size_t i = built_before; i < source_->built().size(); ++i) {
@@ -6589,8 +6589,8 @@ TEST_F(DecodingTest4, MoeBlockDrafterDraftsTrimmedRowsAndColdCapsByBatch) {
     saw_c4_draft = true;
     ASSERT_EQ(b.shape.segments.size(), 4U);
     for (const auto& seg : b.shape.segments) {
-      EXPECT_EQ(seg.rows, 8U);
-      EXPECT_EQ(seg.outputs, 7U);
+      EXPECT_EQ(seg.rows, 3U);
+      EXPECT_EQ(seg.outputs, 2U);
     }
   }
   EXPECT_TRUE(saw_c4_draft);
@@ -6672,8 +6672,8 @@ TEST_F(DecodingTest4, MoeC1BlockDrafterUnclampedDraftsAndConfidenceBudgetsTrimAn
   EXPECT_LE(low_step.outcomes[0].proposed.size(), 2U);
   EXPECT_GT(budget_trimmed, 0U);
 
-  // Round 2: high-confidence tail -> kDraft is capped to 4 outputs and
-  // verifies b=4 (5 verify rows) with zero trim.
+  // Round 2: high-confidence tail during cold start -> kDraft is capped to 4
+  // outputs and verifies b=4 (5 verify rows) with zero trim.
   const std::uint64_t trimmed_before_high = budget_trimmed;
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
   const auto high_step = Unit(o, {0});
@@ -6682,6 +6682,20 @@ TEST_F(DecodingTest4, MoeC1BlockDrafterUnclampedDraftsAndConfidenceBudgetsTrimAn
   EXPECT_EQ(high_step.outcomes[0].proposed.size(), 4U);
   EXPECT_EQ(verify_rows_[0].size(), 5U);
   EXPECT_EQ(budget_trimmed, trimmed_before_high);
+
+  // Finish cold start (2 more steps) so post-cold-start short C1 lets kDraft
+  // propose all 7 tokens and bursts to b=7 (8 verify rows) on high confidence.
+  for (int i = 0; i < 2; ++i) {
+    const auto warmup = Unit(o, {0});
+    ASSERT_FALSE(warmup.outcomes[0].refusal.has_value()) << warmup.outcomes[0].refusal->what;
+  }
+  const std::uint64_t trimmed_before_burst = budget_trimmed;
+  const auto burst_step = Unit(o, {0});
+  ASSERT_FALSE(burst_step.outcomes[0].refusal.has_value()) << burst_step.outcomes[0].refusal->what;
+  EXPECT_EQ(last_draft_rows, 7U);
+  EXPECT_EQ(burst_step.outcomes[0].proposed.size(), 7U);
+  EXPECT_EQ(verify_rows_[0].size(), 8U);
+  EXPECT_EQ(budget_trimmed, trimmed_before_burst);
 }
 
 TEST_F(DenseVerifyDecodingTest,

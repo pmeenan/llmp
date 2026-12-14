@@ -739,7 +739,11 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
     joined = joined.valid() ? b.Concat(joined, walked, 0) : walked;
   }
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
-  const ir::TensorId full_probs = b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+  // Temperature-sharpened full-vocab softmax (scale = 1.5, T = 2/3) calibrates
+  // greedy block-drafter confidence against empirical target acceptance.
+  constexpr float kSelectorConfidenceScale = 1.5F;
+  const ir::TensorId full_probs =
+      b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = kSelectorConfidenceScale});
   const ir::TensorId chosen_idx = b.Reshape(joined, Shape({1, outputs}));
   const ir::TensorId joined_conf =
       b.Reshape(b.GetRows(b.Reshape(full_probs, Shape({1, vocab, outputs})), chosen_idx),
@@ -1581,12 +1585,14 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
             chosen = t;
           }
         }
+        constexpr double kSelectorConfidenceScale = 1.5;
         double max_logit = row[0];
         for (const double v : row) max_logit = std::max(max_logit, v);
         double denom = 0.0;
-        for (const double v : row) denom += std::exp(v - max_logit);
-        io.confidence_out.push_back(denom > 0.0 ? (std::exp(row[chosen] - max_logit) / denom)
-                                                : 0.0);
+        for (const double v : row) denom += std::exp((v - max_logit) * kSelectorConfidenceScale);
+        io.confidence_out.push_back(
+            denom > 0.0 ? (std::exp((row[chosen] - max_logit) * kSelectorConfidenceScale) / denom)
+                        : 0.0);
         prev = static_cast<std::int64_t>(chosen);
         io.tokens_out.push_back(static_cast<std::int32_t>(chosen));
       }

@@ -260,8 +260,10 @@ VerifyWidthSelector::LinearCost VerifyWidthSelector::CostModel(
     return false;
   };
   const auto fit_direct = [&](std::size_t b) noexcept -> LinearCost {
-    const double b_prior_c1 =
-        (0.11 + (0.005 * static_cast<double>(c - 1U))) * (1.0 + (0.15 * static_cast<double>(b)));
+    const double base_slope = (is_moe_ && !autoregressive_)
+                                  ? (0.20 + (0.02 * static_cast<double>(c - 1U)))
+                                  : (0.11 + (0.005 * static_cast<double>(c - 1U)));
+    const double b_prior_c1 = base_slope * (1.0 + (0.15 * static_cast<double>(b)));
     const CostCell& cell = costs_[WaveIndex(c)][b];
     const bool has_live_plain = cell.timings[0].count > 0U &&
                                 std::isfinite(cell.timings[0].mean_ms) &&
@@ -438,9 +440,41 @@ bool VerifyWidthSelector::IsHopeless(std::span<const AcceptanceProfile* const> p
 }
 
 std::uint32_t VerifyWidthSelector::EffectiveCap(std::span<const AcceptanceProfile* const> profiles,
-                                                std::uint32_t wave_width,
+                                                std::uint32_t wave_width, std::size_t context_band,
                                                 std::uint32_t max_allowed_width) const noexcept {
   std::uint32_t cap = std::min(max_depth_, max_allowed_width);
+  if (is_moe_ && !autoregressive_) {
+    const LinearCost cost = CostModel(wave_width, context_band);
+    const bool flat_calibrated = cost.calibrated && cost.c0 > 0.0 && (cost.c1 / cost.c0) < 0.08;
+    if (!flat_calibrated) {
+      if (wave_width == 1U) {
+        if (context_band >= 2U && cap > 3U) {
+          const std::uint32_t ref_w = std::min<std::uint32_t>(3U, max_depth_);
+          const double high_acc = 1.0 + (kHighAcceptanceRate * static_cast<double>(ref_w));
+          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
+            cap = 3U;
+          }
+        }
+      } else if (wave_width == 2U) {
+        if (cap > 4U) {
+          const std::uint32_t ref_w = std::min<std::uint32_t>(4U, max_depth_);
+          const double high_acc = 1.0 + (kHighAcceptanceRate * static_cast<double>(ref_w));
+          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
+            cap = 4U;
+          }
+        }
+      } else if (wave_width >= 3U) {
+        constexpr double kMoeWideHighAcceptanceRate = 0.85;
+        if (cap > 3U) {
+          const std::uint32_t ref_w = std::min<std::uint32_t>(3U, max_depth_);
+          const double high_acc = 1.0 + (kMoeWideHighAcceptanceRate * static_cast<double>(ref_w));
+          if (AvgExpectedTokens(profiles, ref_w) < high_acc) {
+            cap = 3U;
+          }
+        }
+      }
+    }
+  }
   const std::uint32_t compact_cap = compact_wave_cap();
   if (wave_width >= 4U && cap > compact_cap) {
     const std::uint32_t ref_w = std::min(compact_cap, max_depth_);
@@ -569,12 +603,17 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
                 ? std::min({max_depth_, max_allowed_width, compact_wave_cap()})
                 : std::min(max_depth_, max_allowed_width);
     }
-    if (is_moe_ && !autoregressive_ && wave_width == 1U) {
-      // Parallel block drafters on MoE models cap cold-start to b=4 at C=1
-      // (M=5) while letting C>=2 use full compact_wave_cap() (moving C2 onto
-      // Tensor-Core GEMM at M>=9 and letting C4 reach b=7 / M=32).
-      constexpr std::uint32_t kMoeC1ColdCap = 4U;
-      cap = std::min(cap, kMoeC1ColdCap);
+    if (is_moe_ && !autoregressive_) {
+      // Parallel block drafters on MoE models cap cold-start by wave width and
+      // context band: C1 short -> b=4 (M=5), C1 8K+ -> b=3 (M=4), C2 -> b=3
+      // (M=8), C>=3 -> b=2 (M=12 at C4).
+      std::uint32_t moe_cold_cap = 2U;
+      if (wave_width == 1U) {
+        moe_cold_cap = (band <= 1U) ? 4U : 3U;
+      } else if (wave_width == 2U) {
+        moe_cold_cap = 3U;
+      }
+      cap = std::min(cap, moe_cold_cap);
     }
     // When multi-slot (C >= 2) already has calibrated plain_ms and at least
     // 2 verify steps (`min_profile_steps >= 2U` and `>= 4` slot-steps) have
@@ -611,7 +650,7 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
     }
   }
 
-  const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_allowed_width);
+  const std::uint32_t cap = EffectiveCap(profiles, wave_width, band, max_allowed_width);
   std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
 
@@ -733,7 +772,7 @@ void VerifyWidthSelector::ObserveStep(std::span<const AcceptanceProfile* const> 
       cell.plain_probe_attempts < kMaxPlainProbeAttempts) {
     ++cell.plain_probe_attempts;
   }
-  const std::uint32_t cap = EffectiveCap(profiles, wave_width, max_depth_);
+  const std::uint32_t cap = EffectiveCap(profiles, wave_width, band, max_depth_);
   std::uint32_t new_best = BestBucket(profiles, wave_width, band, cap, allow_plain);
   ProbeState& state = probes_[WaveIndex(wave_width)];
   if (allow_plain && new_best == 0U && cap > 0U) {
