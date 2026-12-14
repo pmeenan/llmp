@@ -2601,6 +2601,25 @@ bool AcceptsMask(const ex::CapabilityQuery& q) {
 // forms) on the GB10 alone.
 bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q);
 
+// Packed owner-attention query layout required by CheckFlashAttnOwners and
+// CheckFlashAttnOwnersCommon: [D, rows, heads, owners] with strides
+// {4, 4*D*heads, 4*D, 4*D*heads*rows} on every non-singleton axis (rejecting
+// q_permuted_12 strides {4, 4*D, 4*D*rows*n, 4*D*rows} that only the MLA
+// owner kernel accepts).
+bool OwnerPackedQueryStrides(const ex::OperandFormat& query) {
+  if (!query.memory) return true;
+  const std::uint64_t kd = query.ne[0];
+  const std::uint64_t rows = query.ne[1];
+  const std::uint64_t heads = query.ne[2];
+  const std::uint64_t row_bytes = kd * heads * sizeof(float);
+  const std::array<std::uint64_t, 4> expected = {sizeof(float), row_bytes, kd * sizeof(float),
+                                                 row_bytes * rows};
+  for (std::size_t axis = 0; axis < expected.size(); ++axis) {
+    if (query.ne[axis] != 1 && query.memory->nb[axis] != expected[axis]) return false;
+  }
+  return true;
+}
+
 bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::OwnerAttnParams>(q);
   const auto sources = std::ranges::count_if(
@@ -2618,6 +2637,7 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* qf = Operand(q, 0);
   const ex::OperandFormat* mf = Operand(q, 1);
   if (qf == nullptr || mf == nullptr) return false;
+  if (!OwnerPackedQueryStrides(*qf)) return false;
   const std::uint64_t d = qf->ne[0];
   const std::uint64_t rows = qf->ne[1];
   const std::uint64_t heads = qf->ne[2];
@@ -2806,7 +2826,8 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
     return false;
 
   if (query->encoding != Encoding::kF32 || query->layout != Layout::kDense ||
-      mask->encoding != Encoding::kF16 || mask->layout != Layout::kDense)
+      !OwnerPackedQueryStrides(*query) || mask->encoding != Encoding::kF16 ||
+      mask->layout != Layout::kDense)
     return false;
 
   if (const auto* out = Operand(q, ex::kOutputOperand)) {

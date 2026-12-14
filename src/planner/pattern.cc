@@ -4525,13 +4525,15 @@ struct OwnerPlan final : MatchDetail {
     std::array<std::uint64_t, 3> ne{};  // [head size, KV heads, cells]
   };
   struct Layer {
-    TensorId q{};    // the joined queries [D, H, rows]
-    TensorId out{};  // the joined rows its readers read [Dv · H, rows]
+    TensorId q{};       // the joined queries [D, H, rows]
+    TensorId q_base{};  // contiguous [D, total_rows, H, 1] when q_permuted_12
+    TensorId out{};     // the joined rows its readers read [Dv · H, rows]
     std::size_t kind = 0;
     // Its head sizes and KV heads (layers differ: Gemma 4's local and
     // global ones).
     std::uint64_t kd = 0, vd = 0, kv_heads = 0;
     bool direct_kv = false;
+    bool q_permuted_12 = false;
     std::vector<TensorId> k,
         v;  // each owner's cache view [D, Hk, C_o] (or [D, C_o, Hk] if direct_kv)
     std::vector<int> k_tail, v_tail;  // into tails, or -1
@@ -4569,8 +4571,10 @@ struct OwnerAttention {
   std::array<NodeId, 6> views{};  // q view, q permute, k view, k permute, v view, v permute
   NodeId rows{};                  // the reshape of its result
   TensorId q{};                   // the joined queries
+  TensorId q_base{};              // contiguous [D, total_rows, H, 1] when q_permuted_12
   TensorId k{}, v{};              // the cache views [D, Hk, C_o] (or [D, C_o, Hk] if direct_kv)
   bool direct_kv = false;
+  bool q_permuted_12 = false;
   TensorId mask{};
   TensorId sinks{};
   std::uint8_t owner = 0;
@@ -4655,11 +4659,31 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
   const bool whole_reshape =
       q.is_view() && c.producer(o.q).key == Prim(Op::kReshape) && q.view_offset == 0 &&
       ir::Elements(q.shape()) == ir::Elements(c.tensor(c.graph().root(o.q)).shape());
-  if ((q.is_view() && !whole_reshape) || !ir::IsContiguous(q) ||
-      q.format.encoding != format::Encoding::kF32 || q.ne(3) != 1 || view.ne(0) != q.ne(0) ||
+  const bool permuted_q_12 = [&] {
+    if (!q.is_view() || c.producer(o.q).key != Prim(Op::kPermute) || q.view_offset != 0 ||
+        c.producer(o.q).Params<ir::PermuteParams>().axes !=
+            std::array<std::uint8_t, 4>{0, 2, 1, 3}) {
+      return false;
+    }
+    const TensorId base = c.producer(o.q).src[0];
+    const ir::TensorDesc& bq = c.tensor(base);
+    const bool base_whole_reshape =
+        bq.is_view() && c.producer(base).key == Prim(Op::kReshape) && bq.view_offset == 0 &&
+        ir::Elements(bq.shape()) == ir::Elements(c.tensor(c.graph().root(base)).shape());
+    return (!bq.is_view() || base_whole_reshape) && ir::IsContiguous(bq) &&
+           bq.format.encoding == format::Encoding::kF32 && bq.ne(3) == 1;
+  }();
+  if (((q.is_view() && !whole_reshape) || !ir::IsContiguous(q)) && !permuted_q_12) {
+    return std::nullopt;
+  }
+  if (q.format.encoding != format::Encoding::kF32 || q.ne(3) != 1 || view.ne(0) != q.ne(0) ||
       view.ne(1) != q.ne(1) || view.ne(3) != 1 || view.nb[0] != q.nb[0] || view.nb[1] != q.nb[1] ||
       view.nb[2] != q.nb[2] || q.nb[2] == 0 || view.view_offset % q.nb[2] != 0) {
     return std::nullopt;
+  }
+  if (permuted_q_12) {
+    o.q_permuted_12 = true;
+    o.q_base = c.producer(o.q).src[0];
   }
   o.first_row = view.view_offset / q.nb[2];
   o.query_rows = view.ne(2);
@@ -4714,7 +4738,17 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
         sources[descriptor_count] = &descs[descriptor_count];
         ++descriptor_count;
       };
-      add(DescOf(format::Encoding::kF32, {layer.kd, plan.rows, plan.heads, active}));
+      ir::TensorDesc q_desc =
+          DescOf(format::Encoding::kF32, {layer.kd, plan.rows, plan.heads, active});
+      constexpr std::uint64_t kEl = 4;
+      if (layer.q_permuted_12) {
+        q_desc.nb = {kEl, kEl * layer.kd, kEl * layer.kd * plan.rows * n,
+                     kEl * layer.kd * plan.rows};
+      } else {
+        const std::uint64_t qrow = kEl * layer.kd * plan.heads;
+        q_desc.nb = {kEl, qrow, kEl * layer.kd, qrow * plan.rows};
+      }
+      add(q_desc);
       add(DescOf(format::Encoding::kF16, {kind.cells, kind.rows, 1, active}));
       for (const auto* caches : {&layer.k, &layer.v}) {
         for (std::uint32_t o = first; o < first + active; ++o) {
@@ -4827,6 +4861,8 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     }
     OwnerPlan::Layer layer;
     layer.q = first->q;
+    layer.q_permuted_12 = first->q_permuted_12;
+    layer.q_base = first->q_base;
     layer.out = joined;
     layer.component = a0.component;
     layer.kd = q.ne(0);
@@ -5166,8 +5202,13 @@ void OwnerRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   const std::uint32_t n = plan.owners;
   b.SetComponent(layer.component);
   b.SetJoined();
-  const TensorId packed = b.Permute(
-      b.Reshape(c.Map(layer.q), ir::ShapeOf({layer.kd, plan.heads, plan.rows, n})), {0, 2, 1, 3});
+  const TensorId packed =
+      layer.q_permuted_12
+          ? b.Permute(
+                b.Reshape(c.Map(layer.q_base), ir::ShapeOf({layer.kd, plan.rows, n, plan.heads})),
+                {0, 1, 3, 2})
+          : b.Permute(b.Reshape(c.Map(layer.q), ir::ShapeOf({layer.kd, plan.heads, plan.rows, n})),
+                      {0, 2, 1, 3});
   const TensorId mask = c.local().at(layer.kind);
   const bool groups = n > kOwnerGroup;
   TensorId joined{};

@@ -572,6 +572,51 @@ VerifyWidthSelector::Selection VerifyWidthSelector::Choose(
   const std::uint32_t best_w = BestBucket(profiles, wave_width, band, cap, allow_plain);
   const ProbeState& state = probes_[WaveIndex(wave_width)];
 
+  // Intermediate-bucket exploration before plain fallback: when cold-start
+  // jumped to a wide bucket (e.g. w=4 at C1 or w=7 at C4) leaving all narrower
+  // buckets unobserved (count == 0), the anchored prior / OLS can over-predict
+  // intermediate widths and drop straight to w == 0 (plain). Probe the midpoint
+  // unobserved intermediate bucket u (0 < u < max_observed_w, u <= cap) once
+  // before ever allowing a plain fallback.
+  if (allow_plain && best_w == 0U && state.backoff_interval == kBaseProbeInterval) {
+    std::uint32_t max_observed_w = 0U;
+    for (std::size_t w = 1; w < cell.timings.size(); ++w) {
+      if (cell.timings[w].count > 0U) {
+        max_observed_w = static_cast<std::uint32_t>(w);
+      }
+    }
+    if (max_observed_w >= 4U) {
+      bool has_observed_intermediate = false;
+      for (const std::uint32_t w : buckets_) {
+        if (w == 0U) continue;
+        if (w >= max_observed_w) break;
+        if (w < cell.timings.size() && cell.timings[w].count > 0U) {
+          has_observed_intermediate = true;
+          break;
+        }
+      }
+      if (!has_observed_intermediate) {
+        const std::uint32_t target = (max_observed_w + 1U) / 2U;
+        std::optional<std::uint32_t> candidate;
+        std::uint32_t best_dist = std::numeric_limits<std::uint32_t>::max();
+        for (const std::uint32_t w : buckets_) {
+          if (w == 0U) continue;
+          if (w >= max_observed_w || w > cap) break;
+          if (w < cell.timings.size() && cell.timings[w].count == 0U) {
+            const std::uint32_t dist = (w >= target) ? (w - target) : (target - w);
+            if (!candidate || dist < best_dist) {
+              candidate = w;
+              best_dist = dist;
+            }
+          }
+        }
+        if (candidate) {
+          return Selection{.width = *candidate, .probing = true, .cold_start = false};
+        }
+      }
+    }
+  }
+
   // One-time plain-decode calibration probe for C == 1: once positive-width
   // timings are being recorded in this cell, sample w == 0 (drafter skipped)
   // on low-acceptance waves to measure true plain_ms rather than relying on

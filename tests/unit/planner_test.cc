@@ -9270,6 +9270,89 @@ TEST(PlannerPatternTest, OwnerAttentionAcceptsWholeRootReshapeQueries) {
   }
 }
 
+TEST(PlannerPatternTest, OwnerAttentionAcceptsZeroCopyPermutedQueries) {
+  const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
+  constexpr std::uint32_t kOwners = 4;
+  constexpr std::uint64_t kKd = 512, kVd = 512, kHeads = 8, kCells = 64, kEl = 4;
+
+  // Mode 0: C4 decode (rows=1) with zero-copy q_lat = Permute(q_abs, {0, 2, 1, 3}) -> fuses.
+  // Mode 1: C4 MLA verify (rows=4) with zero-copy q_lat = Permute(q_abs, {0, 2, 1, 3}) -> fuses.
+  // Mode 2: wrong permute axes ({0, 1, 2, 3} over a non-contiguous view) -> rejected.
+  for (int mode = 0; mode < 3; ++mode) {
+    const std::uint64_t rows = mode == 1 ? 4 : 1;
+    StepShape shape;
+    shape.phase = Phase::kDecode;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      shape.segments.push_back({.slot = static_cast<std::uint8_t>(o),
+                                .rows = static_cast<std::uint32_t>(rows),
+                                .outputs = static_cast<std::uint32_t>(rows)});
+    }
+
+    ir::Builder b;
+    b.SetJoined();
+    ir::TensorId joined{};
+    if (mode < 2) {
+      const auto q_abs = b.Input(F32({kKd, rows * kOwners, kHeads, 1}));
+      joined = b.Permute(q_abs, {0, 2, 1, 3});
+    } else {
+      const auto q_raw = b.Input(F32({kKd, kHeads, rows * kOwners * 2, 1}));
+      const auto q_strided = b.View(
+          q_raw, ir::ShapeOf({kKd, kHeads, rows * kOwners, 1}),
+          {kEl, kKd * kEl, kKd * kHeads * 2 * kEl, kKd * kHeads * 2 * rows * kOwners * kEl}, 0);
+      joined = b.Permute(q_strided, {0, 1, 2, 3});
+    }
+    std::array<TensorId, kOwners> outputs{}, masks{};
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      const auto qpos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})));
+      const auto cells = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kCells})));
+      masks[owner] = b.MaskBuild(qpos, cells, rows, {.exact_rows = true});
+    }
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      const auto cache_format = ir::Dense(Encoding::kF16, ir::ShapeOf({kKd, 1, kCells}));
+      const auto k = b.State(cache_format, {.tensor = 0, .segment = owner});
+      const auto v = b.State(cache_format, {.tensor = 1, .segment = owner});
+      const auto qview = b.View(joined, ir::ShapeOf({kKd, kHeads, rows, 1}), b.tensor(joined).nb,
+                                owner * rows * b.tensor(joined).nb[2]);
+      const auto key = b.View(k, ir::ShapeOf({kKd, 1, kCells}), b.tensor(k).nb, 0);
+      const auto value = b.View(v, ir::ShapeOf({kVd, 1, kCells}), b.tensor(v).nb, 0);
+      const auto attention =
+          b.Attention(b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+                      b.Permute(value, {0, 2, 1, 3}), masks[owner], {}, {.scale = 0.5F});
+      outputs[owner] = b.Reshape(attention, ir::ShapeOf({kVd * kHeads, rows}));
+    }
+    b.SetJoined();
+    TensorId cat = outputs[0];
+    for (std::uint32_t owner = 1; owner != kOwners; ++owner) {
+      cat = b.Concat(cat, outputs[owner], 1);
+    }
+    b.Output(cat);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("owner_attention", graph, registry, mode < 2, &shape);
+    if (mode < 2) {
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
+      auto planned =
+          ApplyPatternTable(std::span(FindPattern("owner_attention"), 1), graph, view, &shape);
+      ASSERT_TRUE(planned) << planned.error().detail;
+      int owner_attn_nodes = 0;
+      for (const auto& node : planned->graph.nodes()) {
+        if (node.key == ir::Fused(FusedKind::kOwnerAttention)) {
+          ++owner_attn_nodes;
+          EXPECT_EQ(node.Params<ir::OwnerAttnParams>().owners, kOwners);
+          const ir::TensorDesc& packed = planned->graph.tensor(node.src[0]);
+          EXPECT_EQ(packed.shape(), ir::ShapeOf({kKd, rows, kHeads, kOwners}));
+          const std::array<std::uint64_t, 4> want_nb{kEl, kEl * kKd, kEl * kKd * rows * kOwners,
+                                                     kEl * kKd * rows};
+          EXPECT_EQ(packed.nb, want_nb);
+        }
+      }
+      EXPECT_EQ(owner_attn_nodes, 1);
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, OwnerAttentionRequiresCompatibleOwnersAndPrivateQueries) {
   const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {

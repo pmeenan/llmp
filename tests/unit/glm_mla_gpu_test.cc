@@ -4261,8 +4261,7 @@ TEST(GlmMlaAttentionGpuTest, Wave7CF16CublasGemmOverridesGpuParity) {
     std::int64_t m;
     std::int64_t batch;
   };
-  const std::array<Case, 2> cases{{
-      {.label = "KDA g_b [128,4096]x[128,6]", .k = 128, .n = 4096, .m = 6, .batch = 1},
+  const std::array<Case, 1> cases{{
       {.label = "MLA W_vb [512,128,64]x[512,16,64]", .k = 512, .n = 128, .m = 16, .batch = 64},
   }};
 

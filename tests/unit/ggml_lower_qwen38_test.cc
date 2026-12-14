@@ -6316,7 +6316,8 @@ TEST(GgmlLowerQwen38Test, KdaFusedStepCapabilityParityRejectsGroupedAndBadStateO
 TEST(GgmlLowerQwen38Test, Wave7CMlaF16OutAndF16GemmRouting) {
   const ex::Registry registry = PlanningRegistry();
 
-  // 1. KDA g_b ([128, 4096] F16 at M=6) -> ggml.mul_mat.cublas (not llmp.mul_mat.mmvf_rows).
+  // 1. KDA g_b ([128, 4096] F16 at M=6) -> llmp.mul_mat.mmvf_rows (exact F32 activation
+  //    precision; no F32->F16 truncation via cuBLAS).
   // 2. Strided-batched F16 W_vb ([512, 128, 64] F16 at M=16) -> ggml.mul_mat.cublas (not mmf).
   const auto lower_matmul_impl = [&](llmp::format::Shape w_shape, llmp::format::Shape x_shape,
                                      kg::MulMatPath fake_path) -> std::string {
@@ -6355,7 +6356,7 @@ TEST(GgmlLowerQwen38Test, Wave7CMlaF16OutAndF16GemmRouting) {
   };
   EXPECT_EQ(
       lower_matmul_impl(ir::ShapeOf({128, 4096}), ir::ShapeOf({128, 6}), kg::MulMatPath::kVector),
-      "ggml.mul_mat.cublas");
+      "llmp.mul_mat.mmvf_rows");
   EXPECT_EQ(lower_matmul_impl(ir::ShapeOf({512, 128, 64}), ir::ShapeOf({512, 16, 64}),
                               kg::MulMatPath::kTensorCore),
             "ggml.mul_mat.cublas");

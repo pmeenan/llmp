@@ -1056,6 +1056,7 @@ TEST(VerifyWidthSelectorTest, MultiSlotC4PlainProbeAndObserveStepReEnablesWiderP
   for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
     for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
   }
+  sel.ObserveCost(4U, 0U, 3U, 26.0);
   sel.ObserveCost(4U, 0U, 5U, 32.0);
   sel.ObserveCost(4U, 0U, 5U, 32.0);
 
@@ -1274,6 +1275,7 @@ TEST(VerifyWidthSelectorTest, C2DeepDrafterCapsColdStartCalibratesPlainFirstAndE
   EXPECT_TRUE(cold1.cold_start);
   EXPECT_EQ(cold1.width, 3U);
 
+  sel15.ObserveCost(2U, 0U, 3U, 55.0);
   for (auto& p : profs) p.Observe(ProposalSource::kLearnedDrafter, 3U, 1U);
 
   const auto early_exit = sel15.Choose(c2, 256U, 15U, /*allow_plain=*/true);
@@ -1523,6 +1525,64 @@ TEST(VerifyWidthSelectorTest, BestBucketUsesDirectObservedTimingsOverOlsOnNonLin
   const auto choice2 = sel2.Choose(c4, 256U, 7U);
   EXPECT_FALSE(choice2.cold_start);
   EXPECT_EQ(choice2.width, 3U);
+}
+
+TEST(VerifyWidthSelectorTest, IntermediateBucketProbedBeforePlainFallbackAtC1AndC4) {
+  using llmp::execution::AcceptanceProfile;
+  using llmp::execution::ProposalSource;
+  using llmp::execution::VerifyWidthSelector;
+
+  // C1 MoE: cold-start runs w=4 (leaving w=1..3 unobserved). When plain (46 ms)
+  // beats w=4 (115 ms) and the anchored prior over-predicts w=2, Choose() must
+  // probe the midpoint intermediate bucket w=2 once before ever allowing plain.
+  VerifyWidthSelector sel_c1(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  AcceptanceProfile prof_c1;
+  for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+    prof_c1.Observe(ProposalSource::kLearnedDrafter, 4U, 1U);
+  }
+  const std::array<const AcceptanceProfile*, 1> c1{&prof_c1};
+  sel_c1.ObserveCost(1U, 0U, 0U, 46.0);
+  sel_c1.ObserveCost(1U, 0U, 4U, 115.0);
+
+  const auto probe_c1 = sel_c1.Choose(c1, 256U, 7U);
+  EXPECT_EQ(probe_c1.width, 2U);
+  EXPECT_TRUE(probe_c1.probing);
+  EXPECT_FALSE(probe_c1.cold_start);
+
+  // If w=2 turns out fast (60 ms -> E(2)/60 > 1/46), selector adopts w=2 and
+  // avoids plain fallback completely.
+  sel_c1.ObserveCost(1U, 0U, 2U, 60.0);
+  sel_c1.ObserveStep(c1, 256U, probe_c1);
+  const auto adopted_c1 = sel_c1.Choose(c1, 256U, 7U);
+  EXPECT_EQ(adopted_c1.width, 2U);
+  EXPECT_FALSE(adopted_c1.probing);
+
+  // C4 MoE: cold-start jumps to w=7 (leaving w=1..5 unobserved). When plain
+  // (69 ms) beats w=7 (260 ms) and the anchored prior over-predicts w=1..5,
+  // Choose() probes midpoint w=4 once before plain.
+  VerifyWidthSelector sel_c4(7U, /*autoregressive=*/false, /*is_moe=*/true);
+  std::array<AcceptanceProfile, 4> profs_c4{};
+  for (auto& p : profs_c4) {
+    for (std::uint64_t step = 0; step < VerifyWidthSelector::kColdStartSteps; ++step) {
+      p.Observe(ProposalSource::kLearnedDrafter, 7U, 1U);
+    }
+  }
+  const std::array<const AcceptanceProfile*, 4> c4{&profs_c4[0], &profs_c4[1], &profs_c4[2],
+                                                   &profs_c4[3]};
+  sel_c4.ObserveCost(4U, 0U, 0U, 69.0);
+  sel_c4.ObserveCost(4U, 0U, 7U, 260.0);
+
+  const auto probe_c4 = sel_c4.Choose(c4, 256U, 7U);
+  EXPECT_EQ(probe_c4.width, 4U);
+  EXPECT_TRUE(probe_c4.probing);
+  EXPECT_FALSE(probe_c4.cold_start);
+
+  // If w=4 also loses to plain (200 ms), plain fallback is now allowed.
+  sel_c4.ObserveCost(4U, 0U, 4U, 200.0);
+  sel_c4.ObserveStep(c4, 256U, probe_c4);
+  const auto fallback_c4 = sel_c4.Choose(c4, 256U, 7U);
+  EXPECT_EQ(fallback_c4.width, 0U);
+  EXPECT_FALSE(fallback_c4.probing);
 }
 
 }  // namespace

@@ -42,6 +42,7 @@
 #include "base/check.h"
 #include "common.cuh"
 #include "convert.cuh"
+#include "execution/registry.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/mul_mat_cublas_internal.h"
@@ -733,18 +734,15 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
     return true;
   }
   const std::int64_t ne11 = src1->ne[1];
-  // Match lower.cc's Wave 7C F16 Tensor-Core GEMM overrides:
-  // - small-K, wide-N F16 projections (e.g. KDA g_b [128, 4096]) at M >= 5
-  // - strided-batched F16 products (e.g. MLA W_kb/W_vb [512, 128, 64]) at M >= 9
+  // Match lower.cc's strided-batched F16 Tensor-Core GEMM override
+  // (e.g. MLA W_kb/W_vb [512, 128, 64]) at M >= 9.
   if (src0->type == GGML_TYPE_F16 && src0->ne[3] == 1 && ggml_is_contiguous(node)) {
     const std::size_t w_row = static_cast<std::size_t>(src0->ne[0]) * ggml_type_size(src0->type);
     const std::size_t x_row = static_cast<std::size_t>(src1->ne[0]) * ggml_type_size(src1->type);
     const bool strides_ok =
         (src0->ne[1] <= 1 || src0->nb[1] >= w_row) && (ne11 <= 1 || src1->nb[1] >= x_row);
-    const bool small_k_wide_n =
-        src0->ne[2] == 1 && src0->ne[0] <= 256 && src0->ne[1] >= 1024 && ne11 >= 5;
     const bool batched_f16_gemm = src0->ne[2] > 1 && ne11 >= 9;
-    if (strides_ok && (small_k_wide_n || batched_f16_gemm)) {
+    if (strides_ok && batched_f16_gemm) {
       return true;
     }
   }
@@ -1133,7 +1131,13 @@ bool LaunchHeuristicHalf(ggml_backend_cuda_context& context, std::uintptr_t ws_b
                          const void* weights, const void* x, const void* bias_ptr, void* out,
                          bool gelu_half_out, bool half_out) {
   const auto& device = ggml_cuda_info().devices[context.device];
-  if (device.cc != 1210 || n < 64) return false;
+  const auto required_mma = ab_type == CUDA_R_16BF ? execution::kBf16Mma : execution::kF16Mma;
+  if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc <= 0 ||
+      (execution::FeaturesForArch(static_cast<std::uint32_t>(device.cc / 10)) & required_mma) ==
+          0U ||
+      n < 16) {
+    return false;
+  }
   if (gelu_half_out && bias_ptr == nullptr) return false;
   if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0 ||
       reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||

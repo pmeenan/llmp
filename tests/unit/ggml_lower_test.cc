@@ -7108,4 +7108,122 @@ TEST(GgmlLowerTest, Task4FusesKdaDecayGateNormGateF16OutAndSinkhornYAdd) {
   EXPECT_EQ(adds, 0);
 }
 
+// Regression test: q_permuted_12 (zero-copy Permute(q_base, {0, 2, 1, 3})) produces
+// strides {4, 4*D, 4*D*rows*n, 4*D*rows} that only AcceptsOwnerAttentionMla supports.
+// When a q_permuted_12 graph falls through AcceptsOwnerAttentionMla (e.g. rows=16 NoPE
+// MLA or non-MLA H_kv>1), AcceptsOwnerAttention and AcceptsOwnerAttentionCommon must
+// reject it rather than fusing a graph that CheckFlashAttnOwners{,Common} would reject
+// at runtime. Non-permuted owner attention and MLA rows<=8 must still fuse.
+TEST(GgmlLowerTest, OwnerAttentionRejectsPermutedQueryOutsideMla) {
+  const ex::Registry registry = PlanningRegistry();
+
+  struct Case {
+    std::string_view name;
+    std::uint64_t kd;
+    std::uint64_t heads;
+    std::uint64_t kv_heads;
+    std::uint32_t rows;
+    bool q_permuted_12;
+    bool expect_fused;
+  };
+  const std::array<Case, 4> cases = {{
+      {.name = "nope_mla_rows16_permuted_rejected_by_common",
+       .kd = 512,
+       .heads = 64,
+       .kv_heads = 1,
+       .rows = 16,
+       .q_permuted_12 = true,
+       .expect_fused = false},
+      {.name = "non_mla_hkv4_rows2_permuted_rejected_by_owner_and_common",
+       .kd = 256,
+       .heads = 8,
+       .kv_heads = 4,
+       .rows = 2,
+       .q_permuted_12 = true,
+       .expect_fused = false},
+      {.name = "nope_mla_rows4_permuted_accepted_by_mla",
+       .kd = 512,
+       .heads = 64,
+       .kv_heads = 1,
+       .rows = 4,
+       .q_permuted_12 = true,
+       .expect_fused = true},
+      {.name = "non_mla_hkv4_rows2_packed_accepted_by_owner",
+       .kd = 256,
+       .heads = 8,
+       .kv_heads = 4,
+       .rows = 2,
+       .q_permuted_12 = false,
+       .expect_fused = true},
+  }};
+
+  constexpr std::uint32_t kOwners = 2;
+  constexpr std::uint64_t kCells = 256;
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    pl::StepShape shape;
+    shape.phase = pl::Phase::kDecode;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      shape.segments.push_back(
+          {.slot = static_cast<std::uint8_t>(o), .rows = tc.rows, .outputs = tc.rows});
+    }
+
+    ir::Builder b;
+    b.SetJoined();
+    ir::TensorId joined{};
+    if (tc.q_permuted_12) {
+      const auto q_base = b.Input(ir::Dense(llmp::format::Encoding::kF32,
+                                            ir::ShapeOf({tc.kd, tc.rows * kOwners, tc.heads, 1})));
+      joined = b.Permute(q_base, {0, 2, 1, 3});
+    } else {
+      joined = b.Input(ir::Dense(llmp::format::Encoding::kF32,
+                                 ir::ShapeOf({tc.kd, tc.heads, tc.rows * kOwners, 1})));
+    }
+    std::array<ir::TensorId, kOwners> outputs{}, masks{};
+    const std::uint64_t padded_mask_rows = (tc.rows + 31) / 32 * 32;
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      b.SetOwner(o);
+      const auto qpos = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({tc.rows})));
+      const auto cells = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kCells})));
+      masks[o] = b.MaskBuild(qpos, cells, padded_mask_rows, {.exact_rows = false});
+    }
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      b.SetOwner(o);
+      const auto cache_fmt =
+          ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({tc.kd, tc.kv_heads, kCells}));
+      const auto k_state = b.State(cache_fmt, {.tensor = 0, .segment = o});
+      const auto v_state =
+          tc.kv_heads == 1 ? k_state : b.State(cache_fmt, {.tensor = 1, .segment = o});
+      const auto qview = b.View(joined, ir::ShapeOf({tc.kd, tc.heads, tc.rows, 1}),
+                                b.tensor(joined).nb, o * tc.rows * b.tensor(joined).nb[2]);
+      const auto key =
+          b.View(k_state, ir::ShapeOf({tc.kd, tc.kv_heads, kCells}), b.tensor(k_state).nb, 0);
+      const auto val =
+          b.View(v_state, ir::ShapeOf({tc.kd, tc.kv_heads, kCells}), b.tensor(v_state).nb, 0);
+      const auto attn = b.Attention(b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+                                    b.Permute(val, {0, 2, 1, 3}), masks[o], {},
+                                    {.scale = 1.0F, .accumulate = ir::Accumulate::kF32});
+      outputs[o] = b.Reshape(attn, ir::ShapeOf({tc.kd * tc.heads, tc.rows}));
+    }
+    b.SetJoined();
+    b.Output(b.Concat(outputs[0], outputs[1], 1));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    pl::Policy policy{};
+    pl::Canonicalize(policy);
+    const pl::PlanOptions opts{
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .activation_alignment = 256,
+    };
+    const auto plan = pl::Plan(std::move(*graph), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto owner_count =
+        std::ranges::count(plan->applied, "owner_attention", &pl::Applied::pattern);
+    EXPECT_EQ(owner_count, tc.expect_fused ? 1 : 0);
+  }
+}
+
 }  // namespace
