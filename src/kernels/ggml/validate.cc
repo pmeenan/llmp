@@ -566,9 +566,21 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
   if (f16_dst && compute != GGML_TYPE_F16) {
     return Rejected("F16 outputs are written only with the F16 compute type");
   }
-  // The launcher asserts a contiguous output and indexes it as packed.
-  if (!Packed(node)) {
-    return Rejected("cuBLAS writes a packed output");
+  // A direct strided-batched GEMM may also write {0, 2, 1, 3}-transposed
+  // batches directly into a contiguous [ne0, ne2, ne1, 1] buffer (ldc = ne0*ne2,
+  // strideC = ne0), eliminating a trailing Permute+Cont copy.
+  const auto strided_transposed_output = [](const ggml_tensor* t) {
+    if (t == nullptr || t->ne[2] <= 1 || t->ne[3] != 1) return false;
+    const std::uint64_t el = ggml_type_size(t->type);
+    if (el == 0 || t->nb[0] != el) return false;
+    const std::uint64_t smc = el * static_cast<std::uint64_t>(t->ne[0]);
+    const std::uint64_t ldc = smc * static_cast<std::uint64_t>(t->ne[2]);
+    const std::uint64_t total = ldc * static_cast<std::uint64_t>(t->ne[1]);
+    return t->nb[2] == smc && t->nb[1] == ldc && t->nb[3] == total;
+  };
+  const bool strided_out = !Packed(node);
+  if (strided_out && !strided_transposed_output(node)) {
+    return Rejected("cuBLAS writes a packed or {0,2,1,3}-strided batched output");
   }
   // CheckMulMat bounds every extent and element stride to 32 bits, so the
   // products below cannot overflow 64.
@@ -714,6 +726,9 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
     // Two input and one output pointer per matrix.
     draw(2 * static_cast<std::uint64_t>(batches) * sizeof(void*));
     draw(static_cast<std::uint64_t>(batches) * sizeof(void*));
+  }
+  if (strided_out && (!output_direct || plan.gemm != CublasGemm::kGemmStridedBatchedEx)) {
+    return Rejected("cuBLAS strided output requires direct strided-batched GEMM");
   }
   if (!scratch_fits) return Rejected("cuBLAS scratch exceeds its addressable object domain");
   return plan;

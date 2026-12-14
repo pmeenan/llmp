@@ -485,6 +485,29 @@ std::expected<Placement, std::string> PlaceActivations(
         }
       }
     }
+    // 6e. Batched 3D MatMul -> Permute({0, 2, 1, 3}) -> Cont -> strided ggml.mul_mat.cublas
+    // (lower.cc 3a): keep the MatMul's sources live through Cont so Cont's output buffer
+    // never aliases mm->src[0] or mm->src[1].
+    if (n0.key == ir::Primitive(ir::Op::kMatMul) && n0.nout >= 1 && n0.out[0].valid()) {
+      const auto& mm_out = graph.tensor(n0.out[0]);
+      if (mm_out.ne(2) > 1 && mm_out.ne(3) == 1) {
+        for (std::size_t k = s + 1, lim = std::min(steps.size(), s + 3); k < lim; ++k) {
+          const ir::Node* nk = single_same_lane(k, lane);
+          if (nk == nullptr) break;
+          if (nk->key == ir::Primitive(ir::Op::kPermute) && reads_output_at(*nk, n0, 0)) continue;
+          if (nk->key == ir::Primitive(ir::Op::kCont) && reads_output_at(*nk, n0, 0) &&
+              nk->nsrc >= 1 && nk->src[0].valid()) {
+            const ir::Node& perm = graph.node(graph.producer(nk->src[0]));
+            if (perm.key == ir::Primitive(ir::Op::kPermute) && perm.nsrc >= 1 &&
+                perm.src[0] == n0.out[0] &&
+                perm.Params<ir::PermuteParams>().axes == std::array<std::uint8_t, 4>{0, 2, 1, 3}) {
+              read_all_sources(id0, static_cast<std::int64_t>(k));
+            }
+          }
+          break;
+        }
+      }
+    }
     // 7. RmsNormMulAdd -> [Mul] -> RmsNormMul -> Convert -> llmp.norm_add_norm_f32 (F16 epilogue).
     if (n0.key == ir::Fused(ir::FusedKind::kRmsNormMulAdd)) {
       if (const ir::Node* n1 = single_same_lane(s + 1, lane); n1 != nullptr) {

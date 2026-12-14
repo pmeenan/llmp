@@ -4417,13 +4417,14 @@ bool KdaChunkNormGatePairs(const ggml_tensor* chunk, const ggml_tensor* norm_gat
     return false;
   }
   if (norm_gate->type != GGML_TYPE_F32 && norm_gate->type != GGML_TYPE_BF16 &&
-      norm_gate->type != GGML_TYPE_F16) {
+      norm_gate->type != GGML_TYPE_F16 && norm_gate->type != GGML_TYPE_I8) {
     return false;
   }
   const bool write = LlmpOpInt(chunk, 0) != 1;
   const bool state_only = write && LlmpOpInt(chunk, 1) == 1;
   if (state_only) return false;
   const ggml_tensor* v = chunk->src[2];
+  if (norm_gate->type == GGML_TYPE_I8 && (v == nullptr || v->ne[3] != 1)) return false;
   return v != nullptr && v->ne[0] == 128 && v->ne[2] >= kKdaChunkTokens;
 }
 
@@ -4434,7 +4435,7 @@ std::expected<void, KernelFailure> CheckKdaChunkNormGate(const ggml_tensor* chun
   if (!KdaChunkNormGatePairs(chunk, norm_gate)) {
     return Rejected(
         "llmp.kda.chunk_norm_gate requires paired non-state-only kda.fused_chunk (d=128) and "
-        "F32/BF16/F16 norm_gate");
+        "F32/BF16/F16/I8 norm_gate");
   }
   const ggml_tensor* q = chunk->src[0];
   const ggml_tensor* k = chunk->src[1];
@@ -4618,7 +4619,7 @@ std::expected<void, KernelFailure> CheckKdaConvDecayChunkNormGate(const ggml_ten
   if (!KdaChunkNormGatePairs(chunk, norm_gate)) {
     return Rejected(
         "llmp.kda.conv_decay_chunk_norm_gate requires paired non-state-only kda.fused_chunk "
-        "(d=128) and F32/BF16/F16 norm_gate");
+        "(d=128) and F32/BF16/F16/I8 norm_gate");
   }
   const ggml_tensor* st = chunk->src[5];
   if (!Disjoint(norm_gate, chunk->src[4], false) || !Disjoint(norm_gate, st, false) ||

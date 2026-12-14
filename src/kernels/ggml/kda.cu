@@ -40,6 +40,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -52,8 +53,10 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "execution/registry.h"
+#include "kernels/device/mxfp8_quant.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
@@ -174,6 +177,8 @@ struct KdaStepArgs {
   const float* norm_w;
   const void* z;
   void* norm_dst;
+  std::uint8_t* norm_scales;
+  int norm_padded_tokens;
   const float* decay_dt_b;
   const float* decay_a_in;
   const void* conv_x;
@@ -696,9 +701,9 @@ __device__ __forceinline__ void KdaStep5Output(const KdaStepArgs& a, const KdaTi
                                                const KdaTilePair& p_mat, float (&t_smem)[kC][kAP],
                                                const float (&r_in)[kC / 8][4],
                                                float (&o)[kC / 8][4], float (&vn)[kC / 8][4],
-                                               std::int64_t out_head, std::int64_t out_step,
-                                               int t0, int n, int vw, int warp, int lane, int gi,
-                                               int ti) {
+                                               int head, std::int64_t out_head,
+                                               std::int64_t out_step, int t0, int n, int vw,
+                                               int warp, int lane, int gi, int ti) {
   constexpr int kNT = kC / 8;
   constexpr int kWarps = kD / 16;
 #pragma unroll
@@ -782,32 +787,126 @@ __device__ __forceinline__ void KdaStep5Output(const KdaStepArgs& a, const KdaTi
       const float sig = 1.0f / (1.0f + __expf(-zv));
       return a.gate_silu ? (zv * sig) : sig;
     };
+    if constexpr (std::is_same_v<DstT, std::uint8_t>) {
+      float m0[kNT];
+      float m1[kNT];
 #pragma unroll
-    for (int nt = 0; nt < kNT; ++nt) {
-      const int tok0 = (8 * nt) + (2 * ti);
-      const int tok1 = tok0 + 1;
-      float tot0 = 0.0f;
-      float tot1 = 0.0f;
+      for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
 #pragma unroll
-      for (int w = 0; w < kWarps; ++w) {
-        tot0 += t_smem[tok0][w];
-        tot1 += t_smem[tok1][w];
+        for (int w = 0; w < kWarps; ++w) {
+          tot0 += t_smem[tok0][w];
+          tot1 += t_smem[tok1][w];
+        }
+        const float inv0 = rsqrtf((tot0 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
+        const float inv1 = rsqrtf((tot1 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
+        float y00 = 0.0f;
+        float y01 = 0.0f;
+        float y10 = 0.0f;
+        float y11 = 0.0f;
+        if (tok0 < n) {
+          const std::int64_t row0 = out_head + (static_cast<std::int64_t>(t0 + tok0) * out_step);
+          y00 = o[nt][0] * inv0 * nw0 * gate_fn(load_z(row0 + col0));
+          y01 = o[nt][2] * inv0 * nw1 * gate_fn(load_z(row0 + col1));
+        }
+        if (tok1 < n) {
+          const std::int64_t row1 = out_head + (static_cast<std::int64_t>(t0 + tok1) * out_step);
+          y10 = o[nt][1] * inv1 * nw0 * gate_fn(load_z(row1 + col0));
+          y11 = o[nt][3] * inv1 * nw1 * gate_fn(load_z(row1 + col1));
+        }
+        o[nt][0] = y00;
+        o[nt][2] = y01;
+        o[nt][1] = y10;
+        o[nt][3] = y11;
+        float am0 = fmaxf(fabsf(y00), fabsf(y01));
+        float am1 = fmaxf(fabsf(y10), fabsf(y11));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 4));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 8));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 16));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 4));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 8));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 16));
+        m0[nt] = am0;
+        m1[nt] = am1;
       }
-      const float inv0 = rsqrtf((tot0 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
-      const float inv1 = rsqrtf((tot1 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
-      if (tok0 < n) {
-        const std::int64_t row0 = out_head + (static_cast<std::int64_t>(t0 + tok0) * out_step);
-        const float z00 = load_z(row0 + col0);
-        const float z01 = load_z(row0 + col1);
-        store_dst(row0 + col0, o[nt][0] * inv0 * nw0 * gate_fn(z00));
-        store_dst(row0 + col1, o[nt][2] * inv0 * nw1 * gate_fn(z01));
+      __syncthreads();
+      if (gi == 0) {
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+          t_smem[(8 * nt) + (2 * ti)][warp] = m0[nt];
+          t_smem[(8 * nt) + (2 * ti) + 1][warp] = m1[nt];
+        }
       }
-      if (tok1 < n) {
-        const std::int64_t row1 = out_head + (static_cast<std::int64_t>(t0 + tok1) * out_step);
-        const float z10 = load_z(row1 + col0);
-        const float z11 = load_z(row1 + col1);
-        store_dst(row1 + col0, o[nt][1] * inv1 * nw0 * gate_fn(z10));
-        store_dst(row1 + col1, o[nt][3] * inv1 * nw1 * gate_fn(z11));
+      __syncthreads();
+      const int pair_w = warp ^ 1;
+      const bool write_scale = (warp & 1) == 0 && gi == 0;
+      const std::uint64_t block_col =
+          (static_cast<std::uint64_t>(head) * 4U) + static_cast<std::uint64_t>(warp >> 1);
+      const std::uint64_t blocks_per_row = static_cast<std::uint64_t>(a.heads) * 4U;
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        if (tok0 < n) {
+          const float amax0 = fmaxf(t_smem[tok0][warp], t_smem[tok0][pair_w]);
+          const std::uint32_t e0 = mxfp8::ScaleCode(amax0);
+          const float inv_s0 = mxfp8::InverseScale(e0);
+          const std::int64_t row0 = out_head + (static_cast<std::int64_t>(t0 + tok0) * out_step);
+          dst_ptr[row0 + col0] = static_cast<std::uint8_t>(
+              __nv_cvt_float_to_fp8(o[nt][0] * inv_s0, __NV_SATFINITE, __NV_E4M3));
+          dst_ptr[row0 + col1] = static_cast<std::uint8_t>(
+              __nv_cvt_float_to_fp8(o[nt][2] * inv_s0, __NV_SATFINITE, __NV_E4M3));
+          if (write_scale) {
+            a.norm_scales[mxfp8::SfOffset(static_cast<std::uint64_t>(t0 + tok0), block_col,
+                                          blocks_per_row)] = static_cast<std::uint8_t>(e0);
+          }
+        }
+        if (tok1 < n) {
+          const float amax1 = fmaxf(t_smem[tok1][warp], t_smem[tok1][pair_w]);
+          const std::uint32_t e1 = mxfp8::ScaleCode(amax1);
+          const float inv_s1 = mxfp8::InverseScale(e1);
+          const std::int64_t row1 = out_head + (static_cast<std::int64_t>(t0 + tok1) * out_step);
+          dst_ptr[row1 + col0] = static_cast<std::uint8_t>(
+              __nv_cvt_float_to_fp8(o[nt][1] * inv_s1, __NV_SATFINITE, __NV_E4M3));
+          dst_ptr[row1 + col1] = static_cast<std::uint8_t>(
+              __nv_cvt_float_to_fp8(o[nt][3] * inv_s1, __NV_SATFINITE, __NV_E4M3));
+          if (write_scale) {
+            a.norm_scales[mxfp8::SfOffset(static_cast<std::uint64_t>(t0 + tok1), block_col,
+                                          blocks_per_row)] = static_cast<std::uint8_t>(e1);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = (8 * nt) + (2 * ti);
+        const int tok1 = tok0 + 1;
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          tot0 += t_smem[tok0][w];
+          tot1 += t_smem[tok1][w];
+        }
+        const float inv0 = rsqrtf((tot0 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
+        const float inv1 = rsqrtf((tot1 * (1.0f / static_cast<float>(kD))) + a.norm_eps);
+        if (tok0 < n) {
+          const std::int64_t row0 = out_head + (static_cast<std::int64_t>(t0 + tok0) * out_step);
+          const float z00 = load_z(row0 + col0);
+          const float z01 = load_z(row0 + col1);
+          store_dst(row0 + col0, o[nt][0] * inv0 * nw0 * gate_fn(z00));
+          store_dst(row0 + col1, o[nt][2] * inv0 * nw1 * gate_fn(z01));
+        }
+        if (tok1 < n) {
+          const std::int64_t row1 = out_head + (static_cast<std::int64_t>(t0 + tok1) * out_step);
+          const float z10 = load_z(row1 + col0);
+          const float z11 = load_z(row1 + col1);
+          store_dst(row1 + col0, o[nt][1] * inv1 * nw0 * gate_fn(z10));
+          store_dst(row1 + col1, o[nt][3] * inv1 * nw1 * gate_fn(z11));
+        }
       }
     }
     return;
@@ -1618,12 +1717,26 @@ __global__ void __launch_bounds__(kD * 2, 2) KdaChunkKernel(const KdaStepArgs a)
 
     // 5. Vn^T = R Tu^T, O^T += Vn^T P^T, store O^T (and optional RMSNorm*gate epilogue).
     float vn[kNT][4] = {};
-    KdaStep5Output<kD, kFusedNormGate, DstT, ZT>(a, s.u.tu, s.b_buf.tp.p, s.b_buf.tp.t, y, o, vn,
+    KdaStep5Output<kD, kFusedNormGate, DstT, ZT>(a, s.u.tu, s.b_buf.tp.p, s.b_buf.tp.t, y, o, vn, h,
                                                  out_head, out_step, t0, n, vw, warp, lane, gi, ti);
 
     // 6. State update.
     KdaStateUpdate<kD>(hs, s.a_buf.kq, vn, s.glast_exp, lane, ti);
     __syncthreads();
+  }
+
+  if constexpr (kFusedNormGate && std::is_same_v<DstT, std::uint8_t>) {
+    const int pad_rows = a.norm_padded_tokens - a.tokens;
+    if (pad_rows > 0) {
+      const std::uint64_t blocks_per_row = static_cast<std::uint64_t>(a.heads) * 4U;
+      const int total_pad = pad_rows * 4;
+      for (int idx = tid; idx < total_pad; idx += kThreads) {
+        const std::uint64_t pr = static_cast<std::uint64_t>(a.tokens + (idx >> 2));
+        const std::uint64_t bk =
+            (static_cast<std::uint64_t>(h) * 4U) + static_cast<std::uint64_t>(idx & 3);
+        a.norm_scales[mxfp8::SfOffset(pr, bk, blocks_per_row)] = 0;
+      }
+    }
   }
 
   ggml_cuda_pdl_lc();
@@ -1830,6 +1943,28 @@ std::expected<void, KernelFailure> RunKdaFusedChunk(LaunchContext& launch, ggml_
   return LaunchKdaChunk(launch, node, /*fused=*/true);
 }
 
+void PopulateNormGateArgs(KdaStepArgs& args, const ggml_tensor* norm_gate) {
+  args.dst = nullptr;
+  args.norm_w = static_cast<const float*>(norm_gate->src[1]->data);
+  args.z = norm_gate->src[2]->data;
+  args.norm_eps = LlmpOpEps(norm_gate);
+  args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
+  if (norm_gate->type == GGML_TYPE_I8) {
+    const mxfp8::RowsLayout layout{
+        .k = static_cast<std::uint64_t>(args.heads) * 128U,
+        .rows = static_cast<std::uint64_t>(args.tokens),
+    };
+    auto* base = static_cast<std::uint8_t*>(norm_gate->data);
+    args.norm_dst = base + layout.codes();
+    args.norm_scales = base + layout.scales();
+    args.norm_padded_tokens = static_cast<int>(mxfp8::PaddedRows(layout.rows));
+  } else {
+    args.norm_dst = norm_gate->data;
+    args.norm_scales = nullptr;
+    args.norm_padded_tokens = args.tokens;
+  }
+}
+
 std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, ggml_tensor* chunk,
                                                        ggml_tensor* norm_gate) {
   if (auto checked = CheckKdaChunkNormGate(chunk, norm_gate); !checked) {
@@ -1845,14 +1980,17 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
   const ggml_type dst_type = norm_gate->type;
   const bool z_bf16 = norm_gate->src[2]->type == GGML_TYPE_BF16;
   const bool raised =
-      dst_type == GGML_TYPE_F16
-          ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16>(device)
-                    : RaisedSmemChunk<128, true, __half, float>(device))
-          : (dst_type == GGML_TYPE_BF16
-                 ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16>(device)
-                           : RaisedSmemChunk<128, true, __nv_bfloat16, float>(device))
-                 : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16>(device)
-                           : RaisedSmemChunk<128, true, float, float>(device)));
+      dst_type == GGML_TYPE_I8
+          ? (z_bf16 ? RaisedSmemChunk<128, true, std::uint8_t, __nv_bfloat16>(device)
+                    : RaisedSmemChunk<128, true, std::uint8_t, float>(device))
+          : (dst_type == GGML_TYPE_F16
+                 ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16>(device)
+                           : RaisedSmemChunk<128, true, __half, float>(device))
+                 : (dst_type == GGML_TYPE_BF16
+                        ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16>(device)
+                                  : RaisedSmemChunk<128, true, __nv_bfloat16, float>(device))
+                        : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16>(device)
+                                  : RaisedSmemChunk<128, true, float, float>(device))));
   if (!raised) {
     return std::unexpected(KernelFailure{
         .error = KernelError::kRejected,
@@ -1862,18 +2000,20 @@ std::expected<void, KernelFailure> RunKdaChunkNormGate(LaunchContext& launch, gg
   const int heads = static_cast<int>(chunk->src[2]->ne[1]);
   const int seqs = static_cast<int>(chunk->src[2]->ne[3]);
   KdaStepArgs args = MakeArgs(chunk, /*fused=*/true);
-  args.dst = nullptr;
-  args.norm_dst = norm_gate->data;
-  args.norm_w = static_cast<const float*>(norm_gate->src[1]->data);
-  args.z = norm_gate->src[2]->data;
-  args.norm_eps = LlmpOpEps(norm_gate);
-  args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
+  PopulateNormGateArgs(args, norm_gate);
   return launch.Run(
       base::Bytes(0), [args, heads, seqs, dst_type, z_bf16](ggml_backend_cuda_context& context) {
         const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
         const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
                                                 context.stream());
-        if (dst_type == GGML_TYPE_F16) {
+        if (dst_type == GGML_TYPE_I8) {
+          if (z_bf16) {
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, __nv_bfloat16>, lp,
+                                    args);
+          } else {
+            ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, float>, lp, args);
+          }
+        } else if (dst_type == GGML_TYPE_F16) {
           if (z_bf16) {
             ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16>, lp, args);
           } else {
@@ -1967,14 +2107,18 @@ std::expected<void, KernelFailure> RunKdaDecayChunkNormGate(LaunchContext& launc
   const ggml_type dst_type = norm_gate->type;
   const bool z_bf16 = norm_gate->src[2]->type == GGML_TYPE_BF16;
   const bool raised =
-      dst_type == GGML_TYPE_F16
-          ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16, true>(device)
-                    : RaisedSmemChunk<128, true, __half, float, true>(device))
-          : (dst_type == GGML_TYPE_BF16
-                 ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16, true>(device)
-                           : RaisedSmemChunk<128, true, __nv_bfloat16, float, true>(device))
-                 : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16, true>(device)
-                           : RaisedSmemChunk<128, true, float, float, true>(device)));
+      dst_type == GGML_TYPE_I8
+          ? (z_bf16 ? RaisedSmemChunk<128, true, std::uint8_t, __nv_bfloat16, true>(device)
+                    : RaisedSmemChunk<128, true, std::uint8_t, float, true>(device))
+          : (dst_type == GGML_TYPE_F16
+                 ? (z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16, true>(device)
+                           : RaisedSmemChunk<128, true, __half, float, true>(device))
+                 : (dst_type == GGML_TYPE_BF16
+                        ? (z_bf16 ? RaisedSmemChunk<128, true, __nv_bfloat16, __nv_bfloat16, true>(
+                                        device)
+                                  : RaisedSmemChunk<128, true, __nv_bfloat16, float, true>(device))
+                        : (z_bf16 ? RaisedSmemChunk<128, true, float, __nv_bfloat16, true>(device)
+                                  : RaisedSmemChunk<128, true, float, float, true>(device))));
   if (!raised) {
     return std::unexpected(KernelFailure{
         .error = KernelError::kRejected,
@@ -1985,18 +2129,20 @@ std::expected<void, KernelFailure> RunKdaDecayChunkNormGate(LaunchContext& launc
   const int seqs = static_cast<int>(chunk->src[2]->ne[3]);
   KdaStepArgs args = MakeArgs(chunk, /*fused=*/true);
   PopulateDecayArgs(args, decay);
-  args.dst = nullptr;
-  args.norm_dst = norm_gate->data;
-  args.norm_w = static_cast<const float*>(norm_gate->src[1]->data);
-  args.z = norm_gate->src[2]->data;
-  args.norm_eps = LlmpOpEps(norm_gate);
-  args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
+  PopulateNormGateArgs(args, norm_gate);
   return launch.Run(base::Bytes(0), [args, heads, seqs, dst_type,
                                      z_bf16](ggml_backend_cuda_context& context) {
     const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
     const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
                                             context.stream());
-    if (dst_type == GGML_TYPE_F16) {
+    if (dst_type == GGML_TYPE_I8) {
+      if (z_bf16) {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, __nv_bfloat16, true>, lp,
+                                args);
+      } else {
+        ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, float, true>, lp, args);
+      }
+    } else if (dst_type == GGML_TYPE_F16) {
       if (z_bf16) {
         ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16, true>, lp, args);
       } else {
@@ -2092,6 +2238,10 @@ std::expected<void, KernelFailure> RunKdaConvDecayChunkNormGate(LaunchContext& l
   const ggml_type dst_type = norm_gate->type;
   const bool z_bf16 = norm_gate->src[2]->type == GGML_TYPE_BF16;
   const auto raise_with = [&]<bool kDec>() {
+    if (dst_type == GGML_TYPE_I8) {
+      return z_bf16 ? RaisedSmemChunk<128, true, std::uint8_t, __nv_bfloat16, kDec, true>(device)
+                    : RaisedSmemChunk<128, true, std::uint8_t, float, kDec, true>(device);
+    }
     if (dst_type == GGML_TYPE_F16) {
       return z_bf16 ? RaisedSmemChunk<128, true, __half, __nv_bfloat16, kDec, true>(device)
                     : RaisedSmemChunk<128, true, __half, float, kDec, true>(device);
@@ -2118,19 +2268,22 @@ std::expected<void, KernelFailure> RunKdaConvDecayChunkNormGate(LaunchContext& l
   if (has_decay) {
     PopulateDecayArgs(args, decay);
   }
-  args.dst = nullptr;
-  args.norm_dst = norm_gate->data;
-  args.norm_w = static_cast<const float*>(norm_gate->src[1]->data);
-  args.z = norm_gate->src[2]->data;
-  args.norm_eps = LlmpOpEps(norm_gate);
-  args.gate_silu = LlmpOpInt(norm_gate, 1) == 1;
+  PopulateNormGateArgs(args, norm_gate);
   return launch.Run(base::Bytes(0), [args, heads, seqs, dst_type, z_bf16,
                                      has_decay](ggml_backend_cuda_context& context) {
     const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(seqs));
     const ggml_cuda_kernel_launch_params lp(grid, dim3(256), sizeof(KdaChunkSmem<128>),
                                             context.stream());
     const auto launch_with = [&]<bool kDec>() {
-      if (dst_type == GGML_TYPE_F16) {
+      if (dst_type == GGML_TYPE_I8) {
+        if (z_bf16) {
+          ggml_cuda_kernel_launch(
+              KdaChunkKernel<128, true, std::uint8_t, __nv_bfloat16, kDec, true>, lp, args);
+        } else {
+          ggml_cuda_kernel_launch(KdaChunkKernel<128, true, std::uint8_t, float, kDec, true>, lp,
+                                  args);
+        }
+      } else if (dst_type == GGML_TYPE_F16) {
         if (z_bf16) {
           ggml_cuda_kernel_launch(KdaChunkKernel<128, true, __half, __nv_bfloat16, kDec, true>, lp,
                                   args);

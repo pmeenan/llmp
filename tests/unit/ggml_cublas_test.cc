@@ -33,6 +33,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <print>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2739,6 +2740,413 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedF16ToF16MatchesF32Output) {
     worst = std::max(worst, std::abs(got - ref));
   }
   EXPECT_LT(worst, 2e-3);
+}
+
+TEST_F(GgmlCublasMemoryTest, StridedBatchedWvbBenchmarkAndParity) {
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  // GLM-5.3 MLA w_vb 8K prefill shape:
+  // w_vb: [512, 256, 64] F16, att_in: [512, 64, 8192] F16 permuted {0, 2, 1, 3}
+  // -> perm_in: [512, 8192, 64] F16 with ldb = 512*64 = 32768, smb = 512.
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kM = 256;
+  constexpr std::int64_t kN = 8192;
+  constexpr std::int64_t kBatchHeads = 64;
+
+  auto arena = TensorArena::Create(32).value();
+  ggml_context* ctx = arena.context();
+  ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
+  ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kBatchHeads, kN);
+  const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(w));
+  const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(x_base));
+  TensorArena::Bind(w, w_addr);
+  TensorArena::Bind(x_base, x_addr);
+
+  auto dev_ptr = [](std::uint64_t addr) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    return reinterpret_cast<void*>(addr);
+  };
+
+  // Fill with small deterministic F16 values.
+  {
+    std::vector<ggml_fp16_t> w_h(static_cast<std::size_t>(ggml_nelements(w)));
+    for (std::size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = ggml_fp32_to_fp16(Value(733, i) * 0.05f);
+    }
+    ASSERT_EQ(cudaMemcpy(dev_ptr(w_addr), w_h.data(), ggml_nbytes(w), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    std::vector<ggml_fp16_t> x_h(static_cast<std::size_t>(ggml_nelements(x_base)));
+    for (std::size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = ggml_fp32_to_fp16(Value(743, i) * 0.1f);
+    }
+    ASSERT_EQ(cudaMemcpy(dev_ptr(x_addr), x_h.data(), ggml_nbytes(x_base), cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  ggml_tensor* x_perm = ggml_permute(ctx, x_base, 0, 2, 1, 3);
+  TensorArena::Bind(x_perm, x_addr);
+
+  ggml_tensor* mul_packed = ggml_mul_mat(ctx, w, x_perm);
+  const std::uint64_t packed_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul_packed));
+  TensorArena::Bind(mul_packed, packed_addr);
+
+  ggml_tensor* out_perm_view = ggml_permute(ctx, mul_packed, 0, 2, 1, 3);
+  TensorArena::Bind(out_perm_view, packed_addr);
+  ggml_tensor* out_cont = ggml_cont(ctx, out_perm_view);
+  const std::uint64_t cont_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(out_cont));
+  TensorArena::Bind(out_cont, cont_addr);
+
+  const std::uint64_t strided_ex_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(out_cont));
+  const std::uint64_t strided_lt_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(out_cont));
+
+  const void* w_ptr = dev_ptr(w_addr);
+  const void* x_ptr = dev_ptr(x_addr);
+  void* packed_ptr = dev_ptr(packed_addr);
+  void* strided_ex_ptr = dev_ptr(strided_ex_addr);
+  void* strided_lt_ptr = dev_ptr(strided_lt_addr);
+
+  const int m = static_cast<int>(kM);
+  const int n = static_cast<int>(kN);
+  const int k = static_cast<int>(kK);
+  const int batch = static_cast<int>(kBatchHeads);
+  const int lda = k;
+  const long long sma = static_cast<long long>(k) * m;
+  const int ldb = static_cast<int>(k * kBatchHeads);
+  const long long smb = k;
+  const int ldc_p = m;
+  const long long smc_p = static_cast<long long>(m) * n;
+  const int ldc_s = static_cast<int>(m * kBatchHeads);
+  const long long smc_s = m;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+
+  cublasHandle_t cublas_h = handle->native();
+  auto* cu_stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  ASSERT_EQ(cublasSetStream(cublas_h, cu_stream), CUBLAS_STATUS_SUCCESS);
+
+  // Build cublasLt strided-batched F16xF16->F32 heuristic for both packed and strided C.
+  auto* lt_h = reinterpret_cast<cublasLtHandle_t>(cublas_h);
+  auto make_lt = [&](int ldc_val, long long smc_val, cublasLtMatmulDesc_t& op,
+                     cublasLtMatrixLayout_t& la, cublasLtMatrixLayout_t& lb,
+                     cublasLtMatrixLayout_t& ld, cublasLtMatmulAlgo_t& algo,
+                     std::size_t& ws_size) -> bool {
+    const cublasOperation_t transa = CUBLAS_OP_T;
+    if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    if (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) !=
+        CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    auto set_b = [&](cublasLtMatrixLayout_t layout, long long stride) {
+      const std::int64_t s64 = stride;
+      return cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch,
+                                              sizeof(batch)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                              &s64, sizeof(s64)) == CUBLAS_STATUS_SUCCESS;
+    };
+    if (cublasLtMatrixLayoutCreate(&la, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(m), lda) != CUBLAS_STATUS_SUCCESS ||
+        !set_b(la, sma) ||
+        cublasLtMatrixLayoutCreate(&lb, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(n), ldb) != CUBLAS_STATUS_SUCCESS ||
+        !set_b(lb, smb) ||
+        cublasLtMatrixLayoutCreate(&ld, CUDA_R_32F, static_cast<std::uint64_t>(m),
+                                   static_cast<std::uint64_t>(n),
+                                   ldc_val) != CUBLAS_STATUS_SUCCESS ||
+        !set_b(ld, smc_val)) {
+      return false;
+    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return false;
+    const std::size_t max_ws = handle->workspace().size.value();
+    (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                               &max_ws, sizeof(max_ws));
+    std::array<cublasLtMatmulHeuristicResult_t, 16> res{};
+    int found = 0;
+    const auto st = cublasLtMatmulAlgoGetHeuristic(
+        lt_h, op, la, lb, ld, ld, pref, static_cast<int>(res.size()), res.data(), &found);
+    (void)cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS || found <= 0) return false;
+    const auto count = std::min(static_cast<std::size_t>(found), res.size());
+    std::size_t pick = res.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > max_ws) continue;
+      int algo_id = 0;
+      std::size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                               sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+          algo_id == 67) {
+        pick = i;
+        break;
+      }
+      if (pick == res.size()) pick = i;
+    }
+    if (pick == res.size()) return false;
+    algo = res[pick].algo;
+    ws_size = res[pick].workspaceSize;
+    int chosen_id = 0;
+    std::size_t sz = 0;
+    (void)cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &chosen_id,
+                                               sizeof(chosen_id), &sz);
+    std::println("  cublasLt (ldc={}, smc={}): found={} picked={} algo_id={} ws={}", ldc_val,
+                 smc_val, found, pick, chosen_id, ws_size);
+    return true;
+  };
+
+  cublasLtMatmulDesc_t op_p = nullptr;
+  cublasLtMatmulDesc_t op_s = nullptr;
+  cublasLtMatrixLayout_t la_p = nullptr;
+  cublasLtMatrixLayout_t lb_p = nullptr;
+  cublasLtMatrixLayout_t ld_p = nullptr;
+  cublasLtMatrixLayout_t la_s = nullptr;
+  cublasLtMatrixLayout_t lb_s = nullptr;
+  cublasLtMatrixLayout_t ld_s = nullptr;
+  cublasLtMatmulAlgo_t algo_p{};
+  cublasLtMatmulAlgo_t algo_s{};
+  std::size_t ws_p = 0;
+  std::size_t ws_s = 0;
+  const bool has_lt_packed = make_lt(ldc_p, smc_p, op_p, la_p, lb_p, ld_p, algo_p, ws_p);
+  const bool has_lt_strided = make_lt(ldc_s, smc_s, op_s, la_s, lb_s, ld_s, algo_s, ws_s);
+  void* lt_ws = dev_ptr(handle->workspace().base);
+
+  // 1) Run baseline (packed Ex + Cont(Permute))
+  ASSERT_EQ(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w_ptr,
+                                       CUDA_R_16F, lda, sma, x_ptr, CUDA_R_16F, ldb, smb, &beta,
+                                       packed_ptr, CUDA_R_32F, ldc_p, smc_p, batch,
+                                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            CUBLAS_STATUS_SUCCESS);
+  ASSERT_TRUE(llmp::kernels::ggml::Cont(*launch, out_cont).has_value());
+
+  // 2) Run strided Ex
+  ASSERT_EQ(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w_ptr,
+                                       CUDA_R_16F, lda, sma, x_ptr, CUDA_R_16F, ldb, smb, &beta,
+                                       strided_ex_ptr, CUDA_R_32F, ldc_s, smc_s, batch,
+                                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            CUBLAS_STATUS_SUCCESS);
+
+  // 3) Run strided Lt (if available)
+  if (has_lt_strided) {
+    ASSERT_EQ(
+        cublasLtMatmul(lt_h, op_s, &alpha, w_ptr, la_s, x_ptr, lb_s, &beta, strided_lt_ptr, ld_s,
+                       strided_lt_ptr, ld_s, &algo_s, ws_s > 0 ? lt_ws : nullptr, ws_s, cu_stream),
+        CUBLAS_STATUS_SUCCESS);
+  }
+  Finish();
+
+  // Verify parity on all elements.
+  const auto total = static_cast<std::size_t>(ggml_nelements(out_cont));
+  std::vector<float> ref(total);
+  std::vector<float> got_ex(total);
+  ASSERT_EQ(
+      cudaMemcpy(ref.data(), dev_ptr(cont_addr), total * sizeof(float), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(got_ex.data(), dev_ptr(strided_ex_addr), total * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  std::size_t exact_mismatches = 0;
+  double max_diff_ex = 0.0;
+  for (std::size_t i = 0; i < total; ++i) {
+    if (std::bit_cast<std::uint32_t>(ref[i]) != std::bit_cast<std::uint32_t>(got_ex[i])) {
+      ++exact_mismatches;
+    }
+    max_diff_ex = std::max(max_diff_ex, std::abs(static_cast<double>(ref[i]) - got_ex[i]));
+  }
+  std::println("  Parity Ex strided vs packed+cont: bit_mismatches={}/{} max_abs_diff={:.6g}",
+               exact_mismatches, total, max_diff_ex);
+  EXPECT_LT(max_diff_ex, 1e-4);
+
+  if (has_lt_strided) {
+    std::vector<float> got_lt(total);
+    ASSERT_EQ(cudaMemcpy(got_lt.data(), dev_ptr(strided_lt_addr), total * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    double max_diff_lt = 0.0;
+    for (std::size_t i = 0; i < total; ++i) {
+      max_diff_lt = std::max(max_diff_lt, std::abs(static_cast<double>(ref[i]) - got_lt[i]));
+    }
+    std::println("  Parity Lt strided vs packed+cont: max_abs_diff={:.6g}", max_diff_lt);
+    EXPECT_LT(max_diff_lt, 1e-4);
+  }
+
+  // Benchmark with CUDA events (3 warmup, 10 timed).
+  auto bench = [&](const char* label, auto&& fn) {
+    for (int i = 0; i < 3; ++i) fn();
+    Finish();
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(ev0, cu_stream), cudaSuccess);
+    constexpr int kIters = 10;
+    for (int i = 0; i < kIters; ++i) fn();
+    ASSERT_EQ(cudaEventRecord(ev1, cu_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+    (void)cudaEventDestroy(ev0);
+    (void)cudaEventDestroy(ev1);
+    const double per_call = static_cast<double>(ms) / kIters;
+    std::println("  Bench {:<34}: {:.3f} ms/call (11x = {:.2f} ms)", label, per_call,
+                 per_call * 11.0);
+  };
+
+  bench("Ex packed (ldc=256) only", [&]() {
+    ASSERT_EQ(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w_ptr,
+                                         CUDA_R_16F, lda, sma, x_ptr, CUDA_R_16F, ldb, smb, &beta,
+                                         packed_ptr, CUDA_R_32F, ldc_p, smc_p, batch,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+              CUBLAS_STATUS_SUCCESS);
+  });
+  bench("Cont(Permute) only",
+        [&]() { ASSERT_TRUE(llmp::kernels::ggml::Cont(*launch, out_cont).has_value()); });
+  bench("Ex packed + Cont(Permute)", [&]() {
+    ASSERT_EQ(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w_ptr,
+                                         CUDA_R_16F, lda, sma, x_ptr, CUDA_R_16F, ldb, smb, &beta,
+                                         packed_ptr, CUDA_R_32F, ldc_p, smc_p, batch,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+              CUBLAS_STATUS_SUCCESS);
+    ASSERT_TRUE(llmp::kernels::ggml::Cont(*launch, out_cont).has_value());
+  });
+  bench("Ex strided (ldc=16384, smc=256)", [&]() {
+    ASSERT_EQ(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w_ptr,
+                                         CUDA_R_16F, lda, sma, x_ptr, CUDA_R_16F, ldb, smb, &beta,
+                                         strided_ex_ptr, CUDA_R_32F, ldc_s, smc_s, batch,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+              CUBLAS_STATUS_SUCCESS);
+  });
+  if (has_lt_packed) {
+    bench("Lt packed (ldc=256) + Cont", [&]() {
+      ASSERT_EQ(
+          cublasLtMatmul(lt_h, op_p, &alpha, w_ptr, la_p, x_ptr, lb_p, &beta, packed_ptr, ld_p,
+                         packed_ptr, ld_p, &algo_p, ws_p > 0 ? lt_ws : nullptr, ws_p, cu_stream),
+          CUBLAS_STATUS_SUCCESS);
+      ASSERT_TRUE(llmp::kernels::ggml::Cont(*launch, out_cont).has_value());
+    });
+  }
+  if (has_lt_strided) {
+    bench("Lt strided (ldc=16384, smc=256)", [&]() {
+      ASSERT_EQ(cublasLtMatmul(lt_h, op_s, &alpha, w_ptr, la_s, x_ptr, lb_s, &beta, strided_lt_ptr,
+                               ld_s, strided_lt_ptr, ld_s, &algo_s, ws_s > 0 ? lt_ws : nullptr,
+                               ws_s, cu_stream),
+                CUBLAS_STATUS_SUCCESS);
+    });
+  }
+
+  if (ld_p != nullptr) (void)cublasLtMatrixLayoutDestroy(ld_p);
+  if (lb_p != nullptr) (void)cublasLtMatrixLayoutDestroy(lb_p);
+  if (la_p != nullptr) (void)cublasLtMatrixLayoutDestroy(la_p);
+  if (op_p != nullptr) (void)cublasLtMatmulDescDestroy(op_p);
+  if (ld_s != nullptr) (void)cublasLtMatrixLayoutDestroy(ld_s);
+  if (lb_s != nullptr) (void)cublasLtMatrixLayoutDestroy(lb_s);
+  if (la_s != nullptr) (void)cublasLtMatrixLayoutDestroy(la_s);
+  if (op_s != nullptr) (void)cublasLtMatmulDescDestroy(op_s);
+}
+
+TEST_F(GgmlCublasMemoryTest, StridedBatchedTransposedOutputPlanAndLaunch) {
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  constexpr std::int64_t kK = 128;
+  constexpr std::int64_t kM = 64;
+  constexpr std::int64_t kN = 96;
+  constexpr std::int64_t kBatchHeads = 16;
+
+  auto arena = TensorArena::Create(32).value();
+  ggml_context* ctx = arena.context();
+  ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
+  ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kBatchHeads, kN);
+  const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(w));
+  const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(x_base));
+  TensorArena::Bind(w, w_addr);
+  TensorArena::Bind(x_base, x_addr);
+
+  std::vector<ggml_fp16_t> w_h(static_cast<std::size_t>(ggml_nelements(w)));
+  for (std::size_t i = 0; i < w_h.size(); ++i) w_h[i] = ggml_fp32_to_fp16(Value(811, i) * 0.05f);
+  std::vector<ggml_fp16_t> x_h(static_cast<std::size_t>(ggml_nelements(x_base)));
+  for (std::size_t i = 0; i < x_h.size(); ++i) x_h[i] = ggml_fp32_to_fp16(Value(821, i) * 0.1f);
+  Upload(w_addr, w_h.data(), ggml_nbytes(w));
+  Upload(x_addr, x_h.data(), ggml_nbytes(x_base));
+
+  ggml_tensor* x_perm = ggml_permute(ctx, x_base, 0, 2, 1, 3);
+  TensorArena::Bind(x_perm, x_addr);
+
+  // Reference: packed F32 + Cont(Permute({0, 2, 1, 3})).
+  ggml_tensor* mul_ref = ggml_mul_mat(ctx, w, x_perm);
+  const std::uint64_t ref_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(mul_ref));
+  TensorArena::Bind(mul_ref, ref_addr);
+  ggml_tensor* perm_ref = ggml_permute(ctx, mul_ref, 0, 2, 1, 3);
+  TensorArena::Bind(perm_ref, ref_addr);
+  ggml_tensor* cont_ref = ggml_cont(ctx, perm_ref);
+  const std::uint64_t cont_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(cont_ref));
+  TensorArena::Bind(cont_ref, cont_addr);
+
+  ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul_ref).has_value());
+  ASSERT_TRUE(llmp::kernels::ggml::Cont(*launch, cont_ref).has_value());
+
+  // Strided F32 output via PlanMulMatCublas + MulMatCublas.
+  ggml_tensor* mul_strided = ggml_mul_mat(ctx, w, x_perm);
+  mul_strided->nb[1] = cont_ref->nb[2];
+  mul_strided->nb[2] = cont_ref->nb[1];
+  mul_strided->nb[3] = cont_ref->nb[3];
+  const std::uint64_t strided_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(cont_ref));
+  TensorArena::Bind(mul_strided, strided_addr);
+
+  const auto plan_f32 = llmp::kernels::ggml::PlanMulMatCublas(*launch, mul_strided);
+  ASSERT_TRUE(plan_f32.has_value()) << plan_f32.error().detail;
+  EXPECT_EQ(plan_f32->gemm, CublasGemm::kGemmStridedBatchedEx);
+  EXPECT_TRUE(plan_f32->f32_output);
+  EXPECT_EQ(plan_f32->scratch, 0U);
+  ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul_strided).has_value());
+
+  // Strided F16 output via PlanMulMatCublas + MulMatCublas.
+  ggml_tensor* mul_strided_f16 = ggml_mul_mat(ctx, w, x_perm);
+  mul_strided_f16->type = GGML_TYPE_F16;
+  mul_strided_f16->nb[0] = sizeof(ggml_fp16_t);
+  mul_strided_f16->nb[2] = sizeof(ggml_fp16_t) * static_cast<std::size_t>(kM);
+  mul_strided_f16->nb[1] = mul_strided_f16->nb[2] * static_cast<std::size_t>(kBatchHeads);
+  mul_strided_f16->nb[3] = mul_strided_f16->nb[1] * static_cast<std::size_t>(kN);
+  const std::uint64_t strided_f16_addr = Allocate(Memory::kDeviceVmm, mul_strided_f16->nb[3]);
+  TensorArena::Bind(mul_strided_f16, strided_f16_addr);
+
+  const auto plan_f16 = llmp::kernels::ggml::PlanMulMatCublas(*launch, mul_strided_f16);
+  ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+  EXPECT_EQ(plan_f16->gemm, CublasGemm::kGemmStridedBatchedEx);
+  EXPECT_EQ(plan_f16->scratch, 0U);
+  ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, mul_strided_f16).has_value());
+  Finish();
+
+  const auto total = static_cast<std::size_t>(ggml_nelements(cont_ref));
+  const std::vector<float> ref_f32 = Download(cont_addr, total);
+  const std::vector<float> got_f32 = Download(strided_addr, total);
+  EXPECT_EQ(Bits(got_f32), Bits(ref_f32));
+
+  std::vector<ggml_fp16_t> got_f16_raw(total);
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  ASSERT_EQ(cudaMemcpy(got_f16_raw.data(), reinterpret_cast<const void*>(strided_f16_addr),
+                       total * sizeof(ggml_fp16_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  double worst_f16 = 0.0;
+  for (std::size_t i = 0; i < total; ++i) {
+    const auto ref_v = static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(ref_f32[i])));
+    const auto got_v = static_cast<double>(ggml_fp16_to_fp32(got_f16_raw[i]));
+    worst_f16 = std::max(worst_f16, std::abs(got_v - ref_v));
+  }
+  EXPECT_LT(worst_f16, 2e-3);
+
+  // Negative check: arbitrary padded stride (not {0,2,1,3}) must be rejected.
+  ggml_tensor* mul_bad = ggml_mul_mat(ctx, w, x_perm);
+  mul_bad->nb[1] = sizeof(float) * static_cast<std::size_t>(kM + 8);
+  mul_bad->nb[2] = mul_bad->nb[1] * static_cast<std::size_t>(kN);
+  mul_bad->nb[3] = mul_bad->nb[2] * static_cast<std::size_t>(kBatchHeads);
+  const std::uint64_t bad_addr = Allocate(Memory::kDeviceVmm, mul_bad->nb[3]);
+  TensorArena::Bind(mul_bad, bad_addr);
+  EXPECT_FALSE(llmp::kernels::ggml::PlanMulMatCublas(*launch, mul_bad).has_value());
 }
 
 }  // namespace

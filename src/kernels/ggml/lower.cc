@@ -5582,6 +5582,52 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
+      // 3a. Strided-batched ggml.mul_mat.cublas + Permute({0, 2, 1, 3}) + Cont ->
+      //     single strided ggml.mul_mat.cublas writing directly into Cont's
+      //     [m, heads, n, 1] buffer (ldc = m * heads, strideC = m; zero-copy,
+      //     bit-exact, eliminates Copy4dContigDim0Vec4Kernel).
+      const bool exact_cublas_mm =
+          impl.name == kMulMatCublas ||
+          (plan_.steps[i].group == kMulMatGroupName && product(want[0]) == kMulMatCublas);
+      if (exact_cublas_mm) {
+        ggml_tensor* mm = want[0];
+        if (mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->ne[2] > 1 && mm->ne[3] == 1 &&
+            ggml_is_contiguous(mm) && mm->src[0] != nullptr && mm->src[1] != nullptr &&
+            mm->src[0]->ne[2] == mm->src[1]->ne[2] && mm->src[0]->ne[3] == 1 &&
+            mm->src[1]->ne[3] == 1 && ggml_is_contiguous_2(mm->src[0]) &&
+            ggml_is_contiguous_2(mm->src[1])) {
+          if (const auto c_idx = next_real(i);
+              c_idx && registry_.at(plan_.steps[*c_idx].implementation).name == kContName &&
+              wanted[*c_idx].size() == 1) {
+            ggml_tensor* cont = wanted[*c_idx][0];
+            const ggml_tensor* perm = cont != nullptr ? cont->src[0] : nullptr;
+            const std::size_t el = ggml_type_size(mm->type);
+            const bool saved_mm = std::ranges::any_of(out_.saves, [&](const auto& s) {
+              return s.source.valid() && made_.at(s.source.v) != nullptr &&
+                     storage(made_.at(s.source.v)) == mm;
+            });
+            if (cont != nullptr && cont->op == GGML_OP_CONT && cont->view_src == nullptr &&
+                cont->type == mm->type && ggml_is_contiguous(cont) && perm != nullptr &&
+                perm->op == GGML_OP_PERMUTE && perm->view_src == mm && perm->src[0] == mm &&
+                perm->view_offs == 0 && perm->ne[0] == mm->ne[0] && perm->ne[1] == mm->ne[2] &&
+                perm->ne[2] == mm->ne[1] && perm->ne[3] == 1 && perm->nb[0] == mm->nb[0] &&
+                perm->nb[1] == mm->nb[2] && perm->nb[2] == mm->nb[1] && perm->nb[3] == mm->nb[3] &&
+                ggml_are_same_shape(cont, perm) && !saved_mm && dead_tensor(mm, cont) &&
+                !overlaps(cont, mm->src[0], false) && !overlaps(cont, mm->src[1], false) &&
+                el != 0 &&
+                cont->nb[2] / el <=
+                    static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+              mm->nb[1] = cont->nb[2];
+              mm->nb[2] = cont->nb[1];
+              mm->nb[3] = cont->nb[3];
+              elided_.emplace_back(mm, cont);
+              const std::array origins{i, *c_idx};
+              if (auto e = emit(kMulMatCublas, {mm}, origins); !e) return e;
+              continue;
+            }
+          }
+        }
+      }
     }
     // 3b. llmp.mul_mat.mmvf_rows (F16, N in 1..8) [+ independent bias convert] + ggml.add (1D bias)
     //     -> llmp.mul_mat_f16_vec_bias.

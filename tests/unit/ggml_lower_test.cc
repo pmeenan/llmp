@@ -7904,4 +7904,88 @@ TEST(GgmlLowerTest, KdaOwnersStepFusedLowering) {
   }
 }
 
+TEST(GgmlLowerTest, StridedBatchedCublasElidesPermuteCont) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  ir::Builder b;
+  const ir::TensorId w_vb = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({512, 256, 64, 1})),
+                                     ir::WeightRef{.component = 1, .role = 0});
+  const ir::TensorId att = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({512, 64, 64, 1})));
+  const ir::TensorId perm_in = b.Permute(att, {0, 2, 1, 3});
+  const ir::TensorId v_out = b.MatMul(w_vb, perm_in);
+  const ir::TensorId v_perm = b.Permute(v_out, {0, 2, 1, 3});
+  const ir::TensorId v_cont = b.Cont(v_perm);
+  const ir::TensorId out = b.Reshape(v_cont, ir::ShapeOf({256ULL * 64ULL, 64ULL}));
+  b.Output(out);
+
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built) << built.error().detail;
+
+  const co::StepGraph step{
+      .graph = std::move(*built),
+      .inputs = {{.tensor = att, .kind = co::InputKind::kFeatures}},
+      .weights = {{.tensor = w_vb,
+                   .ref = {.component = 1, .role = 0},
+                   .parts = {{"vb", PartRole::kData}}}},
+      .state = {},
+  };
+  const pl::StepShape shape{
+      .phase = pl::Phase::kPrefill,
+      .segments = {{.rows = 64, .outputs = 1}},
+  };
+  const pl::PlanOptions opts{
+      .staged = std::vector<ir::TensorId>{att},
+      .written = &kg::WrittenBytes,
+      .within = &kg::WithinRoot,
+      .shape = &shape,
+      .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+        return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+      },
+      .activation_alignment = 256,
+  };
+  pl::Policy policy{};
+  pl::Canonicalize(policy);
+  const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  kn::Addresses addr{};
+  addr.activations = 0x10000000ULL;
+  addr.activation_bytes = 1ULL << 28U;
+  addr.activation_alignment = 256;
+  addr.weight = [](const ir::WeightRef&, PartRole) -> std::uint64_t { return 0x60000000ULL; };
+  auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  int cublas_steps = 0;
+  int cont_steps = 0;
+  const ggml_tensor* mm_node = nullptr;
+  for (const auto& s : lowered->plan.steps) {
+    if (s.implementation == kg::kMulMatCublas) {
+      ++cublas_steps;
+      ASSERT_EQ(s.nodes.size(), 1U);
+      mm_node = s.nodes[0];
+    }
+    if (s.implementation == "ggml.cont") ++cont_steps;
+  }
+  EXPECT_EQ(cublas_steps, 1);
+  EXPECT_EQ(cont_steps, 0);
+  ASSERT_NE(mm_node, nullptr);
+  EXPECT_EQ(mm_node->ne[0], 256);
+  EXPECT_EQ(mm_node->ne[1], 64);
+  EXPECT_EQ(mm_node->ne[2], 64);
+  EXPECT_EQ(mm_node->nb[1], sizeof(float) * 256U * 64U);
+  EXPECT_EQ(mm_node->nb[2], sizeof(float) * 256U);
+  // Output reshape views the same storage address that strided MulMatCublas writes.
+  const ggml_tensor* reshape_out = nullptr;
+  for (const ggml_tensor* n : lowered->nodes) {
+    if (n->op == GGML_OP_RESHAPE && n->ne[0] == 256LL * 64LL && n->ne[1] == 64) {
+      reshape_out = n;
+    }
+  }
+  ASSERT_NE(reshape_out, nullptr);
+  EXPECT_NE(mm_node->data, nullptr);
+  EXPECT_EQ(mm_node->data, reshape_out->data);
+}
+
 }  // namespace

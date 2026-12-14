@@ -733,6 +733,9 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   if (src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
     return true;
   }
+  if (!ggml_is_contiguous(node) && node->ne[2] > 1 && node->ne[3] == 1) {
+    return true;
+  }
   const std::int64_t ne11 = src1->ne[1];
   // Match lower.cc's strided-batched F16 Tensor-Core GEMM override
   // (e.g. MLA W_kb/W_vb [512, 128, 64]) at M >= 9.
@@ -847,7 +850,8 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
   const int k = static_cast<int>(src0->ne[0]);
   const int lda = static_cast<int>(plan.s01);
   const int ldb = static_cast<int>(plan.s11);
-  const int ldc = static_cast<int>(dst->ne[0]);
+  const std::size_t dst_el = ggml_type_size(dst->type);
+  const int ldc = static_cast<int>(dst->nb[1] / dst_el);
   const std::int64_t ne12 = src1->ne[2];
   const std::int64_t ne13 = src1->ne[3];
   switch (plan.gemm) {
@@ -966,7 +970,8 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
       // strides come from dimension 3.
       const long long sma = src0->ne[2] == 1 ? plan.s03 : plan.s02;
       const long long smb = ne12 == 1 ? plan.s13 : plan.s12;
-      const long long smc = static_cast<long long>(dst->ne[1]) * dst->ne[0];
+      const long long smc = dst->ne[2] == 1 ? static_cast<long long>(dst->nb[3] / dst_el)
+                                            : static_cast<long long>(dst->nb[2] / dst_el);
       const int batch_count = static_cast<int>(ne12 * ne13);
       if constexpr (kCompute == GGML_TYPE_F16) {
         if (f16_dst && lt_ws_base != 0 &&
@@ -1460,7 +1465,10 @@ std::expected<CublasMulMat, KernelFailure> PlanMulMatCublas(const LaunchContext&
     return Rejected("upstream does not select cuBLAS for these operands");
   }
   const ggml_type compute = ComputeType(node, device.cc);
-  return CheckMulMatCublas(node, compute, F32Output(compute, device.cc));
+  const bool f32_out =
+      F32Output(compute, device.cc) ||
+      (compute != GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && !ggml_is_contiguous(node));
+  return CheckMulMatCublas(node, compute, f32_out);
 }
 
 std::expected<void, KernelFailure> MulMatCublas(LaunchContext& launch, ggml_tensor* node) {
