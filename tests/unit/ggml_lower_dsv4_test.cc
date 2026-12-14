@@ -741,7 +741,7 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
 // the lowering placed them before F16 made placement faster
 // (PlacementDigest).
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "884302a07415392a97472a82994896abbc444a26d05a752ccc01c8de9b0305c3";
+    "c65bfdfb31dff31aa733b325929fc97d38a33655362710a987629043d44e0e90";
 constexpr std::string_view kFrozenLocalFormPlacements =
     "915779a483425c52d34ec1b8c0ca6ee05ff1655d3d83f84f42d03fc1290e60d2";
 
@@ -843,7 +843,21 @@ TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
           }
           EXPECT_TRUE(valid) << valid.error().detail << " op " << ggml_op_name(node->op);
         }
-        EXPECT_EQ(lowered->outputs.size(), shape.outputs() == 0 ? 0 : shape.segments.size());
+        const bool draft_greedy =
+            shape.phase == pl::Phase::kDraft && shape.outputs() != 0 &&
+            std::ranges::all_of(shape.segments, [](const auto& seg) { return seg.greedy; });
+        const std::size_t head_outputs = shape.outputs() == 0 ? 0 : shape.segments.size();
+        const std::size_t conf_outputs = draft_greedy ? shape.segments.size() : 0;
+        EXPECT_EQ(lowered->outputs.size(), head_outputs + conf_outputs);
+        EXPECT_EQ(std::ranges::count_if(
+                      lowered->outputs,
+                      [](const kn::OutputSlot& o) { return o.kind == kn::OutputKind::kHead; }),
+                  head_outputs);
+        EXPECT_EQ(std::ranges::count_if(lowered->outputs,
+                                        [](const kn::OutputSlot& o) {
+                                          return o.kind == kn::OutputKind::kConfidence;
+                                        }),
+                  conf_outputs);
         EXPECT_TRUE(std::ranges::any_of(lowered->inputs,
                                         [&](const kn::InputSlot& in) {
                                           return shape.stage == 0

@@ -4672,9 +4672,10 @@ TEST_F(MediaPromptLlmTest, AFirstRowKeyCollisionBetweenSpansReusesNothing) {
   Close();
 }
 
-// A span the chunk tiling would cut (PrefillRows rounds a chunk of 1,024
-// rows or more down to its tile) is taken whole: 600 text rows, a 1,025-row
-// span and 6 tail rows at 2,048 rows a chunk run as 600, 1,025 and 6.
+// Wide chunks take up to chunk_rows_ without splitting off a tail chunk
+// (attention masks pad to 16/32 rows): 600 text rows, a 1,025-row span and
+// 6 tail rows at 2,048 rows a chunk run as a single 1,631-row chunk with
+// the span kept intact.
 TEST_F(MediaPromptLlmTest, ATiledChunkNeverSplitsASpan) {
   media_shapes_ = true;
   context_rows_ = 4096;
@@ -4697,7 +4698,38 @@ TEST_F(MediaPromptLlmTest, ATiledChunkNeverSplitsASpan) {
     auto advanced = (*session)->Advance();
     ASSERT_TRUE(advanced) << Why(advanced);
   }
-  EXPECT_EQ(chunks, (std::vector<std::uint32_t>{600, 1025, 6}));
+  EXPECT_EQ(chunks, (std::vector<std::uint32_t>{1631}));
+  ASSERT_TRUE((*session)->Finish());
+  Close();
+}
+
+// When a smaller chunk cap would cut a bidirectional span, PlanRows ends
+// the chunk before the span and takes the span whole in the next chunk:
+// 600 text rows, a 1,025-row span and 6 tail rows at 1,200 rows a chunk
+// run as 600 and 1,031.
+TEST_F(MediaPromptLlmTest, AChunkCapNeverSplitsASpan) {
+  media_shapes_ = true;
+  context_rows_ = 4096;
+  chunk_rows_ = 1200;
+  Start(false, false);
+  const auto prompt = Prompt(1631, 3);
+  std::vector<float> values(1025, 9.0F);
+  values.back() = 21.0F;
+  const std::array media{
+      rt::Llm::PromptMedia{.first = 600, .rows = 1025, .values = values, .digest = {5}}};
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  auto session = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(session.has_value()) << session.error();
+  std::vector<std::uint32_t> chunks;
+  while (!(*session)->done()) {
+    const auto unit = (*session)->NextUnit();
+    ASSERT_TRUE(unit.has_value()) << unit.error();
+    if (unit->phase == rt::Llm::PromptSession::Phase::kChunk) chunks.push_back(unit->rows);
+    auto advanced = (*session)->Advance();
+    ASSERT_TRUE(advanced) << Why(advanced);
+  }
+  EXPECT_EQ(chunks, (std::vector<std::uint32_t>{600, 1031}));
   ASSERT_TRUE((*session)->Finish());
   Close();
 }
