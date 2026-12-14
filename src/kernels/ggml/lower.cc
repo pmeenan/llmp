@@ -694,6 +694,10 @@ class Lowering {
   // permutations and contiguous copies: the only tensors Matches takes in
   // another type than the IR's.
   std::set<const ggml_tensor*> f16_queries_;
+  // Qualified internal Sinkhorn HC residual nodes compacted to BF16 in the
+  // physical buffer (D-126 kBf16ResidualCarry), while the IR stays F32.
+  std::set<std::uint32_t> sinkhorn_bf16_h_out_;
+  std::set<const ggml_tensor*> bf16_hc_residuals_;
   // A multi-part weight's parts' tensors, by planned tensor.
   std::map<std::uint32_t, std::map<format::PartRole, ggml_tensor*>> parts_;
   std::vector<std::tuple<ggml_tensor*, const co::StepWeight*, format::PartRole>> part_leaves_;
@@ -1155,10 +1159,12 @@ std::expected<void, KernelFailure> Lowering::Matches(const ir::TensorDesc& want,
   // only tensors Matches takes in a type differing from the IR's.
   const bool f16_q = want.format.encoding == Encoding::kF32 && got->type == GGML_TYPE_F16 &&
                      f16_queries_.contains(got);
+  const bool bf16_hc = want.format.encoding == Encoding::kF32 && got->type == GGML_TYPE_BF16 &&
+                       bf16_hc_residuals_.contains(got);
   const bool q16_0 = want.format.encoding == Encoding::kQ16_0 && got->type == GGML_TYPE_I16 &&
                      want.ne(0) % 128 == 0;
-  const std::uint64_t scale = f16_q ? 2 : 1;
-  bool same = (type.has_value() && got->type == *type) || f16_q || q16_0;
+  const std::uint64_t scale = (f16_q || bf16_hc) ? 2 : 1;
+  bool same = (type.has_value() && got->type == *type) || f16_q || bf16_hc || q16_0;
   for (std::size_t d = 0; d < 4 && same; ++d) {
     const std::uint64_t want_ne =
         (q16_0 && d == 0) ? (want.ne(0) / static_cast<std::uint64_t>(kQ16_0BlockElements)) *
@@ -9291,6 +9297,25 @@ std::uint64_t Lowering::Written(TensorId root) {
   auto& known = Known(root);
   if ((known & 2U) == 0) {
     written_[root.v] = WrittenBytes(p_, root);
+    if (root.valid()) {
+      const NodeId prod = p_.producer(root);
+      if (prod.valid() && sinkhorn_bf16_h_out_.contains(prod.v)) {
+        const ir::Node& made = p_.node(prod);
+        if (made.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && made.nout >= 4 &&
+            made.out[0] == root) {
+          const auto p = made.Params<ir::SinkhornPreParams>();
+          const ir::TensorDesc& x = p_.tensor(made.src[1]);
+          const bool dual_normed = p.dual_normed && made.nout == 5U;
+          const bool f16_normed =
+              !dual_normed && p_.tensor(made.out[1]).format.encoding == Encoding::kF16;
+          if (const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2),
+                                                        /*has_post=*/true, f16_normed, dual_normed,
+                                                        /*bf16_h_out=*/true)) {
+            written_[root.v] = layout->output_bytes;
+          }
+        }
+      }
+    }
     known |= 2U;
   }
   return written_[root.v];
@@ -10026,28 +10051,32 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       } else if (f16_normed) {
         norm_mode = 1U;
       }
+      const bool bf16_h_out = has_post && sinkhorn_bf16_h_out_.contains(id.v);
       const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
                                                 static_cast<std::uint64_t>(tokens), has_post,
-                                                f16_normed, dual_normed);
+                                                f16_normed, dual_normed, bf16_h_out);
       if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
       const SinkhornCorridorParams cp{.rms_eps = p.eps,
                                       .hc_eps = p.hc_eps,
                                       .streams = p.streams,
                                       .iterations = p.iterations,
                                       .has_post = has_post ? 1U : 0U,
-                                      .f16_normed = norm_mode};
+                                      .f16_normed = norm_mode,
+                                      .bf16_h_out = bf16_h_out ? 1U : 0U};
       ggml_tensor* y_add = (has_post && n.nsrc > 8 && n.src[8].valid()) ? src(8) : nullptr;
       ggml_tensor* blob =
-          has_post ? SinkhornCorridorPost(c_, src(0), src(1), src(2), src(3), src(4), src(5),
-                                          src(6), src(7), cp, y_add)
+          has_post ? SinkhornCorridorPostCompact(c_, src(0), src(1), src(2), src(3), src(4), src(5),
+                                                 src(6), src(7), cp, y_add)
                    : SinkhornCorridorInit(c_, src(0), src(1), src(2), src(3), src(4), cp);
       if (!blob) return Refused("Sinkhorn corridor descriptors");
       Node(blob, id);
       placed_root_[n.out[0].v] = blob;
       std::size_t out_idx = 0;
       if (has_post) {
-        ggml_tensor* h_out = TypedView3D(c_, blob, GGML_TYPE_F32, width, hc, tokens,
-                                         static_cast<std::size_t>(layout->h_off));
+        ggml_tensor* h_out =
+            TypedView3D(c_, blob, bf16_h_out ? GGML_TYPE_BF16 : GGML_TYPE_F32, width, hc, tokens,
+                        static_cast<std::size_t>(layout->h_off));
+        if (bf16_h_out) bf16_hc_residuals_.insert(h_out);
         Node(h_out, id);
         set(out_idx++, h_out);
       }
@@ -12794,6 +12823,49 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
   if (auto indexed = Index(); !indexed) return std::unexpected(indexed.error());
   if (auto checked = CheckQsaInputs(); !checked) return std::unexpected(checked.error());
   Needed();
+  for (const planner::Applied& a : plan_.applied) {
+    if (a.pattern != "hc_bf16_residual" ||
+        a.numerical_change != planner::NumericalChange::kBf16ResidualCarry) {
+      continue;
+    }
+    for (const NodeId made : a.made) {
+      if (!made.valid() || made.v >= p_.nodes().size() || !needed_[made.v]) continue;
+      const ir::Node& n = p_.node(made);
+      if (n.key != ir::Fused(FusedKind::kSinkhornHcPostPre) || n.nout < 4 || !n.out[0].valid() ||
+          Selected(made) != kSinkhornPostPreCorridorName) {
+        continue;
+      }
+      const TensorId h_out = n.out[0];
+      if (std::ranges::contains(p_.outputs(), h_out) || std::ranges::contains(p_.keep(), h_out)) {
+        continue;
+      }
+      const auto& readers = readers_.at(h_out.v);
+      if (readers.empty()) continue;
+      bool all_ok = true;
+      for (const NodeId r : readers) {
+        if (!r.valid() || r.v >= p_.nodes().size() || !needed_[r.v]) {
+          all_ok = false;
+          break;
+        }
+        const ir::Node& rn = p_.node(r);
+        if (rn.key != ir::Fused(FusedKind::kSinkhornHcPostPre) || rn.nsrc < 8 ||
+            rn.src[1] != h_out || Selected(r) != kSinkhornPostPreCorridorName) {
+          all_ok = false;
+          break;
+        }
+        for (std::size_t j = 0; j < rn.nsrc; ++j) {
+          if (j != 1 && rn.src[j] == h_out) {
+            all_ok = false;
+            break;
+          }
+        }
+        if (!all_ok) break;
+      }
+      if (all_ok) {
+        sinkhorn_bf16_h_out_.insert(made.v);
+      }
+    }
+  }
   if (auto placed = PlacePhysical(); !placed) return std::unexpected(placed.error());
   const auto tensors = inventory->descriptors;
   auto arena = TensorArena::Create(tensors);

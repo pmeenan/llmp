@@ -862,14 +862,14 @@ constexpr std::array<Rule, 8> kSinkhornInitCorridorRules = {
      {.operand = kOut + 2, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 12> kSinkhornPostPreCorridorRules = {
     {{.operand = 0, .encodings = kF32F16, .layouts = kDense},
-     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kFloats, .layouts = kDense},
      {.operand = 5, .encodings = kF32, .layouts = kDense},
      {.operand = 6, .encodings = kF32, .layouts = kDense},
      {.operand = 7, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut + 2, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 3, .encodings = kF32, .layouts = kDense}}};
@@ -4210,8 +4210,11 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
   const auto* dual_desc = p->dual_normed ? Operand(q, dual_op) : nullptr;
   const bool f16_normed =
       !p->dual_normed && normed_desc != nullptr && normed_desc->encoding == Encoding::kF16;
-  const auto layout =
-      SinkhornCorridorShape(width, p->streams, tokens, kHasPost, f16_normed, p->dual_normed);
+  const auto* h_out_desc = kHasPost ? Operand(q, kOut) : nullptr;
+  const bool bf16_h_out =
+      kHasPost && h_out_desc != nullptr && h_out_desc->encoding == Encoding::kBF16;
+  const auto layout = SinkhornCorridorShape(width, p->streams, tokens, kHasPost, f16_normed,
+                                            p->dual_normed, bf16_h_out);
   const auto* weights = Operand(q, fn_op);
   if (!layout || !weights || p->reserved[0] || p->reserved[1] || p->reserved[2]) return false;
   if (p->dual_normed && (!normed_desc || normed_desc->encoding != Encoding::kF32 || !dual_desc ||
@@ -4268,16 +4271,22 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
         (kHasPost && (operand.operand == 0 || (has_y_add && operand.operand == 8))) ||
         (!p->dual_normed && operand.operand == normed_op) ||
         (p->dual_normed && operand.operand == dual_op);
+    const bool allow_bf16_io = kHasPost && (operand.operand == 1 || operand.operand == kOut);
     if (allow_f16_io && operand.encoding != Encoding::kF32 && operand.encoding != Encoding::kF16) {
       return false;
     }
-    if (!allow_f16_io && operand.operand != fn_op && operand.encoding != Encoding::kF32) {
+    if (allow_bf16_io && operand.encoding != Encoding::kF32 &&
+        operand.encoding != Encoding::kBF16) {
+      return false;
+    }
+    if (!allow_f16_io && !allow_bf16_io && operand.operand != fn_op &&
+        operand.encoding != Encoding::kF32) {
       return false;
     }
     std::uint64_t elem_bytes = sizeof(float);
     if (operand.operand == fn_op) {
       elem_bytes = fn_bytes;
-    } else if (operand.encoding == Encoding::kF16) {
+    } else if (operand.encoding == Encoding::kF16 || operand.encoding == Encoding::kBF16) {
       elem_bytes = sizeof(std::uint16_t);
     }
     return KnownAligned(operand, elem_bytes) && NativePacked(operand, elem_bytes);

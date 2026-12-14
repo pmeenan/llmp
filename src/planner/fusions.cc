@@ -1012,6 +1012,68 @@ std::optional<Match> HcBf16ResidualMatch(const MatchContext& c, NodeId anchor) {
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
+  if (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && node.nsrc >= 8 && node.nsrc <= 9 &&
+      node.nout >= 4 && node.nout <= 5 && node.src[0].valid() && node.src[1].valid() &&
+      node.src[2].valid() && node.src[3].valid() && node.src[4].valid() && node.src[5].valid() &&
+      node.src[6].valid() && node.src[7].valid() && node.out[0].valid()) {
+    const ir::TensorDesc& xd = c.tensor(node.src[1]);
+    const std::uint64_t width = xd.ne(0);
+    const std::uint64_t hc = xd.ne(1);
+    if (hc != 4 || width == 0) {
+      return std::nullopt;
+    }
+    const TensorId h_out = node.out[0];
+    if (c.tensor(h_out).format.encoding != Encoding::kF32 || c.kept(h_out) || c.external(h_out)) {
+      return std::nullopt;
+    }
+    const auto readers = c.readers(h_out);
+    if (readers.empty()) {
+      return std::nullopt;
+    }
+    for (const NodeId r : readers) {
+      const ir::Node& rn = c.node(r);
+      if (rn.key != ir::Fused(FusedKind::kSinkhornHcPostPre) || rn.nsrc < 8 || rn.src[1] != h_out) {
+        return std::nullopt;
+      }
+      for (std::size_t j = 0; j < rn.nsrc; ++j) {
+        if (j != 1 && rn.src[j] == h_out) {
+          return std::nullopt;
+        }
+      }
+    }
+    Building b(c);
+    if (!b.Add(anchor)) {
+      return std::nullopt;
+    }
+    std::array<TensorId, ir::kMaxOutputs> outs{};
+    for (std::size_t i = 0; i < node.nout; ++i) {
+      outs[i] = node.out[i];
+    }
+    if (!b.Closed(std::span(outs).first(node.nout))) {
+      return std::nullopt;
+    }
+    const auto sinkhorn_params = node.Params<ir::SinkhornPreParams>();
+    auto emit = [anchor, sinkhorn_params](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      std::array<TensorId, ir::kMaxSources> src{};
+      for (std::size_t i = 0; i < q.nsrc; ++i) {
+        src[i] = q.src[i].valid() ? r.Map(q.src[i]) : TensorId{};
+      }
+      std::array<Encoding, ir::kMaxOutputs> enc{};
+      for (std::size_t i = 0; i < q.nout; ++i) {
+        enc[i] = g.tensor(q.out[i]).format.encoding;
+      }
+      const ir::Outputs new_outs =
+          r.builder().Fused(FusedKind::kSinkhornHcPostPre, std::span(src).first(q.nsrc),
+                            sinkhorn_params, std::span(enc).first(q.nout));
+      for (std::size_t i = 0; i < q.nout; ++i) {
+        r.Set(q.out[i], new_outs[i]);
+      }
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
   return std::nullopt;
 }
 

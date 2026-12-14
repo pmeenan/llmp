@@ -46,8 +46,9 @@ struct SinkhornCorridorParams {
   std::uint32_t iterations = 0;
   std::uint32_t has_post = 0;
   std::uint32_t f16_normed = 0;  // 0: F32, 1: F16, 2: Dual (F32 + F16)
+  std::uint32_t bf16_h_out = 0;  // 0: F32 h_out, 1: BF16 h_out (only valid when has_post != 0)
 };
-static_assert(sizeof(SinkhornCorridorParams) == 24);
+static_assert(sizeof(SinkhornCorridorParams) == 28);
 
 struct SinkhornCorridorLayout {
   std::uint64_t width = 0;
@@ -57,7 +58,8 @@ struct SinkhornCorridorLayout {
   bool has_post = false;
   bool f16_normed = false;
   bool dual_normed = false;
-  std::uint64_t h_off = 0;           // [W, 4, T] F32 (only valid when has_post == true)
+  bool bf16_h_out = false;
+  std::uint64_t h_off = 0;           // [W, 4, T] F32 or BF16 (only valid when has_post == true)
   std::uint64_t normed_off = 0;      // [W, T] F32 or F16 (256-byte aligned)
   std::uint64_t normed_f16_off = 0;  // [W, T] F16 when dual_normed == true (256-byte aligned)
   std::uint64_t post_off = 0;        // [4, T] F32
@@ -78,11 +80,9 @@ enum class SinkhornCorridorSchedule : std::uint8_t {
 
 // Computes packed 256-byte-aligned output blob offsets, or nullopt on invalid /
 // overflowing dimensions. Supports any positive width, rows, and 4 streams.
-std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(std::uint64_t width,
-                                                            std::uint64_t streams,
-                                                            std::uint64_t rows, bool has_post,
-                                                            bool f16_normed = false,
-                                                            bool dual_normed = false);
+std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
+    std::uint64_t width, std::uint64_t streams, std::uint64_t rows, bool has_post,
+    bool f16_normed = false, bool dual_normed = false, bool bf16_h_out = false);
 
 bool SinkhornCorridorWeightType(ggml_type type);
 
@@ -97,6 +97,15 @@ ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_te
                                   ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
                                   const SinkhornCorridorParams& params,
                                   ggml_tensor* y_add = nullptr);
+
+// Wrapper around SinkhornCorridorPost that sizes an unallocated blob tensor
+// to match `params.bf16_h_out` when BF16 residual carry is active.
+ggml_tensor* SinkhornCorridorPostCompact(ggml_context* context, ggml_tensor* y,
+                                         ggml_tensor* residual, ggml_tensor* post_in,
+                                         ggml_tensor* comb_in, ggml_tensor* fn, ggml_tensor* scale,
+                                         ggml_tensor* base, ggml_tensor* norm,
+                                         const SinkhornCorridorParams& params,
+                                         ggml_tensor* y_add = nullptr);
 
 SinkhornCorridorParams SinkhornCorridorParamsOf(const ggml_tensor* node);
 

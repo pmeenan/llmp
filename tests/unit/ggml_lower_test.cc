@@ -6954,6 +6954,149 @@ TEST(GgmlLowerTest, SinkhornDualNormedCorridorLowersAndFeedsRouterAndF16Consumer
   EXPECT_EQ(converts, 0);
 }
 
+TEST(GgmlLowerTest, SinkhornBf16ResidualCarryCompactsInternalAndLeavesFinalF32) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kW = 64;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kRows = 8;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+  auto run_case = [&](bool enable_candidate) {
+    ir::Builder b;
+    const auto y0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto y1 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto y2 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto post0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kRows})));
+    const auto comb0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, kRows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({kW * kHc, kM})),
+                             {.component = 1, .role = 0});
+    const auto scale =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.component = 1, .role = 1});
+    const auto base =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), {.component = 1, .role = 2});
+    const auto norm =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), {.component = 1, .role = 3});
+
+    const auto c0 = b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                            std::array{y0, x0, post0, comb0, fn, scale, base, norm}, kParams);
+    const auto c1 = b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                            std::array{y1, c0[0], c0[2], c0[3], fn, scale, base, norm}, kParams);
+    const auto c2 = b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                            std::array{y2, c1[0], c1[2], c1[3], fn, scale, base, norm}, kParams);
+    b.Output(c2[0]);
+    b.Output(c2[1]);
+    b.Output(c2[2]);
+    b.Output(c2[3]);
+
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*graph),
+        .inputs =
+            {
+                {.tensor = y0, .kind = co::InputKind::kFeatures},
+                {.tensor = y1, .kind = co::InputKind::kFeatures},
+                {.tensor = y2, .kind = co::InputKind::kFeatures},
+                {.tensor = x0, .kind = co::InputKind::kFeatures},
+                {.tensor = post0, .kind = co::InputKind::kFeatures},
+                {.tensor = comb0, .kind = co::InputKind::kFeatures},
+            },
+        .weights =
+            {
+                {.tensor = fn,
+                 .ref = {.component = 1, .role = 0},
+                 .parts = {{"fn", PartRole::kData}}},
+                {.tensor = scale,
+                 .ref = {.component = 1, .role = 1},
+                 .parts = {{"sc", PartRole::kData}}},
+                {.tensor = base,
+                 .ref = {.component = 1, .role = 2},
+                 .parts = {{"bs", PartRole::kData}}},
+                {.tensor = norm,
+                 .ref = {.component = 1, .role = 3},
+                 .parts = {{"nm", PartRole::kData}}},
+            },
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = kRows, .outputs = kRows}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{y0, y1, y2, x0, post0, comb0},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy;
+    if (enable_candidate) {
+      policy.numerical_candidates = {pl::NumericalChange::kBf16ResidualCarry};
+    }
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL);
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const auto f32_layout = kg::SinkhornCorridorShape(kW, kHc, kRows, true, false, false, false);
+    const auto bf16_layout = kg::SinkhornCorridorShape(kW, kHc, kRows, true, false, false, true);
+    ASSERT_TRUE(f32_layout.has_value());
+    ASSERT_TRUE(bf16_layout.has_value());
+    EXPECT_LT(bf16_layout->output_bytes, f32_layout->output_bytes);
+
+    std::vector<const ggml_tensor*> corridors;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        corridors.push_back(s.nodes[0]);
+      }
+    }
+    ASSERT_EQ(corridors.size(), 3U);
+
+    if (enable_candidate) {
+      // c0: F32 in -> BF16 out
+      EXPECT_EQ(corridors[0]->src[1]->type, GGML_TYPE_F32);
+      EXPECT_EQ(kg::SinkhornCorridorParamsOf(corridors[0]).bf16_h_out, 1U);
+      EXPECT_EQ(ggml_nbytes(corridors[0]), bf16_layout->output_bytes);
+      // c1: BF16 in -> BF16 out
+      EXPECT_EQ(corridors[1]->src[1]->type, GGML_TYPE_BF16);
+      EXPECT_EQ(kg::SinkhornCorridorParamsOf(corridors[1]).bf16_h_out, 1U);
+      EXPECT_EQ(ggml_nbytes(corridors[1]), bf16_layout->output_bytes);
+      // c2 (final): BF16 in -> F32 out
+      EXPECT_EQ(corridors[2]->src[1]->type, GGML_TYPE_BF16);
+      EXPECT_EQ(kg::SinkhornCorridorParamsOf(corridors[2]).bf16_h_out, 0U);
+      EXPECT_EQ(ggml_nbytes(corridors[2]), f32_layout->output_bytes);
+    } else {
+      for (const ggml_tensor* corr : corridors) {
+        EXPECT_EQ(corr->src[1]->type, GGML_TYPE_F32);
+        EXPECT_EQ(kg::SinkhornCorridorParamsOf(corr).bf16_h_out, 0U);
+        EXPECT_EQ(ggml_nbytes(corr), f32_layout->output_bytes);
+      }
+    }
+  };
+
+  run_case(/*enable_candidate=*/true);
+  run_case(/*enable_candidate=*/false);
+}
+
 TEST(GgmlLowerTest, Task4FusesKdaDecayGateNormGateF16OutAndSinkhornYAdd) {
   using llmp::format::Encoding;
   using llmp::format::PartRole;

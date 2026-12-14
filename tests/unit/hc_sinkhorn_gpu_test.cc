@@ -1695,4 +1695,354 @@ TEST_F(HcSinkhornGpuTest, BenchmarkDecodeColdAndPrefill8K) {
   ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
 }
 
+TEST_F(HcSinkhornGpuTest, Bf16ResidualCarryParityAndBench) {
+  constexpr int kIterations = 20;
+  constexpr float kRmsEps = 1e-5F;
+  constexpr float kHcEps = 1e-6F;
+
+  auto to_bf16 = [](const std::vector<float>& src) {
+    std::vector<ggml_bf16_t> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) dst[i] = ggml_fp32_to_bf16(src[i]);
+    return dst;
+  };
+  auto from_bf16 = [](const std::vector<ggml_bf16_t>& src) {
+    std::vector<float> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) dst[i] = ggml_bf16_to_fp32(src[i]);
+    return dst;
+  };
+
+  // 1) Parity across (bf16_in, bf16_out) combinations, Vec4 and Scalar widths, and schedules.
+  struct ParityCase {
+    std::int64_t width;
+    std::int64_t tokens;
+    SinkhornCorridorSchedule sched;
+  };
+  const std::array<ParityCase, 4> cases = {{
+      {.width = 128, .tokens = 1, .sched = SinkhornCorridorSchedule::kSplitKSingleFinish},
+      {.width = 128, .tokens = 8, .sched = SinkhornCorridorSchedule::kSplitKMultiSmFinish},
+      {.width = 128, .tokens = 64, .sched = SinkhornCorridorSchedule::kPrefillStrip4},
+      {.width = 66, .tokens = 4, .sched = SinkhornCorridorSchedule::kPrefillStrip4},
+  }};
+  for (const auto& tc : cases) {
+    const std::int64_t flat = tc.width * 4;
+    const auto y_h = NormalF32(501, static_cast<std::size_t>(tc.width * tc.tokens), 0.5F);
+    const auto h_h = NormalF32(502, static_cast<std::size_t>(flat * tc.tokens), 0.5F);
+    const auto pin_h = NormalF32(503, static_cast<std::size_t>(4 * tc.tokens), 0.5F);
+    const auto cin_h = NormalF32(504, static_cast<std::size_t>(16 * tc.tokens), 0.25F);
+    const auto fn_h = NormalF32(505, static_cast<std::size_t>(flat * 24), 0.02F);
+    const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+    const auto b_h = NormalF32(506, 24, 0.3F);
+    const auto n_h = NormalF32(507, static_cast<std::size_t>(tc.width), 0.4F);
+    const auto fn_bf16 = to_bf16(fn_h);
+    const auto fn_ref_f32 = from_bf16(fn_bf16);
+    const auto h_bf16 = to_bf16(h_h);
+
+    for (const bool bf16_in : {false, true}) {
+      for (const bool bf16_out : {false, true}) {
+        if (!bf16_in && !bf16_out) continue;
+        auto next_arena = TensorArena::Create(1024);
+        ASSERT_TRUE(next_arena.has_value());
+        arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+        std::vector<void*> temps;
+
+        auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.width, tc.tokens), y_h, &temps);
+        ggml_tensor* h_t =
+            bf16_in ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, tc.width, 4, tc.tokens), h_bf16,
+                            &temps)
+                    : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.width, 4, tc.tokens), h_h,
+                            &temps);
+        auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, tc.tokens), pin_h, &temps);
+        auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, tc.tokens), cin_h, &temps);
+        auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, flat, 24), fn_bf16, &temps);
+        auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+        auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+        auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, tc.width), n_h, &temps);
+
+        const SinkhornCorridorParams cp{.rms_eps = kRmsEps,
+                                        .hc_eps = kHcEps,
+                                        .streams = 4,
+                                        .iterations = kIterations,
+                                        .has_post = 1,
+                                        .f16_normed = 0,
+                                        .bf16_h_out = bf16_out ? 1U : 0U};
+        ggml_tensor* corr = Place(
+            kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, cp),
+            {}, &temps);
+        ASSERT_NE(corr, nullptr);
+
+        const auto layout = kg::SinkhornCorridorShape(static_cast<std::uint64_t>(tc.width), 4,
+                                                      static_cast<std::uint64_t>(tc.tokens), true,
+                                                      false, false, bf16_out);
+        ASSERT_TRUE(layout.has_value());
+        EXPECT_EQ(ggml_nbytes(corr), layout->output_bytes);
+
+        ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), corr, tc.sched).has_value());
+        ASSERT_TRUE(Finish());
+
+        std::vector<std::byte> blob(layout->output_bytes);
+        ASSERT_EQ(cudaMemcpy(blob.data(), corr->data, layout->output_bytes, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+
+        const auto h_ref_in = bf16_in ? from_bf16(h_bf16) : h_h;
+        double max_h_err = 0.0;
+        double max_norm_err = 0.0;
+        double max_norm_bf16_ref_err = 0.0;
+        double max_post_err = 0.0;
+        double max_comb_err = 0.0;
+        for (std::int64_t t = 0; t < tc.tokens; ++t) {
+          const TokenReference ref =
+              ComputeTokenFp64(y_h.data() + static_cast<std::size_t>(t * tc.width),
+                               h_ref_in.data() + static_cast<std::size_t>(t * flat),
+                               pin_h.data() + static_cast<std::size_t>(t * 4),
+                               cin_h.data() + static_cast<std::size_t>(t * 16), fn_ref_f32, s_h,
+                               b_h, n_h, tc.width, kRmsEps, kHcEps, kIterations, true);
+          std::vector<double> ref_normed_bf16_carry = ref.normed;
+          if (bf16_out) {
+            std::vector<double> h_q(static_cast<std::size_t>(flat));
+            double ss_h = 0.0;
+            for (std::int64_t i = 0; i < flat; ++i) {
+              const double hv = ref.h_out[static_cast<std::size_t>(i)];
+              ss_h += hv * hv;
+              h_q[static_cast<std::size_t>(i)] =
+                  static_cast<double>(ggml_bf16_to_fp32(ggml_fp32_to_bf16(static_cast<float>(hv))));
+            }
+            const double inv_rms_h = 1.0 / std::sqrt((ss_h / static_cast<double>(flat)) + kRmsEps);
+            std::array<double, 4> pre{};
+            for (int h = 0; h < 4; ++h) {
+              double dot = 0.0;
+              const float* fn_row = fn_ref_f32.data() + static_cast<std::size_t>(h * flat);
+              for (std::int64_t k = 0; k < flat; ++k) {
+                dot += static_cast<double>(fn_row[k]) * ref.h_out[static_cast<std::size_t>(k)];
+              }
+              pre[static_cast<std::size_t>(h)] =
+                  SigmoidF64((dot * inv_rms_h * s_h[0]) + b_h[static_cast<std::size_t>(h)]) +
+                  kHcEps;
+            }
+            double ss_f = 0.0;
+            for (std::int64_t d = 0; d < tc.width; ++d) {
+              double v = 0.0;
+              for (int s = 0; s < 4; ++s) {
+                v += h_q[static_cast<std::size_t>((s * tc.width) + d)] *
+                     pre[static_cast<std::size_t>(s)];
+              }
+              ref_normed_bf16_carry[static_cast<std::size_t>(d)] = v;
+              ss_f += v * v;
+            }
+            const double inv_rms_f =
+                1.0 / std::sqrt((ss_f / static_cast<double>(tc.width)) + kRmsEps);
+            for (std::int64_t d = 0; d < tc.width; ++d) {
+              ref_normed_bf16_carry[static_cast<std::size_t>(d)] *=
+                  inv_rms_f * static_cast<double>(n_h[static_cast<std::size_t>(d)]);
+            }
+          }
+          for (std::int64_t i = 0; i < flat; ++i) {
+            const auto idx = static_cast<std::size_t>((t * flat) + i);
+            float got = 0.0F;
+            if (bf16_out) {
+              ggml_bf16_t raw{};
+              std::memcpy(&raw, blob.data() + layout->h_off + (idx * sizeof(ggml_bf16_t)),
+                          sizeof(raw));
+              got = ggml_bf16_to_fp32(raw);
+            } else {
+              std::memcpy(&got, blob.data() + layout->h_off + (idx * sizeof(float)), sizeof(got));
+            }
+            max_h_err = std::max(max_h_err, std::fabs(static_cast<double>(got) -
+                                                      ref.h_out[static_cast<std::size_t>(i)]));
+          }
+          for (std::int64_t d = 0; d < tc.width; ++d) {
+            float got = 0.0F;
+            std::memcpy(&got,
+                        blob.data() + layout->normed_off +
+                            (static_cast<std::size_t>((t * tc.width) + d) * sizeof(float)),
+                        sizeof(got));
+            max_norm_err = std::max(
+                max_norm_err,
+                std::fabs(static_cast<double>(got) - ref.normed[static_cast<std::size_t>(d)]));
+            max_norm_bf16_ref_err =
+                std::max(max_norm_bf16_ref_err,
+                         std::fabs(static_cast<double>(got) -
+                                   ref_normed_bf16_carry[static_cast<std::size_t>(d)]));
+          }
+          for (int s = 0; s < 4; ++s) {
+            float got = 0.0F;
+            std::memcpy(&got,
+                        blob.data() + layout->post_off +
+                            (static_cast<std::size_t>((t * 4) + s) * sizeof(float)),
+                        sizeof(got));
+            max_post_err = std::max(max_post_err, std::fabs(static_cast<double>(got) -
+                                                            ref.post[static_cast<std::size_t>(s)]));
+          }
+          for (int k = 0; k < 16; ++k) {
+            float got = 0.0F;
+            std::memcpy(&got,
+                        blob.data() + layout->comb_off +
+                            (static_cast<std::size_t>((t * 16) + k) * sizeof(float)),
+                        sizeof(got));
+            max_comb_err = std::max(max_comb_err, std::fabs(static_cast<double>(got) -
+                                                            ref.comb[static_cast<std::size_t>(k)]));
+          }
+        }
+        EXPECT_LE(max_h_err, 1e-2) << "W=" << tc.width << " T=" << tc.tokens
+                                   << " bf16_in=" << bf16_in << " bf16_out=" << bf16_out;
+        EXPECT_LE(max_norm_bf16_ref_err, 1e-3)
+            << "W=" << tc.width << " T=" << tc.tokens << " bf16_in=" << bf16_in
+            << " bf16_out=" << bf16_out;
+        EXPECT_LE(max_norm_err, 2e-2) << "W=" << tc.width << " T=" << tc.tokens
+                                      << " bf16_in=" << bf16_in << " bf16_out=" << bf16_out;
+        EXPECT_LE(max_post_err, 1e-2) << "W=" << tc.width << " T=" << tc.tokens
+                                      << " bf16_in=" << bf16_in << " bf16_out=" << bf16_out;
+        EXPECT_LE(max_comb_err, 1e-2) << "W=" << tc.width << " T=" << tc.tokens
+                                      << " bf16_in=" << bf16_in << " bf16_out=" << bf16_out;
+        FreeTemporary(temps);
+      }
+    }
+  }
+
+  // 2) Cold GPU benchmarks: F32->F32 vs BF16->BF16 at W=4096 T=1 and W=4096 T=8192.
+  constexpr std::int64_t kW = 4096;
+  constexpr std::int64_t kFlat = kW * 4;
+  cudaStream_t raw_stream = static_cast<cudaStream_t>(launch().native_stream().handle);
+  cudaEvent_t ev_start = nullptr;
+  cudaEvent_t ev_stop = nullptr;
+  ASSERT_EQ(cudaEventCreate(&ev_start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev_stop), cudaSuccess);
+
+  // Cold-L2 Decode T=1 (48-slot ring).
+  for (const bool bf16_carry : {false, true}) {
+    auto next_arena = TensorArena::Create(4096);
+    ASSERT_TRUE(next_arena.has_value());
+    arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+    std::vector<void*> temps;
+    constexpr int kRing = 48;
+    const auto y_h = NormalF32(601, kW, 0.5F);
+    const auto h_h = NormalF32(602, kFlat, 0.5F);
+    const auto h_bf16 = to_bf16(h_h);
+    const auto pin_h = NormalF32(603, 4, 0.5F);
+    const auto cin_h = NormalF32(604, 16, 0.25F);
+    const auto fn_bf16 = to_bf16(NormalF32(605, kFlat * 24, 0.02F));
+    const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+    const auto b_h = NormalF32(606, 24, 0.3F);
+    const auto n_h = NormalF32(607, kW, 0.4F);
+
+    auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, 1), y_h, &temps);
+    ggml_tensor* h_t =
+        bf16_carry ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kW, 4, 1), h_bf16, &temps)
+                   : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, 1), h_h, &temps);
+    auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, 1), pin_h, &temps);
+    auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, 1), cin_h, &temps);
+    auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+    auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+    auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
+    const SinkhornCorridorParams cp{.rms_eps = kRmsEps,
+                                    .hc_eps = kHcEps,
+                                    .streams = 4,
+                                    .iterations = kIterations,
+                                    .has_post = 1,
+                                    .f16_normed = 0,
+                                    .bf16_h_out = bf16_carry ? 1U : 0U};
+    std::vector<ggml_tensor*> nodes(kRing);
+    for (int r = 0; r < kRing; ++r) {
+      auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps);
+      nodes[static_cast<std::size_t>(r)] = Place(
+          kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, cp), {},
+          &temps);
+    }
+    for (int i = 0; i < kRing; ++i) {
+      ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), nodes[static_cast<std::size_t>(i)],
+                                                      SinkhornCorridorSchedule::kSplitKSingleFinish)
+                      .has_value());
+    }
+    ASSERT_TRUE(Finish());
+    constexpr int kReps = 96;
+    ASSERT_EQ(cudaEventRecord(ev_start, raw_stream), cudaSuccess);
+    for (int i = 0; i < kReps; ++i) {
+      ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(),
+                                                      nodes[static_cast<std::size_t>(i % kRing)],
+                                                      SinkhornCorridorSchedule::kSplitKSingleFinish)
+                      .has_value());
+    }
+    ASSERT_EQ(cudaEventRecord(ev_stop, raw_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev_stop), cudaSuccess);
+    float ms = 0.0F;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev_start, ev_stop), cudaSuccess);
+    const double us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(kReps);
+    std::println("Bench COLD CorridorDecode W=4096 T=1 {:9} : {:6.2f} us/call (90x = {:.3f} ms)",
+                 bf16_carry ? "BF16->BF16" : "F32->F32", us, us * 0.090);
+    FreeTemporary(temps);
+  }
+
+  // Prefill T=8192: F32->F32 vs BF16->BF16.
+  for (const bool bf16_carry : {false, true}) {
+    constexpr std::int64_t kTokens = 8192;
+    auto next_arena = TensorArena::Create(4096);
+    ASSERT_TRUE(next_arena.has_value());
+    arena_ = std::make_unique<TensorArena>(std::move(*next_arena));
+    std::vector<void*> temps;
+    const auto y_h = NormalF32(701, static_cast<std::size_t>(kW * kTokens), 0.5F);
+    const auto h_h = NormalF32(702, static_cast<std::size_t>(kFlat * kTokens), 0.5F);
+    const auto h_bf16 = to_bf16(h_h);
+    const auto pin_h = NormalF32(703, static_cast<std::size_t>(4 * kTokens), 0.5F);
+    const auto cin_h = NormalF32(704, static_cast<std::size_t>(16 * kTokens), 0.25F);
+    const auto fn_bf16 = to_bf16(NormalF32(705, static_cast<std::size_t>(kFlat * 24), 0.02F));
+    const std::vector<float> s_h = {0.7F, 1.3F, 0.9F};
+    const auto b_h = NormalF32(706, 24, 0.3F);
+    const auto n_h = NormalF32(707, kW, 0.4F);
+
+    auto* y_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kTokens), y_h, &temps);
+    ggml_tensor* h_t =
+        bf16_carry ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kW, 4, kTokens), h_bf16, &temps)
+                   : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kW, 4, kTokens), h_h, &temps);
+    auto* pin_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kTokens), pin_h, &temps);
+    auto* cin_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 4, 4, kTokens), cin_h, &temps);
+    auto* fn_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kFlat, 24), fn_bf16, &temps);
+    auto* s_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), s_h, &temps);
+    auto* b_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), b_h, &temps);
+    auto* n_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), n_h, &temps);
+    const SinkhornCorridorParams cp{.rms_eps = kRmsEps,
+                                    .hc_eps = kHcEps,
+                                    .streams = 4,
+                                    .iterations = kIterations,
+                                    .has_post = 1,
+                                    .f16_normed = 0,
+                                    .bf16_h_out = bf16_carry ? 1U : 0U};
+    auto* corr =
+        Place(kg::SinkhornCorridorPostCompact(c(), y_t, h_t, pin_t, cin_t, fn_t, s_t, b_t, n_t, cp),
+              {}, &temps);
+    ASSERT_NE(corr, nullptr);
+    const std::size_t expected_h_bytes = static_cast<std::size_t>(kFlat * kTokens) *
+                                         (bf16_carry ? sizeof(std::uint16_t) : sizeof(float));
+    const auto layout = kg::SinkhornCorridorShape(kW, 4, kTokens, true, false, false, bf16_carry);
+    ASSERT_TRUE(layout.has_value());
+    EXPECT_EQ(layout->normed_off, expected_h_bytes);
+    EXPECT_EQ(ggml_nbytes(corr), layout->output_bytes);
+
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(
+          kg::RunSinkhornCorridorWithSchedule(launch(), corr, SinkhornCorridorSchedule::kAuto)
+              .has_value());
+    }
+    ASSERT_TRUE(Finish());
+    constexpr int kReps = 10;
+    ASSERT_EQ(cudaEventRecord(ev_start, raw_stream), cudaSuccess);
+    for (int i = 0; i < kReps; ++i) {
+      ASSERT_TRUE(
+          kg::RunSinkhornCorridorWithSchedule(launch(), corr, SinkhornCorridorSchedule::kAuto)
+              .has_value());
+    }
+    ASSERT_EQ(cudaEventRecord(ev_stop, raw_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev_stop), cudaSuccess);
+    float ms = 0.0F;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, ev_start, ev_stop), cudaSuccess);
+    const double avg_ms = static_cast<double>(ms) / static_cast<double>(kReps);
+    std::println(
+        "Bench CorridorPrefill W=4096 T=8192 {:10} : {:.3f} ms (90x = {:.1f} ms) | blob={:.2f} MiB",
+        bf16_carry ? "BF16->BF16" : "F32->F32", avg_ms, avg_ms * 90.0,
+        static_cast<double>(ggml_nbytes(corr)) / (1024.0 * 1024.0));
+    FreeTemporary(temps);
+  }
+
+  ASSERT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
+}
+
 }  // namespace

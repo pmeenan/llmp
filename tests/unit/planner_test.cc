@@ -13846,6 +13846,81 @@ TEST(PlannerPatternCoverageTest,
   }
 }
 
+TEST(PlannerPatternCoverageTest, HcBf16ResidualQualifiesInternalSinkhornCorridorAndLeavesFinalF32) {
+  auto implementations = Everything();
+  implementations.push_back(
+      Fake("t.sinkhorn_post_pre", Any(ir::Fused(FusedKind::kSinkhornHcPostPre))));
+  implementations.push_back(Fake("t.unary", Any(ir::Primitive(Op::kUnary))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto build_sinkhorn_chain = [](bool expose_mid_h, bool add_non_sinkhorn_reader) {
+    constexpr std::uint64_t kW = 64;
+    constexpr std::uint32_t kHc = 4;
+    constexpr std::uint64_t kRows = 8;
+    constexpr std::uint64_t kMixes = (2ULL + kHc) * kHc;
+    constexpr ir::SinkhornPreParams kParams{
+        .streams = kHc, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+    ir::Builder b;
+    const auto y0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto y1 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto y2 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto post0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kRows})));
+    const auto comb0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, kRows})));
+    const auto fn = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({kW * kHc, kMixes})));
+    const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3})));
+    const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kMixes})));
+    const auto norm = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})));
+
+    const auto c0 = b.Fused(FusedKind::kSinkhornHcPostPre,
+                            std::array{y0, x0, post0, comb0, fn, scale, base, norm}, kParams);
+    const auto c1 = b.Fused(FusedKind::kSinkhornHcPostPre,
+                            std::array{y1, c0[0], c0[2], c0[3], fn, scale, base, norm}, kParams);
+    const auto c2 = b.Fused(FusedKind::kSinkhornHcPostPre,
+                            std::array{y2, c1[0], c1[2], c1[3], fn, scale, base, norm}, kParams);
+    b.Output(c2[0]);
+    b.Output(c2[1]);
+    b.Output(c2[2]);
+    b.Output(c2[3]);
+    if (expose_mid_h) b.Output(c0[0]);
+    if (add_non_sinkhorn_reader) b.Output(b.Unary(c1[0], ir::UnaryFn::kSilu));
+    return Finish(b);
+  };
+
+  // Positive control: internal Sinkhorn corridor links (c0->c1 and c1->c2) qualify under
+  // NumericalChange::kBf16ResidualCarry; final block c2 (whose h_out is external) stays F32.
+  {
+    auto g = build_sinkhorn_chain(/*expose_mid_h=*/false, /*add_non_sinkhorn_reader=*/false);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 2);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+
+  // Negative 1: without NumericalChange::kBf16ResidualCarry granted, stays F32.
+  {
+    auto g = build_sinkhorn_chain(false, false);
+    const auto planned = PlanOf(std::move(g), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 0);
+  }
+
+  // Negative 2: exposing c0's h_out disqualifies c0 while leaving c1 eligible.
+  {
+    auto g = build_sinkhorn_chain(/*expose_mid_h=*/true, false);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 1);
+  }
+
+  // Negative 3: a non-Sinkhorn reader on c1's h_out disqualifies c1 while leaving c0 eligible.
+  {
+    auto g = build_sinkhorn_chain(false, /*add_non_sinkhorn_reader=*/true);
+    const auto planned =
+        NumericalPlanOf(std::move(g), registry, {}, {NumericalChange::kBf16ResidualCarry});
+    EXPECT_EQ(std::ranges::count(planned.applied, "hc_bf16_residual", &Applied::pattern), 1);
+  }
+}
+
 TEST(PlannerTest, BlockMixDualRmsNormConcatExtendsLivenessForFusion) {
   auto impls = Everything();
   impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
