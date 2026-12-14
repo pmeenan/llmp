@@ -462,5 +462,69 @@ TEST(ImportParameterFoldsTest, TranscodeLinearWeightsSelectsEligibleLinearsAndRe
   EXPECT_EQ(refused.error().rule, Rule::kQuantization);
 }
 
+TEST(ImportParameterFoldsTest, TranscodeLinearWeightsExcludesSensitiveNonBackboneRoles) {
+  auto matrix = [](std::string name, std::uint64_t cols, std::uint64_t rows,
+                   std::uint32_t src_idx) {
+    return TensorAssembly{
+        .name = std::move(name),
+        .format = {.encoding = Encoding::kBF16,
+                   .layout = format::Layout::kDense,
+                   .shape = {.ne = {cols, rows, 1, 1}, .rank = 2}},
+        .parts = {{.part = format::PartRole::kData,
+                   .kind = PartAssemblyKind::kCopy,
+                   .sources = {src_idx}}},
+    };
+  };
+  spec::Stage stage;
+  stage.embedding = Ref("embedding.inject", {}, {{"fc", "fc.weight"}});
+  stage.layers.push_back({.components = {Ref("attention.dense", {},
+                                             {{"q", "blk.0.attn_q.weight"},
+                                              {"k", "blk.0.attn_k.weight"},
+                                              {"v", "blk.0.attn_v.weight"},
+                                              {"output", "blk.0.attn_output.weight"},
+                                              {"conv_proj", "blk.0.attn_conv_proj.weight"}}),
+                                         Ref("ffn.glu", {},
+                                             {{"gate", "blk.0.ffn_gate.weight"},
+                                              {"up", "blk.0.ffn_up.weight"},
+                                              {"down", "blk.0.ffn_down.weight"},
+                                              {"conv_proj", "blk.0.ffn_conv_proj.weight"}})}});
+  stage.heads.output = Ref("head.linear", {}, {{"selector_hidden", "selector_hidden.weight"}});
+
+  std::vector<TensorAssembly> outputs{
+      matrix("fc.weight", 512, 256, 0),
+      matrix("blk.0.attn_q.weight", 256, 256, 1),
+      matrix("blk.0.attn_k.weight", 256, 256, 2),
+      matrix("blk.0.attn_v.weight", 256, 256, 3),
+      matrix("blk.0.attn_output.weight", 256, 256, 4),
+      matrix("blk.0.attn_conv_proj.weight", 256, 256, 5),
+      matrix("blk.0.ffn_gate.weight", 256, 512, 6),
+      matrix("blk.0.ffn_up.weight", 256, 512, 7),
+      matrix("blk.0.ffn_down.weight", 512, 256, 8),
+      matrix("blk.0.ffn_conv_proj.weight", 256, 256, 9),
+      matrix("selector_hidden.weight", 256, 256, 10),
+  };
+  std::vector<Tensor> sources;
+  for (const auto& o : outputs) sources.push_back({.name = o.name, .format = o.format});
+
+  for (const Encoding target : {Encoding::kQ4_K, Encoding::kQ4_0}) {
+    auto out = outputs;
+    auto res = TranscodeLinearWeights(stage, sources, target, out);
+    ASSERT_TRUE(res) << res.error().ToString();
+    // Standard attn/ffn backbone linears are transcoded; fc, conv_proj, and
+    // selector_hidden remain in source BF16.
+    EXPECT_EQ(*res, (std::vector<std::uint32_t>{1, 2, 3, 4, 6, 7, 8}));
+    for (const std::size_t kept : {0U, 5U, 9U, 10U}) {
+      EXPECT_EQ(out[kept].format.encoding, Encoding::kBF16);
+      EXPECT_EQ(out[kept].format.layout, format::Layout::kDense);
+      EXPECT_FALSE(out[kept].transcode_from.has_value());
+    }
+    for (const std::size_t q : {1U, 2U, 3U, 4U, 6U, 7U, 8U}) {
+      EXPECT_EQ(out[q].format.encoding, target);
+      EXPECT_EQ(out[q].format.layout, format::Layout::kGgmlBlocks);
+      EXPECT_EQ(out[q].transcode_from, Encoding::kBF16);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

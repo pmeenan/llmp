@@ -772,20 +772,46 @@ std::expected<ir::TensorId, std::string> Emitter::Attend(std::size_t s) {
     if (d_.indexer && rounded) {
       auto selected = Selection(s, ir::TensorId{}, MaskRows(*window_mask, seg.rows));
       if (!selected) return std::unexpected(selected.error());
-      const ir::TensorId rows_mask = *selected;
-      if (Desc(b_, rows_mask).ne(0) != window_read + compressed_read)
+      ir::TensorId rows_mask = *selected;
+      const ir::TensorDesc rm_d = Desc(b_, rows_mask);
+      if (rm_d.ne(0) != window_read + compressed_read)
         return std::unexpected("rounded indexer mask differs from the actual attention bank");
+      if (seg.rows >= 1024 && seg.rows % kMaskRowAlign != 0) {
+        const std::uint64_t padded_rows =
+            ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign;
+        if (rm_d.ne(1) < padded_rows) {
+          const ir::TensorId pad_rows =
+              b_.Fill(Shape({rm_d.ne(0), padded_rows - rm_d.ne(1)}),
+                      -std::numeric_limits<float>::infinity(), Encoding::kF16);
+          rows_mask = b_.Concat(rows_mask, pad_rows, 1);
+        }
+      }
       mask = rows_mask;
     } else {
       auto compressed_mask = f_.step.Mask(s, KeyOf(s, kCompressed), 0);
       if (!compressed_mask) return std::unexpected(compressed_mask.error());
-      ir::TensorId rows_mask = MaskRows(*compressed_mask, seg.rows);
+      const std::uint64_t mask_rows =
+          seg.rows >= 1024 && seg.rows % kMaskRowAlign != 0
+              ? ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign
+              : std::uint64_t{seg.rows};
+      ir::TensorId rows_mask =
+          MaskRows(*compressed_mask, d_.indexer ? std::uint64_t{seg.rows} : mask_rows);
       if (d_.indexer) {
         auto selected = Selection(s, rows_mask, ir::TensorId{});
         if (!selected) return std::unexpected(selected.error());
         rows_mask = *selected;
+        const ir::TensorDesc cm_d = Desc(b_, *compressed_mask);
+        const std::uint64_t cur_rows = b_.tensor(rows_mask).ne(1);
+        if (cur_rows < mask_rows && cm_d.ne(1) >= mask_rows &&
+            cm_d.ne(0) == b_.tensor(rows_mask).ne(0)) {
+          const format::Shape pad_sh = Shape({cm_d.ne(0), mask_rows - cur_rows});
+          const ir::TensorId pad_view =
+              b_.View(*compressed_mask, pad_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, pad_sh),
+                      cur_rows * cm_d.nb[1]);
+          rows_mask = b_.Concat(rows_mask, pad_view, 1);
+        }
       }
-      mask = b_.Concat(MaskRows(*window_mask, seg.rows), rows_mask, 0);
+      mask = b_.Concat(MaskRows(*window_mask, mask_rows), rows_mask, 0);
     }
   } else if (rounded && d_.cache == Cache::kRing) {
     n_kv_max = static_cast<std::uint32_t>(std::min(window_read, d_.window));

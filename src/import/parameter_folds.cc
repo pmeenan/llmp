@@ -396,9 +396,12 @@ std::expected<std::vector<std::uint32_t>, Error> TranscodeLinearWeights(
           const auto role = components::RoleIndex(*def, w.role);
           if (!role) return Bad("a transcode's spec binds a role its component lacks");
           const components::WeightRole& wr = def->roles[*role];
+          const bool sensitive_4bit_role =
+              (target == format::Encoding::kQ4_K || target == format::Encoding::kQ4_0) &&
+              (w.role == "fc" || w.role == "conv_proj" || w.role == "selector_hidden");
           if (!w.stage.empty() || w.part != format::PartRole::kData || w.experts ||
               wr.import_transform.row_table || wr.f32_read || wr.small_parameter ||
-              (is_output_head && w.role == "weight")) {
+              (is_output_head && w.role == "weight") || sensitive_4bit_role) {
             ineligible[oi] = true;
             continue;
           }

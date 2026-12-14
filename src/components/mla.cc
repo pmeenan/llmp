@@ -1746,11 +1746,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         if (!sparse) return std::unexpected(sparse.error());
         attn_mask = *sparse;
         // Upstream ggml.flash_attn_ext.mma_mla (D=576/512 and D=320/256) runs a
-        // mask pre-pass for rows >= 1024 that reads whole 16-row query tiles.
+        // mask pre-pass for rows >= 1024 that reads whole 16-row query tiles,
+        // and expanded attention (groups[s] != 0) requires 32-row padded masks.
         // Pad the sparse mask from the causal mask's padded tail rows when
-        // needed so non-16-aligned sparse prefill chunks route to mma_mla.
-        if (groups[s] == 0 && d.qk_rope_dim != 0 && seg.rows >= 1024) {
-          const std::uint64_t padded_rows = ((std::uint64_t{seg.rows} + 15ULL) / 16ULL) * 16ULL;
+        // needed so non-aligned sparse prefill chunks route cleanly without
+        // tail chunk splitting.
+        if (seg.rows >= 1024) {
+          const std::uint64_t align = groups[s] != 0 ? 32ULL : 16ULL;
+          const std::uint64_t padded_rows =
+              ((std::uint64_t{seg.rows} + align - 1ULL) / align) * align;
           const ir::TensorDesc cm_d = Desc(b, *mask);
           const std::uint64_t cur_rows = b.tensor(attn_mask).ne(1);
           if (cur_rows < padded_rows && cm_d.ne(1) >= padded_rows &&
@@ -2032,6 +2036,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       auto sparse = EmitIndexerSparseMask(f, d, s, read, *mask, idx_q, idx_w);
       if (!sparse) return std::unexpected(sparse.error());
       attn_mask = *sparse;
+      // Non-latent MLA attention requires 32-row padded masks for rows >= 1024
+      // (CommonAttention's mask pre-pass reads whole query tiles).
+      if (seg.rows >= 1024) {
+        const std::uint64_t padded_rows =
+            ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign;
+        const ir::TensorDesc cm_d = Desc(b, *mask);
+        const std::uint64_t cur_rows = b.tensor(attn_mask).ne(1);
+        if (cur_rows < padded_rows && cm_d.ne(1) >= padded_rows &&
+            cm_d.ne(0) == b.tensor(attn_mask).ne(0)) {
+          const std::uint64_t pad_rows = padded_rows - cur_rows;
+          const format::Shape pad_sh = Shape({cm_d.ne(0), pad_rows});
+          const ir::TensorId pad_view = b.View(
+              *mask, pad_sh, ViewStrides(cm_d.nb[0], cm_d.nb[1], 0, pad_sh), cur_rows * cm_d.nb[1]);
+          attn_mask = b.Concat(attn_mask, pad_view, 1);
+        }
+      }
     }
     const ir::TensorId queries = EmitSegmentQueries(b, q, qk_dim, d.heads, seg, false, true);
     const bool direct_fp8_vec = kv_enc == format::Encoding::kF8E4M3 && seg.rows == 1 &&

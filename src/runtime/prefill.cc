@@ -19,9 +19,7 @@ std::uint32_t PrefillChunkRows(std::uint32_t context, std::optional<std::uint32_
 }
 
 std::uint32_t PrefillRows(std::uint32_t remaining, std::uint32_t maximum) {
-  std::uint32_t rows = std::min(remaining, maximum);
-  if (rows >= kPrefillTiledFrom) rows -= rows % kPrefillRowTile;
-  return rows;
+  return std::min(remaining, maximum);
 }
 
 std::expected<PrefillRun, std::string> RunPrefillChunks(std::uint32_t from, std::uint32_t end,

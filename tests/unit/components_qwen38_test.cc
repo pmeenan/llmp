@@ -3605,6 +3605,30 @@ TEST(ComponentsQwen38Test, QsaNonPowerOfTwoRatioFinalPrefill) {
   }
 }
 
+TEST(ComponentsQwen38Test, QsaDensePrefillPadsNon32AlignedMasksTo32Rows) {
+  auto spec = TargetSpec(Sources().gguf, fx::Form::kGguf);
+  ASSERT_TRUE(spec) << spec.error();
+  const std::array<std::span<const BoundTensor>, 1> artifacts{Sources().gguf.tensors};
+  for (const std::uint32_t rows : {1030U, 1040U}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    auto layout = StageLayout(*spec, 0, 2048, rows);
+    ASSERT_TRUE(layout) << layout.error();
+    const planner::StepShape shape{.segments = {Seg(0, rows, 0, 1280, 1)}};
+    const Bindings bindings{
+        .tensors = Sources().gguf.tensors, .state = &*layout, .artifacts = artifacts};
+    auto step = BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step) << step.error();
+    std::size_t attn_nodes = 0;
+    for (const ir::Node& n : step->graph.nodes()) {
+      if (n.key != ir::Primitive(ir::Op::kAttention)) continue;
+      ++attn_nodes;
+      ASSERT_TRUE(n.source(3).valid());
+      EXPECT_EQ(step->graph.tensor(n.source(3)).ne(1), 1056U);
+    }
+    EXPECT_GT(attn_nodes, 0U);
+  }
+}
+
 }  // namespace
 
 }  // namespace llmp::components

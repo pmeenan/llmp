@@ -607,9 +607,9 @@ TEST(PrefillChunk, RunsChunksUntilToldToStop) {
   EXPECT_EQ(RunPrefillChunks(7, 7, 512, chunk, {})->chunks, 0U);
 }
 
-// A chunk of 1,024 rows or more runs in whole 8-row tiles (the attention's
-// mask pre-pass reads them; RE-036), its remainder a chunk of its own.
-TEST(PrefillChunk, WideChunksRunInWholeTiles) {
+// Wide chunks take up to `rows` without splitting off a 1..7-token tail chunk
+// (attention causal/sparse masks pad to 16/32 rows).
+TEST(PrefillChunk, WideChunksRunWithoutTailSplit) {
   using llmp::runtime::RunPrefillChunks;
   std::vector<std::pair<std::uint32_t, std::uint32_t>> ran;
   const auto chunk = [&](std::uint32_t at, std::uint32_t rows) -> std::expected<void, std::string> {
@@ -621,8 +621,20 @@ TEST(PrefillChunk, WideChunksRunInWholeTiles) {
                 asked.push_back(rows);
                 return true;
               }).has_value());
-  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 1496}, {1496, 4}}));
-  EXPECT_EQ(asked, (std::vector<std::uint32_t>{1496, 4}));
+  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 1500}}));
+  EXPECT_EQ(asked, (std::vector<std::uint32_t>{1500}));
+  ran.clear();
+  ASSERT_TRUE(RunPrefillChunks(0, 1030, 2048, chunk, {}).has_value());
+  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 1030}}));
+  ran.clear();
+  ASSERT_TRUE(RunPrefillChunks(0, 1040, 2048, chunk, {}).has_value());
+  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 1040}}));
+  ran.clear();
+  ASSERT_TRUE(RunPrefillChunks(0, 8140, 8192, chunk, {}).has_value());
+  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 8140}}));
+  ran.clear();
+  ASSERT_TRUE(RunPrefillChunks(0, 11685, 8192, chunk, {}).has_value());
+  EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 8192}, {8192, 3493}}));
   ran.clear();
   ASSERT_TRUE(RunPrefillChunks(3, 4100, 2048, chunk, {}).has_value());
   EXPECT_EQ(ran, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{

@@ -535,6 +535,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       params.n_kv_max = static_cast<std::uint32_t>(width);
       params.sparse_any = true;
       b.SetJoined();
+    } else if (seg.rows >= 1024 && seg.rows % kMaskRowAlign != 0) {
+      // Non-selecting dense attention routes to GGML's MMA flash attention
+      // whose mask pre-pass reads whole query tiles (up to 32 rows) from
+      // 1,024 rows on (RE-036); pad the causal mask to 32 rows for
+      // non-32-aligned chunks.
+      b.SetOwner(static_cast<std::uint8_t>(s));
+      const std::uint64_t padded_rows =
+          ((std::uint64_t{seg.rows} + kMaskRowAlign - 1ULL) / kMaskRowAlign) * kMaskRowAlign;
+      attn_mask = b.MaskBuild(f.step.SegmentPositions(s), f.step.HeldPositions(s, kv_cells),
+                              padded_rows, {.kind = ir::MaskKind::kCausal}, Encoding::kF16);
+      b.SetJoined();
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId queries = EmitSegmentQueries(b, q, d.d, d.heads, seg, /*elide_single=*/one);

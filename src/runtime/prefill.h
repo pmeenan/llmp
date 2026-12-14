@@ -11,16 +11,10 @@
 //   its context (`most`) and below the context (a prompt is shorter than
 //   the context, and a chunk as long as it would leave no row to generate),
 //   in whole tiles of kPrefillRowTile rows.
-// - Wide chunks: a chunk of kPrefillTiledFrom rows or more runs in whole
-//   tiles, and its remainder (fewer rows than a tile) as a chunk of its
-//   own: from 1,024 rows on, the flash-attention kernels' mask pre-pass
-//   reads the mask in whole 8-row column tiles (kernels/ggml/fattn_mma.cu),
-//   and exact-rows masks have exactly the chunk's rows (RE-036). The one
-//   exception: a media prompt's chunk that holds a bidirectional span whole
-//   (Llm::PromptSession::PlanRows, slice I3) may be 1,024 rows or more and
-//   no multiple of 8. Its masks are padded to 32 rows (non-exact masks;
-//   spans refuse exact-rows masks), so the pre-pass reads only mask rows
-//   (checked on the GB10: InjectedRowsGpu's 1,025-row span).
+// - Wide chunks: causal and sparse attention masks are padded to 16/32 rows
+//   (components/step.h kMaskRowAlign, components/{mla,mqa,qsa}.cc), so
+//   PrefillRows takes up to `maximum` rows without splitting off a 1..7-token
+//   tail chunk.
 // - Cancellation: a chunk is the granularity. Before each chunk the loop
 //   asks `go_on` with the chunk's rows (the client still there, the
 //   backend making progress, a non-streaming deadline not passed, the
@@ -53,7 +47,6 @@ inline std::optional<std::uint32_t> PromptTargetRows(std::size_t limit, std::siz
 }
 
 inline constexpr std::uint32_t kPrefillRowTile = 8;
-inline constexpr std::uint32_t kPrefillTiledFrom = 1024;
 
 // Rows of a prefill chunk (above); 0 when none fits (a context under 2
 // tokens, or a model that allows none). From kPrefillRowTile rows on, a
@@ -91,9 +84,8 @@ struct PrefillRun {
   bool hit_launches_verified = false;
 };
 
-// Runs positions [from, end) in chunks of at most `rows`, in order (one of
-// kPrefillTiledFrom rows or more in whole tiles, above): before each,
-// `go_on` (if set) is asked with its rows, and false stops the loop with
+// Runs positions [from, end) in chunks of at most `rows`, in order: before
+// each, `go_on` (if set) is asked with its rows, and false stops the loop with
 // PrefillRun::end the position the chunks reached. A chunk's failure is
 // the error, with its position; the chunks before it ran.
 using PrefillGoOn = std::function<bool(std::uint32_t rows)>;

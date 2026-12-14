@@ -656,7 +656,7 @@ TEST(TurnReuseTest, PredictAndVerifyPrefillHitLaunchesMatchesRunPrefillChunks) {
     const std::uint32_t actual = run_chunks(from, end, chunk_rows);
     const std::uint32_t predicted = rt::PredictPrefillLaunches(from, end, chunk_rows);
     EXPECT_EQ(predicted, actual);
-    EXPECT_EQ(predicted, 2U);
+    EXPECT_EQ(predicted, 1U);
 
     auto check = rt::VerifyPrefillHitLaunches(end, from, chunk_rows, actual);
     EXPECT_TRUE(check.matched);
