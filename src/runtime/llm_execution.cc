@@ -946,6 +946,7 @@ Status Llm::Prewarm() {
             if (include_secondary) add_long_draft(draft.max_depth);
             add_long_draft(3U);
             add_long_draft(2U);
+            add_long_draft(1U);
           } else {
             add_composed(draft.stage, planner::Phase::kDraft, 1U, base_rows, base_outs, greedy,
                          false, false, capture, past_pos);
@@ -990,8 +991,9 @@ Status Llm::Prewarm() {
           if (long_block_drafter) add_long_bucket(5U, long_tier1_cap);
           add_long_bucket(3U, long_tier1_cap);
           add_long_bucket(2U, long_tier1_cap);
+          add_long_bucket(1U, long_tier1_cap);
           if (include_secondary) {
-            // Tier 2: remaining buckets (e.g., w=5, w=1) — prewarm plans only.
+            // Tier 2: remaining buckets (e.g., w=5) — prewarm plans only.
             for (const std::uint32_t b : std::views::reverse(buckets)) {
               add_long_bucket(b, en::ModelRunner::PrewarmItem::Capture::kNone);
             }
@@ -1721,7 +1723,7 @@ en::DecodingPolicy Llm::Policy() {
     const std::vector<double>* costs = width < budget_costs_.size() && !budget_costs_[width].empty()
                                            ? &budget_costs_[width]
                                            : nullptr;
-    const bool live_moe_budget = costs == nullptr && speculative_ &&
+    const bool live_moe_budget = width == 1U && costs == nullptr && speculative_ &&
                                  speculative_->verify_width().is_moe() &&
                                  speculative_->mode().drafters.size() == 1U &&
                                  speculative_->mode().drafters[0].adaptive_verify;
@@ -1748,21 +1750,14 @@ en::DecodingPolicy Llm::Policy() {
           selector.WaveRowCosts(static_cast<std::uint32_t>(width), band, max_keep);
       if (live_costs.empty()) return;
       // Snap to prewarmed kVerify buckets so confidence trimming never
-      // triggers an unprewarmed plan lower mid-decode.
+      // triggers an unprewarmed plan lower mid-decode. On C1 MoE block
+      // drafters, cap allowed verify buckets to b <= 4 (M <= 5).
       const auto& mode = speculative_->mode();
       const bool block_drafter = mode.drafters[0].shape == en::DrafterSpec::Shape::kBlock;
-      const std::uint32_t compact_cap = selector.compact_wave_cap();
-      const std::uint32_t moe_verify_budget =
-          block_drafter ? std::min<std::uint32_t>(
-                              32U, static_cast<std::uint32_t>(width) * drafter_verify_rows_)
-                        : verify_rows_;
       std::vector<std::uint32_t> allowed_buckets;
       allowed_buckets.reserve(selector.buckets().size());
       for (const std::uint32_t b : selector.buckets()) {
-        if (width >= 4U && b > compact_cap) continue;
-        if (width >= 4U && (1U + b) * static_cast<std::uint32_t>(width) > moe_verify_budget) {
-          continue;
-        }
+        if (block_drafter && b > 4U) continue;
         allowed_buckets.push_back(b);
       }
       admitted = execution::ChooseSnappedWaveConfidenceBudgets(confs, live_costs, allowed_buckets,

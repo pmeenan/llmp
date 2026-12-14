@@ -1436,4 +1436,17 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
   }
 }
 
+TEST(ComponentsCatalogGpuTest, SelectorWalkFullVocabSoftmaxConfidenceMatchesCpuReferenceOnGpu) {
+  std::size_t checked = 0;
+  for (const CatalogTokenRecipe& recipe : CatalogTokenRecipes()) {
+    for (const CatalogTokenCase& tc : recipe.cases) {
+      if (!test_catalog::SelectorWalkChecked(tc)) continue;
+      SCOPED_TRACE(std::format("{}/{}", tc.ref.kind, tc.label));
+      RunCatalogTokenGpuCase(tc);
+      ++checked;
+    }
+  }
+  EXPECT_GT(checked, 0U);
+}
+
 }  // namespace llmp::components

@@ -470,6 +470,7 @@ constexpr ServingRecipe kGlm5Serving{
     .family = "GLM-5.3",
     .name = "GLM-5.3-Flash",
     .prefill_rows = 4096,
+    .default_wave_read_align = 2048,
     .default_wave_read_buckets = 1,
     .default_thinking = true,
 };

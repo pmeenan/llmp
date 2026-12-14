@@ -677,8 +677,8 @@ struct SelectorOut {
 
 // The candidate selector's walk (HeadShapes' selector_top_k): each output
 // row's realized scores, its top-K candidates' at the walk's previous token,
-// returning both the chosen token IDs (I32 [outputs]) and their top-K softmax
-// confidences (F32 [1, outputs]).
+// returning both the chosen token IDs (I32 [outputs]) and their full-vocabulary
+// softmax confidences (F32 [1, outputs]).
 std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId logits,
                                                      ir::TensorId rows) {
   ir::Builder& b = f.b;
@@ -706,7 +706,6 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
   const ir::TensorDesc sd = Desc(b, successors);
   const ir::TensorDesc ud = Desc(b, unary);
   ir::TensorId joined{};
-  ir::TensorId joined_conf{};
   std::uint64_t col = 0;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];
@@ -718,7 +717,6 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
     ir::TensorId prev =
         b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
     ir::TensorId walked{};
-    ir::TensorId seg_conf{};
     for (std::uint32_t i = 0; i < seg.outputs; ++i, ++col) {
       const format::Shape one = Shape({rank, 1});
       const ir::TensorId gate =
@@ -734,18 +732,18 @@ std::expected<SelectorOut, std::string> SelectorWalk(Fragment& f, ir::TensorId l
       const ir::TensorId cand_i =
           b.View(candidates, Shape({1, k}), {4, 4, 4 * k, 4 * k}, col * k * 4);
       const ir::TensorId best = b.Argmax(scores, ir::ArgmaxNan::kIgnore);
-      const ir::TensorId probs_i = b.SoftMax(scores, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
-      const ir::TensorId conf_i =
-          b.Reshape(b.GetRows(b.Reshape(probs_i, Shape({1, k})), best), Shape({1, 1}));
       prev = b.Reshape(b.GetRows(cand_i, best), Shape({1}));
       walked = walked.valid() ? b.Concat(walked, prev, 0) : prev;
-      seg_conf = seg_conf.valid() ? b.Concat(seg_conf, conf_i, 1) : conf_i;
     }
     b.SetJoined();
     joined = joined.valid() ? b.Concat(joined, walked, 0) : walked;
-    joined_conf = joined_conf.valid() ? b.Concat(joined_conf, seg_conf, 1) : seg_conf;
   }
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
+  const ir::TensorId full_probs = b.SoftMax(logits, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+  const ir::TensorId chosen_idx = b.Reshape(joined, Shape({1, outputs}));
+  const ir::TensorId joined_conf =
+      b.Reshape(b.GetRows(b.Reshape(full_probs, Shape({1, vocab, outputs})), chosen_idx),
+                Shape({1, outputs}));
   return SelectorOut{.greedy = joined, .confidence = joined_conf};
 }
 
@@ -1552,7 +1550,6 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     std::uint64_t row0 = 0;
     std::uint64_t col = 0;
     std::vector<std::size_t> order(vocab);
-    std::vector<double> cand_scores(k);
     for (const RefSegment& s : io.segments) {
       if (s.outputs == 0) {
         row0 += s.rows;
@@ -1579,15 +1576,17 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
                 static_cast<double>(prev_table[(static_cast<std::uint64_t>(prev) * rank) + j]) *
                 gates[(col * rank) + j] * static_cast<double>(next_table[(t * rank) + j]);
           }
-          cand_scores[c] = score;
           if (score > best || (score == best && t < chosen)) {
             best = score;
             chosen = t;
           }
         }
+        double max_logit = row[0];
+        for (const double v : row) max_logit = std::max(max_logit, v);
         double denom = 0.0;
-        for (const double sv : cand_scores) denom += std::exp(sv - best);
-        io.confidence_out.push_back(denom > 0.0 ? (1.0 / denom) : 0.0);
+        for (const double v : row) denom += std::exp(v - max_logit);
+        io.confidence_out.push_back(denom > 0.0 ? (std::exp(row[chosen] - max_logit) / denom)
+                                                : 0.0);
         prev = static_cast<std::int64_t>(chosen);
         io.tokens_out.push_back(static_cast<std::int32_t>(chosen));
       }

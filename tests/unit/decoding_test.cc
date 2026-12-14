@@ -6652,8 +6652,8 @@ TEST_F(DecodingTest4, MoeC1BlockDrafterUnclampedDraftsAndConfidenceBudgetsTrimAn
   Prefill(prompts, &o);
 
   // Seed MoE C1 verify costs so low-confidence tails trim to b<=2 while
-  // high-confidence tails burst all the way to b=7 even during cold-start
-  // (when VerifyWidthSelector's C1 cold cap is w=4).
+  // high-confidence tails use the full C1 MoE cap (b=4, M=5) without drafting
+  // or gambling on b=7 (M=8).
   o.ObserveVerifyCost(1U, 43U, 0U, 46.0);
   o.ObserveVerifyCost(1U, 43U, 1U, 50.0);
   o.ObserveVerifyCost(1U, 43U, 2U, 56.0);
@@ -6662,25 +6662,25 @@ TEST_F(DecodingTest4, MoeC1BlockDrafterUnclampedDraftsAndConfidenceBudgetsTrimAn
   o.ObserveVerifyCost(1U, 43U, 5U, 92.0);
   o.ObserveVerifyCost(1U, 43U, 7U, 110.0);
 
-  // Round 1: low-confidence tail -> kDraft still runs full block (7 rows),
+  // Round 1: low-confidence tail -> kDraft is capped to 4 outputs, and
   // ChooseSnappedWaveConfidenceBudgets trims verify down and increments budget_trimmed.
   next_confs = {0.95F, 0.90F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
   accept_ = {7U, 1U, 1U, 1U};
   const auto low_step = Unit(o, {0});
   ASSERT_FALSE(low_step.outcomes[0].refusal.has_value()) << low_step.outcomes[0].refusal->what;
-  EXPECT_EQ(last_draft_rows, 7U);
+  EXPECT_EQ(last_draft_rows, 4U);
   EXPECT_LE(low_step.outcomes[0].proposed.size(), 2U);
   EXPECT_GT(budget_trimmed, 0U);
 
-  // Round 2: high-confidence tail -> kDraft runs full block (7 rows) and
-  // bursts past C1 cold cap (4) all the way to b=7 (8 verify rows)!
+  // Round 2: high-confidence tail -> kDraft is capped to 4 outputs and
+  // verifies b=4 (5 verify rows) with zero trim.
   const std::uint64_t trimmed_before_high = budget_trimmed;
   next_confs = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
   const auto high_step = Unit(o, {0});
   ASSERT_FALSE(high_step.outcomes[0].refusal.has_value()) << high_step.outcomes[0].refusal->what;
-  EXPECT_EQ(last_draft_rows, 7U);
-  EXPECT_EQ(high_step.outcomes[0].proposed.size(), 7U);
-  EXPECT_EQ(verify_rows_[0].size(), 8U);
+  EXPECT_EQ(last_draft_rows, 4U);
+  EXPECT_EQ(high_step.outcomes[0].proposed.size(), 4U);
+  EXPECT_EQ(verify_rows_[0].size(), 5U);
   EXPECT_EQ(budget_trimmed, trimmed_before_high);
 }
 

@@ -1808,13 +1808,24 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           units[i].depth[0] = 0U;
           units[i].full_cut = true;
         }
-      } else if (!c1_block_confidence) {
+      } else if (c1_block_confidence) {
+        // Cap C1 MoE block-drafter draft depth to 4 (5 rows / 4 outputs) so
+        // kDraft avoids running 8 rows / 7 outputs when C1 verify is capped at
+        // b <= 4; on cold start with a tighter selector cap, respect that too.
+        const std::uint32_t c1_cap = verify_width_sel->cold_start
+                                         ? std::min(verify_width_sel->width, std::uint32_t{4U})
+                                         : std::uint32_t{4U};
+        for (const std::size_t i : verify_width_units) {
+          const std::uint32_t capped = std::min(units[i].depth[0], c1_cap);
+          if (capped < units[i].depth[0]) {
+            units[i].depth[0] = capped;
+            if (units[i].full_depth) units[i].full_depth = units[i].depth[0];
+          }
+        }
+      } else {
         // Trim pre-draft depth for both autoregressive and block drafters so
         // kDraft never proposes/computes more rows per slot than Verify needs
-        // (`1 + chosen_verify_width` for anchored block drafters). For C1
-        // parallel block drafters with confidence budgeting, keep the full
-        // block width so kDraft proposes all tokens + confidences in one pass
-        // and ChooseSnappedWaveConfidenceBudgets snaps each round dynamically.
+        // (`1 + chosen_verify_width` for anchored block drafters).
         for (const std::size_t i : verify_width_units) {
           if (verify_width_sel->width < units[i].depth[0]) {
             units[i].depth[0] = verify_width_sel->width;

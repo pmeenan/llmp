@@ -7244,7 +7244,7 @@ TEST(ComponentsTest, DsparkMarkovMatchesReferenceAtSingleAndMultiSlot) {
   }
 }
 
-TEST(ComponentsTest, SelectorWalkEmitsExactTopKSoftmaxConfidence) {
+TEST(ComponentsTest, SelectorWalkEmitsExactFullVocabSoftmaxConfidence) {
   const std::uint64_t width = 16;
   const std::uint64_t vocab = 32;
   const std::uint64_t rank = 8;
