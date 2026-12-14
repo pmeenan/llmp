@@ -823,8 +823,8 @@ TEST_F(LlmPromptSessions, APausedPartialPromptKeepsItsExactSpillPastIdleRetentio
   EXPECT_TRUE(llm_->BranchIdle(branch));
 }
 
-TEST_F(LlmPromptSessions, ResumablePromptKeepsTheTiledTailAndTurnBoundarySeparate) {
-  StartPrompts(8192, 4096);
+TEST_F(LlmPromptSessions, ResumablePromptKeepsTheChunkCapTailAndTurnBoundarySeparate) {
+  StartPrompts(8192, 2048);
   const std::vector<std::int32_t> prompt(2051, 1);
   auto opened = BranchAt(0).BeginPrompt(prompt);
   ASSERT_TRUE(opened);

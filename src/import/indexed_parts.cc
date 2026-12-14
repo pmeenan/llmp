@@ -366,7 +366,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            out.format.layout != format::Layout::kGgmlBlocks || out.format.shape.rank != 2 ||
            out.format.stacked != 1 || !IsFoldSourceEncoding(*out.transcode_from) ||
            (out.format.encoding != format::Encoding::kQ4_K &&
-            out.format.encoding != format::Encoding::kQ4_0)))
+            out.format.encoding != format::Encoding::kQ4_0 &&
+            out.format.encoding != format::Encoding::kQ4_1)))
         return std::unexpected(Bad("invalid indexed transcode assembly"));
       // Each of a split's pair reads the source once: bit 1 is any other use.
       std::uint8_t use = 1;
@@ -446,7 +447,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                       t.format.layout == format::Layout::kDense && t.format.shape.rank == 2 &&
                       t.format.stacked == 1 && out.format.layout == format::Layout::kGgmlBlocks &&
                       (out.format.encoding == format::Encoding::kQ4_K ||
-                       out.format.encoding == format::Encoding::kQ4_0) &&
+                       out.format.encoding == format::Encoding::kQ4_0 ||
+                       out.format.encoding == format::Encoding::kQ4_1) &&
                       as_output == out.format && !t.scalar_storage && !t.csf && !t.affine_pack &&
                       !t.scalar_fold;
             } else if (out.fold) {

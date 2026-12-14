@@ -570,7 +570,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   const auto usage = [&]() {
     Print(err,
           "Usage: llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]\n"
-          "                   [--transcode q4_k|q4_0] [--target TARGET_ID]\n"
+          "                   [--transcode q4_k|q4_0|q4_1] [--target TARGET_ID]\n"
           "                   [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
           "  --variant TAG     tag this import (an import A/B): the tag is part of the\n"
@@ -578,7 +578,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
           "                    import; without it, a re-import of the same model and quant\n"
           "                    replaces the earlier one under the same ID\n"
           "  --transcode FMT   opt-in lossy quantization (D-108 Clause 4) of eligible 2D\n"
-          "                    F16/BF16/F32 linear weights to q4_k or q4_0 (refuses\n"
+          "                    F16/BF16/F32 linear weights to q4_k, q4_0, or q4_1 (refuses\n"
           "                    already-quantized checkpoints; default: preserve source)\n"
           "  --reuse-component explicitly reuse prepared image weights with matching\n"
           "                    spec, inventory and complete archive source identities;\n"
@@ -668,6 +668,8 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
         transcode = format::Encoding::kQ4_K;
       } else if (args[i + 1] == "q4_0") {
         transcode = format::Encoding::kQ4_0;
+      } else if (args[i + 1] == "q4_1") {
+        transcode = format::Encoding::kQ4_1;
       } else {
         return usage();
       }

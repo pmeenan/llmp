@@ -113,7 +113,9 @@ inline void GetScaleMinK4(std::size_t j, const std::uint8_t* q, std::uint8_t& sc
 }
 
 inline format::Encoding QuantizeEncodingOf(std::uint8_t code) noexcept {
-  return code == 1U ? format::Encoding::kQ4_K : format::Encoding::kQ4_0;
+  if (code == 1U) return format::Encoding::kQ4_K;
+  if (code == 3U) return format::Encoding::kQ4_1;
+  return format::Encoding::kQ4_0;
 }
 
 // Matches GGML's make_qkx2_quants (ggml-quants.c) for Q4_K sub-blocks.
@@ -209,6 +211,91 @@ void QuantizeBlockQ4_0(const float* x, std::byte* out) noexcept {
     const auto xi0 = static_cast<std::uint8_t>(std::clamp(static_cast<int>(x0 + 8.5F), 0, 15));
     const auto xi1 = static_cast<std::uint8_t>(std::clamp(static_cast<int>(x1 + 8.5F), 0, 15));
     out[2 + j] = static_cast<std::byte>(xi0 | static_cast<std::uint8_t>(xi1 << 4U));
+  }
+}
+
+// Matches GGML's block_q4_1 layout: 32 floats -> 20 bytes
+// (F16 d + F16 m + 16 B packed nibbles; dequant: w = d * q + m, q in [0, 15]).
+// Uses the full unconstrained affine range (m is not clamped to <= 0) with fast
+// least-squares refinement of (d, m) before FP16 rounding and nibble packing.
+void QuantizeBlockQ4_1(const float* x, std::byte* out) noexcept {
+  const auto quant_nibble = [](float scaled) noexcept -> std::uint8_t {
+    return static_cast<std::uint8_t>(
+        std::clamp(NearestInt(std::clamp(scaled, 0.0F, 15.0F)), 0, 15));
+  };
+  float vmin = x[0];
+  float vmax = x[0];
+  float sum_x = x[0];
+  for (std::size_t j = 1; j < 32; ++j) {
+    const float v = x[j];
+    vmin = std::min(vmin, v);
+    vmax = std::max(vmax, v);
+    sum_x += v;
+  }
+  if (vmax == vmin) {
+    WriteU16Le(out, F32ToF16Bits(0.0F));
+    WriteU16Le(out + 2, F32ToF16Bits(vmin));
+    std::memset(out + 4, 0, 16);
+    return;
+  }
+  const float range = vmax - vmin;
+  float best_d = range / 15.0F;
+  float best_m = vmin;
+  float best_err = 0.0F;
+  {
+    const float inv_d = 15.0F / range;
+    for (std::size_t j = 0; j < 32; ++j) {
+      const std::uint8_t q = quant_nibble((x[j] - best_m) * inv_d);
+      const float diff = ((best_d * static_cast<float>(q)) + best_m) - x[j];
+      best_err += diff * diff;
+    }
+  }
+  constexpr float kRMin = -0.9F;
+  constexpr float kRDelta = 0.1F;
+  constexpr int kNStep = 18;
+  for (int is = 0; is <= kNStep; ++is) {
+    const float iscale = (15.0F + kRMin + (kRDelta * static_cast<float>(is))) / range;
+    float sum_l = 0.0F;
+    float sum_l2 = 0.0F;
+    float sum_xl = 0.0F;
+    std::array<std::uint8_t, 32> q_cand{};
+    for (std::size_t j = 0; j < 32; ++j) {
+      const std::uint8_t q = quant_nibble((x[j] - vmin) * iscale);
+      q_cand[j] = q;
+      const auto fq = static_cast<float>(q);
+      sum_l += fq;
+      sum_l2 += fq * fq;
+      sum_xl += fq * x[j];
+    }
+    const float det = (32.0F * sum_l2) - (sum_l * sum_l);
+    if (det > 0.0F) {
+      const float cand_d = ((32.0F * sum_xl) - (sum_x * sum_l)) / det;
+      const float cand_m = ((sum_l2 * sum_x) - (sum_l * sum_xl)) / det;
+      if (cand_d >= 0.0F && std::isfinite(cand_d) && std::isfinite(cand_m)) {
+        float cur_err = 0.0F;
+        for (std::size_t j = 0; j < 32; ++j) {
+          const float diff = ((cand_d * static_cast<float>(q_cand[j])) + cand_m) - x[j];
+          cur_err += diff * diff;
+        }
+        if (cur_err < best_err) {
+          best_err = cur_err;
+          best_d = cand_d;
+          best_m = cand_m;
+        }
+      }
+    }
+  }
+  const std::uint16_t d_bits = F32ToF16Bits(best_d);
+  const std::uint16_t m_bits = F32ToF16Bits(best_m);
+  WriteU16Le(out, d_bits);
+  WriteU16Le(out + 2, m_bits);
+  const float d_f = F16ToF32(d_bits);
+  const float m_f = F16ToF32(m_bits);
+  const float id = (d_f != 0.0F && std::isfinite(d_f)) ? (1.0F / d_f) : 0.0F;
+  for (std::size_t j = 0; j < 16; ++j) {
+    const std::uint8_t xi0 = id != 0.0F ? quant_nibble((x[j] - m_f) * id) : 0U;
+    const std::uint8_t xi1 = id != 0.0F ? quant_nibble((x[j + 16] - m_f) * id) : 0U;
+    out[4 + j] = static_cast<std::byte>(xi0 | static_cast<std::uint8_t>(xi1 << 4U));
   }
 }
 
@@ -310,6 +397,8 @@ std::expected<void, Error> QuantizeOneBlock(format::Encoding source_encoding,
   }
   if (target_encoding == format::Encoding::kQ4_K) {
     QuantizeBlockQ4_K(values.data(), out_block.data());
+  } else if (target_encoding == format::Encoding::kQ4_1) {
+    QuantizeBlockQ4_1(values.data(), out_block.data());
   } else {
     QuantizeBlockQ4_0(values.data(), out_block.data());
   }
@@ -716,8 +805,9 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Quantize(format::Encoding sou
   if (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
       source_encoding != format::Encoding::kF32)
     return Bad("quantize route source must be BF16, F16 or F32", Rule::kQuantization);
-  if (target_encoding != format::Encoding::kQ4_K && target_encoding != format::Encoding::kQ4_0)
-    return Bad("quantize route target must be Q4_K or Q4_0", Rule::kQuantization);
+  if (target_encoding != format::Encoding::kQ4_K && target_encoding != format::Encoding::kQ4_0 &&
+      target_encoding != format::Encoding::kQ4_1)
+    return Bad("quantize route target must be Q4_K, Q4_0 or Q4_1", Rule::kQuantization);
   const auto& target_info = format::Info(target_encoding);
   if (rows == 0 || cols == 0 || cols % target_info.block_elements != 0)
     return Bad("quantize route shape is not a positive multiple of the block size",
@@ -735,7 +825,13 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Quantize(format::Encoding sou
   out.input_bytes_ = in_bytes;
   out.output_bytes_ = out_bytes;
   out.source_encoding_ = source_encoding;
-  out.quantize_target_ = target_encoding == format::Encoding::kQ4_K ? 1U : 2U;
+  if (target_encoding == format::Encoding::kQ4_K) {
+    out.quantize_target_ = 1U;
+  } else if (target_encoding == format::Encoding::kQ4_1) {
+    out.quantize_target_ = 3U;
+  } else {
+    out.quantize_target_ = 2U;
+  }
   return out;
 }
 std::uint64_t PartRouteExecution::held_bytes() const {

@@ -1606,7 +1606,8 @@ TEST(ImportRouteTest, QuantizeQ4_0AndQ4KStreamAcrossChunksAndMatchGgmlLayout) {
   }
   const std::vector<std::byte> src_bf16 = EncodeBf16(src_f32);
 
-  for (const format::Encoding target : {format::Encoding::kQ4_0, format::Encoding::kQ4_K}) {
+  for (const format::Encoding target :
+       {format::Encoding::kQ4_0, format::Encoding::kQ4_1, format::Encoding::kQ4_K}) {
     auto plan = PartRoutePlan::Quantize(format::Encoding::kBF16, target, kRows, kCols);
     ASSERT_TRUE(plan) << plan.error().ToString();
     const auto& info = format::Info(target);
@@ -1632,9 +1633,21 @@ TEST(ImportRouteTest, QuantizeQ4_0AndQ4KStreamAcrossChunksAndMatchGgmlLayout) {
                                     std::size_t{511}, std::size_t{1025}, std::size_t{8192}}) {
       Check(*plan, src_bf16, whole, chunk, ws);
     }
-    const std::vector<float> deq = target == format::Encoding::kQ4_K
-                                       ? DequantizeQ4K(whole, src_f32.size())
-                                       : DequantizeQ4_0(whole, src_f32.size());
+    std::vector<float> deq;
+    if (target == format::Encoding::kQ4_K) {
+      deq = DequantizeQ4K(whole, src_f32.size());
+    } else if (target == format::Encoding::kQ4_1) {
+      const format::TensorFormat q41_fmt{.encoding = format::Encoding::kQ4_1,
+                                         .layout = format::Layout::kGgmlBlocks,
+                                         .shape = {.ne = {kCols, kRows, 1, 1}, .rank = 2}};
+      const std::array<kernels::reference::PartView, 1> parts{
+          {{.role = PartRole::kData, .bytes = whole}}};
+      auto decoded = kernels::reference::DecodeLinearToF32(q41_fmt, parts);
+      ASSERT_TRUE(decoded);
+      deq = std::move(*decoded);
+    } else {
+      deq = DequantizeQ4_0(whole, src_f32.size());
+    }
     double sq_err = 0.0;
     double max_err = 0.0;
     for (std::size_t i = 0; i < src_f32.size(); ++i) {
@@ -1650,6 +1663,7 @@ TEST(ImportRouteTest, QuantizeQ4_0AndQ4KStreamAcrossChunksAndMatchGgmlLayout) {
   // Non-multiple cols and non-finite inputs are refused with Rule::kQuantization.
   EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_K, 2, 128));
   EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_0, 2, 48));
+  EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_1, 2, 48));
   EXPECT_FALSE(PartRoutePlan::Quantize(format::Encoding::kQ8_0, format::Encoding::kQ4_K, 2, 256));
 
   auto nan_plan = PartRoutePlan::Quantize(format::Encoding::kBF16, format::Encoding::kQ4_0, 1, 32);
@@ -1665,6 +1679,102 @@ TEST(ImportRouteTest, QuantizeQ4_0AndQ4KStreamAcrossChunksAndMatchGgmlLayout) {
   auto res = run->Consume(0, nan_bytes, sink);
   ASSERT_FALSE(res);
   EXPECT_EQ(res.error().rule, Rule::kQuantization);
+}
+
+TEST(ImportRouteTest, QuantizeQ4_1MatchesGgmlDequantAcrossPositiveNegativeMixedAndConstantBlocks) {
+  // 5 blocks x 32 weights = 160 F32 weights:
+  //   block 0: strictly positive [1.0, 2.55] (verifies unconstrained m > 0)
+  //   block 1: strictly negative [-2.55, -1.0]
+  //   block 2: mixed-sign [-2.0, 2.0]
+  //   block 3: constant non-zero (3.25) -> d == 0, all zero nibbles
+  //   block 4: constant zero (0.0) -> d == 0, m == 0, all zero nibbles
+  constexpr std::uint64_t kRows = 5;
+  constexpr std::uint64_t kCols = 32;
+  std::vector<float> src_f32(kRows * kCols, 0.0F);
+  for (std::size_t j = 0; j < 32; ++j) {
+    src_f32[j] = 1.0F + (static_cast<float>(j) * 0.05F);
+    src_f32[32 + j] = -2.55F + (static_cast<float>(j) * 0.05F);
+    src_f32[64 + j] = (std::sin(static_cast<float>(j) * 0.31F) * 1.8F) - 0.15F;
+    src_f32[96 + j] = 3.25F;
+    src_f32[128 + j] = 0.0F;
+  }
+  std::vector<std::byte> src_bytes(src_f32.size() * sizeof(float));
+  std::memcpy(src_bytes.data(), src_f32.data(), src_bytes.size());
+
+  auto plan =
+      PartRoutePlan::Quantize(format::Encoding::kF32, format::Encoding::kQ4_1, kRows, kCols);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  EXPECT_EQ(plan->input_bytes(), src_bytes.size());
+  EXPECT_EQ(plan->output_bytes(), kRows * 20U);
+
+  std::vector<std::byte> ws(static_cast<std::size_t>(plan->workspace_bytes()));
+  std::vector<std::byte> whole(static_cast<std::size_t>(plan->output_bytes()));
+  {
+    auto run = plan->Start(ws);
+    ASSERT_TRUE(run);
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> bytes) -> std::expected<void, Error> {
+      std::ranges::copy(bytes, whole.begin() + static_cast<std::ptrdiff_t>(at));
+      return {};
+    };
+    ASSERT_TRUE(run->Consume(0, src_bytes, sink));
+    ASSERT_TRUE(run->Finish());
+  }
+  for (const std::size_t chunk :
+       {std::size_t{1}, std::size_t{7}, std::size_t{19}, std::size_t{63}, std::size_t{129}}) {
+    Check(*plan, src_bytes, whole, chunk, ws);
+  }
+
+  // Positive-only block must store a positive min (no clamping to <= 0).
+  EXPECT_GT(DecodeF16Le(whole.data() + 2), 0.5F);
+  // Constant non-zero block must store d == 0, m == 3.25, and zero nibbles.
+  const std::byte* const_blk = whole.data() + (std::size_t{3} * std::size_t{20});
+  EXPECT_EQ(DecodeF16Le(const_blk), 0.0F);
+  EXPECT_FLOAT_EQ(DecodeF16Le(const_blk + 2), 3.25F);
+  for (std::size_t j = 0; j < 16; ++j) {
+    EXPECT_EQ(const_blk[4 + j], std::byte{0});
+  }
+
+  // Decode with GGML's real dequantize_row_q4_1 via DecodeLinearToF32.
+  const format::TensorFormat q41_fmt{.encoding = format::Encoding::kQ4_1,
+                                     .layout = format::Layout::kGgmlBlocks,
+                                     .shape = {.ne = {kCols, kRows, 1, 1}, .rank = 2}};
+  const std::array<kernels::reference::PartView, 1> parts{
+      {{.role = PartRole::kData, .bytes = whole}}};
+  auto decoded = kernels::reference::DecodeLinearToF32(q41_fmt, parts);
+  ASSERT_TRUE(decoded);
+  ASSERT_EQ(decoded->size(), src_f32.size());
+
+  // Positive-only and negative-only ranges have width 1.55 -> step ~0.103 -> max err <= 0.06.
+  for (std::size_t j = 0; j < 64; ++j) {
+    EXPECT_NEAR((*decoded)[j], src_f32[j], 0.065F);
+  }
+  // Mixed-sign block [-1.95, 1.65] -> step ~0.24 -> max err <= 0.16.
+  for (std::size_t j = 64; j < 96; ++j) {
+    EXPECT_NEAR((*decoded)[j], src_f32[j], 0.16F);
+  }
+  // Constant blocks reconstruct exactly.
+  for (std::size_t j = 96; j < 128; ++j) EXPECT_FLOAT_EQ((*decoded)[j], 3.25F);
+  for (std::size_t j = 128; j < 160; ++j) EXPECT_FLOAT_EQ((*decoded)[j], 0.0F);
+
+  // Non-finite (NaN / Inf) inputs are refused with Rule::kQuantization.
+  for (const float bad_val :
+       {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    auto bad_plan = PartRoutePlan::Quantize(format::Encoding::kF32, format::Encoding::kQ4_1, 1, 32);
+    ASSERT_TRUE(bad_plan);
+    std::vector<float> bad_vals(32, 0.25F);
+    bad_vals[19] = bad_val;
+    std::vector<std::byte> bad_bytes(bad_vals.size() * sizeof(float));
+    std::memcpy(bad_bytes.data(), bad_vals.data(), bad_bytes.size());
+    std::vector<std::byte> bad_ws(static_cast<std::size_t>(bad_plan->workspace_bytes()));
+    auto run = bad_plan->Start(bad_ws);
+    ASSERT_TRUE(run);
+    const PartSink sink =
+        [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> { return {}; };
+    auto res = run->Consume(0, bad_bytes, sink);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().rule, Rule::kQuantization);
+  }
 }
 
 }  // namespace

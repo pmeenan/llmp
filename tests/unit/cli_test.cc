@@ -442,6 +442,9 @@ TEST(Cli, ImportTranscodeRejectsUnknownFormat) {
       RunWith({"import", "absent", "--store", "/tmp/llmp-absent-store", "--transcode", "q8_0"});
   EXPECT_EQ(bad.status, llmp::cli::kExitUsage);
   EXPECT_THAT(bad.err, HasSubstr("--transcode"));
+  const Result accepted =
+      RunWith({"import", "absent", "--store", "/tmp/llmp-absent-store", "--transcode", "q4_1"});
+  EXPECT_EQ(accepted.status, llmp::cli::kExitFailure);
 }
 
 }  // namespace

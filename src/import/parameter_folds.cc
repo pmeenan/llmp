@@ -366,9 +366,10 @@ std::expected<std::vector<std::uint32_t>, Error> TrimPaddedExl3Parameters(
 std::expected<std::vector<std::uint32_t>, Error> TranscodeLinearWeights(
     const spec::Stage& stage, std::span<const Tensor> sources, format::Encoding target,
     std::vector<TensorAssembly>& outputs) {
-  if (target != format::Encoding::kQ4_K && target != format::Encoding::kQ4_0) {
-    return std::unexpected(
-        Error{.rule = Rule::kUnsupported, .reason = "--transcode supports only q4_k or q4_0"});
+  if (target != format::Encoding::kQ4_K && target != format::Encoding::kQ4_0 &&
+      target != format::Encoding::kQ4_1) {
+    return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                 .reason = "--transcode supports only q4_k, q4_0 or q4_1"});
   }
   for (const auto& out : outputs) {
     if (format::Info(out.format.encoding).quantized) {
@@ -397,7 +398,8 @@ std::expected<std::vector<std::uint32_t>, Error> TranscodeLinearWeights(
           if (!role) return Bad("a transcode's spec binds a role its component lacks");
           const components::WeightRole& wr = def->roles[*role];
           const bool sensitive_4bit_role =
-              (target == format::Encoding::kQ4_K || target == format::Encoding::kQ4_0) &&
+              (target == format::Encoding::kQ4_K || target == format::Encoding::kQ4_0 ||
+               target == format::Encoding::kQ4_1) &&
               (w.role == "fc" || w.role == "conv_proj" || w.role == "selector_hidden");
           if (!w.stage.empty() || w.part != format::PartRole::kData || w.experts ||
               wr.import_transform.row_table || wr.f32_read || wr.small_parameter ||

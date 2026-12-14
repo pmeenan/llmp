@@ -445,13 +445,15 @@ TEST(ImportParameterFoldsTest, TranscodeLinearWeightsSelectsEligibleLinearsAndRe
   EXPECT_EQ(q4k_out[4].transcode_from, Encoding::kF16);
   EXPECT_EQ(q4k_out[5].format.encoding, Encoding::kBF16);
 
-  // Q4_0: also transcodes ffn_up (ne[0]=128 is a multiple of 32).
-  auto q40_out = outputs;
-  auto res_q40 = TranscodeLinearWeights(stage, sources, Encoding::kQ4_0, q40_out);
-  ASSERT_TRUE(res_q40) << res_q40.error().ToString();
-  EXPECT_EQ(*res_q40, (std::vector<std::uint32_t>{2, 3, 4}));
-  EXPECT_EQ(q40_out[3].format.encoding, Encoding::kQ4_0);
-  EXPECT_EQ(q40_out[3].format.layout, format::Layout::kGgmlBlocks);
+  // Q4_0 and Q4_1: also transcode ffn_up (ne[0]=128 is a multiple of 32).
+  for (const Encoding target : {Encoding::kQ4_0, Encoding::kQ4_1}) {
+    auto q4_out = outputs;
+    auto res_q4 = TranscodeLinearWeights(stage, sources, target, q4_out);
+    ASSERT_TRUE(res_q4) << res_q4.error().ToString();
+    EXPECT_EQ(*res_q4, (std::vector<std::uint32_t>{2, 3, 4}));
+    EXPECT_EQ(q4_out[3].format.encoding, target);
+    EXPECT_EQ(q4_out[3].format.layout, format::Layout::kGgmlBlocks);
+  }
 
   // Already-quantized checkpoint is refused with Rule::kQuantization.
   auto quant_out = outputs;
@@ -506,7 +508,7 @@ TEST(ImportParameterFoldsTest, TranscodeLinearWeightsExcludesSensitiveNonBackbon
   std::vector<Tensor> sources;
   for (const auto& o : outputs) sources.push_back({.name = o.name, .format = o.format});
 
-  for (const Encoding target : {Encoding::kQ4_K, Encoding::kQ4_0}) {
+  for (const Encoding target : {Encoding::kQ4_K, Encoding::kQ4_0, Encoding::kQ4_1}) {
     auto out = outputs;
     auto res = TranscodeLinearWeights(stage, sources, target, out);
     ASSERT_TRUE(res) << res.error().ToString();

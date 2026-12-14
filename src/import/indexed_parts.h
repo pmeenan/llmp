@@ -124,7 +124,7 @@ struct TensorAssembly {
   bool trim_zero_tail = false;
   // Opt-in lossy transcode (D-108 Clause 4): the dense source encoding
   // (`kBF16`, `kF16`, or `kF32`) quantized row-wise into `format.encoding`
-  // (`kQ4_K` or `kQ4_0`, `kGgmlBlocks`).
+  // (`kQ4_K`, `kQ4_0`, or `kQ4_1`, `kGgmlBlocks`).
   std::optional<format::Encoding> transcode_from{};
 };
 struct IndexedPartCost {

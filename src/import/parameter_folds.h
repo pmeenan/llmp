@@ -91,14 +91,14 @@ std::expected<std::vector<std::uint32_t>, Error> TrimPaddedExl3Parameters(
     const spec::Stage& stage, std::vector<TensorAssembly>& outputs);
 
 // Opt-in lossy quantization (D-108 Clause 4): transcodes eligible 2D dense
-// F16/BF16/F32 linear projection weights of `stage` into `target` (`kQ4_K` or
-// `kQ4_0`, `kGgmlBlocks`). Refuses if any output in `outputs` is already
-// quantized (`Rule::kQuantization`). Preserves 1D norms/biases, 3D kernels,
-// embeddings/row tables (`row_table`), `lm_head` (`output.weight`),
+// F16/BF16/F32 linear projection weights of `stage` into `target` (`kQ4_K`,
+// `kQ4_0`, or `kQ4_1`, `kGgmlBlocks`). Refuses if any output in `outputs` is
+// already quantized (`Rule::kQuantization`). Preserves 1D norms/biases, 3D
+// kernels, embeddings/row tables (`row_table`), `lm_head` (`output.weight`),
 // `small_parameter` / `f32_read` roles, roles whose accepted encodings omit
 // `target`, and any matrix whose inner dimension `ne[0]` is not a multiple of
-// the target block size (256 for Q4_K, 32 for Q4_0). Returns the transcoded
-// output indices in order.
+// the target block size (256 for Q4_K, 32 for Q4_0 and Q4_1). Returns the
+// transcoded output indices in order.
 std::expected<std::vector<std::uint32_t>, Error> TranscodeLinearWeights(
     const spec::Stage& stage, std::span<const Tensor> sources, format::Encoding target,
     std::vector<TensorAssembly>& outputs);
