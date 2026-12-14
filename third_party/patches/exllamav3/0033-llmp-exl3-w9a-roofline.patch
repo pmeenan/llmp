@@ -1,0 +1,234 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+index b7209b29..d13989e4 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -203,8 +203,8 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     constexpr bool kUseR1 = (M_MODE >= 2);
+     constexpr int kMTiles = (M_MODE == 3) ? 2 : 1;
+ 
+-    const int ks = blockIdx.x % p.ksplit;
+-    const int global_group = blockIdx.x / p.ksplit;
++    const int global_group = static_cast<int>(blockIdx.x) % p.total_groups;
++    const int ks = static_cast<int>(blockIdx.x) / p.total_groups;
+ 
+     int sib = 0;
+     #pragma unroll
+@@ -506,42 +506,44 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     }
+     else if constexpr (bits == 5)
+     {
+-        constexpr int kLocalPf = (M_MODE == 3) ? 2 : (M_MODE == 0 ? 3 : kPf);
+-        const size_t stride2_k5 = (size_t)ntiles * 20u;
+-        const uint2* bp2_k5 = reinterpret_cast<const uint2*>(sib_trellis)
+-                             + (size_t)ks0 * stride2_k5
+-                             + (size_t)(group * 8 + wn * kWnt) * 20u
++        constexpr int kLocalPf = (M_MODE == 3) ? 2 : kPf;
++        const size_t stride4_k5 = (size_t)ntiles * 10u;
++        const uint4* bp4_k5 = reinterpret_cast<const uint4*>(sib_trellis)
++                             + (size_t)ks0 * stride4_k5
++                             + (size_t)(group * 8 + wn * kWnt) * 10u
+                              + lane;
+-        auto ld_b2_k5 = [&](int i, int t) -> uint2
++        auto ld_b4_k5 = [&](int i) -> uint4
+         {
+-            if (lane >= 20) return make_uint2(0u, 0u);
+-            const uint2* ptr = bp2_k5 + (size_t)i * stride2_k5 + (size_t)t * 20u;
++            if (lane >= 20) return make_uint4(0u, 0u, 0u, 0u);
++            const uint4* ptr = bp4_k5 + (size_t)i * stride4_k5;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+-            uint2 v;
+-            asm volatile("ld.global.cs.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;\n"
+-                         : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_evict_policy));
++            uint4 v;
++            asm volatile("ld.global.cs.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;\n"
++                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                         : "l"(ptr), "l"(l2_evict_policy));
+             return v;
+ #else
+             return __ldcs(ptr);
+ #endif
+         };
+ 
+-        uint2 pf[kLocalPf][kWnt];
++        uint4 pf[kLocalPf];
+         #pragma unroll
+         for (int d = 0; d < kLocalPf; ++d)
+             if (d < myn)
+-                #pragma unroll
+-                for (int t = 0; t < kWnt; ++t)
+-                    pf[d][t] = ld_b2_k5(d, t);
++                pf[d] = ld_b4_k5(d);
+ 
+         const uint32_t idx2 = ((40u * lane + 1319u) >> 5) - 40u;
+         const uint32_t idx1 = idx2 - 1u;
+         const uint32_t idx0 = idx1 ? (idx1 - 1u) : 39u;
+-        const uint32_t k0_init = idx0 >> 1;
+-        const uint32_t k1_init = (k0_init + 1u) < 20u ? (k0_init + 1u) : 0u;
++        const uint32_t q0_init = idx0 >> 2;
++        const uint32_t r0_init = idx0 & 3u;
++        const uint32_t q1_init = (q0_init + 1u) < 10u ? (q0_init + 1u) : 0u;
++        const uint32_t sx_init = (r0_init == 0u) ? q0_init : q1_init;
++        const uint32_t sy_init = (r0_init <= 1u) ? q0_init : q1_init;
+         const uint32_t sh5_init = (24u - (lane << 3)) & 31u;
+-        const uint32_t k5_meta = (k0_init & 31u) | ((k1_init & 31u) << 5) |
+-                                 (sh5_init << 10) | ((idx0 & 1u) << 15);
++        const uint32_t k5_meta = q0_init | (sx_init << 4) | (sy_init << 8) |
++                                 (r0_init << 12) | (sh5_init << 14);
+ 
+         for (int ib = 0; ib < myn; ib += kLocalPf)
+         {
+@@ -551,17 +553,9 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                 const int i = ib + d;
+                 if (i >= myn) break;
+ 
+-                uint2 bw[kWnt];
+-                #pragma unroll
+-                for (int t = 0; t < kWnt; ++t)
+-                    bw[t] = pf[d][t];
+-
++                const uint4 bw = pf[d];
+                 if (i + kLocalPf < myn)
+-                {
+-                    #pragma unroll
+-                    for (int t = 0; t < kWnt; ++t)
+-                        pf[d][t] = ld_b2_k5(i + kLocalPf, t);
+-                }
++                    pf[d] = ld_b4_k5(i + kLocalPf);
+ 
+                 const size_t k_off = static_cast<size_t>((ks0 + i - a_k_base) * 8 + (lane & 3));
+                 FragB a01[kMTiles], a23[kMTiles];
+@@ -582,20 +576,22 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                     }
+                 }
+ 
+-                const uint32_t k0 = k5_meta & 31u;
+-                const uint32_t k1 = (k5_meta >> 5) & 31u;
+-                const int sh5 = static_cast<int>((k5_meta >> 10) & 31u);
+-                const bool odd0 = (k5_meta & (1u << 15)) != 0u;
++                const uint32_t q0 = k5_meta & 15u;
++                const uint32_t sx = (k5_meta >> 4) & 15u;
++                const uint32_t sy = (k5_meta >> 8) & 15u;
++                const uint32_t r0 = (k5_meta >> 12) & 3u;
++                const int sh5 = static_cast<int>((k5_meta >> 14) & 31u);
+                 #pragma unroll
+                 for (int t = 0; t < kWnt; ++t)
+                 {
+-                    const uint32_t px = __shfl_sync(0xffffffffu, bw[t].x, k0);
+-                    const uint32_t py = __shfl_sync(0xffffffffu, bw[t].y, k0);
+-                    const uint32_t qx = __shfl_sync(0xffffffffu, bw[t].x, k1);
+-                    const uint32_t qy = __shfl_sync(0xffffffffu, bw[t].y, k1);
+-                    const uint32_t u0 = odd0 ? py : px;
+-                    const uint32_t u1 = odd0 ? qx : py;
+-                    const uint32_t u2 = odd0 ? qy : qx;
++                    const uint32_t base = static_cast<uint32_t>(t * 10);
++                    const uint32_t w0 = __shfl_sync(0xffffffffu, bw.x, base + sx);
++                    const uint32_t w1 = __shfl_sync(0xffffffffu, bw.y, base + sy);
++                    const uint32_t w2 = __shfl_sync(0xffffffffu, bw.z, base + q0);
++                    const uint32_t w3 = __shfl_sync(0xffffffffu, bw.w, base + q0);
++                    const uint32_t u0 = (r0 & 2u) ? ((r0 & 1u) ? w3 : w2) : ((r0 & 1u) ? w1 : w0);
++                    const uint32_t u1 = (r0 & 2u) ? ((r0 & 1u) ? w0 : w3) : ((r0 & 1u) ? w2 : w1);
++                    const uint32_t u2 = (r0 & 2u) ? ((r0 & 1u) ? w1 : w0) : ((r0 & 1u) ? w3 : w2);
+                     FragB f0, f1;
+                     dq8_regs_5bits<cb>(u0, u1, u2, sh5, f0, f1);
+                     #pragma unroll
+@@ -606,7 +602,7 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+                     }
+                 }
+ 
+-                if (((i + 1) % kFold) == 0 || i + 1 == myn)
++                if ((kLocalPf == kFold ? (d == kFold - 1) : (((i + 1) % kFold) == 0)) || i + 1 == myn)
+                 {
+                     #pragma unroll
+                     for (int mt = 0; mt < kMTiles; ++mt)
+@@ -759,8 +755,8 @@ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+     if (!p.a_global) __syncthreads();
+     float* sh_red = reinterpret_cast<float*>(smem_dyn);
+ 
+-    const int ep_ks = static_cast<int>(blockIdx.x) % p.ksplit;
+-    const int ep_global_group = static_cast<int>(blockIdx.x) / p.ksplit;
++    const int ep_global_group = static_cast<int>(blockIdx.x) % p.total_groups;
++    const int ep_ks = static_cast<int>(blockIdx.x) / p.total_groups;
+     int ep_sib = 0;
+     #pragma unroll
+     for (int s = 1; s < 4; ++s)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 92137eac..3e473d2d 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -542,8 +542,9 @@ __device__ __forceinline__ void gemv_tile
+     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+-    uint64_t l2_evict_policy = 0;
+-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
++    [[maybe_unused]] uint64_t l2_evict_policy = 0;
++    if constexpr (!WIDE || !VEC2_LOAD)
++        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
+ #endif
+ 
+     auto ld_b2 = [&] (int i) -> uint2
+@@ -1341,10 +1342,10 @@ void exl3_moe_coop_a_fused_kernel(const MoeCoopParams p)
+ #endif
+ 
+     const int item = blockIdx.x;
+-    const int ks = item % p.ksplit_a;
+-    const int rem = item / p.ksplit_a;
+-    const int run_idx = rem / ng;
+-    const int group = rem % ng;
++    const int group = item % ng;
++    const int rem = item / ng;
++    const int ks = rem % p.ksplit_a;
++    const int run_idx = rem / p.ksplit_a;
+     int nrows = 0;
+     if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+     {
+@@ -1525,12 +1526,12 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ #endif
+ 
+     const int item = blockIdx.x;
+-    const bool is_gate = p.gated && (item % nproj) == 0;
+-    const int rem = item / nproj;
++    const int group = item % ng;
++    const int rem = item / ng;
+     const int ks = rem % p.ksplit_a;                 // split-k index: partial output rows
+     const int rem2 = rem / p.ksplit_a;
+-    const int run_idx = rem2 / ng;
+-    const int group = rem2 % ng;
++    const bool is_gate = p.gated && (rem2 % nproj) == 0;
++    const int run_idx = rem2 / nproj;
+     int nrows = 0;
+     if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+     {
+@@ -1586,7 +1587,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+ 
+     const int nproj_ep = p.gated ? 2 : 1;
+     const int ng_ep = p.I / TCOLS;
+-    const int group_ep = (static_cast<int>(blockIdx.x) / (nproj_ep * p.ksplit_a)) % ng_ep;
++    const int group_ep = static_cast<int>(blockIdx.x) % ng_ep;
+     for (int r = 0; r < nrows; ++r)
+     for (int j = 0; j < CPB; ++j)
+     {
+@@ -1694,10 +1695,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     }
+ 
+     const int item = blockIdx.x;
+-    const int ks = item % p.ksplit_b;
+-    const int rem = item / p.ksplit_b;
+-    const int run_idx = rem / ng;
+-    const int group = rem % ng;
++    const int group = item % ng;
++    const int rem = item / ng;
++    const int ks = rem % p.ksplit_b;
++    const int run_idx = rem / p.ksplit_b;
+     int nrows = 0;
+     if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+     {
+@@ -1719,7 +1720,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+                                   k_begin, k_end, p.Ho / 16, group, sh_red, sh_stage);
+     }
+ 
+-    const int group_ep = (static_cast<int>(blockIdx.x) / p.ksplit_b) % (p.Ho / TCOLS);
++    const int group_ep = static_cast<int>(blockIdx.x) % (p.Ho / TCOLS);
+     bool did_write = false;
+     for (int r = 0; r < nrows; ++r)
+     for (int j = 0; j < CPB; ++j)

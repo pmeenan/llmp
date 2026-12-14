@@ -211,6 +211,17 @@
   early `ks = 1` threshold to `base >= wave_slots && base_bal >= 0.85f`
   (eliminating split-K overhead at `T = 2` while keeping `T = 1` at `ks = 3`).
   Candidate upstream decode GEMV and MoE improvements.
+  Patch `0033-llmp-exl3-w9a-roofline.patch` adds Wave 9A LPDDR5X row-buffer
+  locality and 5-bpw vectorized load optimizations
+  (`quant/exl3_moe_coop_kernel.cuh`, `quant/exl3_gemv_128_pdl.cuh`): switches
+  `exl3_moe_coop_{a,a_fused,b}_kernel` and `exl3_gemv_128_pdl_kernel` to
+  `group`-fastest CTA indexing so adjacent 128-column groups stream from
+  adjacent row buffers, guards the unused `createpolicy` in `gemv_tile` behind
+  `if constexpr (!WIDE || !VEC2_LOAD)`, and vectorizes `bits == 5` weight loads
+  in `exl3_gemv_128_pdl_kernel` from two 64-bit `uint2` loads to a single
+  128-bit `uint4` (`ld.global.cs.L2::cache_hint.v4.b32`, `lanes < 20`) with
+  `kLocalPf = 4 == kFold` (50% fewer `LDG`s and zero runtime modulo).
+  Candidate upstream decode GEMV and MoE improvements.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 
