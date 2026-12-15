@@ -3302,6 +3302,48 @@ jointly batched prompt scoring and streamed literal output are future work.
 Validated on Spark on 2026-09-30 against completed native target rows for
 short DeepSeek and Qwen prompts, with speculation on and off.
 
+## Metrics
+
+Prometheus `/metrics` for sparkDash and other scrapers (D-044; plan.md M6
+"vLLM-compatible Prometheus `/metrics` for sparkDash"). The data side is
+`runtime/metrics.h`: the driver owns a `metrics::Metrics`, registers each
+configured LLM alias once, adds to its live values where each count arises
+and publishes an immutable `Snapshot` at each completed unit; the I/O thread
+takes the latest snapshot (a pointer copy under a mutex only the handoff
+uses, no wait on the driver, no catalog or scheduler lock, D-007) and
+`metrics::Render`s it as Prometheus text format 0.0.4. The `GET /metrics`
+route and the counting hooks are M6 slice A3's, still open: until it lands
+nothing serves this text.
+
+- **Labels are bounded.** `model_name` is a registered alias only (a hook
+  given any other name finds nothing); every registered alias's series are
+  written whether or not its model is resident, so counters never vanish
+  across a swap. Counts, aliases, the build version and fixed memory-part
+  names only: no request or output text can reach the output (D-014).
+- **vLLM's names, where the meaning matches.** Names, types, HELP text and
+  the TTFT and inter-token-latency buckets follow vLLM's
+  `vllm/v1/metrics/loggers.py`, `buckets.py` and
+  `vllm/v1/spec_decode/metrics.py` at commit `7ba3df63cbe2` (main,
+  2026-09-28; no release tag in the checkout): `vllm:num_requests_running`,
+  `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` (no sample for a
+  model without live state), `vllm:prompt_tokens_total`,
+  `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`,
+  `vllm:generation_tokens_total`, `vllm:time_to_first_token_seconds`,
+  `vllm:inter_token_latency_seconds` and the three
+  `vllm:spec_decode_num_*_total` counters. vLLM also labels `engine` (its
+  engine-core index), which llmpalooza does not have. `num_preemptions`,
+  `cache_config_info` and `iteration_tokens_total` are not published: their
+  meanings differ.
+- **llmpalooza's own** (`llmp_`): `llmp_build_info{version}`,
+  `llmp_model_resident`, `llmp_request_yields_total`, `llmp_swaps_total`,
+  `llmp_swap_seconds` (own buckets, 0.1 s to 640 s),
+  `llmp_swap_read_bytes_total`, per model `llmp_spills_total`,
+  `llmp_spilled_bytes_total`, `llmp_spill_seconds_total`,
+  `llmp_restores_total`, `llmp_restored_bytes_total`,
+  `llmp_restore_seconds_total`, `llmp_page_in_events_total`,
+  `llmp_memory_budget_bytes` and `llmp_memory_charged_bytes{part}` (`fixed`,
+  `workspace`, `plan_floor`, `request`, `token`).
+
 ## Limits
 
 - One process, one model resident at a time: M3's full swap. Partial

@@ -534,6 +534,13 @@ to the MoE component, without which TP cannot be expressed.
 
 **Models, in this order:**
 
+*Single-Spark GLM-5.3 head start (2026-12-12 to 2026-12-15, owner):* a side
+quest ahead of M4 brought up GLM-5.3-Flash EXL3 2.5 bpw with its DFlash2
+drafter on one Spark (served, D-126 quality gates pass; D-142 not qualified:
+prefill 8K `0.992×`, speculative decode `0.72–0.80×` vs Mia,
+[record](experiments/glm53-d142-abba-20261214.md)). The owner accepted its
+current performance on 2026-12-15; closing the decode gap is M4 work.
+
 *Note, 2026-09-29:* the recipe moves fast; re-pin it at M4 entry. Its
 2026-09-28 changes (#281 FP8 on most of the path with KDA in BF16:
 decode 3.9–5.2% and 16K/64K prefill TTFT 11.5–12.6% faster; #292
@@ -845,7 +852,7 @@ D-055 measurements, 4-host verification, and explicit hand-offs (Cursor stays
 an explicit gap; `x-claude-code-context-compacted` release moves to M6;
 advanced grammar moves to M7; full Ollama `/api/chat` moves to M10).
 
-## M6 — First useful product: A→B→A with partial retention  `pending`
+## M6 — First useful product: A→B→A with partial retention  `in progress`
 
 Goal: two small model contexts share one local budget. Switching to B
 displaces only what B needs, retained conversation state lets A resume
@@ -857,7 +864,11 @@ retention policy around it.
 **Entry:** M5 exit with its capacity values pinned, plus everything
 [M6 entry pins](retention-policy.md#what-m6-entry-pins): the frozen
 transcript, budgets and reference paths among them, and the spill write
-budget from the drive's rated endurance. EXL3 switching budgets come from
+policy. *Owner, 2026-12-15:* the write policy is device-agnostic, not pinned
+from one drive's rated endurance: writes are minimized but available when
+needed (write only under pressure, never write a block twice, a value gate,
+and a capacity-proportional burst-and-refill budget; R5 in
+[m6-schedule.md](m6-schedule.md) records it as a D-055 amendment). EXL3 switching budgets come from
 new matched controls ([exl3-bringup.md](exl3-bringup.md)).
 
 **Scope:**
@@ -965,7 +976,8 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             - **vLLM-named series, only where the meaning matches vLLM's**
               (D-044). Names, types and histogram buckets are checked against a
               pinned vLLM release's metrics source when built, not from memory
-              (rule 3). Where each count comes from:
+              (rule 3): vLLM main `7ba3df63cbe2` (2026-09-28; the local
+              checkout has no release tag), `runtime/metrics.h`. Where each count comes from:
               - `vllm:prompt_tokens_total` (counter): the turn's reused tokens at
                 admission (`Usage::cached_tokens`, `api.h`, set from the branch's
                 reuse in `service_backend.cc`), then each prefill chunk's rows as

@@ -14,7 +14,8 @@
 # calibration on the machine (model_settings.h, calibration.h; D-103),
 # hang recovery's ladder (hang_ladder.h, D-102), and the records of
 # conversations kept across a restart with their keeper (kept_record.h,
-# state_keeper.h, D-105) and the vision models' fit memo (fit_memo.h), all
+# state_keeper.h, D-105), the vision models' fit memo (fit_memo.h) and the
+# `/metrics` snapshot and its Prometheus text (metrics.h, D-044), all
 # vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                 api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_responses.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
@@ -22,7 +23,7 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   kept_record.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
-                                  memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
+                                  memory_policy.cc metrics.cc prefix_key.cc prefill.cc pressure_trim.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_platform
