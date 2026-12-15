@@ -481,6 +481,29 @@ hits, resident and spilled bytes, spill traffic and demotions. Clients see
 a continuation's scope mismatch as an ordinary miss. Token IDs, prompts and state contents
 are never logged (D-014).
 
+**As built: the retention index (M6).** `runtime/retention_index.h` holds
+the host side of this policy, independent of how state is stored: entries
+name their state by an opaque handle the catalog's retention claims
+resolve, and every entry it ends is handed back so those claims drop. An
+entry keeps its identity (`PrefixDomain`: artifact, plan and non-text
+inputs), its tokens with `prefix_key.h`'s chained 64-token digests (which
+only locate a match; reuse is confirmed token by token), its restore
+points (any position from a lowest resumable one, or recorded snapshots
+only) and, for continuations, where the request's input ended (its state
+must resume there), scope, lineage, branch, tip or superseded with its
+grace turns, and release affinity. A shared prefix is reused only through
+its whole recorded end (falling back to a shorter one), never in part, so
+another scope cannot probe it token by token; a continuation is continued
+once reuse reaches its input end, so a rewritten generated tail still
+continues it. Lookup is admission's: a queued request pins nothing, and the
+ticket it returns lets retirement supersede (or a final request release)
+only the same live tip, in the ticket's scope and lineage. Idle ages run on
+the boot-time clock, so suspend counts. Miss reasons come from live entries
+that could not serve (expired, insufficient coverage) and from digest-only
+records of ended entries at their exact end (`ComputePrefixEndpointKey`),
+bounded by the two entry caps; an ended entry under the same artifact but
+another plan reports incompatible identity.
+
 ## M6 acceptance workload
 
 ### Models, orientations and budgets

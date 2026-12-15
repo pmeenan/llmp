@@ -857,6 +857,9 @@ target_link_libraries(speech_prompt_models_test PRIVATE llmp_chat llmp_tokenizer
                                                         llmp_base llmp_test_golden llmp_test_v1_frozen)
 llmp_gtest(speech_prompt_models_test TEST_PREFIX unit. PROPERTIES LABELS models)
 add_executable(chat_test chat_test.cc)
+add_executable(retention_index_test retention_index_test.cc)
+target_link_libraries(retention_index_test PRIVATE llmp_runtime llmp_base)
+llmp_gtest(retention_index_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(turn_reuse_test turn_reuse_test.cc)
 target_link_libraries(turn_reuse_test PRIVATE llmp_runtime llmp_chat llmp_tokenizer llmp_base)
 llmp_gtest(turn_reuse_test TEST_PREFIX unit. PROPERTIES LABELS unit
