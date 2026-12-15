@@ -143,6 +143,30 @@ TEST(Exl3Mxfp8GpuTest, RefusesUnsupportedCapabilities) {
   EXPECT_FALSE(exl3::DenseMxfp8Supported(llmp::execution::kHwFp8));
   EXPECT_FALSE(exl3::DenseMxfp8Supported(llmp::execution::kBlockScaledMma));
 
+  // Even when a device has kHwFp8 | kBlockScaledMma (e.g. sm_100), dense MXFP8
+  // must refuse if the build has no compiled CUTLASS image for that arch.
+  constexpr std::uint32_t kBoth = llmp::execution::kHwFp8 | llmp::execution::kBlockScaledMma;
+  EXPECT_FALSE(llmp::kernels::device::mxfp8::CompiledForDevice(86U));
+  EXPECT_FALSE(llmp::kernels::device::mxfp8::CompiledForDevice(100U));
+  EXPECT_FALSE(exl3::DenseMxfp8Supported(kBoth, 86U));
+  EXPECT_FALSE(exl3::DenseMxfp8Supported(kBoth, 100U));
+
+  // Probing active-device CUTLASS image availability must never pollute CUDA
+  // error state, whether the active GPU has a compiled image or not.
+  int count = 0;
+  if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+    cudaDeviceProp prop{};
+    ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+    const auto arch = static_cast<std::uint32_t>((prop.major * 10) + prop.minor);
+    const bool compiled = llmp::kernels::device::mxfp8::CompiledForDevice(arch);
+    EXPECT_EQ(llmp::kernels::device::mxfp8::Available(), compiled);
+    EXPECT_EQ(llmp::kernels::device::mxfp8::GroupedGemmAvailable(), compiled);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    if (compiled) {
+      EXPECT_TRUE(exl3::DenseMxfp8Supported(llmp::execution::FeaturesForArch(arch), arch));
+    }
+  }
+
   const exl3::DenseMxfp8Operands empty{};
   auto res = exl3::LaunchDenseMxfp8(nullptr, 0, 48, 0U, empty);
   ASSERT_FALSE(res);

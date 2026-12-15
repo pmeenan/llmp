@@ -13,8 +13,12 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
+#include <system_error>
 #include <type_traits>
 
 #include "cute/tensor.hpp"
@@ -255,9 +259,79 @@ typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int 
   return arguments;
 }
 
+#ifndef LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES
+#define LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES ""
+#endif
+
+bool ArchListSatisfies(std::string_view list, std::uint32_t arch) {
+  std::size_t at = 0;
+  while (at < list.size()) {
+    const std::size_t comma = list.find(',', at);
+    const std::size_t end_pos = comma == std::string_view::npos ? list.size() : comma;
+    const std::string_view entry = list.substr(at, end_pos - at);
+    std::uint32_t compiled_arch = 0;
+    const auto [end, error] =
+        std::from_chars(entry.data(), entry.data() + entry.size(), compiled_arch);
+    if (error == std::errc{} && compiled_arch != 0U) {
+      const bool specific = end != entry.data() + entry.size() && *end == 'a';
+      const bool is_virtual = entry.ends_with("-virtual");
+      const bool matches =
+          is_virtual ? (!specific && arch >= compiled_arch)
+                     : (specific ? arch == compiled_arch
+                                 : (arch / 10U == compiled_arch / 10U && arch >= compiled_arch));
+      if (matches) return true;
+    }
+    if (comma == std::string_view::npos) break;
+    at = comma + 1;
+  }
+  return false;
+}
+
+template <typename KernelT>
+bool KernelImageAvailable() {
+  if (std::string_view(LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES).empty()) return false;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const auto probe = [&]() {
+    int major = 0;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    const auto arch = static_cast<std::uint32_t>((major * 10) + minor);
+    if (!ArchListSatisfies(LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES, arch)) {
+      return false;
+    }
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, cutlass::device_kernel<KernelT>) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return true;
+  };
+  if (device < 64) {
+    static std::atomic<int> cache[64]{};
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) return cached > 0;
+    const bool ok = probe();
+    cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
+  }
+  return probe();
+}
+
 }  // namespace
 
-bool Available() { return true; }
+bool CompiledForDevice(std::uint32_t arch) {
+  return ArchListSatisfies(LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES, arch);
+}
+
+bool Available() { return KernelImageAvailable<typename Config<float>::Kernel>(); }
 
 std::size_t Scratch(const Gemm& gemm, int sms, int device) {
   if (gemm.bf16 && gemm.f16) return 0;
@@ -278,6 +352,9 @@ std::size_t Scratch(const Gemm& gemm, int sms, int device) {
 }
 
 int Run(const Gemm& gemm, int sms, void* stream, int device) {
+  if (!Available()) {
+    return static_cast<int>(cutlass::Status::kErrorArchMismatch) + 1;
+  }
   if (gemm.bf16 && gemm.f16) {
     return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
   }
@@ -297,7 +374,7 @@ int Run(const Gemm& gemm, int sms, void* stream, int device) {
   return RunOf<float>(gemm, sms, cuda_stream, device);
 }
 
-bool GroupedGemmAvailable() { return true; }
+bool GroupedGemmAvailable() { return KernelImageAvailable<GroupKernel>(); }
 
 std::size_t GroupedGemmScratch(int groups, int sms, int device) {
   const GroupArrays arrays = CarveGroupArrays(0, groups);
@@ -306,6 +383,9 @@ std::size_t GroupedGemmScratch(int groups, int sms, int device) {
 }
 
 int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device) {
+  if (!GroupedGemmAvailable()) {
+    return static_cast<int>(cutlass::Status::kErrorArchMismatch) + 1;
+  }
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   const GroupArrays arrays =
       CarveGroupArrays(reinterpret_cast<std::uintptr_t>(gemm.scratch), gemm.groups);
@@ -341,6 +421,7 @@ int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device) {
 
 #else
 
+bool CompiledForDevice(std::uint32_t /*arch*/) { return false; }
 bool Available() { return false; }
 std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/, int /*device*/) { return 0; }
 int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/, int /*device*/) { return 1; }

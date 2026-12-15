@@ -210,6 +210,8 @@ class LaunchContext {
   int sm_count() const { return sm_count_; }
   std::uint64_t l2_bytes() const { return l2_bytes_; }
   CcClass cc_class() const { return cc_class_; }
+  std::uint32_t arch() const { return arch_; }
+  bool fp8_prompt_moe_compiled() const { return fp8_prompt_moe_compiled_; }
   std::uint64_t locks() const { return locks_; }
   bool faulted() const { return faulted_; }
   // The lock area's deferred zeroing is still owed. It is queued by the
@@ -231,7 +233,8 @@ class LaunchContext {
  private:
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,
                 providers::NativeStream native, std::uint64_t locks, int sm_count,
-                std::uint64_t l2_bytes, CcClass cc_class, std::uint32_t features);
+                std::uint64_t l2_bytes, CcClass cc_class, std::uint32_t arch,
+                std::uint32_t features, bool fp8_prompt_moe_compiled);
 
   std::expected<void*, KernelFailure> Begin();
   // `launched` is the launch call's own result.
@@ -246,7 +249,9 @@ class LaunchContext {
   int sm_count_;
   std::uint64_t l2_bytes_;
   CcClass cc_class_;
+  std::uint32_t arch_ = 0U;
   std::uint32_t features_ = 0U;
+  bool fp8_prompt_moe_compiled_ = false;
   bool faulted_ = false;
   bool needs_zero_ = false;
   std::thread::id owner_thread_ = std::this_thread::get_id();

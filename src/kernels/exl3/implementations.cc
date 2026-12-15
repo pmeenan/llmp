@@ -156,9 +156,8 @@ struct Arch {
   bool is_virtual = false;
 };
 
-std::vector<Arch> CompiledArchitectures() {
+std::vector<Arch> ParseCompiledArchitectures(std::string_view list) {
   std::vector<Arch> out;
-  const std::string_view list = LLMP_EXL3_CUDA_ARCHITECTURES;
   std::size_t at = 0;
   while (at < list.size()) {
     const std::size_t comma = std::min(list.find(',', at), list.size());
@@ -175,12 +174,19 @@ std::vector<Arch> CompiledArchitectures() {
   return out;
 }
 
-bool CompiledFor(std::uint32_t arch) {
-  static const std::vector<Arch> compiled = CompiledArchitectures();
+bool ArchitecturesSatisfy(const std::vector<Arch>& compiled, std::uint32_t arch,
+                          std::uint32_t required_version) {
   return std::ranges::any_of(compiled, [&](const Arch& a) {
+    if (a.arch < required_version) return false;
     if (a.is_virtual) return !a.specific && arch >= a.arch;
     return a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch);
   });
+}
+
+bool CompiledFor(std::uint32_t arch, std::uint32_t required_version = 0) {
+  static const std::vector<Arch> compiled =
+      ParseCompiledArchitectures(LLMP_EXL3_CUDA_ARCHITECTURES);
+  return ArchitecturesSatisfy(compiled, arch, required_version);
 }
 
 const execution::OperandFormat* OperandOf(const execution::CapabilityQuery& q,
@@ -390,6 +396,13 @@ std::expected<void, KernelFailure> Takes(const Kernel::Entry& entry, Path path,
 }  // namespace
 
 bool CompiledForDevice(std::uint32_t arch) { return CompiledFor(arch); }
+
+bool Fp8PromptMoeCompiledForDevice(std::uint32_t arch) { return CompiledFor(arch, 89U); }
+
+bool CompiledArchitecturesSatisfy(std::string_view arch_list, std::uint32_t arch,
+                                  std::uint32_t required_version) {
+  return ArchitecturesSatisfy(ParseCompiledArchitectures(arch_list), arch, required_version);
+}
 
 std::vector<execution::Implementation> Implementations() {
   std::vector<execution::Implementation> declared;

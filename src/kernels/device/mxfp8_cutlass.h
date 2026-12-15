@@ -116,8 +116,12 @@ struct Gemm {
   int ldd = 0;       // row stride of D in elements (0 means n)
 };
 
-// Whether the block-scaled MXFP8 kernels are compiled in this build.
+// Whether the block-scaled MXFP8 kernels have a compatible compiled image on
+// the active CUDA device.
 bool Available();
+// Whether this build's block-scaled MXFP8 kernels include a compiled image
+// compatible with compute capability `arch` (e.g. 120 or 121).
+bool CompiledForDevice(std::uint32_t arch);
 // The scratch the product needs on `device` with `sms` SMs.
 std::size_t Scratch(const Gemm& gemm, int sms, int device = 0);
 // Runs the product on `stream` (a cudaStream_t) on `device`. Returns 0; a

@@ -79,6 +79,13 @@
 namespace llmp::kernels::exl3 {
 // Whether the locked build contains executable images for this device.
 bool CompiledForDevice(std::uint32_t arch);
+// Whether the locked build contains an sm_89+ executable image for `arch`
+// (required by the FP8 PromptMoE kernels guarded by `__CUDA_ARCH__ >= 890`).
+bool Fp8PromptMoeCompiledForDevice(std::uint32_t arch);
+// Pure architecture-list matcher used by CompiledForDevice and
+// Fp8PromptMoeCompiledForDevice, exposed for testing against synthetic lists.
+bool CompiledArchitecturesSatisfy(std::string_view arch_list, std::uint32_t arch,
+                                  std::uint32_t required_version = 0);
 
 // What this module declares to the registry.
 std::vector<execution::Implementation> Implementations();

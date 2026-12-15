@@ -28,9 +28,14 @@
 
 namespace llmp::kernels::exl3 {
 
-// True when the device supports hardware FP8 + block-scaled MMA and the
-// CUTLASS MXFP8 kernels are compiled in this build.
-bool DenseMxfp8Supported(std::uint32_t device_features);
+// True when this build's block-scaled MXFP8 CUTLASS kernels include a compiled
+// image compatible with compute capability `arch`.
+bool CompiledForBlockScaledMma(std::uint32_t arch);
+
+// True when the device supports hardware FP8 + block-scaled MMA, the active
+// CUDA device has a compatible compiled CUTLASS MXFP8 kernel image, and (when
+// `arch != 0`) the build contains a CUTLASS MXFP8 image compatible with `arch`.
+bool DenseMxfp8Supported(std::uint32_t device_features, std::uint32_t arch = 0);
 
 // Scratch bytes for quantized input X [m, k] in device::mxfp8::RowsLayout.
 std::uint64_t DenseMxfp8InputScratchBytes(int m, int k);

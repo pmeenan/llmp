@@ -15,6 +15,10 @@ if(LLMP_CUDA)
     # Narrow build without SM120-family archs: compile stubs only.
     set_target_properties(llmp_device_mxfp8 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
+  list(JOIN cutlass_architectures "," cutlass_architecture_text)
+  target_compile_definitions(
+      llmp_device_mxfp8 PRIVATE
+      "LLMP_DEVICE_MXFP8_CUDA_ARCHITECTURES=\"${cutlass_architecture_text}\"")
   # 20012: __host__ __device__ on a defaulted constructor, which CUTLASS's
   # SM100 tile scheduler declares.
   target_compile_options(llmp_device_mxfp8 PRIVATE --expt-relaxed-constexpr

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "execution/registry.h"
+#include "kernels/exl3/implementations.h"
 #include "kernels/exl3/input_conversion.h"
 #include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/pointer_table.h"
@@ -191,11 +192,23 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     }
     areas.push_back(locks);
   }
-  const std::uint32_t features =
-      execution::FeaturesForArch(static_cast<std::uint32_t>(major * 10 + minor));
+  const auto arch = static_cast<std::uint32_t>((major * 10) + minor);
+  const std::uint32_t features = execution::FeaturesForArch(arch);
+  bool fp8_prompt_moe_compiled = Fp8PromptMoeCompiledForDevice(arch);
+  if (fp8_prompt_moe_compiled) {
+    cudaFuncAttributes attr{};
+    if (const void* probe_kernel = llmp_exl3::AddKernelHhh();
+        probe_kernel == nullptr || cudaFuncGetAttributes(&attr, probe_kernel) != cudaSuccess) {
+      (void)cudaGetLastError();
+      fp8_prompt_moe_compiled = false;
+    } else {
+      const int effective_version = attr.ptxVersion > 0 ? attr.ptxVersion : attr.binaryVersion;
+      fp8_prompt_moe_compiled = effective_version >= 89;
+    }
+  }
   auto result = std::unique_ptr<LaunchContext>(new LaunchContext(
       device, execution, stream, *native, locks, sm_count, static_cast<std::uint64_t>(l2_cache),
-      UpstreamCcClass(major, minor), features));
+      UpstreamCcClass(major, minor), arch, features, fp8_prompt_moe_compiled));
   result->needs_zero_ = defer_zero;
   return result;
 }
@@ -203,7 +216,8 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
 LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
                              providers::StreamId stream, providers::NativeStream native,
                              std::uint64_t locks, int sm_count, std::uint64_t l2_bytes,
-                             CcClass cc_class, std::uint32_t features)
+                             CcClass cc_class, std::uint32_t arch, std::uint32_t features,
+                             bool fp8_prompt_moe_compiled)
     : device_(device),
       execution_(execution),
       stream_(stream),
@@ -212,7 +226,9 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
       sm_count_(sm_count),
       l2_bytes_(l2_bytes),
       cc_class_(cc_class),
-      features_(features) {}
+      arch_(arch),
+      features_(features),
+      fp8_prompt_moe_compiled_(fp8_prompt_moe_compiled) {}
 
 LaunchContext::~LaunchContext() {
   const std::scoped_lock lock(LockAreasMutex());
@@ -944,9 +960,11 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   if ((features_ & execution::kF16Mma) == 0U &&
       (o.state_g == 0 || o.state_u == 0 || o.interm_g == 0 || o.interm_u == 0 || o.slots == 0))
     return Rejected("the fused prefill MoE fallback requires F16 MMA or legacy scratch buffers");
-  const bool has_hw_fp8 = (features_ & execution::kHwFp8) != 0U;
-  if (o.fp8_prefill && !has_hw_fp8)
-    return Rejected("the FP8 prefill MoE requires hardware FP8 support");
+  const bool has_hw_fp8 = (features_ & execution::kHwFp8) != 0U && fp8_prompt_moe_compiled_;
+  if (o.fp8_prefill && !has_hw_fp8) {
+    return Rejected(
+        "the FP8 prefill MoE requires hardware FP8 support and an sm_89+ compiled kernel image");
+  }
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
   const int lw = o.logical_width > 0 ? o.logical_width : o.width;
@@ -1053,8 +1071,10 @@ std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructO
 }
 
 std::expected<void, KernelFailure> LaunchContext::DenseMxfp8(const DenseMxfp8Operands& o) {
-  if (!DenseMxfp8Supported(features_)) {
-    return Rejected("dense EXL3 MXFP8 requires hardware FP8 and block-scaled MMA");
+  if (!DenseMxfp8Supported(features_, arch_)) {
+    return Rejected(
+        "dense EXL3 MXFP8 requires hardware FP8, block-scaled MMA, and a compatible compiled "
+        "kernel image");
   }
   if (auto checked = CheckDenseMxfp8(o); !checked) {
     return checked;

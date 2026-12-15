@@ -435,9 +435,15 @@ T* DevicePtr(std::uint64_t address) {
 
 }  // namespace
 
-bool DenseMxfp8Supported(std::uint32_t device_features) {
+bool CompiledForBlockScaledMma(std::uint32_t arch) {
+  return device::mxfp8::CompiledForDevice(arch);
+}
+
+bool DenseMxfp8Supported(std::uint32_t device_features, std::uint32_t arch) {
   constexpr std::uint32_t kRequired = execution::kHwFp8 | execution::kBlockScaledMma;
-  return (device_features & kRequired) == kRequired && device::mxfp8::Available();
+  if ((device_features & kRequired) != kRequired) return false;
+  if (arch != 0U && !device::mxfp8::CompiledForDevice(arch)) return false;
+  return device::mxfp8::Available();
 }
 
 std::uint64_t DenseMxfp8InputScratchBytes(int m, int k) {

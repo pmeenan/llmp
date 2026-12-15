@@ -4792,4 +4792,165 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
   }
 }
 
+TEST(Exl3SelectedTest, CompiledImageGuardsFp8PromptMoeAndDenseMxfp8) {
+  // Narrow sm_86 build (SASS + forward-compatible compute_86 PTX) can run
+  // general EXL3 kernels on sm_89/sm_121, but must NOT claim an sm_89+ image
+  // for FP8 PromptMoE kernels whose bodies are compiled out below sm_89.
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("86-real,86-virtual", 121U, 0U));
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("86-real,86-virtual", 89U, 0U));
+  EXPECT_FALSE(ex::CompiledArchitecturesSatisfy("86-real,86-virtual", 121U, 89U));
+  EXPECT_FALSE(ex::CompiledArchitecturesSatisfy("86-real,86-virtual", 89U, 89U));
+
+  // 80-real + 90-virtual has no sm_89+ image on sm_89, but does on sm_90/121.
+  EXPECT_FALSE(ex::CompiledArchitecturesSatisfy("80-real,90-virtual", 89U, 89U));
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("80-real,90-virtual", 90U, 89U));
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("80-real,90-virtual", 121U, 89U));
+
+  // Explicit 89-real satisfies sm_89; arch-specific `a` suffix matches exact only.
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("80-real,89-real,90-virtual", 89U, 89U));
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("120a-real", 120U, 89U));
+  EXPECT_FALSE(ex::CompiledArchitecturesSatisfy("120a-real", 121U, 89U));
+  EXPECT_TRUE(ex::CompiledArchitecturesSatisfy("121a-real", 121U, 89U));
+  EXPECT_FALSE(ex::CompiledArchitecturesSatisfy("121a-real", 100U, 89U));
+
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const auto facts = llmp::providers::QueryDeviceFacts(0);
+  ASSERT_TRUE(facts);
+  const std::uint32_t arch = facts->architecture / 10U;
+  if (!ex::CompiledForDevice(arch)) {
+    GTEST_SKIP() << "EXL3 kernels not compiled for this device";
+  }
+
+  auto source = ex::DeviceSelectedSource(0);
+  ASSERT_TRUE(source) << source.error();
+  const auto impls = (*source)->Implementations();
+  const auto find_impl = [&](std::string_view name) -> const llmp::execution::Implementation* {
+    const auto it = std::ranges::find(impls, name, &llmp::execution::Implementation::name);
+    return it == impls.end() ? nullptr : &*it;
+  };
+
+  // Dense EXL3 MXFP8 (single, GLU, sibling) must reject capabilities without
+  // kHwFp8 | kBlockScaledMma, and DenseMxfp8Supported(features, 100U) must
+  // reject an arch (sm_100) that has those features but no compiled SM120/121
+  // CUTLASS kernel image.
+  EXPECT_FALSE(ex::DenseMxfp8Supported(llmp::execution::FeaturesForArch(100U), 100U));
+  const auto* dense_mxfp8 = find_impl("exl3.device.linear.mxfp8");
+  const auto* glu_mxfp8 = find_impl("exl3.device.glu_linear.mxfp8");
+  const auto* sib2_mxfp8 = find_impl("exl3.device.sibling2_linear.mxfp8");
+  if (dense_mxfp8 != nullptr && dense_mxfp8->capability && dense_mxfp8->capability->accepts) {
+    const llmp::ir::ProductParams pp{.arithmetic = llmp::ir::ProductArithmetic::kMxfp8F32};
+    const auto pp_bytes = llmp::ir::ToBytes(pp);
+    llmp::execution::OperandFormat w{};
+    w.operand = 0;
+    w.encoding = llmp::format::Encoding::kExl3Trellis;
+    w.layout = llmp::format::Layout::kExl3Tiles;
+    w.params.k_bits = 4;
+    w.params.codebook = llmp::format::Codebook::kMul1;
+    w.ne = {256, 256, 1, 1};
+    llmp::execution::OperandFormat x{};
+    x.operand = 1;
+    x.encoding = llmp::format::Encoding::kF16;
+    x.layout = llmp::format::Layout::kDense;
+    x.ne = {256, 128, 1, 1};
+    const std::array ops{w, x};
+    llmp::execution::CapabilityQuery q{
+        .op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+        .operands = ops,
+        .rows = 128U,
+        .k = 256U,
+        .n = 256U,
+        .arch = 86U,
+        .features = llmp::execution::FeaturesForArch(86U),
+        .params = pp_bytes,
+    };
+    EXPECT_FALSE(dense_mxfp8->capability->accepts(q));
+    q.arch = 100U;
+    q.features = llmp::execution::FeaturesForArch(100U);
+    EXPECT_FALSE(dense_mxfp8->capability->accepts(q));
+  }
+  if (glu_mxfp8 != nullptr && glu_mxfp8->capability && glu_mxfp8->capability->accepts) {
+    const llmp::ir::GluParams gp{.kind = llmp::ir::GluKind::kSwiGlu};
+    const auto gp_bytes = llmp::ir::ToBytes(gp);
+    llmp::execution::OperandFormat w{};
+    w.operand = 0;
+    w.encoding = llmp::format::Encoding::kExl3Trellis;
+    w.layout = llmp::format::Layout::kExl3Tiles;
+    w.params.k_bits = 4;
+    w.params.codebook = llmp::format::Codebook::kMul1;
+    w.ne = {256, 256, 1, 1};
+    llmp::execution::OperandFormat gate{};
+    gate.operand = 1;
+    gate.encoding = llmp::format::Encoding::kF16;
+    gate.layout = llmp::format::Layout::kDense;
+    gate.ne = {256, 128, 1, 1};
+    llmp::execution::OperandFormat up = gate;
+    up.operand = 2;
+    const std::array ops{w, gate, up};
+    llmp::execution::CapabilityQuery q{
+        .op = llmp::ir::Fused(llmp::ir::FusedKind::kGluMatMul),
+        .operands = ops,
+        .rows = 128U,
+        .k = 256U,
+        .n = 256U,
+        .arch = 86U,
+        .features = llmp::execution::FeaturesForArch(86U),
+        .params = gp_bytes,
+    };
+    EXPECT_FALSE(glu_mxfp8->capability->accepts(q));
+    q.arch = 100U;
+    q.features = llmp::execution::FeaturesForArch(100U);
+    EXPECT_FALSE(glu_mxfp8->capability->accepts(q));
+  }
+  if (sib2_mxfp8 != nullptr && sib2_mxfp8->capability && sib2_mxfp8->capability->accepts) {
+    const llmp::ir::ProductParams pp{.arithmetic = llmp::ir::ProductArithmetic::kMxfp8F32};
+    const auto pp_bytes = llmp::ir::ToBytes(pp);
+    llmp::execution::OperandFormat w0{};
+    w0.operand = 0;
+    w0.encoding = llmp::format::Encoding::kExl3Trellis;
+    w0.layout = llmp::format::Layout::kExl3Tiles;
+    w0.params.k_bits = 4;
+    w0.params.codebook = llmp::format::Codebook::kMul1;
+    w0.ne = {256, 256, 1, 1};
+    llmp::execution::OperandFormat w1 = w0;
+    w1.operand = 1;
+    llmp::execution::OperandFormat x{};
+    x.operand = 2;
+    x.encoding = llmp::format::Encoding::kF16;
+    x.layout = llmp::format::Layout::kDense;
+    x.ne = {256, 128, 1, 1};
+    const std::array ops{w0, w1, x};
+    llmp::execution::CapabilityQuery q{
+        .op = llmp::ir::Fused(llmp::ir::FusedKind::kPreparedProducts),
+        .operands = ops,
+        .rows = 128U,
+        .k = 256U,
+        .n = 256U,
+        .arch = 86U,
+        .features = llmp::execution::FeaturesForArch(86U),
+        .params = pp_bytes,
+    };
+    EXPECT_FALSE(sib2_mxfp8->capability->accepts(q));
+    q.arch = 100U;
+    q.features = llmp::execution::FeaturesForArch(100U);
+    EXPECT_FALSE(sib2_mxfp8->capability->accepts(q));
+  }
+
+  // On the active device, LaunchContext's FP8 PromptMoE compiled-image flag
+  // must match Fp8PromptMoeCompiledForDevice(arch).
+  auto exec = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(exec) << exec.error().detail;
+  auto stream_id = (*exec)->CreateStream();
+  ASSERT_TRUE(stream_id) << stream_id.error().detail;
+  void* locks = nullptr;
+  ASSERT_EQ(cudaMalloc(&locks, ex::kLockBytes), cudaSuccess);
+  auto launch = ex::LaunchContext::Create(
+      0, **exec, *stream_id, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locks)));
+  ASSERT_TRUE(launch) << launch.error().detail;
+  EXPECT_EQ((*launch)->fp8_prompt_moe_compiled(), ex::Fp8PromptMoeCompiledForDevice(arch));
+  EXPECT_EQ(cudaFree(locks), cudaSuccess);
+}
+
 }  // namespace

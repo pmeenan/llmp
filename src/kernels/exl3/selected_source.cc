@@ -1917,8 +1917,8 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   if (params.glu.arithmetic != ir::ProductArithmetic::kImplementation && !fp8_prefill) {
     return false;
   }
-  if (fp8_prefill &&
-      (!prefill || (query.features & execution::kHwFp8) == 0U || query.rows < 128U)) {
+  if (fp8_prefill && (!prefill || (query.features & execution::kHwFp8) == 0U ||
+                      !Fp8PromptMoeCompiledForDevice(query.arch) || query.rows < 128U)) {
     return false;
   }
   if (prefill && (query.features & execution::kF16Mma) == 0U) return false;
@@ -2068,8 +2068,11 @@ ir::ProductArithmetic MoeFusedProductArithmetic(const execution::CapabilityQuery
   }
   return ir::ProductArithmetic::kImplementation;
 }
+bool CompiledFor(std::uint32_t arch) { return CompiledForDevice(arch); }
+
 bool AcceptsDenseMxfp8(const execution::CapabilityQuery& q) {
-  if (!DenseMxfp8Supported(q.features) || q.op != ir::Primitive(ir::Op::kMatMul) ||
+  if (!CompiledFor(q.arch) || !CompiledForBlockScaledMma(q.arch) ||
+      !DenseMxfp8Supported(q.features) || q.op != ir::Primitive(ir::Op::kMatMul) ||
       q.params.size() < sizeof(ir::ProductParams)) {
     return false;
   }
@@ -2127,7 +2130,8 @@ bool AcceptsDenseMxfp8(const execution::CapabilityQuery& q) {
          q.rows * q.k <= kIntMax && q.rows * q.n <= kIntMax;
 }
 bool AcceptsDenseMxfp8Glu(const execution::CapabilityQuery& q) {
-  if (!DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kGluMatMul) ||
+  if (!CompiledFor(q.arch) || !CompiledForBlockScaledMma(q.arch) ||
+      !DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kGluMatMul) ||
       q.params.size() < sizeof(ir::GluParams)) {
     return false;
   }
@@ -2199,7 +2203,8 @@ bool AcceptsDenseMxfp8Glu(const execution::CapabilityQuery& q) {
 template <int Count>
 bool AcceptsDenseMxfp8Sibling(const execution::CapabilityQuery& q) {
   static_assert(Count >= 2 && Count <= 4);
-  if (!DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) ||
+  if (!CompiledFor(q.arch) || !CompiledForBlockScaledMma(q.arch) ||
+      !DenseMxfp8Supported(q.features) || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) ||
       q.params.size() < sizeof(ir::ProductParams)) {
     return false;
   }
@@ -3343,8 +3348,11 @@ class Source final : public kernels::SelectedSource {
           pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
         return Reject("EXL3 dense MXFP8 product requires ProductArithmetic::kMxfp8F32");
       }
-      if (!defaults_ || !DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
-        return Reject("EXL3 dense MXFP8 requires hardware FP8 and block-scaled MMA");
+      if (!defaults_ || !CompiledForDevice(defaults_->arch) ||
+          !DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch), defaults_->arch)) {
+        return Reject(
+            "EXL3 dense MXFP8 requires hardware FP8, block-scaled MMA, and a compatible compiled "
+            "kernel image");
       }
       if (x.desc.ne(1) < 128U || (w.desc.ne(0) % kHadamardBlock) != 0 ||
           (w.desc.ne(1) % kHadamardBlock) != 0) {
@@ -3647,8 +3655,11 @@ class Source final : public kernels::SelectedSource {
       return Reject("the fused EXL3 MoE supports only native or kMxfp8F32 arithmetic");
     }
     if (fp8_prefill &&
-        (!prefill || (execution::FeaturesForArch(defaults_->arch) & execution::kHwFp8) == 0U)) {
-      return Reject("EXL3 FP8 prefill MoE requires fused prefill and hardware FP8 support");
+        (!prefill || (execution::FeaturesForArch(defaults_->arch) & execution::kHwFp8) == 0U ||
+         !Fp8PromptMoeCompiledForDevice(defaults_->arch))) {
+      return Reject(
+          "EXL3 FP8 prefill MoE requires fused prefill, hardware FP8 support, and an sm_89+ "
+          "compiled kernel image");
     }
     const int activation = CoopActivation(params.glu);
     if (activation < 0)
@@ -3959,8 +3970,11 @@ class Source final : public kernels::SelectedSource {
         pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){}) {
       return Reject("EXL3 dense MXFP8 sibling product requires ProductArithmetic::kMxfp8F32");
     }
-    if (!DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
-      return Reject("EXL3 dense MXFP8 sibling requires hardware FP8 and block-scaled MMA");
+    if (!CompiledForDevice(defaults_->arch) ||
+        !DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch), defaults_->arch)) {
+      return Reject(
+          "EXL3 dense MXFP8 sibling requires hardware FP8, block-scaled MMA, and a compatible "
+          "compiled kernel image");
     }
     const auto& x = inputs[static_cast<std::size_t>(count)];
     const bool x_is_f32 = x.desc.format.encoding == format::Encoding::kF32;
@@ -4020,8 +4034,11 @@ class Source final : public kernels::SelectedSource {
       return Reject(
           "EXL3 dense MXFP8 GLU product requires weight, gate, up, one output and defaults");
     }
-    if (!DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch))) {
-      return Reject("EXL3 dense MXFP8 GLU requires hardware FP8 and block-scaled MMA");
+    if (!CompiledForDevice(defaults_->arch) ||
+        !DenseMxfp8Supported(execution::FeaturesForArch(defaults_->arch), defaults_->arch)) {
+      return Reject(
+          "EXL3 dense MXFP8 GLU requires hardware FP8, block-scaled MMA, and a compatible compiled "
+          "kernel image");
     }
     const auto gp = node.Params<ir::GluParams>();
     if (gp.swapped || gp.arithmetic != ir::ProductArithmetic::kImplementation ||
