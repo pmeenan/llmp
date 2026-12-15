@@ -28,6 +28,30 @@ namespace {
 std::atomic<double> inflation{0.0};
 std::atomic<std::uint64_t> reclaims{0};
 
+using SharedGroupKey = std::pair<std::uint32_t, std::uint64_t>;
+
+std::map<SharedGroupKey, std::uint32_t> CountSharedPlanGroups(
+    std::span<const ReclaimCandidate> candidates) {
+  std::map<SharedGroupKey, std::uint32_t> counts;
+  for (const ReclaimCandidate& c : candidates) {
+    if (c.kind == ReclaimKind::kPlan && c.shared_group != 0 && c.shared_bytes != 0 &&
+        c.shared_members != 0) {
+      ++counts[{c.owner, c.shared_group}];
+    }
+  }
+  return counts;
+}
+
+bool SharedGroupEligible(const ReclaimCandidate& c,
+                         const std::map<SharedGroupKey, std::uint32_t>& group_counts) {
+  if (c.kind != ReclaimKind::kPlan || c.shared_group == 0 || c.shared_bytes == 0 ||
+      c.shared_members == 0) {
+    return false;
+  }
+  const auto it = group_counts.find({c.owner, c.shared_group});
+  return it != group_counts.end() && it->second == c.shared_members;
+}
+
 }  // namespace
 
 double ReclaimInflation() { return inflation.load(std::memory_order_relaxed); }
@@ -77,11 +101,20 @@ std::string_view ToString(ReclaimKind kind) {
 std::array<double, kReclaimKinds> KindCosts(std::span<const ReclaimCandidate> candidates) {
   std::array<double, kReclaimKinds> seconds{};
   std::array<double, kReclaimKinds> bytes{};
+  const auto group_counts = CountSharedPlanGroups(candidates);
+  std::set<SharedGroupKey> group_counted;
   for (const ReclaimCandidate& c : candidates) {
     const auto k = static_cast<std::size_t>(c.kind);
-    if (k < kReclaimKinds && c.bytes != 0) {
+    if (k >= kReclaimKinds) {
+      continue;
+    }
+    const bool eligible_shared = SharedGroupEligible(c, group_counts);
+    if (c.bytes != 0 || eligible_shared) {
       seconds[k] += std::max(c.restore_seconds, 0.0);
       bytes[k] += static_cast<double>(c.bytes);
+      if (eligible_shared && group_counted.emplace(c.owner, c.shared_group).second) {
+        bytes[k] += static_cast<double>(c.shared_bytes);
+      }
     }
   }
   std::array<double, kReclaimKinds> cost{};
@@ -102,10 +135,13 @@ double ReclaimPriority(const ReclaimCandidate& candidate,
 
 std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidates) {
   const std::array<double, kReclaimKinds> cost = KindCosts(candidates);
+  const auto group_counts = CountSharedPlanGroups(candidates);
   std::vector<std::size_t> order;
   order.reserve(candidates.size());
   for (std::size_t i = 0; i < candidates.size(); ++i) {
-    if (candidates[i].bytes != 0 && static_cast<std::size_t>(candidates[i].kind) < kReclaimKinds) {
+    const ReclaimCandidate& c = candidates[i];
+    const bool has_bytes = c.bytes != 0 || SharedGroupEligible(c, group_counts);
+    if (has_bytes && static_cast<std::size_t>(c.kind) < kReclaimKinds) {
       order.push_back(i);
     }
   }
@@ -144,12 +180,36 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
   ReclaimPlan plan;
   expected = 0;
   // A plan's bytes include its graphs': a graph taken before its plan is
-  // not counted again, and a graph whose plan was taken is skipped.
+  // not counted again, and a graph whose plan was taken is skipped. A shared
+  // plan group's `shared_bytes` is credited only when its final live wrapper
+  // is selected.
   std::set<std::pair<std::uint32_t, std::uint64_t>> plans;
   std::set<std::pair<std::uint32_t, std::uint64_t>> graphs;
+  std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> group_selected;
   const auto graph_of = [&](const ReclaimCandidate& plan_candidate) -> const ReclaimCandidate* {
     const auto found = graph_by_handle.find({plan_candidate.owner, plan_candidate.id});
     return found != graph_by_handle.end() ? found->second : nullptr;
+  };
+  const auto effective_bytes = [&](const ReclaimCandidate& c) -> std::uint64_t {
+    if (c.kind == ReclaimKind::kGraph && plans.contains({c.owner, c.id})) {
+      return 0;
+    }
+    std::uint64_t b = c.bytes;
+    if (c.kind == ReclaimKind::kPlan) {
+      if (graphs.contains({c.owner, c.id})) {
+        if (const ReclaimCandidate* graph = graph_of(c); graph != nullptr) {
+          b -= std::min(b, graph->bytes);
+        }
+      }
+      if (c.shared_group != 0 && c.shared_bytes != 0 && c.shared_members != 0) {
+        const auto it = group_selected.find({c.owner, c.shared_group});
+        const std::uint32_t selected = it != group_selected.end() ? it->second : 0;
+        if (selected + 1 == c.shared_members) {
+          b = c.shared_bytes > UINT64_MAX - b ? UINT64_MAX : b + c.shared_bytes;
+        }
+      }
+    }
+    return b;
   };
   std::vector<std::size_t> order;
   for (const std::size_t i : all_order) {
@@ -171,25 +231,31 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     // another kind that covers the rest at no more absolute cost to
     // restore (within a kind, least recent use stands).
     const std::uint64_t left = needed - plan.bytes;
-    if (skip_large && candidates[order[p]].bytes > left) {
+    const std::uint64_t cur_bytes = effective_bytes(candidates[order[p]]);
+    if (skip_large && cur_bytes > left) {
       bool later_fits = false;
       for (std::size_t q = p + 1; q < order.size() && !later_fits; ++q) {
         const ReclaimCandidate& later = candidates[order[q]];
-        later_fits = !taken[q] && later.kind == candidates[order[p]].kind && later.bytes <= left;
+        if (!taken[q] && later.kind == candidates[order[p]].kind) {
+          const std::uint64_t later_bytes = effective_bytes(later);
+          later_fits = later_bytes != 0 && later_bytes <= left;
+        }
       }
       if (later_fits) {
         continue;
       }
     }
-    if (candidates[order[p]].bytes / 8 > left) {
+    if (cur_bytes / 8 > left) {
       for (std::size_t q = p + 1; q < order.size(); ++q) {
         const ReclaimCandidate& alt = candidates[order[q]];
-        if (!taken[q] && alt.kind != candidates[order[p]].kind && alt.bytes >= left &&
-            alt.bytes < candidates[order[p]].bytes &&
-            alt.restore_seconds <= candidates[order[p]].restore_seconds &&
-            ReclaimPriority(alt, cost) < below) {
-          at = q;
-          break;
+        if (!taken[q] && alt.kind != candidates[order[p]].kind) {
+          const std::uint64_t alt_bytes = effective_bytes(alt);
+          if (alt_bytes >= left && alt_bytes < cur_bytes &&
+              alt.restore_seconds <= candidates[order[p]].restore_seconds &&
+              ReclaimPriority(alt, cost) < below) {
+            at = q;
+            break;
+          }
         }
       }
     }
@@ -203,7 +269,7 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     if (!(priority < below)) {
       break;  // the rest cost as much to restore as what is charged, or more
     }
-    std::uint64_t b = c.bytes;
+    const std::uint64_t b = effective_bytes(c);
     double seconds = std::max(c.restore_seconds, 0.0);
     const auto handle = std::pair(c.owner, c.id);
     if (c.kind == ReclaimKind::kGraph) {
@@ -214,11 +280,13 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     } else if (c.kind == ReclaimKind::kPlan) {
       if (graphs.contains(handle)) {
         if (const ReclaimCandidate* graph = graph_of(c); graph != nullptr) {
-          b -= std::min(b, graph->bytes);
           seconds = std::max(0.0, seconds - std::max(graph->restore_seconds, 0.0));
         }
       }
       plans.insert(handle);
+      if (c.shared_group != 0 && c.shared_bytes != 0 && c.shared_members != 0) {
+        ++group_selected[{c.owner, c.shared_group}];
+      }
     }
     plan.victims.push_back(i);
     plan.priorities.push_back(priority);
@@ -360,13 +428,19 @@ void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor
     return 0;
   };
   std::vector<std::pair<std::uint32_t, std::uint64_t>> kept;
+  std::set<std::pair<std::uint32_t, std::uint64_t>> held_groups;
   std::uint64_t held = 0;
   for (const std::size_t i : plans) {
     if (held >= floor_bytes) {
       break;
     }
     const ReclaimCandidate& plan = candidates[i];
-    held += plan.bytes - std::min(graph_bytes(plan), plan.bytes);
+    std::uint64_t own = plan.bytes - std::min(graph_bytes(plan), plan.bytes);
+    if (plan.shared_group != 0 && plan.shared_bytes != 0 && plan.shared_members != 0 &&
+        held_groups.emplace(plan.owner, plan.shared_group).second) {
+      own = plan.shared_bytes > UINT64_MAX - own ? UINT64_MAX : own + plan.shared_bytes;
+    }
+    held = own > UINT64_MAX - held ? UINT64_MAX : held + own;
     kept.emplace_back(plan.owner, plan.id);
   }
   std::erase_if(candidates, [&](const ReclaimCandidate& c) {

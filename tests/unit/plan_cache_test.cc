@@ -856,12 +856,18 @@ TEST(PlanCacheTest, SharedPlanOwnerTransfersChargeOnceOnPrimaryReclaim) {
   std::vector<llmp::memory::ReclaimCandidate> cands;
   cache.Collect(0, false, cands);
   ASSERT_EQ(cands.size(), 2U);
-  // Both siblings are idle: the older `primary` advertises only its 24-byte
-  // wrapper while the newest idle sibling `alias` carries the 1000 shared
-  // bytes (evicted last in LRU order), so the group totals 1048 bytes.
+  // Both siblings are idle: each advertises only its own 24-byte wrapper plus
+  // the shared-group descriptor so reclaim accounting credits the 1000 shared
+  // bytes strictly when both wrappers are selected.
   EXPECT_EQ(cands[0].bytes, 24U);
+  EXPECT_EQ(cands[0].shared_group, primary.serial);
+  EXPECT_EQ(cands[0].shared_bytes, 1000U);
+  EXPECT_EQ(cands[0].shared_members, 2U);
   EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
-  EXPECT_EQ(cands[1].bytes, 1024U);
+  EXPECT_EQ(cands[1].bytes, 24U);
+  EXPECT_EQ(cands[1].shared_group, primary.serial);
+  EXPECT_EQ(cands[1].shared_bytes, 1000U);
+  EXPECT_EQ(cands[1].shared_members, 2U);
   EXPECT_DOUBLE_EQ(cands[1].restore_seconds, 0.001);
 
   // Reclaim primary: ownership of the 1000 shared bytes AND primary lowering
@@ -878,6 +884,9 @@ TEST(PlanCacheTest, SharedPlanOwnerTransfersChargeOnceOnPrimaryReclaim) {
   cache.Collect(0, false, cands);
   ASSERT_EQ(cands.size(), 1U);
   EXPECT_EQ(cands[0].bytes, 1024U);
+  EXPECT_EQ(cands[0].shared_group, 0U);
+  EXPECT_EQ(cands[0].shared_bytes, 0U);
+  EXPECT_EQ(cands[0].shared_members, 0U);
   EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
 
   cache.Clear();
@@ -1003,6 +1012,9 @@ TEST(PlanCacheTest, SharedPlanCollectAndNonPartialReclaimAccounting) {
     ASSERT_EQ(cands.size(), 1U);
     EXPECT_EQ(cands[0].id, primary.serial);
     EXPECT_EQ(cands[0].bytes, 24U);
+    EXPECT_EQ(cands[0].shared_group, primary.serial);
+    EXPECT_EQ(cands[0].shared_bytes, 1000U);
+    EXPECT_EQ(cands[0].shared_members, 2U);
     const auto run = run_reclaim(100, /*partial=*/false);
     EXPECT_TRUE(run.short_of_need);
     EXPECT_EQ(run.freed, 0U);
@@ -1039,6 +1051,74 @@ TEST(PlanCacheTest, SharedPlanCollectAndNonPartialReclaimAccounting) {
 
   cache.Clear();
   EXPECT_EQ(ledger.account.bytes(), 0U);
+}
+
+TEST(PlanCacheTest, SharedPlanAliasDoesNotBypassOversizedGraphAndExhaustReclaimRounds) {
+  struct SharedStub {
+    const void* shared_owner = nullptr;
+    std::uint64_t shared_bytes = 0;
+    bool owns_shared_bytes = false;
+  };
+  struct GraphRuns {
+    double seconds = 0;
+    std::uint64_t measured_bytes = 0;
+    bool captured = false;
+    bool has_graph() const { return captured; }
+    void DropGraph() { captured = false; }
+  };
+  constexpr std::uint64_t kKiB = std::uint64_t{1} << 10U;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::uint64_t kSharedBytes = 8U * kMiB;
+  constexpr std::uint64_t kWrapperBytes = 24U * kKiB;
+  constexpr std::uint64_t kGraphNodes = 5000U;
+  constexpr std::uint64_t kNeed = 2U * kMiB;
+
+  for (const bool with_floor : {false, true}) {
+    SCOPED_TRACE(with_floor ? "with ProtectFloor" : "without ProtectFloor");
+    std::array<int, 4> tokens{};
+    Ledger ledger;
+    en::BasicPlanCache<int, SharedStub, 1, GraphRuns> cache(&ledger.account);
+    for (std::size_t g = 0; g < tokens.size(); ++g) {
+      auto& primary = cache.Add(
+          static_cast<int>(g * 2),
+          std::make_unique<SharedStub>(SharedStub{
+              .shared_owner = &tokens[g], .shared_bytes = kSharedBytes, .owns_shared_bytes = true}),
+          kSharedBytes + kWrapperBytes, kGraphNodes, 1.0);
+      ASSERT_TRUE(cache.ChargeGraph(primary));
+      primary.runs[0].captured = true;
+      primary.runs[0].seconds = 0.05;
+      (void)cache.Add(static_cast<int>((g * 2) + 1),
+                      std::make_unique<SharedStub>(SharedStub{.shared_owner = &tokens[g],
+                                                              .shared_bytes = kSharedBytes,
+                                                              .owns_shared_bytes = false}),
+                      kWrapperBytes, 0, 0.001);
+    }
+
+    int rounds = 0;
+    std::vector<ReclaimKind> taken_kinds;
+    const auto run = llmp::memory::RunReclaim(
+        kNeed, /*partial=*/false,
+        [&](std::vector<ReclaimCandidate>& out, double&) {
+          ++rounds;
+          cache.Collect(0, /*running=*/with_floor, out);
+          if (with_floor) {
+            llmp::memory::ProtectFloor(out, kSharedBytes + kWrapperBytes);
+          }
+        },
+        [&](const ReclaimCandidate& c) {
+          taken_kinds.push_back(c.kind);
+          return cache.Reclaim(c.kind, c.id);
+        });
+
+    EXPECT_FALSE(run.short_of_need);
+    EXPECT_GE(run.freed, kNeed);
+    EXPECT_EQ(rounds, 1);
+    ASSERT_FALSE(taken_kinds.empty());
+    EXPECT_EQ(taken_kinds.front(), ReclaimKind::kGraph);
+
+    cache.Clear();
+    EXPECT_EQ(ledger.account.bytes(), 0U);
+  }
 }
 
 }  // namespace

@@ -246,34 +246,33 @@ class BasicPlanCache final : public PlanCacheBase {
       }
       const std::uint64_t graphs = Charged(*e);
       std::uint64_t plan_bytes = e->host_bytes;
+      std::uint64_t shared_group = 0;
+      std::uint64_t shared_bytes = 0;
+      std::uint32_t shared_members = 0;
       if constexpr (kHasSharedPlan) {
         if (e->planned && e->planned->shared_owner != nullptr) {
-          bool any_pinned = false;
-          const Entry* newest_idle = nullptr;
+          std::uint32_t total_members = 0;
+          std::uint64_t min_serial = kNever;
           for (const auto& other : entries_) {
             if (!other->planned || other->planned->shared_owner != e->planned->shared_owner) {
               continue;
             }
-            if (IsPinned(*other, since)) {
-              any_pinned = true;
-              break;
-            }
-            if (newest_idle == nullptr || std::tie(other->used, other->serial) >
-                                              std::tie(newest_idle->used, newest_idle->serial)) {
-              newest_idle = other.get();
-            }
+            ++total_members;
+            min_serial = std::min(min_serial, other->serial);
           }
-          // When any sibling is pinned, shared bytes cannot be freed by
-          // reclaiming idle wrappers. When all siblings are idle, attribute
-          // shared bytes to the newest idle wrapper (evicted last in LRU
-          // order, protected first by ProtectFloor) so the group's total
-          // reclaimable bytes are visible to non-partial reclaim without
-          // overstating earlier wrappers.
-          const bool carries_shared = !any_pinned && newest_idle == e.get();
-          if (e->planned->owns_shared_bytes && !carries_shared) {
-            plan_bytes -= std::min(plan_bytes, e->planned->shared_bytes);
-          } else if (!e->planned->owns_shared_bytes && carries_shared) {
-            plan_bytes += e->planned->shared_bytes;
+          // When multiple live wrappers share a program, report each wrapper's
+          // own bytes separately and expose the shared group explicitly so
+          // reclaim accounting credits `shared_bytes` strictly when all
+          // `shared_members` wrappers are selected (regardless of victim order
+          // or whether a sibling is pinned/protected). A sole wrapper keeps
+          // `shared_group == 0` and carries its full `host_bytes`.
+          if (total_members > 1 && e->planned->shared_bytes != 0) {
+            if (e->planned->owns_shared_bytes) {
+              plan_bytes -= std::min(plan_bytes, e->planned->shared_bytes);
+            }
+            shared_group = min_serial;
+            shared_bytes = e->planned->shared_bytes;
+            shared_members = total_members;
           }
         }
       }
@@ -283,7 +282,10 @@ class BasicPlanCache final : public PlanCacheBase {
                      .bytes = plan_bytes + graphs,
                      .last_use = e->used,
                      .restore_seconds = e->seconds + e->graph_seconds(),
-                     .running = running});
+                     .running = running,
+                     .shared_group = shared_group,
+                     .shared_bytes = shared_bytes,
+                     .shared_members = shared_members});
       memory::SetUse(out.back(), e->stamp);
       if (graphs != 0) {
         out.push_back({.kind = memory::ReclaimKind::kGraph,

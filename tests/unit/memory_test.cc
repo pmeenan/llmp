@@ -973,4 +973,177 @@ TEST(ReclaimOrder, WeightBatchStopsAtActualRemainingNeedAfterRoundedPlanRelease)
   EXPECT_EQ(tried_weights, 1U);
 }
 
+TEST(ReclaimOrder, SharedPlanGroupCreditsSharedBytesStrictlyOnFinalMemberInAnyOrder) {
+  constexpr std::uint64_t kShared = 8U << 20U;
+  constexpr std::uint64_t kWrapper = 24U << 10U;
+  // Test both forward and reversed last_use orders for a 3-member shared group.
+  for (const bool reverse_order : {false, true}) {
+    SCOPED_TRACE(reverse_order ? "reverse" : "forward");
+    std::vector<ReclaimCandidate> c = {
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 1,
+         .bytes = kWrapper,
+         .last_use = reverse_order ? 30U : 10U,
+         .restore_seconds = 1.0,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 3},
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 2,
+         .bytes = kWrapper,
+         .last_use = 20U,
+         .restore_seconds = 0.001,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 3},
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 3,
+         .bytes = kWrapper,
+         .last_use = reverse_order ? 10U : 30U,
+         .restore_seconds = 0.001,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 3},
+    };
+    const auto costs = KindCosts(c);
+    const double expected_gib = static_cast<double>((3 * kWrapper) + kShared) / (1ULL << 30U);
+    EXPECT_NEAR(costs[static_cast<std::size_t>(ReclaimKind::kPlan)], 1.002 / expected_gib, 1e-6);
+
+    // A need covered by a single wrapper takes only 1 member and credits only its wrapper bytes.
+    const auto one = SelectReclaim(c, kWrapper);
+    EXPECT_TRUE(one.sufficient);
+    EXPECT_EQ(one.victims.size(), 1U);
+    EXPECT_EQ(one.bytes, kWrapper);
+
+    // A need exceeding 2 wrappers requires all 3 members to unlock shared_bytes.
+    const auto full = SelectReclaim(c, (2 * kWrapper) + 1);
+    EXPECT_TRUE(full.sufficient);
+    EXPECT_EQ(full.victims.size(), 3U);
+    EXPECT_EQ(full.bytes, (3 * kWrapper) + kShared);
+  }
+}
+
+TEST(ReclaimOrder, SharedPlanGroupWithPinnedOrFloorProtectedMemberNeverCreditsSharedBytes) {
+  constexpr std::uint64_t kShared = 8U << 20U;
+  constexpr std::uint64_t kWrapper = 24U << 10U;
+
+  // 1) One member is pinned (absent from candidates): only 1 of 2 members is offered.
+  {
+    const std::vector<ReclaimCandidate> c = {
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 1,
+         .bytes = kWrapper,
+         .last_use = 10,
+         .restore_seconds = 1.0,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+    };
+    const auto costs = KindCosts(c);
+    const double expected_gib = static_cast<double>(kWrapper) / (1ULL << 30U);
+    EXPECT_NEAR(costs[static_cast<std::size_t>(ReclaimKind::kPlan)], 1.0 / expected_gib, 1e-6);
+    const auto plan = SelectReclaim(c, kWrapper + 1);
+    EXPECT_FALSE(plan.sufficient);
+    EXPECT_EQ(plan.bytes, kWrapper);
+  }
+
+  // 2) ProtectFloor protects the newest member of a 2-member shared group:
+  // `shared_bytes` is counted once toward `floor_bytes`, and the remaining
+  // unprotected sibling can never credit `shared_bytes`.
+  {
+    std::vector<ReclaimCandidate> c = {
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 1,
+         .bytes = kWrapper,
+         .last_use = 10,
+         .restore_seconds = 1.0,
+         .running = true,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 2,
+         .bytes = kWrapper,
+         .last_use = 20,
+         .restore_seconds = 0.001,
+         .running = true,
+         .shared_group = 1,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+    };
+    // A floor of `kShared + kWrapper` is satisfied by protecting just the newest wrapper.
+    ProtectFloor(c, kShared + kWrapper);
+    ASSERT_EQ(c.size(), 1U);
+    EXPECT_EQ(c[0].id, 1U);
+    const auto plan = SelectReclaim(c, kWrapper + 1);
+    EXPECT_FALSE(plan.sufficient);
+    EXPECT_EQ(plan.bytes, kWrapper);
+  }
+
+  // 3) ProtectFloor counts `shared_bytes` at most once per group even when
+  // multiple wrappers of the same group are protected.
+  {
+    std::vector<ReclaimCandidate> c = {
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 1,
+         .bytes = kWrapper,
+         .last_use = 10,
+         .restore_seconds = 0.5,
+         .running = true},
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 2,
+         .bytes = kWrapper,
+         .last_use = 20,
+         .restore_seconds = 1.0,
+         .running = true,
+         .shared_group = 2,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 3,
+         .bytes = kWrapper,
+         .last_use = 30,
+         .restore_seconds = 0.001,
+         .running = true,
+         .shared_group = 2,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+    };
+    // Protecting id=3 counts kShared + kWrapper; protecting id=2 adds only kWrapper
+    // (not a second kShared), so id=1 is also needed to reach kShared + 2*kWrapper + 1.
+    ProtectFloor(c, kShared + (2 * kWrapper) + 1);
+    EXPECT_TRUE(c.empty());
+  }
+
+  // 4) A zero-byte shared wrapper whose sibling is absent (pinned/protected/tried)
+  // is excluded from ReclaimOrder and SelectReclaim so it is not evicted for 0 B.
+  {
+    const std::vector<ReclaimCandidate> c = {
+        {.kind = ReclaimKind::kPlan,
+         .owner = 0,
+         .id = 1,
+         .bytes = 0,
+         .last_use = 10,
+         .restore_seconds = 1.0,
+         .shared_group = 3,
+         .shared_bytes = kShared,
+         .shared_members = 2},
+    };
+    EXPECT_TRUE(ReclaimOrder(c).empty());
+    const auto plan = SelectReclaim(c, 1);
+    EXPECT_FALSE(plan.sufficient);
+    EXPECT_TRUE(plan.victims.empty());
+    EXPECT_EQ(plan.bytes, 0U);
+  }
+}
+
 }  // namespace

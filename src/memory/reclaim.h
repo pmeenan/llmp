@@ -85,6 +85,12 @@ struct ReclaimCandidate {
   // Staleness: reclaims taken since its last use, and seconds idle since.
   std::uint64_t reclaims_since = 0;
   double idle_seconds = 0;
+  // Optional shared-plan group accounting (non-zero `shared_group` scoped by
+  // `(owner, shared_group)`): `shared_bytes` is freed only when all
+  // `shared_members` live wrappers of the group are reclaimed.
+  std::uint64_t shared_group = 0;
+  std::uint64_t shared_bytes = 0;
+  std::uint32_t shared_members = 0;
 };
 
 // Sets a candidate's inflation and staleness from its owner's stamp, now.
