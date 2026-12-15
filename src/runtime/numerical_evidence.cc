@@ -66,6 +66,11 @@ constexpr std::string_view kQwen4Bf16MoeDownDigest =
 constexpr std::string_view kQ40VecQReport = "docs/experiments/m310-q40-vecq-qgate.md";
 constexpr std::string_view kQ40VecQDigest =
     "985a8546ef0bce72671197babac00ab582d96763786ce71970588461f72ea2cd";
+// Wave 16: Q4_1 dense Q8_1 vector-reduction decode (product.block32_q8, rows 1..8)
+// (docs/experiments/w16-q41-vecq-qgate.md).
+constexpr std::string_view kQ41VecQReport = "docs/experiments/w16-q41-vecq-qgate.md";
+constexpr std::string_view kQ41VecQDigest =
+    "be84a2d4c11ff41d3cb6550fdc4304c885f71648cb18584971a381104afcc126";
 // F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
 // (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
 // (docs/experiments/m35-f12-mlx/README.md).
@@ -150,6 +155,7 @@ constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64
 // Dense and selected-expert role inventories are deliberately separate.
 constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K};
 constexpr std::array kQ40Product{Encoding::kQ4_0};
+constexpr std::array kQ41Product{Encoding::kQ4_1};
 constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encoding::kMxfp4};
 constexpr std::array kFinalExpertRows{
     std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},
@@ -903,6 +909,19 @@ constexpr std::array kEvidence{
                                .arch = 86,
                                .multiprocessors = 80,
                                .encodings = kQ40Product,
+                               .scope = kQ8ProductScope,
+                               .rows = kFinalRows,
+                               .incumbent_recipe = true,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
+                               .semantic = "product.block32_q8",
+                               .report = kQ41VecQReport,
+                               .digest = kQ41VecQDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kQ41Product,
                                .scope = kQ8ProductScope,
                                .rows = kFinalRows,
                                .incumbent_recipe = true,
