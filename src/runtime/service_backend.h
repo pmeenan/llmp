@@ -254,6 +254,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   std::vector<api::ModelInfo> Models() const override;
   std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const override;
+  std::size_t PendingRegistrations() const override;
 
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override;

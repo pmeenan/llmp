@@ -371,6 +371,11 @@ class Backend {
     (void)model;
     return std::nullopt;
   }
+  // Models the lifecycle registry has yet to settle (kPendingRegistration):
+  // GET /readyz answers 503 while any remain (D-145). Called on the I/O
+  // thread, so cheap: never a wait on the driver, the catalog or the
+  // scheduler lock.
+  virtual std::size_t PendingRegistrations() const { return 0; }
   // Runs one request on Run's thread: an Error before Admit refuses it (a
   // 4xx, or a 5xx); after Admit, an Error is a failure mid-response.
   virtual std::expected<Completion, Error> Complete(const ChatRequest& request,

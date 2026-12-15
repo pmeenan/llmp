@@ -390,6 +390,7 @@ class ModelLifecycleRegistry {
 
   bool HasDetail(std::string_view name_or_id) const;
   std::uint64_t DetailGeneration(std::string_view name_or_id) const;
+  // Models still in kPendingRegistration; lock-free, safe on any thread.
   std::size_t PendingCount() const;
   bool cache_loaded_from_disk() const;
   bool cache_discarded_corrupt() const;
@@ -436,6 +437,9 @@ class ModelLifecycleRegistry {
   std::map<std::string, ModelRecord, std::less<>> records_;
   std::map<std::string, std::string, std::less<>> alias_to_id_;
   std::vector<std::string> pending_queue_;
+  // pending_queue_.size() as of its last change (UpdateTelemetryLocked),
+  // read without mu_ (PendingCount: the chat route's /readyz, D-145).
+  std::atomic<std::size_t> pending_count_{0};
   bool background_running_ = false;
   ModelLifecycleTelemetry telemetry_;
   std::jthread worker_;

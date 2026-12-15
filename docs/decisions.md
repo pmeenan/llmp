@@ -88,6 +88,52 @@ for large models). Or a block-table attention kernel of our own is measured
 at ≥1.000× our contiguous kernels in prefill and decode across the families,
 and the grain becomes the binding cost.
 
+## D-145: Unauthenticated `/healthz` and `/readyz` on the chat listener, fixed bodies (2026-12-15, status: accepted — M6 slice A1; extends D-044's health queries, D-045's unauthenticated liveness routes and D-014)
+
+**Decision.** The chat listener serves two probes, `GET`/`HEAD` only (any
+other method but the shared CORS `OPTIONS` answer: 405 with `Allow: GET, HEAD`):
+
+- `/healthz`, liveness: 200 `{"status":"ok"}` whenever the I/O thread
+  answers, even while the driver is busy, stalled or hung. A process whose
+  I/O loop is gone does not answer at all.
+- `/readyz`, readiness: 200 `{"status":"ok"}`, or 503
+  `{"status":"not_ready","reason":R}` with R the first that holds of
+  `stopping` (the runtime is shutting down or its backend failed),
+  `stalled` (the watchdog's unhealthy state, until the next beat) and
+  `registering` (the lifecycle registry still has models in
+  `kPendingRegistration`, the uncached artifacts that finish registering
+  after the listeners open). Failed and unsupported models are settled and
+  do not hold readiness, or a broken artifact would hold it forever.
+
+Both answer without credentials even when `[client]` API keys are
+configured, like `/`, `/api/version` and the discovery document; the Host
+and Origin guards still apply. They are rendered on the I/O thread from the
+listener's own state (its mutex held briefly, as for every answer) and a
+lock-free pending count the registry publishes: never a wait on the driver,
+nor the registry's or the catalog's lock (D-007).
+
+**Context.** Probes (systemd units, load balancers, `llmp service update`'s
+post-upgrade check, M4's conductor) commonly carry no credential, and a
+probe that needs one is usually configured wrong rather than secured. The
+risk of an open probe is what it reveals, so the bodies are fixed strings
+drawn from a three-word vocabulary: no model names, counts, paths, prompts
+or error text (D-014). The management listener's `/llmp/v1/health` keeps
+the detailed, authenticated view (phase, counts). Readiness waits for
+background registration because a request for a pending model is answered
+503 with `retry-after` (D-045): until the library settles, not every
+installed model can be served; systemd's `READY=1` still marks the earlier
+point where the listeners open (architecture.md, startup step 10).
+
+**Consequences.** A public route: listed in the discovery document's
+`routes`, runtime-serving.md and the CHANGELOG. Readiness after an upgrade
+(every cached index entry keyed to the old build) waits for the whole
+installed library's registration pass.
+
+**Reopen if.** A large library makes post-upgrade readiness too slow for
+its users (then readiness could wait for the configured `[models]` only),
+or a deployment needs authenticated probes or a detailed unauthenticated
+body.
+
 ## D-144: Single-Spark beta ahead of two-Spark M4; split M3.10 text fleet from universal modalities (2026-12-09, status: accepted — owner direction 2026-12-09; amends D-087)
 
 **Decision.** Re-sequence the milestone ladder so a usable single-Spark beta

@@ -1492,8 +1492,7 @@ std::uint64_t ModelLifecycleRegistry::DetailGeneration(std::string_view name_or_
 }
 
 std::size_t ModelLifecycleRegistry::PendingCount() const {
-  std::lock_guard lock(mu_);
-  return pending_queue_.size();
+  return pending_count_.load(std::memory_order_acquire);
 }
 
 bool ModelLifecycleRegistry::cache_loaded_from_disk() const {
@@ -1512,6 +1511,7 @@ ModelLifecycleTelemetry ModelLifecycleRegistry::telemetry() const {
 }
 
 void ModelLifecycleRegistry::UpdateTelemetryLocked() {
+  pending_count_.store(pending_queue_.size(), std::memory_order_release);
   telemetry_.compact_metadata_bytes = cache_.EstimatedMemoryBytes();
   std::uint64_t active_f = 0;
   for (const auto& [_, rec] : records_) {

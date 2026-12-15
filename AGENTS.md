@@ -285,7 +285,10 @@ review → commit loop, the heavy path, the ground rules in brief.
     Re-import only changed artifacts; CPU-only tests run `--shared`. The full
     shared set runs every 3–5 slices or a wave's end; the all-models sweep and
     `cpu` build at closeout. Never hand off broken, read every `Skipped` with
-    `-V` (RE-053), say which checks ran where. Detail:
+    `-V` (RE-053), say which checks ran where. A failing case is fixed even
+    when it predates the change (owner, 2026-12-15): fix its cause, or the
+    test if the test is wrong; "also fails on HEAD" is a finding, not an
+    outcome. Detail:
     docs/workflow-reference.md ("Check cadence", "Focused optimization checks").
 11. **Product behaviour agents must not undo** (owner directions; full text
     with examples: docs/workflow-reference.md, "AGENTS.md detail"):

@@ -85,6 +85,7 @@ namespace api = llmp::runtime::api;
 namespace json = llmp::base::json;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::EndsWith;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
@@ -3128,6 +3129,7 @@ class FakeBackend final : public api::Backend {
              .description = {},
              .embedding = true}};
   }
+  std::size_t PendingRegistrations() const override { return pending_registrations.load(); }
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
     count_tokens_thread.store(std::this_thread::get_id());
@@ -3644,6 +3646,7 @@ class FakeBackend final : public api::Backend {
   std::atomic<bool> started{false};
   std::atomic<bool> release{false};
   std::atomic<bool> cancelled{false};
+  std::atomic<std::size_t> pending_registrations{0};  // PendingRegistrations' answer
   std::atomic<bool> poured{false};
   static constexpr int kPourPieces = 8192;
   std::atomic<unsigned> literal_calls{0};
@@ -5951,6 +5954,39 @@ TEST_F(ServerTest, AStallIsReportedWithoutFailingRequests) {
   (void)::close(hung);
   (void)::close(queued);
   Stop();  // before `reports`' last user goes
+}
+
+// D-145: /healthz is liveness (the I/O thread answers, even with the driver
+// hung) and /readyz is readiness (503 while models are pending registration
+// or the backend is stalled). While the backend hangs, both still answer.
+TEST_F(ServerTest, ProbesAnswerWhileTheDriverHangsAndReportStalls) {
+  Stop();
+  backend_.release.store(false);
+  api::ServerOptions options;
+  options.stall = std::chrono::milliseconds(300);
+  Start(options);
+  const std::string ready = Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(ready, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(ready), R"({"status":"ok"})");
+  const int hung = Connect(Post(Chat("hang")));
+  WaitStarted();
+  // Busy but not yet stalled: alive and ready.
+  EXPECT_THAT(Exchange("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  ASSERT_TRUE(WaitFor([&] { return !BackendHealth().healthy; }));
+  const std::string live = Exchange("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(live, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(live), R"({"status":"ok"})");
+  const std::string stalled = Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(stalled, StartsWith("HTTP/1.1 503 "));
+  EXPECT_EQ(BodyOf(stalled), R"({"status":"not_ready","reason":"stalled"})");
+  backend_.release.store(true);
+  std::string a;
+  EXPECT_THAT(ReadResponse(hung, a), StartsWith("HTTP/1.1 200 OK"));
+  ASSERT_TRUE(WaitFor([&] { return BackendHealth().healthy; }));
+  EXPECT_THAT(Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  (void)::close(hung);
 }
 
 // With [client] stall_action = "fail" (stall_fails), a backend that makes
@@ -9902,6 +9938,66 @@ TEST_F(ServerTest, InferenceAuthAndCorsPreflight) {
   EXPECT_THAT(wild_resp, HasSubstr("Access-Control-Allow-Origin: *\r\n"));
 }
 
+// D-145: the probes answer without credentials (like `/`), GET or HEAD only,
+// behind the Host guard, with fixed bodies that name no model; /readyz is
+// 503 while the lifecycle registry has models pending registration.
+TEST_F(ServerTest, ProbesNeedNoCredentialsAndTrackPendingRegistration) {
+  Stop();
+  api::ServerOptions options;
+  options.api_keys = {"sk-probe"};
+  Start(options);
+  // A HEAD answer's Content-Length names a body never sent: read the head
+  // alone (and whatever came with it), not ReadResponse's body.
+  const auto head_only = [&](std::string_view path) {
+    const int fd = Connect(std::format("HEAD {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path));
+    std::string got;
+    while (!got.contains("\r\n\r\n") && Recv(fd, got)) {
+    }
+    (void)::close(fd);
+    return got;
+  };
+  const std::string live = Exchange("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(live, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(live, HasSubstr("Content-Type: application/json\r\n"));
+  EXPECT_EQ(BodyOf(live), R"({"status":"ok"})");
+  const std::string live_head = head_only("/healthz");
+  EXPECT_THAT(live_head, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(live_head, HasSubstr("Content-Length: 15\r\n"));
+  EXPECT_THAT(live_head, EndsWith("\r\n\r\n"));  // no body
+  EXPECT_THAT(Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  backend_.pending_registrations.store(3);
+  const std::string pending = Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_THAT(pending, StartsWith("HTTP/1.1 503 "));
+  EXPECT_EQ(BodyOf(pending), R"({"status":"not_ready","reason":"registering"})");
+  const std::string pending_head = head_only("/readyz");
+  EXPECT_THAT(pending_head, StartsWith("HTTP/1.1 503 "));
+  EXPECT_THAT(pending_head, EndsWith("\r\n\r\n"));  // no body
+  // Liveness does not depend on registration.
+  EXPECT_THAT(Exchange("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+  backend_.pending_registrations.store(0);
+  EXPECT_THAT(Exchange("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 OK\r\n"));
+
+  // Methods: GET and HEAD only, a 405 (not a 401) as on `/`.
+  for (const std::string_view path : {"/healthz", "/readyz"}) {
+    const std::string post =
+        Exchange(std::format("POST {} HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Length: 0\r\n\r\n",
+                             path));
+    EXPECT_THAT(post, StartsWith("HTTP/1.1 405 ")) << path;
+    EXPECT_THAT(post, HasSubstr("Allow: GET, HEAD\r\n")) << path;
+  }
+  // The browser guards still apply: a foreign Host is refused.
+  EXPECT_THAT(Exchange("GET /readyz HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+              StartsWith("HTTP/1.1 403 "));
+  // Neighbouring paths are not probes: they need the key.
+  EXPECT_THAT(Exchange("GET /healthz/x HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 401 "));
+}
+
 // M5-04: D-046 /v1/models metadata, Anthropic ?limit pagination, llmp-artifact-id,
 // D-041 /llmp/v1/discovery, and read-only Ollama discovery routes.
 TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
@@ -9972,6 +10068,9 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
   EXPECT_THAT(disc_body, HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
   EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
+  for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz"}) {
+    EXPECT_THAT(disc_body, HasSubstr(std::format(R"("{}")", route))) << route;
+  }
 
   // Read-only Ollama discovery routes.
   const std::string root_get = Exchange("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");

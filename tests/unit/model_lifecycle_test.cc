@@ -341,6 +341,48 @@ TEST(ModelLifecycleTest, DeferredBackgroundRegistrationReturns503ThenReady) {
   EXPECT_EQ(warm_registry.telemetry().cache_misses, 0U);
 }
 
+// D-145: /readyz waits on PendingCount, so a background registration that
+// fails must settle the model (kFailed) and drop it from the lock-free
+// pending count, or one broken artifact would hold readiness forever.
+TEST(ModelLifecycleTest, FailedBackgroundRegistrationLeavesThePendingCount) {
+  TempDir tmp;
+  const fs::path store = tmp.path() / "installed";
+  const fs::path state = tmp.path() / "state";
+  fs::create_directories(store);
+  fs::create_directories(state);
+  const std::string good_id = PublishToyArtifact(store, "bg-good").filename().string();
+  const std::string bad_id = PublishToyArtifact(store, "bg-bad").filename().string();
+  const ModelIndexEnvironment env{
+      .build_id = "0.5.0-bg-fail",
+      .profile = "default",
+      .platform_capabilities_digest = "caps-1",
+  };
+  ModelLifecycleRegistry registry;
+  const std::vector<ModelLifecycleRegistry::ArtifactTarget> targets = {
+      {.alias = "good", .artifact_id = good_id}, {.alias = "bad", .artifact_id = bad_id}};
+  registry.ScanInstalled(store, state, env, targets);
+  ASSERT_EQ(registry.PendingCount(), 2U);
+
+  registry.StartBackgroundRegistration(
+      [&](const std::string& alias, const fs::path& path, const ShallowArtifactSummary& shallow,
+          const ModelIndexEnvironment& e) -> std::expected<ModelIndexEntry, std::string> {
+        if (alias == "bad") {
+          return std::unexpected("synthetic registration failure");
+        }
+        auto opened = artifact::Artifact::Open(path);
+        if (!opened) return std::unexpected(opened.error().ToString());
+        auto entry = BuildModelIndexEntry(*opened, e, shallow.fingerprint);
+        entry.support_status = SupportStatus::kSupported;
+        entry.unsupported_reason.clear();
+        return entry;
+      });
+  registry.WaitForBackgroundRegistration();
+  EXPECT_EQ(registry.StateOf("bad"), ModelRegistrationState::kFailed);
+  EXPECT_EQ(registry.StateOf("good"), ModelRegistrationState::kRegistered);
+  EXPECT_EQ(registry.PendingCount(), 0U);
+  EXPECT_EQ(registry.telemetry().background_failed, 1U);
+}
+
 TEST(ModelLifecycleTest, OnDemandDetailBuildsInFReservationDropsWhenIdleAndRebuilds) {
   TempDir tmp;
   const fs::path store = tmp.path() / "installed";
@@ -589,6 +631,7 @@ TEST(ModelLifecycleTest, AdversarialDetailBuilderSafetyConcurrencyAndAliases) {
   auto entry = MakeSampleEntry(art_id, shallow->content_sha256, env, SupportStatus::kSupported);
   entry.fingerprint = shallow->fingerprint;
   registry.RecordRegisteredEntry("alias-a", entry);
+  EXPECT_EQ(registry.PendingCount(), 0U);  // on-demand registration settles it too
 
   catalog::Catalog catalog;
   const catalog::DomainId domain = catalog.AddDomain("adv-domain");

@@ -71,29 +71,29 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 
 | ID | Slice | Depends | Groups | Status |
 | --- | --- | --- | --- | --- |
-| A1 | `/healthz` + `/readyz` on the chat listener | — | API | merging |
+| A1 | `/healthz` + `/readyz` on the chat listener | — | API | landed |
 | A2 | Metrics snapshot + Prometheus exposition (new `runtime/metrics.*`) | — | — | landed a7598d40 |
 | A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | queued |
-| B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | building |
+| B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | merging |
 | B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | queued |
 | B3 | Request classes, streaming max queue wait, progress events (D-042) | — | API, CFG | queued |
 | R0 | State-block sharing design + spike → chose per-tensor extent aliasing ([design](state-block-sharing.md)) | — | — | landed |
 | R1 | Retention index (entries, identity, lookup, generations, grace, caps, expiry, miss reasons) | — | — | landed cd85caf8 |
-| R2 | Retention claims in the catalog; D-050 M6 rows | R1 | CAT | queued |
-| R3a | VMM provider: several mappings of one backing, release guard, fake backend, GPU alias test | R0 | providers | building |
-| R3b | State contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout | R0 | model | building |
+| R2 | Retention claims in the catalog; D-050 M6 rows | R1 | CAT | review |
+| R3a | VMM provider: several mappings of one backing, release guard, fake backend, GPU alias test | R0 | providers | review |
+| R3b | State contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout | R0 | model | merging |
 | R3c | Catalog: shared state block charged once, places and holders; invariants (R2 claims attach) | R3a, R2 | CAT | queued |
 | R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | queued |
 | R3e | Serving: branch regions decoupled from slots; peer pages / shared-prefix entries become forks; fork cost vs copy | R3d, R4 | LLM, CORE | queued |
 | R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | queued |
 | R5 | Entry spill (block-granular, digest on restore, `S_spill`, write budget, storage scheduling) | R4 | LLM, CORE | queued |
 | R6 | Victim order + maintenance sweep, `M_state` caps | R2, R4 | CAT, CORE | queued |
-| P1 | Per-model residency records (no behaviour change) | — | CORE | building |
+| P1 | Per-model residency records (no behaviour change) | — | CORE | merging |
 | P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | queued |
-| P3 | Per-model / disjoint-range workspace backing | — | PN | fixing |
+| P3 | Per-model / disjoint-range workspace backing | — | PN | landed |
 | P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | queued |
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
-| S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | merging |
+| S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | landed |
 | S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | queued |
 | S3 | B-while-A measurement under each policy | S2, P2 | — | queued |
 | M0a | Acceptance harness skeleton: frozen transcript, hashes, caps, seed, reference arms | — | TOOLS | landed |
@@ -106,8 +106,9 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | M2 | A→B→A in `check:spark` with thresholds | M1 | TOOLS | queued |
 | M3 | Named-client A→B→A + context-compacted release | B2, R5 | — | queued |
 | D1 | Diagnostics: status, what-if, eviction explanations, management controls | R6, S1 | — | queued |
-| D2 | Perfetto trace export | — | — | review |
+| D2 | Perfetto trace export | — | — | landed |
 | W1 | Warm jobs (measure first) | P2 | — | queued |
 | G1 | Discrete-GPU A→B→A (secondary, not an exit criterion) | P2, R5 | — | queued |
+| F1 | Fix failures found on main (owner, 2026-12-15: fix pre-existing failures too): Gemma bit-exact/VerifyEquivalence, Llama 3.2 KL, Gemma FailedPartialLoad, absent-artifact cases, ctest boundaries, tools/tests | — | — | building |
 
 Critical path: R0 → R3a–d → R4 (also P1, R1, R2) → R5/R6 → M0b → M0p → M1.

@@ -841,8 +841,9 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   if (request.method == "OPTIONS") {
     return std::nullopt;
   }
-  // Unauthenticated liveness & discovery routes (D-041, D-045, D-144).
-  if (request.path == "/") {
+  // Unauthenticated liveness, probe & discovery routes (D-041, D-045, D-144,
+  // D-145).
+  if (request.path == "/" || request.path == "/healthz" || request.path == "/readyz") {
     if (request.method != "GET" && request.method != "HEAD") {
       return method_not_allowed("GET, HEAD");
     }
@@ -1081,6 +1082,44 @@ void Server::OnRequest(Connection& c, http::Request request) {
       channel->PutHead(200, "text/plain; charset=utf-8", kRunning.size());
       if (request.method != "HEAD") {
         channel->PutBody(kRunning);
+      }
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/healthz" || request.path == "/readyz") {
+    // Probes (D-145), answered here on the I/O thread: liveness is this
+    // answer itself; readiness reads the server's own state under mutex_
+    // (held briefly, as for every answer; the driver never holds it across
+    // a backend call) and the lifecycle registry's lock-free pending count,
+    // never waiting on the driver or taking the registry's or the catalog's
+    // lock (D-007). The body names a fixed reason only: no model, request or
+    // path (D-014).
+    static constexpr std::string_view kReady = R"({"status":"ok"})";
+    static constexpr std::string_view kStopping = R"({"status":"not_ready","reason":"stopping"})";
+    static constexpr std::string_view kStalled = R"({"status":"not_ready","reason":"stalled"})";
+    static constexpr std::string_view kRegistering =
+        R"({"status":"not_ready","reason":"registering"})";
+    std::string_view body = kReady;
+    if (request.path == "/readyz") {
+      {
+        const std::scoped_lock lock(mutex_);
+        if (stopping_) {
+          body = kStopping;
+        } else if (!watchdog_.health().healthy) {
+          body = kStalled;
+        }
+      }
+      if (body == kReady && backend_.PendingRegistrations() > 0) {
+        body = kRegistering;
+      }
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(body == kReady ? 200 : 503, kJson, body.size());
+      if (request.method != "HEAD") {
+        channel->PutBody(body);
       }
       channel->PutEnd();
     }

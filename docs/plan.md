@@ -961,6 +961,9 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       export and eviction explanations; management controls for priorities,
       residency policies and trace capture; Prometheus `/metrics` with
       compatible health and load queries (D-044).
+      - [x] **`/healthz` and `/readyz` on the chat listener** (D-145; slice
+            A1): liveness and readiness probes without credentials, fixed
+            bodies, rendered on the I/O thread (runtime-serving.md).
       - [ ] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
             2026-10-22; D-044): this item's first slice.
             [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (read at

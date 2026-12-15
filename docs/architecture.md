@@ -1621,7 +1621,8 @@ exit 75 (the host not ready yet), never giving up, but not after exit
    node loads its highest accepted conductor epoch and incarnation, and the
    conductor durably advances its own epoch. A missing or corrupt record, or
    a detected rollback, fails closed; normal startup never initializes one.
-10. Open the listeners and report readiness to systemd.
+10. Open the listeners and report readiness to systemd. The chat listener's
+    `/readyz` turns 200 later, once no registration is pending (D-145).
 
 **Shutdown** stops intake and fails queued requests with 503. Admitted
 requests either finish or are cancelled at a drain deadline. Then accepted

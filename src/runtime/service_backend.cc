@@ -122,6 +122,8 @@ std::optional<RegistrationRefusal> NodeBackend::CheckRegistrationReady(
   return std::nullopt;
 }
 
+std::size_t NodeBackend::PendingRegistrations() const { return server_.lifecycle().PendingCount(); }
+
 namespace {
 class DummyExchange final : public api::Exchange {
  public:

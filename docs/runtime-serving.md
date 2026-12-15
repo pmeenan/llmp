@@ -2148,6 +2148,22 @@ without authentication. An optional API key is M5's.
     GET  /v1/models/{id}
     GET  /llmp/v1/ignored-fields the unknown fields seen (loopback peers only)
     POST /llmp/v1/memory/release  surrender the working set (loopback peers only; below)
+    GET  /healthz                 liveness probe (no credentials; below)
+    GET  /readyz                  readiness probe (no credentials; below)
+
+`GET /healthz` and `GET /readyz` (D-145; `HEAD` too; `OPTIONS` gets the shared CORS answer; other methods 405) are
+probes for systemd, load balancers and `llmp service update`. They need no
+API key even when `[client]` has some, and say nothing about models,
+requests or paths. `/healthz` answers 200 `{"status":"ok"}` whenever the
+listener's I/O thread runs, even while a request hangs. `/readyz` answers
+the same 200 once every installed model's registration has settled, and otherwise 503
+`{"status":"not_ready","reason":"…"}`: `stopping` (shutdown, or the backend
+failed), `stalled` (the watchdog's unhealthy state, until the work moves
+again) or `registering` (uncached artifacts still finishing their
+registration after the listeners opened; failed or unsupported ones do not
+hold it). Both are answered on the I/O thread without waiting for the
+driver. The management listener's `/llmp/v1/health` keeps the detailed,
+authenticated view.
 
 `POST /llmp/v1/memory/release` (D-124; for local tooling such as `hostlock`)
 takes no body and answers 200 with `{"evicted_model","spilled_bytes",
