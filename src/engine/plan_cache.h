@@ -19,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -112,9 +113,31 @@ class BasicPlanCache final : public PlanCacheBase {
   // it), which may reclaim others not in use.
   Entry& Add(Key key, std::unique_ptr<Planned> planned, std::uint64_t host_bytes = 0,
              std::uint64_t nodes = 0, double seconds = 0) {
+    const void* pin_owner = nullptr;
+    if constexpr (kHasSharedPlan) {
+      if (planned && planned->shared_owner != nullptr && !planned->owns_shared_bytes) {
+        if (HasSharedOwnerEntry(planned->shared_owner)) {
+          pin_owner = planned->shared_owner;
+        } else {
+          SetSharedOwnership(*planned, true);
+          host_bytes += planned->shared_bytes;
+        }
+      }
+    }
+    const SharedOwnerPin pin(pinned_shared_owner_, pin_owner);
     Settle();
     if (account_ != nullptr) {
       (void)account_->Charge(host_bytes, true);
+    }
+    if constexpr (kHasSharedPlan) {
+      if (planned && planned->shared_owner != nullptr && !planned->owns_shared_bytes &&
+          !HasSharedOwnerEntry(planned->shared_owner)) {
+        SetSharedOwnership(*planned, true);
+        host_bytes += planned->shared_bytes;
+        if (account_ != nullptr) {
+          (void)account_->Charge(planned->shared_bytes, true);
+        }
+      }
     }
     auto entry = std::make_unique<Entry>();
     entry->key = std::move(key);
@@ -218,23 +241,39 @@ class BasicPlanCache final : public PlanCacheBase {
     Settle();
     const std::uint64_t since = PlanStepStart();
     for (const auto& e : entries_) {
-      if (e->used >= since) {
-        continue;  // the step under way holds it
+      if (IsPinned(*e, since)) {
+        continue;  // the step under way or an incoming shared alias holds it
       }
       const std::uint64_t graphs = Charged(*e);
       std::uint64_t plan_bytes = e->host_bytes;
-      if constexpr (requires(const Planned& p) {
-                      p.shared_owner;
-                      p.shared_bytes;
-                      p.owns_shared_bytes;
-                    }) {
-        if (e->planned && e->planned->owns_shared_bytes && e->planned->shared_owner != nullptr) {
-          const bool has_sibling = std::ranges::any_of(entries_, [&](const auto& other) {
-            return other.get() != e.get() && other->planned &&
-                   other->planned->shared_owner == e->planned->shared_owner;
-          });
-          if (has_sibling) {
+      if constexpr (kHasSharedPlan) {
+        if (e->planned && e->planned->shared_owner != nullptr) {
+          bool any_pinned = false;
+          const Entry* newest_idle = nullptr;
+          for (const auto& other : entries_) {
+            if (!other->planned || other->planned->shared_owner != e->planned->shared_owner) {
+              continue;
+            }
+            if (IsPinned(*other, since)) {
+              any_pinned = true;
+              break;
+            }
+            if (newest_idle == nullptr || std::tie(other->used, other->serial) >
+                                              std::tie(newest_idle->used, newest_idle->serial)) {
+              newest_idle = other.get();
+            }
+          }
+          // When any sibling is pinned, shared bytes cannot be freed by
+          // reclaiming idle wrappers. When all siblings are idle, attribute
+          // shared bytes to the newest idle wrapper (evicted last in LRU
+          // order, protected first by ProtectFloor) so the group's total
+          // reclaimable bytes are visible to non-partial reclaim without
+          // overstating earlier wrappers.
+          const bool carries_shared = !any_pinned && newest_idle == e.get();
+          if (e->planned->owns_shared_bytes && !carries_shared) {
             plan_bytes -= std::min(plan_bytes, e->planned->shared_bytes);
+          } else if (!e->planned->owns_shared_bytes && carries_shared) {
+            plan_bytes += e->planned->shared_bytes;
           }
         }
       }
@@ -260,9 +299,10 @@ class BasicPlanCache final : public PlanCacheBase {
   }
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t serial) override {
     Settle();
+    const std::uint64_t since = PlanStepStart();
     const auto at = std::ranges::find_if(
         entries_, [serial](const std::unique_ptr<Entry>& e) { return e->serial == serial; });
-    if (at == entries_.end() || (*at)->used >= PlanStepStart()) {
+    if (at == entries_.end() || IsPinned(**at, since)) {
       return 0;
     }
     Entry& e = **at;
@@ -278,22 +318,13 @@ class BasicPlanCache final : public PlanCacheBase {
       ++reclaimed_graphs_;
     } else if (kind == memory::ReclaimKind::kPlan) {
       bytes += e.host_bytes;
-      if constexpr (requires(Planned& p) {
-                      p.shared_owner;
-                      p.shared_bytes;
-                      p.owns_shared_bytes;
-                    }) {
+      if constexpr (kHasSharedPlan) {
         if (e.planned && e.planned->owns_shared_bytes && e.planned->shared_owner != nullptr) {
           for (const auto& candidate : entries_) {
             if (candidate.get() != &e && candidate->planned &&
                 candidate->planned->shared_owner == e.planned->shared_owner) {
-              if constexpr (requires(Planned& p) { p.SetOwnsSharedBytes(true); }) {
-                candidate->planned->SetOwnsSharedBytes(true);
-                e.planned->SetOwnsSharedBytes(false);
-              } else {
-                candidate->planned->owns_shared_bytes = true;
-                e.planned->owns_shared_bytes = false;
-              }
+              SetSharedOwnership(*candidate->planned, true);
+              SetSharedOwnership(*e.planned, false);
               candidate->host_bytes += e.planned->shared_bytes;
               candidate->seconds = std::max(candidate->seconds, e.seconds);
               bytes -= std::min(bytes, e.planned->shared_bytes);
@@ -315,6 +346,60 @@ class BasicPlanCache final : public PlanCacheBase {
   }
 
  private:
+  static constexpr bool kHasSharedPlan = requires(Planned& p) {
+    p.shared_owner;
+    p.shared_bytes;
+    p.owns_shared_bytes;
+  };
+
+  struct SharedOwnerPin {
+    const void*& slot;
+    const void* previous = nullptr;
+    SharedOwnerPin(const void*& target, const void* owner) : slot(target), previous(target) {
+      if (owner != nullptr) {
+        slot = owner;
+      }
+    }
+    ~SharedOwnerPin() { slot = previous; }
+    SharedOwnerPin(const SharedOwnerPin&) = delete;
+    SharedOwnerPin& operator=(const SharedOwnerPin&) = delete;
+  };
+
+  static void SetSharedOwnership(Planned& planned, bool owns) {
+    if constexpr (requires(Planned& p) { p.SetOwnsSharedBytes(true); }) {
+      planned.SetOwnsSharedBytes(owns);
+    } else {
+      planned.owns_shared_bytes = owns;
+    }
+  }
+
+  bool HasSharedOwnerEntry(const void* shared_owner) const {
+    if constexpr (kHasSharedPlan) {
+      if (shared_owner == nullptr) {
+        return false;
+      }
+      return std::ranges::any_of(entries_, [shared_owner](const std::unique_ptr<Entry>& e) {
+        return e->planned && e->planned->shared_owner == shared_owner &&
+               e->planned->owns_shared_bytes;
+      });
+    } else {
+      (void)shared_owner;
+      return false;
+    }
+  }
+
+  bool IsPinned(const Entry& e, std::uint64_t since) const {
+    if (e.used >= since) {
+      return true;
+    }
+    if constexpr (kHasSharedPlan) {
+      if (pinned_shared_owner_ != nullptr && e.planned &&
+          e.planned->shared_owner == pinned_shared_owner_ && e.planned->owns_shared_bytes) {
+        return true;
+      }
+    }
+    return false;
+  }
   // The bytes charged for an entry's graphs.
   static std::uint64_t Charged(const Entry& e) {
     return static_cast<std::uint64_t>(std::ranges::count(e.charged, true)) * e.nodes *
@@ -374,6 +459,7 @@ class BasicPlanCache final : public PlanCacheBase {
   }
 
   PlanAccount* account_ = nullptr;
+  const void* pinned_shared_owner_ = nullptr;
   std::vector<std::unique_ptr<Entry>> entries_;
   std::unordered_multimap<std::size_t, Entry*> index_;  // by the key's hash
 };

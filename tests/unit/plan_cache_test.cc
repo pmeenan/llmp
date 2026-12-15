@@ -856,11 +856,12 @@ TEST(PlanCacheTest, SharedPlanOwnerTransfersChargeOnceOnPrimaryReclaim) {
   std::vector<llmp::memory::ReclaimCandidate> cands;
   cache.Collect(0, false, cands);
   ASSERT_EQ(cands.size(), 2U);
-  // While sibling `alias` keeps `shared_owner` alive, reclaiming `primary`
-  // frees only its 24-byte wrapper; `alias` likewise frees 24 bytes.
+  // Both siblings are idle: the older `primary` advertises only its 24-byte
+  // wrapper while the newest idle sibling `alias` carries the 1000 shared
+  // bytes (evicted last in LRU order), so the group totals 1048 bytes.
   EXPECT_EQ(cands[0].bytes, 24U);
   EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
-  EXPECT_EQ(cands[1].bytes, 24U);
+  EXPECT_EQ(cands[1].bytes, 1024U);
   EXPECT_DOUBLE_EQ(cands[1].restore_seconds, 0.001);
 
   // Reclaim primary: ownership of the 1000 shared bytes AND primary lowering
@@ -878,6 +879,163 @@ TEST(PlanCacheTest, SharedPlanOwnerTransfersChargeOnceOnPrimaryReclaim) {
   ASSERT_EQ(cands.size(), 1U);
   EXPECT_EQ(cands[0].bytes, 1024U);
   EXPECT_DOUBLE_EQ(cands[0].restore_seconds, 10.0);
+
+  cache.Clear();
+  EXPECT_EQ(ledger.account.bytes(), 0U);
+}
+
+TEST(PlanCacheTest, SharedPlanAddUnderPressurePreservesSharedCharge) {
+  struct SharedStub {
+    const void* shared_owner = nullptr;
+    std::uint64_t shared_bytes = 0;
+    bool owns_shared_bytes = false;
+    bool setter_called = false;
+    void SetOwnsSharedBytes(bool owns) {
+      owns_shared_bytes = owns;
+      setter_called = true;
+    }
+  };
+  int shared_token = 0;
+  std::uint64_t charged = 0;
+  std::uint64_t budget = UINT64_MAX;
+  en::PlanAccount account;
+  en::BasicPlanCache<int, SharedStub, 1, TestRuns> cache(&account);
+  account.Bind(
+      [&](std::uint64_t bytes, bool required) {
+        if (charged + bytes > budget) {
+          const std::uint64_t needed = (charged + bytes) - budget;
+          (void)llmp::memory::RunReclaim(
+              needed, /*partial=*/true,
+              [&](std::vector<ReclaimCandidate>& out, double&) { cache.Collect(0, false, out); },
+              [&](const ReclaimCandidate& c) { return cache.Reclaim(c.kind, c.id); });
+        }
+        if (!required && charged + bytes > budget) {
+          return false;
+        }
+        charged += bytes;
+        return true;
+      },
+      [&](std::uint64_t bytes) { charged -= bytes; });
+
+  // Install primary (1024 B) + an unrelated idle plan (64 B).
+  auto& primary = cache.Add(
+      0,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = true}),
+      1024, 0, 10.0);
+  (void)cache.Add(99, std::make_unique<SharedStub>(), 64, 0, 0.5);
+  EXPECT_EQ(cache.size(), 2U);
+  EXPECT_EQ(account.bytes(), 1088U);
+
+  // Tighten budget so installing an alias triggers synchronous reclaim inside
+  // Charge: the unrelated entry is reclaimed, while `primary` is pinned so the
+  // live 1000-byte shared program is never uncharged.
+  budget = 1024;
+  auto& alias = cache.Add(
+      1,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = false}),
+      24, 0, 0.001);
+  EXPECT_EQ(cache.size(), 2U);
+  EXPECT_TRUE(primary.planned->owns_shared_bytes);
+  EXPECT_FALSE(alias.planned->owns_shared_bytes);
+  EXPECT_EQ(cache.host_bytes(), 1048U);
+  EXPECT_EQ(account.bytes(), 1048U);
+  EXPECT_EQ(charged, 1048U);
+
+  // Even when no owner remains in the cache, installing a non-owning alias
+  // promotes it to own and charge the live shared bytes.
+  cache.Clear();
+  EXPECT_EQ(account.bytes(), 0U);
+  budget = UINT64_MAX;
+  auto& orphan_alias = cache.Add(
+      2,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = false}),
+      24, 0, 0.001);
+  EXPECT_TRUE(orphan_alias.planned->owns_shared_bytes);
+  EXPECT_TRUE(orphan_alias.planned->setter_called);
+  EXPECT_EQ(orphan_alias.host_bytes, 1024U);
+  EXPECT_EQ(cache.host_bytes(), 1024U);
+  EXPECT_EQ(account.bytes(), 1024U);
+  EXPECT_EQ(charged, 1024U);
+
+  cache.Clear();
+  EXPECT_EQ(account.bytes(), 0U);
+}
+
+TEST(PlanCacheTest, SharedPlanCollectAndNonPartialReclaimAccounting) {
+  struct SharedStub {
+    const void* shared_owner = nullptr;
+    std::uint64_t shared_bytes = 0;
+    bool owns_shared_bytes = false;
+  };
+  int shared_token = 0;
+  Ledger ledger;
+  en::BasicPlanCache<int, SharedStub, 1, TestRuns> cache(&ledger.account);
+  const auto run_reclaim = [&](std::uint64_t needed, bool partial) {
+    return llmp::memory::RunReclaim(
+        needed, partial,
+        [&](std::vector<ReclaimCandidate>& out, double&) { cache.Collect(0, false, out); },
+        [&](const ReclaimCandidate& c) { return cache.Reclaim(c.kind, c.id); });
+  };
+
+  auto& primary = cache.Add(
+      0,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = true}),
+      1024, 0, 10.0);
+  (void)cache.Add(
+      1,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = false}),
+      24, 0, 0.001);
+  EXPECT_EQ(cache.host_bytes(), 1048U);
+  EXPECT_EQ(ledger.account.bytes(), 1048U);
+
+  // When one wrapper is in-use (PlanStep), Collect advertises only the idle
+  // sibling's 24-byte wrapper, so non-partial reclaim for 100 B is short.
+  {
+    en::PlanStep step;
+    ASSERT_NE(cache.Find(1), nullptr);
+    std::vector<ReclaimCandidate> cands;
+    cache.Collect(0, false, cands);
+    ASSERT_EQ(cands.size(), 1U);
+    EXPECT_EQ(cands[0].id, primary.serial);
+    EXPECT_EQ(cands[0].bytes, 24U);
+    const auto run = run_reclaim(100, /*partial=*/false);
+    EXPECT_TRUE(run.short_of_need);
+    EXPECT_EQ(run.freed, 0U);
+    EXPECT_EQ(cache.size(), 2U);
+    EXPECT_EQ(ledger.account.bytes(), 1048U);
+  }
+
+  // When all wrappers are idle, non-partial reclaim for 100 B sees the full
+  // 1048 B group and reclaims both wrappers cleanly.
+  const auto full = run_reclaim(100, /*partial=*/false);
+  EXPECT_FALSE(full.short_of_need);
+  EXPECT_EQ(full.freed, 1048U);
+  EXPECT_EQ(cache.size(), 0U);
+  EXPECT_EQ(ledger.account.bytes(), 0U);
+
+  // When only 24 B is needed from two idle siblings, only one wrapper is
+  // evicted and shared ownership transfers without over-crediting.
+  (void)cache.Add(
+      0,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = true}),
+      1024, 0, 10.0);
+  (void)cache.Add(
+      1,
+      std::make_unique<SharedStub>(SharedStub{
+          .shared_owner = &shared_token, .shared_bytes = 1000, .owns_shared_bytes = false}),
+      24, 0, 0.001);
+  const auto small = run_reclaim(24, /*partial=*/false);
+  EXPECT_FALSE(small.short_of_need);
+  EXPECT_EQ(small.freed, 24U);
+  EXPECT_EQ(cache.size(), 1U);
+  EXPECT_EQ(cache.host_bytes(), 1024U);
+  EXPECT_EQ(ledger.account.bytes(), 1024U);
 
   cache.Clear();
   EXPECT_EQ(ledger.account.bytes(), 0U);
