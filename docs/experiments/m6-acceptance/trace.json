@@ -1,0 +1,89 @@
+{
+ "format": "llmp-m6-trace/1",
+ "context": 8192,
+ "targets": {
+  "A1": 0.4,
+  "A2": 0.55,
+  "A3": 0.7,
+  "B": 0.1,
+  "reply": 0.02,
+  "new": 0.02
+ },
+ "tolerance": 0.01,
+ "caps": {
+  "A": 128,
+  "B": 64
+ },
+ "decoding": {
+  "mode": "greedy",
+  "seed": 42
+ },
+ "sizes": {
+  "u1": 108,
+  "u2": 37,
+  "u3": 37,
+  "reply": 5,
+  "new": 5,
+  "incidents": 21
+ },
+ "messages_sha256": "290ec179901fdf4e640a6653213a5213de2f824332fbdb5b1f53f652823ba107",
+ "models": {
+  "fp16": {
+   "requests": {
+    "A1": {
+     "tokens": 3273,
+     "ids_sha256": "dbac027f425790c6bd669b30fee117b447af40be8bb39aa6f4a400d2b6ffee8d"
+    },
+    "A2": {
+     "tokens": 4470,
+     "ids_sha256": "27b68877e92bec4a79a6563eee583b7d5280bed0616d5e43a16e50b515859de0"
+    },
+    "A3": {
+     "tokens": 5668,
+     "ids_sha256": "482f229fe5133cd3cffc7380514ede4dc3b72dd94475e4c59dc34d9558c3dc07"
+    },
+    "B": {
+     "tokens": 810,
+     "ids_sha256": "d11305d5d4706441c9ee7e49c18428930308d917a06d76f992d33766ce1a63e4"
+    },
+    "R": {
+     "tokens": 5990,
+     "ids_sha256": "29c506e9cce674751310855cb3bd41f7672a61f4dbcdf0535cab717c00f5da02"
+    }
+   },
+   "shared_prefix_tokens": 259,
+   "history_prefix_tokens": 5668
+  },
+  "exl3": {
+   "requests": {
+    "A1": {
+     "tokens": 3273,
+     "ids_sha256": "dbac027f425790c6bd669b30fee117b447af40be8bb39aa6f4a400d2b6ffee8d"
+    },
+    "A2": {
+     "tokens": 4470,
+     "ids_sha256": "27b68877e92bec4a79a6563eee583b7d5280bed0616d5e43a16e50b515859de0"
+    },
+    "A3": {
+     "tokens": 5668,
+     "ids_sha256": "482f229fe5133cd3cffc7380514ede4dc3b72dd94475e4c59dc34d9558c3dc07"
+    },
+    "B": {
+     "tokens": 810,
+     "ids_sha256": "d11305d5d4706441c9ee7e49c18428930308d917a06d76f992d33766ce1a63e4"
+    },
+    "R": {
+     "tokens": 5990,
+     "ids_sha256": "29c506e9cce674751310855cb3bd41f7672a61f4dbcdf0535cab717c00f5da02"
+    }
+   },
+   "shared_prefix_tokens": 259,
+   "history_prefix_tokens": 5668
+  }
+ },
+ "how": {
+  "fp16": "ours: llmp_chat_render, artifact 2a061cb5a6460ddf6f65fc36fd2c6abae026944cb84d14de652773dfbb4077ff, template d5495a1e5db0 (interpreted); reference: llama.cpp /apply-template + /tokenize (llmp-llamacpp-reference:20261207)",
+  "exl3": "ours: llmp_chat_render, artifact cc8cd68227f00ab6a633b23f24a27a969b5ef8b1f0909f65f52a70fdf157f04f, template cd8e9439f057 (interpreted); reference: transformers 5.27.0 (llmp-hf-reference:20261207)"
+ },
+ "reference_agreement": "exact"
+}

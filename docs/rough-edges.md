@@ -28,6 +28,25 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-098: The 2026-12-07 llama.cpp and ExLlamaV3 reference images need writable, executable kernel caches on GB10  (2026-12-15, status: worked-around)
+
+**Environment:** `spark`, GB10, `llmp-llamacpp-reference:20261207` (b13043) and
+`llmp-exl3-reference:20261207` (ExLlamaV3 v1.7.1) run read-only with a `--tmpfs /tmp`
+(slice M0a, [m6-acceptance](experiments/m6-acceptance/README.md)).
+
+**Observed:** with `CUDA_DISABLE_PTX_JIT=1` (the M0 reference cycle's setting), the
+llama.cpp child aborts on its first graph: `CUDA error: PTX JIT compilation was
+disabled` in `ggml_cuda_kernel_can_use_pdl` (`cudaFuncGetAttributes`): this build
+JIT-compiles some kernels' PTX on GB10. ExLlamaV3's first job fails with
+`ImportError: …/.triton/cache/…/cuda_utils….so: failed to map segment from shared
+object`: Triton builds into `$HOME/.triton`, and Docker's `--tmpfs` is `noexec`.
+
+**Impact / workaround:** without a persistent cache every llama.cpp child load
+JIT-compiles again, inside a timed switch. `tools/m6_reference.py` mounts one kernel
+cache directory (`--kernel-cache`) as `CUDA_CACHE_PATH` for llama.cpp and
+`TRITON_CACHE_DIR` for ExLlamaV3, populated before timing and kept across trials
+(kernel caches, not state, per retention-policy.md "Arms").
+
 ## RE-097: `llama-server b13043` emits `[0, 0, ...]` on `Mistral-Small-4-119B-2603-MXFP4_MOE` and crashes at `mmq.cuh:1496` on `Inkling-2-Mini-GGUF` 8K prefill and `Bolt-24GB-GGUF`  (2026-12-11, status: open)
 
 - **Environment:** DGX Spark GB10 (`sm_121`) running reference `llama-server b13043` (`llmp-llamacpp-reference:20261207`) during M3.10 ABBA qualification.

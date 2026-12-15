@@ -96,7 +96,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | merging |
 | S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | queued |
 | S3 | B-while-A measurement under each policy | S2, P2 | — | queued |
-| M0a | Acceptance harness skeleton: frozen transcript, hashes, caps, seed, reference arms | — | TOOLS | fixing |
+| M0a | Acceptance harness skeleton: frozen transcript, hashes, caps, seed, reference arms | — | TOOLS | landed |
 | M0b | Budget/displacement measurement (`F`,`J`,`R`,`E`,`S`, `B_all`/`B_half`) | P2, R5 | — | queued |
 | M0c | Spill write budget pin | — | — | queued |
 | M0d | EXL3 matched switching controls (folded into M0b: needs llmp arms) | M0b | — | queued |

@@ -107,6 +107,12 @@ add_executable(llmp_gemma_tokenize gemma_tokenize.cc)
 target_link_libraries(llmp_gemma_tokenize PRIVATE llmp_tokenizer llmp_chat
                                                 llmp_base llmp_warnings)
 
+# CPU-only: an artifact's chat rendering as serving tokenizes it, for the M6
+# acceptance trace's token-array hashes (tools/m6_trace.py); no model execution.
+add_executable(llmp_chat_render chat_render.cc)
+target_link_libraries(llmp_chat_render PRIVATE llmp_runtime llmp_artifact llmp_tokenizer
+                                               llmp_chat llmp_config llmp_base llmp_warnings)
+
 # Storage queue depth and request size, direct into host VMM through the
 # providers (docs/experiments/storage-queue/). Needs a CUDA device.
 if(LLMP_CUDA)

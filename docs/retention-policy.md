@@ -590,8 +590,10 @@ model loads, which excludes interpreter startup and makes it the stricter
 comparator. Its compile and tuning caches are populated before the run with
 pinned kernel grids, so no timed load pays compilation or tuning. Arms cover
 restore and recompute, cold and warm page cache, and matched and normal
-configurations. Restore uses llama.cpp slot files, or for ExLlamaV3 a
-harness serialization of its cache. A restore arm must first match the same
+configurations. Restore uses llama.cpp slot files, or for ExLlamaV3 its own
+disk page cache (the Generator's persistent tier since v1.7, written at the
+switch and read back after the reload; slice M0a, 2026-12-15, in place of a
+harness serialization). A restore arm must first match the same
 engine's live-state continuation, and a recompute arm its own fresh-context
 run; a path that fails is recorded as unsupported and cannot set the floor.
 The harness adds no durability flush beyond what conditioning a saved state
