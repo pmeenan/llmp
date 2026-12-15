@@ -161,6 +161,9 @@ class LaunchContext {
   std::expected<void, KernelFailure> ConvertInputF32(std::uint64_t source,
                                                      std::uint64_t destination,
                                                      std::uint64_t elements);
+  // Whether Gemm() will dispatch to the PDL 128-column GEMV path (which
+  // supports inline F32->FP16 input rounding via LinearOperands::x_is_f32).
+  [[nodiscard]] bool PdlGemv128Eligible(int m, int bits, bool half_bit, int shape) const noexcept;
 
   // Uploads up to 8 64-bit pointers/words to device memory on this context's
   // stream using a small kernel launch, without pageable host-staging stalls.

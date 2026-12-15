@@ -1373,6 +1373,7 @@ class Call final : public SelectedCall {
       return bound;
     }
     std::uint64_t product_input = Address(x);
+    bool linear_x_is_f32 = false;
     if (convert_input) {
       const auto xf = x ? x.facts() : TensorFacts{};
       if (!x || xf.type != StorageType::kF32 || xf.ne[0] != k || xf.ne[1] != rows ||
@@ -1380,14 +1381,19 @@ class Call final : public SelectedCall {
         return Reject("EXL3 original F32 input descriptor changed before Bind");
       if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 F32 conversion scratch overlaps an actual operand");
-      const auto elements = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k);
-      const auto converted_bytes = Align(elements * 2U);
-      bound->convert_x = Address(x);
-      bound->convert_y = scratch.base;
-      bound->convert_elements = elements;
-      product_input = scratch.base;
-      scratch.base += converted_bytes;
-      scratch.bytes -= converted_bytes;
+      if (kind == Kind::kGemm && (Address(x) % 16U) == 0U &&
+          runtime.launch->PdlGemv128Eligible(rows, bits, half_bit, plan.shape)) {
+        linear_x_is_f32 = true;
+      } else {
+        const auto elements = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k);
+        const auto converted_bytes = Align(elements * 2U);
+        bound->convert_x = Address(x);
+        bound->convert_y = scratch.base;
+        bound->convert_elements = elements;
+        product_input = scratch.base;
+        scratch.base += converted_bytes;
+        scratch.bytes -= converted_bytes;
+      }
     }
     if (kind == Kind::kSibling) {
       if (sibling_count < 2 || sibling_count > kMaxSiblings)
@@ -1491,7 +1497,8 @@ class Call final : public SelectedCall {
                        .a_had = scratch.base,
                        .y = Address(y),
                        .output = output,
-                       .m = rows};
+                       .m = rows,
+                       .x_is_f32 = linear_x_is_f32};
       bound->plan = plan;
       if (kind == Kind::kGemv) {
         bound->gemv = gemv;

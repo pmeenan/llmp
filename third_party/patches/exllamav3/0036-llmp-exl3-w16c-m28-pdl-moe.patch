@@ -1,0 +1,558 @@
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -134,6 +134,17 @@
+     v3 = __high2float(b);
+ }
+ 
++__device__ __forceinline__ void load_f4_as_h4(const float* p, float& v0, float& v1, float& v2, float& v3)
++{
++    const float4 f = *reinterpret_cast<const float4*>(p);
++    const half2 a = __floats2half2_rn(f.x, f.y);
++    const half2 b = __floats2half2_rn(f.z, f.w);
++    v0 = __low2float(a);
++    v1 = __high2float(a);
++    v2 = __low2float(b);
++    v3 = __high2float(b);
++}
++
+ __device__ __forceinline__ void scale_h4(const half* p, float& v0, float& v1, float& v2, float& v3)
+ {
+     float s0, s1, s2, s3;
+@@ -175,13 +186,15 @@
+         const int m = rem / chunks;
+         const int c = rem % chunks;
+         const int col = c * 128 + lane * 4;
+-        const half* x_ptr = reinterpret_cast<const half*>(p.x) +
+-                            static_cast<size_t>(m) * static_cast<size_t>(p.size_k) + col;
++        const size_t x_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k) + col;
+         const half* suh_ptr = reinterpret_cast<const half*>(p.suh[sib]) + col;
+         half* dst = reinterpret_cast<half*>(p.a_had) +
+                     static_cast<size_t>(sib * p.size_m + m) * static_cast<size_t>(p.size_k) + col;
+         float v0, v1, v2, v3;
+-        load_h4(x_ptr, v0, v1, v2, v3);
++        if (p.x_is_f32)
++            load_f4_as_h4(reinterpret_cast<const float*>(p.x) + x_off, v0, v1, v2, v3);
++        else
++            load_h4(reinterpret_cast<const half*>(p.x) + x_off, v0, v1, v2, v3);
+         scale_h4(suh_ptr, v0, v1, v2, v3);
+         had128(v0, v1, v2, v3, lane);
+         store_h4(dst, v0, v1, v2, v3);
+@@ -193,7 +206,7 @@
+ 
+ // M_MODE: 0 -> M=1, 1 -> M=2..8, 2 -> M=9..16 (1x m16), 3 -> M=17..32 (2x m16).
+ template <int bits, int cb, bool c_fp32, int M_MODE>
+-__global__ __launch_bounds__(kThreads, ((bits == 5 || bits == 6) && M_MODE == 0) ? 4 : 2)
++__global__ __launch_bounds__(kThreads, ((bits == 6 && M_MODE <= 1) || (bits == 5 && M_MODE == 0)) ? 4 : 2)
+ void exl3_gemv_128_pdl_kernel(const llmp_exl3::Gemv128PdlArgs p)
+ {
+     static_assert(bits == 8 || bits == 6 || bits == 5,
+@@ -322,6 +335,7 @@
+     if (!p.a_global)
+     {
+         const half* x_ptr = reinterpret_cast<const half*>(p.x);
++        const float* xf_ptr = reinterpret_cast<const float*>(p.x);
+         const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);
+         if constexpr (kMultiRow)
+         {
+@@ -336,7 +350,10 @@
+                 const size_t x_row_off = static_cast<size_t>(m) * static_cast<size_t>(p.size_k);
+                 const size_t sh_row_off = static_cast<size_t>(m) * static_cast<size_t>(my_k);
+                 float v0, v1, v2, v3;
+-                load_h4(x_ptr + x_row_off + col, v0, v1, v2, v3);
++                if (p.x_is_f32)
++                    load_f4_as_h4(xf_ptr + x_row_off + col, v0, v1, v2, v3);
++                else
++                    load_h4(x_ptr + x_row_off + col, v0, v1, v2, v3);
+                 scale_h4(suh_ptr + col, v0, v1, v2, v3);
+                 had128(v0, v1, v2, v3, lane);
+                 store_h4(sh_A + sh_row_off + sh_col, v0, v1, v2, v3);
+@@ -350,7 +367,10 @@
+                 const int col = c * 128 + lane * 4;
+                 const int sh_col = lc * 128 + lane * 4;
+                 float v0, v1, v2, v3;
+-                load_h4(x_ptr + col, v0, v1, v2, v3);
++                if (p.x_is_f32)
++                    load_f4_as_h4(xf_ptr + col, v0, v1, v2, v3);
++                else
++                    load_h4(x_ptr + col, v0, v1, v2, v3);
+                 scale_h4(suh_ptr + col, v0, v1, v2, v3);
+                 had128(v0, v1, v2, v3, lane);
+                 store_h4(sh_A + sh_col, v0, v1, v2, v3);
+@@ -627,7 +647,7 @@
+     }
+     else  // bits == 6
+     {
+-        constexpr int kLocalPf = (M_MODE == 3) ? 2 : (M_MODE == 0 ? 3 : kPf);
++        constexpr int kLocalPf = (M_MODE == 3) ? 2 : (M_MODE <= 1 ? 3 : kPf);
+         const size_t stride2_k6 = (size_t)ntiles * 24u;
+         const uint2* bp2_k6 = reinterpret_cast<const uint2*>(sib_trellis)
+                              + (size_t)ks0 * stride2_k6
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -311,6 +311,49 @@
+     return si;
+ }
+ 
++__device__ __forceinline__ const uint32_t* moe_trellis_ptr(const MoeCoopParams& p, int j, int local)
++{
++    if (p.prepare_inline)
++        return reinterpret_cast<const uint32_t*>(
++            p.trellis_base[j] + static_cast<uint64_t>(local) * p.trellis_pitch[j]);
++    const int64_t* tbl = (j == 0) ? p.g_trellis : (j == 1 ? p.u_trellis : p.d_trellis);
++    return reinterpret_cast<const uint32_t*>(tbl[local]);
++}
++
++__device__ __forceinline__ const half* moe_suh_ptr(const MoeCoopParams& p, int j, int local)
++{
++    if (p.prepare_inline)
++        return reinterpret_cast<const half*>(
++            p.suh_base[j] + static_cast<uint64_t>(local) * p.suh_pitch[j]);
++    const int64_t* tbl = (j == 0) ? p.g_suh : (j == 1 ? p.u_suh : p.d_suh);
++    return reinterpret_cast<const half*>(tbl[local]);
++}
++
++__device__ __forceinline__ const half* moe_svh_ptr(const MoeCoopParams& p, int j, int local)
++{
++    if (p.prepare_inline)
++        return reinterpret_cast<const half*>(
++            p.svh_base[j] + static_cast<uint64_t>(local) * p.svh_pitch[j]);
++    const int64_t* tbl = (j == 0) ? p.g_svh : (j == 1 ? p.u_svh : p.d_svh);
++    return reinterpret_cast<const half*>(tbl[local]);
++}
++
++__device__ __forceinline__ const void* moe_bias_ptr(const MoeCoopParams& p, int j, int local)
++{
++    if (p.prepare_inline)
++    {
++        const uint64_t base = (j == 0) ? p.g_bias_base : (j == 1 ? p.u_bias_base : p.d_bias_base);
++        if (base == 0ULL) return nullptr;
++        const uint64_t b_elem = p.bias_f32 ? 4ULL : 2ULL;
++        const uint64_t len = (j == 2)
++            ? static_cast<uint64_t>(p.H_out > 0 ? p.H_out : p.Ho)
++            : static_cast<uint64_t>(p.I_logical > 0 ? p.I_logical : p.I);
++        return reinterpret_cast<const void*>(base + static_cast<uint64_t>(local) * len * b_elem);
++    }
++    const int64_t* tbl = (j == 0) ? p.g_bias : (j == 1 ? p.u_bias : p.d_bias);
++    return tbl ? reinterpret_cast<const void*>(tbl[local]) : nullptr;
++}
++
+ __device__ __forceinline__ void build_runs
+ (
+     const MoeCoopParams& p, int16_t* sh_order, int16_t* sh_local, int* sh_scan, int* sh_res
+@@ -603,24 +646,22 @@
+         auto ld_b2_ptr = [&] (const uint2* p_slice) -> uint2
+         {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+-            if constexpr (!TO_SMEM)
+-            {
+-                uint2 v;
+-                asm volatile(
+-                    "{\n"
+-                    "  .reg .pred p;\n"
+-                    "  setp.ne.u32 p, %2, 0;\n"
+-                    "  @!p mov.u32 %0, 0;\n"
+-                    "  @!p mov.u32 %1, 0;\n"
+-                    "  @p ld.global.cs.v2.u32 {%0, %1}, [%3];\n"
+-                    "}\n"
+-                    : "=r"(v.x), "=r"(v.y)
+-                    : "r"(lane_b), "l"(p_slice)
+-                    : "memory");
+-                return v;
+-            }
+-#endif
++            uint2 v;
++            asm volatile(
++                "{\n"
++                "  .reg .pred p;\n"
++                "  setp.ne.u32 p, %2, 0;\n"
++                "  @!p mov.u32 %0, 0;\n"
++                "  @!p mov.u32 %1, 0;\n"
++                "  @p ld.global.cs.v2.u32 {%0, %1}, [%3];\n"
++                "}\n"
++                : "=r"(v.x), "=r"(v.y)
++                : "r"(lane_b), "l"(p_slice)
++                : "memory");
++            return v;
++#else
+             return lane_b ? __ldcs(p_slice) : make_uint2(0u, 0u);
++#endif
+         };
+         auto vec2_slice = [&] (const uint32_t (&bw)[2], const half2* ap)
+         {
+@@ -1124,21 +1165,8 @@
+     cudaGridDependencySynchronize();
+     asm volatile("" ::: "memory");
+ #endif
+-    if (p.prepare_inline)
++    auto zero_counters = [&] (uint32_t gtid, uint32_t gstride)
+     {
+-        const uint32_t gtid = blockIdx.x * blockDim.x + threadIdx.x;
+-        const uint32_t gstride = gridDim.x * blockDim.x;
+-        const uint32_t experts = static_cast<uint32_t>(p.n_local);
+-        const bool has_bias = p.g_bias_base != 0 || p.u_bias_base != 0 || p.d_bias_base != 0;
+-        const uint64_t b_elem = p.bias_f32 ? 4ULL : 2ULL;
+-        const uint32_t lf = static_cast<uint32_t>(p.I_logical > 0 ? p.I_logical : p.I);
+-        const uint32_t lw = static_cast<uint32_t>(p.H_out > 0 ? p.H_out : p.Ho);
+-        const uint64_t gu_pitch = static_cast<uint64_t>(lf) * b_elem;
+-        const uint64_t d_pitch = static_cast<uint64_t>(lw) * b_elem;
+-        const bool sparse_tables = static_cast<uint32_t>(slots) < experts;
+-        int64_t* tables = p.tables_out;
+-
+-        // Zero active counters for KernelA (if needed) and KernelB across all rot CTAs.
+         if (!p.fused_gu || p.ksplit_a > 1)
+         {
+             const uint32_t ca_cnt = static_cast<uint32_t>(slots * (p.I / 128));
+@@ -1168,81 +1196,43 @@
+                 for (uint32_t i = gtid; i < cb_cnt; i += gstride) p.ctr_b[i] = 0;
+             }
+         }
+-        if (!sparse_tables)
+-        {
+-            const uint32_t n_tbl = 9u * experts;
+-            for (uint32_t i = gtid; i < n_tbl; i += gstride)
+-            {
+-                const uint32_t table = i / experts, e = i % experts, j = table / 3u, part = table % 3u;
+-                const uint64_t base = part == 0 ? p.trellis_base[j] : part == 1 ? p.suh_base[j] : p.svh_base[j];
+-                const uint64_t pitch = part == 0 ? p.trellis_pitch[j] : part == 1 ? p.suh_pitch[j] : p.svh_pitch[j];
+-                tables[i] = static_cast<int64_t>(base + static_cast<uint64_t>(e) * pitch);
+-            }
+-            if (has_bias)
+-            {
+-                for (uint32_t e = gtid; e < experts; e += gstride)
+-                {
+-                    tables[9u * experts + e] = p.g_bias_base != 0
+-                        ? static_cast<int64_t>(p.g_bias_base + static_cast<uint64_t>(e) * gu_pitch) : 0LL;
+-                    tables[10u * experts + e] = p.u_bias_base != 0
+-                        ? static_cast<int64_t>(p.u_bias_base + static_cast<uint64_t>(e) * gu_pitch) : 0LL;
+-                    tables[11u * experts + e] = p.d_bias_base != 0
+-                        ? static_cast<int64_t>(p.d_bias_base + static_cast<uint64_t>(e) * d_pitch) : 0LL;
+-                }
+-            }
+-        }
+-        if (blockIdx.x == 0)
++    };
++
++    auto prepare_slots_and_runs = [&] ()
++    {
++        if (p.prepare_inline && static_cast<int>(threadIdx.x) < slots)
+         {
+-            if (static_cast<int>(threadIdx.x) < slots)
++            const int s = static_cast<int>(threadIdx.x);
++            const int row = s / p.topk;
++            const int u = s % p.topk;
++            const int id = *reinterpret_cast<const int*>(
++                reinterpret_cast<const char*>(p.ids) + static_cast<size_t>(row) * p.ids_stride + u * 4);
++            const float w = *reinterpret_cast<const float*>(
++                reinterpret_cast<const char*>(p.weights_in) + static_cast<size_t>(row) * p.weights_stride + u * 4);
++            const bool valid = id >= 0 && id < p.n_local;
++            const uint32_t e = valid ? static_cast<uint32_t>(id) : 0u;
++            const float scale = (valid && p.scale != nullptr) ? p.scale[id] : 1.0f;
++            const float ws = valid ? (w * scale) : 0.0f;
++            p.sel_out[s] = static_cast<int>(e);
++            p.rw_out[s] = ws;
++            int64_t local_e = static_cast<int64_t>(e);
++            bool ok = valid && (ws != 0.0f);
++            if (p.min_expert >= 0)
+             {
+-                const int s = static_cast<int>(threadIdx.x);
+-                const int row = s / p.topk;
+-                const int u = s % p.topk;
+-                const int id = *reinterpret_cast<const int*>(
+-                    reinterpret_cast<const char*>(p.ids) + static_cast<size_t>(row) * p.ids_stride + u * 4);
+-                const float w = *reinterpret_cast<const float*>(
+-                    reinterpret_cast<const char*>(p.weights_in) + static_cast<size_t>(row) * p.weights_stride + u * 4);
+-                const bool valid = id >= 0 && id < p.n_local;
+-                const uint32_t e = valid ? static_cast<uint32_t>(id) : 0u;
+-                const float scale = (valid && p.scale != nullptr) ? p.scale[id] : 1.0f;
+-                const float ws = valid ? (w * scale) : 0.0f;
+-                p.sel_out[s] = static_cast<int>(e);
+-                p.rw_out[s] = ws;
+-                int64_t local_e = static_cast<int64_t>(e);
+-                bool ok = valid && (ws != 0.0f);
+-                if (p.min_expert >= 0)
+-                {
+-                    ok = ok && local_e >= p.min_expert && local_e < p.max_expert;
+-                    local_e -= p.min_expert;
+-                }
+-                sh_local[s] = ok ? static_cast<int16_t>(local_e) : static_cast<int16_t>(-1);
+-                if (sparse_tables)
+-                {
+-                    const uint64_t eu = static_cast<uint64_t>(e);
+-                    #pragma unroll
+-                    for (uint32_t j = 0; j < 3u; ++j)
+-                    {
+-                        tables[(3u * j + 0u) * experts + e] = static_cast<int64_t>(p.trellis_base[j] + eu * p.trellis_pitch[j]);
+-                        tables[(3u * j + 1u) * experts + e] = static_cast<int64_t>(p.suh_base[j] + eu * p.suh_pitch[j]);
+-                        tables[(3u * j + 2u) * experts + e] = static_cast<int64_t>(p.svh_base[j] + eu * p.svh_pitch[j]);
+-                    }
+-                    if (has_bias)
+-                    {
+-                        tables[9u * experts + e] = p.g_bias_base != 0 ? static_cast<int64_t>(p.g_bias_base + eu * gu_pitch) : 0LL;
+-                        tables[10u * experts + e] = p.u_bias_base != 0 ? static_cast<int64_t>(p.u_bias_base + eu * gu_pitch) : 0LL;
+-                        tables[11u * experts + e] = p.d_bias_base != 0 ? static_cast<int64_t>(p.d_bias_base + eu * d_pitch) : 0LL;
+-                    }
+-                }
++                ok = ok && local_e >= p.min_expert && local_e < p.max_expert;
++                local_e -= p.min_expert;
+             }
+-            build_runs(p, sh_order, sh_local, sh_scan, sh_res);
++            sh_local[s] = ok ? static_cast<int16_t>(local_e) : static_cast<int16_t>(-1);
+         }
+-    }
+-    else
+-    {
+-        if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
+-    }
++        build_runs(p, sh_order, sh_local, sh_scan, sh_res);
++    };
++
+     if (!p.a_global)
+     {
++        if (p.prepare_inline)
++            zero_counters(blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
++        if (blockIdx.x == 0)
++            prepare_slots_and_runs();
+         const int nwarps_cta = static_cast<int>(blockDim.x >> 5);
+         if (p.bsz == 1)
+         {
+@@ -1271,7 +1261,24 @@
+ #endif
+         return;
+     }
+-    const int item = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x >> 5) + warp;
++
++    // Dedicated metadata CTA (blockIdx.x == 0) builds runs in parallel while
++    // blockIdx.x = 1..gridDim.x-1 zero counters and rotate chunks across all other SMs.
++    if (blockIdx.x == 0)
++    {
++        prepare_slots_and_runs();
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++        cudaTriggerProgrammaticLaunchCompletion();
++#endif
++        return;
++    }
++
++    const uint32_t rot_bidx = blockIdx.x - 1u;
++    const uint32_t rot_bgrid = gridDim.x - 1u;
++    if (p.prepare_inline)
++        zero_counters(rot_bidx * blockDim.x + threadIdx.x, rot_bgrid * blockDim.x);
++
++    const int item = static_cast<int>(rot_bidx) * static_cast<int>(blockDim.x >> 5) + warp;
+     if (item >= slots * chunks * nproj)
+     {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -1296,9 +1303,7 @@
+ #endif
+         return;
+     }
+-    const half* suh = p.prepare_inline
+-        ? reinterpret_cast<const half*>(p.suh_base[is_gate ? 0 : 1] + static_cast<size_t>(si.local) * p.suh_pitch[is_gate ? 0 : 1])
+-        : (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
++    const half* suh = moe_suh_ptr(p, is_gate ? 0 : 1, si.local);
+     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
+     rotate_chunk(p, si.row, suh, c, dst, lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
+@@ -1382,14 +1387,14 @@
+         else
+         {
+             const SlotInfo si = slot_info(p, sh_rows[0]);
+-            const half* suh = (const half*) p.g_suh[local];
++            const half* suh = moe_suh_ptr(p, 0, local);
+             for (int c = c_begin + warp; c < c_end; c += CTA_WK)
+                 rotate_chunk(p, si.row, suh, c, sh_A, lane);
+             __syncthreads();
+             A2 = (const half2*) sh_A;
+             a_stride2 = 0;
+         }
+-        const uint32_t* B32 = (const uint32_t*) p.g_trellis[local];
++        const uint32_t* B32 = moe_trellis_ptr(p, 0, local);
+         void* C_g = (void*) (((char*) p.gu_g) + part);
+         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_g, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+@@ -1409,14 +1414,14 @@
+         else
+         {
+             const SlotInfo si = slot_info(p, sh_rows[0]);
+-            const half* suh = (const half*) p.u_suh[local];
++            const half* suh = moe_suh_ptr(p, 1, local);
+             for (int c = c_begin + warp; c < c_end; c += CTA_WK)
+                 rotate_chunk(p, si.row, suh, c, sh_A, lane);
+             __syncthreads();
+             A2 = (const half2*) sh_A;
+             a_stride2 = 0;
+         }
+-        const uint32_t* B32 = (const uint32_t*) p.u_trellis[local];
++        const uint32_t* B32 = moe_trellis_ptr(p, 1, local);
+         void* C_u = (void*) (((char*) p.gu_u) + part);
+         gemv_tile<bits, cb, WIDE, HALF, true, CTA_WK, PF>(B32, A2, a_stride2, sh_rows, nrows, C_u, p.I, p.gu_f32,
+                                               k_begin, k_end, p.I / 16, group, sh_red, sh_stage,
+@@ -1470,12 +1475,12 @@
+             g0 = gg[0]; g1 = gg[1]; g2 = gg[2]; g3 = gg[3];
+         }
+         had128(u0, u1, u2, u3, lane);
+-        scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+-        if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
++        scale_h4(moe_svh_ptr(p, 1, local) + col, u0, u1, u2, u3);
++        if (const void* u_bp = moe_bias_ptr(p, 1, local)) add_bias4_bounded(u_bp, p.bias_f32, col, I_lim, u0, u1, u2, u3);
+ 
+         had128(g0, g1, g2, g3, lane);
+-        scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
+-        if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
++        scale_h4(moe_svh_ptr(p, 0, local) + col, g0, g1, g2, g3);
++        if (const void* g_bp = moe_bias_ptr(p, 0, local)) add_bias4_bounded(g_bp, p.bias_f32, col, I_lim, g0, g1, g2, g3);
+ 
+         float a0 = act_gate(p.act, true, g0, u0, p.act_limit, p.act_limit2);
+         float a1 = act_gate(p.act, true, g1, u1, p.act_limit, p.act_limit2);
+@@ -1488,7 +1493,7 @@
+             if (col + 2 >= I_lim) a2 = 0.0f;
+             if (col + 3 >= I_lim) a3 = 0.0f;
+         }
+-        scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
++        scale_h4(moe_suh_ptr(p, 2, local) + col, a0, a1, a2, a3);
+         had128(a0, a1, a2, a3, lane);
+         store_h4(p.act_out + off, a0, a1, a2, a3);
+     }
+@@ -1554,7 +1559,7 @@
+     const int k_begin = kslices_all * ks / p.ksplit_a;
+     const int k_end = kslices_all * (ks + 1) / p.ksplit_a;
+ 
+-    const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[local];
++    const half* suh = moe_suh_ptr(p, is_gate ? 0 : 1, local);
+     const half2* A2;
+     size_t a_stride2;
+     if (p.a_global)
+@@ -1577,7 +1582,7 @@
+     }
+ 
+     {
+-        const uint32_t* B32 = (const uint32_t*) (is_gate ? p.g_trellis : p.u_trellis)[local];
++        const uint32_t* B32 = moe_trellis_ptr(p, is_gate ? 0 : 1, local);
+         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
+         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
+         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
+@@ -1620,16 +1625,16 @@
+             float u0, u1, u2, u3;
+             load_sum(p.gu_u, u0, u1, u2, u3);
+             had128(u0, u1, u2, u3, lane);
+-            scale_h4(((const half*) p.u_svh[local_ep]) + col, u0, u1, u2, u3);
+-            if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local_ep], p.bias_f32, col, I_lim, u0, u1, u2, u3);
++            scale_h4(moe_svh_ptr(p, 1, local_ep) + col, u0, u1, u2, u3);
++            if (const void* u_bp = moe_bias_ptr(p, 1, local_ep)) add_bias4_bounded(u_bp, p.bias_f32, col, I_lim, u0, u1, u2, u3);
+ 
+             float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
+             if (p.gated)
+             {
+                 load_sum(p.gu_g, g0, g1, g2, g3);
+                 had128(g0, g1, g2, g3, lane);
+-                scale_h4(((const half*) p.g_svh[local_ep]) + col, g0, g1, g2, g3);
+-                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local_ep], p.bias_f32, col, I_lim, g0, g1, g2, g3);
++                scale_h4(moe_svh_ptr(p, 0, local_ep) + col, g0, g1, g2, g3);
++                if (const void* g_bp = moe_bias_ptr(p, 0, local_ep)) add_bias4_bounded(g_bp, p.bias_f32, col, I_lim, g0, g1, g2, g3);
+             }
+ 
+             float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
+@@ -1644,7 +1649,7 @@
+                 if (col + 3 >= I_lim) a3 = 0.0f;
+             }
+ 
+-            scale_h4(((const half*) p.d_suh[local_ep]) + col, a0, a1, a2, a3);
++            scale_h4(moe_suh_ptr(p, 2, local_ep) + col, a0, a1, a2, a3);
+             had128(a0, a1, a2, a3, lane);
+             store_h4(p.act_out + off, a0, a1, a2, a3);
+         }
+@@ -1713,7 +1718,7 @@
+     const int k_end = kslices_all * (ks + 1) / p.ksplit_b;
+ 
+     {
+-        const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
++        const uint32_t* B32 = moe_trellis_ptr(p, 2, local);
+         float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
+         constexpr int K_PF_B = PF;
+         gemv_tile<bits, cb, WIDE, HALF, false, CTA_WK, K_PF_B>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
+@@ -1804,14 +1809,14 @@
+                 if (sj0.active)
+                 {
+                     load_f4_cg(p.d_out + static_cast<size_t>(sk0) * p.Ho + col, a0, a1, a2, a3);
+-                    svh0 = *reinterpret_cast<const uint2*>(((const half*) p.d_svh[sj0.local]) + col);
++                    svh0 = *reinterpret_cast<const uint2*>(moe_svh_ptr(p, 2, sj0.local) + col);
+                 }
+                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                 uint2 svh1 = make_uint2(0u, 0u);
+                 if (sj1.active)
+                 {
+                     load_f4_cg(p.d_out + static_cast<size_t>(sk1) * p.Ho + col, b0, b1, b2, b3);
+-                    svh1 = *reinterpret_cast<const uint2*>(((const half*) p.d_svh[sj1.local]) + col);
++                    svh1 = *reinterpret_cast<const uint2*>(moe_svh_ptr(p, 2, sj1.local) + col);
+                 }
+                 if (sj0.active)
+                 {
+@@ -1822,7 +1827,7 @@
+                     a1 *= __high2float(s01);
+                     a2 *= __low2float(s23);
+                     a3 *= __high2float(s23);
+-                    if (p.d_bias) add_bias4_bounded((const void*) p.d_bias[sj0.local], p.bias_f32, col, p.H_out, a0, a1, a2, a3);
++                    if (const void* d_bp = moe_bias_ptr(p, 2, sj0.local)) add_bias4_bounded(d_bp, p.bias_f32, col, p.H_out, a0, a1, a2, a3);
+                     o0 += sj0.w * a0;
+                     o1 += sj0.w * a1;
+                     o2 += sj0.w * a2;
+@@ -1837,7 +1842,7 @@
+                     b1 *= __high2float(s01);
+                     b2 *= __low2float(s23);
+                     b3 *= __high2float(s23);
+-                    if (p.d_bias) add_bias4_bounded((const void*) p.d_bias[sj1.local], p.bias_f32, col, p.H_out, b0, b1, b2, b3);
++                    if (const void* d_bp = moe_bias_ptr(p, 2, sj1.local)) add_bias4_bounded(d_bp, p.bias_f32, col, p.H_out, b0, b1, b2, b3);
+                     o0 += sj1.w * b0;
+                     o1 += sj1.w * b1;
+                     o2 += sj1.w * b2;
+@@ -1852,7 +1857,7 @@
+                 const int sk = row * p.topk + k;
+                 const SlotInfo sj = slot_info(p, sk);
+                 if (!sj.active) continue;
+-                const uint2 svh_raw = *reinterpret_cast<const uint2*>(((const half*) p.d_svh[sj.local]) + col);
++                const uint2 svh_raw = *reinterpret_cast<const uint2*>(moe_svh_ptr(p, 2, sj.local) + col);
+                 float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                 const float* base_ptr = p.d_out + static_cast<size_t>(sk) * p.Ho + col;
+                 for (int q = 0; q < p.ksplit_b; q += 4)
+@@ -1881,7 +1886,7 @@
+                 v1 *= __high2float(s01);
+                 v2 *= __low2float(s23);
+                 v3 *= __high2float(s23);
+-                if (p.d_bias) add_bias4_bounded((const void*) p.d_bias[sj.local], p.bias_f32, col, p.H_out, v0, v1, v2, v3);
++                if (const void* d_bp = moe_bias_ptr(p, 2, sj.local)) add_bias4_bounded(d_bp, p.bias_f32, col, p.H_out, v0, v1, v2, v3);
+                 o0 += sj.w * v0;
+                 o1 += sj.w * v1;
+                 o2 += sj.w * v2;
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -375,7 +375,8 @@
+                      std::uint64_t lock_bytes, void* stream_handle) {
+     if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 32 ||
+         in_args.size_k < 128 || (in_args.size_k % 128) != 0 ||
+-        in_args.count < 1 || in_args.count > 4 || sms < 1) {
++        in_args.count < 1 || in_args.count > 4 || sms < 1 ||
++        (in_args.x_is_f32 && (reinterpret_cast<std::uintptr_t>(in_args.x) & 15u) != 0u)) {
+         return 1;
+     }
+     const int m_mode = in_args.size_m == 1 ? 0
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -79,6 +79,7 @@
+   int ksplit = 0;        // <= 0: auto-select from sms and shape; > 0: explicit
+   int total_groups = 0;  // computed by launcher if <= 0
+   bool a_global = false; // true: pre-rotated A2 in a_had (0 B sh_A SMEM, L2-streamed)
++  bool x_is_f32 = false; // true: x is FP32, rounded inline to FP16 (rn) during input rotation
+   const void* trellis[4] = {};
+   const void* suh[4] = {};
+   const void* svh[4] = {};
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -367,7 +367,8 @@
+     const int rot_threads = tiny_rot ? 256 : MOE_COOP_THREADS;
+     const int rot_items = slots * (p.Hi / 128) * nproj;
+     const int rot_grid =
+-        tiny_rot ? 1 : ((rot_items + rot_threads / 32 - 1) / (rot_threads / 32));
++        tiny_rot ? 1
++                 : (((rot_items + rot_threads / 32 - 1) / (rot_threads / 32)) + (p.a_global ? 1 : 0));
+     if (launch_pdl(reinterpret_cast<const void*>(&exl3_moe_coop_ns::exl3_moe_coop_rot_kernel),
+                    rot_grid, rot_threads, 0) != cudaSuccess)
+       return 2;

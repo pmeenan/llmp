@@ -77,7 +77,8 @@ std::array<void*, sizeof...(T)> Arguments(T&... values) {
 // M = 17..32 when a row-tile plan is active; M = 17..32 keeps PDL when the
 // caller's plan uses a 16-row tile (avoids 2-pass GEMM and preserves row
 // invariance). Non-tensor-core paths keep M = 1..32.
-bool PdlGemv128Eligible(int m, int bits, bool half_bit, std::uint32_t features, int tile_m) {
+bool PdlGemv128EligibleForFeatures(int m, int bits, bool half_bit, std::uint32_t features,
+                                   int tile_m) {
   if (half_bit || (bits != 8 && bits != 6 && bits != 5) || m < 1 || m > 32) {
     return false;
   }
@@ -88,6 +89,14 @@ bool PdlGemv128Eligible(int m, int bits, bool half_bit, std::uint32_t features, 
 }
 
 }  // namespace
+
+bool LaunchContext::PdlGemv128Eligible(int m, int bits, bool half_bit, int shape) const noexcept {
+  if (shape < 1 || shape > kShapes) {
+    return false;
+  }
+  return PdlGemv128EligibleForFeatures(m, bits, half_bit, features_,
+                                       kTileM.at(static_cast<std::size_t>(shape)));
+}
 
 std::expected<void, KernelFailure> LaunchContext::ConvertInputF32(std::uint64_t source,
                                                                   std::uint64_t destination,
@@ -379,8 +388,8 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.weights.bits, o.weights.half_bit, features_,
-                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
+  if (PdlGemv128EligibleForFeatures(o.m, o.weights.bits, o.weights.half_bit, features_,
+                                    kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -392,6 +401,7 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     args.size_m = o.m;
     args.size_k = o.weights.k;
     args.count = 1;
+    args.x_is_f32 = o.x_is_f32;
     args.trellis[0] = Pointer(o.weights.trellis);
     args.suh[0] = Pointer(o.weights.suh);
     args.svh[0] = Pointer(o.weights.svh);
@@ -407,6 +417,9 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     if (status == 2) {
       return End(Fault("the PDL GEMV launch failed"));
     }
+  }
+  if (o.x_is_f32) {
+    return Rejected("EXL3 cooperative GEMM requires F16 input");
   }
   const void* kernel =
       llmp_exl3::GemmKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits, plan.shape,
@@ -487,8 +500,8 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  if (PdlGemv128Eligible(o.m, o.first.bits, o.first.half_bit, features_,
-                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
+  if (PdlGemv128EligibleForFeatures(o.m, o.first.bits, o.first.half_bit, features_,
+                                    kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -592,8 +605,8 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
     return checked;
   }
   if (o.count >= 1 && o.count <= 4 &&
-      PdlGemv128Eligible(o.m, w0.bits, w0.half_bit, features_,
-                         kTileM.at(static_cast<std::size_t>(plan.shape)))) {
+      PdlGemv128EligibleForFeatures(o.m, w0.bits, w0.half_bit, features_,
+                                    kTileM.at(static_cast<std::size_t>(plan.shape)))) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());

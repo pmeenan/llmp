@@ -129,17 +129,20 @@ std::expected<void, KernelFailure> CheckLinear(const LinearOperands& o, std::uin
     return extent;
   }
   const auto m = static_cast<std::uint64_t>(o.m);
-  const Range x{"x", o.x, Half(m * static_cast<std::uint64_t>(o.weights.k))};
+  const Range x{"x", o.x,
+                m * static_cast<std::uint64_t>(o.weights.k) *
+                    (o.x_is_f32 ? std::uint64_t{4} : std::uint64_t{2})};
   const Range a_had{"a_had", o.a_had, ScratchBytes(o)};
   const Range y{"y", o.y,
                 m * static_cast<std::uint64_t>(o.weights.n) *
                     static_cast<std::uint64_t>(OutputBytes(o.output))};
   const Range lock_area{"the lock area", locks, kLockBytes};
-  // x is read as 8-byte vectors, a_had as 16-byte ones (cp.async), and y is
-  // written, then transformed in place, in 8-byte (F16) or 16-byte (F32)
-  // vectors.
+  // x is read as 8-byte (F16) or 16-byte (F32) vectors, a_had as 16-byte ones
+  // (cp.async), and y is written, then transformed in place, in 8-byte (F16)
+  // or 16-byte (F32) vectors.
   for (const auto& [range, alignment] :
-       {std::pair{x, std::uint64_t{8}}, std::pair{a_had, std::uint64_t{16}},
+       {std::pair{x, o.x_is_f32 ? std::uint64_t{16} : std::uint64_t{8}},
+        std::pair{a_had, std::uint64_t{16}},
         std::pair{y, o.output == Output::kF32 ? std::uint64_t{16} : std::uint64_t{8}},
         std::pair{lock_area, std::uint64_t{16}}}) {
     if (auto checked = CheckRange(range, alignment); !checked) {
@@ -290,6 +293,9 @@ std::expected<void, KernelFailure> CheckGemm(const LinearOperands& o, const Gemm
 
 std::expected<void, KernelFailure> CheckGemv(const LinearOperands& o, const GemvPlan& plan,
                                              int coresident, std::uint64_t locks) {
+  if (o.x_is_f32) {
+    return Rejected("EXL3 cooperative GEMV requires F16 input");
+  }
   if (auto linear = CheckLinear(o, locks); !linear) {
     return linear;
   }

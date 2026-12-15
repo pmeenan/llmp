@@ -176,6 +176,7 @@ struct LinearOperands {
   std::uint64_t y = 0;
   Output output = Output::kF16;
   int m = 0;
+  bool x_is_f32 = false;
 };
 std::uint64_t ScratchBytes(const LinearOperands& operands);  // a_had's
 

@@ -2414,6 +2414,63 @@ TEST_F(Exl3LinearTest, Gemv128PdlK5FoldAndRowInvarianceMatchReference) {
   }
 }
 
+// Inline F32 -> FP16 input rounding (x_is_f32 = true) in Gemv128Pdl must be
+// bit-exact with LaunchInputConversion(F32->F16) + Gemv128Pdl(F16) across both
+// CTA-local (!a_global) and L2-streamed (a_global) rotation paths.
+TEST_F(Exl3LinearTest, Gemv128PdlF32InputBitExact) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+
+  constexpr auto kCb = llmp::format::Codebook::kMul1;
+  for (const int bits : {5, 6, 8}) {
+    for (const Output output : {Output::kF16, Output::kF32}) {
+      const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
+      const int limit = launch->GemmCoresident(kCb, bits, 1, output).value();
+      const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
+      for (const std::pair<int, int> shape :
+           std::array<std::pair<int, int>, 2>{{{2048, 512}, {4096, 2048}}}) {
+        const int k = shape.first;
+        const int n = shape.second;
+        const auto w =
+            Linear(Placement::kCudaMalloc, static_cast<std::uint64_t>(11000 + (bits * 100) + k + n),
+                   k, n, bits, kCb);
+        for (const int m : {1, 2, 4, 8}) {
+          std::vector<float> x_host(static_cast<std::size_t>(m * k));
+          std::uint32_t seed = static_cast<std::uint32_t>(1337 + bits * 17 + m * 31 + k);
+          for (float& v : x_host) {
+            seed = (seed * 1664525U) + 1013904223U;
+            // Non-exact FP16 values in [-1.5, 1.5] so RN rounding is exercised.
+            v = (static_cast<float>(seed & 0xffffffU) / static_cast<float>(0x1000000U) - 0.5F) *
+                3.0F;
+          }
+          const std::uint64_t x_f32 = Upload(Placement::kCudaMalloc, x_host);
+          const std::uint64_t x_f16 = Allocate(Placement::kCudaMalloc, Bytes16(m, k));
+          const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(m, k));
+          const std::uint64_t y_ref =
+              Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * n) * elem_bytes);
+          const std::uint64_t y_got =
+              Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(m * n) * elem_bytes);
+
+          ASSERT_TRUE(
+              launch->ConvertInputF32(x_f32, x_f16, static_cast<std::uint64_t>(m * k)).has_value());
+          ASSERT_TRUE(launch->Gemm({w, x_f16, a_had, y_ref, output, m, /*x_is_f32=*/false}, plan)
+                          .has_value());
+          ASSERT_TRUE(launch->Gemm({w, x_f32, a_had, y_got, output, m, /*x_is_f32=*/true}, plan)
+                          .has_value());
+          Finish(stream_);
+          ASSERT_FALSE(launch->faulted());
+
+          const auto ref = Download(y_ref, static_cast<std::uint64_t>(m * n) * elem_bytes);
+          const auto got = Download(y_got, static_cast<std::uint64_t>(m * n) * elem_bytes);
+          ASSERT_EQ(got, ref) << std::format(
+              "Gemv128Pdl x_is_f32 not bit-exact: bits={} out={} k={} n={} m={}", bits,
+              output == Output::kF32 ? "f32" : "f16", k, n, m);
+        }
+      }
+    }
+  }
+}
+
 // 2.5 bpw mul1 MoeCoop (dq8_regs_half register-shuffle path) at 288 experts,
 // 4096x2048, top_k=8, kSwiGluClamp for tokens = 1, 8, 16, 32 vs exact FP32 reference.
 TEST_F(Exl3LinearTest, MoeCoop25BpwMul1SwiGluClamp288ExpertsUpTo32TokensMatchReference) {
