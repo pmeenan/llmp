@@ -98,8 +98,10 @@ enum class GluForm : std::uint8_t {
   kGeGluTanh = 2,
   kSwiGluClamp = 3,
   kSwiGluOai = 4,
-  kSigmoidMul = 6,  // matches ir::GluKind::kSigmoidMul (5 is kSwiGluSoftcap)
+  kSwiGluSoftcap = 5,
+  kSigmoidMul = 6,
 };
+// For kSwiGluSoftcap, `limit` carries gate_cap and `alpha` carries up_cap.
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
                 std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
                 std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream,

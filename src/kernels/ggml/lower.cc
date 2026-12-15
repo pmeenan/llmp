@@ -713,32 +713,44 @@ class Lowering {
   // planned TensorId.v.
   std::set<std::uint32_t> norm_gate_mxfp8_;
   std::set<std::uint32_t> mxfp8_passthrough_reshapes_;
+  std::map<std::uint32_t, TensorId> mxfp8_elided_prepares_;
   std::map<std::uint32_t, std::uint32_t> sinkhorn_mxfp8_normed_;
   std::map<std::uint32_t, ggml_tensor*> mxfp8_view_;
-  bool IsExl3Mxfp8XInput(const ir::Node& n, std::string_view impl, std::size_t src_idx) const {
-    if (!options_.selected_source || !options_.selected_source->Owns(impl)) return false;
-    if (n.key == ir::Primitive(Op::kMatMul)) {
-      return impl.contains(".linear.mxfp8") && n.nsrc == 2U && src_idx == 1U;
+  bool IsDirectMxfp8XInput(const ir::Node& n, std::string_view impl, std::size_t src_idx) const {
+    if (options_.selected_source && options_.selected_source->Owns(impl)) {
+      if (n.key == ir::Primitive(Op::kMatMul)) {
+        return impl.contains(".linear.mxfp8") && n.nsrc == 2U && src_idx == 1U;
+      }
+      if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
+        return impl.contains(".sibling") && impl.ends_with(".mxfp8") && n.nsrc == n.nout + 1U &&
+               src_idx == n.nout;
+      }
+      return false;
     }
-    if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
-      return impl.contains(".sibling") && impl.ends_with(".mxfp8") && n.nsrc == n.nout + 1U &&
-             src_idx == n.nout;
+    if (n.key == ir::Primitive(Op::kPrepare) && impl == kMxfp8QuantizeName && n.nsrc == 1U &&
+        n.nout == 1U && src_idx == 0U && ir::PreparedRows(p_.tensor(n.out[0]).format) &&
+        !std::ranges::contains(p_.outputs(), n.out[0]) &&
+        !std::ranges::contains(p_.keep(), n.out[0])) {
+      return true;
     }
     return false;
   }
-  bool IsExl3Mxfp8Consumer(NodeId r, TensorId t) const {
+  bool IsDirectMxfp8Consumer(NodeId r, TensorId t) const {
     if (!r.valid() || r.v >= p_.nodes().size() || !needed_[r.v]) return false;
     const ir::Node& rn = p_.node(r);
     const std::string_view impl = Selected(r);
-    std::size_t x_idx = rn.nsrc;
+    std::size_t x_idx;
     if (rn.key == ir::Primitive(Op::kMatMul)) {
       x_idx = 1U;
     } else if (rn.key == ir::Fused(FusedKind::kPreparedProducts)) {
       x_idx = rn.nout;
+    } else if (rn.key == ir::Primitive(Op::kPrepare)) {
+      if (folded_.contains(r.v)) return false;
+      x_idx = 0U;
     } else {
       return false;
     }
-    if (!IsExl3Mxfp8XInput(rn, impl, x_idx) || rn.src[x_idx] != t) return false;
+    if (!IsDirectMxfp8XInput(rn, impl, x_idx) || rn.src[x_idx] != t) return false;
     for (std::size_t j = 0; j < rn.nsrc; ++j) {
       if (j != x_idx && rn.src[j] == t) return false;
     }
@@ -2825,7 +2837,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       continue;
     }
     ggml_tensor* made = made_.at(tensor.v);
-    if (IsExl3Mxfp8XInput(n, implementation.name, i)) {
+    if (IsDirectMxfp8XInput(n, implementation.name, i)) {
       if (const auto mv = mxfp8_view_.find(tensor.v); mv != mxfp8_view_.end()) {
         made = mv->second;
       }
@@ -9690,6 +9702,12 @@ TensorId Lowering::Within(TensorId root) {
   auto& known = Known(root);
   if ((known & 1U) == 0) {
     TensorId w = WithinRoot(p_, root);
+    if (!w.valid() && root.valid()) {
+      const NodeId prod = p_.producer(root);
+      if (const auto it = mxfp8_elided_prepares_.find(prod.v); it != mxfp8_elided_prepares_.end()) {
+        w = it->second;
+      }
+    }
     if (w.valid() && w != root) {
       if (const TensorId base = Within(w); base.valid()) w = base;
     }
@@ -10185,6 +10203,18 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (folded_.contains(id.v)) {
           // Written by the kernel of the node it is folded into.
           if (made_.at(n.out[0].v) == nullptr) return Refused("a folded preparation was not made");
+          quiet_.at(id.v) = true;
+          return {};
+        }
+        if (mxfp8_elided_prepares_.contains(id.v)) {
+          ggml_tensor* pre = nullptr;
+          if (const auto mv = mxfp8_view_.find(n.src[0].v); mv != mxfp8_view_.end()) {
+            pre = mv->second;
+          } else if (ggml_tensor* s = src(0); s != nullptr && s->type == GGML_TYPE_I8) {
+            pre = s;
+          }
+          if (pre == nullptr) return Refused("an elided MXFP8 preparation source was not made");
+          made_.at(n.out[0].v) = pre;
           quiet_.at(id.v) = true;
           return {};
         }
@@ -13374,8 +13404,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       }
     }
   }
-  if (options_.selected_source != nullptr &&
-      (in_.addresses.measuring() || (in_.addresses.activations % 256U) == 0U)) {
+  if (in_.addresses.measuring() || (in_.addresses.activations % 256U) == 0U) {
     std::set<std::uint32_t> saved_tensors;
     if (in_.token) {
       for (const co::CommitSave& s : in_.token->step.saves) {
@@ -13411,12 +13440,23 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
             o.ne(3) == 1U &&
             (z.format.encoding == Encoding::kF32 || z.format.encoding == Encoding::kBF16)) {
           std::vector<std::uint32_t> reshapes;
+          std::vector<std::uint32_t> elided_prepares;
           auto all_mxfp8 = [&](auto&& self, TensorId t) -> bool {
             if (escapes(t)) return false;
             const auto& readers = readers_.at(t.v);
             if (readers.empty()) return false;
             for (const NodeId r : readers) {
-              if (IsExl3Mxfp8Consumer(r, t)) continue;
+              if (IsDirectMxfp8Consumer(r, t)) {
+                if (p_.node(r).key == ir::Primitive(Op::kPrepare)) {
+                  const ir::TensorDesc& td = p_.tensor(t);
+                  if (td.ne(0) != o.ne(0) * o.ne(1) || td.ne(1) != o.ne(2) || td.ne(2) != 1U ||
+                      td.ne(3) != 1U) {
+                    return false;
+                  }
+                  elided_prepares.push_back(r.v);
+                }
+                continue;
+              }
               if (r.valid() && r.v < p_.nodes().size() && needed_[r.v]) {
                 const ir::Node& rn = p_.node(r);
                 if (rn.key == ir::Primitive(Op::kReshape) && rn.nsrc == 1U && rn.nout == 1U &&
@@ -13432,6 +13472,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           if (all_mxfp8(all_mxfp8, ng)) {
             norm_gate_mxfp8_.insert(i);
             for (const std::uint32_t r : reshapes) mxfp8_passthrough_reshapes_.insert(r);
+            for (const std::uint32_t p_id : elided_prepares) {
+              mxfp8_elided_prepares_[p_id] = ng;
+            }
           }
         }
         continue;
@@ -13463,7 +13506,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       const auto count_readers = [&](TensorId tid) {
         std::pair<std::size_t, std::size_t> counts{0U, 0U};
         for (const NodeId r : readers_.at(tid.v)) {
-          if (IsExl3Mxfp8Consumer(r, tid)) {
+          if (IsDirectMxfp8Consumer(r, tid)) {
             ++counts.first;
           } else {
             ++counts.second;
@@ -13492,6 +13535,15 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (SinkhornCorridorShape(x.ne(0), p.streams, x.ne(2), is_post, f16_normed, dual_normed,
                                 bf16_h_out, mode)) {
         sinkhorn_mxfp8_normed_[i] = mode;
+        const TensorId mxfp8_tid = (mode == 3U || mode == 4U) ? n.out[n.nout - 1U] : normed;
+        if (mxfp8_tid.valid()) {
+          for (const NodeId r : readers_.at(mxfp8_tid.v)) {
+            if (IsDirectMxfp8Consumer(r, mxfp8_tid) &&
+                p_.node(r).key == ir::Primitive(Op::kPrepare)) {
+              mxfp8_elided_prepares_[r.v] = n.out[0];
+            }
+          }
+        }
       }
     }
   }

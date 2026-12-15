@@ -55,6 +55,7 @@
 #include "kernels/decode/launch.h"
 #include "kernels/decode/products.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/tensors.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
@@ -85,6 +86,7 @@ namespace format = llmp::format;
 
 constexpr std::uint64_t kWorkspace = 64ULL << 20U;
 constexpr float kLimit = 7.0F;
+constexpr float kUpLimit = 11.0F;
 
 int Arch() {
   int major = 0, minor = 0;
@@ -108,7 +110,7 @@ class Fp8GluTest : public ::testing::Test {
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(64).value());
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
   }
   void TearDown() override {
     if (execution_) {
@@ -179,9 +181,14 @@ class Fp8GluTest : public ::testing::Test {
       case ir::GluKind::kSwiGluOai:
         node = ggml_swiglu_oai(c, g, u, ir::kSwiGluOaiAlpha, kLimit), op = &ggml_cuda_op_swiglu_oai;
         break;
-      case ir::GluKind::kSwiGluSoftcap:
-        ADD_FAILURE() << "FP8 GLU test helper does not cover kSwiGluSoftcap";
-        return nullptr;
+      case ir::GluKind::kSwiGluSoftcap: {
+        node = llmp::kernels::ggml::SwiGluSoftcap(c, g, u, kLimit, kUpLimit);
+        auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
+        Bound(node, out);
+        Launched(llmp::kernels::ggml::RunSwiGluSoftcap(*launch_, node), "SwiGluSoftcap");
+        Finish();
+        return out;
+      }
       case ir::GluKind::kSigmoidMul:
         ADD_FAILURE() << "sigmoid_mul is tested via Mul(up, Sigmoid(gate))";
         return nullptr;
@@ -217,9 +224,9 @@ class Fp8GluTest : public ::testing::Test {
   std::unique_ptr<TensorArena> arena_;
 };
 
-constexpr std::array kKinds = {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluErf,
+constexpr std::array kKinds = {ir::GluKind::kSwiGlu,    ir::GluKind::kGeGluErf,
                                ir::GluKind::kGeGluTanh, ir::GluKind::kSwiGluClamp,
-                               ir::GluKind::kSwiGluOai};
+                               ir::GluKind::kSwiGluOai, ir::GluKind::kSwiGluSoftcap};
 
 TEST_F(Fp8GluTest, DeclaredForSm121Only) {
   const auto all = decode::Implementations();
@@ -265,14 +272,34 @@ TEST_F(Fp8GluTest, GluQuantizeIsGgmlGluThenQuantize) {
       auto* scales0 = reinterpret_cast<float*>(Allocate(scales * 4));
       auto* scales1 = reinterpret_cast<float*>(Allocate(scales * 4));
       ASSERT_EQ(fp8::Quantize(glu, s.rows, s.k, s.k, codes0, scales0, nullptr), 0);
-      ASSERT_EQ(fp8::GluQuantize(static_cast<fp8::GluForm>(kind), kLimit, ir::kSwiGluOaiAlpha, gate,
-                                 s.k, up, s.k, s.rows, s.k, codes1, scales1, nullptr),
+      const float glu_second = kind == ir::GluKind::kSwiGluSoftcap ? kUpLimit : ir::kSwiGluOaiAlpha;
+      ASSERT_EQ(fp8::GluQuantize(static_cast<fp8::GluForm>(kind), kLimit, glu_second, gate, s.k, up,
+                                 s.k, s.rows, s.k, codes1, scales1, nullptr),
                 0);
       const auto c0 = Get<std::uint8_t>(codes0, n), c1 = Get<std::uint8_t>(codes1, n);
-      const auto s0 = Get<std::uint32_t>(scales0, scales), s1 = Get<std::uint32_t>(scales1, scales);
-      EXPECT_EQ(std::ranges::mismatch(c0, c1).in1 - c0.begin(), static_cast<std::ptrdiff_t>(n))
-          << "the codes differ";
-      EXPECT_EQ(s0, s1) << "the scales differ";
+      if (kind == ir::GluKind::kSwiGluSoftcap) {
+        // llmp_ops.cu's SwiGluSoftcapKernel compiles without -use_fast_math,
+        // while fp8_glu.cu uses -use_fast_math (~1e-5 tanhf/expf difference).
+        const auto s0 = Get<float>(scales0, scales), s1 = Get<float>(scales1, scales);
+        double max_rel = 0.0;
+        for (std::size_t i = 0; i < scales; ++i) {
+          const double denom = std::max<double>(std::fabs(s0[i]), 1e-6);
+          max_rel = std::max(max_rel, std::fabs(static_cast<double>(s0[i]) - s1[i]) / denom);
+        }
+        EXPECT_LT(max_rel, 1e-4) << "softcap scales diverge";
+        std::size_t code_diffs = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+          if (c0[i] != c1[i]) ++code_diffs;
+        }
+        EXPECT_LT(static_cast<double>(code_diffs) / static_cast<double>(n), 1e-3)
+            << "softcap codes diverge on too many elements";
+      } else {
+        const auto s0 = Get<std::uint32_t>(scales0, scales),
+                   s1 = Get<std::uint32_t>(scales1, scales);
+        EXPECT_EQ(std::ranges::mismatch(c0, c1).in1 - c0.begin(), static_cast<std::ptrdiff_t>(n))
+            << "the codes differ";
+        EXPECT_EQ(s0, s1) << "the scales differ";
+      }
     }
   }
 }
@@ -370,15 +397,35 @@ TEST_F(Fp8GluTest, FusedGemmsAreTheSeparateOperations) {
                             .scratch_bytes = need};
           p.up = up;
           p.up_stride = cs.k;
-          p.glu = ir::GluParams{.kind = kind, .limit = kLimit};
+          p.glu = ir::GluParams{.kind = kind, .limit = kLimit, .up_limit = kUpLimit};
           p.c = with_c ? residual : nullptr;
           p.c_stride = cs.n;
           return decode::RunFp8Gemm(p, nullptr);
         }();
         ASSERT_TRUE(r.has_value()) << r.error();
         const auto want = Get<float>(y0, yn), got = Get<float>(y1, yn);
-        EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0)
-            << "the fused GLU product differs" << (with_c ? " (with the residual)" : "");
+        if (kind == ir::GluKind::kSwiGluSoftcap) {
+          double max_diff = 0.0;
+          double max_abs = 0.0;
+          double sum_sq_diff = 0.0;
+          double sum_sq_want = 0.0;
+          for (std::size_t i = 0; i < yn; ++i) {
+            const double wv = static_cast<double>(want[i]);
+            const double d = wv - static_cast<double>(got[i]);
+            max_abs = std::max(max_abs, std::fabs(wv));
+            max_diff = std::max(max_diff, std::fabs(d));
+            sum_sq_diff += d * d;
+            sum_sq_want += wv * wv;
+          }
+          EXPECT_LT(std::sqrt(sum_sq_diff / std::max(sum_sq_want, 1e-12)), 2e-3)
+              << "the fused softcap GLU product RMS diverges"
+              << (with_c ? " (with the residual)" : "");
+          EXPECT_LT(max_diff / std::max(max_abs, 1e-6), 2e-2)
+              << "the fused softcap GLU product diverges" << (with_c ? " (with the residual)" : "");
+        } else {
+          EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0)
+              << "the fused GLU product differs" << (with_c ? " (with the residual)" : "");
+        }
       }
     }
     // Refusals write nothing.
@@ -762,12 +809,14 @@ TEST_F(Fp8GluTest, Bf16QuantizeAndGluQuantizeMatchF32OfBf16Values) {
   // 2. GluQuantizeBf16 matches GluQuantize for every supported GLU form.
   for (const fp8::GluForm form :
        {fp8::GluForm::kSwiGlu, fp8::GluForm::kGeGluErf, fp8::GluForm::kGeGluTanh,
-        fp8::GluForm::kSwiGluClamp, fp8::GluForm::kSwiGluOai, fp8::GluForm::kSigmoidMul}) {
+        fp8::GluForm::kSwiGluClamp, fp8::GluForm::kSwiGluOai, fp8::GluForm::kSwiGluSoftcap,
+        fp8::GluForm::kSigmoidMul}) {
     SCOPED_TRACE(static_cast<int>(form));
-    ASSERT_EQ(fp8::GluQuantize(form, 7.0F, 1.702F, dg_f32, kK, du_f32, kK, kRows, kK, c_want,
+    const float second = form == fp8::GluForm::kSwiGluSoftcap ? kUpLimit : 1.702F;
+    ASSERT_EQ(fp8::GluQuantize(form, 7.0F, second, dg_f32, kK, du_f32, kK, kRows, kK, c_want,
                                s_want, nullptr),
               0);
-    ASSERT_EQ(fp8::GluQuantizeBf16(form, 7.0F, 1.702F, dg_bf16, kK, du_bf16, kK, kRows, kK, c_got,
+    ASSERT_EQ(fp8::GluQuantizeBf16(form, 7.0F, second, dg_bf16, kK, du_bf16, kK, kRows, kK, c_got,
                                    s_got, nullptr),
               0);
     EXPECT_EQ(Get<std::uint8_t>(c_got, code_bytes), Get<std::uint8_t>(c_want, code_bytes));
@@ -962,10 +1011,9 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
   }
 }
 
-// Regression test: FP8 GLU capability selection must reject kSwiGluSoftcap
-// (enum value 5, sitting below kSigmoidMul = 6) so the planner falls back
-// cleanly instead of selecting an unsupported FP8 quantizer form.
-TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
+// FP8 GLU capability selection accepts valid kSwiGluSoftcap (positive finite
+// gate/up caps) and rejects invalid caps or unsupported kinds (e.g. kRelu2).
+TEST_F(Fp8GluTest, PlannerAcceptsValidSwiGluSoftcapForFp8GluGemm) {
   if (!fp8::Available()) GTEST_SKIP() << "FP8 GEMM not compiled";
   const auto all = decode::Implementations();
   const auto at =
@@ -992,8 +1040,8 @@ TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
   }};
   const std::array<std::string_view, 1> policy_opts{llmp::execution::kDeclaredFp8Inputs};
 
-  const auto query_kind = [&](ir::GluKind kind) {
-    ir::GluParams p{.kind = kind, .limit = 7.0f, .up_limit = 7.0f};
+  const auto query_kind = [&](ir::GluKind kind, float limit = 7.0f, float up_limit = 11.0f) {
+    ir::GluParams p{.kind = kind, .limit = limit, .up_limit = up_limit};
     std::array<std::byte, sizeof(p)> raw{};
     std::memcpy(raw.data(), &p, sizeof(p));
     llmp::execution::CapabilityQuery q{};
@@ -1008,7 +1056,10 @@ TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
 
   EXPECT_TRUE(query_kind(ir::GluKind::kSwiGlu));
   EXPECT_TRUE(query_kind(ir::GluKind::kSigmoidMul));
-  EXPECT_FALSE(query_kind(ir::GluKind::kSwiGluSoftcap));
+  EXPECT_TRUE(query_kind(ir::GluKind::kSwiGluSoftcap, 7.0f, 11.0f));
+  EXPECT_FALSE(query_kind(ir::GluKind::kSwiGluSoftcap, 0.0f, 11.0f));
+  EXPECT_FALSE(query_kind(ir::GluKind::kSwiGluSoftcap, 7.0f, 0.0f));
+  EXPECT_FALSE(query_kind(ir::GluKind::kRelu2));
 }
 
 // Regression test: unstacked per-tensor-scaled W8A8 FP8 GEMM accepts any

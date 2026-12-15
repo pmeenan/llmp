@@ -8751,4 +8751,148 @@ TEST(GgmlLowerTest, BatchedF16MulMatRoutesToCublasFromTwoRows) {
   }
 }
 
+TEST(GgmlLowerTest, SinkhornCorridorNativeMxfp8ElidesQuantize) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+
+  constexpr std::uint64_t kW = 512;
+  constexpr std::uint64_t kHc = 4;
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr std::uint64_t kN = 256;
+  constexpr std::uint64_t kRows = 128;
+
+  enum class Case { kMxfp8Only, kDualMxfp8 };
+  for (const Case tc : {Case::kMxfp8Only, Case::kDualMxfp8}) {
+    SCOPED_TRACE(tc == Case::kMxfp8Only ? "mxfp8_only" : "dual_mxfp8");
+    const ir::SinkhornPreParams params{
+        .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto y0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kRows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})),
+                             ir::WeightRef{.component = 1, .role = 0});
+    const auto alpha = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})),
+                                ir::WeightRef{.component = 1, .role = 1});
+    const auto bias = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})),
+                               ir::WeightRef{.component = 1, .role = 2});
+    const auto norm_w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})),
+                                 ir::WeightRef{.component = 1, .role = 3});
+    const auto w_mxfp8 = b.Weight(
+        llmp::format::TensorFormat{
+            .encoding = Encoding::kMxfp8,
+            .layout = Layout::kScaleAtoms,
+            .shape = ir::ShapeOf({kW, kN}),
+        },
+        ir::WeightRef{.component = 2, .role = 0});
+
+    std::vector<co::StepWeight> weights{
+        {.tensor = fn, .ref = {.component = 1, .role = 0}, .parts = {{"fn", PartRole::kData}}},
+        {.tensor = alpha,
+         .ref = {.component = 1, .role = 1},
+         .parts = {{"alpha", PartRole::kData}}},
+        {.tensor = bias, .ref = {.component = 1, .role = 2}, .parts = {{"bias", PartRole::kData}}},
+        {.tensor = norm_w,
+         .ref = {.component = 1, .role = 3},
+         .parts = {{"norm_w", PartRole::kData}}},
+        {.tensor = w_mxfp8,
+         .ref = {.component = 2, .role = 0},
+         .parts = {{"w_mxfp8.codes", PartRole::kCodes},
+                   {"w_mxfp8.scales", PartRole::kBlockScales}}},
+    };
+
+    const auto init =
+        b.Fused(ir::FusedKind::kSinkhornHcInit, std::array{x0, fn, alpha, bias, norm_w}, params);
+    const auto normed0 = init[0];
+    const auto post0 = init[1];
+    const auto comb0 = init[2];
+    const auto post = b.Fused(ir::FusedKind::kSinkhornHcPostPre,
+                              std::array{y0, x0, post0, comb0, fn, alpha, bias, norm_w}, params);
+    const auto h1 = post[0];
+    const auto normed1 = post[1];
+    b.Output(h1);
+
+    const auto prep0 = b.Prepare(normed0, Encoding::kMxfp8, Layout::kScaleAtoms);
+    const auto prep1 = b.Prepare(normed1, Encoding::kMxfp8, Layout::kScaleAtoms);
+    b.Output(b.MatMul(w_mxfp8, prep0));
+    b.Output(b.MatMul(w_mxfp8, prep1));
+    if (tc == Case::kDualMxfp8) {
+      b.Output(b.Unary(normed0, ir::UnaryFn::kSilu));
+      b.Output(b.Unary(normed1, ir::UnaryFn::kSilu));
+    }
+
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = x0, .kind = co::InputKind::kFeatures},
+                   {.tensor = y0, .kind = co::InputKind::kFeatures}},
+        .weights = std::move(weights),
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(kRows), .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x0, y0},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), pl::Policy{}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole role) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.component) * 0x10000000ULL) +
+             (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL) +
+             (static_cast<std::uint64_t>(role) * 0x100000ULL);
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const ggml_tensor* init_blob = nullptr;
+    const ggml_tensor* post_blob = nullptr;
+    std::size_t mxfp8_gemm_steps = 0;
+    std::size_t mxfp8_quantize_nodes = 0;
+    for (const auto& s : lowered->plan.steps) {
+      if (s.implementation == kg::kSinkhornPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        init_blob = s.nodes[0];
+      }
+      if (s.implementation == kg::kSinkhornPostPreCorridorName) {
+        ASSERT_EQ(s.nodes.size(), 1U);
+        post_blob = s.nodes[0];
+      }
+      if (s.implementation == kg::kMxfp8GemmName) {
+        ++mxfp8_gemm_steps;
+      }
+    }
+    for (const ggml_tensor* node : lowered->nodes) {
+      if (node->op == GGML_OP_CUSTOM && kg::LlmpOpOf(node) == kg::LlmpOp::kMxfp8Quantize) {
+        ++mxfp8_quantize_nodes;
+      }
+    }
+    ASSERT_NE(init_blob, nullptr);
+    ASSERT_NE(post_blob, nullptr);
+
+    const std::uint32_t expected_mode = tc == Case::kMxfp8Only ? 1U : 2U;
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(init_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(kg::SinkhornCorridorParamsOf(post_blob).mxfp8_normed, expected_mode);
+    EXPECT_EQ(mxfp8_quantize_nodes, 0U);
+    EXPECT_EQ(mxfp8_gemm_steps, 2U);
+  }
+}
+
 }  // namespace

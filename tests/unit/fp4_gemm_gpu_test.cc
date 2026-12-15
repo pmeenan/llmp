@@ -82,6 +82,7 @@ namespace format = llmp::format;
 
 constexpr std::uint64_t kWorkspace = 256ULL << 20U;
 constexpr float kLimit = 7.0F;
+constexpr float kUpLimit = 11.0F;
 
 int Arch() {
   int major = 0, minor = 0;
@@ -116,7 +117,7 @@ class Fp4GemmTest : public ::testing::Test {
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(64).value());
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
   }
   void TearDown() override {
     if (execution_) {
@@ -248,9 +249,14 @@ class Fp4GemmTest : public ::testing::Test {
       case ir::GluKind::kSwiGluOai:
         node = ggml_swiglu_oai(c, g, u, ir::kSwiGluOaiAlpha, kLimit), op = &ggml_cuda_op_swiglu_oai;
         break;
-      case ir::GluKind::kSwiGluSoftcap:
-        ADD_FAILURE() << "FP4 GLU test helper does not cover kSwiGluSoftcap";
-        return nullptr;
+      case ir::GluKind::kSwiGluSoftcap: {
+        node = llmp::kernels::ggml::SwiGluSoftcap(c, g, u, kLimit, kUpLimit);
+        auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
+        Bound(node, out);
+        Launched(llmp::kernels::ggml::RunSwiGluSoftcap(*launch_, node), "SwiGluSoftcap");
+        Finish();
+        return out;
+      }
       case ir::GluKind::kSigmoidMul:
         ADD_FAILURE() << "sigmoid_mul is not tested on FP4";
         return nullptr;
@@ -284,9 +290,9 @@ class Fp4GemmTest : public ::testing::Test {
   std::unique_ptr<TensorArena> arena_;
 };
 
-constexpr std::array kKinds = {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluErf,
+constexpr std::array kKinds = {ir::GluKind::kSwiGlu,    ir::GluKind::kGeGluErf,
                                ir::GluKind::kGeGluTanh, ir::GluKind::kSwiGluClamp,
-                               ir::GluKind::kSwiGluOai};
+                               ir::GluKind::kSwiGluOai, ir::GluKind::kSwiGluSoftcap};
 
 bool BitEqual(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
@@ -527,16 +533,37 @@ TEST_F(Fp4GemmTest, GluFormIsGgmlGluThenTheGemm) {
                           .scratch_bytes = need};
         p.up = u;
         p.up_stride = cs.k;
-        p.glu = ir::GluParams{.kind = kind, .limit = kLimit};
+        p.glu = ir::GluParams{.kind = kind, .limit = kLimit, .up_limit = kUpLimit};
         p.c = c;
         p.c_stride = cs.n;
         const auto ran = decode::RunFp4Gemm(p, nullptr);
         EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
         return Get<float>(y, yn);
       };
-      EXPECT_TRUE(BitEqual(run(gate, up, nullptr), run(glu, nullptr, nullptr))) << "glu";
-      EXPECT_TRUE(BitEqual(run(gate, up, residual), run(glu, nullptr, residual)))
-          << "glu with a residual";
+      const auto check_out = [&](const std::vector<float>& got, const std::vector<float>& want,
+                                 const char* label) {
+        if (kind == ir::GluKind::kSwiGluSoftcap) {
+          ASSERT_EQ(got.size(), want.size());
+          double max_diff = 0.0;
+          double max_abs = 0.0;
+          double sum_sq_diff = 0.0;
+          double sum_sq_want = 0.0;
+          for (std::size_t i = 0; i < want.size(); ++i) {
+            const double wv = static_cast<double>(want[i]);
+            const double d = wv - static_cast<double>(got[i]);
+            max_abs = std::max(max_abs, std::fabs(wv));
+            max_diff = std::max(max_diff, std::fabs(d));
+            sum_sq_diff += d * d;
+            sum_sq_want += wv * wv;
+          }
+          EXPECT_LT(std::sqrt(sum_sq_diff / std::max(sum_sq_want, 1e-12)), 2e-3) << label;
+          EXPECT_LT(max_diff / std::max(max_abs, 1e-6), 2e-2) << label;
+        } else {
+          EXPECT_TRUE(BitEqual(got, want)) << label;
+        }
+      };
+      check_out(run(gate, up, nullptr), run(glu, nullptr, nullptr), "glu");
+      check_out(run(gate, up, residual), run(glu, nullptr, residual), "glu with a residual");
     }
   }
 }
@@ -906,31 +933,38 @@ TEST_F(Fp4GemmTest, OnePassQuantizeAndGluBf16AreBitExactAtK16384AndK17408) {
     const auto poison = std::vector<std::uint8_t>(ql.bytes(), 0xA5);
     auto* d_f32 = Upload(poison);
     auto* d_bf16 = Upload(poison);
-    ASSERT_EQ(
-        fp4::GluQuantize(llmp::kernels::decode::fp8::GluForm::kSwiGlu, 0.0f, 0.0f, d_gate_f, k,
-                         d_up_f, k, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
-                         nullptr, d_f32 + ql.codes(), d_f32 + ql.scales(),
-                         reinterpret_cast<float*>(d_f32 + ql.row_scales()), nullptr),
-        0);
-    ASSERT_EQ(fp4::GluQuantizeBf16(llmp::kernels::decode::fp8::GluForm::kSwiGlu, 0.0f, 0.0f,
-                                   d_gate_b, k, d_up_b, k, static_cast<std::uint32_t>(rows),
-                                   static_cast<std::uint32_t>(k), nullptr, d_bf16 + ql.codes(),
-                                   d_bf16 + ql.scales(),
-                                   reinterpret_cast<float*>(d_bf16 + ql.row_scales()), nullptr),
-              0);
-    const auto got_f32 = Get<std::uint8_t>(d_f32, ql.bytes());
-    const auto got_bf16 = Get<std::uint8_t>(d_bf16, ql.bytes());
-    EXPECT_EQ(
-        std::memcmp(got_f32.data() + ql.codes(), got_bf16.data() + ql.codes(), rows * (k / 2)), 0)
-        << "codes mismatch";
-    EXPECT_EQ(
-        std::memcmp(got_f32.data() + ql.scales(), got_bf16.data() + ql.scales(), ql.scale_bytes()),
-        0)
-        << "scales mismatch";
-    EXPECT_EQ(std::memcmp(got_f32.data() + ql.row_scales(), got_bf16.data() + ql.row_scales(),
-                          fp4::PaddedRows(rows) * 4),
-              0)
-        << "row_scales mismatch";
+    for (const auto form : {llmp::kernels::decode::fp8::GluForm::kSwiGlu,
+                            llmp::kernels::decode::fp8::GluForm::kSwiGluClamp,
+                            llmp::kernels::decode::fp8::GluForm::kSwiGluSoftcap}) {
+      SCOPED_TRACE(static_cast<int>(form));
+      const float limit = 7.0f;
+      const float second =
+          form == llmp::kernels::decode::fp8::GluForm::kSwiGluSoftcap ? kUpLimit : 0.0f;
+      ASSERT_EQ(fp4::GluQuantize(form, limit, second, d_gate_f, k, d_up_f, k,
+                                 static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
+                                 nullptr, d_f32 + ql.codes(), d_f32 + ql.scales(),
+                                 reinterpret_cast<float*>(d_f32 + ql.row_scales()), nullptr),
+                0);
+      ASSERT_EQ(
+          fp4::GluQuantizeBf16(form, limit, second, d_gate_b, k, d_up_b, k,
+                               static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
+                               nullptr, d_bf16 + ql.codes(), d_bf16 + ql.scales(),
+                               reinterpret_cast<float*>(d_bf16 + ql.row_scales()), nullptr),
+          0);
+      const auto got_f32 = Get<std::uint8_t>(d_f32, ql.bytes());
+      const auto got_bf16 = Get<std::uint8_t>(d_bf16, ql.bytes());
+      EXPECT_EQ(
+          std::memcmp(got_f32.data() + ql.codes(), got_bf16.data() + ql.codes(), rows * (k / 2)), 0)
+          << "codes mismatch";
+      EXPECT_EQ(std::memcmp(got_f32.data() + ql.scales(), got_bf16.data() + ql.scales(),
+                            ql.scale_bytes()),
+                0)
+          << "scales mismatch";
+      EXPECT_EQ(std::memcmp(got_f32.data() + ql.row_scales(), got_bf16.data() + ql.row_scales(),
+                            fp4::PaddedRows(rows) * 4),
+                0)
+          << "row_scales mismatch";
+    }
   }
 }
 

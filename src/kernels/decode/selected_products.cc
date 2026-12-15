@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -417,10 +418,13 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     };
     if (glu) {
       g.glu = node.Params<ir::GluParams>();
+      const bool softcap_ok = g.glu.kind == ir::GluKind::kSwiGluSoftcap &&
+                              std::isfinite(g.glu.limit) && g.glu.limit > 0.0f &&
+                              std::isfinite(g.glu.up_limit) && g.glu.up_limit > 0.0f;
       const bool kind_ok =
           static_cast<std::uint8_t>(g.glu.kind) <=
               static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
-          (tmpl == Template::kFp8GluGemm && g.glu.kind == ir::GluKind::kSigmoidMul);
+          softcap_ok || (tmpl == Template::kFp8GluGemm && g.glu.kind == ir::GluKind::kSigmoidMul);
       if (g.glu.swapped || !kind_ok)
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
       ir::TensorDesc up_like = x.desc;

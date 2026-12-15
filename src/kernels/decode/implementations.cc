@@ -563,9 +563,11 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
       if (q.params.size() < sizeof(ir::GluParams)) return false;
       ir::GluParams p{};
       std::memcpy(&p, q.params.data(), sizeof(p));
+      const bool softcap_ok = p.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.limit) &&
+                              p.limit > 0.0f && std::isfinite(p.up_limit) && p.up_limit > 0.0f;
       const bool kind_ok =
           static_cast<std::uint8_t>(p.kind) <= static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
-          (Plain == &AcceptsFp8Plain && p.kind == ir::GluKind::kSigmoidMul);
+          softcap_ok || (Plain == &AcceptsFp8Plain && p.kind == ir::GluKind::kSigmoidMul);
       if (p.swapped || !kind_ok) return false;
       product.params = {};
     }

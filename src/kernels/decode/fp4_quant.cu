@@ -238,6 +238,13 @@ __device__ __forceinline__ float SwigluClampSingle(float gate, float up, float l
   up = fmaxf(fminf(up, limit), -limit);
   return SiluSingle(gate) * up;
 }
+__device__ __forceinline__ float SwigluSoftcapSingle(float gate, float up, float gate_cap,
+                                                     float up_cap) {
+  const float sig = 1.0f / (1.0f + expf(-gate));
+  const float gc = gate_cap * tanhf(gate * __fdiv_rn(1.0f, gate_cap));
+  const float uc = up_cap * tanhf(up * __fdiv_rn(1.0f, up_cap));
+  return (gc * sig) * uc;
+}
 #endif  // defined(LLMP_FP4_DEVICE)
 
 // The quantization's source: x's values, or a GLU's of (gate, up).
@@ -286,6 +293,8 @@ struct Gated {
       return GeluErf(g) * u;
     } else if constexpr (F == fp8::GluForm::kSwiGluClamp) {
       return SwigluClampSingle(g, u, limit);
+    } else if constexpr (F == fp8::GluForm::kSwiGluSoftcap) {
+      return SwigluSoftcapSingle(g, u, limit, alpha);
     } else {
       return SwigluOaiSingle(g, u, alpha, limit);
     }
@@ -356,6 +365,8 @@ struct GatedBf16 {
       return GeluErf(g) * u;
     } else if constexpr (F == fp8::GluForm::kSwiGluClamp) {
       return SwigluClampSingle(g, u, limit);
+    } else if constexpr (F == fp8::GluForm::kSwiGluSoftcap) {
+      return SwigluSoftcapSingle(g, u, limit, alpha);
     } else {
       return SwigluOaiSingle(g, u, alpha, limit);
     }
@@ -904,6 +915,10 @@ int GluQuantize(fp8::GluForm form, float limit, float alpha, const float* gate,
     case fp8::GluForm::kSwiGluOai:
       return LaunchGlu<fp8::GluForm::kSwiGluOai>(limit, alpha, gate, gate_stride, up, up_stride,
                                                  rows, k, tensor_scale, codes, scales, out, stream);
+    case fp8::GluForm::kSwiGluSoftcap:
+      return LaunchGlu<fp8::GluForm::kSwiGluSoftcap>(limit, alpha, gate, gate_stride, up, up_stride,
+                                                     rows, k, tensor_scale, codes, scales, out,
+                                                     stream);
     default:
       break;
   }
@@ -936,6 +951,10 @@ int GluQuantizeBf16(fp8::GluForm form, float limit, float alpha, const void* gat
       return LaunchGluBf16<fp8::GluForm::kSwiGluOai>(limit, alpha, gate, gate_stride, up, up_stride,
                                                      rows, k, tensor_scale, codes, scales, out,
                                                      stream);
+    case fp8::GluForm::kSwiGluSoftcap:
+      return LaunchGluBf16<fp8::GluForm::kSwiGluSoftcap>(limit, alpha, gate, gate_stride, up,
+                                                         up_stride, rows, k, tensor_scale, codes,
+                                                         scales, out, stream);
     default:
       break;
   }

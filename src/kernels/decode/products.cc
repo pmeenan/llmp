@@ -1787,6 +1787,8 @@ static_assert(
     static_cast<int>(fp8::GluForm::kGeGluTanh) == static_cast<int>(ir::GluKind::kGeGluTanh) &&
     static_cast<int>(fp8::GluForm::kSwiGluClamp) == static_cast<int>(ir::GluKind::kSwiGluClamp) &&
     static_cast<int>(fp8::GluForm::kSwiGluOai) == static_cast<int>(ir::GluKind::kSwiGluOai) &&
+    static_cast<int>(fp8::GluForm::kSwiGluSoftcap) ==
+        static_cast<int>(ir::GluKind::kSwiGluSoftcap) &&
     static_cast<int>(fp8::GluForm::kSigmoidMul) == static_cast<int>(ir::GluKind::kSigmoidMul));
 }  // namespace
 
@@ -1846,9 +1848,12 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
                p.up_stride % (16 / x_elem) != 0) {
       return Refused("fp8 gemm: up must be 16-byte aligned with valid row stride");
     }
+    const bool softcap_ok = p.glu.kind == ir::GluKind::kSwiGluSoftcap &&
+                            std::isfinite(p.glu.limit) && p.glu.limit > 0.0f &&
+                            std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
     const bool glu_kind_ok = static_cast<std::uint8_t>(p.glu.kind) <=
                                  static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
-                             p.glu.kind == ir::GluKind::kSigmoidMul;
+                             softcap_ok || p.glu.kind == ir::GluKind::kSigmoidMul;
     if (p.glu.swapped || !glu_kind_ok)
       return Refused("fp8 gemm: the GLU of two sources, of a known kind");
     if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
@@ -1934,19 +1939,21 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .bf16_out = bf16_out};
   int quantized = 0;
   if (!prepared) {
+    const float glu_second =
+        p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : ir::kSwiGluOaiAlpha;
     if (bf16_glu) {
       quantized = fp8::GluQuantizeBf16(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
-                                       ir::kSwiGluOaiAlpha, p.x_bf16, p.x_stride, p.up_bf16,
-                                       p.up_stride, static_cast<std::uint32_t>(p.rows),
+                                       glu_second, p.x_bf16, p.x_stride, p.up_bf16, p.up_stride,
+                                       static_cast<std::uint32_t>(p.rows),
                                        static_cast<std::uint32_t>(op->k), codes, scales, stream);
     } else if (bf16_x) {
       quantized = fp8::QuantizeBf16(p.x_bf16, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
                                     codes, scales, stream);
     } else if (p.up != nullptr) {
       quantized = fp8::GluQuantize(
-          static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha, p.x, p.x_stride,
-          p.up, p.up_stride, static_cast<std::uint32_t>(p.rows), static_cast<std::uint32_t>(op->k),
-          codes, scales, stream, p.x_head_dim, p.x_head_stride);
+          static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, glu_second, p.x, p.x_stride, p.up,
+          p.up_stride, static_cast<std::uint32_t>(p.rows), static_cast<std::uint32_t>(op->k), codes,
+          scales, stream, p.x_head_dim, p.x_head_stride);
     } else {
       quantized = fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k, codes,
                                 scales, stream);
@@ -2121,8 +2128,12 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
     if ((p.rows > 1 && p.up_stride < op->k) || reinterpret_cast<std::uintptr_t>(up_ptr) % 16 != 0 ||
         p.up_stride % (16 / x_elem) != 0)
       return Refused("fp4 gemm: the GLU's up must be 16-byte aligned with valid row stride");
-    if (p.glu.swapped ||
-        static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+    const bool softcap_ok = p.glu.kind == ir::GluKind::kSwiGluSoftcap &&
+                            std::isfinite(p.glu.limit) && p.glu.limit > 0.0f &&
+                            std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
+    if (p.glu.swapped || (static_cast<std::uint8_t>(p.glu.kind) >
+                              static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) &&
+                          !softcap_ok))
       return Refused("fp4 gemm: the GLU of two sources, of a known kind");
     if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
       return Refused("fp4 gemm: the GLU's up overlaps the output");
@@ -2188,17 +2199,19 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
   const auto rows32 = static_cast<std::uint32_t>(p.rows);
   const auto k32 = static_cast<std::uint32_t>(op->k);
   int e = 0;
+  const float glu_second =
+      p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : ir::kSwiGluOaiAlpha;
   if (prepared) {
     e = fp4::Alpha(reinterpret_cast<const float*>(payload + q.row_scales()), tensor_scale,
                    static_cast<std::uint32_t>(fp4::PaddedRows(p.rows)), alpha, stream);
   } else if (bf16_glu) {
-    e = fp4::GluQuantizeBf16(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
-                             ir::kSwiGluOaiAlpha, p.x_bf16, p.x_stride, p.up_bf16, p.up_stride,
-                             rows32, k32, tensor_scale, base + fp4::RowsLayout::codes(),
-                             base + q.scales(), alpha, stream);
+    e = fp4::GluQuantizeBf16(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, glu_second,
+                             p.x_bf16, p.x_stride, p.up_bf16, p.up_stride, rows32, k32,
+                             tensor_scale, base + fp4::RowsLayout::codes(), base + q.scales(),
+                             alpha, stream);
   } else if (p.up != nullptr) {
-    e = fp4::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha,
-                         p.x, p.x_stride, p.up, p.up_stride, rows32, k32, tensor_scale,
+    e = fp4::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, glu_second, p.x,
+                         p.x_stride, p.up, p.up_stride, rows32, k32, tensor_scale,
                          base + fp4::RowsLayout::codes(), base + q.scales(), alpha, stream);
   } else {
     e = fp4::Quantize(p.x, rows32, p.x_stride, k32, tensor_scale, base + fp4::RowsLayout::codes(),

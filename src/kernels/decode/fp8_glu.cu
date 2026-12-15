@@ -59,8 +59,16 @@ __device__ __forceinline__ float SwigluClampSingle(float gate, float up, float l
   return SiluSingle(gate) * up;
 }
 
-// unary_gated_op_kernel's op(x) · g, swiglu_clamp_kernel's and
-// swiglu_oai_kernel's values.
+__device__ __forceinline__ float SwigluSoftcapSingle(float gate, float up, float gate_cap,
+                                                     float up_cap) {
+  const float sig = 1.0f / (1.0f + expf(-gate));
+  const float gc = gate_cap * tanhf(gate * __fdiv_rn(1.0f, gate_cap));
+  const float uc = up_cap * tanhf(up * __fdiv_rn(1.0f, up_cap));
+  return (gc * sig) * uc;
+}
+
+// unary_gated_op_kernel's op(x) · g, swiglu_clamp_kernel's,
+// swiglu_oai_kernel's, and swiglu_softcap_kernel's values.
 template <GluForm F>
 __device__ __forceinline__ float Glu(float gate, float up, float limit, float alpha) {
   if constexpr (F == GluForm::kSwiGlu) {
@@ -73,6 +81,8 @@ __device__ __forceinline__ float Glu(float gate, float up, float limit, float al
     return SwigluClampSingle(gate, up, limit);
   } else if constexpr (F == GluForm::kSwiGluOai) {
     return SwigluOaiSingle(gate, up, alpha, limit);
+  } else if constexpr (F == GluForm::kSwiGluSoftcap) {
+    return SwigluSoftcapSingle(gate, up, limit, alpha);
   } else {
     return SigmoidSingle(gate) * up;
   }
@@ -231,6 +241,10 @@ int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
       Launch<GluForm::kSwiGluOai>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
                                   limit, alpha, codes, scales, gate_gph, gate_head_stride);
       break;
+    case GluForm::kSwiGluSoftcap:
+      Launch<GluForm::kSwiGluSoftcap>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                      limit, alpha, codes, scales, gate_gph, gate_head_stride);
+      break;
     case GluForm::kSigmoidMul:
       Launch<GluForm::kSigmoidMul>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
                                    limit, alpha, codes, scales, gate_gph, gate_head_stride);
@@ -272,6 +286,10 @@ int GluQuantizeBf16(GluForm form, float limit, float alpha, const void* gate,
     case GluForm::kSwiGluOai:
       LaunchBf16<GluForm::kSwiGluOai>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
                                       limit, alpha, codes, scales);
+      break;
+    case GluForm::kSwiGluSoftcap:
+      LaunchBf16<GluForm::kSwiGluSoftcap>(b, kBlock, s, gate, gate_stride, up, up_stride, rows,
+                                          groups, limit, alpha, codes, scales);
       break;
     case GluForm::kSigmoidMul:
       LaunchBf16<GluForm::kSigmoidMul>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
