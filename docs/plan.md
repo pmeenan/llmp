@@ -889,6 +889,9 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       only the tail block; and a prefill chunk may end at a shared prefix's
       end. Continuations keep their exact-position checkpoints
       ([assessment](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts)).
+      *Mechanism (R0, 2026-12-15):* immutable state is shared by aliasing
+      its 2 MiB extents into each branch's region, with no kernel or
+      layout change ([state-block-sharing.md](state-block-sharing.md), D-146).
       *Foundry Local, 2026-11-05 (amended for FlashStates, 2026-11-10):* for
       hybrid state contracts an entry is adoptable only with its exact
       physical KV block chain and an immutable checkpoint of every

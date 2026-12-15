@@ -561,6 +561,13 @@ if(LLMP_CUDA)
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=177,550>)
   target_link_options(llmp_humming_screen PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
+  # R0: sharing immutable state by aliasing its extents' backing into a
+  # branch's region, against today's copy (docs/state-block-sharing.md).
+  add_executable(llmp_state_alias_bench state_alias_bench.cu)
+  target_include_directories(llmp_state_alias_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_state_alias_bench PRIVATE llmp_cuda_device_memory)
 endif()
 
 if(LLMP_CUDA)

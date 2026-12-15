@@ -39,6 +39,55 @@ one Spark and on two.
 
 ---
 
+## D-146: Share immutable state by aliasing extents, not by block tables (2026-12-15, status: proposed — M6 slice R0; load-bearing: state layout and sharing; implements the owner's 2026-12-15 direction that sharing is generic across families; amends retention-policy.md's whole-block alignment of shared-prefix entries)
+
+**Decision.** Branches share state a contract marks immutable once written by
+mapping the same physical 2 MiB extents into each branch's own virtual
+region at the same offsets (CUDA VMM aliasing), not by block tables. The
+state layout stays `ExtentLayout`'s. A **state block** is one 2 MiB extent
+of a stage's region (state identity, stage, extent index), with a lineage
+and generation that survive spill and restore, counted once (invariant 5)
+with its places (where it is mapped) and holders (entries' claims,
+requests' leases). It is shareable at `n` positions only when every byte of
+it lies in committed `kPerPosition` or `kPerBlock` cells and it intersects
+no item's `CheckpointWrites(layout, n)` range; extents mixed with banked,
+packed or mutable tensors stay private. A fork leases the blocks and admits
+its private capacity in one catalog transaction before any mapping, maps
+the shareable blocks, zeroes fresh private extents and copies only the
+initialized ranges it needs; a step writes only extents its lease holds
+alone (copy on write). Kernels, artifacts and `KeptLayoutId` do not change.
+The block is also the spill unit (R5). The sharing grain is physical only:
+lookup (the token hash chain) and reuse stay at exact token positions, and
+entries need no block alignment.
+
+**Context.** [state-block-sharing.md](state-block-sharing.md), measured on
+GB10 (2026-12-15). In vLLM's FA2 and FlashInfer, a block table costs prefill
+9–31% and 12–52% even with one block per sequence, and decode 0–4%. A
+layout position-major across layers costs decode 4–48%. Aliasing costs
+nothing in kernels: reads through an alias run at 235.5 GB/s against
+235.2 before any alias existed. A fork costs 34 µs of VMM work per shared extent, about 1.8× a device
+copy of the same bytes, and duplicates none of them. The alternative would
+have changed about 25 kernel sources, the CPU references and the fake
+backend, and requalified every attention cell under D-142.
+
+**Consequences.** The VMM provider allows several mappings of one backing
+(a count; release refused while mapped). The catalog gains state blocks with
+places and holders, and its invariant passes cover them. `LiveState` gains
+adopt, publish and the copy-on-write guard. Branch regions become virtual
+reservations decoupled from physical capacity and from the slot count. A
+fork in a dense layout copies up to tensors × 2 MiB (96 MiB for
+Qwen2.5-0.5B, 128 MiB for an 8B GQA model), plus every extent holding
+mutable bytes in hybrid and compressed layouts; a Qwen2.5-0.5B fork below
+8,192 positions shares nothing. A
+provider without multiple mappings falls back to copying, never to another
+layout.
+
+**Reopen if.** Fork latency on a large model is measured to matter end to
+end (levers first: overlap, keep idle entries mapped, larger state extents
+for large models). Or a block-table attention kernel of our own is measured
+at ≥1.000× our contiguous kernels in prefill and decode across the families,
+and the grain becomes the binding cost.
+
 ## D-144: Single-Spark beta ahead of two-Spark M4; split M3.10 text fleet from universal modalities (2026-12-09, status: accepted — owner direction 2026-12-09; amends D-087)
 
 **Decision.** Re-sequence the milestone ladder so a usable single-Spark beta

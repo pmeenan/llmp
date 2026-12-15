@@ -172,6 +172,7 @@ review → commit loop, the heavy path, the ground rules in brief.
 | [upstream/](docs/upstream/README.md) | What to send each upstream project |
 | [async-model.md](docs/async-model.md) | Task/completion design (D-048) |
 | [runtime-serving.md](docs/runtime-serving.md) | Serving (D-096): config, swap, turns, reclaim order, chat route (D-097) |
+| [state-block-sharing.md](docs/state-block-sharing.md) | How branches share state: extent aliasing (D-146), measurements, R3 design |
 | [engine-components.md](docs/engine-components.md) | Components, graph IR, format layer, importer, partitioning, migration gate |
 | [engine.md](docs/engine.md) | Runner skeleton; adding a model family |
 | [artifact-format.md](docs/artifact-format.md) | Artifact format (D-056) |

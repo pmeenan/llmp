@@ -1,0 +1,466 @@
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# State-block sharing: extent aliasing
+
+M6 slice R0 (2026-12-15): how branches share state a contract marks immutable
+once written, generic over every family (owner, 2026-12-15), chosen by
+measurement. Requirement: [plan.md](plan.md#m6--first-useful-product-abba-with-partial-retention)
+"Retention", [retention-policy.md](retention-policy.md#hits-branches-and-sharing),
+[DeepInfer §7](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts),
+[Foundry Local §1](foundry-local-assessment.md#1-hybrid-prefix-checkpoints-with-a-separate-physical-history),
+[FlashStates §1](flashstates-assessment.md#1-arbitrary-state-checkpointing-asc-over-state-contracts).
+Decision: [D-146](decisions.md). Implementation: M6 R3 (slicing at the end).
+
+## Decision in brief
+
+**Share state by aliasing physical extents, not by block tables.** A
+slot's state region is already backed extent by extent (D-033), and
+`ExtentLayout` (`model/state_contract.h`) lays out each tensor that grows
+with positions a cell per position (or per block), position-major, most on
+their own extent boundary. A 2 MiB extent of the region whose every byte is
+committed, immutable per-position or per-block cells therefore holds only
+shared positions. A fork maps those extents' existing backing into the new
+branch's own virtual region at the same offsets, copies the rest of the
+initialized state it needs, and runs. Attention and every other kernel keep
+contiguous addressing: **no kernel, layout or artifact changes**, no
+measured read-bandwidth cost through an aliased mapping, and none of the
+9–52% prefill penalty block tables cost the best reference kernels on GB10.
+The price is a sharing grain of one extent (a dense model's fork copies at
+most one extent per growing tensor: 96 MiB for Qwen2.5-0.5B, 128 MiB for an
+8B GQA model; hybrid and compressed layouts also copy every extent holding
+mutable bytes) and 34 µs of VMM work per shared extent at fork and again at
+release, on the VMM lane, never inside a step: about 1.8× a device copy's
+time, for none of its memory.
+
+## Where we are (verified 2026-12-15)
+
+- **No paged KV.** Each branch is one request slot; each slot holds one
+  `LiveState` per stage (`engine/slot_lifecycle.cc`), a growing VMM
+  reservation laid out by `ExtentLayout` and backed extent by extent on use.
+- **Reuse copies.** Turn checkpoints and shared-prefix checkpoints
+  (`Llm::TurnCheckpoint`, `Llm::SharedPrefixCheckpoint`, `runtime/serving.h`)
+  are direct-I/O `CheckpointFile`s; restoring one, or reusing an idle peer's
+  state (`last_reuse_ = "peer pages"`, `runtime/llm.cc`), copies the state
+  through pinned staging into the slot. Concurrent forks from one parent
+  each copy, or re-prefill when the parent is busy
+  ([FlashStates](flashstates-assessment.md#where-llmpalooza-stands-today)).
+- **Kernels have no block-table path.** The attention kernels (GGML's
+  `fattn*`, the owner kernels, the FA2 port, MLA decode, DeepSeek's
+  `ds4_attention`, QSA/MQA sparse, the KV stores) address state as base
+  plus position times row stride.
+- **The provider forbids a second mapping** of one backing
+  (`providers/device_memory.cc`: "the backing is already mapped").
+- **The contract already knows the cut.** `CheckpointWrites(layout, n)`
+  gives, for any token count, the byte ranges later positions may still
+  write (rings, fixed and per-row state, partial blocks, dummy rows); the
+  complement is immutable.
+
+## Options
+
+| | (a) Block tables | (b) Position-major across layers + aliasing | (c) Per-tensor extent aliasing (chosen) |
+| --- | --- | --- | --- |
+| Layout | A per-model pool of B-position blocks; a table per branch | One page holds a position range for every layer and head | Today's `ExtentLayout`, unchanged |
+| Kernels | Every state reader and writer reads through the table | Contiguous, but a row stride of L × 2 rows | Unchanged |
+| Sharing grain | B positions (16–256) | 2 MiB / (all layers' bytes a position): ~170 positions for Qwen2.5-0.5B | 2 MiB / cell bytes, per tensor (table below) |
+| Fork cost | Table copy + ref counts; tail block copied | Map shared pages; tail page copied | Map shared extents; ≤ 1 extent per growing tensor copied |
+| Measured kernel cost (GB10) | Prefill +9–31% (FA2), +12–52% (FlashInfer); decode 0–4% | Decode +4–48%; prefill 0–1% | None: same addresses; aliased reads at 235.5 GB/s against 235.2 before any alias |
+| Engineering | Every attention/state kernel, CPU references, fake backend, plans, D-142 re-qualification of every attention cell | Every layout, the importer's state identity, every kernel's stride | Provider, catalog, `LiveState`, slot lifecycle; no kernels |
+
+Rejected alternatives:
+
+- **Block tables only for decode, contiguous for prefill.** Prefill writes
+  the same state decode reads; two layouts mean a relayout copy, which is the
+  cost sharing exists to avoid.
+- **Larger extents for big models** (8–32 MiB handles). Cuts the per-extent
+  VMM cost (access and unmap carry ~20 µs a handle, D-033's evidence) but
+  coarsens the grain and the reclaim unit; a provider capability to revisit
+  only if fork latency on a large model matters (below).
+- **Content-addressed dedup of independently computed blocks.** Two prefills
+  of one prompt need not produce identical bits (batch composition, chunking);
+  sharing is by ancestry (a fork from an entry), never by content match.
+
+## Measurements
+
+All on `spark` (GB10, sm_121, driver 580.196.07, CUDA 13.0 driver API,
+kernel 7.0.0-1027-nvidia), 2026-12-15, `spark-job --gpu` (exclusive, page
+cache dropped), one job (`m6-r0-time1`) running in order
+`llmp_state_alias_bench ops 7`, `fork 7`, `interfere 5` and
+`docs/experiments/state-block-sharing/ref_layouts.sh 15 OUT`, after a
+functional probe (`m6-r0-probe1`) and a one-round warm-up of the reference
+image (`m6-r0-ref-warm`). Raw CSVs stay outside the tree (rule 8). These
+are operator measurements (D-142's first step); no end-to-end run was made,
+since the chosen mechanism changes no kernel and its fork cost is measured
+directly.
+
+### Attention cost by layout (reference kernels)
+
+[`ref_layouts.py`](experiments/state-block-sharing/ref_layouts.py) in the
+pinned vLLM image (`llmp-vllm-reference:20261207`: vLLM 0.35.0rc1.dev376,
+FlashInfer 0.7.6.post1, torch 2.14), script `02934129…`. Each arm is a CUDA
+graph over distinct per-layer buffers (at least 256 MiB, at most the model's
+layers) after a 512 MiB L2-displacing write; 15 ABBA rounds a case. Ratios
+are medians against the engine's own contiguous kernel (FA2's unpaged path;
+FlashInfer's `single_*` where it has one). The median cell's min-to-max
+spread is 3.7%; the few wide ones are single slow outliers in 2K-cell Qwen
+decode. `stride` is option (b), `pB` option (a) with B-position blocks
+scattered by a random permutation, `pwhole` one block per sequence through
+the same paged kernel.
+
+| Case | FA2 contig µs/layer | stride | p16 | p64 | p256 | pwhole | FlashInfer p16 / p64 / p256 vs its contig |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen2.5-0.5B decode C1 2K | 14 | 1.056 | 1.006 | 1.011 | 1.014 | 1.002 | (no GQA-7 single decode) |
+| Qwen2.5-0.5B decode C1 32K | 85 | 1.095 | 1.035 | 1.028 | 0.996 | 1.006 | |
+| Qwen2.5-0.5B decode C4 8K | 85 | 1.085 | 1.034 | 1.027 | 0.995 | 1.002 | |
+| Qwen2.5-0.5B decode C4 32K | 307 | 1.141 | 1.041 | 1.038 | 1.002 | 1.016 | |
+| Llama-8B decode C1 8K | 157 | 1.045 | 1.024 | 0.997 | 0.998 | 0.995 | 1.033 / 1.016 / 1.009 |
+| Llama-8B decode C1 32K | 603 | 1.110 | 1.022 | 1.005 | 1.001 | 0.997 | 0.999 / 0.995 / 0.993 |
+| Llama-8B decode C4 8K | 604 | 1.051 | 1.013 | 1.003 | 0.995 | 0.993 | |
+| Llama-8B decode C4 32K | 2,277 | **1.479** | 1.039 | 0.993 | 0.998 | 1.000 | |
+| Qwen2.5-0.5B prefill 2K over 2K | 140 | 1.000 | **1.111** | 1.101 | 1.090 | 1.111 | 1.300 / 1.289 / 1.295 |
+| Qwen2.5-0.5B prefill 8K over 8K | 1,470 | 1.009 | **1.306** | 1.281 | 1.266 | 1.265 | 1.204 / 1.201 / 1.208 |
+| Qwen2.5-0.5B prefill 2K after 6K | 654 | 0.993 | **1.259** | 1.245 | 1.234 | 1.232 | 1.143 / 1.143 / 1.132 |
+| Llama-8B prefill 2K over 2K | 511 | 0.996 | **1.138** | 1.128 | 1.098 | 1.095 | 1.518 / 1.520 / 1.523 |
+| Llama-8B prefill 8K over 8K | 6,679 | 1.003 | **1.210** | 1.177 | 1.164 | 1.164 | 1.193 / 1.192 / 1.195 |
+| Llama-8B prefill 2K after 6K | 2,940 | 1.000 | **1.194** | 1.160 | 1.150 | 1.148 | 1.134 / 1.127 / 1.129 |
+
+MLA decode (DeepSeek-V2-Lite shape, FlashInfer's paged MLA only, ratio to
+one page per sequence): pages of 16 and 64 positions 0.96–1.00, pages of 1
+position 1.06–1.11, at C1 and C4 over 2K–32K cells.
+
+Readings:
+
+- **Block tables cost prefill in both reference engines, 9–31% (FA2) and
+  12–52% (FlashInfer), whatever the block size**: `pwhole` (one contiguous
+  block) costs as much as 256-position blocks. The cost is the paged code
+  path (per-thread address resolution instead of tiled copies), not the
+  scatter. A kernel of our own could narrow it, but every attention kernel
+  we run would need that work and a D-142 requalification, and decode, where
+  tables are nearly free, is not where the cost is.
+- **Position-major across layers costs decode 4–48%**, growing with cells
+  and concurrency (row reads 2·L rows apart defeat DRAM locality); prefill,
+  compute-bound, does not notice.
+- **Within each engine, contiguous per-layer rows (today's layout) never
+  lost prefill and matched the paged path in decode within noise**;
+  extent aliasing keeps them. Across engines the paths differ: FlashInfer's
+  batch paged decode beats FA2 contiguous at Qwen2.5-0.5B C1 (13.0 against
+  14.4 µs at 2K) and its own `paged-whole` is slow at long decode (one page
+  gives its splitter nothing to divide), so its decode ratios are not a
+  layout cost; FlashInfer's single (contiguous) and batch (paged) kernels
+  are different implementations.
+
+### VMM costs and fork by aliasing
+
+[`state_alias_bench.cu`](../benchmarks/state_alias_bench.cu) (binary
+`8bd1267b…`, source `71c5b3bb…`, built `spark-native`), driver API
+directly. Minimum and recommended granularity: 2 MiB. Per 2 MiB extent,
+medians of 7 rounds over 256 extents (µs):
+
+| create | map | access (per call / one call) | second mapping of a backing | its access | unmap (per call / one call) | release |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 77.1 | 0.60 | 33.9 / 34.1 | 0.52 | 33.1 | 33.7 / 33.6 | 35.2 |
+
+Mapping a backing a second time costs what the first mapping costs; access
+and unmap dominate at ~34 µs an extent and batching does not help
+(matching [vmm-batching](experiments/vmm-batching/README.md) on the older
+driver).
+
+Fork at a 32K context, per geometry and prefix: every whole shared extent
+aliased, each tensor's partial tail extent mapped from a reserve handle and
+its bytes copied, one access call per tensor; against today's reuse as a
+device copy of the prefix into an already backed region (the real path,
+through a checkpoint file and pinned staging, is slower). Medians of 7.
+A rerun (`m6-r0-time2`, binary `2e348e20…`, source `60a7d7bc…`) checked
+every round's fork byte for byte against the source and a write to its tail
+private (63 of 63 rounds; the bench exits non-zero on a mismatch) and
+reproduced every time below within 4%.
+
+| Geometry | Prefix | Shared extents | Shared MiB | Alias fork ms | Alias release ms | Device copy ms (GB/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-0.5B (48 × 256 B) | 2K | 0 | 0 | 2.08 | 1.66 | 0.41 (61) |
+| | 8K | 48 | 96 | 1.55 | 1.58 | 1.10 (91) |
+| | 32K | 192 | 384 | 6.17 | 6.19 | 3.85 (105) |
+| Llama-8B (64 × 2,048 B) | 2K | 128 | 256 | 4.22 | 4.19 | 2.76 (97) |
+| | 8K | 512 | 1,024 | 16.7 | 17.1 | 9.93 (108) |
+| | 32K | 2,048 | 4,096 | 69.2 | 70.0 | 38.4 (112) |
+| DeepSeek-V2-Lite MLA (27 × 1,152 B) | 2K | 27 | 54 | 2.11 | 1.84 | 0.70 (91) |
+| | 8K | 108 | 216 | 4.97 | 4.52 | 2.45 (104) |
+| | 32K | 486 | 972 | 15.9 | 16.0 | 9.40 (109) |
+
+An alias fork costs 33.8 µs a shared extent (Llama-8B 32K: 69.2 ms for
+2,048) plus the tails' copy, about 1.8× a device copy of the same bytes,
+and duplicates none of them; release costs the same again, off the request's
+path.
+
+### VMM work beside a running kernel
+
+A memory-bound kernel reading 1 GiB, alone and while another thread maps,
+grants access to and unmaps 64 aliased extents in a loop (5 rounds,
+medians):
+
+| | Alone | Beside the other |
+| --- | ---: | ---: |
+| Kernel read of 1 GiB | 4.53 ms (238 GB/s) | 4.76 ms (+5.2%) |
+| VMM cycle of 64 extents | 4.00 ms | 12.8 ms (3.2×) |
+
+Read bandwidth through the backing before any second mapping existed was
+235.2 GB/s; after it, 235.5 through the original mapping and 235.5 through
+the alias (rerun, 9 reads of 1 GiB each; the first run, without the
+baseline, gave 238.4 and 238.2).
+
+VMM work does not wait for running kernels (D-033's observation holds), but
+each side slows the other: a fork's mapping beside decode stretches about 3×
+and costs the decode a few percent while it runs. So fork work belongs on
+the VMM lane between or beside chunks as today's growth does, bounded per
+step if the decode cost shows end to end (R3e measures it).
+
+## Sharing grain
+
+One extent holds 2 MiB / cell bytes cells of a tensor (fractional cells
+straddle extents; byte-wise sharing handles them). In a dense or MLA
+layout every growing tensor starts on its own extent and nothing is packed
+beside it, so a fork copies at most one extent per growing tensor
+(tensors × 2 MiB, the last column). A layout with packed, banked or
+mutable tensors also copies every extent holding any of their bytes (the
+next section's rule).
+
+| Family, tensor (encoding) | Cell bytes | Positions per extent | Growing tensors | Most a fork copies |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen2.5-0.5B K or V (F16; FP16 and EXL3 alike) | 256 | 8,192 | 48 | 96 MiB |
+| Qwen2.5-7B K or V (F16) | 1,024 | 2,048 | 56 | 112 MiB |
+| Llama-3.1-8B, Qwen3-8B K or V (F16) | 2,048 | 1,024 | 64 / 72 | 128 / 144 MiB |
+| Llama-3.1-8B K or V (Q8_0 state) | 1,088 | 1,927.5 | 64 | 128 MiB |
+| Gemma 3 27B global-layer K or V (F16) | 4,096 | 512 | 2 a global layer | rings snapshotted whole |
+| MLA latent 512 + rope 64 (F16) | 1,152 | 1,820.4 | 1 a layer | 54 MiB (27 layers) |
+| Compressed KV, ratio r (`kPerBlock`) | c | 2 MiB × r / c positions | 1 a layer | 2 MiB a layer |
+| Recurrent, convolution, rings (`kFixed`, `kRing`, `kPositionRing`) | | not shared | | snapshot, whole |
+
+The grain is physical only: lookup and reuse stay at exact token positions
+(retention-policy.md), and entries need no block alignment (Publish below).
+
+## Design
+
+### Terms
+
+- **State block:** one 2 MiB extent of a stage's region, identified by
+  (state identity, stage, extent index) and a **lineage**: an ID assigned
+  when the block is sealed (first shared), plus its generation. It has at
+  most one physical backing at a time (occupancy, counted once: pager
+  invariant 5) and zero or more **places** (branch region, offset) mapping
+  it. Its offset is the same in every branch, so an alias never moves a
+  position. Lineage is not backing: a spill and restore gives a block new
+  backing with the same lineage and generation.
+- **Shareable at n:** every byte of the extent lies in committed cells of
+  `kPerPosition` or `kPerBlock` items at `n` (cells below `n`, completed
+  blocks below `n / ratio`), and the extent intersects no
+  `CheckpointWrites(layout, n)` range of **any** item. Extent-level, not
+  item-level: `ExtentLayout` starts a bank's continuation (DeepSeek V4's
+  compressed cache after its ring) inside its predecessor's extent and packs
+  small tensors (compressor rings, `kFixed`, `kPerRow`) at 256 bytes after a
+  growing tensor's end, so such mixed extents are never shareable. Every
+  other initialized extent is **private**.
+- **Logical identity** (R1) is the lookup key: the token hash chain within
+  retention-policy.md's identity components. **Physical identity** is the
+  ordered list of block lineages and generations, plus the private
+  snapshot's own identity; an entry adopts only its exact chain (never
+  blocks of another history with matching tokens, Foundry Local), and a
+  mutable snapshot records the lineages it pairs with.
+- **Holders:** a retained entry holds a **claim** on each block it covers;
+  an admitted request holds a **lease** (D-007's separation). A block is
+  freed only when no claim, lease or outstanding consumer remains.
+- **Branch region:** a slot's `LiveState` region becomes a virtual
+  reservation a branch maps blocks into. Reservations cost no memory, so
+  serving may hold more regions than slots, and an idle entry may keep its
+  places mapped until its region is needed (lazy unmap, as D-033's handoff
+  parks backing still mapped).
+
+### Catalog accounting and recovery
+
+- A block counts once in occupancy, whatever its holders. It is
+  `kRetainedState` (against `M_state`) while only claims hold it and
+  `kLiveState` while any lease does: leased blocks count in `R(G)`
+  (retention-policy.md, invariant 7), and each admitted request's capacity
+  grant covers the blocks it leases (D-050), so a sharer's retirement never
+  strands another. The last lease ending returns it to `kRetainedState`, or
+  frees it with no claim.
+- Until R5's durable block store, a block's recovery is: unleased (claims
+  only), a reclaim victim that is **dropped**, invalidating every claim on
+  it (those entries miss); leased, preserved like today's live state, so a
+  spilled slot writes back the blocks it leases into its own spill file and
+  restores them as private backing (sharing lost on restore, contents
+  exact; invariant 4). R5 replaces both with block-granular spill.
+
+### Operations
+
+- **Fork,** in this order:
+  1. One catalog transaction (D-048's single writer): longest-prefix
+     lookup, generation check of every block and the snapshot, a lease on
+     each shared block and the snapshot, and admission of the private bytes'
+     capacity (D-050). Any failure is a miss with nothing mapped or copied.
+  2. Off the lock, on the VMM lane: map each shared block at its offset
+     (one access call per contiguous run), and map private backing from the
+     handle reserve for each private extent the request will use.
+  3. On the job's stream: zero each new private extent whole (the reserve
+     holds another conversation's bytes; `cuMemsetD8Async`, ~8 µs an extent,
+     vmm-batching), then copy `ForkCopies`: the initialized, required ranges
+     (the footprint the entry recorded, `UsedThrough` at `m`) minus the
+     shared extents. Committed cells below `m` of per-position and
+     per-block items, and the mutable ranges (`CheckpointWrites(layout, m)`
+     intersected with that footprint, as `SlotLifecycle`'s checkpoint
+     ranges do today), so partial compressor and block state is kept and
+     cells from `m` on are zero (restore boundaries). Nothing is read from
+     absent backing (invariant 1).
+  4. The leases stay until the copies retire (D-048). A failed or cancelled
+     adoption unmaps the places it made, returns its reserve handles and
+     drops its leases only after its work is proven retired; an unknown
+     outcome quarantines the region.
+- **Publish.** A continuation entry (a request retires) claims its state in
+  place: shareable blocks sealed, the rest claimed as the entry's private
+  part, no copy. A shared-prefix entry (at most four per new branch) lies
+  inside state its request is still writing, so it copies its private part
+  at creation where the prefill chunk ends at the boundary: the mixed and
+  tail extents with cells from the boundary on zeroed, and the mutable
+  snapshot at that exact endpoint. It needs no block alignment and never
+  holds tokens past its boundary.
+- **Continue** (the branch's next turn, its region still mapped): the
+  request leases the entry's blocks in place. If the entry still claims the
+  private part (a superseded entry stays two turns, retention-policy.md),
+  the first write copies the private extents: per extent an unmap of the
+  claimed place, a map and access of reserve backing (~68 µs of VMM work)
+  and the copy; ~3.3 ms a turn for Qwen2.5-0.5B's 48 tail extents, ~4.4 ms
+  for an 8B model's 64, plus hybrid models' mutable extents (R3e budgets
+  it). Otherwise it appends in place with no copy.
+- **Copy on write:** a step may write only extents its own lease holds
+  alone. Chunk planning intersects `ChunkWrites(layout, past, rows)` with
+  the region's shared places; a hit copies that extent first. Shareable
+  blocks lie wholly below the cut, so the check is a guard (and an
+  invariant-pass check), not a path.
+- **Release:** a lease or claim ends. Unmapping is VMM-lane work, done
+  lazily and never under the catalog lock (D-007); the backing is released,
+  or handed to the reserve, when its last holder and place are gone.
+- **Spill (R5):** the block is the spill unit: 2 MiB and a digest, written
+  once however many entries claim it, into one durable store (re-adopted
+  under D-105). Restore creates backing with the same lineage, checks the
+  digest and maps it where admission needs it. An entry's private part
+  spills with it, one recovery unit with its mutable snapshot (FlashStates).
+- **Partial eviction:** blocks are ordinary reclaim candidates
+  (`memory/reclaim.h`); a leased block is not one, and dropping an entry is
+  credited only with blocks no other holder keeps (retention-policy.md).
+
+### Hybrid and compressed contracts
+
+The rule above is the whole generic form; families differ only in their
+contracts:
+
+- **Full KV, indexer keys** (`kKv` per position, `kIndex`): every extent
+  wholly within committed cells is shareable.
+- **Compressed KV, pooled block keys** (`kPerBlock`): extents wholly within
+  completed cells are shareable; the cell under construction
+  (`partial_blocks`), the `dummy_last` row, a bank's extent shared with its
+  ring, and the compressor rings packed after it (`kPositionRing`, where
+  DeepSeek V4's overlap carry lives) are private.
+- **Windows** (`kRing`): mutable (positions wrap); snapshotted whole, which
+  the ring's size bounds. A shared prefix on a windowed layer resumes only
+  if the snapshot holds every position its first query reads
+  (retention-policy.md restore boundaries).
+- **Recurrent, convolution, GDN, Mamba, KDA state** (`kFixed`): snapshotted
+  per boundary, paired with the exact block chain (backing identities) that
+  produced it; never mixed with blocks of another history (Foundry Local).
+- **Drafters:** a drafter stage's state follows the same rules; borrowed and
+  in-stage shared tensors have no bytes of their own and follow their
+  owner.
+
+A prefill chunk may end at a shared prefix's end so the mutable snapshot can
+be taken there: the chunk planner splits at declared boundaries (R4);
+extent aliasing itself needs no alignment.
+
+### State-contract and engine API changes
+
+- `model/state_contract.h`: `ShareableExtents(layout, n)`, the region's
+  extents shareable at `n` (rule above), and `ForkCopies(layout, n,
+  footprint)`, the initialized, required ranges minus those extents, with
+  mutable writes intersected with the footprint. Pure; no new contract
+  fields, no artifact or `KeptLayoutId` change. Required tests include
+  `ExtentLayoutPlacesLargeTensorsOnExtentsAndPacksTheRest`'s unaligned
+  ring-plus-compressed bank and packed small tensors.
+- `providers/device_memory.*`: a backing may be mapped at several places
+  (a mapping count instead of `mapped`); `Release` refused while any place
+  maps it; the fake backend models it.
+- `catalog/`: a state block's occupancy counted once with its places,
+  holders, lineage and class transitions (above); the invariant passes
+  (`Catalog::CheckInvariants`, `LiveState::CheckResidency`) learn that two
+  regions share an extent only through one block.
+- `engine/live_state.*`: `Adopt` (map blocks at their offsets, copy the
+  private ranges), `Publish` (claim shareable blocks, copy the private part),
+  the copy-on-write guard in `Use`/chunk planning, and `SpillTrack` that
+  never writes back a block it shares.
+- `engine/slot_lifecycle.*`, `runtime/llm.cc`: branch regions decoupled
+  from slots; turn checkpoints, shared-prefix checkpoints and "peer pages"
+  become entries over blocks (their files remain the spill form until R5).
+
+## Kernel changes
+
+None. Kernels see the same addresses and strides as today.
+
+For the record, block tables (a) would have changed every reader and writer
+of state: GGML's `fattn` (vec, tile, wmma) and the `fattn_mma*` family
+(D64–D512, group, Q16, MLA), the owner kernels (`fattn_owner*`),
+`fattn_vec_quant`, `fattn_mla_decode`, the FA2 port (`fa2_prefill*`),
+`ds4_attention`, `attention_f32`, `biased_attn`, `hca_tokentile`,
+`mqa_fast`/`mqa_sparse`, `qsa_sparse` and its indexer, the KV stores
+(`kv_quant_store`, `kv_quant_rope`, `kv_fp8`, `set_rows_group`,
+`mla_kv_prep`), the history-copy kernels, the CPU reference kernels and
+the fake backend, then re-qualified every attention cell under D-142.
+
+## Migration order
+
+1. Provider and catalog (multiple places, counted once), fake backend first.
+2. Contract derivations (`ShareableExtents`, `ForkCopies`) with byte-exact
+   tests on every family's layout (Gemma rings, Qwen3.8 GDN and QSA,
+   DeepSeek V4 compressed caches and rings, MLA, dense GQA, drafters).
+3. `LiveState` adopt/publish/copy-on-write on the fake backend, then GB10.
+4. Serving: peer pages and shared-prefix checkpoints first (concurrent
+   subagent forks, the M6 gap), then turn checkpoints and continuations
+   (R4 owns the entry wiring).
+5. Spill of blocks (R5) and victim order (R6) on top.
+
+Families need no individual work: every family's sharing comes from its
+existing contract (D-107). A family whose restore has not been shown exact
+keeps no reuse (retention-policy.md, unvalidated representations) until its
+models test passes.
+
+## Risks
+
+- **Fork latency on large models.** Aliasing costs 34 µs per shared
+  extent on the VMM lane; an 80K-token fork of an 8B-class model shares
+  ~5,100 extents (~173 ms by the measured rate, against ~96 ms to copy its
+  10 GiB). Far below re-prefill (seconds to tens of
+  seconds) but above a device copy's time; the gain is memory. Levers if it
+  matters: map on the VMM lane while the first chunk's other work runs,
+  keep idle entries mapped (continuations pay nothing), or larger extents
+  for state of large models (D-033's provider capability).
+- **Grain on small-cell models.** Qwen2.5-0.5B shares in 8,192-position
+  extents: a fork below 8K positions shares nothing and copies up to 96 MiB.
+  Hybrid layouts copy every mixed extent too.
+  Acceptable for a 0.5B model (its whole 32K state is 384 MiB); every
+  larger cell shares finer.
+- **Driver semantics.** Multiple mappings of one handle are documented CUDA
+  VMM behaviour and verified here byte for byte, including a private tail;
+  each new driver is checked by the alias tests (R3's GPU tests).
+- **Catalog complexity.** One block with many places is new to the catalog
+  and scheduler; the invariant passes must cover it before serving uses it.
+- **Discrete GPUs and other platforms.** Any VMM provider with multiple
+  mappings supports this; one without falls back to copying the shareable
+  ranges (today's behaviour), never to a different layout.
+
+## R3 slicing
+
+R3 (state blocks in `LiveState`) in builder-sized slices, in order:
+
+| Slice | Content | Groups | Depends |
+| --- | --- | --- | --- |
+| R3a | Provider: several mappings of one backing (count, release guard), fake backend, GPU test of aliasing (bytes equal, private tail, unmap order) | — (providers) | R0 |
+| R3b | Contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout, including the unaligned bank and packed-tensor fixture | — (model) | R0 |
+| R3c | Catalog: state blocks counted once with places, holders, lineage and the `kRetainedState`/`kLiveState` transition; pre-R5 recovery (drop unleased, preserve leased); invariant passes; adversarial tests of expiry, eviction and drop racing a fork between lookup and mapping | CAT | R3a, R2 |
+| R3d | `LiveState`: adopt in the fork order above (zeroed private extents, no read of absent backing), publish, copy-on-write guard, `SpillTrack` for shared blocks; tests of a failed or cancelled adoption's unwind, two independently computed histories with matching tokens (never mixed), a restored hybrid snapshot | LLM | R3a–R3c |
+| R3e | Serving: branch regions decoupled from slots; peer pages and shared-prefix checkpoints as forks over blocks; models tests (Qwen2.5 FP16/EXL3 exact against copy-based restore, Qwen3.8 hybrid, DeepSeek compressed); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |

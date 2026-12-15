@@ -130,18 +130,21 @@ reclamation of its own leased blocks (pager invariant 7).
 
 **Shared-prefix boundaries.** At retirement, a request that did not continue
 a continuation entry creates a shared-prefix entry at each boundary it
-covered, at the largest adapter-valid position at or below it, aligned down
-to a whole block for block-organized representations (adapters that need
-snapshots take one there during prefill), at least the minimum prefix
-length `L_prefix`, and either:
+covered, at the largest adapter-valid position at or below it (adapters
+that need snapshots take one there during prefill), at least the minimum
+prefix length `L_prefix`, and either:
 
 - the end of the leading system, developer and tool-definition segment, as
   the template renderer reports it; or
 - a client cache breakpoint, such as Anthropic `cache_control`, inside that
   leading segment; at most four per request, Anthropic's own limit.
 
-The entry claims the request's existing whole blocks rather than copying
-them, so it never holds a conversation's tokens past its boundary.
+The entry claims the request's existing whole blocks (2 MiB state extents,
+D-146, [state-block-sharing.md](state-block-sharing.md)) rather than
+copying them, and keeps a private copy of every other extent it needs
+(partly covered or mixed with mutable state) with the cells from its
+boundary on zeroed, so it needs no block alignment and never
+holds a conversation's tokens past its boundary.
 Other positions create no shared-prefix entries, so edits and per-turn
 breakpoints do not multiply them. Clients such as Claude Code also mark
 their latest messages; those breakpoints concern one conversation and at
@@ -712,7 +715,7 @@ without a vendor SDK, as M2's did.
 | Concurrent successors of one entry (a retry or fork), then close of the handle both received | At most one supersedes it; the other starts a new branch in the same lineage; the close releases both |
 | Final-request flag, no-retain hint, auxiliary request class | No continuation entry and no refresh of a reused continuation entry; a final request that continues a branch also releases that branch's entry; shared prefixes are still used, and created or refreshed when the request starts a new branch |
 | Continuation handle on SSE and non-streaming requests, including a non-streaming deadline after admission | SSE receives the handle at admission; non-streaming headers wait for the outcome and still allow a protocol-shaped 504; handle assignment does not commit HTTP success |
-| Shared-prefix boundary inside a state block; spill of an entry whose blocks were reused from freed backing; lookup of an entry past its cap before maintenance runs | The prefix entry rounds down and holds no later tokens; spilled blocks carry no bytes past the entry length; the expired entry misses |
+| Shared-prefix boundary inside a state block; spill of an entry whose blocks were reused from freed backing; lookup of an entry past its cap before maintenance runs | The prefix entry keeps its exact endpoint with a private, zeroed-past-the-boundary copy of the partly covered extent (D-146) and holds no later tokens; spilled blocks carry no bytes past the entry length; the expired entry misses |
 | Demotion while an admitted branch leases most of the victim's blocks | Only unleased, unclaimed blocks are credited; the admitted request never waits on its own blocks |
 | Cancellation during decode with late I/O | Only a prefix confirmed by retirement is published; uncertain completion publishes nothing and quarantines (D-048) |
 | Expiry, release or eviction aimed at an admitted or suspended request's state | Refused; admitted state is outside retention (D-050) |
