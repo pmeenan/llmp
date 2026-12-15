@@ -293,8 +293,8 @@ Component Lowered(const fs::path& root, const llmp::spec::ModelSpec& spec,
       backend->LaunchReleased();
       selected_state = {};
     };
-    config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [&](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return backend->Launch(
           {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)}, selected_state);
     };

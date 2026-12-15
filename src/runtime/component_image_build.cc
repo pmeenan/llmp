@@ -4048,11 +4048,9 @@ EngineImageBuild ComponentImageGenerationBuild(
     // end of that virtual capacity, past anything the image's closures name
     // (component_build.cc configures lanes for LLM recipes only, from each
     // model's own prefix).
-    out.launch = [&node,
-                  held]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
-      return held->backend->Launch(
-          {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
-          /*allow_lanes=*/false);
+    out.launch = [held](providers::AddressRange pool)
+        -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+      return held->backend->Launch(pool, /*allow_lanes=*/false);
     };
     out.retire = [held] { held->backend->ReleaseWorkspaces(); };
     return out;

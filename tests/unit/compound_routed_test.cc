@@ -575,8 +575,8 @@ class CompoundRoutedTest : public ::testing::Test {
     config.capture_first_phases = FirstCapturePhases();
     config.routed_metadata = life.paid;
     config.routed_owner = life_;
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
     auto runner = en::ModelRunner::Create(life.node, std::move(config), std::move(source), 0, 0);

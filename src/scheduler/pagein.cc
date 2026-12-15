@@ -192,6 +192,22 @@ void Scheduler::UnpinPlaces(std::span<const catalog::ExtentId> extents) {
   if (changed) PlacementChanged();
 }
 
+std::expected<void, WorkError> Scheduler::ForgetPlaces(std::span<const catalog::ExtentId> extents) {
+  for (const catalog::ExtentId extent : extents) {
+    const auto view = catalog_.Describe(extent);
+    if (loads_.contains(extent) || evictions_.contains(extent) || !view ||
+        view->state != catalog::ExtentState::kNonresident) {
+      return std::unexpected(WorkError::kBusy);
+    }
+  }
+  bool changed = false;
+  for (const catalog::ExtentId extent : extents) {
+    changed = pinned_.erase(extent) + sources_.erase(extent) != 0 || changed;
+  }
+  if (changed) PlacementChanged();
+  return {};
+}
+
 // Materialization -------------------------------------------------------------------
 
 std::expected<bool, WorkError> Scheduler::PageInsRetired(

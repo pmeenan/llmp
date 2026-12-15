@@ -210,11 +210,9 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     };
     // One launch over the pool's virtual capacity serves every geometry
     // (as a composite pipeline's typed stages): no lanes.
-    typed.launch = [&node,
-                    held]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
-      return held->backend->Launch(
-          {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
-          /*allow_lanes=*/false);
+    typed.launch = [held](providers::AddressRange pool)
+        -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+      return held->backend->Launch(pool, /*allow_lanes=*/false);
     };
     typed.retire = [held] { held->backend->ReleaseWorkspaces(); };
     return out;

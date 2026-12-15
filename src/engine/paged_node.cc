@@ -599,10 +599,15 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
                                                          .copy = copy_lane_.get()},
                                                scheduling);
   if (workspace_pageable_) {
-    // Before anything pages: the workspace's places, so every closure that
-    // names an extent of it can bring it in (MapWorkspace).
-    if (auto r = RegisterWorkspaceSources(activations_); !r) return r;
-    if (auto r = RegisterWorkspaceSources(pool_); !r) return r;
+    // Before anything pages: every workspace's places, so every closure
+    // that names an extent of one can bring it in (MapWorkspace).
+    if (auto r = RegisterWorkspaceSources(workspace_.activations); !r) return r;
+    if (auto r = RegisterWorkspaceSources(workspace_.pool); !r) return r;
+    for (const auto& [owner, workspace] : model_workspaces_) {
+      (void)owner;
+      if (auto r = RegisterWorkspaceSources(workspace.activations); !r) return r;
+      if (auto r = RegisterWorkspaceSources(workspace.pool); !r) return r;
+    }
   }
   return {};
 }
@@ -1069,7 +1074,13 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
       [[maybe_unused]] const auto unregistered = storage_->RegisterBuffers({});
       zone_buffers_registered_ = false;
     }
-    for (Mapped* mapped : {&zone_, &activations_, &pool_}) {
+    std::vector<Mapped*> regions = {&zone_, &workspace_.activations, &workspace_.pool};
+    for (auto& [owner, workspace] : model_workspaces_) {
+      (void)owner;
+      regions.push_back(&workspace.activations);
+      regions.push_back(&workspace.pool);
+    }
+    for (Mapped* mapped : regions) {
       if (!::llmp::engine::ReleaseMapped(*memory_, *mapped)) {
         problems.push_back(std::format("{} could not be released", mapped->name));
       }

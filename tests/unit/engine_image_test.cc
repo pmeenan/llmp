@@ -200,7 +200,7 @@ struct Life {
   kn::PlanRecordSink report_sink;
   std::size_t retained_geometries = 0;
   Status Start(const std::filesystem::path& scratch, bool bad_port = false,
-               bool mapped_weight = false, bool pageable = false) {
+               bool mapped_weight = false, bool pageable = false, bool own_workspace = false) {
     if (auto opened = node.Open(); !opened) return opened;
     auto admitted = en::ExecutionMetadataAllowance::Admit(node.catalog(), node.domain(), 8ULL << 20,
                                                           1ULL << 30, 1ULL << 20);
@@ -278,8 +278,8 @@ struct Life {
          .initial = {}});
     parts.request.sequence = {{0, 0}, {1, 0}};
     parts.request.first_output = 0;
-    parts.launch = [trace =
-                        trace]() -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    parts.launch = [trace = trace](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       auto launch = std::make_unique<kn::RecordingLaunch>();
       trace->launch = launch.get();
       return launch;
@@ -321,8 +321,11 @@ struct Life {
     auto setup = image->Setup();
     if (image->has_paged()) entered.push_back(&image->paged());
     if (!setup) return setup;
-    if (auto mapped =
-            node.MapWorkspace(image->activations_needed(), en::kPagedExtent, 64ULL << 20, pageable);
+    // A workspace of the model's own (index 0), or the shared one.
+    if (auto mapped = own_workspace ? node.MapModelWorkspace(0, image->activations_needed(),
+                                                             en::kPagedExtent, 64ULL << 20, pageable)
+                                    : node.MapWorkspace(image->activations_needed(),
+                                                        en::kPagedExtent, 64ULL << 20, pageable);
         !mapped)
       return mapped;
     if (auto started = node.Start(llmp::base::Bytes(64ULL << 20)); !started) return started;
@@ -800,6 +803,43 @@ TEST_F(EngineImageTest, GeometryGrowthRetiresOnlyOwnedPortsAndKeepsWorkspaceAddr
   EXPECT_EQ(life->trace->launch, launch);
   EXPECT_LT(life->image->host_input_bytes(), staging);
   EXPECT_LT(life->node.catalog().OccupancyOf(life->node.domain()).Total(), occupancy);
+  ASSERT_TRUE(life->image->FirstOutput(first));
+  ASSERT_TRUE(life->image->Finish(output));
+}
+// A model with a workspace of its own (M6, D-144) binds, runs and grows on
+// it; the shared one stays unmapped.
+TEST_F(EngineImageTest, AnOwnWorkspaceBindsRunsAndGrowsInPlace) {
+  ASSERT_TRUE(life->Start(path, false, true, false, /*own_workspace=*/true));
+  ASSERT_TRUE(life->node.has_model_workspace(0));
+  std::string first, output;
+  ASSERT_TRUE(life->image->FirstOutput(first));
+  ASSERT_TRUE(life->image->Finish(output));
+  const auto base = life->node.activations(0).base;
+  auto geometry = life->Geometry(1024, 512, 7.F);
+  ASSERT_TRUE(geometry) << Failed(geometry).value_or("");
+  const auto replaced = life->image->ReplaceGeometry(std::move(*geometry));
+  ASSERT_TRUE(replaced) << Failed(replaced).value_or("");
+  EXPECT_EQ(life->node.activations(0).base, base);
+  EXPECT_EQ(life->node.activations(0).bytes, 6ULL << 20);
+  EXPECT_FALSE(life->node.activations().reservation.valid());
+  EXPECT_FALSE(life->node.pool().reservation.valid());
+  ASSERT_TRUE(life->image->FirstOutput(first));
+  ASSERT_TRUE(life->image->Finish(output));
+  EXPECT_EQ(first, output);
+}
+// A workspace of its own mapped under the bound model: its launch and
+// closures name the shared one, so nothing more runs or binds over the other.
+TEST_F(EngineImageTest, AWorkspaceMappedAfterBindIsRefused) {
+  ASSERT_TRUE(life->Start(path));
+  std::string first, output;
+  ASSERT_TRUE(life->image->FirstOutput(first));
+  ASSERT_TRUE(life->image->Finish(output));
+  ASSERT_TRUE(life->node.MapModelWorkspace(0, 4ULL << 20, en::kPagedExtent, 64ULL << 20, false));
+  const auto ran = life->image->FirstOutput(first);
+  ASSERT_FALSE(ran);
+  EXPECT_NE(Failed(ran).value_or("").find("workspace changed"), std::string::npos)
+      << Failed(ran).value_or("");
+  ASSERT_TRUE(life->node.ReleaseModelWorkspace(0));
   ASSERT_TRUE(life->image->FirstOutput(first));
   ASSERT_TRUE(life->image->Finish(output));
 }

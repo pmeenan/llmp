@@ -259,8 +259,8 @@ std::expected<std::vector<float>, std::string> HiddenRows(const fs::path& root,
         {.weights = std::move(weights), .places = slabs->places, .slabs = slabs->slabs});
     config.setup_shapes = shapes;
     config.split_expert_parts = true;  // the importer's split-part expert arrays
-    config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [&](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return kernel->kernels->Launch(
           {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
     };

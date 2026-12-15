@@ -55,8 +55,11 @@ node's life when it fits beside the largest model's weights, and otherwise
 pages with the active model; either way each model's closures and steps
 are bounded to its own prefix of it,
 [runtime-serving.md](runtime-serving.md#registration-and-the-swap); so
-two models never execute concurrently on one node, a constraint M4's
-placement must revisit). A runner registers its memory and page
+two models never execute concurrently over it). A model may instead have
+a workspace of its own (`MapModelWorkspace`, M6): disjoint reservations
+it alone draws on (`activations(owner)`, `pool(owner)`), grown and
+released (`ReleaseModelWorkspace`) apart from every other, so models
+with their own can run concurrently. A runner registers its memory and page
 sources with it and posts its work through it: `Job` (one device job on the
 model's stream over a closure), `Load`, `Evict`, `Swap`, `Call` (a function
 on the scheduler's thread), and requests: `BeginRequest`/`EndRequest`, or
@@ -213,10 +216,11 @@ policy. [Bounds, native factors and startup cost](experiments/gemma-shared-q8/RE
    (`Scheduler::PinPlaces`, D-090).
 3. **Bind** (after the workspace): the closures (`everything`, the state's
    fence, each slot's fence; of the workspace, only the model's own prefix
-   of each region, `ModelRunner::activation_bytes` and `pool_bytes`), the
-   model's places as the step program's bindings, the commit hooks, and
-   the launch context over that pool prefix (`RunnerConfig::launch`, then
-   `StepRuns::SetLaunch`).
+   of each region, `ModelRunner::activation_bytes` and `pool_bytes`, of
+   the workspace it draws on: its own if it has one, else the shared one),
+   the model's places as the step program's bindings, the commit hooks,
+   and the launch context over that pool prefix (`RunnerConfig::launch`
+   given its address range, then `StepRuns::SetLaunch`).
 4. **Steps** (`ModelRunner::RunStep`, `step_transaction.h`): each chunk, draft
    or verify holds a `PlanStep` for its life, admits its owners and reserves
    their state (`SlotLifecycle`, `Admit`), finds or builds its `StepPlan` and

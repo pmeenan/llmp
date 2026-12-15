@@ -1655,6 +1655,119 @@ TEST(CudaPagedNodeTest, APageableWorkspaceTearsDownBeforeStartAndUnderARequest) 
   EXPECT_TRUE(finished.has_value()) << finished.error();
 }
 
+// Two models' own workspaces (M6, D-144's concurrency when it fits) on
+// the device: each at disjoint places (one mapped before Start, one after,
+// on the backing lane), two jobs over them in flight together on their own
+// streams (both gated on one flag) each write and read back only their own
+// bytes; releasing one evicts and unmaps only it, the other's backing stays
+// mapped with its bytes; teardown leaves nothing.
+TEST(CudaPagedNodeTest, TwoModelsOwnWorkspacesRunTogetherAndReleaseApart) {
+  ts::PagedNode node({.compute_streams = 2, .slots = 4, .inline_lanes = false});
+  ASSERT_TRUE(node.Open());
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.MapModelWorkspace(0, 2 * kExtent, kExtent, 8 * kExtent, true));
+  ASSERT_TRUE(node.Start(Bytes(fixed + (8 * kExtent))));
+  node.Run();
+  ASSERT_TRUE(node.MapModelWorkspace(1, 2 * kExtent, kExtent, 8 * kExtent, true));
+  const auto occupancy = [&node]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node.Call(
+        [&]() -> ts::Status {
+          total = node.catalog().OccupancyOf(node.domain()).Total().value();
+          return {};
+        },
+        "reading the occupancy"));
+    return total;
+  };
+  const auto closure_of = [&node](int owner) {
+    llmp::catalog::Closure closure;
+    EXPECT_TRUE(node.Call(
+        [&]() -> ts::Status {
+          auto made = node.catalog().ClosureOfExtents(node.workspace_extents(owner));
+          if (!made) return std::unexpected("a workspace's closure");
+          closure = *made;
+          return {};
+        },
+        "forming a workspace closure"));
+    return closure;
+  };
+  const std::uint64_t base[] = {node.activations(0).base, node.activations(1).base};
+  ASSERT_TRUE(base[0] + node.activations(0).capacity_bytes <= base[1] ||
+              base[1] + node.activations(1).capacity_bytes <= base[0]);
+  EXPECT_EQ(occupancy(), fixed);
+  void* host[2] = {};
+  for (auto*& h : host) ASSERT_EQ(cudaMallocHost(&h, 2 * kExtent), cudaSuccess);
+  void* flag = nullptr;
+  ASSERT_EQ(cudaHostAlloc(&flag, sizeof(std::uint32_t), cudaHostAllocMapped), cudaSuccess);
+  std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(flag)).store(0);
+  void* device_flag = nullptr;
+  ASSERT_EQ(cudaHostGetDevicePointer(&device_flag, flag, 0), cudaSuccess);
+  // Model `owner`'s job on its stream: waits for the flag (if `gated`),
+  // fills its activations' prefix with `fill` (if nonzero), copies it back,
+  // and counts itself enqueued.
+  std::atomic<int> enqueued{0};
+  const auto job = [&](int owner, std::uint8_t fill, bool gated) {
+    return [&, owner, fill, gated](llmp::providers::NativeStream native) {
+      auto* stream = static_cast<cudaStream_t>(native.handle);
+      // NOLINTBEGIN(performance-no-int-to-ptr)
+      if (gated && cuStreamWaitValue32(static_cast<CUstream>(native.handle),
+                                       reinterpret_cast<CUdeviceptr>(device_flag), 1,
+                                       CU_STREAM_WAIT_VALUE_GEQ) != CUDA_SUCCESS)
+        return sc::JobResult::kNotStarted;
+      if (fill != 0 && cudaMemsetAsync(reinterpret_cast<void*>(base[owner]), fill, 2 * kExtent,
+                                       stream) != cudaSuccess)
+        return sc::JobResult::kUnknown;
+      if (cudaMemcpyAsync(host[owner], reinterpret_cast<const void*>(base[owner]), 2 * kExtent,
+                          cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return sc::JobResult::kUnknown;
+      enqueued.fetch_add(1);
+      return sc::JobResult::kQueued;
+      // NOLINTEND(performance-no-int-to-ptr)
+    };
+  };
+  // Both in flight at once: each program pages in and leases its own
+  // workspace, and neither job can end before the flag opens.
+  ts::Done done[2];
+  std::uint64_t request[2] = {};
+  const std::uint8_t fills[2] = {0x11, 0x22};
+  for (int owner = 0; owner < 2; ++owner)
+    request[owner] = node.Submit(std::make_unique<ts::RunProgram>(
+        done[owner], closure_of(owner), job(owner, fills[owner], true),
+        static_cast<std::uint32_t>(owner)));
+  // Both jobs enqueued behind the closed gate: they overlap, not serialize.
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (enqueued.load() < 2 && std::chrono::steady_clock::now() < give_up)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const int overlapped = enqueued.load();
+  const std::uint64_t together = occupancy();
+  // Opened and drained whatever happened, before any fatal assertion.
+  std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(flag)).store(1);
+  ts::Status ran[2];
+  for (int owner = 0; owner < 2; ++owner)
+    ran[owner] = node.Await(done[owner], "a model's workspace job", request[owner]);
+  EXPECT_EQ(overlapped, 2);
+  EXPECT_EQ(together, fixed + (6 * kExtent));  // both workspaces resident together
+  for (int owner = 0; owner < 2; ++owner) {
+    ASSERT_TRUE(ran[owner].has_value()) << ran[owner].error();
+    const auto* bytes = static_cast<const std::uint8_t*>(host[owner]);
+    EXPECT_EQ(bytes[0], fills[owner]);
+    EXPECT_EQ(bytes[(2 * kExtent) - 1], fills[owner]);
+  }
+  // Model 0's goes; model 1's stays mapped, its bytes where they were.
+  ASSERT_TRUE(node.ReleaseModelWorkspace(0));
+  EXPECT_FALSE(node.has_model_workspace(0));
+  EXPECT_EQ(occupancy(), fixed + (3 * kExtent));
+  std::memset(host[1], 0, 2 * kExtent);
+  ASSERT_TRUE(node.Job(closure_of(1), job(1, 0, false), "model 1's bytes", 1));
+  EXPECT_EQ(static_cast<const std::uint8_t*>(host[1])[0], 0x22);
+  EXPECT_EQ(static_cast<const std::uint8_t*>(host[1])[(2 * kExtent) - 1], 0x22);
+  const ts::Status finished = node.TearDown(std::span<ts::PagedModel* const>{});
+  EXPECT_TRUE(finished.has_value()) << finished.error();
+  EXPECT_EQ(node.LiveBackings(), 0U);
+  for (void* h : host) (void)cudaFreeHost(h);
+  (void)cudaFreeHost(flag);
+}
+
 TEST(CudaPagedNodeTest, ZoneBuffersRegisteredAndLowPrioritySpillStream) {
   ts::PagedNode node({.compute_streams = 2, .slots = 4, .inline_lanes = false});
   ASSERT_TRUE(node.Open());

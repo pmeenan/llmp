@@ -566,8 +566,8 @@ TEST(EmbeddingPackedWaveTest, EmbedTokensSucceedsWithPagedTokenEmbeddingsSideRow
                                     .greedy = false,
                                     .packed = true});
     parts.config.setup_shapes.push_back(std::move(setup_shape));
-    parts.config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+    parts.config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
       return std::make_unique<kernels::RecordingLaunch>();
     };
     parts.caps.max_segments = 1;

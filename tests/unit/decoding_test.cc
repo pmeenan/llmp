@@ -341,8 +341,8 @@ class DecodingFixture : public ::testing::Test {
                            wide(0, pl::Phase::kVerify, max_verify_rows, 256),
                            wide(kMtp, pl::Phase::kDraft, kChunk, 512),
                            wide(kBlock, pl::Phase::kDraft, kVerifyRows, 256)};
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
     config.max_verify_rows = max_verify_rows;
@@ -2708,8 +2708,8 @@ struct ChainedHarness {
                            wide(0, pl::Phase::kVerify, verify_rows, 256, true),
                            wide(kMtp, pl::Phase::kDraft, kChunk, 512, true),
                            wide(kAssistant, pl::Phase::kDraft, kChunk, 256, true)};
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
     config.max_verify_rows = verify_rows;
@@ -3197,8 +3197,8 @@ TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
     config.setup_shapes = {Shape(0, pl::Phase::kPrefill, {seg0}, 256),
                            Shape(0, pl::Phase::kVerify, {segv}, 256),
                            Shape(1, pl::Phase::kDraft, {segd}, 512)};
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
     config.max_verify_rows = kVerifyRows;

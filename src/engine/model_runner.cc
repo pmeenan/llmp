@@ -564,7 +564,7 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
     return 0;
   };
   if (!measuring) {
-    a.activations = node_.activations().base;
+    a.activations = node_.activations(owner_).base;
     a.activation_bytes = activation_bytes();
   } else {
     a.measuring_activation_floor = measuring_activation_floor;
@@ -581,9 +581,11 @@ std::uint64_t OwnPrefix(std::uint64_t need, const Mapped& mapped) {
 }  // namespace
 
 std::uint64_t ModelRunner::activation_bytes() const {
-  return OwnPrefix(activations_needed_, node_.activations());
+  return OwnPrefix(activations_needed_, node_.activations(owner_));
 }
-std::uint64_t ModelRunner::pool_bytes() const { return OwnPrefix(pool_needed_, node_.pool()); }
+std::uint64_t ModelRunner::pool_bytes() const {
+  return OwnPrefix(pool_needed_, node_.pool(owner_));
+}
 
 Status ModelRunner::Setup() {
   if (setup_ || released_) return Error("model runner setup is not repeatable");
@@ -1890,20 +1892,23 @@ Status ModelRunner::Register() {
 
 Status ModelRunner::Bind() {
   if (!registered_ || bound_ || released_) return Error("model runner bind order");
-  auto launch = config_.launch(pool_bytes());
+  auto launch =
+      config_.launch({.base = node_.pool(owner_).base, .size = base::Bytes(pool_bytes())});
   if (!launch) return Error(launch.error());
   if (*launch == nullptr) return Error("the launch is missing");
   if (auto bound = programs_.BindLaunch(std::move(*launch)); !bound) return bound;
+  bound_activations_ = node_.activations(owner_).base;
+  bound_pool_ = node_.pool(owner_).base;
   plans_.set_account(&programs_.account());
   key_base_ = source_->KeyBase();
   key_base_.shape = {};
   if (auto current = CheckRoutingSource(); !current) return current;
   std::vector<catalog::ExtentId> shared = base_weight_extents();
-  // Its own prefix of the shared workspace, not the whole: what another
-  // model needs past it is not this model's to hold (a pageable workspace
-  // evicts it while this model runs).
-  for (const auto& [mapped, bytes] : {std::pair{&node_.activations(), activation_bytes()},
-                                      std::pair{&node_.pool(), pool_bytes()}}) {
+  // Its own prefix of its workspace (its own, or the shared one), not the
+  // whole: what another model needs past it is not this model's to hold (a
+  // pageable shared workspace evicts it while this model runs).
+  for (const auto& [mapped, bytes] : {std::pair{&node_.activations(owner_), activation_bytes()},
+                                      std::pair{&node_.pool(owner_), pool_bytes()}}) {
     const auto count = std::min<std::size_t>(mapped->extents.size(),
                                              static_cast<std::size_t>(bytes / kPagedExtent));
     shared.insert(shared.end(), mapped->extents.begin(),
@@ -2410,12 +2415,18 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   if (auto filled = FillKey(shape, lookup_key_); !filled) return Error(filled.error());
   if (Plans::Entry* found = plans_.Find(lookup_key_); found != nullptr) return found;
   if (Plans::Entry* shared = Share(shape); shared != nullptr) return shared;
+  // Its launch, closures and plans name the workspace Bind bound; one that
+  // changed since (a model workspace mapped or released under this bound
+  // runner) is never planned over.
+  if (node_.activations(owner_).base != bound_activations_ ||
+      node_.pool(owner_).base != bound_pool_)
+    return Error("the model's workspace changed since it was bound");
   const auto started = std::chrono::steady_clock::now();
   // Construct over owned stable virtual places. This is not residency or
   // permission to run: the exact program's requirements are admitted below,
   // before binding, state preparation, capture, or submission.
   auto addresses = AddressesFor(shape, false);
-  addresses.activation_bytes = node_.activations().capacity_bytes;
+  addresses.activation_bytes = node_.activations(owner_).capacity_bytes;
   auto program = source_->Build(shape, addresses);
   if (!program) return Error(std::format("planning a step: {}", program.error()));
   if (*program == nullptr) return Error("planning a step gave no program");
@@ -2432,15 +2443,15 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   if (envelope->inputs > inputs_staging_bytes_ || envelope->outputs > outputs_staging_bytes_)
     return Error("the selected step exceeds its fixed host staging capacity");
   if (envelope->scratch > activation_bytes()) {
-    if (envelope->scratch > node_.activations().capacity_bytes)
+    if (envelope->scratch > node_.activations(owner_).capacity_bytes)
       return Error("the selected step exceeds its activation virtual reservation");
     const auto needed = Round(envelope->scratch, kPagedExtent);
-    if (auto grown = node_.GrowWorkspace(needed, node_.pool().bytes); !grown)
+    if (auto grown = node_.GrowWorkspace(owner_, needed, node_.pool(owner_).bytes); !grown)
       return Error(grown.error());
     const auto count = static_cast<std::size_t>(needed / kPagedExtent);
     bool over_budget = false;
-    if (auto held = slots_.TryExtendShared(std::span(node_.activations().extents).first(count),
-                                           &over_budget);
+    if (auto held = slots_.TryExtendShared(
+            std::span(node_.activations(owner_).extents).first(count), &over_budget);
         !held)
       return Error(held.error());
     // Only a positively admitted prefix becomes this model's high water.

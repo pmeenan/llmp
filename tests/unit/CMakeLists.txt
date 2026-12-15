@@ -1211,6 +1211,12 @@ add_executable(request_cohort_test request_cohort_test.cc)
 target_link_libraries(request_cohort_test PRIVATE llmp_engine_core llmp_fake_device_backend)
 llmp_gtest(request_cohort_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Models' own workspaces (M6, D-144): disjoint ranges, growth, release
+# ordering and provider refusals on the fake device.
+add_executable(workspace_backing_test workspace_backing_test.cc)
+target_link_libraries(workspace_backing_test PRIVATE llmp_engine_core llmp_fake_device_backend)
+llmp_gtest(workspace_backing_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(release_mapped_test release_mapped_test.cc)
 target_link_libraries(release_mapped_test PRIVATE llmp_engine_core llmp_fake_device_backend
                                                 llmp_test_artifact_writer)

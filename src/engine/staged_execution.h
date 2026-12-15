@@ -133,7 +133,12 @@ struct StagedExecutionParts {
   std::vector<RunnerConfig::KernelMemory> kernel_memory;
   std::function<Status(std::span<const std::uint64_t>)> prepare;
   std::function<void()> retire;
-  std::function<std::expected<std::unique_ptr<kernels::StepLaunch>, std::string>()> launch;
+  // The launch over `pool`: the whole virtual capacity of the pool of the
+  // workspace this model draws on (PagedNode::pool(owner)); a step draws
+  // within the prefix its geometry's closures name.
+  std::function<std::expected<std::unique_ptr<kernels::StepLaunch>, std::string>(
+      providers::AddressRange pool)>
+      launch;
   std::shared_ptr<const kernels::StepBackend> backend;
   planner::Policy policy;
   std::vector<StagedProgram> stages;

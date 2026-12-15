@@ -1554,11 +1554,10 @@ Status PagedNode::Acquire(const catalog::Closure& closure, AcquireReport& report
   if (supplemental_) return Error("an unretired supplemental operation blocks acquisition");
   if (job_active_) return Error("an acquisition cannot run while a device job is in flight");
   if (auto files = SyncWeightFiles(); !files) return files;
-  // The shared workspace is never a victim, whether or not the closure
-  // names it: it is discardable, so it would be chosen first, and nothing
-  // restores it.
-  std::vector<ExtentId> workspace = activations_.extents;
-  workspace.insert(workspace.end(), pool_.extents.begin(), pool_.extents.end());
+  // No workspace is ever a victim, whether or not the closure names it:
+  // each is discardable, so it would be chosen first, and nothing restores
+  // it (a model's own is evicted only explicitly, as the shared one is).
+  std::vector<ExtentId> workspace = workspace_extents();
   if (reclaimer_) {
     std::vector<ExtentId> protect = workspace;
     for (const auto& [extent, generation] : closure.extents) {

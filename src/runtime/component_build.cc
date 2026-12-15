@@ -651,9 +651,9 @@ struct PreparedServing {
 };
 
 std::expected<LlmBuildParts, std::string> AssembleComponentParts(
-    engine::PagedNode& node, const fs::path& store, std::string_view id,
-    std::string_view drafter_id, [[maybe_unused]] int index, const ModelSettings& settings,
-    const spec::ServingRecipe& recipe, const ComponentBuildOptions& options,
+    const fs::path& store, std::string_view id, std::string_view drafter_id,
+    [[maybe_unused]] int index, const ModelSettings& settings, const spec::ServingRecipe& recipe,
+    const ComponentBuildOptions& options,
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& metadata, PreparedServing built) {
   auto* held = built.hold.get();
   const auto& target = held->layouts.front();
@@ -759,11 +759,10 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   parts.config.size_lanes = [held](std::uint64_t per_lane) {
     return held->backend->SizeLanes(per_lane);
   };
-  parts.config.launch = [&node, held](std::uint64_t pool_bytes)
+  parts.config.launch = [held](providers::AddressRange pool)
       -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
-    if (pool_bytes == 0 || pool_bytes > node.pool().bytes)
-      return Error("a launch's pool lies outside the node's workspace");
-    return held->backend->Launch({.base = node.pool().base, .size = base::Bytes(pool_bytes)});
+    if (pool.size.value() == 0) return Error("a launch needs a pool");
+    return held->backend->Launch(pool);
   };
   parts.config.weight_address = [held, paged, drafter_paged](
                                     const ir::WeightRef& ref,
@@ -1720,22 +1719,22 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;
-    auto parts = AssembleComponentParts(node, store, id, drafter_id, index, settings, recipe,
-                                        options, metadata,
-                                        {.hold = std::move(hold),
-                                         .source = std::move(step_source),
-                                         .placements = std::move(placements),
-                                         .rows = std::move(stored_bindings->rows),
-                                         .setup = std::move(setup),
-                                         .mode = std::move(mode),
-                                         .policy = *serving_policy,
-                                         .bound = *bound,
-                                         .logit_width = logit_width,
-                                         .verify_rows = verify_rows,
-                                         .branch_depth = 0,
-                                         .row_table_budget = residency.budget,
-                                         .row_table_host_budget = row_table_host_budget,
-                                         .target_artifact = artifact});
+    auto parts =
+        AssembleComponentParts(store, id, drafter_id, index, settings, recipe, options, metadata,
+                               {.hold = std::move(hold),
+                                .source = std::move(step_source),
+                                .placements = std::move(placements),
+                                .rows = std::move(stored_bindings->rows),
+                                .setup = std::move(setup),
+                                .mode = std::move(mode),
+                                .policy = *serving_policy,
+                                .bound = *bound,
+                                .logit_width = logit_width,
+                                .verify_rows = verify_rows,
+                                .branch_depth = 0,
+                                .row_table_budget = residency.budget,
+                                .row_table_host_budget = row_table_host_budget,
+                                .target_artifact = artifact});
     if (!parts) return parts;
     parts->chat_reader = std::move(chat_reader);
     parts->chat_assets = std::move(chat_assets);

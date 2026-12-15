@@ -347,7 +347,8 @@ class EnginePipelineTest : public LlmFixture {
         out.identity = geometry->identity;
         out.stages = std::move(geometry->stages);
         out.request = std::move(geometry->request);
-        out.launch = []() -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+        out.launch = [](llmp::providers::AddressRange)
+            -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
           return std::make_unique<kn::RecordingLaunch>();
         };
         return out;

@@ -486,8 +486,8 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
     return {};
   };
   parts.retire = [b_ptr]() { b_ptr->ReleaseWorkspaces(); };
-  parts.launch = [&node,
-                  b_ptr]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+  parts.launch = [&node, b_ptr](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
     return b_ptr->Launch(
         {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
         /*allow_lanes=*/false);

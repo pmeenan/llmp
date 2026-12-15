@@ -233,11 +233,12 @@ struct RunnerConfig {
   std::vector<KernelMemory> kernel_memory;
   std::function<std::expected<void, std::string>(std::span<const std::uint64_t> bases)> prepare;
   std::function<void()> retire;
-  // The step launch, made at Bind (after the workspace is mapped), over the
-  // first `pool_bytes` of the node's pool: this model's own need of it
-  // (ModelRunner::pool_bytes), all its closures name of it.
+  // The step launch, made at Bind (after the workspace is mapped), over
+  // `pool`: the first ModelRunner::pool_bytes of the pool of the workspace
+  // this model draws on (PagedNode::pool(owner): its own, or the shared
+  // one), all its closures name of it.
   std::function<std::expected<std::unique_ptr<kernels::StepLaunch>, std::string>(
-      std::uint64_t pool_bytes)>
+      providers::AddressRange pool)>
       launch;
   // Sizes the launch's concurrent lanes (GGML's) from the widest lane
   // scratch the setup shapes measured, with the pool's margin, and returns
@@ -1148,6 +1149,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   static void EmitPlanReport(const Plans::Entry& entry, const kernels::PlanRecordSink& sink);
   StepLookaheadStats lookahead_;
   bool setup_ = false, registered_ = false, bound_ = false, closing_ = false, released_ = false;
+  // The workspace Bind bound (its activations' and pool's bases): a plan
+  // is built only over it (PagedNode::MapModelWorkspace or
+  // ReleaseModelWorkspace under a bound runner would move it).
+  std::uint64_t bound_activations_ = 0, bound_pool_ = 0;
 };
 
 }  // namespace llmp::engine

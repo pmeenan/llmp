@@ -640,6 +640,12 @@ class Scheduler {
   // registration): the caller unpins only once every graph naming these
   // extents is destroyed, never before; the scheduler cannot see graphs.
   void UnpinPlaces(std::span<const catalog::ExtentId> extents);
+  // Forgets the places of NONRESIDENT extents their owner is removing from
+  // the catalog (a released model workspace): each one's source and every
+  // pin of it. kBusy, forgetting nothing, while one of them is loading,
+  // evicting or not NONRESIDENT. Unpinning's rule holds: every graph naming
+  // them is destroyed.
+  std::expected<void, WorkError> ForgetPlaces(std::span<const catalog::ExtentId> extents);
   bool PlacePinned(catalog::ExtentId extent) const { return pinned_.contains(extent); }
   PlacementStamp placement_stamp() const { return placement_stamp_; }
   // Any thread: a count that moves whenever a place may have changed (every

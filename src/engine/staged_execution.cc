@@ -93,6 +93,10 @@ struct StagedExecution::State {
     en::ProgramLifecycle programs;
     std::vector<std::unique_ptr<en::Mapped>> kernel;
     bool prepared = false, registered = false, released = false;
+    // The workspace the launch was bound over (BindState): its activations'
+    // and pool's bases. No geometry plans or runs over another one (a model
+    // workspace mapped or released under this bound model).
+    std::uint64_t bound_activations = 0, bound_pool = 0;
     Model(en::PagedNode& node, int owner, StagedExecutionParts source)
         : parts(std::move(source)),
           memory(node, owner, static_cast<std::uint32_t>(owner)),
@@ -152,11 +156,17 @@ struct StagedExecution::State {
         memory(model->memory.node(), model->memory.owner(), model->memory.stream()),
         programs(model->programs) {}
 
+  bool WorkspaceMoved() const {
+    const auto& node = memory.node();
+    return node.activations(memory.owner()).base != model->bound_activations ||
+           node.pool(memory.owner()).base != model->bound_pool;
+  }
   kn::Addresses Addresses(std::size_t stage, bool measuring) const {
     auto result = parts.stages.at(stage).addresses;
-    result.activations = measuring ? 0 : memory.node().activations().base;
+    result.activations = measuring ? 0 : memory.node().activations(memory.owner()).base;
     result.activation_bytes =
-        measuring ? 0 : WorkspacePrefix(activation_bytes, memory.node().activations());
+        measuring ? 0
+                  : WorkspacePrefix(activation_bytes, memory.node().activations(memory.owner()));
     result.activation_alignment = en::kPagedExtent;
     return result;
   }
@@ -702,20 +712,27 @@ Status StagedExecution::Bind() {
   return {};
 }
 Status StagedExecution::BindState(State& s) {
-  if (s.activation_bytes > node_.activations().bytes || s.pool_bytes > node_.pool().bytes)
+  if (s.activation_bytes > node_.activations(index_).bytes ||
+      s.pool_bytes > node_.pool(index_).bytes)
     return Error("image geometry exceeds backed workspace");
   if (!s.programs.launch()) {
-    auto launch = s.model->parts.launch();
+    const Mapped& pool = node_.pool(index_);
+    auto launch =
+        s.model->parts.launch({.base = pool.base, .size = base::Bytes(pool.capacity_bytes)});
     if (!launch) return Error(launch.error());
     if (auto r = s.programs.BindLaunch(std::move(*launch)); !r) return r;
+    s.model->bound_activations = node_.activations(index_).base;
+    s.model->bound_pool = pool.base;
+  } else if (s.WorkspaceMoved()) {
+    return Error("the model's workspace changed since it was bound");
   }
   s.plans.set_account(&s.programs.account());
   const auto closures = [&]() -> Status {
     auto common = s.memory.extents();
     const auto model_extents = s.model->memory.extents();
     common.insert(common.end(), model_extents.begin(), model_extents.end());
-    AddWorkspacePrefix(common, s.activation_bytes, node_.activations());
-    AddWorkspacePrefix(common, s.pool_bytes, node_.pool());
+    AddWorkspacePrefix(common, s.activation_bytes, node_.activations(index_));
+    AddWorkspacePrefix(common, s.pool_bytes, node_.pool(index_));
     Unique(common);
     auto fence = node_.catalog().ClosureOfExtents(common);
     if (!fence) return Error("image common closure is incomplete");
@@ -754,8 +771,10 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     return Error("image execution order or completion is invalid");
   auto hold = state_;
   auto& s = *hold;
-  if (s.activation_bytes > node_.activations().bytes || s.pool_bytes > node_.pool().bytes)
+  if (s.activation_bytes > node_.activations(index_).bytes ||
+      s.pool_bytes > node_.pool(index_).bytes)
     return Error("image execution exceeds the backed workspace prefix");
+  if (s.WorkspaceMoved()) return Error("the model's workspace changed since it was bound");
   // A request this call opened ends with it; one its caller holds returns
   // to the common fence. Between stages of this call the lease moves
   // straight to the next stage's closure (unchanged between flow steps)
@@ -817,8 +836,8 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     auto ids = s.memory.extents();
     const auto model_extents = s.model->memory.extents();
     ids.insert(ids.end(), model_extents.begin(), model_extents.end());
-    AddWorkspacePrefix(ids, s.activation_bytes, node_.activations());
-    AddWorkspacePrefix(ids, s.pool_bytes, node_.pool());
+    AddWorkspacePrefix(ids, s.activation_bytes, node_.activations(index_));
+    AddWorkspacePrefix(ids, s.pool_bytes, node_.pool(index_));
     const auto& selected = s.stage_weights[invocation.stage];
     ids.insert(ids.end(), selected.begin(), selected.end());
     // Under a caller's lease, what it keeps stays leased beside the stage.
@@ -1335,13 +1354,14 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
   }
   if (!prepared) return refuse_room(prepared, over_budget);
   auto grown =
-      node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+      node_.GrowWorkspace(index_, candidate->activation_bytes, candidate->pool_bytes, &over_budget);
   if (!grown && over_budget) {
     auto evicted = evict_cached();
     if (!evicted) return refuse(Error(evicted.error()));
     if (*evicted) {
       over_budget = false;
-      grown = node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+      grown = node_.GrowWorkspace(index_, candidate->activation_bytes, candidate->pool_bytes,
+                                  &over_budget);
     }
   }
   if (!grown) return refuse_room(grown, over_budget);
@@ -1422,10 +1442,10 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
   if (node_.workspace_pageable() && node_.active(index_) && cached_states_.empty()) {
     std::vector<catalog::ExtentId> before;
     std::vector<catalog::ExtentId> after;
-    AddWorkspacePrefix(before, previous->activation_bytes, node_.activations());
-    AddWorkspacePrefix(before, previous->pool_bytes, node_.pool());
-    AddWorkspacePrefix(after, candidate->activation_bytes, node_.activations());
-    AddWorkspacePrefix(after, candidate->pool_bytes, node_.pool());
+    AddWorkspacePrefix(before, previous->activation_bytes, node_.activations(index_));
+    AddWorkspacePrefix(before, previous->pool_bytes, node_.pool(index_));
+    AddWorkspacePrefix(after, candidate->activation_bytes, node_.activations(index_));
+    AddWorkspacePrefix(after, candidate->pool_bytes, node_.pool(index_));
     Unique(after);
     for (const auto extent : before)
       if (!std::ranges::binary_search(after, extent)) spare.push_back(extent);
@@ -1528,8 +1548,10 @@ Status StagedExecution::RunLoopMulti(
 
   auto hold = state_;
   auto& s = *hold;
-  if (s.activation_bytes > node_.activations().bytes || s.pool_bytes > node_.pool().bytes)
+  if (s.activation_bytes > node_.activations(index_).bytes ||
+      s.pool_bytes > node_.pool(index_).bytes)
     return Error("image execution exceeds the backed workspace prefix");
+  if (s.WorkspaceMoved()) return Error("the model's workspace changed since it was bound");
 
   bool began = false;
   bool settled = false;
@@ -1559,8 +1581,8 @@ Status StagedExecution::RunLoopMulti(
     auto ids = s.memory.extents();
     const auto model_extents = s.model->memory.extents();
     ids.insert(ids.end(), model_extents.begin(), model_extents.end());
-    AddWorkspacePrefix(ids, s.activation_bytes, node_.activations());
-    AddWorkspacePrefix(ids, s.pool_bytes, node_.pool());
+    AddWorkspacePrefix(ids, s.activation_bytes, node_.activations(index_));
+    AddWorkspacePrefix(ids, s.pool_bytes, node_.pool(index_));
     const auto& selected = s.stage_weights[st];
     ids.insert(ids.end(), selected.begin(), selected.end());
     Unique(ids);

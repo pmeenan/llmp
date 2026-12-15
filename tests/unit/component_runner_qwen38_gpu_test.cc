@@ -546,8 +546,8 @@ std::unique_ptr<Loaded> Load(Target target, const fs::path& scratch,
     config.row_tables.push_back(*table);
     // Prompt chunks captured on their second run, as decodes (D-090).
     config.capture_phases = 0x1F;
-    config.launch =
-        [&l](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [&l](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return l.source->kernels->Launch(
           {.base = l.node.pool().base, .size = llmp::base::Bytes(l.node.pool().bytes)});
     };

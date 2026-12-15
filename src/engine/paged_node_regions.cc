@@ -31,51 +31,240 @@ bool HavePinned(void*& pointer, std::uint64_t bytes) {
   return true;
 }
 
+namespace {
+// A workspace region's default virtual reservation (MapWorkspace): room to
+// grow without moving.
+constexpr std::uint64_t kWorkspaceCapacity = std::uint64_t{16} << 30U;
+
+std::uint64_t ExtentsOf(std::uint64_t bytes) {
+  return (std::max<std::uint64_t>(bytes, 1) + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+}
+}  // namespace
+
 Status PagedNode::MapWorkspace(std::uint64_t activations, std::uint64_t pool,
                                std::uint64_t virtual_capacity, bool pageable) {
   if (scheduler_) return Error("workspace reservation must precede node start");
-  if (activations_.reservation.valid() || pool_.reservation.valid())
+  if (workspace_.activations.reservation.valid() || workspace_.pool.reservation.valid())
     return Error("the workspace is mapped once");
+  if (any_workspace_mapped() && pageable != workspace_pageable_)
+    return Error("a node's workspaces share one mode, resident or pageable");
   workspace_pageable_ = pageable;
-  const std::uint64_t effective_virtual_capacity =
-      virtual_capacity == 0 ? (std::uint64_t{16} << 30U) : virtual_capacity;
-  if (auto r =
-          MapRegion(activations_, "the activations", activations, providers::BackingKind::kDevice,
-                    MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared, !pageable,
-                    effective_virtual_capacity);
-      !r) {
-    if (effective_virtual_capacity != virtual_capacity && !activations_.reservation.valid()) {
-      if (auto fallback =
-              MapRegion(activations_, "the activations", activations,
-                        providers::BackingKind::kDevice, MemoryClass::kScratch,
-                        catalog::Recovery::kDiscardable, kShared, !pageable, virtual_capacity);
-          !fallback)
-        return fallback;
-    } else {
-      return r;
-    }
+  return MapWorkspaceRegions(workspace_, kShared, activations, pool, virtual_capacity, pageable);
+}
+
+Status PagedNode::MapWorkspaceRegions(Workspace& workspace, int owner, std::uint64_t activations,
+                                      std::uint64_t pool, std::uint64_t virtual_capacity,
+                                      bool pageable) {
+  const std::string prefix = owner == kShared ? "" : std::format("model {}'s ", owner);
+  const std::uint64_t capacity = virtual_capacity == 0 ? kWorkspaceCapacity : virtual_capacity;
+  for (const auto& [mapped, name, bytes] :
+       {std::tuple{&workspace.activations, "activations", activations},
+        std::tuple{&workspace.pool, "kernel scratch pool", pool}}) {
+    const auto map = [&](std::uint64_t reserve) {
+      return MapRegion(*mapped, std::format("the {}{}", prefix, name), bytes,
+                       providers::BackingKind::kDevice, MemoryClass::kScratch,
+                       catalog::Recovery::kDiscardable, owner, !pageable, reserve);
+    };
+    auto r = map(capacity);
+    // The default capacity is a wish: a reservation refused at that size
+    // falls back to the region itself.
+    if (!r && capacity != virtual_capacity && !mapped->reservation.valid())
+      r = map(virtual_capacity);
+    if (!r) return r;
   }
-  if (auto r = MapRegion(pool_, "the kernel scratch pool", pool, providers::BackingKind::kDevice,
-                         MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared, !pageable,
-                         effective_virtual_capacity);
-      !r) {
-    if (effective_virtual_capacity != virtual_capacity && !pool_.reservation.valid()) {
-      if (auto fallback =
-              MapRegion(pool_, "the kernel scratch pool", pool, providers::BackingKind::kDevice,
-                        MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared, !pageable,
-                        virtual_capacity);
-          !fallback)
-        return fallback;
-    } else {
-      return r;
+  return {};
+}
+
+Status PagedNode::ReserveWorkspaceRegions(Workspace& workspace, int owner,
+                                          std::uint64_t activations, std::uint64_t pool,
+                                          std::uint64_t virtual_capacity, bool* over_budget) {
+  const std::uint64_t capacity = virtual_capacity == 0 ? kWorkspaceCapacity : virtual_capacity;
+  if (std::max({activations, pool, capacity}) > UINT64_MAX - (kPagedExtent - 1))
+    return Error("a model workspace's size overflows its extent alignment");
+  for (const auto& [mapped, name, bytes] :
+       {std::tuple{&workspace.activations, "activations", activations},
+        std::tuple{&workspace.pool, "kernel scratch pool", pool}}) {
+    // The lane's transient result, as GrowMapped's own reservation pays it.
+    static_assert(sizeof(sc::RegionResult) <= 4096);
+    if (!TryChargeHost(4096)) {
+      // Room, as GrowPageable's metadata refusal: relief may free it.
+      if (over_budget != nullptr) *over_budget = true;
+      refused_shortfall_ = kPagedExtent;
+      return Error("a model workspace's reservation metadata does not fit");
     }
+    auto result = std::make_shared<sc::RegionResult>();
+    const auto reserve = [&](std::uint64_t size) {
+      return Region({.kind = sc::RegionWork::Kind::kReserve,
+                     .size = Bytes(size),
+                     .extent_size = Bytes(kPagedExtent),
+                     .offset = {},
+                     .allocation_class = 0,
+                     .reservation = {},
+                     .result = result},
+                    "reserving a model workspace");
+    };
+    std::uint64_t size = std::max(ExtentsOf(bytes), ExtentsOf(capacity));
+    auto reserved = reserve(size);
+    if (!reserved && capacity != virtual_capacity) {
+      size = std::max(ExtentsOf(bytes), ExtentsOf(virtual_capacity));
+      reserved = reserve(size);
+    }
+    UnchargeHost(4096);
+    if (!reserved) return reserved;
+    mapped->name = std::format("model {}'s {}", owner, name);
+    mapped->reservation = result->reservation;
+    mapped->base = result->base;
+    mapped->capacity_bytes = size;
+    mapped->allocation_class = device_class_;
+  }
+  return {};
+}
+
+Status PagedNode::MapModelWorkspace(int owner, std::uint64_t activations, std::uint64_t pool,
+                                    std::uint64_t virtual_capacity, bool pageable,
+                                    bool* over_budget) {
+  if (over_budget != nullptr) *over_budget = false;
+  refused_shortfall_ = 0;
+  if (owner < 0) return Error("a model workspace needs its model's owner index");
+  if (torn_down_ || memory_ == nullptr) return Error("a model workspace needs an open node");
+  if (model_workspaces_.contains(owner)) return Error("a model's workspace is mapped once");
+  if (any_workspace_mapped() && pageable != workspace_pageable_)
+    return Error("a node's workspaces share one mode, resident or pageable");
+  if (scheduler_ && (job_active_ || supplemental_))
+    return Error("a model workspace cannot be mapped under an unretired operation");
+  workspace_pageable_ = pageable;
+  Workspace& workspace = model_workspaces_[owner];
+  if (!scheduler_) {
+    // A refusal leaves what was mapped to TearDown, as MapWorkspace's does;
+    // one before any reservation leaves no workspace at all.
+    auto mapped =
+        MapWorkspaceRegions(workspace, owner, activations, pool, virtual_capacity, pageable);
+    if (!mapped && !workspace.activations.reservation.valid() &&
+        !workspace.pool.reservation.valid())
+      model_workspaces_.erase(owner);
+    return mapped;
+  }
+  auto mapped =
+      ReserveWorkspaceRegions(workspace, owner, activations, pool, virtual_capacity, over_budget);
+  if (mapped) mapped = GrowWorkspaceRegions(workspace, owner, activations, pool, over_budget);
+  if (!mapped) {
+    const std::uint64_t shortfall = refused_shortfall_;
+    if (auto undone = ReleaseModelWorkspace(owner); !undone)
+      return Error(std::format("{}; undoing it: {}", mapped.error(), undone.error()));
+    refused_shortfall_ = shortfall;
+  }
+  return mapped;
+}
+
+Status PagedNode::ReleaseModelWorkspace(int owner) {
+  const auto found = model_workspaces_.find(owner);
+  if (found == model_workspaces_.end()) return Error("the model has no workspace of its own");
+  if (!scheduler_ || torn_down_)
+    return Error("a model workspace is released after Start (TearDown releases it before)");
+  if (job_active_ || supplemental_)
+    return Error("a model workspace cannot be released under an unretired operation");
+  Workspace& workspace = found->second;
+  std::vector<ExtentId> extents = workspace.activations.extents;
+  extents.insert(extents.end(), workspace.pool.extents.begin(), workspace.pool.extents.end());
+  // A request holding any of it ends first, once its step drained: nothing
+  // queued on the device names the workspace past this point.
+  if (auto ended = EndRequestsOver(extents); !ended) return Error(ended.error());
+  if (workspace_pageable_) {
+    std::vector<ExtentId> resident;
+    if (auto read = Call(
+            [&]() -> Status {
+              for (const ExtentId extent : extents) {
+                const auto view = catalog_.Describe(extent);
+                if (view && view->state != catalog::ExtentState::kNonresident)
+                  resident.push_back(extent);
+              }
+              return {};
+            },
+            "gathering a model workspace's resident extents");
+        !read)
+      return read;
+    // The eviction waits for every lease of it, and its backing goes back
+    // through the backing lane once unmapped.
+    if (!resident.empty()) {
+      if (auto evicted = Evict(std::move(resident)); !evicted) return evicted;
+    }
+    if (auto forgotten = ForgetPageable(workspace); !forgotten) return forgotten;
+  } else {
+    for (Mapped* mapped : {&workspace.activations, &workspace.pool})
+      if (auto retired = RetireOwned(*mapped, false); !retired) return retired;
+  }
+  model_workspaces_.erase(found);
+  return {};
+}
+
+Status PagedNode::ForgetPageable(Workspace& workspace) {
+  // Both regions' extents in one transaction: all of them are forgotten,
+  // or (one still in use) none.
+  std::vector<ExtentId> extents = workspace.activations.extents;
+  extents.insert(extents.end(), workspace.pool.extents.begin(), workspace.pool.extents.end());
+  if (!extents.empty()) {
+    auto forgotten = RegionCatalog(
+        [&]() -> Status {
+          for (const ExtentId extent : extents) {
+            const auto view = catalog_.Describe(extent);
+            if (!view || view->state != catalog::ExtentState::kNonresident || view->leases != 0 ||
+                view->registrations != 0)
+              return Error("a released model workspace is still in use");
+          }
+          if (auto places = scheduler_->ForgetPlaces(extents); !places)
+            return Error(std::format("a released model workspace's places: {}",
+                                     sc::ToString(places.error())));
+          for (const ExtentId extent : extents)
+            base::Check(catalog_.RemoveExtent(extent).has_value(), "a released workspace extent");
+          EraseSpans([&](const Span& span) {
+            return std::ranges::find(extents, span.extent) != extents.end();
+          });
+          return {};
+        },
+        "forgetting a model workspace's extents");
+    if (!forgotten) return forgotten;
+  }
+  // Both regions name none of them from here, before either reservation is
+  // freed: a refused free leaves no region holding an extent the catalog
+  // no longer knows (a retry would refuse it forever).
+  for (Mapped* mapped : {&workspace.activations, &workspace.pool}) {
+    mapped->extents.clear();
+    mapped->bytes = 0;
+  }
+  for (Mapped* mapped : {&workspace.activations, &workspace.pool}) {
+    if (mapped->reservation.valid()) {
+      auto result = std::make_shared<sc::RegionResult>();
+      if (auto freed = Region({.kind = sc::RegionWork::Kind::kFree,
+                               .size = {},
+                               .extent_size = Bytes(kPagedExtent),
+                               .offset = {},
+                               .allocation_class = 0,
+                               .reservation = mapped->reservation,
+                               .result = result},
+                              "freeing a model workspace's reservation");
+          !freed)
+        return freed;  // an empty reservation, freed by a retry or at teardown
+    }
+    UnchargeHost(mapped->metadata_bytes);
+    *mapped = {};
   }
   return {};
 }
 
 std::vector<ExtentId> PagedNode::workspace_extents() const {
-  std::vector<ExtentId> all = activations_.extents;
-  all.insert(all.end(), pool_.extents.begin(), pool_.extents.end());
+  std::vector<ExtentId> all = workspace_extents(kShared);
+  for (const auto& [owner, workspace] : model_workspaces_) {
+    (void)owner;
+    for (const Mapped* mapped : {&workspace.activations, &workspace.pool})
+      all.insert(all.end(), mapped->extents.begin(), mapped->extents.end());
+  }
+  return all;
+}
+
+std::vector<ExtentId> PagedNode::workspace_extents(int owner) const {
+  const Workspace& workspace = WorkspaceOf(owner);
+  std::vector<ExtentId> all = workspace.activations.extents;
+  all.insert(all.end(), workspace.pool.extents.begin(), workspace.pool.extents.end());
   return all;
 }
 
@@ -106,7 +295,7 @@ Status PagedNode::RegisterWorkspaceSources(const Mapped& mapped) {
   return {};
 }
 
-Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_budget) {
+Status PagedNode::GrowPageable(Mapped& mapped, int owner, std::uint64_t bytes, bool* over_budget) {
   if (over_budget) *over_budget = false;
   refused_shortfall_ = 0;
   if (!scheduler_ || job_active_ || supplemental_ || torn_down_ ||
@@ -163,7 +352,7 @@ Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_b
                    .extent = *extent,
                    .memory_class = MemoryClass::kScratch,
                    .device = true,
-                   .owner = kShared});
+                   .owner = owner});
           mapped.bytes = at + kPagedExtent;
           ++added;
         }
@@ -180,30 +369,36 @@ Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_b
   return cataloged;
 }
 
-Status PagedNode::GrowWorkspace(std::uint64_t activations, std::uint64_t pool, bool* over_budget) {
+Status PagedNode::GrowWorkspace(int owner, std::uint64_t activations, std::uint64_t pool,
+                                bool* over_budget) {
   if (over_budget != nullptr) *over_budget = false;
   refused_shortfall_ = 0;
+  return GrowWorkspaceRegions(WorkspaceOf(owner), has_model_workspace(owner) ? owner : kShared,
+                              activations, pool, over_budget);
+}
+
+Status PagedNode::GrowWorkspaceRegions(Workspace& workspace, int owner, std::uint64_t activations,
+                                       std::uint64_t pool, bool* over_budget) {
   if (workspace_pageable_) {
-    if (auto r = GrowPageable(activations_, activations, over_budget); !r) return r;
-    return GrowPageable(pool_, pool, over_budget);
+    if (auto r = GrowPageable(workspace.activations, owner, activations, over_budget); !r) return r;
+    return GrowPageable(workspace.pool, owner, pool, over_budget);
   }
   if (auto r =
-          GrowMapped(activations_, activations, providers::BackingKind::kDevice,
-                     MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared, over_budget);
+          GrowMapped(workspace.activations, activations, providers::BackingKind::kDevice,
+                     MemoryClass::kScratch, catalog::Recovery::kDiscardable, owner, over_budget);
       !r) {
     // The pool's growth follows the activations' at the retry: what relief
     // must free for both.
     if (refused_shortfall_ != 0 && pool <= UINT64_MAX - (kPagedExtent - 1)) {
-      const auto rounded =
-          (std::max<std::uint64_t>(pool, 1) + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
-      if (rounded > pool_.bytes) refused_shortfall_ += rounded - pool_.bytes;
+      const auto rounded = ExtentsOf(pool);
+      if (rounded > workspace.pool.bytes) refused_shortfall_ += rounded - workspace.pool.bytes;
     }
     return r;
   }
   // A refused second growth leaves a usable larger first prefix. It is retained
   // node-wide capacity, not an allocation owned by the failed image request.
-  return GrowMapped(pool_, pool, providers::BackingKind::kDevice, MemoryClass::kScratch,
-                    catalog::Recovery::kDiscardable, kShared, over_budget);
+  return GrowMapped(workspace.pool, pool, providers::BackingKind::kDevice, MemoryClass::kScratch,
+                    catalog::Recovery::kDiscardable, owner, over_budget);
 }
 
 Status PagedNode::MapResident(Mapped& mapped, std::string name, std::uint64_t bytes,
@@ -352,10 +547,14 @@ Status PagedNode::MapRegion(Mapped& mapped, std::string name, std::uint64_t byte
       if (!backing) {
         return Error(std::format("backing {}: {}", mapped.name, backing.error().detail));
       }
-      mapped.backings.push_back(*backing);
+      // Only a mapped backing joins the region (ReleaseMapped unmaps its
+      // backings' whole prefix); one refused its map is released here.
       if (auto map = memory_->Map(*reservation, Bytes(at), *backing); !map) {
-        return Error(std::format("mapping {}: {}", mapped.name, map.error().detail));
+        const bool released = memory_->Release(*backing).has_value();
+        return Error(std::format("mapping {}: {}{}", mapped.name, map.error().detail,
+                                 released ? "" : " (its backing could not be released)"));
       }
+      mapped.backings.push_back(*backing);
     }
     auto extent = catalog_.AddExtent({.domain = domain_,
                                       .memory_class = memory_class,
@@ -707,7 +906,9 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
   return {};
 }
 
-Status PagedNode::RetireMapped(Mapped& mapped) {
+Status PagedNode::RetireMapped(Mapped& mapped) { return RetireOwned(mapped, true); }
+
+Status PagedNode::RetireOwned(Mapped& mapped, bool pinned) {
   if (!mapped.reservation.valid()) return {};
   if (!scheduler_ || job_active_ || supplemental_ || torn_down_ ||
       mapped.backings.size() != mapped.extents.size())
@@ -718,16 +919,42 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
                     (std::size_t{4} * 64) <=
                 4096);
   auto result = std::make_shared<sc::RegionResult>();
+  if (!mapped.extents.empty()) {
+    if (auto retired = RetireBacking(mapped, pinned, result); !retired) return retired;
+  }
+  if (auto freed = Region({.kind = sc::RegionWork::Kind::kFree,
+                           .size = {},
+                           .extent_size = Bytes(kPagedExtent),
+                           .offset = {},
+                           .allocation_class = 0,
+                           .reservation = mapped.reservation,
+                           .result = result},
+                          "freeing retired owned reservation");
+      !freed)
+    return freed;  // empty reservation/local charge remain owned for retry
+  mapped.reservation = {};
+  UnchargeHost(mapped.metadata_bytes);
+  mapped = {};
+  return {};
+}
+
+Status PagedNode::RetireBacking(Mapped& mapped, bool pinned,
+                                const std::shared_ptr<sc::RegionResult>& result) {
   result->backings = mapped.backings;
   result->mapped = result->backings.size();
   std::vector<catalog::Ticket> tickets;
   tickets.reserve(mapped.extents.size());
   auto checked = RegionCatalog(
       [&]() -> Status {
-        for (auto extent : mapped.extents)
-          if (!catalog_.CanRetirePinned(extent)) return Error("owned mapping remains borrowed");
         for (auto extent : mapped.extents) {
-          const auto ticket = catalog_.BeginRetirePinned(extent);
+          const auto view = catalog_.Describe(extent);
+          const bool unborrowed = pinned ? catalog_.CanRetirePinned(extent).has_value()
+                                         : view && catalog::Catalog::Evictable(*view);
+          if (!unborrowed) return Error("owned mapping remains borrowed");
+        }
+        for (auto extent : mapped.extents) {
+          const auto ticket =
+              pinned ? catalog_.BeginRetirePinned(extent) : catalog_.BeginEvict(extent);
           if (!ticket) {
             for (auto prior : tickets) {
               [[maybe_unused]] const auto cancelled = catalog_.CancelEvict(prior);
@@ -781,19 +1008,6 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
   mapped.backings.clear();
   mapped.extents.clear();
   mapped.bytes = 0;
-  if (auto freed = Region({.kind = sc::RegionWork::Kind::kFree,
-                           .size = {},
-                           .extent_size = Bytes(kPagedExtent),
-                           .offset = {},
-                           .allocation_class = 0,
-                           .reservation = mapped.reservation,
-                           .result = result},
-                          "freeing retired owned reservation");
-      !freed)
-    return freed;  // empty reservation/local charge remain owned for retry
-  mapped.reservation = {};
-  UnchargeHost(mapped.metadata_bytes);
-  mapped = {};
   return {};
 }
 

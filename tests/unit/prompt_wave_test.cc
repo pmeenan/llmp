@@ -134,7 +134,7 @@ class PromptWaveTest : public ::testing::Test {
         config.setup_shapes.push_back(std::move(shape));
       }
     }
-    config.launch = [](std::uint64_t)
+    config.launch = [](llmp::providers::AddressRange)
         -> std::expected<std::unique_ptr<llmp::kernels::StepLaunch>, std::string> {
       return std::make_unique<llmp::kernels::RecordingLaunch>();
     };

@@ -410,8 +410,8 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
         {.weights = std::move(target_weights), .places = slabs->places, .slabs = slabs->slabs});
     config.max_verify_rows = r.rows;
     config.setup_shapes = shapes;
-    config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [&](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return source->kernels->Launch(
           {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
     };

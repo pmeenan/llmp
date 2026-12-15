@@ -26,7 +26,8 @@
 // 2. Each model maps its own memory (MapResident, Pinned) and reserves its
 //    weights' places, then MapWorkspace maps the shared workspace at the
 //    largest request (or, pageable, virtually reserves and catalogs it: each model's
-//    closure then pages in its own prefix of it).
+//    closure then pages in its own prefix of it). A model may instead have
+//    a workspace of its own (MapModelWorkspace, below).
 // 3. Start(B) builds the scheduler with the execution budget B; each model
 //    registers its sources (scheduler().SetSource).
 // 4. Run puts the scheduler and every lane on its own thread (unless the
@@ -46,6 +47,21 @@
 // gone. LiveState's optional preparation is the narrow exception: a no-victim
 // acquisition of disjoint unpublished zero pages may overlap the current
 // model's job; its owned ticket drains before source changes or teardown.
+//
+// Model workspaces (M6, D-144's concurrency when it fits): a model given a
+// workspace of its own (MapModelWorkspace) draws on it instead of the
+// shared one, at a disjoint reservation: its runner's addresses, closures
+// and launch come from activations(owner) and pool(owner), which name the
+// model's own workspace if it has one and the shared one otherwise. Two
+// models with workspaces of their own share no scratch, so their jobs may
+// overlap as far as the rest of what they lease is disjoint. Each is
+// cataloged (kScratch, discardable, spans owned by the model), grows
+// (GrowWorkspace(owner, ...)) and is released (ReleaseModelWorkspace)
+// apart from every other, and follows the node's one workspace mode:
+// resident (backed when mapped or grown) or pageable (only reserved and
+// cataloged, backed when a closure naming it pages in, given back when it
+// is evicted). Like the shared one, no acquisition ever takes it as a
+// victim; only an explicit Evict or a swap that names it does.
 //
 // Requests (M3's lease per request; scheduler.h): BeginRequest opens one
 // on a model's stream, whose task (RequestProgram) materializes the
@@ -71,8 +87,8 @@
 // request's only work on its stream, so nothing else orders around it.
 //
 // Memory is registered as spans for BP-A1's in-process check: each has an
-// owner (a model's index, or kShared for the zone and the workspace), and
-// Covered accepts a model's own spans and the shared ones.
+// owner (a model's index, or kShared for the zone and the shared
+// workspace), and Covered accepts a model's own spans and the shared ones.
 //
 // Weight files (AddWeightFile; each shard of a model's artifacts,
 // paged_weights.h) are read by identity (scheduler/files.h), and a file's
@@ -631,7 +647,40 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // retained borrowers keep their high-water workspace.
   // `over_budget`, when given, says a refusal was for room;
   // refused_shortfall() then says by how much.
-  Status GrowWorkspace(std::uint64_t activations, std::uint64_t pool, bool* over_budget = nullptr);
+  Status GrowWorkspace(std::uint64_t activations, std::uint64_t pool, bool* over_budget = nullptr) {
+    return GrowWorkspace(kShared, activations, pool, over_budget);
+  }
+  // The same for the workspace `owner` draws on: its own, or the shared one.
+  Status GrowWorkspace(int owner, std::uint64_t activations, std::uint64_t pool,
+                       bool* over_budget = nullptr);
+  // A workspace of model `owner`'s own (the header's Model workspaces): its
+  // activations and pool, each at its own disjoint virtual reservation of
+  // `virtual_capacity` (0: 16 GiB, or the region's size if that cannot be
+  // reserved), cataloged as the shared one is. `pageable` must match every
+  // workspace already mapped (the node has one mode). Before Start, as
+  // MapWorkspace (a pageable one's sources registered at Start); after it,
+  // reserved on the backing lane and grown as GrowWorkspace grows: backed
+  // at once, or pageable, only cataloged with its pinned sources. Never
+  // from inside a Call. A refusal before Start leaves what it mapped to
+  // TearDown (as MapWorkspace's); after Start, nothing of it (unless undoing
+  // it was refused too: then ReleaseModelWorkspace or TearDown). `over_budget`
+  // as GrowWorkspace's. Before the model's runner binds (Bind reads the
+  // workspace it draws on); a runner bound before plans nothing more.
+  Status MapModelWorkspace(int owner, std::uint64_t activations, std::uint64_t pool,
+                           std::uint64_t virtual_capacity = 0, bool pageable = false,
+                           bool* over_budget = nullptr);
+  // Unmaps model `owner`'s own workspace and forgets its extents, after
+  // Start (before it, TearDown releases it). Every request holding any of
+  // it is ended first (its step drained: EndRequest), then a pageable one's
+  // resident extents are evicted and a resident one's backing retired on
+  // the backing lane, each once nothing leases it; only then are its places,
+  // extents, spans and reservations forgotten. The caller has destroyed
+  // every plan, graph and launch that names its addresses (the runner's
+  // Release, or before its Bind): the node cannot see them. Afterwards the
+  // model draws on the shared workspace. A refusal leaves what it had not
+  // released yet (its backing possibly evicted) for a retry or TearDown.
+  Status ReleaseModelWorkspace(int owner);
+  bool has_model_workspace(int owner) const { return model_workspaces_.contains(owner); }
   // What the last GrowWorkspace, MapResident, Pinned or Acquire refused for
   // room fell short of the budget, measured at the refusal (the growth's,
   // the staging's or the closure's missing bytes beyond the free budget; a
@@ -641,8 +690,12 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // kOverBudget).
   std::uint64_t refused_shortfall() const { return refused_shortfall_; }
   bool workspace_pageable() const { return workspace_pageable_; }
-  // Both regions' extents, the activations' first.
+  // Every workspace's extents (the shared one's and each model's), each
+  // workspace's activations before its pool.
   std::vector<catalog::ExtentId> workspace_extents() const;
+  // The extents of the workspace `owner` draws on (its own, or the shared
+  // one), the activations' first.
+  std::vector<catalog::ExtentId> workspace_extents(int owner) const;
   // Only the owning model's unreferenced pinned allocation, after positive
   // device completion and destruction of every plan/registration naming it.
   Status RetireMapped(Mapped& mapped);
@@ -691,8 +744,13 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool inline_lanes() const { return settings_.inline_lanes; }
   bool coalesce() const { return settings_.coalesce; }
   const Mapped& zone() const { return zone_; }
-  const Mapped& activations() const { return activations_; }
-  const Mapped& pool() const { return pool_; }
+  const Mapped& activations() const { return workspace_.activations; }
+  const Mapped& pool() const { return workspace_.pool; }
+  // The regions of the workspace `owner` draws on: its own if it has one
+  // (MapModelWorkspace), the shared one otherwise. Valid until that
+  // workspace is released.
+  const Mapped& activations(int owner) const { return WorkspaceOf(owner).activations; }
+  const Mapped& pool(int owner) const { return WorkspaceOf(owner).pool; }
   std::size_t slots() const { return settings_.slots; }
 
   // Maps `bytes` (rounded up to extents) of device or host VMM with
@@ -1170,7 +1228,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // Weight files open now: all, or `owner`'s. Driver.
   std::size_t open_weight_files(std::optional<int> owner = std::nullopt) const;
   // Makes room for `closure` under the budget and materializes it
-  // (AcquireProgram), never evicting the shared workspace. `over_budget`,
+  // (AcquireProgram), never evicting a workspace. `over_budget`,
   // if given, says whether a refusal was the budget's (WorkError::
   // kOverBudget: the closure does not fit beside what is leased), a clean
   // refusal before any victim was chosen.
@@ -1225,6 +1283,14 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   Status GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::BackingKind kind,
                     catalog::MemoryClass memory_class, catalog::Recovery recovery, int owner,
                     bool* over_budget = nullptr);
+  // RetireMapped's work: an owned region's backing retired on the backing
+  // lane and its extents forgotten. `pinned`: its extents are kPinned
+  // (an owner's allocation, Catalog::BeginRetirePinned); otherwise they
+  // are a resident workspace's discardable scratch, retired as an eviction
+  // (Catalog::BeginEvict) once nothing leases them.
+  Status RetireOwned(Mapped& mapped, bool pinned);
+  Status RetireBacking(Mapped& mapped, bool pinned,
+                       const std::shared_ptr<scheduler::RegionResult>& result);
   Status Region(scheduler::RegionWork work, std::string_view what);
   Status RegionCatalog(std::function<Status()> mutation, std::string_view what);
   // The driver, after a charge for memory outside the pool (host payments,
@@ -1352,14 +1418,47 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::string pool_shortfall_;
 
   Mapped zone_;
-  Mapped activations_;
-  Mapped pool_;
+  // A workspace: the activations and the GGML pool (MapWorkspace).
+  struct Workspace {
+    Mapped activations;
+    Mapped pool;
+  };
+  Workspace workspace_;  // the shared one (kShared)
+  // Models' own workspaces (MapModelWorkspace), by owner. A map: entries
+  // stay where they are while others come and go.
+  std::map<int, Workspace> model_workspaces_;
   bool workspace_pageable_ = false;
+  const Workspace& WorkspaceOf(int owner) const {
+    const auto found = model_workspaces_.find(owner);
+    return found == model_workspaces_.end() ? workspace_ : found->second;
+  }
+  Workspace& WorkspaceOf(int owner) {
+    const auto found = model_workspaces_.find(owner);
+    return found == model_workspaces_.end() ? workspace_ : found->second;
+  }
+  bool any_workspace_mapped() const {
+    return workspace_.activations.reservation.valid() || workspace_.pool.reservation.valid() ||
+           !model_workspaces_.empty();
+  }
+  // Before Start: both regions reserved (and, resident, backed) and
+  // cataloged, their spans owned by `owner`.
+  Status MapWorkspaceRegions(Workspace& workspace, int owner, std::uint64_t activations,
+                             std::uint64_t pool, std::uint64_t virtual_capacity, bool pageable);
+  // After Start: both regions' virtual reservations, on the backing lane.
+  Status ReserveWorkspaceRegions(Workspace& workspace, int owner, std::uint64_t activations,
+                                 std::uint64_t pool, std::uint64_t virtual_capacity,
+                                 bool* over_budget);
+  Status GrowWorkspaceRegions(Workspace& workspace, int owner, std::uint64_t activations,
+                              std::uint64_t pool, bool* over_budget);
   // A pageable workspace's extents get their map-only sources, pinned at
   // their places: every extent at Start, each new one as it grows after.
   scheduler::PageSource WorkspaceSource(const Mapped& mapped, std::size_t index) const;
   Status RegisterWorkspaceSources(const Mapped& mapped);
-  Status GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_budget = nullptr);
+  Status GrowPageable(Mapped& mapped, int owner, std::uint64_t bytes, bool* over_budget = nullptr);
+  // ReleaseModelWorkspace's last step for a pageable workspace once none
+  // of its extents is resident: its places, extents and spans forgotten,
+  // then its reservations freed.
+  Status ForgetPageable(Workspace& workspace);
   std::shared_ptr<StagingLifetime> staging_lifetime_ = std::make_shared<StagingLifetime>();
   std::vector<void*> pinned_;
   // The quarantine (KeepPinned): allocations of pinned_ taken out of use,

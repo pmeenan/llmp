@@ -1233,7 +1233,7 @@ void PagedCase(int malformed) {
     owner->backend->LaunchReleased();
     owner->selected_state = {};
   };
-  config.launch = [owner = life.get()](std::uint64_t) {
+  config.launch = [owner = life.get()](llmp::providers::AddressRange) {
     return owner->backend->Launch(
         {.base = owner->node.pool().base, .size = Bytes(owner->node.pool().bytes)},
         owner->selected_state);
@@ -1530,7 +1530,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
       owner->backends[model]->LaunchReleased();
       owner->state[model] = {};
     };
-    config.launch = [owner = life.get(), model](std::uint64_t) {
+    config.launch = [owner = life.get(), model](llmp::providers::AddressRange) {
       return owner->backends[model]->Launch(
           {.base = owner->node.pool().base, .size = Bytes(owner->node.pool().bytes)},
           owner->state[model]);

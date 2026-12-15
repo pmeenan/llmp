@@ -832,8 +832,12 @@ class ModelRunnerTest : public ::testing::Test {
   virtual std::uint64_t WorkspaceExtra() const { return 0; }
   virtual std::uint64_t WorkspaceCapacity() const { return 0; }
   virtual bool PageableWorkspace() const { return false; }
+  // The runner draws on a workspace of its own (MapModelWorkspace), not
+  // the shared one.
+  virtual bool OwnWorkspace() const { return false; }
   virtual void Configure(en::RunnerConfig& /*config*/) {}
   std::uint64_t launched_pool_ = 0;  // what the runner gave its launch
+  std::uint64_t launched_base_ = 0;
 
   void SetUp() override {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
@@ -855,9 +859,10 @@ class ModelRunnerTest : public ::testing::Test {
                     .invalidate = {},
                     .drop_plans = {}};
     config.setup_shapes = SetupShapes();
-    config.launch =
-        [this](std::uint64_t pool) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
-      launched_pool_ = pool;
+    config.launch = [this](llmp::providers::AddressRange pool)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      launched_pool_ = pool.size.value();
+      launched_base_ = pool.base;
       return std::make_unique<LoggedLaunch>(&log_);
     };
     Configure(config);
@@ -871,10 +876,13 @@ class ModelRunnerTest : public ::testing::Test {
     ASSERT_TRUE(set) << llmp::test_support::Failed(set).value_or("");
     EXPECT_FALSE(runner_->Setup());
     EXPECT_FALSE(runner_->Bind());
-    ASSERT_TRUE(
-        node_.MapWorkspace(runner_->activations_needed() + (WorkspaceExtra() * kExtent),
-                           std::max(runner_->pool_needed(), kExtent) + (WorkspaceExtra() * kExtent),
-                           WorkspaceCapacity(), PageableWorkspace()));
+    const std::uint64_t activations = runner_->activations_needed() + (WorkspaceExtra() * kExtent);
+    const std::uint64_t pool =
+        std::max(runner_->pool_needed(), kExtent) + (WorkspaceExtra() * kExtent);
+    ASSERT_TRUE(OwnWorkspace() ? node_.MapModelWorkspace(0, activations, pool, WorkspaceCapacity(),
+                                                         PageableWorkspace())
+                               : node_.MapWorkspace(activations, pool, WorkspaceCapacity(),
+                                                    PageableWorkspace()));
     auto started = node_.Start(Bytes(fixed_ + (BudgetExtents() * kExtent)));
     ASSERT_TRUE(started) << llmp::test_support::Failed(started).value_or("");
     auto registered = runner_->Register();
@@ -1089,6 +1097,56 @@ TEST_F(WorkspacePrefixTest, TheRunnerNamesOnlyItsOwnPrefixOfTheSharedWorkspace) 
   auto ran = Run(Shape(pl::Phase::kPrefill, {Seg(0, 0, 100, 1)}), {tokens});
   ASSERT_TRUE(ran.has_value()) << ran.error().what;
   ExpectPrompt(0, tokens);
+}
+
+// A runner given a workspace of its own (M6, D-144) addresses, leases,
+// launches over and grows that one; the shared workspace stays unmapped.
+class OwnWorkspaceTest : public ModelRunnerTest {
+ protected:
+  bool OwnWorkspace() const override { return true; }
+  bool PageableWorkspace() const override { return true; }
+  std::uint64_t WorkspaceCapacity() const override { return 8 * kExtent; }
+};
+
+TEST_F(OwnWorkspaceTest, TheRunnerDrawsOnlyOnItsOwnWorkspace) {
+  ASSERT_TRUE(node_.has_model_workspace(0));
+  EXPECT_FALSE(node_.activations().reservation.valid());
+  EXPECT_FALSE(node_.pool().reservation.valid());
+  EXPECT_EQ(launched_base_, node_.pool(0).base);
+  EXPECT_EQ(launched_pool_, runner_->pool_bytes());
+  const auto named = [&](const en::Mapped& mapped) {
+    return std::ranges::count_if(mapped.extents, [&](llmp::catalog::ExtentId extent) {
+      return std::ranges::any_of(runner_->slots().execution().extents,
+                                 [&](const auto& e) { return e.first == extent; });
+    });
+  };
+  EXPECT_EQ(static_cast<std::uint64_t>(named(node_.activations(0))) * kExtent,
+            runner_->activation_bytes());
+  EXPECT_EQ(static_cast<std::uint64_t>(named(node_.pool(0))) * kExtent, runner_->pool_bytes());
+  const auto tokens = Tokens(16, 7);
+  ASSERT_TRUE(Run(Shape(pl::Phase::kPrefill, {Seg(0, 0, 16, 1)}), {tokens}));
+  ExpectPrompt(0, tokens);
+  // A wider step grows its own workspace in place.
+  const auto base = node_.activations(0).base;
+  const auto before = runner_->activation_bytes();
+  source_->options().extra_activation_bytes = 2 * kExtent;
+  ASSERT_TRUE(Run(Shape(pl::Phase::kDecode, {Seg(0, 16, 1, 1)}), {Tokens(1, 29)}));
+  EXPECT_GT(runner_->activation_bytes(), before);
+  EXPECT_EQ(node_.activations(0).bytes, runner_->activation_bytes());
+  EXPECT_EQ(node_.activations(0).base, base);
+  EXPECT_FALSE(node_.activations().reservation.valid());
+}
+
+// A workspace of its own mapped under a bound runner: its plans, closures
+// and launch name the shared one, so no new plan is built over the other.
+TEST_F(ModelRunnerTest, NeverPlansOverAWorkspaceMappedAfterBind) {
+  const auto tokens = Tokens(16, 7);
+  ASSERT_TRUE(Run(Shape(pl::Phase::kPrefill, {Seg(0, 0, 16, 1)}), {tokens}));
+  ASSERT_TRUE(node_.MapModelWorkspace(0, kExtent, kExtent, 8 * kExtent, PageableWorkspace()));
+  auto ran = Run(Shape(pl::Phase::kDecode, {Seg(0, 16, 1, 1)}), {Tokens(1, 29)});
+  ASSERT_FALSE(ran.has_value());
+  EXPECT_NE(ran.error().what.find("workspace changed"), std::string::npos) << ran.error().what;
+  ASSERT_TRUE(node_.ReleaseModelWorkspace(0));
 }
 
 class ExactWorkspaceTest : public ModelRunnerTest, public ::testing::WithParamInterface<bool> {
@@ -1632,7 +1690,8 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToke
                   .drop_plans = {}};
   config.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, kContext - 512, 512, 512)}),
                          Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}, 256)};
-  config.launch = [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+  config.launch = [](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
     return std::make_unique<kn::RecordingLaunch>();
   };
   auto created = en::ModelRunner::Create(node, std::move(config), std::move(source), 0, 0);
@@ -1764,7 +1823,8 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeWithPagedRowTableHitsA
   config.row_table_budget = std::uint64_t{64} << 20U;
   config.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, 0, 8, 8)}),
                          Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}, 256)};
-  config.launch = [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+  config.launch = [](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
     return std::make_unique<kn::RecordingLaunch>();
   };
 
@@ -2156,7 +2216,8 @@ TEST(KernelMemory, AFailedPrepareIsStillRetired) {
     return std::unexpected("no handle");
   };
   config.retire = [&log] { log.emplace_back("retire"); };
-  config.launch = [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+  config.launch = [](llmp::providers::AddressRange)
+      -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
     return std::make_unique<kn::RecordingLaunch>();
   };
   auto runner = en::ModelRunner::Create(node, std::move(config),
@@ -6091,8 +6152,8 @@ TEST(ModelRunnerWorkingSetTest, BlockDrafterUsesBoundedC4DraftFloorInsteadOfArMi
           .row_invariant = false,
           .read_align = 256});
     }
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
 
@@ -6179,8 +6240,8 @@ TEST(ModelRunnerWorkingSetTest, BlockDrafterUsesBoundedC4VerifyFloorInsteadOfArM
           .row_invariant = false,
           .read_align = 256});
     }
-    config.launch =
-        [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
     };
 

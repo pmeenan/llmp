@@ -506,11 +506,9 @@ Status StagedVideo::Setup() {
     return {};
   };
   parts.retire = [impl]() { impl->backend->ReleaseWorkspaces(); };
-  parts.launch = [&node = node_,
-                  impl]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
-    return impl->backend->Launch(
-        {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
-        /*allow_lanes=*/false);
+  parts.launch = [impl](providers::AddressRange pool)
+      -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+    return impl->backend->Launch(pool, /*allow_lanes=*/false);
   };
 
   auto owner = en::StagedExecution::Create(node_, index_);

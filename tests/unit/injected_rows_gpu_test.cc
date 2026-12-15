@@ -498,8 +498,8 @@ std::vector<Ran> RunScenarios(const fs::path& root, const llmp::spec::ModelSpec&
     config.weights.push_back(
         {.weights = std::move(weights), .places = std::move(places), .slabs = {}});
     config.setup_shapes = shapes;
-    config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    config.launch = [&](llmp::providers::AddressRange)
+        -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return kernel->kernels->Launch(
           {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
     };

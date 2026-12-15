@@ -15,7 +15,7 @@ places) and D-094 (the runtime wake).
 | Layer ([architecture](architecture.md#layers-and-dependency-rules)) | Module | What moved there |
 | --- | --- | --- |
 | Resource core | `scheduler/programs.h` | The task programs a driver posts: run, call, evict, a full swap (`SwapProgram`), a request's lease (`RequestProgram`), BP-S3's acquisition. Vendor-free; the fake backend's tests check them |
-| Engine (new, above the kernels) | `engine/` | The paged node (`paged_node.h`: device 0's providers, streams, io_uring, one catalog domain, the landing zone, the scheduler and its lanes on their threads, the shared workspace, requests), weights as extents (`paged_weights.h`), Qwen3.8's n-gram rows (`ple_rows.h`), the model runner over step programs (`model_runner.h`). CUDA builds only (it links the kernels); it reaches the device through the providers and the device runtime (`providers/device_runtime.h`), never the CUDA runtime itself ([portability.md](portability.md)) |
+| Engine (new, above the kernels) | `engine/` | The paged node (`paged_node.h`: device 0's providers, streams, io_uring, one catalog domain, the landing zone, the scheduler and its lanes on their threads, the shared workspace and models' own workspaces, requests), weights as extents (`paged_weights.h`), Qwen3.8's n-gram rows (`ple_rows.h`), the model runner over step programs (`model_runner.h`). CUDA builds only (it links the kernels); it reaches the device through the providers and the device runtime (`providers/device_runtime.h`), never the CUDA runtime itself ([portability.md](portability.md)) |
 | Services | `config` | The models a node serves: `[models.<name>]` (below) |
 | Programs | `runtime` | `commands.h` (the serving commands' arguments, vendor-free) and `serving.h` (the configured models on one node, the full swap, each model's turns, the commands; CUDA builds, but an LLM's conversation code, `llm.cc`, and the serving adapters over the shared runner, `serving.h` and `engine_image.h`, build in every profile: [engine-backed models](#engine-backed-models)) |
 
@@ -977,8 +977,19 @@ workspace stayed mapped for the node's life. A design constraint
 follows: every model draws on the same workspace from its base, and only
 the active model's prefix is resident, so two models cannot execute
 concurrently on one node; the load-bearing constraint's concurrent
-placements (D-019 to D-025) need a workspace per executing model, which
-M4's placement must revisit. The guard covers memory
+placements (D-019 to D-025) need a workspace per executing model. The
+paged node offers one (M6, 2026-12-15; `PagedNode::MapModelWorkspace`):
+a model given a workspace of its own draws on it instead of the shared
+one, at its own disjoint virtual reservations (its runner's addresses,
+closures, launch pool and growth follow `activations(owner)` and
+`pool(owner)`), cataloged as scratch with spans owned by the model, in
+the node's one mode (resident, or pageable: committed only when a
+closure naming it pages in), never a victim of an acquisition, grown
+(`GrowWorkspace(owner, ...)`) and released (`ReleaseModelWorkspace`:
+requests holding it ended, its extents evicted or its backing retired
+on the backing lane, then forgotten) apart from every other. Serving
+still maps only the shared workspace; concurrent cohorts across resident
+models (M6) map one per model. The guard covers memory
 outside the catalog (the driver and cuBLAS; [long-context](experiments/long-context/README.md#memory-and-the-guards-margin)).
 A model's plans and graphs are host and driver memory outside the
 catalog's extents, but counted (D-090 and D-055 as amended 2026-10-02):
