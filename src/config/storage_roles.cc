@@ -97,7 +97,8 @@ void NoteAccess(const RoleSpec& role, const std::string& label, const struct sta
 
 // An existing directory the runtime keeps state in beneath a role (the kept
 // conversations and each model's directory in them, the calibration
-// records: D-105, D-103) and how it departs from owner-only: a warning,
+// records, the trace captures: D-105, D-103, D-147) and how it departs from
+// owner-only: a warning,
 // never a refusal.
 void NoteKept(const fs::path& dir, const std::string& label, bool descend,
               std::vector<std::string>& warnings) {
@@ -454,6 +455,8 @@ void DescribeStorage(const Storage& storage, uid_t runtime, const fs::path& writ
                    "storage.spill: kept conversations", true, report.warnings);
         } else if (role.name == "state") {
           NoteKept(resolved->resolved / kCalibrationDirectory, "storage.state: calibration", false,
+                   report.warnings);
+          NoteKept(resolved->resolved / kTracesDirectory, "storage.state: trace captures", false,
                    report.warnings);
         }
       }

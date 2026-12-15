@@ -32,6 +32,7 @@
 
 #include "artifact/artifact.h"
 #include "base/check.h"
+#include "base/trace.h"
 #include "base/xxh3.h"
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
@@ -1865,6 +1866,10 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   ++spill_stats_.spills;
   spill_stats_.spilled_bytes += bytes;
   spill_stats_.spill_seconds += Seconds(Clock::now() - started);
+  if (base::trace::Enabled()) {
+    base::trace::RecordSpan(base::trace::Track::kState, "spill", name(), base::trace::Ns(started),
+                            base::trace::Now(), {{.key = "bytes", .value = bytes}});
+  }
   KeepBranch(branch);  // its record follows, in the background
   return {};
 }
@@ -1890,6 +1895,10 @@ Status Llm::RestoreSpilled(Branch& branch, bool& refused) {
   ++spill_stats_.restores;
   spill_stats_.restored_bytes += bytes;
   spill_stats_.restore_seconds += Seconds(Clock::now() - started);
+  if (base::trace::Enabled()) {
+    base::trace::RecordSpan(base::trace::Track::kState, "restore", name(), base::trace::Ns(started),
+                            base::trace::Now(), {{.key = "bytes", .value = bytes}});
+  }
   return {};
 }
 

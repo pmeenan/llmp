@@ -21,11 +21,13 @@
 #include <utility>
 #include <vector>
 
+#include "base/trace.h"
 #include "memory/reclaim.h"
 #include "platform/memory_pressure.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
 #include "runtime/serving_support.h"
+#include "runtime/serving_trace.h"
 #include "runtime/swap_room.h"
 
 namespace llmp::runtime {
@@ -836,6 +838,7 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
     return 0;
   }
   reclaiming_ = true;
+  const std::uint64_t traced = base::trace::Enabled() ? base::trace::Now() : 0;
   struct ReclaimGuard {
     explicit ReclaimGuard(bool& a) : active(a) {}
     ReclaimGuard(const ReclaimGuard&) = delete;
@@ -864,10 +867,17 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .history_groups = {},
                       .weight_views = {}};
   reclaim.ReleaseEmptyBacking(protect);
-  if (reclaim.kept >= needed) return reclaim.kept;
+  if (reclaim.kept >= needed) {
+    if (traced != 0) {
+      TraceReclaim(traced, why, needed, reclaim.kept, reclaim.count, reclaim.freed_by);
+    }
+    return reclaim.kept;
+  }
   reclaim.MeasureRates();
   const auto run = reclaim.SelectAndTake();
-  return reclaim.Finish(run);
+  const std::uint64_t freed = reclaim.Finish(run);
+  if (traced != 0) TraceReclaim(traced, why, needed, freed, reclaim.count, reclaim.freed_by);
+  return freed;
 }
 
 Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out,

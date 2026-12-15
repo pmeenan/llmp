@@ -335,9 +335,9 @@ TEST(Doctor, WarnsOfOpenFilesAndRoles) {
                                  ") has mode 0750, not 0700")));
 }
 
-// The kept conversations and calibration records already on disk with open
-// modes are used as found (D-105, D-103 as amended on 2026-10-09) and
-// reported.
+// The kept conversations, calibration records and trace captures already on
+// disk with open modes are used as found (D-105, D-103 as amended on
+// 2026-10-09, D-147) and reported.
 TEST(Doctor, WarnsOfOpenKeptState) {
   const Scratch scratch;
   const std::filesystem::path config = scratch.path() / "llmp.toml";
@@ -350,6 +350,10 @@ TEST(Doctor, WarnsOfOpenKeptState) {
   }
   std::filesystem::create_directories(data / "spill/conversations/artifact");
   std::filesystem::create_directories(data / "state/calibration");
+  std::filesystem::create_directories(data / "state/traces");
+  ASSERT_EQ(::chmod((data / "state/traces").c_str(), 0700), 0);
+  std::ofstream(data / "state/traces/trace-20261215T120000.123Z.json") << "{}";
+  ASSERT_EQ(::chmod((data / "state/traces/trace-20261215T120000.123Z.json").c_str(), 0644), 0);
   ASSERT_EQ(::chmod((data / "spill/conversations").c_str(), 0700), 0);
   ASSERT_EQ(::chmod((data / "spill/conversations/artifact").c_str(), 0755), 0);
   ASSERT_EQ(::chmod((data / "state/calibration").c_str(), 0750), 0);
@@ -366,6 +370,10 @@ TEST(Doctor, WarnsOfOpenKeptState) {
   EXPECT_THAT(report.warnings, Contains(AllOf(HasSubstr("storage.state: calibration " +
                                                         (data / "state/calibration").string()),
                                               HasSubstr("mode 0750, not 0700"))));
+  EXPECT_THAT(report.warnings,
+              Contains(AllOf(
+                  HasSubstr("storage.state: trace captures " + (data / "state/traces").string()),
+                  HasSubstr("1 file with another owner, a mode other than 0600"))));
   EXPECT_THAT(report.warnings, Not(Contains(HasSubstr("spill/conversations:"))));
 }
 

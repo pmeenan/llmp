@@ -1862,7 +1862,9 @@ front door's and TLS keys and M6 the switching policy's.
   decision actually made (vision.md).
 - **Metrics** follow D-044's monitoring contract. **Traces** export the I/O
   timeline and scheduling in Perfetto/Chrome trace-event format for an
-  explicitly requested capture window (features.md).
+  explicitly requested capture window (D-147; the process recorder in
+  `base/trace.h`, its routes in `management/trace.h`,
+  [runtime-serving.md](runtime-serving.md#trace-capture)).
 - **Privacy.** Prompts, token IDs, rendered text and state contents are never
   logged (D-014, D-055). Routing and expert choices are captured only on an
   explicit management request (D-064). The runtime writes nothing to the

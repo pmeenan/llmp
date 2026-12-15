@@ -789,6 +789,7 @@ class Scheduler {
     // It took backing a parked eviction kept, which the VMM lane holds
     // until this load maps it (or releases it, unwinding).
     bool reuse = false;
+    std::uint64_t traced_ns = 0;  // left the queue, if a trace saw it (base/trace.h)
   };
   // An eviction's stages: a write-back's (the header's list), then the
   // unmap of managed backing, and for a handoff the park.
@@ -812,7 +813,8 @@ class Scheduler {
     std::optional<std::size_t> slot;
     bool write_back = false;
     bool handoff = false;
-    bool release_open = false;  // kReleasing and counted in releases_open_
+    bool release_open = false;    // kReleasing and counted in releases_open_
+    std::uint64_t traced_ns = 0;  // its write began, if a trace saw it (base/trace.h)
   };
   // Releases of parked backing no load took run a few at a time, so
   // thousands of them never take every mailbox from other work.

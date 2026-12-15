@@ -29,6 +29,7 @@
 #include "artifact/composition.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "base/trace.h"
 #include "cli/cli.h"
 #include "config/node_config.h"
 #include "import/archive_input.h"
@@ -39,6 +40,7 @@
 #include "management/jobs.h"
 #include "management/server.h"
 #include "platform/files.h"
+#include "platform/host_probe.h"
 #include "platform/job.h"
 #include "platform/lock_file.h"
 #include "platform/process.h"
@@ -569,6 +571,7 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
        .port = 0,
        .endpoints = {},
        .installed_dir = installed_dir,
+       .trace_dir = {},
        .bearer_token = std::nullopt,
        .allowed_hosts = {},
        .quiescence_timeout = std::chrono::seconds(1),
@@ -1082,6 +1085,196 @@ TEST(ManagementInstallTest, LiveHealthCallbackAndMultiBindEndpoints) {
     EXPECT_NE(resp.find("\"models_failed\":1"), std::string::npos);
   }
 
+  server.Stop();
+}
+
+// The trace capture's routes (D-147): status, start, stop, the file written
+// 0600 beneath a 0700 directory, and read back by name.
+TEST(ManagementServerTest, TraceCaptureStartStopWriteAndRead) {
+  TempDir tmp("trace");
+  const fs::path state_dir = tmp.path / "state";
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(state_dir);
+  fs::create_directories(installed_dir);
+  llmp::management::JobRunnerConfig jcfg;
+  jcfg.state_dir = state_dir;
+  jcfg.installed_dir = installed_dir;
+  jcfg.checkpoints_dir = tmp.path / "checkpoints";
+  llmp::management::JobManager mgr(jcfg);
+  llmp::management::ArtifactLeaseTracker leases;
+  llmp::management::ManagementServerConfig scfg;
+  scfg.endpoints = {{.address = "127.0.0.1", .ipv6 = false, .port = 0}};
+  scfg.installed_dir = installed_dir;
+  scfg.trace_dir = state_dir / "traces";
+  llmp::management::ManagementServer server(std::move(scfg), mgr, leases);
+  ASSERT_TRUE(server.Start().has_value());
+  const std::uint16_t port = server.port();
+  const auto get = [&](std::string_view path) {
+    return RawHttpExchange(
+        port, std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", path, port));
+  };
+  const auto post = [&](std::string_view path, std::string_view body) {
+    return RawHttpExchange(port,
+                           std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: "
+                                       "application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                       path, port, body.size(), body));
+  };
+  const auto body_of = [](const std::string& resp) {
+    const std::size_t at = resp.find("\r\n\r\n");
+    return at == std::string::npos ? std::string() : resp.substr(at + 4);
+  };
+
+  std::string resp = get("/llmp/v1/trace");
+  EXPECT_EQ(ParseStatusCode(resp), 200);
+  EXPECT_NE(resp.find("\"recording\":false"), std::string::npos);
+  EXPECT_NE(resp.find("\"files\":[]"), std::string::npos);
+  // A fetch or a delete before any capture is a 404 that makes no directory.
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/trace/files/trace-a.json")), 404);
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("DELETE /llmp/v1/trace/files/trace-a.json HTTP/1.1\r\nHost: "
+                                  "127.0.0.1:{}\r\nContent-Type: application/json\r\n"
+                                  "Content-Length: 0\r\n\r\n",
+                                  port))),
+            404);
+  EXPECT_FALSE(fs::exists(state_dir / "traces"));
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/trace/stop", "{}")), 409);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/trace/start", "{\"max_bytes\":1}")), 400);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/trace/start", "[]")), 400);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/trace/start")), 405);
+
+  resp = post("/llmp/v1/trace/start", "");
+  ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+  EXPECT_NE(resp.find("\"recording\":true"), std::string::npos);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/trace/start", "{}")), 409);
+  {
+    namespace trace = llmp::base::trace;
+    const std::uint64_t now = trace::Now();
+    trace::RecordSpan(trace::Track::kUnit, "decode", "model-a", now - 1000, now,
+                      {{.key = "members", .value = 2}});
+  }
+  EXPECT_NE(get("/llmp/v1/trace").find("\"events\":1"), std::string::npos);
+
+  resp = post("/llmp/v1/trace/stop", "{}");
+  ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+  auto stopped = llmp::base::json::Parse(body_of(resp));
+  ASSERT_TRUE(stopped.has_value());
+  const std::string file(stopped->root().find("file")->string());
+  EXPECT_EQ(stopped->root().find("events")->uint64(), 1U);
+  const fs::path written = state_dir / "traces" / file;
+  EXPECT_EQ(stopped->root().find("path")->string(), written.string());
+  EXPECT_EQ(fs::status(written).permissions() & fs::perms::all,
+            fs::perms::owner_read | fs::perms::owner_write);
+  EXPECT_EQ(fs::status(state_dir / "traces").permissions() & fs::perms::all, fs::perms::owner_all);
+  EXPECT_NE(get("/llmp/v1/trace").find("\"recording\":false"), std::string::npos);
+
+  resp = get(std::format("/llmp/v1/trace/files/{}", file));
+  ASSERT_EQ(ParseStatusCode(resp), 200);
+  const std::string trace_json = body_of(resp);
+  EXPECT_EQ(trace_json, ReadFile(written));
+  auto doc = llmp::base::json::Parse(trace_json);
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_NE(trace_json.find("\"name\":\"decode\""), std::string::npos);
+  EXPECT_NE(trace_json.find("\"units: model-a\""), std::string::npos);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/trace/files/..")), 400);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/trace/files/trace-missing.json")), 404);
+  EXPECT_EQ(ParseStatusCode(post(std::format("/llmp/v1/trace/files/{}", file), "{}")), 405);
+
+  // The bound leaves room for the stop's export (as large as the events'
+  // bytes again, or about twice): a third of the memory available is refused.
+  const auto available = llmp::platform::AvailableMemoryBytes();
+  ASSERT_TRUE(available.has_value());
+  resp = post("/llmp/v1/trace/start", std::format("{{\"max_bytes\":{}}}", *available / 3));
+  EXPECT_EQ(ParseStatusCode(resp), 400) << resp;
+  EXPECT_NE(get("/llmp/v1/trace").find("\"recording\":false"), std::string::npos);
+
+  // A stop never overwrites an earlier capture whose name its clock gives
+  // again (the same millisecond, or a clock stepped back): every name of
+  // the next two seconds is taken, and each keeps its bytes.
+  {
+    const auto from =
+        std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+    for (int ms = 1; ms <= 2000; ++ms) {
+      const auto at = from + std::chrono::milliseconds(ms);
+      std::ofstream(state_dir / "traces" / std::format("trace-{:%Y%m%dT%H%M%S}Z.json", at))
+          << "earlier";
+    }
+    ASSERT_EQ(ParseStatusCode(post("/llmp/v1/trace/start", "{}")), 200);
+    resp = post("/llmp/v1/trace/stop", "{}");
+    ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+    auto again = llmp::base::json::Parse(body_of(resp));
+    ASSERT_TRUE(again.has_value());
+    const std::string second(again->root().find("file")->string());
+    EXPECT_NE(ReadFile(state_dir / "traces" / second), "earlier");
+    EXPECT_EQ(ParseStatusCode(get(std::format("/llmp/v1/trace/files/{}", second))), 200);
+    std::size_t earlier = 0;
+    for (const auto& entry : fs::directory_iterator(state_dir / "traces")) {
+      if (entry.path().filename() != second && entry.path().filename() != file) {
+        EXPECT_EQ(ReadFile(entry.path()), "earlier") << entry.path();
+        ++earlier;
+      }
+    }
+    EXPECT_EQ(earlier, 2000U);
+
+    // The status lists every capture written (name, bytes, mtime), oldest
+    // first by mtime (the last stop's last, whatever its `-2` name); a name
+    // that is not a capture's is not listed.
+    std::ofstream(state_dir / "traces" / "notes.txt") << "kept";
+    resp = get("/llmp/v1/trace");
+    ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+    auto listed = llmp::base::json::Parse(body_of(resp));
+    ASSERT_TRUE(listed.has_value());
+    const auto files = listed->root().find("files");
+    ASSERT_TRUE(files && files->is_array());
+    ASSERT_EQ(files->size(), 2002U);
+    EXPECT_EQ(files->at(0).find("name")->string(), file);
+    EXPECT_EQ(files->at(files->size() - 1).find("name")->string(), second);
+    bool second_listed = false;
+    for (std::size_t i = 0; i < files->size(); ++i) {
+      const auto f = files->at(i);
+      if (i > 0) {
+        EXPECT_LE(files->at(i - 1).find("mtime")->uint64(), f.find("mtime")->uint64());
+      }
+      EXPECT_EQ(f.find("bytes")->uint64(),
+                fs::file_size(state_dir / "traces" / std::string(f.find("name")->string())));
+      EXPECT_GT(f.find("mtime")->uint64().value_or(0), 0U);
+      second_listed = second_listed || f.find("name")->string() == second;
+    }
+    EXPECT_TRUE(second_listed);
+
+    // Delete: a capture by name (then 404), never a path or another file.
+    const auto del = [&](std::string_view path) {
+      return RawHttpExchange(
+          port, std::format("DELETE {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: "
+                            "application/json\r\nContent-Length: 0\r\n\r\n",
+                            path, port));
+    };
+    resp = del(std::format("/llmp/v1/trace/files/{}", second));
+    ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+    EXPECT_FALSE(fs::exists(state_dir / "traces" / second));
+    EXPECT_EQ(ParseStatusCode(del(std::format("/llmp/v1/trace/files/{}", second))), 404);
+    EXPECT_EQ(ParseStatusCode(get(std::format("/llmp/v1/trace/files/{}", second))), 404);
+    EXPECT_EQ(ParseStatusCode(del("/llmp/v1/trace/files/notes.txt")), 400);
+    EXPECT_EQ(ParseStatusCode(del("/llmp/v1/trace/files/..")), 400);
+    EXPECT_EQ(ParseStatusCode(del("/llmp/v1/trace/files/trace-x/../../x.json")), 400);
+    EXPECT_EQ(ParseStatusCode(del("/llmp/v1/trace/files/trace-%2e%2e%2fx.json")), 400);
+    fs::create_directory(state_dir / "traces" / "trace-dir.json");
+    EXPECT_EQ(ParseStatusCode(del("/llmp/v1/trace/files/trace-dir.json")), 409);
+    EXPECT_TRUE(fs::is_directory(state_dir / "traces" / "trace-dir.json"));
+    EXPECT_TRUE(fs::exists(state_dir / "traces" / "notes.txt"));
+    // A delete is a mutating request: the D-064 guards apply.
+    EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                  port, std::format("DELETE /llmp/v1/trace/files/{} HTTP/1.1\r\nHost: "
+                                    "127.0.0.1:{}\r\n\r\n",
+                                    file, port))),
+              415);
+    EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                  port, std::format("DELETE /llmp/v1/trace/files/{} HTTP/1.1\r\nHost: "
+                                    "127.0.0.1:{}\r\nOrigin: http://evil.example\r\nContent-Type: "
+                                    "application/json\r\nContent-Length: 0\r\n\r\n",
+                                    file, port))),
+              403);
+    EXPECT_TRUE(fs::exists(state_dir / "traces" / file));
+  }
   server.Stop();
 }
 
@@ -2297,6 +2490,7 @@ TEST(ManagementServerTest, CancelBetweenComponentGrantsDoesNotBlockHttpAndDenies
        .port = 0,
        .endpoints = {},
        .installed_dir = installed_dir,
+       .trace_dir = {},
        .bearer_token = std::nullopt,
        .allowed_hosts = {},
        .quiescence_timeout = std::chrono::seconds(1),
@@ -3187,6 +3381,7 @@ TEST(ManagementServerTest, StartupRecoveryReconcilesInterruptedReplacementForHtt
        .port = 0,
        .endpoints = {},
        .installed_dir = installed_dir,
+       .trace_dir = {},
        .bearer_token = std::nullopt,
        .allowed_hosts = {},
        .quiescence_timeout = std::chrono::seconds(1),
@@ -3823,6 +4018,7 @@ TEST(QuiescenceRemovalTest, DirectorySyncFailuresFailClosedAndPreserveTombstone)
        .port = 0,
        .endpoints = {},
        .installed_dir = installed_dir,
+       .trace_dir = {},
        .bearer_token = std::nullopt,
        .allowed_hosts = {},
        .quiescence_timeout = std::chrono::seconds(1),

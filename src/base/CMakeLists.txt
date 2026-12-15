@@ -18,8 +18,9 @@ target_link_libraries(llmp_json PRIVATE llmp_warnings)
 
 # Invariant checks (check.h), typed identities (ids.h), byte counts
 # (bytes.h), process-lifetime retention (process_retention.h), SHA-256
-# (sha256.h) and XXH3 (xxh3.h).
-add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
+# (sha256.h), XXH3 (xxh3.h) and trace capture (trace.h).
+add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc
+                             trace.cc xxh3.cc)
 target_include_directories(llmp_base PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_base PRIVATE llmp_warnings)
 

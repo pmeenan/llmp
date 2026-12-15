@@ -964,6 +964,13 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       - [x] **`/healthz` and `/readyz` on the chat listener** (D-145; slice
             A1): liveness and readiness probes without credentials, fixed
             bodies, rendered on the I/O thread (runtime-serving.md).
+      - [x] **Perfetto trace export and trace capture** (slice D2, D-147):
+            management-API start/stop/status/list/fetch/delete of a bounded
+            capture of the driver's units, swaps, page-ins/outs, reclaims,
+            spills and requests, written as Chrome JSON (0600) for Perfetto
+            ([runtime-serving.md](runtime-serving.md#trace-capture)); an
+            A→B→A capture (Qwen2.5-0.5B FP16 ↔ EXL3 4.0bpw) validated on
+            `spark` 2026-12-15: 1,993 events, no drops, 16 page-in rows.
       - [ ] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
             2026-10-22; D-044): this item's first slice.
             [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (read at

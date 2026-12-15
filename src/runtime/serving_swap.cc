@@ -21,11 +21,13 @@
 #include <utility>
 #include <vector>
 
+#include "base/trace.h"
 #include "memory/reclaim.h"
 #include "platform/memory_pressure.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
 #include "runtime/serving_support.h"
+#include "runtime/serving_trace.h"
 #include "runtime/swap_room.h"
 
 namespace llmp::runtime {
@@ -1026,6 +1028,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     std::shared_ptr<scheduler::EvictionReceipt> previous;
     ~Measurement() {
       parts.ended_ = parts.ready == Clock::time_point{} ? Clock::now() : parts.ready;
+      if (base::trace::Enabled()) TraceSwap(parts, parts.ended_);
       if (parts.diagnostic.enabled) {
         // Freeze driver phases and cumulative lane snapshots at activation
         // end. Observing this receipt after another activation never extends

@@ -9,7 +9,9 @@
 // - Routes: /llmp/v1/health, /llmp/v1/models, /llmp/v1/models/{id},
 //   POST /llmp/v1/models/import, DELETE /llmp/v1/models/{id},
 //   /llmp/v1/jobs, /llmp/v1/jobs/{id}, /llmp/v1/jobs/{id}/cancel,
-//   /llmp/v1/jobs/{id}/retry
+//   /llmp/v1/jobs/{id}/retry; with a trace directory, the trace capture
+//   (management/trace.h): GET /llmp/v1/trace, POST /llmp/v1/trace/start,
+//   POST /llmp/v1/trace/stop, GET and DELETE /llmp/v1/trace/files/{name}
 
 #ifndef LLMP_MANAGEMENT_SERVER_H_
 #define LLMP_MANAGEMENT_SERVER_H_
@@ -48,6 +50,9 @@ struct ManagementServerConfig {
   // bind_address/port and listens on every endpoint.
   std::vector<config::ClientEndpoint> endpoints;
   std::filesystem::path installed_dir;
+  // Where trace captures are written (the state role's traces/); empty: no
+  // trace routes.
+  std::filesystem::path trace_dir;
   std::optional<std::string> bearer_token;  // optional; required for non-loopback
   std::vector<std::string> allowed_hosts;
   std::chrono::milliseconds quiescence_timeout{std::chrono::seconds(5)};

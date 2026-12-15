@@ -32,6 +32,7 @@
 #include "base/work_pulse.h"
 #include "chat/chat.h"
 #include "config/node_config.h"
+#include "config/storage_roles.h"
 #include "management/jobs.h"
 #include "management/server.h"
 #include "platform/event_loop.h"
@@ -596,6 +597,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
             mgmt_cfg.port = mgmt_cfg.endpoints.front().port;
           }
           mgmt_cfg.installed_dir = roles.installed;
+          mgmt_cfg.trace_dir = roles.state / config::kTracesDirectory;
           if (config.management.auth_token_file) {
             auto token = ReadManagementAuthToken(*config.management.auth_token_file);
             if (!token) {
@@ -643,7 +645,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                                      e.address, e.ipv6 ? "]" : "", ports[i]);
               }
               Say(log, std::format("the management route listens on {} (/llmp/v1/health, "
-                                   "/llmp/v1/models, /llmp/v1/jobs)",
+                                   "/llmp/v1/models, /llmp/v1/jobs, /llmp/v1/trace)",
                                    where));
             }
           }

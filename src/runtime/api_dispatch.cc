@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/trace.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/decision_record.h"
 #include "scheduler/cohort_policy.h"
@@ -1056,6 +1057,20 @@ void Server::FinishResponse(Pending& pending, Stream& stream,
       stream.pauses() == 0
           ? std::string()
           : std::format(", paused {} times for its client to read", stream.pauses())));
+  if (base::trace::Enabled()) {  // queued, then served (D-147); counts only (D-014)
+    namespace trace = base::trace;
+    const std::uint64_t queued = trace::Ns(channel.queued_at);
+    const std::uint64_t began = trace::Ns(started);
+    const std::uint64_t ended = trace::Now();
+    const std::string_view model = pending.request.model;
+    trace::RecordSpan(trace::Track::kRequest, "request", model, queued, ended,
+                      {{.key = "status", .value = static_cast<std::uint64_t>(status)},
+                       {.key = "prompt_tokens", .value = u.prompt_tokens},
+                       {.key = "cached_tokens", .value = u.cached_tokens},
+                       {.key = "completion_tokens", .value = u.completion_tokens}});
+    trace::RecordSpan(trace::Track::kRequest, "queued", model, queued, began);
+    trace::RecordSpan(trace::Track::kRequest, "served", model, began, ended);
+  }
   // A large request's many small allocations, freed with it, go back to
   // the system once it is gone (TrimIfOwed).
   trim_owed_ = trim_owed_ || pending.charge.bytes() >= kTrimAfterBytes;

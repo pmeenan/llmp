@@ -624,6 +624,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
 std::expected<void, std::string> NodeBackend::Advance(
     std::span<api::CooperativeBackend::Work* const> work) {
   server_.TouchActivity();
+  const auto traced = TraceUnit();
   if (auto valid = CheckCohort(work); !valid) {
     return valid;
   }

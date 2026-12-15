@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "base/check.h"
+#include "base/trace.h"
 #include "base/xxh3.h"
 #include "execution/sampling.h"
 #include "runtime/cohort_capacity.h"
@@ -417,6 +418,15 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
                                                                      std::size_t tokens);
 
   void Fail(std::string what);
+
+  // The unit NextUnit selected, as a trace span over its Advance (D-147;
+  // serving_trace.cc): nothing unless a capture records, and off only an
+  // inline load and branch.
+  base::trace::Scope TraceUnit() const {
+    if (!base::trace::Enabled()) return {};
+    return TracedUnit();
+  }
+  base::trace::Scope TracedUnit() const;
 
   // Collects ready activation receipts without draining outstanding work.
   void CollectSwaps();

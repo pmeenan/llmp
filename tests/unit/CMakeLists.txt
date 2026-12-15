@@ -100,6 +100,10 @@ add_executable(base_test base_test.cc)
 target_link_libraries(base_test PRIVATE llmp_report llmp_base)
 llmp_gtest(base_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(trace_test trace_test.cc)
+target_link_libraries(trace_test PRIVATE llmp_base llmp_json)
+llmp_gtest(trace_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(platform_test platform_test.cc)
 target_link_libraries(platform_test PRIVATE llmp_platform)
 llmp_gtest(platform_test TEST_PREFIX unit. PROPERTIES LABELS unit

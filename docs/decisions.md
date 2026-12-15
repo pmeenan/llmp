@@ -39,6 +39,73 @@ one Spark and on two.
 
 ---
 
+## D-147: Trace capture through the management API, exported as Chrome JSON for Perfetto  (2026-12-15, status: accepted — orchestrator for M6 slice D2 under D-064's public-surface rules; implements features.md's trace export and architecture.md's "Observability and privacy")
+
+**Decision.** The node records a timeline only while the local management API
+(D-064) asks it to, and writes each capture as one Chrome JSON trace-event file
+that Perfetto (ui.perfetto.dev, `trace_processor`) and `chrome://tracing` open.
+
+- **Routes** (management listener, its browser guards and optional bearer
+  token): `GET /llmp/v1/trace` (status: recording, events held, drops, bound,
+  and the captures written with their bytes and mtimes),
+  `POST /llmp/v1/trace/start` (`{}` or `{"max_bytes": N}`), `POST
+  /llmp/v1/trace/stop` (writes the file, answers its name, path, size and
+  counts), `GET /llmp/v1/trace/files/{name}` (a written capture's bytes, for a
+  client that cannot read the runtime's state directory), `DELETE
+  /llmp/v1/trace/files/{name}` (removes one; 404 if absent). One capture at a
+  time (409 otherwise); no time limit (D-102): it records until stopped.
+- **Bound:** the capture's event memory, `max_bytes`, by default 1/64 of the
+  host memory available at start and never more than 1/4 of it (the file,
+  up to about twice the events' bytes, is read whole by a fetch, which
+  copies it once more, within half the memory available); past it the
+  oldest events are dropped and counted (`dropped`), never blocking a lane.
+  A capture holds only spans that began after it started. The stop streams
+  the JSON to the file in 1 MiB pieces (never whole in memory); a filesystem
+  that fills meanwhile is a 507, the capture discarded.
+- **Files:** `<state>/traces/trace-<UTC time>.json` (`-2` on when that name
+  is taken: a stop never overwrites a capture), the directory 0700, the file
+  0600, written to `<name>.tmp`, synced and renamed (D-073); listed oldest
+  first by mtime; `llmp doctor` warns of open modes there as for the
+  calibration records. Only the owner removes them (the delete
+  route, or the file): no retention or count cap (D-102).
+- **Events:** the driver's units per model (prefill chunks and their reuse,
+  checkpoint and scoring units, decode and verify steps, joined waves, swaps,
+  output drains, media waits), each swap with its evict, restore, page-in and
+  setup parts and byte counts, every extent's page-in and write-back (from
+  when it starts moving, so a row is a transfer in flight, not a queued one;
+  an eviction that only drops backing is counted in its swap or reclaim, not
+  drawn), reclaim decisions with bytes by kind and their purpose, conversation-state spills and
+  restores, and chat requests queued then served with token counts and status.
+- **Privacy (D-014):** an event holds static names, model aliases, a reason the
+  code states and integers. It has no field for prompt or output text or token
+  IDs; its two short text fields keep printable ASCII only.
+- **Cost:** off, each hook is one relaxed atomic load and a branch; on, a
+  fixed-size record copied into the capture's ring under a mutex.
+- **Format:** the JSON object form (`traceEvents`, `otherData` with `format:
+  "llmp-trace"`, `version: 1`, event and drop counts), every event a complete
+  (`X`) slice; overlapping events of a track are spread over extra rows,
+  nested ones share their parent's row. Timestamps are the steady clock's µs.
+
+**Context.** features.md confirmed trace export in a standard viewer format
+for M6's diagnostics (2026-09-21) so no timeline UI is built early;
+architecture.md keeps telemetry in bounded buffers behind the management API.
+Chrome's JSON is dependency-free and Perfetto reads it; Perfetto's protobuf
+format would add a dependency or a hand-written encoder for no gain at these
+event rates. No tracing existed before (no NVTX, no event ring), so the
+recorder is new and process-wide in `base` (every lane, the scheduler's
+included, records without plumbing).
+
+**Consequences.** The management API gains five routes (surface version
+unchanged: additive). The runtime writes into its state role's `traces/`.
+A capture holds aliases and timings of the owner's own work, readable by
+whoever may call the management API.
+
+**Reopen if.** Captures need to run continuously (a flight recorder) or across
+nodes (M4's cluster), event rates outgrow a mutex, or the JSON's size makes
+Perfetto's protobuf format worth its encoder.
+
+---
+
 ## D-146: Share immutable state by aliasing extents, not by block tables (2026-12-15, status: proposed — M6 slice R0; load-bearing: state layout and sharing; implements the owner's 2026-12-15 direction that sharing is generic across families; amends retention-policy.md's whole-block alignment of shared-prefix entries)
 
 **Decision.** Branches share state a contract marks immutable once written by

@@ -40,6 +40,7 @@
 
 #include "base/bounded_queue.h"
 #include "base/bytes.h"
+#include "base/trace.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
 #include "expected_error.h"
@@ -1158,6 +1159,64 @@ TEST_P(PageInTest, EvictionReleasesBackingAndReloadsAreIdentical) {
     EXPECT_TRUE(Loaded(i, moved_));
   }
   EXPECT_EQ(memory_.backings(), baseline_ + kExtents);
+}
+
+// A trace capture (base/trace.h, D-147) records every extent's page-in and
+// every write-back (a page-out) with its bytes, but not an eviction that
+// only drops its backing; off, nothing.
+TEST_P(PageInTest, ATraceCaptureRecordsEachPageInAndWriteBack) {
+  namespace trace = llmp::base::trace;
+  struct Stopped {
+    Stopped() = default;
+    Stopped(const Stopped&) = delete;
+    Stopped& operator=(const Stopped&) = delete;
+    Stopped(Stopped&&) = delete;
+    Stopped& operator=(Stopped&&) = delete;
+    ~Stopped() { (void)trace::Process().Stop(); }
+  } stopped;
+  Build();
+  const ExtentId state = AddState(0);
+  const Closure restore = catalog_.ClosureOfExtents(std::vector{state}).value();
+  ASSERT_TRUE(trace::Process().Start(4 * kExtents));
+  LoadProgram::Report report;
+  ASSERT_TRUE(scheduler_->Start(1, Load(report, All())).has_value());
+  Settle();
+  ASSERT_EQ(report.outcome, TaskOutcome::kSucceeded);
+  std::vector<ExtentId> out = extents_;
+  out.push_back(state);
+  EvictProgram::Report evicted;
+  ASSERT_TRUE(scheduler_->Start(2, Evicting(evicted, out)).has_value());
+  Settle();
+  ASSERT_EQ(evicted.outcome, TaskOutcome::kSucceeded);
+  LoadProgram::Report restored;
+  ASSERT_TRUE(scheduler_->Start(3, Load(restored, restore)).has_value());
+  Settle();
+  ASSERT_EQ(restored.outcome, TaskOutcome::kSucceeded);
+  const auto capture = trace::Process().Stop();
+  ASSERT_TRUE(capture.has_value());
+  std::vector<std::uint64_t> in;
+  std::vector<std::uint64_t> written;
+  for (const trace::Event& e : capture->events) {
+    if (e.track != trace::Track::kPageIn && e.track != trace::Track::kPageOut) continue;
+    EXPECT_EQ(e.name, e.track == trace::Track::kPageIn ? "page-in" : "page-out");
+    ASSERT_GE(e.arg_count, 2U);
+    EXPECT_EQ(e.args[0].key, "extent");
+    EXPECT_EQ(e.args[1].key, "bytes");
+    EXPECT_EQ(e.args[1].value, kSize);
+    (e.track == trace::Track::kPageIn ? in : written).push_back(e.args[0].value);
+  }
+  std::vector<std::uint64_t> expected;
+  for (const ExtentId extent : out) expected.push_back(extent.index());
+  std::ranges::sort(expected);
+  std::ranges::sort(in);
+  EXPECT_EQ(in, expected);  // each weight extent once, then the state's restore
+  EXPECT_EQ(written, std::vector<std::uint64_t>{state.index()});
+  // Off: a reload records nothing.
+  LoadProgram::Report reloaded;
+  ASSERT_TRUE(scheduler_->Start(4, Load(reloaded, All())).has_value());
+  Settle();
+  ASSERT_EQ(reloaded.outcome, TaskOutcome::kSucceeded);
+  EXPECT_EQ(trace::Process().status().events, 0U);
 }
 
 // A materialization that meets an eviction in flight waits for it, then

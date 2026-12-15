@@ -3417,6 +3417,74 @@ nothing serves this text.
   `llmp_memory_budget_bytes` and `llmp_memory_charged_bytes{part}` (`fixed`,
   `workspace`, `plan_floor`, `request`, `token`).
 
+## Trace capture
+
+A trace capture records the node's timeline for a window the owner chooses
+and writes it as a Chrome JSON trace that [Perfetto](https://ui.perfetto.dev)
+and `chrome://tracing` open (D-147). It is off by default; off, each hook in
+the driver, the scheduler and the chat route costs one relaxed atomic load and
+a branch. The management API (D-064) controls it:
+
+    GET    /llmp/v1/trace               recording or not, events held, drops, the bound;
+                                        the captures written (name, bytes, mtime)
+    POST   /llmp/v1/trace/start         {} or {"max_bytes": N}; 409 while one records
+    POST   /llmp/v1/trace/stop          writes the capture; its file, path, bytes, counts
+    GET    /llmp/v1/trace/files/{name}  a written capture's bytes
+    DELETE /llmp/v1/trace/files/{name}  removes a written capture (404 if absent)
+
+```sh
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8115/llmp/v1/trace/start
+# ... the work to look at ...
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8115/llmp/v1/trace/stop
+curl -s localhost:8115/llmp/v1/trace/files/trace-20261215T120000.123Z.json > trace.json
+curl -s -X DELETE -H 'Content-Type: application/json' \
+  localhost:8115/llmp/v1/trace/files/trace-20261215T120000.123Z.json
+```
+
+- **Bound (D-102):** `max_bytes` bounds the capture's event memory (one event
+  is a fixed-size record of a few hundred bytes); by default 1/64 of the host
+  memory available when it starts, never more than 1/4 of it (its file, up
+  to about twice as large, is read whole by a fetch, which copies it once
+  more). A full capture drops its oldest events and counts them (`dropped`);
+  it never blocks the driver or grows. A capture holds only spans that began
+  after it started (one begun earlier, in another capture or while off, is
+  not recorded). There is no time limit: it records until stopped.
+- **Files:** `<storage.state>/traces/trace-<UTC time>.json` (`-2` on when
+  that name is taken, never overwriting a capture), 0600 beneath a 0700
+  directory (D-073). The stop streams the JSON in 1 MiB pieces into
+  `<name>.tmp`, syncs it and renames it, so the document is never whole in
+  memory and no partial capture is left; a filesystem that fills meanwhile
+  is a 507, the capture discarded. Nothing removes them but the owner:
+  `DELETE /llmp/v1/trace/files/{name}` (or the file itself); there is no
+  retention or count cap (D-102), so captures left behind take the state
+  filesystem's room. The status lists them oldest first (by mtime). A fetch
+  reads at most half the memory available (507 past it; 503 when it is
+  unknown); a fetch or delete never creates the directory (404).
+- **Rows and events:** `units: <alias>`, a row per model: each driver unit
+  (`prefill`, `prefill reuse`, `prefill checkpoint`, `prefill scores`,
+  `prefill wave`, `decode`, `verify`, `swap`, `output`, `media wait`) with its
+  members and rows; a unit's span is the host's time in its `Advance` call
+  (what it queued, not the GPU's completion) and is recorded even when the
+  cohort check refuses the unit. `swaps`: each switch (`model` the incoming alias, `detail`
+  the outgoing one) with its `evict`, `restore`, `page-in` and `setup` parts
+  nested in it (SwapParts) and its bytes read, evicted and spilled.
+  `page-ins`: every extent's page-in, from leaving the pager's queue to
+  resident; `page-outs`: every write-back (state written to its spill place),
+  from its write starting to settled; each with its bytes. They show transfers
+  in flight (landed reads at most the landing zone's window), not queued ones;
+  an eviction that only drops backing is not drawn, its swap or reclaim counts
+  its bytes. A swap's state goes out as write-backs and comes back as page-ins
+  under its `restore` part. `reclaim`: each reclaim decision, its purpose,
+  bytes needed and freed, and freed bytes by kind (graphs, plans, idle
+  weights, idle state, token history). `state spill/restore`: a
+  conversation's state spilled on its own (idle, or set aside for another
+  conversation) or restored, with its bytes. `requests`: each chat request
+  from its arrival, `queued` then `served`, with its status and token counts.
+  Where a track's events overlap (page-ins in flight, concurrent requests)
+  they take extra rows, `(2)` on.
+- **Privacy (D-014):** names, aliases, the code's reasons and integers only;
+  never prompt or output text, never token IDs.
+
 ## Limits
 
 - One process, one model resident at a time: M3's full swap. Partial

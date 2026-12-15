@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "management/trace.h"
 #include "platform/files.h"
 #include "platform/sockets.h"
 
@@ -152,6 +153,8 @@ std::string_view StatusReason(int status) {
       return "Unsupported Media Type";
     case 503:
       return "Service Unavailable";
+    case 507:
+      return "Insufficient Storage";
     default:
       return "Internal Server Error";
   }
@@ -844,6 +847,42 @@ void ManagementServer::HandleConnection(int client_fd) {
       SendResponse(client_fd, 202, SerializeJobRecord(*retried));
       return;
     }
+  }
+
+  // The trace capture (D-147): GET /llmp/v1/trace, POST /llmp/v1/trace/start
+  // and /llmp/v1/trace/stop, GET and DELETE /llmp/v1/trace/files/{name}.
+  constexpr std::string_view kTrace = "/llmp/v1/trace";
+  constexpr std::string_view kTraceFiles = "/llmp/v1/trace/files/";
+  const bool status_route = req.path == kTrace;
+  const bool start_route = req.path == "/llmp/v1/trace/start";
+  const bool stop_route = req.path == "/llmp/v1/trace/stop";
+  const bool file_route = req.path.starts_with(kTraceFiles);
+  if (!config_.trace_dir.empty() && (status_route || start_route || stop_route || file_route)) {
+    const bool deleting = file_route && req.method == "DELETE";
+    if (!deleting && req.method != (start_route || stop_route ? "POST" : "GET")) {
+      SendError(client_fd, 405, "method not allowed");
+      return;
+    }
+    const std::string_view file = std::string_view(req.path).substr(
+        file_route ? kTraceFiles.size() : req.path.size());
+    TraceReply reply;
+    if (status_route) {
+      reply = TraceStatus(config_.trace_dir);
+    } else if (start_route) {
+      reply = StartTrace(req.body);
+    } else if (stop_route) {
+      reply = StopTrace(config_.trace_dir);
+    } else if (deleting) {
+      reply = DeleteTrace(config_.trace_dir, file);
+    } else {
+      reply = ReadTrace(config_.trace_dir, file);
+    }
+    if (reply) {
+      SendResponse(client_fd, 200, *reply);
+    } else {
+      SendError(client_fd, reply.error().status, reply.error().message);
+    }
+    return;
   }
 
   SendError(client_fd, 404, "management route not found");

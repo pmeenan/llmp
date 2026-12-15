@@ -22,6 +22,7 @@
 
 #include "base/bytes.h"
 #include "base/check.h"
+#include "base/trace.h"
 #include "catalog/catalog.h"
 #include "providers/direct_reader.h"
 #include "scheduler/commands.h"
@@ -437,7 +438,9 @@ void Scheduler::Proceed(catalog::ExtentId extent) {
   Load& load = found->second;
   if (load.stage == Stage::kQueued) {
     // Starting: count it among the landed loads in flight, then map its
-    // backing or go straight on.
+    // backing or go straight on. Its trace span (D-147) starts here: what
+    // waits for the window is not in flight yet.
+    load.traced_ns = base::trace::Enabled() ? base::trace::Now() : 0;
     if (load.source.landed) {
       load.started = true;
       ++started_;
@@ -738,6 +741,13 @@ void Scheduler::EndLoad(catalog::ExtentId extent, bool loaded) {
   if (settings_.observer != nullptr) {
     settings_.observer->Staged(extent, loaded ? PageInEvent::kResident : PageInEvent::kFailed);
   }
+  if (load.traced_ns != 0 && base::trace::Enabled()) {
+    base::trace::RecordSpan(
+        base::trace::Track::kPageIn, loaded ? "page-in" : "page-in (failed)", {}, load.traced_ns,
+        base::trace::Now(),
+        {{.key = "extent", .value = extent.index()},
+         {.key = "bytes", .value = catalog_.Describe(extent)->descriptor.size.value()}});
+  }
   // A task that joined after every other waiter left was waiting for the
   // drain, not the contents: it is not told of a failure it did not cause.
   for (const TaskId waiter : load.waiters) {
@@ -943,7 +953,9 @@ std::expected<Readiness, WorkError> Scheduler::Evict(TaskId task, catalog::Exten
                       .slot = std::nullopt,
                       .write_back = write_back,
                       // Only managed backing is kept: unmanaged stays mapped anyway.
-                      .handoff = options.handoff && place.backing.has_value()};
+                      .handoff = options.handoff && place.backing.has_value(),
+                      .release_open = false,
+                      .traced_ns = 0};
   if (eviction.receipt) eviction.receipt->Begin();
   eviction.waiters.reserve(settings_.waiters);
   eviction.waiters.push_back(task);
@@ -958,6 +970,7 @@ std::expected<Readiness, WorkError> Scheduler::Evict(TaskId task, catalog::Exten
     return Readiness::kWaiting;
   }
   eviction.stage = writes ? EvictStage::kWriting : EvictStage::kUnmapping;
+  if (writes) eviction.traced_ns = base::trace::Enabled() ? base::trace::Now() : 0;
   if (!OpenEvictStage(extent, eviction)) {
     blocked_.push_back(extent);
   }
@@ -979,6 +992,7 @@ void Scheduler::ProceedEviction(catalog::ExtentId extent) {
   *slot = SlotState::kBusy;
   eviction.slot = static_cast<std::size_t>(slot - slots_.begin());
   eviction.stage = EvictStage::kCopyOut;
+  eviction.traced_ns = base::trace::Enabled() ? base::trace::Now() : 0;  // writing (D-147)
   if (!OpenEvictStage(extent, eviction)) {
     blocked_.push_back(extent);
   }
@@ -1259,6 +1273,14 @@ void Scheduler::EndEviction(catalog::ExtentId extent, bool evicted) {
   if (eviction.receipt)
     eviction.receipt->End(
         false, catalog_.OccupancyOf(catalog_.Describe(extent)->descriptor.domain).Total().value());
+  if (eviction.traced_ns != 0 && base::trace::Enabled()) {
+    base::trace::RecordSpan(
+        base::trace::Track::kPageOut, evicted ? "page-out" : "page-out (refused)", {},
+        eviction.traced_ns, base::trace::Now(),
+        {{.key = "extent", .value = extent.index()},
+         {.key = "bytes", .value = catalog_.Describe(extent)->descriptor.size.value()},
+         {.key = "handoff", .value = eviction.handoff ? 1U : 0U}});
+  }
   // Only the evictor is told of a refusal: a task materializing the extent
   // finds it resident again.
   for (const TaskId waiter : eviction.waiters) {
