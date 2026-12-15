@@ -438,6 +438,13 @@ struct ModelSettings {
   // The default chat_template_kwargs, a JSON object as written ("": none); a
   // request's own entries win name by name (CTK).
   Setting<std::string> chat_template_kwargs;
+  // Model switching (D-069; config::Switching): the model's override, else
+  // [client]'s. The chat route's scheduler reads them from the entry
+  // (config::ModelEntry::switching); here for the settings listing.
+  Setting<std::string> switching_policy;
+  Setting<std::uint32_t> model_turn_seconds;
+  Setting<std::uint32_t> minimum_run_seconds;
+  Setting<std::uint32_t> max_switch_pauses;
   Setting<std::uint32_t> draft_rows;
   // Without a drafter: drafts copied from the request's own history (0: off).
   Setting<std::uint32_t> history_rows;

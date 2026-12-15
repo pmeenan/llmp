@@ -3,6 +3,8 @@
 
 #include "scheduler/cohort_policy.h"
 
+#include <algorithm>
+
 namespace llmp::scheduler {
 namespace {
 
@@ -41,8 +43,46 @@ const char* Name(std::optional<CohortPolicy::Point> point) {
 
 }  // namespace
 
-bool CohortPolicy::Turning() const {
-  return progressed_ && (other_model_ || role_ == Role::kSubstitute);
+void CohortPolicy::See(const Queue& queue, Clock::time_point now) {
+  other_model_ = queue.other.has_value();
+  if (role_ == Role::kPrimary) {
+    waiting_ = queue.other_class;
+    if (!other_model_) {
+      waiter_since_.reset();  // refreshed each look: a departed request stops waiting
+    } else if (!waiter_since_) {
+      waiter_since_ = now;
+    }
+  } else {
+    waiting_ = originals_;  // waiting since the substitute began
+  }
+}
+
+CohortPolicy::Clock::duration CohortPolicy::WaiterSince() const {
+  // What the waiter waited during a swap (residency cost, not useful work)
+  // does not count.
+  return std::max(*waiter_since_, turn_since_) - turn_since_;
+}
+
+CohortPolicy::Clock::time_point CohortPolicy::IntoTurn(Clock::duration d) const {
+  return d > Clock::time_point::max() - turn_since_ ? Clock::time_point::max() : turn_since_ + d;
+}
+
+std::optional<CohortPolicy::Clock::time_point> CohortPolicy::SwitchDue() const {
+  // A turn must advance useful work before it yields (a resumed one too).
+  if (!progressed_ || !Waited() || !waiter_since_) {
+    return std::nullopt;
+  }
+  const std::optional<Clock::duration> at =
+      rules_.PauseAt(running_, waiting_, WaiterSince(), pauses_);
+  return at ? std::optional(IntoTurn(*at)) : std::nullopt;
+}
+
+std::optional<CohortPolicy::Clock::time_point> CohortPolicy::StarvedDue() const {
+  if (!progressed_ || !Waited() || !waiter_since_) {
+    return std::nullopt;
+  }
+  const std::optional<Clock::duration> at = rules_.StarvedAt(WaiterSince());
+  return at ? std::optional(IntoTurn(*at)) : std::nullopt;
 }
 
 std::expected<CohortPolicy::Action, std::string> CohortPolicy::Decide(const View& view) {
@@ -54,40 +94,53 @@ std::expected<CohortPolicy::Action, std::string> CohortPolicy::Decide(const View
   const Head head = view.queue.head;
   Action action;
   switch (view.point) {
-    case Point::kPass:
+    case Point::kPass: {
       // Refreshed each pass: a departed competing request does not keep a
       // cohort draining, unless a continuation already retired for it.
-      other_model_ = view.queue.other.has_value();
+      running_ = view.running;
+      pauses_ = view.pauses;
+      See(view.queue, view.now);
       release_ = view.release_pending;
       drain_ = head == Head::kOtherModel || head == Head::kIncompatible || suspended_ ||
                (role_ == Role::kSubstitute && formed_);
-      {
-        const bool over = progressed_ && view.now - turn_since_ >= turn_;
-        action.yield_for_switch = suspended_ || (Turning() && over);
-        // A release waits at most for the turn's end, and the node is not
-        // idle at it (its members still run, or pause for another model):
-        // answered busy, the turn going on or rotating as it would without it.
-        action.release_busy = release_ && over;
-        if (action.release_busy) release_ = false;
-      }
+      const std::optional<Clock::time_point> due = SwitchDue();
+      action.yield_for_switch = suspended_ || (due && view.now >= *due);
+      // A release waits at most for the quantum's end, and the node is not
+      // idle at it (its members still run, or pause for another model):
+      // answered busy, the turn going on or rotating as it would without it.
+      action.release_busy =
+          release_ && progressed_ && rules_.quantum && view.now >= IntoTurn(*rules_.quantum);
+      if (action.release_busy) release_ = false;
       break;
+    }
     case Point::kAdmit:
       // A competing request found during refill arms the turn as well.
-      other_model_ = view.queue.other.has_value();
+      See(view.queue, view.now);
       release_ = release_ || view.release_pending;
       if (head == Head::kOtherModel || head == Head::kIncompatible) drain_ = true;
       action.admit = !drain_ && head == Head::kCompatible && view.active < view.capacity &&
                      view.attempts < view.capacity;
       break;
-    case Point::kWait:
+    case Point::kWait: {
+      running_ = view.running;
+      pauses_ = view.pauses;
       formed_ = true;
       action.blocks_waiters = drain_ || view.active >= view.capacity || view.suspended_elsewhere;
       // A wait for paused readers lasts at most to the turn's end: there
-      // the members pause for another model, or a waiting release is answered.
-      if ((!switch_attempted_ && Turning()) || (progressed_ && release_)) {
-        action.wake = turn_since_ + turn_;
+      // the members pause for what waits, or a waiting release is answered.
+      // After a refused attempt, once more at the starvation bound if the
+      // attempt came before it; never a spin on a passed one.
+      if (const std::optional<Clock::time_point> due = SwitchDue(); due && !attempted_) {
+        action.wake = *due;
+      } else if (const std::optional<Clock::time_point> starved = StarvedDue();
+                 due && starved && *attempted_ < *starved) {
+        action.wake = *starved;
+      }
+      if (progressed_ && release_ && rules_.quantum) {
+        action.wake = std::min(action.wake, IntoTurn(*rules_.quantum));
       }
       break;
+    }
     case Point::kEnd:
       // At most one substitute call: a substitute returns its continuations
       // to its caller instead of nesting another turn.
@@ -99,7 +152,7 @@ std::expected<CohortPolicy::Action, std::string> CohortPolicy::Decide(const View
 }
 
 void CohortPolicy::UnitCompleted(Clock::time_point now, Unit unit) {
-  switch_attempted_ = false;
+  attempted_.reset();
   if (unit == Unit::kSwap) {
     turn_since_ = now;  // residency cost is not useful work
     progressed_ = false;

@@ -124,7 +124,7 @@ TEST(Admission, SameClassRunsToCompletion) {
 // boundary, after its minimum run; the paused request's state stays
 // charged; the paused request resumes next, ahead of other waiting work.
 TEST(Admission, InteractivePausesBackgroundAtABoundary) {
-  PolicySettings settings{.minimum_run = 5, .pause_cap = 1};
+  PolicySettings settings{.switching = {.minimum_run = 5, .pause_cap = 1}};
   Node node(100, settings);
   Admission& admission = node.admission;
   const RequestId a = Admit(admission, Spec(20, 50, RequestClass::kBackground, 100));
@@ -146,7 +146,7 @@ TEST(Admission, InteractivePausesBackgroundAtABoundary) {
 }
 
 TEST(Admission, RunToCompletionNeverPauses) {
-  Node node(100, PolicySettings{.policy = SwitchingPolicy::kRunToCompletion});
+  Node node(100, PolicySettings{.switching = {.policy = SwitchingPolicy::kRunToCompletion}});
   Admission& admission = node.admission;
   const RequestId a = Admit(admission, Spec(20, 50, RequestClass::kBackground));
   (void)Admit(admission, Spec(20, 50, RequestClass::kInteractive));
@@ -155,8 +155,9 @@ TEST(Admission, RunToCompletionNeverPauses) {
 
 // Time-slicing alternates, bounded by the quantum and the pause cap.
 TEST(Admission, TimeSlicingIsBounded) {
-  Node node(100, PolicySettings{
-                     .policy = SwitchingPolicy::kTimeSlicing, .pause_cap = 2, .time_slice = 4});
+  Node node(100, PolicySettings{.switching = {.policy = SwitchingPolicy::kTimeSlicing,
+                                              .quantum = 4,
+                                              .pause_cap = 2}});
   Admission& admission = node.admission;
   const RequestId a = Admit(admission, Spec(20, 30));
   const RequestId b = Admit(admission, Spec(20, 30));
@@ -165,6 +166,36 @@ TEST(Admission, TimeSlicingIsBounded) {
   // B is A's substitute: it is not paused while A is paused for it.
   EXPECT_FALSE(admission.Boundary(b, 1, 100).value().paused.has_value());
   EXPECT_EQ(admission.Retire(b, 101).value().run, a);
+}
+
+// Priority-aware with a quantum, as the runtime configures it (D-069 as
+// amended 2026-10-03): one class takes turns at the quantum, and a lower
+// class never pauses a higher one.
+TEST(Admission, PriorityAwareTimeSlicesOneClassAtItsQuantum) {
+  Node node(1000, PolicySettings{.switching = {.quantum = 4}});  // no pause cap
+  Admission& admission = node.admission;
+  const RequestId a = Admit(admission, Spec(20, 30));
+  const RequestId b = Admit(admission, Spec(20, 30));
+  EXPECT_FALSE(admission.Boundary(a, 1, 3).value().paused.has_value());  // within the quantum
+  EXPECT_EQ(admission.Boundary(a, 2, 4).value().paused, a);
+  EXPECT_EQ(admission.Retire(b, 5).value().run, a);
+  (void)Admit(admission, Spec(20, 30, RequestClass::kBackground), 5);
+  EXPECT_FALSE(admission.Boundary(a, 3, 100).value().paused.has_value());
+}
+
+// The starvation bound wins in the choice too (rule 11): a waiter overdue
+// at its bound is chosen before a newer, higher-class arrival.
+TEST(Admission, AWaiterOverdueAtItsBoundIsChosenFirst) {
+  Node node(1000, PolicySettings{.switching = {.starvation_bound = 100}});
+  Admission& admission = node.admission;
+  const RequestId a = Admit(admission, Spec(20, 30, RequestClass::kInteractive, 1000));
+  const RequestId background = Admit(admission, Spec(20, 30, RequestClass::kBackground));
+  EXPECT_FALSE(admission.Boundary(a, 1, 50).value().paused.has_value());
+  const RequestId later = Admit(admission, Spec(20, 30, RequestClass::kInteractive), 150);
+  const auto decision = admission.Boundary(a, 2, 150).value();
+  EXPECT_EQ(decision.paused, a);
+  EXPECT_EQ(decision.run, background);
+  EXPECT_EQ(admission.StateOf(later), RequestState::kWaiting);
 }
 
 // A request with a known deadline is not paused if its remaining work, the
@@ -287,7 +318,8 @@ TEST(Admission, APausedRequestKeepsItsAllowanceHoweverLongItWaits) {
 
 // Endless higher-class arrivals cannot starve a waiting background request.
 TEST(Admission, AgingPreventsStarvation) {
-  Node node(1000, PolicySettings{.policy = SwitchingPolicy::kRunToCompletion, .aging_limit = 2});
+  Node node(1000, PolicySettings{.switching = {.policy = SwitchingPolicy::kRunToCompletion},
+                                 .aging_limit = 2});
   Admission& admission = node.admission;
   RequestId running = Admit(admission, Spec(10, 10, RequestClass::kInteractive));
   const RequestId background = Admit(admission, Spec(10, 10, RequestClass::kBackground));
@@ -433,7 +465,7 @@ TEST(Admission, JoinsAndPausesPassTheCohortCheck) {
 // A request the policy would pause for is not refused for a deadline the
 // running work alone would miss.
 TEST(Admission, TheUpFrontDeadlineCountsThePause) {
-  Node node(100, PolicySettings{.minimum_run = 3});
+  Node node(100, PolicySettings{.switching = {.minimum_run = 3, .pause_cap = 1}});
   Admission& admission = node.admission;
   (void)Admit(admission, Spec(20, 30, RequestClass::kBackground, 1000));
   RequestSpec urgent = Spec(20, 30, RequestClass::kInteractive, 10);
@@ -507,7 +539,8 @@ TEST(Admission, AQueuedDeadlineCountsHigherClassSuccessorsGrantedInTheSameDrain)
 }
 
 TEST(Admission, ADeadlineIncludesRequestsAgedByEarlierSelections) {
-  Node node(1000, PolicySettings{.policy = SwitchingPolicy::kRunToCompletion, .aging_limit = 1});
+  Node node(1000, PolicySettings{.switching = {.policy = SwitchingPolicy::kRunToCompletion},
+                                 .aging_limit = 1});
   Admission& admission = node.admission;
   (void)Admit(admission, Spec(0, 10, RequestClass::kInteractive, 1));
   (void)Admit(admission, Spec(0, 10, RequestClass::kBackground, 1000));
@@ -541,7 +574,7 @@ TEST(Admission, TickOverflowCannotMeetADeadline) {
 }
 
 TEST(Admission, ABackwardsClockDoesNotSkipTheMinimumRun) {
-  Node node(100, PolicySettings{.minimum_run = 5});
+  Node node(100, PolicySettings{.switching = {.minimum_run = 5, .pause_cap = 1}});
   Admission& admission = node.admission;
   const RequestId a = Admit(admission, Spec(20, 30, RequestClass::kBackground), 10);
   (void)Admit(admission, Spec(20, 30, RequestClass::kInteractive), 10);
@@ -550,8 +583,9 @@ TEST(Admission, ABackwardsClockDoesNotSkipTheMinimumRun) {
 
 // Time-slicing gives the slot to whatever would be chosen next.
 TEST(Admission, TimeSlicingPicksTheNextChoice) {
-  Node node(1000, PolicySettings{
-                      .policy = SwitchingPolicy::kTimeSlicing, .pause_cap = 2, .time_slice = 1});
+  Node node(1000, PolicySettings{.switching = {.policy = SwitchingPolicy::kTimeSlicing,
+                                               .quantum = 1,
+                                               .pause_cap = 2}});
   Admission& admission = node.admission;
   const RequestId a = Admit(admission, Spec(10, 10, RequestClass::kBackground));
   (void)Admit(admission, Spec(10, 10, RequestClass::kBackground));
@@ -566,12 +600,11 @@ TEST(Admission, EveryAdmittedRequestMakesProgress) {
   for (const SwitchingPolicy policy :
        {SwitchingPolicy::kPriorityAware, SwitchingPolicy::kRunToCompletion,
         SwitchingPolicy::kTimeSlicing}) {
-    Node node(100, PolicySettings{.policy = policy,
-                                  .minimum_run = 2,
-                                  .pause_cap = 2,
-                                  .time_slice = 3,
-                                  .queue_limit = 16,
-                                  .queue_wait_limit = 400});
+    Node node(100,
+              PolicySettings{
+                  .switching = {.policy = policy, .quantum = 3, .minimum_run = 2, .pause_cap = 2},
+                  .queue_limit = 16,
+                  .queue_wait_limit = 400});
     Admission& admission = node.admission;
     std::uint64_t state = 12345;
     const auto next = [&state](std::uint64_t bound) {

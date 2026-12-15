@@ -13,6 +13,8 @@
 #include <string>
 #include <utility>
 
+#include "scheduler/switching_policy.h"
+
 namespace llmp::scheduler {
 
 // A node's model-turn policy for one cooperative cohort, independent of
@@ -37,22 +39,31 @@ namespace llmp::scheduler {
 // The executor reports what happened between decisions: SwitchAttempted,
 // ContinuationRetired, Deferred and UnitCompleted.
 //
-// Turns. A turn ends (its members pause at their next completed unit) once
-// it has done useful work for model_turn and a request for another model
-// waits anywhere in the queue, not only at its head. A pending working-set
-// release changes neither turns nor admission (the starvation bound comes
-// first, D-102): it waits at most until the turn's end (model_turn of useful
-// work, as for another model), where the node is still busy and it is
-// answered so (Action::release_busy); a cohort that ends sooner leaves the
-// release to the executor's idle point. Admission stays FIFO: an
-// incompatible or other-model head stops refills, a compatible head behind
-// which another model waits is still admitted. The primary cohort's model
-// alternates with substitutes: with n other models waiting, the primary runs
-// every other turn and each other model at least one turn in 2n, so every
-// waiting model is reached within 2n turns (Restore's rotation).
+// Turns. A turn ends (its members pause at their next completed unit) when
+// the switching rules (switching_policy.h, D-069) say so for what waits: a
+// primary's waiter is the first request for another model, anywhere in the
+// queue, not only at its head; a substitute's is the original cohort it was
+// paused for. The rules compare the cohort's class (interactive if any
+// member is) with the waiter's, the turn's useful resident work (from its
+// start or its swap's end) with the quantum and the minimum run, and the
+// waiter's wait (counted on the same clock) with the starvation bound. A
+// cohort pauses as a unit: one with a member at its pause cap ends its turn
+// only at the starvation bound (which wins under every setting). A pending
+// working-set release changes neither turns nor admission (the starvation
+// bound comes first, D-102): it waits at most until the quantum's end (useful work, as for another model), where the
+// node is still busy and it is answered so (Action::release_busy); a cohort
+// that ends sooner leaves the release to the executor's idle point.
+// Admission stays FIFO: an incompatible or other-model head stops refills, a
+// compatible head behind which another model waits is still admitted. The
+// primary cohort's model alternates with substitutes: when each turn ends at
+// its quantum, with n other models waiting, the primary runs every other turn
+// and each other model at least one turn in 2n, so every waiting model is
+// reached within 2n turns (Restore's rotation); under the other rules the
+// starvation bound ends a turn that would not.
 class CohortPolicy {
  public:
   using Clock = std::chrono::steady_clock;
+  using Rules = SwitchingRules<Clock::duration>;
   enum class Unit { kSwap, kReadiness, kProgress };
   enum class Role { kPrimary, kSubstitute };
   enum class Head { kEmpty, kCompatible, kIncompatible, kOtherModel };
@@ -64,8 +75,9 @@ class CohortPolicy {
   struct Queue {
     Head head = Head::kEmpty;
     // The first request for another model, anywhere in the queue: a turn
-    // ends for it, and it is the substitute a primary runs.
+    // ends for it, and it is the substitute a primary runs; and its class.
     std::optional<std::size_t> other{};
+    RequestClass other_class = RequestClass::kInteractive;
   };
   struct View {
     Point point = Point::kPass;
@@ -79,7 +91,12 @@ class CohortPolicy {
     bool suspended_elsewhere = false;  // kWait: continuations of an enclosing cohort wait
     bool release_pending = false;      // kPass/kAdmit: a working-set release waits
     bool stopped = false;              // kEnd: the runtime stops or the backend failed
-    Clock::time_point now{};           // kPass
+    // kPass and kWait: the cohort's class, interactive if any member is.
+    RequestClass running = RequestClass::kInteractive;
+    // kPass and kWait: the most times any member was set aside for a switch
+    // (the pause cap's: the cohort pauses as a unit).
+    std::uint32_t pauses = 0;
+    Clock::time_point now{};  // kPass and kAdmit
   };
   // NOLINTEND(readability-redundant-member-init)
   struct Action {
@@ -88,8 +105,8 @@ class CohortPolicy {
     bool release_busy = false;
     bool admit = false;           // kAdmit: start the head
     bool blocks_waiters = false;  // kWait: paused members yield their place once due
-    // kWait: the latest a wait for paused readers lasts (a turn's end, when
-    // another model or a release waits).
+    // kWait: the latest a wait for paused readers lasts (when the turn ends
+    // for what waits, or a release is answered).
     Clock::time_point wake = Clock::time_point::max();
     // kEnd: run a substitute cohort for the request at View::queue.other.
     // Stop or failure restores the set-aside owners for the caller's normal
@@ -97,15 +114,23 @@ class CohortPolicy {
     bool run_substitute = false;
   };
 
-  CohortPolicy(Clock::duration turn, Clock::time_point now, Role role = Role::kPrimary)
-      : turn_(turn), turn_since_(now), role_(role) {}
+  // `rules` are the running model's; a substitute's `originals` are the
+  // class of the cohort paused for it.
+  CohortPolicy(Rules rules, Clock::time_point now, Role role = Role::kPrimary,
+               RequestClass originals = RequestClass::kInteractive)
+      : rules_(rules),
+        turn_since_(now),
+        role_(role),
+        originals_(originals),
+        waiter_since_(role == Role::kSubstitute ? std::optional(now) : std::nullopt) {}
 
   std::expected<Action, std::string> Decide(const View& view);
 
   // A member may refuse to pause. If all members then wait for their
   // readers, a wait does not spin on an expired turn: readers, intake and
-  // backpressure wake it. Completing another unit permits another wake.
-  void SwitchAttempted() { switch_attempted_ = true; }
+  // backpressure wake it, and so does the starvation bound once, if the
+  // attempt came before it. Completing another unit permits another wake.
+  void SwitchAttempted(Clock::time_point now) { attempted_ = now; }
   // A member retired with a continuation for a switch: its peers finish
   // pausing, even if the competing request leaves.
   void ContinuationRetired() { suspended_ = true; }
@@ -115,15 +140,16 @@ class CohortPolicy {
 
   // The queue as a cohort of `model` sees it: its head's class (another
   // model, or for this model whether `supports` admits it to a cohort) and
-  // the first request for another model. `key` gives a request's model.
-  // O(queue), under the caller's queue lock.
-  template <typename Request, typename Model, typename Key, typename Supports>
+  // the first request for another model, with its class (`request_class`).
+  // `key` gives a request's model. O(queue), under the caller's queue lock.
+  template <typename Request, typename Model, typename Key, typename Supports, typename Class>
   static Queue Look(const std::deque<Request>& queue, const Model& model, Key key,
-                    Supports supports) {
+                    Supports supports, Class request_class) {
     Queue seen;
     for (std::size_t i = 0; i < queue.size(); ++i) {
       if (key(queue[i]) != model) {
         seen.other = i;
+        seen.other_class = request_class(queue[i]);
         break;
       }
     }
@@ -172,20 +198,36 @@ class CohortPolicy {
   }
 
  private:
-  // Whether useful work for another model's sake (or a substitute's, for
-  // its paused original) runs against the turn clock.
-  bool Turning() const;
+  // Whether something waits for this turn to end: another model's request,
+  // or a substitute's paused originals.
+  bool Waited() const { return other_model_ || role_ == Role::kSubstitute; }
+  // The waiter, as the latest look saw it.
+  void See(const Queue& queue, Clock::time_point now);
+  // When the turn ends for what waits (the switching rules); none: not
+  // before something changes (a unit, a waiter, the cohort's class).
+  std::optional<Clock::time_point> SwitchDue() const;
+  // When the waiter reaches the starvation bound; none: no bound or waiter.
+  std::optional<Clock::time_point> StarvedDue() const;
+  // The waiter's start on the turn's clock (swap time excluded).
+  Clock::duration WaiterSince() const;
+  // turn_since_ + d, saturating.
+  Clock::time_point IntoTurn(Clock::duration d) const;
 
-  Clock::duration turn_;
+  Rules rules_;
   Clock::time_point turn_since_;
   Role role_;
-  std::optional<Point> last_;  // the previous decision's point (its order)
+  RequestClass originals_;
+  RequestClass running_ = RequestClass::kInteractive;
+  RequestClass waiting_ = RequestClass::kInteractive;
+  std::optional<Clock::time_point> waiter_since_;  // when this turn first saw it
+  std::optional<Point> last_;                      // the previous decision's point (its order)
   bool other_model_ = false;
   bool release_ = false;
   bool formed_ = false;
   bool suspended_ = false;
   bool progressed_ = false;
-  bool switch_attempted_ = false;
+  std::uint32_t pauses_ = 0;                    // the members' most (View::pauses)
+  std::optional<Clock::time_point> attempted_;  // a switch attempted since the last unit
   bool drain_ = false;
 };
 

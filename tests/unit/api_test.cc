@@ -5501,7 +5501,7 @@ TEST_F(ServerTest, AReleaseWaitsForTheCohortWhichKeepsAdmitting) {
 // cancelled for it.
 TEST_F(ServerTest, AReleaseIsAnsweredBusyAtTheTurnsEndWhileTheCohortGoesOn) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   std::atomic<unsigned> asked{0};
   backend_.on_release = [&] { ++asked; };
@@ -5530,7 +5530,7 @@ TEST_F(ServerTest, AReleaseIsAnsweredBusyAtTheTurnsEndWhileTheCohortGoesOn) {
 // release is answered 409 there.
 TEST_F(ServerTest, AReleaseDoesNotSuspendModelRotation) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   std::atomic<unsigned> asked{0};
   backend_.on_release = [&] { ++asked; };
@@ -6224,7 +6224,7 @@ TEST_F(ServerTest, CooperativeLiteralAndChatRequestsShareADecodeAndKeepTheirResp
 
 TEST_F(ServerTest, ALiteralAndChatCohortResumeAfterAModelSwitch) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   cooperative_->capacity.store(2);
   const int literal =
@@ -6248,12 +6248,145 @@ TEST_F(ServerTest, ALiteralAndChatCohortResumeAfterAModelSwitch) {
   EXPECT_FALSE(cooperative_->early_destruction.load());
 }
 
+// Priority-aware switching (D-069) at the executor, a request's class its
+// client's hint: an interactive request for another model pauses a
+// background cohort after the minimum run, long before the quantum.
+constexpr std::string_view kAuxiliary = "x-claude-code-request-class: auxiliary\r\n";
+TEST_F(ServerTest, AnInteractiveRequestPausesABackgroundCohortBeforeTheQuantum) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::seconds(30)};
+  StartCooperative(options);
+  const int background = Connect(Post(Chat("long", R"(,"max_tokens":300)"), kAuxiliary));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(background, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  (void)::close(background);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// ... and a background one waits for an interactive cohort past the quantum
+// (no starvation bound set here).
+TEST_F(ServerTest, ABackgroundRequestWaitsForAnInteractiveCohort) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50)};
+  StartCooperative(options);
+  const int interactive = Connect(Post(Chat("long", R"(,"max_tokens":40)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"), kAuxiliary)),
+              StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 0U);  // it ran after the cohort, never paused it
+  std::string pending;
+  EXPECT_THAT(ReadResponse(interactive, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":40)")));
+  (void)::close(interactive);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// The pause cap (max_switch_pauses) at the executor: a request set aside
+// once for a switch is not set aside again; a later other-model request
+// waits for it to finish.
+TEST_F(ServerTest, ARequestAtItsPauseCapRunsOnPastTheQuantum) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50), .pause_cap = 1};
+  StartCooperative(options);
+  const int original = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("first", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->resumed.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("second", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);  // at its cap: never paused again
+  std::string pending;
+  EXPECT_THAT(ReadResponse(original, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  (void)::close(original);
+  EXPECT_EQ(cooperative_->cancelled.load(), 0U);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// A cohort pauses as a unit: with one member at its cap, its fresh peer is
+// not set aside alone (where a departing competitor would strand it).
+TEST_F(ServerTest, ACohortWithAMemberAtItsPauseCapIsNotSplit) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50), .pause_cap = 1};
+  StartCooperative(options);
+  cooperative_->capacity.store(2);
+  const int capped = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("first", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  ASSERT_EQ(cooperative_->yielded.load(), 1U);
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->resumed.load() != 0; }));
+  const int fresh = Connect(Post(Chat("fresh", R"(,"max_tokens":150)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->peak.load() == 2U; }));
+  const int competitor = Connect(Post(Chat("competitor", "", "tiny")));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // past the quantum
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);                  // neither member set aside
+  (void)::close(competitor);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(fresh, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":150)")));
+  pending.clear();
+  EXPECT_THAT(ReadResponse(capped, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  for (const int client : {capped, fresh}) {
+    (void)::close(client);
+  }
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// ... until the waiter reaches the starvation bound, which wins over the
+// cap (rule 11): there the capped request pauses like any other.
+TEST_F(ServerTest, TheStarvationBoundPausesARequestAtItsPauseCap) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50),
+                       .pause_cap = 1,
+                       .starvation_bound = std::chrono::milliseconds(300)};
+  StartCooperative(options);
+  const int original = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("first", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->resumed.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("second", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 2U);  // paused again, at the bound
+  std::string pending;
+  EXPECT_THAT(ReadResponse(original, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  (void)::close(original);
+  EXPECT_EQ(cooperative_->cancelled.load(), 0U);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// A model's own switching rules ([models.<name>]) govern its cohorts: here
+// run-to-completion with no starvation bound, whatever the node's quantum.
+TEST_F(ServerTest, AModelsOwnSwitchingRulesGovernItsCohort) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50)};
+  options.model_switching.insert_or_assign(
+      "alpha", llmp::scheduler::SwitchingRules<std::chrono::steady_clock::duration>{
+                   .policy = llmp::scheduler::SwitchingPolicy::kRunToCompletion,
+                   .quantum = std::chrono::milliseconds(50)});
+  StartCooperative(options);
+  const int original = Connect(Post(Chat("long", R"(,"max_tokens":40)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 0U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(original, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":40)")));
+  (void)::close(original);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
 // A different model's request that reached the queue's head and left
 // again neither keeps the cohort draining nor pauses it: a later request for
 // the cohort's model joins it while the first still runs.
 TEST_F(ServerTest, ADepartedOtherModelHeadLetsTheCohortRefill) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::seconds(30);  // no switch in this test
+  options.switching.quantum = std::chrono::seconds(30);  // no switch in this test
   StartCooperative(options);
   cooperative_->capacity.store(2);
   const int first = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
@@ -6284,7 +6417,7 @@ TEST_F(ServerTest, ADepartedOtherModelHeadLetsTheCohortRefill) {
 
 TEST_F(ServerTest, LiteralFallbackRefusesAnUnsupportedContinuationInsteadOfRestarting) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   cooperative_->disable_literal_after_yield.store(true);
   const int literal = Connect(Literal(R"({"model":"alpha","prompt":"raw","max_tokens":80})"));
@@ -6551,7 +6684,7 @@ TEST_F(ServerTest, AFullCohortsPausedReaderYieldsItsPlace) {
 // member continues without duplicated output or usage.
 TEST_F(ServerTest, APendingModelPausesAFullCohortAndResumesEveryMember) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   cooperative_->capacity.store(2);
   std::array<int, 2> clients{Open(), Open()};
@@ -6576,7 +6709,7 @@ TEST_F(ServerTest, APendingModelPausesAFullCohortAndResumesEveryMember) {
 
 TEST_F(ServerTest, APausedCohortResumesAheadOfLaterModelArrivals) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   const int original = Open();
   ASSERT_TRUE(llmp::runtime::http::WriteAll(original, Post(Chat("long", R"(,"max_tokens":80)"))));
@@ -6603,7 +6736,7 @@ TEST_F(ServerTest, APausedCohortResumesAheadOfLaterModelArrivals) {
 
 TEST_F(ServerTest, AnAdmittedModelPausedRequestDoesNotExpireInTheInitialQueue) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(200);
+  options.switching.quantum = std::chrono::milliseconds(200);
   options.queue_wait = std::chrono::milliseconds(100);
   StartCooperative(options);
   const int original = Open();
@@ -6623,7 +6756,7 @@ TEST_F(ServerTest, AnAdmittedModelPausedRequestDoesNotExpireInTheInitialQueue) {
 
 TEST_F(ServerTest, ASubstituteRefusalStillResumesThePausedRequest) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   const int original = Open();
   ASSERT_TRUE(llmp::runtime::http::WriteAll(original, Post(Chat("long", R"(,"max_tokens":80)"))));
@@ -6640,7 +6773,7 @@ TEST_F(ServerTest, ASubstituteRefusalStillResumesThePausedRequest) {
 
 TEST_F(ServerTest, ADepartedSubstituteRestoresOriginalsBeforeAFreshLiteralRequest) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   options.queue_wait = std::chrono::milliseconds(200);
   StartCooperative(options);
   cooperative_->capacity.store(1);
@@ -6672,7 +6805,7 @@ TEST_F(ServerTest, ADepartedSubstituteRestoresOriginalsBeforeAFreshLiteralReques
 
 TEST_F(ServerTest, AFilledSameModelSlotDoesNotPauseTheRunningResponse) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(10);
+  options.switching.quantum = std::chrono::milliseconds(10);
   StartCooperative(options);
   cooperative_->capacity.store(1);
   const int original = Open();
@@ -6689,7 +6822,7 @@ TEST_F(ServerTest, AFilledSameModelSlotDoesNotPauseTheRunningResponse) {
 
 TEST_F(ServerTest, AClientLeavingDuringASubstituteDropsItsContinuation) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   StartCooperative(options);
   const int original = Open();
   ASSERT_TRUE(llmp::runtime::http::WriteAll(
@@ -6712,7 +6845,7 @@ TEST_F(ServerTest, AClientLeavingDuringASubstituteDropsItsContinuation) {
 
 TEST_F(ServerTest, ASubstituteCohortBatchesReadyPeersAndYieldsBeforeCompletion) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   options.keepalive = std::chrono::milliseconds(20);
   StartCooperative(options);
   cooperative_->second_model.store(true);
@@ -6763,7 +6896,7 @@ TEST_F(ServerTest, ASubstituteCohortBatchesReadyPeersAndYieldsBeforeCompletion) 
 
 TEST_F(ServerTest, ASubstituteWithoutModelYieldStillYieldsItsReaderToSuspendedMembers) {
   api::ServerOptions options;
-  options.model_turn = std::chrono::milliseconds(50);
+  options.switching.quantum = std::chrono::milliseconds(50);
   options.yield_after = std::chrono::milliseconds(50);
   options.intake.stream_buffer = std::size_t{64} << 10U;
   StartCooperative(options);

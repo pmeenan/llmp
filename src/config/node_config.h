@@ -171,6 +171,37 @@ struct ModelKeySpec {
 std::span<const ModelKeySpec> ModelKeys();
 const ModelKeySpec* FindModelKey(std::string_view key);
 
+// Model switching (D-069; docs/runtime-serving.md, "Switching policies"):
+// when a model's running cohort pauses, at a completed unit, for a request
+// for another model. [client]'s keys, which a model's [models.<name>] table
+// may override for its own cohorts:
+//   switching_policy  "priority_aware" (default: an interactive request
+//                    pauses background work after the minimum run; one class
+//                    takes turns at the quantum), "run_to_completion" or
+//                    "time_slicing" (any waiting request, at the quantum)
+//   model_turn_seconds  the quantum, of resident work: 1 to kMaxClientSeconds,
+//                    default 30 (a policy setting, not a measured knee)
+//   minimum_run_seconds  resident work before a policy pause: 0 to
+//                    starvation_bound_seconds, default 5
+//   max_switch_pauses  how often the policy sets one request aside at most;
+//                    a cohort pauses as a unit, so one with a member at it
+//                    pauses only at the starvation bound: 0 (default, no
+//                    cap) to 2^32-1
+// Under every policy and setting, [client] starvation_bound_seconds
+// (node-wide) pauses the running cohort, a request at its cap included,
+// once another model's request has waited that long (rule 11).
+enum class SwitchingPolicy : std::uint8_t { kPriorityAware, kRunToCompletion, kTimeSlicing };
+std::string_view ToString(SwitchingPolicy policy);
+std::optional<SwitchingPolicy> SwitchingPolicyOf(std::string_view text);
+inline constexpr std::uint32_t kDefaultModelTurnSeconds = 30;
+inline constexpr std::uint32_t kDefaultMinimumRunSeconds = 5;
+struct Switching {
+  SwitchingPolicy policy = SwitchingPolicy::kPriorityAware;
+  std::uint32_t model_turn_seconds = kDefaultModelTurnSeconds;
+  std::uint32_t minimum_run_seconds = kDefaultMinimumRunSeconds;
+  std::uint32_t max_switch_pauses = 0;  // 0: no cap
+};
+
 // One model: the name the CLI (and later the API) asks for, and what the
 // installed store holds for it. Nothing here has touched the store.
 struct ModelEntry {
@@ -201,6 +232,9 @@ struct ModelEntry {
   // Every setting its table sets, by key (ModelKeys' settings): the
   // owner's overrides (D-103), each of its key's type and in its range.
   std::map<std::string, SettingValue, std::less<>> overrides;
+  // Its cohorts' switching: [client]'s, with this table's overrides
+  // (resolved as the configuration is read).
+  Switching switching;
 
   // An override's value, if set (of the key's type, as ModelKeys says).
   std::optional<bool> Bool(std::string_view key) const;
@@ -267,10 +301,15 @@ struct ModelEntry {
 //                    cancelled, the model reset, the process restarted
 //                    only when nothing less frees it); absent, the larger
 //                    of 600 s and five stall times; at least 60
-//   model_turn_seconds  resident work before a pending other model pauses
-//                    a cooperative cohort at its next completed unit: 30.
-//                    One substitute cohort ends, then this cohort resumes
-//                    ahead of later arrivals. No response length limit.
+//   switching_policy, model_turn_seconds, minimum_run_seconds,
+//   max_switch_pauses  model switching (Switching, above): when a pending
+//                    other model pauses a cooperative cohort at its next
+//                    completed unit. One substitute cohort ends, then this
+//                    cohort resumes ahead of later arrivals. No response
+//                    length limit.
+//   starvation_bound_seconds  calibrated unit time a waiting request (within
+//                    a model's cohort, or another model's) waits before it
+//                    goes next: default 60 (D-102)
 //   request_memory_bytes  the most the request memory may hold (bodies,
 //                    parses, queued requests, renderings, stop matchers,
 //                    unread stream output, responses); absent, the floor
@@ -336,9 +375,10 @@ struct ClientConfig {
   std::uint32_t request_inactivity_seconds = kDefaultRequestInactivitySeconds;
   std::optional<std::uint32_t> write_inactivity_seconds = kDefaultWriteInactivitySeconds;
   std::optional<std::uint32_t> hang_seconds;
-  std::uint32_t model_turn_seconds = 30;
+  Switching switching;
   // Calibrated unit time (seconds) concurrent requests wait on a resident
-  // model before throughput-first batching yields to them (D-102).
+  // model before throughput-first batching yields to them, and another
+  // model's request waits before the running cohort pauses for it (D-102).
   std::uint32_t starvation_bound_seconds = kDefaultStarvationBoundSeconds;
   std::optional<std::uint64_t> request_memory_bytes;
   std::optional<std::uint64_t> max_body_bytes;

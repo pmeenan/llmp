@@ -161,15 +161,29 @@ schema_version = 2
 # The port of "loopback", "tailscale" and an address written without one.
 # port = 8114
 #
-# Scheduling (D-069): resident work before a queued different model can
-# pause a cohort at a completed prompt/decode unit. Its exact state spills,
-# one substitute cohort runs, then the originals resume ahead of newcomers.
+# Scheduling (D-069): when a queued request for a different model pauses
+# a cohort at a completed prompt/decode unit. Its exact state spills, one
+# substitute cohort runs, then the originals resume ahead of newcomers.
 # Initial swap time is excluded; responses keep their original token limits.
-# 1 to 2592000 seconds; default 30 (policy fallback, not a measured knee).
+# Each of these four may also be set in a [models.<name>] table for that
+# model's cohorts. "priority_aware" (default): an interactive request pauses
+# background work after the minimum run, one class takes turns at the
+# quantum; "run_to_completion"; or "time_slicing" (any request, at the
+# quantum).
+# switching_policy = "priority_aware"
+# The quantum, of resident work: 1 to 2592000 seconds; default 30 (policy
+# fallback, not a measured knee).
 # model_turn_seconds = 30
+# Resident work before a switching pause: 0 to starvation_bound_seconds;
+# default 5.
+# minimum_run_seconds = 5
+# How often the policy sets one request aside for a switch at most (the
+# starvation bound still pauses it); 0 (default): no cap.
+# max_switch_pauses = 0
 # Calibrated unit time (seconds) concurrent requests wait on a resident model
-# before throughput-first batching yields to them (D-102).
-# 1 to 2592000 seconds; default 60.
+# before throughput-first batching yields to them, and a request for another
+# model waits before the running cohort pauses for it, under any policy
+# (D-102). 1 to 2592000 seconds; default 60.
 # starvation_bound_seconds = 60
 #
 # Limits (D-102): every default is permissive, each limit follows a real

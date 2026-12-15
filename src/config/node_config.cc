@@ -42,6 +42,30 @@
 
 namespace llmp::config {
 
+// The switching policies' spellings, in SwitchingPolicy's order.
+constexpr std::array<std::string_view, 3> kSwitchingPolicies = {
+    "priority_aware", "run_to_completion", "time_slicing"};
+
+std::string_view ToString(SwitchingPolicy policy) {
+  switch (policy) {
+    case SwitchingPolicy::kPriorityAware:
+      return kSwitchingPolicies[0];
+    case SwitchingPolicy::kRunToCompletion:
+      return kSwitchingPolicies[1];
+    case SwitchingPolicy::kTimeSlicing:
+      return kSwitchingPolicies[2];
+  }
+  return kSwitchingPolicies[0];
+}
+
+std::optional<SwitchingPolicy> SwitchingPolicyOf(std::string_view text) {
+  const auto* const it = std::ranges::find(kSwitchingPolicies, text);
+  if (it == kSwitchingPolicies.end()) {
+    return std::nullopt;
+  }
+  return static_cast<SwitchingPolicy>(it - kSwitchingPolicies.begin());
+}
+
 std::string_view ToString(MemoryMode mode) {
   switch (mode) {
     case MemoryMode::kDedicated:
@@ -148,26 +172,27 @@ enum class Kind : std::uint8_t {
   kInterfaces,
   kPeerScopes,
   kProfile,
-  kClientBind,          // a bind entry or an array of them (D-097)
-  kClientPort,          // [client] port
+  kClientBind,                         // a bind entry or an array of them (D-097)
+  kClientPort,                         // [client] port
   kClientInteger,                      // [client]'s counts, seconds and bytes (kClientIntegers)
   kClientStallAction,                  // [client] stall_action
+  kClientSwitchingPolicy,              // [client] switching_policy
   kClientMidConversationSystemPolicy,  // [client] mid_conversation_system_policy
   kClientApiKeys,                      // [client] api_keys
   kClientCorsOrigins,                  // [client] cors_allowed_origins
   kMemoryHours,                        // [memory] retention_hours
-  kMemoryGib,           // [memory] spill_budget_gib
-  kMemoryKeep,          // [memory] keep_across_restart
-  kMemoryMode,          // [memory] mode
-  kMemoryInteger,       // [memory] integer settings
-  kMemoryStallPercent,  // [memory] pressure_stall_percent
-  kTlsLocalCa,          // [tls] local_ca
-  kTlsExpiryWarningDays,  // [tls] expiry_warning_days
-  kTlsCertificate,      // [[tls.certificate]]
-  kManagementBind,      // [management] bind
-  kManagementPort,      // [management] port
-  kManagementAllowedHosts,  // [management] allowed_hosts
-  kHubEndpoint,         // [hub] endpoint
+  kMemoryGib,                          // [memory] spill_budget_gib
+  kMemoryKeep,                         // [memory] keep_across_restart
+  kMemoryMode,                         // [memory] mode
+  kMemoryInteger,                      // [memory] integer settings
+  kMemoryStallPercent,                 // [memory] pressure_stall_percent
+  kTlsLocalCa,                         // [tls] local_ca
+  kTlsExpiryWarningDays,               // [tls] expiry_warning_days
+  kTlsCertificate,                     // [[tls.certificate]]
+  kManagementBind,                     // [management] bind
+  kManagementPort,                     // [management] port
+  kManagementAllowedHosts,             // [management] allowed_hosts
+  kHubEndpoint,                        // [hub] endpoint
 };
 
 // [memory]'s integer settings and their ranges. Times have no cap of
@@ -211,7 +236,7 @@ struct ClientInteger {
 constexpr std::int64_t kU32 = 0xFFFF'FFFFLL;
 constexpr std::int64_t kSeconds = kMaxClientSeconds;
 constexpr std::int64_t kBytes = std::numeric_limits<std::int64_t>::max();
-constexpr std::array<ClientInteger, 14> kClientIntegers = {{
+constexpr std::array<ClientInteger, 16> kClientIntegers = {{
     {"max_connections", 1, kU32, ""},
     {"max_queued", 1, kU32, ""},
     {"queue_wait_seconds", 1, kSeconds, " seconds"},
@@ -223,6 +248,8 @@ constexpr std::array<ClientInteger, 14> kClientIntegers = {{
     {"write_inactivity_seconds", 0, kSeconds, " seconds"},
     {"hang_seconds", kMinHangSeconds, kSeconds, " seconds"},
     {"model_turn_seconds", 1, kSeconds, " seconds"},
+    {"minimum_run_seconds", 0, kSeconds, " seconds"},
+    {"max_switch_pauses", 0, kU32, ""},
     {"request_memory_bytes", std::int64_t{1} << 24, kBytes, " bytes"},
     {"max_body_bytes", 1024, static_cast<std::int64_t>(kMaxBodyCeiling), " bytes"},
     {"stream_buffer_bytes", 4096, kBytes, " bytes"},
@@ -276,7 +303,12 @@ const std::vector<KeySpec>& Schema() {
        .kind = Kind::kClientInteger,
        .member = false},
       {.path = {"client", "hang_seconds"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "switching_policy"},
+       .kind = Kind::kClientSwitchingPolicy,
+       .member = false},
       {.path = {"client", "model_turn_seconds"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "minimum_run_seconds"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "max_switch_pauses"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "request_memory_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "max_body_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "stream_buffer_bytes"}, .kind = Kind::kClientInteger, .member = false},
@@ -515,6 +547,24 @@ bool Within(const fs::path& a, const fs::path& b) {
   return std::ranges::mismatch(a, b).in1 == a.end();
 }
 
+// A model's switching: [client]'s, with its table's overrides (each
+// already checked against its ModelKeys entry).
+Switching SwitchingOf(const Switching& node, const ModelEntry& model) {
+  Switching switching = node;
+  if (const auto policy = model.Text("switching_policy")) {
+    switching.policy = SwitchingPolicyOf(*policy).value_or(switching.policy);
+  }
+  const auto u32 = [&](std::string_view key, std::uint32_t& value) {
+    if (const auto set = model.Integer(key)) {
+      value = static_cast<std::uint32_t>(*set);
+    }
+  };
+  u32("model_turn_seconds", switching.model_turn_seconds);
+  u32("minimum_run_seconds", switching.minimum_run_seconds);
+  u32("max_switch_pauses", switching.max_switch_pauses);
+  return switching;
+}
+
 // Where the values found by the schema pass came from, for later checks.
 struct Found {
   std::map<KeyPath, const Entry*> entries;
@@ -585,6 +635,8 @@ class Validator {
         return "an integer";
       case Kind::kClientStallAction:
         return R"("report" or "fail")";
+      case Kind::kClientSwitchingPolicy:
+        return R"("priority_aware", "run_to_completion" or "time_slicing")";
       case Kind::kClientMidConversationSystemPolicy:
         return R"("rewrite" or "refuse")";
       case Kind::kClientApiKeys:
@@ -757,6 +809,18 @@ class Validator {
           out_.At(leaf, std::format(R"({} must be "report" or "fail")", key));
         } else {
           stall_action_ = text->get() == "fail" ? StallAction::kFail : StallAction::kReport;
+        }
+        break;
+      }
+      case Kind::kClientSwitchingPolicy: {
+        const auto* text = node.as_string();
+        const auto policy = text == nullptr ? std::nullopt : SwitchingPolicyOf(text->get());
+        if (!policy) {
+          out_.At(leaf, std::format(
+                            R"({} must be "priority_aware", "run_to_completion" or "time_slicing")",
+                            key));
+        } else {
+          switching_policy_ = *policy;
         }
         break;
       }
@@ -1647,6 +1711,10 @@ class Validator {
     }
     config.client.port = client_port_.value_or(kDefaultClientPort);
     Client(config.client);
+    for (ModelEntry& m : config.models) {
+      m.switching = SwitchingOf(config.client.switching, m);
+    }
+    MinimumRunsWithinTheBound(config);
     config.memory.retention_hours = retention_hours_.value_or(kDefaultRetentionHours);
     config.memory.spill_budget_gib = spill_budget_gib_.value_or(kDefaultSpillBudgetGib);
     config.memory.keep_across_restart = keep_across_restart_.value_or(true);
@@ -1729,6 +1797,36 @@ class Validator {
   }
 
   // [client]'s limits: what was set, the rest at their defaults (D-102).
+  // The starvation bound wins under every setting (rule 11, D-102): no
+  // minimum run, [client]'s or a model's own, may hold a waiter past it.
+  void MinimumRunsWithinTheBound(const NodeConfig& config) {
+    const std::uint32_t bound = config.client.starvation_bound_seconds;
+    const auto check = [&](const KeyPath& path, std::uint32_t minimum_run) {
+      if (minimum_run <= bound) {
+        return;
+      }
+      const std::string message = std::format(
+          "{} ({} seconds) must not exceed client.starvation_bound_seconds ({} "
+          "seconds): the starvation bound ends every switching wait",
+          KeyText(path), minimum_run, bound);
+      if (const auto it = found_.entries.find(path); it != found_.entries.end()) {
+        out_.At(*it->second, message);
+      } else if (const auto at = found_.entries.find(KeyPath{"client", "starvation_bound_seconds"});
+                 at != found_.entries.end()) {
+        out_.At(*at->second, message);
+      } else {
+        out_.Document(message);
+      }
+    };
+    check({"client", "minimum_run_seconds"}, config.client.switching.minimum_run_seconds);
+    for (const ModelEntry& m : config.models) {
+      // A model's own minimum run; one it inherits is checked as [client]'s.
+      if (m.overrides.contains("minimum_run_seconds")) {
+        check({"models", m.name, "minimum_run_seconds"}, m.switching.minimum_run_seconds);
+      }
+    }
+  }
+
   void Client(ClientConfig& client) {
     const auto get = [&](std::string_view key) -> std::optional<std::uint64_t> {
       const auto it = client_integers_.find(std::string(key));
@@ -1756,7 +1854,11 @@ class Validator {
       client.write_inactivity_seconds = kDefaultWriteInactivitySeconds;
     }
     client.hang_seconds = u32("hang_seconds");
-    client.model_turn_seconds = u32("model_turn_seconds").value_or(30);
+    client.switching = {
+        .policy = switching_policy_,
+        .model_turn_seconds = u32("model_turn_seconds").value_or(kDefaultModelTurnSeconds),
+        .minimum_run_seconds = u32("minimum_run_seconds").value_or(kDefaultMinimumRunSeconds),
+        .max_switch_pauses = u32("max_switch_pauses").value_or(0)};
     client.request_memory_bytes = get("request_memory_bytes");
     client.max_body_bytes = get("max_body_bytes");
     client.stream_buffer_bytes = get("stream_buffer_bytes");
@@ -1892,6 +1994,7 @@ class Validator {
   std::optional<std::uint16_t> client_port_;
   std::map<std::string, std::uint64_t> client_integers_;  // kClientIntegers' keys
   StallAction stall_action_ = StallAction::kReport;
+  SwitchingPolicy switching_policy_ = SwitchingPolicy::kPriorityAware;
   MidConversationSystemPolicy mid_conversation_system_policy_ =
       MidConversationSystemPolicy::kRewrite;
   std::vector<std::string> api_keys_;
@@ -2111,7 +2214,8 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .least = 1,
      .most = 16,
      .unit = " requests",
-     .summary = "max requests per joined draft sub-wave (larger waves split into chunks; 1 drafts alone)"},
+     .summary =
+         "max requests per joined draft sub-wave (larger waves split into chunks; 1 drafts alone)"},
     {.key = "wave_lanes",
      .type = ModelKeyType::kBool,
      .summary = "run a wave's independent request operations on concurrent streams"},
@@ -2129,6 +2233,25 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .most = 1024,
      .unit = " classes",
      .summary = "read classes per doubling of the state a step reads (0: every alignment)"},
+    // Model switching (D-069): [client]'s keys (Switching), per model.
+    {.key = "switching_policy",
+     .type = ModelKeyType::kChoice,
+     .choices = kSwitchingPolicies,
+     .summary = "when this model's cohort pauses for another model's request"},
+    {.key = "model_turn_seconds",
+     .least = 1,
+     .most = kMaxClientSeconds,
+     .unit = " seconds",
+     .summary = "the switching quantum, of resident work"},
+    {.key = "minimum_run_seconds",
+     .least = 0,
+     .most = kMaxClientSeconds,
+     .unit = " seconds",
+     .summary = "resident work before any switching pause"},
+    {.key = "max_switch_pauses",
+     .least = 0,
+     .most = kU32Max,
+     .summary = "how often one request is set aside for a switch at most (0: no cap)"},
     {.key = "image_size",
      .kinds = kCompositionModels,
      .least = 64,

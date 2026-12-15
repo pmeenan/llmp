@@ -996,6 +996,17 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const Calibration none;
   const Calibration& cal = calibration != nullptr ? *calibration : none;
   const auto basis = [&](std::string_view key) { return OverrideBasis(entry, key); };
+  // Model switching: resolved as the configuration was read (an LLM's).
+  const auto switching = [&]<typename T>(std::string_view key, T value) {
+    const bool set = entry.overrides.contains(key);
+    return Setting<T>{std::move(value), set ? SettingSource::kOverride : SettingSource::kDerived,
+                      set ? basis(key) : std::format("client.{}", key)};
+  };
+  s.switching_policy =
+      switching("switching_policy", std::string(config::ToString(entry.switching.policy)));
+  s.model_turn_seconds = switching("model_turn_seconds", entry.switching.model_turn_seconds);
+  s.minimum_run_seconds = switching("minimum_run_seconds", entry.switching.minimum_run_seconds);
+  s.max_switch_pauses = switching("max_switch_pauses", entry.switching.max_switch_pauses);
 
   if (s.composition) {
     s.image_size = Pick<std::uint32_t>(U32(entry.Integer("image_size")), basis("image_size"), {},
@@ -1724,6 +1735,14 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, wave_read_align);
     } else if (k == "wave_read_buckets") {
       add(k, wave_read_buckets);
+    } else if (k == "switching_policy") {
+      add(k, switching_policy);
+    } else if (k == "model_turn_seconds") {
+      add(k, model_turn_seconds);
+    } else if (k == "minimum_run_seconds") {
+      add(k, minimum_run_seconds);
+    } else if (k == "max_switch_pauses") {
+      add(k, max_switch_pauses);
     } else if (k == "image_size") {
       add(k, image_size);
     } else if (k == "image_steps") {

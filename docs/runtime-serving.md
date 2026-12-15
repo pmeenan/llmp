@@ -718,6 +718,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | `image_reduced_decode` | LLM with an `encoder` | boolean | fallback false: decodes a JPEG at libjpeg-turbo's reduced DCT scale (1/2, 1/4 or 1/8, the smallest whose sides hold the size the image is resized to) instead of full scale; lossy against the reference processor's full decode, so off by default (P3a-3c's quality gate); other models ignore it |
 | `wave_read_align` | LLM | a power of two, 256 to 65,536 | fallback 2,048: the cells a wave reads, rounded up (coarser keeps plans replayable; GGUF equivalence is qualified at the same alignment) |
 | `wave_read_buckets` | LLM | 0 to 1,024 | fallback 0: every alignment is a read class. B > 0 rounds a step's reads geometrically (`execution::ReadCellsFor`): steps of the alignment through 2B of them, then B classes per doubling, so a 262K context has 36 read classes (decode plans and graphs) at B = 4 and alignment 256 instead of 1,024 (24 instead of 128 at 2,048), each read less than an alignment or a B-th of its end past it. Off by default: one-query decode attention (every flash-attention launcher at the pin) reads a class's masked cells in full, and the state is backed through them |
+| `switching_policy`, `model_turn_seconds`, `minimum_run_seconds`, `max_switch_pauses` | LLM | as `[client]`'s | derived: the `[client]` key's value ([switching policies](#switching-policies)); an override governs when this model's running cohort pauses for another model |
 | `image_size` | composition | pixels, 64 to 2,048, a multiple of 32 | fallback 1,024 (its latents file must match) |
 | `image_steps` | composition | 2 to 100 | fallback 40 |
 
@@ -2118,6 +2119,12 @@ request_inactivity_seconds = 60   # a head or body with no byte arriving this lo
 # request_memory_bytes = 2147483648  # absent: no cap (256 MiB set apart, the rest charged to the budget)
 # max_body_bytes = 134217728      # absent: 1/16 of the request memory and the largest context's bytes
 # stream_buffer_bytes = 4194304   # absent: 1/64 of the 256 MiB floor, 1 to 64 MiB
+# Model switching (D-069; each also a [models.NAME] key for that model's cohorts):
+switching_policy = "priority_aware"  # or "run_to_completion", "time_slicing"
+model_turn_seconds = 30           # the quantum, of resident work
+minimum_run_seconds = 5           # resident work before a switching pause: 0 to the starvation bound
+max_switch_pauses = 0             # times the policy sets one request aside at most; 0: no cap
+starvation_bound_seconds = 60     # a waiting request goes next after this much unit time
 ```
 
 Seconds are 1 to 2,592,000 (thirty days, the watchdog's arithmetic bound),
@@ -2686,10 +2693,12 @@ native generation waves retain their ordinary serial entry points.
 When a different model reaches the queue's head, the running cohort stops
 refilling (admission stays FIFO: a same-model head is admitted even with
 another model's request behind it). When a request for a different model
-waits anywhere in the queue, after `[client] model_turn_seconds` of
-resident work (default 30, configurable from 1 to 2,592,000 seconds), the
-members pause at their next completed unit, and that request (the first
-for another model, wherever it waits) runs as the substitute. Both follow
+waits anywhere in the queue and the switching policy (below) ends the
+turn, the members pause at their next completed unit, and that request
+(the first for another model, wherever it waits) runs as the substitute.
+Under the default, every request interactive, that is after
+`[client] model_turn_seconds` of resident work (default 30, configurable
+from 1 to 2,592,000 seconds). Both follow
 the queue as it is, pass by pass: once that request leaves (its client
 gone), the cohort refills again and pauses no member for it, unless
 members already paused for it: then the rest pause too, and all resume
@@ -2705,9 +2714,11 @@ changes neither refills nor turns (the starvation bound comes first): it
 waits at most until the running turn ends (`model_turn_seconds` of useful
 work) or, sooner, until the cohort ends; there it runs if the node is idle
 (nothing running, nothing queued that would start) and is otherwise
-answered 409 (D-124 as amended 2026-10-26). With n other models waiting, the primary
+answered 409 (D-124 as amended 2026-10-26). When turns end at the quantum,
+with n other models waiting, the primary
 model runs every other turn and each other model at least one turn in 2n,
-so every waiting model is reached within 2n turns. Initial swap time is excluded from that turn. The
+so every waiting model is reached within 2n turns; a turn the policy would
+not end, the starvation bound does. Initial swap time is excluded from that turn. The
 30-second fallback is a scheduling policy, not a measured throughput knee
 or a request deadline. A full set of slots is still checked for a pending
 other model; same-model newcomers wait for a slot without preempting a
@@ -2725,6 +2736,41 @@ new cached-token credit for its own request. Generation resumes from the
 already reported anchor without choosing or sending it again. A final
 prefill checkpoint chooses that anchor before pausing; runnable generating
 peers restore before their resumed decode wave begins.
+
+#### Switching policies
+
+When a turn ends is the running model's switching policy (D-069;
+`scheduler/switching_policy.h`, the one rule the M2 admission model uses
+too), set by `[client]` keys that a `[models.NAME]` table may override for
+its own cohorts (the settings command lists each with its source):
+
+| Key | Default | What it sets |
+| --- | --- | --- |
+| `switching_policy` | `"priority_aware"` | `"priority_aware"`: a waiting interactive request pauses a background cohort after the minimum run; requests of one class take turns at the quantum; a background request waits for an interactive cohort until the starvation bound. `"run_to_completion"`: a cohort runs until its members finish, or the starvation bound. `"time_slicing"`: any waiting request, at the quantum |
+| `model_turn_seconds` | 30 | the quantum, of resident work: 1 to 2,592,000 |
+| `minimum_run_seconds` | 5 | resident work before a switching pause: 0 to 2,592,000, and at most `starvation_bound_seconds` |
+| `max_switch_pauses` | 0 (no cap) | how often the policy sets one request aside for a switch; a cohort pauses as a unit, so one with a member at its cap pauses only at the starvation bound |
+
+A request is interactive unless its client marks it background
+(`x-claude-code-request-class: auxiliary`, D-045); a cohort is interactive
+if any member is. A primary cohort weighs the first request for another
+model (the substitute it would run; the queue stays FIFO across classes);
+a substitute weighs the original cohort set aside for it, of that cohort's
+class. Resident work is the turn's useful work: from its start, or from
+its swap's end (residency cost does not count), and a resumed turn must
+advance before it yields again. Under every policy, the node-wide
+`[client] starvation_bound_seconds` (default 60; D-102, the bound unit
+selection uses) ends the turn once the waiter has waited that long on the
+same clock, counted from when the turn first saw it: it reorders, never
+refuses or cancels. The bound wins under every policy and setting: a
+cohort with a member at its pause cap pauses there, and the configuration
+refuses a `minimum_run_seconds` (`[client]`'s or a model's) above
+`starvation_bound_seconds`. The 30-second quantum, the 5-second minimum run and
+priority-aware as the default are policy settings until M6's B-while-A
+measurement (slice S3) compares the three. Known deadlines and the
+catalog's switch-cost estimate (D-069's other inputs) do not yet weigh a
+pause here (its deadline guard runs in the admission model only). With every request interactive, the default behaves as M3's
+time-slicing did.
 
 Model-turn, cohort refill/drain and continuation ordering live in the
 socket-free `scheduler::CohortPolicy`, one `Decide(view) -> action` function

@@ -11,15 +11,11 @@
 // only if the cohort inequality passes; joining never pauses anyone (M6
 // validates concurrent execution; the policy is here now).
 //
-// The switching policies (D-069):
-//   - priority-aware (the default): same-class requests run to completion;
-//     an interactive request pauses a background one at a completed
-//     boundary after that one's minimum run;
-//   - run-to-completion for every class;
-//   - time-slicing: any waiting request may pause the running one after a
-//     quantum.
-// Every policy has these guards: a minimum run, a cap on pauses per
-// request, one open pause at a time with one substitute, the paused
+// The switching policies and their guards are switching_policy.h's, the
+// one rule the runtime's model turns (cohort_policy.h) use too. Here a
+// request's turn starts when it gets the slot, and its waiter's wait when
+// that was submitted. This model adds the guards that need the ledger and
+// program bounds: one open pause at a time with one substitute, the paused
 // request resuming next when its substitute ends, and a request with a
 // known deadline paused only if its remaining work, the substitute's
 // program bound and both switching costs fit before its deadline.
@@ -56,6 +52,7 @@
 #include "base/bytes.h"
 #include "base/ids.h"
 #include "memory/commitment.h"
+#include "scheduler/switching_policy.h"
 
 namespace llmp::scheduler {
 
@@ -69,16 +66,11 @@ using RequestId = base::Id<RequestTag>;
 // Logical time, in the scheduler's ticks.
 using Tick = std::uint64_t;
 
-enum class RequestClass : std::uint8_t { kBackground, kInteractive };
-
-enum class SwitchingPolicy : std::uint8_t { kPriorityAware, kRunToCompletion, kTimeSlicing };
-
 struct PolicySettings {
-  SwitchingPolicy policy = SwitchingPolicy::kPriorityAware;
-  // Guards (D-069); numbers are placeholders until M6 measures them.
-  Tick minimum_run = 0;
-  std::uint32_t pause_cap = 1;
-  Tick time_slice = 0;  // the quantum, for time-slicing
+  // The switching policy and its guards (D-069). By default this model's
+  // M2 placeholders: no quantum (same-class requests run to completion), no
+  // minimum run, one pause per request and no starvation bound.
+  SwitchingRules<Tick> switching{.pause_cap = 1};
   // A waiting request of a lower class is chosen after this many higher-
   // class selections pass it (starvation prevention).
   std::uint32_t aging_limit = 4;
@@ -213,11 +205,13 @@ class Admission {
   void SyncCohort();
   memory::GrantId GrantOf(RequestId id) const;
   std::vector<memory::GrantId> Grants(const std::vector<RequestId>& requests) const;
-  // The admitted request that should get a free slot, without side
-  // effects; ChooseNext also ages the requests it passes over.
-  std::optional<RequestId> PeekNext() const;
-  bool Before(const Request& candidate, const Request& other) const;
-  std::optional<RequestId> ChooseNext();
+  // The admitted request that should get a free slot at `now`, without
+  // side effects; ChooseNext also ages the requests it passes over. One
+  // that has waited the starvation bound goes first (rule 11), then aged,
+  // then by class.
+  std::optional<RequestId> PeekNext(Tick now) const;
+  bool Before(const Request& candidate, const Request& other, Tick now) const;
+  std::optional<RequestId> ChooseNext(Tick now);
   // Boundary's decision, between its two audits.
   std::expected<Decision, AdmissionError> BoundaryAt(RequestId id, Tick done, Tick now);
   Decision GiveSlot(Tick now);

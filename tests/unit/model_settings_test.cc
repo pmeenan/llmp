@@ -1910,6 +1910,26 @@ TEST(ModelSettings, ListsEverySettingOfTheSchema) {
   EXPECT_THAT(s.Summary(), HasSubstr("speculation=false (derived)"));
 }
 
+// Model switching (D-069): listed as the configuration resolved it, the
+// model's own override named as such, the rest [client]'s.
+TEST(ModelSettings, ListsSwitchingFromTheOverrideOrTheClient) {
+  ModelEntry entry = Model("ds");
+  entry.overrides["switching_policy"] = std::string("time_slicing");
+  entry.switching = {.policy = llmp::config::SwitchingPolicy::kTimeSlicing,
+                     .model_turn_seconds = 45,
+                     .minimum_run_seconds = 5,
+                     .max_switch_pauses = 0};
+  const ModelSettings s = Resolved(entry, Facts("deepseek4"));
+  EXPECT_EQ(s.switching_policy.value, "time_slicing");
+  EXPECT_EQ(s.switching_policy.source, SettingSource::kOverride);
+  EXPECT_EQ(s.switching_policy.basis, "models.ds.switching_policy");
+  EXPECT_EQ(s.model_turn_seconds.value, 45U);
+  EXPECT_EQ(s.model_turn_seconds.source, SettingSource::kDerived);
+  EXPECT_EQ(s.model_turn_seconds.basis, "client.model_turn_seconds");
+  EXPECT_THAT(s.Summary(), HasSubstr("switching_policy=\"time_slicing\" (override)"));
+  EXPECT_THAT(s.Summary(), HasSubstr("max_switch_pauses=0 (derived)"));
+}
+
 TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   using llmp::runtime::KeyAppliesTo;
   using llmp::runtime::SupportsMtpDrafting;

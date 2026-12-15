@@ -129,7 +129,10 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   EXPECT_EQ(config.client.request_inactivity_seconds, 60U);
   EXPECT_EQ(config.client.write_inactivity_seconds, llmp::config::kDefaultWriteInactivitySeconds);
   EXPECT_FALSE(config.client.hang_seconds.has_value());
-  EXPECT_EQ(config.client.model_turn_seconds, 30U);
+  EXPECT_EQ(config.client.switching.policy, llmp::config::SwitchingPolicy::kPriorityAware);
+  EXPECT_EQ(config.client.switching.model_turn_seconds, 30U);
+  EXPECT_EQ(config.client.switching.minimum_run_seconds, 5U);
+  EXPECT_EQ(config.client.switching.max_switch_pauses, 0U);  // no cap
   EXPECT_EQ(config.client.starvation_bound_seconds, 60U);
   EXPECT_FALSE(config.client.request_memory_bytes.has_value());
   EXPECT_FALSE(config.client.max_body_bytes.has_value());
@@ -183,7 +186,7 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
   EXPECT_EQ(list.client.request_memory_bytes, 8589934592U);
   EXPECT_EQ(list.client.stream_buffer_bytes, 4096U);
   EXPECT_EQ(list.client.hang_seconds, 900U);
-  EXPECT_EQ(list.client.model_turn_seconds, 120U);
+  EXPECT_EQ(list.client.switching.model_turn_seconds, 120U);
   EXPECT_EQ(list.client.starvation_bound_seconds, 90U);
   const NodeConfig six = Parsed("schema_version = 2\nclient.bind = \"[::1]:8114\"\n");
   EXPECT_EQ(six.client.bind[0].endpoint.address, "::1");
@@ -251,6 +254,79 @@ TEST(NodeConfigTest, TheClientBindsWhereConfigured) {
               ElementsAre(HasSubstr("unknown key client.body_budget_bytes")));
   EXPECT_THAT(Failures("schema_version = 2\n[client]\nhosts = []\n"),
               ElementsAre(HasSubstr("unknown key client.hosts")));
+}
+
+// Model switching (D-069): [client]'s keys, their ranges, and a model's
+// overrides, which win over them for that model's cohorts only.
+TEST(NodeConfigTest, SwitchingIsConfiguredNodeWideAndPerModel) {
+  using llmp::config::SwitchingPolicy;
+  const NodeConfig set = Parsed(
+      "schema_version = 2\n[client]\nswitching_policy = \"run_to_completion\"\n"
+      "model_turn_seconds = 45\nminimum_run_seconds = 0\nmax_switch_pauses = 3\n"
+      "[models.a]\nartifact = \"" +
+      std::string(64, 'a') +
+      "\"\n"
+      "switching_policy = \"time_slicing\"\nmodel_turn_seconds = 10\n"
+      "[models.b]\nartifact = \"" +
+      std::string(64, 'b') +
+      "\"\nmax_switch_pauses = 0\n"
+      "minimum_run_seconds = 60\n");
+  EXPECT_EQ(set.client.switching.policy, SwitchingPolicy::kRunToCompletion);
+  EXPECT_EQ(set.client.switching.model_turn_seconds, 45U);
+  EXPECT_EQ(set.client.switching.minimum_run_seconds, 0U);
+  EXPECT_EQ(set.client.switching.max_switch_pauses, 3U);
+  ASSERT_THAT(set.models, SizeIs(2));
+  const auto& a = set.models[0].name == "a" ? set.models[0] : set.models[1];
+  const auto& b = set.models[0].name == "a" ? set.models[1] : set.models[0];
+  // A model's own key wins; the rest are [client]'s.
+  EXPECT_EQ(a.switching.policy, SwitchingPolicy::kTimeSlicing);
+  EXPECT_EQ(a.switching.model_turn_seconds, 10U);
+  EXPECT_EQ(a.switching.minimum_run_seconds, 0U);
+  EXPECT_EQ(a.switching.max_switch_pauses, 3U);
+  EXPECT_EQ(b.switching.policy, SwitchingPolicy::kRunToCompletion);
+  EXPECT_EQ(b.switching.model_turn_seconds, 45U);
+  EXPECT_EQ(b.switching.minimum_run_seconds, 60U);  // up to the starvation bound
+  EXPECT_EQ(b.switching.max_switch_pauses, 0U);     // a model may lift [client]'s cap
+  for (const SwitchingPolicy policy :
+       {SwitchingPolicy::kPriorityAware, SwitchingPolicy::kRunToCompletion,
+        SwitchingPolicy::kTimeSlicing}) {
+    EXPECT_EQ(llmp::config::SwitchingPolicyOf(llmp::config::ToString(policy)), policy);
+  }
+  EXPECT_FALSE(llmp::config::SwitchingPolicyOf("priority-aware").has_value());
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nswitching_policy = \"priority\"\n"),
+              ElementsAre(HasSubstr(R"(client.switching_policy must be "priority_aware", )"
+                                    R"("run_to_completion" or "time_slicing")")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nswitching_policy = 1\n"),
+              ElementsAre(HasSubstr("client.switching_policy must be")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nminimum_run_seconds = 2592001\n"),
+              ElementsAre(HasSubstr("client.minimum_run_seconds must be from 0 to 2592000")));
+  // The starvation bound wins under every setting (rule 11): no minimum run,
+  // [client]'s or a model's own, may exceed it.
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nminimum_run_seconds = 61\n"),
+              ElementsAre(HasSubstr("client.minimum_run_seconds (61 seconds) must not exceed "
+                                    "client.starvation_bound_seconds (60 seconds)")));
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nstarvation_bound_seconds = 4\n"),
+              ElementsAre(HasSubstr("client.minimum_run_seconds (5 seconds) must not exceed "
+                                    "client.starvation_bound_seconds (4 seconds)")));
+  const NodeConfig raised = Parsed(
+      "schema_version = 2\n[client]\nminimum_run_seconds = 90\nstarvation_bound_seconds = 90\n");
+  EXPECT_EQ(raised.client.switching.minimum_run_seconds, 90U);
+  EXPECT_THAT(Failures("schema_version = 2\n[client]\nmax_switch_pauses = -1\n"),
+              ElementsAre(HasSubstr("client.max_switch_pauses must be from 0 to 4294967295")));
+  const std::string model =
+      "schema_version = 2\n[models.a]\nartifact = \"" + std::string(64, 'a') + "\"\n";
+  EXPECT_THAT(Failures(model + "switching_policy = \"fair\"\n"),
+              ElementsAre(HasSubstr(R"(models.a.switching_policy must be "priority_aware", )"
+                                    R"("run_to_completion" or "time_slicing")")));
+  EXPECT_THAT(Failures(model + "minimum_run_seconds = 61\n"),
+              ElementsAre(HasSubstr("models.a.minimum_run_seconds (61 seconds) must not exceed "
+                                    "client.starvation_bound_seconds (60 seconds)")));
+  EXPECT_THAT(Failures(model + "model_turn_seconds = 0\n"),
+              ElementsAre(HasSubstr("models.a.model_turn_seconds must be from 1 to 2592000")));
+  // A pipeline (composition) has no cooperative cohort to switch.
+  EXPECT_THAT(Failures("schema_version = 2\n[models.p]\ncomposition = \"" + std::string(64, 'c') +
+                       "\"\nmax_switch_pauses = 1\n"),
+              ElementsAre(HasSubstr("models.p.max_switch_pauses is a model artifact's key")));
 }
 
 // Conversation state under memory pressure (D-055 as amended 2026-10-02):

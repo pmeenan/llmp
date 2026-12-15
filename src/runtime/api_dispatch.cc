@@ -1069,17 +1069,41 @@ void Server::TrimIfOwed() {
   }
 }
 
-std::expected<void, std::string> Server::ServeCooperative(Pending first,
-                                                          CooperativeBackend& cooperative,
-                                                          int wake_fd,
-                                                          const std::function<bool()>& on_wake,
-                                                          bool substitute) {
+std::expected<void, std::string> Server::ServeCooperative(
+    Pending first, CooperativeBackend& cooperative, int wake_fd,
+    const std::function<bool()>& on_wake, std::optional<scheduler::RequestClass> substitute_for) {
   std::vector<std::unique_ptr<Active>> active;
   active.reserve(kMaxActiveRequests);
   std::deque<Pending> suspended;
   using Policy = scheduler::CohortPolicy;
-  Policy policy(options_.model_turn, Clock::now(),
-                substitute ? Policy::Role::kSubstitute : Policy::Role::kPrimary);
+  using scheduler::RequestClass;
+  // The running model's switching rules (its [models.<name>] overrides).
+  const auto rules = options_.model_switching.find(first.request.model);
+  Policy policy(rules == options_.model_switching.end() ? options_.switching : rules->second,
+                Clock::now(), substitute_for ? Policy::Role::kSubstitute : Policy::Role::kPrimary,
+                substitute_for.value_or(RequestClass::kInteractive));
+  // A request's class (D-042): its client's advisory hint (D-045). A set
+  // of requests is interactive if any member is.
+  const auto class_of = [](const Pending& p) {
+    return p.request.background_priority ? RequestClass::kBackground : RequestClass::kInteractive;
+  };
+  const auto interactive = [&](const Pending& p) {
+    return class_of(p) == RequestClass::kInteractive;
+  };
+  const auto set_class = [](bool any_interactive) {
+    return any_interactive ? RequestClass::kInteractive : RequestClass::kBackground;
+  };
+  const auto running_class = [&] {
+    return set_class(std::ranges::any_of(
+        active, [&](const std::unique_ptr<Active>& frame) { return interactive(frame->pending); }));
+  };
+  // The most times a member was set aside for a switch: the cohort pauses
+  // as a unit, so its pause cap is its most-paused member's.
+  const auto most_pauses = [&] {
+    std::uint32_t most = 0;
+    for (const auto& frame : active) most = std::max(most, frame->pending.switch_pauses);
+    return most;
+  };
   std::string fatal;
   // The queue as this cohort sees it (CohortPolicy::Look), under mutex_.
   const auto look = [&](std::string_view model) {
@@ -1092,7 +1116,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
           return cooperative.Supports({.options = head.request,
                                        .literal = head.literal ? &*head.literal : nullptr,
                                        .resume = head.resume.get()});
-        });
+        },
+        class_of);
   };
   // False means deferred with no effects. The caller still owns the frame
   // and either restores it to the FIFO or uses the serial path alone.
@@ -1164,6 +1189,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       }
       if (retired.result && retired.result->yielded != nullptr) {
         if (frame->model_paused) {
+          ++frame->pending.switch_pauses;
           frame->exchange.Carry(frame->pending, true);
           frame->pending.resume = std::move(retired.result->yielded);
           {
@@ -1235,6 +1261,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       pass = policy.Decide({.point = Policy::Point::kPass,
                             .queue = look(active.front()->pending.request.model),
                             .release_pending = releasing,
+                            .running = running_class(),
+                            .pauses = most_pauses(),
                             .now = Clock::now()});
     }
     if (!pass) {
@@ -1252,7 +1280,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
           frame->exchange.SetYielding();
         }
       }
-      policy.SwitchAttempted();
+      policy.SwitchAttempted(Clock::now());
       retire(false);
       if (active.empty()) {
         break;
@@ -1293,7 +1321,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
                                           .active = active.size(),
                                           .capacity = kMaxActiveRequests,
                                           .attempts = attempts,
-                                          .release_pending = ReleaseWaitingLocked()});
+                                          .release_pending = ReleaseWaitingLocked(),
+                                          .now = Clock::now()});
         if (!admit) {
           fatal = admit.error();
           break;
@@ -1334,7 +1363,9 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       const auto wait = policy.Decide({.point = Policy::Point::kWait,
                                        .active = active.size(),
                                        .capacity = kMaxActiveRequests,
-                                       .suspended_elsewhere = suspended_requests_ != 0});
+                                       .suspended_elsewhere = suspended_requests_ != 0,
+                                       .running = running_class(),
+                                       .pauses = most_pauses()});
       if (!wait) fatal = wait.error();
       blocked_ = wait && wait->blocks_waiters;
       turn_ends = wait ? wait->wake : Clock::time_point::max();
@@ -1471,7 +1502,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
           cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
-        auto ran = ServeCooperative(std::move(*replacement), cooperative, wake_fd, on_wake, true);
+        auto ran = ServeCooperative(std::move(*replacement), cooperative, wake_fd, on_wake,
+                                    set_class(std::ranges::any_of(suspended, interactive)));
         if (!ran) {
           fatal = ran.error();
         }

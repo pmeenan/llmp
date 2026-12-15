@@ -116,6 +116,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -136,6 +137,7 @@
 #include "runtime/intake_limits.h"
 #include "runtime/model_index_cache.h"
 #include "runtime/watchdog.h"
+#include "scheduler/switching_policy.h"
 #include "tls/context.h"
 
 namespace llmp::runtime::api {
@@ -611,12 +613,17 @@ struct ServerOptions {
   // A paused stream that keeps queued requests waiting this long yields
   // its place (Exchange::Yielding).
   std::chrono::milliseconds yield_after{std::chrono::seconds(10)};
-  // A pending other model may pause a cohort after this much resident
-  // work. A substitute gets the same finite turn, then this cohort resumes;
-  // yielded substitute continuations rotate behind other waiting models.
-  // This is a scheduling quantum, not a request
-  // deadline; no request is truncated when its turn ends.
-  std::chrono::milliseconds model_turn{std::chrono::seconds(30)};
+  // Model turns (D-069; scheduler/cohort_policy.h): the switching policy
+  // and guards of a cohort of a model `model_switching` names, else
+  // `switching`. A pending other model (or a substitute's paused originals)
+  // pauses a cohort at a completed unit when they say so; then one
+  // substitute runs and this cohort resumes; yielded substitute
+  // continuations rotate behind other waiting models. A scheduling policy,
+  // not a request deadline: no request is truncated when its turn ends.
+  scheduler::SwitchingRules<std::chrono::steady_clock::duration> switching{
+      .quantum = std::chrono::seconds(30)};
+  std::map<std::string, scheduler::SwitchingRules<std::chrono::steady_clock::duration>, std::less<>>
+      model_switching;
   // Hang recovery (D-102; hang_ladder.h). The I/O thread feeds `ladder` the
   // backend's activity (`activity`: the node's progress count, read each
   // sweep) and advances it; the server's beats tell it each unit and its
@@ -773,6 +780,7 @@ class Server {
     MemoryCharge tool_charge;
     MemoryCharge text_charge;
     std::uint64_t pauses = 0;
+    std::uint32_t switch_pauses = 0;  // times set aside for a model switch (the pause cap's)
     std::optional<Clock::time_point> started;
   };
   struct PendingRelease {
@@ -860,10 +868,12 @@ class Server {
                             const std::expected<ReleaseReport, std::string>& report);
   void Respond(Pending& pending, int status, std::string_view content_type, std::string body);
   void Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake);
-  std::expected<void, std::string> ServeCooperative(Pending first, CooperativeBackend& cooperative,
-                                                    int wake_fd,
-                                                    const std::function<bool()>& on_wake,
-                                                    bool substitute = false);
+  // A cohort from `first`; `substitute_for`, a substitute cohort's: the
+  // class of the original cohort set aside for it.
+  std::expected<void, std::string> ServeCooperative(
+      Pending first, CooperativeBackend& cooperative, int wake_fd,
+      const std::function<bool()>& on_wake,
+      std::optional<scheduler::RequestClass> substitute_for = std::nullopt);
   void FinishResponse(Pending& pending, Stream& stream,
                       const std::expected<Completion, Error>& result, Clock::time_point started);
   // A request that yielded its place goes to the back of the queue, with

@@ -6727,6 +6727,26 @@ work before yielding again; swaps and restore-only readiness do not qualify.
 This supersedes the M3 prohibition on pausing a substitute, without changing
 admission, native retirement or protected continuation state.
 
+**M6 S1 note (2026-12-15): the keys and the runtime's three policies.**
+`[client] switching_policy` (`"priority_aware"` default,
+`"run_to_completion"`, `"time_slicing"`), `model_turn_seconds` (the quantum,
+30), `minimum_run_seconds` (5) and `max_switch_pauses` (0: no cap, as the
+2026-10-03 amendment left it) fix the spellings; each is also a
+`[models.<name>]` key, the running model's governing its cohorts. Following
+the 2026-10-03 amendment, priority-aware's same-class rule is the quantum,
+not run-to-completion; an interactive waiter pauses a background cohort
+after the minimum run; a background waiter pauses an interactive cohort
+only by the node-wide `starvation_bound_seconds` (60, rule 11), which
+bounds a model-switch wait under every policy and setting: a member at its
+pause cap pauses there too, and a minimum run above the bound is refused
+(rule 11). With every request
+interactive the default behaves as M3's time-slicing. One rule
+(`scheduler/switching_policy.h`) serves the runtime's turns and M2's
+admission model. The 5-second minimum run is a policy setting, not a
+measurement; M6's B-while-A slice (S3) compares the policies before the
+owner keeps or changes the default. The deadline guard is still the
+admission model's only, and the switch-cost input is not yet consumed.
+
 **Reopen if.** M4's measurements show the default mis-serves the primary
 workload, or pausing causes reload traffic that cancels its latency benefit.
 

@@ -375,7 +375,30 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       options.idle_timeout = std::chrono::seconds(client.idle_seconds);
       options.request_inactivity = std::chrono::seconds(client.request_inactivity_seconds);
       options.write_inactivity = seconds(client.write_inactivity_seconds);
-      options.model_turn = std::chrono::seconds(client.model_turn_seconds);
+      // Model switching (D-069): [client]'s rules, and each model's own.
+      const auto rules = [&](const config::Switching& switching) {
+        const auto policy = [&] {
+          switch (switching.policy) {
+            case config::SwitchingPolicy::kRunToCompletion:
+              return scheduler::SwitchingPolicy::kRunToCompletion;
+            case config::SwitchingPolicy::kTimeSlicing:
+              return scheduler::SwitchingPolicy::kTimeSlicing;
+            case config::SwitchingPolicy::kPriorityAware:
+              break;
+          }
+          return scheduler::SwitchingPolicy::kPriorityAware;
+        }();
+        return scheduler::SwitchingRules<std::chrono::steady_clock::duration>{
+            .policy = policy,
+            .quantum = std::chrono::seconds(switching.model_turn_seconds),
+            .minimum_run = std::chrono::seconds(switching.minimum_run_seconds),
+            .pause_cap = switching.max_switch_pauses,
+            .starvation_bound = std::chrono::seconds(client.starvation_bound_seconds)};
+      };
+      options.switching = rules(client.switching);
+      for (const config::ModelEntry& model : config.models) {
+        options.model_switching.insert_or_assign(model.name, rules(model.switching));
+      }
       options.api_keys = client.api_keys;
       if (started && client.api_key_file) {
         std::ifstream kf(*client.api_key_file);

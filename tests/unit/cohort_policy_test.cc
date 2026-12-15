@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <expected>
 #include <memory>
@@ -27,6 +28,9 @@ using Action = CohortPolicy::Action;
 constexpr CohortPolicy::Clock::time_point kStart{};
 constexpr auto kNever = CohortPolicy::Clock::time_point::max();
 constexpr std::size_t kCapacity = 4;
+// The runtime's rules with no guard set: every request interactive, a turn
+// ends at the 30 s quantum (the [client] default).
+const CohortPolicy::Rules kTurns{.quantum = 30s};
 
 // The queue at one look: its head, and where another model's first request waits.
 CohortPolicy::Queue Q(Head head, std::optional<std::size_t> other = std::nullopt) {
@@ -38,12 +42,14 @@ CohortPolicy::Queue Q(Head head, std::optional<std::size_t> other = std::nullopt
 struct Step {
   Point point = Point::kPass;
   CohortPolicy::Queue queue{};
-  std::chrono::seconds at{};         // kPass's now, from kStart
-  std::size_t active = 1;            // kAdmit, kWait
-  std::size_t attempts = 0;          // kAdmit
-  bool release = false;              // kPass, kAdmit
-  bool suspended_elsewhere = false;  // kWait
-  bool stopped = false;              // kEnd
+  std::chrono::seconds at{};                          // kPass's now, from kStart
+  std::size_t active = 1;                             // kAdmit, kWait
+  std::size_t attempts = 0;                           // kAdmit
+  bool release = false;                               // kPass, kAdmit
+  bool suspended_elsewhere = false;                   // kWait
+  bool stopped = false;                               // kEnd
+  RequestClass running = RequestClass::kInteractive;  // kPass, kWait
+  std::uint32_t pauses = 0;                           // kPass, kWait
 };
 std::expected<Action, std::string> Ask(CohortPolicy& policy, const Step& step) {
   return policy.Decide({.point = step.point,
@@ -54,6 +60,8 @@ std::expected<Action, std::string> Ask(CohortPolicy& policy, const Step& step) {
                         .suspended_elsewhere = step.suspended_elsewhere,
                         .release_pending = step.release,
                         .stopped = step.stopped,
+                        .running = step.running,
+                        .pauses = step.pauses,
                         .now = kStart + step.at});
 }
 // One the executor asks in its order: a decision, never an error.
@@ -78,6 +86,22 @@ Step Wait(std::size_t active = 1, bool suspended_elsewhere = false) {
 }
 Step End(CohortPolicy::Queue queue, bool stopped = false) {
   return {.point = Point::kEnd, .queue = queue, .stopped = stopped};
+}
+// A step for a cohort one of whose members was set aside `pauses` times.
+Step Paused(Step step, std::uint32_t pauses) {
+  step.pauses = pauses;
+  return step;
+}
+// A step for a cohort of class `running`.
+Step Running(Step step, RequestClass running) {
+  step.running = running;
+  return step;
+}
+constexpr RequestClass kBg = RequestClass::kBackground;
+constexpr RequestClass kIa = RequestClass::kInteractive;
+// Another model's request of class `waiting` at the queue's head.
+CohortPolicy::Queue Other(RequestClass waiting) {
+  return {.head = Head::kOtherModel, .other = 0, .other_class = waiting};
 }
 
 // A table row: a step and the action expected of it (only the field the
@@ -113,7 +137,7 @@ void Expect(CohortPolicy& policy, const std::vector<Row>& rows) {
 }
 
 TEST(CohortPolicyTest, RefillFollowsCurrentHeadAndCapacityWithoutRefusingWork) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   Expect(policy, {
                      {Pass(Q(Head::kCompatible))},
                      {Admit(Q(Head::kCompatible)), true},
@@ -140,7 +164,7 @@ TEST(CohortPolicyTest, RefillFollowsCurrentHeadAndCapacityWithoutRefusingWork) {
 }
 
 TEST(CohortPolicyTest, FullCohortYieldsAtItsTurnOnlyForAnotherModel) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   policy.UnitCompleted(kStart + 1s, Unit::kProgress);
   Expect(policy, {
                      {Pass(Q(Head::kCompatible), 60s), false},
@@ -155,7 +179,7 @@ TEST(CohortPolicyTest, FullCohortYieldsAtItsTurnOnlyForAnotherModel) {
 }
 
 TEST(CohortPolicyTest, AnotherModelBehindACompatibleHeadEndsTheTurnWithoutBlockingFifoAdmission) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   policy.UnitCompleted(kStart + 1s, Unit::kProgress);
   const auto behind = Q(Head::kCompatible, 2);
   Expect(policy, {
@@ -172,7 +196,7 @@ TEST(CohortPolicyTest, AnotherModelBehindACompatibleHeadEndsTheTurnWithoutBlocki
 
 TEST(CohortPolicyTest, PartialRetirementFinishesDrainingEvenWhenCompetingClientLeaves) {
   const auto retired = [] {
-    CohortPolicy policy(30s, kStart);
+    CohortPolicy policy(kTurns, kStart);
     policy.ContinuationRetired();
     return policy;
   };
@@ -190,7 +214,7 @@ TEST(CohortPolicyTest, PartialRetirementFinishesDrainingEvenWhenCompetingClientL
 }
 
 TEST(CohortPolicyTest, CompetingHeadFoundDuringRefillArmsThePausedReaderDeadline) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   policy.UnitCompleted(kStart + 1s, Unit::kProgress);
   Expect(policy, {
                      {Pass(Q(Head::kCompatible))},
@@ -206,7 +230,7 @@ TEST(CohortPolicyTest, CompetingHeadFoundDuringRefillArmsThePausedReaderDeadline
 }
 
 TEST(CohortPolicyTest, SwapCostIsExcludedAndAResumedTurnMustAdvanceBeforeYielding) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   const auto other = Q(Head::kOtherModel);
   Expect(policy, {{Pass(other, 300s), false}});
   policy.UnitCompleted(kStart + 300s, Unit::kSwap);
@@ -218,7 +242,7 @@ TEST(CohortPolicyTest, SwapCostIsExcludedAndAResumedTurnMustAdvanceBeforeYieldin
 }
 
 TEST(CohortPolicyTest, SubstituteBatchesInitialPeersThenYieldsToPausedOriginalWithoutQueueHead) {
-  CohortPolicy policy(30s, kStart, Role::kSubstitute);
+  CohortPolicy policy(kTurns, kStart, Role::kSubstitute);
   Expect(policy, {
                      {Pass(Q(Head::kCompatible))},
                      {Admit(Q(Head::kCompatible)), true},
@@ -239,10 +263,10 @@ TEST(CohortPolicyTest, SubstituteBatchesInitialPeersThenYieldsToPausedOriginalWi
 }
 
 TEST(CohortPolicyTest, AnUnswitchablePausedMemberWaitsForReadersInsteadOfSpinning) {
-  CohortPolicy policy(30s, kStart, Role::kSubstitute);
+  CohortPolicy policy(kTurns, kStart, Role::kSubstitute);
   policy.UnitCompleted(kStart + 1s, Unit::kProgress);
   Expect(policy, {{Pass(Q(Head::kEmpty), 30s), true}});
-  policy.SwitchAttempted();  // backend refused; every member is now reader-paused
+  policy.SwitchAttempted(kStart + 30s);  // backend refused; every member is now reader-paused
   Expect(policy, {
                      {Wait(), false, std::nullopt},
                      {Pass(Q(Head::kEmpty), 30s), true},
@@ -256,7 +280,7 @@ TEST(CohortPolicyTest, AnUnswitchablePausedMemberWaitsForReadersInsteadOfSpinnin
 // bound comes first): the cohort refills and rotates as it would, and the
 // release is answered busy at the turn's end.
 TEST(CohortPolicyTest, APendingReleaseNeitherDrainsNorSuspendsTurns) {
-  CohortPolicy policy(30s, kStart);
+  CohortPolicy policy(kTurns, kStart);
   policy.UnitCompleted(kStart + 1s, Unit::kProgress);
   const auto other = Q(Head::kOtherModel);
   // Another model waits past its turn: members pause for it with a release
@@ -264,12 +288,12 @@ TEST(CohortPolicyTest, APendingReleaseNeitherDrainsNorSuspendsTurns) {
   auto pass = Decide(policy, Pass(other, 60s, true));
   EXPECT_TRUE(pass.yield_for_switch);
   EXPECT_TRUE(pass.release_busy);
-  policy.SwitchAttempted();
+  policy.SwitchAttempted(kStart + 60s);
   Expect(policy, {{Wait(), true, std::nullopt}});
 
   // Same model only: refills go on, and the wait for readers is bounded by
   // the turn's end, where the release is answered.
-  CohortPolicy same(30s, kStart);
+  CohortPolicy same(kTurns, kStart);
   same.UnitCompleted(kStart + 1s, Unit::kProgress);
   pass = Decide(same, Pass(Q(Head::kCompatible), 10s, true));
   EXPECT_FALSE(pass.yield_for_switch);
@@ -287,10 +311,228 @@ TEST(CohortPolicyTest, APendingReleaseNeitherDrainsNorSuspendsTurns) {
                });
 
   // Before any useful work (a swap's), no turn runs out for it.
-  CohortPolicy fresh(30s, kStart);
+  CohortPolicy fresh(kTurns, kStart);
   pass = Decide(fresh, Pass(Q(Head::kCompatible), 60s, true));
   EXPECT_FALSE(pass.release_busy);
   Expect(fresh, {{Admit(Q(Head::kCompatible), 1, 0, true), true}, {Wait(2), false, std::nullopt}});
+}
+
+// The switching rules (D-069): each policy and guard, on a fake clock.
+TEST(SwitchingRulesTest, EachPolicyAndGuardSaysWhenRunningWorkPauses) {
+  using Rules = SwitchingRules<std::chrono::seconds>;
+  using P = SwitchingPolicy;
+  const auto never = std::optional<std::chrono::seconds>();
+  // Priority-aware: a higher class after the minimum run, one class at the
+  // quantum, a lower class never (without a starvation bound).
+  const Rules priority{.quantum = 30s, .minimum_run = 5s};
+  EXPECT_EQ(priority.PauseAt(kBg, kIa, 0s), 5s);
+  EXPECT_EQ(priority.PauseAt(kIa, kIa, 0s), 30s);
+  EXPECT_EQ(priority.PauseAt(kBg, kBg, 0s), 30s);
+  EXPECT_EQ(priority.PauseAt(kIa, kBg, 0s), never);
+  // Run-to-completion: never; time-slicing: the quantum, whatever the classes.
+  const Rules complete{.policy = P::kRunToCompletion, .quantum = 30s, .minimum_run = 5s};
+  const Rules sliced{.policy = P::kTimeSlicing, .quantum = 30s, .minimum_run = 5s};
+  for (const RequestClass running : {kBg, kIa}) {
+    for (const RequestClass waiting : {kBg, kIa}) {
+      EXPECT_EQ(complete.PauseAt(running, waiting, 0s), never);
+      EXPECT_EQ(sliced.PauseAt(running, waiting, 0s), 30s);
+    }
+  }
+  // The minimum run holds past the quantum; the starvation bound wins over
+  // it (the configuration keeps it within the bound).
+  EXPECT_EQ(
+      (Rules{.policy = P::kTimeSlicing, .quantum = 30s, .minimum_run = 45s}.PauseAt(kIa, kIa, 0s)),
+      45s);
+  EXPECT_EQ(
+      (Rules{.policy = P::kRunToCompletion, .minimum_run = 5s, .starvation_bound = 1s}.PauseAt(
+          kIa, kIa, 0s)),
+      1s);
+  // The starvation bound counts from the waiter's start, under every policy,
+  // and the sooner of it and the policy's own pause wins.
+  Rules bounded = complete;
+  bounded.starvation_bound = 60s;
+  EXPECT_EQ(bounded.PauseAt(kIa, kBg, 0s), 60s);
+  EXPECT_EQ(bounded.PauseAt(kIa, kBg, 20s), 80s);
+  bounded = priority;
+  bounded.starvation_bound = 60s;
+  EXPECT_EQ(bounded.PauseAt(kIa, kBg, 10s), 70s);
+  EXPECT_EQ(bounded.PauseAt(kIa, kIa, 10s), 30s);
+  // No quantum (the M2 admission model's default): one class runs to completion.
+  EXPECT_EQ((Rules{.minimum_run = 5s}.PauseAt(kIa, kIa, 0s)), never);
+  EXPECT_EQ((Rules{.minimum_run = 5s}.PauseAt(kBg, kIa, 0s)), 5s);
+  // The pause cap, per request; 0 is none.
+  EXPECT_TRUE(Rules{}.MayPause(1'000'000));
+  EXPECT_TRUE(Rules{.pause_cap = 2}.MayPause(1));
+  EXPECT_FALSE(Rules{.pause_cap = 2}.MayPause(2));
+  // At its cap the policy no longer pauses a request; the starvation bound
+  // still does (it wins under every setting).
+  const Rules capped{.policy = P::kTimeSlicing, .quantum = 30s, .pause_cap = 1};
+  EXPECT_EQ(capped.PauseAt(kIa, kIa, 0s, 0), 30s);
+  EXPECT_EQ(capped.PauseAt(kIa, kIa, 0s, 1), never);
+  Rules capped_bounded = capped;
+  capped_bounded.starvation_bound = 60s;
+  EXPECT_EQ(capped_bounded.PauseAt(kIa, kIa, 0s, 1), 60s);
+  EXPECT_EQ(capped_bounded.PauseAt(kBg, kIa, 10s, 1), 70s);
+  // Logical ticks saturate rather than wrap.
+  const SwitchingRules<std::uint64_t> ticks{.policy = P::kRunToCompletion,
+                                            .starvation_bound = UINT64_MAX - 1};
+  EXPECT_EQ(ticks.PauseAt(kIa, kIa, 10), UINT64_MAX);
+}
+
+// Priority-aware, the default: an interactive request for another model
+// pauses a background cohort after the minimum run; a background request
+// waits for an interactive cohort until the starvation bound.
+TEST(CohortPolicyTest, PriorityAwareSwitchesByClassWithinItsGuards) {
+  const CohortPolicy::Rules rules{.quantum = 30s, .minimum_run = 5s, .starvation_bound = 60s};
+  CohortPolicy background(rules, kStart);
+  background.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(background, {
+                         {Running(Pass(Other(kIa), 1s), kBg), false},
+                         {Admit(Other(kIa)), false},
+                         {Running(Wait(), kBg), true, 5s},
+                         {Running(Pass(Other(kIa), 5s), kBg), true},
+                     });
+  CohortPolicy interactive(rules, kStart);
+  interactive.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(interactive, {
+                          {Pass(Other(kBg), 10s), false},  // first seen at 10 s
+                          {Admit(Other(kBg)), false},
+                          {Wait(), true, 70s},  // not the quantum's 30 s
+                          {Pass(Other(kBg), 69s), false},
+                          {Admit(Other(kBg)), false},
+                          {Wait(), true, 70s},
+                          {Pass(Other(kBg), 70s), true},
+                      });
+  // A cohort pauses as a unit: one with a member at its cap runs on past
+  // the quantum, and pauses whole once the waiter has waited the
+  // starvation bound (it wins under every setting).
+  CohortPolicy capped({.quantum = 30s, .pause_cap = 1, .starvation_bound = 60s}, kStart);
+  capped.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(capped, {{Paused(Pass(Other(kIa), 10s), 1), false},
+                  {Paused(Wait(), 1), true, 70s},  // the bound, from 10 s; not the quantum
+                  {Paused(Pass(Other(kIa), 40s), 1), false},
+                  {Paused(Wait(), 1), true, 70s},
+                  {Paused(Pass(Other(kIa), 70s), 1), true}});
+  CohortPolicy uncapped({.quantum = 30s, .pause_cap = 1}, kStart);  // below its cap
+  uncapped.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(uncapped,
+         {{Pass(Other(kIa), 10s), false}, {Wait(), true, 30s}, {Pass(Other(kIa), 30s), true}});
+  CohortPolicy unbounded({.quantum = 30s, .pause_cap = 1}, kStart);
+  unbounded.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(unbounded, {{Paused(Pass(Other(kIa), 10s), 1), false},
+                     {Paused(Wait(), 1), true, std::nullopt},
+                     {Paused(Pass(Other(kIa), 3600s), 1), false}});
+}
+
+// A switch the members refused (a paused reader) still wakes a wait once
+// at the starvation bound, then does not spin on it.
+TEST(CohortPolicyTest, ARefusedSwitchStillWakesAtTheStarvationBound) {
+  CohortPolicy policy({.quantum = 30s, .starvation_bound = 60s}, kStart);
+  policy.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(policy,
+         {{Pass(Other(kIa), 10s), false}, {Wait(), true, 30s}, {Pass(Other(kIa), 30s), true}});
+  policy.SwitchAttempted(kStart + 30s);
+  Expect(policy, {{Wait(), true, 70s}, {Pass(Other(kIa), 70s), true}});
+  policy.SwitchAttempted(kStart + 70s);
+  Expect(policy, {{Wait(), true, std::nullopt}});
+  // A unit completed: the next attempt is due again.
+  policy.UnitCompleted(kStart + 71s, Unit::kProgress);
+  Expect(policy, {{Pass(Other(kIa), 71s), true}});
+}
+
+TEST(CohortPolicyTest, RunToCompletionYieldsOnlyAtTheStarvationBound) {
+  CohortPolicy bounded({.policy = SwitchingPolicy::kRunToCompletion,
+                        .quantum = 30s,
+                        .minimum_run = 5s,
+                        .starvation_bound = 60s},
+                       kStart);
+  bounded.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(bounded, {
+                      {Pass(Other(kIa), 20s), false},
+                      {Admit(Other(kIa)), false},
+                      {Wait(), true, 80s},
+                      {Pass(Other(kIa), 79s), false},
+                      {Admit(Other(kIa)), false},
+                      {Wait(), true, 80s},
+                      {Pass(Other(kIa), 80s), true},
+                  });
+  // Without a bound, never: only readers and arrivals end a wait.
+  CohortPolicy unbounded({.policy = SwitchingPolicy::kRunToCompletion, .quantum = 30s}, kStart);
+  unbounded.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(unbounded, {
+                        {Pass(Other(kIa), 1000s), false},
+                        {Admit(Other(kIa)), false},
+                        {Wait(), true, std::nullopt},
+                    });
+}
+
+TEST(CohortPolicyTest, TimeSlicingYieldsAtTheQuantumWhateverTheClasses) {
+  CohortPolicy policy({.policy = SwitchingPolicy::kTimeSlicing,
+                       .quantum = 30s,
+                       .minimum_run = 5s,
+                       .starvation_bound = 60s},
+                      kStart);
+  policy.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(policy, {
+                     {Pass(Other(kBg), 29s), false},
+                     {Admit(Other(kBg)), false},
+                     {Wait(), true, 30s},
+                     {Pass(Other(kBg), 30s), true},
+                 });
+}
+
+// The starvation bound runs on the turn's clock: from when this turn first
+// saw the waiter, a swap's time excluded, and a departed waiter's wait gone.
+TEST(CohortPolicyTest, TheStarvationClockStartsWithTheWaiterAndExcludesSwaps) {
+  CohortPolicy policy(
+      {.policy = SwitchingPolicy::kRunToCompletion, .quantum = 30s, .starvation_bound = 60s},
+      kStart);
+  Expect(policy, {
+                     {Pass(Other(kIa), 10s), false},
+                     {Admit(Other(kIa)), false},
+                     {Wait(), true, std::nullopt},  // no useful work yet
+                 });
+  policy.UnitCompleted(kStart + 100s, Unit::kSwap);
+  policy.UnitCompleted(kStart + 101s, Unit::kProgress);
+  Expect(policy, {
+                     {Pass(Other(kIa), 159s), false},
+                     {Admit(Other(kIa)), false},
+                     {Wait(), true, 160s},
+                     // It leaves; the next waiter starts the clock again.
+                     {Pass(Q(Head::kCompatible), 170s), false},
+                     {Admit(Q(Head::kCompatible)), true},
+                     {Wait(2), false, std::nullopt},
+                     {Pass(Other(kIa), 200s), false},
+                     {Admit(Other(kIa), 2), false},
+                     {Wait(2), true, 260s},
+                     {Pass(Other(kIa), 260s), true},
+                 });
+}
+
+// A substitute's waiter is the original cohort, of the class it was paused
+// with.
+TEST(CohortPolicyTest, ASubstituteWeighsItsOriginalsClass) {
+  const CohortPolicy::Rules rules{.quantum = 30s, .minimum_run = 5s, .starvation_bound = 60s};
+  // Background originals paused for an interactive substitute: it runs past
+  // the quantum, to the starvation bound.
+  CohortPolicy over_background(rules, kStart, Role::kSubstitute, kBg);
+  over_background.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(over_background, {
+                              {Pass(Q(Head::kEmpty), 30s), false},
+                              {Admit(Q(Head::kEmpty)), false},
+                              {Wait(), false, 60s},
+                              {Pass(Q(Head::kEmpty), 60s), true},
+                          });
+  // A background substitute (one the bound reached) yields to interactive
+  // originals after its minimum run.
+  CohortPolicy under_interactive(rules, kStart, Role::kSubstitute, kIa);
+  under_interactive.UnitCompleted(kStart + 1s, Unit::kProgress);
+  Expect(under_interactive, {
+                                {Running(Pass(Q(Head::kEmpty), 4s), kBg), false},
+                                {Admit(Q(Head::kEmpty)), false},
+                                {Running(Wait(), kBg), false, 5s},
+                                {Running(Pass(Q(Head::kEmpty), 5s), kBg), true},
+                            });
 }
 
 // A decision asked out of the executor's order is the executor's fault: an
@@ -302,13 +544,13 @@ TEST(CohortPolicyTest, ADecisionOutOfTheExecutorsOrderIsAnErrorNotAnAbort) {
     EXPECT_THAT(action.error(), ::testing::HasSubstr("out of its order"));
   };
   {
-    CohortPolicy policy(30s, kStart);
+    CohortPolicy policy(kTurns, kStart);
     refused(Ask(policy, Admit(Q(Head::kCompatible))));
     refused(Ask(policy, Wait()));
     EXPECT_TRUE(Ask(policy, Pass(Q(Head::kEmpty))).has_value());  // the order still holds
   }
   {
-    CohortPolicy policy(30s, kStart);
+    CohortPolicy policy(kTurns, kStart);
     (void)Decide(policy, Pass(Q(Head::kEmpty)));
     (void)Decide(policy, Admit(Q(Head::kEmpty)));
     refused(Ask(policy, Pass(Q(Head::kEmpty))));  // a pass's admissions end with its wait
@@ -316,7 +558,7 @@ TEST(CohortPolicyTest, ADecisionOutOfTheExecutorsOrderIsAnErrorNotAnAbort) {
     EXPECT_TRUE(Ask(policy, Wait()).has_value());
   }
   {
-    CohortPolicy policy(30s, kStart);
+    CohortPolicy policy(kTurns, kStart);
     (void)Decide(policy, End(Q(Head::kEmpty)));
     refused(Ask(policy, Pass(Q(Head::kEmpty))));
     refused(Ask(policy, End(Q(Head::kEmpty))));
@@ -326,8 +568,9 @@ TEST(CohortPolicyTest, ADecisionOutOfTheExecutorsOrderIsAnErrorNotAnAbort) {
 TEST(CohortPolicyTest, LookClassifiesTheHeadAndFindsAnotherModelAnywhere) {
   const auto key = [](const std::string& model) -> std::string_view { return model; };
   const auto supports = [](const std::string& model) { return model != "A-serial"; };
+  const auto interactive = [](const std::string&) { return RequestClass::kInteractive; };
   const auto look = [&](std::deque<std::string> queue) {
-    return CohortPolicy::Look(queue, std::string_view("A"), key, supports);
+    return CohortPolicy::Look(queue, std::string_view("A"), key, supports, interactive);
   };
   const auto empty = look({});
   EXPECT_EQ(empty.head, Head::kEmpty);
@@ -344,7 +587,7 @@ TEST(CohortPolicyTest, LookClassifiesTheHeadAndFindsAnotherModelAnywhere) {
   // An incompatible head is classified by `supports`; the model key decides
   // whether a request is another model's.
   const auto serial = CohortPolicy::Look(std::deque<std::string>{"A-serial"},
-                                         std::string_view("A-serial"), key, supports);
+                                         std::string_view("A-serial"), key, supports, interactive);
   EXPECT_EQ(serial.head, Head::kIncompatible);
   EXPECT_FALSE(serial.other);
 }
@@ -366,7 +609,7 @@ std::vector<int> Owners(const std::deque<Request>& requests) {
 }
 
 TEST(CohortPolicyTest, FailedOrStoppedTurnRestoresAllRetiredOwnersForNormalCancellation) {
-  CohortPolicy primary(30s, kStart);
+  CohortPolicy primary(kTurns, kStart);
   primary.ContinuationRetired();
   Expect(primary, {{End(Q(Head::kOtherModel), true), false}});
   std::deque<Request> queue;
@@ -380,8 +623,8 @@ TEST(CohortPolicyTest, FailedOrStoppedTurnRestoresAllRetiredOwnersForNormalCance
 }
 
 TEST(CohortPolicyTest, YieldedSubstituteRotatesBehindOtherModelsAheadOfItsFreshArrivals) {
-  CohortPolicy primary(30s, kStart);
-  CohortPolicy substitute(30s, kStart, Role::kSubstitute);
+  CohortPolicy primary(kTurns, kStart);
+  CohortPolicy substitute(kTurns, kStart, Role::kSubstitute);
   std::deque<Request> queue;
   queue.push_back(Owned("B", 5));
   queue.push_back(Owned("C", 6));
@@ -410,7 +653,7 @@ TEST(CohortPolicyTest, RepeatedModelTurnsKeepAllContinuationsAndReachEveryWaitin
   }
   std::vector<int> ran;
   for (int turn = 0; turn < 9; ++turn) {
-    CohortPolicy primary(30s, kStart);
+    CohortPolicy primary(kTurns, kStart);
     std::deque<Request> a;
     a.push_back(std::move(queue.front()));
     queue.pop_front();
@@ -419,7 +662,7 @@ TEST(CohortPolicyTest, RepeatedModelTurnsKeepAllContinuationsAndReachEveryWaitin
     ASSERT_TRUE(Decide(primary, Pass(Q(Head::kOtherModel), 30s)).yield_for_switch);
     primary.ContinuationRetired();
     ASSERT_TRUE(Decide(primary, End(Q(Head::kOtherModel))).run_substitute);
-    CohortPolicy substitute(30s, kStart, Role::kSubstitute);
+    CohortPolicy substitute(kTurns, kStart, Role::kSubstitute);
     std::deque<Request> b;
     b.push_back(std::move(queue.front()));
     queue.pop_front();

@@ -869,7 +869,7 @@ TEST_F(LlmPromptSessions, ResumingAtATurnCheckpointMustPrefillBeforeAnotherModel
   ASSERT_EQ(BranchAt(0).history().size(), 8U);
   auto resumed = BranchAt(0).BeginPrompt(prompt, 8);
   ASSERT_TRUE(resumed);
-  Policy policy(std::chrono::seconds(30), start);
+  Policy policy({.quantum = std::chrono::seconds(30)}, start);
   for (const auto phase : {Phase::kReuse, Phase::kCheckpoint, Phase::kChunk}) {
     const auto unit = (*resumed)->NextUnit();
     ASSERT_TRUE(unit);

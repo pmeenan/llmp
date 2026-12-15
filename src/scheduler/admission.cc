@@ -129,6 +129,7 @@ std::optional<Tick> Admission::WaitAhead(const RequestSpec& spec, std::uint64_t 
   Request target;
   target.spec = spec;
   target.sequence = sequence;
+  target.submitted = now;
   std::optional<Tick> ahead{0};
   bool immediate = true;
   const bool queued_before = std::ranges::any_of(
@@ -158,7 +159,7 @@ std::optional<Tick> Admission::WaitAhead(const RequestSpec& spec, std::uint64_t 
     choices.push_back(target);
     while (!choices.empty()) {
       const auto next = std::ranges::min_element(
-          choices, [&](const Request& a, const Request& b) { return Before(a, b); });
+          choices, [&](const Request& a, const Request& b) { return Before(a, b, now); });
       if (next->sequence == sequence) {
         break;
       }
@@ -191,10 +192,12 @@ std::optional<Tick> Admission::WaitAhead(const RequestSpec& spec, std::uint64_t 
     const Request& running = *requests_.Find(id);
     const std::optional<Tick> finish = add_work(0, running);
     slot = slot && finish ? std::optional<Tick>(std::max(*slot, *finish)) : std::nullopt;
-    const bool higher = spec.request_class > running.spec.request_class;
-    const bool pausable = immediate && !paused_ && running.pauses < settings_.pause_cap &&
-                          (settings_.policy == SwitchingPolicy::kTimeSlicing ||
-                           (settings_.policy == SwitchingPolicy::kPriorityAware && higher));
+    // Its wait counted from now: a starvation bound can only pause sooner,
+    // and pauses a request at its cap too.
+    const std::optional<Tick> hold =
+        settings_.switching.PauseAt(running.spec.request_class, spec.request_class,
+                                    Since(now, running.run_started), running.pauses);
+    const bool pausable = immediate && !paused_ && hold;
     if (!pausable || !DeadlineAllows(running, target, now)) {
       continue;
     }
@@ -205,11 +208,8 @@ std::optional<Tick> Admission::WaitAhead(const RequestSpec& spec, std::uint64_t 
             memory::Change{.add = spec.envelope, .add_to_cohort = true, .cohort = Grants(peers)})) {
       continue;
     }
-    const Tick hold = settings_.policy == SwitchingPolicy::kTimeSlicing
-                          ? std::max(settings_.minimum_run, settings_.time_slice)
-                          : settings_.minimum_run;
     const std::optional<Tick> point =
-        Plus(hold - std::min(hold, Since(now, running.run_started)), running.spec.switch_cost);
+        Plus(*hold - std::min(*hold, Since(now, running.run_started)), running.spec.switch_cost);
     if (point) {
       pause_point = std::min(pause_point.value_or(*point), *point);
     }
@@ -278,7 +278,17 @@ std::expected<Submitted, AdmissionError> Admission::Submit(const RequestSpec& sp
   return Submitted{.id = id, .decision = GiveSlot(now)};
 }
 
-bool Admission::Before(const Request& candidate, const Request& other) const {
+bool Admission::Before(const Request& candidate, const Request& other, Tick now) const {
+  const auto overdue = [&](const Request& request) {
+    const auto& bound = settings_.switching.starvation_bound;
+    return bound && Since(now, request.submitted) >= *bound;
+  };
+  if (overdue(candidate) != overdue(other)) {
+    return overdue(candidate);
+  }
+  if (overdue(candidate)) {
+    return candidate.sequence < other.sequence;
+  }
   const bool candidate_aged = candidate.passed_over >= settings_.aging_limit;
   const bool other_aged = other.passed_over >= settings_.aging_limit;
   if (candidate_aged != other_aged) {
@@ -290,18 +300,18 @@ bool Admission::Before(const Request& candidate, const Request& other) const {
   return candidate.sequence < other.sequence;
 }
 
-std::optional<RequestId> Admission::PeekNext() const {
+std::optional<RequestId> Admission::PeekNext(Tick now) const {
   RequestId chosen;
   for (const RequestId id : waiting_) {
-    if (!chosen.valid() || Before(*requests_.Find(id), *requests_.Find(chosen))) {
+    if (!chosen.valid() || Before(*requests_.Find(id), *requests_.Find(chosen), now)) {
       chosen = id;
     }
   }
   return chosen.valid() ? std::optional<RequestId>(chosen) : std::nullopt;
 }
 
-std::optional<RequestId> Admission::ChooseNext() {
-  const std::optional<RequestId> chosen = PeekNext();
+std::optional<RequestId> Admission::ChooseNext(Tick now) {
+  const std::optional<RequestId> chosen = PeekNext(now);
   if (!chosen) {
     return std::nullopt;
   }
@@ -320,7 +330,7 @@ Decision Admission::GiveSlot(Tick now) {
   if (!running_.empty() || paused_) {
     return {};
   }
-  const std::optional<RequestId> next = ChooseNext();
+  const std::optional<RequestId> next = ChooseNext(now);
   if (!next) {
     return {};
   }
@@ -465,24 +475,20 @@ std::expected<Decision, AdmissionError> Admission::BoundaryAt(RequestId id, Tick
   }
   request->done = std::max(request->done, done);
   // One pause at a time, and a substitute is not itself paused.
-  if (paused_ || settings_.policy == SwitchingPolicy::kRunToCompletion || waiting_.empty()) {
+  if (paused_ || waiting_.empty()) {
     return Decision{};
   }
-  const Tick ran = Since(now, request->run_started);
-  if (ran < settings_.minimum_run || request->pauses >= settings_.pause_cap) {
-    return Decision{};
-  }
-  // The candidate is whatever would be chosen next: under priority-aware it
-  // must be of a higher class; under time-slicing the quantum must be up.
-  const std::optional<RequestId> candidate = PeekNext();
+  // The candidate is whatever would be chosen next; the switching rule
+  // says whether the running request has run long enough to pause for it.
+  const std::optional<RequestId> candidate = PeekNext(now);
   if (!candidate) {
     return Decision{};
   }
-  const bool eligible =
-      settings_.policy == SwitchingPolicy::kTimeSlicing
-          ? ran >= settings_.time_slice
-          : requests_.Find(*candidate)->spec.request_class > request->spec.request_class;
-  if (!eligible || !DeadlineAllows(*request, *requests_.Find(*candidate), now)) {
+  const Request& waiter = *requests_.Find(*candidate);
+  const std::optional<Tick> hold =
+      settings_.switching.PauseAt(request->spec.request_class, waiter.spec.request_class,
+                                  Since(waiter.submitted, request->run_started), request->pauses);
+  if (!hold || Since(now, request->run_started) < *hold || !DeadlineAllows(*request, waiter, now)) {
     return Decision{};
   }
   // The running set after the pause must pass the cohort inequality.
@@ -492,7 +498,7 @@ std::expected<Decision, AdmissionError> Admission::BoundaryAt(RequestId id, Tick
   if (!ledger_.Check(domain_, memory::Change{.cohort = Grants(after)})) {
     return Decision{};
   }
-  const std::optional<RequestId> chosen = ChooseNext();  // ages the others
+  const std::optional<RequestId> chosen = ChooseNext(now);  // ages the others
   base::Check(chosen == candidate, "the choice changed between peeking and choosing");
   Erase(running_, id);
   request->state = RequestState::kPaused;
