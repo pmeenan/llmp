@@ -1827,6 +1827,7 @@ Status Server::TearDown() {
         const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
         std::uint64_t plan_bytes = 0;
         double plan_seconds = 0;
+        std::set<std::pair<std::uint32_t, std::uint64_t>> seen_shared_groups;
         for (const memory::ReclaimCandidate& c : held) {
           if (c.kind != memory::ReclaimKind::kPlan) {
             continue;
@@ -1838,6 +1839,10 @@ Status Server::TearDown() {
               own -= std::min(own, graph.bytes);
               own_seconds -= std::min(own_seconds, graph.restore_seconds);
             }
+          }
+          if (c.shared_group != 0 && c.shared_bytes != 0 && c.shared_members != 0 &&
+              seen_shared_groups.emplace(c.owner, c.shared_group).second) {
+            own += c.shared_bytes;
           }
           plan_bytes += own;
           plan_seconds += own_seconds;
