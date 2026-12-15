@@ -40,6 +40,7 @@ constexpr std::array<std::string_view, 2> kRopeStyles{"norm", "neox"};
 constexpr std::array<std::string_view, 3> kKvEncodings{"f16", "q8_0", "fp8"};
 constexpr std::array<std::string_view, 2> kRollbacks{"truncate", "snapshot"};
 constexpr std::array<std::string_view, 3> kCacheStrategies{"auto", "latent", "expanded"};
+constexpr std::uint64_t kMinDensePrefixRows = 64;
 
 constexpr ParamSpec Flag(std::string_view name) {
   return {.name = name,
@@ -1738,7 +1739,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
            read > d.index_topk && seg.past < d.index_topk)
               ? std::min<std::uint64_t>(seg.rows, d.index_topk - seg.past)
               : 0;
-      const bool split_dense_prefix = dense_prefix_rows >= 64 && seg.rows > dense_prefix_rows;
+      const bool split_dense_prefix =
+          dense_prefix_rows >= kMinDensePrefixRows && seg.rows > dense_prefix_rows;
 
       ir::TensorId attn_mask = *mask;
       if (!split_dense_prefix && d.indexer && (read > d.index_topk || !d.index_select_tail)) {
@@ -2467,6 +2469,23 @@ void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t p
         if (cutoff_end > rows) fact.next = cutoff_end - rows;
       }
       out.push_back(fact);
+      // Emit may split dense prefix rows [0, topk - past) out of a sparse
+      // select_tail prefill when at least kMinDensePrefixRows rows are dense
+      // and at least one suffix row remains (rows > topk - past, which implies
+      // end = past + rows > topk and therefore padded > topk / sparse).
+      model::ShapeParameterFact split_dense{.value = 0};
+      if (past < topk) {
+        const std::uint64_t remaining = topk - past;
+        if (remaining >= kMinDensePrefixRows) {
+          if (rows > remaining) {
+            split_dense.value = remaining;
+            split_dense.next = std::uint64_t{past} + 1;
+          } else if (rows > kMinDensePrefixRows) {
+            split_dense.next = topk - rows + 1;
+          }
+        }
+      }
+      out.push_back(split_dense);
     }
   }
 }

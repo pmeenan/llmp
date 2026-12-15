@@ -7805,6 +7805,170 @@ TEST(ComponentsTest, MlaDsaKpoolIndexerShortAndLongSparseMatchReference) {
   Compare(*in, formats, cells, steps, 2e-3);
 }
 
+TEST(ComponentsTest, MlaSelectTailDensePrefixSplitIsInShapeParameters) {
+  auto make_mla = [](std::int64_t topk) {
+    return MakeInstance(
+        C("attention.mla",
+          {P("placement", N("none")), P("eps", R(1e-5)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(512)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(0)),
+           P("v_dim", I(16)), P("split_kv_b", ParamValue(false)), P("nope", ParamValue(true)),
+           P("cache", N("latent")), P("indexer", ParamValue(true)), P("index_heads", I(2)),
+           P("index_dim", I(8)), P("index_topk", I(topk)), P("index_kpool", I(4)),
+           P("index_select_tail", ParamValue(true))}),
+        kFacts, Site::kLayer, 0, 1);
+  };
+
+  auto eval = [](const Instance& in, std::uint32_t rows, std::uint32_t past,
+                 std::uint32_t read_align) {
+    const ShapeGeometry g = in.def->shape_geometry(in);
+    model::ShapeParameterSink count;
+    in.def->shape_parameters(g, rows, past, read_align, count);
+    const auto n = count.Finish();
+    EXPECT_TRUE(n.has_value());
+    std::vector<std::uint64_t> words(n.value_or(0));
+    model::ShapeParameterSink fill(words);
+    in.def->shape_parameters(g, rows, past, read_align, fill);
+    EXPECT_TRUE(fill.Finish().has_value());
+    auto observe = model::ShapeParameterSink::Observe(past, 1U << 20U);
+    in.def->shape_parameters(g, rows, past, read_align, observe);
+    const auto obs = observe.Next();
+    EXPECT_TRUE(obs.has_value());
+    return std::pair{std::move(words), obs ? *obs : model::ShapeParameterSink::Observation{}};
+  };
+
+  auto mla = make_mla(2048);
+  ASSERT_TRUE(mla.has_value()) << mla.error();
+  ASSERT_NE(mla->def->shape_parameters, nullptr);
+  EXPECT_TRUE(mla->def->shape_parameter_intervals);
+
+  // Word layout for select_tail MLA without temperature scaling:
+  // [0]: compressor blocks, [1]: compressed read, [2]: sparse (0/1), [3]: split_dense.
+  for (const std::uint32_t read_align : {256U, 2048U}) {
+    SCOPED_TRACE(read_align);
+    const auto [w_1952, o_1952] = eval(*mla, 128, 1952, read_align);
+    const auto [w_2016, o_2016] = eval(*mla, 128, 2016, read_align);
+    ASSERT_EQ(w_1952.size(), 4U);
+    ASSERT_EQ(w_2016.size(), 4U);
+    EXPECT_EQ(w_1952[2], 1U);
+    EXPECT_EQ(w_1952[3], 96U);
+    EXPECT_EQ(w_2016[2], 1U);
+    EXPECT_EQ(w_2016[3], 0U);
+    EXPECT_NE(w_1952, w_2016);
+    ASSERT_TRUE(o_1952.next.has_value());
+    EXPECT_EQ(*o_1952.next, 1953U);
+
+    // Same Segment (past is ignored by Segment::operator==) must yield distinct PlanKeys and
+    // hashes.
+    const std::uint32_t read_cells = execution::ReadCellsFor(2016U + 128U, read_align, 0, 65536);
+    planner::PlanKey k_1952{
+        .shape = {.segments = {Seg(0, 128, 1952, read_cells, 128)}, .read_align = read_align},
+        .parameters = w_1952};
+    planner::PlanKey k_2016{
+        .shape = {.segments = {Seg(0, 128, 2016, read_cells, 128)}, .read_align = read_align},
+        .parameters = w_2016};
+    EXPECT_NE(k_1952, k_2016);
+    EXPECT_NE(execution::HashOf(k_1952), execution::HashOf(k_2016));
+
+    // Case 1: past >= topk stays position-invariant (split_dense = 0, no boundary from word 3).
+    const auto [w_2048, o_2048] = eval(*mla, 128, 2048, read_align);
+    const auto [w_4096, o_4096] = eval(*mla, 128, 4096, read_align);
+    ASSERT_EQ(w_2048.size(), 4U);
+    ASSERT_EQ(w_4096.size(), 4U);
+    EXPECT_EQ(w_2048[2], 1U);
+    EXPECT_EQ(w_2048[3], 0U);
+    EXPECT_EQ(w_4096[2], 1U);
+    EXPECT_EQ(w_4096[3], 0U);
+    if (o_2048.next) EXPECT_NE(o_2048.word, 3U);
+    if (o_4096.next) EXPECT_NE(o_4096.word, 3U);
+
+    // Case 2: past < topk with topk - past < 64 stays 0 forever (no boundary from word 3).
+    if (o_2016.next) EXPECT_NE(o_2016.word, 3U);
+
+    // Boundary around past = 1856, 1920 (dense: padded = 2048) vs 1921 (sparse: split_dense = 127).
+    const auto [w_1856, o_1856] = eval(*mla, 128, 1856, read_align);
+    const auto [w_1920, o_1920] = eval(*mla, 128, 1920, read_align);
+    const auto [w_1921, o_1921] = eval(*mla, 128, 1921, read_align);
+    ASSERT_EQ(w_1856.size(), 4U);
+    ASSERT_EQ(w_1920.size(), 4U);
+    ASSERT_EQ(w_1921.size(), 4U);
+    EXPECT_EQ(w_1856[2], 0U);
+    EXPECT_EQ(w_1856[3], 0U);
+    EXPECT_EQ(w_1920[2], 0U);
+    EXPECT_EQ(w_1920[3], 0U);
+    EXPECT_EQ(w_1921[2], 1U);
+    EXPECT_EQ(w_1921[3], 127U);
+    ASSERT_TRUE(o_1920.next.has_value());
+    EXPECT_EQ(*o_1920.next, 1921U);
+    ASSERT_TRUE(o_1921.next.has_value());
+    EXPECT_EQ(*o_1921.next, 1922U);
+  }
+
+  // 8K prefill: past = 0 splits at 2048 (next = 1), past = 8192 is invariant (split_dense = 0).
+  {
+    const auto [w_0, o_0] = eval(*mla, 8192, 0, 256);
+    const auto [w_8192, o_8192] = eval(*mla, 8192, 8192, 256);
+    ASSERT_EQ(w_0.size(), 4U);
+    ASSERT_EQ(w_8192.size(), 4U);
+    EXPECT_EQ(w_0[2], 1U);
+    EXPECT_EQ(w_0[3], 2048U);
+    ASSERT_TRUE(o_0.next.has_value());
+    EXPECT_EQ(*o_0.next, 1U);
+    EXPECT_EQ(w_8192[2], 1U);
+    EXPECT_EQ(w_8192[3], 0U);
+    if (o_8192.next) EXPECT_NE(o_8192.word, 3U);
+  }
+
+  // Rows <= 64 (including decode rows = 1) never split dense prefix.
+  for (const std::uint32_t rows : {1U, 64U}) {
+    for (const std::uint32_t past : {0U, 1920U, 1952U, 1984U, 2048U}) {
+      const auto [w, o] = eval(*mla, rows, past, 256);
+      ASSERT_EQ(w.size(), 4U);
+      EXPECT_EQ(w[3], 0U);
+      if (o.next) EXPECT_NE(o.word, 3U);
+    }
+  }
+
+  // Case 4 when sparse is already true (non-aligned topk = 2000, read_align = 256, rows = 128):
+  // past = 1800 -> end = 1928, padded = 2048 > 2000 (sparse = 1), rows <= 200 -> split_dense = 0,
+  // next = 2000 - 128 + 1 = 1873.
+  {
+    auto mla_unaligned = make_mla(2000);
+    ASSERT_TRUE(mla_unaligned.has_value()) << mla_unaligned.error();
+    const auto [w_1800, o_1800] = eval(*mla_unaligned, 128, 1800, 256);
+    const auto [w_1872, o_1872] = eval(*mla_unaligned, 128, 1872, 256);
+    const auto [w_1873, o_1873] = eval(*mla_unaligned, 128, 1873, 256);
+    ASSERT_EQ(w_1800.size(), 4U);
+    ASSERT_EQ(w_1872.size(), 4U);
+    ASSERT_EQ(w_1873.size(), 4U);
+    EXPECT_EQ(w_1800[2], 1U);
+    EXPECT_EQ(w_1800[3], 0U);
+    EXPECT_EQ(w_1872[2], 1U);
+    EXPECT_EQ(w_1872[3], 0U);
+    EXPECT_EQ(w_1873[2], 1U);
+    EXPECT_EQ(w_1873[3], 127U);
+    ASSERT_TRUE(o_1872.next.has_value());
+    EXPECT_EQ(*o_1872.next, 1873U);
+    ASSERT_TRUE(o_1873.next.has_value());
+    EXPECT_EQ(*o_1873.next, 1874U);
+  }
+
+  // Exact interval soundness sweep across all boundary transitions (rows = 65, 128).
+  for (const std::uint32_t rows : {65U, 128U}) {
+    for (const std::uint32_t past :
+         {0U, 1856U, 1920U, 1921U, 1952U, 1983U, 1984U, 1985U, 2016U, 2048U}) {
+      const auto [w, o] = eval(*mla, rows, past, 256);
+      ASSERT_TRUE(o.complete);
+      if (o.next) {
+        ASSERT_GT(*o.next, past) << rows << " " << past;
+        if (*o.next - 1 > past) {
+          EXPECT_EQ(eval(*mla, rows, *o.next - 1, 256).first, w) << rows << " " << past;
+        }
+        EXPECT_NE(eval(*mla, rows, *o.next, 256).first, w) << rows << " " << past;
+      }
+    }
+  }
+}
+
 TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
   auto make_spec = [](std::int64_t head_dim, bool fused_qkv) {
     std::vector<Param> params{P("conv", I(4)),   P("eps", R(1e-6)),   P("f_rank", I(8)),
