@@ -1234,20 +1234,20 @@ Status Server::Start(bool snapshot) {
     // when KindCosts (D-055) ranks weight restore cheaper per GiB, never
     // conversation state (a graph's only what costs less to restore than a
     // graph); pinned staging (a checkpoint's, a snapshot's) is a state need
-    // and may spill idle conversations. Pass `resident_` as `running` so
+    // and may spill idle conversations. Pass `resident()` as `running` so
     // ProtectFloor protects the active model's working-set plans and graphs.
     using For = engine::PagedNode::ReclaimFor;
     switch (what) {
       case For::kPlan:
-        return Reclaim(needed, false, "a plan past the free budget", resident_, std::nullopt, false,
-                       nullptr, 0, {}, nullptr, true);
+        return Reclaim(needed, false, "a plan past the free budget", resident(), std::nullopt,
+                       false, nullptr, 0, {}, nullptr, true);
       case For::kGraph:
-        return Reclaim(needed, false, "a graph past the free budget", resident_,
+        return Reclaim(needed, false, "a graph past the free budget", resident(),
                        memory::ReclaimKind::kGraph, false, nullptr, 0, {}, nullptr, true);
       case For::kStaging:
         break;
       case For::kMaterialize:
-        return Reclaim(needed, false, "state materialization past the free budget", resident_,
+        return Reclaim(needed, false, "state materialization past the free budget", resident(),
                        std::nullopt, false, nullptr, 0, protect);
     }
     return Reclaim(needed, true, "pinned staging past the free budget");
@@ -1627,8 +1627,8 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
   std::size_t spilled = 0;
   std::uint64_t bytes = 0;
   auto told = Clock::now();
-  if (resident_ != nullptr && resident_->llm()) {
-    auto& l = static_cast<Llm&>(*resident_);
+  if (Served* active = resident(); active != nullptr && active->llm()) {
+    auto& l = static_cast<Llm&>(*active);
     // The most recently used first, so those that do not fit are the least
     // recently used.
     std::vector<Llm::Branch*> idle;
@@ -1904,6 +1904,17 @@ Served* Server::Find(std::string_view name) {
   return nullptr;
 }
 
+Served* Server::resident() const {
+  for (const auto& m : models_) {
+    if (m->residency_.active) return m.get();
+  }
+  return nullptr;
+}
+
+void Server::SetResident(Served* m) {
+  for (const auto& model : models_) model->residency_.active = model.get() == m;
+}
+
 ModelRegistrationState Server::RegistrationState(std::string_view name) const {
   if (lifecycle_.Contains(name)) {
     return lifecycle_.StateOf(name);
@@ -1937,7 +1948,7 @@ std::optional<RegistrationRefusal> Server::CheckRegistrationReady(std::string_vi
 
 bool Server::DropIdleModelDetail(std::string_view name) {
   Served* m = Find(name);
-  if (m == nullptr || m == resident_) {
+  if (m == nullptr || m->residency().active) {
     return false;
   }
   m->DropPlans();
@@ -1972,7 +1983,7 @@ Status Server::RecordWeightUse(Served& m) {
 }
 
 Status Server::SelectRequestBranches(Llm& model, std::span<Llm::Branch* const> active) {
-  if (!started_ || torn_down_ || resident_ != &model || active.empty() ||
+  if (!started_ || torn_down_ || resident() != &model || active.empty() ||
       std::ranges::none_of(models_, [&](const auto& owned) { return owned.get() == &model; })) {
     return Error("a cooperative request needs its resident model and active branches");
   }
@@ -1988,7 +1999,7 @@ Status Server::SelectRequestBranches(Llm& model, std::span<Llm::Branch* const> a
 }
 
 Status Server::EndRequestBranches(Llm& model) {
-  if (!started_ || torn_down_ || resident_ != &model) {
+  if (!started_ || torn_down_ || resident() != &model) {
     return Error("a retiring request cohort does not own the resident model");
   }
   if (auto drained = model.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
@@ -2002,7 +2013,7 @@ Status Server::EndRequestBranches(Llm& model) {
 }
 
 Server::ReferenceRetirement Server::RetireRequestBranches(Llm& model, bool last_owner) {
-  if (!started_ || torn_down_ || resident_ != &model || !model.generation_cohort_usable()) {
+  if (!started_ || torn_down_ || resident() != &model || !model.generation_cohort_usable()) {
     return {.result = Error("the native cohort cannot prove reference retirement"),
             .references_retired = false};
   }
@@ -2129,7 +2140,7 @@ void Server::Maintain() {
   if (!HasActiveTurnWork()) RecordCalibrations();
   if (policy_.idle_release && !HasActiveTurnWork()) {
     const auto idle_limit = std::chrono::seconds(config_.memory.idle_release_seconds.value);
-    if (now >= last_activity_ + idle_limit && (resident_ != nullptr || AnyResidentState())) {
+    if (now >= last_activity_ + idle_limit && (resident() != nullptr || AnyResidentState())) {
       [[maybe_unused]] const auto released = ReleaseWorkingSet("idle timeout");
     }
   }
@@ -2158,7 +2169,7 @@ void Server::Maintain() {
     if (freed < trim.needed) {
       freed += Reclaim(trim.needed - freed, true, trim.why, nullptr, std::nullopt, true);
     }
-    if (policy_.release_under_pressure && freed < trim.needed && resident_ != nullptr &&
+    if (policy_.release_under_pressure && freed < trim.needed && resident() != nullptr &&
         !HasActiveTurnWork()) {
       auto rel = ReleaseWorkingSet("memory pressure");
       if (rel) {

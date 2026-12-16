@@ -223,15 +223,15 @@ Status Server::RecoverModel(Served& m) {
   if (auto evicted = EvictPaged(m); !evicted) {
     return Error(std::format("evicting it: {}", evicted.error()));
   }
-  if (resident_ == &m) {
-    resident_ = nullptr;
+  if (m.residency().active) {
+    SetResident(nullptr);
   }
   DeactivateIdleModels();  // its weight files close: it pages in again only once activated
-  if (m.llm() && m.HasRetainedState() && std::ranges::find(spilled_, &m) == spilled_.end()) {
+  if (m.llm() && m.HasRetainedState() && !m.residency().written_back) {
     // As a swap's write-back: the conversations it kept are wholly on disk,
     // and their records follow (D-105).
     m.StateWrittenBack(true);
-    spilled_.push_back(&m);
+    SetWrittenBack(m, true);
     auto& l = static_cast<Llm&>(m);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b && !(*b)->spilled()) {
@@ -257,7 +257,7 @@ Status Server::ActivateFiles(const Served& m) {
 
 void Server::DeactivateIdleModels() {
   for (std::size_t i = 0; i < models_.size(); ++i) {
-    if (models_[i].get() != resident_) {
+    if (!models_[i]->residency().active) {
       // Never refused: a file a read still uses closes at a later sync.
       std::ignore = node_.SetActive(static_cast<int>(i), false);
       // Release any revocable lifecycle detail F reservation for idle models
@@ -348,7 +348,7 @@ struct Server::Activation {
         m(incoming),
         parts(measurement),
         spill_state(spill),
-        outgoing_model(owner.resident_),
+        outgoing_model(owner.resident()),
         protected_before(owner.activation_protect_.size()),
         evicted(measurement.requested) {}
   Activation(const Activation&) = delete;
@@ -396,7 +396,7 @@ struct Server::Activation {
       return snapshot;
     completed_before = server.node_.counting().read_completed_bytes.load();
     submitted_before = server.node_.counting().read_submitted_bytes.load();
-    restoring = std::ranges::find(server.spilled_, &m) != server.spilled_.end();
+    restoring = m.residency().written_back;
     return {};
   }
 
@@ -476,8 +476,7 @@ struct Server::Activation {
     if (outgoing_published || outgoing_model == nullptr || !parts.with_state) return;
     outgoing_published = true;
     outgoing_model->StateWrittenBack(true);
-    if (std::ranges::find(server.spilled_, outgoing_model) == server.spilled_.end())
-      server.spilled_.push_back(outgoing_model);
+    SetWrittenBack(*outgoing_model, true);
     auto& out = static_cast<Llm&>(*outgoing_model);
     for (std::size_t i = 0; i < out.branches(); ++i)
       if (auto branch = out.branch(i); branch && !(*branch)->spilled()) out.KeepBranch(**branch);
@@ -611,10 +610,10 @@ struct Server::Activation {
   Status UnloadInvalidIncoming(std::string error) {
     if (server.options_.partial_weight_eviction && outgoing_model != nullptr) {
       if (auto undone = server.UndoSwap(*outgoing_model, m, preexisting); undone) {
-        server.resident_ = outgoing_model;
+        server.SetResident(outgoing_model);
       } else {
         error += std::format("; undoing it: {}", undone.error());
-        server.resident_ = nullptr;
+        server.SetResident(nullptr);
         KeepOutgoingAfterFailedUndo();
       }
       RekeepIncoming();
@@ -623,19 +622,18 @@ struct Server::Activation {
     if (server.options_.partial_weight_eviction) {
       if (auto cleaned = DiscardNewIncoming(); !cleaned)
         error += std::format("; cleaning its new extents: {}", cleaned.error());
-      server.resident_ = nullptr;
+      server.SetResident(nullptr);
       RekeepIncoming();
       return Error(std::move(error));
     }
     if (auto removed = server.EvictPaged(m); !removed) {
       error += std::format("; evicting it: {}", removed.error());
       m.StateWrittenBack(false);
-    } else if (m.llm() && m.HasRetainedState() &&
-               std::ranges::find(server.spilled_, &m) == server.spilled_.end()) {
+    } else if (m.llm() && m.HasRetainedState() && !m.residency().written_back) {
       // As a swap's write-back: its conversations are wholly on disk, and
       // their records follow (D-105).
       m.StateWrittenBack(true);
-      server.spilled_.push_back(&m);
+      SetWrittenBack(m, true);
       auto& l = static_cast<Llm&>(m);
       for (std::size_t i = 0; i < l.branches(); ++i) {
         if (auto b = l.branch(i); b && !(*b)->spilled()) {
@@ -643,7 +641,7 @@ struct Server::Activation {
         }
       }
     }
-    server.resident_ = nullptr;
+    server.SetResident(nullptr);
     return Error(std::move(error));
   }
 
@@ -658,10 +656,7 @@ struct Server::Activation {
         if (auto r = server.EvictPaged(*other, !server.options_.partial_weight_eviction); !r) {
           return r;
         }
-        if (other->llm() && other->HasRetainedState() &&
-            std::ranges::find(server.spilled_, other.get()) == server.spilled_.end()) {
-          server.spilled_.push_back(other.get());
-        }
+        if (other->llm() && other->HasRetainedState()) SetWrittenBack(*other, true);
       }
     }
     // And the workspace only they used: the incoming closure names its own.
@@ -857,7 +852,7 @@ struct Server::Activation {
       if (auto r = server.node_.Evict(unchanged, {.unchanged = true}); !r) {
         out.StateWrittenBack(false);
         if (auto undone = server.UndoSwap(out, m, preexisting); !undone) {
-          server.resident_ = nullptr;  // the next activation loads one whole
+          server.SetResident(nullptr);  // the next activation loads one whole
         }
         RekeepIncoming();
         return r;
@@ -866,7 +861,7 @@ struct Server::Activation {
     scheduler::SwapReport report;
     std::vector<catalog::ExtentId> release;
     if (auto partition = PartitionBacking(extents, release); !partition) {
-      if (auto undone = server.UndoSwap(out, m, preexisting); !undone) server.resident_ = nullptr;
+      if (auto undone = server.UndoSwap(out, m, preexisting); !undone) server.SetResident(nullptr);
       RekeepIncoming();
       return partition;
     }
@@ -889,10 +884,8 @@ struct Server::Activation {
             std::format("swap {} -> {} failed ({}) and could not be undone ({}): no model is "
                         "resident until the next one loads whole",
                         out.name(), m.name(), r.error(), undone.error()));
-        if (parts.with_state && std::ranges::find(server.spilled_, &out) == server.spilled_.end()) {
-          server.spilled_.push_back(&out);
-        }
-        server.resident_ = nullptr;
+        if (parts.with_state) SetWrittenBack(out, true);
+        server.SetResident(nullptr);
       }
       RekeepIncoming();
       return r;
@@ -915,7 +908,7 @@ struct Server::Activation {
     if (restoring) {
       restored = std::max(restored, server.times_.Latest(m.state()));
       parts.restore = Seconds(restored - evicted);
-      if (!server.options_.partial_weight_eviction) std::erase(server.spilled_, &m);
+      if (!server.options_.partial_weight_eviction) SetWrittenBack(m, false);
     }
     parts.page_in = Seconds(loaded - restored);
     parts.read_bytes = server.node_.counting().read_completed_bytes.load() - completed_before;
@@ -940,7 +933,7 @@ struct Server::Activation {
   }
 
   Status ValidateIncoming() {
-    server.resident_ = &m;
+    server.SetResident(&m);
     if (auto r = m.AfterLoad(); !r) {
       return UnloadInvalidIncoming(std::format("{} after its load: {}", m.name(), r.error()));
     }
@@ -976,7 +969,7 @@ struct Server::Activation {
 
   Status Commit() {
     PublishOutgoing();
-    if (restoring) std::erase(server.spilled_, &m);
+    if (restoring) SetWrittenBack(m, false);
     server.page_read_bytes_ += parts.read_bytes;
     server.page_read_seconds_ += parts.page_in + parts.restore;
     if (parts.read_bytes > 0 && (parts.page_in + parts.restore) > 0.0) {
@@ -1007,11 +1000,12 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     pool_released_ = false;
     if (!pool_pressed_) node_.RestorePool();
   }
-  if (resident_ == &m) {
+  if (resident() == &m) {
     return {};
   }
+  const Served* const outgoing = resident();
   auto observer = SwapParts::Create(
-      node_, resident_ != nullptr ? std::string_view(resident_->name()) : std::string_view{},
+      node_, outgoing != nullptr ? std::string_view(outgoing->name()) : std::string_view{},
       m.name());
   if (!observer) return std::unexpected(observer.error());
   parts = std::move(*observer);
@@ -1078,7 +1072,7 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   }
   Activation activation(*this, m, parts, spill_state);
   if (auto prepared = activation.SnapshotIncoming(); !prepared) return prepared;
-  if (resident_ == nullptr) {
+  if (outgoing == nullptr) {
     if (auto prepared = activation.PrepareFirstLoad(); !prepared) return prepared;
     if (auto loaded = activation.LoadFirst(); !loaded) return loaded;
   } else {

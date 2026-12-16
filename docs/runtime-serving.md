@@ -1385,6 +1385,21 @@ cannot overwrite another activation's measurement. Host-phase diagnostics
 end with the activation; release endpoints come from its owned completion
 events, independent of when a response reads them.
 
+**Per-model residency records** (M6 P1; `ModelResidency` in
+`runtime/serving.h`). The server keeps what it holds of each configured
+model on that model's record, not in node-wide fields: whether its
+weights serve requests (`active`: the resident model, at most one record
+until M6's concurrent placements) and whether a swap out wrote its
+conversation state back (`written_back`: all of it on disk until its next
+activation restores it; the spill budget counts it whole, `SpillView`).
+Every path that moves a model updates its record: an activation (the
+incoming record active, the outgoing one written back when its state
+went with it), a failed swap and its undo, a failed check after a load, a
+recovery (D-102's rung 2), a first load clearing the others, and a
+release of the working set. `Server::resident()` is the active record's
+model. The catalog stays the truth for which extents are resident; the
+record holds only the server's own decisions.
+
 **Weight files are open only while their model is active** (owner,
 2026-10-09; `engine/paged_node.h` `SetActive`, `scheduler/files.h`). A
 page source names its shard by identity, not by descriptor, and a model's

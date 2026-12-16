@@ -29,7 +29,7 @@ namespace llmp::runtime {
 struct ServerTestAccess {
   static engine::PagedNode& node(Server& s) { return s.node_; }
   static std::vector<std::unique_ptr<Served>>& models(Server& s) { return s.models_; }
-  static Served*& resident(Server& s) { return s.resident_; }
+  static void SetResident(Server& s, Served* m) { s.SetResident(m); }
   static bool& started(Server& s) { return s.started_; }
   static bool& torn_down(Server& s) { return s.torn_down_; }
 };
@@ -561,7 +561,7 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
   auto stub_image = std::make_unique<StubImage>("test-image", 0);
   StubImage* image_ptr = stub_image.get();
   rt::ServerTestAccess::models(server).push_back(std::move(stub_image));
-  rt::ServerTestAccess::resident(server) = image_ptr;
+  rt::ServerTestAccess::SetResident(server, image_ptr);
 
   auto memory = std::make_shared<rt::RequestMemory>(16ULL << 20U, 16ULL << 20U);
   rt::service_detail::NodeBackend backend(server, cfg, memory, stderr);
@@ -745,7 +745,7 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
   }
 
   rt::ServerTestAccess::models(server).clear();
-  rt::ServerTestAccess::resident(server) = nullptr;
+  rt::ServerTestAccess::SetResident(server, nullptr);
   rt::ServerTestAccess::torn_down(server) = true;
   ASSERT_TRUE(node.TearDown({}));
 }
@@ -808,7 +808,7 @@ TEST_F(ComponentStartupGpu, RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNo
     node.Run();
     rt::Llm* llm = model.get();
     rt::ServerTestAccess::models(server).push_back(std::move(model));
-    rt::ServerTestAccess::resident(server) = llm;
+    rt::ServerTestAccess::SetResident(server, llm);
     rt::ServerTestAccess::started(server) = true;
     // Three idle conversations (branches 1-3), each its own request's.
     for (std::size_t i = 1; i <= 3; ++i) {
@@ -827,7 +827,7 @@ TEST_F(ComponentStartupGpu, RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNo
     }
     body(server, *llm, node);
     en::PagedModel* paged = &llm->paged();
-    rt::ServerTestAccess::resident(server) = nullptr;
+    rt::ServerTestAccess::SetResident(server, nullptr);
     rt::ServerTestAccess::torn_down(server) = true;
     ASSERT_TRUE(node.TearDown({&paged, 1}));
     rt::ServerTestAccess::models(server).clear();
@@ -937,7 +937,7 @@ TEST_F(ComponentStartupGpu, NodeBackendRefusesUnservedDecisionAndMediaRoutes) {
   node.Run();
   rt::Llm* llm_ptr = model.get();
   rt::ServerTestAccess::models(server).push_back(std::move(model));
-  rt::ServerTestAccess::resident(server) = llm_ptr;
+  rt::ServerTestAccess::SetResident(server, llm_ptr);
   rt::ServerTestAccess::started(server) = true;
 
   auto funded = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
@@ -1007,7 +1007,7 @@ TEST_F(ComponentStartupGpu, NodeBackendRefusesUnservedDecisionAndMediaRoutes) {
   EXPECT_FALSE(models[0].vision);
 
   en::PagedModel* paged_model = &llm_ptr->paged();
-  rt::ServerTestAccess::resident(server) = nullptr;
+  rt::ServerTestAccess::SetResident(server, nullptr);
   rt::ServerTestAccess::torn_down(server) = true;
   ASSERT_TRUE(node.TearDown({&paged_model, 1}));
   rt::ServerTestAccess::models(server).clear();

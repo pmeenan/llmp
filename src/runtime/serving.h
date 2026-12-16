@@ -306,8 +306,26 @@ struct PendingWeightEvictions {
   std::set<catalog::ExtentId> rejected;
 };
 
+// What the node holds of one configured model (M6 P1; runtime-serving.md
+// "Registration and the swap"): each model carries its record, and only
+// the server writes it, as each swap, recovery, failed activation or
+// release of the working set moves the model. Until concurrent placements
+// (M6 P4) at most one model's record is active.
+struct ModelResidency {
+  // Its weights serve requests: an activation made it the resident model
+  // and nothing has evicted it since.
+  bool active = false;
+  // A swap out (or a recovery, a failed check after a load, a failed undo,
+  // a first load clearing the others, a release of the working set) wrote
+  // its conversation state back: all of it is on disk until its next
+  // activation restores it (Server::SpilledBytes counts it whole).
+  bool written_back = false;
+};
+
 // A configured model on the node.
 class Served {
+  friend class Server;
+
  public:
   Served() = default;
   Served(const Served&) = delete;
@@ -425,12 +443,16 @@ class Served {
   }
   const memory::ReclaimStamp& weight_use() const { return weight_use_; }
   std::uint64_t weight_tick() const { return weight_tick_; }
+  const ModelResidency& residency() const { return residency_; }
 
  protected:
   std::string name_;
   ModelSettings settings_;
   memory::ReclaimStamp weight_use_;
   std::uint64_t weight_tick_ = 0;
+
+ private:
+  ModelResidency residency_;  // the server's alone to write
 };
 
 // A generation's result.
@@ -2668,7 +2690,8 @@ class Server {
 
   Served* Find(std::string_view name);
   std::span<const std::unique_ptr<Served>> models() const { return models_; }
-  Served* resident() const { return resident_; }
+  // The model whose record is active (ModelResidency), or none.
+  Served* resident() const;
 
   // Model lifecycle (M5-10): compact installed-model index cache, shallow
   // startup scan, background registration state, and idle detail drop.
@@ -2976,6 +2999,13 @@ class Server {
   // after the node runs, the conversations adopted.
   Status PrepareKept();
   void AdoptKept();
+  // Each model's residency record (ModelResidency) written only through
+  // these: `m`'s record the one active (nullptr: none), and whether a swap
+  // out wrote its conversation state back.
+  void SetResident(Served* m);
+  static void SetWrittenBack(Served& m, bool written_back) {
+    m.residency_.written_back = written_back;
+  }
 
   const config::NodeConfig& config_;
   const config::RuntimeRoles& roles_;
@@ -3023,7 +3053,6 @@ class Server {
                                                 options_.diagnostic_prepared_images.empty());
   }
   std::vector<std::unique_ptr<Served>> models_;
-  Served* resident_ = nullptr;
   // Extra closure protection during a switch/rollback, also honored by
   // preliminary zero-state release and policy-managed acquisitions.
   std::vector<catalog::ExtentId> activation_protect_;
@@ -3072,9 +3101,6 @@ class Server {
   bool snapshot_enabled_ = false;
   Llm* snapshot_model_ = nullptr;
   SwapHostPhases swap_host_phases_;  // cap-only cumulative attribution, driver owned
-  // Models whose conversation state was spilled by a swap out (and is
-  // restored when they come back).
-  std::vector<const Served*> spilled_;
   // The reclaim order's state (Reclaim, Maintain).
   bool reclaiming_ = false;
   std::uint64_t reclaims_short_ = 0;  // reclaims that took nothing: too little to take

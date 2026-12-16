@@ -69,8 +69,7 @@ std::uint64_t Server::SpilledBytes(SpillView view) {
     auto& l = static_cast<Llm&>(*m);
     // A model a swap wrote back holds all its state on disk until it returns.
     const bool written_back =
-        m.get() != view.in &&
-        (m.get() == view.out || std::ranges::find(spilled_, m.get()) != spilled_.end());
+        m.get() != view.in && (m.get() == view.out || m->residency().written_back);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) {
         // Otherwise its spilled conversations, and the files restored ones
@@ -96,8 +95,7 @@ void Server::ForEachDeletableSpill(
       continue;  // the incoming model's stop counting once it is resident
     }
     auto& l = static_cast<Llm&>(*m);
-    const bool written_back =
-        m.get() == view.out || std::ranges::find(spilled_, m.get()) != spilled_.end();
+    const bool written_back = m.get() == view.out || m->residency().written_back;
     for (std::size_t i = 0; i < l.branches(); ++i) {
       auto b = l.branch(i);
       if (!b || !l.BranchIdle(**b) || (*b)->HeldByContinuation() ||
@@ -449,7 +447,7 @@ struct Server::Reclamation {
           histories.push_back({.model = &model, .branch = *branch, .owner = i, .slot = slot});
         }
       }
-      if (server.models_[i].get() == server.resident_) {
+      if (server.models_[i]->residency().active) {
         resident_index = i;
       }
     }
@@ -537,9 +535,9 @@ struct Server::Reclamation {
     }
     // The running model's next step finds what its last ones used.
     memory::ProtectFloor(candidates, running != nullptr ? running->plan_floor_bytes() : 0);
-    if (states && server.resident_ != nullptr && server.resident_->llm()) {
-      idle_owner = static_cast<Llm*>(server.resident_);
-      AddIdleStateCandidates(*idle_owner, resident_index, server.resident_ == running, spare,
+    if (Served* active = server.resident(); states && active != nullptr && active->llm()) {
+      idle_owner = static_cast<Llm*>(active);
+      AddIdleStateCandidates(*idle_owner, resident_index, active == running, spare,
                              {.spill_rate = spill_rate,
                               .restore_rate = restore_rate,
                               .spill_budget = server.spill_budget_,
@@ -854,7 +852,7 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .needed = needed,
                       .states = states,
                       .why = why,
-                      .running = running != nullptr ? running : resident_,
+                      .running = running != nullptr ? running : resident(),
                       .below_kind = below_kind,
                       .partial = partial,
                       .spare = spare,
@@ -990,13 +988,14 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
                                false, nullptr, 0, {}, pending);
     if (freed == 0 && (pending == nullptr || pending->selected.size() == selected_before)) break;
   }
+  const Served* const outgoing = resident();
   return Error(std::format("{} to {}: the incoming closure cannot fit without held extents",
-                           resident_ != nullptr ? resident_->name() : "a swap", m.name()));
+                           outgoing != nullptr ? outgoing->name() : "a swap", m.name()));
 }
 
 bool Server::AnyResidentState() {
   for (const auto& m : models_) {
-    if (m->llm() && !std::ranges::contains(spilled_, m.get())) {
+    if (m->llm() && !m->residency().written_back) {
       auto& l = static_cast<Llm&>(*m);
       for (std::size_t i = 0; i < l.branches(); ++i) {
         if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) > 0) {
@@ -1080,9 +1079,9 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   if (landed >= needed) return landed;
   const std::uint64_t short_of = needed - landed;
   std::uint32_t owner = 0;
-  while (owner < models_.size() && models_[owner].get() != resident_) ++owner;
-  if (resident_ == nullptr || !resident_->llm() || owner == models_.size()) return landed;
-  auto& model = static_cast<Llm&>(*resident_);
+  while (owner < models_.size() && !models_[owner]->residency().active) ++owner;
+  if (owner == models_.size() || !models_[owner]->llm()) return landed;
+  auto& model = static_cast<Llm&>(*models_[owner]);
   // The rates the reclaim order prices a spill at: the model's measured
   // ones once a GiB has moved, else the GB10's.
   IdleStateRates rates{.spill_rate = kSpillBytesPerSecond, .restore_rate = kRestoreBytesPerSecond};
@@ -1199,7 +1198,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   }
   std::vector<std::pair<Llm*, Llm::Branch*>> branches;
   for (const auto& m : models_) {
-    if (!m->llm() || std::ranges::contains(spilled_, m.get())) continue;
+    if (!m->llm() || m->residency().written_back) continue;
     auto& l = static_cast<Llm&>(*m);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       auto b = l.branch(i);
@@ -1240,10 +1239,10 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
       return std::unexpected(std::format("releasing state of {}: {}", l->name(), released.error()));
     }
   }
-  if (resident_ != nullptr) {
-    report.evicted_model = resident_->name();
+  if (const Served* active = resident(); active != nullptr) {
+    report.evicted_model = active->name();
   }
-  resident_ = nullptr;
+  SetResident(nullptr);
   for (const auto& m : models_) {
     // Each model's state bookkeeping follows its own eviction at once, so
     // a failure further on leaves the ones before it consistent.
@@ -1252,9 +1251,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
       auto& l = static_cast<Llm&>(*m);
       if (m->HasRetainedState()) {
         m->StateWrittenBack(true);
-        if (!std::ranges::contains(spilled_, m.get())) {
-          spilled_.push_back(m.get());
-        }
+        SetWrittenBack(*m, true);
         for (std::size_t i = 0; i < l.branches(); ++i) {
           if (auto b = l.branch(i); b && !(*b)->spilled()) {
             l.KeepBranch(**b);
@@ -1262,7 +1259,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
         }
       } else {
         m->StateWrittenBack(false);
-        std::erase(spilled_, m.get());
+        SetWrittenBack(*m, false);
       }
     }
     if (!evicted) {

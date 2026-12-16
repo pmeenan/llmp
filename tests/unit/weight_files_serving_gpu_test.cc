@@ -270,6 +270,14 @@ class RunningExchange final : public rt::api::Exchange {
   bool Continue() override { return true; }
 };
 
+// The models whose residency record is active (M6 P1): at most one, and
+// always the one `resident()` names.
+std::size_t ActiveRecords(const rt::Server& server) {
+  std::size_t active = 0;
+  for (const auto& m : server.models()) active += m->residency().active ? 1U : 0U;
+  return active;
+}
+
 TEST_F(WeightFilesServingGpu, OnlyTheResidentModelsShardsStayOpenAcrossSwitches) {
   // Registered and set up: nothing of either is open.
   EXPECT_EQ(OpenBeneath(gemma2), 0U);
@@ -289,6 +297,9 @@ TEST_F(WeightFilesServingGpu, OnlyTheResidentModelsShardsStayOpenAcrossSwitches)
     EXPECT_EQ(OpenBeneath(gemma2), two ? shards2 : 0U) << "switch " << i;
     EXPECT_EQ(OpenBeneath(gemma3), two ? 0U : shards3) << "switch " << i;
     EXPECT_EQ(server->node().open_weight_files(), two ? shards2 : shards3) << "switch " << i;
+    EXPECT_EQ(server->resident(), order[i]) << "switch " << i;
+    EXPECT_EQ(ActiveRecords(*server), 1U) << "switch " << i;
+    EXPECT_FALSE(order[i]->residency().written_back) << "switch " << i;
   }
   const auto stats = server->node().Stats();
   ASSERT_TRUE(stats) << llmp::test_support::Failed(stats).value_or("");
@@ -392,6 +403,12 @@ TEST_F(WeightFilesServingGpu, FailedActivationClosesPriorSwapAndDoesNotPublishSu
   EXPECT_EQ(llmp::test_support::Failed(failed, &rt::api::Error::status), 503);
   EXPECT_TRUE(backend.healthy()) << backend.failure();
   EXPECT_EQ(server->resident(), g2);
+  // The failed swap's undo leaves both records as they were: the outgoing
+  // model still active with its state, the incoming one neither.
+  EXPECT_EQ(ActiveRecords(*server), 1U);
+  EXPECT_FALSE(g2->residency().written_back);
+  EXPECT_FALSE(g3->residency().active);
+  EXPECT_FALSE(g3->residency().written_back);
   backend.AfterResponse();
   EXPECT_EQ(Reports("(nothing)", "gemma2"), 1U);
   EXPECT_EQ(Reports("gemma2", "gemma3"), 0U);
@@ -403,6 +420,9 @@ TEST_F(WeightFilesServingGpu, FailedActivationClosesPriorSwapAndDoesNotPublishSu
   AwaitReport(backend, "gemma2", "gemma3");
   EXPECT_EQ(Reports("gemma2", "gemma3"), 1U);
   EXPECT_TRUE(backend.healthy()) << backend.failure();
+  EXPECT_EQ(server->resident(), g3);
+  EXPECT_EQ(ActiveRecords(*server), 1U);
+  EXPECT_FALSE(g2->residency().active);
 }
 
 TEST_F(WeightFilesServingGpu, FinishedMeasurementKeepsItsEndpointAcrossLaterSwaps) {
@@ -480,6 +500,37 @@ TEST_F(WeightFilesServingGpu, ARequestThatCannotOpenForRoomIsRefusedAndTheRuntim
   const auto next = backend.Complete(Request("gemma2"), exchange);
   ASSERT_TRUE(next) << llmp::test_support::Failed(next, &rt::api::Error::message).value_or("")
                     << Log();
+  EXPECT_TRUE(backend.healthy()) << backend.failure();
+}
+
+TEST_F(WeightFilesServingGpu, ASwitchWritesBackTheOutgoingConversationAndItsReturnRestoresIt) {
+  auto memory = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  RunningExchange exchange;
+  // A served request leaves gemma2 a conversation to carry across the switch.
+  ASSERT_TRUE(backend.Complete(Request("gemma2"), exchange));
+  backend.AfterResponse();
+  ASSERT_TRUE(g2->HasRetainedState()) << "gemma2 kept no conversation: nothing to write back";
+  EXPECT_TRUE(g2->residency().active);
+  EXPECT_FALSE(g2->residency().written_back);
+  // A -> B: the outgoing record is written back, the incoming one active.
+  const auto away = backend.Complete(Request("gemma3"), exchange);
+  ASSERT_TRUE(away) << llmp::test_support::Failed(away, &rt::api::Error::message).value_or("");
+  backend.AfterResponse();
+  EXPECT_EQ(server->resident(), g3);
+  EXPECT_EQ(ActiveRecords(*server), 1U);
+  EXPECT_FALSE(g2->residency().active);
+  EXPECT_TRUE(g2->residency().written_back);
+  EXPECT_FALSE(g3->residency().written_back);
+  // B -> A: gemma2's conversation comes back with it, so its record is no
+  // longer written back; gemma3's (served once) now is.
+  const auto back = backend.Complete(Request("gemma2"), exchange);
+  ASSERT_TRUE(back) << llmp::test_support::Failed(back, &rt::api::Error::message).value_or("");
+  backend.AfterResponse();
+  EXPECT_EQ(server->resident(), g2);
+  EXPECT_EQ(ActiveRecords(*server), 1U);
+  EXPECT_FALSE(g2->residency().written_back);
+  EXPECT_EQ(g3->residency().written_back, g3->HasRetainedState());
   EXPECT_TRUE(backend.healthy()) << backend.failure();
 }
 
