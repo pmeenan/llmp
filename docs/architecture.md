@@ -233,7 +233,7 @@ and run at turn and closure boundaries instead.
 
 | Check | Boundary (thread) | What it recomputes and compares |
 | --- | --- | --- |
-| `Catalog::CheckInvariants` | end of each `Scheduler::Turn` that made progress (scheduler) | Per extent, the lease, registration, retention-claim and resource counts against the live leases, registrations, claims and resource ranges that name it; each lease and claim lists live extents, sorted and once; each claim names live state of its domain at the content generation it recorded; each resource range lies within its extent; a held or claimed extent is resident; per domain, every occupancy bucket, the by-class sums (physical bytes counted once, invariant 5, a claimed unleased block as retained state) and the registered bytes against the extents |
+| `Catalog::CheckInvariants` | end of each `Scheduler::Turn` that made progress (scheduler) | Per extent, the lease, registration, retention-claim, alias-place (D-146) and resource counts against the live leases, registrations, claims, places and resource ranges that name it; each lease and claim lists live extents, sorted and once; each claim names live state of its domain at the content generation it recorded; each alias place maps live state at current contents; a claimed extent is sealed (a lineage) and no two extents share a lineage; each resource range lies within its extent; a held, claimed or aliased extent is resident; per domain, every occupancy bucket, the by-class sums (physical bytes counted once, invariant 5, a claimed unleased block as retained state) and the registered bytes against the extents |
 | `Scheduler::CheckInvariants` | same | The catalog's audit, then each request's held lease is a live catalog lease over exactly the extents recorded, and every pin (D-090) has a positive count on a cataloged extent that has a page source |
 | `SlotLifecycle::CheckInvariants` / `LiveState::CheckInvariants` | `SlotLifecycle::SetPositions`, a completed step (driver; no allocation) | Every slot has one state per stage, and no state extent is both used (conversation state) and kept (reclaimable zero backing) |
 | `SlotLifecycle::CheckResidency` / `LiveState::CheckResidency` | end of each `RefreshClosures` and each completed `Spill` (scheduler, in a `Call`) | Every state extent is a cataloged live-state extent to preserve; every used extent of a usable state keeps its contents: a write-back page source, not discarded, and resident, in transit, or nonresident with its contents preserved; a spilled slot's state holds no lease or registration, and right after its `Spill` is nonresident and preserved; no extent is owned by two states (two slots, or two stages of one) or also by the slots' shared extents |
@@ -687,7 +687,8 @@ never serialized (D-006):
 | Model context | Node incarnation | Component artifacts, plans and state representations |
 | Backing handle or slot, with generation | Node | The generation advances on every reassignment, so a stale completion cannot claim a reassigned range |
 | Content generation | A logical range | Advances when contents are replaced or invalidated |
-| Lease, retention claim | Node | Leases protect backing for consumers; claims tie retained entries to blocks (D-055) |
+| Lease, retention claim, alias place | Node | Leases protect backing for consumers; claims tie retained entries to blocks (D-055); alias places record the further places a shared state block is mapped at (D-146) |
+| Block lineage | Node incarnation (the catalog's lifetime; R5's durable store must carry it past a restart) | Assigned when a state block is sealed (first claimed); kept while a claim holds it and its contents are unchanged, never reissued (D-146) |
 | Task, operation, with generation | Node | Never reused while anything refers to them (D-048) |
 | Retained entry, with generation | Node; a continuation entry also by caller scope (shared prefixes are node-wide per model, 2026-11-13) | D-055 |
 | Request, routed attempt | Conductor and node | Opaque; attempts are qualified by session and sequence (D-038) |
@@ -779,8 +780,8 @@ uses one GPU, device 0. Two ledgers stay separate
   non-revocable background work `J` and the phase envelopes. Admission checks
   these against `B`. They are promises, not bytes in use.
 - **Occupancy:** backing that actually exists, by class and state: resident
-  and leased, resident and held only by retention claims, resident and
-  eligible, loading, evicting or awaiting write-back, quarantined, or held
+  and leased (or still mapped at an alias place, D-146), resident and held
+  only by retention claims, resident and eligible, loading, evicting or awaiting write-back, quarantined, or held
   in a pool. Every materialization checks
   occupancy against `B`. Revocable cache may fill capacity that is committed
   but not yet used.

@@ -35,9 +35,29 @@
 // replacement), and a claimed extent no lease holds is accounted as retained
 // state (kRetainedState, against M_state) rather than live state (R(G)).
 // Writers that change contents without the catalog (a decode step appending
-// to its leased state) must consult ExtentView::claims and copy on write
-// (LiveState's guard, R3d): the catalog cannot see such a write. Dropping a
+// to its leased state) may write in place only an extent their own lease
+// holds alone (one lease, no claim, no registration, no alias place) and
+// copy on write
+// otherwise (LiveState's guard, R3d): the catalog cannot see such a write,
+// so neither the content generation nor the lineage records it. Dropping a
 // claim changes eligibility, never residency (D-007).
+//
+// A shared state block (D-146; docs/state-block-sharing.md) is one
+// live-state extent: one backing, counted once in occupancy whatever holds
+// it (invariant 5), mapped at its home place (where its load maps it and
+// its eviction unmaps it) and at alias places in other branches' regions.
+// The catalog records each alias place (AddPlace, under a lease that names
+// the block, before the VMM lane maps it; RemovePlace once the lane has
+// unmapped it) and refuses to release the backing, invalidate or replace
+// the contents while any remains, since the provider refuses to release a
+// mapped backing (providers/device_memory.h). Its lineage, assigned when it
+// is sealed (first claimed), names its contents while any claim holds it
+// (no in-place write can then reach it) and ends with its last claim or a
+// change of contents, so a lineage never names two contents and a stale
+// lookup cannot match an unclaimed block written since: a fork leases in
+// its lookup's transaction. Until block-granular spill (R5), a claimed block that
+// no lease holds is recovered by dropping its claims (DropClaimsOn, those
+// entries miss); a leased one is never a reclaim candidate.
 //
 // Each load or eviction is one operation with a ticket naming it; only that
 // ticket can complete, fail, cancel or quarantine it, so a late completion
@@ -89,6 +109,9 @@ struct RegistrationTag {
 struct ClaimTag {
   static constexpr const char* kName = "claim";
 };
+struct PlaceTag {
+  static constexpr const char* kName = "place";
+};
 
 // A memory domain (D-004, D-026): one physical budget. A Spark is one;
 // two Sparks are two; a discrete GPU would be another.
@@ -98,6 +121,7 @@ using ResourceId = base::Id<ResourceTag>;
 using LeaseId = base::Id<LeaseTag>;
 using RegistrationId = base::Id<RegistrationTag>;
 using ClaimId = base::Id<ClaimTag>;
+using PlaceId = base::Id<PlaceTag>;
 
 // The retention index's opaque state handle (runtime::StateHandle) that
 // names a claim, and back. Handle 0 names no claim; a stale handle names
@@ -180,7 +204,8 @@ inline bool KeepsGenerationOnEviction(const ExtentDescriptor& descriptor) {
 // counted once per extent. Nonresident extents occupy nothing. An extent
 // counts in by_class under its AccountedClass.
 struct Occupancy {
-  Bytes held;      // resident, with a lease or a registration
+  Bytes held;      // resident, with a lease or a registration, or unclaimed
+                   // with an alias place still mapped (its unmap pending)
   Bytes retained;  // resident, held only by retention claims (freed once
                    // the claiming entries are dropped, D-055)
   Bytes idle;      // resident and unheld (reclaimable if evictable)
@@ -200,7 +225,7 @@ enum class CatalogError : std::uint8_t {
   kWrongState,    // the extent is not in the state the transition needs
   kStaleTicket,   // a ticket of an earlier or different operation
   kStaleContent,  // a closure recorded contents that have since changed
-  kHeld,          // leased, registered or claimed
+  kHeld,          // leased, registered, claimed or aliased (an alias place)
   kNotEvictable,  // pinned, or mutable contents neither preserved nor invalidated
   kNotResident,   // a lease needs every extent resident
   kBadRange,      // a range outside its extent or domain, or a bad descriptor
@@ -241,6 +266,18 @@ struct ExtentView {
   std::uint32_t leases = 0;
   std::uint32_t registrations = 0;
   std::uint32_t claims = 0;  // retention claims
+  // Alias places (D-146): places in other branches' regions that map this
+  // extent's backing besides its home place, recorded by AddPlace and
+  // removed by RemovePlace. The provider's mapping count of the backing is
+  // one more while its home place is mapped.
+  std::uint32_t places = 0;
+  // The block's lineage (docs/state-block-sharing.md "Terms"): a nonzero
+  // number unique in this catalog's lifetime, assigned when its contents
+  // are sealed (first claimed), kept while a claim holds it, and 0 again
+  // once its last claim ends or its contents change (unsealed: an
+  // unclaimed block's writer may append in place, unseen). 0 for an
+  // extent no claim holds.
+  std::uint64_t lineage = 0;
   // The last *actual* use (a consumer ran against it), as a logical tick;
   // 0 when never used. Prefetch does not count (D-055).
   std::uint64_t last_use = 0;
@@ -360,8 +397,9 @@ class Catalog {
   // be a RESIDENT live-state extent (kLiveState, kPreserve) of one domain
   // with the contents the closure recorded. Claimed backing stays in
   // place, and the catalog refuses to evict, invalidate or replace the
-  // claimed contents, until the last claim, lease and registration ends
-  // (in-place writers outside the catalog check ExtentView::claims). Leasing claimed extents (promotion to
+  // claimed contents, until the last claim, lease, registration and alias
+  // place ends (in-place writers outside the catalog follow the sole-lease
+  // rule above). Leasing claimed extents (promotion to
   // admitted work) and claiming leased ones (publication at retirement)
   // need no other step; the accounting follows (AccountedClass).
   std::expected<ClaimId, CatalogError> AddClaim(const Closure& closure);
@@ -372,18 +410,47 @@ class Catalog {
   // what a request adopting the entry leases.
   std::expected<Closure, CatalogError> ClaimClosure(ClaimId claim) const;
   // The bytes dropping the claim would make reclaimable: its extents that no
-  // other claim, no lease and no registration holds: only extents for which
-  // this claim is the last holder (D-055 victim credit).
+  // other claim, no lease, no registration and no alias place holds: only
+  // extents for which this claim is the last holder (D-055 victim credit).
   std::expected<Bytes, CatalogError> BytesFreedByDropping(ClaimId claim) const;
   bool HasClaim(ClaimId claim) const { return claims_.Find(claim) != nullptr; }
+  // Pre-R5 recovery of a claimed block chosen as a reclaim victim
+  // (docs/state-block-sharing.md "Catalog accounting and recovery"):
+  // drops, whole, every claim naming it, so those entries miss, and
+  // returns them, in identity order. Refused (kHeld) while a lease or
+  // registration holds it: leased state is preserved, never dropped from
+  // under an admitted request. Its contents and residency are untouched
+  // (D-007): its owner then evicts it with write-back if its own state
+  // still uses it, or invalidates it, once no alias place maps it.
+  std::expected<std::vector<ClaimId>, CatalogError> DropClaimsOn(ExtentId extent);
+
+  // Records an alias place (D-146) before the VMM lane maps `extent`'s
+  // backing there: `lease` must be live and name the extent, a resident
+  // live-state block (kLiveState, kPreserve) still at `content_generation`
+  // (the contents the fork looked up and leased; kStaleContent otherwise),
+  // so no eviction, invalidation or replacement can intervene between the
+  // lookup that leased it and the mapping. The place outlives the lease: until
+  // RemovePlace, the backing is not released (no BeginEvict) and the
+  // contents are not invalidated or replaced (kHeld), since bytes the place
+  // shows must stay the block's.
+  std::expected<PlaceId, CatalogError> AddPlace(LeaseId lease, ExtentId extent,
+                                                std::uint64_t content_generation);
+  // Called only once the place maps nothing: the VMM lane unmapped it,
+  // after the retirement of every operation that used it (their leases'
+  // end), or its map was refused or rolled back with no mapping left. The
+  // catalog never waits for that proof (D-007), its holder brings it. A
+  // place whose map or unmap outcome is unknown is never removed: the block
+  // stays resident and charged (invariant 8).
+  std::expected<void, CatalogError> RemovePlace(PlaceId place);
+  bool HasPlace(PlaceId place) const { return places_.Find(place) != nullptr; }
 
   // Refused for discarded contents (kStaleContent): nothing may write them.
   std::expected<RegistrationId, CatalogError> AddRegistration(ExtentId extent);
   // Called only once the registration's retirement is confirmed.
   std::expected<void, CatalogError> RetireRegistration(RegistrationId registration);
 
-  // Deliberately invalidates an unheld, unclaimed extent's mutable
-  // contents: the content generation advances and the extent may be
+  // Deliberately invalidates an unheld, unclaimed, unaliased extent's
+  // mutable contents: the content generation advances and the extent may be
   // released without preserving them. Artifact contents are immutable (evict them instead),
   // and pinned ones belong to their owner.
   std::expected<void, CatalogError> InvalidateContents(ExtentId extent);
@@ -414,7 +481,8 @@ class Catalog {
   std::expected<void, CatalogError> ReplaceContents(ExtentId extent);
 
   // RESIDENT -> EVICTING: a new eviction operation, which excludes new
-  // leases. The extent must be unheld, unclaimed and evictable. With
+  // leases. The extent must be unheld, unclaimed, mapped at no alias place
+  // and evictable. With
   // `write_back`, a kPreserve extent whose contents were not invalidated
   // may be evicted too: its owner writes the contents back before releasing
   // the backing, and a completed eviction then keeps its content generation
@@ -455,10 +523,12 @@ class Catalog {
   // disagreement, naming the invariant and the values. Checked: each
   // domain's occupancy buckets and by-class sums against its extents (the
   // physical bytes counted once, by accounted class), its registered bytes;
-  // each extent's lease, registration, claim and resource counts against
-  // the live leases, registrations, claims and resources that name it;
-  // held and claimed extents are resident; a claim lists live-state
-  // extents of its domain once each, sorted, at their current contents.
+  // each extent's lease, registration, claim, alias-place and resource
+  // counts against the live leases, registrations, claims, places and
+  // resources that name it; held, claimed and aliased extents are resident;
+  // a claim lists live-state extents of its domain once each, sorted, at
+  // their current contents; a place names live state at current contents;
+  // an extent is sealed (a lineage) exactly while claimed, and no two share one.
   // Read-only; it tallies every extent (and so allocates), on the thread
   // that owns the catalog, holding no lock and with no wait of any kind.
   std::expected<void, std::string> CheckInvariants() const;
@@ -495,6 +565,9 @@ class Catalog {
     DomainId domain;
     std::vector<std::pair<ExtentId, std::uint64_t>> extents;  // sorted, unique
   };
+  struct Place {
+    ExtentId extent;
+  };
 
   // Moves an extent's bytes between occupancy buckets and classes as its
   // state or holds change; the only place occupancy changes.
@@ -520,6 +593,9 @@ class Catalog {
                                                      ExtentState state);
   static Ticket Begin(ExtentId id, ExtentRecord& record, Operation operation);
 
+  // The extent's contents change: a new content generation, unsealed.
+  static void NewContents(ExtentView& view);
+
   ExtentRecord* Extent(ExtentId id) { return extents_.Find(id); }
   const ExtentRecord* Extent(ExtentId id) const { return extents_.Find(id); }
 
@@ -529,6 +605,8 @@ class Catalog {
   base::SlotTable<LeaseTag, Lease> leases_;
   base::SlotTable<RegistrationTag, Registration> registrations_;
   base::SlotTable<ClaimTag, Claim> claims_;
+  base::SlotTable<PlaceTag, Place> places_;
+  std::uint64_t next_lineage_ = 1;
 };
 
 }  // namespace llmp::catalog

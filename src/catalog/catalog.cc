@@ -62,7 +62,7 @@ std::string ToString(CatalogError error) {
     case CatalogError::kStaleContent:
       return "the closure recorded contents that have since changed";
     case CatalogError::kHeld:
-      return "the extent is leased, registered or claimed";
+      return "the extent is leased, registered, claimed or aliased";
     case CatalogError::kNotEvictable:
       return "the extent is not evictable";
     case CatalogError::kNotResident:
@@ -77,9 +77,15 @@ std::string ToString(CatalogError error) {
   return "unknown catalog error";
 }
 
+void Catalog::NewContents(ExtentView& view) {
+  Advance(view.content_generation);
+  view.lineage = 0;
+}
+
 bool Catalog::Evictable(const ExtentView& extent) {
   if (extent.state != ExtentState::kResident || extent.leases != 0 || extent.registrations != 0 ||
-      extent.claims != 0 || extent.descriptor.memory_class == MemoryClass::kUnknown) {
+      extent.claims != 0 || extent.places != 0 ||
+      extent.descriptor.memory_class == MemoryClass::kUnknown) {
     return false;
   }
   switch (extent.descriptor.recovery) {
@@ -136,7 +142,12 @@ Catalog::Charge Catalog::ChargeOf(const ExtentView& view) {
         if (view.leases > 0 || view.registrations > 0) {
           return Bucket::kHeld;
         }
-        return view.claims > 0 ? Bucket::kRetained : Bucket::kIdle;
+        if (view.claims > 0) {
+          return Bucket::kRetained;
+        }
+        // An alias place left after its last holder: not reclaimable until
+        // the VMM lane unmaps it.
+        return view.places > 0 ? Bucket::kHeld : Bucket::kIdle;
     }
     return Bucket::kNone;
   };
@@ -244,7 +255,7 @@ std::expected<void, CatalogError> Catalog::GrowRuntimeCharge(ExtentId extent, By
   auto& runtime = domain.occupancy.by_class.at(static_cast<std::size_t>(MemoryClass::kRuntime));
   runtime = Add(runtime, *delta);
   view.descriptor.size = bytes;
-  Advance(view.content_generation);  // stale closures must remeasure this charge
+  NewContents(view);  // stale closures must remeasure this charge
   return {};
 }
 
@@ -263,7 +274,7 @@ std::expected<void, CatalogError> Catalog::ShrinkRuntimeCharge(ExtentId extent, 
   auto& runtime = domain.occupancy.by_class.at(static_cast<std::size_t>(MemoryClass::kRuntime));
   runtime = Subtract(runtime, *delta);
   view.descriptor.size = bytes;
-  Advance(view.content_generation);  // stale closures must remeasure this charge
+  NewContents(view);  // stale closures must remeasure this charge
   return {};
 }
 
@@ -296,7 +307,7 @@ std::expected<void, CatalogError> Catalog::ReleasePinned(ExtentId extent) {
   const Charge before = ChargeOf(view);
   view.state = ExtentState::kNonresident;
   Advance(view.backing_generation);
-  Advance(view.content_generation);
+  NewContents(view);
   Recount(*record, before);
   return {};
 }
@@ -701,6 +712,10 @@ std::expected<ClaimId, CatalogError> Catalog::AddClaim(const Closure& closure) {
     ExtentRecord& record = *Extent(extent);
     const Charge before = ChargeOf(record.view);
     ++record.view.claims;
+    if (record.view.lineage == 0) {  // sealed by its first claim
+      base::Check(next_lineage_ < UINT64_MAX, "lineage exhausted");
+      record.view.lineage = next_lineage_++;
+    }
     Recount(record, before);
   }
   return claim;
@@ -718,6 +733,11 @@ std::expected<void, CatalogError> Catalog::DropClaim(ClaimId claim) {
                 "a claim names an extent it does not hold");
     const Charge before = ChargeOf(record->view);
     --record->view.claims;
+    if (record->view.claims == 0) {
+      // Unsealed: no entry records the lineage any more, and an unclaimed
+      // block's lease-holding writer may append in place, unseen (R3d).
+      record->view.lineage = 0;
+    }
     Recount(*record, before);
   }
   (void)claims_.Erase(claim);
@@ -748,11 +768,86 @@ std::expected<Bytes, CatalogError> Catalog::BytesFreedByDropping(ClaimId claim) 
   for (const auto& [extent, content_generation] : found->extents) {
     (void)content_generation;
     const ExtentView& view = Extent(extent)->view;
-    if (view.claims == 1 && view.leases == 0 && view.registrations == 0) {
+    if (view.claims == 1 && view.leases == 0 && view.registrations == 0 && view.places == 0) {
       freed = Add(freed, view.descriptor.size);
     }
   }
   return freed;
+}
+
+std::expected<std::vector<ClaimId>, CatalogError> Catalog::DropClaimsOn(ExtentId extent) {
+  const ExtentRecord* record = Extent(extent);
+  if (record == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  if (record->view.leases > 0 || record->view.registrations > 0) {
+    return std::unexpected(CatalogError::kHeld);  // preserved for its admitted work
+  }
+  std::vector<ClaimId> dropped;
+  dropped.reserve(record->view.claims);
+  claims_.ForEach([&](ClaimId id, const Claim& claim) {
+    if (std::ranges::binary_search(claim.extents, extent, {},
+                                   [](const auto& entry) { return entry.first; })) {
+      dropped.push_back(id);
+    }
+  });
+  base::Check(dropped.size() == record->view.claims, "claim count disagrees with the claims");
+  std::ranges::sort(dropped);
+  for (const ClaimId claim : dropped) {
+    (void)DropClaim(claim);
+  }
+  return dropped;
+}
+
+std::expected<PlaceId, CatalogError> Catalog::AddPlace(LeaseId lease, ExtentId extent,
+                                                       std::uint64_t content_generation) {
+  const Lease* held = leases_.Find(lease);
+  if (held == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  ExtentRecord* record = Extent(extent);
+  if (record == nullptr || !std::ranges::binary_search(held->extents, extent)) {
+    return std::unexpected(CatalogError::kUnknownId);  // the lease does not hold it
+  }
+  ExtentView& view = record->view;
+  if (view.descriptor.memory_class != MemoryClass::kLiveState ||
+      view.descriptor.recovery != Recovery::kPreserve) {
+    return std::unexpected(CatalogError::kWrongState);  // only state blocks are shared
+  }
+  // A lease holds the extent resident: no eviction or invalidation can have
+  // begun since it was taken. Its contents must still be those the fork
+  // looked up (no in-place replacement since).
+  base::Check(view.state == ExtentState::kResident && !view.discarded,
+              "a leased extent is resident with current contents");
+  if (view.content_generation != content_generation) {
+    return std::unexpected(CatalogError::kStaleContent);
+  }
+  if (view.places == UINT32_MAX) {
+    return std::unexpected(CatalogError::kExhausted);
+  }
+  const PlaceId place = places_.Insert(Place{.extent = extent});
+  if (!place.valid()) {
+    return std::unexpected(CatalogError::kExhausted);
+  }
+  const Charge before = ChargeOf(view);
+  ++view.places;
+  Recount(*record, before);
+  return place;
+}
+
+std::expected<void, CatalogError> Catalog::RemovePlace(PlaceId place) {
+  const Place* found = places_.Find(place);
+  if (found == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  ExtentRecord* record = Extent(found->extent);
+  base::Check(record != nullptr && record->view.places > 0,
+              "a place names an extent it does not map");
+  const Charge before = ChargeOf(record->view);
+  --record->view.places;
+  Recount(*record, before);
+  (void)places_.Erase(place);
+  return {};
 }
 
 std::expected<void, CatalogError> Catalog::InvalidateContents(ExtentId extent) {
@@ -765,10 +860,11 @@ std::expected<void, CatalogError> Catalog::InvalidateContents(ExtentId extent) {
       view.descriptor.recovery == Recovery::kFromArtifact) {
     return std::unexpected(CatalogError::kWrongState);
   }
-  if (view.leases > 0 || view.registrations > 0 || view.claims > 0) {
-    return std::unexpected(CatalogError::kHeld);  // consumers or retained entries read it
+  if (view.leases > 0 || view.registrations > 0 || view.claims > 0 || view.places > 0) {
+    // Consumers or retained entries read it, or another branch maps it.
+    return std::unexpected(CatalogError::kHeld);
   }
-  Advance(view.content_generation);
+  NewContents(view);
   view.discarded = true;
   return {};
 }
@@ -785,7 +881,7 @@ std::expected<void, CatalogError> Catalog::ForgetPreserved(ExtentId extent) {
   if (view.leases != 0 || view.registrations != 0) {
     return std::unexpected(CatalogError::kHeld);
   }
-  Advance(view.content_generation);
+  NewContents(view);
   view.preserved = false;
   view.discarded = false;
   return {};
@@ -817,7 +913,7 @@ std::expected<void, CatalogError> Catalog::ReviveDiscarded(ExtentId extent) {
   if (view.leases != 0 || view.registrations != 0) {
     return std::unexpected(CatalogError::kHeld);
   }
-  Advance(view.content_generation);
+  NewContents(view);
   view.discarded = false;
   return {};
 }
@@ -832,12 +928,12 @@ std::expected<void, CatalogError> Catalog::ReplaceContents(ExtentId extent) {
       view.leases == 0) {
     return std::unexpected(CatalogError::kWrongState);  // only its lease-holding writer
   }
-  if (view.leases != 1 || view.registrations != 0 || view.claims != 0) {
-    // Old readers retire before replacement; retained contents are copied
-    // on write, never replaced.
+  if (view.leases != 1 || view.registrations != 0 || view.claims != 0 || view.places != 0) {
+    // Old readers retire before replacement; retained or aliased contents
+    // are copied on write, never replaced.
     return std::unexpected(CatalogError::kHeld);
   }
-  Advance(view.content_generation);
+  NewContents(view);
   view.discarded = false;
   return {};
 }
@@ -852,8 +948,10 @@ std::expected<Ticket, CatalogError> Catalog::BeginEvict(ExtentId extent, bool wr
     return std::unexpected(CatalogError::kWrongState);
   }
   // A claim keeps the backing too: until block-granular spill (R5), a
-  // claimed block is dropped only after its claims are.
-  if (view.leases > 0 || view.registrations > 0 || view.claims > 0) {
+  // claimed block is dropped only after its claims are (DropClaimsOn). An
+  // alias place keeps it mapped elsewhere: the provider would refuse its
+  // release, so the eviction is refused before it starts.
+  if (view.leases > 0 || view.registrations > 0 || view.claims > 0 || view.places > 0) {
     return std::unexpected(CatalogError::kHeld);
   }
   if (write_back) {
@@ -886,7 +984,7 @@ std::expected<void, CatalogError> Catalog::CompleteEvict(const Ticket& ticket) {
   // The contents are gone, at a new generation, unless the eviction wrote
   // them back or they are the artifact's or scratch's.
   if (!KeepsGenerationOnEviction(view.descriptor) && !preserved) {
-    Advance(view.content_generation);
+    NewContents(view);
   }
   view.discarded = false;
   view.preserved = preserved;  // written back whole: a load restores them
@@ -942,7 +1040,7 @@ std::vector<std::pair<ExtentId, ExtentView>> Catalog::ExtentsOf(DomainId domain)
 
 std::expected<void, std::string> Catalog::CheckInvariants() const {
   struct Tally {
-    std::uint32_t leases = 0, registrations = 0, resources = 0, claims = 0;
+    std::uint32_t leases = 0, registrations = 0, resources = 0, claims = 0, places = 0;
   };
   std::map<ExtentId, Tally> tally;
   std::optional<std::string> bad;
@@ -1002,6 +1100,22 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
       ++tally[extent].claims;
     }
   });
+  places_.ForEach([&](PlaceId id, const Place& place) {
+    const ExtentRecord* record = Extent(place.extent);
+    if (record == nullptr) {
+      fail(std::format("place {} maps {}, which is not in the catalog", id.ToString(),
+                       place.extent.ToString()));
+      return;
+    }
+    const ExtentView& view = record->view;
+    if (view.descriptor.memory_class != MemoryClass::kLiveState ||
+        view.descriptor.recovery != Recovery::kPreserve || view.discarded) {
+      fail(std::format("place {} maps {}, which is not live state at current contents",
+                       id.ToString(), place.extent.ToString()));
+    }
+    ++tally[place.extent].places;
+  });
+  std::map<std::uint64_t, ExtentId> lineages;
   resources_.ForEach([&](ResourceId id, const Resource& resource) {
     for (const Range& range : resource.ranges) {
       const ExtentRecord* record = Extent(range.extent);
@@ -1045,6 +1159,30 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
     if (view.claims > 0 && view.state != ExtentState::kResident) {
       fail(std::format("{} is claimed {} times but its state is {}", name, view.claims,
                        static_cast<int>(view.state)));
+    }
+    if (view.places != seen.places) {
+      fail(std::format("{} counts {} alias places, {} live places map it", name, view.places,
+                       seen.places));
+    }
+    if (view.places > 0 && view.state != ExtentState::kResident) {
+      fail(std::format("{} is mapped at {} alias places but its state is {}", name, view.places,
+                       static_cast<int>(view.state)));
+    }
+    if (view.claims > 0 && view.lineage == 0) {
+      fail(std::format("{} is claimed but was never sealed (no lineage)", name));
+    }
+    if (view.claims == 0 && view.lineage != 0) {
+      fail(std::format("{} keeps lineage {} with no claim", name, view.lineage));
+    }
+    if (view.lineage != 0) {
+      if (view.lineage >= next_lineage_) {
+        fail(std::format("{} has lineage {}, which was never assigned", name, view.lineage));
+      }
+      const auto [other, inserted] = lineages.emplace(view.lineage, id);
+      if (!inserted) {
+        fail(std::format("{} and {} share lineage {}", other->second.ToString(), name,
+                         view.lineage));
+      }
     }
     if (record.resources != seen.resources) {
       fail(std::format("{} counts {} resource ranges, {} live ranges are placed in it", name,

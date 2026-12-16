@@ -23,6 +23,7 @@
 #include "base/check.h"
 #include "base/ids.h"
 #include "expected_error.h"
+#include "providers/fake/fake_device_memory.h"
 
 namespace llmp::catalog {
 // Corrupts one piece of the catalog's books at a time, to prove the audit
@@ -67,6 +68,12 @@ struct CatalogTestAccess {
   static void SetContentGeneration(Catalog& c, ExtentId e, std::uint64_t g) {
     c.extents_.Find(e)->view.content_generation = g;
   }
+  static void SetPlaces(Catalog& c, ExtentId e, std::uint32_t n) {
+    c.extents_.Find(e)->view.places = n;
+  }
+  static void SetLineage(Catalog& c, ExtentId e, std::uint64_t l) {
+    c.extents_.Find(e)->view.lineage = l;
+  }
 };
 }  // namespace llmp::catalog
 
@@ -86,11 +93,13 @@ using llmp::catalog::DomainId;
 using llmp::catalog::ExtentDescriptor;
 using llmp::catalog::ExtentId;
 using llmp::catalog::ExtentState;
+using llmp::catalog::ExtentView;
 using llmp::catalog::MemoryClass;
 using llmp::catalog::Operation;
 using llmp::catalog::Range;
 using llmp::catalog::Recovery;
 using llmp::catalog::ResourceId;
+using llmp::providers::fake::FakeDeviceMemory;
 using ::testing::ElementsAre;
 using ::testing::Pair;
 
@@ -1320,6 +1329,375 @@ TEST_F(CatalogInvariantTest, ClaimBooksThatDriftAreNamed) {
   CatalogTestAccess::SetContentGeneration(catalog_, block, 1);
   CatalogTestAccess::SetState(catalog_, block, ExtentState::kNonresident);
   EXPECT_THAT(Violation(), ::testing::HasSubstr("is claimed 1 times but its state is"));
+}
+
+// --------------------------------------------------- shared state blocks (R3c)
+
+using llmp::catalog::PlaceId;
+
+class SharedBlockTest : public ClaimTest {
+ protected:
+  PlaceId Place(LeaseId lease, ExtentId extent) {
+    auto place = catalog_.AddPlace(lease, extent, View(extent).content_generation);
+    EXPECT_TRUE(place.has_value());
+    return place.value_or(PlaceId{});
+  }
+  ExtentView View(ExtentId extent) { return catalog_.Describe(extent).value(); }
+  std::uint64_t Generation(ExtentId extent) { return View(extent).content_generation; }
+};
+
+// One block, an entry's claim and two forks mapping it (D-146): its bytes
+// count once whatever holds or maps it, it is retained state while only
+// claims hold it, and its backing is not released, nor its contents
+// invalidated or replaced, while any alias place maps it, though its
+// leases and claims are gone (the place's unmap is still pending).
+TEST_F(SharedBlockTest, ABlockMappedAtSeveralPlacesIsChargedOnceAndKeptUntilEveryPlaceIsGone) {
+  const ExtentId block = Block();
+  const ClaimId entry = Claim({block});
+  const LeaseId first = Lease({block});
+  const LeaseId second = Lease({block});
+  const PlaceId one = Place(first, block);
+  const PlaceId two = Place(second, block);
+  EXPECT_EQ(View(block).places, 2U);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), 2_MiB);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).held, 2_MiB);
+  EXPECT_EQ(Class(MemoryClass::kLiveState), 2_MiB);  // leased: live state
+  Audit();
+
+  ASSERT_TRUE(catalog_.ReleaseLease(first).has_value());
+  ASSERT_TRUE(catalog_.ReleaseLease(second).has_value());
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).retained, 2_MiB);  // only the claim holds it
+  EXPECT_EQ(Class(MemoryClass::kRetainedState), 2_MiB);
+  EXPECT_EQ(Freed(entry), Bytes());  // still mapped elsewhere: dropping frees nothing yet
+  ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+  // No holder, two places: held, not reclaimable, live state.
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).held, 2_MiB);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, Bytes());
+  EXPECT_EQ(Class(MemoryClass::kLiveState), 2_MiB);
+  EXPECT_FALSE(Evictable(block));
+  EXPECT_EQ(Failed(catalog_.BeginEvict(block)), CatalogError::kHeld);
+  EXPECT_EQ(Failed(catalog_.BeginEvict(block, /*write_back=*/true)), CatalogError::kHeld);
+  EXPECT_EQ(Failed(catalog_.InvalidateContents(block)), CatalogError::kHeld);
+  const LeaseId writer = Lease({block});
+  EXPECT_EQ(Failed(catalog_.ReplaceContents(block)), CatalogError::kHeld);  // others see it
+  ASSERT_TRUE(catalog_.ReleaseLease(writer).has_value());
+  Audit();
+
+  ASSERT_TRUE(catalog_.RemovePlace(one).has_value());
+  EXPECT_FALSE(catalog_.HasPlace(one));
+  EXPECT_EQ(Failed(catalog_.RemovePlace(one)), CatalogError::kUnknownId);
+  EXPECT_EQ(Failed(catalog_.BeginEvict(block, /*write_back=*/true)), CatalogError::kHeld);
+  ASSERT_TRUE(catalog_.RemovePlace(two).has_value());
+  EXPECT_EQ(View(block).places, 0U);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, 2_MiB);
+  EXPECT_TRUE(catalog_.BeginEvict(block, /*write_back=*/true).has_value());
+  Audit();
+}
+
+// A place is recorded only under a live lease that names a state block:
+// the lease is what keeps eviction, invalidation and replacement out
+// between the lookup and the mapping. A refusal records nothing.
+TEST_F(SharedBlockTest, APlaceNeedsALiveLeaseOnAStateBlock) {
+  const ExtentId block = Block();
+  const ExtentId other = Block();
+  const ExtentId weights = Weights(0);
+  Load(weights);
+  const LeaseId lease = Lease({other, weights});
+  EXPECT_EQ(Failed(catalog_.AddPlace(lease, block, Generation(block))),
+            CatalogError::kUnknownId);  // not its block
+  EXPECT_EQ(Failed(catalog_.AddPlace(lease, weights, Generation(weights))),
+            CatalogError::kWrongState);
+  EXPECT_EQ(Failed(catalog_.AddPlace(LeaseId{}, other, Generation(other))),
+            CatalogError::kUnknownId);
+  // Contents replaced in place since the lookup: not what the fork looked up.
+  const auto looked_up = Generation(other);
+  const LeaseId writer = Lease({other});
+  ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+  ASSERT_TRUE(catalog_.ReplaceContents(other).has_value());
+  EXPECT_EQ(Failed(catalog_.AddPlace(writer, other, looked_up)), CatalogError::kStaleContent);
+  ASSERT_TRUE(catalog_.ReleaseLease(writer).has_value());
+  EXPECT_EQ(Failed(catalog_.AddPlace(lease, ExtentId{}, 1)), CatalogError::kUnknownId);
+  EXPECT_EQ(Failed(catalog_.AddPlace(lease, other, Generation(other))),
+            CatalogError::kUnknownId);  // stale lease
+  EXPECT_EQ(Failed(catalog_.RemovePlace(PlaceId{})), CatalogError::kUnknownId);
+  EXPECT_EQ(View(block).places, 0U);
+  EXPECT_EQ(View(other).places, 0U);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).held, Bytes());
+  Audit();
+}
+
+// A block is sealed by its first claim: a lineage, kept by later claims,
+// and gone once its last claim ends (its owner may then append in place,
+// unseen by the catalog) or its contents change; a new seal is a new
+// lineage, so a lineage never names two contents.
+TEST_F(SharedBlockTest, LineageIsAssignedAtSealAndEndsWithTheContents) {
+  const ExtentId block = Block();
+  const ExtentId other = Block();
+  EXPECT_EQ(View(block).lineage, 0U);
+  const ClaimId first = Claim({block});
+  const std::uint64_t lineage = View(block).lineage;
+  EXPECT_NE(lineage, 0U);
+  const ClaimId second = Claim({block, other});
+  EXPECT_EQ(View(block).lineage, lineage);
+  EXPECT_NE(View(other).lineage, 0U);
+  EXPECT_NE(View(other).lineage, lineage);
+  Audit();
+
+  ASSERT_TRUE(catalog_.DropClaim(first).has_value());
+  EXPECT_EQ(View(block).lineage, lineage);  // still claimed: no in-place write
+  ASSERT_TRUE(catalog_.DropClaim(second).has_value());
+  // Unclaimed: its lease-holding writer may now append in place, which the
+  // catalog cannot see (same generation), so the lineage ends here.
+  EXPECT_EQ(View(block).lineage, 0U);
+  EXPECT_EQ(View(other).lineage, 0U);
+  const ClaimId resealed = Claim({block});
+  EXPECT_NE(View(block).lineage, 0U);
+  EXPECT_NE(View(block).lineage, lineage);
+  ASSERT_TRUE(catalog_.DropClaim(resealed).has_value());
+  auto evict = catalog_.BeginEvict(block, /*write_back=*/true).value();
+  ASSERT_TRUE(catalog_.CompleteEvict(evict).has_value());
+  Load(block);
+  EXPECT_EQ(View(block).lineage, 0U);  // restored private (pre-R5): sharing lost
+  Audit();
+
+  const ClaimId again = Claim({block});
+  const std::uint64_t sealed = View(block).lineage;
+  EXPECT_NE(sealed, 0U);
+  EXPECT_NE(sealed, lineage);
+  ASSERT_TRUE(catalog_.DropClaim(again).has_value());
+  const LeaseId writer = Lease({other});
+  ASSERT_TRUE(catalog_.ReplaceContents(other).has_value());  // unclaimed: replaced in place
+  EXPECT_EQ(View(other).lineage, 0U);
+  const ClaimId after = Claim({other});
+  EXPECT_GT(View(other).lineage, sealed);  // never reissued
+  ASSERT_TRUE(catalog_.DropClaim(after).has_value());
+  ASSERT_TRUE(catalog_.ReleaseLease(writer).has_value());
+  Audit();
+}
+
+// Pre-R5 recovery: a claimed block no lease holds, chosen as a victim, is
+// dropped (every claim naming it ends whole, so those entries miss) while
+// its contents and residency stay for its owner to write back or
+// invalidate; a leased or registered block is preserved, its claims kept.
+TEST_F(SharedBlockTest, RecoveryDropsAnUnleasedBlocksClaimsAndPreservesALeasedOne) {
+  const ExtentId shared = Block();
+  const ExtentId tail = Block();
+  const ExtentId alone = Block();
+  const ClaimId parent = Claim({shared, tail});
+  const ClaimId child = Claim({shared});
+  const ClaimId unrelated = Claim({alone});
+  const auto generation = View(shared).content_generation;
+  const LeaseId fork = Lease({shared});
+  EXPECT_EQ(Failed(catalog_.DropClaimsOn(shared)), CatalogError::kHeld);
+  EXPECT_TRUE(catalog_.HasClaim(parent));
+  EXPECT_TRUE(catalog_.HasClaim(child));
+  ASSERT_TRUE(catalog_.ReleaseLease(fork).has_value());
+  const auto registration = catalog_.AddRegistration(shared).value();
+  EXPECT_EQ(Failed(catalog_.DropClaimsOn(shared)), CatalogError::kHeld);
+  ASSERT_TRUE(catalog_.RetireRegistration(registration).has_value());
+
+  const auto dropped = catalog_.DropClaimsOn(shared);
+  ASSERT_TRUE(dropped.has_value());
+  std::vector<ClaimId> want{parent, child};
+  std::ranges::sort(want);
+  EXPECT_EQ(*dropped, want);
+  EXPECT_FALSE(catalog_.HasClaim(parent));  // whole: the parent's tail is released too
+  EXPECT_FALSE(catalog_.HasClaim(child));
+  EXPECT_TRUE(catalog_.HasClaim(unrelated));
+  EXPECT_EQ(View(tail).claims, 0U);
+  const ExtentView view = View(shared);
+  EXPECT_EQ(view.state, ExtentState::kResident);
+  EXPECT_EQ(view.content_generation, generation);  // contents untouched (D-007)
+  EXPECT_EQ(view.claims, 0U);
+  EXPECT_EQ(catalog_.DropClaimsOn(shared).value(), std::vector<ClaimId>{});  // nothing left
+  EXPECT_EQ(Failed(catalog_.DropClaimsOn(ExtentId{})), CatalogError::kUnknownId);
+  // Its owner's state still uses it: preserved by a write-back eviction.
+  EXPECT_TRUE(catalog_.BeginEvict(shared, /*write_back=*/true).has_value());
+
+  // An idle entry's block still mapped at a branch's alias place (the lane
+  // unmaps lazily): the claims drop, its bytes move from retained to held
+  // live state, and the backing stays until the place is removed.
+  const ExtentId mapped = Block();
+  const ClaimId idle = Claim({mapped});
+  const LeaseId adopt = Lease({mapped});
+  const PlaceId place = Place(adopt, mapped);
+  ASSERT_TRUE(catalog_.ReleaseLease(adopt).has_value());
+  const auto before = catalog_.OccupancyOf(domain_);
+  EXPECT_EQ(AccountedClass(View(mapped)), MemoryClass::kRetainedState);
+  EXPECT_EQ(catalog_.DropClaimsOn(mapped).value(), std::vector<ClaimId>{idle});
+  const auto after = catalog_.OccupancyOf(domain_);
+  EXPECT_EQ(after.retained.Plus(2_MiB), before.retained);
+  EXPECT_EQ(after.held, before.held.Plus(2_MiB));
+  EXPECT_EQ(AccountedClass(View(mapped)), MemoryClass::kLiveState);
+  EXPECT_EQ(Failed(catalog_.BeginEvict(mapped, /*write_back=*/true)), CatalogError::kHeld);
+  ASSERT_TRUE(catalog_.RemovePlace(place).has_value());
+  EXPECT_TRUE(catalog_.BeginEvict(mapped, /*write_back=*/true).has_value());
+  Audit();
+}
+
+// A fork that looks a claim up and leases it later can see the entry
+// expire, be dropped as a victim, or its block be evicted or reused in
+// between. Every catalog-visible change makes the saved closure miss; an
+// in-place append to a block whose claims were dropped is invisible to the
+// catalog, so a saved closure alone cannot authorize adoption and a fork
+// leases in its lookup's transaction. Once leased, nothing can take the
+// block until its places are gone, whatever happens to the claim or the
+// lease.
+TEST_F(SharedBlockTest, ExpiryEvictionAndDropRacingAForkBetweenLookupAndMapping) {
+  // Expiry, then eviction of the now unheld block: a miss.
+  {
+    const ExtentId block = Block();
+    const ClaimId entry = Claim({block});
+    const Closure looked_up = catalog_.ClaimClosure(entry).value();
+    ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+    ASSERT_TRUE(catalog_.InvalidateContents(block).has_value());
+    auto evict = catalog_.BeginEvict(block).value();
+    EXPECT_EQ(Failed(catalog_.AcquireLease(looked_up)), CatalogError::kNotResident);
+    ASSERT_TRUE(catalog_.CompleteEvict(evict).has_value());
+    Load(block);  // fresh backing, new contents
+    EXPECT_EQ(Failed(catalog_.AcquireLease(looked_up)), CatalogError::kStaleContent);
+  }
+  // A victim drop, then the owner reuses the block for new contents: a miss.
+  {
+    const ExtentId block = Block();
+    const ClaimId entry = Claim({block});
+    const Closure looked_up = catalog_.ClaimClosure(entry).value();
+    ASSERT_EQ(catalog_.DropClaimsOn(block).value(), std::vector<ClaimId>{entry});
+    EXPECT_EQ(Failed(catalog_.ClaimClosure(entry)), CatalogError::kUnknownId);
+    ASSERT_TRUE(catalog_.InvalidateContents(block).has_value());
+    ASSERT_TRUE(catalog_.ReviveDiscarded(block).has_value());
+    EXPECT_EQ(Failed(catalog_.AcquireLease(looked_up)), CatalogError::kStaleContent);
+  }
+  // A victim drop that left the contents in place: the generation alone
+  // cannot prove them, since the owner may since have appended to the
+  // unclaimed block in place, unseen; the block is unsealed, so the
+  // physical identity the fork looked up (lineage and generation) no longer
+  // matches. A fork therefore leases in its lookup's transaction.
+  {
+    const ExtentId block = Block();
+    (void)Claim({block});
+    const std::uint64_t lineage = View(block).lineage;
+    const std::uint64_t generation = Generation(block);
+    ASSERT_TRUE(catalog_.DropClaimsOn(block).has_value());
+    EXPECT_EQ(Generation(block), generation);
+    EXPECT_NE(View(block).lineage, lineage);
+    EXPECT_EQ(View(block).lineage, 0U);
+  }
+  // Leased in the lookup's transaction: expiry, a victim drop, eviction and
+  // invalidation between the lease and the mapping all fail to take it.
+  {
+    const ExtentId block = Block();
+    const ClaimId entry = Claim({block});
+    const LeaseId fork = catalog_.AcquireLease(catalog_.ClaimClosure(entry).value()).value();
+    EXPECT_EQ(Failed(catalog_.DropClaimsOn(block)), CatalogError::kHeld);  // not a victim
+    ASSERT_TRUE(catalog_.DropClaim(entry).has_value());                    // expiry
+    EXPECT_EQ(Failed(catalog_.BeginEvict(block)), CatalogError::kHeld);
+    EXPECT_EQ(Failed(catalog_.InvalidateContents(block)), CatalogError::kHeld);
+    const PlaceId place = Place(fork, block);
+    // The fork is cancelled after mapping: its lease ends once its work
+    // retired, but the place still maps the backing.
+    ASSERT_TRUE(catalog_.ReleaseLease(fork).has_value());
+    EXPECT_FALSE(Evictable(block));
+    EXPECT_EQ(Failed(catalog_.InvalidateContents(block)), CatalogError::kHeld);
+    ASSERT_TRUE(catalog_.RemovePlace(place).has_value());  // the lane unmapped it
+    ASSERT_TRUE(catalog_.InvalidateContents(block).has_value());
+    EXPECT_TRUE(Evictable(block));
+  }
+  // Cancelled between the lease and the mapping: no place can be recorded
+  // under the ended lease, so nothing is mapped.
+  {
+    const ExtentId block = Block();
+    const ClaimId entry = Claim({block});
+    const LeaseId fork = catalog_.AcquireLease(catalog_.ClaimClosure(entry).value()).value();
+    ASSERT_TRUE(catalog_.ReleaseLease(fork).has_value());
+    EXPECT_EQ(Failed(catalog_.AddPlace(fork, block, Generation(block))), CatalogError::kUnknownId);
+    EXPECT_EQ(View(block).places, 0U);
+    ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+  }
+  Audit();
+}
+
+// The catalog's places track the provider's (D-146, R3a): with the fake
+// backend, a block's backing maps at its home place and one alias per
+// recorded place, the catalog refuses the eviction while an alias remains
+// (as the provider would refuse the release), and the backing is released
+// only after the last alias is unmapped and removed.
+TEST_F(SharedBlockTest, CatalogPlacesTrackTheProvidersMappings) {
+  FakeDeviceMemory memory(2_MiB, 16_MiB);
+  const auto home = memory.Reserve(4_MiB).value();
+  const auto branch_a = memory.Reserve(4_MiB).value();
+  const auto branch_b = memory.Reserve(4_MiB).value();
+  const ExtentId block = Block();
+  const auto backing = memory.Create(0, 2_MiB).value();
+  ASSERT_TRUE(memory.Map(home, 2_MiB, backing).has_value());  // its load's place
+  const auto consistent = [&] { return memory.Mappings(backing) == 1U + View(block).places; };
+  const ClaimId entry = Claim({block});
+  std::vector<std::pair<PlaceId, llmp::providers::ReservationId>> places;
+  for (const auto branch : {branch_a, branch_b}) {
+    const LeaseId fork = Lease({block});
+    places.emplace_back(Place(fork, block), branch);  // recorded before the lane maps it
+    ASSERT_TRUE(memory.MapAlias(branch, 2_MiB, backing).has_value());
+    EXPECT_TRUE(consistent());
+    ASSERT_TRUE(catalog_.ReleaseLease(fork).has_value());
+  }
+  ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+  for (const auto& [place, branch] : places) {
+    EXPECT_EQ(Failed(catalog_.BeginEvict(block, /*write_back=*/true)), CatalogError::kHeld);
+    EXPECT_FALSE(memory.Release(backing).has_value());  // still mapped
+    ASSERT_TRUE(memory.Unmap(branch, 2_MiB, 2_MiB).has_value());
+    ASSERT_TRUE(catalog_.RemovePlace(place).has_value());  // after the unmap
+    EXPECT_TRUE(consistent());
+  }
+  auto evict = catalog_.BeginEvict(block, /*write_back=*/true).value();
+  ASSERT_TRUE(memory.Unmap(home, 2_MiB, 2_MiB).has_value());
+  ASSERT_TRUE(memory.Release(backing).has_value());
+  ASSERT_TRUE(catalog_.CompleteEvict(evict).has_value());
+  for (const auto reservation : {home, branch_a, branch_b}) {
+    ASSERT_TRUE(memory.Free(reservation).has_value());
+  }
+  Audit();
+}
+
+TEST_F(CatalogInvariantTest, SharedBlockBooksThatDriftAreNamed) {
+  const auto add = [&] {
+    return catalog_
+        .AddExtent({.domain = domain_,
+                    .memory_class = MemoryClass::kLiveState,
+                    .recovery = Recovery::kPreserve,
+                    .size = 2_MiB,
+                    .content = {}},
+                   /*resident=*/true)
+        .value();
+  };
+  const ExtentId block = add();
+  const ExtentId other = add();
+  const ClaimId claim = catalog_.AddClaim(Of({block})).value();
+  const ClaimId other_claim = catalog_.AddClaim(Of({other})).value();
+  const LeaseId lease = catalog_.AcquireLease(Of({block})).value();
+  ASSERT_TRUE(catalog_.AddPlace(lease, block, 1).has_value());
+  EXPECT_EQ(Violation(), "");
+  CatalogTestAccess::SetPlaces(catalog_, block, 2);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 2 alias places, 1 live places map it"));
+  CatalogTestAccess::SetPlaces(catalog_, block, 1);
+  const std::uint64_t lineage = catalog_.Describe(block).value().lineage;
+  CatalogTestAccess::SetLineage(catalog_, other, lineage);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("share lineage"));
+  CatalogTestAccess::SetLineage(catalog_, other, lineage + 100);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("which was never assigned"));
+  CatalogTestAccess::SetLineage(catalog_, other, 0);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("never sealed"));
+  ASSERT_TRUE(catalog_.DropClaim(other_claim).has_value());
+  EXPECT_EQ(Violation(), "");
+  CatalogTestAccess::SetLineage(catalog_, other, lineage + 1);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("with no claim"));
+  CatalogTestAccess::SetLineage(catalog_, other, 0);
+  EXPECT_EQ(Violation(), "");
+  // Only the place left: it must map resident state.
+  ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+  ASSERT_TRUE(catalog_.DropClaim(claim).has_value());
+  EXPECT_EQ(Violation(), "");
+  CatalogTestAccess::SetState(catalog_, block, ExtentState::kNonresident);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("mapped at 1 alias places but its state is"));
 }
 
 }  // namespace

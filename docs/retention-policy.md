@@ -562,7 +562,34 @@ recorded generation. Tests cover the catalog-level parts of D-050's M6 rows
 while an admitted request is suspended, a fork with divergent growth,
 copy-on-write growth, and promotion racing expiry, retirement and
 publication; the parts that need state blocks with places, `LiveState`
-adoption and admission grants follow in R3c–R3e and R4.
+adoption and admission grants follow in R3d–R3e and R4.
+
+**As built: shared state blocks in the catalog (M6 R3c).** A shared state
+block is one catalog extent (one backing, counted once). Besides its home
+place (where its load maps it), the catalog records each **alias place**
+another branch maps it at (`AddPlace`, under a live lease that names the
+block, before the VMM lane maps it; `RemovePlace` once the lane has
+unmapped it): while any remains, eviction, invalidation and in-place
+replacement are refused (`kHeld`) and the block is not `Evictable`, so the
+catalog never asks the provider to release a backing it would refuse
+(R3a), and a block whose last lease and claim are gone but whose unmap is
+pending counts in the `held` bucket, not as idle. A block is **sealed** by
+its first claim: an `ExtentView::lineage` never reissued in the catalog's
+lifetime, kept while a claim holds it and 0 again once its last claim ends
+or its contents change (an unclaimed block's writer may append in place,
+which the catalog cannot see, so a lineage never names two contents and a
+fork leases in its lookup's transaction). Pre-R5 recovery: `DropClaimsOn` drops, whole, every
+claim naming a block no lease or registration holds (those entries miss)
+and leaves its contents and residency to its owner (write-back eviction if
+its own state still uses it, or invalidation); a leased block is refused
+(`kHeld`), preserved for its admitted work. `BytesFreedByDropping` credits
+nothing for a block still mapped elsewhere. The invariant pass audits the
+place counts, that aliased blocks are resident live state at current
+contents, that blocks are sealed exactly while claimed and that no two
+blocks share a lineage. The catalog tests cover expiry, a victim drop, eviction and reuse
+racing a fork between its lookup and its lease, and between its lease and
+its mapping, with the place outliving the lease, and the place count
+against the fake provider's mapping count.
 
 ## M6 acceptance workload
 

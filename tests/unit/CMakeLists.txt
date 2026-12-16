@@ -286,7 +286,7 @@ llmp_gtest(llm_scores_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
 # The resource core: the catalog and the memory manager's policy, on no
 # vendor SDK (D-026).
 add_executable(catalog_test catalog_test.cc)
-target_link_libraries(catalog_test PRIVATE llmp_catalog llmp_base)
+target_link_libraries(catalog_test PRIVATE llmp_catalog llmp_base llmp_fake_providers)
 llmp_gtest(catalog_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(memory_test memory_test.cc)

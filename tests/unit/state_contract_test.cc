@@ -1880,4 +1880,54 @@ TEST(StateContractTest, AChunkedRingHoldsTwoChunksAndReadsOnlyItsSegmentsChunk) 
   EXPECT_EQ(md::ChunkReadClass(*none, 8192, 300, 256), 0U);
 }
 
+// A catch-up drafter's stage (MTP; docs/state-block-sharing.md "Drafters",
+// D-146): its catch-up rewrites its rows from its cursor, which can lag the
+// target's n, so the stage is published and forked at min(n, cursor).
+// Nothing shareable there is written by the catch-up from the cursor to n
+// (nor by any later chunk), while sharing at the target's n would alias
+// extents the catch-up still rewrites.
+TEST(StateContractTest, ACatchUpDraftersStageIsSharedAtItsCursorNotTheTargets) {
+  const auto& p = fam::Qwen38Flash();
+  constexpr std::uint32_t kContext = 65536;
+  constexpr std::uint32_t kRows = 512;
+  const auto layout = md::ExtentLayout(QwenMtpContracts(p), kContext, kRows, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const std::uint64_t kv = std::uint64_t{p.head_dim} * p.kv_heads * 2;
+  const auto per_extent = static_cast<std::uint32_t>(kExtent / kv);  // K's positions an extent
+  ASSERT_GT(per_extent, 0U);
+  const auto intersects = [](std::uint64_t extent, const std::vector<StateRange>& ranges) {
+    return std::ranges::any_of(ranges, [&](const StateRange& r) {
+      return r.bytes != 0 && r.offset < (extent + 1) * kExtent &&
+             extent * kExtent < r.offset + r.bytes;
+    });
+  };
+  bool lag_matters = false;
+  for (const std::uint32_t n : {per_extent * 3, (per_extent * 7) + 129, kContext - 1}) {
+    for (const std::uint32_t lag : {0U, 1U, per_extent, (per_extent * 2) + 5}) {
+      const std::uint32_t cursor = n - lag;
+      // What the catch-up writes, chunk by chunk, from its cursor to n.
+      std::vector<StateRange> catch_up;
+      for (std::uint32_t past = cursor; past < n; past += kRows) {
+        auto writes = md::ChunkWrites(*layout, past, std::min(kRows, n - past));
+        ASSERT_TRUE(writes.has_value()) << writes.error();
+        catch_up.insert(catch_up.end(), writes->begin(), writes->end());
+      }
+      auto later = md::ChunkWrites(*layout, n, 1);  // the next step after it
+      ASSERT_TRUE(later.has_value()) << later.error();
+      catch_up.insert(catch_up.end(), later->begin(), later->end());
+      const auto at_cursor = md::ShareableExtents(*layout, std::min(n, cursor));
+      ASSERT_TRUE(at_cursor.has_value()) << at_cursor.error();
+      for (const std::uint64_t extent : *at_cursor) {
+        EXPECT_FALSE(intersects(extent, catch_up)) << n << " " << lag << " " << extent;
+      }
+      const auto at_n = md::ShareableExtents(*layout, n);
+      ASSERT_TRUE(at_n.has_value()) << at_n.error();
+      lag_matters = lag_matters || std::ranges::any_of(*at_n, [&](std::uint64_t extent) {
+                      return intersects(extent, catch_up);
+                    });
+    }
+  }
+  EXPECT_TRUE(lag_matters);  // the target's n would share what the catch-up rewrites
+}
+
 }  // namespace

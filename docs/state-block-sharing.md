@@ -273,7 +273,8 @@ The grain is physical only: lookup and reuse stay at exact token positions
   mutable snapshot records the lineages it pairs with.
 - **Holders:** a retained entry holds a **claim** on each block it covers;
   an admitted request holds a **lease** (D-007's separation). A block is
-  freed only when no claim, lease or outstanding consumer remains.
+  freed only when no claim, lease, outstanding consumer or alias place
+  remains.
 - **Branch region:** a slot's `LiveState` region becomes a virtual
   reservation a branch maps blocks into. Reservations cost no memory, so
   serving may hold more regions than slots, and an idle entry may keep its
@@ -295,6 +296,39 @@ The grain is physical only: lookup and reuse stay at exact token positions
   spilled slot writes back the blocks it leases into its own spill file and
   restores them as private backing (sharing lost on restore, contents
   exact; invariant 4). R5 replaces both with block-granular spill.
+
+**As built (R3c, 2026-12-16).** A block is a catalog extent
+(`catalog/catalog.h`): `ExtentView::places` counts its alias places
+(`AddPlace` under a live lease naming the block, before the VMM lane maps
+it; `RemovePlace` after the lane unmapped it), its home place being the one
+its load maps; `ExtentView::lineage` is assigned by its first claim and
+cleared with its last claim or any change of contents (an unclaimed
+block's writer may append in place, unseen by the catalog, so neither
+generation nor lineage would record it: a fork leases in its lookup's
+transaction, and pre-R5 a write-back restore is private, unsealed).
+R5's spill of a claimed block keeps both. While any alias place remains, the
+catalog refuses eviction, invalidation and in-place replacement (`kHeld`)
+and the block is not `Evictable`, so it never asks the provider to release
+a backing the provider would refuse (R3a); a block left with places but no
+holder counts as held (its unmap pending), never idle. Recovery's drop is
+`DropClaimsOn` (refused `kHeld` for a leased or registered block); the
+leased path's write-back into the leasing slot's spill file and its private
+restore are `LiveState`'s (R3d, `SpillTrack`). The lease, the claim and the
+place are separate (D-007): an entry's expiry between a fork's lease and its
+mapping leaves the lease to hold the block, and a place outlives both.
+
+**Completion-aware release (decided in R3c).** The catalog keeps the
+structural guard and its holders bring the proof, since the catalog never
+waits (D-007, D-048): a block's backing is released only through an
+eviction ticket, which the catalog refuses while any lease, claim,
+registration or alias place remains. A lease ends only once the scheduler
+has seen every operation under it retire (its fences, as today); a claim
+holds no consumer; a place is removed only after the VMM lane's unmap,
+which `LiveState` (R3d) issues only after the leases of the work through
+that place ended, and never removed after an unknown unmap outcome (the
+block stays charged, invariant 8). R3d's tests cover a cancelled
+adoption's unwind in that order; R3c's cover the catalog's refusals while
+a place outlives its lease.
 
 ### Operations
 
@@ -376,7 +410,11 @@ contracts:
   in-stage shared tensors have no bytes of their own and follow their
   owner. A stage's `n` is its own position count: a catch-up (MTP) drafter
   rewrites its rows from its cursor, which can lag the target, so its stage
-  is published and forked at `min(n, cursor)` (R3c, with a test).
+  is published and forked at `min(n, cursor)` (R3c's
+  `ACatchUpDraftersStageIsSharedAtItsCursorNotTheTargets`: nothing
+  shareable at `min(n, cursor)` is written by the catch-up or the next
+  step, while the target's `n` would share extents the catch-up rewrites;
+  R3d's `Publish` and `Adopt` pass that count).
 
 A prefill chunk may end at a shared prefix's end so the mutable snapshot can
 be taken there: the chunk planner splits at declared boundaries (R4);
@@ -472,5 +510,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3a | Provider: several mappings of one backing (count, release guard), fake backend, GPU test of aliasing (bytes equal, private tail, unmap order) | — (providers) | R0 |
 | R3b | Contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout, including the unaligned bank and packed-tensor fixture | — (model) | R0 |
 | R3c | Catalog: state blocks counted once with places and lineage, holders being R2's claims and leases (R2 already accounts a claimed unleased extent as `kRetainedState`, `AccountedClass`); pre-R5 recovery (drop unleased, preserve leased); invariant passes; adversarial tests of expiry, eviction and drop racing a fork between lookup and mapping | CAT | R3a, R2 |
-| R3d | `LiveState`: adopt in the fork order above (zeroed private extents, no read of absent backing), publish, copy-on-write guard (no in-place write to a block with `ExtentView::claims`; `Clear`/trim invalidation and spill leave claimed blocks to their claims, since the catalog refuses both with `kHeld`), `SpillTrack` for shared blocks; tests of a failed or cancelled adoption's unwind, two independently computed histories with matching tokens (never mixed), a restored hybrid snapshot | LLM | R3a–R3c |
+| R3d | `LiveState`: adopt in the fork order above (zeroed private extents, no read of absent backing), publish, copy-on-write guard (in-place writes only to an extent the writer's lease holds alone: no other lease, no `ExtentView::claims`, `ExtentView::registrations` or `ExtentView::places`; `Clear`/trim invalidation and spill leave claimed blocks to their claims, since the catalog refuses both with `kHeld`), `SpillTrack` for shared blocks; tests of a failed or cancelled adoption's unwind, two independently computed histories with matching tokens (never mixed), a restored hybrid snapshot | LLM | R3a–R3c |
 | R3e | Serving: branch regions decoupled from slots; peer pages and shared-prefix checkpoints as forks over blocks; models tests (Qwen2.5 FP16/EXL3 exact against copy-based restore, Qwen3.8 hybrid, DeepSeek compressed); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |
