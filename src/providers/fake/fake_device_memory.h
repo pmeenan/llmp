@@ -8,8 +8,9 @@
 //   - Backing is an anonymous memory file, filled with a poison pattern
 //     when it is created and again before it is released, so code that
 //     reads what nothing wrote sees the poison.
-//   - Mapping maps that file at the address with no access; SetAccess
-//     grants it; Unmap puts the reservation's no-access hole back.
+//   - Mapping maps that file at the address with no access, shared, so
+//     every alias of one backing shows the same bytes; SetAccess grants it;
+//     Unmap puts the reservation's no-access hole back.
 // Every allocation class is served from host memory: the fake proves
 // llmpalooza's logic, not GPU placement or performance. Tests can make the
 // next call of an operation fail with a chosen error.

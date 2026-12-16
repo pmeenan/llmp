@@ -49,8 +49,9 @@ time, for none of its memory.
   `fattn*`, the owner kernels, the FA2 port, MLA decode, DeepSeek's
   `ds4_attention`, QSA/MQA sparse, the KV stores) address state as base
   plus position times row stride.
-- **The provider forbids a second mapping** of one backing
-  (`providers/device_memory.cc`: "the backing is already mapped").
+- **`Map` refuses a second mapping** of one backing
+  (`providers/device_memory.cc`: "the backing is already mapped");
+  `MapAlias` and `MapAliases` add places (R3a).
 - **The contract already knows the cut.** `CheckpointWrites(layout, n)`
   gives, for any token count, the byte ranges later positions may still
   write (rings, fixed and per-row state, partial blocks, dummy rows); the

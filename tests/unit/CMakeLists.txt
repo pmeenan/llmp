@@ -444,7 +444,12 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(ple_rows_test
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
-  add_executable(cuda_device_memory_test cuda_device_memory_test.cc)
+  # With a test-only kernel that spins, then copies: VMM changes while it
+  # reads through an aliased place (D-146).
+  add_executable(cuda_device_memory_test cuda_device_memory_test.cc ../support/spin_copy.cu)
+  target_include_directories(cuda_device_memory_test PRIVATE "${PROJECT_SOURCE_DIR}")
+  set_target_properties(cuda_device_memory_test PROPERTIES
+                        CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
   target_link_libraries(cuda_device_memory_test PRIVATE llmp_cuda_device_memory llmp_storage)
   llmp_gpu_gtest(cuda_device_memory_test DISCRETE ALL
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")

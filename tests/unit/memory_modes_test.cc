@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -552,6 +553,15 @@ class GatedMemory final : public pr::DeviceMemory {
                                        pr::BackingId backing) override {
     return inner_.Map(r, offset, backing);
   }
+  std::expected<void, pr::Failure> MapAlias(pr::ReservationId r, Bytes offset,
+                                            pr::BackingId backing) override {
+    return inner_.MapAlias(r, offset, backing);
+  }
+  std::expected<void, pr::Failure> MapAliases(pr::ReservationId r, Bytes offset,
+                                              std::span<const pr::BackingId> backings,
+                                              pr::Access access) override {
+    return inner_.MapAliases(r, offset, backings, access);
+  }
   std::expected<void, pr::Failure> SetAccess(pr::ReservationId r, Bytes offset, Bytes size,
                                              pr::Access access) override {
     return inner_.SetAccess(r, offset, size, access);
@@ -561,6 +571,10 @@ class GatedMemory final : public pr::DeviceMemory {
   }
   std::optional<pr::BackingId> MappedAt(pr::ReservationId r, Bytes offset) const override {
     return inner_.MappedAt(r, offset);
+  }
+  std::size_t Mappings(pr::BackingId backing) const override { return inner_.Mappings(backing); }
+  std::optional<Bytes> SizeOf(pr::BackingId backing) const override {
+    return inner_.SizeOf(backing);
   }
 
  private:

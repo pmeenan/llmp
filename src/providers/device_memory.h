@@ -21,9 +21,10 @@
 // reserve (scheduler::ReserveSettings) also calls it while it has no
 // command, so beside one the program's thread calls it only before the
 // lane runs or after it has stopped. A call that changes the
-// provider (Reserve, Free, Create, Release, Map, SetAccess, Unmap) while
-// another is under way is fatal; a read (RangeOf, MappedAt, Undetermined,
-// the counts) must not overlap one either, which nothing checks. The
+// provider (Reserve, Free, Create, Release, Map, MapAlias, MapAliases,
+// SetAccess, Unmap, Poison) while another is under way is fatal; a read
+// (RangeOf, MappedAt, Mappings, SizeOf, Undetermined, the counts) must not
+// overlap one either, which nothing checks. The
 // driver's own calls may run alongside the device lanes' copies and fences.
 //
 // VmmProvider holds the rules every implementation shares, so the fake and
@@ -32,17 +33,28 @@
 //   - backing is created in one allocation class, a multiple of that
 //     class's granularity, and filled with nothing a caller may rely on;
 //   - a backing is mapped whole, at a granularity-aligned offset inside one
-//     reservation, into a hole, at most once at a time;
+//     reservation, into a hole: by Map when it is mapped nowhere, by
+//     MapAlias at a further place while it is mapped (an alias: every place
+//     shows the same bytes, D-146);
 //   - a mapping starts with no access, until SetAccess grants it;
-//   - Unmap removes whole mappings only;
-//   - backing is released only when unmapped, and a reservation freed only
-//     when nothing is mapped in it.
+//   - Unmap removes whole mappings only, each place on its own;
+//   - backing is released only when no place maps it any more, and a
+//     reservation freed only when nothing is mapped in it.
+// Nothing here waits for the device: the driver neither waits for nor
+// protects work in flight through a place. A place is unmapped only once
+// the work using it has completed (its fences, D-048); the backing behind
+// it lives on while another place maps it, so work through the others is
+// unaffected, and the refusal to release mapped backing is the guard that
+// keeps its last place from outliving it.
 // Identities are generation-checked: a stale one names nothing. A primitive
 // whose outcome is unknown (kUnknown) leaves the reservation and backing it
-// touched undetermined: every later call on them is refused
-// (kUndetermined), never retried, since a retried release or free could hit
-// a handle or range the driver has since handed to someone else. Their
-// owner quarantines them (D-048), and anything a refusal names.
+// touched undetermined, and every backing still mapped in that reservation
+// (its place there can never be unmapped): every later call on them is
+// refused (kUndetermined), never retried, since a retried release or free
+// could hit a handle or range the driver has since handed to someone else;
+// only an undetermined backing's places in other reservations (aliases,
+// D-146) still change and unmap. Their owner quarantines them (D-048), and
+// anything a refusal names.
 //
 // Addresses are the device's virtual addresses. On validated Spark
 // configurations host-kind backing is GPU-accessible host memory, and with
@@ -142,6 +154,12 @@ class DeviceMemory {
 
   virtual std::expected<void, Failure> Map(ReservationId reservation, Bytes offset,
                                            BackingId backing) = 0;
+  // Maps a backing that is already mapped at another place here as well:
+  // an alias of the same bytes, with its own access, unmapped on its own.
+  // Refused (kInvalid) for a backing mapped nowhere, which Map maps, so a
+  // second Map of one backing stays a caught mistake, never an alias.
+  virtual std::expected<void, Failure> MapAlias(ReservationId reservation, Bytes offset,
+                                                BackingId backing) = 0;
   // May change earlier runs before a later run fails in a mixed-kind
   // range. After a known failure, retry the whole range before using it;
   // an unknown outcome quarantines the reservation and affected backing.
@@ -153,6 +171,26 @@ class DeviceMemory {
   // an owner that tracks places, not handles, finds what to release after
   // unmapping it.
   virtual std::optional<BackingId> MappedAt(ReservationId reservation, Bytes offset) const = 0;
+  // How many places map the backing: zero for one mapped nowhere, and for
+  // a stale or unknown identity.
+  virtual std::size_t Mappings(BackingId backing) const = 0;
+  // The backing's size, or nothing for a stale or unknown identity.
+  virtual std::optional<Bytes> SizeOf(BackingId backing) const = 0;
+  // Maps `backings` end to end from `offset` of `reservation`, each an
+  // alias of a backing mapped elsewhere (MapAlias), and grants `access`
+  // over the whole run in one call: one tensor's shared extents in a fork
+  // (D-146). All or nothing on a known failure or refusal: the places it
+  // mapped are unmapped again and the failure returned as it is, the
+  // provider as it was. An unknown map or access outcome is returned as it
+  // is (kUnknown), nothing more undone. If the rollback's own unmap fails,
+  // known or unknown, what this call mapped may remain: the reservation and
+  // every backing mapped in it are left undetermined and kUndetermined is
+  // returned. After either, Undetermined(reservation) holds and the owner
+  // quarantines it; the backings' places elsewhere still unmap, and the
+  // backings stay charged.
+  virtual std::expected<void, Failure> MapAliases(ReservationId reservation, Bytes offset,
+                                                  std::span<const BackingId> backings,
+                                                  Access access) = 0;
 };
 
 // The shared rules over an implementation's primitive operations.
@@ -167,10 +205,17 @@ class VmmProvider : public DeviceMemory {
   std::expected<void, Failure> Release(BackingId backing) override;
   std::expected<void, Failure> Map(ReservationId reservation, Bytes offset,
                                    BackingId backing) override;
+  std::expected<void, Failure> MapAlias(ReservationId reservation, Bytes offset,
+                                        BackingId backing) override;
   std::expected<void, Failure> SetAccess(ReservationId reservation, Bytes offset, Bytes size,
                                          Access access) override;
   std::expected<void, Failure> Unmap(ReservationId reservation, Bytes offset, Bytes size) override;
   std::optional<BackingId> MappedAt(ReservationId reservation, Bytes offset) const override;
+  std::size_t Mappings(BackingId backing) const override;
+  std::optional<Bytes> SizeOf(BackingId backing) const override;
+  std::expected<void, Failure> MapAliases(ReservationId reservation, Bytes offset,
+                                          std::span<const BackingId> backings,
+                                          Access access) override;
 
   // Whether an unknown outcome left it undetermined.
   bool Undetermined(ReservationId reservation) const;
@@ -237,7 +282,7 @@ class VmmProvider : public DeviceMemory {
     std::size_t allocation_class = 0;
     Bytes size;
     Handle handle = 0;
-    bool mapped = false;
+    std::uint32_t mappings = 0;  // places mapping it: more than one are aliases
     bool undetermined = false;
   };
 
@@ -260,6 +305,20 @@ class VmmProvider : public DeviceMemory {
   // the range splits a mapping, leaves a hole, or runs outside.
   static std::expected<std::vector<std::uint64_t>, Failure> Covered(const Reservation& reservation,
                                                                     Bytes offset, Bytes size);
+  // Map and MapAlias: `alias` says which of them the backing's state allows.
+  std::expected<void, Failure> MapPlace(ReservationId reservation, Bytes offset, BackingId backing,
+                                        bool alias);
+  // Poisons the covered mappings in runs of one kind, skipping aliased
+  // and undetermined backing: poison never reaches bytes another place
+  // shows, or may show after an unknown map.
+  std::expected<void, Failure> PoisonCovered(Reservation& place,
+                                             std::span<const std::uint64_t> covered);
+  // After an unknown outcome: the reservation and every backing mapped in
+  // it, since none of those places can be unmapped again. An alias's
+  // backing (D-146) is then refused release as undetermined, not as still
+  // mapped, though its other places unmap.
+  void Quarantine(Reservation& place);
+  bool HostKind(const Mapping& mapping) const;
   bool Aligned(Bytes value) const { return value.value() % granularity_.value() == 0; }
 
   Bytes granularity_;

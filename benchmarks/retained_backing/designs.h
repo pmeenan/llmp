@@ -110,6 +110,9 @@ class CountingMemory final : public providers::DeviceMemory {
   std::expected<void, providers::Failure> Map(providers::ReservationId reservation,
                                               base::Bytes offset,
                                               providers::BackingId backing) override;
+  std::expected<void, providers::Failure> MapAlias(providers::ReservationId reservation,
+                                                   base::Bytes offset,
+                                                   providers::BackingId backing) override;
   std::expected<void, providers::Failure> SetAccess(providers::ReservationId reservation,
                                                     base::Bytes offset, base::Bytes size,
                                                     providers::Access access) override;
@@ -119,6 +122,19 @@ class CountingMemory final : public providers::DeviceMemory {
   std::optional<providers::BackingId> MappedAt(providers::ReservationId reservation,
                                                base::Bytes offset) const override {
     return inner_.MappedAt(reservation, offset);
+  }
+  std::size_t Mappings(providers::BackingId backing) const override {
+    return inner_.Mappings(backing);
+  }
+  std::optional<base::Bytes> SizeOf(providers::BackingId backing) const override {
+    return inner_.SizeOf(backing);
+  }
+  // No design aliases; passed through uncounted if one ever does.
+  std::expected<void, providers::Failure> MapAliases(providers::ReservationId reservation,
+                                                     base::Bytes offset,
+                                                     std::span<const providers::BackingId> backings,
+                                                     providers::Access access) override {
+    return inner_.MapAliases(reservation, offset, backings, access);
   }
 
   // Registration is not a provider call: the design counts what it would

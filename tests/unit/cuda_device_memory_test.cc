@@ -5,7 +5,9 @@
 // `gpu-discrete` on a discrete GPU the build targets, D-082): the shared
 // rules hold under the driver, device and host classes exist on every GPU
 // `llmp doctor` accepts, host backing given access is the CPU's at the
-// same address, and direct file reads land in it with no copy (D-034).
+// same address, direct file reads land in it with no copy (D-034), and
+// one backing mapped at several places (aliases, D-146) shows the same
+// bytes at each and outlives any one of them.
 
 #include "providers/cuda/cuda_device_memory.h"
 
@@ -13,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +24,7 @@
 #include <filesystem>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "base/bytes.h"
@@ -29,6 +33,7 @@
 #include "providers/device_memory.h"
 #include "providers/direct_reader.h"
 #include "providers/uring_storage.h"
+#include "tests/support/spin_copy.h"
 
 namespace {
 
@@ -302,6 +307,131 @@ TEST(CudaDeviceMemory, SetPoisonOnRemapFillsDeviceAndHostMappings) {
   ASSERT_TRUE(memory->Release(host_backing).has_value());
   ASSERT_TRUE(memory->Release(dev_backing).has_value());
   ASSERT_TRUE(memory->Free(reservation).has_value());
+}
+
+// Aliases (D-146) under the driver: bytes written through one place read
+// back identical through another, in another reservation; a fork's private
+// tail stays private; and while a kernel reads through one place, the
+// other may be unmapped, the backing staying alive (release refused) until
+// the kernel's place is unmapped after it completes.
+TEST(CudaDeviceMemory, AliasesShareBytesAndOutliveWorkInFlight) {
+  const std::unique_ptr<VmmProvider> memory = Open();
+  ASSERT_NE(memory, nullptr);
+  const Bytes granule = memory->Granularity();
+  const Bytes two(granule.value() * 2);
+  const std::size_t words = granule.value() / sizeof(std::uint32_t);
+  const std::size_t device = ClassOf(*memory, BackingKind::kDevice);
+  const std::size_t host = ClassOf(*memory, BackingKind::kHost);
+  // Host-kind backing the CPU fills and checks, at one address for both.
+  // The helpers return whether they worked (an ASSERT inside a lambda
+  // would only leave the lambda).
+  const auto host_region = [&](llmp::providers::ReservationId& reservation,
+                               llmp::providers::BackingId& backing) {
+    const auto reserved = memory->Reserve(two);
+    const auto created = memory->Create(host, two);
+    if (!reserved || !created) {
+      return false;
+    }
+    reservation = *reserved;
+    backing = *created;
+    return memory->Map(reservation, Bytes(0), backing).has_value() &&
+           memory->SetAccess(reservation, Bytes(0), two, Access::kReadWrite).has_value();
+  };
+  llmp::providers::ReservationId stage_at;
+  llmp::providers::ReservationId out_at;
+  llmp::providers::BackingId stage_backing;
+  llmp::providers::BackingId out_backing;
+  ASSERT_TRUE(host_region(stage_at, stage_backing));
+  ASSERT_TRUE(host_region(out_at, out_backing));
+  const std::uint64_t stage = memory->RangeOf(stage_at).value().base;
+  const std::uint64_t out = memory->RangeOf(out_at).value().base;
+  auto* staged = reinterpret_cast<std::uint32_t*>(stage);  // NOLINT(performance-no-int-to-ptr)
+  auto* read = reinterpret_cast<std::uint32_t*>(out);      // NOLINT(performance-no-int-to-ptr)
+  const auto shared_word = [](std::size_t i) {
+    return static_cast<std::uint32_t>(i * 2654435761U);
+  };
+  const auto tail_word = [](std::size_t i) { return static_cast<std::uint32_t>(~i * 40503U); };
+  for (std::size_t i = 0; i < words; ++i) {
+    staged[i] = shared_word(i);
+    staged[words + i] = tail_word(i);
+  }
+  const auto copy = [&](std::uint64_t from, std::uint64_t to) {
+    return llmp::test_support::LaunchSpinCopy(from, to, words, 0) &&
+           llmp::test_support::WaitDevice();
+  };
+  const auto read_back = [&](std::uint64_t from, auto expected) {
+    std::memset(read, 0, granule.value());
+    if (!copy(from, out)) {
+      return words;  // every word unread
+    }
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < words; ++i) {
+      wrong += read[i] != expected(i) ? 1 : 0;
+    }
+    return wrong;
+  };
+
+  // The parent: a shared extent and a tail, written through its places.
+  const auto parent = memory->Reserve(two).value();
+  const auto shared = memory->Create(device, granule).value();
+  const auto parent_tail = memory->Create(device, granule).value();
+  ASSERT_TRUE(memory->Map(parent, Bytes(0), shared).has_value());
+  ASSERT_TRUE(memory->Map(parent, granule, parent_tail).has_value());
+  ASSERT_TRUE(memory->SetAccess(parent, Bytes(0), two, Access::kReadWrite).has_value());
+  const std::uint64_t parent_base = memory->RangeOf(parent).value().base;
+  ASSERT_TRUE(copy(stage, parent_base));
+  ASSERT_TRUE(copy(stage + granule.value(), parent_base + granule.value()));
+
+  // The child: the shared extent aliased at the same offset, a private
+  // copy of the tail.
+  const auto child = memory->Reserve(two).value();
+  const std::array<llmp::providers::BackingId, 1> run{shared};
+  ASSERT_TRUE(memory->MapAliases(child, Bytes(0), run, Access::kReadWrite).has_value());
+  EXPECT_EQ(memory->Mappings(shared), 2U);
+  const auto child_tail = memory->Create(device, granule).value();
+  ASSERT_TRUE(memory->Map(child, granule, child_tail).has_value());
+  ASSERT_TRUE(memory->SetAccess(child, granule, granule, Access::kReadWrite).has_value());
+  const std::uint64_t child_base = memory->RangeOf(child).value().base;
+  ASSERT_NE(child_base, parent_base);
+  ASSERT_TRUE(copy(parent_base + granule.value(), child_base + granule.value()));
+  EXPECT_EQ(read_back(child_base, shared_word), 0U);  // written through A, read through B
+  EXPECT_EQ(read_back(child_base + granule.value(), tail_word), 0U);
+  // The child's tail is its own: overwriting it leaves the parent's.
+  ASSERT_TRUE(copy(stage, child_base + granule.value()));
+  EXPECT_EQ(read_back(child_base + granule.value(), shared_word), 0U);
+  EXPECT_EQ(read_back(parent_base + granule.value(), tail_word), 0U);
+
+  // A kernel reads through the child's place for a while; meanwhile the
+  // parent's place goes, and the backing outlives it.
+  std::memset(read, 0, granule.value());
+  ASSERT_TRUE(llmp::test_support::LaunchSpinCopy(child_base, out, words, 1'000'000'000));
+  EXPECT_TRUE(llmp::test_support::DeviceBusy());
+  ASSERT_TRUE(memory->Unmap(parent, Bytes(0), two).has_value());
+  EXPECT_EQ(memory->Mappings(shared), 1U);
+  EXPECT_EQ(FailedCode(memory->Release(shared)), ProviderError::kInvalid);
+  ASSERT_TRUE(memory->Release(parent_tail).has_value());
+  EXPECT_TRUE(llmp::test_support::DeviceBusy());  // all of it while the kernel ran
+  ASSERT_TRUE(llmp::test_support::WaitDevice());
+  std::size_t wrong = 0;
+  for (std::size_t i = 0; i < words; ++i) {
+    wrong += read[i] != shared_word(i) ? 1 : 0;
+  }
+  EXPECT_EQ(wrong, 0U);
+  // The kernel done, its place goes, and then the backing.
+  ASSERT_TRUE(memory->Unmap(child, Bytes(0), two).has_value());
+  EXPECT_EQ(memory->Mappings(shared), 0U);
+  ASSERT_TRUE(memory->Release(shared).has_value());
+  ASSERT_TRUE(memory->Release(child_tail).has_value());
+  for (const auto& [reservation, backing] :
+       {std::pair(stage_at, stage_backing), std::pair(out_at, out_backing)}) {
+    ASSERT_TRUE(memory->Unmap(reservation, Bytes(0), two).has_value());
+    ASSERT_TRUE(memory->Release(backing).has_value());
+    ASSERT_TRUE(memory->Free(reservation).has_value());
+  }
+  ASSERT_TRUE(memory->Free(parent).has_value());
+  ASSERT_TRUE(memory->Free(child).has_value());
+  EXPECT_EQ(memory->reservations(), 0U);
+  EXPECT_EQ(memory->backings(), 0U);
 }
 
 }  // namespace

@@ -1069,6 +1069,15 @@ std::expected<void, providers::Failure> CountingMemory::Map(providers::Reservati
   return result;
 }
 
+// No design aliases; counted as a map if one ever does.
+std::expected<void, providers::Failure> CountingMemory::MapAlias(
+    providers::ReservationId reservation, base::Bytes offset, providers::BackingId backing) {
+  auto result = inner_.MapAlias(reservation, offset, backing);
+  Check(result.has_value(), "replay: alias map failed");
+  Count(Call::kMap, offset.value(), backing.index());
+  return result;
+}
+
 std::expected<void, providers::Failure> CountingMemory::SetAccess(
     providers::ReservationId reservation, base::Bytes offset, base::Bytes size,
     providers::Access access) {
