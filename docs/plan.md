@@ -1188,6 +1188,25 @@ sustained-use schedule and duration.
       reads taking priority over background reads on the shared SSD
       bandwidth, and measure time to first token for a continuation
       against loading everything first (owner, 2026-10-02).
+      *STBLarge leads (2026-12-16; [joyzhang14-14/STBLarge](https://github.com/joyzhang14-14/STBLarge),
+      AGPL-3.0 — ideas only, zero code reuse per D-003; measure first):*
+      (1) **piece-level (`2 MiB`) I/O coordinator** with strict priority queues
+      (`demand > predicted > background`), in-flight caps on non-demand pieces,
+      early issue of `L+1` predictions as soon as `L`'s demand reads are queued,
+      and settlement on real routing (hit / takeover / promote remaining pieces
+      / cancel / abandon / demote landed mispredictions to eviction tail) —
+      generalizes per transfer link for both Spark SSD paging and discrete-GPU
+      3-tier VRAM ← pinned host RAM ← SSD overflow;
+      (2) **stall-time lookahead + compute-as-pieces-land**: when estimated
+      miss stall exceeds an adaptive threshold, run `L+1` attention + router on
+      a low-priority GPU stream over partial state solely to queue predicted
+      reads (restoring attention state before exact `L+1` execution, preserving
+      D-008), and launch expert matmuls as weight pieces land with fixed-order
+      reduction;
+      (3) **online I/O-aware dynamic verification**: extend
+      `AdaptiveDraftController` to fit `T_verify(n) = a + s·(n + 1)` online
+      over timed forward passes (including miss stalls) so speculative depth
+      shrinks automatically when extra draft positions trigger I/O misses.
 - [ ] **Expert layout:** expert compaction and demand-paged dispatch from
       the M7 GGML proof, building on M3's initial pointer-table or
       uniform-stride choice per format, and the MoE mapping in v0 artifacts.
@@ -1439,9 +1458,13 @@ partial-retention benefit workload are pinned before acceptance runs
       linears. Rank further candidates by measured bytes read per generated
       token and their contribution to decode time; do not assume savings
       for Q8, low-bit GGUF, NVFP4 or EXL3 from BF16 results.
-      [NWC](https://github.com/parda21/NWC) and
-      [ZipServ](https://arxiv.org/abs/2603.17435) are research leads, not
-      adopted dependencies or Spark performance evidence. Screen one
+      [NWC](https://github.com/parda21/NWC),
+      [ZipServ](https://arxiv.org/abs/2603.17435), and
+      [STBLarge](https://github.com/joyzhang14-14/STBLarge)'s bit-exact 12-bit
+      BF16 packing (with outlier list) and 2 MiB-chunk entropy-coded SSD +
+      7-bit in-cache FP8 layout (AGPL-3.0 — ideas only, zero code reuse per
+      D-003) are research leads, not adopted dependencies or Spark performance
+      evidence for llmpalooza. Screen one
       representative operand on a Spark against its current kernel, counting
       metadata/alignment bytes and decoding overhead; stop if savings or
       potential whole-engine benefit do not justify further work. Adoption
@@ -1506,8 +1529,9 @@ partial-retention benefit workload are pinned before acceptance runs
       comparator for those models (D-085's ~10% and ~1.1× bounds). Until
       then, in M3 and M4, it is a cross-quantization comparator: reported,
       not gated.
-- [ ] **Victim policy:** compare global LRU, frequency/recency and the
-      cost-aware heuristic on identical recorded traces, with the confirmed
+- [ ] **Victim policy:** compare global LRU, frequency/recency (including
+      decayed use count within an LRU window, as in STBLarge's expert cache)
+      and the cost-aware heuristic on identical recorded traces, with the confirmed
       hysteresis, minimum-residency and reload-cost refinements
       ([baseline](architecture.md#victim-selection-initial-baseline)) and
       per-model statistics so no model monopolizes reclaimable bytes. A
