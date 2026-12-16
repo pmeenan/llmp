@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -206,8 +207,7 @@ std::uint64_t UsedCells(const StateLayoutDerived& layout, const Item& item, std:
       } else {
         const std::uint64_t base = CeilDiv(layout.context, t.cell_pad) * t.cell_pad;
         const std::uint64_t need = CeilDiv(layout.context, t.block_ratio) * t.block_ratio;
-        const std::uint64_t padded =
-            need <= base ? base : CeilDiv(need, t.cell_pad) * t.cell_pad;
+        const std::uint64_t padded = need <= base ? base : CeilDiv(need, t.cell_pad) * t.cell_pad;
         return std::min(item.cells, CeilDiv(std::min(padded, aligned), t.block_ratio));
       }
     case CellRule::kFixed:
@@ -893,6 +893,178 @@ std::expected<std::vector<StateRange>, std::string> CheckpointWrites(
     if (first < item.cells) out.push_back(Cells(item, first, item.cells - first));
   }
   return out;
+}
+
+namespace {
+
+// Byte sets as ascending, merged, non-empty ranges.
+std::vector<StateRange> Normalized(std::vector<StateRange> ranges) {
+  std::erase_if(ranges, [](const StateRange& r) { return r.bytes == 0; });
+  std::ranges::sort(ranges, {}, &StateRange::offset);
+  std::vector<StateRange> out;
+  for (const StateRange& r : ranges) {
+    if (!out.empty() && r.offset <= out.back().offset + out.back().bytes) {
+      out.back().bytes =
+          std::max(out.back().offset + out.back().bytes, r.offset + r.bytes) - out.back().offset;
+    } else {
+      out.push_back(r);
+    }
+  }
+  return out;
+}
+
+// a ∩ b (keep) or a − b (!keep) of two normalized sets.
+std::vector<StateRange> Clip(std::span<const StateRange> a, std::span<const StateRange> b,
+                             bool keep) {
+  std::vector<StateRange> out;
+  std::size_t j = 0;
+  for (const StateRange& r : a) {
+    std::uint64_t at = r.offset;
+    const std::uint64_t end = r.offset + r.bytes;
+    while (j < b.size() && b[j].offset + b[j].bytes <= at) ++j;
+    for (std::size_t k = j; k < b.size() && b[k].offset < end && at < end; ++k) {
+      const std::uint64_t from = std::max(at, b[k].offset);
+      const std::uint64_t to = std::min(end, b[k].offset + b[k].bytes);
+      if (keep) {
+        out.push_back({.offset = from, .bytes = to - from});
+      } else if (from > at) {
+        out.push_back({.offset = at, .bytes = from - at});
+      }
+      at = to;
+    }
+    if (!keep && at < end) out.push_back({.offset = at, .bytes = end - at});
+  }
+  return out;
+}
+
+// The extents `list` names as bytes, the region's last one cut at its end.
+std::vector<StateRange> ExtentBytes(const StateLayoutDerived& layout,
+                                    std::span<const std::uint64_t> list) {
+  std::vector<StateRange> out;
+  for (const std::uint64_t e : list) {
+    const std::uint64_t at = e * layout.extent;
+    out.push_back({.offset = at, .bytes = std::min(layout.extent, layout.bytes - at)});
+  }
+  return Normalized(std::move(out));
+}
+
+std::uint64_t ExtentCount(const StateLayoutDerived& layout) {
+  return CeilDiv(layout.bytes, layout.extent);
+}
+
+std::optional<std::string> SharingInvalid(const StateLayoutDerived& layout,
+                                          std::uint32_t positions) {
+  if (!Valid(layout) || layout.extent == 0 || positions > layout.context) {
+    return "state sharing needs an extent layout and positions within its context";
+  }
+  return std::nullopt;
+}
+
+// Committed cells at `positions` (below it; whole blocks below it, the
+// dummy row aside), and the cells holding no position below it.
+struct Cut {
+  std::vector<StateRange> committed;
+  std::vector<StateRange> unwritten;
+};
+Cut CutAt(const StateLayoutDerived& layout, std::uint32_t positions) {
+  Cut cut;
+  for (const Item& item : layout.items) {
+    const StateTensorContract& t = item.contract;
+    std::uint64_t done = 0;
+    std::uint64_t empty = 0;
+    std::uint64_t cells = item.cells;
+    if (t.cells == CellRule::kPerPosition) {
+      done = std::min<std::uint64_t>(positions, cells);
+      empty = done;
+    } else if (t.cells == CellRule::kPerBlock) {
+      cells -= t.dummy_last ? 1 : 0;
+      done = std::min<std::uint64_t>(positions / t.block_ratio, cells);
+      empty = std::min<std::uint64_t>(CeilDiv(positions, t.block_ratio), cells);
+    } else {
+      continue;
+    }
+    cut.committed.push_back(Cells(item, 0, done));
+    cut.unwritten.push_back(Cells(item, empty, cells - empty));
+  }
+  cut.committed = Normalized(std::move(cut.committed));
+  cut.unwritten = Normalized(std::move(cut.unwritten));
+  return cut;
+}
+
+// Marks each extent a range touches.
+void MarkExtents(const StateLayoutDerived& layout, std::span<const StateRange> ranges,
+                 std::vector<bool>& marks) {
+  for (const StateRange& r : ranges) {
+    for (std::uint64_t e = r.offset / layout.extent; e <= (r.offset + r.bytes - 1) / layout.extent;
+         ++e) {
+      marks[e] = true;
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<std::vector<std::uint64_t>, std::string> ShareableExtents(
+    const StateLayoutDerived& layout, std::uint32_t positions) {
+  if (auto bad = SharingInvalid(layout, positions)) return Refused(*bad);
+  auto writes = CheckpointWrites(layout, positions);
+  if (!writes) return std::unexpected(writes.error());
+  const Cut cut = CutAt(layout, positions);
+  // Every other byte a tensor owns, every byte a later position writes,
+  // and a replayable tensor whole (it may rewrite completed cells).
+  std::vector<StateRange> owned;
+  std::vector<StateRange> replayed;
+  owned.reserve(layout.items.size());
+  for (const Item& item : layout.items) {
+    owned.push_back(Whole(item));
+    if (item.contract.replayable) replayed.push_back(Whole(item));
+  }
+  std::vector<StateRange> blocked = Clip(Normalized(std::move(owned)), cut.committed, false);
+  blocked.insert(blocked.end(), writes->begin(), writes->end());
+  blocked.insert(blocked.end(), replayed.begin(), replayed.end());
+  blocked = Normalized(std::move(blocked));
+  std::vector<bool> holds(ExtentCount(layout));
+  std::vector<bool> mixed(holds.size());
+  MarkExtents(layout, cut.committed, holds);
+  MarkExtents(layout, blocked, mixed);
+  std::vector<std::uint64_t> out;
+  for (std::uint64_t e = 0; e < holds.size(); ++e) {
+    if (holds[e] && !mixed[e]) out.push_back(e);
+  }
+  return out;
+}
+
+std::expected<std::vector<StateRange>, std::string> ForkCopies(
+    const StateLayoutDerived& layout, std::uint32_t positions,
+    std::span<const std::uint64_t> footprint, std::span<const std::uint64_t> shared) {
+  if (auto bad = SharingInvalid(layout, positions)) return Refused(*bad);
+  const std::uint64_t count = ExtentCount(layout);
+  const auto ordered = [count](std::span<const std::uint64_t> list) {
+    return std::ranges::adjacent_find(list, std::greater_equal{}) == list.end() &&
+           (list.empty() || list.back() < count);
+  };
+  if (!ordered(footprint) || !ordered(shared)) {
+    return Refused("fork extents are not an ascending list within the region");
+  }
+  auto shareable = ShareableExtents(layout, positions);
+  if (!shareable) return std::unexpected(shareable.error());
+  if (!std::ranges::includes(footprint, shared) || !std::ranges::includes(*shareable, shared)) {
+    return Refused("a fork shares an extent outside its footprint or not shareable");
+  }
+  auto used = UsedThrough(layout, positions);
+  if (!used) return std::unexpected(used.error());
+  const std::vector<StateRange> backed = ExtentBytes(layout, footprint);
+  if (!Clip(Normalized(std::move(*used)), backed, false).empty()) {
+    return Refused("a fork's footprint does not back its used state");
+  }
+  auto writes = CheckpointWrites(layout, positions);
+  if (!writes) return std::unexpected(writes.error());
+  Cut cut = CutAt(layout, positions);
+  std::vector<StateRange> wanted = std::move(cut.committed);
+  wanted.insert(wanted.end(), writes->begin(), writes->end());
+  wanted = Clip(Normalized(std::move(wanted)), cut.unwritten, false);
+  const std::vector<StateRange> mapped = ExtentBytes(layout, shared);
+  return Clip(Clip(wanted, backed, true), mapped, false);
 }
 
 std::expected<CheckpointStateByteComparison, std::string> MeasureMutableVsWholePageStateBytes(

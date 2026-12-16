@@ -250,14 +250,19 @@ The grain is physical only: lookup and reuse stay at exact token positions
   it. Its offset is the same in every branch, so an alias never moves a
   position. Lineage is not backing: a spill and restore gives a block new
   backing with the same lineage and generation.
-- **Shareable at n:** every byte of the extent lies in committed cells of
-  `kPerPosition` or `kPerBlock` items at `n` (cells below `n`, completed
-  blocks below `n / ratio`), and the extent intersects no
+- **Shareable at n:** every byte of the extent a tensor owns lies in
+  committed cells of non-replayable `kPerPosition` or `kPerBlock` items at
+  `n` (cells below `n`, completed blocks below `n / ratio`; padding no
+  tensor owns neither blocks nor counts, and a `replayable` tensor, which
+  may recompute cells below `n`, always stays private), and the extent
+  intersects no
   `CheckpointWrites(layout, n)` range of **any** item. Extent-level, not
   item-level: `ExtentLayout` starts a bank's continuation (DeepSeek V4's
   compressed cache after its ring) inside its predecessor's extent and packs
   small tensors (compressor rings, `kFixed`, `kPerRow`) at 256 bytes after a
-  growing tensor's end, so such mixed extents are never shareable. Every
+  growing tensor's end, so extents mixing committed cells with uncommitted
+  or mutable bytes are never shareable (a bank's fully committed interior
+  extents are). Every
   other initialized extent is **private**.
 - **Logical identity** (R1) is the lookup key: the token hash chain within
   retention-policy.md's identity components. **Physical identity** is the
@@ -368,7 +373,9 @@ contracts:
   produced it; never mixed with blocks of another history (Foundry Local).
 - **Drafters:** a drafter stage's state follows the same rules; borrowed and
   in-stage shared tensors have no bytes of their own and follow their
-  owner.
+  owner. A stage's `n` is its own position count: a catch-up (MTP) drafter
+  rewrites its rows from its cursor, which can lag the target, so its stage
+  is published and forked at `min(n, cursor)` (R3c, with a test).
 
 A prefill chunk may end at a shared prefix's end so the mutable snapshot can
 be taken there: the chunk planner splits at declared boundaries (R4);
@@ -378,8 +385,10 @@ extent aliasing itself needs no alignment.
 
 - `model/state_contract.h`: `ShareableExtents(layout, n)`, the region's
   extents shareable at `n` (rule above), and `ForkCopies(layout, n,
-  footprint)`, the initialized, required ranges minus those extents, with
-  mutable writes intersected with the footprint. Pure; no new contract
+  footprint, shared)`, the initialized, required ranges minus the `shared`
+  extents (a subset of the shareable ones; empty for a provider that cannot
+  alias), with mutable writes intersected with the footprint; cells holding
+  no position below `n` are left to the zeroed fresh extents. Pure; no new contract
   fields, no artifact or `KeptLayoutId` change. Required tests include
   `ExtentLayoutPlacesLargeTensorsOnExtentsAndPacksTheRest`'s unaligned
   ring-plus-compressed bank and packed small tensors.

@@ -470,12 +470,58 @@ std::expected<SaveBound, std::string> VerifySaveBound(const StateLayoutDerived& 
 // The ranges positions after `positions` may overwrite: a per-position
 // tensor's cells from `positions` on, a block tensor's from the block
 // `positions` falls in (and its dummy row, first), a ring, fixed,
-// per-row or position-ring tensor whole. An opted-in repeatable drafter
-// instead starts position/block tails at max(0, positions-max_rows), from
-// its trusted layout bound: capture and restore use the same envelope
-// before an unloaded progress record is available to validate.
+// per-row or position-ring tensor whole. A step that rewrites cells below
+// `positions` is outside them: a catch-up drafter (MTP) rewrites its rows
+// from its cursor (engine/decoding.h), which may lag the target's
+// positions, so a caller that needs the cells below immutable
+// (ShareableExtents) passes the stage's own count. No engine path replays
+// a replayable tensor's completed cells (ShareableExtents keeps them
+// private all the same).
 std::expected<std::vector<StateRange>, std::string> CheckpointWrites(
     const StateLayoutDerived& layout, std::uint32_t positions);
+
+// Sharing state between branches by extent (D-146,
+// docs/state-block-sharing.md), over an ExtentLayout (extent != 0): a
+// block is extent `e` of the region, bytes [e · extent, (e + 1) · extent).
+//
+// A state of `positions` positions (as CheckpointWrites counts them: a
+// catch-up drafter's its cursor, never the target's count) has committed
+// cells: a per-position tensor's below `positions`, a per-block tensor's
+// blocks completed below it (its dummy row aside). ShareableExtents gives,
+// ascending, the extents that hold committed cells and no other byte any
+// tensor owns: an extent mixing them with uncommitted or mutable bytes (a
+// cell of a ring, fixed, per-row or position-ring tensor, a cell at or past
+// the committed ones, a replayable tensor's byte, which may rewrite
+// completed cells) stays private, wherever the tensors are packed or
+// banked (a bank's wholly committed interior extents share); nor does one
+// intersecting a CheckpointWrites(layout, positions) range. The rest hold
+// bytes no later position writes, which branches may map alike. Padding between
+// tensors, which no tensor owns, is neither. Refused for Layout's uniform
+// layouts (extent 0) or positions past the context. Monotone: an extent
+// shareable at n stays shareable at every later n.
+std::expected<std::vector<std::uint64_t>, std::string> ShareableExtents(
+    const StateLayoutDerived& layout, std::uint32_t positions);
+
+// A fork (or a published entry's private part) at `positions`: what to
+// copy into its private extents, `footprint` (the source's initialized
+// extents, ascending) less `shared` (the extents it maps, ascending; a
+// subset of the footprint and of ShareableExtents, empty to copy
+// everything). The committed cells and the bytes later positions may write
+// (CheckpointWrites: rings, fixed, per-row and position-ring state, a
+// block under construction, a dummy row) within the footprint, outside the
+// shared extents, less the cells holding no position below `positions` (a
+// per-position tensor's from `positions`, a per-block tensor's blocks from
+// ceil(positions / ratio), dummy row aside), which the fresh private
+// extents, zeroed whole, already hold. Their source must hold the state at
+// exactly `positions` (committed cells are alike in every source of the
+// same history). Ascending, merged, disjoint from the shared extents, and
+// never past the footprint (absent backing is never touched). Refused as
+// ShareableExtents is, for an unordered or out-of-region extent list, a
+// shared extent outside the footprint or not shareable, or a footprint
+// that does not back UsedThrough(layout, positions).
+std::expected<std::vector<StateRange>, std::string> ForkCopies(
+    const StateLayoutDerived& layout, std::uint32_t positions,
+    std::span<const std::uint64_t> footprint, std::span<const std::uint64_t> shared);
 
 struct CheckpointStateByteComparison {
   std::size_t whole_page_count = 0;

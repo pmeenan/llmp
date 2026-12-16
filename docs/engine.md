@@ -317,7 +317,13 @@ in a drafter's stage (a feature tap), or that it reads the target's tensor
 state of n positions reads (`UsedThrough`), a chunk's writes (flat, or by
 verify row with the scratch every rejection restores: `ChunkWrites`,
 `WritesFor`, below), the ranges later positions may overwrite
-(`CheckpointWrites`), its D-068 representations and `KeptLayoutId`
+(`CheckpointWrites`), the extents branches may share at n and the
+ranges a fork at n copies into its fresh, zeroed private extents
+(`ShareableExtents`, `ForkCopies`: D-146,
+[state-block-sharing.md](state-block-sharing.md); padding no tensor owns
+neither blocks nor counts toward sharing; a replayable tensor never
+shares), its D-068
+representations and `KeptLayoutId`
 (`llmp-state-v2:` and the SHA-256 of the spec's digest and every stage's
 layout). Contracts reproduce Gemma's closed-form layouts, used state and chunk
 writes (the M3 Gemma 2 and Gemma 3 layouts', deleted in G1d), Qwen3.8's (and its MTP region's)

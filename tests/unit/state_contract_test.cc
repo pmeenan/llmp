@@ -33,6 +33,7 @@
 #include "families/gemma.h"
 #include "families/qwen.h"
 #include "model/state.h"
+#include "state_fork.h"
 
 namespace {
 
@@ -212,6 +213,49 @@ TEST(StateContractTest, Gemma2ContractsDeriveItsLayoutUsedStateAndChunkWrites) {
   }
 }
 
+// ExtentLayout's fixture: small fixed state packed at 0, a large
+// per-position cache on the next extent, small tensors packed after it, a
+// raw window ring and its compressed bank continuing it (crossing extents
+// unaligned), and fixed state of an extent or more packed after the bank.
+struct ExtentFixtureTensors {
+  StateTensorContract small, large, raw, compressed, whole;
+};
+ExtentFixtureTensors ExtentFixture() {
+  ExtentFixtureTensors f;
+  f.small = {.name = "conv",
+             .kind = StateKind::kConvolution,
+             .cell_bytes = 4096,
+             .cells = CellRule::kFixed,
+             .fixed_cells = 3};
+  f.large = {.name = "kv", .kind = StateKind::kKv, .cell_bytes = 1024};
+  f.raw = {.name = "kv",
+           .kind = StateKind::kRing,
+           .cell_bytes = 1024,
+           .cells = CellRule::kRing,
+           .window = 128,
+           .ring_reads_whole = true};
+  f.compressed = {.name = "compressed",
+                  .kind = StateKind::kCompressed,
+                  .cell_bytes = 1024,
+                  .cells = CellRule::kPerBlock,
+                  .block_ratio = 4,
+                  .bank_with_previous = true};
+  // Used whole from the first position: packed whatever its size.
+  f.whole = {.name = "recurrent",
+             .kind = StateKind::kRecurrent,
+             .cell_bytes = 3 << 20,
+             .cells = CellRule::kFixed,
+             .fixed_cells = 1};
+  return f;
+}
+Layers ExtentFixtureLayers() {
+  const auto [small, large, raw, compressed, whole] = ExtentFixture();
+  return {{0, StateContract{.tensors = {small, large}}},
+          {1, StateContract{.tensors = {small, small}}},
+          {2, StateContract{.tensors = {raw, compressed}}},
+          {3, StateContract{.tensors = {whole}}}};
+}
+
 // ExtentLayout's per-tensor rule: Gemma's tensors (each an extent or more)
 // on their own extents as M3 laid them out; small tensors packed at 256
 // bytes, sharing extents; a bank's continuation right after its
@@ -230,34 +274,8 @@ TEST(StateContractTest, ExtentLayoutPlacesLargeTensorsOnExtentsAndPacksTheRest) 
       EXPECT_EQ(rule->items[i].offset, spread->items[i].offset) << i;
     EXPECT_NE(md::KeptLayoutId({}, std::array{*rule}), md::KeptLayoutId({}, std::array{*spread}));
   }
-  const StateTensorContract small{.name = "conv",
-                                  .kind = StateKind::kConvolution,
-                                  .cell_bytes = 4096,
-                                  .cells = CellRule::kFixed,
-                                  .fixed_cells = 3};
-  const StateTensorContract large{.name = "kv", .kind = StateKind::kKv, .cell_bytes = 1024};
-  StateTensorContract raw{.name = "kv",
-                          .kind = StateKind::kRing,
-                          .cell_bytes = 1024,
-                          .cells = CellRule::kRing,
-                          .window = 128,
-                          .ring_reads_whole = true};
-  StateTensorContract compressed{.name = "compressed",
-                                 .kind = StateKind::kCompressed,
-                                 .cell_bytes = 1024,
-                                 .cells = CellRule::kPerBlock,
-                                 .block_ratio = 4,
-                                 .bank_with_previous = true};
-  // Used whole from the first position: packed whatever its size.
-  const StateTensorContract whole{.name = "recurrent",
-                                  .kind = StateKind::kRecurrent,
-                                  .cell_bytes = 3 << 20,
-                                  .cells = CellRule::kFixed,
-                                  .fixed_cells = 1};
-  const Layers layers = {{0, StateContract{.tensors = {small, large}}},
-                         {1, StateContract{.tensors = {small, small}}},
-                         {2, StateContract{.tensors = {raw, compressed}}},
-                         {3, StateContract{.tensors = {whole}}}};
+  const auto [small, large, raw, compressed, whole] = ExtentFixture();
+  const Layers layers = ExtentFixtureLayers();
   auto rule = md::ExtentLayout(layers, 65536, 128, kExtent);
   ASSERT_TRUE(rule.has_value()) << rule.error();
   ASSERT_EQ(rule->items.size(), 7U);
@@ -310,6 +328,118 @@ TEST(StateContractTest, ExtentLayoutPlacesLargeTensorsOnExtentsAndPacksTheRest) 
   const Layers orphan = {{0, StateContract{.tensors = {compressed}}}};
   EXPECT_FALSE(md::ExtentLayout(orphan, 65536, 128, kExtent).has_value());
   EXPECT_FALSE(md::ExtentLayout(layers, 65536, 128, 3 * 256).has_value());
+}
+
+// Extent sharing (D-146) on ExtentLayout's fixture, byte for byte: the
+// per-position cache's extents (2,048 positions each, extents 1-32) share
+// once wholly committed; the extent its small tensors, raw ring and the
+// bank's first 1,768 blocks share (33) never does; the bank's own extents
+// (34-40, 2,048 blocks each from block 1,768) share once their blocks
+// complete; its last (41), with the fixed state after it, never does. A
+// fork copies the rest it has initialized, a partial block included, and
+// leaves the cells past the cut zeroed.
+TEST(StateContractTest, ForksShareWholeCommittedExtentsAndCopyTheRestOfTheBankFixture) {
+  constexpr std::uint64_t K = 1024;
+  constexpr std::uint64_t M = K * K;
+  const auto layout = md::ExtentLayout(ExtentFixtureLayers(), 65536, 128, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  ASSERT_EQ(layout->items.size(), 7U);
+  ASSERT_EQ(layout->items[5].offset, (66 * M) + (280 * K));  // the bank
+  ASSERT_EQ(layout->bytes, (85 * M) + (280 * K));            // 43 extents
+  using Extents = std::vector<std::uint64_t>;
+  for (std::uint32_t n = 0; n <= 65536; n += 61) {
+    for (const std::uint32_t at : {n, std::min(n + 3, 65536U)}) {
+      Extents want;
+      for (std::uint64_t k = 0; k < 32 && (k + 1) * 2048 <= at; ++k) want.push_back(1 + k);
+      for (std::uint64_t j = 0; j < 7 && at / 4 >= 3816 + (2048 * j); ++j) want.push_back(34 + j);
+      auto got = md::ShareableExtents(*layout, at);
+      ASSERT_TRUE(got.has_value()) << got.error();
+      ASSERT_EQ(*got, want) << at;
+    }
+  }
+  EXPECT_EQ(md::ShareableExtents(*layout, 15263).value(), Extents({1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_EQ(md::ShareableExtents(*layout, 15264).value(), Extents({1, 2, 3, 4, 5, 6, 7, 34}));
+  const auto r = [](std::uint64_t offset, std::uint64_t end) {
+    return StateRange{.offset = offset, .bytes = end - offset};
+  };
+  // 2,053 positions: K's first extent shared, its cells 2,048-2,052 copied
+  // (the rest of its second extent left to the fresh extent's zeros); the
+  // packed tensors, the ring and the bank's 514 blocks (the last partial)
+  // copied as one range, the bank's later blocks not copied, the fixed
+  // state copied.
+  const Extents footprint{0, 1, 2, 33, 41, 42};
+  const auto fork = md::ForkCopies(*layout, 2053, footprint, Extents{1});
+  ASSERT_TRUE(fork.has_value()) << fork.error();
+  ExpectSame(*fork,
+             {r(0, 12 * K), r(4 * M, (4 * M) + (5 * K)), r(66 * M, (66 * M) + (794 * K)),
+              r((82 * M) + (280 * K), (85 * M) + (280 * K))},
+             "copy at 2053");
+  // Without aliasing, the shared extent's cells are copied too.
+  const auto all = md::ForkCopies(*layout, 2053, footprint, {});
+  ASSERT_TRUE(all.has_value());
+  ExpectSame(*all,
+             {r(0, 12 * K), r(2 * M, (4 * M) + (5 * K)), r(66 * M, (66 * M) + (794 * K)),
+              r((82 * M) + (280 * K), (85 * M) + (280 * K))},
+             "copy at 2053, nothing shared");
+  // The whole context: every extent but the mixed ones shared.
+  Extents every(43);
+  for (std::uint64_t e = 0; e < every.size(); ++e) every[e] = e;
+  const auto shared = md::ShareableExtents(*layout, 65536);
+  ASSERT_TRUE(shared.has_value());
+  const auto full = md::ForkCopies(*layout, 65536, every, *shared);
+  ASSERT_TRUE(full.has_value()) << full.error();
+  ExpectSame(*full, {r(0, 12 * K), r(66 * M, 68 * M), r(82 * M, (85 * M) + (280 * K))},
+             "copy at 65536");
+  // No positions: only the state used whole from the first.
+  const auto none = md::ForkCopies(*layout, 0, Extents{0, 33, 41, 42}, {});
+  ASSERT_TRUE(none.has_value()) << none.error();
+  ExpectSame(*none,
+             {r(0, 12 * K), r(66 * M, (66 * M) + (280 * K)),
+              r((82 * M) + (280 * K), (85 * M) + (280 * K))},
+             "copy at 0");
+  llmp::test_support::ExpectForkPartitions(
+      *layout, {0, 1, 2047, 2048, 2053, 15263, 15264, 40000, 65535, 65536}, "bank fixture");
+  // Refused: a uniform layout, positions past the context, unordered or
+  // out-of-region extents, a mixed or uncommitted extent shared, a shared
+  // extent outside the footprint, a footprint missing used state.
+  const auto uniform = md::Layout(ExtentFixtureLayers(), 65536, 128);
+  ASSERT_TRUE(uniform.has_value());
+  EXPECT_FALSE(md::ShareableExtents(*uniform, 2053).has_value());
+  EXPECT_FALSE(md::ForkCopies(*uniform, 2053, footprint, {}).has_value());
+  EXPECT_FALSE(md::ShareableExtents(*layout, 65537).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, Extents{0, 2, 1, 33, 41, 42}, {}).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, Extents{0, 1, 1, 2, 33, 41, 42}, {}).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, Extents{0, 1, 2, 33, 41, 42, 43}, {}).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, footprint, Extents{33}).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, footprint, Extents{2}).has_value());
+  ASSERT_EQ(md::ShareableExtents(*layout, 4097).value(), Extents({1, 2}));
+  EXPECT_FALSE(md::ForkCopies(*layout, 4097, footprint, Extents{1, 2}).has_value())
+      << "4,097 positions read extent 3";
+  EXPECT_FALSE(
+      md::ForkCopies(*layout, 4097, Extents{0, 1, 3, 33, 41, 42}, Extents{1, 2}).has_value());
+  EXPECT_FALSE(md::ForkCopies(*layout, 2053, Extents{0, 1, 33, 41, 42}, Extents{1}).has_value());
+}
+
+// A replayable tensor (StateTensorContract::replayable) declares that it may
+// recompute an already completed interval, so its committed cells are not
+// immutable: its extents never share, and a fork copies them.
+TEST(StateContractTest, ReplayableStateNeverShares) {
+  StateTensorContract replayed{.name = "k", .kind = StateKind::kKv, .cell_bytes = 1024};
+  replayed.replayable = true;
+  const StateTensorContract plain{.name = "k", .kind = StateKind::kKv, .cell_bytes = 1024};
+  const Layers layers{{0, StateContract{.tensors = {replayed}}},
+                      {1, StateContract{.tensors = {plain}}}};
+  const auto layout = md::ExtentLayout(layers, 8192, 128, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  ASSERT_EQ(layout->items[1].offset, 4 * kExtent);
+  using Extents = std::vector<std::uint64_t>;
+  const auto shared = md::ShareableExtents(*layout, 8192);
+  ASSERT_TRUE(shared.has_value()) << shared.error();
+  EXPECT_EQ(*shared, Extents({4, 5, 6, 7}));
+  const auto fork = md::ForkCopies(*layout, 8192, Extents{0, 1, 2, 3, 4, 5, 6, 7}, *shared);
+  ASSERT_TRUE(fork.has_value()) << fork.error();
+  ExpectSame(*fork, {StateRange{.offset = 0, .bytes = 4 * kExtent}}, "replayed copied");
+  llmp::test_support::ExpectForkPartitions(*layout, {0, 2048, 4096, 8191, 8192}, "replayable");
 }
 
 TEST(StateContractTest, Gemma3ContractsDeriveItsLayoutAndUsedState) {
@@ -1225,6 +1355,67 @@ TEST(StateContractTest, DsparkVerifySavesAreItsContractsWritesByteForByte) {
       }
     }
   }
+}
+
+// Extent sharing over every family's contracts as serving lays them out
+// (ExtentLayout): Gemma 2 and 3 (GQA caches beside window rings), Qwen3.8
+// (GDN's fixed state, QSA's per-position and partial block keys) and its
+// MTP drafter, DeepSeek V4 in both window modes (compressed banks after
+// their rings, dummy rows, compressor rings), DSpark's drafter ring, and
+// a Q8_0 cache (cells of 1,088 bytes straddling extents): every
+// test_support::ExpectForkPartition property at cuts around extents,
+// blocks and the context's end.
+TEST(StateContractTest, ForksPartitionEveryFamilysStateExactly) {
+  const auto cuts = [](std::uint32_t context) {
+    std::vector<std::uint32_t> out{0,    1,    127,  128,  129,  255,  256,  1000, 1927, 1928,
+                                   2047, 2048, 2049, 4095, 4096, 4099, 8191, 8192, 8195};
+    for (const std::uint32_t n : {context / 2, (context / 2) + 1, context - 1, context}) {
+      out.push_back(n);
+    }
+    return out;
+  };
+  const auto check = [&](const Layers& layers, std::uint32_t context, std::uint32_t rows,
+                         const std::string& what) {
+    auto layout = md::ExtentLayout(layers, context, rows, kExtent);
+    ASSERT_TRUE(layout.has_value()) << what << ": " << layout.error();
+    llmp::test_support::ExpectForkPartitions(*layout, cuts(context), what);
+  };
+  check(GemmaContracts(fam::Gemma2_2B()), 8192, 128, "gemma2");
+  check(GemmaContracts(fam::Gemma3_4BQat()), 8448, 512, "gemma3");
+  check(QwenContracts(fam::Qwen38Flash()), 33792, 4096, "qwen38");
+  check(QwenMtpContracts(fam::Qwen38Flash()), 8192, 512, "qwen38-mtp");
+  for (const auto window : {fam::Dsv4Window::kFull, fam::Dsv4Window::kRing}) {
+    for (const auto& [context, rows] : {std::pair{65536U, 2048U}, {4096U, 512U}}) {
+      check(Dsv4Contracts(fam::Dsv4Flash(), window), context, rows,
+            std::format("deepseek {} {}", window == fam::Dsv4Window::kFull ? "full" : "ring",
+                        context));
+    }
+  }
+  const auto& dp = fam::DsparkDeepSeekV4Flash();
+  Layers dspark;
+  for (std::uint32_t il = 0; il < dp.blocks.layers; ++il) {
+    dspark.push_back({il,
+                      {.tensors = {{.name = "ring",
+                                    .kind = StateKind::kDrafterRing,
+                                    .cell_bytes = std::uint64_t{dp.blocks.head_dim} * 2,
+                                    .cells = CellRule::kPositionRing,
+                                    .fixed_cells = dp.ring,
+                                    .rollback = Rollback::kSnapshot,
+                                    .target_writes = true}}}});
+  }
+  check(dspark, 65536, 16, "dspark");
+  const auto q8 = md::CellBytes(Encoding::kQ8_0, 4 * 256);
+  ASSERT_TRUE(q8.has_value());
+  ASSERT_EQ(*q8, 1088U);
+  Layers quantized;
+  for (std::uint32_t il = 0; il < 4; ++il) {
+    StateTensorContract k{
+        .name = "k", .kind = StateKind::kKv, .encoding = Encoding::kQ8_0, .cell_bytes = *q8};
+    StateTensorContract v = k;
+    v.name = "v";
+    quantized.push_back({il, {.tensors = {k, v}}});
+  }
+  check(quantized, 32768, 512, "q8_0");
 }
 
 // How a stage's plans depend on the read cells: whole where a tensor reads

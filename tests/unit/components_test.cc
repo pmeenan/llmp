@@ -54,6 +54,7 @@
 #include "spec/mappings/gemma4.h"
 #include "spec/spec.h"
 #include "spec_fixtures.h"
+#include "state_fork.h"
 #include "state_layouts.h"
 
 namespace llmp::components {
@@ -8057,6 +8058,130 @@ TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
       EXPECT_NE(node.key, ir::Fused(ir::FusedKind::kGdnOwnersCommitStep));
     }
   }
+}
+
+// Extent sharing (D-146) over the components' own state contracts: dense
+// GQA in F16 and Q8_0, a window ring, MLA's latent cache with its block
+// indexer and position ring, GDN, QSA's per-position and block keys, MQA's
+// window with compressed banks (with and without the indexer), KDA and
+// Mamba2's fixed state; each family's stage alone and all of them as one
+// hybrid stage (packed small tensors beside growing ones): the shareable
+// extents, the fork's copies and the cells past the cut partition the
+// initialized state exactly (test_support::ExpectForkPartition's properties).
+TEST(ComponentsTest, StateContractsShareCommittedExtentsAndForkTheRest) {
+  const StageFacts gdn_facts{.width = 64, .context = 4096, .streams = 4, .folds = kGdnTestFolds};
+  const StageFacts norm_facts{.width = 64, .context = 4096, .streams = 1, .folds = kNormTestFolds};
+  const std::array<std::string, 1> a_fold{"ssm.a_neg_exp"};
+  StageFacts kda_facts = kFacts;
+  kda_facts.folds = a_fold;
+  const auto mla = [](bool indexer) {
+    std::vector<Param> params{
+        P("placement", N("pre")), P("eps", R(1e-6)),         P("heads", I(4)),
+        P("q_lora_rank", I(16)),  P("kv_lora_rank", I(512)), P("qk_nope_dim", I(16)),
+        P("qk_rope_dim", I(64)),  P("v_dim", I(16)),         P("rope_base", R(10000.0))};
+    if (indexer) {
+      params.push_back(P("indexer", ParamValue(true)));
+      params.push_back(P("index_heads", I(4)));
+      params.push_back(P("index_dim", I(128)));
+      params.push_back(P("index_topk", I(256)));
+      params.push_back(P("index_kpool", I(4)));
+    }
+    return C("attention.mla", std::move(params));
+  };
+  const auto mqa = [](std::int64_t ratio, bool indexer) {
+    std::vector<Param> params{
+        P("placement", N("pre")), P("cache", N("ring")), P("eps", R(1e-6)),
+        P("head_dim", I(512)),    P("heads", I(8)),      P("o_groups", I(4)),
+        P("o_rank", I(64)),       P("q_rank", I(64)),    P("rope_base", R(10000.0)),
+        P("rope_dims", I(64)),    P("window", I(128)),   P("ratio", I(ratio))};
+    if (ratio == 4) params.push_back(P("overlap", ParamValue(true)));
+    if (indexer) {
+      params.push_back(P("indexer", ParamValue(true)));
+      params.push_back(P("indexer_heads", I(4)));
+      params.push_back(P("index_dim", I(128)));
+      params.push_back(P("top_k", I(512)));
+    }
+    return C("attention.mqa", std::move(params));
+  };
+  // Quantized KV runs owned D64-D512 attention: heads of 128 (cells of
+  // 2 · 128 / 32 blocks of 34 bytes, 272).
+  ComponentRef q8 = Attention(0, 0.0, false, "neox", "pre");
+  for (auto& p : q8.params) {
+    if (p.name == "key_dim" || p.name == "value_dim" || p.name == "rope_dims") p.value = I(128);
+  }
+  q8.params.push_back(P("kv_encoding", N("q8_0")));
+  std::ranges::sort(q8.params, {}, &Param::name);
+  struct Family {
+    std::string name;
+    ComponentRef ref;
+    StageFacts facts;
+  };
+  const std::vector<Family> families{
+      {"dense", Attention(0, 0.0, false, "neox", "pre"), kFacts},
+      {"dense-q8_0", q8, kFacts},
+      {"window", Attention(512, 0.0, false, "neox", "pre"), kFacts},
+      {"mla", mla(false), kFacts},
+      {"mla-indexer", mla(true), kFacts},
+      {"gdn",
+       C("attention.gdn", {P("placement", N("pre")), P("conv", I(4)), P("eps", R(1e-6)),
+                           P("head_dim", I(128)), P("k_heads", I(4)), P("v_heads", I(8))}),
+       gdn_facts},
+      {"qsa",
+       C("attention.qsa",
+         {P("placement", N("pre")), P("budget", I(256)), P("eps", R(1e-6)), P("head_dim", I(64)),
+          P("heads", I(4)), P("indexer", N("fused")), P("indexer_dim", I(64)),
+          P("indexer_heads", I(2)), P("kv_heads", I(2)), P("ratio", I(4)),
+          P("rope_base", R(10000.0)), P("rope_dims", I(64)),
+          P("rope_sections", ParamValue(std::vector<std::int64_t>{11, 11, 10, 0}))}),
+       StageFacts{.width = 64, .context = 4096, .streams = 4, .folds = test_catalog::GdnFolds()}},
+      {"mqa-window", mqa(0, false), norm_facts},
+      {"mqa-csa", mqa(4, true), norm_facts},
+      {"mqa-hca", mqa(128, false), norm_facts},
+      {"kda",
+       C("attention.kda",
+         {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(128)), P("heads", I(8)),
+          P("f_rank", I(8)), P("g_rank", I(8)), P("gate_lower_bound", R(-5.0))}),
+       kda_facts},
+      {"mamba2",
+       C("attention.mamba2",
+         {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(64)), P("heads", I(16)),
+          P("state_size", I(128)), P("groups", I(2)), P("conv_bias", ParamValue(true))}),
+       kFacts},
+  };
+  constexpr std::uint32_t kContext = 65536;
+  constexpr std::uint32_t kRows = 2048;
+  const std::vector<std::uint32_t> cuts{0,    1,    255,  256,   2047,  2048,  2049,  4097,
+                                        8191, 8192, 8195, 15264, 20000, 32769, 65535, kContext};
+  std::vector<std::pair<std::uint32_t, model::StateContract>> hybrid;
+  for (const Family& f : families) {
+    auto in = MakeInstance(f.ref, f.facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << f.name << ": " << in.error();
+    ASSERT_NE(in->def->state, nullptr) << f.name;
+    const model::StateContract contract = in->def->state(*in);
+    std::vector<std::pair<std::uint32_t, model::StateContract>> own;
+    for (std::uint32_t layer = 0; layer < 3; ++layer) own.emplace_back(layer, contract);
+    hybrid.emplace_back(static_cast<std::uint32_t>(hybrid.size()), contract);
+    const auto layout = model::ExtentLayout(own, kContext, kRows, model::kStateExtent);
+    ASSERT_TRUE(layout.has_value()) << f.name << ": " << layout.error();
+    test_support::ExpectForkPartitions(*layout, cuts, f.name);
+  }
+  const auto layout = model::ExtentLayout(hybrid, kContext, kRows, model::kStateExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  test_support::ExpectForkPartitions(*layout, cuts, "hybrid");
+  // Dense GQA shares every whole extent of committed cells: 2 MiB / 128
+  // bytes (two F16 heads of 32) = 16,384 positions an extent.
+  const auto dense = MakeInstance(families[0].ref, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(dense.has_value());
+  const std::vector<std::pair<std::uint32_t, model::StateContract>> one{
+      {0, dense->def->state(*dense)}};
+  const auto gqa = model::ExtentLayout(one, kContext, kRows, model::kStateExtent);
+  ASSERT_TRUE(gqa.has_value());
+  ASSERT_EQ(gqa->items.size(), 2U);
+  ASSERT_EQ(gqa->items[0].contract.cell_bytes, 128U);
+  const auto shared = model::ShareableExtents(*gqa, 40000);
+  ASSERT_TRUE(shared.has_value());
+  // K on extents 0-3, V on 4-7: two whole extents of each (32,768 positions).
+  EXPECT_EQ(*shared, (std::vector<std::uint64_t>{0, 1, 4, 5}));
 }
 
 }  // namespace

@@ -116,9 +116,10 @@ of a stage's region (state identity, stage, extent index), with a lineage
 and generation that survive spill and restore, counted once (invariant 5)
 with its places (where it is mapped) and holders (entries' claims,
 requests' leases). It is shareable at `n` positions only when every byte of
-it lies in committed `kPerPosition` or `kPerBlock` cells and it intersects
-no item's `CheckpointWrites(layout, n)` range; extents mixed with banked,
-packed or mutable tensors stay private. A fork leases the blocks and admits
+it a tensor owns lies in committed cells of non-replayable `kPerPosition` or
+`kPerBlock` items (padding no tensor owns is neither) and it intersects no
+item's `CheckpointWrites(layout, n)` range; extents mixing committed cells
+with uncommitted or mutable bytes stay private. A fork leases the blocks and admits
 its private capacity in one catalog transaction before any mapping, maps
 the shareable blocks, zeroes fresh private extents and copies only the
 initialized ranges it needs; a step writes only extents its lease holds
