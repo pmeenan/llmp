@@ -71,7 +71,8 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | M3.11 |
+| Pre-M4 Single-Spark DeepSeek-V4.1-Flash (TFQ-Micro) | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.00bpw` (~81 GiB active weights): shared external Engram shard resolution (`llmp import` + NVMe streaming reused by M4's EXL3), TFQ6 (`*.tffp6`) importer & GPU kernels, quality verification, and GB10 roofline optimization | M3.11 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
 | M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
@@ -502,6 +503,29 @@ verification.
 - Concurrent execution of multiple resident models and A→B→A page-in/page-out switching (with state spill/restore, from M6) plus unmodified client runs (Claude Code, Codex, OpenCode, Gemini CLI, FIM, Ollama-discovery clients, from M5) pass on the packaged service with clean cancellation/drain on `llmp service reload|restart|update`.
 - `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
 - All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
+
+## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro-1.00bpw) & external Engram  `pending`
+
+Goal: bring up `DeepSeek-V4.1-Flash-1214` on a **single 128 GB DGX Spark** ahead
+of M4's two-Spark sharding using `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.00bpw`
+(`0332ca7c`, ~81.2 GiB active weights: 63.99 GiB TFQ6 MoE + 17.17 GiB FP8/BF16
+non-MoE & MXFP4 DSpark MTP) paired with external NVMe-streamed Engram tables,
+landing the shared DeepSeek-V4.1-Flash backbone and external-Engram machinery
+that M4's two-Spark `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (`deadcf39`)
+also reuses.
+
+**Entry:** M3.11 exit (`M3.11 → Pre-M4 → M4`).
+
+**Scope:**
+
+- [ ] **1. Shared external Engram resolution (`llmp import` & runtime):**
+  - Teach `llmp import` to resolve absent/external Engram shards (`model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`, ~189 GiB) from an explicit `--engram <path>` or automatically by matching their SHA-256s (`d2f2b00b1913d0c5`, `56f2a0e34e77d02c`) against archived/staged `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaa`, without duplicating 203 GB on the NAS or Spark NVMe.
+  - Stream/row-page Engram lookups directly from NVMe (`O_DIRECT` / `mmap`, zero RAM bloat) with `engram-token-map.bin`, shared across both single-Spark TFQ-Micro and M4's two-Spark EXL3 checkpoints.
+- [ ] **2. DeepSeek-V4.1-Flash backbone & TFQ6 (`*.tffp6`) support:**
+  - Declarative `DeepSeek-V4.1-Flash-1214` mapping (CSA2 attention, hierarchical indexer, non-MoE FP8/BF16 shards `nonmoe-00001..00004.safetensors`, and MXFP4 DSpark MTP `mtp.0..2`).
+  - Native importer support for TFQ6 (`tfq6_manifest.json`, `moe_L00..L39.tffp6`) and GPU kernels for TFQ6 v6 (zero-LUT pure-ALU IH-4 SWAR, `0.50–4.50 bpw` mixed precision, A8 Hadamard) fitting cleanly in one 128 GB Spark with KV headroom.
+- [ ] **3. Independent-reference quality & roofline verification:**
+  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` on real weights (with external Engram active, solo and batched) and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
 
 ## M4 — Two-Spark fast full swap  `pending`
 
