@@ -723,7 +723,8 @@ class Scheduler {
   // The scheduler's thread (a Call): B set to `budget`, but never below
   // the outstanding claims of `domain` (D-050: what its extents hold
   // beyond the idle, reclaimable ones; architecture.md's budget reduction).
-  // Returns the budget applied.
+  // Retained state held by retention claims counts among them: only
+  // dropping its entries makes it reclaimable. Returns the budget applied.
   base::Bytes SetBudget(base::Bytes budget, catalog::DomainId domain);
   // Within the region's catalog admission/publication transaction. Only this
   // domain's actual dedicated pool can carry its extent-sized backing.

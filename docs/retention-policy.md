@@ -533,6 +533,37 @@ no-retain) never refresh or publish a continuation, and a final request's
 retirement releases the tip it continued. Wire names, the close route and
 the header schedule remain M6 API design.
 
+**As built: retention claims in the catalog (M6).** `catalog/catalog.h`'s
+claims are the node-side half: `AddClaim` takes a closure of resident
+live-state extents (`kLiveState`, `kPreserve`) of one domain at the content
+generations it recorded, all or none, and its `ClaimId` encodes into the
+index's opaque state handle (`ClaimHandle`, `ClaimFromHandle`). Claims,
+leases and registrations combine: the catalog refuses to evict (with or
+without write-back), invalidate or replace (`ReplaceContents`) a claimed
+extent, so its backing is released only once no claim, lease or
+registration remains. Writes the catalog never sees, such as a decode step
+appending to the state it leases, are kept off claimed blocks by
+`LiveState`'s copy-on-write guard (R3d), which checks `ExtentView::claims`;
+the catalog's generation audit cannot detect such a write. `DropClaim`
+changes eligibility, never residency, and a second drop is refused. A
+claimed extent that no lease holds counts as `kRetainedState` (against
+`M_state`), in the occupancy's own `retained` bucket unless a registration
+also holds it (then `held`); any lease makes
+it `kLiveState` (`R(G)`) again (`AccountedClass`), and the bytes move
+without being counted twice. `ClaimClosure` resolves a claim to the closure
+an adopting request leases, and `BytesFreedByDropping` is victim selection's
+credit: only the claim's extents that no other claim, lease or registration
+holds. Until victim selection can drop entries (R6), claimed bytes stay in
+the budget floor (`Scheduler::SetBudget`) like held ones. The catalog's
+invariant pass audits the claim counts, the `retained` bucket, that claimed
+extents are resident live state, and that their contents are still the
+recorded generation. Tests cover the catalog-level parts of D-050's M6 rows
+([reservation-policy.md](reservation-policy.md#worked-cases-and-implementation-gates)): expiry
+while an admitted request is suspended, a fork with divergent growth,
+copy-on-write growth, and promotion racing expiry, retirement and
+publication; the parts that need state blocks with places, `LiveState`
+adoption and admission grants follow in R3c–R3e and R4.
+
 ## M6 acceptance workload
 
 ### Models, orientations and budgets

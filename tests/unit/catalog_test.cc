@@ -10,6 +10,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -56,6 +58,15 @@ struct CatalogTestAccess {
   static void SetQuarantined(Catalog& c, DomainId d, Bytes b) {
     c.domains_.Find(d)->occupancy.quarantined = b;
   }
+  static void SetClaims(Catalog& c, ExtentId e, std::uint32_t n) {
+    c.extents_.Find(e)->view.claims = n;
+  }
+  static void SetRetained(Catalog& c, DomainId d, Bytes b) {
+    c.domains_.Find(d)->occupancy.retained = b;
+  }
+  static void SetContentGeneration(Catalog& c, ExtentId e, std::uint64_t g) {
+    c.extents_.Find(e)->view.content_generation = g;
+  }
 };
 }  // namespace llmp::catalog
 
@@ -63,6 +74,7 @@ namespace {
 
 using llmp::base::Bytes;
 using llmp::catalog::CatalogTestAccess;
+using llmp::catalog::ClaimId;
 using llmp::catalog::LeaseId;
 using llmp::test_support::Failed;
 using llmp::base::operator""_KiB;
@@ -298,7 +310,9 @@ TEST_F(CatalogTest, LeasesAndEvictionExcludeEachOther) {
 }
 
 TEST_F(CatalogTest, ALeaseReplacementIsAtomicAndCountsSharedBackingOnce) {
-  const auto a = Weights(0), b = Weights(1), absent = Weights(2);
+  const auto a = Weights(0);
+  const auto b = Weights(1);
+  const auto absent = Weights(2);
   Load(a);
   Load(b);
   auto lease = catalog_.AcquireLease(Of({a}));
@@ -328,7 +342,9 @@ TEST_F(CatalogTest, ALeaseReplacementIsAtomicAndCountsSharedBackingOnce) {
 }
 
 TEST_F(CatalogTest, PreparedLeaseStorageAndPrivateRemovalRefuseBeforeAnyMutation) {
-  const auto a = Weights(0), b = Weights(1), foreign = Weights(2);
+  const auto a = Weights(0);
+  const auto b = Weights(1);
+  const auto foreign = Weights(2);
   Load(a);
   Load(b);
   Load(foreign);
@@ -752,6 +768,396 @@ TEST_F(CatalogTest, OwnedPinnedRetirementExcludesNewLeasesWithoutBecomingEvictab
   EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), Bytes());
 }
 
+// Retention claims (D-055; docs/retention-policy.md "Branches and
+// sharing", docs/state-block-sharing.md "Catalog accounting and recovery"):
+// a retained entry's hold on the state blocks it covers.
+class ClaimTest : public CatalogTest {
+ protected:
+  // A resident live-state block, as LiveState allocates them.
+  ExtentId Block(Bytes size = 2_MiB) {
+    const auto extent = catalog_.AddExtent({.domain = domain_,
+                                            .memory_class = MemoryClass::kLiveState,
+                                            .recovery = Recovery::kPreserve,
+                                            .size = size,
+                                            .content = {}});
+    EXPECT_TRUE(extent.has_value());
+    Load(extent.value_or(ExtentId{}));
+    return extent.value_or(ExtentId{});
+  }
+  ClaimId Claim(std::initializer_list<ExtentId> extents) {
+    auto claim = catalog_.AddClaim(Of(extents));
+    EXPECT_TRUE(claim.has_value());
+    return claim.value_or(ClaimId{});
+  }
+  LeaseId Lease(std::initializer_list<ExtentId> extents) {
+    auto lease = catalog_.AcquireLease(Of(extents));
+    EXPECT_TRUE(lease.has_value());
+    return lease.value_or(LeaseId{});
+  }
+  Bytes Freed(ClaimId claim) { return catalog_.BytesFreedByDropping(claim).value(); }
+  Bytes Class(MemoryClass memory_class) {
+    return catalog_.OccupancyOf(domain_).by_class.at(static_cast<std::size_t>(memory_class));
+  }
+  bool Evictable(ExtentId extent) { return Catalog::Evictable(catalog_.Describe(extent).value()); }
+  void Audit() {
+    const auto audit = catalog_.CheckInvariants();
+    EXPECT_TRUE(audit.has_value()) << (audit ? std::string() : audit.error());
+  }
+};
+
+// A claim keeps the backing and contents; dropping it changes eligibility,
+// never residency (D-007). The handle round-trips through the retention
+// index's opaque StateHandle, and a dropped claim cannot be dropped again.
+TEST_F(ClaimTest, AClaimHoldsStateUntilDroppedAndDroppingIsNotEviction) {
+  const ExtentId block = Block();
+  const auto generation = catalog_.Describe(block).value().content_generation;
+  const ClaimId claim = Claim({block});
+  EXPECT_EQ(llmp::catalog::ClaimFromHandle(llmp::catalog::ClaimHandle(claim)), claim);
+  EXPECT_FALSE(llmp::catalog::ClaimFromHandle(0).valid());
+  EXPECT_EQ(catalog_.Describe(block).value().claims, 1U);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).retained, 2_MiB);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, Bytes());
+  EXPECT_FALSE(Evictable(block));
+  EXPECT_EQ(Failed(catalog_.BeginEvict(block)), CatalogError::kHeld);
+  EXPECT_EQ(Failed(catalog_.BeginEvict(block, /*write_back=*/true)), CatalogError::kHeld);
+  EXPECT_EQ(Failed(catalog_.InvalidateContents(block)), CatalogError::kHeld);
+  Audit();
+
+  ASSERT_TRUE(catalog_.DropClaim(claim).has_value());
+  EXPECT_FALSE(catalog_.HasClaim(claim));
+  EXPECT_EQ(Failed(catalog_.DropClaim(claim)), CatalogError::kUnknownId);
+  EXPECT_EQ(Failed(catalog_.ClaimClosure(claim)), CatalogError::kUnknownId);
+  EXPECT_EQ(Failed(catalog_.BytesFreedByDropping(claim)), CatalogError::kUnknownId);
+  const auto view = catalog_.Describe(block).value();
+  EXPECT_EQ(view.state, ExtentState::kResident);
+  EXPECT_EQ(view.content_generation, generation);
+  EXPECT_EQ(view.claims, 0U);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, 2_MiB);
+  EXPECT_EQ(Class(MemoryClass::kLiveState), 2_MiB);
+  EXPECT_EQ(Class(MemoryClass::kRetainedState), Bytes());
+  // Eligible now: its owner may invalidate and evict it.
+  ASSERT_TRUE(catalog_.InvalidateContents(block).has_value());
+  EXPECT_TRUE(catalog_.BeginEvict(block).has_value());
+  Audit();
+}
+
+// A claim is all or none, over resident live state of one domain at the
+// contents it recorded; a refused claim changes nothing.
+TEST_F(ClaimTest, ClaimsAreAllOrNoneOverResidentStateAtRecordedContents) {
+  const ExtentId block = Block();
+  const ExtentId weights = Weights(0);
+  Load(weights);
+  EXPECT_EQ(Failed(catalog_.AddClaim(Of({block, weights}))), CatalogError::kWrongState);
+  const ExtentId absent = catalog_
+                              .AddExtent({.domain = domain_,
+                                          .memory_class = MemoryClass::kLiveState,
+                                          .recovery = Recovery::kPreserve,
+                                          .size = 2_MiB,
+                                          .content = {}})
+                              .value();
+  EXPECT_EQ(Failed(catalog_.AddClaim(Of({block, absent}))), CatalogError::kNotResident);
+  const Closure stale = Of({block});
+  const auto lease = Lease({block});
+  ASSERT_TRUE(catalog_.ReplaceContents(block).has_value());
+  ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+  EXPECT_EQ(Failed(catalog_.AddClaim(stale)), CatalogError::kStaleContent);
+  const ExtentId discarded = Block();
+  ASSERT_TRUE(catalog_.InvalidateContents(discarded).has_value());
+  EXPECT_EQ(Failed(catalog_.AddClaim(Of({block, discarded}))), CatalogError::kStaleContent);
+  Closure twice = Of({block});
+  twice.extents.emplace_back(block, twice.extents.front().second + 1);
+  EXPECT_EQ(Failed(catalog_.AddClaim(twice)), CatalogError::kStaleContent);
+  EXPECT_EQ(Failed(catalog_.AddClaim(Closure{})), CatalogError::kBadRange);
+  Closure invalid;
+  invalid.extents.emplace_back(ExtentId{}, 1);
+  EXPECT_EQ(Failed(catalog_.AddClaim(invalid)), CatalogError::kUnknownId);
+  const DomainId other = catalog_.AddDomain("spark-b");
+  const ExtentId remote = catalog_
+                              .AddExtent({.domain = other,
+                                          .memory_class = MemoryClass::kLiveState,
+                                          .recovery = Recovery::kPreserve,
+                                          .size = 2_MiB,
+                                          .content = {}},
+                                         /*resident=*/true)
+                              .value();
+  EXPECT_EQ(Failed(catalog_.AddClaim(Of({block, remote}))), CatalogError::kBadRange);
+  EXPECT_EQ(catalog_.Describe(block).value().claims, 0U);  // nothing half-claimed
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).retained, Bytes());
+  // Repeats in a closure count once.
+  Closure repeated = Of({block});
+  repeated.extents.push_back(repeated.extents.front());
+  const ClaimId claim = catalog_.AddClaim(repeated).value();
+  EXPECT_EQ(catalog_.Describe(block).value().claims, 1U);
+  const Closure resolved = catalog_.ClaimClosure(claim).value();
+  EXPECT_EQ(resolved.extents, Of({block}).extents);
+  EXPECT_EQ(resolved.bytes_by_domain.at(domain_), 2_MiB);
+  Audit();
+}
+
+// Claims, leases and registrations combine: an extent becomes eligible only
+// once the last of them ends, in any order, and it never leaves residency
+// or changes its charge on the way (invariants 2 and 5).
+TEST_F(ClaimTest, AnExtentIsEligibleOnlyOnceItsLastHolderEnds) {
+  enum Holder : std::uint8_t { kClaimA, kClaimB, kLease, kRegistration };
+  std::array<Holder, 4> order = {kClaimA, kClaimB, kLease, kRegistration};
+  do {
+    const ExtentId block = Block();
+    const ClaimId a = Claim({block});
+    const ClaimId b = Claim({block});
+    const LeaseId lease = Lease({block});
+    const auto registration = catalog_.AddRegistration(block).value();
+    const Bytes total = catalog_.OccupancyOf(domain_).Total();
+    for (const Holder holder : order) {
+      EXPECT_FALSE(Evictable(block));
+      switch (holder) {
+        case kClaimA:
+          ASSERT_TRUE(catalog_.DropClaim(a).has_value());
+          break;
+        case kClaimB:
+          ASSERT_TRUE(catalog_.DropClaim(b).has_value());
+          break;
+        case kLease:
+          ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+          break;
+        case kRegistration:
+          ASSERT_TRUE(catalog_.RetireRegistration(registration).has_value());
+          break;
+      }
+      EXPECT_EQ(catalog_.Describe(block).value().state, ExtentState::kResident);
+      EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), total);
+      Audit();
+    }
+    EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, total);
+    ASSERT_TRUE(catalog_.InvalidateContents(block).has_value());
+    EXPECT_TRUE(Evictable(block));
+    auto evict = catalog_.BeginEvict(block).value();
+    ASSERT_TRUE(catalog_.CompleteEvict(evict).has_value());
+    ASSERT_TRUE(catalog_.RemoveExtent(block).has_value());
+  } while (std::ranges::next_permutation(order).found);
+}
+
+// A claimed block no lease holds is retained state (against M_state); any
+// lease makes it live state (R(G)), and the last lease ending returns it.
+// The bytes move between classes and buckets, never counted twice.
+TEST_F(ClaimTest, AccountingMovesBetweenLiveAndRetainedState) {
+  const ExtentId a = Block();
+  const ExtentId b = Block(4_MiB);
+  const Bytes total = catalog_.OccupancyOf(domain_).Total();
+  const auto expect = [&](Bytes live, Bytes retained, Bytes held, Bytes retained_bucket) {
+    EXPECT_EQ(Class(MemoryClass::kLiveState), live);
+    EXPECT_EQ(Class(MemoryClass::kRetainedState), retained);
+    EXPECT_EQ(catalog_.OccupancyOf(domain_).held, held);
+    EXPECT_EQ(catalog_.OccupancyOf(domain_).retained, retained_bucket);
+    EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), total);
+    Audit();
+  };
+  // A running request's state, then its entry claims it at retirement.
+  const LeaseId running = Lease({a, b});
+  expect(6_MiB, Bytes(), 6_MiB, Bytes());
+  const ClaimId entry = Claim({a, b});
+  expect(6_MiB, Bytes(), 6_MiB, Bytes());
+  ASSERT_TRUE(catalog_.ReleaseLease(running).has_value());
+  expect(Bytes(), 6_MiB, Bytes(), 6_MiB);
+  // The next turn adopts the entry: its blocks are leased again.
+  const LeaseId next = catalog_.AcquireLease(catalog_.ClaimClosure(entry).value()).value();
+  expect(6_MiB, Bytes(), 6_MiB, Bytes());
+  ASSERT_TRUE(catalog_.RemoveLeaseExtents(next, Of({a}).extents).has_value());
+  expect(4_MiB, 2_MiB, 4_MiB, 2_MiB);
+  // A registration holds without making retained state live.
+  const auto registration = catalog_.AddRegistration(a).value();
+  expect(4_MiB, 2_MiB, 6_MiB, Bytes());
+  ASSERT_TRUE(catalog_.RetireRegistration(registration).has_value());
+  ASSERT_TRUE(catalog_.ReleaseLease(next).has_value());
+  expect(Bytes(), 6_MiB, Bytes(), 6_MiB);
+  ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+  expect(6_MiB, Bytes(), Bytes(), Bytes());
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, 6_MiB);
+}
+
+// Victim credit (D-055): dropping a claim frees only its extents that no
+// other claim, lease or registration holds, exactly, with overlapping
+// claims, never the claim's whole size.
+TEST_F(ClaimTest, DroppingAClaimIsCreditedOnlyWithWhatNoOtherHolderKeeps) {
+  const ExtentId s1 = Block(2_MiB);
+  const ExtentId s2 = Block(4_MiB);
+  const ExtentId c = Block(8_MiB);
+  const ExtentId d = Block(16_MiB);
+  const ExtentId e = Block(32_MiB);
+  const ClaimId prefix = Claim({s1, s2});
+  const ClaimId first = Claim({s1, s2, c});
+  const ClaimId second = Claim({s1, s2, d, e});
+  const LeaseId lease = Lease({d});
+  const auto registration = catalog_.AddRegistration(e).value();
+  EXPECT_EQ(catalog_.ClaimClosure(second).value().bytes_by_domain.at(domain_), 54_MiB);
+  EXPECT_EQ(Freed(prefix), Bytes());
+  EXPECT_EQ(Freed(first), 8_MiB);
+  EXPECT_EQ(Freed(second), Bytes());
+  ASSERT_TRUE(catalog_.DropClaim(first).has_value());
+  EXPECT_EQ(Freed(prefix), Bytes());
+  EXPECT_EQ(Freed(second), Bytes());
+  ASSERT_TRUE(catalog_.DropClaim(prefix).has_value());
+  EXPECT_EQ(Freed(second), 6_MiB);
+  ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+  EXPECT_EQ(Freed(second), 22_MiB);
+  ASSERT_TRUE(catalog_.RetireRegistration(registration).has_value());
+  EXPECT_EQ(Freed(second), 54_MiB);
+  // The credit is what eligibility actually becomes.
+  const Bytes idle = catalog_.OccupancyOf(domain_).idle;
+  ASSERT_TRUE(catalog_.DropClaim(second).has_value());
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, idle.Plus(54_MiB));
+  Audit();
+}
+
+// D-050's matrix, M6 row "Continuation/prefix expires while an admitted
+// request is suspended": the request's leased state and an independent
+// shared-prefix claim survive the expiry; expiry releases no allowance and
+// no backing.
+TEST_F(ClaimTest, ExpiryWhileAnAdmittedRequestIsSuspendedKeepsItsStateAndOtherClaims) {
+  const ExtentId s1 = Block();
+  const ExtentId s2 = Block();
+  const ExtentId tail = Block();
+  const ExtentId own = Block();  // the request's private growth
+  const ClaimId prefix = Claim({s1, s2});
+  const ClaimId continuation = Claim({s1, s2, tail});
+  const LeaseId suspended = Lease({s1, s2, tail, own});
+  const Bytes total = catalog_.OccupancyOf(domain_).Total();
+  ASSERT_TRUE(catalog_.DropClaim(continuation).has_value());  // idle expiry
+  for (const ExtentId extent : {s1, s2, tail, own}) {
+    EXPECT_EQ(catalog_.Describe(extent).value().state, ExtentState::kResident);
+    EXPECT_FALSE(Evictable(extent));
+  }
+  EXPECT_TRUE(catalog_.HasLease(suspended));
+  EXPECT_EQ(Class(MemoryClass::kLiveState), total);  // all still the request's
+  // The shared prefix stays reusable by a new conversation meanwhile.
+  const LeaseId other = catalog_.AcquireLease(catalog_.ClaimClosure(prefix).value()).value();
+  ASSERT_TRUE(catalog_.ReleaseLease(other).has_value());
+  ASSERT_TRUE(catalog_.DropClaim(prefix).has_value());  // the prefix expires too
+  EXPECT_FALSE(Evictable(s1));
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), total);
+  ASSERT_TRUE(catalog_.ReleaseLease(suspended).has_value());
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).idle, total);  // eligible, not evicted
+  Audit();
+}
+
+// D-050's matrix, M6 part of "Shared/tied extents, a fork, ...": forks of one
+// entry lease its blocks, which are charged once, and grow divergently into
+// private extents; the entry is credited only with blocks no fork leases.
+// (Mapping the shared blocks into each fork's region is R3c-e's.)
+TEST_F(ClaimTest, ForksShareAnEntrysBlocksChargedOnceAndGrowPrivately) {
+  const ExtentId s1 = Block();
+  const ExtentId s2 = Block();
+  const ExtentId tail = Block();
+  const ClaimId entry = Claim({s1, s2, tail});
+  // Each fork leases the whole blocks and copies the tail into its own.
+  const ExtentId copy1 = Block();
+  const ExtentId copy2 = Block();
+  const LeaseId fork1 = Lease({s1, s2, copy1});
+  const LeaseId fork2 = Lease({s1, s2, copy2});
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), 10_MiB);
+  EXPECT_EQ(Class(MemoryClass::kLiveState), 8_MiB);
+  EXPECT_EQ(Class(MemoryClass::kRetainedState), 2_MiB);  // the entry's tail
+  EXPECT_EQ(Freed(entry), 2_MiB);
+  // Divergent growth: each fork's new state is its own.
+  const ExtentId grow1 = Block(4_MiB);
+  ASSERT_TRUE(catalog_.ReplaceLease(fork1, Of({s1, s2, copy1, grow1})).has_value());
+  EXPECT_EQ(catalog_.Describe(grow1).value().claims, 0U);
+  EXPECT_EQ(Freed(entry), 2_MiB);
+  ASSERT_TRUE(catalog_.ReleaseLease(fork1).has_value());
+  EXPECT_EQ(Class(MemoryClass::kLiveState), 12_MiB);  // fork2 still leases s1, s2
+  EXPECT_EQ(Freed(entry), 2_MiB);
+  ASSERT_TRUE(catalog_.ReleaseLease(fork2).has_value());
+  EXPECT_EQ(Class(MemoryClass::kRetainedState), 6_MiB);
+  EXPECT_EQ(Freed(entry), 6_MiB);
+  EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), 14_MiB);
+  Audit();
+}
+
+// D-050's matrix, M6 part of "State grows ... to the admitted limit": the
+// catalog refuses to replace a claimed block's contents, even under its
+// writer's sole lease (copy on write); growth goes to private extents, and
+// once the entry is gone the contents may be replaced again. (Appends that
+// bypass the catalog are LiveState's copy-on-write guard, R3d.)
+TEST_F(ClaimTest, ClaimedContentsAreCopiedOnWriteNeverReplaced) {
+  const ExtentId tail = Block();
+  const ClaimId entry = Claim({tail});
+  const LeaseId writer = Lease({tail});
+  EXPECT_EQ(Failed(catalog_.ReplaceContents(tail)), CatalogError::kHeld);
+  const ExtentId copy = Block();
+  ASSERT_TRUE(catalog_.ReplaceLease(writer, Of({copy})).has_value());
+  EXPECT_TRUE(catalog_.ReplaceContents(copy).has_value());
+  EXPECT_TRUE(catalog_.ClaimClosure(entry).has_value());  // the entry still holds its contents
+  ASSERT_TRUE(catalog_.ReplaceLease(writer, Of({tail})).has_value());
+  ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+  EXPECT_TRUE(catalog_.ReplaceContents(tail).has_value());
+  Audit();
+}
+
+// D-050's matrix, M6 part of "Envelope upgrade, grant retirement and
+// cached-state promotion race": promotion (a request leasing an entry's
+// claimed blocks), the entry's expiry, the request's retirement and its
+// publication of a new entry, in every order. The blocks stay protected
+// while anything holds them, the charge never changes, and a promotion
+// after expiry is a miss that leases nothing.
+TEST_F(ClaimTest, PromotionRacesExpiryRetirementAndPublicationWithoutAGap) {
+  enum Event : std::uint8_t { kPromote, kExpire, kRetire, kPublish };
+  std::array<Event, 4> order = {kPromote, kExpire, kRetire, kPublish};
+  do {
+    if (std::ranges::find(order, kRetire) < std::ranges::find(order, kPromote)) {
+      continue;  // a request retires only after its admission
+    }
+    const ExtentId a = Block();
+    const ExtentId b = Block();
+    const ClaimId entry = Claim({a, b});
+    const Bytes total = catalog_.OccupancyOf(domain_).Total();
+    LeaseId lease;
+    ClaimId published;
+    bool expired = false;
+    bool retired = false;
+    for (const Event event : order) {
+      switch (event) {
+        case kPromote: {
+          auto closure = catalog_.ClaimClosure(entry);
+          if (expired) {
+            EXPECT_EQ(Failed(closure), CatalogError::kUnknownId);  // a miss
+          } else {
+            lease = catalog_.AcquireLease(closure.value()).value();
+          }
+          break;
+        }
+        case kExpire:
+          ASSERT_TRUE(catalog_.DropClaim(entry).has_value());
+          expired = true;
+          break;
+        case kRetire:
+          if (lease.valid()) ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+          retired = true;
+          break;
+        case kPublish:
+          published = Claim({a, b});
+          break;
+      }
+      const bool leased = lease.valid() && !retired;
+      const bool claimed = !expired || published.valid();
+      for (const ExtentId extent : {a, b}) {
+        EXPECT_EQ(catalog_.Describe(extent).value().state, ExtentState::kResident);
+        EXPECT_EQ(catalog_.Describe(extent).value().leases > 0, leased);
+        EXPECT_EQ(catalog_.Describe(extent).value().claims > 0, claimed);
+      }
+      EXPECT_EQ(Class(MemoryClass::kLiveState), leased || !claimed ? total : Bytes());
+      EXPECT_EQ(Class(MemoryClass::kRetainedState), !leased && claimed ? total : Bytes());
+      EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), total);
+      Audit();
+    }
+    ASSERT_TRUE(catalog_.DropClaim(published).has_value());
+    for (const ExtentId extent : {a, b}) {
+      ASSERT_TRUE(catalog_.InvalidateContents(extent).has_value());
+      auto evict = catalog_.BeginEvict(extent).value();
+      ASSERT_TRUE(catalog_.CompleteEvict(evict).has_value());
+      ASSERT_TRUE(catalog_.RemoveExtent(extent).has_value());
+    }
+  } while (std::ranges::next_permutation(order).found);
+}
+
 // The debug-build invariant pass (docs/architecture.md "Step-boundary
 // invariant pass"): a consistent catalog passes, and each book corrupted in
 // turn is named with its values.
@@ -887,6 +1293,33 @@ TEST_F(CatalogInvariantTest, RegisteredBytesThatDriftAreNamed) {
   CatalogTestAccess::SetRegistered(catalog_, domain_, 2_MiB);
   EXPECT_THAT(Violation(), ::testing::HasSubstr(
                                "registered is 2097152 bytes but its extents add up to 6291456"));
+}
+
+TEST_F(CatalogInvariantTest, ClaimBooksThatDriftAreNamed) {
+  const ExtentId block = catalog_
+                             .AddExtent({.domain = domain_,
+                                         .memory_class = MemoryClass::kLiveState,
+                                         .recovery = Recovery::kPreserve,
+                                         .size = 2_MiB,
+                                         .content = {}},
+                                        /*resident=*/true)
+                             .value();
+  const ClaimId claim = catalog_.AddClaim(Of({block})).value();
+  ASSERT_EQ(catalog_.OccupancyOf(domain_).retained, 2_MiB);
+  EXPECT_EQ(Violation(), "");
+  CatalogTestAccess::SetRetained(catalog_, domain_, Bytes());
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("retained is 0 bytes but its extents add up to 2097152"));
+  CatalogTestAccess::SetRetained(catalog_, domain_, 2_MiB);
+  CatalogTestAccess::SetClaims(catalog_, block, 2);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 2 claims, 1 live claims name it"));
+  CatalogTestAccess::SetClaims(catalog_, block, 1);
+  CatalogTestAccess::SetContentGeneration(catalog_, block, 7);
+  EXPECT_THAT(Violation(), ::testing::AllOf(::testing::HasSubstr(claim.ToString()),
+                                            ::testing::HasSubstr("which is now 7")));
+  CatalogTestAccess::SetContentGeneration(catalog_, block, 1);
+  CatalogTestAccess::SetState(catalog_, block, ExtentState::kNonresident);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("is claimed 1 times but its state is"));
 }
 
 }  // namespace

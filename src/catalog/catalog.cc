@@ -43,7 +43,7 @@ void Advance(std::uint64_t& generation) {
 
 Bytes Occupancy::Total() const {
   Bytes total;
-  for (const Bytes part : {held, idle, pinned, loading, evicting, quarantined}) {
+  for (const Bytes part : {held, retained, idle, pinned, loading, evicting, quarantined}) {
     total = Add(total, part);
   }
   return total;
@@ -62,7 +62,7 @@ std::string ToString(CatalogError error) {
     case CatalogError::kStaleContent:
       return "the closure recorded contents that have since changed";
     case CatalogError::kHeld:
-      return "the extent is leased or registered";
+      return "the extent is leased, registered or claimed";
     case CatalogError::kNotEvictable:
       return "the extent is not evictable";
     case CatalogError::kNotResident:
@@ -79,7 +79,7 @@ std::string ToString(CatalogError error) {
 
 bool Catalog::Evictable(const ExtentView& extent) {
   if (extent.state != ExtentState::kResident || extent.leases != 0 || extent.registrations != 0 ||
-      extent.descriptor.memory_class == MemoryClass::kUnknown) {
+      extent.claims != 0 || extent.descriptor.memory_class == MemoryClass::kUnknown) {
     return false;
   }
   switch (extent.descriptor.recovery) {
@@ -118,27 +118,33 @@ std::expected<Catalog::ExtentRecord*, CatalogError> Catalog::Current(const Ticke
   return record;
 }
 
-Catalog::Bucket Catalog::BucketOf(const ExtentView& view) {
-  switch (view.state) {
-    case ExtentState::kNonresident:
-      return Bucket::kNone;
-    case ExtentState::kLoading:
-      return Bucket::kLoading;
-    case ExtentState::kEvicting:
-      return Bucket::kEvicting;
-    case ExtentState::kQuarantined:
-      return Bucket::kQuarantined;
-    case ExtentState::kResident:
-      if (view.descriptor.recovery == Recovery::kPinned) {
-        return Bucket::kPinned;
-      }
-      return view.leases > 0 || view.registrations > 0 ? Bucket::kHeld : Bucket::kIdle;
-  }
-  return Bucket::kNone;
+Catalog::Charge Catalog::ChargeOf(const ExtentView& view) {
+  const auto bucket = [&view] {
+    switch (view.state) {
+      case ExtentState::kNonresident:
+        return Bucket::kNone;
+      case ExtentState::kLoading:
+        return Bucket::kLoading;
+      case ExtentState::kEvicting:
+        return Bucket::kEvicting;
+      case ExtentState::kQuarantined:
+        return Bucket::kQuarantined;
+      case ExtentState::kResident:
+        if (view.descriptor.recovery == Recovery::kPinned) {
+          return Bucket::kPinned;
+        }
+        if (view.leases > 0 || view.registrations > 0) {
+          return Bucket::kHeld;
+        }
+        return view.claims > 0 ? Bucket::kRetained : Bucket::kIdle;
+    }
+    return Bucket::kNone;
+  };
+  return {.bucket = bucket(), .memory_class = AccountedClass(view)};
 }
 
-void Catalog::Recount(ExtentRecord& record, Bucket before) {
-  const Bucket after = BucketOf(record.view);
+void Catalog::Recount(ExtentRecord& record, Charge before) {
+  const Charge after = ChargeOf(record.view);
   if (before == after) {
     return;
   }
@@ -152,6 +158,8 @@ void Catalog::Recount(ExtentRecord& record, Bucket before) {
         return nullptr;
       case Bucket::kHeld:
         return &occupancy.held;
+      case Bucket::kRetained:
+        return &occupancy.retained;
       case Bucket::kIdle:
         return &occupancy.idle;
       case Bucket::kPinned:
@@ -165,17 +173,16 @@ void Catalog::Recount(ExtentRecord& record, Bucket before) {
     }
     return nullptr;
   };
-  Bytes& by_class =
-      occupancy.by_class.at(static_cast<std::size_t>(record.view.descriptor.memory_class));
-  if (Bytes* from = bucket(before)) {
+  const auto by_class = [&occupancy](MemoryClass memory_class) -> Bytes& {
+    return occupancy.by_class.at(static_cast<std::size_t>(memory_class));
+  };
+  if (Bytes* from = bucket(before.bucket)) {
     *from = Subtract(*from, size);
-  } else {
-    by_class = Add(by_class, size);  // backing starts to exist
+    by_class(before.memory_class) = Subtract(by_class(before.memory_class), size);
   }
-  if (Bytes* to = bucket(after)) {
+  if (Bytes* to = bucket(after.bucket)) {
     *to = Add(*to, size);
-  } else {
-    by_class = Subtract(by_class, size);  // backing is gone
+    by_class(after.memory_class) = Add(by_class(after.memory_class), size);
   }
 }
 
@@ -214,7 +221,7 @@ std::expected<ExtentId, CatalogError> Catalog::AddExtent(const ExtentDescriptor&
   domains_.Find(descriptor.domain)->registered = *registered;
   if (resident) {
     ExtentRecord& added = *Extent(id);
-    const Bucket before = BucketOf(added.view);
+    const Charge before = ChargeOf(added.view);
     added.view.state = ExtentState::kResident;
     Recount(added, before);
   }
@@ -286,7 +293,7 @@ std::expected<void, CatalogError> Catalog::ReleasePinned(ExtentId extent) {
   if (view.leases > 0 || view.registrations > 0) {
     return std::unexpected(CatalogError::kHeld);
   }
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   view.state = ExtentState::kNonresident;
   Advance(view.backing_generation);
   Advance(view.content_generation);
@@ -342,7 +349,7 @@ std::expected<void, CatalogError> Catalog::CanRetirePinned(ExtentId extent) cons
 std::expected<Ticket, CatalogError> Catalog::BeginRetirePinned(ExtentId extent) {
   if (auto checked = CanRetirePinned(extent); !checked) return std::unexpected(checked.error());
   auto& record = *Extent(extent);
-  const auto before = BucketOf(record.view);
+  const auto before = ChargeOf(record.view);
   record.view.state = ExtentState::kEvicting;
   record.writing_back = false;
   Recount(record, before);
@@ -413,7 +420,7 @@ std::expected<Ticket, CatalogError> Catalog::BeginLoad(ExtentId extent, Bytes bu
   if (!after || *after > budget) {
     return std::unexpected(CatalogError::kOverBudget);
   }
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   view.state = ExtentState::kLoading;
   Recount(*record, before);
   return Begin(extent, *record, Operation::kLoad);
@@ -425,7 +432,7 @@ std::expected<void, CatalogError> Catalog::CompleteLoad(const Ticket& ticket) {
     return std::unexpected(record.error());
   }
   ExtentView& view = (*record)->view;
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   view.state = ExtentState::kResident;
   view.discarded = false;  // fresh contents
   view.preserved = false;  // the resident copy is the live one now
@@ -439,7 +446,7 @@ std::expected<void, CatalogError> Catalog::FailLoad(const Ticket& ticket, bool c
     return std::unexpected(record.error());
   }
   ExtentView& view = (*record)->view;
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   if (completion_known) {
     view.state = ExtentState::kNonresident;
     Advance(view.backing_generation);
@@ -476,7 +483,7 @@ std::expected<LeaseId, CatalogError> Catalog::AcquireLease(const Closure& closur
   }
   for (const ExtentId extent : extents) {
     ExtentRecord& record = *Extent(extent);
-    const Bucket before = BucketOf(record.view);
+    const Charge before = ChargeOf(record.view);
     base::Check(record.view.leases < UINT32_MAX, "lease count overflow");
     ++record.view.leases;
     Recount(record, before);
@@ -528,7 +535,7 @@ std::expected<void, CatalogError> Catalog::ReplaceLeaseImpl(LeaseId lease, const
   for (const auto extent : next) {
     if (std::ranges::binary_search(held->extents, extent)) continue;
     auto& record = *Extent(extent);
-    const auto before = BucketOf(record.view);
+    const auto before = ChargeOf(record.view);
     base::Check(record.view.leases < UINT32_MAX, "lease count overflow");
     ++record.view.leases;
     Recount(record, before);
@@ -536,7 +543,7 @@ std::expected<void, CatalogError> Catalog::ReplaceLeaseImpl(LeaseId lease, const
   for (const auto extent : held->extents) {
     if (std::ranges::binary_search(next, extent)) continue;
     auto& record = *Extent(extent);
-    const auto before = BucketOf(record.view);
+    const auto before = ChargeOf(record.view);
     base::Check(record.view.leases != 0, "replacing a held extent");
     --record.view.leases;
     Recount(record, before);
@@ -566,7 +573,7 @@ std::expected<void, CatalogError> Catalog::RemoveLeaseExtents(
   for (const auto& [extent, generation] : removed) {
     (void)generation;
     auto& record = *Extent(extent);
-    const auto before = BucketOf(record.view);
+    const auto before = ChargeOf(record.view);
     base::Check(record.view.leases != 0, "removing a held private extent");
     --record.view.leases;
     Recount(record, before);
@@ -588,7 +595,7 @@ std::expected<void, CatalogError> Catalog::ReleaseLease(LeaseId lease) {
     ExtentRecord* record = Extent(extent);
     base::Check(record != nullptr && record->view.leases > 0,
                 "a lease names an extent it does not hold");
-    const Bucket before = BucketOf(record->view);
+    const Charge before = ChargeOf(record->view);
     --record->view.leases;
     Recount(*record, before);
   }
@@ -623,7 +630,7 @@ std::expected<RegistrationId, CatalogError> Catalog::AddRegistration(ExtentId ex
   if (!registration.valid()) {
     return std::unexpected(CatalogError::kExhausted);
   }
-  const Bucket before = BucketOf(record->view);
+  const Charge before = ChargeOf(record->view);
   base::Check(record->view.registrations < UINT32_MAX, "registration count overflow");
   ++record->view.registrations;
   Recount(*record, before);
@@ -638,11 +645,114 @@ std::expected<void, CatalogError> Catalog::RetireRegistration(RegistrationId reg
   ExtentRecord* record = Extent(found->extent);
   base::Check(record != nullptr && record->view.registrations > 0,
               "a registration names an extent it does not hold");
-  const Bucket before = BucketOf(record->view);
+  const Charge before = ChargeOf(record->view);
   --record->view.registrations;
   Recount(*record, before);
   (void)registrations_.Erase(registration);
   return {};
+}
+
+std::expected<ClaimId, CatalogError> Catalog::AddClaim(const Closure& closure) {
+  // All or none: check every extent before changing any.
+  std::vector<std::pair<ExtentId, std::uint64_t>> extents(closure.extents.begin(),
+                                                          closure.extents.end());
+  std::ranges::sort(extents);
+  const auto [first, last] = std::ranges::unique(extents);
+  extents.erase(first, last);
+  if (extents.empty()) {
+    return std::unexpected(CatalogError::kBadRange);
+  }
+  DomainId domain;
+  ExtentId previous;
+  for (const auto& [extent, content_generation] : extents) {
+    if (previous.valid() && previous == extent) {
+      return std::unexpected(CatalogError::kStaleContent);  // two generations of one extent
+    }
+    previous = extent;
+    const ExtentRecord* record = Extent(extent);
+    if (record == nullptr) {
+      return std::unexpected(CatalogError::kUnknownId);
+    }
+    const ExtentView& view = record->view;
+    if (view.descriptor.memory_class != MemoryClass::kLiveState ||
+        view.descriptor.recovery != Recovery::kPreserve) {
+      return std::unexpected(CatalogError::kWrongState);  // only state is retained
+    }
+    if (domain.valid() && domain != view.descriptor.domain) {
+      return std::unexpected(CatalogError::kBadRange);
+    }
+    domain = view.descriptor.domain;
+    if (view.state != ExtentState::kResident) {
+      return std::unexpected(CatalogError::kNotResident);
+    }
+    if (view.content_generation != content_generation || view.discarded) {
+      return std::unexpected(CatalogError::kStaleContent);
+    }
+    if (view.claims == UINT32_MAX) {
+      return std::unexpected(CatalogError::kExhausted);
+    }
+  }
+  const ClaimId claim = claims_.Insert(Claim{.domain = domain, .extents = std::move(extents)});
+  if (!claim.valid()) {
+    return std::unexpected(CatalogError::kExhausted);
+  }
+  for (const auto& [extent, content_generation] : claims_.Find(claim)->extents) {
+    (void)content_generation;
+    ExtentRecord& record = *Extent(extent);
+    const Charge before = ChargeOf(record.view);
+    ++record.view.claims;
+    Recount(record, before);
+  }
+  return claim;
+}
+
+std::expected<void, CatalogError> Catalog::DropClaim(ClaimId claim) {
+  const Claim* found = claims_.Find(claim);
+  if (found == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  for (const auto& [extent, content_generation] : found->extents) {
+    (void)content_generation;
+    ExtentRecord* record = Extent(extent);
+    base::Check(record != nullptr && record->view.claims > 0,
+                "a claim names an extent it does not hold");
+    const Charge before = ChargeOf(record->view);
+    --record->view.claims;
+    Recount(*record, before);
+  }
+  (void)claims_.Erase(claim);
+  return {};
+}
+
+std::expected<Closure, CatalogError> Catalog::ClaimClosure(ClaimId claim) const {
+  const Claim* found = claims_.Find(claim);
+  if (found == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  Closure closure;
+  closure.extents = found->extents;
+  Bytes& bytes = closure.bytes_by_domain[found->domain];
+  for (const auto& [extent, content_generation] : found->extents) {
+    (void)content_generation;
+    bytes = Add(bytes, Extent(extent)->view.descriptor.size);
+  }
+  return closure;
+}
+
+std::expected<Bytes, CatalogError> Catalog::BytesFreedByDropping(ClaimId claim) const {
+  const Claim* found = claims_.Find(claim);
+  if (found == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  Bytes freed;
+  for (const auto& [extent, content_generation] : found->extents) {
+    (void)content_generation;
+    const ExtentView& view = Extent(extent)->view;
+    if (view.claims == 1 && view.leases == 0 && view.registrations == 0) {
+      freed = Add(freed, view.descriptor.size);
+    }
+  }
+  return freed;
 }
 
 std::expected<void, CatalogError> Catalog::InvalidateContents(ExtentId extent) {
@@ -655,8 +765,8 @@ std::expected<void, CatalogError> Catalog::InvalidateContents(ExtentId extent) {
       view.descriptor.recovery == Recovery::kFromArtifact) {
     return std::unexpected(CatalogError::kWrongState);
   }
-  if (view.leases > 0 || view.registrations > 0) {
-    return std::unexpected(CatalogError::kHeld);  // consumers may still read it
+  if (view.leases > 0 || view.registrations > 0 || view.claims > 0) {
+    return std::unexpected(CatalogError::kHeld);  // consumers or retained entries read it
   }
   Advance(view.content_generation);
   view.discarded = true;
@@ -722,8 +832,10 @@ std::expected<void, CatalogError> Catalog::ReplaceContents(ExtentId extent) {
       view.leases == 0) {
     return std::unexpected(CatalogError::kWrongState);  // only its lease-holding writer
   }
-  if (view.leases != 1 || view.registrations != 0) {
-    return std::unexpected(CatalogError::kHeld);  // old readers must retire before replacement
+  if (view.leases != 1 || view.registrations != 0 || view.claims != 0) {
+    // Old readers retire before replacement; retained contents are copied
+    // on write, never replaced.
+    return std::unexpected(CatalogError::kHeld);
   }
   Advance(view.content_generation);
   view.discarded = false;
@@ -739,7 +851,9 @@ std::expected<Ticket, CatalogError> Catalog::BeginEvict(ExtentId extent, bool wr
   if (view.state != ExtentState::kResident) {
     return std::unexpected(CatalogError::kWrongState);
   }
-  if (view.leases > 0 || view.registrations > 0) {
+  // A claim keeps the backing too: until block-granular spill (R5), a
+  // claimed block is dropped only after its claims are.
+  if (view.leases > 0 || view.registrations > 0 || view.claims > 0) {
     return std::unexpected(CatalogError::kHeld);
   }
   if (write_back) {
@@ -752,7 +866,7 @@ std::expected<Ticket, CatalogError> Catalog::BeginEvict(ExtentId extent, bool wr
   } else if (!Evictable(view)) {
     return std::unexpected(CatalogError::kNotEvictable);
   }
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   view.state = ExtentState::kEvicting;  // no new lease from here on
   Recount(*record, before);
   record->writing_back = write_back;
@@ -765,7 +879,7 @@ std::expected<void, CatalogError> Catalog::CompleteEvict(const Ticket& ticket) {
     return std::unexpected(record.error());
   }
   ExtentView& view = (*record)->view;
-  const Bucket before = BucketOf(view);
+  const Charge before = ChargeOf(view);
   view.state = ExtentState::kNonresident;
   Advance(view.backing_generation);
   const bool preserved = (*record)->writing_back;
@@ -789,7 +903,7 @@ std::expected<void, CatalogError> Catalog::CancelEvict(const Ticket& ticket) {
   if (!record) {
     return std::unexpected(record.error());
   }
-  const Bucket before = BucketOf((*record)->view);
+  const Charge before = ChargeOf((*record)->view);
   (*record)->view.state = ExtentState::kResident;
   (*record)->writing_back = false;
   Recount(**record, before);
@@ -801,7 +915,7 @@ std::expected<void, CatalogError> Catalog::QuarantineEviction(const Ticket& tick
   if (!record) {
     return std::unexpected(record.error());
   }
-  const Bucket before = BucketOf((*record)->view);
+  const Charge before = ChargeOf((*record)->view);
   (*record)->view.state = ExtentState::kQuarantined;
   (*record)->writing_back = false;
   Recount(**record, before);
@@ -828,7 +942,7 @@ std::vector<std::pair<ExtentId, ExtentView>> Catalog::ExtentsOf(DomainId domain)
 
 std::expected<void, std::string> Catalog::CheckInvariants() const {
   struct Tally {
-    std::uint32_t leases = 0, registrations = 0, resources = 0;
+    std::uint32_t leases = 0, registrations = 0, resources = 0, claims = 0;
   };
   std::map<ExtentId, Tally> tally;
   std::optional<std::string> bad;
@@ -859,6 +973,35 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
     }
     ++tally[registration.extent].registrations;
   });
+  claims_.ForEach([&](ClaimId id, const Claim& claim) {
+    ExtentId previous;
+    for (const auto& [extent, content_generation] : claim.extents) {
+      const ExtentRecord* record = Extent(extent);
+      if (record == nullptr) {
+        fail(std::format("claim {} names {}, which is not in the catalog", id.ToString(),
+                         extent.ToString()));
+        continue;
+      }
+      if (previous.valid() && !(previous < extent)) {
+        fail(std::format("claim {} lists {} twice or out of order", id.ToString(),
+                         extent.ToString()));
+      }
+      previous = extent;
+      const ExtentView& view = record->view;
+      if (view.descriptor.domain != claim.domain ||
+          view.descriptor.memory_class != MemoryClass::kLiveState ||
+          view.descriptor.recovery != Recovery::kPreserve) {
+        fail(std::format("claim {} names {}, which is not live state of its domain", id.ToString(),
+                         extent.ToString()));
+      }
+      if (view.content_generation != content_generation || view.discarded) {
+        fail(std::format("claim {} recorded {} at content generation {}, which is now {}{}",
+                         id.ToString(), extent.ToString(), content_generation,
+                         view.content_generation, view.discarded ? " (discarded)" : ""));
+      }
+      ++tally[extent].claims;
+    }
+  });
   resources_.ForEach([&](ResourceId id, const Resource& resource) {
     for (const Range& range : resource.ranges) {
       const ExtentRecord* record = Extent(range.extent);
@@ -878,8 +1021,8 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
   });
 
   struct Sums {
-    std::uint64_t held = 0, idle = 0, pinned = 0, loading = 0, evicting = 0, quarantined = 0,
-                  registered = 0;
+    std::uint64_t held = 0, retained = 0, idle = 0, pinned = 0, loading = 0, evicting = 0,
+                  quarantined = 0, registered = 0;
     std::array<std::uint64_t, kMemoryClassCount> by_class{};
   };
   std::map<DomainId, Sums> sums;
@@ -894,6 +1037,14 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
     if (view.registrations != seen.registrations) {
       fail(std::format("{} counts {} registrations, {} live registrations name it", name,
                        view.registrations, seen.registrations));
+    }
+    if (view.claims != seen.claims) {
+      fail(std::format("{} counts {} claims, {} live claims name it", name, view.claims,
+                       seen.claims));
+    }
+    if (view.claims > 0 && view.state != ExtentState::kResident) {
+      fail(std::format("{} is claimed {} times but its state is {}", name, view.claims,
+                       static_cast<int>(view.state)));
     }
     if (record.resources != seen.resources) {
       fail(std::format("{} counts {} resource ranges, {} live ranges are placed in it", name,
@@ -912,11 +1063,15 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
     const std::uint64_t size = view.descriptor.size.value();
     sum.registered += size;
     std::uint64_t* bucket = nullptr;
-    switch (BucketOf(view)) {
+    const Charge charge = ChargeOf(view);
+    switch (charge.bucket) {
       case Bucket::kNone:
         break;
       case Bucket::kHeld:
         bucket = &sum.held;
+        break;
+      case Bucket::kRetained:
+        bucket = &sum.retained;
         break;
       case Bucket::kIdle:
         bucket = &sum.idle;
@@ -936,7 +1091,7 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
     }
     if (bucket != nullptr) {
       *bucket += size;
-      sum.by_class.at(static_cast<std::size_t>(view.descriptor.memory_class)) += size;
+      sum.by_class.at(static_cast<std::size_t>(charge.memory_class)) += size;
     }
   });
   domains_.ForEach([&](DomainId id, const Domain& domain) {
@@ -949,6 +1104,7 @@ std::expected<void, std::string> Catalog::CheckInvariants() const {
       }
     };
     same("held", o.held, sum.held);
+    same("retained", o.retained, sum.retained);
     same("idle", o.idle, sum.idle);
     same("pinned", o.pinned, sum.pinned);
     same("loading", o.loading, sum.loading);
