@@ -97,6 +97,18 @@ class RetentionIndexTest : public ::testing::Test {
     return published ? published->entry : 0;
   }
 
+  // A close or compaction release, as ReleaseLedger ends it.
+  std::vector<rt::EndedEntry> Release(const std::vector<rt::EntryId>& ids) {
+    std::vector<rt::EndedEntry> out;
+    out.reserve(ids.size());
+    for (rt::EntryId id : ids) {
+      const auto ended = index.End(id, MissReason::kReleased);
+      EXPECT_TRUE(ended.has_value());
+      if (ended) out.push_back(*ended);
+    }
+    return out;
+  }
+
   const rt::RetainedEntry& Entry(rt::EntryId id) {
     const rt::RetainedEntry* entry = index.Get(id);
     EXPECT_NE(entry, nullptr);
@@ -327,12 +339,12 @@ TEST_F(RetentionIndexTest, RacingSuccessorsBranchAndCloseReleasesBoth) {
   EXPECT_EQ(Entry(parent).grace_turns, 2);
 
   // An unknown or foreign close ends nothing; a repeated close is a no-op.
-  EXPECT_TRUE(index.ReleaseLineage("k2", first.ticket.lineage).empty());
-  EXPECT_TRUE(index.ReleaseLineage("k1", 987'654).empty());
-  const auto released = index.ReleaseLineage("k1", first.ticket.lineage);
+  EXPECT_TRUE(Release(index.LineageEntries("k2", first.ticket.lineage)).empty());
+  EXPECT_TRUE(Release(index.LineageEntries("k1", 987'654)).empty());
+  const auto released = Release(index.LineageEntries("k1", first.ticket.lineage));
   EXPECT_EQ(released.size(), 3U);
   for (const rt::EndedEntry& ended : released) EXPECT_EQ(ended.reason, MissReason::kReleased);
-  EXPECT_TRUE(index.ReleaseLineage("k1", first.ticket.lineage).empty());
+  EXPECT_TRUE(Release(index.LineageEntries("k1", first.ticket.lineage)).empty());
   EXPECT_EQ(index.Stats().entries[1], 0U);
 }
 
@@ -343,8 +355,8 @@ TEST_F(RetentionIndexTest, ClosedConversationMissesWithReasonReleased) {
   Continue(la, a, kT0);
   auto lb = Look(b, kT0);
   const rt::EntryId eb = Continue(lb, b, kT0);
-  ASSERT_EQ(index.ReleaseLineage("k1", la.ticket.lineage).size(), 1U);
-  EXPECT_TRUE(index.ReleaseLineage("k1", la.ticket.lineage).empty());
+  ASSERT_EQ(Release(index.LineageEntries("k1", la.ticket.lineage)).size(), 1U);
+  EXPECT_TRUE(Release(index.LineageEntries("k1", la.ticket.lineage)).empty());
 
   auto lc = Look(c, kT0 + minutes(1));
   ASSERT_TRUE(lc.hit.has_value());
@@ -560,7 +572,7 @@ TEST_F(RetentionIndexTest, TicketsPinNothing) {
   const rt::EntryId next = Continue(queued, Cat(a, {1, 2}), kT0 + minutes(2));
   EXPECT_EQ(Entry(next).lineage, queued.ticket.lineage);
   EXPECT_TRUE(Entry(next).tip);
-  EXPECT_EQ(index.ReleaseLineage("k1", queued.ticket.lineage).size(), 1U);
+  EXPECT_EQ(Release(index.LineageEntries("k1", queued.ticket.lineage)).size(), 1U);
 }
 
 // Fake backend: sliding-window coverage, recurrent snapshot positions.
@@ -616,7 +628,7 @@ TEST_F(RetentionIndexTest, HybridSubagentForksKeepTheParentSnapshot) {
     EXPECT_TRUE(Hit(later).continues);
   }
   EXPECT_EQ(Entry(parent).grace_turns, 2);
-  EXPECT_EQ(index.ReleaseLineage("k1", aux.ticket.lineage).size(), 3U);
+  EXPECT_EQ(Release(index.LineageEntries("k1", aux.ticket.lineage)).size(), 3U);
 }
 
 TEST_F(RetentionIndexTest, ReleaseByAffinityWithinScope) {
@@ -626,14 +638,14 @@ TEST_F(RetentionIndexTest, ReleaseByAffinityWithinScope) {
   const rt::EntryId plain2 = Continue(Look(c, kT0), c, kT0, {}, session);
   const rt::EntryId sub = Continue(Look(b, kT0), b, kT0, {}, agent);
   const rt::EntryId none = Continue(Look(Seq(5, 400), kT0), Seq(5, 400), kT0);
-  EXPECT_TRUE(index.ReleaseAffinity("k2", session).empty());
-  const auto released = index.ReleaseAffinity("k1", session);
+  EXPECT_TRUE(Release(index.AffinityEntries("k2", session)).empty());
+  const auto released = Release(index.AffinityEntries("k1", session));
   ASSERT_EQ(released.size(), 2U);
   EXPECT_EQ(index.Get(plain), nullptr);
   EXPECT_EQ(index.Get(plain2), nullptr);
   EXPECT_NE(index.Get(sub), nullptr);  // an absent agent ID matches only absent
   EXPECT_NE(index.Get(none), nullptr);
-  EXPECT_TRUE(index.ReleaseAffinity("k1", session).empty());
+  EXPECT_TRUE(Release(index.AffinityEntries("k1", session)).empty());
 }
 
 TEST_F(RetentionIndexTest, ScopeShareAndTotalCaps) {
@@ -808,7 +820,7 @@ TEST_F(RetentionIndexTest, EndedEntriesExplainMissesAtTheirExactEnd) {
   auto la = Look(Cat(s, Seq(10'000, 38)), kT0);  // 550 tokens over S
   Prefix(la, s, kT0);
   Continue(la, Cat(s, Seq(10'000, 38)), kT0);
-  ASSERT_EQ(index.ReleaseLineage("k1", la.ticket.lineage).size(), 1U);
+  ASSERT_EQ(Release(index.LineageEntries("k1", la.ticket.lineage)).size(), 1U);
   auto resume = Look(Cat(Cat(s, Seq(10'000, 38)), Seq(11'000, 9)), kT0 + minutes(1));
   EXPECT_EQ(Hit(resume).reuse, s.size());
   EXPECT_EQ(resume.reason, MissReason::kReleased);

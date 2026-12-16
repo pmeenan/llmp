@@ -159,4 +159,22 @@ std::string ToHex(const Sha256Digest& digest) {
   return hex;
 }
 
+Sha256Digest HmacSha256(std::span<const std::uint8_t> key, std::span<const std::byte> message) {
+  std::array<std::uint8_t, 64> block{};
+  if (key.size() > block.size()) {
+    const Sha256Digest hashed = Sha256().Update(std::as_bytes(key)).Finish();
+    std::ranges::copy(hashed, block.begin());
+  } else {
+    std::ranges::copy(key, block.begin());
+  }
+  std::array<std::byte, 64> ipad{};
+  std::array<std::byte, 64> opad{};
+  for (std::size_t i = 0; i < block.size(); ++i) {
+    ipad[i] = static_cast<std::byte>(block[i] ^ 0x36U);
+    opad[i] = static_cast<std::byte>(block[i] ^ 0x5cU);
+  }
+  const Sha256Digest inner = Sha256().Update(ipad).Update(message).Finish();
+  return Sha256().Update(opad).Update(std::as_bytes(std::span(inner))).Finish();
+}
+
 }  // namespace llmp::base

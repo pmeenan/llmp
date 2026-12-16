@@ -143,6 +143,20 @@ struct RetainedEntry {
 // active tips (R6's victim order).
 bool PastGrace(const RetainedEntry& entry);
 
+// Whether an input under `domain_digest` and `conditioning` whose tokens are
+// `tokens` reaches a non-empty `reached` input: it holds exactly its tokens,
+// and under the same domain its media, through `reached`'s end (D-055 "Release").
+bool ReachesInput(const base::Xxh3Digest& domain_digest,
+                  std::span<const ConditioningInput> conditioning,
+                  std::span<const std::int32_t> tokens, const base::Xxh3Digest& reached_digest,
+                  std::span<const ConditioningInput> reached_conditioning,
+                  std::span<const std::int32_t> reached);
+
+// ReachesInput for continuation `entry`'s recorded input end.
+bool ReachesInputEnd(const RetainedEntry& entry, const base::Xxh3Digest& domain_digest,
+                     std::span<const ConditioningInput> conditioning,
+                     std::span<const std::int32_t> tokens);
+
 struct EndedEntry {
   EntryId id = 0;
   EntryClass entry_class = EntryClass::kPrefix;
@@ -160,7 +174,9 @@ struct RetentionQuery {
 };
 
 // What admission carries to retirement. Holds no entry: an entry ended in
-// between is simply not superseded.
+// between is simply not superseded. Serving keeps it in ReleaseLedger, which
+// withholds a continuation that a close or compaction signal covered; only
+// the ledger publishes continuations.
 struct RetentionTicket {
   PrefixDomain domain;
   std::string scope;
@@ -245,10 +261,12 @@ class RetentionIndex {
   std::optional<EndedEntry> RetireFinal(const RetentionTicket& ticket,
                                         RetentionClock::time_point now);
 
-  // Release (D-041, D-045): within `scope` only; a foreign or unknown lineage
-  // or affinity ends nothing.
-  std::vector<EndedEntry> ReleaseLineage(std::string_view scope, LineageId lineage);
-  std::vector<EndedEntry> ReleaseAffinity(std::string_view scope, const Affinity& affinity);
+  // What a close or a compaction signal releases (D-041, D-045): the
+  // continuation entries of `scope` in `lineage`, or with `affinity`; none
+  // for a foreign or unknown one. ReleaseLedger ends them with End, after
+  // matching the requests they suppress.
+  std::vector<EntryId> LineageEntries(std::string_view scope, LineageId lineage) const;
+  std::vector<EntryId> AffinityEntries(std::string_view scope, const Affinity& affinity) const;
 
   // Ends one entry for a reason found outside the index (capacity, spill,
   // integrity); unknown ids end nothing.
@@ -288,6 +306,8 @@ class RetentionIndex {
   EndedEntry Remove(EntryId id, MissReason reason);
   template <typename Match>
   std::vector<EndedEntry> RemoveWhere(Match match, MissReason reason);
+  template <typename Match>
+  std::vector<EntryId> ContinuationsWhere(std::string_view scope, Match match) const;
 
   RetentionBounds bounds_;
   std::uint64_t sequence_ = 0;  // ids, lineages and branches

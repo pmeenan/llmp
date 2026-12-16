@@ -139,6 +139,25 @@ bool PastGrace(const RetainedEntry& entry) {
   return entry.entry_class == EntryClass::kContinuation && !entry.tip && entry.grace_turns == 0;
 }
 
+bool ReachesInput(const base::Xxh3Digest& domain_digest,
+                  std::span<const ConditioningInput> conditioning,
+                  std::span<const std::int32_t> tokens, const base::Xxh3Digest& reached_digest,
+                  std::span<const ConditioningInput> reached_conditioning,
+                  std::span<const std::int32_t> reached) {
+  const std::size_t end = reached.size();
+  return end > 0 && reached_digest == domain_digest && tokens.size() >= end &&
+         std::ranges::equal(reached, tokens.first(end)) &&
+         ConditioningDivergence(reached_conditioning, conditioning, 0, end) == end;
+}
+
+bool ReachesInputEnd(const RetainedEntry& entry, const base::Xxh3Digest& domain_digest,
+                     std::span<const ConditioningInput> conditioning,
+                     std::span<const std::int32_t> tokens) {
+  return entry.entry_class == EntryClass::kContinuation && entry.input_end <= entry.tokens.size() &&
+         ReachesInput(domain_digest, conditioning, tokens, entry.domain_digest, entry.conditioning,
+                      std::span(entry.tokens).first(entry.input_end));
+}
+
 RetentionClock::time_point RetentionClock::now() noexcept {
   return time_point(platform::SinceBoot());
 }
@@ -483,23 +502,27 @@ std::vector<EndedEntry> RetentionIndex::RemoveWhere(Match match, MissReason reas
   return ended;
 }
 
-std::vector<EndedEntry> RetentionIndex::ReleaseLineage(std::string_view scope, LineageId lineage) {
-  return RemoveWhere(
-      [&](const RetainedEntry& entry) {
-        return entry.entry_class == EntryClass::kContinuation && entry.lineage == lineage &&
-               entry.scope == scope;
-      },
-      MissReason::kReleased);
+template <typename Match>
+std::vector<EntryId> RetentionIndex::ContinuationsWhere(std::string_view scope, Match match) const {
+  std::vector<EntryId> out;
+  for (const auto& [id, entry] : entries_) {
+    if (entry.entry_class == EntryClass::kContinuation && entry.scope == scope && match(entry)) {
+      out.push_back(id);
+    }
+  }
+  return out;
 }
 
-std::vector<EndedEntry> RetentionIndex::ReleaseAffinity(std::string_view scope,
-                                                        const Affinity& affinity) {
-  return RemoveWhere(
-      [&](const RetainedEntry& entry) {
-        return entry.entry_class == EntryClass::kContinuation && entry.scope == scope &&
-               entry.affinity == affinity;
-      },
-      MissReason::kReleased);
+std::vector<EntryId> RetentionIndex::LineageEntries(std::string_view scope,
+                                                    LineageId lineage) const {
+  return ContinuationsWhere(scope,
+                            [&](const RetainedEntry& entry) { return entry.lineage == lineage; });
+}
+
+std::vector<EntryId> RetentionIndex::AffinityEntries(std::string_view scope,
+                                                     const Affinity& affinity) const {
+  return ContinuationsWhere(scope,
+                            [&](const RetainedEntry& entry) { return entry.affinity == affinity; });
 }
 
 std::optional<EndedEntry> RetentionIndex::End(EntryId id, MissReason reason) {

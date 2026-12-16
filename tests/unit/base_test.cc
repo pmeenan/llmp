@@ -109,6 +109,23 @@ TEST(Sha256, MatchesTheStandardsExamples) {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 }
 
+// RFC 4231 test cases 1, 2 and 6 (a key longer than a block).
+TEST(HmacSha256, MatchesRfc4231) {
+  const auto hmac = [](std::span<const std::uint8_t> key, std::string_view message) {
+    return llmp::base::ToHex(llmp::base::HmacSha256(key, std::as_bytes(std::span(message))));
+  };
+  const std::vector<std::uint8_t> key1(20, 0x0b);
+  EXPECT_EQ(hmac(key1, "Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+  const std::string_view jefe = "Jefe";
+  const std::vector<std::uint8_t> key2(jefe.begin(), jefe.end());
+  EXPECT_EQ(hmac(key2, "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+  const std::vector<std::uint8_t> key6(131, 0xaa);
+  EXPECT_EQ(hmac(key6, "Test Using Larger Than Block-Size Key - Hash Key First"),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
 // Lengths around the padding's boundaries, against Python's hashlib.
 TEST(Sha256, PadsEveryLengthAroundABlock) {
   EXPECT_EQ(Sha256Hex(std::string(55, 'x')),

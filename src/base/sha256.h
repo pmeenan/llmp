@@ -41,6 +41,9 @@ class Sha256 {
 // Lower-case hexadecimal.
 std::string ToHex(const Sha256Digest& digest);
 
+// HMAC-SHA256 (RFC 2104) of `message` under `key`.
+Sha256Digest HmacSha256(std::span<const std::uint8_t> key, std::span<const std::byte> message);
+
 }  // namespace llmp::base
 
 #endif  // LLMP_BASE_SHA256_H_

@@ -228,7 +228,10 @@ other's.
 - Closing a handle releases every continuation entry published by requests
   that received it. The close record also covers every request admitted or
   queued at close time that received the handle or whose input reaches a
-  released entry's recorded end: none of them publishes a continuation
+  released entry's recorded end or the whole input of a request that
+  received the handle (a retry of a turn still in flight, before it has
+  published anything; an expired entry and a request already covered by
+  an earlier close of the handle count for neither): none of them publishes a continuation
   entry, so a late completion or a turn queued before the close cannot
   recreate one. Admitted work completes or cancels normally. The record
   sets an idempotent publication-suppression flag on each matched request
@@ -506,6 +509,29 @@ that could not serve (expired, insufficient coverage) and from digest-only
 records of ended entries at their exact end (`ComputePrefixEndpointKey`),
 bounded by the two entry caps; an ended entry under the same artifact but
 another plan reports incompatible identity.
+
+**As built: release (M6).** `runtime/retention_release.h`'s ledger keeps a
+record for each in-flight request from arrival to retirement (its identity,
+scope, input tokens, hashed affinity, mode and, once admitted, its ticket)
+and is the only path that publishes continuations. A lineage handle is
+stateless: an HMAC-SHA256 synthetic-IV encryption of the lineage under the
+caller's scope and a process-ephemeral random key, so the global lineage
+counter never leaves the process, a handle opens only in its own scope and
+nothing needs bounding or expiring; a handle stays meaningful while its
+lineage has entries or in-flight requests and is a no-op afterwards and
+after a restart. Session and agent IDs are hashed under the same key. A
+close or a compaction signal ends the matching entries (an entry already
+past its idle cap as expired) and sets each matched record's suppression
+flag. A close matches the requests that were issued the handle, and those
+whose input reaches an unexpired entry of the lineage at its recorded end or
+the whole input of a handle holder that no earlier close of the handle
+covered; an expired entry covers nothing whether or not maintenance swept
+it, and a request arriving after a close is not covered by a repeated one.
+The suppression flag also withholds the record's handle and its lookup's
+refresh at admission; final and no-retain requests (and `auxiliary`, mapped to
+no-retain) never refresh or publish a continuation, and a final request's
+retirement releases the tip it continued. Wire names, the close route and
+the header schedule remain M6 API design.
 
 ## M6 acceptance workload
 
