@@ -12,8 +12,10 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <thread>
+#include <utility>
 
 #include "base/json.h"
 #include "base/media.h"
@@ -147,6 +149,7 @@ class TranscriptExchange final : public api::Exchange {
     return inner_.Continue();
   }
   bool Continue() override { return inner_.Continue(); }
+  void Generated() override { inner_.Generated(); }
   bool Paused() const override { return inner_.Paused(); }
   bool timed_out() const override { return inner_.timed_out(); }
   std::string text;
@@ -287,6 +290,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   }
   std::optional<api::Error> token_problem;
   std::optional<api::Error> constraint_problem;
+  options.on_unit = [&exchange] { exchange.Generated(); };  // /metrics' TTFT and ITL
   options.on_tokens = [&](std::span<const std::int32_t> fresh) {
     server_.TouchActivity();
     const std::uint64_t held =
@@ -295,6 +299,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     return !token_problem && output.Push(fresh);
   };
   std::uint32_t reused = 0;
+  bool reuse_counted = false;  // the turn's first reuse is in /metrics (a retry's is not the turn's)
   PrefillRun prefill;
   // Each chunk is a unit the watchdog allows for its rows (watchdog.h).
   const PrefillGoOn go_on = [&exchange](std::uint32_t rows) {
@@ -387,12 +392,14 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     std::vector<float> last;
     const std::uint32_t prefix_boundary =
         service_detail::ServingPrefixBoundary(rendered.prefix_boundary);
-    if (auto r = media.empty()
-                     ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on,
-                                       &prefill, false, resume != nullptr, prefix_boundary)
-                     : l.PrepareMediaPrompt(tokens, media, rendered.stable_boundary, last, reused,
-                                            go_on, &prefill, prefix_boundary);
-        !r) {
+    auto r = media.empty()
+                 ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill,
+                                   false, resume != nullptr, prefix_boundary)
+                 : l.PrepareMediaPrompt(tokens, media, rendered.stable_boundary, last, reused,
+                                        go_on, &prefill, prefix_boundary);
+    // Its reuse is known: /metrics' prefix-cache query, once a turn.
+    if (resume == nullptr && !std::exchange(reuse_counted, true)) l.CountTurnReuse(prompt, reused);
+    if (!r) {
       return capacity(r, "the prompt could not be processed: ");
     }
     if (prefill.stopped || max_tokens == 0 || generation.stopped ||
@@ -420,7 +427,9 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     return capacity(generated, "the generation failed: ");
   };
   bool opening_refused = false;
+  serial_ = &l;  // /metrics' KV-cache usage reads its default branch while it runs
   auto ran = needs_model ? InRequestRelieving(l, run, exchange, opening_refused) : Status{};
+  serial_ = nullptr;
   if (!ran && opening_refused) {
     if (!exchange.Continue()) return so_far(0);
     Say(log_, std::format("{}'s request could not open for room: refused", m->name()));
@@ -617,6 +626,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   }
   Generation generation;
   MemoryCharge token_charge;
+  options.on_unit = [&exchange] { exchange.Generated(); };  // /metrics' TTFT and ITL
   options.on_tokens = [&](std::span<const std::int32_t> fresh) {
     server_.TouchActivity();
     if (auto refused = FundHistory(token_charge, *memory_,
@@ -645,12 +655,17 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   const ScopedReclaim reclaim(llm, SerialReclaim(llm), SerialRoom(llm));
   SerialCapacity capacity(llm);
   bool opening_refused = false;
+  bool prompted = false;  // its prompt began: a prefix-cache query that reuses nothing
+  serial_ = &llm;
   auto ran = InRequestRelieving(
       llm,
       [&]() -> Status {
         llm.default_branch().set_principal_scope(request.options.principal_scope);
         if (auto cleared = llm.Clear(); !cleared) {
           return cleared;
+        }
+        if (!std::exchange(prompted, true)) {
+          llm.CountTurnReuse(static_cast<std::uint32_t>(tokens.size()), 0);
         }
         std::vector<float> last;
         const PrefillGoOn go_on = [&](std::uint32_t rows) {
@@ -681,6 +696,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
         return capacity(llm.Generate(last, options, generation), "the generation failed: ");
       },
       exchange, opening_refused);
+  serial_ = nullptr;
   if (!ran && opening_refused) {
     Say(log_,
         std::format("{}'s literal completion could not open for room: refused", model->name()));
@@ -2373,6 +2389,11 @@ std::optional<api::Error> NodeBackend::ActivateFor(Served& m, std::string_view w
   (void)server_.node().TakeHangCancelled();  // asked after the work (D-102)
   SwapParts parts;
   auto activated = server_.Activate(m, parts);
+  if (activated) {  // a completed swap (SwapParts' measurements, /metrics)
+    ++swaps_;
+    swap_seconds_.Observe(parts.total);
+    swap_read_bytes_ += parts.read_bytes;
+  }
   if (parts.requested != Clock::time_point{}) pending_swaps_.push_back(std::move(parts));
   if (activated) {
     return std::nullopt;
@@ -2445,6 +2466,70 @@ api::Error NodeBackend::HungFailure() {
                  "the model's work hung and was cancelled, and the model was reset: retry the "
                  "request",
                  "backend_hung");
+}
+
+double NodeBackend::KvCacheUsage(const Llm& model) const {
+  const std::uint64_t capacity = std::uint64_t{model.slots()} * model.usable_context();
+  if (capacity == 0) return 0.0;
+  std::uint64_t held = 0;
+  if (cohort_model_ == &model) {
+    for (const ChatWork* frame : cohort_) {
+      if (frame != nullptr) held += model.StatePositions(frame->branch);
+    }
+  }
+  if (serial_ == &model) held += model.StatePositions(model.default_branch());
+  return std::min(1.0, static_cast<double>(held) / static_cast<double>(capacity));
+}
+
+void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
+  // The served LLMs never change after Start: registered in their order
+  // the first time, then walked alongside them (no lookup per alias).
+  std::size_t at = 0;
+  for (const auto& served : server_.models()) {
+    if (!served->llm()) continue;
+    const auto& l = static_cast<const Llm&>(*served);
+    std::span<metrics::ModelSeries> all = metrics.models();
+    metrics::ModelSeries* found = at < all.size() && all[at].alias == l.name() ? &all[at] : nullptr;
+    if (found == nullptr) {
+      metrics.Register(l.name());
+      found = metrics.Find(l.name());
+    }
+    ++at;
+    metrics::ModelSeries& series = *found;
+    const Llm::Counts& counts = l.counts();
+    series.prefix_cache_queries = counts.prefix_queries;
+    series.prefix_cache_hits = counts.prefix_hits;
+    // The turns' reused tokens and every prompt row run since: the
+    // prompts' tokens, cache hits included, as vLLM counts them.
+    series.prompt_tokens = counts.prefix_hits + counts.prompt_rows;
+    series.generation_tokens = counts.generated_tokens;
+    series.spec_decode_drafts = counts.drafts;
+    series.spec_decode_draft_tokens = counts.drafted;
+    series.spec_decode_accepted_tokens = counts.accepted;
+    const Llm::SpillStats& spill = l.spill_stats();
+    series.spills = spill.spills;
+    series.spilled_bytes = spill.spilled_bytes;
+    series.spill_seconds = spill.spill_seconds;
+    series.restores = spill.restores;
+    series.restored_bytes = spill.restored_bytes;
+    series.restore_seconds = spill.restore_seconds;
+    series.resident = server_.resident() == served.get();
+    series.kv_cache_usage = series.resident ? std::optional<double>(KvCacheUsage(l)) : std::nullopt;
+  }
+  metrics::NodeSeries& node = metrics.node();
+  node.swaps = swaps_;
+  node.swap_seconds = swap_seconds_;
+  node.swap_read_bytes = swap_read_bytes_;
+  node.page_in_events = server_.page_in_events();
+  node.budget_bytes = server_.budget();
+  const auto charged = [&node](metrics::MemoryPart part) -> std::uint64_t& {
+    return node.charged_bytes.at(static_cast<std::size_t>(part));
+  };
+  charged(metrics::MemoryPart::kFixed) = server_.fixed_bytes();
+  charged(metrics::MemoryPart::kWorkspace) = server_.workspace_bytes();
+  charged(metrics::MemoryPart::kPlanFloor) = server_.plan_floor_bytes();
+  charged(metrics::MemoryPart::kRequest) = server_.node().request_charged();
+  charged(metrics::MemoryPart::kToken) = server_.node().token_charged();
 }
 
 std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(

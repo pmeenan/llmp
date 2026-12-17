@@ -1133,6 +1133,8 @@ class Server::Stream final : public Exchange {
   bool ToolCall(const chat::ToolUsePart& call) override;
   bool Stopped() const override { return text_.stopped(); }
   bool Continue() override;
+  // Its TTFT or ITL (/metrics), from when it was queued (Pending::emitted).
+  void Generated() override;
   bool Paused() const override;
   bool timed_out() const override { return timed_out_; }
   bool Yielding() const override;

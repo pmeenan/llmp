@@ -1146,6 +1146,38 @@ TEST_F(LlmPromptSessions, AnIdleBranchReleasesItsRetainedStateForItsPeers) {
   EXPECT_THAT(State(0), ElementsAre(3));
 }
 
+// A prompt set aside mid-prefill (NodeBackend::Preempt) and begun again
+// reuses the rows it ran itself: the restart's reuse is not the turn's.
+// began() says the first session reused or ran rows, so the cohort keeps
+// that session's reuse as the turn's (ChatWork::turn_reuse; its usage's
+// cached tokens and /metrics' prefix-cache hits).
+TEST_F(LlmPromptSessions, APromptBegunAgainAfterAPreemptionReusesItsOwnRows) {
+  StartPrompts(64, 8);
+  const auto prompt = Prompt(40, 3);
+  auto first = BranchAt(0).BeginPrompt(prompt);
+  ASSERT_TRUE(first);
+  EXPECT_FALSE((*first)->began());
+  // Its reuse (nothing), then two chunks of rows.
+  for (int unit = 0; unit < 3; ++unit) ASSERT_TRUE((*first)->Advance());
+  EXPECT_EQ((*first)->reused(), 0U);
+  const std::uint32_t ran = (*first)->run().end;
+  EXPECT_GT(ran, 0U);
+  EXPECT_LT(ran, prompt.size());
+  EXPECT_TRUE((*first)->began());
+  const std::uint32_t turn_reuse = (*first)->reused();
+  Cancel(**first);
+  const auto prompt_rows = llm_->counts().prompt_rows;
+  EXPECT_EQ(prompt_rows, ran);
+  auto again = BranchAt(0).BeginPrompt(prompt);
+  ASSERT_TRUE(again);
+  Finish(**again);
+  EXPECT_EQ((*again)->reused(), ran);  // its own rows, not the turn's reuse
+  EXPECT_EQ(turn_reuse, 0U);
+  // Every row ran once: the turn's prompt tokens are its reuse plus them.
+  EXPECT_EQ(llm_->counts().prompt_rows, prompt.size());
+  EXPECT_EQ(turn_reuse + llm_->counts().prompt_rows, prompt.size());
+}
+
 TEST_F(LlmPromptSessions, APreemptedGenerationResumesFromItsRebuiltStateWithoutRepeatingTokens) {
   for (const bool sampled : {false, true}) {
     StartCapacity();

@@ -48,6 +48,7 @@
 #include "platform/sockets.h"
 #include "runtime/api_server.h"
 #include "runtime/api_server_internal.h"
+#include "runtime/metrics.h"
 
 namespace llmp::runtime::api {
 using server_detail::kAcceptPause;
@@ -869,6 +870,14 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
+  // Prometheus scrapes (D-044): behind the key like every route but the
+  // probes and discovery.
+  if (request.path == "/metrics" && options_.metrics != nullptr) {
+    if (request.method != "GET") {
+      return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
   if (request.path == "/llmp/v1/ignored-fields" && c.peer_loopback) {
     if (request.method != "GET") {
       return method_not_allowed("GET");
@@ -1121,6 +1130,21 @@ void Server::OnRequest(Connection& c, http::Request request) {
       if (request.method != "HEAD") {
         channel->PutBody(body);
       }
+      channel->PutEnd();
+    }
+    Flush(c);
+    return;
+  }
+  if (request.path == "/metrics" && options_.metrics != nullptr) {
+    // Rendered here on the I/O thread from the driver's last published
+    // snapshot (a pointer copy under the registry's own mutex): no wait on
+    // the driver, no catalog or scheduler lock (D-007). Counts and model
+    // aliases only (D-014).
+    const std::string body = metrics::Render(*options_.metrics->Latest());
+    {
+      const std::scoped_lock lock(mutex_);
+      channel->PutHead(200, metrics::kContentType, body.size());
+      channel->PutBody(body);
       channel->PutEnd();
     }
     Flush(c);

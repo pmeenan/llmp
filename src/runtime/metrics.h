@@ -80,8 +80,8 @@ class Histogram {
   std::uint64_t count_ = 0;
 };
 
-// One registered LLM alias's series. Counters only ever grow; the hook
-// named beside each is where slice A3 adds to it.
+// One registered LLM alias's series. Counters only ever grow; the source
+// named beside each is where its count arises (docs/runtime-serving.md#metrics).
 struct ModelSeries {
   explicit ModelSeries(std::string alias_in) : alias(std::move(alias_in)) {}
   std::string alias;  // the `model_name` label
@@ -96,8 +96,8 @@ struct ModelSeries {
   // vllm:generation_tokens_total: tokens each unit commits.
   std::uint64_t generation_tokens = 0;
   // vllm:spec_decode_num_drafts_total / _num_draft_tokens_total /
-  // _num_accepted_tokens_total: Llm::Counts' speculative_units, drafted,
-  // accepted.
+  // _num_accepted_tokens_total: Llm::Counts' drafts (units that proposed
+  // any), drafted, accepted.
   std::uint64_t spec_decode_drafts = 0;
   std::uint64_t spec_decode_draft_tokens = 0;
   std::uint64_t spec_decode_accepted_tokens = 0;
@@ -169,6 +169,8 @@ class Metrics {
   // Driver only. The alias's live series, null if unregistered; valid
   // until the next Register (look it up at the hook, never keep it).
   ModelSeries* Find(std::string_view alias);
+  // Driver only: every registered alias's live series (valid as Find's).
+  std::span<ModelSeries> models() { return live_.models; }
   NodeSeries& node() { return live_.node; }
   // Driver only: publishes the live values.
   void Publish();

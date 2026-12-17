@@ -71,6 +71,7 @@
 #include "runtime/hang_ladder.h"
 #include "runtime/http.h"
 #include "runtime/intake_limits.h"
+#include "runtime/metrics.h"
 #include "runtime/pdf_extract.h"
 #include "runtime/watchdog.h"
 #include "spec/decision.h"
@@ -3167,10 +3168,12 @@ class FakeBackend final : public api::Backend {
       return std::unexpected(api::Error{
           .status = 500, .type = "server_error", .message = "failed", .param = {}, .code = {}});
     }
-    if (text == "block") {
+    if (text == "block" || text == "blocknext") {
       started.store(true);
       while (!release.load()) {
-        if (!exchange.Continue()) {
+        // "blocknext": each poll a decode unit (Next), as a serial decode's.
+        if (!exchange.Continue() ||
+            (text == "blocknext" && !exchange.Next(llmp::runtime::Phase::kDecode, 0))) {
           cancelled.store(true);
           return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = false};
         }
@@ -3259,8 +3262,17 @@ class FakeBackend final : public api::Backend {
       started.store(true);
       return Pour(exchange, 0);
     }
+    if (text == "held") {
+      // Tokens committed whose text is held back (a tool call's, a stop
+      // string's): `/metrics` times them all the same.
+      exchange.Generated();
+      exchange.Generated();
+      return api::Completion{.completion_tokens = 2, .cached_tokens = 0, .stopped = true};
+    }
+    exchange.Generated();  // each unit's tokens, as the node backend reports them
     (void)exchange.Reasoning("hmm");
     const std::size_t half = text.size() / 2;
+    exchange.Generated();
     const bool go = exchange.Content(text.substr(0, half)) && exchange.Content(text.substr(half));
     return api::Completion{.completion_tokens = go ? 4U : 3U, .cached_tokens = 2, .stopped = go};
   }
@@ -3647,6 +3659,13 @@ class FakeBackend final : public api::Backend {
   std::atomic<bool> release{false};
   std::atomic<bool> cancelled{false};
   std::atomic<std::size_t> pending_registrations{0};  // PendingRegistrations' answer
+  // `/metrics` (D-044): as the node backend does, the backend registers its
+  // LLM aliases and writes its own values before each publication.
+  void SampleMetrics(llmp::runtime::metrics::Metrics& metrics) override {
+    metrics.Register("alpha");
+    ++metrics_samples;
+  }
+  std::atomic<std::uint64_t> metrics_samples{0};
   std::atomic<bool> poured{false};
   static constexpr int kPourPieces = 8192;
   std::atomic<unsigned> literal_calls{0};
@@ -4231,6 +4250,9 @@ class ServerTest : public ::testing::Test {
     ASSERT_TRUE(backend_.started.load());
   }
 
+  // `/metrics`' registry (ServerOptions::metrics): before the server, so
+  // it outlives any server a failed assertion leaves running.
+  llmp::runtime::metrics::Metrics metrics_{"9.9.9"};
   FakeBackend backend_;
   std::unique_ptr<FakeCooperative> cooperative_;
   std::optional<api::Server> server_;
@@ -6494,6 +6516,7 @@ TEST_F(ServerTest, APausedStreamYieldsItsPlaceOnTheSerialPath) {
   api::ServerOptions options;
   options.intake.stream_buffer = std::size_t{64} << 10U;
   options.yield_after = std::chrono::milliseconds(200);
+  options.metrics = &metrics_;  // llmp_request_yields_total (D-044)
   Start(options);
   const int pour = Open(4096);
   ASSERT_TRUE(llmp::runtime::http::WriteAll(pour, Post(Chat("pour", R"(,"stream":true)"))));
@@ -6504,6 +6527,7 @@ TEST_F(ServerTest, APausedStreamYieldsItsPlaceOnTheSerialPath) {
               AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr("queued")));
   EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
   EXPECT_GE(backend_.yields.load(), 1U);
+  EXPECT_TRUE(WaitFor([&] { return metrics_.Latest()->node.request_yields == 1; }));
   EXPECT_FALSE(backend_.poured.load());
   // Parked while its client does not read: not taken up only to yield
   // again; once it reads, it continues.
@@ -10129,6 +10153,81 @@ TEST_F(ServerTest, ProbesNeedNoCredentialsAndTrackPendingRegistration) {
   // Neighbouring paths are not probes: they need the key.
   EXPECT_THAT(Exchange("GET /healthz/x HTTP/1.1\r\nHost: localhost\r\n\r\n"),
               StartsWith("HTTP/1.1 401 "));
+}
+
+// D-044: GET /metrics on the chat listener renders the driver's last
+// published snapshot as Prometheus 0.0.4 text, behind the key when one is
+// set (unlike the probes); a request counts as running once taken up, and
+// its first committed tokens are its time to first token.
+TEST_F(ServerTest, MetricsServeThePublishedSnapshotBehindTheKey) {
+  Stop();
+  api::ServerOptions options;
+  options.api_keys = {"sk-metrics"};
+  options.metrics = &metrics_;
+  Start(options);
+  backend_.release.store(false);  // Stop released the first server's backend
+  constexpr std::string_view kKey = "Authorization: Bearer sk-metrics\r\n";
+  const auto scrape = [&](std::string_view extra) {
+    return Exchange(std::format("GET /metrics HTTP/1.1\r\nHost: localhost\r\n{}\r\n", extra));
+  };
+  EXPECT_THAT(scrape(""), StartsWith("HTTP/1.1 401 "));
+  // The idle driver publishes too: the backend's aliases appear.
+  ASSERT_TRUE(WaitFor([&] { return backend_.metrics_samples.load() > 0; }));
+  const auto body = [&] { return BodyOf(scrape(kKey)); };
+  ASSERT_TRUE(WaitFor([&] { return body().contains(R"(model_name="alpha")"); }));
+  const std::string idle = scrape(kKey);
+  EXPECT_THAT(idle, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(idle, HasSubstr("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+  EXPECT_THAT(BodyOf(idle), HasSubstr(R"(llmp_build_info{version="9.9.9"} 1.0)"));
+  EXPECT_THAT(BodyOf(idle), HasSubstr(R"(vllm:num_requests_running{model_name="alpha"} 0.0)"));
+
+  // Taken up (published at its admission), it runs, and one queued behind
+  // it waits (published at the running one's units); done, neither does.
+  // Each request's first unit of tokens is its time to first token, its
+  // later ones inter-token latencies.
+  const int running = Connect(Post(Chat("blocknext"), kKey));
+  WaitStarted();
+  EXPECT_TRUE(WaitFor(
+      [&] { return body().contains(R"(vllm:num_requests_running{model_name="alpha"} 1.0)"); }));
+  const int queued = Connect(Post(Chat("Hello world"), kKey));
+  EXPECT_TRUE(WaitFor(
+      [&] { return body().contains(R"(vllm:num_requests_waiting{model_name="alpha"} 1.0)"); }));
+  backend_.release.store(true);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(running, pending), StartsWith("HTTP/1.1 200 "));
+  (void)::close(running);
+  pending.clear();
+  EXPECT_THAT(ReadResponse(queued, pending), StartsWith("HTTP/1.1 200 "));
+  (void)::close(queued);
+  EXPECT_TRUE(WaitFor([&] {
+    const std::string text = body();
+    return text.contains(R"(vllm:num_requests_running{model_name="alpha"} 0.0)") &&
+           text.contains(R"(vllm:num_requests_waiting{model_name="alpha"} 0.0)") &&
+           text.contains(R"(vllm:time_to_first_token_seconds_count{model_name="alpha"} 2.0)") &&
+           text.contains(R"(vllm:inter_token_latency_seconds_count{model_name="alpha"} 2.0)");
+  }));
+  // Tokens whose text is held back still time: its first is a TTFT though
+  // no output was sent yet.
+  EXPECT_THAT(Exchange(Post(Chat("held"), kKey)), StartsWith("HTTP/1.1 200 "));
+  EXPECT_TRUE(WaitFor([&] {
+    const std::string text = body();
+    return text.contains(R"(vllm:time_to_first_token_seconds_count{model_name="alpha"} 3.0)") &&
+           text.contains(R"(vllm:inter_token_latency_seconds_count{model_name="alpha"} 3.0)");
+  }));
+  EXPECT_THAT(body(), Not(HasSubstr("Hello")));  // counts only (D-014)
+
+  // GET only; HEAD and POST are not scrapes.
+  const std::string post =
+      Exchange(std::format("POST /metrics HTTP/1.1\r\nHost: localhost\r\n{}"
+                           "Content-Length: 0\r\n\r\n",
+                           kKey));
+  EXPECT_THAT(post, StartsWith("HTTP/1.1 405 "));
+  EXPECT_THAT(post, HasSubstr("Allow: GET\r\n"));
+  Stop();
+
+  // Without a registry the route is not served.
+  Start({});
+  EXPECT_THAT(scrape(""), StartsWith("HTTP/1.1 404 "));
 }
 
 // M5-04: D-046 /v1/models metadata, Anthropic ?limit pagination, llmp-artifact-id,

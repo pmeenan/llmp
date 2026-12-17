@@ -103,6 +103,9 @@ TEST_F(EngineLlmTest, MixedCausalUnitKeepsEachRoleResultHistoryAndNextStep) {
   ASSERT_TRUE(ready) << Failed(ready).value_or("");
   auto& sessions = **ready;
   const auto before = source_->executed();
+  // /metrics' counts (D-044): the warm prompt's rows and its first token.
+  EXPECT_EQ(llm_->counts().prompt_rows, sessions.original.size());
+  EXPECT_EQ(llm_->counts().generated_tokens, 1U);
   const std::array prompts{sessions.prompt.get()};
   const std::array generations{sessions.generation.get()};
   const std::array<rt::PrefillGoOn, 1> callbacks{};
@@ -110,6 +113,9 @@ TEST_F(EngineLlmTest, MixedCausalUnitKeepsEachRoleResultHistoryAndNextStep) {
   EXPECT_EQ(source_->executed(), before + 1);
   EXPECT_EQ(llm_->counts().joined_causal_steps, 1U);
   EXPECT_EQ(llm_->counts().joined_causal_rows, sessions.incoming.size() + 1);
+  // The mixed wave's prompt rows and its decode row's token.
+  EXPECT_EQ(llm_->counts().prompt_rows, sessions.original.size() + sessions.incoming.size());
+  EXPECT_EQ(llm_->counts().generated_tokens, 2U);
   EXPECT_EQ(BranchAt(1).history(), sessions.incoming);
   EXPECT_EQ(sessions.out.tokens, Chain(sessions.original, 2));
   EXPECT_EQ(llm_->runner().slots().positions(0), sessions.original.size() + 1);
@@ -129,6 +135,45 @@ TEST_F(EngineLlmTest, MixedCausalUnitKeepsEachRoleResultHistoryAndNextStep) {
   rt::Generation next;
   ASSERT_TRUE(BranchAt(1).Generate(last, sessions.options, next));
   EXPECT_EQ(next.tokens, Chain(sessions.incoming, sessions.options.max_tokens));
+  EXPECT_EQ(llm_->counts().generated_tokens, sessions.out.tokens.size() + next.tokens.size());
+  Close();
+}
+
+// /metrics' counts (D-044): a turn runs only the prompt rows past its
+// reuse, and every token a generation commits counts once, speculative
+// verifies' kept tokens included; the state's positions are what
+// vllm:kv_cache_usage_perc reads.
+TEST_F(EngineLlmTest, MetricsCountPromptRowsPastTheReuseAndEveryCommittedToken) {
+  Start(true, true);
+  Open({&BranchAt(0)});
+  const auto first = Prompt(40, 3);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(first, 0, head, reused));
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(llm_->counts().prompt_rows, first.size());
+  rt::GenerateOptions options;
+  options.max_tokens = 12;
+  options.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  EXPECT_EQ(out.tokens, Chain(first, 12));
+  EXPECT_GT(llm_->counts().speculative_units, 0U);
+  // vLLM's num_drafts: the units that proposed drafts, never more.
+  EXPECT_GT(llm_->counts().drafted, 0U);
+  EXPECT_GT(llm_->counts().drafts, 0U);
+  EXPECT_LE(llm_->counts().drafts, llm_->counts().speculative_units);
+  EXPECT_LE(llm_->counts().drafts, llm_->counts().drafted);
+  EXPECT_EQ(llm_->counts().generated_tokens, out.tokens.size());
+
+  auto second = first;
+  second.insert(second.end(), out.tokens.begin(), out.tokens.end());
+  const auto more = Prompt(9, 5);
+  second.insert(second.end(), more.begin(), more.end());
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(second, 0, head, reused));
+  EXPECT_GE(reused, first.size());
+  EXPECT_EQ(llm_->counts().prompt_rows, first.size() + (second.size() - reused));
+  EXPECT_EQ(llm_->StatePositions(BranchAt(0)), second.size());
   Close();
 }
 

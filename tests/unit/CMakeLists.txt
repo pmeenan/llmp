@@ -600,6 +600,13 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(chat_logprobs_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # `/metrics`' counting hooks (D-044) on real weights: A→B→A chat turns
+  # through the node backend, every count against what each turn served.
+  add_executable(metrics_serving_gpu_test metrics_serving_gpu_test.cc)
+  target_link_libraries(metrics_serving_gpu_test PRIVATE llmp_runtime_serving llmp_test_v1_frozen)
+  llmp_gpu_gtest(metrics_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # A composite pipeline on the server (runtime/engine_pipeline.h): the
   # published Qwen2.5 0.5B FP16 artifact as a speech-shaped composition's
   # token stage and a trivial typed table lookup (the generic runner's

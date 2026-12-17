@@ -17,6 +17,7 @@
 #include "runtime/engine_vision.h"
 #include "runtime/image_wave_policy.h"
 #include "runtime/media_worker.h"
+#include "runtime/metrics.h"
 #include "runtime/prefill.h"
 #include "runtime/service_request.h"
 #include "scheduler/cohort_schedule.h"
@@ -73,6 +74,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
         options.prepare_output = [this](std::uint32_t tokens) {
           return output.PrepareUnit(tokens);
         };
+      options.on_unit = [this] { this->exchange.Generated(); };  // /metrics' TTFT and ITL
       options.on_tokens = [this](std::span<const std::int32_t> fresh) {
         if (!FundTokens(true)) {
           return false;
@@ -209,6 +211,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     std::string refusal;
     bool resume = false;
     bool continued = false;       // original cached-token usage survives a prompt pause too
+    bool reuse_counted = false;   // its turn's reuse is in /metrics (Llm::CountTurnReuse)
+    // Its turn's first reuse, kept when a preemption mid-prompt begins it
+    // again (the new session would reuse the rows this turn ran).
+    std::optional<std::uint32_t> turn_reuse;
     bool switch_restore = false;  // restore generating peers before resuming their wave
     std::vector<std::int32_t> resume_tokens;
     MemoryCharge token_charge;
@@ -322,6 +328,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // Between units and while idle: idle conversations past their retention
   // or the spill budget, and memory pressure from outside (Server::Maintain).
   void Maintain() override;
+  // Each served LLM's series (registered here once it is served), copied
+  // from its counts, and the node's (docs/runtime-serving.md#metrics).
+  void SampleMetrics(metrics::Metrics& metrics) override;
   bool healthy() const override;
   std::string failure() const override;
   // Whether `work`'s video is still on the media worker (its job not yet
@@ -419,6 +428,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   void Fail(std::string what);
 
+  // The cohort's members' and the serial request's state positions over
+  // what the model's slots hold: vLLM's KV-cache usage fraction.
+  double KvCacheUsage(const Llm& model) const;
+
   // The unit NextUnit selected, as a trace span over its Advance (D-147;
   // serving_trace.cc): nothing unless a capture records, and off only an
   // inline load and branch.
@@ -462,6 +475,13 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::shared_ptr<RequestMemory> memory_;  // the request memory (intake_limits.h)
   std::FILE* log_;
   HangLadder* ladder_ = nullptr;
+  // /metrics' swaps (SampleMetrics copies them): completed activations,
+  // their seconds and the bytes they read (SwapParts).
+  std::uint64_t swaps_ = 0;
+  metrics::Histogram swap_seconds_{metrics::kSwapBuckets};
+  std::uint64_t swap_read_bytes_ = 0;
+  // The LLM a serial request runs on its default branch (KvCacheUsage).
+  const Llm* serial_ = nullptr;
   // The model a cohort's hang left to reset once its members retire.
   Llm* hang_reset_ = nullptr;
   // Each list entry is prepaid with its receipt; a pending entry survives

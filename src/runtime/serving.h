@@ -493,6 +493,10 @@ struct GenerateOptions {
   // the prefill's logits), a stop token left out; returning false ends
   // the generation after that step, the state holding what it accepted.
   std::function<bool(std::span<const std::int32_t>)> on_tokens;
+  // Once per unit that committed tokens (the first token, each step or
+  // verify), stop tokens included and before on_tokens hears of them:
+  // `/metrics`' time to first token and inter-token latency (D-044).
+  std::function<void()> on_unit = nullptr;
   // Called at a completed boundary before sampling/dispatch, with the next
   // unit's conservative token bound (one for the initial token). It may grow
   // paid output capacity here. False cancels without running that unit.
@@ -1167,6 +1171,10 @@ class Llm : public Served {
   // What a conversation may use of the context: its speculative steps may
   // need rows past the last token (Qwen3.8's MTP drafts).
   std::uint32_t usable_context() const { return context_ - std::min(context_, context_margin_); }
+  // Its request slots (conversations that run together), and the positions
+  // `branch`'s state holds in its slot (0 unbuilt).
+  std::uint32_t slots() const { return slots_; }
+  std::uint32_t StatePositions(const Branch& branch) const;
   bool speculative() const { return speculate_; }
   // Speculating with drafters: a decode unit then costs a verify's rows, and
   // prompts cannot join, run media or hidden rows.
@@ -1353,6 +1361,10 @@ class Llm : public Served {
     void Cancel();
     Status Finish();
     std::uint32_t reused() const { return reused_; }
+    // Whether it reused or ran any rows: a session begun again for the same
+    // prompt would reuse them as if the turn found them (a preemption mid-
+    // prompt keeps the turn's first reuse instead).
+    bool began() const { return reused_ > 0 || run_.end > 0; }
     // The prompt tokens left to prefill, a scheduling hint
     // (scheduler/cohort_schedule.h): before its reuse, past what the reuse
     // would keep (Llm::ReusableFor; none of a stale history).
@@ -1708,9 +1720,23 @@ class Llm : public Served {
     std::uint64_t joined_causal_steps = 0, joined_causal_rows = 0;
     std::uint64_t joined_waves = 0, joined_units = 0;
     std::uint64_t speculative_units = 0, drafted = 0, accepted = 0, discarded = 0;
+    // Speculative units that proposed drafts: vLLM's num_drafts (/metrics,
+    // D-044); a unit that verified none is not one.
+    std::uint64_t drafts = 0;
     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
     std::uint64_t sampled_tokens = 0;  // drawn by the device sampler (T6a-2)
+    // /metrics' (D-044): every prompt row a completed unit ran (alone,
+    // joined or in a mixed wave; rows run again after a preemption or a
+    // dropped state count again), and every token a generation committed
+    // to its output (its first, a step's, a verify's kept; a stop token
+    // too, as a response's completion_tokens count it).
+    std::uint64_t prompt_rows = 0;
+    std::uint64_t generated_tokens = 0;
+    // /metrics' prefix-cache queries and hits (vLLM's, in tokens): each
+    // turn's prompt and what it reused, once (CountTurnReuse).
+    std::uint64_t prefix_queries = 0;
+    std::uint64_t prefix_hits = 0;
     // Verify rows drawn by the device sampler (SampSpec), the rows of
     // rejected drafts too.
     std::uint64_t sampled_verify_rows = 0;
@@ -1722,6 +1748,12 @@ class Llm : public Served {
     std::uint64_t history_ns = 0;
   };
   const Counts& counts() const { return counts_; }
+  // A turn's prompt of `prompt` tokens reused `reused` of them, counted
+  // once a turn (never a continuation's): Counts' prefix_queries and hits.
+  void CountTurnReuse(std::uint32_t prompt, std::uint32_t reused) {
+    counts_.prefix_queries += prompt;
+    counts_.prefix_hits += reused;
+  }
   // The acceptance profile of the request on `slot` (its schedule's,
   // carried with its conversation).
   const execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) const {

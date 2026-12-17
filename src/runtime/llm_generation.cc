@@ -213,6 +213,8 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
     }
   }
   out_.tokens = {*first};
+  ++model_.counts_.generated_tokens;  // committed: /metrics' generation tokens
+  if (options_.on_unit) options_.on_unit();
   if (options_.keep_logits) {
     out_.logits = {last};
   }
@@ -571,6 +573,7 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
   if (position_ >= branch_.cross_published_len_ + kLiveCrossPublishStride) {
     model_.PublishCrossHistory(branch_, std::span<const std::int32_t>(all_).first(position_));
   }
+  bool unit_noted = false;  // on_unit, once for the unit's committed tokens
   for (std::size_t i = 0; i < kept.size() && out_.tokens.size() < options_.max_tokens; ++i) {
     std::int32_t token = kept[i];
     if (options_.tool_sampling && i + 1 == kept.size() &&
@@ -603,6 +606,8 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
       }
     }
     out_.tokens.push_back(token);
+    ++model_.counts_.generated_tokens;
+    if (!std::exchange(unit_noted, true) && options_.on_unit) options_.on_unit();
     if (options_.keep_logits) {
       out_.logits.push_back(logits[i]);
     }

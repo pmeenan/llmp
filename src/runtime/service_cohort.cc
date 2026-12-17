@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <utility>
+
 #include "base/work_pulse.h"
 #include "base/xxh3.h"
 #include "runtime/service_backend.h"
@@ -961,7 +963,12 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       frame.prompt_session->Cancel();
     }
     if (!frame.resume && !frame.continued) {
-      frame.reused = frame.prompt_session->reused();  // a rebuild's reuse is not the turn's
+      // A rebuild's reuse is not the turn's, nor a preempted prompt's restart's.
+      frame.reused = frame.turn_reuse.value_or(frame.prompt_session->reused());
+      if (!std::exchange(frame.reuse_counted, true)) {
+        frame.model.CountTurnReuse(static_cast<std::uint32_t>(frame.rendered.tokens().size()),
+                                   frame.reused);
+      }
     }
     if (auto finished = frame.prompt_session->Finish(); !finished && !frame.error) {
       frame.error = Failure(500, "the prompt failed: " + finished.error());
@@ -1336,7 +1343,11 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
 
 Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
   if (!frame.resume && !frame.continued) {
-    frame.reused = frame.prompt_session->reused();
+    frame.reused = frame.turn_reuse.value_or(frame.prompt_session->reused());
+    if (!std::exchange(frame.reuse_counted, true)) {
+      frame.model.CountTurnReuse(static_cast<std::uint32_t>(frame.rendered.tokens().size()),
+                                 frame.reused);
+    }
   }
   const bool stopped = frame.prompt_session->run().stopped;
   // A device token remains owned until the direct generation handoff. Full
@@ -1462,6 +1473,11 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
 void NodeBackend::Preempt(ChatWork& frame) {
   Status finished;
   if (frame.prompt_session != nullptr) {
+    // Begun again, its prompt would reuse the rows this turn ran: the
+    // turn's reuse (its usage's cached tokens, /metrics' hits) stays its
+    // first session's.
+    if (!frame.resume && !frame.continued && !frame.turn_reuse && frame.prompt_session->began())
+      frame.turn_reuse = frame.prompt_session->reused();
     frame.prompt_session->Cancel();
     finished = frame.prompt_session->Finish();
     frame.prompt_session.reset();

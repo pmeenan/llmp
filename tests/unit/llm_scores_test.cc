@@ -1063,6 +1063,58 @@ TEST_F(LlmScores, GeneratedStopHasScoreButNoVisibleTokenAndBudgetHasNoExtraRow) 
   EXPECT_EQ(llm_->history(), prompt);
 }
 
+// `/metrics`' units (GenerateOptions::on_unit, D-044): an immediate stop
+// token is a committed unit (its request's first token) though on_tokens
+// never hears of it.
+TEST_F(LlmScores, AnImmediateStopTokenIsOneCommittedUnit) {
+  StartScores();
+  const auto prompt = Prompt(1, 0);
+  const auto next = Chain(prompt, 1).front();
+  rt::LlmTestAccess::Stops(*llm_, {next});
+  std::vector<float> last;
+  ASSERT_TRUE(llm_->Prefill(prompt, last));
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  unsigned units = 0, visible = 0;
+  options.on_unit = [&] { ++units; };
+  options.on_tokens = [&](std::span<const std::int32_t> tokens) {
+    visible += tokens.size();
+    return true;
+  };
+  rt::Generation out;
+  ASSERT_TRUE(llm_->Generate(last, options, out));
+  EXPECT_TRUE(out.stopped);
+  EXPECT_EQ(out.tokens, (std::vector<std::int32_t>{next}));
+  EXPECT_EQ(units, 1U);
+  EXPECT_EQ(visible, 0U);
+}
+
+// A scored speculative verify reports its kept tokens to on_tokens one at
+// a time; it is still one unit: on_unit runs once for the first token and
+// once a verify, never once a token.
+TEST_F(LlmScores, AScoredVerifyIsOneUnitThoughItReportsEachToken) {
+  StartScores(true);
+  const auto prompt = Prompt(1, 0);
+  std::vector<float> last;
+  ASSERT_TRUE(llm_->Prefill(prompt, last));
+  rt::GenerateOptions options;
+  options.max_tokens = 8;
+  options.stop = false;
+  std::uint64_t units = 0, reports = 0;
+  options.on_unit = [&] { ++units; };
+  options.on_logits = [](std::int32_t, std::span<const float>) { return true; };
+  options.on_tokens = [&](std::span<const std::int32_t> tokens) {
+    reports += tokens.empty() ? 0 : 1;
+    return true;
+  };
+  rt::Generation out;
+  ASSERT_TRUE(llm_->Generate(last, options, out));
+  EXPECT_EQ(out.tokens, Chain(prompt, 8));
+  EXPECT_EQ(units, out.steps + 1);       // the first token, then each verify
+  EXPECT_EQ(reports, out.tokens.size());  // scored: one report a token
+  EXPECT_LT(units, reports);              // a verify kept several
+}
+
 TEST_F(LlmScores, ScoreCallbackAndSettlementFailuresDoNotSubmitAnotherStep) {
   StartScores();
   const auto prompt = Prompt(3, 3);

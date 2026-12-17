@@ -482,6 +482,7 @@ Status Llm::PromptSession::CompleteChunk(std::uint32_t rows, double wall_seconds
   branch_.history_used_ = Clock::now();
   run_.end = end;
   ++run_.chunks;
+  model_.counts_.prompt_rows += rows;  // /metrics' prompt tokens, as each chunk completes
   run_.longest = std::max(run_.longest, wall_seconds);
   if (!scoring_) model_.calibration_samples_.PrefillChunk(at, rows, accounted_seconds);
   from_zero_ = from_zero_ || at == 0;
@@ -898,6 +899,7 @@ Status Llm::Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::v
         }
         if (chunk) {
           completed = at + n;
+          counts_.prompt_rows += n;  // /metrics' prompt tokens, as each chunk completes
           // Its speed, and a whole prefill's cost a token (calibration.h).
           const double seconds = Seconds(Clock::now() - started);
           calibration_samples_.PrefillChunk(at, n, seconds);

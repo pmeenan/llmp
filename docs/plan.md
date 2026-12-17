@@ -996,7 +996,10 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             A→B→A capture (Qwen2.5-0.5B FP16 ↔ EXL3 4.0bpw) validated on
             `spark` 2026-12-15: 1,993 events, no drops, 16 page-in rows.
       - [ ] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
-            2026-10-22; D-044): this item's first slice.
+            2026-10-22; D-044): this item's first slice. The snapshot and
+            its text (slice A2) and the route with its counting hooks (slice
+            A3, runtime-serving.md#metrics) are in; open: the sparkDash
+            observation below.
             [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (read at
             `df6a223`) has no plugin or push API. Its `LlmProbe` polls each LLM
             port, identifies the engine by `owned_by` on `/v1/models` and by
@@ -1043,13 +1046,17 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
                 absent for a model without live state.
               - `vllm:time_to_first_token_seconds`,
                 `vllm:inter_token_latency_seconds` (histograms): from the
-                channel's `queued_at` to the stream's first emission, and between
-                later emissions (`api_stream.cc`).
+                channel's `queued_at` to the first unit that commits one of its
+                tokens, and between later such units (`Exchange::Generated`
+                from the backend's token callback, `api_stream.cc`), so a tool
+                call's or a stop string's held-back tokens time as vLLM's
+                engine times them.
               - `vllm:spec_decode_num_drafts_total`,
                 `vllm:spec_decode_num_draft_tokens_total`,
                 `vllm:spec_decode_num_accepted_tokens_total` (counters):
-                `Llm::Counts`' `speculative_units`, `drafted` and `accepted`
-                (`serving.h`), counted already.
+                `Llm::Counts`' `drafts` (the speculative units that proposed
+                any: vLLM counts a draft only where tokens were proposed),
+                `drafted` and `accepted` (`serving.h`).
             - **Not published under vLLM names** (the meanings differ):
               `num_preemptions_total` (a request yielded at a model switch keeps
               its state; it is not evicted and recomputed), `cache_config_info`

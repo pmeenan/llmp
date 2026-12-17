@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/build_info.h"
 #include "base/check.h"
 #include "base/report.h"
 #include "base/sha256.h"
@@ -44,19 +45,20 @@
 #include "runtime/api.h"
 #include "runtime/api_server.h"
 #include "runtime/binding.h"
-#include "runtime/reasoning_sig.h"
-#include "tls/context.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/commands.h"
 #include "runtime/completion_tokens.h"
 #include "runtime/hang_ladder.h"
 #include "runtime/intake_limits.h"
+#include "runtime/metrics.h"
 #include "runtime/prefill.h"
+#include "runtime/reasoning_sig.h"
 #include "runtime/runtime.h"
 #include "runtime/service_backend.h"
 #include "runtime/serving.h"
 #include "runtime/watchdog.h"
 #include "scheduler/cohort_schedule.h"
+#include "tls/context.h"
 #include "tokenizer/tokenizer.h"
 
 namespace llmp::runtime {
@@ -323,6 +325,9 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
     // A cancellation drains only once nothing submitted before it is still
     // in flight (a read a drive holds does not end when cancelled).
     ladder.set_operations([&server] { return server.node().oldest_io(); });
+    // `/metrics` (D-044): the driver's registry, which the chat route fills
+    // (its own counts and Backend::SampleMetrics'), publishes and renders.
+    metrics::Metrics node_metrics(std::string(base::GetBuildInfo().version));
     std::optional<NodeBackend> backend;
     std::optional<api::Server> http;
     std::optional<management::ArtifactLeaseTracker> mgmt_leases;
@@ -353,6 +358,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       api::ServerOptions options;
       options.intake = intake;
       options.memory = memory;
+      options.metrics = &node_metrics;
       std::vector<std::string> unauthenticated;
       if (auto listening = ResolveBind(config.client, log); !listening) {
         started = std::unexpected(listening.error());

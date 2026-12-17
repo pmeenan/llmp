@@ -25,6 +25,7 @@
 #include "base/trace.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/decision_record.h"
+#include "runtime/metrics.h"
 #include "scheduler/cohort_policy.h"
 
 namespace llmp::runtime::api {
@@ -111,7 +112,7 @@ void Server::ProcessPendingRelease() {
     // until its client reads would not). Queued work is never held back
     // for a release (the starvation bound comes first, D-102): it is
     // answered busy instead.
-    idle = running_.empty() && dispatching_ == 0 && queue_.empty() && suspended_requests_ == 0;
+    idle = running_.empty() && dispatching_ == 0 && queue_.empty() && suspended_.empty();
   }
   // The backend may still find state held: a continuation parked until its
   // client reads, which may be never; the release does not wait for it.
@@ -922,7 +923,7 @@ bool Server::WaitersLocked() const {
   // A pending release is not one: a member that yielded its place to it
   // would keep its state as a continuation, which only leaves the release
   // busy.
-  return !queue_.empty() || suspended_requests_ != 0;
+  return !queue_.empty() || !suspended_.empty();
 }
 
 bool Server::YieldDueLocked(const Channel& channel, Clock::time_point now) const {
@@ -948,8 +949,7 @@ void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> 
       line = std::format(
           "request {}: its client has read nothing for {:.1f} s while {} requests wait; it "
           "yields its place and continues once its client reads",
-          channel.id, Seconds(Clock::now() - channel.paused_at),
-          queue_.size() + suspended_requests_);
+          channel.id, Seconds(Clock::now() - channel.paused_at), queue_.size() + suspended_.size());
       if (channel.paused) {
         // Parked until its client reads (Flush, UnparkLocked): taken up
         // while it still could not send, it would only yield again (after
@@ -962,10 +962,45 @@ void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> 
         ++enqueued_;
         ready_.Signal();
       }
+      CountYield();
     }
   }
   Log(line);
   Recovered(recovered);
+}
+
+void Server::CountYield() {
+  if (options_.metrics != nullptr) ++options_.metrics->node().request_yields;
+}
+
+void Server::PublishMetrics() {
+  if (options_.metrics == nullptr) return;
+  metrics::Metrics& m = *options_.metrics;
+  // The backend's values first: it registers the aliases it serves, so a
+  // new alias's running request is tallied below.
+  backend_.SampleMetrics(m);
+  for (metrics::ModelSeries& series : m.models()) {
+    series.requests_running = 0;
+    series.requests_waiting = 0;
+  }
+  // Model names only, under the lock every queue change takes (held for a
+  // pass over the requests, never across the backend's work). A model that
+  // is not a registered LLM alias finds no series.
+  const auto waiting = [&m](const Channel& channel) {
+    if (metrics::ModelSeries* series = m.Find(channel.model)) ++series->requests_waiting;
+  };
+  {
+    const std::scoped_lock lock(mutex_);
+    for (const auto& channel : running_) {
+      if (metrics::ModelSeries* series = m.Find(channel->model)) ++series->requests_running;
+    }
+    // Waiting: queued, parked until its client reads, or set aside for
+    // another model's turn (a yield to a pending switch).
+    for (const Pending& p : queue_) waiting(*p.channel);
+    for (const Pending& p : parked_) waiting(*p.channel);
+    for (const Channel* channel : suspended_) waiting(*channel);
+  }
+  m.Publish();
 }
 
 void Server::UnparkLocked(const Channel& channel) {
@@ -1002,6 +1037,9 @@ bool Server::AwaitReaders(const std::function<bool()>& paused, int wake_fd,
     before = watchdog_.health().phase;
   }
   // A pause is not a stall: the watchdog watches nothing until it ends.
+  // `/metrics` follows the pass that paused (arrivals and admissions since
+  // the last unit) before a wait no unit ends (D-044).
+  PublishMetrics();
   Progress(Phase::kPaused, 0);
   bool stopped = false;
   {
@@ -1211,8 +1249,9 @@ std::expected<void, std::string> Server::ServeCooperative(
             const std::scoped_lock lock(mutex_);
             std::erase(running_, frame->pending.channel);
             frame->pending.channel->queued = true;
-            ++suspended_requests_;
+            suspended_.push_back(frame->pending.channel.get());
           }
+          CountYield();
           suspended.push_back(std::move(frame->pending));
           policy.ContinuationRetired();
           return true;
@@ -1378,7 +1417,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       const auto wait = policy.Decide({.point = Policy::Point::kWait,
                                        .active = active.size(),
                                        .capacity = kMaxActiveRequests,
-                                       .suspended_elsewhere = suspended_requests_ != 0,
+                                       .suspended_elsewhere = !suspended_.empty(),
                                        .running = running_class(),
                                        .pauses = most_pauses()});
       if (!wait) fatal = wait.error();
@@ -1481,6 +1520,7 @@ std::expected<void, std::string> Server::ServeCooperative(
     // This is an actual unit's return, including failure. Exchange polling
     // and output from its members never renew a hung unit's allowance.
     Progress(Phase::kFinishing, 0);
+    PublishMetrics();  // at each completed unit (D-044)
     if (!advanced) {
       fatal = advanced.error().empty() ? "the cooperative backend unit failed" : advanced.error();
     }
@@ -1531,10 +1571,10 @@ std::expected<void, std::string> Server::ServeCooperative(
     {
       const std::scoped_lock lock(mutex_);
       const auto count = suspended.size();
+      for (const Pending& p : suspended) std::erase(suspended_, p.channel.get());
       policy.Restore(queue_, suspended, [](const Pending& pending) -> std::string_view {
         return pending.request.model;
       });
-      suspended_requests_ -= count;
       enqueued_ += count;
       ready_.Signal();
     }
@@ -1573,8 +1613,10 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       }
     }
     // Idle, the backend's housekeeping runs between waits (Backend::Maintain:
-    // retention, the spill budget, memory pressure from outside).
+    // retention, the spill budget, memory pressure from outside), and the
+    // `/metrics` snapshot follows what the requests left.
     backend_.Maintain();
+    PublishMetrics();
     std::array<pollfd, 2> fds{{{.fd = wake_fd, .events = POLLIN, .revents = 0},
                                {.fd = ready_.descriptor(), .events = POLLIN, .revents = 0}}};
     const int n = ::poll(fds.data(), fds.size(), static_cast<int>(kMaintenanceMs));
@@ -1615,6 +1657,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         Serve(*next, wake_fd, on_wake);
       }
       next.reset();
+      PublishMetrics();
       ProcessPendingRelease();
       TrimIfOwed();
       if (!result) {

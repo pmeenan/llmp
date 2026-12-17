@@ -18,12 +18,14 @@
 
 #include "runtime/api_responses.h"
 #include "runtime/api_server_internal.h"
+#include "runtime/metrics.h"
 #include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
 using server_detail::kJson;
 using server_detail::Readable;
 using server_detail::Refusal;
+using server_detail::Seconds;
 Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
                        const std::function<bool()>& on_wake, Clock::time_point started,
                        bool cooperative)
@@ -55,6 +57,8 @@ Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
 }
 
 bool Server::Stream::Admit(const Admission& admission) {
+  // Taken up on the serial path: `/metrics` shows it running from here.
+  if (!cooperative_) server_.PublishMetrics();
   usage_.prompt_tokens = admission.prompt_tokens;
   floors_ = admission.floors;
   if (!pending_.request.stream && server_.options_.deadline_cap) {
@@ -96,7 +100,32 @@ bool Server::Stream::Admit(const Admission& admission) {
 }
 
 bool Server::Stream::Next(Phase phase, std::uint64_t size) {
+  // On the serial path the unit before this one has completed: the
+  // `/metrics` snapshot follows it (a cooperative backend's units publish
+  // in ServeCooperative).
+  if (!cooperative_) server_.PublishMetrics();
   return Check(phase, ExpectedSeconds(phase, size, floors_));
+}
+
+void Server::Stream::Generated() {
+  // From the request's arrival to its first committed token, then between
+  // units that commit its tokens (a yielded request's carry on:
+  // Pending::emitted), whether or not it streams or its tokens made text
+  // yet. Counts only (D-014).
+  const Clock::time_point now = Clock::now();
+  if (server_.options_.metrics != nullptr) {
+    if (metrics::ModelSeries* series = server_.options_.metrics->Find(channel_.model)) {
+      if (pending_.emitted) {
+        series->inter_token_latency.Observe(Seconds(now - *pending_.emitted));
+      } else {
+        series->time_to_first_token.Observe(Seconds(now - channel_.queued_at));
+      }
+    }
+  }
+  pending_.emitted = now;
+  // On the serial path a committed unit is a completed one: the snapshot
+  // follows it (a cooperative backend's units publish in ServeCooperative).
+  if (!cooperative_) server_.PublishMetrics();
 }
 
 bool Server::Stream::Reasoning(std::string_view text) {

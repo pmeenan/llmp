@@ -135,6 +135,7 @@
 #include "runtime/hang_ladder.h"
 #include "runtime/http.h"
 #include "runtime/intake_limits.h"
+#include "runtime/metrics.h"
 #include "runtime/model_index_cache.h"
 #include "runtime/watchdog.h"
 #include "scheduler/switching_policy.h"
@@ -195,6 +196,12 @@ class Exchange {
   virtual bool Stopped() const { return false; }
   // Between steps that produced no text.
   virtual bool Continue() = 0;
+  // A unit (the first token, a step, a verify) committed tokens of the
+  // request's output, a stop token included, before they make any text (a
+  // tool call's or a stop string's are held back): `/metrics`' time to
+  // first token and inter-token latency, as vLLM's engine observes them
+  // (D-044; GenerateOptions::on_unit). On the driver, once per unit.
+  virtual void Generated() {}
   // Whether the client has more of a stream's output unread than the
   // server buffers (backpressure, D-102): a cooperative backend leaves the
   // request out of its next units until it is not; on the serial path the
@@ -563,6 +570,11 @@ class Backend {
   // units and while idle (at least every kMaintenanceMs): with cooperative
   // execution, it must preserve every active Work's resources.
   virtual void Maintain() {}
+  // Before the server publishes its `/metrics` snapshot (on Run's thread,
+  // between completed units and while idle): the backend writes its own
+  // values into `metrics`' live series (runtime/metrics.h). Host-only and
+  // cheap: no wait on the device, the disk or the catalog's lock.
+  virtual void SampleMetrics(metrics::Metrics& metrics) { (void)metrics; }
   // False once a failure left the backend unable to serve: Run returns.
   virtual bool healthy() const { return true; }
   virtual std::string failure() const { return {}; }
@@ -610,6 +622,10 @@ struct ServerOptions {
   // intake.request_capacity bytes.
   IntakeLimits intake = NominalIntakeLimits();
   std::shared_ptr<RequestMemory> memory;
+  // `GET /metrics` (D-044; not owned, outlives the server): the driver's
+  // registry, published at each completed unit and rendered on the I/O
+  // thread. Null: the route is not served.
+  ::llmp::runtime::metrics::Metrics* metrics = nullptr;
   // A paused stream that keeps queued requests waiting this long yields
   // its place (Exchange::Yielding).
   std::chrono::milliseconds yield_after{std::chrono::seconds(10)};
@@ -782,6 +798,9 @@ class Server {
     std::uint64_t pauses = 0;
     std::uint32_t switch_pauses = 0;  // times set aside for a model switch (the pause cap's)
     std::optional<Clock::time_point> started;
+    // When a unit last committed its tokens (Stream::Generated; /metrics'
+    // TTFT and ITL).
+    std::optional<Clock::time_point> emitted;
   };
   struct PendingRelease {
     std::uint64_t connection = 0;
@@ -897,6 +916,12 @@ class Server {
   // back to the system.
   void TrimIfOwed();
   void Progress(Phase next, double expected);
+  // The driver's: the requests running and waiting per model, the
+  // backend's values (Backend::SampleMetrics), then a new `/metrics`
+  // snapshot (ServerOptions::metrics; nothing without one).
+  void PublishMetrics();
+  // A request yielded its place (llmp_request_yields_total); the driver's.
+  void CountYield();
   // Progress (with mutex_ held): the watchdog's beat; when the backend
   // recovered, the recovery's log line (Recovered, without mutex_, logs it
   // and calls on_health).
@@ -958,7 +983,9 @@ class Server {
   mutable std::mutex health_mutex_;  // on_health's calls, one at a time
   std::deque<Pending> queue_;
   std::uint64_t enqueued_ = 0;          // requests ever queued (a waiting cohort's wake)
-  std::size_t suspended_requests_ = 0;  // waiting for a substitute, driver-owned under mutex_
+  // Set aside for another model's turn, waiting for a substitute (their
+  // Pendings are ServeCooperative's): driver-owned under mutex_.
+  std::vector<const Channel*> suspended_;
   std::size_t dispatching_ = 0;         // popped from queue_ and transitioning into running_
   std::size_t speech_inflight_ = 0;     // /v1/audio/speech reading body or parsing (under mutex_)
   std::size_t systemone_inflight_ = 0;  // /v1/systemone reading body or parsing (under mutex_)

@@ -1436,6 +1436,10 @@ Status Llm::SelectBranches(std::span<Branch* const> active) {
   return runner_->slots().SelectSlots(std::span(ids).first(active.size()));
 }
 
+std::uint32_t Llm::StatePositions(const Branch& branch) const {
+  return runner_ ? runner_->slots().positions(Slot(branch)) : 0;
+}
+
 std::expected<std::uint64_t, std::string> Llm::StateBytesThrough(std::uint32_t positions) const {
   if (!runner_) return std::unexpected(std::format("{} is not built", name_));
   const en::SlotLifecycle& slots = runner_->slots();
@@ -2902,6 +2906,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     unit.drafted += out.proposed.size();
     counts_.drafted += out.proposed.size();
     ++counts_.speculative_units;
+    if (!out.proposed.empty()) ++counts_.drafts;
     if (out.refusal) {
       counts_.discarded += out.discarded ? 1 : 0;
       unit.result = Error(out.refusal->what);
@@ -4411,6 +4416,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     unit.drafted += out.proposed.size();
     counts_.drafted += out.proposed.size();
     ++counts_.speculative_units;
+    if (!out.proposed.empty()) ++counts_.drafts;
     if (out.refusal) {
       counts_.discarded += out.discarded ? 1 : 0;
       unit.result = Error(out.refusal->what);

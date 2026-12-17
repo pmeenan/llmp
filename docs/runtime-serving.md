@@ -3399,9 +3399,53 @@ configured LLM alias once, adds to its live values where each count arises
 and publishes an immutable `Snapshot` at each completed unit; the I/O thread
 takes the latest snapshot (a pointer copy under a mutex only the handoff
 uses, no wait on the driver, no catalog or scheduler lock, D-007) and
-`metrics::Render`s it as Prometheus text format 0.0.4. The `GET /metrics`
-route and the counting hooks are M6 slice A3's, still open: until it lands
-nothing serves this text.
+`metrics::Render`s it as Prometheus text format 0.0.4.
+
+    GET /metrics    Content-Type: text/plain; version=0.0.4; charset=utf-8
+
+`GET /metrics` is on the chat listener (the port sparkDash probes), behind
+`[client] api_keys` when any is set (unlike `/healthz` and `/readyz`); any
+other method is a 405. The driver publishes after every completed unit (a
+cooperative unit's return; on the serial path each unit that commits tokens
+and each `Next`, and a request's admission), before it waits for a paused
+client to read, after each request it serves and while idle (every
+`kMaintenanceMs`), so a scrape reads at most one unit behind. A publication
+first has the backend write its values (`Backend::SampleMetrics`, which
+registers the aliases it serves), then tallies the requests, then copies the
+live values (about 0.2 µs a registered alias on GB10, measured).
+
+- **Where each count arises.** The chat route (`api::Server`, at
+  publication) counts `vllm:num_requests_running` (its running requests) and
+  `vllm:num_requests_waiting` (queued, parked for its client, or set aside
+  for another model's turn) by model, observes
+  `vllm:time_to_first_token_seconds` (arrival to the first unit that commits
+  a token, streamed or not) and `vllm:inter_token_latency_seconds` (between
+  units that commit its tokens; a yielded request's carry on) as the backend
+  reports them (`Exchange::Generated`, from `GenerateOptions::on_unit`: once
+  a unit, a stop token included, before any text, so an immediate stop, a
+  tool call's or a stop string's held-back tokens and a scored verify's
+  tokens time as vLLM's engine times them), and counts
+  `llmp_request_yields_total` (a request yielding its place to a reader's
+  pause or to a model switch). Everything else the node backend
+  (`NodeBackend::SampleMetrics`) copies at publication, walking the served
+  LLMs beside their registered series (registered once, in order): from each
+  LLM's `Llm::Counts`, `vllm:prefix_cache_queries_total` and `_hits_total`
+  (a turn's prompt tokens and its reuse, counted once when the reuse is known
+  (`Llm::CountTurnReuse`); a continuation's are its first part's, and a
+  prompt preempted mid-prefill keeps its first reuse, `ChatWork::turn_reuse`,
+  since its restart reuses the rows it ran itself), `vllm:prompt_tokens_total`
+  (the hits plus every prompt row a completed chunk ran, `prompt_rows`: a long
+  prefill shows a live rate), `vllm:generation_tokens_total` (every token a
+  generation committed, `generated_tokens`: its first, a step's, a verify's
+  kept, a stop token too) and the three `vllm:spec_decode_*` counters
+  (`drafts`, the speculative units that proposed any, as vLLM counts a
+  draft; `drafted`, `accepted`); `Llm::SpillStats`; residency; the resident
+  model's `vllm:kv_cache_usage_perc` (its cohort's members' and a running
+  serial request's state positions over slots × usable context; 0 while it
+  runs none); the backend's completed swaps (`llmp_swaps_total`,
+  `llmp_swap_seconds`, `llmp_swap_read_bytes_total` from `SwapParts`);
+  page-in events, the budget and its charged parts. Rows a dropped
+  conversation's state runs again count again: they were computed again.
 
 - **Labels are bounded.** `model_name` is a registered alias only (a hook
   given any other name finds nothing); every registered alias's series are
