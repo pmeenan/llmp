@@ -626,6 +626,14 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(metrics_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # M6 R4: retention entries end to end on Llama 3.2 1B (a prompt that
+  # fills whole state extents publishes, claims and is found next turn).
+  add_executable(retention_serving_gpu_test retention_serving_gpu_test.cc)
+  target_link_libraries(retention_serving_gpu_test PRIVATE llmp_runtime_serving
+                                                           llmp_test_v1_frozen)
+  llmp_gpu_gtest(retention_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # A composite pipeline on the server (runtime/engine_pipeline.h): the
   # published Qwen2.5 0.5B FP16 artifact as a speech-shaped composition's
   # token stage and a trivial typed table lookup (the generic runner's
@@ -898,6 +906,9 @@ llmp_gtest(retention_index_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(retention_release_test retention_release_test.cc)
 target_link_libraries(retention_release_test PRIVATE llmp_runtime llmp_base)
 llmp_gtest(retention_release_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(retention_serving_test retention_serving_test.cc)
+target_link_libraries(retention_serving_test PRIVATE llmp_runtime llmp_base)
+llmp_gtest(retention_serving_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(turn_reuse_test turn_reuse_test.cc)
 target_link_libraries(turn_reuse_test PRIVATE llmp_runtime llmp_chat llmp_tokenizer llmp_base)
 llmp_gtest(turn_reuse_test TEST_PREFIX unit. PROPERTIES LABELS unit

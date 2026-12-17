@@ -984,26 +984,33 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
       managed.insert(managed.end(), workspace.begin(), workspace.end());
     }
     if (fenced_all) {
-      // A block an alias place still maps (D-146) is never released, and
-      // its eviction would wait for the place forever: at teardown one
-      // outlives its branch's clear only after an unknown map or unmap
-      // outcome, whose backing the provider keeps undetermined. Left, and
-      // reported.
+      // A block an alias place still maps (D-146) or a claim still holds
+      // (a retention entry's, R2) is never released, and its eviction would
+      // wait for the holder forever: at teardown a place outlives its
+      // branch's clear only after an unknown map or unmap outcome, whose
+      // backing the provider keeps undetermined, and a claim only when its
+      // owner never dropped it (serving drops every entry's first). Left,
+      // and reported.
       std::size_t placed = 0;
+      std::size_t claimed = 0;
       auto found = Call(
           [&]() -> Status {
             std::erase_if(managed, [&](ExtentId id) {
               const auto view = catalog_.Describe(id);
-              const bool held = view && view->places != 0;
-              placed += held ? 1 : 0;
-              return held;
+              if (!view) return false;
+              placed += view->places != 0 ? 1 : 0;
+              claimed += view->places == 0 && view->claims != 0 ? 1 : 0;
+              return view->places != 0 || view->claims != 0;
             });
             return {};
           },
-          "finding blocks alias places still map");
+          "finding blocks alias places or claims still hold");
       if (!found) problems.push_back(found.error());
       if (placed != 0) {
         problems.push_back(std::format("{} blocks alias places still map were left", placed));
+      }
+      if (claimed != 0) {
+        problems.push_back(std::format("{} blocks claims still hold were left", claimed));
       }
     }
     if (fenced_all && !Evict(managed)) {
@@ -1075,8 +1082,11 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
   if (scheduler_ == nullptr) {
     if (auto retired = retire_models(); !retired) return retired;
   }
-  if (auto released = visit_models([](PagedModel& model) { return model.Release(); }); !released)
-    return released;
+  if (auto released = visit_models([](PagedModel& model) { return model.Release(); }); !released) {
+    // What was left above (a block a place or claim holds) explains it.
+    problems.push_back(released.error());
+    return Joined(problems);
+  }
   if (staging_lifetime_) staging_lifetime_->live_ = false;
   staging_lifetime_.reset();
   torn_down_ = true;

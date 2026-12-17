@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/work_pulse.h"
 #include "base/xxh3.h"
@@ -216,6 +222,10 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   auto frame =
       std::make_unique<ChatWork>(*this, model, **branch, slot, request.options, exchange,
                                  std::move(*rendered), floors, swap_bytes, std::move(literal));
+  // Its lookup before any unit can change a branch's state (D-055: a
+  // queued request pinned nothing), or a resumption's record from its one
+  // admission; every later refusal drops it.
+  AdmitRetention(*frame, resume);
   if (resume != nullptr) {
     // Its state rebuilt to the history it yielded at (restored, reused or
     // prefilled), then its generation continues from the anchor
@@ -282,7 +292,8 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   if (!exchange.Admit({.prompt_tokens = static_cast<std::uint32_t>(frame->rendered.tokens().size()),
                        .max_tokens = frame->rendered.max_tokens,
                        .swap_bytes = swap_bytes,
-                       .floors = floors})) {
+                       .floors = floors,
+                       .continuation = frame->retention_handle})) {
     frame->Cancel();  // retired normally; no native unit has run
   }
   frame->admitted = ++admissions_;
@@ -1077,6 +1088,10 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
   if (!frame.error && ladder_ != nullptr) {
     ladder_->Served(frame.model.name());  // a later hang may reset it again
   }
+  // Published only by a turn that completed (D-055: a cancelled request
+  // may publish a confirmed prefix; R4 publishes none); a yield parks its
+  // record for its resumption.
+  RetireRetention(frame, !frame.error && !frame.cancelled && !yields, yielded);
   const std::uint32_t final_cached = frame.literal != nullptr ? 0 : frame.reused;
   const auto prompt_len = static_cast<std::uint32_t>(frame.rendered.tokens().size());
   const std::uint32_t cache_write =
@@ -1660,6 +1675,7 @@ std::optional<api::Error> NodeBackend::BeginWork(ChatWork& frame) {
   if (output_only) {
     frame.stage = ChatWork::Stage::kOutput;
     frame.resume = false;
+    frame.output_only = true;
     return std::nullopt;
   }
   auto prompt = WorkPrompt(frame);
@@ -1739,6 +1755,129 @@ Status NodeBackend::EncodePendingMedia() {
     frame->media_pending = false;
   }
   return {};
+}
+
+void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume) {
+  ServingRetention* retention = server_.retention_entries();
+  if (retention == nullptr) return;
+  if (resume != nullptr) {
+    // A resumption continues its one admission (its lookup counted once,
+    // its record covered by any close or compaction since): the record its
+    // yield parked, if it was tracked at all.
+    if (auto parked = retention->Unpark(resume)) {
+      frame.retention = parked->id;
+      frame.retention_handle = std::move(parked->handle);
+    }
+    return;
+  }
+  // Literal prompts report no reuse, and a request with non-text input
+  // neither creates nor uses entries (D-055 "Identity").
+  if (frame.literal != nullptr || !frame.rendered.media_first.empty()) return;
+  // No snapshot restore point outlives its turn checkpoint into a lookup.
+  server_.VerifyRetentionEntries();
+  const api::ChatRequest& request = frame.request;
+  std::optional<Affinity> affinity;
+  if (!request.claude_session_id.empty()) {
+    affinity = retention->HashAffinity(
+        request.claude_session_id, request.claude_agent_id.empty()
+                                       ? std::nullopt
+                                       : std::optional<std::string_view>(request.claude_agent_id));
+  }
+  auto admitted = retention->Admit(TrackedRequest{.domain = frame.model.PrefixDomainFor(),
+                                                  .scope = request.principal_scope,
+                                                  .tokens = frame.rendered.tokens(),
+                                                  .affinity = affinity,
+                                                  .mode = request.retain,
+                                                  .context_compacted = request.context_compacted},
+                                   RetentionClock::now());
+  if (!admitted) {
+    Say(log_, std::format("{}: retention lookup: {}", frame.model.name(), admitted.error()));
+    return;
+  }
+  frame.retention = admitted->id;
+  frame.retention_handle = std::move(admitted->handle);
+}
+
+void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,
+                                  const std::shared_ptr<api::Yielded>& yielded) {
+  if (!frame.retention) return;
+  const RequestId id = *std::exchange(frame.retention, std::nullopt);
+  ServingRetention* retention = server_.retention_entries();
+  if (retention == nullptr) return;
+  if (yielded != nullptr) {
+    // Not retired: tracked while its continuation waits to resume.
+    retention->Park({.id = id, .handle = std::exchange(frame.retention_handle, std::nullopt)},
+                    yielded);
+    return;
+  }
+  // A turn that did not complete publishes nothing and releases nothing.
+  if (!publishes) {
+    retention->Drop(id);
+    return;
+  }
+  // The entry's history is the branch's: it must begin with the request's
+  // whole input, so the state published is this conversation's. An
+  // output-only resumption ran no native work: its branch (any free one
+  // its history matched best) holds no state of its own, and publishes
+  // nothing.
+  const auto& history = frame.branch.history();
+  const std::vector<std::int32_t>& input = frame.rendered.tokens();
+  const std::size_t input_end = input.size();
+  const bool own = !frame.output_only && !input.empty() && history.size() >= input_end &&
+                   std::ranges::equal(input, std::span(history).first(input_end));
+  RestorePoints restore = frame.model.RestorePointsFor(frame.branch);
+  // A continuation resumes where its input ended: a state that can only
+  // resume at snapshots and has none there publishes nothing. A completed
+  // turn that publishes nothing (a final or non-retaining one, or one
+  // closed meanwhile, too) still retires: a final turn releases the tip it
+  // continued (D-148), and nothing is claimed for it.
+  const EntrySource source = frame.model.SourceOf(frame.branch);
+  if (!own || frame.branch.spilled() || restore.Resume(input_end) != input_end ||
+      !retention->Publishes(id)) {
+    if (auto retired = retention->Retire(id, std::nullopt, source, {}, RetentionClock::now());
+        !retired) {
+      Say(log_, std::format("{}: a turn not retired: {}", frame.model.name(), retired.error()));
+    }
+    return;
+  }
+  // The state's whole blocks are claimed in place (no copy); the rest of
+  // the entry's state stays its branch's (R3e and R5 move it).
+  PublishedBlocks blocks;
+  if (auto published = frame.model.PublishBlocks(frame.branch); published) {
+    blocks = std::move(*published);
+  } else {
+    Say(log_, std::format("{}: an entry's blocks: {}", frame.model.name(), published.error()));
+  }
+  // Snapshot restore points rest on the branch's turn checkpoints, the
+  // endpoint on its live state unless a checkpoint is there too; each ends
+  // the entry when it goes (ServingRetention::Verify).
+  if (restore.rule == RestorePoints::Rule::kSnapshots) {
+    const std::vector<SnapshotBacking> backings = Llm::SnapshotBackings(frame.branch);
+    for (const std::size_t at : restore.snapshots) {
+      auto backing = std::ranges::find_if(backings, [&](const SnapshotBacking& b) {
+        return b.position == at && b.created != SnapshotBacking::kLive;
+      });
+      if (backing == backings.end()) {
+        backing = std::ranges::find(backings, at, &SnapshotBacking::position);
+      }
+      if (backing != backings.end()) blocks.snapshots.push_back(*backing);
+    }
+  }
+  retention->set_retained_cap(server_.RetainedCap());
+  auto retired = retention->Retire(
+      id,
+      Continuation{.publication = {.tokens = history, .restore = std::move(restore), .state = 0},
+                   .input_end = input_end},
+      source, std::move(blocks), RetentionClock::now());
+  if (!retired) {
+    Say(log_, std::format("{}: an entry not published: {}", frame.model.name(), retired.error()));
+  }
+}
+
+void NodeBackend::CloseContinuation(std::string_view scope, std::string_view handle) {
+  if (ServingRetention* retention = server_.retention_entries()) {
+    retention->Close(scope, handle, RetentionClock::now());
+  }
 }
 
 }  // namespace llmp::runtime::service_detail

@@ -1633,6 +1633,17 @@ images; 1 is the sequential path.
 
 ## Turns
 
+*Retention entries (M6 R4):* each cooperative chat turn is looked up in the
+node's retention index when admitted and, once completed, publishes a
+continuation entry that claims its branch's whole shareable state blocks
+([retention-policy.md](retention-policy.md), "As built: entries in
+serving"); clearing, rewinding or spilling the branch ends its
+entries or drops their claims first, and an entry ends with a turn
+checkpoint its restore points rest on (or, for snapshot-only state, once
+its branch advances past its endpoint). A yielded turn keeps its one
+admission for its resumption; an output-only resumption publishes nothing.
+The reuse below is unchanged.
+
 An LLM holds one default conversation branch: the tokens its state has seen. A turn's
 tokens (the conversation rendered by the model's chat template) extend it
 when they start with it, and only the rest is prefilled. Otherwise it
@@ -2269,9 +2280,11 @@ route; a client that sends none of it is served as before.
   matching continuations in the caller's scope as the request is tracked.
 
 Release drops retention claims only: the state stays resident and becomes
-eligible for reclaim (D-007). The node backend issues handles once serving
-tracks its requests in the ledger (M6 R4); until then no response carries
-one and every close is the unknown-handle no-op.
+eligible for reclaim (D-007). Since M6 R4 the node backend tracks each
+cooperative chat turn in the ledger from its admission: its response
+carries the turn's handle and a close ends that lineage's entries. A turn
+still queued is not yet tracked, so a close does not cover it (tracking
+from arrival is open, plan.md); the serial chat path issues no handle.
 
 It is a strict subset of client-api-baseline.md's Chat Completions profile,
 not M5's front door. A request is stateless, as OpenAI's are: the whole

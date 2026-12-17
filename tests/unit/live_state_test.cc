@@ -167,6 +167,9 @@ class LiveStateTest : public ::testing::Test {
     if (leaks_) {
       // Undetermined backing (an unknown provider outcome) is left as it is.
       EXPECT_FALSE(closed);
+      if (!closed && !leak_report_.empty()) {
+        EXPECT_NE(closed.error().find(leak_report_), std::string::npos) << closed.error();
+      }
     } else {
       EXPECT_TRUE(closed) << llmp::test_support::Failed(closed).value_or("");
     }
@@ -174,6 +177,7 @@ class LiveStateTest : public ::testing::Test {
   // An unknown provider outcome left undetermined backing (the test
   // asserts it): teardown leaves it and reports so.
   bool leaks_ = false;
+  std::string leak_report_;  // what the teardown's report says, if set
 
   bool PlacementMemoHit() {
     bool hit = false;
@@ -2615,6 +2619,17 @@ TEST_F(ForkStateTest, TheInvariantPassNamesAnUnmarkedHolder) {
       },
       "test audit"));
   EXPECT_NE(found.find("not marked shared"), std::string::npos) << found;
+}
+
+// A claim nobody dropped (a retention entry's owner that never released
+// it) keeps its blocks resident: teardown leaves them and reports so,
+// never waiting for an eviction the claim refuses.
+TEST_F(ForkStateTest, TeardownReportsALeftoverClaimInsteadOfWaitingForIt) {
+  History(model_);
+  (void)Publish(model_, 0, 2);
+  claims_.clear();  // left to the teardown
+  leaks_ = true;    // the fixture's TearDown expects the report
+  leak_report_ = "claims still hold were left";
 }
 
 #if defined(LLMP_TEST_FAKE_DEVICE)

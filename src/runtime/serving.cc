@@ -45,6 +45,7 @@
 #include "execution/adaptive_wave_mode.h"
 #include "execution/draft_schedule.h"
 #include "memory/reclaim.h"
+#include "model/state_contract.h"
 #include "planner/step_shape.h"
 #include "platform/crash_policy.h"
 #include "platform/files.h"
@@ -1064,6 +1065,7 @@ Status Server::Start(bool snapshot) {
   // (a model's weights and its workspace), so a full swap is the only way in.
   fixed_ = node_.catalog().OccupancyOf(node_.domain()).Total().value();
   budget_ = fixed_ + largest;
+  largest_footprint_ = largest;
   // A chunk's host-built inputs are the node's memory too, though allocated
   // per chunk and outside the catalog: counted here beside the margin, not
   // in the budget the catalog enforces. One model runs chunks at a time, so
@@ -1273,11 +1275,36 @@ Status Server::Start(bool snapshot) {
       static_cast<double>(request_memory_) / (1ULL << 30U),
       static_cast<double>(room) / (1ULL << 30U), static_cast<double>(available) / (1ULL << 30U),
       config_.memory.retention_hours, config_.memory.spill_budget_gib));
+  {
+    // Retention entries (M6 R4, D-055): both idle caps from
+    // `[memory] retention_hours`; their claims end through the catalog.
+    RetentionBounds idle;
+    idle.continuation_idle = std::chrono::hours(config_.memory.retention_hours);
+    idle.prefix_idle = idle.continuation_idle;
+    auto made = ServingRetention::Create(
+        idle, RetainedCap(), model::kStateExtent, [this](StateHandle claim) {
+          auto dropped = node_.Call(
+              [&]() -> Status {
+                if (auto ended = node_.catalog().DropClaim(catalog::ClaimFromHandle(claim));
+                    !ended) {
+                  return Error("dropping a retention claim");
+                }
+                return {};
+              },
+              "dropping a retention claim");
+          if (!dropped) Log(std::format("retention: {}", dropped.error()));
+        });
+    if (!made) return Error("retention entries: " + made.error());
+    retention_entries_.emplace(std::move(*made));
+  }
   for (const auto& m : models_) {
     if (m->llm()) {
       auto& llm = static_cast<Llm&>(*m);
       llm.SetTokenMemory(token_memory_);
       llm.set_retention(retention_);
+      llm.set_source_change([this](const Llm::Branch& branch, SourceChange change) {
+        retention_entries_->Changed(branch.model().SourceOf(branch), change);
+      });
       llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
       llm.set_prefix_checkpoints(spill_budget_ != 0);
@@ -1773,6 +1800,12 @@ Status Server::TearDown() {
     return {};
   }
   if (started_) {
+    // Entries end with the process (retention-policy.md "Restart"): their
+    // claims drop before any state is torn down, and no hook outlives this.
+    for (const auto& m : models_) {
+      if (m->llm()) static_cast<Llm&>(*m).set_source_change({});
+    }
+    if (retention_entries_) retention_entries_->ReleaseClaims();
     lifecycle_.Stop();
     std::ignore = lifecycle_.SaveCache();
     RecordCalibrations();
@@ -2037,6 +2070,29 @@ Server::ReferenceRetirement Server::RetireRequestBranches(Llm& model, bool last_
   return {.result = last_owner ? EndRequestBranches(model) : Status{}, .references_retired = true};
 }
 
+std::uint64_t Server::RetainedCap() const {
+  // M_state's default soft cap (retention-policy.md "Bounds and defaults"):
+  // min(ceiling, 16 GiB), the ceiling what the budget holds beside the fixed
+  // memory and the largest active footprint. R6 pins the full rule (each
+  // model's retained-state allowance too) with victim order.
+  constexpr std::uint64_t kSoftCap = std::uint64_t{16} << 30U;
+  const std::uint64_t beside = fixed_ + largest_footprint_;
+  return std::min(kSoftCap, budget_ > beside ? budget_ - beside : 0);
+}
+
+void Server::VerifyRetentionEntries() {
+  if (!retention_entries_) return;
+  retention_entries_->Verify([this](EntrySource source) -> std::vector<SnapshotBacking> {
+    for (const auto& m : models_) {
+      if (!m->llm()) continue;
+      auto& llm = static_cast<Llm&>(*m);
+      if (static_cast<const void*>(&llm) != source.model) continue;
+      if (auto b = llm.branch(source.slot); b) return Llm::SnapshotBackings(**b);
+    }
+    return {};
+  });
+}
+
 bool Server::NodeHealthy() {
   if (!started_ || torn_down_) {
     return false;
@@ -2125,6 +2181,10 @@ void Server::Maintain() {
       }
     }
     (void)l.ExpireSharedPrefixCheckpoints(now);
+  }
+  if (retention_entries_) {
+    VerifyRetentionEntries();
+    retention_entries_->Sweep(RetentionClock::now());
   }
   if (expired != 0) {
     Log(std::format("deleted {} idle conversations ({:.1f} MiB) past their retention of {} h",

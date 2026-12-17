@@ -416,11 +416,20 @@ stream it names (R3e wires it into requests).
   and refuses an own extent a claim, place or registration holds that is
   neither marked shared nor detached (a holder the guard would miss).
 
-For R4 and R5: R4's entries publish through `Publish` (only shareable
-extents) and fork through `Adopt` with the entry's claim, R4 drops claims
-and runs `Retain`/`Clear` on idle branches whose entries missed; R5's
-block store replaces `Unshare`/`LeaveShared` and the write-back of
-detached blocks.
+For R4, R3e and R5: R4's entries publish through `Publish` (only shareable
+extents) and R4 drops their claims; R3e forks them through `Adopt` with the
+entry's claim and runs `Retain`/`Clear` on idle branches whose entries
+missed; R5's block store replaces `Unshare`/`LeaveShared` and the
+write-back of detached blocks.
+
+**As built (R4, 2026-12-16).** Entries publish through `Publish` at
+retirement (target stage only); before a branch's state is cleared,
+rewound or spilled, its entries' claims drop (lost state also ends them)
+and `Guard` clears the marks, so `LeaveShared` and detachment never meet
+an R4 claim. `Adopt` is not yet called: it needs no request open on the
+model's stream, which a cohort holds while any member runs, and a
+slot-level adoption that sets the slot's positions and drafters; R3e wires
+it (with `Guard` in chunk planning) once branch regions leave slots.
 
 ### Operations
 

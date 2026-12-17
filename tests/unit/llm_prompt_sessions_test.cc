@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "llm_fixture.h"
@@ -1176,6 +1177,106 @@ TEST_F(LlmPromptSessions, APromptBegunAgainAfterAPreemptionReusesItsOwnRows) {
   // Every row ran once: the turn's prompt tokens are its reuse plus them.
   EXPECT_EQ(llm_->counts().prompt_rows, prompt.size());
   EXPECT_EQ(turn_reuse + llm_->counts().prompt_rows, prompt.size());
+}
+
+// M6 R4: every path that loses a branch's state tells the retention hook
+// first (its entries end, their claims drop), a prompt that extends the
+// history tells it nothing, and a state with no whole extent below the cut
+// publishes no blocks.
+TEST_F(LlmPromptSessions, RetentionHearsOfEveryLostStateBeforeItGoes) {
+  StartPrompts();
+  std::vector<std::pair<std::uint32_t, rt::SourceChange>> heard;
+  llm_->set_source_change([&](const rt::Llm::Branch& branch, rt::SourceChange change) {
+    heard.emplace_back(branch.model().SourceOf(branch).slot, change);
+  });
+  auto& branch = BranchAt(1);
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(std::array<std::int32_t, 3>{0, 1, 2}, last));
+  heard.clear();  // the empty branch's first prompt may clear it
+  const auto live = [](std::size_t at) {
+    return rt::SnapshotBacking{.position = at, .created = rt::SnapshotBacking::kLive};
+  };
+  EXPECT_EQ(rt::Llm::SnapshotBackings(branch).back(), live(3));
+  ASSERT_TRUE(branch.Prefill(std::array<std::int32_t, 4>{0, 1, 2, 3}, last));
+  EXPECT_TRUE(heard.empty());  // appended in place: nothing lost
+  // ... but its live endpoint moved: an entry resting on the old one ends.
+  const auto backings = rt::Llm::SnapshotBackings(branch);
+  ASSERT_GT(branch.history().size(), 3U);
+  EXPECT_EQ(backings.back(), live(branch.history().size()));
+  EXPECT_EQ(std::ranges::find(backings, live(3)), backings.end());
+  auto blocks = llm_->PublishBlocks(branch);
+  ASSERT_TRUE(blocks) << blocks.error();
+  EXPECT_EQ(blocks->claim, 0U);
+  EXPECT_TRUE(blocks->extents.empty());
+  const rt::RestorePoints restore = llm_->RestorePointsFor(branch);
+  EXPECT_EQ(restore.Resume(branch.history().size()), branch.history().size());
+  // A prompt that does not extend it (Prefill appends; a prompt session
+  // reuses what matches and clears the rest): its old state is lost first.
+  const std::vector<std::int32_t> other = {7, 8};
+  auto diverged = branch.BeginPrompt(other);
+  ASSERT_TRUE(diverged) << diverged.error();
+  Finish(**diverged);
+  ASSERT_FALSE(heard.empty());
+  EXPECT_EQ(heard.front(), std::make_pair(std::uint32_t{1}, rt::SourceChange::kLost));
+  heard.clear();
+  Close();
+  ASSERT_TRUE(branch.ReleaseIdleState());
+  ASSERT_FALSE(heard.empty());
+  EXPECT_TRUE(std::ranges::all_of(heard, [](const auto& h) {
+    return h == std::make_pair(std::uint32_t{1}, rt::SourceChange::kLost);
+  }));
+  llm_->set_source_change({});
+}
+
+// M6 R4 review: a launch fault quarantines every slot, and the recovery in
+// place discards them all, an idle one whose sealed blocks an entry claims
+// among them. The hook hears of it while the state is still there, so the
+// claim drops first and the discard frees the blocks: none is left detached
+// (held by nothing, in no state, never evicted by a swap's write-back).
+TEST_F(LlmPromptSessions, ARecoveryInPlaceDropsAnIdleBranchsClaimsBeforeItDiscards) {
+  StartCapacity();
+  auto& idle = BranchAt(0);
+  std::vector<float> last;
+  ASSERT_TRUE(idle.Prefill(std::vector<std::int32_t>(600, 1), last));
+  // The fixture's layout names no extent size (Llm::PublishBlocks then
+  // publishes none): its first two extents (positions 0 to 511 of the one
+  // 8 KiB-cell tensor at the region's start) are claimed directly, as an
+  // entry's claim would.
+  const std::array<en::LiveState::Range, 1> sealed{
+      en::LiveState::Range{.region = 0, .offset = 0, .bytes = 2 * kExtent}};
+  auto published = llm_->runner().slots().live(0, 0).Publish(*node_, sealed);
+  ASSERT_TRUE(published) << published.error();
+  std::optional<llmp::catalog::ClaimId> claim = *published;
+  std::optional<std::uint32_t> positions_heard;
+  llm_->set_source_change([&](const rt::Llm::Branch& branch, rt::SourceChange) {
+    if (branch.model().SourceOf(branch).slot != 0 || !claim) return;
+    positions_heard = llm_->runner().slots().positions(0);
+    ASSERT_TRUE(node_->Call(
+        [&]() -> en::Status {
+          EXPECT_TRUE(node_->catalog().DropClaim(*claim));
+          return {};
+        },
+        "dropping the test's claim"));
+    claim.reset();
+  });
+  // Another slot's step launch faults (StepTransaction's launch()->faulted()):
+  // every slot is quarantined until the recovery in place, the idle one too.
+  llm_->runner().slots().Fault();
+  Recover();
+  EXPECT_TRUE(idle.history().empty()) << "the faulted cohort's recovery discards the idle slot";
+  EXPECT_FALSE(claim.has_value()) << "the hook heard of the lost state";
+  EXPECT_EQ(positions_heard, std::optional<std::uint32_t>{600}) << "heard before the discard";
+  EXPECT_TRUE(llm_->runner().slots().detached_state().empty())
+      << "a claimed block outlived its slot's discard, held by nothing";
+  llm_->set_source_change({});
+  if (claim) {  // a failed expectation above: no claim outlives the test's node
+    ASSERT_TRUE(node_->Call(
+        [&]() -> en::Status {
+          EXPECT_TRUE(node_->catalog().DropClaim(*claim));
+          return {};
+        },
+        "dropping the test's claim"));
+  }
 }
 
 TEST_F(LlmPromptSessions, APreemptedGenerationResumesFromItsRebuiltStateWithoutRepeatingTokens) {

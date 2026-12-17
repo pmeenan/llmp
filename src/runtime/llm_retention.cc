@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// An LLM branch's side of retention entries (M6 R4; serving.h's
+// Llm::PublishBlocks, RestorePointsFor and the source-change hook): what a
+// retiring branch publishes and where its state can resume, and the hook
+// that keeps entries' claims off state the branch is about to lose.
+
+#include <algorithm>
+#include <format>
+#include <vector>
+
+#include "catalog/catalog.h"
+#include "engine/live_state.h"
+#include "model/state_contract.h"
+#include "runtime/serving.h"
+#include "runtime/serving_support.h"
+
+namespace llmp::runtime {
+namespace {
+namespace en = llmp::engine;
+using serving_support::Error;
+
+std::uint64_t ExtentKey(catalog::ExtentId id) {
+  return (std::uint64_t{id.generation()} << 32U) | id.index();
+}
+}  // namespace
+
+std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
+  PublishedBlocks out;
+  if (!runner_ || node_ == nullptr) return out;
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  // One stage only: a drafter stage's shareable count is its own cursor
+  // (state-block-sharing.md, "Drafters"), which R3e's forks pass per stage.
+  if (slots.stages() != 1 || !slots.usable(slot)) return out;
+  const std::uint32_t positions = slots.positions(slot);
+  if (positions == 0 || positions != branch.history_.size()) return out;
+  const model::StateLayoutDerived& layout = slots.layout(0);
+  if (layout.extent == 0) return out;
+  auto shareable = model::ShareableExtents(layout, positions);
+  if (!shareable) return Error(std::format("{}'s shareable state: {}", name_, shareable.error()));
+  if (shareable->empty()) return out;
+  std::vector<en::LiveState::Range> blocks;
+  for (const std::uint64_t e : *shareable) {
+    if (!blocks.empty() && blocks.back().offset + blocks.back().bytes == e * layout.extent) {
+      blocks.back().bytes += layout.extent;
+    } else {
+      blocks.push_back({.region = 0, .offset = e * layout.extent, .bytes = layout.extent});
+    }
+  }
+  auto claim = slots.live(slot, 0).Publish(*node_, blocks);
+  if (!claim) return Error(std::format("{}'s published state: {}", name_, claim.error()));
+  out.claim = catalog::ClaimHandle(*claim);
+  auto described = node_->Call(
+      [&]() -> Status {
+        auto closure = node_->catalog().ClaimClosure(*claim);
+        if (!closure) {
+          (void)node_->catalog().DropClaim(*claim);  // nothing will name it
+          return Error("the published claim's closure");
+        }
+        for (const auto& [extent, generation] : closure->extents) {
+          out.extents.push_back(ExtentKey(extent));
+        }
+        return {};
+      },
+      "describing published state blocks");
+  if (!described) return Error(std::format("{}'s published state: {}", name_, described.error()));
+  return out;
+}
+
+RestorePoints Llm::RestorePointsFor(const Branch& branch) const {
+  RestorePoints out;
+  if (!runner_) return out;
+  const en::SlotLifecycle& slots = runner_->slots();
+  bool per_position = slots.stages() == 1;
+  for (std::size_t s = 0; per_position && s < slots.stages(); ++s) {
+    for (const auto& item : slots.layout(s).items) {
+      // A replayable tensor may rewrite completed cells (state_contract.h):
+      // its state at m is not its state's first m cells.
+      per_position = per_position && item.contract.cells == model::CellRule::kPerPosition &&
+                     !item.contract.replayable;
+    }
+  }
+  if (per_position) return out;  // full-attention KV: any m from 0
+  // Otherwise the state resumes where it is and at its turn checkpoints
+  // (each a copy of the whole state at its boundary, D-055's snapshots).
+  out.rule = RestorePoints::Rule::kSnapshots;
+  const std::size_t n = branch.history_.size();
+  for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
+    const std::size_t at = checkpoint.boundary.position;
+    if (at != 0 && at < n) out.snapshots.push_back(at);
+  }
+  if (n != 0) out.snapshots.push_back(n);
+  std::ranges::sort(out.snapshots);
+  out.snapshots.erase(std::ranges::unique(out.snapshots).begin(), out.snapshots.end());
+  return out;
+}
+
+std::vector<SnapshotBacking> Llm::SnapshotBackings(const Branch& branch) {
+  std::vector<SnapshotBacking> out;
+  out.reserve(branch.turn_checkpoints_.size() + 1);
+  for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
+    out.push_back({.position = checkpoint.boundary.position,
+                   .created = checkpoint.boundary.created.time_since_epoch().count()});
+  }
+  if (!branch.history_.empty()) {
+    out.push_back({.position = branch.history_.size(), .created = SnapshotBacking::kLive});
+  }
+  return out;
+}
+
+void Llm::SourceChanged(Branch& branch, SourceChange change) {
+  // Without the hook (no retention, or torn down) nothing was published.
+  if (!source_change_) return;
+  source_change_(branch, change);
+  if (!runner_ || node_ == nullptr) return;
+  // The claims are gone; a restore may now write what Publish marked
+  // shared. Guard clears each mark whose holders all ended. Its refusal (a
+  // block another holder still keeps) is not this hook's to report: the
+  // write that follows checks the catalog again (a restore Copy's own
+  // check, ZeroForReuse's marks) and refuses then, never writing a held
+  // block. No branch maps another's block before R3e's forks, so Guard
+  // copies nothing here. (`change` matters only to the hook: a spill's
+  // restore writes too.)
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  if (!slots.usable(slot)) return;
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    en::LiveState& live = slots.live(slot, s);
+    const auto used = live.used_ranges();
+    if (!used.empty()) std::ignore = live.Guard(*node_, used, paged().stream());
+  }
+}
+
+}  // namespace llmp::runtime

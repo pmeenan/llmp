@@ -596,6 +596,70 @@ racing a fork between its lookup and its lease, and between its lease and
 its mapping, with the place outliving the lease, and the place count
 against the fake provider's mapping count.
 
+**As built: entries in serving (M6 R4).** `runtime/retention_serving.h`
+puts the index and the release ledger on the node (`Server`, the driver
+thread): a cooperative chat turn is tracked and looked up when it is
+admitted (literal prompts and media prompts are not tracked; the request's
+`llmp-retain` mode, compaction signal and Claude Code affinity go into its
+record), and at a completed retirement publishes its continuation entry:
+the branch's processed tokens, where its input ended, its restore points
+(any position for state that is per-position and not replayable alone;
+otherwise its current endpoint and its turn checkpoints', and nothing
+without one at the input's end), and a claim on its whole shareable blocks (`Llm::PublishBlocks`, `LiveState::Publish`
+at the target stage's positions; models with drafter stages publish
+unclaimed entries until R3e passes each stage's own count). It publishes
+only when the branch's history begins with the request's whole rendered
+input, and never from an output-only resumption (its generation finished
+before it yielded, so it ran no native work and its branch holds no state
+of its own). A yield parks the record with its continuation (one
+admission, one lookup counted, still covered by a close or compaction
+while it waits); the resumption takes it back, and a continuation dropped
+unresumed drops it at the next park, unpark or sweep. A completed turn
+that publishes nothing (final, non-retaining, closed meanwhile, or with no
+state of its own to publish) still retires its record, so a final turn
+releases the tip it continued, and claims nothing. Every other end
+(refused, failed, cancelled, or a frame freed unretired) drops the record;
+a cancelled turn publishes nothing in R4. The admission
+returns the request's lineage handle (`llmp-continuation`), and a close
+(`POST /llmp/v1/continuations/close`) ends the lineage's entries and drops
+their claims (D-148).
+Until R3e, R5 and R6, an entry's state is its source branch's: the branch
+tells the entries (`Llm::SourceChanged`) before its state is lost
+(cleared, released, rewound by any restore or adoption, or discarded by a
+fault's recovery in place: its entries end,
+`kEvicted`) or spilled (a branch's spill or a swap's write-back: their
+claims drop, the entries stay), and clears the shared marks Publish left
+(`LiveState::Guard`), so a claim never covers state its branch may
+rewrite, claimed blocks never block a spill or a swap, and a restore never
+meets a stale mark. A snapshot restore point rests on its turn
+checkpoint, or on the branch's live state at its endpoint: before every
+lookup and at maintenance, an entry one of whose checkpoints its branch no
+longer holds (expired, trimmed for the spill budget, replaced), or whose
+branch advanced past its live endpoint (snapshot-only state is rewritten
+in place), ends (`ServingRetention::Verify`), so no lookup reports reuse
+at a snapshot that is gone. Claims are not reclaimable until victim order (R6), so
+the distinct bytes they hold are bounded by `M_state`'s default soft cap,
+`min(16 GiB, B − F − largest active footprint)` (`Server::RetainedCap`; R6
+adds each model's `R_m`): a publication past it is refused, never
+over-committed (`refused` counts only publications the ledger would have
+made). Maintenance sweeps idle caps with the existing 60 s pass;
+teardown drops every claim before state is torn down. Reuse itself still
+runs the existing paths (live history, turn checkpoints, peer pages,
+shared-prefix checkpoints): usage counts report that actual reuse, and
+the lookup's hits and miss reasons are the index's statistics (a hit
+on a shared chat-template preamble alone counts; `continued` counts the
+admissions that reuse through an entry's recorded input end). Forks
+from an entry (`LiveState::Adopt`) need no request open on the model's
+stream, which a cohort holds while any member runs, and a slot-level
+adoption (positions, drafters): they arrive with R3e's branch regions
+decoupled from slots and Adopt and Guard wired into requests, as do
+shared-prefix entries (`PublishPrefix`) over blocks. The wire contract
+(header, close route, compaction signal) is B2's; a queued request is
+tracked only from admission (a close does not yet cover a turn still in
+the queue); the serial (non-cohort) chat path is not tracked. Teardown
+leaves and reports a block a claim still holds instead of waiting for its
+eviction.
+
 ## M6 acceptance workload
 
 ### Models, orientations and budgets

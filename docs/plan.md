@@ -985,7 +985,9 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             "Continuation release").
       - [ ] **Serving issues handles:** the node backend tracks its requests
             in the ledger from arrival (so a close covers queued turns) and
-            answers closes (with R4's retention entries).
+            answers closes. *R4 (2026-12-17):* cooperative chat turns are
+            tracked from admission, return their handle and closes apply;
+            arrival-time tracking of queued turns remains.
 - [ ] **Warm jobs** (D-041): capacity-constrained, never an implicit
       download. *Lead (2026-12-12, measure first):* in single-node over-memory
       A→B→A switching, once a turn ends (`finish_reason` `tool_calls` or

@@ -6,7 +6,9 @@
 #define LLMP_RUNTIME_SERVICE_BACKEND_H_
 #include <array>
 #include <list>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "base/check.h"
@@ -109,6 +111,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     }
     ~ChatWork() override {
       base::Check(retired, "a cooperative chat owner was freed before retirement");
+      // Every path that neither retired nor parked its record (refused,
+      // failed before retirement) leaves the ledger here (M6 R4).
+      if (retention) owner.DropRetention(*retention);
     }
     ChatWork(const ChatWork&) = delete;
     ChatWork& operator=(const ChatWork&) = delete;
@@ -191,6 +196,14 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     std::optional<api::Error> error;
     Stage stage = Stage::kPrompt;
     std::uint32_t reused = 0;
+    // Its retention ledger record from admission (M6 R4), until its
+    // retirement publishes, parks it (a yield) or the frame drops it; and
+    // the lineage handle admission returned (the `llmp-continuation` header).
+    std::optional<RequestId> retention;
+    std::optional<std::string> retention_handle;
+    // Resumed only to finish its output (BeginWork): it runs no native
+    // work, so its branch holds no state of its own to publish.
+    bool output_only = false;
     bool cancelled = false;
     bool yielding = false;      // yields its place (Yield): retired with a continuation
     bool model_paused = false;  // prompt or generation paused for another model
@@ -281,6 +294,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
                                                       api::Exchange& exchange) override;
 
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override;
+
+  // Closes a lineage handle in the node's retention entries (D-148).
+  void CloseContinuation(std::string_view scope, std::string_view handle) override;
 
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override;
@@ -472,6 +488,15 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // a fence of its stream proves their native references retired.
   std::expected<void, std::string> HangCohort(std::string_view what);
 
+  void DropRetention(RequestId id) {
+    if (auto* retention = server_.retention_entries()) retention->Drop(id);
+  }
+  // A cooperative chat's admission (lookup; a resumption takes back the
+  // record its yield parked) and retirement (publication, or a yield's
+  // parked record) in the node's retention entries (M6 R4).
+  void AdmitRetention(ChatWork& frame, const api::Yielded* resume);
+  void RetireRetention(ChatWork& frame, bool publishes,
+                       const std::shared_ptr<api::Yielded>& yielded);
   Server& server_;
   const config::NodeConfig& config_;
   double starvation_bound_seconds_ = scheduler::kDefaultStarvationBoundSeconds;

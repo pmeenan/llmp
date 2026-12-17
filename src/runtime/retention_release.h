@@ -122,6 +122,10 @@ class ReleaseLedger {
                                                 const std::optional<Continuation>& continuation,
                                                 RetentionClock::time_point now);
 
+  // Whether Retire would publish the admitted request's continuation: its
+  // mode retains and no close or compaction signal covered it (so far).
+  bool Publishes(RequestId id) const;
+
   // The request leaves without retiring (failed, uncertain completion, left
   // the queue): ends its record and publishes nothing. Unknown ids are a no-op.
   void Drop(RequestId id);

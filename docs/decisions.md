@@ -85,8 +85,9 @@ opens only in its own scope. POST with a JSON body, not `DELETE
 **Consequences.** Additive: the inference surface stays version 1;
 discovery lists the route; CORS allows `Llmp-Retain` and exposes
 `llmp-continuation`. Clients that send none of this behave as before. The
-handle reaches clients once serving tracks its requests in the ledger (M6
-R4); until then every close is the unknown-handle no-op.
+handle reaches clients once serving tracks its requests in the ledger: M6
+R4 tracks cooperative chat turns from admission (handles issued, closes
+applied); tracking from arrival, so a close covers queued turns, is open.
 
 **Reopen if.** A named client needs the handle in the body (a stream
 started while queued), or M4's conductor needs handles valid across nodes
@@ -8636,6 +8637,25 @@ fresh processes of one build and request sequence (RE-107). **Reopen if** the
 runtime becomes bit-reproducible at a fixed composition, when the repeat
 invariant can tighten to bitwise.
 
+**Amended 2026-12-16 (M6 R4: continuation entries in serving).** The
+"no shared-prefix entries yet" of the 2026-10-02 amendment no longer holds
+for continuations: the node keeps the retention index and release ledger
+(`runtime/retention_serving.h`); a cooperative chat turn is looked up at
+admission and a completed one publishes a continuation entry whose claim
+holds its branch's whole shareable state blocks, charged once. Until
+block-granular spill (R5) and victim order (R6) an entry's state is its
+source branch's: the branch drops its entries' claims before any spill or
+swap write-back, and ends its entries (`kEvicted`) before its state is
+cleared, released or rewound, so a claim never pins what the reclaim order
+would free or what a branch rewrites. Unreclaimable claims are bounded by
+`M_state`'s default soft cap (min(16 GiB, B − F − largest active
+footprint)); a publication past it is refused. Each turn's record carries
+B2's retain mode, compaction signal and affinity, its admission returns
+the lineage handle and closes end the lineage's entries (D-148); a yield
+keeps the record parked for its resumption. Shared-prefix entries and
+forks from entries stay with R3e; [retention-policy.md](retention-policy.md) ("As built: entries in
+serving") has the detail.
+
 ## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10; replication and archive keys amended by D-138 (stable ID plus content digest))
 
 **Decision.** Model storage has three roles, each a configured path; the
@@ -9063,6 +9083,11 @@ when spilled. Guarantees do not rely on idle cache expiry or future free disk
 space. Completed-request state may become bounded reusable cache under D-031;
 mandatory preservation remains protected. Unknown completion quarantines
 backing and faults affected admission under D-048, never frees capacity.
+Since M6 R4 (2026-12-16) completed cooperative turns publish D-055
+continuation entries whose claims hold only their own branch's idle blocks,
+dropped before that state is spilled, cleared or swapped out: they never
+hold capacity an admission's reclaim would free, and no allowance counts
+them.
 
 **Context.** The owner's turn/step-scoped lease direction (2026-09-21), D-007's
 lazy commitments, and D-048's completion protocol need a concrete rule against

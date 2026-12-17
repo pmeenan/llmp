@@ -109,6 +109,7 @@
 #include "runtime/prefill.h"
 #include "runtime/prefix_key.h"
 #include "runtime/pressure_trim.h"
+#include "runtime/retention_serving.h"
 #include "runtime/runtime_tuning_store.h"
 #include "runtime/snapshot_store.h"
 #include "runtime/state_keeper.h"
@@ -1577,6 +1578,34 @@ class Llm : public Served {
   std::size_t ReusableSharedPrefix(std::span<const std::int32_t> tokens) const;
   bool HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix) const;
   PrefixDomain PrefixDomainFor() const;
+  // Retention entries (M6 R4; runtime/retention_serving.h). The node's
+  // hook is told before a branch's state is lost (cleared, released,
+  // rewound by a restore, discarded by RecoverInPlace) or spilled whole, so an entry's claim never
+  // outlives what the branch may rewrite; a lost state's restore then
+  // writes no extent a dropped claim left marked shared (LiveState::Guard).
+  using SourceChangeHook = std::function<void(const Branch&, SourceChange)>;
+  void set_source_change(SourceChangeHook hook) { source_change_ = std::move(hook); }
+  // Tells the hook, then clears the marks Publish left on extents whose
+  // holders all ended (LiveState::Guard), so a restore or spill finds them
+  // the branch's alone. Every path that loses or spills a branch's state
+  // calls it first.
+  void SourceChanged(Branch& branch, SourceChange change);
+  // A retiring branch's whole state blocks no later position writes
+  // (model::ShareableExtents at its positions), claimed for its
+  // continuation entry (engine::LiveState::Publish): the claim and its
+  // extents' identities. None while nothing is shareable, and for a model
+  // with drafter stages (a catch-up drafter's count is its own: R3e).
+  std::expected<PublishedBlocks, std::string> PublishBlocks(Branch& branch);
+  // Where the branch's state can resume (docs/retention-policy.md,
+  // "Restore boundaries"): any position for per-position, non-replayable
+  // state alone; else its current endpoint and its turn checkpoints'
+  // boundaries (turn_checkpoints_), each resting on that checkpoint
+  // (SnapshotBackings).
+  RestorePoints RestorePointsFor(const Branch& branch) const;
+  // The branch's turn checkpoints and its live endpoint, as an entry's
+  // snapshot restore points name them (ServingRetention::Verify).
+  static std::vector<SnapshotBacking> SnapshotBackings(const Branch& branch);
+  EntrySource SourceOf(const Branch& branch) const { return {.model = this, .slot = Slot(branch)}; }
   void RebuildPrefixIndex() const;
   std::size_t ExpireSharedPrefixCheckpoints(Clock::time_point now);
   std::optional<Clock::time_point> OldestSharedPrefixCheckpoint() const;
@@ -2312,6 +2341,7 @@ class Llm : public Served {
   std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;
+  SourceChangeHook source_change_;
   bool turn_checkpoints_ = true;         // set_turn_checkpoints
   bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
   bool prefix_checkpoints_ = true;       // set_prefix_checkpoints
@@ -2951,6 +2981,17 @@ class Server {
   bool handoff() const { return handoff_; }
   void set_handoff(bool on) { handoff_ = on; }
   std::uint64_t budget() const { return budget_; }
+  // Retention entries (M6 R4; runtime/retention_serving.h): the node's
+  // index, release ledger and the claims their entries hold. Set at Start.
+  ServingRetention* retention_entries() {
+    return retention_entries_ ? &*retention_entries_ : nullptr;
+  }
+  // M_state, the most distinct bytes entries' claims may hold.
+  std::uint64_t RetainedCap() const;
+  // Ends the entries whose snapshot restore points' turn checkpoints or
+  // live endpoints their branches no longer hold (ServingRetention::Verify):
+  // before every lookup and at maintenance.
+  void VerifyRetentionEntries();
   std::uint64_t dynamic_budget() const { return dynamic_budget_; }
   std::uint64_t fixed_bytes() const { return fixed_; }
   const MemoryPolicy& memory_policy() const { return policy_; }
@@ -3112,6 +3153,8 @@ class Server {
     return options_.diagnostic_auto_startup || (options_.diagnostic_startup_host_bytes == 0 &&
                                                 options_.diagnostic_prepared_images.empty());
   }
+  // Before models_, so it outlives every branch that reports to it.
+  std::optional<ServingRetention> retention_entries_;
   std::vector<std::unique_ptr<Served>> models_;
   // Extra closure protection during a switch/rollback, also honored by
   // preliminary zero-state release and policy-managed acquisitions.
@@ -3131,6 +3174,8 @@ class Server {
   std::uint64_t startup_token_capacity_ = 0;
   bool torn_down_ = false;
   std::uint64_t budget_ = 0;
+  // The budget's largest active footprint at Start (RetainedCap).
+  std::uint64_t largest_footprint_ = 0;
   std::uint64_t dynamic_budget_ = 0;  // ordinary guard-derived B before an internal cap
   std::uint64_t fixed_ = 0;
   std::uint64_t configured_budget_ = 0;

@@ -147,7 +147,14 @@ Status Server::EvictPaged(Served& m, bool weights) {
   // Only what a swap moves: its weights and its conversation state (the
   // shared workspace and its own pinned runtime memory stay where they
   // are), with the zeroed backing its clears kept. State is written back
-  // to its places.
+  // to its places, its entries' claims dropped first (R4: claimed blocks
+  // refuse eviction; the entries follow the write-back).
+  if (m.llm()) {
+    auto& l = static_cast<Llm&>(m);
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
+    }
+  }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
   const std::vector<catalog::ExtentId> state = m.state();
   own.insert(own.end(), state.begin(), state.end());
@@ -854,6 +861,13 @@ struct Server::Activation {
       // fails still refuses the swap before anything moves).
       if (!server.KeepWithinSpillBudget(0, view)) {
         return Error("the swap's retained request state exceeds the spill budget");
+      }
+      // The swap moves its state from here: its entries' claims drop (R4;
+      // claimed blocks are not evicted), and until R5 an entry's state
+      // follows its branch's write-back. A swap refused above, before
+      // anything moved, left them claimed.
+      for (std::size_t i = 0; i < l.branches(); ++i) {
+        if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
       }
       // Its state first, so its write-backs start first; what nothing wrote
       // since its slot's spill file last held it is released without

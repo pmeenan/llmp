@@ -228,6 +228,12 @@ std::expected<Retirement, std::string> ReleaseLedger::Retire(
   return out;
 }
 
+bool ReleaseLedger::Publishes(RequestId id) const {
+  const auto it = records_.find(id);
+  return it != records_.end() && it->second.ticket && it->second.mode == RetainMode::kRetain &&
+         !it->second.withheld;
+}
+
 void ReleaseLedger::Drop(RequestId id) { records_.erase(id); }
 
 std::vector<EndedEntry> ReleaseLedger::Close(RetentionIndex& index, std::string_view scope,

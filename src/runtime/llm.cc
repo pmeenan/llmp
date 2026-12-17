@@ -173,6 +173,7 @@ void Llm::DropHistoryIndex(Branch& branch, bool settle) {
 }
 
 void Llm::ReleaseHistory(Branch& branch) {
+  SourceChanged(branch, SourceChange::kLost);
   PublishCrossHistory(branch);
   branch.cross_published_len_ = 0;
   branch.conv_id_ = NextCrossHistoryConvId();
@@ -1853,6 +1854,7 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   // rate's bytes.
   const std::uint64_t bytes = SpillWriteBytesFor(branch);
   const auto started = Clock::now();
+  SourceChanged(branch, SourceChange::kSpilled);
   if (auto spilled = SpillFor(branch); !spilled) {
     if (set_aside || branch.HeldByContinuation()) {
       return spilled;

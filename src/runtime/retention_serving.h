@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Retention entries in serving (M6 slice R4; docs/retention-policy.md,
+// D-055): the node's RetentionIndex and ReleaseLedger, and what ties an
+// entry to the state it names. A request is tracked from admission (its
+// lookup) to retirement (its continuation's publication) or leaves without
+// publishing (Drop); an entry's state is a retention claim (catalog/catalog.h,
+// R2) on the whole, sealed state blocks its source branch published
+// (engine::LiveState::Publish), and every entry the index or the ledger
+// ends has that claim dropped through the caller's callback.
+//
+// Until block-granular spill (R5), victim order (R6) and branch regions
+// decoupled from slots (R3e), an entry's state lives in its source branch:
+// - the branch's state is lost (cleared, released, rewound by a restore):
+//   its entries end (`kEvicted`), their claims dropped first, so a claim
+//   never outlives the state a branch can still be asked to rewrite;
+// - the branch spills: its entries' claims drop (so the spill evicts the
+//   blocks), the entries stay, their state then the branch's spilled copy;
+// - an entry whose restore points rest on the branch's turn checkpoints
+//   or its live endpoint (snapshot-only state) ends once one of those is
+//   gone (a checkpoint dropped, the branch advanced past the endpoint):
+//   every lookup and maintenance pass first checks them (Verify), so no
+//   restore point outlives its backing where anything could use it.
+// A request that yields its place stays tracked while it waits (Park), so
+// its one admission's lookup is counted once, a close or compaction signal
+// still covers it, and its resumption retires the same record.
+// Claims are not reclaimable until R6, so the distinct bytes they hold are
+// bounded by `retained_cap` (M_state): a publication that would pass it is
+// refused (no entry), never over-committed.
+//
+// Vendor-free and not thread-safe: it lives in D-048's single writer (the
+// driver thread), beside the catalog it never touches directly.
+
+#ifndef LLMP_RUNTIME_RETENTION_SERVING_H_
+#define LLMP_RUNTIME_RETENTION_SERVING_H_
+
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "runtime/retention_index.h"
+#include "runtime/retention_release.h"
+
+namespace llmp::runtime {
+
+// The branch an entry's state lives in: a model (opaque) and its slot.
+struct EntrySource {
+  const void* model = nullptr;
+  std::uint32_t slot = 0;
+  bool operator==(const EntrySource&) const noexcept = default;
+};
+
+// What an entry's snapshot restore point rests on: a turn checkpoint, by
+// its position and when it was made (a branch's checkpoint at one position
+// is replaced, never rewritten, so the pair names one backing), or the
+// branch's live state at its endpoint (`created` kLive, `position` its
+// history's length): a change below it ends the branch's entries first
+// (SourceChanged), and once the branch advances past it, it is gone.
+struct SnapshotBacking {
+  static constexpr std::int64_t kLive = -1;
+  std::size_t position = 0;
+  std::int64_t created = 0;
+  auto operator<=>(const SnapshotBacking&) const noexcept = default;
+};
+
+// A retiring branch's published blocks: the claim (StateHandle, the
+// catalog's ClaimHandle; 0: none) and its extents' identities (opaque,
+// distinct per extent), each `extent_bytes` long; and what its snapshot
+// restore points rest on.
+struct PublishedBlocks {
+  StateHandle claim = 0;
+  std::vector<std::uint64_t> extents;
+  std::vector<SnapshotBacking> snapshots;
+};
+
+// How a source branch's state changed: lost (cleared, released, rewound)
+// or spilled whole (its history kept, restorable in place).
+enum class SourceChange : std::uint8_t { kLost, kSpilled };
+
+struct ServingRetentionStats {
+  RetentionStats index;
+  std::uint64_t published = 0;       // continuation entries published
+  std::uint64_t refused = 0;         // publications the ledger allowed and the M_state cap refused
+  std::uint64_t continued = 0;       // admissions whose hit continued through an entry's input end
+  std::uint64_t retained_bytes = 0;  // distinct bytes the entries' claims hold
+};
+
+class ServingRetention {
+ public:
+  using DropClaim = std::function<void(StateHandle)>;
+
+  // `retained_cap`: M_state, the most distinct claimed bytes; `extent_bytes`:
+  // one published extent's size; `drop` ends a claim (never called with 0).
+  static std::expected<ServingRetention, std::string> Create(const RetentionBounds& bounds,
+                                                             std::uint64_t retained_cap,
+                                                             std::uint64_t extent_bytes,
+                                                             DropClaim drop);
+
+  ServingRetention(ServingRetention&&) noexcept = default;
+  ServingRetention& operator=(ServingRetention&&) noexcept = default;
+  ServingRetention(const ServingRetention&) = delete;
+  ServingRetention& operator=(const ServingRetention&) = delete;
+  ~ServingRetention() = default;
+
+  struct Admitted {
+    RequestId id = 0;
+    RetentionLookup lookup;
+    std::optional<std::string> handle;  // the lineage handle (B2 puts it on the wire)
+    // The hit's source branch, while it has one; the hit's `state` is 0
+    // once its claim dropped (a spill or write-back of that branch).
+    std::optional<EntrySource> source;
+  };
+  // A request is admitted: tracked (Enqueue, applying a compaction signal)
+  // and looked up in one step. A queued request is not yet tracked (it
+  // pinned nothing either way).
+  std::expected<Admitted, std::string> Admit(TrackedRequest request,
+                                             RetentionClock::time_point now);
+
+  // A request that yielded its place keeps its record while `owner` (its
+  // continuation) lives; a dead owner's record is dropped at the next Park,
+  // Unpark or Sweep. Its resumption takes it back (Unpark) instead of being
+  // admitted again.
+  struct Parked {
+    RequestId id = 0;
+    std::optional<std::string> handle;
+  };
+  void Park(Parked parked, std::weak_ptr<const void> owner);
+  std::optional<Parked> Unpark(const void* owner);
+
+  // A client's release affinity (ReleaseLedger::HashAffinity).
+  Affinity HashAffinity(std::string_view session_id,
+                        std::optional<std::string_view> agent_id) const {
+    return ledger_.HashAffinity(session_id, agent_id);
+  }
+
+  // M_state follows the budget (Server::RetainedCap).
+  void set_retained_cap(std::uint64_t cap) { retained_cap_ = cap; }
+  // Whether `extents` fit the cap beside the distinct extents claimed now.
+  bool Fits(std::span<const std::uint64_t> extents) const;
+
+  // The request retires: `continuation` (its processed tokens and where its
+  // input ended) is published from `source` with `blocks` as its state, if
+  // the ledger publishes it and the cap admits the blocks; otherwise
+  // `blocks`' claim is dropped. A final request's release applies either
+  // way. Ends the request's record.
+  std::expected<Retirement, std::string> Retire(RequestId id,
+                                                std::optional<Continuation> continuation,
+                                                EntrySource source, PublishedBlocks blocks,
+                                                RetentionClock::time_point now);
+
+  // Whether Retire would publish the request's continuation (its mode
+  // retains and no close or compaction covered it), cap aside.
+  bool Publishes(RequestId id) const { return ledger_.Publishes(id); }
+
+  // The request leaves without retiring (refused, failed, cancelled; a
+  // yield parks it instead): nothing published, nothing released. Unknown
+  // ids are a no-op.
+  void Drop(RequestId id) { ledger_.Drop(id); }
+
+  // `source`'s state changed: its entries' claims drop; lost state also
+  // ends the entries (kEvicted).
+  void Changed(EntrySource source, SourceChange change);
+
+  // Ends (kEvicted) every entry one of whose snapshot backings its source
+  // no longer holds; `held` lists a source's current turn checkpoints and
+  // live endpoint (Llm::SnapshotBackings).
+  using Backings = std::function<std::vector<SnapshotBacking>(EntrySource)>;
+  void Verify(const Backings& held);
+
+  // A client closes a lineage handle (D-148, ReleaseLedger::Close): its
+  // continuation entries end, their claims dropped.
+  void Close(std::string_view scope, std::string_view handle, RetentionClock::time_point now);
+
+  // Every entry's claim drops (teardown: no entry outlives the process,
+  // and claimed blocks refuse eviction); the entries stay unclaimed.
+  void ReleaseClaims();
+
+  // Maintenance: entries past their idle caps end; dead owners' parked
+  // records drop.
+  void Sweep(RetentionClock::time_point now);
+
+  std::optional<EntrySource> SourceOf(EntryId entry) const;
+  const RetentionIndex& index() const { return index_; }
+  ServingRetentionStats Stats() const;
+
+ private:
+  struct Source {
+    EntrySource branch;
+    StateHandle claim = 0;  // 0 once dropped
+    std::vector<std::uint64_t> extents;
+    std::vector<SnapshotBacking> snapshots;
+  };
+  struct ParkedRecord {
+    Parked parked;
+    std::weak_ptr<const void> owner;
+  };
+
+  ServingRetention(RetentionIndex index, ReleaseLedger ledger, std::uint64_t retained_cap,
+                   std::uint64_t extent_bytes, DropClaim drop)
+      : index_(std::move(index)),
+        ledger_(std::move(ledger)),
+        retained_cap_(retained_cap),
+        extent_bytes_(extent_bytes),
+        drop_(std::move(drop)) {}
+
+  void Unclaim(Source& source);
+  void Ended(std::span<const EndedEntry> ended);
+  void DropDeadParked();
+
+  RetentionIndex index_;
+  ReleaseLedger ledger_;
+  std::uint64_t retained_cap_ = 0;
+  std::uint64_t extent_bytes_ = 0;
+  DropClaim drop_;
+  std::map<EntryId, Source> sources_;
+  std::map<std::uint64_t, std::uint32_t> claimed_;  // extent -> entries claiming it
+  std::vector<ParkedRecord> parked_;
+  std::uint64_t published_ = 0;
+  std::uint64_t refused_ = 0;
+  std::uint64_t continued_ = 0;
+};
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_RETENTION_SERVING_H_
