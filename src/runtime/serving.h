@@ -94,6 +94,7 @@
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
+#include "memory/spill_budget.h"
 #include "platform/memory_pressure.h"
 #include "runtime/api.h"
 #include "runtime/calibration.h"
@@ -3029,6 +3030,12 @@ class Server {
   // Page-in events the scheduler has reported (ResidentTimes): a count
   // that moves while weights or state page in. Any thread.
   std::uint64_t page_in_events() const { return times_.events(); }
+  // The spill write budget (D-055 as amended 2026-12-17;
+  // memory/spill_budget.h), sized at construction from the spill
+  // filesystem's capacity, S_spill and `[memory] spill_write_gib_per_day`.
+  // Driver only. The entry spill store charges it (R5b).
+  memory::SpillWriteBudget& spill_writes() { return spill_writes_; }
+  const memory::SpillWriteBudget& spill_writes() const { return spill_writes_; }
   // The node's progress count (engine::PagedNode::progress): moves with any
   // lane's completion or any wait of the driver's ending. Any thread, once
   // started.
@@ -3218,6 +3225,7 @@ class Server {
   std::uint64_t reclaims_cut_short_ = 0;
   Clock::duration retention_;
   std::uint64_t spill_budget_ = 0;
+  memory::SpillWriteBudget spill_writes_;
   Clock::time_point next_maintenance_;
   // When the shared budget was last lent back to a refused state growth
   // (RelieveRefusedState): no shrink before its retry.

@@ -291,6 +291,9 @@ std::string Render(const Snapshot& snapshot) {
   ModelSeconds(out, snapshot, labels, "llmp_restore_seconds_total",
                "Seconds spent restoring spilled conversation state.",
                [](const ModelSeries& m) { return m.restore_seconds; });
+  Header(out, "llmp_spill_write_bytes_total", "counter",
+         "Bytes written to the spill directory's state, every model's.");
+  CountSample(out, "llmp_spill_write_bytes_total", "", node.spill_write_bytes);
   Header(out, "llmp_page_in_events_total", "counter",
          "Page-in events the scheduler reported for weights or state.");
   CountSample(out, "llmp_page_in_events_total", "", node.page_in_events);

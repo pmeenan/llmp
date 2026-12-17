@@ -382,6 +382,8 @@ TEST(NodeConfigTest, MemoryModeAndPressureDefaults) {
   EXPECT_FALSE(defaults.memory.pressure_max_backoff_ms.set);
   EXPECT_EQ(defaults.memory.pressure_log_interval_seconds.value, 60U);
   EXPECT_FALSE(defaults.memory.pressure_log_interval_seconds.set);
+  // Unset: the spill filesystem's 2% a day (memory/spill_budget.h).
+  EXPECT_FALSE(defaults.memory.spill_write_gib_per_day.set);
 }
 
 TEST(NodeConfigTest, MemoryModeAndPressureExplicitValidValues) {
@@ -396,6 +398,7 @@ pressure_stall_percent = 10.5
 pressure_first_backoff_ms = 2000
 pressure_max_backoff_ms = 120000
 pressure_log_interval_seconds = 30
+spill_write_gib_per_day = 0
 )");
   EXPECT_EQ(config.memory.mode.value, llmp::config::MemoryMode::kShared);
   EXPECT_TRUE(config.memory.mode.set);
@@ -416,6 +419,9 @@ pressure_log_interval_seconds = 30
   EXPECT_TRUE(config.memory.pressure_max_backoff_ms.set);
   EXPECT_EQ(config.memory.pressure_log_interval_seconds.value, 30U);
   EXPECT_TRUE(config.memory.pressure_log_interval_seconds.set);
+  // 0 is a setting (spill writes disabled), not the default.
+  EXPECT_EQ(config.memory.spill_write_gib_per_day.value, 0U);
+  EXPECT_TRUE(config.memory.spill_write_gib_per_day.set);
 }
 
 TEST(NodeConfigTest, MemoryModeAndPressureRefusals) {
@@ -431,6 +437,9 @@ TEST(NodeConfigTest, MemoryModeAndPressureRefusals) {
               ElementsAre(HasSubstr("memory.budget_gib must be from 0 to 1048576")));
   EXPECT_THAT(Failures("schema_version = 2\n[memory]\nbudget_gib = 1048577\n"),
               ElementsAre(HasSubstr("memory.budget_gib must be from 0 to 1048576")));
+
+  EXPECT_THAT(Failures("schema_version = 2\n[memory]\nspill_write_gib_per_day = -1\n"),
+              ElementsAre(HasSubstr("memory.spill_write_gib_per_day must be from 0 to 1048576")));
 
   // idle_release_seconds: no cap of its own (D-102), only what the clock
   // represents (0..2^31 - 1).

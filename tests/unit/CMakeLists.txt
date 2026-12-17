@@ -244,6 +244,13 @@ target_link_libraries(kept_state_test PRIVATE llmp_runtime llmp_platform llmp_ba
 llmp_gtest(kept_state_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# The entry spill store and the spill write budget (D-055 as amended
+# 2026-12-17): dedupe, quarantine, integrity, races, punching and restart.
+add_executable(spill_store_test spill_store_test.cc)
+target_link_libraries(spill_store_test PRIVATE llmp_runtime llmp_memory llmp_platform llmp_base)
+llmp_gtest(spill_store_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 # Room for a swap's incoming model: reclaimed in whole extents and checked
 # again, against a ledger whose charge moves in whole extents.
 add_executable(swap_room_test swap_room_test.cc)

@@ -419,6 +419,7 @@ TEST(Metrics, CountersNeverFallAcrossASwapAndAYield) {
   metrics.node().swaps += 1;
   metrics.node().swap_seconds.Observe(6.0);
   metrics.node().swap_read_bytes += 1 << 20;
+  metrics.node().spill_write_bytes += 4096;
   b.generation_tokens += 5;
   metrics.Publish();
   const auto after_families = Parse(m::Render(*metrics.Latest()));
@@ -434,6 +435,7 @@ TEST(Metrics, CountersNeverFallAcrossASwapAndAYield) {
   EXPECT_EQ(Value(after_families, "llmp_spilled_bytes_total", Model("a")), 4096);
   EXPECT_EQ(Value(after_families, "llmp_request_yields_total", {}), 1);
   EXPECT_EQ(Value(after_families, "llmp_swap_read_bytes_total", {}), 1 << 20);
+  EXPECT_EQ(Value(after_families, "llmp_spill_write_bytes_total", {}), 4096);
 }
 
 TEST(Metrics, PublishedSnapshotsAreImmutable) {

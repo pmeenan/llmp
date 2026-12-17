@@ -90,7 +90,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | done (d278ba7e9) |
 | R3e | Serving: branch regions decoupled from slots; peer pages / shared-prefix entries become forks; fork cost vs copy | R3d, R4 | LLM, CORE | queued |
 | R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | done (committed after 465aed169; queued-turn tracking → B2b) |
-| R5 | Entry spill (block-granular, digest on restore, `S_spill`, write budget, storage scheduling) | R4 | LLM, CORE | split R5a/R5b (design: Gemini consult 3c90a378); R5a fix round (all three: ship after fixes; adv fixed manifest bound, slab sync, promotion); R5b after |
+| R5 | Entry spill (block-granular, digest on restore, `S_spill`, write budget, storage scheduling) | R4 | LLM, CORE | split R5a/R5b (design: Gemini consult 3c90a378); R5a done (adv + Astra + Gemini, two fix rounds, fix-round re-check); R5b next |
 | R6 | Victim order + maintenance sweep, `M_state` caps | R2, R4 | CAT, CORE | queued |
 | P1 | Per-model residency records (no behaviour change) | — | CORE | landed |
 | P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | done (a42688a0f; restamp test → F19) |
@@ -144,5 +144,6 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | F30 | Legacy-stream `cudaMemset` without a wait in GPU tests whose work runs on non-blocking streams (F22 audit: component_runner_qwen2_exl3_gpu, cuda_graph, dsv4_fast, exl3_mxfp8_gpu, ggml_exl3_ops, ggml_ext_ops, ggml_ops, hc_sinkhorn_gpu, kda_gpu, qwen38_fast, qwen38_ops) | F22 | tests | building (93f5f721) |
 | F31 | `ServerTest.KeepalivesDoNotGrowAPausedReadersOutput` fails on `wsl` (also on HEAD): WSL2 loopback buffers absorb backed-up output so the reader never stalls; the test should wait until generation actually stops before asserting | B3 | tests | queued |
 | F32 | `tools/build` defaults on non-Spark hosts: 6 build jobs, `LLMP_CUDA_THREADS=1`, ctest -j 6, TMPDIR off tmpfs (owner, 2026-12-17; RE-095) | — | tools | done (Gemini: ship; list `inherits` + cross-preset test added) |
+| F33 | clang-tidy errors in existing code `serving.cc` reaches: `serving.cc:2208` unchecked optional; `model_runner.h`, `paged_node.h`, `plan_cache.h`, `ple_rows.h`, `history_drafts.h`, `selected_operation.h`, `api.h`, `model_index_cache.h`, `serving.h:1439`, `spec/decision.h`, `spec/mapping.h` (found by R5a) | — | CORE, LLM | queued |
 
 Critical path: R0 → R3a–d → R4 (also P1, R1, R2) → R5/R6 → M0b → M0p → M1.

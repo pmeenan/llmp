@@ -223,6 +223,19 @@ std::expected<void, int> DiscardFileRange(int fd, std::uint64_t offset, std::uin
   return {};
 }
 
+std::expected<void, int> AllocateFileRange(int fd, std::uint64_t offset, std::uint64_t bytes) {
+  const auto limit = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+  if (fd < 0 || offset > limit || bytes > limit - offset || offset % kDirectIoAlignment != 0 ||
+      bytes % kDirectIoAlignment != 0) {
+    return std::unexpected(EINVAL);
+  }
+  if (bytes != 0 &&
+      ::fallocate(fd, 0, static_cast<off_t>(offset), static_cast<off_t>(bytes)) != 0) {
+    return std::unexpected(errno);
+  }
+  return {};
+}
+
 std::expected<void, int> TransferDirectFile(int fd, std::uint64_t offset,
                                             std::span<std::byte> buffer, bool write) {
   const auto limit = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());

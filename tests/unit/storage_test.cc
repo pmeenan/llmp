@@ -307,6 +307,112 @@ TEST(ReaderOrderTest, ReadsStartInArrivalOrderAndContinuationsGoFirst) {
   EXPECT_THAT(keys, ElementsAre(9, 2, 7, 4));
 }
 
+TEST(ReaderOrderTest, BackgroundTransfersYieldToForegroundOnesAndHalfTheDepth) {
+  // D-055's storage scheduling: background spill writes start after every
+  // foreground transfer waiting, and hold at most half the provider.
+  FakeStorage storage{4, static_cast<std::uint32_t>(kAlignment)};
+  ReaderSettings settings = Settings();
+  settings.reads = 8;
+  DirectReader reader{storage, settings};
+  const int fd = storage.AddFile(Pattern(16 * kAlignment));
+  Buffer buffer{16 * kAlignment};
+  const auto spec = [&](std::uint64_t block, bool background) {
+    return ReadSpec{.fd = fd,
+                    .offset = block * kAlignment,
+                    .memory = buffer.data + (block * kAlignment),
+                    .length = kAlignment,
+                    .kind = background ? IoKind::kWrite : IoKind::kRead,
+                    .background = background};
+  };
+  ASSERT_TRUE(reader.Read(1, spec(0, true), 100).has_value());
+  ASSERT_TRUE(reader.Read(2, spec(1, true), 100).has_value());
+  ASSERT_TRUE(reader.Read(3, spec(2, true), 100).has_value());  // past half the depth: waits
+  ASSERT_TRUE(reader.Read(4, spec(3, false), 100).has_value());
+  ASSERT_TRUE(reader.Read(5, spec(4, false), 100).has_value());
+  EXPECT_EQ(storage.in_flight(), 4U);
+  const auto finished = PollUntilDone(reader);
+  ASSERT_EQ(finished.size(), 5U);
+  std::vector<std::uint64_t> offsets;
+  for (const auto& request : storage.submitted()) {
+    offsets.push_back(request.offset / kAlignment);
+  }
+  EXPECT_THAT(offsets, ElementsAre(0, 1, 3, 4, 2));
+
+  // One request at a time: a foreground read that arrives behind a waiting
+  // background write starts first.
+  FakeStorage one{1, static_cast<std::uint32_t>(kAlignment)};
+  DirectReader serial{one, Settings()};
+  const int file = one.AddFile(Pattern(16 * kAlignment));
+  const auto at = [&](std::uint64_t block, bool background) {
+    ReadSpec s = spec(block, background);
+    s.fd = file;
+    return s;
+  };
+  ASSERT_TRUE(serial.Read(1, at(0, true), 100).has_value());
+  ASSERT_TRUE(serial.Read(2, at(1, true), 100).has_value());
+  ASSERT_TRUE(serial.Read(3, at(2, false), 100).has_value());
+  ASSERT_EQ(PollUntilDone(serial).size(), 3U);
+  offsets.clear();
+  for (const auto& request : one.submitted()) {
+    offsets.push_back(request.offset / kAlignment);
+  }
+  EXPECT_THAT(offsets, ElementsAre(0, 2, 1));
+
+  // A background write that admitted demand now waits on inherits its
+  // priority: a foreground waiter joining it promotes it to its arrival's
+  // place among the foreground transfers.
+  FakeStorage two{2, static_cast<std::uint32_t>(kAlignment)};
+  DirectReader promoted{two, settings};
+  const int target = two.AddFile(Pattern(16 * kAlignment));
+  const auto on = [&](std::uint64_t block, bool background) {
+    ReadSpec s = spec(block, background);
+    s.fd = target;
+    return s;
+  };
+  ASSERT_TRUE(promoted.Read(1, on(0, true), 100).has_value());   // starts
+  ASSERT_TRUE(promoted.Read(2, on(1, true), 100).has_value());   // waits: half the depth
+  ASSERT_TRUE(promoted.Read(3, on(2, false), 100).has_value());  // starts: depth full
+  ASSERT_TRUE(promoted.Read(4, on(3, false), 100).has_value());  // waits
+  ReadSpec demand = on(1, true);
+  demand.background = false;
+  EXPECT_TRUE(promoted.Read(2, demand, 200).value());  // joined, and promoted
+  // Only the class may differ: another kind of transfer under the key is refused still.
+  EXPECT_EQ(Failed(promoted.Read(2, on(1, false), 300)), ReadError::kMismatch);
+  ASSERT_EQ(PollUntilDone(promoted).size(), 4U);
+  offsets.clear();
+  for (const auto& request : two.submitted()) {
+    offsets.push_back(request.offset / kAlignment);
+  }
+  EXPECT_THAT(offsets, ElementsAre(0, 2, 1, 3));
+}
+
+// Background transfers are admitted only into half the reads, so demand
+// is never refused for them.
+TEST(ReaderOrderTest, BackgroundTransfersLeaveDemandRoom) {
+  FakeStorage storage{4, static_cast<std::uint32_t>(kAlignment)};
+  DirectReader reader{storage, Settings()};  // four reads
+  const int fd = storage.AddFile(Pattern(16 * kAlignment));
+  Buffer buffer{16 * kAlignment};
+  const auto spec = [&](std::uint64_t block, bool background) {
+    return ReadSpec{.fd = fd,
+                    .offset = block * kAlignment,
+                    .memory = buffer.data + (block * kAlignment),
+                    .length = kAlignment,
+                    .kind = background ? IoKind::kWrite : IoKind::kRead,
+                    .background = background};
+  };
+  ASSERT_TRUE(reader.Read(1, spec(0, true), 100).has_value());
+  ASSERT_TRUE(reader.Read(2, spec(1, true), 100).has_value());
+  EXPECT_EQ(Failed(reader.Read(3, spec(2, true), 100)), ReadError::kFull);
+  ASSERT_TRUE(reader.Read(4, spec(3, false), 100).has_value());
+  ASSERT_TRUE(reader.Read(5, spec(4, false), 100).has_value());
+  EXPECT_EQ(Failed(reader.Read(6, spec(5, false), 100)), ReadError::kFull);
+  ASSERT_EQ(PollUntilDone(reader).size(), 4U);
+  // Room again once they ended.
+  ASSERT_TRUE(reader.Read(3, spec(2, true), 100).has_value());
+  ASSERT_EQ(PollUntilDone(reader).size(), 1U);
+}
+
 TEST(ReaderOrderTest, AWithdrawnReadThatNeverStartedEndsWithoutHoldingUpTheOthers) {
   // One request at a time, and the first read's is held: the two later
   // reads wait, in order, and nothing of them has started.
@@ -428,6 +534,27 @@ TEST_F(CoalesceTest, WaitingReadsThatContinueOneAnotherShareOneRequestInFileOrde
   EXPECT_EQ(first.segments[0].memory, Spec(0, 2).memory);
   EXPECT_EQ(first.segments[1].memory, Spec(2, 2).memory);
   EXPECT_EQ(first.segments[2].memory, Spec(4, 2).memory);
+}
+
+// A background transfer never shares a request with a foreground one
+// (its priority and its share of the depth are its own); background ones
+// still coalesce among themselves.
+TEST_F(CoalesceTest, BackgroundAndForegroundReadsNeverShareARequest) {
+  DirectReader reader{storage_, Coalescing()};
+  ReadSpec first = Spec(2, 2);
+  first.background = true;
+  ReadSpec second = Spec(4, 2);
+  second.background = true;
+  ASSERT_TRUE(reader.Read(1, Spec(0, 2), 100).has_value());
+  ASSERT_TRUE(reader.Read(2, first, 100).has_value());
+  ASSERT_TRUE(reader.Read(3, second, 100).has_value());
+  storage_.SetDepth(4);
+  const auto finished = Drain(reader);
+  ASSERT_EQ(finished.size(), 3U);
+  using Run = std::pair<std::uint64_t, std::size_t>;
+  EXPECT_THAT(Requests(), ElementsAre(Run{0, 0}, Run{2, 2}));
+  EXPECT_TRUE(Holds(first));
+  EXPECT_TRUE(Holds(second));
 }
 
 TEST_F(CoalesceTest, NothingWaitsToCoalesce) {
@@ -1034,8 +1161,9 @@ TEST_F(UringTest, UnalignedDirectIoFailsAndCancellationStillCompletes) {
   EXPECT_EQ(storage_->in_flight(), 0U);
   EXPECT_EQ(seen, 2U);  // both originals, never the cancellation's own result
   // Btrfs serves misaligned direct I/O through the page cache instead of
-  // refusing it (RE-018); ext4 and XFS refuse it.
-  if (filesystem_ != "btrfs") {
+  // refusing it (RE-018), and tmpfs (the default ::testing::TempDir() when
+  // LLMP_TEST_SCRATCH is unset) has no alignment rule; ext4 and XFS refuse it.
+  if (filesystem_ != "btrfs" && filesystem_ != "tmpfs") {
     EXPECT_EQ(unaligned, -EINVAL);
   }
 }

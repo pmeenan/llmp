@@ -208,6 +208,26 @@ engine::NodeSettings MakeNodeSettings(const config::NodeConfig& config,
   settings.hold_cancellable = true;
   return settings;
 }
+
+// The spill write budget's settings: 2% of the spill filesystem's capacity
+// a day unless configured, its burst the effective S_spill, the budget
+// within the filesystem's free space less its reserve (D-055 as amended
+// 2026-12-17). A filesystem whose size cannot be read refills nothing
+// unless configured; one whose free space cannot be read has a burst of 0,
+// which disables spill writes. The free space is read at start, before the
+// spill store counts its own files as room (R5b).
+memory::SpillBudgetSettings SpillWritesFor(const config::NodeConfig& config,
+                                           const config::RuntimeRoles& roles) {
+  const auto& per_day = config.memory.spill_write_gib_per_day;
+  const std::uint64_t filesystem =
+      roles.spill.empty() ? 0 : platform::FilesystemCapacityBytes(roles.spill).value_or(0);
+  const std::uint64_t free =
+      roles.spill.empty() ? 0 : platform::FilesystemFreeBytes(roles.spill).value_or(0);
+  return memory::SpillBudgetFor(
+      filesystem,
+      memory::EffectiveSpillBytes(std::uint64_t{config.memory.spill_budget_gib} << 30U, free),
+      per_day.set ? std::optional(per_day.value) : std::nullopt);
+}
 }  // namespace
 
 Server::Server(const config::NodeConfig& config, const config::RuntimeRoles& roles,
@@ -220,6 +240,7 @@ Server::Server(const config::NodeConfig& config, const config::RuntimeRoles& rol
       node_(MakeNodeSettings(config, options, &times_)),
       retention_(std::chrono::hours(config.memory.retention_hours)),
       spill_budget_(std::uint64_t{config.memory.spill_budget_gib} << 30U),
+      spill_writes_(SpillWritesFor(config, roles), Clock::now()),
       pressure_({
           .low_bytes = config.memory.pressure_low_mib.value << 20U,
           .headroom_bytes = config.memory.pressure_headroom_mib.value << 20U,

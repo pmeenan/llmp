@@ -112,6 +112,10 @@ std::expected<void, std::error_code> RenameExchange(const std::filesystem::path&
 // Unprivileged bytes available on the filesystem containing `path` (statvfs).
 std::expected<std::uint64_t, std::error_code> FilesystemFreeBytes(
     const std::filesystem::path& path);
+// The whole size of the filesystem containing `path` (statvfs: its blocks
+// times their size), free or not.
+std::expected<std::uint64_t, std::error_code> FilesystemCapacityBytes(
+    const std::filesystem::path& path);
 
 }  // namespace llmp::platform
 

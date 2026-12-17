@@ -429,6 +429,11 @@ struct MemoryConfig {
   // until retention or the budget removes them. false: nothing outlives the
   // process (the spill files stay unnamed, as before D-105).
   bool keep_across_restart = true;
+  // The spill write budget's refill, in GiB a day (D-055 as amended
+  // 2026-12-17; memory/spill_budget.h). Unset (`set` false): 2% of the
+  // spill filesystem's capacity a day. 0: spill writes are disabled (idle
+  // state is dropped instead of spilled).
+  Setting<std::uint64_t> spill_write_gib_per_day{0};
 
   // Unset (`set` false), the device chooses (runtime/memory_policy.h):
   // dedicated where its memory is the host's (the GB10's), shared on a

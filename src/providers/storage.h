@@ -100,8 +100,8 @@ class Storage {
   // accepted entry and hand the batch to the kernel in one syscall.
   virtual std::size_t SubmitBatch(std::span<const IoRequest> requests, std::span<Submission> out) {
     const std::size_t n = requests.size() < out.size() ? requests.size() : out.size();
-    for (std::size_t i = 0; i < out.size(); ++i) {
-      out[i] = Submission::kNotStarted;
+    for (Submission& outcome : out) {
+      outcome = Submission::kNotStarted;
     }
     std::size_t submitted = 0;
     for (std::size_t i = 0; i < n; ++i) {

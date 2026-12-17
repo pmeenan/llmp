@@ -42,9 +42,10 @@ struct RuntimeRoles {
 };
 
 // Directories the runtime makes inside the spill and state roles (D-105,
-// D-103, D-147): the kept conversations, the calibration records and the
-// trace captures.
+// D-103, D-147, D-055): the kept conversations, the calibration records,
+// the trace captures and the retained entries' spill store.
 inline constexpr std::string_view kKeptConversationsDirectory = "conversations";
+inline constexpr std::string_view kSpillEntriesDirectory = "entries";
 inline constexpr std::string_view kCalibrationDirectory = "calibration";
 inline constexpr std::string_view kTracesDirectory = "traces";
 

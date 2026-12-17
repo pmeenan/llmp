@@ -8357,7 +8357,7 @@ provider's backing cannot take a group from a 4 KiB-aligned run; tooling or
 parser evidence favours another container; or D-018's gate records a
 compatibility policy.
 
-## D-055: Capacity-driven state retention with a long idle cap (24 hours, 7 days since 2026-10-20); M4's named workload is the Qwen2.5-0.5B FP16/EXL3 pair  (2026-09-22, status: accepted; specializes D-024, D-031 and D-036; its M3, M4, M5 and M7 are M5, M6, M7 and M9 under D-087; its initial victim order replaced on 2026-10-02 by one reclaim order by measured restore cost, with plans and graphs registered, idle state spilled rather than cleared and `[memory]` retention and spill-budget keys (below); the service's spill files named and kept across a restart by D-105, 2026-10-03; idle cap raised to 7 days by the owner, 2026-10-20; shared-prefix entries node-wide across caller scopes by the owner, 2026-11-13)
+## D-055: Capacity-driven state retention with a long idle cap (24 hours, 7 days since 2026-10-20); M4's named workload is the Qwen2.5-0.5B FP16/EXL3 pair  (2026-09-22, status: accepted; specializes D-024, D-031 and D-036; its M3, M4, M5 and M7 are M5, M6, M7 and M9 under D-087; its initial victim order replaced on 2026-10-02 by one reclaim order by measured restore cost, with plans and graphs registered, idle state spilled rather than cleared and `[memory]` retention and spill-budget keys (below); the service's spill files named and kept across a restart by D-105, 2026-10-03; idle cap raised to 7 days by the owner, 2026-10-20; shared-prefix entries node-wide across caller scopes by the owner, 2026-11-13; the spill write budget device-agnostic (value gate and capacity-proportional bucket) and one durable entry spill format, 2026-12-17)
 
 **Decision.** Reusable conversation state follows the
 [retention policy](retention-policy.md):
@@ -8655,6 +8655,55 @@ the lineage handle and closes end the lineage's entries (D-148); a yield
 keeps the record parked for its resumption. Shared-prefix entries and
 forks from entries stay with R3e; [retention-policy.md](retention-policy.md) ("As built: entries in
 serving") has the detail.
+
+**Amended by the owner, 2026-12-15/17 (M6 R5a: the spill write budget and one
+durable spill format).** The spill write budget is no longer pinned from a
+drive's rated endurance: writes are "minimized but available when needed",
+device-agnostic. Spill writes happen only under memory pressure (lazy spill
+stands); a block already on disk is never written twice (block-granular,
+content-identified spill: shared blocks keyed by catalog lineage and content
+generation are written and charged once, and a restored block keeps its slot
+so evicting it again writes nothing); a **value gate** spills only when
+recomputing costs more than `margin × (spill + restore)` at the node's
+measured rates, the margin `1 / fill` rising as the budget empties (at most
+1,024); and a **token bucket** of burst `S_spill` (the effective one,
+`min(spill_budget_gib, max(0, fs_free − 16 GiB))`) refills at 2% of the
+spill filesystem's capacity a day. `[memory] spill_write_gib_per_day`
+overrides the refill; 0 disables the entry store's spill writes (state is
+dropped instead, the `write budget` miss reason; the slots' write-backs
+follow once R5b routes them through the store). A spill is charged before
+any space is reserved, all or nothing; a write known never to have started
+is refunded, one that may have run keeps its charge. The bucket's level
+outlives the process (a small unsynced record beside `entries/`, rewritten
+before each charge and at each idle or stopping `Persist`, refunds included): a restart refills it only for the wall time since
+(none if the clock was stepped back), so a restart loop is no way around
+it. `llmp_spill_write_bytes_total` counts the bytes of writes retired
+whole. Spill and demand share one storage lane:
+demand reads and pressure-relief writes start before background spill
+writes, which hold at most half the provider's depth (a foreground waiter
+joining one promotes it), and are admitted into at most half the reader's
+reads, so demand is never refused for them. Retained entries spill
+in **one durable format** (`runtime/spill_store.h`): 2 MiB slots in
+preallocated 0600 slab files beneath the marker-checked spill role
+(`entries/`), each published only once its write retired with its XXH3-128,
+an uncertain write's slot quarantined until the process ends, a freed slot
+punched only after every transfer touching it retired, and every block
+digest-checked in host memory before any device copy (a mismatch ends the
+entries using it, which recompute). With `keep_across_restart` one
+versioned, self-sealed manifest written atomically at idle or a graceful
+stop is adopted at the next start (within retention); ending an entry it
+names, or freeing a slot, withdraws it (the directory synced), so a closed
+entry never returns, even after a power loss;
+otherwise, or when it does not validate, startup removes `entries/`. This amends
+retention-policy.md's "spill is deleted at startup and never read by
+another process" for entries, as D-105 did for slots. The value gate's
+margin and the 2% refill are judgement defaults, not measurements: the M6
+acceptance runs report the writes they cause. R5a builds the store, the
+budget, the manifest and the lane priority host-side; R5b moves entries'
+state onto them and retires D-105's per-slot record into the same manifest.
+**Reopen if** the acceptance workload's spill writes approach the refill
+rate, or a measured drive shows the 2% default costs it a meaningful share
+of its endurance.
 
 ## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10; replication and archive keys amended by D-138 (stable ID plus content digest))
 

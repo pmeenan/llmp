@@ -17,17 +17,18 @@
 # state_keeper.h, D-105), the vision models' fit memo (fit_memo.h), the
 # `/metrics` snapshot and its Prometheus text (metrics.h, D-044) and the
 # retained-state index, its release ledger and their serving side (retention_index.h,
-# retention_release.h, retention_serving.h, D-055), all vendor-free.
+# retention_release.h, retention_serving.h, D-055), the entry spill store and its
+# durable manifest (spill_store.h, durable_record.h, D-055), all vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                 api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_responses.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc reasoning_sig.cc grammar_constraint.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
-                                  kept_record.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
+                                  durable_record.cc kept_record.cc spill_store.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
                                   memory_policy.cc metrics.cc prefix_key.cc prefill.cc pressure_trim.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_platform
+target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_memory llmp_platform
                                             llmp_tls llmp_tokenizer
                       PRIVATE llmp_build_info llmp_report llmp_device_probe llmp_model
                               llmp_json llmp_sampling llmp_spec llmp_components llmp_planner llmp_scheduler llmp_warnings)

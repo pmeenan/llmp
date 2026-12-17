@@ -330,8 +330,11 @@ refusal for capacity is typed and retried after a reclaim). A cohort
 member set aside for its peers is spilled the same way and resumes from
 its restored state. State is dropped instead only when its contents are
 not exactly known, past the spill budget, or with a budget of 0. The
-spill write budget below is not built yet: the spill budget bounds
-capacity, and writing only what changed reduces the writes.
+spill write budget below is built (M6 R5a, `memory/spill_budget.h`) and
+counted in `llmp_spill_write_bytes_total`; the slots' write-backs are
+charged to it once R5b moves them onto the entry spill store. Until then
+the spill budget bounds capacity, and writing only what changed reduces
+the writes.
 Retention is `[memory] retention_hours` (below), enforced by the driver
 between units and while idle for resident and spilled state alike; the
 spill budget is `[memory] spill_budget_gib`, past which the least
@@ -397,26 +400,100 @@ need a versioned format decision. M3's runtime made that decision for its
 conversations (D-105): named owner-only spill files with a versioned,
 hashed record a slot, read back only by the same build
 ([runtime-serving](runtime-serving.md#conversations-kept-across-a-restart)).
+M6 made it for retained entries (D-055 as amended 2026-12-17): one durable
+format, the entry spill store's manifest, adopted by the same build with
+`keep_across_restart` and removed at startup otherwise (below).
 
 Spill and weight transfers share one drive and one memory bandwidth. Demand
 from an admitted phase outranks retention writes, and a write that frees a
 destination for admitted demand inherits that demand's priority (D-050).
+On the storage lane (`providers/direct_reader.h`), a transfer marked
+background (a spill write nothing waits for) starts only once no
+foreground transfer is waiting to start, and background transfers hold at
+most half the provider's depth, so a demand read arriving later finds room
+at once. A background write that admitted demand comes to wait on inherits
+its priority: a foreground waiter joining it promotes it to its arrival's
+place among the foreground transfers.
+
+**As built: the spill store (M6 R5a).** `runtime/spill_store.h` is the
+store retained entries spill into, host-side (R5b moves entries' state onto
+it). State is spilled in 2 MiB slots, one state block each, in slab files
+of 512 slots (`entries/slab-<N>.spill` beneath the spill role; the
+directory 0700, files 0600), each slab's space allocated when it is made,
+at most `S_spill` in all (the last slab only as large as `S_spill`
+leaves). A shared block is identified by its catalog
+lineage and content generation: a spill that names a block already on disk,
+or still being written, takes a reference and writes nothing; an entry's
+private tail block and mutable snapshot take slots of their own, in order.
+The store charges the spill write budget for the slot writes alone, all
+or nothing, before reserving any space (a refused spill allocates
+nothing), keeping the bucket's level first (`write-budget` beside
+`entries/`, unsynced, rewritten at each charge, at a reservation's rollback
+and at each `Persist`, so a restart refills only for the wall time since);
+it hands its owner the writes, and the owner reports each once its I/O
+retired, with the XXH3-128 of the bytes it wrote, or that it never started
+(its charge refunded). Only writes retired whole count in
+`llmp_spill_write_bytes_total`. A slot is
+published then; an entry becomes restorable once every slot it needs is.
+A known failure frees the slot and ends the entries that needed it; an
+uncertain one quarantines it until the process ends (never reused or
+published, counted against `S_spill`, its slab file kept open). A restore's
+transfers carry each slot's digest, checked in host memory before any
+device copy (`Verify`); a mismatch, a short read or a stale slot is an
+integrity failure that ends every entry using the block (`Corrupt`), and
+those recompute. A slot is freed when no entry uses it, and punched only
+once every transfer touching it has retired. A restored block keeps its
+slot: `Bind` adds the lineage it is claimed under again, so evicting it
+again writes nothing. With `keep_across_restart`, `Persist` (at idle or a
+graceful stop) syncs the slab files' data, then writes one manifest,
+`entries/manifest` (at most 256 MiB: past that, the least recently used
+entries are left out, not kept): strict JSON sealed
+with its own XXH3-128 (`runtime/durable_record.h`, shared with D-105's
+record), written atomically, naming the build, the slab files' identities,
+the blocks with their digests, and each spilled entry's artifact, layout,
+tokens, last use and blocks. The next start adopts the entries within
+retention (a last use past its clock counts as now), removes slab files it
+does not name and a crashed write's `manifest.tmp`, and punches slots no
+adopted entry uses; the first slot freed, or entry it names ended,
+afterwards withdraws the manifest (the directory synced), so a closed
+entry never comes back, even after a power loss (a
+reused slot is caught by the digests). Without keeping, or with a
+manifest that does not validate (cut short, edited, another build, a slab
+that is not the file named), startup removes `entries/` whole. The driver
+thread owns the store; its own file operations are short system calls and
+never run under the catalog's or scheduler's lock.
+
+**What R5b must do with it.** Move ServingRetention, LiveState and Reclaim
+onto the store with the storage lane's I/O (`background` for writes not
+relieving pressure), calling `WorthSpilling` before a spill; route the
+slots' write-backs through the store and the budget (only then does
+`spill_write_gib_per_day = 0` stop every spill write), and drop the
+per-model `spilled_bytes` from `llmp_spill_write_bytes_total` then, which
+would count them twice; converge the durable format with D-105's kept
+record through per-entry sealed records or a journal, not whole-manifest
+rewrites; tie `BlockKey` to the issuing catalog's incarnation, so a
+restarted catalog's lineages never match an adopted block before `Bind`;
+open the store (and restore the budget's kept level) once at startup and
+never from a serving command; keep a restored entry alive until its
+re-evicted successor has spilled, so re-eviction writes nothing; count the
+store's own files as free space when sizing `S_spill`; and pin a partial
+prefix restore's blocks while it reads.
 
 ## Bounds and defaults
 
 The idle caps were fixed at M0; the five M5-exit capacity and maintenance
 parameters below were pinned at M5 exit (`26918d1f`, `m5-w4-d055-bench3` on
 `spark-b`), before M6 implementation, from llmpalooza's measured state bytes,
-compact index metadata, and on-demand detail build timings. Only the spill
-write budget remains to be pinned at M6 entry from drive endurance and the
-measured M6 workload.
+compact index metadata, and on-demand detail build timings. The spill
+write budget is device-agnostic (owner, 2026-12-15; D-055 as amended
+2026-12-17), not pinned from a drive's endurance.
 
 | Parameter | Meaning | Rule / Pinned Value | Pinned |
 | --- | --- | --- | --- |
 | `T_cont`, `T_prefix` | Maximum idle age per class | 7 days each (owner decision, 2026-10-20; 24 hours before); configurable: M3's runtime has `[memory] retention_hours`, 1 to 8,760, for its conversations and their turn checkpoints, default 168 | M0 / M3.5 |
 | `M_state` | Resident retained-state cap | Dynamic ceiling `max(0, B − F − J − max_m(R_m + E_m))` (hard invariant so idle state never stops the node from holding its largest supported request), default soft cap `min(ceiling, 16 GiB)` — holds up to ~170 full 8K `96 MiB` fixture states (or ~22–36 large-model 451–712 MiB states) on GB10 without starving weights (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | `S_spill` | Spill capacity | `min(spill_budget_gib, max(0, fs_free − 16 GiB))` — default `[memory] spill_budget_gib = 128 GiB` with a `16 GiB` fixed filesystem reserve, held back from installs (D-054); least recently used deleted past it. Holds up to `1,365` full 8K `96 MiB` fixture states or ~184–290 large-model states (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
-| Spill write budget | Bytes spilled per rolling 24 hours | From the drive's rated endurance, with its source recorded, and the measured M6 workload; past it, entries are dropped instead of spilled and the event is reported | M6 entry |
+| Spill write budget | Bytes newly written to spill | Writes only under pressure, never a block twice; a value gate (recompute > `1/fill` × (spill + restore) at measured rates, the margin at most 1,024) and a token bucket of burst `S_spill` refilled at 2% of the spill filesystem's capacity a day; `[memory] spill_write_gib_per_day` overrides the refill, 0 disables the entry store's spill writes (the slots' write-backs too once R5b routes them through it); past it, entries are dropped instead of spilled (`write budget`); the level survives a restart; `llmp_spill_write_bytes_total` counts writes retired whole (judgement defaults; the M6 acceptance reports the writes) | M6 R5a (owner, 2026-12-15) |
 | `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | `N_prefix = 256` (node-wide), `N_cont = 1,024` total (`256` per caller scope). Worst-case index metadata (`<= 300 KiB/entry` at 64K context; `< 64 MiB` total at 8K context, plus `~841–1,053 B/artifact` model-index cache) stays well inside `F` (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | `L_prefix` | Minimum shared-prefix length | `256` tokens (aligned to KV block granularity). Below 256 tokens, recomputation costs less than lookup, hashing, and block-metadata maintenance relative to measured index-scan (`1.743–2.329 ms`) and on-demand detail-build (`3.865–6.204 ms`) overheads (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | Maintenance interval | Maximum delay before expiry and release are processed | `60 s` periodic background sweep, plus immediate trigger on admission pressure or explicit close/eviction. Independent of inference queues; warm index scans take `1.743–2.329 ms` (`< 0.01%` CPU duty cycle) (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
@@ -890,7 +967,8 @@ without a vendor SDK, as M2's did.
 ### What M6 entry pins
 
 Before any acceptance run: the M5-exit capacity values above and the spill
-write budget; the transcript, per-model token-array hashes, output caps,
+write budget's settings (its policy is device-agnostic, D-055 as amended
+2026-12-17); the transcript, per-model token-array hashes, output caps,
 decoding mode and seed, the expected reuse and required spill-read bytes per
 model and plan; `F`, `J`,
 `R_m`, `E_m`, `S_m` and the resulting budgets with the per-arm displacement

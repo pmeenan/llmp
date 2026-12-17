@@ -207,6 +207,12 @@ composition = "62497918…"  # a pipeline (D-089)
                              #   and nothing is kept across a restart)
 # keep_across_restart = true # conversations wholly on disk survive a restart
                              #   (D-105); false: nothing outlives the process
+# spill_write_gib_per_day = 0  # the spill write budget's refill (D-055 as amended
+                             #   2026-12-17): unset, 2% of the spill filesystem's
+                             #   capacity a day, its burst the spill budget within the
+                             #   free space less 16 GiB; 0 disables the entry store's
+                             #   spill writes (state dropped instead; the slots'
+                             #   write-backs once R5b routes them through it): 0 to 1,048,576
 ```
 
 A model names exactly one artifact or composition; every other key is a
@@ -1803,6 +1809,16 @@ the state exactly from disk instead of prefilling it again: the reply
 equals the one an uninterrupted process gives. State resident at a crash
 or a hang's exit is not kept (its next turn prefills). The serving
 commands keep nothing and leave what the service kept alone.
+
+Retained entries spill into a separate store beneath the same role,
+`entries/` (`runtime/spill_store.h`, D-055 as amended 2026-12-17): 2 MiB
+slots in preallocated slab files, shared blocks written once, every block
+digest-checked on restore, and one manifest written at idle or a graceful
+stop, adopted at the next start with `keep_across_restart` and removed with
+the rest of `entries/` otherwise ([retention-policy.md](retention-policy.md#victims-spill-and-exhaustion),
+"As built: the spill store"). Its records share this one's sealed-JSON
+form (`runtime/durable_record.h`); R5b moves the slots' conversations onto
+it, retiring the per-slot record.
 
 **The files** (beneath the spill role, `conversations/<artifact ID>/`,
 created mode 0700; each file created 0600, owned by the runtime's user; a
@@ -3552,6 +3568,9 @@ live values (about 0.2 µs a registered alias on GB10, measured).
   `llmp_spilled_bytes_total`, `llmp_spill_seconds_total`,
   `llmp_restores_total`, `llmp_restored_bytes_total`,
   `llmp_restore_seconds_total`, `llmp_page_in_events_total`,
+  `llmp_spill_write_bytes_total` (bytes written to the spill directory's
+  state: the models' write-backs and the entry spill store's writes retired
+  whole, D-055 as amended 2026-12-17),
   `llmp_memory_budget_bytes` and `llmp_memory_charged_bytes{part}` (`fixed`,
   `workspace`, `plan_floor`, `request`, `token`).
 

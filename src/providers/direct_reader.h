@@ -22,7 +22,8 @@
 //     leaves, the read stops starting requests and asks the provider to
 //     cancel those in flight, but it still drains: it ends only when every
 //     request it started has completed, so its memory is then untouched.
-//   - Reads start in the order they arrived: a read's requests reach the
+//   - Reads start in the order they arrived (foreground before background,
+//     ReadSpec): a read's requests reach the
 //     provider before a later read's, and a continuation or retry goes
 //     ahead of reads that have not started. The device sees the ranges in
 //     the order the caller asked for them (sequential for a load), which
@@ -94,12 +95,27 @@ struct ReaderSettings {
 // write of the memory into the file range. A write is split, continued and
 // retried as a read is; a write that stops short of its range (no progress,
 // or at an unaligned point) fails rather than ending at end of file.
+//
+// Priority (D-055, storage scheduling): a `background` transfer (a spill
+// write nothing waits for) starts only once no foreground one is waiting
+// to start, and background requests hold at most half the provider's
+// depth at once, but at least one (at depth 1 a demand read waits for one
+// bounded write), and background transfers are admitted (Read) only into
+// half of ReaderSettings::reads (none when it is 1), so a demand read is
+// never refused kFull for background ones. Demand reads and the writes that relieve pressure are
+// foreground (the default); a write that frees memory for admitted demand
+// inherits that demand's priority: a foreground Read of a background
+// transfer already queued (the same key and range) promotes it, to its
+// arrival's place among the foreground ones, for good (a waiter leaving
+// does not demote it). Within each class, arrival
+// order.
 struct ReadSpec {
   int fd = -1;
   std::uint64_t offset = 0;
   std::byte* memory = nullptr;
   std::uint64_t length = 0;
   IoKind kind = IoKind::kRead;
+  bool background = false;
   bool operator==(const ReadSpec&) const = default;
 };
 
@@ -183,8 +199,13 @@ class DirectReader {
   struct Request {
     std::vector<Member> members;  // in file order
     bool cancelled = false;       // asked of the provider once
+    bool background = false;      // a background transfer's
   };
+  // Background reads' arrivals sort after every foreground one's.
+  static constexpr std::uint64_t kBackgroundArrival = std::uint64_t{1} << 63U;
 
+  // A background read becomes foreground (a foreground waiter joined it).
+  void Promote(std::uint64_t key, Reading& reading);
   // Queues a read with a piece to start, in its arrival order.
   void Queue(std::uint64_t key, Reading& reading);
   // Starts queued pieces in order, coalescing runs, until the provider is
@@ -210,6 +231,8 @@ class DirectReader {
   std::vector<std::uint64_t> settled_;
   std::map<std::uint64_t, Request> requests_;  // in flight, by token
   std::uint64_t next_token_ = 1;
+  std::size_t background_in_flight_ = 0;  // requests_ that are background
+  std::size_t background_reads_ = 0;      // reads_ that are background
   // StartQueued's scratch, kept to avoid allocating on each call.
   std::vector<Member> run_;
   std::vector<IoSegment> segments_;

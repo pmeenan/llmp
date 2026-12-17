@@ -24,6 +24,7 @@
 #include "base/json.h"
 #include "base/xxh3.h"
 #include "platform/files.h"
+#include "runtime/durable_record.h"
 #include "runtime/intake_limits.h"
 
 namespace llmp::runtime::kept {
@@ -51,27 +52,12 @@ When TimeOf(std::int64_t at, std::int64_t now_ms, std::int64_t retention_ms) {
 
 // ---------------------------------------------------------------- writing
 
-void Number(std::uint64_t value, std::string& out) {
-  std::array<char, 24> digits{};
-  const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
-  (void)error;
-  out.append(digits.data(), end);
-}
-
-void Signed(std::int64_t value, std::string& out) {
-  std::array<char, 24> digits{};
-  const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
-  (void)error;
-  out.append(digits.data(), end);
-}
+void Number(std::uint64_t value, std::string& out) { durable::AppendNumber(value, out); }
+void Signed(std::int64_t value, std::string& out) { durable::AppendSigned(value, out); }
 
 void Quoted(std::string_view text, std::string& out) { json::AppendQuoted(text, out); }
 
-void Key(std::string_view key, std::string& out) {
-  out += '"';
-  out += key;
-  out += "\":";
-}
+void Key(std::string_view key, std::string& out) { durable::AppendKey(key, out); }
 
 void FileFields(const std::string& file, const FileId& id, std::uint64_t bytes, std::string& out) {
   Key("file", out);
@@ -122,14 +108,7 @@ std::string Hex(const Digest& digest) { return base::ToHex(digest); }
 
 // The member `key` of an object Exactly checked, so present; were it not,
 // the object itself, which none of the readers below accepts.
-json::Value At(json::Value object, std::string_view key) {
-  for (std::size_t i = 0; i < object.size(); ++i) {
-    if (object.key(i) == key) {
-      return object.member(i);
-    }
-  }
-  return object;
-}
+json::Value At(json::Value object, std::string_view key) { return durable::At(object, key); }
 
 // An object whose keys are exactly `keys`, in order.
 std::expected<void, std::string> Exactly(json::Value value,
@@ -148,18 +127,7 @@ std::expected<void, std::string> Exactly(json::Value value,
   return {};
 }
 
-std::optional<std::uint64_t> Unsigned(json::Value value) {
-  const std::string_view text = value.number();
-  if (!value.is_number() || !value.is_integer() || text.empty() || text.front() == '-') {
-    return std::nullopt;
-  }
-  std::uint64_t out = 0;
-  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
-  if (error != std::errc{} || end != text.data() + text.size()) {
-    return std::nullopt;
-  }
-  return out;
-}
+std::optional<std::uint64_t> Unsigned(json::Value value) { return durable::Unsigned(value); }
 
 template <typename T>
 std::expected<T, std::string> Get(json::Value value, std::string_view what) {
@@ -185,25 +153,7 @@ std::expected<std::string, std::string> GetString(json::Value value, std::string
   return std::string(value.string());
 }
 
-std::optional<Digest> ParseDigest(std::string_view hex) {
-  if (hex.size() != 32) {
-    return std::nullopt;
-  }
-  Digest digest{};
-  for (std::size_t i = 0; i < digest.size(); ++i) {
-    const auto pair = hex.substr(2 * i, 2);
-    if (std::ranges::any_of(pair,
-                            [](char c) { return (c < '0' || c > '9') && (c < 'a' || c > 'f'); })) {
-      return std::nullopt;
-    }
-    const auto [end, error] =
-        std::from_chars(pair.data(), pair.data() + pair.size(), digest[i], 16);
-    if (error != std::errc{} || end != pair.data() + pair.size()) {
-      return std::nullopt;
-    }
-  }
-  return digest;
-}
+std::optional<Digest> ParseDigest(std::string_view hex) { return durable::ParseDigest(hex); }
 
 std::expected<Digest, std::string> GetDigest(json::Value value, std::string_view what) {
   const auto digest = value.is_string() ? ParseDigest(value.string()) : std::nullopt;
@@ -327,10 +277,6 @@ std::expected<Checkpoint, std::string> GetCheckpoint(json::Value value) {
   c.decoding = std::move(*decoding);
   return c;
 }
-
-constexpr std::string_view kDigestKey = R"(,"digest":")";
-// The suffix: the digest's key, 32 digits, its quote and the brace.
-constexpr std::size_t kSuffixBytes = kDigestKey.size() + 32 + 2;
 
 bool Overflows(std::uint64_t a, std::uint64_t b) {
   return a > std::numeric_limits<std::uint64_t>::max() - b;
@@ -499,12 +445,7 @@ std::string Encode(const Record& r) {
     out += "]}";
   }
   out += "]}";
-  // The digest of the record without it, then the record with it.
-  const std::string digest = Hex(base::Xxh3_128(out));
-  out.pop_back();
-  out += kDigestKey;
-  out += digest;
-  out += "\"}";
+  durable::Seal(out);  // the digest of the record without it, then the record with it
   return out;
 }
 
@@ -513,9 +454,7 @@ std::expected<Record, std::string> Decode(std::string_view text, RequestMemory* 
   if (text.size() > kMostRecordBytes) {
     return Bad("it is larger than any record");
   }
-  if (text.size() < kSuffixBytes + 2 ||
-      text.substr(text.size() - kSuffixBytes, kDigestKey.size()) != kDigestKey ||
-      !text.ends_with("\"}")) {
+  if (!durable::HasSeal(text)) {
     // A pre-XXH3 record (e.g. version 2 with a 64-hex SHA-256 digest suffix)
     // does not match the 32-hex XXH3-128 suffix; surface a version-mismatch
     // refusal cleanly when the JSON parses and names another version.
@@ -530,14 +469,8 @@ std::expected<Record, std::string> Decode(std::string_view text, RequestMemory* 
     }
     return Bad("it does not end with its digest");
   }
-  const auto digest = ParseDigest(text.substr(text.size() - 34, 32));
-  if (!digest) {
-    return Bad("its digest is not an XXH3-128");
-  }
-  std::string body(text.substr(0, text.size() - kSuffixBytes));
-  body += '}';
-  if (base::Xxh3_128(body) != *digest) {
-    return Bad("its digest does not match its contents (cut short or changed)");
+  if (auto sealed = durable::CheckSeal(text); !sealed) {
+    return Bad(std::move(sealed.error()));
   }
   json::Limits limits;
   limits.max_bytes = kMostRecordBytes;

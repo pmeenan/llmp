@@ -62,19 +62,24 @@ std::expected<bool, ReadError> DirectReader::Read(std::uint64_t key, const ReadS
                                                   std::uint64_t waiter) {
   if (const auto found = reads_.find(key); found != reads_.end()) {
     Reading& reading = found->second;
-    if (reading.spec != spec) {
+    ReadSpec same = spec;
+    same.background = reading.spec.background;  // the class is the waiters', not the range's
+    if (reading.spec != same) {
       return std::unexpected(ReadError::kMismatch);
     }
     if (reading.stopping && reading.waiters.empty()) {
       return std::unexpected(ReadError::kDraining);
     }
-    if (std::ranges::find(reading.waiters, waiter) != reading.waiters.end()) {
-      return true;
-    }
-    if (reading.waiters.size() >= settings_.waiters) {
+    const bool joined = std::ranges::find(reading.waiters, waiter) != reading.waiters.end();
+    if (!joined && reading.waiters.size() >= settings_.waiters) {
       return std::unexpected(ReadError::kTooManyWaiters);
     }
-    reading.waiters.push_back(waiter);
+    if (!joined) {
+      reading.waiters.push_back(waiter);
+    }
+    if (reading.spec.background && !spec.background && !reading.stopping) {
+      Promote(key, reading);  // a foreground waiter: its priority is the read's
+    }
     return true;
   }
   const auto address = reinterpret_cast<std::uintptr_t>(spec.memory);
@@ -87,12 +92,17 @@ std::expected<bool, ReadError> DirectReader::Read(std::uint64_t key, const ReadS
       spec.length > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
     return std::unexpected(ReadError::kInvalidRange);
   }
-  if (reads_.size() >= settings_.reads) {
+  // Background transfers are admitted only into half the reads, so a demand
+  // read always finds room beside them.
+  if (reads_.size() >= settings_.reads ||
+      (spec.background && background_reads_ >= settings_.reads / 2)) {
     return std::unexpected(ReadError::kFull);
   }
   Reading reading;
   reading.spec = spec;
-  reading.arrival = next_arrival_++;
+  // A background transfer starts after every foreground one waiting
+  // (arrivals above kBackgroundArrival sort after all others).
+  reading.arrival = (spec.background ? kBackgroundArrival : 0) | next_arrival_++;
   reading.waiters.push_back(waiter);
   for (std::uint64_t start = 0; start < spec.length; start += settings_.request_bytes) {
     reading.pieces.push_back(
@@ -101,6 +111,9 @@ std::expected<bool, ReadError> DirectReader::Read(std::uint64_t key, const ReadS
               .done = 0,
               .in_flight = false,
               .token = 0});
+  }
+  if (spec.background) {
+    ++background_reads_;
   }
   Queue(key, reads_.emplace(key, std::move(reading)).first->second);
   StartQueued();  // behind any older read still waiting for room
@@ -128,6 +141,21 @@ std::expected<void, ReadError> DirectReader::Withdraw(std::uint64_t key, std::ui
     settled_.push_back(key);  // with nothing in flight, it has ended
   }
   return {};
+}
+
+// Never undone: a promoted transfer stays foreground even if its
+// foreground waiters withdraw.
+void DirectReader::Promote(std::uint64_t key, Reading& reading) {
+  if (reading.queued) {
+    queue_.erase(reading.arrival);
+  }
+  reading.spec.background = false;
+  --background_reads_;
+  reading.arrival &= ~kBackgroundArrival;  // its place among the foreground ones
+  if (reading.queued) {
+    queue_.emplace(reading.arrival, key);
+  }
+  StartQueued();
 }
 
 void DirectReader::CancelIfAbandoned(std::uint64_t token) {
@@ -174,26 +202,38 @@ void DirectReader::StartQueued() {
   std::uint64_t run_end = 0;  // the file offset the run reaches
   std::uint64_t run_bytes = 0;
   bool full = false;
+  bool waiting = false;  // background transfers wait for room
   const bool coalescing = settings_.span_bytes > settings_.request_bytes;
+  // Background transfers share the provider only up to half its depth, but
+  // at least one request (at depth 1, a demand read waits for one bounded
+  // write), so a foreground one arriving later always finds room soon.
+  const std::size_t background_room = std::max<std::size_t>(1, storage_.depth() / 2);
   for (const auto& [arrival, key] : queue_) {
     Reading& reading = reads_.at(key);
     if (reading.stopping) {
       continue;
     }
-    for (std::size_t i = 0; i < reading.pieces.size() && !full; ++i) {
+    for (std::size_t i = 0; i < reading.pieces.size() && !full && !waiting; ++i) {
       const Piece& piece = reading.pieces[i];
       if (piece.in_flight || piece.done == piece.length) {
         continue;
+      }
+      // A background piece needs room for one more request beside those in
+      // flight and the run held (counted as if the piece did not join it).
+      const bool held = !run_.empty() && reads_.at(run_.back().key).spec.background;
+      if (reading.spec.background && background_in_flight_ + (held ? 1 : 0) >= background_room) {
+        waiting = true;  // only background transfers follow: they wait for room
+        break;
       }
       const std::uint64_t offset = reading.spec.offset + piece.start + piece.done;
       const std::uint64_t length = piece.length - piece.done;
       if (!run_.empty()) {
         const Reading& last = reads_.at(run_.back().key);
-        const bool joins = coalescing && !last.alone && !reading.alone &&
-                           last.spec.fd == reading.spec.fd && last.spec.kind == IoKind::kRead &&
-                           reading.spec.kind == IoKind::kRead && run_end == offset &&
-                           run_bytes + length <= settings_.span_bytes &&
-                           run_.size() < settings_.span_segments;
+        const bool joins =
+            coalescing && !last.alone && !reading.alone && last.spec.fd == reading.spec.fd &&
+            last.spec.background == reading.spec.background && last.spec.kind == IoKind::kRead &&
+            reading.spec.kind == IoKind::kRead && run_end == offset &&
+            run_bytes + length <= settings_.span_bytes && run_.size() < settings_.span_segments;
         if (!joins) {
           if (!Submit(run_)) {
             full = true;  // the provider is full: the rest wait, in order
@@ -207,7 +247,7 @@ void DirectReader::StartQueued() {
       run_end = offset + length;
       run_bytes += length;
     }
-    if (full) {
+    if (full || waiting) {
       break;
     }
   }
@@ -265,6 +305,10 @@ bool DirectReader::Submit(std::span<const Member> run) {
   // Accepted or unknown: either way a completion is owed.
   Request& started = requests_[token];
   started.members.assign(run.begin(), run.end());
+  started.background = first.spec.background;
+  if (started.background) {
+    ++background_in_flight_;
+  }
   for (const Member& member : run) {
     Piece& piece = reads_.at(member.key).pieces[member.piece];
     piece.in_flight = true;
@@ -358,6 +402,9 @@ std::vector<FinishedRead> DirectReader::Poll(bool wait) {
       }
       const Request request = std::move(found->second);
       requests_.erase(found);
+      if (request.background) {
+        --background_in_flight_;
+      }
       for (const Member& member : request.members) {
         reads_.at(member.key).pieces[member.piece].in_flight = false;
         settled_.push_back(member.key);
@@ -387,6 +434,9 @@ std::vector<FinishedRead> DirectReader::Poll(bool wait) {
                      .bytes = bytes,
                      .error = reading.error,
                      .waiters = std::move(reading.waiters)});
+    if (reading.spec.background) {
+      --background_reads_;
+    }
     reads_.erase(it);
   }
   settled_.clear();
