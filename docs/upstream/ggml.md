@@ -315,13 +315,25 @@ controls pass too. See the
 
 ## Shared spatial build subset
 
-The owned build subset also compiles the pin's unchanged `conv2d.cu` and
+The owned build subset also compiles the pin's `conv2d.cu` and
 `upscale.cu`. Shared typed spatial graphs select direct F32 convolution and
 nearest upsampling through llmpalooza's existing registry, lowering and launch
-context. No GGML backend dispatcher, new upstream pin or intermediate BF16
-conversion is introduced. Physical validators reject unsupported source
-encodings, strides, parameters and aliases. This is a local build integration;
-there is no upstream kernel modification or measured speed claim.
+context. No GGML backend dispatcher or intermediate BF16 conversion is
+introduced. Physical validators reject unsupported source encodings, strides,
+parameters and aliases. There is no measured speed claim.
+
+## `ggml_cuda_op_conv2d` stages F32 operands as F16 since b13046 (patch 0033; candidate)
+
+- **Status:** llmpalooza patch; worth proposing upstream as an exposed direct F32 entry point.
+- **Found:** 2026-12-17 (M6 F27a), pin b13046 (RE-119).
+- **Problem:** b13046 rewrote the conv2d launcher as an implicit GEMM: wherever the device has
+  tensor-core MMA (or cuBLAS, for pointwise) it converts the padded F32 input and an F32 kernel
+  to F16 in the pool and keeps split-K partials there. A caller asking for F32 convolution gets
+  F16 arithmetic and an unannounced pool draw; llmpalooza's F32 VAE tiles left their
+  independent F64 enclosure.
+- **Change:** patch 0033 exposes the pinned direct kernel (the launcher's own fallback,
+  unchanged) as `ggml_cuda_op_conv2d_direct`: F32 arithmetic, no pool draw.
+- **Links:** `third_party/patches/ggml/0033-llmp-conv2d-direct-f32.patch`, `RE-119`.
 
 ## Equal-width partial native owner attention
 

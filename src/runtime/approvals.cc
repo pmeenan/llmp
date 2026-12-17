@@ -3744,7 +3744,10 @@ constexpr std::array kApprovals{
     // gated. A GGUF states no Llama 4 query scale, so its stage context is the
     // original 8,192 (longer prompts refuse with the cause); the EXL3 exports state it
     // and keep the checkpoint's 1,048,576 (served at 64K and 1M with the fused K 320 /
-    // V 256 attention, job f8-ctx16).
+    // V 256 attention, job f8-ctx16). Both GGUFs state the same metadata, so they
+    // share one spec: re-pinned (F27b) to the mapping's explicit-false MoE scale
+    // flags (expert_scales; gate/up/down_scale since d7f32d82c), absent and so
+    // false in F8's pins: the same arithmetic (MistralGgufSpecModelsTest).
     Approval{.name = "mistral-small-4-119b-mxfp4_moe",
              .label = "Mistral Small 4 GGUF",
              .architecture = "mistral4",
@@ -3753,7 +3756,7 @@ constexpr std::array kApprovals{
              .tensors = 579,
              .arrays = 72,
              .inventory = "3c0353e576a0a43fdb00a7f124d76f7b339a5e945383f0ae7f051af4ad1a8d51",
-             .spec = "bd98481157f6a01244bac7e815ce1f0ac8cd9f0bdce7cd834287ad1b87c76a2c",
+             .spec = "1df415cc7538c3d67649b9724374c4d1b974905f9daac2a25fcdd78612b8bac2",
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
@@ -3765,7 +3768,7 @@ constexpr std::array kApprovals{
              .tensors = 579,
              .arrays = 72,
              .inventory = "6abf93eb17c012c12542724bff7fe5e6261493f0971f8c865a6d27804e844a64",
-             .spec = "8c24c90e1f1a0ed228c5fd988f15c1315682a0e2148a9302e75bd4445b396245",
+             .spec = "1df415cc7538c3d67649b9724374c4d1b974905f9daac2a25fcdd78612b8bac2",
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
@@ -3959,7 +3962,9 @@ constexpr std::array kApprovals{
     // imported natively as v1 e7c0d0e4. It lists no shared-expert clamps, so
     // its shared expert clamps as its routed ones (10), as M3's profile
     // served it; its stored spec is byte-identical to the UD-Q2_K_XL
-    // target's (the same digest). Its M3 evidence (v0 cd39d504, docs/
+    // target's (the same digest: both GGUFs state temperature 1 and top_p 1,
+    // kept as the stage's sampling defaults since 1d99893cb; re-pinned F27b
+    // after the M6 re-import, the spec otherwise unchanged). Its M3 evidence (v0 cd39d504, docs/
     // model-support.md#deepseek-v4-community-iq2_xxs, experiments/ds4-study
     // and deepseek-batching): plain greedy through 128,817 prompt tokens in
     // the native harness (one owner); through the runtime at context 16,384,
@@ -3981,7 +3986,7 @@ constexpr std::array kApprovals{
              .tensors = 1328,
              .arrays = 129,
              .inventory = "b3dad08e426a83ab38991ba3b479b363b26ca8a6df581301ff8afd9675ce41ad",
-             .spec = "ddaaa1d38bd6a501b9ef891bc0f639a70f41b19ff85a85674be5d77470e7a8e8",
+             .spec = "44c7eb37336be510acca6fe22ad676036bd8a40504593d1145e560879f7493de",
              .max_context = 262144,
              .max_slots = 4,
              .policy = ApprovedPolicy::kMappingOrNone,

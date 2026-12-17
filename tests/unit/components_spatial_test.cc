@@ -1283,6 +1283,36 @@ TEST(SpatialComponentsTest, PointwiseProductsPreserveWHCNBiasBatchAndOwnerIsolat
   }
 }
 
+// Layout sinking's copies are paid on the built graph's nodes (four 4 KiB
+// copies each), once it is finished and before any copy: no more than the
+// unsunk compile's bound beside them, refused whole when unfunded, and
+// returned with the rest of the transient payment (F34).
+TEST(SpatialComponentsTest, LayoutSinkingPaysForTheBuiltGraphsNodes) {
+  auto model = SpatialSpec();
+  auto tensors = Tensors(3, format::Encoding::kF32);
+  const std::array<std::span<const BoundTensor>, 1> tables{tensors};
+  Budget plain;
+  auto unsunk =
+      BuildSpatialStep(model, tables, kOwners, plain.Payment(), {.reference_buffers = false});
+  ASSERT_TRUE(unsunk) << Failed(unsunk).value_or("");
+  Budget budget;
+  auto sunk = BuildSpatialStep(model, tables, kOwners, budget.Payment(),
+                               {.reference_buffers = false, .sink_layouts = true});
+  ASSERT_TRUE(sunk) << Failed(sunk).value_or("");
+  EXPECT_EQ(sunk->metadata_bytes(),
+            unsunk->metadata_bytes() + (unsunk->graph().nodes().size() * 4 * 4096ULL));
+  EXPECT_EQ(budget.calls, 2U);
+  EXPECT_EQ(budget.used, sunk->retained_bytes());
+  Budget short_payment;
+  short_payment.limit = sunk->metadata_bytes() - 1;
+  auto refused = BuildSpatialStep(model, tables, kOwners, short_payment.Payment(),
+                                  {.reference_buffers = false, .sink_layouts = true});
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(Failed(refused).value_or(""), "spatial layout sinking metadata was not funded");
+  EXPECT_EQ(short_payment.calls, 2U);
+  EXPECT_EQ(short_payment.used, 0U);
+}
+
 TEST(SpatialComponentsTest, RaggedUpsampleAndChannelChangingConvolutionUseSharedReferenceAndPlan) {
   for (const auto encoding : {format::Encoding::kF32, format::Encoding::kBF16}) {
     Budget budget;

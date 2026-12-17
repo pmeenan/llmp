@@ -539,8 +539,8 @@ struct StepLookaheadStats {
 // argmax token per segment on-device without a host synchronization barrier.
 struct ChainedDraftPass {
   planner::StepShape shape{};
-  std::span<const SegmentWork> work{};
-  std::span<const StepAuthorization> authorization{};
+  std::span<const SegmentWork> work;
+  std::span<const StepAuthorization> authorization;
 };
 
 struct ChainedDraftReport {
@@ -1025,13 +1025,13 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::optional<CompletedPipelinedStep> completed_pipelined_;
   std::uint64_t pipelined_hits_ = 0;
   std::uint64_t pipelined_skips_ = 0;
-  bool retains_head_rows_ = false;      // Setup's: HeadRowReadback works
-  std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
-  std::uint64_t embeds_row_bytes_ = 0;  // Setup's: embeds_row_bytes()
+  bool retains_head_rows_ = false;        // Setup's: HeadRowReadback works
+  std::uint64_t hidden_row_bytes_ = 0;    // Setup's: hidden_row_bytes()
+  std::uint64_t embeds_row_bytes_ = 0;    // Setup's: embeds_row_bytes()
   std::uint32_t layer_embeds_count_ = 0;  // Setup's: layer_embeds_count()
-  std::uint32_t rotary_sections_ = 0;   // Setup's: rotary_sections()
-  bool reads_block_positions_ = false;  // Setup's: reads_block_positions()
-  Mapped snapshots_;                    // every slot's stages' verify snapshots
+  std::uint32_t rotary_sections_ = 0;     // Setup's: rotary_sections()
+  bool reads_block_positions_ = false;    // Setup's: reads_block_positions()
+  Mapped snapshots_;                      // every slot's stages' verify snapshots
   struct CommitPlace {
     CommitBuffer buffer;
     std::uint64_t offset = 0;

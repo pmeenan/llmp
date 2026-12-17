@@ -27,8 +27,16 @@
 //   bit-identical when the peer's prompt content and seed change at the same
 //   length; after the first wave whose composition differs, nothing is
 //   claimed (plain waves never differ, so there it is the whole output);
-// - reproducibility: the same pair run again gives the same waves and
-//   bit-identical tokens and rows for both owners;
+// - reproducibility at a fixed composition: the same pair run again gives
+//   bit-identical tokens and rows for both owners while its waves repeat the
+//   first run's composition (plain waves always do, so all of it): history
+//   drafts size their verify steps from measured costs, a timed choice
+//   (RE-107), so a speculative run's composition can differ from a wave on;
+// each run on a fresh server (fresh state directory, no startup kernel race),
+// so every run starts from the same state: a server carries what it learns
+// between conversations (the persisted adaptive draft prior seeds the next
+// conversation's history depth, and the kernel race's winners differ between
+// starts, RE-107), which changes later runs' wave compositions from the first;
 // both with the rows kept (the host-choice path) and, for the tokens, with
 // none kept (the device-verify path the chat route serves). Full invariance
 // across compositions is I2's per-alias batch-invariant mode, off by default.
@@ -77,20 +85,23 @@ struct Owners {
   std::array<std::vector<std::vector<float>>, 2> rows;
   std::uint64_t drafted = 0, accepted = 0, peer_drafted = 0;
   // Each wave's composition: the rows each unit drafted in it (a wave where
-  // either drafted is a verify), and the owner's tokens after it.
+  // either drafted is a verify), and each unit's tokens after it.
   std::vector<std::array<std::uint64_t, 2>> waves;
-  std::vector<std::size_t> owner_tokens;
+  std::array<std::vector<std::size_t>, 2> unit_tokens;
 };
 
-// The greedy owner's tokens committed before the first wave whose
-// composition differs between `a` and `b` (all of them when none differs):
-// the span content independence is claimed over.
-std::size_t SameCompositionTokens(const Owners& a, const Owners& b) {
+// Whether every wave of `a` and `b` had the same composition.
+bool SameWaves(const Owners& a, const Owners& b) { return a.waves == b.waves; }
+
+// Unit `unit`'s tokens committed before the first wave whose composition
+// differs between `a` and `b` (all of them when none differs): the span
+// content independence and reproducibility are claimed over.
+std::size_t SameCompositionTokens(const Owners& a, const Owners& b, std::size_t unit = 0) {
   const std::size_t n = std::min(a.waves.size(), b.waves.size());
   std::size_t w = 0;
   while (w < n && a.waves[w] == b.waves[w]) ++w;
-  if (w == a.waves.size() && w == b.waves.size()) return a.tokens[0].size();
-  return w == 0 ? 1 : std::min(a.owner_tokens[w - 1], b.owner_tokens[w - 1]);
+  if (SameWaves(a, b)) return a.tokens[unit].size();
+  return w == 0 ? 1 : std::min(a.unit_tokens[unit][w - 1], b.unit_tokens[unit][w - 1]);
 }
 
 bool SameRows(const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
@@ -126,12 +137,7 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
     ASSERT_NE(mkdtemp(name.data()), nullptr);
     scratch = name;
     roles.installed = installed;
-    roles.spill = scratch / "spill";
-    roles.state = scratch / "state";
-    std::filesystem::create_directory(roles.spill);
-    std::filesystem::create_directory(roles.state);
-    ASSERT_EQ(chmod(roles.spill.c_str(), 0700), 0);
-    ASSERT_EQ(chmod(roles.state.c_str(), 0700), 0);
+    options.autotune = false;  // the kernel choice fixed between starts (RE-107)
     cfg::ModelEntry entry;
     entry.name = "gemma";
     entry.artifact = *artifact;
@@ -140,6 +146,37 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
     entry.overrides["history_rows"] = std::int64_t{kHistoryRows};
     entry.overrides["wave_form"] = std::string(WaveForm());  // a fixed composition
     config.models.push_back(entry);
+  }
+  void TearDown() override {
+    if (Retire() && !scratch.empty()) std::filesystem::remove_all(scratch);
+  }
+  // Retires the running server; false (and the server kept until exit) when
+  // its retirement is unproven.
+  bool Retire() {
+    model = nullptr;
+    if (!server) return true;
+    const auto retired = server->TearDown();
+    EXPECT_TRUE(retired) << (retired ? "" : retired.error());
+    if (!retired) {
+      // Unproven retirement: keep what the server borrows until exit.
+      std::ignore = server.release();
+      return false;
+    }
+    server.reset();
+    return true;
+  }
+  // A fresh server with fresh spill and state directories: nothing a previous
+  // run learned or persisted.
+  void Restart() {
+    ASSERT_TRUE(Retire());
+    const std::filesystem::path run = scratch / std::to_string(starts++);
+    roles.spill = run / "spill";
+    roles.state = run / "state";
+    std::filesystem::create_directories(roles.spill);
+    std::filesystem::create_directories(roles.state);
+    ASSERT_EQ(chmod(run.c_str(), 0700), 0);
+    ASSERT_EQ(chmod(roles.spill.c_str(), 0700), 0);
+    ASSERT_EQ(chmod(roles.state.c_str(), 0700), 0);
     server = std::make_unique<rt::Server>(config, roles, options, stderr);
     auto r = server->Start(true);
     ASSERT_TRUE(r) << r.error();
@@ -149,18 +186,6 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
     r = server->Activate(*model, parts);
     ASSERT_TRUE(r) << r.error();
     ASSERT_EQ(model->settings().history_rows.value, kHistoryRows);
-  }
-  void TearDown() override {
-    if (server) {
-      const auto retired = server->TearDown();
-      EXPECT_TRUE(retired) << (retired ? "" : retired.error());
-      if (!retired) {
-        // Unproven retirement: keep what the server borrows until exit.
-        std::ignore = server.release();
-        return;
-      }
-    }
-    if (!scratch.empty()) std::filesystem::remove_all(scratch);
   }
   rt::Llm::Branch& Branch(std::uint32_t i) { return **model->branch(i); }
 
@@ -231,7 +256,8 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
       const std::array<std::uint64_t, 2> before{output[0].drafted, output[1].drafted};
       if (auto r = model->RunGenerationWave(work); !r) return r;
       out.waves.push_back({output[0].drafted - before[0], output[1].drafted - before[1]});
-      out.owner_tokens.push_back(output[0].tokens.size());
+      for (std::size_t id = 0; id < 2; ++id)
+        out.unit_tokens[id].push_back(output[id].tokens.size());
     }
     sessions.generation[1]->Cancel();
     for (std::uint32_t id = 0; id < 2; ++id) {
@@ -258,6 +284,8 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
       Owners a, b, again;
       for (auto [owners, at, seed] :
            {std::tuple{&a, 400U, 11U}, std::tuple{&b, 700U, 12U}, std::tuple{&again, 400U, 11U}}) {
+        Restart();
+        ASSERT_FALSE(HasFatalFailure());
         const auto ran = Run(Peer(at), seed, rows, *owners);
         ASSERT_TRUE(ran) << ran.error();
       }
@@ -281,19 +309,35 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
       if (!speculative) EXPECT_EQ(same, a.tokens[0].size());
       ASSERT_GE(same, 1U);
       ASSERT_LE(same, std::min(a.tokens[0].size(), b.tokens[0].size()));
-      const auto prefix = [same](const auto& v) {
-        return std::vector(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(same));
+      const auto prefix = [](const auto& v, std::size_t n) {
+        return std::vector(v.begin(),
+                           v.begin() + static_cast<std::ptrdiff_t>(std::min(n, v.size())));
       };
-      EXPECT_EQ(prefix(a.tokens[0]), prefix(b.tokens[0]));
-      if (rows) EXPECT_TRUE(SameRows(prefix(a.rows[0]), prefix(b.rows[0])));
+      EXPECT_EQ(prefix(a.tokens[0], same), prefix(b.tokens[0], same));
+      if (rows) EXPECT_TRUE(SameRows(prefix(a.rows[0], same), prefix(b.rows[0], same)));
       RecordProperty(rows ? "same_composition_rows" : "same_composition_tokens",
                      static_cast<int>(same));
-      // Bit-reproducible at a fixed composition, for both owners.
-      EXPECT_EQ(a.waves, again.waves);
-      EXPECT_EQ(a.tokens[0], again.tokens[0]);
-      EXPECT_EQ(a.tokens[1], again.tokens[1]);
-      EXPECT_TRUE(SameRows(a.rows[0], again.rows[0]));
-      EXPECT_TRUE(SameRows(a.rows[1], again.rows[1]));
+      // Bit-reproducible at a fixed composition, for both owners: all of it
+      // when every wave repeats its composition, else up to the first wave
+      // that differs. Fresh servers start from the same state, but history
+      // drafts size their verify steps from measured costs (RE-107), so a
+      // run's composition can differ from a wave on.
+      if (!speculative) EXPECT_TRUE(SameWaves(a, again));
+      RecordProperty(rows ? "repeated_waves_rows" : "repeated_waves_tokens",
+                     SameWaves(a, again) ? 1 : 0);
+      for (std::size_t unit = 0; unit < 2; ++unit) {
+        SCOPED_TRACE(unit == 0 ? "greedy owner" : "sampled peer");
+        if (SameWaves(a, again)) {
+          EXPECT_EQ(a.tokens[unit], again.tokens[unit]);
+          EXPECT_TRUE(SameRows(a.rows[unit], again.rows[unit]));
+          continue;
+        }
+        const std::size_t kept = SameCompositionTokens(a, again, unit);
+        ASSERT_GE(kept, 1U);
+        ASSERT_LE(kept, std::min(a.tokens[unit].size(), again.tokens[unit].size()));
+        EXPECT_EQ(prefix(a.tokens[unit], kept), prefix(again.tokens[unit], kept));
+        EXPECT_TRUE(SameRows(prefix(a.rows[unit], kept), prefix(again.rows[unit], kept)));
+      }
       if (rows)
         for (const auto& row : a.rows[0])
           EXPECT_TRUE(std::ranges::all_of(row, [](float v) { return std::isfinite(v); }));
@@ -309,6 +353,7 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
   rt::ServingOptions options;
   std::unique_ptr<rt::Server> server;
   rt::Llm* model = nullptr;
+  int starts = 0;
 };
 
 TEST_P(HistoryRowsGemmaGpu, AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible) {

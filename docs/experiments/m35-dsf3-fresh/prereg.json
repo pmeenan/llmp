@@ -9,7 +9,7 @@
   "clef-q4_k_m": "Clef-Q4_K_M.gguf with mmproj-Clef-BF16.gguf (ggml-org/Clef-GGUF@63840a1a68cb7084c88610cffc328509356b04cb), the image records, truth T = clef-q4_k_m-f32/golden/f32-truth.json (same flags; own_spread 0.0)"
  },
  "truth_files_sha256": {
-  "flash-q8_0-f32/golden/f32-truth.json": "897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701",
+  "flash-q8_0-f32/golden/f32-truth.json": "b2105215e0e18c1baea9e219f7fb5462f4ae2e90b02a6d11ff50982c92be6967 (amendment 2; was 897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701)",
   "clef-q4_k_m-f32/golden/f32-truth.json": "cf97943bf89f560cedbcc92cdbea4e7aa220b58c61220d39d86f35d277510ec3",
   "flash-q8_0/golden/clef_gguf_golden.json": "83732da2c86eff70dd7f2b15d7840e59afd6c6c80d1c1576686ed969bce5e22b",
   "clef-q4_k_m/golden/clef_gguf_golden.json": "715c17e63de671dbf03074e80ddddab5037558255018f7c915cb5ebc45c30844",
@@ -39,5 +39,12 @@
   705,
   986,
   144
- ]
+ ],
+ "amendment_2": {
+  "written": "2026-12-17 (slice F35, RE-090), AFTER the failure it answers was seen: on M6 main the default arm's text 5 in {0,5} measured 0.00174 against the bound 0.00158 (and the default's distances from the corrected truth below were computed before these bounds were written). Disclosed as a truth correction under AGENTS.md rule 11 (gates measure quality, not agreement), approved by the M6 orchestrator; no bound was fitted.",
+  "change": "the Clef-Flash Q8_0 text truth T (flash-q8_0-f32/golden/f32-truth.json) is replaced. The former T was llama.cpp v0.6.0's own Q8_0 pipeline with -fa off and F32 K/V: its products still quantize activations to q8_1, so it held llama.cpp's MMQ rounding, and the gate measured agreement with it. The new T runs the same Q8_0 weights dequantized exactly to F32 (llama-quantize --allow-requantize Clef-Flash-Q8_0.gguf Clef-Flash-F32.gguf F32, same image; F32 GGUF sha256 75cfb8e1828e961e1fa66e391ee1603301680264c0f1cfe47ff51778cc022ae1) through the same f32 and f32np4 runs (own composition spread 0); raw answers f32.json and f32np4.json beside it, recipe and hashes in provenance.json.",
+  "unchanged": "the bound rule (D + S over every cell of the comparison arms tile64 and ggml), the arms, the cells, the records, the judged arm and the gate. The bounds were re-derived by tools/reference/clef_spread_bounds.py from fresh arm runs against the new T (spark job m6-f35-arms2) and written before the default arm ran against it.",
+  "evidence": "bisect of the miss (narrowed sm_121 builds, jobs m6-f35-t*): passes at 920fa85e, fails from M3.5 Track 2CW (0a1a504c, a single-pass RmsNorm reduction-order change); an order-only switch (LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0) moves the same cells by 0.0014 either way. Against the new T, llama.cpp's Q8_0 answers are 0.00016/0.00196/0.00910/0.00536/0.00695/0.00184 (fa off, the former T) and 0.00006/0.00200/0.02728/0.00320/0.00409/0.00131 (fa on) on records 0-5.",
+  "scope": "text records only; the Clef Q4_K_M image truth (clef-q4_k_m-f32) has the same construction and is unchanged here (it passes; correcting it needs a dequantized Q4_K_M with its mmproj)."
+ }
 }

@@ -61,6 +61,8 @@ struct DecisionTemplate {
   // images, before the state, each clip's rows between audio_begin and
   // audio_end followed by audio_after. Empty audio_begin: the record takes
   // no audio.
+  // Needed: designated initializers omit these (-Wmissing-field-initializers).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string_view audio_begin{}, audio_end{}, audio_after{};
   // noul's default criteria (overridden by a request's)
   std::string_view noul_true, noul_false;

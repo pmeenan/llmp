@@ -66,6 +66,7 @@
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
+#include "legacy_stream.h"
 #include "paged_node.h"
 #include "paged_programs.h"
 #include "providers/device_runtime.h"
@@ -77,6 +78,8 @@ void ggml_cuda_error(const char* stmt, const char* func, const char* file, int l
                      const char* msg);
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 namespace kg = llmp::kernels::ggml;
 namespace sc = llmp::scheduler;
@@ -1235,6 +1238,7 @@ TEST_F(CudaGraphTest, SelectedCallOnLaneOneMatchesSingleLaneAndReplaysCapturedGr
   ASSERT_EQ(cudaMemcpy(x->data, hx.data(), ggml_nbytes(x), cudaMemcpyHostToDevice), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(w0->data, hw0.data(), ggml_nbytes(w0), cudaMemcpyHostToDevice), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(w1->data, hw1.data(), ggml_nbytes(w1), cudaMemcpyHostToDevice), cudaSuccess);
+  AwaitLegacySetup();
 
   // Lower branch 1 (`b1`) through the real SelectedSource.
   ggml_tensor* w1_raw =
@@ -1372,11 +1376,13 @@ TEST_F(CudaGraphTest, SelectedCallOnLaneOneMatchesSingleLaneAndReplaysCapturedGr
 
   // 3. Dual-lane eager vs single-lane eager: bit-exact (memcmp == 0).
   ASSERT_EQ(cudaMemset(sum->data, 0, ggml_nbytes(sum)), cudaSuccess);
+  AwaitLegacySetup();
   const std::vector<float> dual_eager = run_and_read(*bound_dual, false);
   EXPECT_EQ(std::memcmp(ref.data(), dual_eager.data(), ref.size() * sizeof(float)), 0);
 
   // 4. Dual-lane CUDA graph capture + replay vs single-lane eager: bit-exact (memcmp == 0).
   ASSERT_EQ(cudaMemset(sum->data, 0, ggml_nbytes(sum)), cudaSuccess);
+  AwaitLegacySetup();
   const std::vector<float> dual_graph = run_and_read(*bound_dual, true);
   EXPECT_EQ(std::memcmp(ref.data(), dual_graph.data(), ref.size() * sizeof(float)), 0);
 }

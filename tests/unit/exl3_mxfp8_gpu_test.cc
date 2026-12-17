@@ -25,10 +25,13 @@
 #include "kernels/exl3/mxfp8_recon.h"
 #include "kernels/exl3/recon_gemm.h"
 #include "kernels/exl3/validate.h"
+#include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 namespace exl3 = llmp::kernels::exl3;
 
@@ -231,6 +234,7 @@ TEST(Exl3Mxfp8GpuTest, DenseMxfp8ParityAndSpeed) {
       ASSERT_EQ(cudaMemcpy(d_x_f32.ptr, h_x_f32.data(), d_x_f32.bytes, cudaMemcpyHostToDevice),
                 cudaSuccess);
     }
+    AwaitLegacySetup();
 
     const auto out_elem_bytes = static_cast<std::uint64_t>(exl3::OutputBytes(c.output));
     const std::uint64_t y_bytes =

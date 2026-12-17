@@ -987,9 +987,9 @@ constexpr std::array kTeChecks{
     RecipeCheck{.key = "text_encoder_config.layer_types",
                 .kind = RecipeCheck::Kind::kRepeatingStrings,
                 .strings = kTeLayerPattern},
-    RecipeCheck{.key = "text_encoder_config.use_bidirectional_attention",
-                .kind = RecipeCheck::Kind::kBool,
-                .flag = true},
+    // No check of text_encoder_config.use_bidirectional_attention: the
+    // reference's T5Gemma2 encoder is never causal and never reads it (the
+    // pinned checkpoint sets it false); the auxiliary list accounts for it.
     RecipeCheck{.key = "text_encoder_config.rope_parameters.full_attention.rope_type",
                 .kind = RecipeCheck::Kind::kString,
                 .text = "linear"},

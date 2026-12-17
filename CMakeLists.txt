@@ -357,6 +357,9 @@ endif()
 # a std::expected's error (tests/support/expected_error.h). CTest lists its tests
 # when it runs them (PRE_TEST), so a cross build never runs target code at
 # build time; ARGN goes to gtest_discover_tests().
+# Call it again for each further TEST_FILTER of a target: a direct
+# gtest_discover_tests() call turns LABELS "a\;b" into the one label "a;b",
+# which `ctest -L '^a$'` never selects; through this function they split.
 include(GoogleTest)
 add_library(llmp_test_main STATIC tests/support/gtest_main.cc)
 target_link_libraries(llmp_test_main PUBLIC GTest::gmock PRIVATE llmp_platform llmp_warnings)

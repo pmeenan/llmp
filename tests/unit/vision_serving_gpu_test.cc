@@ -296,6 +296,13 @@ class VisionServingGpu : public ::testing::Test {
     llm.name = "gemma3v";
     llm.artifact = *gemma;
     llm.encoders = {*vision};
+    // These tests compare requests bit for bit at one composition: plain
+    // decode throughout. History-copy drafts (on by default for GGUF Gemma 3)
+    // propose from earlier requests' histories too (the cross-history pool,
+    // which clearing branches keeps), so a repeated prompt may verify
+    // multi-row steps where its first run decoded plain, which differ in
+    // bits without exact_verify (RE-105).
+    llm.overrides["history_rows"] = std::int64_t{0};
     cfg::ModelEntry away;
     away.name = "llama";
     away.artifact = *other;
@@ -812,11 +819,27 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   ASSERT_TRUE(server_->EndRequestBranches(*vision_));
 
   // The cooperative route: an image request and a text request in one
-  // cohort answer what each answers alone (greedy).
+  // cohort answer what each answers alone (greedy). Both share a system
+  // prompt longer than the serving floor of a shared prefix
+  // (kMinServingSharedPrefixTokens, 64 tokens): the alone runs leave one
+  // shared-prefix checkpoint, its rows up to the prefix boundary.
   rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
-  const auto image_request =
-      Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("shapes.png")}, 24);
-  const auto text_request = Ask({chat::TextPart{"Name three primary colors."}}, 24);
+  const auto with_system = [](rt::api::ChatRequest request) {
+    request.messages.insert(
+        request.messages.begin(),
+        {.role = rt::api::Role::kSystem,
+         .content = chat::Content(std::string(
+             "You are a careful assistant who answers questions about pictures and about the "
+             "world. Keep each answer short and concrete, name the things you see or know "
+             "plainly, prefer common words over rare ones, never invent details that are not "
+             "there, and say so when you are unsure. Write in complete sentences, use no "
+             "markdown headings, and do not repeat the question back before you answer it.")),
+         .reasoning = std::nullopt});
+    return request;
+  };
+  const auto image_request = with_system(
+      Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("shapes.png")}, 24));
+  const auto text_request = with_system(Ask({chat::TextPart{"Name three primary colors."}}, 24));
   const auto alone = [&](const rt::api::ChatRequest& request) {
     TestExchange exchange;
     auto done = backend.Complete(request, exchange);
@@ -909,7 +932,7 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   // With what the earlier requests left: cleared cohorts deterministically
   // reuse the shared-prefix checkpoint on every run; an uncleared cohort
   // deterministically prefers the retained branches' longer turn checkpoints.
-  ASSERT_EQ(vision_->shared_prefix_checkpoints(), 1U);
+  ASSERT_EQ(vision_->shared_prefix_checkpoints(), 1U) << Log();
   const std::uint64_t reuses_before_1 = vision_->shared_prefix_reuses();
   const auto restored_1 = cohort(/*clear_branches=*/true);
   const std::uint64_t reused_1 = vision_->shared_prefix_reuses() - reuses_before_1;
@@ -922,8 +945,7 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   const std::uint64_t reuses_before_3 = vision_->shared_prefix_reuses();
   const auto retained_3 = cohort(/*clear_branches=*/false);
   const std::uint64_t reused_3 = vision_->shared_prefix_reuses() - reuses_before_3;
-  EXPECT_EQ(reused_3, 0U) << "longer retained turn checkpoints should beat the 1-token shared "
-                             "prefix";
+  EXPECT_EQ(reused_3, 0U) << "longer retained turn checkpoints should beat the shared prefix";
   std::printf(
       "cohorts with 1 shared-prefix checkpoint: cleared reuse %llu/%llu, retained reuse %llu; "
       "image: %s\ntext: %s\n",
@@ -1202,7 +1224,9 @@ TEST_F(VisionServingGpu, CancelledImageRequestLeavesTheNextExact) {
 // MediaIn: WebP and HEIC inputs end to end through FFmpeg (the media
 // module), refused with 400 by the copyleft-disabled build. The lossless
 // WebP holds source.png's pixels exactly (media_decode_test), so its greedy
-// answer must equal the PNG's: same pixels, same rows, same tokens.
+// answer must equal the PNG's: same pixels, same rows, same tokens. Exact
+// at one composition: both start from no retained rows (what an earlier
+// request left would be restored with its own composition's bits).
 TEST_F(VisionServingGpu, WebpAndHeicInputsAreTakenEndToEnd) {
   rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
   auto media = [](std::string_view file, std::string_view type) {
@@ -1227,8 +1251,29 @@ TEST_F(VisionServingGpu, WebpAndHeicInputsAreTakenEndToEnd) {
     }
     return;
   }
+  const auto forget = [&] {
+    std::vector<rt::Llm::Branch*> all;
+    for (std::size_t i = 0; i < vision_->branches(); ++i) {
+      auto b = vision_->branch(i);
+      ASSERT_TRUE(b) << b.error();
+      all.push_back(*b);
+    }
+    auto selected = server_->SelectRequestBranches(*vision_, all);
+    ASSERT_TRUE(selected) << selected.error();
+    for (auto* b : all) EXPECT_TRUE(b->Clear());
+    auto ended = server_->EndRequestBranches(*vision_);
+    ASSERT_TRUE(ended) << ended.error();
+    while (vision_->shared_prefix_checkpoints() > 0)
+      (void)vision_->DropOldestSharedPrefixCheckpoint();
+  };
+  // Branches are selected on the resident model: an earlier case may have
+  // left the other one resident, so a first request brings this one back.
+  auto resident = answer(media("source.png", "image/png"));
+  ASSERT_TRUE(resident) << resident.error().message;
+  ASSERT_NO_FATAL_FAILURE(forget());
   auto png = answer(media("source.png", "image/png"));
   ASSERT_TRUE(png) << png.error().message;
+  ASSERT_NO_FATAL_FAILURE(forget());
   auto webp = answer(media("webp-lossless.webp", "image/webp"));
   ASSERT_TRUE(webp) << webp.error().message;
   EXPECT_EQ(*webp, *png);
@@ -1283,6 +1328,9 @@ TEST_F(VisionServingGpu, PhonePhotosAndScreenshotsAreTaken) {
 // quality; the joined image answer's quality is
 // AJoinedImagePromptScoresWithinTheBounds'). Re-registered in P3a-3c, where
 // the libjpeg-turbo decode of photo.jpg moved its solo answer a word.
+// Without drafts (this fixture's history_rows = 0) the peer decodes plain,
+// its next step queued ahead on the stream: the encoder drains it before
+// replacing the cohort's lease (VisionLlm::Encode; M6 F27a).
 TEST_F(VisionServingGpu, AnImageJoinsACohortWhosePeerIsDecoding) {
   rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
   const auto text_request = Ask({chat::TextPart{"Count from one to twenty in words."}}, 48);

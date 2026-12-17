@@ -350,3 +350,17 @@ charge after each geometry (`ExecutionMetadataAllowance::Trim`,
 `Catalog::ShrinkRuntimeCharge`); the test passes on both. A new geometry
 (a batch join, another chunk length) grows the payment again while it
 compiles.
+
+The same case failed again from `c996e2ff` (2026-11-23, P6c-TF32), which
+turned on `layout_sinking` for every typed pipeline: `MetadataBound` then
+charged six 4 KiB copies per bounded node instead of two, so the codec's
+single 300-frame owner (after the 750-frame request's three) asked 115 MB
+with 103 MB free under the cap (the cap's 8 GiB on `spark`, 2026-12-17:
+4.06 GiB startup host allowance, 2.42 GiB weights, 1.20 GiB workspace,
+0.44 GiB other runtime, 0.07 GiB staging; reclaim found 6.2 MiB). F34
+(M6) charges sinking's four copies on the nodes the built graph has, once
+it is built and before any copy: that owner pays 43.4 MB for the build
+and 35.1 MB for 2,145 built nodes (4,381 bounded), 78.6 MB in all, and
+the test passes; the sunk graph measured 0.39 MB of heap. The talker
+stage's setup charge fell from 739 MB to 485 MB (12,940 built nodes of
+28,475 bounded). The cap is unchanged.

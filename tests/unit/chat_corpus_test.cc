@@ -6,9 +6,10 @@
 // through the interpreter and through what ChatTemplate chooses for it, on
 // every conversation of tests/unit/data/chat/corpus-conversations.json. The
 // templates and references live outside the repository (their licenses
-// vary), under the models directory's chat-templates/; the test fails where
-// they are absent, and where a template's bytes differ from its
-// manifest's hash.
+// vary), under the models directory's chat-templates/. Like a model's
+// checkpoint, a corpus absent from the host skips (with the commands that
+// restore it); a partial corpus, or a template whose bytes differ from its
+// manifest's hash, fails.
 
 #include <gtest/gtest.h>
 
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <optional>
@@ -61,6 +63,22 @@ std::optional<std::string> OptionalText(json::Value v, std::string_view key) {
   return std::string(m->string());
 }
 
+// The corpus is fetched and rendered by its committed recipe
+// (docs/experiments/chat-template-corpus/README.md); a host without its
+// directory skips, and a partial one fails below.
+#define LLMP_SKIP_UNLESS_CORPUS()                                                                \
+  do {                                                                                           \
+    const std::string corpus = ModelsDir() + "/chat-templates";                                  \
+    if (!std::filesystem::exists(corpus))                                                        \
+      GTEST_SKIP() << "model absent: no chat-template corpus under " << corpus                   \
+                   << ". Restore it with docs/experiments/chat-template-corpus/collect.py "      \
+                      "fetch --out "                                                             \
+                   << corpus << " --models " << ModelsDir() << ", then collect.py render --out " \
+                   << corpus                                                                     \
+                   << " --conversations tests/unit/data/chat/corpus-conversations.json "         \
+                      "(README.md: the tokenizer reference's environment)";                      \
+  } while (false)
+
 // How each corpus template must be chosen; the rest are interpreted.
 const std::map<std::string, std::pair<chat::ChatTemplate::How, std::string>, std::less<>>
     kExpectedNative = {
@@ -93,6 +111,7 @@ const std::map<std::string, std::pair<chat::ChatTemplate::How, std::string>, std
 };
 
 TEST(ChatCorpus, EveryTemplateRendersAsTransformersDoes) {
+  LLMP_SKIP_UNLESS_CORPUS();
   const std::string dir = ModelsDir() + "/chat-templates";
   const auto manifest_bytes = ReadFile(dir + "/manifest.json");
   const auto reference_bytes = ReadFile(dir + "/references.json");
@@ -176,6 +195,7 @@ TEST(ChatCorpus, EveryTemplateRendersAsTransformersDoes) {
 // A long conversation (about 1 MiB in 3,000 messages, as a long context
 // holds) renders through every template within the interpreter's bounds.
 TEST(ChatCorpus, LongConversationsStayWithinBounds) {
+  LLMP_SKIP_UNLESS_CORPUS();
   const std::string dir = ModelsDir() + "/chat-templates/templates";
   const auto manifest_bytes = ReadFile(ModelsDir() + "/chat-templates/manifest.json");
   if (!manifest_bytes) {
@@ -223,6 +243,7 @@ TEST(ChatCorpus, LongConversationsStayWithinBounds) {
 // The end-of-turn token an interpreted template places after an assistant
 // message, given the vocabulary's control tokens.
 TEST(ChatCorpus, StopTokensComeFromTheTemplate) {
+  LLMP_SKIP_UNLESS_CORPUS();
   const std::string dir = ModelsDir() + "/chat-templates/templates";
   const std::vector<std::pair<std::string, std::string>> expected = {
       {"llama-3.3-70b", "<|eot_id|>"},
@@ -364,6 +385,7 @@ std::vector<chat::Conversation> RandomConversations(const RandomPool& pool, std:
 // Python's full case mapping would be needed) the renderer refuses as
 // unsupported.
 TEST(ChatCorpus, GemmaRenderersEqualTheirTemplatesOnRandomConversations) {
+  LLMP_SKIP_UNLESS_CORPUS();
   const std::string dir = ModelsDir() + "/chat-templates";
   const auto manifest_bytes = ReadFile(dir + "/manifest.json");
   if (!manifest_bytes) {

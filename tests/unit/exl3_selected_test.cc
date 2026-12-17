@@ -42,6 +42,7 @@
 #include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/tensors.h"
+#include "legacy_stream.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -58,6 +59,9 @@ using fmt::Encoding;
 
 namespace sp = llmp::spec;
 namespace fam = llmp::test_support::families;
+
+using llmp::test_support::AwaitLegacySetup;
+
 sp::Source Source(bool exl3) {
   const auto& p = exl3 ? fam::Qwen25Instruct05BExl3() : fam::Qwen25Instruct05B();
   sp::Source source{.architecture = "qwen2", .container = exl3 ? "exl3" : "gguf"};
@@ -2624,6 +2628,7 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
     void* pointer = nullptr;
     EXPECT_EQ(cudaMalloc(&pointer, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
     EXPECT_EQ(cudaMemset(pointer, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(pointer, free);
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
   };
@@ -2876,6 +2881,7 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(p, free_dev);
     return p;
   };
@@ -3071,6 +3077,7 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 16)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(p, free_dev);
     return p;
   };
@@ -3244,6 +3251,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(p, free_dev);
     return p;
   };
@@ -3644,6 +3652,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(p, free_dev);
     return p;
   };
@@ -4029,6 +4038,7 @@ TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, std::max<std::uint64_t>(bytes, 256)), cudaSuccess);
+    AwaitLegacySetup();
     allocations.emplace_back(p, free_dev);
     return p;
   };
@@ -4135,6 +4145,7 @@ TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
   ASSERT_EQ(
       cudaMemcpy(y_acc_dev, y_init_host.data(), out_elems * sizeof(float), cudaMemcpyHostToDevice),
       cudaSuccess);
+  AwaitLegacySetup();
 
   const auto x_op = make_dense_op(kWidth, kTokens, Encoding::kF16, GGML_TYPE_F16, x_dev);
   const auto ids_op = make_dense_op(kTopK, kTokens, Encoding::kI32, GGML_TYPE_I32, ids_dev);
@@ -4235,6 +4246,7 @@ TEST(Exl3SelectedTest, Mxfp8PrequantizedDirectProducerParity) {
   const auto alloc = [&](std::uint64_t bytes) -> void* {
     void* p = nullptr;
     EXPECT_EQ(cudaMalloc(&p, std::max<std::uint64_t>(bytes, 256U)), cudaSuccess);
+    AwaitLegacySetup();  // the uploads before it have landed
     allocations.emplace_back(p, free_dev);
     return p;
   };

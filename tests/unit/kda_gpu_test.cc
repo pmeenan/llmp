@@ -42,11 +42,14 @@
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
+#include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 #include "providers/device_runtime.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::CublasHandle;
@@ -2875,6 +2878,7 @@ TEST_F(KdaGpuTest, ConvDecayChunkNormGateMxfp8AndF16ParityBench8K) {
         // Poison output buffers first to prove padding rows are explicitly zeroed.
         ASSERT_EQ(cudaMemset(ng_ref->data, 0xA5, ggml_nbytes(ng_ref)), cudaSuccess);
         ASSERT_EQ(cudaMemset(ng_fus->data, 0x5A, ggml_nbytes(ng_fus)), cudaSuccess);
+        AwaitLegacySetup();
 
         ASSERT_TRUE(kg::RunKdaConvDecayChunk(*launch_, conv, decay, c_ref).has_value());
         ASSERT_TRUE(kg::RunGdnNormGate(*launch_, ng_ref).has_value());

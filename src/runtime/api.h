@@ -227,6 +227,20 @@ struct ChatRequest {
   std::optional<std::uint32_t> thinking_budget_tokens;
   // OpenRouter `reasoning.exclude`: suppress reasoning output while allowing internal reasoning.
   bool exclude_reasoning = false;
+  // The one-byte fields below stay together (padding).
+  // A transcription (/v1/audio/transcriptions, slice P4b) as a chat turn:
+  // the model's own transcription instruction (its audio encoder's
+  // audio.input `transcribe`) follows the turn's clip. A model that states
+  // none refuses it.
+  bool transcribe = false;
+  // Advisory client priority (D-042, D-045): false = interactive (default),
+  // true = background (e.g., x-claude-code-request-class: auxiliary).
+  bool background_priority = false;
+  // Advisory Claude Code gateway hint (D-045; M6 continuation release).
+  bool context_compacted = false;
+  // What the request may retain (D-148): `llmp-retain: final` or `none`;
+  // absent, `auxiliary` requests retain nothing of their own (kNoRetain).
+  RetainMode retain = RetainMode::kRetain;
   // OpenAI Responses `reasoning.summary` ("auto", "concise", "detailed").
   std::optional<std::string> reasoning_summary;
   // Structured output constraint (response_format / structured_outputs / output_config.format /
@@ -236,26 +250,14 @@ struct ChatRequest {
   // "x" at the top, "messages[].x", "messages[].content[].x",
   // "stream_options.x"; a name cut to kMaxIgnoredNameBytes at a character.
   std::vector<std::string> ignored;
-  // A transcription (/v1/audio/transcriptions, slice P4b) as a chat turn:
-  // the model's own transcription instruction (its audio encoder's
-  // audio.input `transcribe`) follows the turn's clip. A model that states
-  // none refuses it.
-  bool transcribe = false;
   // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
   // token or x-api-key header (empty in local/unauthenticated mode, D-019).
   std::string principal_scope;
-  // Advisory client priority (D-042, D-045): false = interactive (default),
-  // true = background (e.g., x-claude-code-request-class: auxiliary).
-  bool background_priority = false;
-  // Advisory Claude Code gateway hint headers (D-045; M6 continuation release).
-  bool context_compacted = false;
+  // Advisory Claude Code gateway hint headers (D-045).
   std::string claude_session_id;
   std::string claude_agent_id;
   // Parsed anthropic-beta header tokens (bounded, D-045).
   std::vector<std::string> anthropic_betas;
-  // What the request may retain (D-148): `llmp-retain: final` or `none`;
-  // absent, `auxiliary` requests retain nothing of their own (kNoRetain).
-  RetainMode retain = RetainMode::kRetain;
 };
 
 // Literal /v1/completions, with one text prompt or one exact token-ID

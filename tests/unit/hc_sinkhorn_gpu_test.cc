@@ -39,10 +39,13 @@
 #include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/sinkhorn_corridor.h"
 #include "kernels/ggml/tensors.h"
+#include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::KernelFailure;
@@ -2158,6 +2161,7 @@ TEST_F(HcSinkhornGpuTest, CorridorPrefillDirectMxfp8BitExactParityAndBench) {
     // Poison both output blobs before launch so padding-row zeroing is actually verified.
     ASSERT_EQ(cudaMemset(ref_q->data, 0xAA, ggml_nbytes(ref_q)), cudaSuccess);
     ASSERT_EQ(cudaMemset(fused_corr->data, 0x55, ggml_nbytes(fused_corr)), cudaSuccess);
+    AwaitLegacySetup();
 
     ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), ref_corr,
                                                     SinkhornCorridorSchedule::kPrefillStrip4)
@@ -2462,6 +2466,7 @@ TEST_F(HcSinkhornGpuTest, PrefillF16AndDualMxfp8BitExact) {
     EXPECT_EQ(fused_layout->comb_off % 256U, 0U);
 
     ASSERT_EQ(cudaMemset(fused_corr->data, 0x55, ggml_nbytes(fused_corr)), cudaSuccess);
+    AwaitLegacySetup();
     ASSERT_TRUE(kg::RunSinkhornCorridorWithSchedule(launch(), ref_corr,
                                                     SinkhornCorridorSchedule::kPrefillStrip4)
                     .has_value());
@@ -2497,6 +2502,7 @@ TEST_F(HcSinkhornGpuTest, PrefillF16AndDualMxfp8BitExact) {
     ggml_tensor* ref_q = Place(kg::Mxfp8Quantize(c(), ref_q_src), {}, &temps);
     ASSERT_NE(ref_q, nullptr);
     ASSERT_EQ(cudaMemset(ref_q->data, 0xAA, ggml_nbytes(ref_q)), cudaSuccess);
+    AwaitLegacySetup();
     ASSERT_TRUE(kg::RunMxfp8Quantize(launch(), ref_q).has_value());
     ASSERT_TRUE(Finish());
 

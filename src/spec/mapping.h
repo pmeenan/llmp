@@ -57,6 +57,7 @@
 #ifndef LLMP_SPEC_MAPPING_H_
 #define LLMP_SPEC_MAPPING_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +102,8 @@ enum class Site : std::uint8_t { kEmbedding, kLayer, kFinalNorm, kOutput, kSide,
 // NOLINTBEGIN(readability-redundant-member-init)
 // Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
 // in designated initializers.
+// The mapping tables' designated initializers fix the field order.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct SlotRule {
   std::string_view slot{};  // a name, unique in the mapping
   Site site = Site::kLayer;
@@ -593,11 +596,8 @@ struct DraftRecipe {
   std::span<const std::string_view> target_architectures{};
   constexpr bool SupportsTarget(std::string_view arch) const {
     if (arch.empty()) return false;
-    if (arch == target_architecture) return true;
-    for (const std::string_view extra : target_architectures) {
-      if (extra == arch) return true;
-    }
-    return false;
+    return arch == target_architecture ||
+           std::ranges::find(target_architectures, arch) != target_architectures.end();
   }
   // Only used when the stored drafter carries no kept metadata (old native
   // artifacts). New imports use the same target-spec extraction rules.

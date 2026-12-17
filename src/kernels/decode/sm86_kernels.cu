@@ -2862,13 +2862,74 @@ __device__ __forceinline__ void E4m3QuadToBf16Scaled(std::uint32_t p0, std::uint
 }
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+// Fp8Sm86VectorKernel computes each weight code * scale rounded once, as the
+// decode templates' Fp8ScaledSplit decoder does (decoders.cuh), so its rows
+// 1-4 give what the templates give at any other row count (D-092, F28): its
+// decoded `w` is code / fix exactly (UnpackE4m3Word4, fix a power of two), so
+// one multiply by scale * fix rounds the same real product. (Not for a scale
+// of 2^120 or more, where scale * 256 overflows on sm_80..88: no checkpoint
+// has one, and an exact fallback beside the loop measured 2-3x slower.)
+
+// The kernel's epilogue: each sum over the warp, times the row scale (then
+// the GLU, or the addend and ReLU^2), as the templates' VectorKernel ends.
+template <int Cols, int Outs, int Regions>
+__device__ __forceinline__ void StoreFp8Sm86Rows(const Args& a, std::uint32_t n0,
+                                                 std::uint32_t lane,
+                                                 const float (&acc)[Regions][Outs][Cols]) {
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+    if (n >= a.outputs) continue;
+    const float rscale0 = RowScale(a.w, a.first + n);
+    float rscale1 = 1.0f;
+    if constexpr (Regions == 2) {
+      rscale1 = RowScale(a.w2, a.first2 + n);
+    }
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (static_cast<std::uint32_t>(t) < a.rows) {
+        const float s0 = WarpSum(acc[0][o][t]);
+        if constexpr (Regions == 2) {
+          const float s1 = WarpSum(acc[1][o][t]);
+          if (lane == 0U) {
+            const float g = __fmul_rn(s0, rscale0);
+            const float u = __fmul_rn(s1, rscale1);
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Sm86Glu(a.glu, g, u, a.limit);
+          }
+        } else {
+          if (lane == 0U) {
+            float out = __fmul_rn(s0, rscale0);
+            if (a.c != nullptr) {
+              out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
+            }
+            if (a.relu2) {
+              out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
+            }
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
+          }
+        }
+      }
+    }
+  }
+}
+
+#endif
+
 // Pre-Ada (sm_80..88) high-bandwidth GEMV (Regions=1) and fused Gate+Up GLU
 // GEMV (Regions=2) for Fp8ScaledSplit (block128 and per-tensor): 16B coalesced
 // uint4 loads (ld.global.cs for cold weights > 4 MiB), 2-stage register
 // double-buffering, 5-op E4M3->FP16x2 unpack (folding 256.0 into the scale),
-// and Regions * Outs weight rows per warp sharing F32 activation loads.
+// and Regions * Outs weight rows per warp sharing F32 activation loads. The
+// arithmetic is the templates' VectorKernel's: each weight code * scale, F32
+// fmaf in k order per lane, WarpSum, then the row scale. One-row 4-warp GEMVs
+// ask for 10 blocks (48 registers), which large-N decode needs to stay at 40
+// resident warps (measured: 49 registers cost 6-8% on sm_86).
 template <bool kPerTensor, int Cols, int Outs, int Warps, int Regions>
-__global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4) ? 4 : 6)
+__global__ void __launch_bounds__(Warps * 32,
+                                  (Cols >= 4 && Outs * Regions >= 4)
+                                      ? 4
+                                      : ((Cols == 1 && Regions == 1 && Warps == 4) ? 10 : 6))
     Fp8Sm86VectorKernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
   static_assert(Warps == 2 || Warps == 4);
@@ -2898,7 +2959,7 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
   // 128-row scale block when a.first % Outs == 0 (enforced by launcher).
   const float* wscale_row0[Regions] = {};
   const std::uint8_t* wdata[Regions][Outs];
-  float pt_pow2[Regions][Outs] = {};
+  float pt_folded[Regions][Outs] = {};
 #pragma unroll
   for (int reg = 0; reg < Regions; ++reg) {
     const Operand& op = (reg == 0) ? a.w : a.w2;
@@ -2914,9 +2975,7 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
       wdata[reg][o] = op.data + (static_cast<std::uint64_t>(r) * op.k);
       if constexpr (kPerTensor) {
         const std::uint32_t proj = r < per_projection ? 0U : (r / per_projection);
-        float unused_mant = 0.0f;
-        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(op.scales) + proj), kE4m3ScaleFix,
-                      pt_pow2[reg][o], unused_mant);
+        pt_folded[reg][o] = __ldg(reinterpret_cast<const float*>(op.scales) + proj) * kE4m3ScaleFix;
       }
     }
   }
@@ -2945,19 +3004,6 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
 
   const auto consume_seg = [&](std::uint32_t seg, const uint4 (&raw)[Regions][Outs],
                                const float (&sc)[Regions]) {
-    float pow2_fix[Regions] = {};
-    float mant[Regions] = {};
-    float seg_dot[Regions][Outs][Cols];
-    if constexpr (!kPerTensor) {
-#pragma unroll
-      for (int reg = 0; reg < Regions; ++reg) {
-        SplitFp8Scale(sc[reg], kE4m3ScaleFix, pow2_fix[reg], mant[reg]);
-#pragma unroll
-        for (int o = 0; o < Outs; ++o)
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) seg_dot[reg][o][t] = 0.0f;
-      }
-    }
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
       float4 xv[Cols];
@@ -2978,48 +3024,20 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
                      : (q == 1 ? raw[reg][o].y : (q == 2 ? raw[reg][o].z : raw[reg][o].w));
           float w4[4];
           UnpackE4m3Word4(word, w4);
-          float p2 = 0.0f;
-          if constexpr (kPerTensor) {
-            p2 = pt_pow2[reg][o];
-          } else {
-            p2 = pow2_fix[reg];
-          }
-          w4[0] *= p2;
-          w4[1] *= p2;
-          w4[2] *= p2;
-          w4[3] *= p2;
+          const float folded = kPerTensor ? pt_folded[reg][o] : sc[reg] * kE4m3ScaleFix;
+          w4[0] *= folded;
+          w4[1] *= folded;
+          w4[2] *= folded;
+          w4[3] *= folded;
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              if constexpr (kPerTensor) {
-                float s = acc[reg][o][t];
-                s = fmaf(w4[0], xv[t].x, s);
-                s = fmaf(w4[1], xv[t].y, s);
-                s = fmaf(w4[2], xv[t].z, s);
-                s = fmaf(w4[3], xv[t].w, s);
-                acc[reg][o][t] = s;
-              } else {
-                float s = seg_dot[reg][o][t];
-                s = fmaf(w4[0], xv[t].x, s);
-                s = fmaf(w4[1], xv[t].y, s);
-                s = fmaf(w4[2], xv[t].z, s);
-                s = fmaf(w4[3], xv[t].w, s);
-                seg_dot[reg][o][t] = s;
-              }
-            }
-          }
-        }
-      }
-    }
-    if constexpr (!kPerTensor) {
-#pragma unroll
-      for (int reg = 0; reg < Regions; ++reg) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) {
-            if (static_cast<std::uint32_t>(t) < a.rows) {
-              acc[reg][o][t] = fmaf(seg_dot[reg][o][t], mant[reg], acc[reg][o][t]);
+              float s = acc[reg][o][t];
+              s = fmaf(w4[0], xv[t].x, s);
+              s = fmaf(w4[1], xv[t].y, s);
+              s = fmaf(w4[2], xv[t].z, s);
+              s = fmaf(w4[3], xv[t].w, s);
+              acc[reg][o][t] = s;
             }
           }
         }
@@ -3049,60 +3067,7 @@ __global__ void __launch_bounds__(Warps * 32, (Cols >= 4 && Outs * Regions >= 4)
       }
     }
   }
-
-#pragma unroll
-  for (int o = 0; o < Outs; ++o) {
-    const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
-    if (n >= a.outputs) continue;
-    const std::uint32_t r0 = a.first + n;
-    float rscale0 = RowScale(a.w, r0);
-    if constexpr (kPerTensor) {
-      const std::uint32_t proj = r0 < per_projection ? 0U : (r0 / per_projection);
-      float unused_pow2 = 0.0f;
-      float mant0 = 1.0f;
-      SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w.scales) + proj), kE4m3ScaleFix,
-                    unused_pow2, mant0);
-      rscale0 *= mant0;
-    }
-    float rscale1 = 1.0f;
-    if constexpr (Regions == 2) {
-      const std::uint32_t r1 = a.first2 + n;
-      rscale1 = RowScale(a.w2, r1);
-      if constexpr (kPerTensor) {
-        const std::uint32_t proj = r1 < per_projection ? 0U : (r1 / per_projection);
-        float unused_pow2 = 0.0f;
-        float mant1 = 1.0f;
-        SplitFp8Scale(__ldg(reinterpret_cast<const float*>(a.w2.scales) + proj), kE4m3ScaleFix,
-                      unused_pow2, mant1);
-        rscale1 *= mant1;
-      }
-    }
-#pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      if (static_cast<std::uint32_t>(t) < a.rows) {
-        const float s0 = WarpSum(acc[0][o][t]);
-        if constexpr (Regions == 2) {
-          const float s1 = WarpSum(acc[1][o][t]);
-          if (lane == 0U) {
-            const float g = __fmul_rn(s0, rscale0);
-            const float u = __fmul_rn(s1, rscale1);
-            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = Sm86Glu(a.glu, g, u, a.limit);
-          }
-        } else {
-          if (lane == 0U) {
-            float out = __fmul_rn(s0, rscale0);
-            if (a.c != nullptr) {
-              out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
-            }
-            if (a.relu2) {
-              out = out > 0.0f ? __fmul_rn(out, out) : 0.0f;
-            }
-            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
-          }
-        }
-      }
-    }
-  }
+  StoreFp8Sm86Rows<Cols, Outs, Regions>(a, n0, lane, acc);
 #else
   (void)a;
 #endif

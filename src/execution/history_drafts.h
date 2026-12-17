@@ -43,10 +43,14 @@ struct HistoryQueryOptions {
   // Optional suffix to query instead of `history`'s own suffix (e.g.
   // `[..., anchor, d_1, ..., d_K]` for post-drafter suffix chaining) without
   // mutating the index. When empty, `history`'s own suffix is queried.
+  // Needed: designated initializers omit it (-Wmissing-field-initializers).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::int32_t> query_suffix = {};
   // Optional token IDs (e.g. vision `<image_pad>` placeholders) treated as
   // match boundaries alongside negative sentinel tokens (`< 0`): never matched
   // across and never proposed.
+  // Needed: designated initializers omit it (-Wmissing-field-initializers).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::int32_t> excluded_tokens = {};
 };
 

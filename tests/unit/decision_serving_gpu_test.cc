@@ -1599,7 +1599,8 @@ TEST_F(DecisionServingGpu, ClefImagesQ80AgainstLlamaCpp) {
 // outside their bounds, gated on the native path's implementation spread over fresh records
 // (docs/experiments/m35-dsf3-fresh/README.md): every cell of the default arm within the
 // per-case bound written from the old tile's and GGML's kernels' distances and spread
-// before it ran.
+// before it ran. Slice F35 (prereg amendment 2): the text set's truth is the Q8_0 weights
+// dequantized exactly to F32 (F32 activations), no longer llama.cpp's q8_1-activation run.
 TEST_F(DecisionServingGpu, ClefFlashQ80FreshRecordsAgainstF32Truth) {
   fresh_ = {"m35-dsf3-fresh/flash-q8_0", "fresh-text-requests.json"};
   Open(kP1cFlashQ8, "", "");

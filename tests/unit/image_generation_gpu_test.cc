@@ -1083,6 +1083,17 @@ std::string AbsentGeneration(const fs::path& store) {
   for (const auto& id : kIds) needed.emplace_back(id);
   return llmp::test_support::AbsentPublished(needed, store.string());
 }
+// The same, and the reference's initial noise: a reference input absent
+// from this host (ref1 was lost, RE-113; M6 F23 restores it) skips, as an
+// absent model does.
+std::string AbsentGeneration(const fs::path& store, const fs::path& noise) {
+  if (auto absent = AbsentGeneration(store); !absent.empty()) return absent;
+  std::error_code error;
+  if (!fs::is_regular_file(noise, error))
+    return "reference absent: no Qwen-Image source noise at " + noise.string() +
+           " (docs/experiments/qwen-image-native/reference.py writes it)";
+  return {};
+}
 // Fails, naming the missing input, when the store lacks the published
 // composition or one of its components, or the noise is absent.
 void ExpectGenerationInputs(const fs::path& store, const fs::path& noise) {
@@ -1098,7 +1109,7 @@ void ExpectGenerationInputs(const fs::path& store, const fs::path& noise) {
 
 TEST(ImageGenerationGpu, CompleteTextFlowAndDecoderRetainAcrossTwoGenerations) {
   const auto store = GenerationStore(), noise = GenerationNoise();
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
+  if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   auto life = std::make_unique<Lifetime>();
   const auto result = life->Run(store, noise);
@@ -1128,7 +1139,7 @@ TEST(ImageGenerationGpu, CompleteTextFlowAndDecoderRetainAcrossTwoGenerations) {
 // not request replacement. Source noise has the same area as the square screen.
 TEST(ImageGenerationGpu, RectangularRequestUsesPromptAndOneStep) {
   const auto store = GenerationStore(), noise = GenerationNoise();
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
+  if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   auto life = std::make_unique<Lifetime>();
   life->rectangular_request = true;
@@ -1167,7 +1178,7 @@ TEST(ImageGenerationGpu, RectangularRequestUsesPromptAndOneStep) {
 }
 TEST(ImageGenerationGpu, CompletedRequestsReplaceContentAndReuseRetainedCaptures) {
   const auto store = GenerationStore(), noise = GenerationNoise();
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
+  if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   auto life = std::make_unique<Lifetime>();
   life->replace_requests = true;
@@ -1240,8 +1251,9 @@ TEST(ImageGenerationGpu, PublishedCompositionMatchesFrozenPixels) {
   const char* override_store = std::getenv("LLMP_IMAGE_IMPORT_STORE");
   const fs::path store = override_store != nullptr ? fs::path(override_store)
                                                    : fs::path(llmp::test_support::V1Store());
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
   const fs::path fixture = ReferenceFixture();
+  if (const auto absent = AbsentGeneration(store, fixture / "latents_init.bf16"); !absent.empty())
+    GTEST_SKIP() << absent;
   ASSERT_FALSE(kComposition.empty()) << "the pinned v1 map names no qwen-image composition";
   std::error_code error;
   ASSERT_TRUE(fs::is_directory(store / kComposition, error))
@@ -1642,7 +1654,7 @@ std::string GemmaStore() {
 }
 TEST(ImageGenerationGpu, ServerSwapsRetainStateAcrossImageGeometryGrowth) {
   const auto store = GenerationStore(), noise = GenerationNoise();
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
+  if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   const std::string gemma = GemmaStore();
   if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string("gemma2")},
@@ -1678,7 +1690,7 @@ TEST(ImageGenerationGpu, ServerSwapsRetainStateAcrossImageGeometryGrowth) {
 }
 TEST(ImageGenerationGpu, OrdinaryServerConsumesInstalledSourceAndRequests) {
   const auto store = GenerationStore(), noise = GenerationNoise();
-  if (const auto absent = AbsentGeneration(store); !absent.empty()) GTEST_SKIP() << absent;
+  if (const auto absent = AbsentGeneration(store, noise); !absent.empty()) GTEST_SKIP() << absent;
   ASSERT_NO_FATAL_FAILURE(ExpectGenerationInputs(store, noise));
   const std::string gemma = GemmaStore();
   if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string("gemma2")},

@@ -1133,8 +1133,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     std::uint32_t stream = 0;
     std::uint64_t request_id = 0;
     bool active = false;
-    std::chrono::steady_clock::time_point called{};
-    providers::FenceId fence{};
+    std::chrono::steady_clock::time_point called;
+    providers::FenceId fence;
     bool has_fence = false;
     bool queued = false;
     scheduler::JobResult result = scheduler::JobResult::kNotStarted;

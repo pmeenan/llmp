@@ -258,7 +258,7 @@ class DetailFReservation {
       : catalog_(&catalog), extent_(extent), bytes_(bytes) {}
 
   catalog::Catalog* catalog_ = nullptr;
-  catalog::ExtentId extent_{};
+  catalog::ExtentId extent_;
   std::uint64_t bytes_ = 0;
 };
 

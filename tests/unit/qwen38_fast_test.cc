@@ -63,6 +63,7 @@
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/tensors.h"
+#include "legacy_stream.h"
 #include "planner/pattern.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
@@ -76,6 +77,8 @@
 #include "state_layouts.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::CublasHandle;
@@ -2003,6 +2006,7 @@ TEST_F(Qwen38FastTest, GdnOwnersStepNormGateMatchesUnfusedBitForBit) {
             TensorArena::Bind(ref_ng, Allocate(ggml_nbytes(ref_ng)));
             // Poison output buffer before running to verify padding scales are zeroed.
             ASSERT_EQ(cudaMemset(ref_ng->data, 0xA5, ggml_nbytes(ref_ng)), cudaSuccess);
+            AwaitLegacySetup();
             ASSERT_TRUE(kg::RunGdnOwnersStep(launch(), ref_step).has_value());
             ASSERT_TRUE(kg::RunGdnNormGate(launch(), ref_ng).has_value());
 
@@ -2020,6 +2024,7 @@ TEST_F(Qwen38FastTest, GdnOwnersStepNormGateMatchesUnfusedBitForBit) {
             TensorArena::Bind(fused_step, Allocate(ggml_nbytes(fused_step)));
             TensorArena::Bind(fused_ng, Allocate(ggml_nbytes(fused_ng)));
             ASSERT_EQ(cudaMemset(fused_ng->data, 0x5A, ggml_nbytes(fused_ng)), cudaSuccess);
+            AwaitLegacySetup();
             ASSERT_TRUE(kg::GdnOwnersStepNormGatePairs(fused_step, fused_ng));
             ASSERT_TRUE(kg::CheckGdnOwnersStepNormGate(fused_step, fused_ng).has_value());
             ASSERT_TRUE(kg::RunGdnOwnersStepNormGate(launch(), fused_step, fused_ng).has_value());

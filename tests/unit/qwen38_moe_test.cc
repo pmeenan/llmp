@@ -56,6 +56,7 @@
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate_ext.h"
+#include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 
@@ -71,6 +72,8 @@ bool BlockScaledMmaDevice() {
     return false;
   return llmp::kernels::ggml::BlockScaledMmaRuns(static_cast<std::uint32_t>((major * 10) + minor));
 }
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::LaunchContext;
@@ -1565,6 +1568,7 @@ TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantEndToEnd) {
     TensorArena::Bind(d1, Allocate(ggml_nbytes(d1)));
     ASSERT_EQ(cudaMemcpy(d1->data, sentinel.data(), sentinel.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
+    AwaitLegacySetup();
 
     Run({out});
 
@@ -1687,6 +1691,7 @@ TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantBm64DecoupledEndToEnd) {
   TensorArena::Bind(d1, Allocate(ggml_nbytes(d1)));
   ASSERT_EQ(cudaMemcpy(d1->data, sentinel.data(), sentinel.size(), cudaMemcpyHostToDevice),
             cudaSuccess);
+  AwaitLegacySetup();
 
   Run({out});
 

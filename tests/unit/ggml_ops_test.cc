@@ -73,6 +73,7 @@
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "launch_recorder.h"
+#include "legacy_stream.h"
 #include "plan_record.h"
 #include "planner/select.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -81,6 +82,8 @@
 #include "providers/device_memory.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::KernelError;
@@ -3408,6 +3411,7 @@ TEST_F(GgmlOpsTest, ContPermutedU16ParityAndBenchmark) {
   malloced_.push_back(d_dst);
   ASSERT_EQ(cudaMemset(d_src, 0x3C, bytes), cudaSuccess);
   ASSERT_EQ(cudaMemset(d_dst, 0x00, bytes), cudaSuccess);
+  AwaitLegacySetup();
   ggml_tensor* raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kNe0, kNe2, kNe1, 1);
   raw->data = d_src;
   ggml_tensor* perm = ggml_permute(ctx, raw, 0, 2, 1, 3);
@@ -3593,6 +3597,7 @@ TEST_F(GgmlOpsTest, MulMatTransposedW512x128x64ColdBenchmark) {
       conts[static_cast<std::size_t>(r)] = cont;
       muls[static_cast<std::size_t>(r)] = Place(Memory::kCudaMalloc, ggml_mul_mat(ctx, cont, x));
     }
+    AwaitLegacySetup();
     for (int i = 0; i < bs.ring; ++i) {
       Launched(llmp::kernels::ggml::RunMulMatTransposedW(
                    *launch, conts[static_cast<std::size_t>(i)], muls[static_cast<std::size_t>(i)]),
@@ -3688,6 +3693,7 @@ TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
     EXPECT_EQ(executor_forks, eligible ? 1U : 0U);
 
     ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+    AwaitLegacySetup();
     ASSERT_TRUE(launch->Launch(*graph).has_value());
     Finish();
     const std::vector<float> graph_y = Download(y);
@@ -3968,6 +3974,7 @@ TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
         << "rows=" << rows << " l2_bytes=" << l2_bytes << " max_bytes=" << max_bytes;
 
     ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+    AwaitLegacySetup();
     ASSERT_TRUE(launch->Launch(*graph).has_value()) << "rows=" << rows;
     Finish();
     const std::vector<float> graph_y = Download(y);
@@ -4205,6 +4212,7 @@ TEST_F(GgmlOpsTest, L2PrefetchDeferredJoinAcrossIntermediateStepBitExact) {
   EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
   ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
   ASSERT_EQ(cudaMemset(y_out->data, 0, ggml_nbytes(y_out)), cudaSuccess);
+  AwaitLegacySetup();
   ASSERT_TRUE(launch->Launch(*graph).has_value());
   Finish();
   const std::vector<float> graph_y = Download(y_out);
@@ -4221,6 +4229,7 @@ TEST_F(GgmlOpsTest, L2PrefetchDeferredJoinAcrossIntermediateStepBitExact) {
   ASSERT_TRUE(skip_graph.has_value()) << skip_graph.error().detail;
   EXPECT_EQ(llmp::kernels::ggml::L2PrefetchForkCount(), eligible ? 1U : 0U);
   ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+  AwaitLegacySetup();
   ASSERT_TRUE(launch->Launch(*skip_graph).has_value());
   Finish();
   const std::vector<float> skip_y = Download(y);
@@ -4327,6 +4336,7 @@ TEST_F(GgmlOpsTest, L2PrefetchExtendedLookaheadAndJoinBeforeConsumerBitExact) {
 
   ASSERT_EQ(cudaMemset(y1->data, 0, ggml_nbytes(y1)), cudaSuccess);
   ASSERT_EQ(cudaMemset(y2->data, 0, ggml_nbytes(y2)), cudaSuccess);
+  AwaitLegacySetup();
   ASSERT_TRUE(launch->Launch(*graph).has_value());
   Finish();
   const std::vector<float> graph_y1 = Download(y1);
@@ -4407,6 +4417,7 @@ TEST_F(GgmlOpsTest, L2PrefetchRunLanesRangeLookaheadIntoUnopenedRegionBitExact) 
 
   ASSERT_EQ(cudaMemset(x_norm->data, 0, ggml_nbytes(x_norm)), cudaSuccess);
   ASSERT_EQ(cudaMemset(y->data, 0, ggml_nbytes(y)), cudaSuccess);
+  AwaitLegacySetup();
   ASSERT_TRUE(launch->Launch(*graph).has_value());
   Finish();
   const std::vector<float> graph_norm = Download(x_norm);

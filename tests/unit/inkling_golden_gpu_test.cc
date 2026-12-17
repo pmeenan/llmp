@@ -38,6 +38,7 @@
 #include "catalog_token_gpu.h"
 #include "component_catalog_cases.h"
 #include "kernels/reference/decode.h"
+#include "staged_source.h"
 
 namespace llmp::components {
 namespace {
@@ -282,8 +283,12 @@ class InklingGoldenGpuTest : public ::testing::Test {
  protected:
   void SetUp() override {
     dir_ = GoldenDir();
-    if (!std::filesystem::exists(dir_ / "summary.json"))
-      GTEST_SKIP() << "no INK-3 goldens at " << dir_;
+    if (std::filesystem::exists(dir_ / "summary.json")) return;
+    // No goldens: a model test skips when its model is absent (the staged
+    // checkpoint they are made from), and fails when only its reference is.
+    LLMP_SKIP_UNLESS_STAGED(CheckpointDir() / "model-00001-of-00001.safetensors");
+    FAIL() << "no INK-3 goldens at " << dir_ << " beside the staged checkpoint: make them with "
+           << "docs/experiments/m35-ink3/run.sh (its header has the spark-job command)";
   }
   std::filesystem::path Weight(std::string_view name) const {
     return dir_ / "weights" / (std::string(name) + ".f32");

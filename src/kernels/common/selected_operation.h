@@ -4,6 +4,7 @@
 #ifndef LLMP_KERNELS_COMMON_SELECTED_OPERATION_H_
 #define LLMP_KERNELS_COMMON_SELECTED_OPERATION_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -94,11 +95,10 @@ class SelectedLaunch {
     lane_streams_.assign(lanes.begin(), lanes.end());
   }
   bool OwnsStream(providers::NativeStream stream) const {
-    if (stream.handle == stream_.handle) return true;
-    for (const providers::NativeStream lane : lane_streams_) {
-      if (lane.handle == stream.handle) return true;
-    }
-    return false;
+    return stream.handle == stream_.handle ||
+           std::ranges::any_of(lane_streams_, [stream](providers::NativeStream lane) {
+             return lane.handle == stream.handle;
+           });
   }
   virtual bool faulted() const = 0;
   // Explicit opt-in only when every call queues capture-safe work on the owned

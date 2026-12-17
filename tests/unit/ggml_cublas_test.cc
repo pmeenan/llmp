@@ -61,12 +61,15 @@
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/reference/decode.h"
+#include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 
@@ -398,6 +401,7 @@ class GgmlCublasTest : public ::testing::Test {
         conts[static_cast<std::size_t>(r)] = r_cont;
         muls[static_cast<std::size_t>(r)] = r_mul;
       }
+      AwaitLegacySetup();
       cudaEvent_t ev0{}, ev1{};
       ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
       ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
@@ -2796,6 +2800,7 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedWvbBenchmarkAndParity) {
     ASSERT_EQ(cudaMemcpy(dev_ptr(x_addr), x_h.data(), ggml_nbytes(x_base), cudaMemcpyHostToDevice),
               cudaSuccess);
   }
+  AwaitLegacySetup();
 
   ggml_tensor* x_perm = ggml_permute(ctx, x_base, 0, 2, 1, 3);
   TensorArena::Bind(x_perm, x_addr);

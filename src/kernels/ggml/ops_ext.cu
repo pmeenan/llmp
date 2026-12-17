@@ -1526,8 +1526,11 @@ std::expected<void, KernelFailure> Unary(LaunchContext& launch, ggml_tensor* nod
   return RunChecked(launch, node, checked, checked ? UnaryLauncher(node) : nullptr);
 }
 
+// GGML's direct kernel alone (patch 0033): F32 arithmetic, no pool draw.
+// Its launcher, ggml_cuda_op_conv2d, stages F16 operands for an implicit
+// GEMM where tensor-core MMA exists, which is no F32 convolution (RE-119).
 std::expected<void, KernelFailure> Conv2dF32(LaunchContext& launch, ggml_tensor* node) {
-  return RunChecked(launch, node, CheckConv2dF32(node), &ggml_cuda_op_conv2d);
+  return RunChecked(launch, node, CheckConv2dF32(node), &ggml_cuda_op_conv2d_direct);
 }
 std::expected<void, KernelFailure> Conv2dStrided(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckConv2dStrided(node); !checked) return checked;

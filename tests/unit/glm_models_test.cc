@@ -7,7 +7,8 @@
 // MLA with split k_b/v_b over a dense SwiGLU layer and 46 sigmoid-routed MoE
 // layers; the file carries no NextN block, so the trunk is every block), its
 // approval (runtime/approvals.cc) and its chat template (the GLM template,
-// served through the interpreter with GLM's pinned stops).
+// served through the interpreter with GLM's pinned stops). Mistral Small 4's
+// GGUFs and EXL3 export (the same deepseek2-style MLA) are normalized here too.
 
 #include <gtest/gtest.h>
 
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -201,6 +203,58 @@ TEST(GlmGgufModelsTest, TrailingNextnBlockIsLeftOutOfTheTrunk) {
       << refused.error().ToString();
   EXPECT_EQ(refused.error().kind, ItemKind::kTensor);
   EXPECT_EQ(refused.error().item, stray_item);
+}
+
+// unsloth's Mistral Small 4 GGUFs (F8, docs/experiments/m35-f8-mistral-small-4):
+// both quants state the same metadata (only general.file_type differs), so the
+// mistral4 mapping synthesizes one spec for both, and each approval pins it with
+// its own native inventory. The MoE's scale flags (expert_scales, gate_scale,
+// up_scale, down_scale) are stated explicitly false: the GGUFs carry no
+// per-expert or per-projection scales, and an absent flag is false too, so the
+// statement changes the spec's digest, not its arithmetic.
+TEST(MistralGgufSpecModelsTest, BothQuantsNormalizeToTheirApprovedSpec) {
+  const std::filesystem::path root =
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff";
+  for (const auto& [approval_name, shard] :
+       {std::pair{"mistral-small-4-119b-mxfp4_moe",
+                  "MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf"},
+        std::pair{"mistral-small-4-119b-ud-q4_k_xl",
+                  "UD-Q4_K_XL/Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf"}}) {
+    SCOPED_TRACE(approval_name);
+    const std::filesystem::path path = root / shard;
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+    auto checkpoint = ReadCheckpoint(path);
+    ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+    EXPECT_EQ(checkpoint->architecture, "mistral4");
+    auto bound = NormalizationBound(*checkpoint);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+    auto valid = components::ValidateSpec(plan->spec(), tables);
+    ASSERT_TRUE(valid) << valid.error();
+    ASSERT_EQ(plan->spec().stages.size(), 1U);
+    const auto& layers = plan->spec().stages[0].layers;
+    ASSERT_EQ(layers.size(), 36U);
+    for (const auto& layer : layers) {
+      ASSERT_EQ(layer.components.size(), 2U);
+      const auto& moe = layer.components[1];
+      ASSERT_EQ(moe.kind, "ffn.moe");
+      for (const char* flag : {"expert_scales", "gate_scale", "up_scale", "down_scale"})
+        EXPECT_FALSE(std::get<bool>(Must(moe, flag).value)) << flag;
+    }
+
+    const auto* approval = runtime::FindApprovalNamed(approval_name);
+    ASSERT_NE(approval, nullptr);
+    EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+    EXPECT_EQ(approval->container, plan->canonical().container);
+    EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+    const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+    EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+    EXPECT_EQ(base::ToHex(plan->spec().Digest()), approval->spec);
+  }
 }
 
 // The merged MLA kv_b of turboderp's Mistral Small 4 EXL3 exports (dense F16) is

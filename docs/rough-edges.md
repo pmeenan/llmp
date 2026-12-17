@@ -56,6 +56,30 @@ parameter that the host sets from that predicate at launch; on the GB10 the
 **Impact:** a reviewer grepping for `integrated` finds a fact that looks
 right and is wrong; use the queried attribute.
 
+## RE-120: A direct `gtest_discover_tests()` fuses `LABELS "a\;b"` into one label  (2026-12-17, status: fixed)
+
+- **Environment:** CMake 4.4.3 (pinned SDK), `DISCOVERY_MODE PRE_TEST`.
+- **Observed:** `gtest_discover_tests(t ... PROPERTIES LABELS "gpu\;gpu-discrete")` called directly gives its cases the single label `gpu;gpu-discrete`; the same arguments through `llmp_gtest` (one more function expansion of `${ARGN}`) give `gpu` and `gpu-discrete`. Unanchored `-L gpu` and `-LE models` match the fused label by substring, so only exact selection shows it: `native-gpu` (`^gpu-discrete$`) silently skipped 5 GPU cases.
+- **Fix / impact:** register every further `TEST_FILTER` of a target with another `llmp_gtest` call. `ctest --print-labels` must list no label containing `;`.
+
+## RE-119: GGML b13046's conv2d turned F32 spatial convolutions into F16-staged GEMMs, unannounced  (2026-12-17, status: fixed)
+
+Environment: `spark-b`, GB10, main at `465aed169`; GGML pinned at b13046 since
+2026-12-07 (`fa0fc26c0`). Observed: `ImageGenerationServing` and
+`ImageSpatialGpuTest.ActualF32VaeParts…` aborted with "a GGML launcher drew more
+scratch than its operation's bound" (`launch.cu:69`) in `ggml_cuda_op_conv2d`.
+The refresh rewrote that launcher as an implicit GEMM: wherever the device has
+tensor-core MMA (or cuBLAS, for pointwise), it converts the padded F32 input and
+an F32 kernel to F16 in the pool and keeps split-K partials there. So
+`ggml.conv2d.f32`, run with a zero-byte bound, drew unpaid scratch, and paying
+it was not enough: `ImageSpatialGpuTest.TiledSourceThreeStripes…` left its
+independent F64 convolution enclosure, a quality loss, not a bit change.
+Fixed: patch 0033 exposes the pinned direct kernel (the launcher's own
+fallback, unchanged) as `ggml_cuda_op_conv2d_direct`, and `ggml.conv2d.f32`
+runs it: F32 arithmetic, no pool draw, the pre-refresh behaviour. A GGML
+refresh changes kernel behaviour, not just speed: re-run the `models` tests of
+every op family its kept files serve.
+
 ## RE-117: A capability bit or compute-capability major is not proof the loaded kernel image has the code  (2026-12-16, status: fixed)
 
 **Environment:** GPU-agnostic builds (D-143): exact SASS for the listed
@@ -91,6 +115,9 @@ but no run showed it: those tests stop earlier, on "fixture is not a readable
 regular file", when `~/.local/share/llmp/references/qwen2-oracles/` lacks the
 four `fp16-*.f32le` logit files. Re-recorded after quality held against FP32
 transformers and ExLlamaV3 (numbers in each JSON's `provenance`).
+The fused and unfused Bridge heldout pins moved once more with fix batch 2
+(`465aed169`, which carried them: `a42688a0f` still gives F17's digest) and
+were re-recorded in F27b, again closer to the FP32 truth.
 
 - A digest mismatch says the bits moved, nothing about quality. Gate against
   the test's independent truth first, with the previous pin built beside main.
@@ -177,6 +204,15 @@ Expected: `references/` is a standing store that no slice or milestone cleanup t
 
 Still lost: `qwen2-oracles/corpus256.i32le` (pinned `095ed5e2`, no recorded offset);
 `ComponentRunnerExl3Gpu.Corpus256Scores*` skip as `reference input lost` while it is absent.
+Also lost: `qwen-image-2.1/native/ref1` (`latents_init.bf16`, `reference.json`), whose
+recipe (`docs/experiments/qwen-image-native/README.md`) needs the
+`llmp-image-reference:20260922` container, absent on both Sparks, and the staged
+`Qwen/Qwen-Image-2.1` checkpoint (`ImageGenerationGpu` skips as `reference absent` while it is absent; M6 F23).
+Restored 2026-12-17 on both Sparks from their committed recipes, tensors byte-equal to
+the committed provenance: `m35-audio3-e4b-hf` (`vision_mtmd_golden.sh hf-encode`/`pack-hf`)
+and `m35-p4-audio-hft`, `-hft2`, `-hft3` (`audio_gemma4_golden.sh`). The recipe's
+regenerated `settings.json` lacks three keys the committed provenance records
+(`attn`, `history`, `instruction_first`), so the committed provenance was installed.
 
 Impact: affected tests failed or skipped, but `models` tests run by touched group,
 so later slices did not see it. Restoring took reference reruns, and some inputs
@@ -710,8 +746,30 @@ the request path's swap does.
   are inside the implementation spread, not a quality loss. `bounds-f32.json` of both old arms now holds that
   rule's bounds; `DecisionServingGpu` gates the fresh records too. Lesson: a truth that is deterministic
   does not bound a kernel's rounding sensitivity; bound by the spread of equally accurate arms.
+- **F35 (2026-12-17): text 5 past its bound, and the "F32 truth" is llama.cpp's rounding.** On M6 main
+  (`465aed16`), `ClefFlashQ80FreshRecordsAgainstF32Truth` fails text 5 in batch {0,5}: 0.00174 against
+  0.00158 (all three arms; solo 0.00119, {5,1,2,3} 0.00111). Bisect (narrowed sm_121 builds, spark and
+  spark-b, jobs `m6-f35-t*`): passes at `920fa85e` (0.00111), fails from M3.5's Track 2CW (`0a1a504c`'s
+  single-pass `RmsNormMulVec256`, testable with its fixes at `fbc8fcec`: 0.00248), a reduction-order change;
+  other commits move the same cells by up to 0.0013 either way. No kernel lost accuracy:
+  `LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0` (upstream's MMQ for every Q8_0 product, an order change only) moves
+  {0,5} to 0.00035 and {5,1,2,3} to 0.00190. The gate's truth `flash-q8_0-f32/` is llama.cpp's own Q8_0
+  pipeline (`-fa off -ctk f32 -ctv f32`): its matmuls still quantize activations to q8_1, so it carries
+  llama.cpp's rounding, and llama.cpp's 0.00053 is only its attention arm's distance. A same-weights truth
+  with F32 activations (`llama-quantize --allow-requantize ... F32`, then the same `f32`/`f32np4` runs; own
+  spread 0; jobs `m6-f35-dq`, `m6-f35-dr3`) puts text 5 at p = 0.05229: llama.cpp's Q8_0 is 0.00184 (fa off)
+  and 0.00131 (fa on) from it, ours 0.00010 ({0,5}, the failing cell), 0.00065 (solo) and 0.00073. Over all
+  six records our worst cell against it is 0.00025, 0.00164, 0.01516, 0.00770, 0.00630, 0.00073 against
+  llama.cpp's worst arm 0.00016, 0.00200, 0.02728, 0.00536, 0.00695, 0.00184. Lesson: a reference run with
+  F32 K/V is not an F32 truth for quantized products; dequantize the weights to F32 for one. Against it the
+  bisect's passing commit was the farther one (solo, {0,5}, {5,1,2,3}: 0.00189, 0.00073, 0.00266 at
+  `920fa85e`; 0.00239, 0.00064, 0.00010 after Track 2CW). That truth replaced `flash-q8_0-f32/` (DSF-3 prereg
+  amendment 2, disclosed as after the failure; same rule and arms): bounds 0.00049-0.01880, the default within
+  every one (text 5: 0.00073 of 0.00136; [README](experiments/m35-dsf3-fresh/README.md#amendment-2-slice-f35-2026-12-17-the-text-truth-corrected)).
+  Still owed: the same correction for the image truth `clef-q4_k_m-f32/` and the old records' `bounds-f32.json`
+  truths (`m35-p1-clef-decision-gguf-q8-0/f32/`, `m35-p1c-clef-images/clef-q4_k_m-f32/`), built the same way.
 
-## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune)
+## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune, F22)
 
 Environment: `spark-b` (GB10), spark-native builds of the NORMW-4 tree and of main `8500dcf9` plus NORMW-5 (no EXL3 or
 runtime change). In the shared `-LE 'models|timing'` set (jobs `n4-all`, `n5-all2`), and alone under
@@ -736,6 +794,15 @@ kernels and added `cudaStreamSynchronize(nullptr)` where missing (`dsv4_fast_tes
 `spec_rows_test.cc`, `ggml_ext_ops_test.cc`, `fp4_gemm_gpu_test.cc`).
 Since sjtune every `spark-job` step also passes a per-test CTest timeout (900 s, `models` 2400 s), so a hang of
 this kind fails one test instead of holding a slot.
+
+Recurred (slice F22, 2026-12-17): the audit missed the per-test `alloc` lambdas in `exl3_selected_test.cc`, which
+zero each buffer by `cudaMemset` on the legacy stream with no wait. `Exl3SelectedTest.Mxfp8DenseSiblingSharingParity`
+then intermittently saw its standalone MXFP8 output all zeros: the fill of the output (or of the quantized-input
+scratch) landed after the product had run. On `spark-b` beside a looping GPU load the unfixed case failed 326 of
+1,000 iterations (518 of the 551 mismatches an all-zero reference); queuing a 20 ms host function on the legacy
+stream before each fill reproduced the all-zero output alone. With a legacy-stream wait in every `alloc` (and after
+the uploads no later `alloc` covers), 0 of 1,000 under the same load (`m6-f22-run2`). Tests that set up on the
+legacy stream call `test_support::AwaitLegacySetup()` before non-blocking-stream work (F30).
 
 ## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (fixed; a BF16-only fused kernel operand made the widened DiT slower, fixed)  (2026-11-20, status: fixed, slices NORMW-2, NORMW-3, NORMW-4, NORMW-5)
 

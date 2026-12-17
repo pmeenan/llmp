@@ -254,14 +254,18 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path, bool 
   if (!life.paid->Charge(kCompilerAndOwner - kNativeConstruction))
     return Error("preconstruction payment");
   std::error_code ec;
-  // manifest.json is only bounded (a re-import changes it under the same ID):
-  // ample headroom over the measured 1,374 bytes, below artifact::kMaxManifestBytes.
+  // manifest.json and index.json are only bounded (a re-import changes them
+  // under the same ID): ample headroom over the measured 1,375 and 104,875
+  // bytes (the VAE with its encoder, P7a's edits), below
+  // artifact::kMaxManifestBytes and far below kMetadata.
   if (std::filesystem::file_size(path / "manifest.json", ec) > 64 * 1024 || ec ||
-      std::filesystem::file_size(path / "index.json", ec) != 68162 || ec)
+      std::filesystem::file_size(path / "index.json", ec) > 256 * 1024 || ec)
     return Error("fixed metadata extent");
   if (auto r = life.weights.Open(path, {.expected_id = std::string(kArtifact)}); !r) return r;
   const auto& artifact = life.weights.artifact();
-  if (artifact.resources().size() != 128 || artifact.groups().size() != 6 ||
+  // 226 resources: the decoder side's 128 (post_quant_conv with it) and the
+  // encoder side's 98 (quant_conv with it), which P7a's edits read.
+  if (artifact.resources().size() != 226 || artifact.groups().size() != 6 ||
       artifact.shards().size() != 1 || artifact.format_version() != 1)
     return Error("opened VAE inventory");
   const auto tensors = mo::VaeDecoderTensors(::llmp::test_support::QwenImageProfile().vae,
@@ -270,7 +274,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path, bool 
   if (!bound) return Error(bound.error());
   auto source = sp::SourceOf(artifact);
   if (!source) return Error(source.error());
-  if (source->tensors.size() != 128) return Error("fixed source tensor metadata");
+  if (source->tensors.size() != 226) return Error("fixed source tensor metadata");
   std::vector<en::GroupPlace> groups(6, en::GroupPlace::kNone);
   std::uint64_t offset = life.weight_offset;
   for (std::size_t i = 0; i < kNames.size(); ++i) {
@@ -287,8 +291,10 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path, bool 
   if (offset != life.weight_offset + kTotalWeightBytes || offset > life.pinned)
     return Error("weight host layout");
   if (auto r = life.weights.Reserve(life.node, groups, {}); !r) return r;
-  if (life.weights.bytes() != 241172480ULL || life.weights.host_bytes() != 0 ||
-      life.weights.extents().size() != 115)
+  // Whole groups: since the P7a re-import the VAE's groups that hold
+  // the four named parts also hold encoder tensors (312,475,648 bytes, 149 extents more).
+  if (life.weights.bytes() != 553648128ULL || life.weights.host_bytes() != 0 ||
+      life.weights.extents().size() != 264)
     return Error(std::format("reserved source page geometry: {} bytes, {} extents",
                              life.weights.bytes(), life.weights.extents().size()));
 

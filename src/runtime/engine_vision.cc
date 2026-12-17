@@ -1306,8 +1306,15 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
   // and the LLM's weights stay protected; a refusal for room leaves that
   // lease as it was.
   std::vector<catalog::ExtentId> keep;
-  if (node_.InRequest(paged().stream()))
+  if (node_.InRequest(paged().stream())) {
+    // A plain decode may have queued its next step ahead (a pipelined step
+    // on this stream, under the cohort's lease): the encoder's stages
+    // replace that lease, which needs it drained. A step that ran stays the
+    // runner's completed one, as at a request's end (EndRequestBranches).
+    if (auto drained = DrainPipelined(/*discard_if_ran=*/false); !drained)
+      return Error(drained.error());
     for (const auto& [extent, generation] : Llm::request_closure().extents) keep.push_back(extent);
+  }
   std::vector<std::vector<float>> out;
   out.reserve(images.size());
   for (const VisionImage* image : images) {

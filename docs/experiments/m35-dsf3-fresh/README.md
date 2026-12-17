@@ -63,3 +63,30 @@ The first text set's ledger record (case 4) did not have llama.cpp's token count
 and boolean JSON render differently), the same reason the old set leaves its ledger out of `kGgufCompared`.
 It was replaced by an order list of ints and strings before any bound was written or the default ran on any
 fresh record; its truths were regenerated (`dsf3-ref-flash2`).
+
+## Amendment 2 (slice F35, 2026-12-17): the text truth corrected
+
+Disclosed after the failure it answers: on M6 main the default arm's text 5 in {0,5} measured 0.00174
+against 0.00158. The former `flash-q8_0-f32/` was llama.cpp's own Q8_0 pipeline (`-fa off`, F32 K/V), whose
+products still quantize activations to q8_1: the gate measured agreement with llama.cpp's MMQ rounding
+(RE-090, F35). It now holds the same Q8_0 weights dequantized exactly to F32 (`llama-quantize
+--allow-requantize ... F32`, same image, F32 GGUF sha256 `75cfb8e1…`; raw `f32.json`, `f32np4.json`, own
+spread 0). The rule, arms, cells and gate are unchanged; the bounds were re-derived from fresh arm runs
+against the new truth (spark `m6-f35-arms2`) before the default ran against it (`m6-f35-full`). The text rows
+of the table above are superseded by:
+
+| text case | tile64 | ggml | bound = D + S | default | llama.cpp Q8_0 fa off / fa on |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0.00025 | 0.00025 | 0.00049 | 0.00025 | 0.00016 / 0.00006 |
+| 1 | 0.00128 | 0.00168 | 0.00335 | 0.00164 | 0.00196 / 0.00200 |
+| 2 | 0.01516 | 0.01516 | 0.01880 | 0.01516 | 0.00910 / 0.02728 |
+| 3 | 0.00911 | 0.00616 | 0.01605 | 0.00770 | 0.00536 / 0.00320 |
+| 4 | 0.00740 | 0.00532 | 0.01792 | 0.00630 | 0.00695 / 0.00409 |
+| 5 | 0.00073 | 0.00073 | 0.00136 | 0.00073 | 0.00184 / 0.00131 |
+
+Five of six bounds tighten; text 3's grows from 0.01375 to 0.01605. The default's worst lies within the two
+arms' range on every record (largest share of a bound 0.81, text 2). Text 3's worst cells (solo and {2,4,1,3},
+0.00770) move only by composition: the default's other three cells are 0.00399, and the arms' cells span
+0.0022-0.0091, so 0.0077 is inside the spread of our own equally accurate arms; llama.cpp's two arms are a
+sample of two (0.0032, 0.0054). The image set's truth (`clef-q4_k_m-f32/`) is built the same way and is not
+corrected here.

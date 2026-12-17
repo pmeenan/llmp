@@ -1010,7 +1010,7 @@ LLMP_GGML_RECIPE(kConv2dTiledF32, llmp::ir::Primitive(llmp::ir::Op::kConv2d),
                  ([](LaunchContext& launch, Nodes n) { return Conv2dTiledF32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("ggml.conv2d.f32", llmp::ir::Primitive(llmp::ir::Op::kConv2d),
-                 "ggml_cuda_op_conv2d direct F32 WHCN; unchanged pinned launch configuration", 1,
+                 "ggml_cuda_op_conv2d_direct (patch 0033) F32 WHCN; unchanged pinned direct kernel", 1,
                  ([](ConstNodes n) { return CheckConv2dF32(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return Conv2dF32(launch, n[0]); }))
 

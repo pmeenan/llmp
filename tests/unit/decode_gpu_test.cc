@@ -2615,52 +2615,68 @@ TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
       }
     }
   }
-  // Per-tensor FP8 (block_rows == N, block_cols == K) must also stay bit-exact
-  // across M=1,2,3,4,8 (VectorKernel vs VectorOutsKernel on sm_120+).
-  for (const std::uint64_t k : {std::uint64_t{2688}, std::uint64_t{8448}}) {
-    const auto w =
-        Upload(MakeWeight(DecoderId::kFp8ScaledSplit, k, kWideN, 1, rng_, false, 1,
-                          static_cast<std::uint32_t>(kWideN), static_cast<std::uint32_t>(k)));
-    SCOPED_TRACE(std::format("fp8_scaled.split per_tensor K {}", k));
-    const auto run = [&](const Inputs& x, const Buffer& y, std::uint64_t y_stride) {
-      const decode::Product p{.weight = w->weight(),
-                              .first = kWideFirst,
-                              .outputs = kWideOutputs,
-                              .x = x.device->as<float>(),
-                              .rows = x.rows,
-                              .x_stride = x.stride,
-                              .y = y.as<float>(),
-                              .y_stride = y_stride,
-                              .scratch = w->scratch_ptr(),
-                              .scratch_bytes = w->scratch_bytes,
-                              .vector_path = decode::VectorPath::kAuto};
-      return decode::RunVector(p, nullptr);
-    };
-    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
-                                     std::uint64_t{4}, std::uint64_t{8}}) {
-      SCOPED_TRACE(std::format("per_tensor rows {}", rows));
-      const Inputs x = MakeInputs(rows, k, rng_);
-      const std::uint64_t y_stride = kWideOutputs + 5;
-      constexpr float kSentinel = -12345.0F;
-      const Buffer all(std::vector<float>(rows * y_stride, kSentinel));
-      ASSERT_TRUE(run(x, all, y_stride).has_value());
-      const std::vector<float> together = all.Get<float>();
-      for (std::uint64_t r = 0; r < rows; ++r) {
-        for (std::uint64_t j = kWideOutputs; j < y_stride; ++j) {
-          ASSERT_EQ(together[(r * y_stride) + j], kSentinel) << "row " << r << " past " << j;
-        }
-        Inputs one;
-        one.rows = 1;
-        one.stride = x.stride;
-        one.host.assign(x.row(r), x.row(r) + x.stride);
-        one.device = std::make_unique<Buffer>(one.host);
-        const Buffer alone(y_stride * sizeof(float));
-        ASSERT_TRUE(run(one, alone, y_stride).has_value());
-        const std::vector<float> got = alone.Get<float>();
-        for (std::uint64_t j = 0; j < kWideOutputs; ++j) {
-          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
-                    std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]))
-              << "per_tensor row " << r << " output " << j;
+  // Per-tensor FP8 (block_rows == N, block_cols == K) and 128 x 128 blocks
+  // must also stay bit-exact across M=1,2,3,4,8: VectorKernel vs
+  // VectorOutsKernel on sm_120+, and on sm_80..89 Fp8Sm86VectorKernel at one
+  // to four rows vs the templates past them (F28). The block case starts at a
+  // multiple of four rows and has whole 128-row blocks, as the sm_80..89
+  // kernel's block form needs.
+  for (const bool per_tensor : {true, false}) {
+    for (const std::uint64_t k : {std::uint64_t{2688}, std::uint64_t{8448}}) {
+      const std::uint64_t n = per_tensor ? kWideN : 5248;
+      const std::uint64_t first = per_tensor ? kWideFirst : 8;
+      const std::uint64_t outputs = n - first;
+      const auto w = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, k, n, 1, rng_, false, 1,
+                                       per_tensor ? static_cast<std::uint32_t>(n) : 128U,
+                                       per_tensor ? static_cast<std::uint32_t>(k) : 128U));
+      SCOPED_TRACE(
+          std::format("fp8_scaled.split {} K {}", per_tensor ? "per_tensor" : "block128", k));
+      const auto run = [&](const Inputs& x, const Buffer& y, std::uint64_t y_stride) {
+        const decode::Product p{.weight = w->weight(),
+                                .first = first,
+                                .outputs = outputs,
+                                .x = x.device->as<float>(),
+                                .rows = x.rows,
+                                .x_stride = x.stride,
+                                .y = y.as<float>(),
+                                .y_stride = y_stride,
+                                .scratch = w->scratch_ptr(),
+                                .scratch_bytes = w->scratch_bytes,
+                                .vector_path = decode::VectorPath::kAuto};
+        return decode::RunVector(p, nullptr);
+      };
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+                                       std::uint64_t{4}, std::uint64_t{8}}) {
+        SCOPED_TRACE(std::format("rows {}", rows));
+        const Inputs x = MakeInputs(rows, k, rng_);
+        const std::uint64_t y_stride = outputs + 5;
+        constexpr float kSentinel = -12345.0F;
+        const Buffer all(std::vector<float>(rows * y_stride, kSentinel));
+        ASSERT_TRUE(run(x, all, y_stride).has_value());
+        const std::vector<float> together = all.Get<float>();
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t j = outputs; j < y_stride; ++j) {
+            ASSERT_EQ(together[(r * y_stride) + j], kSentinel) << "row " << r << " past " << j;
+          }
+          Inputs one;
+          one.rows = 1;
+          one.stride = x.stride;
+          one.host.assign(x.row(r), x.row(r) + x.stride);
+          one.device = std::make_unique<Buffer>(one.host);
+          const Buffer alone(y_stride * sizeof(float));
+          ASSERT_TRUE(run(one, alone, y_stride).has_value());
+          const std::vector<float> got = alone.Get<float>();
+          for (std::uint64_t j = 0; j < outputs; ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
+                      std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]))
+                << "row " << r << " output " << j;
+          }
+          for (std::uint64_t j = 0; j < outputs; j += 97) {
+            const Dot d = DotOf(w->row(0, first + j), x.row(r), k);
+            ASSERT_LE(std::abs(got[j] - d.sum),
+                      Bound(d, Tolerance(DecoderId::kFp8ScaledSplit, false, k)))
+                << "row " << r << " output " << j;
+          }
         }
       }
     }
@@ -17146,8 +17162,10 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionOverflowTileLocalFast) {
     const auto w = Upload(host);
     float ord_ms = 0.0F;
     float ovf_ms = 0.0F;
-    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ord_dev.as<float>(), y_dev.as<float>(), ord_ms);
-    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ovf_dev.as<float>(), y_dev.as<float>(), ovf_ms);
+    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ord_dev.as<float>(), y_dev.as<float>(),
+                  ord_ms);
+    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ovf_dev.as<float>(), y_dev.as<float>(),
+                  ovf_ms);
     EXPECT_LT(ovf_ms, std::max(0.05F, ord_ms * 4.0F))
         << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
   }

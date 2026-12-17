@@ -1650,9 +1650,9 @@ target_link_libraries(clef_pipeline_test PRIVATE llmp_reference_kernels llmp_ir 
                                                  llmp_json llmp_test_golden llmp_test_safetensors)
 llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
-gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models"
-                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+llmp_gtest(clef_pipeline_test TEST_PREFIX unit.
+           TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models"
+           ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # The decision head's components composed by the Clef mapping against
 # upstream PyTorch's JointSchemaHead on the real heads (the 0g golden), with
@@ -1664,8 +1664,8 @@ target_link_libraries(decision_head_test PRIVATE llmp_import llmp_components llm
                                                  llmp_base llmp_json llmp_test_golden)
 llmp_gtest(decision_head_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
-gtest_discover_tests(decision_head_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
+llmp_gtest(decision_head_test TEST_PREFIX unit.
+           TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
 
 # The golden loader (support/golden.h): provenance, output digests and the
 # archive's revision manifests, on a synthetic experiment tree and archive.
@@ -1678,8 +1678,8 @@ target_include_directories(drafter_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/
 target_link_libraries(drafter_pipeline_test PRIVATE llmp_import llmp_components llmp_spec llmp_model llmp_reference_kernels llmp_ir llmp_format llmp_base llmp_json llmp_artifact llmp_test_safetensors)
 llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Archived*:*Live*"
              PROPERTIES LABELS unit)
-gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*Archived*:*Live*" PROPERTIES LABELS "unit\;models")
+llmp_gtest(drafter_pipeline_test TEST_PREFIX unit.
+           TEST_FILTER "*Archived*:*Live*" PROPERTIES LABELS "unit\;models")
 
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the
@@ -1690,8 +1690,8 @@ target_link_libraries(qwen_image_test PRIVATE llmp_model llmp_spec llmp_artifact
                                               llmp_test_artifact_writer llmp_test_v1_frozen)
 llmp_gtest(qwen_image_test TEST_PREFIX unit. TEST_FILTER "-QwenImage.InstalledComponentsBind"
            PROPERTIES LABELS unit)
-gtest_discover_tests(qwen_image_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "QwenImage.InstalledComponentsBind" PROPERTIES LABELS "unit\;models")
+llmp_gtest(qwen_image_test TEST_PREFIX unit.
+           TEST_FILTER "QwenImage.InstalledComponentsBind" PROPERTIES LABELS "unit\;models")
 
 # Image pipeline mappings and family specs (spec/image_family.h): the
 # mapping's own rules, synthesis from source values, the profile a stored
@@ -1759,9 +1759,9 @@ if(LLMP_CUDA)
   # no-GPU test presets hide behind the CUDA stub (RE-079).
   llmp_gtest(decode_selected_products_test TEST_PREFIX unit. TEST_FILTER "-*GpuTest.*"
              PROPERTIES LABELS unit)
-  gtest_discover_tests(decode_selected_products_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
-                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete"
-                       RESOURCE_LOCK llmp_gpu)
+  llmp_gtest(decode_selected_products_test TEST_PREFIX gpu.
+             TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete"
+             RESOURCE_LOCK llmp_gpu)
   add_executable(routed_component_gpu_test routed_component_gpu_test.cc)
   target_link_libraries(routed_component_gpu_test PRIVATE llmp_ggml_kernels llmp_decode_selected llmp_engine
                                                          llmp_runner_kernels
@@ -1918,10 +1918,10 @@ llmp_gtest(spec_test TEST_PREFIX unit.
              TEST_FILTER "-MappingTest.RealStagedFrontierGgufCheckpointsInspectHeaders:SpecTest.Mimo2RealCheckpointArchiveWhenPresent"
              PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
-gtest_discover_tests(spec_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "MappingTest.RealStagedFrontierGgufCheckpointsInspectHeaders:SpecTest.Mimo2RealCheckpointArchiveWhenPresent"
-                     PROPERTIES LABELS "unit\;models"
-                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+llmp_gtest(spec_test TEST_PREFIX unit.
+           TEST_FILTER "MappingTest.RealStagedFrontierGgufCheckpointsInspectHeaders:SpecTest.Mimo2RealCheckpointArchiveWhenPresent"
+           PROPERTIES LABELS "unit\;models"
+           ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # Qualification of M3.5 legacy fixtures and PrismML 1-bit / 2-bit Bonsai models.
 add_executable(legacy_bonsai_qualification_test legacy_bonsai_qualification_test.cc)
@@ -1929,9 +1929,9 @@ target_link_libraries(legacy_bonsai_qualification_test PRIVATE llmp_import llmp_
 llmp_gtest(legacy_bonsai_qualification_test TEST_PREFIX unit. TEST_FILTER "-*ModelsTest.*"
              PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
-gtest_discover_tests(legacy_bonsai_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models"
-                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+llmp_gtest(legacy_bonsai_qualification_test TEST_PREFIX unit.
+           TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models"
+           ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # The spec a v1 artifact or composition stores (spec/stored.h, D-113), on
 # artifacts the test-only writer makes, and v0's goldens refused (D-118).
@@ -2496,10 +2496,10 @@ target_link_libraries(import_test PRIVATE llmp_import llmp_components llmp_gguf 
 llmp_gtest(import_test TEST_PREFIX unit. TEST_FILTER "-ImportRealArchivesTest.*"
              PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
-gtest_discover_tests(import_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "ImportRealArchivesTest.*"
-                     PROPERTIES LABELS "unit\;models"
-                     ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+llmp_gtest(import_test TEST_PREFIX unit.
+           TEST_FILTER "ImportRealArchivesTest.*"
+           PROPERTIES LABELS "unit\;models"
+           ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # The clip mapping on the archived Gemma 3 mmproj (slice P3a).
 add_executable(vision_mapping_test vision_mapping_test.cc)
@@ -2552,8 +2552,8 @@ if(LLMP_CUDA)
 endif()
 llmp_gtest(import_mlx_normalize_test TEST_PREFIX unit. TEST_FILTER "-*ModelsTest.*"
              PROPERTIES LABELS unit)
-gtest_discover_tests(import_mlx_normalize_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models")
+llmp_gtest(import_mlx_normalize_test TEST_PREFIX unit.
+           TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models")
 
 # Native v1 drafter normalization, publication and target composition.
 add_executable(import_drafter_normalize_test import_drafter_normalize_test.cc)
@@ -2561,9 +2561,9 @@ target_link_libraries(import_drafter_normalize_test PRIVATE llmp_cli llmp_import
 llmp_gtest(import_drafter_normalize_test TEST_PREFIX unit. TEST_FILTER "-*ModelsTest.*"
              PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data")
-gtest_discover_tests(import_drafter_normalize_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models"
-                     ENVIRONMENT "LLMP_TEST_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data")
+llmp_gtest(import_drafter_normalize_test TEST_PREFIX unit.
+           TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models"
+           ENVIRONMENT "LLMP_TEST_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 add_executable(import_modelopt_models_test import_modelopt_models_test.cc)
 target_link_libraries(import_modelopt_models_test PRIVATE llmp_cli llmp_import llmp_components llmp_platform)
@@ -2578,9 +2578,9 @@ target_link_libraries(import_route_test PRIVATE llmp_import llmp_reference_kerne
 llmp_gtest(import_route_test TEST_PREFIX unit.
              TEST_FILTER "-ImportRouteTest.CsfRealCheckpointBitExact"
              PROPERTIES LABELS unit)
-gtest_discover_tests(import_route_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "ImportRouteTest.CsfRealCheckpointBitExact"
-                     PROPERTIES LABELS "unit\;models")
+llmp_gtest(import_route_test TEST_PREFIX unit.
+           TEST_FILTER "ImportRouteTest.CsfRealCheckpointBitExact"
+           PROPERTIES LABELS "unit\;models")
 
 # The importer's routed-expert relayout into the scale-atom layout, decoded
 # by the CPU references against its split sources.
@@ -2665,15 +2665,15 @@ if(LLMP_CUDA)
   target_link_libraries(m35_qualification_test PRIVATE llmp_decode_kernels llmp_exl3_kernels)
   llmp_cublas_runpath(m35_qualification_test)
   # The PQ2_0 GPU test reads a real Ternary-Bonsai tensor from the model archive: `models`.
-  gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
-                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete\;models"
-                       RESOURCE_LOCK llmp_gpu)
+  llmp_gtest(m35_qualification_test TEST_PREFIX gpu.
+             TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete\;models"
+             RESOURCE_LOCK llmp_gpu)
 endif()
 llmp_gtest(m35_qualification_test TEST_PREFIX unit.
            TEST_FILTER "-*GpuTest.*:*RealWeightsTest.*" PROPERTIES LABELS unit)
 # Archived GGUF tensors against ggml's own decoder: needs the model archive (`models`).
-gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*RealWeightsTest.*" PROPERTIES LABELS "unit\;models")
+llmp_gtest(m35_qualification_test TEST_PREFIX unit.
+           TEST_FILTER "*RealWeightsTest.*" PROPERTIES LABELS "unit\;models")
 
 # The Inkling 2 loop mapping (slice INK-4b) over a header-only fixture of
 # Inkling-2-Mini's tensor table and config: the importer's planning to a spec.

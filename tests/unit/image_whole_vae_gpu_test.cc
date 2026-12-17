@@ -191,8 +191,10 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
     tiled += bound.at(i).name == "ggml.conv2d.tiled_f32";
     // Every 1x1 convolution is llmp.image.conv1x1's.
     pointwise += bound.at(i).name == "llmp.image.conv1x1";
-    products += bound.at(i).name.starts_with("ggml.mul_mat.") ||
-                bound.at(i).name.starts_with("llmp.mul_mat.");
+    // Every product launch: GGML's and ours (llmp.mul_mat.*, and
+    // llmp.mul_mat_transposed_w, the transposed-weight GEMV a product may select).
+    products += bound.at(i).name.starts_with("ggml.mul_mat") ||
+                bound.at(i).name.starts_with("llmp.mul_mat");
     // Every channel norm is the planner's spatial_channel_norm.
     norm += bound.at(i).name == "llmp.image.spatial_channel_norm";
     if (bound.at(i).name == "ggml.l2_norm") return Error("a primitive channel norm remains");
@@ -222,14 +224,18 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
   if (!life.paid->Charge(kCompilerAndOwner - kNativeConstruction))
     return Error("preconstruction payment");
   std::error_code ec;
-  // manifest.json is only bounded (a re-import changes it under the same ID):
-  // ample headroom over the measured 1,374 bytes, below artifact::kMaxManifestBytes.
+  // manifest.json and index.json are only bounded (a re-import changes them
+  // under the same ID): ample headroom over the measured 1,375 and 104,875
+  // bytes (the VAE with its encoder, P7a's edits), below
+  // artifact::kMaxManifestBytes and far below kMetadata.
   if (std::filesystem::file_size(path / "manifest.json", ec) > 64 * 1024 || ec ||
-      std::filesystem::file_size(path / "index.json", ec) != 68162 || ec)
+      std::filesystem::file_size(path / "index.json", ec) > 256 * 1024 || ec)
     return Error("fixed metadata extent");
   if (auto r = life.weights.Open(path, {.expected_id = std::string(kArtifact)}); !r) return r;
   const auto& artifact = life.weights.artifact();
-  if (artifact.resources().size() != 128 || artifact.groups().size() != 6 ||
+  // 226 resources: the decoder side's 128 (post_quant_conv with it) and the
+  // encoder side's 98 (quant_conv with it), which P7a's edits read.
+  if (artifact.resources().size() != 226 || artifact.groups().size() != 6 ||
       artifact.shards().size() != 1 || artifact.format_version() != 1)
     return Error("opened VAE inventory");
   const auto tensors = mo::VaeDecoderTensors(::llmp::test_support::QwenImageProfile().vae,
@@ -238,7 +244,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
   if (!bound) return Error(bound.error());
   auto source = sp::SourceOf(artifact);
   if (!source) return Error(source.error());
-  if (source->tensors.size() != 128) return Error("fixed source tensor metadata");
+  if (source->tensors.size() != 226) return Error("fixed source tensor metadata");
   if (tensors.size() != 128 || bound->size() != 128) return Error("decoder source inventory");
   std::vector<en::GroupPlace> groups(6, en::GroupPlace::kNone);
   std::vector<co::BoundTensor> decoder_tensors;
@@ -271,8 +277,10 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
   if (offset != kWeightOffset + kReferenceWeightBytes || offset > kPinned)
     return Error("bounded reference source layout");
   if (auto r = life.weights.Reserve(life.node, groups, {}); !r) return r;
-  if (life.weights.bytes() != 1017118720ULL || life.weights.host_bytes() != 0 ||
-      life.weights.extents().size() != 485)
+  // Whole groups: since the P7a re-import the VAE's groups that hold
+  // the decoder also hold encoder tensors (312,475,648 bytes, 149 extents more).
+  if (life.weights.bytes() != 1329594368ULL || life.weights.host_bytes() != 0 ||
+      life.weights.extents().size() != 634)
     return Error(std::format("reserved source page geometry: {} bytes, {} extents",
                              life.weights.bytes(), life.weights.extents().size()));
 
@@ -409,7 +417,10 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
   }
   std::ranges::sort(selected);
   selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
-  if (selected.size() != 485)
+  // The decoder's pages alone: 486 of the 634 its groups reserve (the
+  // encoder's tensors share those groups since the P7a re-import, and one
+  // decoder tensor now straddles one more page boundary).
+  if (selected.size() != 486)
     return Error(std::format("selected source-page closure: {}", selected.size()));
   life.selected_pages = selected.size();
   append(selected);

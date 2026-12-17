@@ -417,7 +417,8 @@ TEST_F(AudioServingGpu, ServedAsOneModelWithItsAudioEncoder) {
   // The wire (/v1/models): its modalities, and that it transcribes.
   const std::string listed = rt::api::ModelJson(models[0], 0);
   EXPECT_NE(listed.find(R"("input_modalities":["text","audio"])"), std::string::npos) << listed;
-  EXPECT_NE(listed.find(R"("llmp":{"transcription":true})"), std::string::npos) << listed;
+  // The `llmp` extension object leads with it (its artifact_id follows).
+  EXPECT_NE(listed.find(R"("llmp":{"transcription":true,)"), std::string::npos) << listed;
   // Its instruction is the model's (its encoder's audio.input), the card's.
   EXPECT_TRUE(contract.audio_input.transcribe.starts_with("Transcribe the following speech"));
   EXPECT_TRUE(contract.audio_input.transcribe_before);

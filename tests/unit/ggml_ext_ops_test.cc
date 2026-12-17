@@ -87,6 +87,7 @@
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/vecq.h"
+#include "legacy_stream.h"
 #include "model/host_mask.h"
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -96,6 +97,8 @@
 #include "providers/device_runtime.h"
 
 namespace {
+
+using llmp::test_support::AwaitLegacySetup;
 
 using llmp::base::Bytes;
 using llmp::kernels::ggml::KernelError;
@@ -1165,6 +1168,7 @@ TEST_F(GgmlExtOpsTest, OrdinaryMmvqRefusesRoundedWeightRowsBeforeSubmission) {
           continue;  // this selected one-row launch has no rounded read
         }
         ASSERT_EQ(cudaMemset(node->data, 0xAB, ggml_nbytes(node)), cudaSuccess);
+        AwaitLegacySetup();
         EXPECT_EQ(FailedCode(kg::PlanMulMatVecQ(launch(), node)), KernelError::kRejected);
         EXPECT_EQ(FailedCode(kg::MulMatVecQ(launch(), node)), KernelError::kRejected);
         const auto untouched = Download<std::uint8_t>(node);
@@ -7930,7 +7934,9 @@ TEST_F(GgmlExtOpsTest, FusedRouteIdsMaterializeBeforeLogicalLayoutReaders) {
   ASSERT_TRUE(graph) << graph.error().detail;
   auto registry = llmp::execution::Registry::Create(kg::Implementations());
   ASSERT_TRUE(registry);
-  auto plan = pl::Plan(graph->Clone(), *registry, {.device_class = "sm_121", .arch = 121}, {},
+  // For the device under test: a narrowed build has kernels for no other.
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  auto plan = pl::Plan(graph->Clone(), *registry, {.device_class = "route-test", .arch = arch}, {},
                        {.written = kg::WrittenBytes, .within = kg::WithinRoot});
   ASSERT_TRUE(plan) << plan.error().detail;
   EXPECT_EQ(std::ranges::count_if(plan->steps,

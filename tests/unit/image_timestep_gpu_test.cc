@@ -252,7 +252,10 @@ en::Status CheckProgram(const Lifetime& life, const kn::StepProgram& program) {
   if (program.bound()->size() > limit.launches) return Error("bounded selected plan inventory");
   for (std::size_t i = 0; i < program.bound()->size(); ++i) {
     const auto& name = program.bound()->at(i).name;
-    products += name.starts_with("ggml.mul_mat.") || name.starts_with("llmp.mul_mat.");
+    // Every product launch: GGML's and ours (llmp.mul_mat.*, and
+    // llmp.mul_mat_transposed_w, the transposed-weight GEMV a product may
+    // select).
+    products += name.starts_with("ggml.mul_mat") || name.starts_with("llmp.mul_mat");
     unary += name == "ggml.unary";
     rope += name == "ggml.rope.ext";
     // The QK norms with their three rotated sections (planner pattern

@@ -990,15 +990,25 @@ std::expected<std::uint64_t, std::string> MetadataBound(
   const auto nodes =
       (owners.size() * (primitive_count + 1)) + options.inputs.size() + (2 * components);
   // Explicit outputs add owned port/shape lists and graph output retention.
-  // Layout sinking makes the graph again: at most a node's own copy, a
-  // view, a permute and a Cont at each of its places.
+  // Layout sinking's copies are charged apart, on the nodes the built graph
+  // has (BuildSpatialStep, kSinkNodeBytes).
   std::uint64_t metadata =
-      4096ULL * (((options.sink_layouts ? 6 : 2) * nodes) + source_count + (4 * components) + 16 +
+      4096ULL * ((2 * nodes) + source_count + (4 * components) + 16 +
                  (owners.size() * options.exports.size()) + (2 * options.inputs.size()));
   if (__builtin_add_overflow(metadata, parameter_bytes, &metadata))
     return std::unexpected("spatial compiler metadata overflows");
   return metadata;
 }
+// Layout sinking makes the graph again (ir::SinkLayouts, its candidate
+// rebuilds beside the original): at most a node's own copy, a view, a
+// permute and a Cont at each of its places, 4 KiB each as MetadataBound's
+// nodes. Charged on the nodes the built graph has, once it is finished and
+// before any copy, not on the bound's per-component ceilings, which
+// overstate them about twice (Qwen3-TTS: the code predictor stage 12,940
+// built of 28,475 bounded, a 300-frame codec owner 2,145 of 4,381; at the
+// bound's count that owner asked 115 MB, F34).
+constexpr std::uint64_t kSinkNodeBytes = 4 * 4096ULL;
+
 struct PaymentOwner {
   SpatialPayment calls;
   std::uint64_t bytes = 0;
@@ -2100,7 +2110,11 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   if (options.token_rows) parameters.push_back(0x544f4b454e524f57ULL);  // "TOKENROW"
   auto graph = std::move(builder).Finish();
   if (!graph) return std::unexpected(graph.error().detail);
+  std::uint64_t sink_bytes = 0;
   if (options.sink_layouts) {
+    if (__builtin_mul_overflow(std::uint64_t{graph->nodes().size()}, kSinkNodeBytes, &sink_bytes) ||
+        !hold->Add(sink_bytes))
+      return std::unexpected("spatial layout sinking metadata was not funded");
     auto sunk = ir::SinkLayouts(*graph);
     if (!sunk) return std::unexpected("layout sinking: " + sunk.error().detail);
     for (auto& weight : weights) {
@@ -2112,12 +2126,12 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   // The compiler's transient metadata (and the borrowed view) is done: the
   // graph pays for what it keeps. The locals still alive here die before the
   // caller's next charge (a single charging driver).
-  const auto retained =
-      std::min(*metadata,
-               RetainedBytes(*graph, weights, input_ports.size() + ends.size(), parameters.size()));
-  hold->Return(*metadata - retained + borrowed_bytes);
+  const auto paid = *metadata + sink_bytes;
+  const auto retained = std::min(
+      paid, RetainedBytes(*graph, weights, input_ports.size() + ends.size(), parameters.size()));
+  hold->Return(paid - retained + borrowed_bytes);
   return SpatialGraph(std::move(hold), std::move(*graph), std::move(weights),
-                      std::move(input_ports), std::move(ends), std::move(parameters), *metadata,
+                      std::move(input_ports), std::move(ends), std::move(parameters), paid,
                       retained, reference_bytes);
 }
 

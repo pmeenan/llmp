@@ -1,0 +1,57 @@
+llmp: b13046's conv2d stages the F32 input and an F32 kernel as F16 for its
+implicit GEMM wherever the device has tensor-core MMA, so an F32 spatial
+convolution no longer computes in F32 (it leaves an independent F64
+enclosure, RE-119). ggml_cuda_op_conv2d_direct exposes the pinned direct
+kernel alone (the launcher's own fallback, unchanged): F32 arithmetic, no
+pool draw. ggml.conv2d.f32 selects it; ggml_cuda_op_conv2d is unchanged.
+
+diff --git a/ggml/src/ggml-cuda/conv2d.cu b/ggml/src/ggml-cuda/conv2d.cu
+--- a/ggml/src/ggml-cuda/conv2d.cu
++++ b/ggml/src/ggml-cuda/conv2d.cu
+@@ -341,6 +341,34 @@
+     conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
+ }
+ 
++#if defined(GGML_LLMP)
++void ggml_cuda_op_conv2d_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * kernel = dst->src[0];
++    const ggml_tensor * input  = dst->src[1];
++
++    GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(input));
++    GGML_ASSERT(ggml_is_contiguous(kernel));
++    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32);
++    GGML_ASSERT(input->ne[2] == kernel->ne[2]);
++
++    const int32_t * p = (const int32_t *) dst->op_params;
++    GGML_ASSERT(p[6] == false);
++
++    const int64_t     total  = input->ne[3] * kernel->ne[3] * dst->ne[1] * dst->ne[0];
++    const conv_params params = { input->ne[0], input->ne[1], dst->ne[0],    dst->ne[1], kernel->ne[0], kernel->ne[1],
++                                 p[0],         p[1],         p[2],          p[3],       p[4],          p[5],
++                                 input->ne[2], kernel->ne[3], input->ne[3], total };
++    if (kernel->type == GGML_TYPE_F16) {
++        conv2d_cuda_f16((const float *) input->data, (const half *) kernel->data, (float *) dst->data, params,
++                        ctx.stream());
++    } else {
++        conv2d_cuda_f32((const float *) input->data, (const float *) kernel->data, (float *) dst->data, params,
++                        ctx.stream());
++    }
++}
++#endif // defined(GGML_LLMP)
++
+ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * kernel = dst->src[0];
+     const ggml_tensor * input  = dst->src[1];
+diff --git a/ggml/src/ggml-cuda/conv2d.cuh b/ggml/src/ggml-cuda/conv2d.cuh
+--- a/ggml/src/ggml-cuda/conv2d.cuh
++++ b/ggml/src/ggml-cuda/conv2d.cuh
+@@ -3,3 +3,8 @@
+ 
+ #define CUDA_CONV2D_BLOCK_SIZE 256
+ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++#if defined(GGML_LLMP)
++// The direct convolution alone: F32 input and output, the kernel's own type,
++// F32 arithmetic throughout (no F16 staging, no pool draw).
++void ggml_cuda_op_conv2d_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++#endif // defined(GGML_LLMP)

@@ -63,77 +63,77 @@
   "probability_abs": 0.05049230546344892
  },
  "flash-q8_0": {
-  "basis": "slice DSF-3 (RE-090; owner ruling 2026-11-21), the prereg m35-dsf3-fresh/prereg.json (rule: per record c, bound = D(c) + S(c); D = the largest |p - T| and S the largest option difference between any two answers, over the comparison arms tile64 (LLMP_DIAGNOSTIC_FA2_TILE=64x64) and ggml (LLMP_DIAGNOSTIC_FA2_PREFILL=off), solo and every composition; T = flash-q8_0-f32/golden/f32-truth.json). Written before the default arm ran on any fresh record; arm logs: spark-b jobs dsf3-arms2 (fresh text; the first text set, void, in dsf3-arms).",
+  "basis": "slice F35 (RE-090; prereg amendment 2, 2026-12-17): the same rule and arms as DSF-3 against the corrected truth T = flash-q8_0-f32/golden/f32-truth.json, now llama.cpp v0.6.0 on the Q8_0 weights dequantized exactly to F32 (llama-quantize --allow-requantize ... F32; F32 activations, -fa off, F32 K/V). Written after the default arm's failure against the former truth (llama.cpp's own Q8_0 q8_1-activation pipeline) was seen; arm logs: spark jobs m6-f35-arms2 (tile64, ggml) on 073277c2 + this slice.",
   "components": {
    "0": {
-    "D": 0.0003061854,
+    "D": 0.000245203665,
     "D_by_arm": {
-     "ggml": 0.0003061854,
-     "tile64": 0.0003061854
+     "ggml": 0.000245203665,
+     "tile64": 0.000245203665
     },
-    "S": 0.0005140917689425914,
-    "bound": 0.0008202771689425914,
+    "S": 0.00024521896583996894,
+    "bound": 0.0004904226308399689,
     "cells": 10
    },
    "1": {
-    "D": 0.00215526024,
+    "D": 0.00167729135,
     "D_by_arm": {
-     "ggml": 0.00127432568,
-     "tile64": 0.00215526024
+     "ggml": 0.00167729135,
+     "tile64": 0.00127630312
     },
-    "S": 0.0030091014387991777,
-    "bound": 0.005164361678799178,
+    "S": 0.0016747146031834692,
+    "bound": 0.003352005953183469,
     "cells": 14
    },
    "2": {
-    "D": 0.0157556089,
+    "D": 0.0151617095,
     "D_by_arm": {
-     "ggml": 0.0157556089,
-     "tile64": 0.0157556089
+     "ggml": 0.0151617095,
+     "tile64": 0.0151617095
     },
-    "S": 0.026411962975341485,
-    "bound": 0.04216757187534148,
+    "S": 0.0036357586278062404,
+    "bound": 0.018797468127806242,
     "cells": 10
    },
    "3": {
-    "D": 0.0064372402,
+    "D": 0.00911356282,
     "D_by_arm": {
-     "ggml": 0.0064372402,
-     "tile64": 0.00559351017
+     "ggml": 0.00615860848,
+     "tile64": 0.00911356282
     },
-    "S": 0.007313074504486705,
-    "bound": 0.013750314704486705,
+    "S": 0.006935085356926551,
+    "bound": 0.016048648176926552,
     "cells": 10
    },
    "4": {
-    "D": 0.0103926201,
+    "D": 0.00740191027,
     "D_by_arm": {
-     "ggml": 0.00835921362,
-     "tile64": 0.0103926201
+     "ggml": 0.00532415696,
+     "tile64": 0.00740191027
     },
-    "S": 0.014387560548832612,
-    "bound": 0.02478018064883261,
+    "S": 0.010513242789359056,
+    "bound": 0.017915153059359055,
     "cells": 10
    },
    "5": {
-    "D": 0.00112734082,
+    "D": 0.000729600737,
     "D_by_arm": {
-     "ggml": 0.00112734082,
-     "tile64": 0.00112734082
+     "ggml": 0.000729600737,
+     "tile64": 0.000729600737
     },
-    "S": 0.000448333164459018,
-    "bound": 0.001575673984459018,
+    "S": 0.0006298460906277725,
+    "bound": 0.0013594468276277726,
     "cells": 6
    }
   },
   "per_case_abs": {
-   "0": 0.0008202771689425914,
-   "1": 0.005164361678799178,
-   "2": 0.04216757187534148,
-   "3": 0.013750314704486705,
-   "4": 0.02478018064883261,
-   "5": 0.001575673984459018
+   "0": 0.0004904226308399689,
+   "1": 0.003352005953183469,
+   "2": 0.018797468127806242,
+   "3": 0.016048648176926552,
+   "4": 0.017915153059359055,
+   "5": 0.0013594468276277726
   },
-  "probability_abs": 0.04216757187534148
+  "probability_abs": 0.018797468127806242
  }
 }

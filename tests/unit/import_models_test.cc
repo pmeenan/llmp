@@ -1934,7 +1934,10 @@ TEST(ImportModelsTest, NemotronBolt74BNormalizesCleanly) {
                   << "]: " << checkpoint->tensors[plan.error().item].name;
   }
   ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
-  EXPECT_EQ(plan->canonical().architecture, "nemotron_h");
+  // The artifact records the checkpoint's own model type, a source dialect of
+  // the nemotron_h mapping (FindApproval matches it through the mapping).
+  EXPECT_EQ(plan->canonical().architecture, "nemotron_h_omni");
+  EXPECT_EQ(plan->mapping_architecture(), "nemotron_h");
   ASSERT_EQ(plan->spec().stages.size(), 1U);
   EXPECT_EQ(plan->spec().stages[0].layers.size(), 88U);
 }
@@ -1958,7 +1961,8 @@ TEST(ImportModelsTest, NemotronSuperVl120BNvfp4TextAndVisionNormalizeCleanly) {
                   << "]: " << checkpoint->tensors[text_plan.error().item].name;
   }
   ASSERT_TRUE(text_plan.has_value()) << text_plan.error().ToString();
-  EXPECT_EQ(text_plan->canonical().architecture, "nemotron_h");
+  EXPECT_EQ(text_plan->canonical().architecture, "nemotron_h_omni");
+  EXPECT_EQ(text_plan->mapping_architecture(), "nemotron_h");
   ASSERT_EQ(text_plan->spec().stages.size(), 1U);
   EXPECT_EQ(text_plan->spec().stages[0].layers.size(), 88U);
 

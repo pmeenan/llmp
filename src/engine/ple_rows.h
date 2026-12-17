@@ -30,6 +30,7 @@
 #ifndef LLMP_ENGINE_PLE_ROWS_H_
 #define LLMP_ENGINE_PLE_ROWS_H_
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -216,10 +217,10 @@ constexpr std::uint64_t PleBlockCacheBytes(std::uint64_t table_bytes, std::uint6
       table_bytes > std::numeric_limits<std::uint64_t>::max() - (kMinSetBytes - 1)
           ? std::numeric_limits<std::uint64_t>::max()
           : ((table_bytes + kMinSetBytes - 1) / kMinSetBytes) * kMinSetBytes;
-  if (table_rounded < limit) limit = table_rounded;
+  limit = std::min(table_rounded, limit);
   if (node_budget > 0) {
     const std::uint64_t budget_share = (node_budget / 64U) / table_count;
-    if (budget_share < limit) limit = budget_share;
+    limit = std::min(budget_share, limit);
   }
   if (limit < kMinSetBytes) return 0;
   const std::uint64_t sets = limit / kMinSetBytes;
@@ -234,11 +235,7 @@ constexpr std::uint64_t PleBlockCachePoolBytes(std::uint64_t node_budget,
   if (node_budget <= non_paged_footprint) return 0;
   const std::uint64_t free_headroom = node_budget - non_paged_footprint;
   const std::uint64_t quarter = free_headroom / 4U;
-  const std::uint64_t clamped =
-      quarter < kPleMinCachePoolBytes
-          ? kPleMinCachePoolBytes
-          : (quarter > kPleMaxCachePoolBytes ? kPleMaxCachePoolBytes : quarter);
-  return clamped < free_headroom ? clamped : free_headroom;
+  return std::min(std::clamp(quarter, kPleMinCachePoolBytes, kPleMaxCachePoolBytes), free_headroom);
 }
 
 // Proportional block-cache share for one paged row-table part out of
@@ -260,7 +257,7 @@ constexpr std::uint64_t PleProportionalBlockCacheBytes(std::uint64_t part_table_
       part_table_bytes > std::numeric_limits<std::uint64_t>::max() - (kMinSetBytes - 1)
           ? std::numeric_limits<std::uint64_t>::max()
           : ((part_table_bytes + kMinSetBytes - 1) / kMinSetBytes) * kMinSetBytes;
-  if (table_rounded < limit) limit = table_rounded;
+  limit = std::min(table_rounded, limit);
   if (limit < kMinSetBytes) return 0;
   const std::uint64_t sets = limit / kMinSetBytes;
   return std::bit_floor(sets) * kMinSetBytes;
@@ -304,7 +301,8 @@ constexpr std::uint64_t PlePrefillLandingBytes(std::uint64_t max_prefill_lookups
     table_span = std::numeric_limits<std::uint64_t>::max();
   }
   const std::uint64_t min_advance =
-      (max_read >= row_span && max_read - row_span <= std::numeric_limits<std::uint64_t>::max() - kPleBlock)
+      (max_read >= row_span &&
+       max_read - row_span <= std::numeric_limits<std::uint64_t>::max() - kPleBlock)
           ? (max_read - row_span + kPleBlock)
           : kPleBlock;
   const std::uint64_t max_overlaps = table_span / min_advance;
@@ -324,7 +322,7 @@ constexpr std::size_t PleRingDepth(std::uint64_t max_decode_verify_lookups) {
       max_decode_verify_lookups > (std::numeric_limits<std::uint64_t>::max() / 2U)
           ? std::numeric_limits<std::uint64_t>::max()
           : max_decode_verify_lookups * 2U;
-  const std::size_t clamped = doubled < 128U ? 128U : (doubled > 1024U ? 1024U : static_cast<std::size_t>(doubled));
+  const auto clamped = static_cast<std::size_t>(std::clamp<std::uint64_t>(doubled, 128U, 1024U));
   return std::bit_ceil(clamped);
 }
 

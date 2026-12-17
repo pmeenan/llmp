@@ -298,7 +298,7 @@ std::expected<void, KernelFailure> MulMatHadamard(LaunchContext& launch, ggml_te
 
 // Elementwise and row operations, F32 (validate_ext.h). None draws scratch.
 std::expected<void, KernelFailure> Unary(LaunchContext& launch, ggml_tensor* node);
-// Unchanged pinned direct F32 convolution and nearest spatial upsampling.
+// Pinned direct F32 convolution (patch 0033) and nearest spatial upsampling.
 std::expected<void, KernelFailure> Conv2dF32(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> Conv2dStrided(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> UpsampleNearest(LaunchContext& launch, ggml_tensor* node);

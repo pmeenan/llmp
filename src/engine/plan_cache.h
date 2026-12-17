@@ -365,6 +365,8 @@ class BasicPlanCache final : public PlanCacheBase {
     ~SharedOwnerPin() { slot = previous; }
     SharedOwnerPin(const SharedOwnerPin&) = delete;
     SharedOwnerPin& operator=(const SharedOwnerPin&) = delete;
+    SharedOwnerPin(SharedOwnerPin&&) = delete;
+    SharedOwnerPin& operator=(SharedOwnerPin&&) = delete;
   };
 
   static void SetSharedOwnership(Planned& planned, bool owns) {

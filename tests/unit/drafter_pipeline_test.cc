@@ -670,11 +670,13 @@ TEST(DrafterPipelineTest, ArchivedEagle3RefusesWithoutATarget) {
   EXPECT_EQ(ckpt->metadata[as_llama.error().item].key, "draft_vocab_size");
 }
 
-// LiLiCorr's math is not implemented: its checkpoint (model_type qwen3, which
-// no target mapping accepts) is refused, never imported as a surrogate. The
-// DFlash2 checkpoints are refused too unless their component is named: then
-// the DFlash2 transformers mapping (slice P2b, spec/mappings/drafters.cc)
-// decides. Ripple-65B's is refused at bounding (a config key the mapping
+// A drafter checkpoint is never imported as a target: the LiLiCorr and DFlash2
+// checkpoints state model_type qwen3, whose target mapping (dense.cc) refuses
+// them for what it cannot read (the drafter's own config keys or semantic
+// metadata), never importing a surrogate. Named as the lilicorr component,
+// LiLiCorr's checkpoint bounds and no other does. Named as the dflash2
+// component, the DFlash2 transformers mapping (slice P2b,
+// spec/mappings/drafters.cc) decides. Ripple-65B's is refused at bounding (a config key the mapping
 // neither reads nor classifies); the others bound, are refused without a
 // target, and on the one qwen35 target archived with a DFlash2, Qwen3.8-27B,
 // GLM-5.3-Flash's (whose target is not qwen35) is refused (at import or by
@@ -715,7 +717,10 @@ TEST(DrafterPipelineTest, ArchivedDFlash2AndLiLiCorrCheckpointsAreRefused) {
     {
       auto bound = import::NormalizationBound(*ckpt, {.component = ""});
       ASSERT_FALSE(bound.has_value()) << dir;
-      EXPECT_EQ(bound.error().rule, import::Rule::kUnsupported) << dir;
+      EXPECT_EQ(bound.error().rule, import::Rule::kContainer)
+          << dir << ": " << bound.error().ToString();
+      EXPECT_NE(bound.error().reason.find("mapping"), std::string_view::npos)
+          << dir << ": " << bound.error().ToString();
     }
     const bool is_lilicorr = dir.find("LiLiCorr") != std::string::npos;
     {

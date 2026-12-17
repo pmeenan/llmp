@@ -2206,8 +2206,8 @@ void Server::Maintain() {
     }
     (void)l.ExpireSharedPrefixCheckpoints(now);
   }
+  VerifyRetentionEntries();  // nothing without retention entries
   if (retention_entries_) {
-    VerifyRetentionEntries();
     retention_entries_->Sweep(RetentionClock::now());
   }
   if (expired != 0) {

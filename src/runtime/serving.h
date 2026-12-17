@@ -1435,8 +1435,8 @@ class Llm : public Served {
     }
     std::uint32_t prompt_rows() const { return static_cast<std::uint32_t>(tokens_.size()); }
     std::uint32_t chunk_rows() const {
-      return scoring_ ? model_.ScoreChunkRowsFor(branch_)
-                      : (chunk_rows_ > 0 ? chunk_rows_ : model_.max_rows_);
+      if (scoring_) return model_.ScoreChunkRowsFor(branch_);
+      return chunk_rows_ > 0 ? chunk_rows_ : model_.max_rows_;
     }
     std::optional<std::uint32_t> continuation_rows() const { return continuation_rows_; }
     // Keep the schedule's chunk anchor, but first settle one compatible

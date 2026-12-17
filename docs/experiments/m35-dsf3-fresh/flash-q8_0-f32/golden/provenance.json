@@ -12,11 +12,20 @@
    "revision": "4a192915ef971886004b5b13294f2b4c7a7fc39d"
   }
  ],
- "command": "GOLDEN=... tools/reference/clef_gguf_golden.sh ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d Clef-Flash-Q8_0.gguf OUT f32 f32np4",
- "date": "2026-11-21T22:06:54Z",
+ "command": "F35: llama-quantize --allow-requantize Clef-Flash-Q8_0.gguf Clef-Flash-F32.gguf F32 (same image); tools/reference/clef_gguf_golden.sh REPO Clef-Flash-F32.gguf OUT f32 f32np4 with FRESH=1, the model mount pointed at the F32 file",
+ "date": "2026-12-17T19:15:46Z",
+ "derived_weights": {
+  "file": "Clef-Flash-F32.gguf",
+  "jobs": "spark-b (spark-56f5) 2026-12-17: m6-f35-dq (dequantize), m6-f35-dr3 (f32, f32np4; raw answers f32.json, f32np4.json beside this file)",
+  "not_kept": "the 36 GB F32 GGUF (regenerate with the recipe; 89 s)",
+  "recipe": "llama-quantize --allow-requantize Clef-Flash-Q8_0.gguf Clef-Flash-F32.gguf F32 (llama.cpp v0.6.0, the image below): every Q8_0 weight dequantized exactly to F32; no activation quantization in any product",
+  "sha256": "75cfb8e1828e961e1fa66e391ee1603301680264c0f1cfe47ff51778cc022ae1",
+  "size": 36313241760,
+  "source": "ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d Clef-Flash-Q8_0.gguf sha256 d7c352faf1bdd9ea24d0b9347e8eb1eb4bbadeff6c02383bf750215a74f2f1f1"
+ },
  "format": "llmp-golden-provenance/1",
  "generator": "tools/reference/clef_gguf_golden.py",
- "host": "spark-56f5",
+ "host": "spark-56f5 (llama.cpp runs); f32-truth.json assembled on the workstation",
  "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
  "inputs": {
   "requests": [
@@ -409,8 +418,16 @@
  },
  "outputs": {
   "f32-truth.json": {
-   "bytes": 1701,
-   "sha256": "897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701"
+   "bytes": 2762,
+   "sha256": "b2105215e0e18c1baea9e219f7fb5462f4ae2e90b02a6d11ff50982c92be6967"
+  },
+  "f32.json": {
+   "bytes": 13574,
+   "sha256": "5b5567befa0ce73059b726e26b0666f971c691bba9cb51e5894d53bbb70528c7"
+  },
+  "f32np4.json": {
+   "bytes": 31385,
+   "sha256": "befac75db9752bd179c7d4a5badbc594c19c9d1f38a39e02cdb01dbb2a7c4019"
   }
  },
  "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
