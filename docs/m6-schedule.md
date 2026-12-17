@@ -79,7 +79,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | A2 | Metrics snapshot + Prometheus exposition (new `runtime/metrics.*`) | — | — | landed a7598d40 |
 | A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | landed ce575ac46 (sparkDash observation open) |
 | B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | landed |
-| B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | queued |
+| B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | merge check with R3d (Gemini fixes applied; api tests 280+16 on workstation) |
 | B3 | Request classes, streaming max queue wait, progress events (D-042) | — | API, CFG | queued |
 | R0 | State-block sharing design + spike → chose per-tensor extent aliasing ([design](state-block-sharing.md)) | — | — | landed |
 | R1 | Retention index (entries, identity, lookup, generations, grace, caps, expiry, miss reasons) | — | — | landed cd85caf8 |
@@ -87,13 +87,13 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | R3a | VMM provider: several mappings of one backing, release guard, fake backend, GPU alias test | R0 | providers | landed c252511d0 |
 | R3b | State contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout | R0 | model | landed |
 | R3c | Catalog: shared state block charged once, places and holders; invariants (R2 claims attach) | R3a, R2 | CAT | landed 5d2c3dac4 |
-| R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | review (adv 05902713) |
+| R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | merge check (adv 05902713 + Astra + Gemini fixed) |
 | R3e | Serving: branch regions decoupled from slots; peer pages / shared-prefix entries become forks; fork cost vs copy | R3d, R4 | LLM, CORE | queued |
-| R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | building on R3d v1 (61780ae9) |
+| R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | building: continuation ca589be0 (code written, compiling) |
 | R5 | Entry spill (block-granular, digest on restore, `S_spill`, write budget, storage scheduling) | R4 | LLM, CORE | queued |
 | R6 | Victim order + maintenance sweep, `M_state` caps | R2, R4 | CAT, CORE | queued |
 | P1 | Per-model residency records (no behaviour change) | — | CORE | landed |
-| P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | review (adv a2f582d5) |
+| P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | merge check next (v3 accepted; gate4 QUALIFIED; restamp test → F19) |
 | P3 | Per-model / disjoint-range workspace backing | — | PN | landed |
 | P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | queued |
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
@@ -104,7 +104,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | M0b | Budget/displacement measurement (`F`,`J`,`R`,`E`,`S`, `B_all`/`B_half`) | P2, R5 | — | queued |
 | M0c | Spill write budget pin | — | — | queued |
 | M0d | EXL3 matched switching controls (folded into M0b: needs llmp arms) | M0b | — | queued |
-| M0e | Cross-schedule + nondeterminism bounds | — | — | queued |
+| M0e | Cross-schedule + nondeterminism bounds | — | — | landed (D-055 amended: quality, not exact match; floor RE-107 pending F20) |
 | M0p | D-079 pre-registration (committed apart) | M0a–M0e | — | queued |
 | M1 | D-055 acceptance runs | all | — | queued |
 | M2 | A→B→A in `check:spark` with thresholds | M1 | TOOLS | queued |
@@ -114,11 +114,11 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | W1 | Warm jobs (measure first) | P2 | — | queued |
 | G1 | Discrete-GPU A→B→A (secondary, not an exit criterion) | P2, R5 | — | queued |
 | F1 | Failures found on main (owner, 2026-12-15: pre-existing failures are fixed too): absent model-test artifacts and group lists, Gemma FailedPartialLoad, old-CTest guard, stale tools/tests | — | — | landed (fix batch 1) |
-| F2 | Shared-set failures: cuBLAS route drift (F16 strided-batched threshold), exact-extent provisional bind, stale kernel-name tests, archive-lock isolation | — | kernels | xreview |
+| F2 | Shared-set failures: cuBLAS route drift (F16 strided-batched threshold), exact-extent provisional bind, stale kernel-name tests, archive-lock isolation | — | kernels | done; batch 2 (MMF to 16 cols, measured fold crossover) |
 | F4 | Exact verify row invariance (decode measured-winner VecQ not row-invariant; gemma26 position-dependent) | — | kernels | landed (fix batch 1) |
 | F5 | Llama 3.2 Q8_0/Q4_K_M KL bound failures | — | kernels | landed (fix batch 1) |
 | F3 | ExLlamaV3 kept-kernel closure audit; Gemma mixed vs homogeneous arms | — | — | landed (fix batch 1) |
-| F6 | Capability gating in the ExLlamaV3 build and MoE dispatch (hard-coded `121-real`; `PickWide` on the Blackwell class) | — | kernels | queued |
+| F6 | Capability gating in the ExLlamaV3 build and MoE dispatch (hard-coded `121-real`; `PickWide` on the Blackwell class) | — | kernels | building (ebb0c7bd) |
 | F7 | Qwen3.8 serving tests pin importer-output `manifest.json` bytes (stale after a same-ID re-import) | — | — | landed (fix batch 1) |
 | F8 | `GemmaNativeV1ServingGpu` fails on main (approved recipe check on Gemma 4; Gemma 3 frozen digests) | — | — | landed (fix batch 1) |
 | F9 | `test_fast_abba` fails under host load (negative slope from stub timing) | — | — | landed (fix batch 1) |
@@ -127,6 +127,10 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | F12 | Gemma2 JoinedPromptsPastTheRing intermittent (heads/state between servers, history after restart) | — | LLM | done; batch 2 (autotune re-race flipped execution identity → kept conversations refused on restart; workload-keyed cache) |
 | F13 | Gemma 2 independent quality evidence after F8's digest re-record (rerun cb410f9c5's llama.cpp qgate) | F8 | LLM | landed (fix batch 1) |
 | F14 | Model tests blocked by missing host inputs (gemma3-depth ids.i32, m35-p5 h264 video, Gemma 4 artifacts on spark-b): inventory and restore from recipes | — | TOOLS | done; batch 2 (references/ found wiped 2026-11-30 on both Sparks; p5, docin2c, p6a forced1 restored) |
-| F15 | Restore remaining model-test references (m35-p4/p3a3/audio3/p3b1b/p1c/p5c/p6a f32cuda/ink3, qwen-image native, qwen2-oracles, q4-head) and missing artifacts; guard cleanups against deleting test inputs | F14 | TOOLS | building (e7616e4d); rescoped: models tests skip when model absent (owner) |
+| F15 | Restore remaining model-test references (m35-p4/p3a3/audio3/p3b1b/p1c/p5c/p6a f32cuda/ink3, qwen-image native, qwen2-oracles, q4-head) and missing artifacts; guard cleanups against deleting test inputs | F14 | TOOLS | building (e7616e4d; + ComponentRunnerQwen2Gpu and EXL3 Corpus256 fixtures); rescoped: models tests skip when model absent (owner) |
+| F16 | F8 follow-ups: other bit-for-bit request comparisons (gemma4, dense, qwen38 serving), Qwen3.8 frozen digests, Qwen3.8 footprint budget cap, joined-MTP owner rows | F8 | LLM | building (bb337622) |
+| F17 | Qwen2 fp16/Q8 and EXL3 frozen digests stale since M3.5 (state/spill-continuation digests at position 32): quality vs independent truth, then re-record | — | LLM | done; batch 2 (re-recorded; fp16 closer to FP32, EXL3 within bounds; RE-116) |
+| F19 | P2 follow-up: a test that fails without the incoming-plan restamp of the aging fix (larger GPU pair or a CPU server-level test); remove the restamp only with a re-gate | P2 | CORE | queued |
+| F20 | Logits not bit-identical across fresh processes at a fixed composition (M0e, RE-107; tuning-cache pin does not fix): find the first divergent op and make it reproducible (rule 11 invariant) | M0e | kernels | building (b2117ffc) |
 
 Critical path: R0 → R3a–d → R4 (also P1, R1, R2) → R5/R6 → M0b → M0p → M1.

@@ -22,6 +22,7 @@ rejection criteria are pinned by M0p in a separate commit.
 | [`tools/reference/m6_exl3_worker.py`](../../../tools/reference/m6_exl3_worker.py) | The persistent ExLlamaV3 process (inside `llmp-exl3-reference`) |
 | [`tools/reference/m6_hf_render.py`](../../../tools/reference/m6_hf_render.py) | transformers' `apply_chat_template` on the EXL3 checkpoint (inside `llmp-hf-reference`) |
 | [`benchmarks/chat_render.cc`](../../../benchmarks/chat_render.cc) (`llmp_chat_render`) | Our rendering: `ReadChatAssets` on the artifact, the chosen `ChatTemplate`, `EncodeMarked`, as `Llm::RenderChat` tokenizes |
+| [`tools/m6_equivalence.py`](../../../tools/m6_equivalence.py) | Output equivalence (slice M0e): captures llmpalooza's responses with their log-probabilities, judges them against the same-format reference's teacher-forced scores, and checks the repeat and leak invariants. Method, measurements and bounds: [equivalence.md](equivalence.md) |
 
 Unit tests: [`tools/tests/test_m6_abba.py`](../../../tools/tests/test_m6_abba.py)
 (bounds against brute-force binomial sums, the n = 72 design point, pass /

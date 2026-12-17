@@ -1,0 +1,51 @@
+{
+ "format": "llmp-m6-equivalence-bounds/1",
+ "models": {
+  "fp16": {
+   "engine": "llama.cpp",
+   "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-fp16.gguf",
+   "near_tie": 0.2,
+   "repeat": {
+    "max_position_kld_nats": 0.0002,
+    "max_tie_nats": 0.05
+   },
+   "requests": {
+    "R": {
+     "max_mean_kld_nats": 0.0002,
+     "max_position_kld_nats": 0.004,
+     "max_mean_abs_nll_diff": 0.0008,
+     "max_hard_mismatches": 0
+    },
+    "B": {
+     "max_mean_kld_nats": 0.004,
+     "max_position_kld_nats": 0.03,
+     "max_mean_abs_nll_diff": 0.06,
+     "max_hard_mismatches": 0
+    }
+   }
+  },
+  "exl3": {
+   "engine": "exllamav3",
+   "checkpoint": "blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334dc77ad71f6a98d942d6df3ec64017f565",
+   "near_tie": 0.2,
+   "repeat": {
+    "max_position_kld_nats": 0.02,
+    "max_tie_nats": 0.2
+   },
+   "requests": {
+    "R": {
+     "max_mean_kld_nats": 0.0004,
+     "max_position_kld_nats": 0.05,
+     "max_mean_abs_nll_diff": 0.002,
+     "max_hard_mismatches": 0
+    },
+    "B": {
+     "max_mean_kld_nats": 0.007,
+     "max_position_kld_nats": 0.08,
+     "max_mean_abs_nll_diff": 0.08,
+     "max_hard_mismatches": 0
+    }
+   }
+  }
+ }
+}

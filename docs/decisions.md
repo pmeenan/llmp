@@ -8563,6 +8563,19 @@ of prefix-turn media for models without a media renderer, which refuse
 media at rendering, so it was always empty; it is removed. Media identity
 is in the tokens (each media row holds its item's key, `Llm::MediaKey`).
 
+**Amended 2026-12-17** (M6 slice M0e, applying the owner's 2026-11-05 rule
+that gates measure quality, not agreement). The acceptance no longer requires
+outputs and logits to match controls exactly. Each arm's responses are judged
+against the same-format reference engine within bounds declared before the
+runs; repeats at a fixed composition and the cross-request leak check are
+exact in prompt and reuse, equal in greedy tokens up to a measured near tie,
+and bounded in log-probabilities by the measured nondeterminism floor
+([equivalence](experiments/m6-acceptance/equivalence.md)). The measurement
+forced the second part too: the runtime's logits are not bit-identical across
+fresh processes of one build and request sequence (RE-107). **Reopen if** the
+runtime becomes bit-reproducible at a fixed composition, when the repeat
+invariant can tighten to bitwise.
+
 ## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10; replication and archive keys amended by D-138 (stable ID plus content digest))
 
 **Decision.** Model storage has three roles, each a configured path; the

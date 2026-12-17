@@ -28,6 +28,24 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-107: `llmp-runtime`'s log-probabilities differ between fresh runs of the same requests, and literal completions never reuse state  (2026-12-17, status: open)
+
+On GB10 (`3c1be7502`, Qwen2.5-0.5B FP16 and EXL3 4.0), the same chat requests
+sent to a fresh process with a fresh data directory give the same greedy tokens
+but different log-probabilities: up to 3.4e-2 nats on the top token of an EXL3
+response after a model switch and reuse, 1.1e-3 on FP16. Some single-request
+prefills repeat bit for bit; turns after reuse rarely do. Starting every run
+from one saved `state/tuning/` directory changes nothing, so it is not the
+autotuner's race; the kernel was not isolated. A test that compares logits or
+log-probabilities of two runs bit for bit can pass by luck and fail later;
+compare within the measured floor
+([equivalence](experiments/m6-acceptance/equivalence.md#nondeterminism-floor)).
+
+Also: `/v1/completions` requests reuse no prefix (`service_cohort.cc` sets
+`reusable` to 0 for a literal request) and report `cached_tokens` 0, so a
+retention or reuse experiment driven through it silently measures
+recomputation. Use the chat route (it takes `logprobs` and `top_logprobs`).
+
 ## RE-106: Model tests that pin an artifact's `manifest.json` bytes break on the next re-import  (2026-12-15, status: worked-around)
 
 **Environment:** `spark`, shared v1 artifact store, Qwen3.8 `models` tests.

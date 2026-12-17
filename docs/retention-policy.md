@@ -756,21 +756,25 @@ reported; D-036's generation limits start at M7.
 
 ### Correctness gates
 
-- Every timed trial's output token IDs match its provenance control exactly.
-  J-partial, J-spill, J-whole and J-whole-spill match J-all, because
-  restored state and reloaded weights are the same bytes under the same plan.
-  That requires the plan, chunk schedule and kernel selection not to vary
-  with the budget or state placement. J-recompute matches a fresh-context
-  control with the same history and chunk schedule. Any mismatch fails the
-  gate.
-- Untimed teacher-forced runs compare all raw logits at fixed positions after
-  the return, with the same pairing, and must be bit-identical.
-  Nondeterministic kernels need separately measured controls and bounds
-  declared before these runs (first-slice.md); a declared bound applies to
-  both gates.
-- Reuse against recomputation is judged only against a cross-schedule bound
-  declared from M2/M5 controls. Without one, the difference is reported and no
-  equivalence is claimed (RE-008).
+- **Every arm's outputs are judged against independent truth, not against
+  another arm** (AGENTS.md rule 11; D-055 as amended 2026-12-17). Each
+  distinct B and R response is scored teacher-forced by the same-format
+  reference engine on its own tokens, and the runtime's top-20
+  log-probabilities must be within the bounds declared per model and request
+  (mean and worst-position KL, mean NLL difference, no hard greedy mismatch).
+  Resident, restored, reloaded and recomputed schedules take the same bounds,
+  so reuse against recomputation needs no separate one. Any response over a
+  bound is a correctness failure.
+- **Two invariants compare runs with each other:** repeats of one arm,
+  orientation and request, and A's return with B sent other content (no
+  cross-request leak). Prompt and reused-token count are equal; greedy tokens
+  are equal or first differ at a near tie; log-probabilities stay within the
+  measured nondeterminism floor. Logits are not required to be bit-identical:
+  the runtime's are not, across fresh processes of one build (RE-107).
+- Method, measured floors, bounds and their known blind spot:
+  [m6-acceptance/equivalence.md](experiments/m6-acceptance/equivalence.md);
+  `tools/m6_equivalence.py`. The captures behind it are untimed: timed trials
+  do not request log-probabilities.
 - Reference arms must match their own frozen-output controls, or they cannot
   set the floor.
 - J-partial and J-spill returns reuse exactly the longest common prefix of
@@ -826,7 +830,8 @@ record; llmpalooza's measured memory baseline outside its budget; each arm's
 `S_A + S_B ≤ M_state` and no spill); the reference engine pins,
 configurations, validated state paths, kernel caches and cache conditioning;
 the repetition count, arm order seed, rejection criteria and analysis; and
-any declared cross-schedule bound. Later changes need a new trace identity, not
+the equivalence bounds
+([equivalence-bounds.json](experiments/m6-acceptance/equivalence-bounds.json)). Later changes need a new trace identity, not
 an edited pin.
 
 Crash durability, spill encryption (rejected), cross-node state transfer and
