@@ -9,7 +9,7 @@ they came from, how its license was classified and how it builds. Nothing
 else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
-It holds nine core components and fourteen optional ones (module `media`: FFmpeg and dav1d; module `pdf`: PDFium and eleven dependencies), twenty-three in all: GoogleTest, toml++, stb_image (chat image decoding),
+It holds fourteen core components and thirteen optional ones (module `media`: FFmpeg and dav1d; module `pdf`: PDFium and ten dependencies), twenty-seven in all. The core added in M5 OpenSSL (D-065), libcurl and zlib (`llmp install`, D-064), and XGrammar with DLPack (constrained output; [licensing.md](../docs/licensing.md)) to GoogleTest, toml++, stb_image (chat image decoding),
 libjpeg-turbo (chat JPEG decoding through its libjpeg API, statically linked as `llmp_libjpeg`), GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
 Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
@@ -80,6 +80,12 @@ Each tile's arithmetic is unchanged.
 Patch 0017 (dropped at `b13046`, superseded by upstream `#33384`, which moved
 `GGML_CUDA_RESTRICT` onto `ggml_cuda_memcpy_1` itself) previously added
 `ggml_cuda_memcpy_1_ordered` for vector flash-attention query loads under PDL.
+Patch 0032 adds `one_token_launch` to the fused RMSNorm-mul-RoPE launcher,
+whose block size otherwise follows the token count (256 threads for one token,
+64 for several at D ≤ 256, a different reduction order): a row-invariant
+plan's launch (D-092's exact verify, joined owners) takes the one-token
+configuration at every token count, so each token's row equals its one-token
+step's bit for bit.
 FFmpeg 9.1 (LGPL-2.1-or-later) and dav1d 1.5.5 (BSD-2-Clause) form the
 optional module `media` (D-136), which is `"default": true`. Both are
 unmodified archives plus one patch each that adds `llmp/CMakeLists.txt`.
@@ -172,8 +178,8 @@ condition or `false` selects it in either build. The receipt records the
 actual CUDA setting, selected components and the full source-lock digest;
 the receipt and compile/link inventory checks must both agree with that
 selection. Dependencies on excluded components fail. DS4 and Humming are CUDA-only:
-all nine core components (and, by default, the two of `media` and the twelve of `pdf`) are prepared,
-while CPU builds select seven core components and CUDA builds nine. The components' pins and license tier are unchanged.
+all fourteen core components (and, by default, the two of `media` and the eleven of `pdf`) are prepared,
+while CPU builds select twelve core components and CUDA builds fourteen. The components' pins and license tier are unchanged.
 
 ## What the checks cannot see
 

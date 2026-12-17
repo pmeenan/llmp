@@ -168,6 +168,23 @@ TEST(FusionRanksTest, ARowDecidesOnlyInsideItsClass) {
   }
 }
 
+// A row-invariant query (D-092's exact verify) takes its one-row step's
+// preference, whatever its own row count's row says.
+TEST(FusionRanksTest, ARowInvariantQueryTakesItsOneRowStepsPreference) {
+  auto one = Row(100, 200);
+  one.rows_max = 1;
+  auto several = Row(200, 100);
+  several.rows_min = 2;
+  const Fixture f(Graph(), {one, several});
+  auto query = f.query;
+  query.rows = 7;
+  EXPECT_EQ(ex::FusionPreferenceFor(f.registry, query, "test.fusion"),
+            ex::FusionPreference::kDecomposition);
+  query.row_invariant = true;
+  EXPECT_EQ(ex::FusionPreferenceFor(f.registry, query, "test.fusion"),
+            ex::FusionPreference::kFusion);
+}
+
 // Rows of one class split by the query's outputs (a product's n): the first
 // row whose bands hold it decides, past every band nothing does.
 TEST(FusionRanksTest, AnOutputBandSplitsOneClassByTheQuerysN) {

@@ -572,7 +572,7 @@ if(LLMP_CUDA)
   # state, spill, restart, the near-8K context and the swap transactions.
   add_executable(gemma_engine_serving_gpu_test gemma_engine_serving_gpu_test.cc)
   target_link_libraries(gemma_engine_serving_gpu_test PRIVATE llmp_runtime_serving
-                                                              llmp_test_v1_frozen)
+                                                              llmp_test_golden llmp_test_v1_frozen)
   llmp_gpu_gtest(gemma_engine_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <span>
 #include <string>
@@ -58,8 +59,10 @@ struct Profile {
 };
 constexpr std::array<Profile, 3> kProfiles{{
     {"Gemma3", "gemma3", 262208, 4096, true},
-    {"Gemma26", "gemma26", 262144, 1024, true},
-    {"Gemma31", "gemma31", 262144, 256, true},
+    // Gemma 4's bounded recipes take the engine's 4,096-row default chunk
+    // since M3.7 lifted the M3.5 1,024 / 256 caps (31d308719).
+    {"Gemma26", "gemma26", 262144, 4096, true},
+    {"Gemma31", "gemma31", 262144, 4096, true},
 }};
 
 bool Finite(std::span<const float> row, std::size_t width) {
@@ -145,7 +148,8 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     entry.name = "gemma";
     entry.overrides["context"] = std::int64_t{4096};
     entry.overrides["max_slots"] = std::int64_t{2};
-    // In particular, keep the approved 26B/31B default prefill recipes.
+    // In particular, keep the approved 26B/31B default prefill recipes
+    // (no prefill_chunk override).
     life->config.models.push_back(std::move(entry));
     life->options.diagnostic_budget_cap_bytes = kExecutionCap;
     // The full rows and a conservative spill page-cache bound are paid
@@ -227,7 +231,12 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     if (model->logit_width() != profile().vocab ||
         model->settings().prefill_chunk.value != profile().prefill ||
         model->settings().context.value != 4096 || model->settings().max_slots.value != 2)
-      return std::unexpected("published artifact changed the approved execution recipe");
+      return std::unexpected(
+          std::format("published artifact changed the approved execution recipe: logit width {}, "
+                      "prefill_chunk {} ({}), context {}, max_slots {}",
+                      model->logit_width(), model->settings().prefill_chunk.value,
+                      model->settings().prefill_chunk.basis, model->settings().context.value,
+                      model->settings().max_slots.value));
     rt::SwapParts activation;
     if (auto active = life->server->Activate(*model, activation); !active) return active;
     const auto state_bound = model->StateBytesThrough(4096);
@@ -415,6 +424,16 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
 };
 
 TEST_P(GemmaNativeV1ServingGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  // The check compares two requests bit for bit, so both must decode the same
+  // way. History-copy drafts are on by default for these stores (qualified
+  // GGUF Gemma 3/4 since c6f1a75f3; abfdd3e84 broadened qualification) and
+  // propose from earlier requests' histories too (the cross-history pool,
+  // 46885f974): the first request finds nothing and decodes plain, finishing
+  // it publishes its history, and the second's identical prompt then runs
+  // multi-row verifies, whose rows are not bit-identical to one-row decodes
+  // unless exact_verify is set (D-092; RE-105). Plain decode on both sides
+  // keeps what is compared the prompt's token publication alone.
+  life->config.models.front().overrides["history_rows"] = std::int64_t{0};
   const auto started = Start();
   ASSERT_TRUE(started) << (started ? "" : started.error());
   const auto checked = llmp::test::CheckPromptPublication(

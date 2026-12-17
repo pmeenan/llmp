@@ -37,6 +37,9 @@ FORMAT_CATALOG = "llmp-archive-catalog"
 ROOT_MARKER = "llmp-archive-root.json"
 WRITER_GUARD = ".llmp-writer"  # atomic directory creation is the cross-host exclusion
 WRITER_OWNER = "owner.json"
+# The per-user, host-local flock that serializes recovery: fixed across launches,
+# independent of TMPDIR and /run/user availability (tests point it at their own file).
+WRITER_MUTEX = pathlib.Path(f"/tmp/llmp-archive-writer-{os.getuid()}.lock")
 MANIFEST = "llmp-archive.json"
 PARTIAL = ".llmp-partial."
 TMP = ".llmp-tmp."
@@ -288,9 +291,8 @@ def writer_lock(root: pathlib.Path, *, no_wait: bool = False, log=None):
     recovered; unknown/foreign ownership is never stolen by age.
     """
     ensure_root(root)
-    # Fixed across launches, independent of TMPDIR and /run/user availability.
     # Matching the held inode is also required before recovering any dead owner.
-    lock_path = pathlib.Path(f"/tmp/llmp-archive-writer-{os.getuid()}.lock")
+    lock_path = WRITER_MUTEX
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     guard, owned = root / WRITER_GUARD, False
     try:

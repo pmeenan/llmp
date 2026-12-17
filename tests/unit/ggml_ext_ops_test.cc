@@ -74,6 +74,7 @@
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/nvfp4_grouped_mma.cuh"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
@@ -269,6 +270,12 @@ class GgmlExtOpsTest : public ::testing::Test {
 
   ggml_context* c() const { return arena_->context(); }
   LaunchContext& launch() { return *launch_; }
+  // A new arena for a test that makes more tensors than one holds (the old
+  // tensors' device memory stays bound until TearDown).
+  void FreshArena() {
+    Finish();
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+  }
 
   // Binds `tensor` to new device memory holding `data` if given (bytes).
   template <typename T = float>
@@ -18113,6 +18120,215 @@ TEST_F(GgmlExtOpsTest, VecQGluQ8MatchesSeparateGluAndQuantize) {
             Place(kg::VecQ(c(), dwu, q8_in, nullptr, tokens, false, dwg, kg::VecQGlu::kSwiglu));
         ggml_tensor* d_fused_q8 = Place(kg::QuantizeQ8(c(), d_fused_glu));
         EXPECT_FALSE(kg::CheckVecQGluQ8(d_fused_glu, d_fused_q8).has_value());
+      }
+    }
+  }
+}
+
+// D-092: a row-invariant plan's norm/RoPE (SetNormRopeOneToken) gives each of
+// several tokens its one-token launch's row bit for bit, at positions past 0
+// (where the rotation is not the identity) and for heads of 128 and 256.
+TEST_F(GgmlExtOpsTest, NormRopeOneTokenLaunchGivesEachTokenItsOneTokenRow) {
+  constexpr std::int64_t kHeads = 8;
+  constexpr float kEps = 1e-6f;
+  for (const std::int64_t d : {std::int64_t{128}, std::int64_t{256}}) {
+    for (const std::int64_t tokens : {std::int64_t{2}, std::int64_t{4}, std::int64_t{7}}) {
+      FreshArena();
+      const auto n = static_cast<std::size_t>(d * kHeads);
+      const std::vector<float> x_h = Normal(1701, n * static_cast<std::size_t>(tokens), 1.0f);
+      const std::vector<float> w_h = Normal(1702, static_cast<std::size_t>(d), 1.0f);
+      const auto run = [&](std::span<const float> x_part, std::span<const std::int32_t> pos_h,
+                           bool one) {
+        const auto t = static_cast<std::int64_t>(pos_h.size());
+        ggml_tensor* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, kHeads, t),
+                               std::vector<float>(x_part.begin(), x_part.end()));
+        ggml_tensor* w = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), w_h);
+        ggml_tensor* pos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, t),
+                                 std::vector<std::int32_t>(pos_h.begin(), pos_h.end()));
+        ggml_tensor* norm = Place(ggml_rms_norm(c(), x, kEps));
+        ggml_tensor* mul = Place(ggml_mul(c(), norm, w));
+        ggml_tensor* rope =
+            Place(ggml_rope_ext(c(), mul, pos, nullptr, static_cast<int>(d), GGML_ROPE_TYPE_NEOX,
+                                4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f));
+        if (one) kg::SetNormRopeOneToken(norm);
+        EXPECT_TRUE(kg::CheckGemmaNormRope(norm, mul, rope).has_value());
+        Launched(kg::RunGemmaNormRope(launch(), norm, mul, rope), "norm/RoPE");
+        return Download<float>(rope);
+      };
+      std::vector<std::int32_t> pos_all;
+      for (std::int64_t t = 0; t < tokens; ++t)
+        pos_all.push_back(static_cast<std::int32_t>(1 + 37 * t));
+      const auto all = run(x_h, pos_all, true);
+      ASSERT_EQ(all.size(), n * static_cast<std::size_t>(tokens));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const auto at = static_cast<std::size_t>(t) * n;
+        const auto one = run(std::span(x_h).subspan(at, n),
+                             std::span(pos_all).subspan(static_cast<std::size_t>(t), 1), false);
+        EXPECT_TRUE(std::memcmp(one.data(), all.data() + at, n * sizeof(float)) == 0)
+            << "D " << d << ", " << tokens << " tokens: token " << t;
+      }
+    }
+  }
+}
+
+// D-092: a row-invariant verify runs decode's Q8_1 products over several
+// tokens, each token's sums its one-token decode step's bit for bit: llmp.q8_1,
+// llmp.rms_norm_mul_q8 (elided), llmp.vecq dense and GLU under
+// SetVecQOneToken, llmp.vecq.siblings and llmp.vecq.glu_q8.
+TEST_F(GgmlExtOpsTest, DecodeQ8ProductsGiveEachTokenItsOneTokenSums) {
+  constexpr std::int64_t kInner = 2560;
+  const auto same = [](const std::vector<std::uint8_t>& all, std::size_t token,
+                       const std::vector<std::uint8_t>& one) {
+    return std::equal(one.begin(), one.end(),
+                      all.begin() + static_cast<std::ptrdiff_t>(token * one.size()));
+  };
+  const auto bytes = [&](ggml_tensor* t) { return Download<std::uint8_t>(t); };
+  for (const std::int64_t tokens : {std::int64_t{2}, std::int64_t{4}, std::int64_t{7}}) {
+    FreshArena();
+    const auto x_v = Normal(4101U + static_cast<unsigned>(tokens),
+                            static_cast<std::size_t>(kInner * tokens), 0.7f);
+    const auto w_v = Normal(4102U, static_cast<std::size_t>(kInner), 0.5f);
+    ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kInner), w_v);
+    // The T-token inputs, and each token's own one-token inputs.
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, tokens), x_v);
+    ggml_tensor* q8 = Place(kg::QuantizeQ8(c(), tx));
+    Launched(kg::RunQuantizeQ8(launch(), q8), "q8_1");
+    ggml_tensor* norm = Place(ggml_rms_norm(c(), tx, 1e-6f));
+    ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+    ggml_tensor* nq8 = Place(kg::QuantizeQ8(c(), mul));
+    ASSERT_TRUE(kg::CheckRmsNormMulQ8(norm, mul, nq8));
+    Launched(kg::RunRmsNormMulQ8(launch(), norm, mul, nq8, false), "rms_norm_mul_q8.elide");
+    std::vector<ggml_tensor*> q8s;
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      SCOPED_TRACE(std::format("tokens={} token={}", tokens, t));
+      const std::vector<float> row(x_v.begin() + (t * kInner), x_v.begin() + ((t + 1) * kInner));
+      ggml_tensor* x1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, 1), row);
+      ggml_tensor* q1 = Place(kg::QuantizeQ8(c(), x1));
+      Launched(kg::RunQuantizeQ8(launch(), q1), "q8_1 one");
+      EXPECT_TRUE(same(bytes(q8), static_cast<std::size_t>(t), bytes(q1))) << "llmp.q8_1";
+      ggml_tensor* n1 = Place(ggml_rms_norm(c(), x1, 1e-6f));
+      ggml_tensor* m1 = Place(ggml_mul(c(), n1, tw));
+      ggml_tensor* nq1 = Place(kg::QuantizeQ8(c(), m1));
+      Launched(kg::RunRmsNormMulQ8(launch(), n1, m1, nq1, false), "rms_norm_mul_q8.elide one");
+      EXPECT_TRUE(same(bytes(nq8), static_cast<std::size_t>(t), bytes(nq1)))
+          << "llmp.rms_norm_mul_q8.elide";
+      q8s.push_back(q1);
+    }
+    for (const ggml_type type :
+         {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+      SCOPED_TRACE(std::format("type={} tokens={}", ggml_type_name(type), tokens));
+      // Products: a dense one, two siblings, and a GLU of 4,096 rows (the
+      // width llmp.vecq.glu_q8 takes) and of 2,048 (llmp.vecq's GLU).
+      const auto weight = [&](std::int64_t rows, std::uint64_t seed) {
+        return Place(ggml_new_tensor_2d(c(), type, kInner, rows),
+                     Quantize(type, kInner, rows, seed).bytes);
+      };
+      ggml_tensor* wd = weight(2048, 4110);
+      ggml_tensor* ws = weight(512, 4111);
+      ggml_tensor* wu = weight(4096, 4112);
+      ggml_tensor* wg = weight(4096, 4113);
+      ggml_tensor* wu2 = weight(2048, 4114);
+      ggml_tensor* wg2 = weight(2048, 4115);
+      const auto run = [&](ggml_tensor* in, std::int64_t n, bool one_token) {
+        std::array<ggml_tensor*, 6> out{};
+        out[0] = Place(kg::VecQ(c(), wd, in, nullptr, n, false));
+        out[1] = Place(kg::VecQ(c(), wd, in, nullptr, n, false));
+        out[2] = Place(kg::VecQ(c(), ws, in, nullptr, n, false));
+        out[3] = Place(kg::VecQ(c(), wu, in, nullptr, n, false, wg, kg::VecQGlu::kGeGlu));
+        out[4] = Place(kg::QuantizeQ8(c(), out[3]));
+        out[5] = Place(kg::VecQ(c(), wu2, in, nullptr, n, false, wg2, kg::VecQGlu::kGeGlu));
+        for (auto* node : {out[0], out[1], out[2], out[3], out[5]}) {
+          if (one_token) kg::SetVecQOneToken(node);
+        }
+        Launched(kg::RunVecQ(launch(), out[0]), "vecq");
+        const std::array sibs{out[1], out[2]};
+        Launched(kg::RunVecQSiblings(launch(), sibs), "vecq.siblings");
+        // A wide K-quant GLU keeps VecQ's own GLU form (CheckVecQGluQ8) at
+        // every token count, one token's included.
+        if (kg::CheckVecQGluQ8(out[3], out[4])) {
+          Launched(kg::RunVecQGluQ8(launch(), out[3], out[4]), "vecq.glu_q8");
+        } else {
+          Launched(kg::RunVecQ(launch(), out[3]), "vecq wide glu");
+          Launched(kg::RunQuantizeQ8(launch(), out[4]), "vecq wide glu q8_1");
+        }
+        Launched(kg::RunVecQ(launch(), out[5]), "vecq glu");
+        return out;
+      };
+      const auto all = run(q8, tokens, true);
+      std::array<std::vector<std::uint8_t>, 6> got;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        if (i != 3) got[i] = bytes(all[i]);
+      }
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const auto one = run(q8s[static_cast<std::size_t>(t)], 1, false);
+        for (const auto [i, name] : std::array<std::pair<std::size_t, std::string_view>, 5>{
+                 {{0, "llmp.vecq"},
+                  {1, "llmp.vecq.siblings"},
+                  {2, "llmp.vecq.siblings (second)"},
+                  {4, "llmp.vecq.glu_q8 (or wide GLU)"},
+                  {5, "llmp.vecq GLU"}}}) {
+          EXPECT_TRUE(same(got[i], static_cast<std::size_t>(t), bytes(one[i])))
+              << name << " token " << t;
+        }
+      }
+    }
+  }
+}
+
+// D-092: the lowering joins sibling llmp.vecq products as it finds them
+// eligible (VecQSiblingsCompatible). A one-token decode step joins wide
+// K-quant siblings that a multi-token product keeps apart for VecQMmaKernel;
+// a row-invariant plan's products (SetVecQOneToken) join as the one-token
+// step's do, so each token's sums equal the decode step's bit for bit.
+TEST_F(GgmlExtOpsTest, OneTokenVecQSiblingsJoinAsTheirOneTokenStepDoes) {
+  constexpr std::int64_t kInner = 2560;
+  struct Wide {
+    ggml_type type;
+    std::int64_t rows;  // the narrowest the multi-token rule keeps apart
+  };
+  for (const auto& [type, wide] :
+       {Wide{GGML_TYPE_Q4_K, 8192}, Wide{GGML_TYPE_Q5_K, 4096}, Wide{GGML_TYPE_Q6_K, 32768}}) {
+    for (const std::int64_t tokens : {std::int64_t{2}, std::int64_t{4}, std::int64_t{7}}) {
+      SCOPED_TRACE(std::format("type={} tokens={}", ggml_type_name(type), tokens));
+      FreshArena();
+      const auto x_v = Normal(4301U + static_cast<unsigned>(tokens),
+                              static_cast<std::size_t>(kInner * tokens), 0.7f);
+      const auto weight = [&](std::int64_t rows, std::uint64_t seed) {
+        return Place(ggml_new_tensor_2d(c(), type, kInner, rows),
+                     Quantize(type, kInner, rows, seed).bytes);
+      };
+      ggml_tensor* wq = weight(wide, 4310);
+      ggml_tensor* wk = weight(1024, 4311);
+      // As the lowering runs two sibling products over one Q8_1 input.
+      const auto run = [&](std::span<const float> x, std::int64_t n, bool one_token) {
+        ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, n),
+                                std::vector<float>(x.begin(), x.end()));
+        ggml_tensor* q8 = Place(kg::QuantizeQ8(c(), tx));
+        Launched(kg::RunQuantizeQ8(launch(), q8), "q8_1");
+        std::array<ggml_tensor*, 2> out{Place(kg::VecQ(c(), wq, q8, nullptr, n, false)),
+                                        Place(kg::VecQ(c(), wk, q8, nullptr, n, false))};
+        if (one_token) {
+          for (ggml_tensor* node : out) kg::SetVecQOneToken(node);
+        }
+        // Joined at one token, and so under SetVecQOneToken at any count.
+        EXPECT_TRUE(kg::VecQSiblingsCompatible(out[0], out[1]));
+        // Without it, several tokens keep wide K-quants apart.
+        ggml_tensor* plain = Place(kg::VecQ(c(), wq, q8, nullptr, n, false));
+        EXPECT_EQ(kg::VecQSiblingsCompatible(plain, out[1]), n == 1);
+        Launched(kg::RunVecQSiblings(launch(), out), "vecq.siblings");
+        return std::array{Download<std::uint8_t>(out[0]), Download<std::uint8_t>(out[1])};
+      };
+      const auto all = run(x_v, tokens, true);
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const auto one = run(std::span(x_v).subspan(static_cast<std::size_t>(t * kInner),
+                                                    static_cast<std::size_t>(kInner)),
+                             1, false);
+        for (std::size_t i = 0; i < one.size(); ++i) {
+          EXPECT_TRUE(std::equal(one[i].begin(), one[i].end(),
+                                 all[i].begin() + static_cast<std::ptrdiff_t>(
+                                                      static_cast<std::size_t>(t) * one[i].size())))
+              << "product " << i << " token " << t;
+        }
       }
     }
   }

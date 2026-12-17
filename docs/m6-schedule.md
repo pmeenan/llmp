@@ -69,27 +69,31 @@ Two slices in one group never build at once.
 
 Status: `queued` · `building` · `review` · `xreview` (cross-family) · `landed <sha>` · `blocked`
 
+**Fix batches** (owner, 2026-12-16): pre-existing failures are fixed in batches, not one slice each. Failures a merge check finds go on one list; one fixer per batch (split only by non-overlapping area); one shared Spark copy per host, one build and one models run per affected group per batch; one adversarial review where kernels are touched, then one Astra + Gemini review of the batch; one commit `[M6] Fix pre-existing test failures (batch N)`. Batch 1: F1, F3, F5, F7, F9 (+F2, F4 if ready). Batch 2: F2/F4 if not in 1, F8 (+ Qwen3.8 joined-MTP, image and DSV4 once imported), F10, F11, F6.
+
+**Review gates and merge builds** (owner, 2026-12-16, after an independent Gemini progress review): the full review chain (Opus adversarial, then Astra and Gemini) runs only on heavy-path slices (R3d, R4, R5, R6, P2, P4); plumbing slices and test-fix batches get one Gemini review plus the orchestrator's check. Batch merge checks build narrowed (`-DLLMP_CUDA_ARCHITECTURES=121`); the universal build runs at checkpoints (every 3–5 slices) and closeout. Scope unchanged: every M6 item stays, and every failure found is still fixed (correctness over a fast exit).
+
 | ID | Slice | Depends | Groups | Status |
 | --- | --- | --- | --- | --- |
 | A1 | `/healthz` + `/readyz` on the chat listener | — | API | landed |
 | A2 | Metrics snapshot + Prometheus exposition (new `runtime/metrics.*`) | — | — | landed a7598d40 |
-| A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | building |
+| A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | landed ce575ac46 (sparkDash observation open) |
 | B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | landed |
 | B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | queued |
 | B3 | Request classes, streaming max queue wait, progress events (D-042) | — | API, CFG | queued |
 | R0 | State-block sharing design + spike → chose per-tensor extent aliasing ([design](state-block-sharing.md)) | — | — | landed |
 | R1 | Retention index (entries, identity, lookup, generations, grace, caps, expiry, miss reasons) | — | — | landed cd85caf8 |
-| R2 | Retention claims in the catalog; D-050 M6 rows | R1 | CAT | merging |
-| R3a | VMM provider: several mappings of one backing, release guard, fake backend, GPU alias test | R0 | providers | xreview |
+| R2 | Retention claims in the catalog; D-050 M6 rows | R1 | CAT | landed a5e2ddbbc |
+| R3a | VMM provider: several mappings of one backing, release guard, fake backend, GPU alias test | R0 | providers | landed c252511d0 |
 | R3b | State contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout | R0 | model | landed |
-| R3c | Catalog: shared state block charged once, places and holders; invariants (R2 claims attach) | R3a, R2 | CAT | queued |
-| R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | queued |
+| R3c | Catalog: shared state block charged once, places and holders; invariants (R2 claims attach) | R3a, R2 | CAT | landed 5d2c3dac4 |
+| R3d | `LiveState`: adopt, publish, copy-on-write guard, `SpillTrack` | R3a–c | LLM | review (adv 05902713) |
 | R3e | Serving: branch regions decoupled from slots; peer pages / shared-prefix entries become forks; fork cost vs copy | R3d, R4 | LLM, CORE | queued |
-| R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | queued |
+| R4 | Entries wired into serving (admission, publish at retirement, usage counts) | R1–R3, P1 | CORE, LLM | building on R3d v1 (61780ae9) |
 | R5 | Entry spill (block-granular, digest on restore, `S_spill`, write budget, storage scheduling) | R4 | LLM, CORE | queued |
 | R6 | Victim order + maintenance sweep, `M_state` caps | R2, R4 | CAT, CORE | queued |
 | P1 | Per-model residency records (no behaviour change) | — | CORE | landed |
-| P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | queued |
+| P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | review (adv a2f582d5) |
 | P3 | Per-model / disjoint-range workspace backing | — | PN | landed |
 | P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | queued |
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
@@ -109,10 +113,20 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | D2 | Perfetto trace export | — | — | landed |
 | W1 | Warm jobs (measure first) | P2 | — | queued |
 | G1 | Discrete-GPU A→B→A (secondary, not an exit criterion) | P2, R5 | — | queued |
-| F1 | Failures found on main (owner, 2026-12-15: pre-existing failures are fixed too): absent model-test artifacts and group lists, Gemma FailedPartialLoad, old-CTest guard, stale tools/tests | — | — | merging |
-| F2 | Shared-set failures: cuBLAS route drift (F16 strided-batched threshold), exact-extent provisional bind, stale kernel-name tests, archive-lock isolation | — | kernels | review |
-| F4 | Exact verify row invariance (decode measured-winner VecQ not row-invariant; gemma26 position-dependent) | — | kernels | building |
-| F5 | Llama 3.2 Q8_0/Q4_K_M KL bound failures | — | kernels | building |
-| F3 | ExLlamaV3 kept-kernel closure audit; Gemma mixed vs homogeneous arms | — | — | building |
+| F1 | Failures found on main (owner, 2026-12-15: pre-existing failures are fixed too): absent model-test artifacts and group lists, Gemma FailedPartialLoad, old-CTest guard, stale tools/tests | — | — | landed (fix batch 1) |
+| F2 | Shared-set failures: cuBLAS route drift (F16 strided-batched threshold), exact-extent provisional bind, stale kernel-name tests, archive-lock isolation | — | kernels | xreview |
+| F4 | Exact verify row invariance (decode measured-winner VecQ not row-invariant; gemma26 position-dependent) | — | kernels | landed (fix batch 1) |
+| F5 | Llama 3.2 Q8_0/Q4_K_M KL bound failures | — | kernels | landed (fix batch 1) |
+| F3 | ExLlamaV3 kept-kernel closure audit; Gemma mixed vs homogeneous arms | — | — | landed (fix batch 1) |
+| F6 | Capability gating in the ExLlamaV3 build and MoE dispatch (hard-coded `121-real`; `PickWide` on the Blackwell class) | — | kernels | queued |
+| F7 | Qwen3.8 serving tests pin importer-output `manifest.json` bytes (stale after a same-ID re-import) | — | — | landed (fix batch 1) |
+| F8 | `GemmaNativeV1ServingGpu` fails on main (approved recipe check on Gemma 4; Gemma 3 frozen digests) | — | — | landed (fix batch 1) |
+| F9 | `test_fast_abba` fails under host load (negative slope from stub timing) | — | — | landed (fix batch 1) |
+| F10 | Wall-clock asserts in the shared set (conditional-graph gap, NVFP4 cancel guard, autotune timing) | — | — | done; batch 2 (timing label + deterministic coalescing seam) |
+| F11 | Gemma 3 default verify differs between 2 and 4 rows (`MultiRowStepsAreInvariantBitForBit`) | — | kernels | done; batch 2 (re-gated on quality, bounds-v6) |
+| F12 | Gemma2 JoinedPromptsPastTheRing intermittent (heads/state between servers, history after restart) | — | LLM | done; batch 2 (autotune re-race flipped execution identity → kept conversations refused on restart; workload-keyed cache) |
+| F13 | Gemma 2 independent quality evidence after F8's digest re-record (rerun cb410f9c5's llama.cpp qgate) | F8 | LLM | landed (fix batch 1) |
+| F14 | Model tests blocked by missing host inputs (gemma3-depth ids.i32, m35-p5 h264 video, Gemma 4 artifacts on spark-b): inventory and restore from recipes | — | TOOLS | done; batch 2 (references/ found wiped 2026-11-30 on both Sparks; p5, docin2c, p6a forced1 restored) |
+| F15 | Restore remaining model-test references (m35-p4/p3a3/audio3/p3b1b/p1c/p5c/p6a f32cuda/ink3, qwen-image native, qwen2-oracles, q4-head) and missing artifacts; guard cleanups against deleting test inputs | F14 | TOOLS | building (e7616e4d); rescoped: models tests skip when model absent (owner) |
 
 Critical path: R0 → R3a–d → R4 (also P1, R1, R2) → R5/R6 → M0b → M0p → M1.

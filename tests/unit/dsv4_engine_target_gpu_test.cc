@@ -101,11 +101,18 @@ Status File(const fs::path& path, std::uint64_t bytes, std::string_view digest) 
   return {};
 }
 Status Metadata(const fs::path& artifact) {
-  // The semantic artifact ID differs from the serialized manifest's digest.
-  if (auto s = File(artifact / "manifest.json", 14757,
-                    "115009913ef53b64002af7c1bf2a0d70888211f9d0fa3351951203d754c461b6");
-      !s)
-    return s;
+  // manifest.json and spec.json are importer output that a re-import changes
+  // under the same ID; Artifact::Open checks both. They are only bounded before
+  // parsing: the manifest at about 4x its measured 14,757 bytes (far below
+  // artifact::kMaxManifestBytes), the spec at 1 MiB, which also bounds its
+  // JSON value count.
+  for (const auto& [name, limit] : {std::pair{"manifest.json", std::uintmax_t{64 * 1024}},
+                                    std::pair{"spec.json", std::uintmax_t{kMiB}}}) {
+    std::error_code ec;
+    const auto size = fs::file_size(artifact / name, ec);
+    if (ec || size > limit)
+      return std::unexpected(std::string("absent or over-bound DeepSeek metadata: ") + name);
+  }
   if (auto s = File(artifact / "index.json", 5058896,
                     "4f84772b3cfa5912e6a5ece00f438b9b8ac330679dd848a1896810f7d48a8e80");
       !s)

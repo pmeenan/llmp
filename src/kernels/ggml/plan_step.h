@@ -64,10 +64,11 @@ struct DeviceChoices {
   std::function<bool(const ggml_tensor*)> compact_relu2_q8_fits = nullptr;
   // A speculative verify's plan (D-092): every matrix product of up to
   // kRowsMaxColumns columns (tokens) runs a row-invariant implementation
-  // (the quantized ones llmp.mul_mat*.mmvq_rows, the float ones MMVF),
-  // whatever upstream would route it to, so that each row equals the
-  // one-row plan's; a wider product is refused. Everything else as
-  // upstream.
+  // (the quantized ones llmp.mul_mat*.mmvq_rows, or llmp.vecq one token at
+  // a time where the one-row step's measured winner is VecQ; the float ones
+  // MMVF), whatever upstream would route it to, so that each row equals the
+  // one-row plan's; a wider product is refused. A fused norm/RoPE takes
+  // its one-token launch. Everything else as upstream.
   bool row_invariant = false;
   // Planned without upstream's fusion, an RMSNorm and the mul that scales
   // it (RmsNormMulFusionAt's structural conditions) still run as the fused

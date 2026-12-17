@@ -884,6 +884,7 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
       .decomposed = std::move(decomposed),
       .missing_numerical = std::move(rewritten->missing_numerical),
       .dropped_rewrites = std::move(rewritten->dropped),
+      .row_invariant = options.row_invariant || policy.row_invariant,
       .owner_row_invariant =
           !Disabled(policy, "owner_row_invariant") && options.shape != nullptr &&
           options.shape->segments.size() > 1 &&

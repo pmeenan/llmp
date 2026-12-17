@@ -197,8 +197,14 @@ fs::path Store() { return fs::path(llmp::test_support::V1Store()); }
 // A streaming, fixed-stack identity preflight authenticates the metadata
 // counts used above without constructing JSON, artifacts or tokenizers.
 // The actual Server installs its catalog payment before reading them again.
-// An artifact's files are under the v1 store, the tokenizer assets under the
-// models directory.
+// The index, the spec (whose JSON values the allowance above pays for) and the
+// kept meta files are pinned by bytes. manifest.json is not: it records the
+// importer's build and output, which a re-import changes under the same
+// artifact ID (artifact/identity.h). It is only bounded here; the Server's
+// open checks it against the ID and its content digest.
+// About 3.7x the largest measured manifest (69,223 bytes), far below
+// artifact::kMaxManifestBytes.
+constexpr std::uint64_t kMaxManifestBytes = 256 * 1024;
 struct FixtureFile {
   std::string_view artifact, path;
   std::uint64_t bytes;
@@ -206,20 +212,19 @@ struct FixtureFile {
 };
 constexpr std::array kFixtureFiles{
     FixtureFile{kModelOpt,
+                "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/spec.json",
+                176905ULL, "a0616ef9ffcc02c44ada33a76ce4b3c682870ef851b7c249d058f515e5f32aeb"},
+    FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/index.json",
                 8243777ULL, "aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"},
     FixtureFile{kModelOpt,
-                "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/manifest.json",
-                69190ULL, "93adfbe3efa0c3ecca931efea0f356e3678c445798cf5c940f43ac4f6af02593"},
-    FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
+    FixtureFile{kGguf, "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/spec.json",
+                125783ULL, "0bb713b43ae3c7be705ccba91e03616ab2fb3aa05e24a7a1e5b026fdec1595c7"},
     FixtureFile{kGguf,
                 "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/index.json",
                 6391531ULL, "40803567725558418f1993e1c50948870d92ea7022fea40151846334fbd03d70"},
-    FixtureFile{kGguf,
-                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/manifest.json",
-                26385ULL, "61827c2fdd87aabd0ee6371054358b6f90433d9452ceef1910edcbe130268be1"},
     FixtureFile{kGguf,
                 "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.kv.gguf",
@@ -232,11 +237,10 @@ constexpr std::array kFixtureFiles{
                 "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00003.kv.gguf",
                 106ULL, "2fd68e0dc3770fdd9e4d52a5e9570394855926807e0e020b879651ded2b004c6"},
+    FixtureFile{kMtp, "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/spec.json",
+                181430ULL, "5ad45128ab6cbbdda3bca64fd1a5dba3fc59522c310fb412b865998d2977191c"},
     FixtureFile{kMtp, "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/index.json",
                 159859ULL, "c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},
-    FixtureFile{kMtp,
-                "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/manifest.json",
-                4621ULL, "0db75e9681d2b53ec98da4f5bcfd9dbd05cd7b02b9fd0d2217769810b44145c5"},
     FixtureFile{kMtp,
                 "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
@@ -253,6 +257,14 @@ constexpr std::array kFixtureFiles{
 };
 
 rt::Status CheckFixture(std::string_view id, bool mtp) {
+  for (const auto artifact : {id, kMtp}) {
+    if (artifact == kMtp && id != kMtp && !mtp) continue;
+    const auto path = Store() / artifact / "manifest.json";
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::uint64_t>(st.st_size) > kMaxManifestBytes)
+      return std::unexpected("serving manifest is absent or over its bound: " + path.string());
+  }
   for (const auto& file : kFixtureFiles) {
     if (file.artifact != id && !(mtp && file.artifact == kMtp)) continue;
     const auto path = Store() / file.path;

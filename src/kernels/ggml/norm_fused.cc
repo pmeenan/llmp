@@ -48,6 +48,12 @@ std::expected<void, KernelFailure> Norm(const ggml_tensor* norm, const ggml_tens
 }
 }  // namespace
 
+void SetNormRopeOneToken(ggml_tensor* norm) { norm->op_params[1] = 1; }
+
+bool NormRopeOneToken(const ggml_tensor* norm) {
+  return norm != nullptr && norm->op == GGML_OP_RMS_NORM && norm->op_params[1] == 1;
+}
+
 std::expected<void, KernelFailure> CheckGemmaNormRope(const ggml_tensor* norm,
                                                       const ggml_tensor* mul,
                                                       const ggml_tensor* rope) {

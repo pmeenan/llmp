@@ -51,6 +51,17 @@ def load_tool(name):
 archive_model = load_tool("archive-model")
 archive_catalog = load_tool("archive-catalog")
 stage_model = load_tool("stage-model")
+HOST_WRITER_MUTEX = arc.WRITER_MUTEX
+
+
+def setUpModule():
+    # No test takes the host's writer mutex: a real download may hold it.
+    mutex_dir = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(mutex_dir.cleanup)
+    unittest.addModuleCleanup(setattr, arc, "WRITER_MUTEX", HOST_WRITER_MUTEX)
+    arc.WRITER_MUTEX = pathlib.Path(mutex_dir.name) / "writer.lock"
+
+
 REAL_SLEEP = arc.sleep
 arc.sleep = lambda seconds: time.sleep(min(seconds, 0.01))
 archive_model.WAIT_POLL = 0.05
@@ -441,23 +452,26 @@ class RobustnessTest(ArchiveCase):
     def test_lock_is_cross_process_and_released_after_errors(self):
         arc.open_root(self.root, create=True)
         code = ("import sys,pathlib;sys.path.insert(0,sys.argv[1]);import llmp_archive as a\n"
+                "a.WRITER_MUTEX=pathlib.Path(sys.argv[3])\n"
                 "try:\n with a.writer_lock(pathlib.Path(sys.argv[2]),no_wait=True): pass\n"
                 "except a.WriterBusy: sys.exit(3)")
+        argv = [sys.executable, "-c", code, str(TOOLS), str(self.root), str(arc.WRITER_MUTEX)]
         with self.assertRaisesRegex(RuntimeError, "stop"):
             with arc.writer_lock(self.root):
-                blocked = subprocess.run([sys.executable, "-c", code, str(TOOLS), str(self.root)],
-                                         capture_output=True)
+                blocked = subprocess.run(argv, capture_output=True)
                 self.assertEqual(blocked.returncode, 3, blocked.stderr)
                 raise RuntimeError("stop")
         self.assertFalse((self.root / arc.WRITER_GUARD).exists())
-        free = subprocess.run([sys.executable, "-c", code, str(TOOLS), str(self.root)], capture_output=True)
+        free = subprocess.run(argv, capture_output=True)
         self.assertEqual(free.returncode, 0, free.stderr)
 
     def test_crashed_local_owner_is_recovered_without_a_timeout(self):
         arc.open_root(self.root, create=True)
         code = ("import sys,pathlib,os;sys.path.insert(0,sys.argv[1]);import llmp_archive as a\n"
+                "a.WRITER_MUTEX=pathlib.Path(sys.argv[3])\n"
                 "with a.writer_lock(pathlib.Path(sys.argv[2])): os._exit(0)")
-        crash = subprocess.run([sys.executable, "-c", code, str(TOOLS), str(self.root)], capture_output=True)
+        argv = [sys.executable, "-c", code, str(TOOLS), str(self.root), str(arc.WRITER_MUTEX)]
+        crash = subprocess.run(argv, capture_output=True)
         self.assertEqual(crash.returncode, 0, crash.stderr)
         self.assertTrue((self.root / arc.WRITER_GUARD).is_dir())
         messages = []
@@ -474,6 +488,7 @@ class RobustnessTest(ArchiveCase):
             sys.path.insert(0, sys.argv[1])
             from test_archive import archive_model, FakeHub, FakeResponse, arc
             base = pathlib.Path(sys.argv[2])
+            arc.WRITER_MUTEX = pathlib.Path(sys.argv[3])
             class BlockedResponse(FakeResponse):
                 def read(self, size=-1):
                     (base / 'reading').write_text('ready')
@@ -490,7 +505,8 @@ class RobustnessTest(ArchiveCase):
                                         '--archive', str(base / 'nas'), '--init-root'], hub=hub))
             """)
         env = dict(os.environ, LLMP_ARCHIVE_PROGRESS_SOCKET="", LLMP_ARCHIVE_PROGRESS_SESSION="")
-        proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(TOOLS / "tests"), str(self.tmp)],
+        proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(TOOLS / "tests"), str(self.tmp),
+                                 str(arc.WRITER_MUTEX)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         try:
             def wait_for(name):
@@ -549,10 +565,12 @@ class RobustnessTest(ArchiveCase):
         self.assertFalse(arc._owner_dead(dict(dead, mount_namespace=-1), mine))
 
     def test_local_mutex_does_not_depend_on_temporary_directory_settings(self):
+        # The host's mutex is a fixed path (setUpModule points the tests' at their own file).
+        self.assertEqual(HOST_WRITER_MUTEX, pathlib.Path(f"/tmp/llmp-archive-writer-{os.getuid()}.lock"))
         arc.open_root(self.root, create=True)
         with arc.writer_lock(self.root):
             owner = arc.loads_strict((self.root / arc.WRITER_GUARD / arc.WRITER_OWNER).read_bytes(), "owner")
-            info = pathlib.Path(f"/tmp/llmp-archive-writer-{os.getuid()}.lock").stat()
+            info = arc.WRITER_MUTEX.stat()
             self.assertEqual(owner["local_mutex"], [info.st_dev, info.st_ino])
             with unittest.mock.patch.dict(os.environ, TMPDIR=str(self.tmp), TEMP=str(self.tmp), TMP=str(self.tmp)):
                 with self.assertRaises(arc.WriterBusy):

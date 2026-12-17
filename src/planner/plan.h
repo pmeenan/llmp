@@ -148,6 +148,10 @@ struct StepPlan {
   // Matches whose rewrite failed, left to the primitives (pattern.h
   // ApplyPatterns), anchored at the primitive graph's nodes.
   std::vector<DroppedRewrite> dropped_rewrites{};
+  // Every implementation row-invariant (D-092): PlanOptions::row_invariant
+  // or the policy's row_invariant, the requirement selection honoured. The
+  // lowering launches each row in its one-row configuration.
+  bool row_invariant = false;
   // Several one-row owners retain each owner's scalar product arithmetic
   // (the policy's owner_row_invariant option). Multirow input products retain
   // ordinary batched arithmetic; a selected-output basis may be proved below.

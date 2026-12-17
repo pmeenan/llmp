@@ -5,20 +5,25 @@
 // P3). Every llmpalooza launcher of a kept ExLlamaV3 kernel includes this
 // header (launch.h), as the kernel tables do (tests/unit/exl3_tables.h),
 // and a tooling test (tools/tests/test_sources.py) requires it to name
-// every __global__ kernel the locked subset keeps. Line numbers below are
-// of the locked, patched tree.
+// every __global__ kernel the locked subset keeps or its patches add under
+// the upstream tree. Line numbers below are of the locked, patched tree.
 //
 // Cooperative kernels: exl3_gemm_kernel and exl3_mgemm_kernel, both in
-// quant/exl3_gemm_kernel.cuh, in all 384 instances of the tables
-// tfp_exl3_gemm_kernel_* and tfp_exl3_mgemm_kernel_*; and exl3_gemv_kernel
-// (quant/exl3_gemv_kernel.cuh), in the 24 MCG K2/3/4, 8 3inst K4 and 24 mul1 K2/3/4 instances of
-// llmp/llmp_exl3_kernels.cu.
+// quant/exl3_gemm_kernel.cuh, with their two-blocks-per-SM entry points
+// exl3_gemm_kernel_2cta and exl3_mgemm_kernel_2cta (the same bodies under
+// __launch_bounds__(256, 2); patch 0018), in all 972 instances of the tables
+// tfp_exl3_gemm_kernel_* and tfp_exl3_mgemm_kernel_* (24 integer and 3 half
+// rates, FP16 and FP32 outputs, nine shapes; shapes 8 and 9 are the _2cta
+// entry points); and exl3_gemv_kernel (quant/exl3_gemv_kernel.cuh), in the
+// 24 MCG K2/3/4, 8 3inst K4, 24 mul1 K2/3/4 and 24 half-rate H1/2/3
+// instances of llmp/llmp_exl3_kernels.cu.
 //
 // 1. Launch cooperatively, with every block co-resident:
 //    cudaLaunchCooperativeKernel (or cudaLaunchKernelEx with
 //    cudaLaunchAttributeCooperative) and no more blocks than the occupancy
 //    calculator allows across the device's SMs.
-//    - exl3_gemm_kernel and exl3_mgemm_kernel: a block of
+//    - exl3_gemm_kernel and exl3_mgemm_kernel (and their _2cta entry
+//      points): a block of
 //      EXL3_GEMM_BLOCKDIM[shape] threads (quant/exl3_kernel_map.cuh) and
 //      SMEM_MAX bytes of dynamic shared memory (quant/exl3_gemm_inner.cuh;
 //      raised with cudaFuncSetAttribute first). Upstream's exl3_gemm.cu
@@ -27,13 +32,14 @@
 //    - exl3_gemv_kernel: 512 threads for configuration 0, 256 for 1, no
 //      dynamic shared memory, on (min(n / columns, co-resident blocks), 1,
 //      1) (exl3_gemv.cu, exl3_gemv_try_launch).
-//    - All three call cooperative_groups' grid sync, which traps
-//      (_CG_ABORT, __trap) when the launch was not cooperative, and a trap
-//      loses the CUDA context. exl3_gemm_kernel always reaches one (lines
-//      29 and 49), exl3_gemv_kernel always two (201 and 434).
-//      exl3_mgemm_kernel reaches one only with min_index >= 0 (141),
-//      had_src_list (167) or B_weights (292), and per matrix only below
-//      sm_90 (210, 247).
+//    - All of them call cooperative_groups' grid sync (EXL3_GRID_SYNC
+//      outside ROCm builds), which traps (_CG_ABORT, __trap) when the launch
+//      was not cooperative, and a trap loses the CUDA context.
+//      exl3_gemm_kernel always reaches one (line 58; another between row
+//      slabs, 112), exl3_gemv_kernel always two (213 and 446).
+//      exl3_mgemm_kernel reaches one only with min_index >= 0 (191),
+//      had_src_list (219) or B_weights (349), and per matrix only below
+//      sm_90 (264, 304).
 //    - Their other waits spin on global memory and never trap: the split-K
 //      locks of exl3_gemm_kernel_inner (barrier_acquire, ptx.cuh) and, from
 //      sm_90 on, exl3_mgemm_kernel's group_barrier (ptx.cuh). A grid whose
@@ -47,7 +53,9 @@
 // 2. Give each launch lock slots no concurrently running launch uses.
 //    `locks` is the device context's int buffer (quant/exl3_devctx.cuh:
 //    MAX_TILES_C split-K locks, then 2 * MAX_BARRIERS barrier counters and
-//    sense words at BARRIER_LOCKS_OFFSET), zeroed before first use, as
+//    sense words at BARRIER_LOCKS_OFFSET; past them, from sm_90 on, the
+//    partial-sum slots at EXL3_SLOT_OFFSET, data each block writes before
+//    another reads it), zeroed before first use, as
 //    upstream's DevCtx::get_locks does with cudaMemset. A launch that
 //    completes returns its locks and counters to zero (sense words flip,
 //    which is harmless); one that fails or traps leaves them undetermined,
@@ -57,7 +65,7 @@
 //    MAX_INDICES = 128 entries) in __device__ variables of its compilation
 //    unit, shared by every launch of that unit's kernels on the device, so
 //    two of its launches with min_index >= 0 must not overlap either; it
-//    touches them only then (lines 101-145).
+//    touches them only then (lines 134-194).
 //
 // Ordinary kernels, launched on a normal grid and waiting on no other
 // block: reconstruct_kernel and reconstruct_had_kernel (quant/
@@ -73,18 +81,31 @@
 // (add_kernel_hhf, add_kernel_hfh, add_kernel_hff, add_kernel_fhh,
 // add_kernel_fhf, add_kernel_ffh, add_kernel_fff).
 //
+// The PDL decode GEMV (quant/exl3_gemv_128_pdl.cuh, llmpalooza's own file in
+// the upstream tree, patch 0020 on): exl3_gemv_128_pdl_kernel and
+// exl3_gemv_128_pdl_rot_kernel, ordinary launches of 256 threads
+// (llmp/llmp_exl3_kernels.cu), with programmatic stream serialization when
+// the device has it; each waits for its predecessor with
+// cudaGridDependencySynchronize. No block waits on another: with split-K the
+// last block to arrive at a group's counter in `locks` (atomicAdd) reduces
+// the partials and returns the counter and partial slots to zero, so any
+// grid size completes and rule 2's zero-locks invariant holds.
+//
 // The fused MoE kernels:
-// - Decode (quant/exl3_moe_coop_kernel.cuh, patch 0009):
-//   exl3_moe_coop_rot_kernel, exl3_moe_coop_a_kernel and exl3_moe_coop_b_kernel,
-//   ordinary launches of MOE_COOP_THREADS (512) threads on upstream's grids
-//   (llmp/llmp_exl3_moe.cu, ported from exl3_moe_coop_launch), with the A and
-//   B kernels' dynamic shared memory opted into first (MoeCoopPrepare). No
-//   block waits on another: the last block to arrive at a completion counter
-//   (atomicAdd, arrive_last) finishes the chunk, so any grid size completes.
-//   Their counters (MoeCoopCounterInts) are zero before a launch's A kernel
-//   reads the gate/up ones; llmpalooza's prepare kernel zeroes them on the
-//   same stream before every launch (LaunchContext::MoeCoop), so no state
-//   passes between calls, and the run table is rebuilt by each launch.
+// - Decode (quant/exl3_moe_coop_kernel.cuh, patch 0009 on):
+//   exl3_moe_coop_rot_kernel, exl3_moe_coop_a_kernel,
+//   exl3_moe_coop_a_fused_kernel (gate and up in one pass, patch 0020 on) and
+//   exl3_moe_coop_b_kernel, ordinary launches of 128, 256 or MOE_COOP_THREADS
+//   (512) threads as the instance table says (llmp/llmp_exl3_moe.cu, ported
+//   from exl3_moe_coop_launch), with programmatic stream serialization when
+//   the device has it and the A and B kernels' dynamic shared memory opted
+//   into first (MoeCoopPrepare). No block waits on another: the last block to arrive at
+//   a completion counter (atomicAdd, arrive_last) finishes the chunk, so any
+//   grid size completes. Their counters (MoeCoopCounterInts) are zero before
+//   a launch's A kernel reads the gate/up ones: the rotation kernel, the
+//   first of each launch on the same stream, zeroes them before it lets the
+//   A kernel past its grid-dependency wait, so no state passes between calls,
+//   and the run table is rebuilt by each launch.
 // - Prefill (quant/exl3_moe_kernel.cuh): exl3_moe_kernel, ordinary launch with
 //   dynamic shared memory opted into via cudaFuncSetAttribute before launch and
 //   no cross-block grid sync.

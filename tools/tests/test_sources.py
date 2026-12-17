@@ -75,14 +75,16 @@ class CheckedInLock(unittest.TestCase):
                 self.assertTrue(url.startswith("https://"), f"{cid}: {url}")
 
     def test_core_selection(self):
+        # Core grew in M5: OpenSSL (D-065), libcurl with zlib (`llmp install`, D-064) and
+        # XGrammar with DLPack (constrained output).
         self.assertEqual(srclib.select(srclib.load_lock(), []),
-                         ["cutlass", "ggml", "ds4", "exllamav3", "googletest", "humming", "libjpeg-turbo",
-                          "stb", "tomlplusplus"])
+                         ["openssl", "zlib", "curl", "cutlass", "dlpack", "ggml", "ds4", "exllamav3",
+                          "googletest", "humming", "libjpeg-turbo", "stb", "tomlplusplus", "xgrammar"])
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=True),
                          srclib.select(srclib.load_lock(), []))
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=False),
-                         ["cutlass", "exllamav3", "ggml", "googletest", "libjpeg-turbo", "stb",
-                          "tomlplusplus"])
+                         ["openssl", "zlib", "curl", "cutlass", "dlpack", "exllamav3", "ggml",
+                          "googletest", "libjpeg-turbo", "stb", "tomlplusplus", "xgrammar"])
 
     def test_mise_tasks(self):
         tasks = tomllib.loads((REPO / "mise.toml").read_text())["tasks"]
@@ -125,6 +127,10 @@ class ExllamaV3Component(unittest.TestCase):
               for b in range(1, 9)]
     UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k{b}_cb2{suf}.cu"
               for b in range(1, 9) for suf in ("", "_m32", "_m64")]
+    # Llmpalooza's grouped MoE launcher (patch 0011) and prompt MoE units (patch 0025).
+    UNITS += ["llmp/llmp_exl3_moe_fused.cu", "llmp/llmp_exl3_prompt_moe.cu"]
+    UNITS += [f"llmp/llmp_exl3_prompt_moe_{rate}.cu"
+              for rate in ("k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "h1", "h2", "h3")]
     # Kept sources the instance unit includes rather than compiles on their own.
     INCLUDED_SOURCES = [EXT + "add.cu", EXT + "quant/hadamard.cu", EXT + "quant/reconstruct.cu"]
     # Upstream files the core component does not keep: the ATen host wrappers (llmpalooza's launchers
@@ -139,6 +145,36 @@ class ExllamaV3Component(unittest.TestCase):
     def setUp(self):
         self.comp = srclib.load_lock()["components"]["exllamav3"]
         self.keep = self.comp["archive"]["keep"]
+        self.created = self.created_by_patches(self.comp)
+
+    @staticmethod
+    def created_by_patches(comp: dict) -> set[str]:
+        """The tree paths the component's patches add (`--- /dev/null`): llmpalooza's own files, not kept ones."""
+        created = set()
+        for patch in comp["patches"]:
+            lines = (REPO / "third_party" / patch["path"]).read_text().splitlines()
+            for old, new in zip(lines, lines[1:]):
+                if old == "--- /dev/null" and new.startswith("+++ b/"):
+                    created.add(new.removeprefix("+++ b/"))
+        return created
+
+    @staticmethod
+    def code_only(text: str) -> str:
+        """The text without its comments, so prose ("zeroes the slots before exit (...)") is not a call.
+
+        Double-quoted string literals are kept whole, so a "//" inside one does not hide the code after it.
+        """
+        return re.sub(r'("(?:\\.|[^"\\\n])*")|/\*.*?\*/|//[^\n]*', lambda m: m[1] or " ", text, flags=re.S)
+
+    def test_patch_added_files_are_found_and_not_kept(self):
+        self.assertIn("llmp/llmp_exl3_kernels.cu", self.created)
+        self.assertIn(self.EXT + "quant/exl3_gemv_128_pdl.cuh", self.created)
+        self.assertEqual(self.created & set(self.keep), set())
+        self.assertEqual(self.code_only("a(); // exit (1);\n/* abort();\n */ b();"), "a();  \n  b();")
+        # A "//" inside a string literal starts no comment: the call after it is still found.
+        kept = self.code_only('puts("http://x"); abort(); // ok\nputs("a\\"//"); exit(1);')
+        self.assertEqual(kept, 'puts("http://x"); abort();  \nputs("a\\"//"); exit(1);')
+        self.assertEqual([m[0] for m in self.EXITING.finditer(kept)], ["abort(", "exit("])
 
     def test_pin(self):
         comp = self.comp
@@ -306,8 +342,21 @@ class ExllamaV3Component(unittest.TestCase):
         # Every include, quoted or angle, that resolves in the tree is followed; nothing gated is reached.
         seen, problems = self.include_closure(tree, self.UNITS, [self.EXT.rstrip("/")])
         self.assertEqual(problems, [])
-        # Llmpalooza's own files (patch 0002) are the build's, not upstream's kept ones.
-        self.assertEqual(sorted({p for p in seen if not p.startswith("llmp/")} | {"LICENSE"}), self.keep)
+        # Llmpalooza's own files, the ones its patches add (llmp/, patch 0002 on, and those under the
+        # upstream tree, such as patch 0020's quant/exl3_gemv_128_pdl.cuh), are the build's, not
+        # upstream's kept ones.
+        self.assertEqual(sorted((seen - self.created) | {"LICENSE"}), self.keep)
+        # Every unit llmpalooza adds is followed, and every added file the closure reaches carries its
+        # SPDX tag; one under the upstream tree builds on the kept kernels, so it keeps Turboderp's
+        # copyright beside llmpalooza's (rule 12; docs/licensing.md).
+        self.assertEqual(sorted(p.relative_to(tree).as_posix() for p in (tree / "llmp").glob("*.cu")),
+                         sorted(u for u in self.UNITS if u.startswith("llmp/")))
+        for rel in sorted(seen & self.created):
+            head = (tree / rel).read_text()[:400]
+            self.assertRegex(head, r"SPDX-License-Identifier: (?:MIT AND )?Apache-2\.0\b", rel)
+            if not rel.startswith("llmp/"):
+                self.assertIn("SPDX-FileCopyrightText: 2025 Turboderp", head, rel)
+                self.assertIn("SPDX-License-Identifier: MIT AND Apache-2.0", head, rel)
         # The three kept sources are included, never compiled as units of their own.
         for source in self.INCLUDED_SOURCES:
             self.assertNotIn(source.removeprefix(self.EXT), build)
@@ -338,11 +387,12 @@ class ExllamaV3Component(unittest.TestCase):
         # A kept kernel waits on other blocks (cooperative_groups' grid sync, which traps unless the
         # launch was cooperative, and spin barriers, which hang unless every block is co-resident),
         # so the launch contract the launchers include names each, and the kernel tables include it.
+        # Kernels the patches add under the upstream tree are held to the same contract.
         tree = srclib.prepared_dir(srclib.SOURCES_DIR, "exllamav3", self.comp)
         if not tree.is_dir():
             self.skipTest(f"{tree} is not prepared (mise run prepare)")
         kernels = set()
-        for rel in self.keep:
+        for rel in self.keep + sorted(p for p in self.created if p.startswith(self.EXT)):
             # Line continuations join a macro's lines, as the preprocessor does.
             text = (tree / rel).read_text().replace("\\\n", " ")
             for match in re.finditer(r"\b__global__\b", text):
@@ -355,8 +405,10 @@ class ExllamaV3Component(unittest.TestCase):
                 kernels.update(re.findall(r"^KERNEL_DEF\(\s*\w+,\s*\w+,\s*\w+,\s*(\w+)\s*,", text, re.M))
         self.assertTrue({"exl3_gemm_kernel", "exl3_mgemm_kernel", "exl3_gemv_kernel", "reconstruct_kernel",
                          "reconstruct_had_kernel", "had_hf_r_128_kernel", "had_ff_r_128_kernel",
-                         "add_kernel_hhh"} <= kernels, kernels)
-        self.assertEqual(len(kernels), 28, sorted(kernels))
+                         "add_kernel_hhh", "exl3_gemm_kernel_2cta", "exl3_mgemm_kernel_2cta",
+                         "exl3_moe_coop_a_fused_kernel", "exl3_gemv_128_pdl_kernel",
+                         "exl3_gemv_128_pdl_rot_kernel"} <= kernels, kernels)
+        self.assertEqual(len(kernels), 33, sorted(kernels))
         contract = (REPO / self.CONTRACT).read_text()
         for kernel in kernels:
             self.assertRegex(contract, rf"\b{kernel}\b")
@@ -367,12 +419,13 @@ class ExllamaV3Component(unittest.TestCase):
     def test_no_kept_file_can_end_the_process(self):
         # Patch 0001 removes upstream's exiting error checks from util.cuh outright: they are inline
         # host code in a header, so any translation unit that reaches the header without a guard
-        # macro (or undefines one) would compile them. No kept file, patched, may call one.
+        # macro (or undefines one) would compile them. No kept file, patched, may call one, nor any
+        # file the patches add; comments are prose, not calls.
         tree = srclib.prepared_dir(srclib.SOURCES_DIR, "exllamav3", self.comp)
         if not tree.is_dir():
             self.skipTest(f"{tree} is not prepared (mise run prepare)")
-        for rel in self.keep:
-            text = (tree / rel).read_text()
+        for rel in self.keep + sorted(self.created):
+            text = self.code_only((tree / rel).read_text())
             found = [m[0] for m in self.EXITING.finditer(text)]
             self.assertEqual(found, [], f"{rel} can end the process: {found}")
         self.assertNotRegex((tree / self.EXT / "util.cuh").read_text(), r"#\s*define\s+(?:cuda|cublas)_check")

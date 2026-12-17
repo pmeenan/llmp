@@ -838,7 +838,9 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
     K = 1 to 8, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
     at tile shapes 1 to 7 (since v1.6.6, slice D2: the 16-row shapes 1 to 4
-    and the 32-, 48- and 64-row shapes 5 to 7);
+    and the 32-, 48- and 64-row shapes 5 to 7), and their two-blocks-per-SM
+    entry points `exl3_gemm_kernel_2cta` and `exl3_mgemm_kernel_2cta` at
+    shapes 8 and 9 (patch 0018);
   - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006/0007,
     Apache-2.0; `MIT AND Apache-2.0` since patch 0012, whose
     `llmp_reconstruct_live_kernel` ports `reconstruct_batch_kernel`), which includes the GEMV kernel's header and the three
@@ -861,8 +863,9 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
     `bits_k.cuh`'s c10 include (patch 0009 keeps the header without it). Llmpalooza's launchers
     (`src/kernels/exl3/`) replace them; the GEMV choice is a recorded
     copy (`upstream_gemv.cc`, MIT AND Apache-2.0);
-  - other codebooks and rates, the half-integer GEMV instances and the
-    int8 GEMV;
+  - other codebooks and rates, upstream's half-integer GEMV instance unit
+    (`exl3_gemv_half_inst.cu`; llmpalooza's instance unit instantiates the
+    H1/H2/H3 GEMV from the kept header itself) and the int8 GEMV;
   - the MoE kernels other than the fused decode MoE below, and the
     MiaAI cooperative derivatives;
   - the quantizer and the calibration corpora.
@@ -884,7 +887,7 @@ documentation.
 | `quant/exl3_dq.cuh` | `4e48a37af4811e8e` | Trellis bit extraction and dequantization to MMA fragments |
 | `quant/codebook.cuh` | `de6606f17b5d29d6` | The procedural codebooks (3INST, mcg, mul1) |
 | `quant/hadamard_inner.cuh` | `8d8e437aced88735` | 128-point Hadamard transforms by warp shuffle, and activations |
-| `quant/exl3_kernel_map.cuh` | `92da1c479a6f6f89` | Kernel signatures, the seven-shape table and table macros, `SMEM_MAX` and the shared-memory accounting `exl3_gemm_smem_bytes()`; host selector declarations |
+| `quant/exl3_kernel_map.cuh` | `92da1c479a6f6f89` | Kernel signatures, the seven-shape table (nine since patch 0018) and table macros, `SMEM_MAX` and the shared-memory accounting `exl3_gemm_smem_bytes()`; host selector declarations |
 | `quant/exl3_devctx.cuh` | `18eedddaa67b0260` | Lock-area and workspace sizes; the device-context class, declared only |
 | `ptx.cuh` | `d78de9b9eb23442c` | Inline PTX for MMA, `ldmatrix`, `cp.async`, barriers; a group barrier on libcu++'s `cuda::atomic_ref` |
 | `util.cuh` | `a16b8c0c897b96a1` | Half vector types and helpers; CUDA and cuBLAS error checks that raise Torch errors, with their `<c10/util/Exception.h>` include. **Patched** (0001): both removed |
@@ -910,7 +913,7 @@ documentation.
 | `quant/comp_units/exl3_moe_inst_h{1..3}_{cb2,cb2_m32,cb2_m64}.cu` | `fe2cbd41a8b8d1d3`, `d8a75d00661607ef`, `ef86479fb35ce4a8`, `e8f2fa45a70bacd5`, `88a9c08f0d00a3f8`, `56028a1b54bd79c1`, `13adbb630dc02c75`, `6dfecffb67230fb3`, `45e917f702b412cf` | One instance each, rate-major, in that variant order (F8b) |
 
 **Patches** (`third_party/patches/exllamav3/`, `MIT AND Apache-2.0` with
-Turboderp's copyright for `0001`, `0003`, `0009`, and `0011` to `0015`, which
+Turboderp's copyright for `0001`, `0003`, `0009`, and `0011` to `0036`, which
 carry upstream context or port upstream host launchers/kernels; `Apache-2.0`
 for `0002`, `0004` to `0008`, and `0010`, llmpalooza's own files):
 - `0001` removes `util.cuh`'s `cuda_check`, `gpu_assert`,
@@ -967,6 +970,27 @@ it ports `exl3_moe` and `exl3_moe_gather` from `quant/exl3_moe.cu`, which
 stays dropped with the other ATen host wrappers). Per-file audit as for
 D2f-2: none of the retained files carries a license, copyright or SPDX line
 of its own or names another source; root MIT applies, core (D-091).
+
+**Kernel optimization patches `0016` to `0036` (M3.7, M3.8 and the GLM-5.3
+EXL3 waves; rechecked 2026-12-15).** Each is `MIT AND Apache-2.0` with
+Turboderp's and llmpalooza's copyright lines in its `.license` sidecar, as
+are the 14 files they add. They edit kept upstream files in place
+(`exl3_gemm_kernel.cuh`, `exl3_gemm_inner.cuh`, `exl3_kernel_map.cuh`,
+`exl3_gemv_kernel.cuh`, `hadamard_inner.cuh`, the decode and prefill MoE
+kernels, their common headers and instance macros, and nine `exl3_moe_inst_*`
+units), add the prompt MoE units under `llmp/` (patch 0025) and one file under
+the upstream tree: `quant/exl3_gemv_128_pdl.cuh` (patch 0020, extended by
+later ones), llmpalooza's PDL decode GEMV, tagged `MIT AND Apache-2.0` with
+Turboderp's copyright because it builds on the kept GEMV and dequantization
+code. It includes only kept headers (`ptx.cuh`, `exl3_dq.cuh`,
+`exl3_gemv_kernel.cuh`, `hadamard_inner.cuh`) and `llmp/llmp_exl3_kernels.h`.
+No added line names another source, license or copyright holder (no QTIP,
+MiaAI or other citation), so `archive.keep` gains no upstream file and the
+root MIT notice still covers the upstream text. The closure test counts files
+a patch adds (`--- /dev/null`) as llmpalooza's own, not kept ones, requires
+their SPDX tags (Turboderp's copyright for any under the upstream tree), holds
+them to the no-exit rule, and holds their kernels, with the `_2cta` GEMM entry
+points and `exl3_moe_coop_a_fused_kernel`, to `src/kernels/exl3/launch_contract.h`.
 
 **v1.6.6 (slice D2, 2026-11-07).** The root `LICENSE` is byte-identical.
 The kept closure gains `arch.cuh` and `ptx_portable.cuh` (turboderp,

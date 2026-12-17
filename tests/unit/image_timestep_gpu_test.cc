@@ -270,10 +270,10 @@ en::Status CheckProgram(const Lifetime& life, const kn::StepProgram& program) {
       softmax != (life.flow ? 32U : (life.block ? 1U : 0U)) ||
       glu != (life.flow ? 32U : (life.block ? 1U : 0U)) ||
       norms != (life.flow ? 65U : (life.block ? 2U : 0U)))
-    return Error(std::format(
-        "complete selected conditioner/block operation inventory differs: "
-        "products={} unary={} rope={} sectioned={} softmax={} glu={} norms={}",
-        products, unary, rope, sectioned, softmax, glu, norms));
+    return Error(
+        std::format("complete selected conditioner/block operation inventory differs: "
+                    "products={} unary={} rope={} sectioned={} softmax={} glu={} norms={}",
+                    products, unary, rope, sectioned, softmax, glu, norms));
   return {};
 }
 en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
@@ -298,7 +298,9 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
       !life.paid->Charge(life.limits.compiler - native_category))
     return Error("preconstruction owner payment");
   std::error_code ec;
-  if (std::filesystem::file_size(path / "manifest.json", ec) != 2308 || ec ||
+  // manifest.json is only bounded (a re-import changes it under the same ID):
+  // ample headroom over the measured 2,308 bytes, below artifact::kMaxManifestBytes.
+  if (std::filesystem::file_size(path / "manifest.json", ec) > 64 * 1024 || ec ||
       std::filesystem::file_size(path / "index.json", ec) != 543251 || ec)
     return Error("fixed source metadata extents");
   if (auto r = life.weights.Open(path, {.expected_id = std::string(kArtifact)}); !r) return r;

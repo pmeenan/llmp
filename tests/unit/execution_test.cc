@@ -478,6 +478,33 @@ TEST(CapabilityTest, TuningDataGatesWhatNeedsIt) {
             std::vector<std::string>{"fake.mm.plain"});
 }
 
+// D-092: a row-invariant query's rows each compute what the one-row step
+// computes, so it takes that step's measured winner, never its own row
+// count's.
+TEST(CapabilityTest, ARowInvariantQueryTakesItsOneRowStepsMeasuredWinner) {
+  const ir::OpKey mm = ir::Primitive(ir::Op::kMatMul);
+  const auto registry = Registry::Create({Capable("fake.mm.a", {.op = mm, .row_invariant = true}),
+                                          Capable("fake.mm.b", {.op = mm, .row_invariant = true})})
+                            .value();
+  const std::array one = {ex::TunedShape{
+      .implementation = "fake.mm.b", .rows = 1, .k = 896, .n = 896, .measured_winner = true}};
+  ex::CapabilityQuery q{.op = mm, .rows = 4, .k = 896, .n = 896, .tuned = one};
+  EXPECT_FALSE(ex::HasMeasuredWinner(q, "fake.mm.b"));
+  EXPECT_EQ(Names(registry, ex::Candidates(registry, q)),
+            (std::vector<std::string>{"fake.mm.a", "fake.mm.b"}));
+  q.row_invariant = true;
+  EXPECT_TRUE(ex::HasMeasuredWinner(q, "fake.mm.b"));
+  EXPECT_EQ(Names(registry, ex::Candidates(registry, q)),
+            (std::vector<std::string>{"fake.mm.b", "fake.mm.a"}));
+  // A winner at the verify's own row count is not its one-row step's.
+  const std::array four = {ex::TunedShape{
+      .implementation = "fake.mm.b", .rows = 4, .k = 896, .n = 896, .measured_winner = true}};
+  q.tuned = four;
+  EXPECT_FALSE(ex::HasMeasuredWinner(q, "fake.mm.b"));
+  q.row_invariant = false;
+  EXPECT_TRUE(ex::HasMeasuredWinner(q, "fake.mm.b"));
+}
+
 TEST(CapabilityTest, AllRowsQualificationPreservesOtherKeysAndCapabilityBounds) {
   const auto mm = ir::Primitive(ir::Op::kMatMul);
   const auto registry =
@@ -799,6 +826,18 @@ TEST(CapabilityTest, DeviceRanksSupportWildcardModelAndShape) {
   query.n = 8192;
   EXPECT_EQ(ex::DeviceRank(query, "test.generic", custom_ranks), 0U);
   query.device_class = "other.device";
+  EXPECT_FALSE(ex::DeviceRank(query, "test.generic", custom_ranks));
+  // Four rows, valid operands: an ordinary query ranks at its own row count
+  // (none here), a row-invariant one (D-092) as its one-row step does.
+  query.device_class = "test.device";
+  operands[1].ne[1] = 4;
+  operands[2].ne[1] = 4;
+  query.rows = 4;
+  EXPECT_FALSE(ex::DeviceRank(query, "test.generic", custom_ranks));
+  query.row_invariant = true;
+  EXPECT_EQ(ex::DeviceRank(query, "test.generic", custom_ranks), 0U);
+  // The row-invariant query still checks its operands' own row count.
+  operands[1].ne[1] = 1;
   EXPECT_FALSE(ex::DeviceRank(query, "test.generic", custom_ranks));
 }
 

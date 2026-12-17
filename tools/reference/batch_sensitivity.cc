@@ -13,6 +13,7 @@
 //   batch_sensitivity measure --model GGUF --ids IDS.i32 --rows N --ubatch K
 //                             --near-tie X [--swa-full 0|1] --region NAME:FIRST:END...
 //   batch_sensitivity rowcount --model GGUF --ids IDS.i32 --at P1,P2,... [--swa-full 0|1]
+//   batch_sensitivity joined --model GGUF --prompt ID,ID,... --prompt ID,ID,... --steps S
 //
 // `measure` prints one JSON object: the settings and, per region, rows,
 // mean_kl, max_kl, argmax_differs, hard (an argmax change where the single
@@ -28,6 +29,17 @@
 // before the chunks go on from P. It prints, per position, the first two
 // rows' largest |logit difference| between the two probes, their summed
 // KL(two-row || four-row) and whether they are bit-identical.
+//
+// `joined` is llama.cpp's own solo-against-joined spread for concurrent
+// requests: each prompt run alone (its own context: the prompt in one
+// llama_decode, then S greedy steps of one row) and all prompts joined (one
+// context with a unified KV cache, so llama.cpp keeps every prompt's rows in
+// one ubatch: the prompts in one llama_decode, then S greedy steps of one row
+// a sequence in one llama_decode). Sequences enter the joined batches in
+// reverse order, as DenseDecoderServingGpu's waves do. Per sequence it
+// prints both arms' tokens and, for every row whose history agrees in both
+// arms (through the first differing token), KL(solo || joined) and the
+// largest |logit difference|.
 
 #include <algorithm>
 #include <cmath>
@@ -160,6 +172,81 @@ std::vector<std::vector<float>> Probes(llama_model* model, const std::vector<lla
   return out;
 }
 
+// Greedy argmax over a row (the lowest ID among equal maxima).
+int Argmax(const float* v, int n) {
+  int best = 0;
+  for (int i = 1; i < n; ++i)
+    if (v[i] > v[best]) best = i;
+  return best;
+}
+
+llama_context* SequencesContext(llama_model* model, int sequences) {
+  llama_context_params cp = llama_context_default_params();
+  cp.n_ctx = 4096;
+  cp.n_batch = 512;
+  cp.n_ubatch = 512;
+  cp.n_seq_max = static_cast<uint32_t>(sequences);
+  cp.kv_unified = true;
+  cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+  cp.no_perf = true;
+  llama_context* ctx = llama_init_from_model(model, cp);
+  if (ctx == nullptr) Die("cannot create a context");
+  return ctx;
+}
+
+// Every sequence's S + 1 logits rows (the prompt's last, then one a greedy
+// step) and S + 1 tokens, the sequences decoded together in each
+// llama_decode (in reverse order), or each alone when `alone`.
+void Generate(llama_model* model, const std::vector<std::vector<llama_token>>& prompts, int steps,
+              int nv, bool alone, std::vector<std::vector<float>>& logits,
+              std::vector<std::vector<llama_token>>& tokens) {
+  const int n = static_cast<int>(prompts.size());
+  logits.assign(prompts.size(), {});
+  tokens.assign(prompts.size(), {});
+  const auto run = [&](const std::vector<int>& group) {
+    llama_context* ctx = SequencesContext(model, alone ? 1 : n);
+    std::size_t width = 0;
+    for (const int s : group) width += prompts[static_cast<std::size_t>(s)].size();
+    llama_batch batch = llama_batch_init(static_cast<int32_t>(width), 0, 1);
+    std::vector<int> pos(prompts.size(), 0);
+    for (int step = 0; step <= steps; ++step) {
+      batch.n_tokens = 0;
+      std::vector<int> out_row(prompts.size(), -1);
+      for (auto it = group.rbegin(); it != group.rend(); ++it) {
+        const auto s = static_cast<std::size_t>(*it);
+        const std::vector<llama_token> feed =
+            step == 0 ? prompts[s] : std::vector<llama_token>{tokens[s].back()};
+        for (std::size_t j = 0; j < feed.size(); ++j) {
+          const int b = batch.n_tokens++;
+          batch.token[b] = feed[j];
+          batch.pos[b] = pos[s]++;
+          batch.n_seq_id[b] = 1;
+          batch.seq_id[b][0] = alone ? 0 : *it;
+          batch.logits[b] = j + 1 == feed.size() ? 1 : 0;
+          if (batch.logits[b] != 0) out_row[s] = b;
+        }
+      }
+      if (llama_decode(ctx, batch) != 0) Die("llama_decode failed");
+      for (const int s : group) {
+        const float* l = llama_get_logits_ith(ctx, out_row[static_cast<std::size_t>(s)]);
+        if (l == nullptr) Die("no logits");
+        auto& rows = logits[static_cast<std::size_t>(s)];
+        rows.insert(rows.end(), l, l + nv);
+        tokens[static_cast<std::size_t>(s)].push_back(Argmax(l, nv));
+      }
+    }
+    llama_batch_free(batch);
+    llama_free(ctx);
+  };
+  if (alone) {
+    for (int s = 0; s < n; ++s) run({s});
+  } else {
+    std::vector<int> all(prompts.size());
+    for (int s = 0; s < n; ++s) all[static_cast<std::size_t>(s)] = s;
+    run(all);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -170,6 +257,8 @@ int main(int argc, char** argv) {
   double near_tie = -1;
   std::vector<Region> regions;
   std::vector<int> at;
+  std::vector<std::vector<llama_token>> prompts;
+  int steps = 0;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     auto value = [&]() -> std::string {
@@ -199,7 +288,18 @@ int main(int argc, char** argv) {
         at.push_back(std::stoi(list.substr(start, comma - start)));
         start = comma + 1;
       }
-    } else if (a == "--swa-full")
+    } else if (a == "--prompt") {
+      const std::string list = value();
+      std::vector<llama_token> ids;
+      for (std::size_t start = 0; start <= list.size();) {
+        const auto comma = std::min(list.find(',', start), list.size());
+        ids.push_back(std::stoi(list.substr(start, comma - start)));
+        start = comma + 1;
+      }
+      prompts.push_back(std::move(ids));
+    } else if (a == "--steps")
+      steps = std::stoi(value());
+    else if (a == "--swa-full")
       swa_full = std::stoi(value());
     else if (a == "--region") {
       const std::string r = value();
@@ -271,6 +371,50 @@ int main(int argc, char** argv) {
           std::memcmp(two[i].data(), four[i].data(), two[i].size() * sizeof(float)) == 0;
       std::printf("%s{\"at\":%d,\"max_abs\":%.17g,\"kl\":%.17g,\"bit_identical\":%s}", i ? "," : "",
                   at[i], max_abs, kl, same ? "true" : "false");
+    }
+    std::printf("]}\n");
+    llama_model_free(model);
+    return 0;
+  }
+  if (mode == "joined") {
+    if (prompts.size() < 2 || steps < 1) Die("joined needs two or more --prompt and --steps");
+    for (const auto& p : prompts)
+      for (const llama_token t : p)
+        if (t < 0 || t >= nv) Die("a prompt ID outside the vocabulary");
+    std::vector<std::vector<float>> solo, joined;
+    std::vector<std::vector<llama_token>> solo_tokens, joined_tokens;
+    Generate(model, prompts, steps, nv, true, solo, solo_tokens);
+    Generate(model, prompts, steps, nv, false, joined, joined_tokens);
+    std::printf(
+        "{\"n_vocab\":%d,\"n_ctx\":4096,\"n_ubatch\":512,\"kv_unified\":true,"
+        "\"flash_attn\":\"on\",\"steps\":%d,\"sequences\":[",
+        nv, steps);
+    for (std::size_t s = 0; s < prompts.size(); ++s) {
+      const auto list = [](const std::vector<llama_token>& v) {
+        std::string out;
+        for (std::size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
+        return out;
+      };
+      std::printf("%s{\"prompt\":[%s],\"solo_tokens\":[%s],\"joined_tokens\":[%s],\"rows\":[",
+                  s ? "," : "", list(prompts[s]).c_str(), list(solo_tokens[s]).c_str(),
+                  list(joined_tokens[s]).c_str());
+      for (int r = 0; r <= steps; ++r) {
+        const float* a =
+            solo[s].data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(nv);
+        const float* b =
+            joined[s].data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(nv);
+        const double la = LogSumExp(a, nv), lb = LogSumExp(b, nv);
+        double kl = 0, max_abs = 0;
+        for (int t = 0; t < nv; ++t) {
+          max_abs = std::max(max_abs, std::fabs(static_cast<double>(a[t]) - b[t]));
+          const double pa = static_cast<double>(a[t]) - la;
+          kl += std::exp(pa) * (pa - (static_cast<double>(b[t]) - lb));
+        }
+        const auto rs = static_cast<std::size_t>(r);
+        std::printf("%s{\"kl\":%.17g,\"max_abs\":%.17g}", r ? "," : "", kl, max_abs);
+        if (solo_tokens[s][rs] != joined_tokens[s][rs]) break;  // later rows' histories differ
+      }
+      std::printf("]}");
     }
     std::printf("]}\n");
     llama_model_free(model);

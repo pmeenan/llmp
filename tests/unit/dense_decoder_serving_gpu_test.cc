@@ -86,21 +86,30 @@ constexpr std::array<Profile, 13> kProfiles{{
     {"CommandR7B_Q8_0", "commandr7b-q8_0", 256000, 1, false, 0},
 }};
 
-// D3a: the generic dense mapping does not promise owner_row_invariant.
-// The two Llama formats use their own llama.cpp v0.9.0 row-count spreads
-// under prereg-d3a-regate.json and prereg-d3a-dense-q8.json; other profiles
-// keep token equality. Both rules retain the same spread and near-tie factors.
+// D3a: the generic dense mapping does not promise owner_row_invariant, so
+// the two Llama formats hold their joined arm within twice llama.cpp v0.9.0's
+// own spread on the same axis: the same two prompts run alone and then in
+// one ubatch, then three greedy steps (docs/experiments/m6-dense-joined-spread,
+// prereg.json; the rule of prereg-d3a-regate.json with the reference re-taken
+// on the axis Track 2T's joined prompt step crosses). Other profiles keep
+// token equality. Both rules retain the same spread and near-tie factors.
 struct JoinedSpread {
   std::string_view profile;
-  std::string_view golden;
   std::string_view model;
 };
 constexpr std::array<JoinedSpread, 2> kJoinedSpreads{{
-    {"Llama32_1B_Q4_K_M", "llama1b_rowcount.json", "llama1b"},
-    {"Llama32_1B_Q8_0", "llama1b_q8_rowcount.json", "llama1b-q8"},
+    {"Llama32_1B_Q4_K_M", "llama1b"},
+    {"Llama32_1B_Q8_0", "llama1b-q8"},
 }};
 constexpr double kSpreadFactor = 2.0;
 constexpr double kNearTie = 0.5;
+
+std::vector<std::int32_t> Tokens(std::uint32_t owner, std::size_t rows) {
+  constexpr std::array<std::int32_t, 6> seed{2, 818, 5279, 529, 7001, 563};
+  std::vector<std::int32_t> out(rows);
+  for (std::size_t i = 0; i < rows; ++i) out[i] = seed[(i + owner + i / 7) % seed.size()];
+  return out;
+}
 
 std::vector<double> LogSoftmax(std::span<const float> row) {
   const double top = *std::ranges::max_element(row);
@@ -113,29 +122,55 @@ std::vector<double> LogSoftmax(std::span<const float> row) {
 }
 
 // The joined generation against the solo one under the rule above.
+// `ran` holds the prompts both arms ran (DenseDecoderServingGpu::ServedPrompts).
 void ExpectJoinedWithinReferenceSpread(const rt::Generation& joined, const rt::Generation& solo,
-                                       std::uint32_t owner, const JoinedSpread& spread) {
+                                       std::uint32_t owner, const JoinedSpread& spread,
+                                       std::span<const std::vector<std::int32_t>> ran) {
   namespace json = llmp::base::json;
-  auto rc = llmp::test_support::golden::LoadJson("m35-d3a-ggml-v090", spread.golden);
-  ASSERT_TRUE(rc) << rc.error();
-  const auto models = rc->root().find("models");
+  auto golden =
+      llmp::test_support::golden::LoadJson("m6-dense-joined-spread", "llama1b_joined.json");
+  ASSERT_TRUE(golden) << golden.error();
+  // The reference's axis is this test's: the prompts it ran and its steps.
+  const auto prompts = golden->root().find("prompts");
+  ASSERT_TRUE(prompts.has_value());
+  ASSERT_EQ(prompts->size(), ran.size());
+  for (std::size_t o = 0; o < ran.size(); ++o) {
+    const json::Value prompt = prompts->at(o);
+    ASSERT_EQ(prompt.size(), ran[o].size()) << "prompt " << o;
+    for (std::size_t i = 0; i < ran[o].size(); ++i)
+      ASSERT_EQ(prompt.at(i).int64(), ran[o][i]) << "prompt " << o << " ID " << i;
+  }
+  const auto settings = golden->root().find("settings");
+  ASSERT_TRUE(settings.has_value());
+  const auto steps = settings->find("steps");
+  ASSERT_TRUE(steps.has_value());
+  ASSERT_EQ(steps->int64(), static_cast<std::int64_t>(solo.tokens.size()) - 1);
+  const auto models = golden->root().find("models");
   ASSERT_TRUE(models.has_value());
   const auto model = models->find(spread.model);
   ASSERT_TRUE(model.has_value());
-  const auto positions = model->find("positions");
-  ASSERT_TRUE(positions.has_value());
-  ASSERT_GT(positions->size(), 0U);
+  const auto sequences = model->find("sequences");
+  ASSERT_TRUE(sequences.has_value());
+  ASSERT_EQ(sequences->size(), 2U);
+  // Pooled over both sequences' compared rows.
   double ref_kl = 0.0;
   double ref_max = 0.0;
-  for (std::size_t i = 0; i < positions->size(); ++i) {
-    const json::Value probe = positions->at(i);
-    const auto kl = probe.find("kl");
-    const auto max_abs = probe.find("max_abs");
-    ASSERT_TRUE(kl.has_value() && max_abs.has_value());
-    ref_kl += kl->float64().value_or(NAN) / 2.0;  // summed over the probe's two rows
-    ref_max = std::max(ref_max, max_abs->float64().value_or(NAN));
+  std::size_t ref_rows = 0;
+  for (std::size_t s = 0; s < sequences->size(); ++s) {
+    const auto rows = sequences->at(s).find("rows");
+    ASSERT_TRUE(rows.has_value());
+    for (std::size_t i = 0; i < rows->size(); ++i) {
+      const json::Value row = rows->at(i);
+      const auto kl = row.find("kl");
+      const auto max_abs = row.find("max_abs");
+      ASSERT_TRUE(kl.has_value() && max_abs.has_value());
+      ref_kl += kl->float64().value_or(NAN);
+      ref_max = std::max(ref_max, max_abs->float64().value_or(NAN));
+      ++ref_rows;
+    }
   }
-  ref_kl /= static_cast<double>(positions->size());
+  ASSERT_GT(ref_rows, 0U);
+  ref_kl /= static_cast<double>(ref_rows);
   ASSERT_TRUE(std::isfinite(ref_kl) && std::isfinite(ref_max));
   ASSERT_EQ(joined.tokens.size(), solo.tokens.size());
   ASSERT_EQ(joined.logits.size(), joined.tokens.size());
@@ -178,13 +213,6 @@ void ExpectJoinedWithinReferenceSpread(const rt::Generation& joined, const rt::G
 
 bool Finite(std::span<const float> row, std::size_t width) {
   return row.size() == width && std::ranges::all_of(row, [](float v) { return std::isfinite(v); });
-}
-
-std::vector<std::int32_t> Tokens(std::uint32_t owner, std::size_t rows) {
-  constexpr std::array<std::int32_t, 6> seed{2, 818, 5279, 529, 7001, 563};
-  std::vector<std::int32_t> out(rows);
-  for (std::size_t i = 0; i < rows; ++i) out[i] = seed[(i + owner + i / 7) % seed.size()];
-  return out;
 }
 
 class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
@@ -241,7 +269,11 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     ASSERT_EQ(life->native_id.size(), 64U);
     life->native_store = llmp::test_support::V1Store();
     std::error_code error;
-    ASSERT_TRUE(fs::is_directory(life->native_store / life->native_id, error));
+    // Absent from the store fails, never skips: the host that runs the group
+    // holds its artifacts (tests/unit/model_groups.json).
+    ASSERT_TRUE(fs::is_directory(life->native_store / life->native_id, error))
+        << "no published v1 " << profile().v1_name << " " << life->native_id << " in "
+        << life->native_store;
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
     fs::create_directories(root, error);
@@ -267,6 +299,9 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     life->config.models.push_back(std::move(entry));
     life->options.diagnostic_budget_cap_bytes = kExecutionCap;
     life->options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
+    // Both arms run these prompts: SoloControls alone, Prompts joined.
+    for (std::uint32_t owner = 0; owner < profile().slots; ++owner)
+      life->prompts[owner] = Tokens(owner, 7 + owner);
     life->generate.max_tokens = 4;
     life->generate.stop = false;
     life->generate.keep_logits = true;
@@ -448,7 +483,6 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
   rt::Status Prompts(Result& out) {
     const std::uint32_t slots = profile().slots;
     for (std::uint32_t owner = 0; owner < slots; ++owner) {
-      life->prompts[owner] = Tokens(owner, 7 + owner);
       if (auto cleared = Branch(owner).Clear(); !cleared) return cleared;
       auto begun = Branch(owner).BeginPrompt(life->prompts[owner]);
       if (!begun) return std::unexpected(begun.error());
@@ -491,8 +525,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
   rt::Status SoloControls() {
     for (std::uint32_t owner = 0; owner < profile().slots; ++owner) {
       if (auto cleared = Branch(owner).Clear(); !cleared) return cleared;
-      const auto prompt = Tokens(owner, 7 + owner);
-      auto begun = Branch(owner).BeginPrompt(prompt);
+      auto begun = Branch(owner).BeginPrompt(life->prompts[owner]);
       if (!begun) return std::unexpected(begun.error());
       life->sessions[owner] = std::move(*begun);
       while (!life->sessions[owner]->done()) {
@@ -660,17 +693,29 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
   const auto controlled = SoloControls();
   ASSERT_TRUE(controlled) << (controlled ? "" : controlled.error());
   auto& out = life->result;
+  const std::uint32_t slots = profile().slots;
+  const auto spread =
+      std::ranges::find(kJoinedSpreads, std::string_view(profile().name), &JoinedSpread::profile);
+  const auto counted = Engine().counts();
+  const auto executed = ExecutedSteps();
   const auto prompted = Prompts(out);
   ASSERT_TRUE(prompted) << (prompted ? "" : prompted.error());
+  if (spread != kJoinedSpreads.end()) {
+    // The reference joins both prompts in one step: so must the arm held to it.
+    std::uint64_t rows = 0;
+    for (const auto& prompt : std::span(life->prompts).first(slots)) rows += prompt.size();
+    const auto after = Engine().counts();
+    EXPECT_EQ(ExecutedSteps(), executed + 1) << "the prompts did not run as one step";
+    EXPECT_EQ(after.joined_prefill_steps, counted.joined_prefill_steps + 1);
+    EXPECT_EQ(after.joined_prefill_rows, counted.joined_prefill_rows + rows);
+  }
   const auto generated = GenerateWaves(out);
   ASSERT_TRUE(generated) << (generated ? "" : generated.error());
-  const std::uint32_t slots = profile().slots;
   std::uint64_t spill_bytes = 0;
   for (std::uint32_t owner = 0; owner < slots; ++owner) {
-    const auto spread =
-        std::ranges::find(kJoinedSpreads, std::string_view(profile().name), &JoinedSpread::profile);
     if (spread != kJoinedSpreads.end()) {
-      ExpectJoinedWithinReferenceSpread(out.generated[owner], life->solo[owner], owner, *spread);
+      ExpectJoinedWithinReferenceSpread(out.generated[owner], life->solo[owner], owner, *spread,
+                                        std::span(life->prompts).first(slots));
     } else {
       EXPECT_EQ(out.generated[owner].tokens, life->solo[owner].tokens) << "owner " << owner;
     }
@@ -878,8 +923,8 @@ TEST(DenseGrammarServingGpu, JsonSchemaMultiTokenConstrainedGeneration) {
   std::string chosen_name;
   std::string chosen_id;
   std::error_code ec;
-  for (const char* candidate : {"qwen2-fp16", "gemma4-e2b-q8_0", "gemma4-12b-q8_0",
-                                "llama32-1b-q8_0"}) {
+  for (const char* candidate :
+       {"qwen2-fp16", "gemma4-e2b-q8_0", "gemma4-12b-q8_0", "llama32-1b-q8_0"}) {
     if (const auto id = llmp::test_support::V1IdNamed(candidate);
         id && fs::is_directory(store / *id, ec)) {
       chosen_name = candidate;

@@ -609,6 +609,18 @@ add_subdirectory(benchmarks)
 add_subdirectory(packaging)
 
 enable_testing()
+# A CTest older than 4.4 (a host's /usr/bin/ctest, 3.28 on Ubuntu 24.04) cannot
+# read the discovery files CMake 4.4 writes (`discover_tests`, new in 4.4;
+# RE-099): name the CTest to run instead. Test include files are read before
+# any subdirectory.
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/llmp_ctest_version.cmake" CONTENT [[
+if(CMAKE_VERSION VERSION_LESS "4.4")
+  message(FATAL_ERROR "CTest ${CMAKE_VERSION} cannot read this tree (discover_tests needs "
+                      "CTest 4.4): run @CMAKE_CTEST_COMMAND@ (or mise run test)")
+endif()
+]] @ONLY)
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
+             "${CMAKE_BINARY_DIR}/llmp_ctest_version.cmake")
 add_subdirectory(tests/toolchain)
 add_subdirectory(tests/sources)
 add_subdirectory(tests/version)

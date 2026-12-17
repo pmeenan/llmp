@@ -1467,6 +1467,55 @@ TEST(GgmlLowerTest, RoutedPreparedTailShapesPreserveBroadcastAndPerSlot) {
     }
 }
 
+// D-092: selection honours a policy's row_invariant as it does a verify
+// shape's (SelectionView), so the lowering must too: a policy-only
+// row-invariant plan's llmp.vecq runs each token in its one-token
+// configuration, whatever the step's shape says.
+TEST(GgmlLowerTest, APolicyRowInvariantPlanLowersVecQOneTokenAtATime) {
+  const auto registry = PlanningRegistry();
+  for (const bool policy_invariant : {false, true}) {
+    SCOPED_TRACE(policy_invariant);
+    constexpr std::uint64_t k = 1024, n = 256, tokens = 4;
+    ir::Builder b;
+    const auto w = b.Input({.encoding = llmp::format::Encoding::kQ4_K,
+                            .layout = llmp::format::Layout::kGgmlBlocks,
+                            .shape = ir::ShapeOf({k, n})});
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({k, tokens})));
+    const auto q8 = b.Prepare(x, llmp::format::Encoding::kQ8_1, llmp::format::Layout::kGgmlBlocks);
+    b.Output(b.MatMul(w, q8));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    std::vector<co::StepInput> inputs;
+    for (const auto id : graph->inputs())
+      inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
+    auto step_graph = graph->Clone();
+    ASSERT_TRUE(step_graph) << step_graph.error().detail;
+    const co::StepGraph step{
+        .graph = std::move(*step_graph), .inputs = std::move(inputs), .weights = {}, .state = {}};
+    // An ordinary (not row-invariant) shape: only the policy asks.
+    const pl::StepShape shape{
+        .segments = {
+            {.rows = static_cast<std::uint32_t>(tokens), .outputs = 0, .want_head = false}}};
+    const pl::Policy policy{.row_invariant = policy_invariant};
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    EXPECT_EQ(plan->row_invariant, policy_invariant);
+    ASSERT_TRUE(std::ranges::any_of(plan->steps, [&](const pl::Selected& s) {
+      return registry.at(s.implementation).name == "llmp.vecq.dense";
+    }));
+    auto lowered = kg::LowerStep({*plan, step, shape, {}}, registry, Device());
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+    std::size_t products = 0;
+    for (const auto* node : lowered->nodes)
+      if (kg::LlmpOpOf(node) == kg::LlmpOp::kVecQ) {
+        ++products;
+        EXPECT_EQ(kg::LlmpOpInt(node, 0), tokens);
+        EXPECT_EQ(kg::VecQOneToken(node), policy_invariant);
+      }
+    EXPECT_EQ(products, 1U);
+  }
+}
+
 TEST(GgmlLowerTest, PreparedGluPreservesExactFormulaAndRefusesUnsupportedKinds) {
   const auto registry = PlanningRegistry();
   for (const bool routed : {false, true})

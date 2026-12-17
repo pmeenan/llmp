@@ -70,19 +70,22 @@ std::string Hash(std::span<const std::byte> bytes) {
   return llmp::base::ToHex(hash.Finish());
 }
 std::string Hash(std::string_view text) { return Hash(std::as_bytes(std::span(text))); }
+// Without a digest `size` is an upper bound (manifest.json, which a re-import
+// changes under the same artifact ID).
 std::expected<std::string, std::string> ReadExact(const fs::path& path, std::uint64_t size,
-                                                  std::string_view digest) {
+                                                  std::optional<std::string_view> digest) {
   std::error_code error;
-  if (fs::file_size(path, error) != size || error || size > 13 * 1024 * 1024U)
+  const std::uint64_t actual = fs::file_size(path, error);
+  if (error || (digest ? actual != size : actual > size) || actual > 13 * 1024 * 1024U)
     return std::unexpected("input file extent differs from its fixed receipt");
   std::FILE* file = std::fopen(path.c_str(), "rb");
   if (!file) return std::unexpected("cannot open authenticated input");
-  std::string data(static_cast<std::size_t>(size), '\0');
+  std::string data(static_cast<std::size_t>(actual), '\0');
   const auto got = std::fread(data.data(), 1, data.size(), file);
   const auto extra = std::fgetc(file);
   const bool failed = std::ferror(file) != 0;
   const auto closed = std::fclose(file);
-  if (got != data.size() || extra != EOF || failed || closed || Hash(data) != digest)
+  if (got != data.size() || extra != EOF || failed || closed || (digest && Hash(data) != *digest))
     return std::unexpected("input file bytes differ from its fixed receipt");
   return data;
 }
@@ -583,7 +586,9 @@ bool BoundedSourceSpellings(std::string_view text) {
 en::Status SetUp(Lifetime& life) {
   auto& node = life.node;
   // All construction-domain prerequisites precede the first graph. The source
-  // manifest/index/config hashes below bind the artifact.
+  // index/spec/config hashes below bind the parsed metadata; the manifest is
+  // only bounded, at about 3.7x its measured 69,223 bytes and far below
+  // artifact::kMaxManifestBytes.
   if (ggml_tensor_overhead() > 512)
     return std::unexpected("compiler construction domain or descriptor ABI changed");
   node.SetHostFloor(0);
@@ -600,14 +605,16 @@ en::Status SetUp(Lifetime& life) {
   if (!paid) return std::unexpected("startup catalog payment refused");
   const fs::path artifact = fs::path(ts::V1Store()) / kArtifact;
   for (const auto& file : std::array{
-           std::tuple{"manifest.json", std::uint64_t{69190},
-                      std::string_view{
-                          "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"}},
+           std::tuple{"manifest.json", std::uint64_t{256 * 1024},
+                      std::optional<std::string_view>{}},
+           std::tuple{"spec.json", std::uint64_t{176905},
+                      std::optional<std::string_view>{
+                          "a0616ef9ffcc02c44ada33a76ce4b3c682870ef851b7c249d058f515e5f32aeb"}},
            std::tuple{"index.json", std::uint64_t{8243777},
-                      std::string_view{
+                      std::optional<std::string_view>{
                           "aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"}},
            std::tuple{"meta/config.json", std::uint64_t{109897},
-                      std::string_view{
+                      std::optional<std::string_view>{
                           "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"}}}) {
     auto verified = ReadExact(artifact / std::get<0>(file), std::get<1>(file), std::get<2>(file));
     if (!verified) return std::unexpected(verified.error());

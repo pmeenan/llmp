@@ -21,7 +21,8 @@ docs/experiments/m35-d3a-ggml-v090/golden/) with ``provenance.json``
   llama1b``'s result (``llmp-row-count/1`` as the VQ golden's row_count.json,
   one model): the first two rows of a two-row against a four-row probe at the VQ
   probe positions over Llama 3.2 1B Q4_K_M's own tokenization of the VQ passage.
-  DenseDecoderServingGpu's Q4_K_M joined-wave rule reads it.
+  DenseDecoderServingGpu's Q4_K_M joined-wave rule read it until 2026-12-15
+  (now docs/experiments/m6-dense-joined-spread, dense_joined_golden.py).
 """
 
 from __future__ import annotations

@@ -49,8 +49,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <print>
 #include <set>
 #include <span>
@@ -71,6 +73,7 @@
 #include "runtime/memory_guard.h"
 #include "runtime/runtime.h"
 #include "runtime/serving.h"
+#include "support/golden.h"
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
 
@@ -132,13 +135,21 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   // ring (window and chunk, padded to 256 cells).
   std::uint32_t Ring() const { return GetParam() == 2 ? 4352U : 1280U; }
   static fs::path Models() { return llmp::test_support::ModelsDir(); }
+  // Whether the store holds the published v1 artifact `id` (v1-ids.json's
+  // `name`). A case fails, never skips, when it does not: the host that runs
+  // the group holds its artifacts (tests/unit/model_groups.json).
+  static ::testing::AssertionResult Held(std::string_view name, const std::string& id) {
+    const fs::path store = llmp::test_support::V1Store();
+    std::error_code error;
+    if (!id.empty() && fs::is_directory(store / id, error)) return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure()
+           << "no published v1 " << name << (id.empty() ? "" : " " + id) << " in " << store;
+  }
 
   void SetUp() override {
     const fs::path installed = llmp::test_support::V1Store();
     std::error_code error;
-    if ((GetParam() == 2 ? gemma2 : gemma3).empty()) {
-      GTEST_FAIL() << "no published v1 Gemma" << GetParam() << " in " << installed;
-    }
+    ASSERT_TRUE(GetParam() == 2 ? Held("gemma2", gemma2) : Held("gemma3", gemma3));
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
@@ -159,6 +170,14 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     entry.overrides["context"] = std::int64_t{GetParam() == 2 ? 8192 : 4096};
     entry.overrides["prefill_chunk"] = std::int64_t{128};
     entry.overrides["max_slots"] = std::int64_t{2};
+    // These tests compare requests and servers bit for bit: plain decode
+    // throughout. History-copy drafts (on by default for GGUF Gemma 3 since
+    // c6f1a75f3, Gemma 2 since abfdd3e84) propose from a request's own
+    // history (these prompts repeat a seed) and from earlier requests' (the
+    // cross-history pool, 46885f974), so one request may decode plain and
+    // the next verify multi-row steps, which differ in bits without
+    // exact_verify (RE-105).
+    entry.overrides["history_rows"] = std::int64_t{0};
     life->config.models.push_back(entry);
     log = std::tmpfile();
     ASSERT_NE(log, nullptr);
@@ -942,21 +961,78 @@ TEST_P(GemmaEngineNativeV1Gpu, MixedCausalAndMixedOutputsMatchSeparateBaselineAn
       separate_decode_us, mixed_decode_us);
 }
 
+// A greedy and a sampled owner verified in one speculative wave, the greedy
+// owner's result a row (homogeneous, the serving default) or a device token
+// (mixed, Batching::mixed_greedy). The arms do not run the same arithmetic:
+// the speculative policy drafts, pads and snaps a device-greedy owner's verify
+// otherwise than a row owner's, and picks verify widths from measured step
+// times, so the joined verify's rows (both owners') differ once the
+// compositions part, and Gemma 4 26B-A4B is as sensitive to that order as
+// llama.cpp is to its own ubatch size (m35-vq-verify-equivalence's golden:
+// 17% argmax changes, 8% hard). So each arm is held, on its own, to a
+// reference instead of to the other: every emitted token's context prefilled
+// through llmpalooza's own single-owner path (an internal consistency
+// reference, not an independent one), its head the row the verify stands for.
+// The rates and bounds come from the independent llama.cpp golden
+// (batch_sensitivity.json, gemma26 below the window, under bounds-v2.json's
+// rule); independent quality coverage stays with the golden tests
+// (verify_equivalence_gpu_test). Per arm, 24 rows an owner: the greedy owner's
+// argmax and hard changes, and the sampled owner's kept rows' argmax and hard
+// changes and mean KL, against the reference. Exact where it is owed: each
+// owner's committed history is its prompt and its own tokens (no
+// cross-request leak), a sampled token is among its own row's top-k, and the
+// verify plan holds the expected per-owner kinds.
 TEST_P(GemmaEngineNativeV1Gpu,
-       MixedGreedyAndSampledSpeculativeVerifyMatchesHomogeneousAndMeasuresTiming) {
+       MixedGreedyAndSampledSpeculativeVerifyMeetsReferenceAndMeasuresTiming) {
   const std::string target = Published("gemma26");
   const std::string assistant = Published("gemma26-assistant");
-  if (target.empty() || assistant.empty()) {
-    GTEST_FAIL() << "no published v1 gemma26 and gemma26-assistant";
-  }
+  ASSERT_TRUE(Held("gemma26", target));
+  ASSERT_TRUE(Held("gemma26-assistant", assistant));
+  namespace golden = llmp::test_support::golden;
+  constexpr std::string_view kExperiment = "m35-vq-verify-equivalence";
+  // The bounds are the source tree's, not a golden output: read as a file.
+  const fs::path bounds_path = golden::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+  std::ifstream bounds_in(bounds_path, std::ios::binary);
+  const std::string bounds_text((std::istreambuf_iterator<char>(bounds_in)),
+                                std::istreambuf_iterator<char>());
+  auto bounds_doc = llmp::base::json::Parse(bounds_text);
+  ASSERT_TRUE(bounds_doc) << bounds_path << " does not parse";
+  auto golden_doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
+  ASSERT_TRUE(golden_doc) << golden_doc.error();
+  const auto number = [](const llmp::base::json::Value& v,
+                         std::initializer_list<std::string_view> path) {
+    std::optional<llmp::base::json::Value> at = v;
+    for (const std::string_view key : path) at = at ? at->find(key) : std::nullopt;
+    const auto x = at ? at->float64() : std::nullopt;
+    EXPECT_TRUE(x.has_value()) << "no number at " << *(path.end() - 1);
+    return x.value_or(0.0);
+  };
+  const llmp::base::json::Value bounds = bounds_doc->root(), truth_ref = golden_doc->root();
+  const auto ref = [&](std::string_view key) {
+    return number(truth_ref, {"models", "gemma26", "regions", "below_window", key});
+  };
+  const double near_tie = number(bounds, {"near_tie"});
+  ASSERT_EQ(near_tie, number(truth_ref, {"settings", "near_tie"}));
+  ASSERT_GT(ref("rows"), 0.0);
+  const double window_end = ref("end");
+  // gemma26's vocabulary (Vocab() is the fixture's, gemma2's or gemma3's).
+  constexpr std::size_t kGemma26Vocab = 262144;
+
   struct VerifyObserved {
     std::array<std::vector<std::int32_t>, 2> tokens;
     std::array<std::uint64_t, 2> drafted{}, accepted{};
     std::vector<std::vector<float>> sampled_rows;
-    std::array<std::vector<std::int32_t>, 2> histories;
-    std::array<llmp::base::Sha256Digest, 2> state{};
   };
   std::array<VerifyObserved, 2> arms;
+  // Against the reference, per arm: each owner's rows, argmax changes and
+  // hard changes (batch_sensitivity.cc's definitions), and the sampled
+  // owner's KL sum.
+  struct Agreement {
+    std::array<std::uint32_t, 2> rows{}, differs{}, hard{};
+    std::array<double, 2> largest{};
+    double sampled_kl = 0.0;
+  };
+  std::array<Agreement, 2> agreement;
   double homog_verify_us = 0.0, separate_verify_us = 0.0, mixed_verify_us = 0.0;
 
   std::array<std::vector<std::int32_t>, 2> prompts;
@@ -1048,12 +1124,80 @@ TEST_P(GemmaEngineNativeV1Gpu,
     obs.drafted = {out[0].drafted, out[1].drafted};
     obs.accepted = {out[0].accepted, out[1].accepted};
     obs.sampled_rows = std::move(out[1].logits);
-    obs.histories[0] = Branch(0).history();
-    obs.histories[1] = Branch(1).history();
-    for (std::uint32_t slot = 0; slot < 2; ++slot) {
-      auto sh = StateHash(slot);
-      ASSERT_TRUE(sh) << sh.error();
-      obs.state[slot] = *sh;
+    // Exact: each owner's committed history is its own prompt and tokens, no
+    // other owner's and no rejected draft. The history holds the tokens the
+    // state holds, so the last emitted token is there only when the final
+    // verify fed it (an accepted draft); a token drawn from the last row is
+    // pending, not yet in the state.
+    for (std::uint32_t id = 0; id < 2; ++id) {
+      std::vector<std::int32_t> committed = prompts[id];
+      committed.insert(committed.end(), obs.tokens[id].begin(), obs.tokens[id].end());
+      const std::vector<std::int32_t>& history = Branch(id).history();
+      EXPECT_TRUE(history.size() + 1 >= committed.size() && history.size() <= committed.size() &&
+                  std::ranges::equal(history, std::span(committed).first(history.size())))
+          << "arm " << arm << " owner " << id << ": " << history.size() << " of "
+          << committed.size() << " tokens";
+    }
+
+    // The reference: each emitted token's context prefilled for one owner alone.
+    Agreement& agree = agreement[arm];
+    for (std::uint32_t id = 0; id < 2; ++id) {
+      for (std::size_t i = 0; i < obs.tokens[id].size(); ++i) {
+        SCOPED_TRACE(std::format("arm {} owner {} token {}", arm, id, i));
+        std::vector<std::int32_t> context = prompts[id];
+        context.insert(context.end(), obs.tokens[id].begin(),
+                       obs.tokens[id].begin() + static_cast<std::ptrdiff_t>(i));
+        ASSERT_LT(static_cast<double>(context.size()), window_end);
+        std::vector<float> truth;
+        ASSERT_TRUE(Branch(0).Clear());
+        ASSERT_TRUE(Branch(0).Prefill(context, truth));
+        ASSERT_TRUE(Finite(truth, kGemma26Vocab));
+        const auto token = static_cast<std::size_t>(obs.tokens[id][i]);
+        ASSERT_LT(token, truth.size());
+        const auto best =
+            static_cast<std::size_t>(std::distance(truth.begin(), std::ranges::max_element(truth)));
+        float second = -INFINITY;
+        for (std::size_t j = 0; j < truth.size(); ++j) {
+          if (j != best) second = std::max(second, truth[j]);
+        }
+        const double margin = double{truth[best]} - double{second};
+        // The owner's choice: the greedy token, or the sampled owner's kept
+        // row's argmax. An argmax change differs from the reference's; a
+        // hard one where the reference's top-1 margin is above the near tie.
+        const std::vector<float>* row = id == 1 ? &obs.sampled_rows[i] : nullptr;
+        if (row != nullptr) ASSERT_TRUE(Finite(*row, truth.size()));
+        const std::size_t choice =
+            row == nullptr
+                ? token
+                : static_cast<std::size_t>(std::ranges::max_element(*row) - row->begin());
+        ++agree.rows[id];
+        if (choice != best) {
+          ++agree.differs[id];
+          if (margin > near_tie) {
+            ++agree.hard[id];
+            agree.largest[id] = std::max(agree.largest[id], margin);
+          }
+        }
+        if (row == nullptr) continue;
+        // Exact: a top-k draw (and a speculative verify's accept or residual
+        // draw) never leaves its own row's top k.
+        const auto above = std::ranges::count_if(*row, [&](float v) { return v > (*row)[token]; });
+        EXPECT_LT(above, static_cast<std::ptrdiff_t>(opts[1].sampling->top_k)) << "token " << token;
+        // KL(truth || row), as batch_sensitivity.cc scores a multi-row ubatch.
+        const auto log_sum_exp = [](std::span<const float> v) {
+          const double m = *std::ranges::max_element(v);
+          double s = 0.0;
+          for (const float x : v) s += std::exp(double{x} - m);
+          return m + std::log(s);
+        };
+        const double lt = log_sum_exp(truth), lr = log_sum_exp(*row);
+        double kl = 0.0;
+        for (std::size_t j = 0; j < truth.size(); ++j) {
+          const double pt = double{truth[j]} - lt;
+          kl += std::exp(pt) * (pt - (double{(*row)[j]} - lr));
+        }
+        agree.sampled_kl += kl;
+      }
     }
 
     // Matched timing loop: 4 speculative draft/verify rounds per iteration.
@@ -1112,16 +1256,40 @@ TEST_P(GemmaEngineNativeV1Gpu,
     ASSERT_NO_FATAL_FAILURE(ClearStorage());
   }
 
-  EXPECT_EQ(arms[0].tokens, arms[1].tokens);
-  EXPECT_EQ(arms[0].drafted, arms[1].drafted);
-  EXPECT_EQ(arms[0].accepted, arms[1].accepted);
-  ASSERT_EQ(arms[0].sampled_rows.size(), arms[1].sampled_rows.size());
-  for (std::size_t r = 0; r < arms[0].sampled_rows.size(); ++r) {
-    EXPECT_TRUE(Same(arms[0].sampled_rows[r], arms[1].sampled_rows[r])) << "row " << r;
+  // bounds-v2.json's parity rule, per arm, with the golden's below-window
+  // statistics as rates over that arm's rows (no spread term: below the
+  // window the golden's two cache geometries agree). hard_extra stays an
+  // absolute small-sample slack (it was +2 on the golden's 1,024 rows), not a
+  // rate.
+  const double hard_rate = ref("hard") / ref("rows");
+  const double differs_rate = ref("argmax_differs") / ref("rows") +
+                              number(bounds, {"parity", "argmax_differs_extra_fraction"});
+  const double hard_extra = number(bounds, {"parity", "hard_extra"});
+  const double kl_bound =
+      ref("mean_kl") * (1.0 + number(bounds, {"parity", "mean_kl_ratio_extra"}));
+  for (std::size_t arm = 0; arm < 2; ++arm) {
+    SCOPED_TRACE(std::format("arm {}", arm));
+    const Agreement& a = agreement[arm];
+    for (std::size_t id = 0; id < 2; ++id) {
+      SCOPED_TRACE(std::format("owner {}", id));
+      ASSERT_EQ(a.rows[id], 24U);
+      const double n = a.rows[id];
+      EXPECT_LE(static_cast<double>(a.differs[id]), differs_rate * n);
+      EXPECT_LE(static_cast<double>(a.hard[id]), hard_rate * n + hard_extra)
+          << "largest margin " << a.largest[id];
+    }
+    const double mean_kl = a.sampled_kl / a.rows[1];
+    EXPECT_LE(mean_kl, kl_bound);
+    std::println(
+        "MIXED_EVAL_VERIFY arm={} drafted={},{} accepted={},{} greedy differs={}/{} (bound "
+        "{:.2f}) hard={} (bound {:.2f}, largest margin {:.3f}) sampled differs={}/{} (bound "
+        "{:.2f}) hard={} (bound {:.2f}, largest margin {:.3f}) mean_kl={:.4f} (bound {:.4f})",
+        arm, arms[arm].drafted[0], arms[arm].drafted[1], arms[arm].accepted[0],
+        arms[arm].accepted[1], a.differs[0], a.rows[0], differs_rate * a.rows[0], a.hard[0],
+        hard_rate * a.rows[0] + hard_extra, a.largest[0], a.differs[1], a.rows[1],
+        differs_rate * a.rows[1], a.hard[1], hard_rate * a.rows[1] + hard_extra, a.largest[1],
+        mean_kl, kl_bound);
   }
-  EXPECT_EQ(arms[0].histories, arms[1].histories);
-  EXPECT_EQ(arms[0].state, arms[1].state);
-
   std::println(
       "MIXED_EVAL_VERIFY homog_verify_us={:.1f} separate_verify_us={:.1f} mixed_verify_us={:.1f}",
       homog_verify_us, separate_verify_us, mixed_verify_us);
@@ -1758,9 +1926,8 @@ TEST_P(GemmaEngineServingGpu, DiagnosticBudgetCapLeavesDefaultsAndChecksActualAd
 // Small real adapters exercise Server's shared transaction, not a second
 // synthetic approximation of its request and restart-record behavior.
 TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherWeights) {
-  if (gemma2.empty() || gemma3.empty()) {
-    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
-  }
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();
   other.name = "other";
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
@@ -1851,9 +2018,8 @@ TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherW
 }
 
 TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedRecord) {
-  if (gemma2.empty() || gemma3.empty()) {
-    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
-  }
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();
   other.name = "other";
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
@@ -1861,8 +2027,8 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   life->config.models.push_back(other);
   auto inactive_entry = other;
   inactive_entry.name = "inactive";
+  ASSERT_TRUE(Held("gemma26", gemma4));
   inactive_entry.artifact = gemma4;
-  if (gemma4.empty()) GTEST_FAIL() << "no published v1 Gemma 4 in " << life->roles.installed;
   life->config.models.push_back(inactive_entry);
   life->options.partial_weight_eviction = true;
   life->options.keep_conversations = true;
@@ -2041,9 +2207,8 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
 // it; and a swap whose page-in fails is undone with the outgoing model's
 // prefix back and nothing of the incoming model's tail left resident.
 TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAndUndo) {
-  if (gemma2.empty() || gemma3.empty()) {
-    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
-  }
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();
   other.name = "other";
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;

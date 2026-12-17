@@ -10,10 +10,13 @@
 #include <cmath>
 #include <format>
 #include <memory>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "base/sha256.h"
 #include "runtime/serving.h"
+#include "v1_frozen.h"
 
 namespace llmp::test {
 inline std::expected<base::Sha256Digest, std::string> PromptStateHash(runtime::Server& server,
@@ -54,7 +57,11 @@ inline std::expected<base::Sha256Digest, std::string> PromptStateHash(runtime::S
 
 // The complete prompt frontier, including retained feature/carry state, then
 // endogenous generation and a full-head continuation from its pending anchor.
-// The caller observes every initialized stage, not just target KV.
+// The caller observes every initialized stage, not just target KV. The two
+// requests are compared bit for bit, so the caller fixes their composition:
+// history drafts that let the second match the first's published history
+// verify it in multi-row steps, which differ in bits from the first's plain
+// decode without exact_verify (D-092; RE-105).
 template <class StateHash, class TokenCount>
 runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& model,
                                        std::uint32_t vocab, StateHash state_hash,
@@ -116,7 +123,12 @@ runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& mo
     if (!generated_state) return std::unexpected(generated_state.error());
     if (device && (out.tokens != expected_tokens || branch.history() != expected_history ||
                    *generated_state != expected_state[1]))
-      return std::unexpected("prompt token changed endogenous generation or pending state");
+      return std::unexpected(std::format(
+          "prompt token changed endogenous generation or pending state: tokens {} vs host-head "
+          "{}, history {}, state {}",
+          test_support::JoinTokens(out.tokens), test_support::JoinTokens(expected_tokens),
+          branch.history() == expected_history ? "same" : "differs",
+          *generated_state == expected_state[1] ? "same" : "differs"));
     if (!device) {
       expected_tokens = out.tokens;
       expected_history = branch.history();

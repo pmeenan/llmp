@@ -28,6 +28,232 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-106: Model tests that pin an artifact's `manifest.json` bytes break on the next re-import  (2026-12-15, status: worked-around)
+
+**Environment:** `spark`, shared v1 artifact store, Qwen3.8 `models` tests.
+
+**Observed:** after re-imports, the Qwen3.8 serving tests failed their fixture
+preflight on all three `manifest.json` size/SHA-256 pins, while the artifact IDs,
+`index.json` and kept `meta/*` files were unchanged.
+
+**Expected:** this is by design. The manifest records the importer build and the
+produced files' digests, which the artifact ID excludes (D-138,
+`src/artifact/identity.h`), so a re-import keeps the ID and replaces the manifest.
+
+**Impact:** a test must not pin `manifest.json` bytes or exact size. Name the
+artifact by ID (open checks the manifest against the ID and `content.sha256`),
+pin kept source files when the model inputs matter, and only bound the manifest
+where a preflight needs a size. A manifest pin also pins `spec.json` through its
+digest: a test whose host-memory allowance assumes the spec's size pins or bounds
+`spec.json` itself.
+
+## RE-105: A bit-for-bit comparison of two requests broke silently when cross-request history drafts arrived; Gemma frozen digests went stale for two weeks  (2026-12-16, status: fixed)
+
+**Environment:** `spark`, GB10, main at `c80403980`; Gemma 2 2B Q8_0, Gemma 3
+4B QAT Q4_0 and Gemma 4 26B-A4B / 31B GGUF v1 stores;
+`GemmaNativeV1ServingGpu` (Gemma 3, 26B-A4B, 31B) and `GemmaEngineNativeV1Gpu`
+/ `GemmaEngineServingGpu` (Gemma 2, Gemma 3), label `models`, which no slice
+ran between M3.5's closeout (2026-11-30) and M6.
+
+**Observed:** all six `GemmaNativeV1ServingGpu` cases failed, as did Gemma 2's
+frozen-digest case (`gemma_Gemma2.json`) and `GemmaEngineServingGpu`'s
+`PlainTokensAndRowsAgree…`, `HeadsTokensAndRowsAreTheSame…` and
+`SnapshotSpill…`. Three separate causes:
+
+- *Approved recipe:* M3.7's `31d308719` lifted Gemma 4's bounded 1,024 /
+  256-row prompt chunks to the engine's 4,096 and updated
+  `gemma4_serving_gpu_test` and `model_settings_test`, but not this test's
+  profile, so Start refused "changed the approved execution recipe".
+- *Bit-for-bit request comparisons:* the publication check compares a
+  host-headed and a device-token request of the same prompt, and the engine
+  suite compares requests and servers. History-copy drafts are on by default
+  for these stores (qualified GGUF Gemma 3/4 since `c6f1a75f3`, 2026-11-06;
+  `abfdd3e84`, 2026-12-10, added Gemma 2 and broadened qualification). They
+  propose from a request's own history and, since `46885f974` (2026-12-09),
+  from earlier requests' histories in the cross-history pool. Request 0's
+  19-token prompt has no repeat and the pool is empty, so `SpeculatesFrom`
+  finds no proposal and it decodes plain. Finishing it publishes its history
+  (`PublishCrossHistory`), so request 1's identical prompt matches and runs a
+  2-row `kVerify`. The engine suite's prompts repeat a six-token seed, so they
+  also match their own history. Verify rows are not bit-identical to one-row
+  decodes, because `exact_verify` is off by default (D-092). The prompt state
+  was equal; the generated rows' KV differed (layer 0: one byte of row 19, the
+  verify's first row). Running the host-headed request twice failed the same
+  way, so publication was never at fault. A per-step plan-key trace (phase
+  `kVerify`, rows 2, at past 19) showed it.
+- *Frozen digests:* kernel changes moved the bits. Gemma 2's and Gemma 3's
+  tokens and histories still match; heads, rows and states do not. Gemma 4
+  31B owner 1's four greedy tokens flipped back to `506,3640,4184,563` (its
+  2026-11-08 to 11-30 value; a near tie that has flipped before). Bisect on
+  Gemma 3 (the 11-30 base still matches on today's stack): decode rows moved
+  in `f1495463f..627f69ce0`, narrowed to `b1e748d05..5ca9b8e53` (M3.7,
+  2026-12-02/03, 33 commits; `1087382a1` `llmp.vecq.siblings` and
+  `142695753` fused RmsNorm→Q8_1 are the likeliest, neither confirmed).
+  Prefill heads moved in `627f69ce0..d52ce4153` (2026-12-04 to 12-08, 132
+  commits across M3.7 and M3.8, including `fa0fc26c0`'s GGML b13046 refresh).
+  The bisect stopped there because Spark queues were saturated. With the old
+  1,024 / 256 chunks forced, Gemma 4 still differs, so the chunk lift is not
+  the cause. The startup micro-tuner is not the cause either: the same
+  digests come back with autotune on and off.
+
+**Fix:** the profile takes 4,096. The publication check and the
+`GemmaEngineServingGpu` fixture pin history drafts off (`history_rows 0`), so
+that both sides decode plain. That fixed the publication check and, in the
+engine suite, `PlainTokensAndRowsAgree…`, `HeadsTokensAndRowsAreTheSame…`,
+`SnapshotSpill…` and the `max_tokens`-early abort. `CheckPromptPublication`
+now documents that its caller must fix the composition.
+Independent quality checks on the recording tree:
+- Gemma 4 26B-A4B and 31B: `Gemma4EnvelopeServingGpu`'s joined-prompt gates
+  against llama.cpp pass (job `m6-f8-q1`, 4/4).
+- Gemma 3: `InjectedRowsGpu.Gemma3ImageMatchesLlamaCppMtmd` passes against
+  llama.cpp mtmd's teacher-forced scores (`bounds-d3a.json`; one chunk: 51
+  rows, greedy agree 48, hard 2, mean |ΔNLL| 0.049). So does
+  `VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma3`
+  (job `m6-f8-q23`).
+- Gemma 2: G4's pin re-qualification gate
+  (`docs/experiments/m35-g4-fa-accumulation/qgate/gate.sh`, committed
+  `bounds-short-gemma2.json` unchanged) passes on main `5d2c3dac4` (fix F13,
+  job `m6-f13-gate2`): 5/5 geometries against llama.cpp v0.6.0 `d8123504` and
+  5/5 against b13043 `6606b17d`, |PPL delta| <= 0.33% (bound 2.0%), mean
+  |ΔNLL| 0.034-0.038 (bound 0.047), 0 hard mismatches. Its inputs had to be
+  re-staged: the GGUFs from the archive, the corpus, and the IDs regenerated
+  with the committed `collect_reference.cc` (the original IDs' hashes were
+  never recorded).
+
+A second recording process gave the same digests.
+
+**Lesson:** an exact check between two *requests* (not one request's rerun at
+a fixed composition) also depends on every adaptive policy and shared pool
+that acts between them. Pin the policy, or compare with `exact_verify` on. A
+frozen-digest test that no slice runs goes stale silently. Its `models` group
+belongs in the slices that move kernels.
+
+## RE-104: Universal `spark-native` test builds OOM under 32–72 G `spark-job --mem` caps  (2026-12-15, status: worked-around)
+
+**Environment:** `spark`/`spark-b`, `spark-native` preset at its default
+GPU-agnostic architecture list (universal SASS + PTX, D-143), test targets
+such as `verify_equivalence_gpu_test` built in `spark-job
+--gpu-functional`/`--shared` jobs capped at 32–72 G.
+
+**Observed:** the build is OOM-killed inside the cap (the debug runs behind
+RE-103 lost several jobs to it). Each NVCC unit compiles every architecture,
+so a parallel build's peak is several times the narrowed build's.
+
+**Workaround:** iterate on a narrowed build tree
+(`-DLLMP_CUDA_ARCHITECTURES=121`, kept per checkout) and lower
+`CMAKE_BUILD_PARALLEL_LEVEL` (8–10 fit 40–48 G); leave the universal build
+to the slice's final checks, sized from `spark-job report` peaks.
+
+## RE-103: Exact verify (D-092) silently lost bit-identity: a measured-winner decode kernel not registered row-invariant, and a GGML launcher whose block size follows the token count  (2026-12-15, status: fixed)
+
+**Environment:** `spark`, GB10, main at `ee2b9254e` (reproduces back to
+`11ede2a46`), Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores,
+`VerifyEquivalenceGpu.ExactVerifyRowsEqualDecodesBitForBit`.
+
+**Observed:** exact-verify rows differed from their one-row decode steps
+(Gemma 3 from p 1, largest |dlogit| 6.7; Gemma 4 26B 23.4, 31B from p 0).
+Two causes, both arriving after the slice VQ proof (2026-11-14):
+
+- decode took `llmp.vecq` (and its siblings and GLU fusions) as the startup
+  micro-tuner's measured winner, but VecQ was registered `row_invariant =
+  false`, so the verify plan fell back to `mmvq_rows`, a different reduction.
+  The registry's measured winner also matched rows exactly, so a verify at
+  4 rows never saw decode's 1-row winner, and the measured fusion ranks
+  (`measured_ranks.h` `VecQGluRow`) declined `llmp.vecq.glu` at the verify's
+  row count (Q4_0 at 6–8 rows, wide Q4_K 5–8, wide Q6_K 3–8) where decode's
+  one row kept it, so 5- and 7-row verifies took GGML's fused MMVQ GLU;
+- GGML `b13046`'s `rms_norm_mul_rope_cuda` launches 256 threads for one
+  token but 64 for several at D ≤ 256 (another reduction order). At p 0
+  attention returns V whatever Q and K are, so the error hides at the first
+  row and appears from p 1 on.
+
+**Fix:** VecQ products are row-invariant under `SetVecQOneToken` (each
+token takes the one-token configuration) and lowered so in row-invariant
+plans; a row-invariant query takes its one-row step's measured winner
+and is ranked and fused as that step is (`registry.cc` `HasMeasuredWinner`,
+`DeviceRank`; `fusion_ranks.cc` `FusionPreferenceFor`); ggml patch 0032 adds
+`one_token_launch`, which the lowering sets on a row-invariant plan's
+norm/RoPE (`SetNormRopeOneToken`). Kernel-level guards:
+`GgmlExtOpsTest.DecodeQ8ProductsGiveEachTokenItsOneTokenSums`,
+`NormRopeOneTokenLaunchGivesEachTokenItsOneTokenRow`,
+`CapabilityTest.ARowInvariantQueryTakesItsOneRowStepsMeasuredWinner`,
+`FusionRanksTest.ARowInvariantQueryTakesItsOneRowStepsPreference`.
+
+**Lesson:** a kernel registered `row_invariant = true` must be invariant
+at every token count it accepts, including after a GGML refresh (grep the
+launchers for `nchannels == 1`/`ncols_dst` choices); a new decode-only
+fast path needs its row-invariant form or the verify silently diverges.
+Only the model test catches it, so run the exact-verify tests after any
+GGML bump or decode-kernel change.
+
+## RE-102: A joined-versus-solo gate's reference spread must cross the same kernel boundaries the joined arm does  (2026-12-15, status: worked-around)
+
+**Environment:** `spark-b`, GB10; `DenseDecoderServingGpu` Llama 3.2 1B Q8_0 and
+Q4_K_M ([m6-dense-joined-spread](experiments/m6-dense-joined-spread/README.md)).
+
+**Observed:** the joined arm's KL(solo ‖ joined) exceeded twice llama.cpp's spread
+(1.23e-3 > 5.35e-4) from Track 2T (2026-11-27) on, unnoticed until M6. Joining the
+test's 7- and 8-ID prompts into one 15-row step moves the full-width prompt
+projections from Q8_1 MMVQ to Q8_1 MMQ (llama.cpp's own 8-row crossing; the pinned
+llama.cpp gathers the requested output rows before the last layer's FFN and the
+output head, so those stay narrow); a few Q8_1 activation roundings flip and the
+difference compounds through the KV state. The reference had been taken from 2-row against 4-row
+probes, both below the crossing. Decode-side suspects (the owner D64 split-K
+attention, `llmp.vecq`/`rms_norm_mul_q8` row variants) moved nothing.
+
+**Expected / fix:** take the reference on the axis the test crosses: llama.cpp's own
+solo-against-joined runs of the same prompts (`batch_sensitivity joined`; its
+spread is 9.3e-4 to 1.0e-3, the same as ours). When a policy changes how rows are
+grouped (prompt joining, chunk sizes, wave widths), re-check every agreement gate
+whose reference was measured on the old grouping. To bisect such a gate, first rerun
+with `ServingOptions::diagnostic_prompts_alone` and print per-row KL: row 0 is the
+prompt step.
+
+## RE-101: Speculative arms that differ only in an owner's result kind do not run the same verify  (2026-12-15, status: wontfix)
+
+**Environment:** `spark`, Gemma 4 26B-A4B (`gemma26`) with `gemma26-assistant`, two owners
+(greedy, sampled) in one speculative wave,
+`GemmaEngineNativeV1Gpu.MixedGreedyAndSampledSpeculativeVerifyMeetsReferenceAndMeasuresTiming`.
+
+**Observed:** the homogeneous arm (the greedy owner returns rows) and the mixed arm (it takes a
+device token, `Batching::mixed_greedy`) drafted 3 and 7 tokens an owner in their first wave, and the
+drafts differed from one run to the next. The policy pads, snaps and chains a device-greedy owner's
+verify (`src/engine/decoding.cc`, the `w.greedy` branches) and picks verify widths from measured
+step times (`ObserveVerifyCost`), so the joined verify's rows, both owners', sum in another order.
+Gemma 4 26B-A4B is chaotic under that (llama.cpp's own ubatch 4 against 1: 17% argmax changes, 8%
+hard, KL up to 13.8), so tokens, drafted counts and the sampled owner's rows parted by token 8 to
+11; a teacher-forced prefill at both arms' choices showed near ties or llama.cpp's own spread.
+Expected by a test written when both arms drafted alike: bit equality.
+
+**Impact:** never hold two speculative arms with different result kinds, or two runs of a
+timing-adaptive policy, to each other bit for bit. The test now scores each arm, 24 rows an owner,
+against llmpalooza's own single-owner prefill of the committed tokens (an internal consistency
+reference, not an independent truth), with rates and bounds from the independent llama.cpp golden
+(`batch_sensitivity.json`, gemma26 `below_window`, plus `bounds-v2.json`'s parity extras;
+`hard_extra = 2` is an absolute small-sample slack, as it was on 1,024 rows, not a rate).
+Independent quality coverage stays in the golden tests. Exact checks stay for invariants: each
+owner's history is its prompt plus its tokens, a sampled token lies within its row's top-k, and
+fixed compositions (`row_invariant` mode) match.
+
+## RE-099: A host's older `ctest` fails on this tree with `Unknown CMake command "discover_tests"`  (2026-12-15, status: worked-around)
+
+**Environment:** `spark-b`, a `spark-native` tree configured by the SDK's CMake
+4.4.3; the job step ran a bare `ctest --test-dir build/spark-native -R boundaries`,
+which resolved to Ubuntu 24.04's `/usr/bin/ctest` 3.28.3.
+
+**Observed:** CTest stopped reading the tree at
+`tests/toolchain/gtest_contract_test_*_include.cmake:2 (discover_tests)` and ran
+nothing. It looked like a partial build; it is not: CMake 4's
+`gtest_discover_tests(... DISCOVERY_MODE PRE_TEST)` writes a `discover_tests()`
+call, a CTest command new in 4.4 (`Help/command/discover_tests.rst`:
+`versionadded:: 4.4`) that older CTests do not know. The SDK's
+`ctest` (`<sdk>/bin/ctest`) lists and runs `smoke.boundaries` in the same tree.
+
+**Workaround:** run the SDK's CTest: `mise run test -- <preset> --locked -- -R …`
+(tools/build calls `<sdk>/bin/ctest`), or that binary directly. The top-level
+CMakeLists.txt adds a test include file that stops a CTest older than 4.4 at once
+with the path of the CTest to run.
+
 ## RE-098: The 2026-12-07 llama.cpp and ExLlamaV3 reference images need writable, executable kernel caches on GB10  (2026-12-15, status: worked-around)
 
 **Environment:** `spark`, GB10, `llmp-llamacpp-reference:20261207` (b13043) and
@@ -484,6 +710,7 @@ outlier-heavy keys (decoded-K rel RMS 0.130 to 0.072); our store quantized
 the unrotated rows. The rotation is now part of the shared `attention.dense`
 path for `q4_0` (attention_core.h `EmitHadamardRows`). Links:
 [m35-kvq4](experiments/m35-kvq4/README.md), [upstream/ggml.md](upstream/ggml.md).
+
 ## RE-074: The cross build assembled dav1d's AArch64 .S files as x86-64, and FFmpeg's configure could not link  (2026-11-14, status: worked-around, slice xdav1d)
 
 Workstation `cross` preset after MediaIn. `cmake/toolchains/sdk.cmake` gave

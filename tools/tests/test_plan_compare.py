@@ -348,18 +348,28 @@ class RecordingsConvert(unittest.TestCase):
 
     def historical_sample(self):
         # The writer's sample follows the current GGML pin; P0 stays frozen.
-        # Restore only RMSNorm's old launch (its signature, and the register
-        # count GGML v0.9.0's float4 variants changed) for the historical
-        # fragment tests.
-        current = ('"name":"_Z12rms_norm_f32ILi256ELi1ELb1ELb1ELb0ELb0EEvPKfPfiiilllfS1_lll5uint3S3_S3_S3_S1_'
-                   'lllS3_S3_S3_S3_f","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
-                   '"shared":128,"registers":33,')
-        historical = ('"name":"_Z12rms_norm_f32ILi256ELb1ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_'
-                      'lllS3_S3_S3_S3_","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
-                      '"shared":128,"registers":40,')
+        # Restore only the launches the pins since P0 changed, for the
+        # historical fragment tests: RMSNorm's (its signature, and the
+        # register count GGML v0.9.0's float4 variants changed) and the F16
+        # GEMV's (GGML b13046 added an output-type template parameter).
+        mmv = '"name":"_Z13mul_mat_vec_fI6__halfS0_Li1ELi224ELb1ELb0E{}","api":"cudaLaunchKernelExC",'
+        mmv_current = mmv.format("fEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_devicePfi5uint3iiiSB_iiiSB_iiii")
+        mmv_historical = mmv.format("EvPKT_PKfPKi31ggml_cuda_mm_fusion_args_devicePfi5uint3iiiSA_iiiSA_iiii")
+        launches = [
+            ('"name":"_Z12rms_norm_f32IfLi256ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_'
+             'S6_PKT6_lllS6_S6_S6_S6_f","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
+             '"shared":128,"registers":33,',
+             '"name":"_Z12rms_norm_f32ILi256ELb1ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_'
+             'lllS3_S3_S3_S3_","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
+             '"shared":128,"registers":40,', 1),
+        ] + [(f'{mmv_current}"grid":[{grid},1,1],"block":[224,1,1],"shared":256,"registers":40,',
+              f'{mmv_historical}"grid":[{grid},1,1],"block":[224,1,1],"shared":256,"registers":42,', count)
+             for grid, count in ((896, 1), (128, 2))]
         sample = SAMPLE.read_text()
-        self.assertEqual(sample.count(current), 1)
-        return sample.replace(current, historical).splitlines()
+        for current, historical, count in launches:
+            self.assertEqual(sample.count(current), count)
+            sample = sample.replace(current, historical)
+        return sample.splitlines()
 
     def test_current_sample_differs_from_the_historical_rmsnorm_signature(self):
         plan = pc.convert(SAMPLE.read_text().splitlines())

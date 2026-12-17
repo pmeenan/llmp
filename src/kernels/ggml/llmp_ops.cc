@@ -7714,9 +7714,10 @@ std::expected<void, KernelFailure> CheckVecQGluQ8(const ggml_tensor* vecq, const
   // T >= 1 (when passes <= 6, i.e. 6 x 2048-element 128-lane passes: 232.3 GB/s
   // vs 205.2 GB/s for scalar VecQGluQ8Kernel) and Q6_K at T >= 2, and keep
   // high-CTA dense VecQKernel when nrows < 4096 (at 32 rows/CTA, < 128 CTAs
-  // under-populates GB10's 48 SMs).
+  // under-populates GB10's 48 SMs). A one-token node's rows (SetVecQOneToken)
+  // take what one token takes.
   const bool routed = vecq->src[2] != nullptr && vecq->src[2]->type == GGML_TYPE_I32;
-  const int tokens = LlmpOpInt(vecq, 0);
+  const int tokens = VecQOneToken(vecq) ? 1 : LlmpOpInt(vecq, 0);
   if (!routed && w->ne[2] == 1 && w->ne[1] < 4096) {
     return Rejected("narrow dense GLU keeps high-CTA VecQKernel");
   }
@@ -7753,8 +7754,10 @@ bool VecQSiblingsEligible(const ggml_tensor* node) {
       w->ne[1] >= 65536) {
     return false;
   }
-  // Keep dense GB10 Tensor-Core MMA (VecQMmaKernel) for wide multi-token K-quants.
-  if (tokens >= 2 &&
+  // Keep dense GB10 Tensor-Core MMA (VecQMmaKernel) for wide multi-token
+  // K-quants. A one-token node's rows (SetVecQOneToken) join as one token's
+  // do, so a row-invariant plan's siblings take the decode step's kernel.
+  if (tokens >= 2 && !VecQOneToken(node) &&
       ((w->type == GGML_TYPE_Q4_K && w->ne[1] >= 8192) ||
        (w->type == GGML_TYPE_Q5_K && w->ne[1] >= 4096) ||
        (w->type == GGML_TYPE_Q6_K && w->ne[1] >= 32768))) {

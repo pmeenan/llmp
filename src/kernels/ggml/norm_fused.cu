@@ -437,9 +437,11 @@ void DispatchAddRmsNormMulQ8(ggml_backend_cuda_context& ctx, ggml_tensor* add,
 std::expected<void, KernelFailure> RunGemmaNormRope(LaunchContext& launch, ggml_tensor* norm,
                                                     ggml_tensor* mul, ggml_tensor* rope) {
   if (auto r = CheckGemmaNormRope(norm, mul, rope); !r) return r;
-  return launch.Run(base::Bytes(0), [norm, mul, rope](ggml_backend_cuda_context& context) {
-    ggml_cuda_op_rms_norm_mul_rope_fused(context, norm, mul, rope, nullptr);
-  });
+  const bool one_token = NormRopeOneToken(norm);
+  return launch.Run(
+      base::Bytes(0), [norm, mul, rope, one_token](ggml_backend_cuda_context& context) {
+        ggml_cuda_op_rms_norm_mul_rope_fused(context, norm, mul, rope, nullptr, one_token);
+      });
 }
 
 std::expected<void, KernelFailure> RunGemmaNormAdd(LaunchContext& launch, ggml_tensor* norm,

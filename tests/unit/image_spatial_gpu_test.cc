@@ -254,7 +254,9 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path, bool 
   if (!life.paid->Charge(kCompilerAndOwner - kNativeConstruction))
     return Error("preconstruction payment");
   std::error_code ec;
-  if (std::filesystem::file_size(path / "manifest.json", ec) != 1374 || ec ||
+  // manifest.json is only bounded (a re-import changes it under the same ID):
+  // ample headroom over the measured 1,374 bytes, below artifact::kMaxManifestBytes.
+  if (std::filesystem::file_size(path / "manifest.json", ec) > 64 * 1024 || ec ||
       std::filesystem::file_size(path / "index.json", ec) != 68162 || ec)
     return Error("fixed metadata extent");
   if (auto r = life.weights.Open(path, {.expected_id = std::string(kArtifact)}); !r) return r;

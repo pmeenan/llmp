@@ -481,10 +481,12 @@ class Lowering {
         registry_(registry),
         device_(std::move(device)),
         options_(options) {
-    // A D-092 exact verify's plan (StepShape::row_invariant): its products
-    // take the one-column launch's arithmetic for every column.
-    if (in.token && in.token->shape.row_invariant &&
-        in.token->shape.phase == planner::Phase::kVerify)
+    // A D-092 row-invariant plan (an exact verify's StepShape::row_invariant,
+    // or a policy's row_invariant: StepPlan::row_invariant, what selection
+    // required): its products take the one-column launch's arithmetic for
+    // every column.
+    if (plan_.row_invariant || (in.token && in.token->shape.row_invariant &&
+                                in.token->shape.phase == planner::Phase::kVerify))
       device_.row_invariant = true;
   }
 
@@ -1078,11 +1080,11 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
 }
 
 // Several owners' rows joined in a llmp.vecq product (the plan's
-// owner_row_invariant): each token's reduction and weight reads as it is
-// alone (one a pass, never shared with another token's), keeping
-// each slot's results its lone step's.
+// owner_row_invariant), or a D-092 exact verify's rows: each token's
+// reduction takes its one-token product's configuration, keeping each row's
+// results its lone step's.
 void Lowering::OwnersAlone(ggml_tensor* vecq) const {
-  if (plan_.owner_row_invariant) SetVecQOneToken(vecq);
+  if (plan_.owner_row_invariant || device_.row_invariant) SetVecQOneToken(vecq);
 }
 
 // The logical cache positions a QSA kernel reads (I32 [t]): the step's
@@ -6885,6 +6887,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kNormAddNormScaleBf16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    // A row-invariant plan's rows each take the one-token norm/RoPE launch.
+    if (impl.name == kGemmaNormRopeName && want.size() == 3 &&
+        (device_.row_invariant || plan_.owner_row_invariant))
+      SetNormRopeOneToken(want[0]);
     if (impl.name == kGemmaNormRopeName && want.size() == 3 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] && same_context(i, i + 1) &&
         registry_.at(plan_.steps[i + 1].implementation).name == "ggml.scale" &&
@@ -8080,10 +8086,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     // 8 rows/CTA). On GB10, routed nrows < 4096 (e.g. GLM-4.7-Flash ffn=1536) loses
     // ~3% at C2/C4 from reduced CTA parallelism, so only auto-fuse when nrows >= 4096.
     // Keep dense multi-token K-quant GLU on VecQMmaKernel (variant 16, 1.6-1.8x faster
-    // than VecQGluQ8Kernel on sm_86 and sm_121a) + standalone llmp.q8_1.
+    // than VecQGluQ8Kernel on sm_86 and sm_121a) + standalone llmp.q8_1. A
+    // one-token product's rows (SetVecQOneToken) take what one token takes.
     const bool dense_kquant_mma_glu =
         impl.name == "llmp.vecq.glu" && want.size() == 1 && LlmpOpInt(want[0], 0) >= 2 &&
-        want[0]->src[0] != nullptr &&
+        !VecQOneToken(want[0]) && want[0]->src[0] != nullptr &&
         (want[0]->src[0]->type == GGML_TYPE_Q4_K || want[0]->src[0]->type == GGML_TYPE_Q5_K ||
          want[0]->src[0]->type == GGML_TYPE_Q6_K);
     if ((impl.name == "llmp.vecq.glu" || impl.name == "llmp.vecq.experts_glu") &&

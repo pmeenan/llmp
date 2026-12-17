@@ -40,10 +40,13 @@ FusionPreference FusionPreferenceFor(const Registry& registry, const CapabilityQ
     return FusionPreference::kUnmeasured;
   const auto operand = std::ranges::find(query.operands, std::uint8_t{0}, &OperandFormat::operand);
   if (operand == query.operands.end()) return FusionPreference::kUnmeasured;
+  // A row-invariant query (D-092's exact verify) takes its one-row step's
+  // preference: each of its rows computes what that step computes.
+  const std::uint64_t query_rows = query.row_invariant ? 1 : query.rows;
   for (const FusionRank& r : rows) {
     if (r.op != query.op || r.implementation != implementation ||
         r.device_class != query.device_class || r.encoding != operand->encoding ||
-        r.layout != operand->layout || query.rows < r.rows_min || query.rows > r.rows_max ||
+        r.layout != operand->layout || query_rows < r.rows_min || query_rows > r.rows_max ||
         query.k < r.width_min || query.k > r.width_max || query.n < r.outputs_min ||
         query.n > r.outputs_max)
       continue;

@@ -1,20 +1,20 @@
 {
  "digests": {
-  "continued.0": "1cc913aac6cd5829e8395a8c3c70c5e3473a55a909d117f46dd13a7f5f8beaf2",
-  "continued.1": "01a861059afb1056c027c147ee64b8a73243225b860aa2bd3302df0135a240e1",
-  "heads.0": "02729098de98b33da253e9d46c1621a18e4298e20cbb6905734f257dd8d7a03a",
-  "heads.1": "80b4aa7bc7fa8cd953883252cadd82dcfc52e9b13df6c3ae3939885e3f8453fe",
+  "continued.0": "dfe424eb7021cd04dcbd8af6324c9313558ea6eb71fac692db6cb5f602ee888d",
+  "continued.1": "b0bc482d9e988d51ecd1bc8a835b1d1c8a72a7ba9afe98031c462c95f661e5e7",
+  "heads.0": "940c42c4c7bc689a7f8852953e37822c49281c1b101b6897b7ca321f35ed39b6",
+  "heads.1": "bd14ae96a3c1fb59db9023b4c316b2e692a7438349821fd7dec3759d316e301e",
   "history.0": "34934b56a74ca1a5db9d2de7294fcba041f076a3958025a0a2cbb2ad85c53ea7",
   "history.1": "9ce681dc788fcdb6ded77de30e8840533ed5901c1aa90268321dfb245f035a13",
-  "logits.0": "561ba3e7adf45b39b6edec46c15583d8bf91697285ea7f9f73879fd73a328537",
-  "logits.1": "93e204e30d281aae35c47825bcd3447fa4475a3052be9d076b9a44a9f1375394",
-  "resumed.0": "a36ceffada6133abc1d20cf45eee36a99350c874eb8705736adce8df0f507e7d",
-  "resumed.1": "f0a6f72b06e8c157f1ebcc07ed2382359abc88db8ba3d974597da6a0b84f1e70",
-  "state.0": "841ed839adb20fae25a7d7b07d7d19ff5ca1ddec34199f120508101d6851ef01",
-  "state.1": "c31adbf2b31c6e78812ec8f9367b83c78982bd2a473117a19462339c0c2ba0bd",
+  "logits.0": "5890bb448bcc755d928fe27c91605e0b818d2b7ce1d426f10d2e12f06dd73ab3",
+  "logits.1": "770372e54622d781995946ec3b22230d27ad492544b8b5b6e2c0d737d341ad60",
+  "resumed.0": "0faab05caa4488654b76130ce8b0feeb2145a9457eaeaa0e9020644ce6744d93",
+  "resumed.1": "47d35d66bbe4c39ef957fa855ea3519a0b7d077064563931a8ea15fa59f2c9eb",
+  "state.0": "044a6a6219207e73458dd010c2864171b370bf2a4b9766b4eced5392c62975e6",
+  "state.1": "c9ad3d881330885947af114560904ff7e48ad3cb8cc0c8797c386e6df9213194",
   "tokens.0": "235322,235279,235313,591",
   "tokens.1": "529,235262,818,5279"
  },
  "family": "gemma_Gemma2",
- "provenance": "spark (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
+ "provenance": "spark (GB10), M6 slice F8, 2026-12-16: main c80403980 plus F8's test-only changes (gemma_native_v1_serving_gpu_test, gemma_engine_serving_gpu_test with history_rows 0, plain_token_serving_checks), spark-native narrowed to sm_121. Re-recorded because M3.7 and M3.8 kernel changes moved the bits: Gemma 3 decode rows between b1e748d05 and 5ca9b8e53 (2026-12-02/03, 33 commits) and prefill heads between 627f69ce0 and d52ce4153 (12-04 to 12-08, 132 commits across M3.7 and M3.8, including fa0fc26c0 GGML b13046); the 2026-11-30 base still reproduced the old digests on today's stack, and the startup micro-tuner and Gemma 4's chunk lift (31d308719) are not the cause. Tokens and histories unchanged for Gemma 2, Gemma 3 and Gemma 4 26B-A4B; Gemma 4 31B owner 1 back to 506,3640,4184,563 (its 2026-11-08..11-30 value, a near tie). Quality: Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing and JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing pass for 26B-A4B and 31B on this tree (job m6-f8-q1). Gemma 3: InjectedRowsGpu.Gemma3ImageMatchesLlamaCppMtmd (llama.cpp mtmd teacher-forced scores, bounds-d3a.json) and VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma3 pass (job m6-f8-q23). Gemma 2: G4's qgate (bounds-short-gemma2.json, unchanged) passes on main 5d2c3dac4, 5/5 geometries against llama.cpp v0.6.0 d8123504 and b13043 6606b17d, mean |dNLL| 0.034-0.038 (bound 0.047), 0 hard mismatches (F13, job m6-f13-gate2). Two recording processes gave identical digests (m6-f8-rec1, m6-f8-test4); same-binary invariants pass. RE-105."
 }

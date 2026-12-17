@@ -1,0 +1,100 @@
+llmp: the fused RMSNorm-mul-RoPE launch takes a block size by token count
+(256 threads for one token, 64 for several at D <= 256), so a token's
+row depends on how many tokens share the launch. one_token_launch gives
+every token count the one-token configuration: a row-invariant plan's rows
+(D-092 exact verify, joined owners) equal their one-token steps bit for bit.
+
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 09891d0..8601900 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -877,8 +877,17 @@ static void rms_norm_mul_rope_cuda(
+         const float * freq_factors,
+         const mrope_sections sections,
+         const int64_t * row_indices, const int set_rows_stride,
+-        const bool is_neox, const bool is_mrope, const bool is_imrope, cudaStream_t stream) {
++        const bool is_neox, const bool is_mrope, const bool is_imrope,
++#if defined(GGML_LLMP)
++        const bool one_token_launch,
++#endif // defined(GGML_LLMP)
++        cudaStream_t stream) {
+     GGML_ASSERT(ncols % 2 == 0);
++#if defined(GGML_LLMP)
++    const bool one_token = (nchannels == 1 && nsamples == 1) || one_token_launch;
++#else
++    const bool one_token = nchannels == 1 && nsamples == 1;
++#endif // defined(GGML_LLMP)
+ 
+     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+ 
+@@ -911,14 +920,14 @@ static void rms_norm_mul_rope_cuda(
+     };
+ 
+     // Keep the wider launch and compile out multi-axis indexing for single-token NEOX.
+-    if (is_neox && !is_mrope && nchannels == 1 && nsamples == 1 && ncols <= 8 * WARP_SIZE) {
++    if (is_neox && !is_mrope && one_token && ncols <= 8 * WARP_SIZE) {
+         launch_block(std::integral_constant<int, 256>{}, std::false_type{});
+     } else if (ncols <= 2 * WARP_SIZE) {
+         launch_block(std::integral_constant<int, WARP_SIZE>{}, std::true_type{});
+     } else if (ncols <= 4 * WARP_SIZE) {
+         launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
+     } else if (ncols <= 8 * WARP_SIZE) {
+-        if (nchannels == 1 && nsamples == 1) {
++        if (one_token) {
+             launch_block(std::integral_constant<int, 256>{}, std::true_type{});
+         } else {
+             launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
+@@ -931,7 +940,11 @@ static void rms_norm_mul_rope_cuda(
+ }
+ 
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+-        ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows) {
++        ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows
++#if defined(GGML_LLMP)
++        , bool one_token_launch
++#endif // defined(GGML_LLMP)
++        ) {
+     const ggml_tensor * x = rms_norm->src[0];
+     const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+ 
+@@ -1011,14 +1024,22 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+-            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
++            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope,
++#if defined(GGML_LLMP)
++            one_token_launch,
++#endif // defined(GGML_LLMP)
++            stream);
+     } else if (dst_type == GGML_TYPE_F16) {
+         rms_norm_mul_rope_cuda((const float *) x->data, (half *) dst_d,
+             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+-            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
++            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope,
++#if defined(GGML_LLMP)
++            one_token_launch,
++#endif // defined(GGML_LLMP)
++            stream);
+     } else {
+         GGML_ABORT("fatal error");
+     }
+diff --git a/ggml/src/ggml-cuda/rope.cuh b/ggml/src/ggml-cuda/rope.cuh
+index 7ce2d71..151f5dd 100644
+--- a/ggml/src/ggml-cuda/rope.cuh
++++ b/ggml/src/ggml-cuda/rope.cuh
+@@ -8,4 +8,11 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
+ 
++#if defined(GGML_LLMP)
++// llmp: one_token_launch launches every token count with the configuration one
++// token takes, so each token's row equals its one-token launch's bit for bit
++// (a row-invariant plan's rows, D-092).
++void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows, bool one_token_launch = false);
++#else
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows);
++#endif // defined(GGML_LLMP)

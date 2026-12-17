@@ -4246,6 +4246,35 @@ beyond the decision's:
 - exact mode equals non-speculative output only per owner. Joined C2/C4
   decode is itself not solo-invariant.
 
+*Decode's measured winners and the GGML refresh (2026-12-15, RE-103):* the
+exact verify had lost bit-identity on all three stores. Decode took
+`llmp.vecq` and its sibling and GLU fusions as the startup micro-tuner's
+measured winner, which the verify could not take, and GGML `b13046`'s fused
+RMSNorm-mul-RoPE launch chooses its block size, and so its reduction order,
+by token count, against "every other operation's rows are independent of
+the chunk" above. Now:
+
+- a row-invariant query takes the measured winner, device rank and fusion
+  preference of its one-row step (`execution/registry.cc`
+  `HasMeasuredWinner`, `DeviceRank`; `fusion_ranks.cc`), so the verify
+  follows decode's kernel choice rather than ranking its own row count
+  (the measured fusion ranks had declined VecQ's GLU at 3–8 rows);
+- VecQ is row-invariant: in a row-invariant plan each token runs the
+  one-token configuration (`SetVecQOneToken`, as joined owners already
+  did); a configuration with a four-token sibling takes it, reading each
+  weight block once for up to four tokens, and sibling products join as
+  the one-token step's do (`VecQSiblingsEligible`);
+- the lowering takes the requirement selection honoured
+  (`StepPlan::row_invariant`: the verify shape's or the policy's
+  `row_invariant`), never the step's shape alone;
+- the fused norm/RoPE takes its one-token launch at every token count in a
+  row-invariant plan (ggml patch 0032, `SetNormRopeOneToken`).
+
+The obligation stands for every kernel registered row-invariant, at every
+token count it accepts, through GGML refreshes: re-run
+`VerifyEquivalenceGpu.ExactVerifyRowsEqualDecodesBitForBit` after a GGML
+bump or a new decode fast path.
+
 ## D-091: Any permissive license may enter the core without a decision of its own; CUB is approved  (2026-09-28, status: accepted by the owner on 2026-09-28; amends D-017's core allowlist and D-002 where they require a license to be named before use; subsumes D-088's admission of Unicode-3.0)
 
 **Decision.** The owner, on 2026-09-28: "All permissive licenses are

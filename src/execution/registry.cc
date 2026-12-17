@@ -293,9 +293,15 @@ bool MatchesTunedShape(const TunedShape& t, std::string_view implementation,
            })));
 }
 
+// A row-invariant query (D-092's exact verify) asks for its one-row step's
+// winner: each of its rows computes what that step computes, so it takes the
+// kernel that step takes (in its row-invariant form), whatever wins at its
+// own row count.
 bool HasMeasuredWinner(const CapabilityQuery& query, std::string_view implementation) {
+  CapabilityQuery decided = query;
+  if (decided.row_invariant) decided.rows = 1;
   return std::ranges::any_of(query.tuned, [&](const TunedShape& t) {
-    return t.measured_winner && MatchesTunedShape(t, implementation, query);
+    return t.measured_winner && MatchesTunedShape(t, implementation, decided);
   });
 }
 
@@ -545,6 +551,8 @@ std::optional<std::uint32_t> DeviceRank(const CapabilityQuery& query,
   if (!routed)
     for (const auto& operand : query.operands)
       if (operand.ne[2] != 1 || operand.ne[3] != 1) return {};
+  // A row-invariant query ranks as its one-row step does (HasMeasuredWinner).
+  const std::uint64_t ranked_rows = query.row_invariant ? 1 : query.rows;
   for (const auto& record : table) {
     const bool class_ok = record.device_class.empty() || record.device_class == query.device_class;
     const bool model_ok = record.device_model.empty() || record.device_model == query.device_model;
@@ -560,7 +568,7 @@ std::optional<std::uint32_t> DeviceRank(const CapabilityQuery& query,
         record.op == query.op && class_ok && model_ok && arch_ok && sm_ok && features_ok &&
         record.encoding == weight->encoding && record.layout == weight->layout &&
         record.params == weight->params && record.stacked == weight->stacked &&
-        query.rows >= record.rows_min && query.rows <= record.rows_max &&
+        ranked_rows >= record.rows_min && ranked_rows <= record.rows_max &&
         (record.k == 0 || record.k == query.k) && (record.n == 0 || record.n == query.n))
       return record.rank;
   }

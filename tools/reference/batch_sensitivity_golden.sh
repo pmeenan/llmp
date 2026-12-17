@@ -37,6 +37,13 @@
 #   batch_sensitivity_golden.sh pack-k OUT       X3's golden from e4b's runs at K 4 and 8:
 #                                                OUT/golden-x3/ (docs/experiments/
 #                                                m35-x3-pdl-verify/golden/)
+#   batch_sensitivity_golden.sh joined OUT NAME  llama.cpp's solo-against-joined spread on
+#                                                DenseDecoderServingGpu's two prompts (each
+#                                                alone, then both in one ubatch; 3 greedy
+#                                                steps): OUT/runs/NAME.joined.json
+#   batch_sensitivity_golden.sh pack-joined OUT  the joined golden from llama1b's and
+#                                                llama1b-q8's runs: OUT/golden-joined/
+#                                                (docs/experiments/m6-dense-joined-spread/golden/)
 #   batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN
 #                                                adds row_count.json to the golden directory
 #                                                GOLDEN (a copy of the committed one) and
@@ -68,6 +75,10 @@ esac
 ll_image="$image@$ll_id"
 rows=2048 ubatch=4 near_tie=0.5
 regions=(--region below_window:0:1024 --region across_window_and_ring:1024:2048)
+# DenseDecoderServingGpu's prompts (Tokens(owner, 7 + owner), owners 0 and 1)
+# and its three joined decode waves (docs/experiments/m6-dense-joined-spread).
+joined_prompts=(--prompt 2,818,5279,529,7001,563,2 --prompt 818,5279,529,7001,563,2,818,529)
+joined_steps=3
 # The invariant test's probes for a 1,024-token window and its 1,280-cell ring:
 # 40, 600, window - 4, window + 4, ring - 6, ring + 6, and min(2 ring - 4, 2,044).
 probes=40,600,1020,1028,1274,1286,2044
@@ -173,6 +184,26 @@ case "$mode" in
     reference "$rev" "$out/runs" rowcount --model "/model/$file" --ids "/out/$ids" \
       --at "$probes" --swa-full 0 > "$out/runs/$name.rowcount.json"
     cat "$out/runs/$name.rowcount.json"
+    ;;
+  joined)
+    name="${3:?NAME}"
+    read -r rev file <<<"$(checkpoint "$name")"
+    mkdir -p "$out/runs"
+    reference "$rev" "$out/runs" joined --model "/model/$file" "${joined_prompts[@]}" \
+      --steps "$joined_steps" > "$out/runs/$name.joined.json"
+    cat "$out/runs/$name.joined.json"
+    ;;
+  pack-joined)
+    mkdir -p "$out/golden-joined"
+    runs=()
+    for name in llama1b llama1b-q8; do
+      read -r rev file <<<"$(checkpoint "$name")"
+      runs+=(--run "$name=$rev/$file=$out/runs/$name.joined.json")
+    done
+    python3 -I -B "$here/dense_joined_golden.py" pack --hf-root "$archive" "${runs[@]}" \
+      --out-dir "$out/golden-joined" --image "$ll_image" --source-pin "$ll_pin" \
+      --dumper "$here/batch_sensitivity.cc" \
+      --command "LLMP_LL_REFERENCE=${LLMP_LL_REFERENCE:-v0.6.0} tools/reference/batch_sensitivity_golden.sh pack-joined OUT (after: joined OUT llama1b; joined OUT llama1b-q8)"
     ;;
   pack-rowcount)
     golden_in="$(realpath "${3:?GOLDEN}")"

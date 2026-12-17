@@ -34,6 +34,12 @@ std::expected<void, KernelFailure> CheckGemmaNormAddGather(const ggml_tensor* no
                                                            const ggml_tensor* mul,
                                                            const ggml_tensor* gather,
                                                            const ggml_tensor* add);
+// A row-invariant plan's norm/RoPE (D-092's exact verify, joined owners;
+// the lowering marks its RMSNorm, op_params[1]): RunGemmaNormRope launches
+// any token count in the one-token configuration (ggml patch 0032), whose
+// block size and so reduction order the token count otherwise chooses.
+void SetNormRopeOneToken(ggml_tensor* norm);
+bool NormRopeOneToken(const ggml_tensor* norm);
 std::expected<void, KernelFailure> RunGemmaNormRope(LaunchContext& launch, ggml_tensor* norm,
                                                     ggml_tensor* mul, ggml_tensor* rope);
 std::expected<void, KernelFailure> RunGemmaNormAdd(LaunchContext& launch, ggml_tensor* norm,

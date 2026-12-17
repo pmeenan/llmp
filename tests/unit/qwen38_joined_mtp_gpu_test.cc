@@ -96,11 +96,15 @@ llmp::base::Sha256Digest Hash(std::span<const std::byte> bytes) {
   return llmp::base::Sha256{}.Update(bytes).Finish();
 }
 // Fixed stack read before JSON/source/graph construction; source spellings
-// cannot exceed the reviewed compiler's owned-string bound.
-en::Status Metadata(const fs::path& file, std::uint64_t size, std::string_view digest,
-                    bool spellings) {
+// cannot exceed the reviewed compiler's owned-string bound. Without a digest
+// `size` is an upper bound: manifest.json records the importer's build and
+// output, which a re-import changes under the same artifact ID.
+en::Status Metadata(const fs::path& file, std::uint64_t size,
+                    std::optional<std::string_view> digest, bool spellings) {
   std::error_code ec;
-  if (fs::file_size(file, ec) != size || ec) return std::unexpected("metadata extent changed");
+  const std::uint64_t actual = fs::file_size(file, ec);
+  if (ec || (digest ? actual != size : actual > size))
+    return std::unexpected("metadata extent changed");
   std::FILE* in = std::fopen(file.c_str(), "rb");
   if (!in) return std::unexpected("metadata open failed");
   std::array<std::byte, 65536> buffer{};
@@ -109,7 +113,7 @@ en::Status Metadata(const fs::path& file, std::uint64_t size, std::string_view d
   std::size_t length = 0;
   std::uint64_t total = 0;
   while (const auto got = std::fread(buffer.data(), 1, buffer.size(), in)) {
-    hash.Update(std::span(buffer).first(got));
+    if (digest) hash.Update(std::span(buffer).first(got));
     total += got;
     if (spellings)
       for (const auto byte : std::span(buffer).first(got)) {
@@ -124,8 +128,8 @@ en::Status Metadata(const fs::path& file, std::uint64_t size, std::string_view d
   }
   const bool failed = std::ferror(in) != 0;
   const auto closed = std::fclose(in);
-  if (failed || closed || total != size || !valid || (spellings && quoted) ||
-      llmp::base::ToHex(hash.Finish()) != digest)
+  if (failed || closed || total != actual || !valid || (spellings && quoted) ||
+      (digest && llmp::base::ToHex(hash.Finish()) != *digest))
     return std::unexpected("metadata hash or source-name bound changed");
   return {};
 }
@@ -302,21 +306,24 @@ en::Status SetUp(Lifetime& life) {
   if (!paid) return std::unexpected("host construction prepayment refused");
   life.floats = std::make_unique<float[]>(kVocabulary);
   const auto store = fs::path(ts::V1Store());
-  for (const auto& [id, index_bytes, index_hash, manifest_bytes, manifest_hash] : std::array{
+  for (const auto& [id, index_bytes, index_hash, spec_bytes, spec_hash] : std::array{
            std::tuple{
                kTarget, 8243777ULL,
                std::string_view{"aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"},
-               69190ULL,
+               176905ULL,
                std::string_view{
-                   "93adfbe3efa0c3ecca931efea0f356e3678c445798cf5c940f43ac4f6af02593"}},
+                   "a0616ef9ffcc02c44ada33a76ce4b3c682870ef851b7c249d058f515e5f32aeb"}},
            std::tuple{
                kDrafter, 159859ULL,
                std::string_view{"c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},
-               4621ULL,
+               181430ULL,
                std::string_view{
-                   "0db75e9681d2b53ec98da4f5bcfd9dbd05cd7b02b9fd0d2217769810b44145c5"}}}) {
+                   "5ad45128ab6cbbdda3bca64fd1a5dba3fc59522c310fb412b865998d2977191c"}}}) {
     if (auto x = Metadata(store / id / "index.json", index_bytes, index_hash, true); !x) return x;
-    if (auto x = Metadata(store / id / "manifest.json", manifest_bytes, manifest_hash, true); !x)
+    if (auto x = Metadata(store / id / "spec.json", spec_bytes, spec_hash, true); !x) return x;
+    // About 3.7x the largest measured manifest (69,223 bytes), far below
+    // artifact::kMaxManifestBytes.
+    if (auto x = Metadata(store / id / "manifest.json", 256 * 1024, std::nullopt, true); !x)
       return x;
     if (auto x =
             Metadata(store / id / "meta/config.json", 109897,

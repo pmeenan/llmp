@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 from typing import Any
@@ -23,6 +24,78 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import fast_abba as fa  # noqa: E402
+
+
+class _VirtualClock:
+    """fast_abba's `time.monotonic` in tests: only mock-engine replies advance it.
+
+    fast_abba derives decode rates by subtracting the walls of separate
+    requests, so real sleeps a few milliseconds apart go non-positive as soon
+    as the host is loaded. Requests inside `together` overlap: each worker
+    thread keeps its own offset and the batch costs the longest one.
+    `sleep` stays real and does not advance the clock: no wait-loops under it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._now = 1000.0
+        self._batch_size = 1
+        self._batch_elapsed = 0.0
+        self._local = threading.local()
+
+    def monotonic(self) -> float:
+        with self._lock:
+            if threading.current_thread() is threading.main_thread():
+                return self._now + self._batch_elapsed
+            return self._now + getattr(self._local, "elapsed", 0.0)
+
+    def post_json(self, real: Any, base: str, path: str, body: dict[str, Any], **kwargs: Any) -> Any:
+        server = _MockEngineServer.by_base[base]
+        server.tracker.enter_request(server.engine_key)
+        try:
+            reply = real(base, path, {**body, "_mock_batch": self._batch_size}, **kwargs)
+        finally:
+            server.tracker.exit_request(server.engine_key)
+        wall = reply.pop("_mock_wall_s")
+        with self._lock:
+            if threading.current_thread() is threading.main_thread():
+                self._now += wall
+            else:
+                self._local.elapsed = getattr(self._local, "elapsed", 0.0) + wall
+                self._batch_elapsed = max(self._batch_elapsed, self._local.elapsed)
+        return reply
+
+    def together(self, real: Any, api: str, base: str, model: str, prompts: Any,
+                 *args: Any, **kwargs: Any) -> Any:
+        self._close_batch()  # warmup_engine's thread pool runs outside `together`
+        self._batch_size = len(prompts)
+        try:
+            return real(api, base, model, prompts, *args, **kwargs)
+        finally:
+            self._close_batch()
+            self._batch_size = 1
+
+    def _close_batch(self) -> None:
+        with self._lock:
+            self._now += self._batch_elapsed
+            self._batch_elapsed = 0.0
+
+
+class _VirtualTimeTestCase(unittest.TestCase):
+    """Base for tests that time `_MockEngineServer` requests through fast_abba."""
+
+    def setUp(self) -> None:
+        clock = _VirtualClock()
+        real_post, real_together = fa.post_json, fa.together
+        fake_time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=time.sleep)
+        for name, value in (
+            ("time", fake_time),
+            ("post_json", lambda *a, **kw: clock.post_json(real_post, *a, **kw)),
+            ("together", lambda *a, **kw: clock.together(real_together, *a, **kw)),
+        ):
+            patcher = unittest.mock.patch.object(fa, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
 
 class _OverlapTracker:
@@ -64,6 +137,8 @@ class _OverlapTracker:
 class _MockEngineServer:
     """In-process ThreadingHTTPServer implementing llmp/vllm or llama-server API."""
 
+    by_base: dict[str, _MockEngineServer] = {}
+
     def __init__(
         self,
         *,
@@ -91,7 +166,6 @@ class _MockEngineServer:
         self.requests_seen: list[dict[str, Any]] = []
         self.request_ids: list[str] = []
         self._req_lock = threading.Lock()
-        self._in_flight = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -121,87 +195,86 @@ class _MockEngineServer:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 req_id = self.headers.get("X-Request-Id", "")
+                concurrent = payload.pop("_mock_batch", 1) > 1
 
-                outer.tracker.enter_request(outer.engine_key)
                 with outer._req_lock:
-                    outer._in_flight += 1
-                    concurrent = outer._in_flight > 1
                     outer.requests_seen.append(payload)
                     if req_id:
                         outer.request_ids.append(req_id)
-                try:
-                    if outer.api == "llmp":
-                        gen = int(payload["max_tokens"])
-                        probs = bool(payload.get("logprobs"))
-                    else:
-                        gen = int(payload["n_predict"])
-                        probs = bool(payload.get("n_probs"))
 
-                    # Deterministic simulated wall time: prefill + decode.
-                    sleep_s = outer.prefill_s + max(gen - 1, 0) / outer.tok_s
-                    time.sleep(sleep_s)
+                if outer.api == "llmp":
+                    gen = int(payload["max_tokens"])
+                    probs = bool(payload.get("logprobs"))
+                else:
+                    gen = int(payload["n_predict"])
+                    probs = bool(payload.get("n_probs"))
 
-                    prompt_first = int(payload["prompt"][0]) if payload["prompt"] else 1
-                    tokens = [(prompt_first + k) % 1000 for k in range(gen)]
-                    if outer.corrupt_concurrent_greedy and concurrent and gen > 1 and probs:
-                        # Diverge on token 2 with a large solo margin (hard mismatch).
-                        tokens[min(2, len(tokens) - 1)] = 999999
+                # Simulated wall time (prefill + decode), applied to the
+                # client's _VirtualClock instead of slept.
+                wall_s = outer.prefill_s + max(gen - 1, 0) / outer.tok_s
 
-                    if outer.api == "llmp":
-                        choice: dict[str, Any] = {"text": "", "finish_reason": "length"}
-                        if probs:
-                            choice["logprobs"] = {
-                                "tokens": [f"token_id:{t}" for t in tokens],
-                                "top_logprobs": [
-                                    {f"token_id:{t}": -0.1, f"token_id:{t + 1}": -2.5}
-                                    for t in tokens
-                                ],
-                            }
-                        resp = {
-                            "choices": [choice],
-                            "usage": {
-                                "prompt_tokens": len(payload["prompt"]),
-                                "completion_tokens": gen,
-                            },
-                        }
-                    else:
-                        resp = {
-                            "tokens_predicted": gen,
-                            "tokens": tokens,
-                            "stop_type": "limit",
-                            "timings": {"cache_n": outer.cache_n_override},
-                        }
-                        if probs:
-                            resp["completion_probabilities"] = [
-                                {
-                                    "top_logprobs": [
-                                        {"id": t, "logprob": -0.1},
-                                        {"id": t + 1, "logprob": -2.5},
-                                    ]
-                                }
+                prompt_first = int(payload["prompt"][0]) if payload["prompt"] else 1
+                tokens = [(prompt_first + k) % 1000 for k in range(gen)]
+                if outer.corrupt_concurrent_greedy and concurrent and gen > 1 and probs:
+                    # Diverge on token 2 with a large solo margin (hard mismatch).
+                    tokens[min(2, len(tokens) - 1)] = 999999
+
+                if outer.api == "llmp":
+                    choice: dict[str, Any] = {"text": "", "finish_reason": "length"}
+                    if probs:
+                        choice["logprobs"] = {
+                            "tokens": [f"token_id:{t}" for t in tokens],
+                            "top_logprobs": [
+                                {f"token_id:{t}": -0.1, f"token_id:{t + 1}": -2.5}
                                 for t in tokens
-                            ]
+                            ],
+                        }
+                    resp = {
+                        "choices": [choice],
+                        "usage": {
+                            "prompt_tokens": len(payload["prompt"]),
+                            "completion_tokens": gen,
+                        },
+                    }
+                else:
+                    resp = {
+                        "tokens_predicted": gen,
+                        "tokens": tokens,
+                        "stop_type": "limit",
+                        "timings": {"cache_n": outer.cache_n_override},
+                    }
+                    if probs:
+                        resp["completion_probabilities"] = [
+                            {
+                                "top_logprobs": [
+                                    {"id": t, "logprob": -0.1},
+                                    {"id": t + 1, "logprob": -2.5},
+                                ]
+                            }
+                            for t in tokens
+                        ]
 
-                    raw = json.dumps(resp).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                finally:
-                    with outer._req_lock:
-                        outer._in_flight -= 1
-                    outer.tracker.exit_request(outer.engine_key)
+                resp["_mock_wall_s"] = wall_s
+                raw = json.dumps(resp).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
 
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = self._httpd.server_address[1]
+        self._base = f"http://127.0.0.1:{port}"
+        self.by_base[self._base] = self
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
-        return f"http://127.0.0.1:{port}"
+        return self._base
 
     def stop(self) -> None:
         self.stop_count += 1
         if self._httpd is not None:
+            del self.by_base[self._base]
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
@@ -362,7 +435,7 @@ class ModeAndConfigTests(unittest.TestCase):
             self.assertEqual(fa.read_ids(ids_path), [10, 20, 30, 40])
 
 
-class FastAbbaExecutionTests(unittest.TestCase):
+class FastAbbaExecutionTests(_VirtualTimeTestCase):
     def _small_cfg(self, **overrides: Any) -> fa.BenchConfig:
         base: dict[str, Any] = {
             "model": "test-model",
@@ -384,8 +457,7 @@ class FastAbbaExecutionTests(unittest.TestCase):
 
     def test_dual_resident_abba_sequencing_and_qualified_verdict(self) -> None:
         tracker = _OverlapTracker()
-        # llmp is clearly faster than ref on both prefill and decode, with
-        # decode spans large enough (>= 10ms) that OS sleep jitter stays small.
+        # llmp is clearly faster than ref on both prefill and decode.
         # Phase 1 (speed, slots=1) and Phase 2 (batch, slots=4) use distinct servers.
         llmp_speed = _MockEngineServer(
             engine_key="llmp",
@@ -1044,7 +1116,24 @@ class FastAbbaExecutionTests(unittest.TestCase):
         self.assertEqual(tracker.cross_engine_overlaps, 0)
 
 
-class LlmpOnlyScreenTests(unittest.TestCase):
+class TogetherConcurrencyTests(unittest.TestCase):
+    def test_all_requests_are_in_flight_before_any_returns(self) -> None:
+        # The mock engines take concurrency from the batch size, so this is
+        # what catches a `together` that serializes its requests.
+        for n in (2, 4):
+            with self.subTest(cell=n):
+                barrier = threading.Barrier(n, timeout=10.0)
+
+                def post(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                    barrier.wait()  # BrokenBarrierError unless all n callers arrive
+                    return {"choices": [{}], "usage": {"completion_tokens": 1}}
+
+                with unittest.mock.patch.object(fa, "post_json", side_effect=post):
+                    _, results = fa.together("llmp", "http://unused", "m", [[1]] * n, 1)
+                self.assertEqual(len(results), n)
+
+
+class LlmpOnlyScreenTests(_VirtualTimeTestCase):
     def test_parser_defaults_and_llmp_only_optional_ref_flags(self) -> None:
         parser = fa.build_parser()
         args = parser.parse_args(
@@ -1122,8 +1211,6 @@ class LlmpOnlyScreenTests(unittest.TestCase):
 
     def test_llmp_only_full_screen_cli_and_schema(self) -> None:
         tracker = _OverlapTracker()
-        # Decode span (3 / 120 = 25 ms) stays well above OS sleep/thread jitter
-        # under heavy check:full load so wall_s > prefill_wall_s reliably.
         llmp = _MockEngineServer(
             engine_key="llmp",
             api="llmp",
@@ -1489,7 +1576,7 @@ def _write_mock_moe_artifact(artifact_dir: pathlib.Path) -> None:
     (artifact_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
 
 
-class RooflineAndTelemetryTests(unittest.TestCase):
+class RooflineAndTelemetryTests(_VirtualTimeTestCase):
     def test_dense_manifest_parsing_and_roofline_math(self) -> None:
         hw = fa.HardwareCeilings()  # GB10 default: 273.0 peak, 242.0 sustained, 100 BF16
         with tempfile.TemporaryDirectory() as tmp:
@@ -1698,7 +1785,7 @@ class RooflineAndTelemetryTests(unittest.TestCase):
 
             def stop(self) -> list[fa.TelemetrySample]:
                 self.stopped = True
-                now = time.monotonic()
+                now = fa.time.monotonic()
                 # Emit samples densely across the last 2 seconds so every cell window hits.
                 return [
                     fa.TelemetrySample(
@@ -1840,7 +1927,7 @@ class RooflineAndTelemetryTests(unittest.TestCase):
         self.assertTrue(args_disabled.no_telemetry)
 
 
-class ResumeAndBlockTimeoutTests(unittest.TestCase):
+class ResumeAndBlockTimeoutTests(_VirtualTimeTestCase):
     def _small_cfg(self, **overrides: Any) -> fa.BenchConfig:
         base: dict[str, Any] = {
             "model": "test-model",
