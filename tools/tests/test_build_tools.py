@@ -322,7 +322,7 @@ class ConfigureArgs(unittest.TestCase):
 
 
 class HostCompilerChange(unittest.TestCase):
-    SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
+    SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="aarch64")
 
     def configure(self, marker_after_first: bool, fresh: bool = False):
         calls = []
@@ -363,12 +363,95 @@ class HostCompilerChange(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
 
+class HostLimits(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = pathlib.Path(tmp.name)
+        self.out = self.home / "build"
+
+    def build(self, arch="x86_64", preset="native", fresh=False, **environ):
+        """(configure command, build command, build environment) of one build()."""
+        sdk = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch=arch)
+        calls = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)} | environ, clear=True), \
+                mock.patch.object(build, "build_dir", return_value=self.out), \
+                mock.patch.object(build, "run", side_effect=lambda cmd, env: calls.append(
+                    ([str(c) for c in cmd], env))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            build.build(sdk, preset, fresh)
+        (configure, _), (command, env) = calls
+        return configure, command, env
+
+    def cache(self, value):
+        self.out.mkdir(exist_ok=True)
+        (self.out / "CMakeCache.txt").write_text(f"LLMP_CUDA_THREADS:STRING={value}\n")
+
+    def test_workstation_defaults(self):
+        for preset in ("native", "cross", "cross-asan"):
+            with self.subTest(preset=preset):
+                configure, command, env = self.build(preset=preset)
+                self.assertIn("-DLLMP_CUDA_THREADS=1", configure)
+                self.assertEqual(command[-2:], ["--parallel", "6"])
+                self.assertEqual(env["TMPDIR"], str(self.home / "llmp-scratch" / "tmp"))
+                self.assertTrue(pathlib.Path(env["TMPDIR"]).is_dir())
+
+    def test_spark_keeps_the_tools_defaults(self):
+        configure, command, env = self.build(arch="aarch64", preset="spark-native")
+        self.assertNotIn("-DLLMP_CUDA_THREADS=1", configure)
+        self.assertNotIn("--parallel", command)
+        self.assertNotIn("TMPDIR", env)
+
+    def test_cpu_presets_get_jobs_only(self):
+        for preset in ("cpu", "cpu-asan"):
+            configure, command, env = self.build(preset=preset)
+            self.assertNotIn("-DLLMP_CUDA_THREADS=1", configure)
+            self.assertEqual(command[-2:], ["--parallel", "6"])
+            self.assertNotIn("TMPDIR", env)
+
+    def test_a_set_tmpdir_is_kept(self):
+        self.assertEqual(self.build(TMPDIR="/elsewhere")[2]["TMPDIR"], "/elsewhere")
+
+    def test_parallel_level_precedence(self):
+        command = self.build(CMAKE_BUILD_PARALLEL_LEVEL="3")[1]
+        self.assertNotIn("--parallel", command)
+        command = self.build(CMAKE_BUILD_PARALLEL_LEVEL="3", LLMP_BUILD_JOBS="2")[1]
+        self.assertEqual(command[-2:], ["--parallel", "2"])
+        command = self.build(arch="aarch64", preset="spark-native", LLMP_BUILD_JOBS="9")[1]
+        self.assertEqual(command[-2:], ["--parallel", "9"])
+
+    def test_invalid_jobs_are_refused(self):
+        for value in ("0", "-1", "many"):
+            with self.assertRaisesRegex(build.SdkError, "LLMP_BUILD_JOBS"):
+                self.build(LLMP_BUILD_JOBS=value)
+
+    def test_an_existing_cache_with_the_old_default_is_migrated_once(self):
+        self.cache("0")
+        self.assertIn("-DLLMP_CUDA_THREADS=1", self.build()[0])
+        # From then on 0 is the user's choice.
+        self.assertNotIn("-DLLMP_CUDA_THREADS=1", self.build()[0])
+
+    def test_an_explicit_cached_value_is_kept(self):
+        self.cache("4")
+        self.assertNotIn("-DLLMP_CUDA_THREADS=1", self.build()[0])
+        self.cache("0")
+        self.assertNotIn("-DLLMP_CUDA_THREADS=1", self.build()[0])
+
+    def test_a_fresh_cache_gets_the_default_again(self):
+        self.build()
+        self.cache("0")
+        self.assertIn("-DLLMP_CUDA_THREADS=1", self.build(fresh=True)[0])
+
+
 class TestDriverEnvironment(unittest.TestCase):
     def run_driver(self, *args, preset="cross"):
         sdk = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="x86_64")
         ambient = {"LLMP_TARGET_HOST": "stale-host", "LLMP_TARGET_DIR": "/stale/build",
                    "LLMP_TARGET_SSH_CONTROL": "/stale/socket", "GTEST_FILTER": "Example.*"}
-        with mock.patch.dict(os.environ, ambient), \
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        with mock.patch.dict(os.environ, ambient | {"TMPDIR": out.name}), \
+                mock.patch.object(build, "build_dir", return_value=pathlib.Path(out.name)), \
                 mock.patch.object(sys, "argv", ["build", "test", preset, *args]), \
                 mock.patch.object(build, "ready_sdk", return_value=sdk), \
                 mock.patch.object(build, "configured_sdk", return_value=None), \
@@ -408,6 +491,14 @@ class TestDriverEnvironment(unittest.TestCase):
         calls, deploy = self.run_driver("--gpu", preset="native")
         deploy.assert_not_called()
         self.assertEqual(calls[-1].args[0][1:5], ["--preset", "native-gpu", "--parallel", 1])
+
+    def test_local_tests_run_the_hosts_job_count(self):
+        with mock.patch.dict(os.environ, {"LLMP_BUILD_JOBS": ""}):
+            calls, _ = self.run_driver()
+        self.assertEqual(calls[-1].args[0][3:5], ["--parallel", 6])
+        with mock.patch.dict(os.environ, {"LLMP_BUILD_JOBS": "3"}):
+            calls, _ = self.run_driver()
+        self.assertEqual(calls[-1].args[0][3:5], ["--parallel", 3])
 
     def test_gpu_needs_a_preset_with_discrete_gpu_tests_and_no_host(self):
         for argv, message in ((["cross", "--gpu"], "cross has no discrete GPU tests"),

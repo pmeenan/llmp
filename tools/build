@@ -36,6 +36,14 @@ locked sources only, the lock's default modules (D-080: the media module) unless
 --modules says otherwise (`--modules ''` is the copyleft-disabled core
 profile, which the reference build uses), and no source override. Without it,
 a source override set in the build directory's cache is honored.
+
+Parallelism is LLMP_BUILD_JOBS if set, for the build and for local tests.
+Without it, a host that is not a Spark (x86-64: the workstation, `wsl`) builds
+and tests with 6 jobs (or the build with CMAKE_BUILD_PARALLEL_LEVEL, if set), a
+CUDA preset's nvcc runs one thread per unit (LLMP_CUDA_THREADS=1, set once per
+build directory; a later `cmake -DLLMP_CUDA_THREADS=N build/<preset>` stays) and
+an unset TMPDIR becomes ~/llmp-scratch/tmp (RE-095). A Spark keeps Ninja's and
+nvcc's defaults.
 """
 
 import sys
@@ -68,6 +76,12 @@ REMOTE_TEST_PRESET = {"cross": "cross-remote", "cross-asan": "cross-asan-remote"
 # Build-tree files a remote run never needs.
 DEPLOY_EXCLUDES = ("CMakeFiles/", "*.o", "*.a", "/.ninja_*", "/build.ninja", "/CMakeCache.txt",
                    "/compile_commands.json", "/Testing/", "/toolchain/", "/cuda-stub/", "/package/")
+# Compile processes (and local CTest jobs) by host architecture; a host not
+# listed, a Spark, keeps Ninja's default. The workstation's limit is RE-095's.
+HOST_BUILD_JOBS = {"x86_64": 6}
+# In a build directory: the host's LLMP_CUDA_THREADS default has been applied
+# once, so whatever its cache holds from then on is kept.
+CUDA_THREADS_MARKER = ".llmp-cuda-threads"
 # Parallel remote tests share one SSH connection; sshd allows 10 sessions on it by default.
 REMOTE_TEST_JOBS = 8
 
@@ -115,6 +129,57 @@ def sdk_env(sdk: sdklib.Sdk) -> dict:
     return env
 
 
+def build_jobs(sdk: sdklib.Sdk) -> int | None:
+    """LLMP_BUILD_JOBS, else this host's default; None leaves the tools' own."""
+    value = os.environ.get("LLMP_BUILD_JOBS", "")
+    if not value:
+        return HOST_BUILD_JOBS.get(sdk.arch)
+    if not re.fullmatch(r"[0-9]+", value) or int(value) == 0:
+        raise SdkError(f"LLMP_BUILD_JOBS={value!r} is not a number of jobs above 0")
+    return int(value)
+
+
+def cuda_preset(preset: str) -> bool:
+    presets = {p["name"]: p for p in json.loads(PRESETS_FILE.read_text())["configurePresets"]}
+    name = preset
+    while name in presets:
+        value = presets[name].get("cacheVariables", {}).get("LLMP_CUDA")
+        if value:
+            return value == "ON"
+        inherits = presets[name].get("inherits")
+        name = inherits[0] if isinstance(inherits, list) else inherits
+    return True  # sdk.cmake's default
+
+
+def cuda_threads_args(preset: str, fresh: bool) -> list[str]:
+    """-DLLMP_CUDA_THREADS=1 for a new cache, and once for one that still holds sdk.cmake's 0."""
+    directory = build_dir(preset)
+    try:
+        cache = "" if fresh else (directory / "CMakeCache.txt").read_text()
+    except OSError:
+        cache = ""
+    if cache:
+        if (directory / CUDA_THREADS_MARKER).exists():
+            return []
+        value = re.search(r"^LLMP_CUDA_THREADS:[^=\n]*=(.*)$", cache, re.M)
+        if value and value.group(1) != "0":
+            return []
+    return ["-DLLMP_CUDA_THREADS=1"]
+
+
+def scratch_env(env: dict) -> dict:
+    """env with TMPDIR off a tmpfs /tmp, for nvcc's tmpxft_* files (RE-095), unless already set."""
+    if env.get("TMPDIR"):
+        return env
+    path = pathlib.Path.home() / "llmp-scratch" / "tmp"
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as e:
+        log(f"cannot create {path} ({e.strerror}); leaving TMPDIR unset")
+        return env
+    return env | {"TMPDIR": str(path)}
+
+
 def configured_sdk(preset: str) -> str | None:
     """The SDK root a build directory was configured with, if any."""
     try:
@@ -148,6 +213,19 @@ def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool,
 def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
           targets: list[str] | None = None, modules: str = "default") -> None:
     cmake = sdk.root / "bin" / "cmake"
+    jobs = build_jobs(sdk)
+    env = sdk_env(sdk)
+    limited_cuda = sdk.arch in HOST_BUILD_JOBS and cuda_preset(preset)
+    if limited_cuda:
+        env = scratch_env(env)
+
+    def configure(fresh: bool) -> None:
+        extra = cuda_threads_args(preset, fresh) if limited_cuda else []
+        run([cmake, *configure_args(sdk, preset, fresh, locked, modules), *extra], env)
+        if limited_cuda:
+            build_dir(preset).mkdir(parents=True, exist_ok=True)
+            (build_dir(preset) / CUDA_THREADS_MARKER).touch()
+
     previous = configured_sdk(preset)
     if previous and os.path.normpath(previous) != os.path.normpath(sdk.root):
         # A build directory keeps its first compilers; another SDK needs a new cache.
@@ -156,7 +234,7 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
     marker = build_dir(preset) / "toolchain" / "needs-fresh"
     marker.unlink(missing_ok=True)
     try:
-        run([cmake, *configure_args(sdk, preset, fresh, locked, modules)], sdk_env(sdk))
+        configure(fresh)
     except SystemExit:
         # CMake keeps a build directory's first CUDA host compiler; when the
         # toolchain's content-addressed one differs, CMakeLists.txt leaves
@@ -164,11 +242,13 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
         if fresh or not marker.exists():
             raise
         log(f"build/{preset}'s CUDA host compiler changed; configuring it afresh")
-        run([cmake, *configure_args(sdk, preset, True, locked, modules)], sdk_env(sdk))
+        configure(True)
     build_cmd = [cmake, "--build", "--preset", preset]
+    if jobs and (os.environ.get("LLMP_BUILD_JOBS") or not os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL")):
+        build_cmd += ["--parallel", jobs]
     if targets:
         build_cmd += ["--target", *targets]
-    run(build_cmd, sdk_env(sdk))
+    run(build_cmd, env)
 
 
 def ssh_control_path() -> str | None:
@@ -460,7 +540,7 @@ def main() -> int:
             elif args.gpu:
                 run_ctest(sdk, f"{preset}-gpu", 1, ctest_args, sdk_env(sdk))
             else:
-                run_ctest(sdk, preset, os.cpu_count() or 1, ctest_args, sdk_env(sdk))
+                run_ctest(sdk, preset, build_jobs(sdk) or os.cpu_count() or 1, ctest_args, sdk_env(sdk))
     return 0
 
 

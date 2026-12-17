@@ -249,7 +249,9 @@ review → commit loop, the heavy path, the ground rules in brief.
    whenever they can run it (owner, 2026-12-16): `native`, `cpu` and `cross`
    builds, CPU and qemu tests, every GPU test their GPUs can run, lint, tool
    tests; on the workstation under `hostlock shared`, which yields to
-   measurements, one build at a time (no memory admission there). GB10,
+   measurements, one build at a time (no memory admission there) with at
+   most 6 compile processes (`CMAKE_BUILD_PARALLEL_LEVEL=6`,
+   `-DLLMP_CUDA_THREADS=1`; RE-095, owner 2026-12-17). GB10,
    large staged models, GB10 timing and each slice's final checks (rule 10)
    stay on the Sparks, via `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)

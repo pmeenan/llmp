@@ -87,7 +87,17 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   Since 2026-12-16 (owner) anything that needs no Spark (GB10, its memory,
   or sparkDash) may run on the workstation or `wsl` (RTX 4080 SUPER, sm_89)
   whenever they can run it, rather than waiting in a Spark queue; workstation
-  builds stay one at a time (2026-12-01 OOM). Heavy local work runs under `hostlock shared`, which yields to the
+  builds stay one at a time (2026-12-01 OOM) with at most 6 compile processes
+  (RE-095; owner, 2026-12-17), since nvcc's default `--threads 0` fans each
+  unit out to every core and multiplies with `-j`. `tools/build` (`mise run
+  build`/`test`) applies this on x86-64 hosts (the workstation and `wsl`):
+  `--parallel 6`, local CTest at 6, `LLMP_CUDA_THREADS=1` in a CUDA build
+  directory (set once; an existing directory's old default 0 is replaced once
+  and its CUDA objects rebuild) and `TMPDIR=$HOME/llmp-scratch/tmp` if unset.
+  `LLMP_BUILD_JOBS=N` overrides both job counts, `CMAKE_BUILD_PARALLEL_LEVEL`
+  the build's default, and `cmake -DLLMP_CUDA_THREADS=N build/<preset>` the
+  threads. Sparks keep Ninja's and nvcc's defaults. A build run with cmake or
+  ctest directly sets the limits itself. Heavy local work runs under `hostlock shared`, which yields to the
   owner's latency-sensitive measurements. Light commands need no hold (file edits, version control, rsync/ssh,
   grep, quick scripts, `rm`, clang-format on a handful of changed files).
   Anything that keeps cores busy for more than a moment (builds, test suites,
