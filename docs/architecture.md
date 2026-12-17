@@ -281,7 +281,12 @@ request owns the execution slot through all its phases, I/O suspension and
 completion-aware unwind. The node switches requests or models at a phase
 boundary only when D-069's switching policy pauses the running request
 there. Concurrent cohorts additionally need all their full phase
-envelopes to fit. Admitted
+envelopes to fit. Placements that fit stay resident together (M6 P4,
+[runtime-serving.md](runtime-serving.md#registration-and-the-swap)): an
+activation that fits beside the active models, without taking any of
+their weights, workspace or state, only loads the incoming model, and the
+others stay active with their state resident; one that does not fit
+time-slices (the swap sends every other active model out). Admitted
 state retains its in-memory allowance even when spilled. Opportunistic work
 cannot invalidate existing guarantees. Commitments stay separate from actual
 occupancy, and grants never eagerly evict cache.

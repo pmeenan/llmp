@@ -24,6 +24,7 @@
 
 #include "base/trace.h"
 #include "memory/reclaim.h"
+#include "platform/interfaces.h"
 #include "platform/memory_pressure.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
@@ -143,7 +144,7 @@ std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
   return bytes;
 }
 
-Status Server::EvictPaged(Served& m, bool weights) {
+Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
   // Only what a swap moves: its weights and its conversation state (the
   // shared workspace and its own pinned runtime memory stay where they
   // are), with the zeroed backing its clears kept. State is written back
@@ -176,6 +177,7 @@ Status Server::EvictPaged(Served& m, bool weights) {
   if (!listed) {
     return listed;
   }
+  if (evicted != nullptr) *evicted = resident.size();
   return resident.empty() ? Status{} : node_.Evict(resident);
 }
 
@@ -254,7 +256,7 @@ Status Server::RecoverModel(Served& m) {
     return Error(std::format("evicting it: {}", evicted.error()));
   }
   if (m.residency().active) {
-    SetResident(nullptr);
+    Deactivate(m);
   }
   DeactivateIdleModels();  // its weight files close: it pages in again only once activated
   if (m.llm() && m.HasRetainedState() && !m.residency().written_back) {
@@ -265,15 +267,56 @@ Status Server::RecoverModel(Served& m) {
 }
 
 Status Server::ActivateFiles(const Served& m) {
-  for (std::size_t i = 0; i < models_.size(); ++i) {
-    if (models_[i].get() == &m) {
-      if (auto opened = node_.SetActive(static_cast<int>(i), true); !opened) {
-        return Error(
-            std::format("model {}: its weights cannot be read: {}", m.name(), opened.error()));
-      }
-      lifecycle_.SetResidentChunks(m.name(), true);
-    }
+  const auto index = [this](const Served* model) {
+    return static_cast<int>(std::ranges::find_if(models_, [&](const auto& owned) {
+                              return owned.get() == model;
+                            }) -
+                            models_.begin());
+  };
+  const int owner = index(&m);
+  if (owner == static_cast<int>(models_.size())) return {};
+  // The descriptors are a real resource (D-102): an active model that does
+  // not run gives its files up before the incoming model's would pass the
+  // reserve, the least recently activated first; it stays active (its
+  // weights and state where they are) and opens them again when it next
+  // runs. A model whose files alone pass the reserve opens them anyway, as
+  // a single resident model always did.
+  // The reserve: what the runtime keeps for itself beside the chat route's
+  // connections (they take the open-file limit less kReservedFiles,
+  // serve_api.cc), at most half the limit, less one directory descriptor a
+  // registered model's artifact and a small fixed overhead (spill and
+  // state files, the log, the drivers' own), at least one.
+  constexpr std::uint64_t kNodeOverheadFiles = 32;
+  const std::uint64_t own = std::min<std::uint64_t>(platform::OpenFileLimit() / 2, kReservedFiles);
+  const std::uint64_t taken = models_.size() + kNodeOverheadFiles;
+  const std::size_t reserve = options_.diagnostic_weight_file_reserve.value_or(
+      static_cast<std::size_t>(own > taken + 1 ? own - taken : 1));
+  std::vector<const Served*> closable;
+  for (const Served* other : active_)
+    if (other != &m && other != current_ && node_.open_weight_files(index(other)) != 0)
+      closable.push_back(other);
+  const auto close_next = [&]() {
+    if (closable.empty()) return false;
+    std::ignore = node_.SetActive(index(closable.front()), false);
+    closable.erase(closable.begin());
+    return true;
+  };
+  const std::size_t needed =
+      node_.weight_files(owner) - node_.open_weight_files(owner);
+  while (node_.open_weight_files() + needed > reserve && close_next()) {
   }
+  auto opened = node_.SetActive(owner, true);
+  // Refused anyway (the process's descriptors spent elsewhere): the rest of
+  // them give theirs up, and it tries once more.
+  if (!opened && !closable.empty()) {
+    while (close_next()) {
+    }
+    opened = node_.SetActive(owner, true);
+  }
+  if (!opened) {
+    return Error(std::format("model {}: its weights cannot be read: {}", m.name(), opened.error()));
+  }
+  lifecycle_.SetResidentChunks(m.name(), true);
   return {};
 }
 
@@ -357,6 +400,14 @@ struct Server::Activation {
   std::uint64_t completed_before = 0;
   std::uint64_t submitted_before = 0;
   bool restoring = false;
+  // The incoming placement fits beside the active models (M6 P4): they stay
+  // active, nothing of theirs is evicted or written back.
+  bool co_resident = false;
+  // The incoming model was active beside the outgoing one (a switch back to
+  // a co-resident model that no longer fits beside the rest): its state is
+  // resident and stays so through a failed swap's undo.
+  bool incoming_was_active = false;
+  bool outgoing_ended = false;
   bool outgoing_published = false;
   catalog::Closure saved_outgoing;
   // The whole-model control's victims (ServingOptions::whole_model_control):
@@ -438,7 +489,32 @@ struct Server::Activation {
     completed_before = server.node_.counting().read_completed_bytes.load();
     submitted_before = server.node_.counting().read_submitted_bytes.load();
     restoring = m.residency().written_back;
+    incoming_was_active = m.residency().active;
     return {};
+  }
+
+  // A swap that failed: `current` runs again once its undo restored it
+  // (none: the next activation loads one whole). An incoming model that
+  // was active before keeps its place, its state never moved: no inactive
+  // model holds state the reclaim order cannot reach.
+  void Revert(Served* current) {
+    server.SetResident(current);
+    if (!incoming_was_active) return;
+    server.AddResident(m);
+    if (current != nullptr)
+      server.AddResident(*current);
+    else
+      server.current_ = nullptr;
+  }
+
+  // The incoming model failed its checks after a load: its state, resident
+  // since before when it was active, goes out written back, as an inactive
+  // model's does.
+  void WriteBackIncoming(std::string& error) {
+    if (auto out = server.EvictPaged(m, /*weights=*/false); !out)
+      error += std::format("; writing its state back: {}", out.error());
+    else if (m.HasRetainedState() && !m.residency().written_back)
+      Server::WroteBack(m);
   }
 
   // Remove restart records only once admission permits a load. Idle branches
@@ -694,6 +770,18 @@ struct Server::Activation {
   // available: a swap restores the old model and its cached backing; a first
   // load removes only what it added.
   Status UnloadInvalidIncoming(std::string error) {
+    if (co_resident) {
+      // Only what it added comes out; the models beside it never moved, and
+      // the one that ran before runs again. Its own state goes out written
+      // back, as an inactive model's does.
+      if (auto cleaned = DiscardNewIncoming(); !cleaned)
+        error += std::format("; cleaning its new extents: {}", cleaned.error());
+      server.Deactivate(m);
+      WriteBackIncoming(error);
+      if (outgoing_model != nullptr) server.AddResident(*outgoing_model);
+      RekeepIncoming();
+      return Error(std::move(error));
+    }
     if (outgoing_model != nullptr) {
       if (auto undone = server.UndoSwap(*outgoing_model, m, preexisting); undone) {
         server.SetResident(outgoing_model);
@@ -702,12 +790,15 @@ struct Server::Activation {
         server.SetResident(nullptr);
         KeepOutgoingAfterFailedUndo();
       }
+      if (incoming_was_active) WriteBackIncoming(error);
       RekeepIncoming();
       return Error(std::move(error));
     }
     if (auto cleaned = DiscardNewIncoming(); !cleaned)
       error += std::format("; cleaning its new extents: {}", cleaned.error());
     server.SetResident(nullptr);
+    // Active before (left beside a recovered model): its state goes out.
+    if (incoming_was_active) WriteBackIncoming(error);
     RekeepIncoming();
     return Error(std::move(error));
   }
@@ -716,8 +807,12 @@ struct Server::Activation {
     // Nothing resident: the first load of its weights (its state is
     // resident since setup, or written back by a swap that failed and
     // could not be undone: restored with them).
-    // Whatever another model still holds from a swap that failed and could
-    // not be undone goes out first (state written back).
+    // A co-resident model left active when the running one was recovered
+    // goes out as a swap's co-residents do (within the spill budget, all of
+    // them admitted before any moves); then whatever another model still
+    // holds from a swap that failed and could not be undone (state written
+    // back).
+    if (auto retired = RetireCoResidents(); !retired) return retired;
     for (const auto& other : server.models_) {
       if (other.get() != &m) {
         if (auto r = server.EvictPaged(*other, /*weights=*/false); !r) return r;
@@ -752,7 +847,7 @@ struct Server::Activation {
     AccountPendingWeights();
     if (loaded_result) RecordEvictionSplit(report);
     evicted = report.evicted == Clock::time_point{} ? evicted : report.evicted;
-    parts.evicted = report.evictions;
+    parts.evicted += report.evictions;
     parts.loaded = report.loads;
     if (!loaded_result) {
       if (auto cleaned = DiscardNewIncoming(); !cleaned)
@@ -765,7 +860,12 @@ struct Server::Activation {
     return {};
   }
 
-  Status PrepareOutgoing() {
+  // The outgoing model stops running: its pipelined work drained, its
+  // request on its stream ended and its weights' use recorded. Once. The
+  // caller yields only at a completed unit: its request is released even
+  // when the incoming closure is cached and no weight victim is needed.
+  Status EndOutgoing() {
+    if (outgoing_ended) return {};
     Served& out = *outgoing_model;
     if (out.llm()) {
       if (auto drained = static_cast<Llm&>(out).DrainPipelined(/*discard_if_ran=*/false);
@@ -773,14 +873,141 @@ struct Server::Activation {
         return drained;
       }
     }
-    // The caller yields only at a completed unit. Release its request even
-    // when the incoming closure is cached and no weight victim is needed.
     if (server.node_.InRequest(out.paged().stream())) {
       if (auto ended = server.node_.EndRequest(out.paged().stream()); !ended) return ended;
     }
     if (auto used = server.RecordWeightUse(out); !used) return used;
+    outgoing_ended = true;
+    return {};
+  }
+
+  // Whether the incoming placement fits beside every active model (M6 P4),
+  // once the outgoing model stopped running (EndOutgoing, before either way):
+  // room for what of its closure is missing, made from the budget's free
+  // room and the reclaim order without any active model's weights,
+  // workspace or state (plans, graphs and inactive models' weights may go).
+  // Then the activation only loads (LoadFirst), and the models beside it
+  // stay active with their state resident. Not for the whole-model control
+  // (a measurement arm that displaces whole models) or a caller that asks
+  // for the outgoing state written back. A refusal leaves nothing selected:
+  // the swap (time-slicing) follows.
+  bool PrepareCoResident() {
+    if (server.options_.whole_model_control || server.options_.single_resident_control ||
+        spill_state.value_or(false))
+      return false;
+    // Tried only when it can succeed from the free room, what an earlier
+    // activation's release tail is still evicting (MakeRoomForSwap waits for
+    // it; the incoming model's own evicting extents free nothing for it) and
+    // inactive models' resident weights alone, so a placement that cannot
+    // fit takes no plan or graph before the swap (which may not need them).
+    std::uint64_t room = 0;
+    if (auto free = server.node_.FreeBytes(); free)
+      room = *free;
+    else
+      return false;
+    if (reloading_bytes > room) {
+      std::vector<catalog::ExtentId> idle;
+      for (const auto& other : server.models_) {
+        if (other.get() == &m || other->residency().active) continue;
+        const auto weights = other->weights();
+        idle.insert(idle.end(), weights.begin(), weights.end());
+      }
+      const auto counted = server.node_.Call(
+          [&]() -> Status {
+            const auto& catalog = server.node_.catalog();
+            std::uint64_t evicting = catalog.OccupancyOf(server.node_.domain()).evicting.value();
+            for (const auto& [extent, generation] : m.everything().extents) {
+              (void)generation;
+              const auto view = catalog.Describe(extent);
+              if (view && view->state == catalog::ExtentState::kEvicting)
+                evicting -= std::min(evicting, view->descriptor.size.value());
+            }
+            room += evicting;
+            for (const auto extent : idle) {
+              const auto view = catalog.Describe(extent);
+              if (view && view->state == catalog::ExtentState::kResident &&
+                  catalog::Catalog::Evictable(*view))
+                room += view->descriptor.size.value();
+            }
+            return {};
+          },
+          "sizing inactive weights and release tails for a co-resident placement");
+      if (!counted || reloading_bytes > room) return false;
+    }
+    const std::size_t mark = server.activation_protect_.size();
+    for (const Served* other : server.active_) {
+      if (other == &m) continue;
+      for (const auto& [extent, generation] : other->everything().extents) {
+        (void)generation;
+        server.activation_protect_.push_back(extent);
+      }
+      for (const auto extent : other->state()) server.activation_protect_.push_back(extent);
+      for (const auto extent : other->kept_state()) server.activation_protect_.push_back(extent);
+    }
+    const Status made = server.MakeRoomForSwap(m, {}, &pending);
+    server.activation_protect_.resize(mark);
+    if (!made) {
+      pending = {};
+      return false;
+    }
+    co_resident = true;
+    return true;
+  }
+
+  // The swap's other way out (time-slicing): every active model other than
+  // the outgoing one goes out with it, its conversation state written back
+  // (PrepareFirstLoad's rule), so no inactive model keeps state the
+  // reclaim order cannot reach. Within the spill budget, as the outgoing
+  // model's write-back: all of them counted whole (with the outgoing
+  // model's, when its state goes too), a swap they would not fit refused
+  // before any of them moves.
+  Status RetireCoResidents() {
+    std::vector<Served*> retiring;
+    for (Served* other : server.active_)
+      if (other != &m && other != outgoing_model) retiring.push_back(other);
+    if (retiring.empty()) return {};
+    if (!server.SpillBudgetFits(
+            0, {.out = parts.with_state ? outgoing_model : nullptr, .in = &m, .retiring = retiring}))
+      return Error("the swap's retained request state exceeds the spill budget");
+    for (Served* other : retiring) {
+      if (other->llm()) {
+        auto& l = static_cast<Llm&>(*other);
+        if (auto drained = l.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
+        // Kept across a restart (D-105): as the outgoing model's, each
+        // conversation's owed restore first, so the write-back holds it.
+        if (l.keeps()) {
+          for (std::size_t i = 0; i < l.branches(); ++i) {
+            if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
+          }
+        }
+      }
+      if (server.node_.InRequest(other->paged().stream())) {
+        if (auto ended = server.node_.EndRequest(other->paged().stream()); !ended) return ended;
+      }
+      std::uint64_t written = 0;
+      if (other->llm()) {
+        if (!server.KeepWithinSpillBudget(0, {.out = other, .in = &m}))
+          return Error("the swap's retained request state exceeds the spill budget");
+        auto& l = static_cast<Llm&>(*other);
+        for (std::size_t i = 0; i < l.branches(); ++i)
+          if (auto b = l.branch(i); b) written += l.ResidentStateBytes(**b);
+      }
+      std::uint64_t sent = 0;
+      if (auto r = server.EvictPaged(*other, /*weights=*/false, &sent); !r) return r;
+      parts.spilled_bytes += written;
+      parts.evicted += sent;
+      if (other->HasRetainedState() && !other->residency().written_back) Server::WroteBack(*other);
+      server.Deactivate(*other);
+    }
+    return {};
+  }
+
+  Status PrepareOutgoing() {
+    Served& out = *outgoing_model;
+    if (auto ended = EndOutgoing(); !ended) return ended;
     const bool conversation = out.llm() && out.HasRetainedState();
     parts.with_state = out.llm() && spill_state.value_or(conversation);
+    if (auto retired = RetireCoResidents(); !retired) return retired;
     const SpillView view{.out = &out, .in = &m};
     if (parts.with_state) {
       auto& l = static_cast<Llm&>(out);
@@ -902,7 +1129,7 @@ struct Server::Activation {
       if (auto r = server.node_.Evict(unchanged, {.unchanged = true}); !r) {
         out.StateWrittenBack(false);
         if (auto undone = server.UndoSwap(out, m, preexisting); !undone) {
-          server.SetResident(nullptr);  // the next activation loads one whole
+          Revert(nullptr);  // the next activation loads one whole
         }
         RekeepIncoming();
         return r;
@@ -911,7 +1138,7 @@ struct Server::Activation {
     scheduler::SwapReport report;
     std::vector<catalog::ExtentId> release;
     if (auto partition = PartitionBacking(extents, release); !partition) {
-      if (auto undone = server.UndoSwap(out, m, preexisting); !undone) server.SetResident(nullptr);
+      if (auto undone = server.UndoSwap(out, m, preexisting); !undone) Revert(nullptr);
       RekeepIncoming();
       return partition;
     }
@@ -935,7 +1162,7 @@ struct Server::Activation {
                         "resident until the next one loads whole",
                         out.name(), m.name(), r.error(), undone.error()));
         KeepOutgoingAfterFailedUndo();
-        server.SetResident(nullptr);
+        Revert(nullptr);
       }
       RekeepIncoming();
       return r;
@@ -943,7 +1170,7 @@ struct Server::Activation {
     RecordEvictionSplit(report);
     evicted = report.evicted;
     loaded = report.loaded;
-    parts.evicted = report.evictions;
+    parts.evicted += report.evictions;
     parts.loaded = report.loads;
     return {};
   }
@@ -964,7 +1191,10 @@ struct Server::Activation {
   }
 
   Status ValidateIncoming() {
-    server.SetResident(&m);
+    if (co_resident)
+      server.AddResident(m);
+    else
+      server.SetResident(&m);
     if (auto r = m.AfterLoad(); !r) {
       return UnloadInvalidIncoming(std::format("{} after its load: {}", m.name(), r.error()));
     }
@@ -1121,6 +1351,10 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   if (auto prepared = activation.SnapshotIncoming(); !prepared) return prepared;
   if (outgoing == nullptr) {
     if (auto prepared = activation.PrepareFirstLoad(); !prepared) return prepared;
+    if (auto loaded = activation.LoadFirst(); !loaded) return loaded;
+  } else if (auto ended = activation.EndOutgoing(); !ended) {
+    return ended;
+  } else if (activation.PrepareCoResident()) {
     if (auto loaded = activation.LoadFirst(); !loaded) return loaded;
   } else {
     if (auto prepared = activation.PrepareOutgoing(); !prepared) return prepared;

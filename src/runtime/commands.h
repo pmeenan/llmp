@@ -151,11 +151,22 @@ struct ServingOptions {
   // transaction, as M3's whole-model swap did, so partial eviction (the
   // default, D-008) is measured against it.
   bool whole_model_control = false;
+  // The time-slicing control arm (M6 P4), internal for matched controls,
+  // the swap table (`swap-table` sets it: its rows measure swaps) and the
+  // swap's own tests only, not a product mode: every activation swaps, as
+  // before co-resident placements, so a placement that fits beside the
+  // active models is measured against sending them out.
+  bool single_resident_control = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.
   // Unset, startup's execution cap is the node's measured headroom.
   std::optional<std::uint64_t> diagnostic_budget_cap_bytes;
+  // The weight files the node keeps open at most, internal for tests only:
+  // unset, half the descriptors the runtime keeps for itself beside the
+  // chat route's connections (kReservedFiles), the rest for artifact
+  // directories, spill files and the node's own.
+  std::optional<std::size_t> diagnostic_weight_file_reserve;
   // The shared workspace's mode (Server::Start): unset, resident for the
   // node's life when it fits beside the largest model's weights under the
   // guard, else paged with the active model; true or false forces paged or

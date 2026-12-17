@@ -69,7 +69,7 @@ std::uint64_t Server::SpilledBytes(SpillView view) {
     auto& l = static_cast<Llm&>(*m);
     // A model a swap wrote back holds all its state on disk until it returns.
     const bool written_back =
-        m.get() != view.in && (m.get() == view.out || m->residency().written_back);
+        m.get() != view.in && (view.Out(m.get()) || m->residency().written_back);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) {
         // Otherwise its spilled conversations, and the files restored ones
@@ -95,7 +95,7 @@ void Server::ForEachDeletableSpill(
       continue;  // the incoming model's stop counting once it is resident
     }
     auto& l = static_cast<Llm&>(*m);
-    const bool written_back = m.get() == view.out || m->residency().written_back;
+    const bool written_back = view.Out(m.get()) || m->residency().written_back;
     for (std::size_t i = 0; i < l.branches(); ++i) {
       auto b = l.branch(i);
       if (!b || !l.BranchIdle(**b) || (*b)->HeldByContinuation() ||
@@ -330,7 +330,6 @@ struct Server::Reclamation {
   std::array<double, memory::kReclaimKinds> cost{};
   std::size_t dropped = 0;
   bool took = false;
-  Llm* idle_owner = nullptr;
   struct HistoryVictim {
     Llm* model;
     Llm::Branch* branch;
@@ -424,13 +423,114 @@ struct Server::Reclamation {
     }
   }
 
+  // A co-resident model that does not run but holds a request's state (a
+  // request parked or yielded on it, its branch not idle) gives it back as
+  // a swap would (M6 P4): its whole conversation state written back within
+  // the spill budget, the model sent out (inactive), its state restored at
+  // its next activation. One candidate a model (kParkedModel), offered only
+  // while the budget could hold the write-back. Merge point with R5b1: a
+  // write the budget refuses (ChargeSpillWrite) drops the parked state
+  // instead (DropUnwritten) and its request recomputes on resume.
+  static constexpr std::uint64_t kParkedModel = ~std::uint64_t{0};
+  void AddParkedCandidate(std::uint32_t i, std::vector<memory::ReclaimCandidate>& candidates) {
+    auto& l = static_cast<Llm&>(*server.models_[i]);
+    bool parked = false;
+    std::uint64_t bytes = 0;
+    std::uint64_t writes = 0;
+    const Llm::Branch* latest = nullptr;
+    for (std::size_t slot = 0; slot < l.branches(); ++slot) {
+      auto b = l.branch(slot);
+      if (!b) continue;
+      const std::uint64_t held = l.ResidentStateBytes(**b);
+      if (held == 0) continue;
+      parked = parked || !l.BranchIdle(**b);
+      bytes += held;
+      writes += l.SpillWriteBytes(**b);
+      if (latest == nullptr || l.LastUsed(**b) > l.LastUsed(*latest)) latest = *b;
+    }
+    if (!parked || !server.SpillBudgetFits(0, {.out = &l})) return;
+    candidates.push_back(
+        {.kind = memory::ReclaimKind::kIdleState,
+         .owner = i,
+         .id = kParkedModel,
+         .bytes = bytes,
+         .last_use = static_cast<std::uint64_t>(l.LastUsed(*latest).time_since_epoch().count()),
+         .restore_seconds = (static_cast<double>(writes) / spill_rate) +
+                            (static_cast<double>(bytes) / restore_rate),
+         .running = false});
+    memory::SetUse(candidates.back(), l.LastStamp(*latest));
+  }
+
+  // Takes a kParkedModel candidate: what its write-back freed.
+  std::uint64_t TakeParked(Served& owner) {
+    if (!owner.residency().active || &owner == running || &owner == server.current_ ||
+        !owner.llm() || !server.KeepWithinSpillBudget(0, {.out = &owner}))
+      return 0;
+    auto& l = static_cast<Llm&>(owner);
+    const auto before = Occupancy();
+    if (auto drained = l.DrainPipelined(/*discard_if_ran=*/false); !drained) {
+      server.Log(std::format("{}'s parked state: {}", owner.name(), drained.error()));
+      return 0;
+    }
+    if (server.node_.InRequest(l.paged().stream())) {
+      if (auto ended = server.node_.EndRequest(l.paged().stream()); !ended) return 0;
+    }
+    if (l.keeps()) {  // D-105: each owed restore first, as a swap's write-back
+      for (std::size_t i = 0; i < l.branches(); ++i)
+        if (auto b = l.branch(i); b && l.ResidentStateBytes(**b) != 0) (void)l.SettleIdle(**b);
+    }
+    if (const Status out = server.EvictPaged(owner, /*weights=*/false); !out) {
+      // A write-back that failed part way (a swap's undo, for this model
+      // alone): its files do not hold its state whole, and what of it went
+      // out comes back now, into the room it just gave, so the model stays
+      // active with its state resident, in the reclaim set. Only the real
+      // occupancy drop counts. When even that load fails it cannot stay
+      // active (nothing may touch its absent state): it goes out, and its
+      // next activation loads what its closure misses (the catalog says
+      // what), as after a swap whose undo failed.
+      server.Log(std::format("writing {}'s parked state back: {}", owner.name(), out.error()));
+      l.StateWrittenBack(false);
+      if (auto back = ReloadState(owner); !back) {
+        server.Log(std::format("{}'s parked state could not come back ({}): it goes out",
+                               owner.name(), back.error()));
+        server.Deactivate(owner);
+        server.DeactivateIdleModels();
+      }
+      const auto after = Occupancy();
+      return before && after ? *before - std::min(*before, *after) : 0;
+    }
+    if (owner.HasRetainedState() && !owner.residency().written_back) Server::WroteBack(owner);
+    server.Deactivate(owner);
+    server.DeactivateIdleModels();  // its weight files close: it opens them when it next runs
+    const auto after = Occupancy();
+    return before && after ? *before - std::min(*before, *after) : 0;
+  }
+
+  // What of `owner`'s state and kept state is not resident, loaded back.
+  Status ReloadState(Served& owner) {
+    std::vector<catalog::ExtentId> own = owner.state();
+    const std::vector<catalog::ExtentId> kept_extents = owner.kept_state();
+    own.insert(own.end(), kept_extents.begin(), kept_extents.end());
+    std::vector<catalog::ExtentId> again;
+    auto listed = server.node_.Call(
+        [&]() -> Status {
+          for (const auto extent : own) {
+            const auto view = server.node_.catalog().Describe(extent);
+            if (view && view->state != catalog::ExtentState::kResident) again.push_back(extent);
+          }
+          return {};
+        },
+        "listing a failed parked write-back's extents");
+    if (!listed || again.empty()) return listed;
+    std::vector<engine::LoadStats> log;
+    return server.node_.Load(again, std::format("{}'s parked state back", owner.name()), log);
+  }
+
   void Gather(std::vector<memory::ReclaimCandidate>& candidates, double& below) {
     const SwapPhaseTimer timer(diagnostic ? &server.swap_host_phases_.gather_seconds : nullptr);
-    idle_owner = nullptr;
     histories.clear();
     history_groups.clear();
     weight_views.clear();
-    std::uint32_t resident_index = 0;
     for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
       const std::size_t first_candidate = candidates.size();
       server.models_[i]->ReclaimCandidates(i, server.models_[i].get() == running, candidates);
@@ -457,9 +557,6 @@ struct Server::Reclamation {
           }
           histories.push_back({.model = &model, .branch = *branch, .owner = i, .slot = slot});
         }
-      }
-      if (server.models_[i]->residency().active) {
-        resident_index = i;
       }
     }
     if (allow_weights) {
@@ -546,9 +643,12 @@ struct Server::Reclamation {
     }
     // The running model's next step finds what its last ones used.
     memory::ProtectFloor(candidates, running != nullptr ? running->plan_floor_bytes() : 0);
-    if (Served* active = server.resident(); states && active != nullptr && active->llm()) {
-      idle_owner = static_cast<Llm*>(active);
-      AddIdleStateCandidates(*idle_owner, resident_index, active == running, spare,
+    // Every active model's idle conversations (co-resident placements keep
+    // theirs resident until the order takes them), owned by its index.
+    for (std::uint32_t i = 0; states && i < server.models_.size(); ++i) {
+      Served* active = server.models_[i].get();
+      if (!active->residency().active || !active->llm()) continue;
+      AddIdleStateCandidates(static_cast<Llm&>(*active), i, active == running, spare,
                              {.spill_rate = spill_rate,
                               .restore_rate = restore_rate,
                               .spill_budget = server.spill_budget_,
@@ -557,6 +657,7 @@ struct Server::Reclamation {
                                     return server.SpillRoomSeconds(bytes, {.spilling = &branch});
                                   }},
                              candidates);
+      if (active != running && active != server.current_) AddParkedCandidate(i, candidates);
     }
     cost = memory::KindCosts(candidates);
     if (below_kind) {
@@ -645,10 +746,14 @@ struct Server::Reclamation {
           got = TokenReclaimCredit(got, actual_tokens, target_drop);
         }
       }
+    } else if (c.kind == memory::ReclaimKind::kIdleState && c.id == kParkedModel) {
+      got = TakeParked(*server.models_[c.owner]);
     } else if (c.kind == memory::ReclaimKind::kIdleState) {
-      if (idle_owner == nullptr) {
-        return 0;  // only the resident model's idle state is a candidate
+      Served& owner = *server.models_[c.owner];
+      if (!owner.residency().active || !owner.llm()) {
+        return 0;  // only active models' idle state is a candidate
       }
+      Llm* const idle_owner = &static_cast<Llm&>(owner);
       auto b = idle_owner->branch(c.id);
       if (!b) {
         return 0;
@@ -1097,26 +1202,29 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   const std::uint64_t landed = free_after > free_before ? free_after - free_before : 0;
   if (landed >= needed) return landed;
   const std::uint64_t short_of = needed - landed;
-  std::uint32_t owner = 0;
-  while (owner < models_.size() && !models_[owner]->residency().active) ++owner;
-  if (owner == models_.size() || !models_[owner]->llm()) return landed;
-  auto& model = static_cast<Llm&>(*models_[owner]);
-  // The rates the reclaim order prices a spill at: the model's measured
-  // ones once a GiB has moved, else the GB10's.
-  IdleStateRates rates{.spill_rate = kSpillBytesPerSecond, .restore_rate = kRestoreBytesPerSecond};
-  {
+  // Every active model's idle conversations (co-resident placements, M6
+  // P4), each priced at the rates the reclaim order prices its spill at:
+  // its measured ones once a GiB has moved, else the GB10's.
+  std::vector<RoomOwner> owners;
+  for (std::uint32_t i = 0; i < models_.size(); ++i) {
+    if (!models_[i]->residency().active || !models_[i]->llm()) continue;
+    auto& model = static_cast<Llm&>(*models_[i]);
+    IdleStateRates rates{.spill_rate = kSpillBytesPerSecond,
+                         .restore_rate = kRestoreBytesPerSecond};
     const Llm::SpillStats& s = model.spill_stats();
     constexpr std::uint64_t kEnough = std::uint64_t{1} << 30U;
     if (s.spilled_bytes >= kEnough && s.spill_seconds > 0)
       rates.spill_rate = static_cast<double>(s.spilled_bytes) / s.spill_seconds;
     if (s.restored_bytes >= kEnough && s.restore_seconds > 0)
       rates.restore_rate = static_cast<double>(s.restored_bytes) / s.restore_seconds;
+    owners.push_back({.model = &model, .owner = i, .rates = rates});
   }
+  if (owners.empty()) return landed;
   // Each within the spill budget's room as it stands: no spilled
   // conversation deleted, no turn checkpoint trimmed for it (D3a-k).
   const std::uint64_t spilled_now = SpilledBytes({});
   const std::uint64_t checkpoints = TurnCheckpointBytes();
-  const auto victims = RoomVictims(model, owner, short_of, rates, [&](std::uint64_t bytes) {
+  const auto victims = RoomVictims(owners, short_of, [&](std::uint64_t bytes) {
     return TurnCheckpointFits(spill_budget_, spilled_now, checkpoints, bytes);
   });
   if (victims.empty()) {
@@ -1133,7 +1241,7 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
     bool& active;
     ~Guard() { active = false; }
   } guard{reclaiming_};
-  const std::uint64_t spilled = SpillForRoom(model, victims);
+  const std::uint64_t spilled = SpillForRoom(victims);
   const std::uint64_t made = landed + spilled;
   const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
   // Counts and bytes only (D-014).
@@ -1241,9 +1349,14 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   std::ranges::sort(branches, [](const auto& a, const auto& b) {
     return a.first->LastUsed(*a.second) > b.first->LastUsed(*b.second);
   });
+  // Every model that goes out (ReleaseReport::evicted_models): the running
+  // one, then any other whose state or weights were resident.
+  std::set<const Served*> went;
+  for (const Served* active : active_) went.insert(active);
   for (const auto& [l, branch] : branches) {
     const std::uint64_t held = l->ResidentStateBytes(*branch);
     if (held == 0) continue;
+    went.insert(l);
     if (spill_budget_ > 0 && held <= spill_budget_ &&
         KeepWithinSpillBudget(held, {.spilling = branch}, l->LastUsed(*branch))) {
       if (auto spilled = l->SpillIdle(*branch); spilled) {
@@ -1260,12 +1373,16 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   }
   if (const Served* active = resident(); active != nullptr) {
     report.evicted_model = active->name();
+    report.evicted_models.push_back(active->name());
   }
   SetResident(nullptr);
   for (const auto& m : models_) {
     // Each model's state bookkeeping follows its own eviction at once, so
     // a failure further on leaves the ones before it consistent.
-    const auto evicted = EvictPaged(*m);
+    std::uint64_t moved = 0;
+    const auto evicted = EvictPaged(*m, true, &moved);
+    if ((moved != 0 || went.contains(m.get())) && m->name() != report.evicted_model)
+      report.evicted_models.push_back(m->name());
     if (m->llm() && evicted) {
       if (m->HasRetainedState()) {
         WroteBack(*m);

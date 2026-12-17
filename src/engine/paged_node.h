@@ -1228,6 +1228,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   int WeightFileDescriptor(scheduler::FileId file) const;
   // Weight files open now: all, or `owner`'s. Driver.
   std::size_t open_weight_files(std::optional<int> owner = std::nullopt) const;
+  // Weight files registered, open or not: all, or `owner`'s. Driver.
+  std::size_t weight_files(std::optional<int> owner = std::nullopt) const;
   // Makes room for `closure` under the budget and materializes it
   // (AcquireProgram), never evicting a workspace. `over_budget`,
   // if given, says whether a refusal was the budget's (WorkError::

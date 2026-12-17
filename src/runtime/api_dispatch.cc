@@ -153,9 +153,17 @@ void Server::AnswerReleasesLocked(std::span<const PendingRelease> releases,
   if (report) {
     std::string quoted_model;
     base::json::AppendQuoted(report->evicted_model, quoted_model);
+    std::string models = "[";
+    for (std::size_t i = 0; i < report->evicted_models.size(); ++i) {
+      if (i != 0) models += ',';
+      base::json::AppendQuoted(report->evicted_models[i], models);
+    }
+    models += ']';
     body = std::format(
-        R"({{"evicted_model":{},"spilled_bytes":{},"reclaimed_bytes":{},"released_backings":{}}})",
-        quoted_model, report->spilled_bytes, report->reclaimed_bytes, report->released_backings);
+        R"({{"evicted_model":{},"evicted_models":{},"spilled_bytes":{},"reclaimed_bytes":{},)"
+        R"("released_backings":{}}})",
+        quoted_model, models, report->spilled_bytes, report->reclaimed_bytes,
+        report->released_backings);
   }
   for (const PendingRelease& release : releases) {
     Channel& ch = *release.channel;
@@ -1082,11 +1090,11 @@ void Server::UnparkLocked(const Channel& channel) {
   ready_.Signal();
 }
 
-void Server::Progress(Phase next, double expected) {
+void Server::Progress(Phase next, double expected, std::string_view model) {
   std::optional<std::string> recovered;
   {
     const std::scoped_lock lock(mutex_);
-    recovered = BeatLocked(next, expected);
+    recovered = BeatLocked(next, expected, model);
   }
   Recovered(recovered);
 }
@@ -1192,6 +1200,8 @@ std::expected<void, std::string> Server::ServeCooperative(
   std::deque<Pending> suspended;
   using Policy = scheduler::CohortPolicy;
   using scheduler::RequestClass;
+  // The cohort's model (its kSwap units load it; `first` moves below).
+  const std::string first_model = first.request.model;
   // The running model's switching rules (its [models.<name>] overrides).
   const auto rules = options_.model_switching.find(first.request.model);
   Policy policy(rules == options_.model_switching.end() ? options_.switching : rules->second,
@@ -1585,7 +1595,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       fatal = "invalid cooperative backend unit";
       continue;
     }
-    Progress(next->phase, next->expected_seconds);
+    Progress(next->phase, next->expected_seconds, first_model);
     auto advanced = cooperative.Advance(wave);
     // This is an actual unit's return, including failure. Exchange polling
     // and output from its members never renew a hung unit's allowance.

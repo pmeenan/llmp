@@ -1550,6 +1550,11 @@ int PagedNode::WeightFileDescriptor(sc::FileId file) const {
   return scheduler_ != nullptr ? scheduler_->files().Descriptor(file) : -1;
 }
 
+std::size_t PagedNode::weight_files(std::optional<int> owner) const {
+  return static_cast<std::size_t>(std::ranges::count_if(
+      weight_files_, [&](const WeightFile& f) { return !owner || f.owner == *owner; }));
+}
+
 std::size_t PagedNode::open_weight_files(std::optional<int> owner) const {
   return static_cast<std::size_t>(std::ranges::count_if(weight_files_, [&](const WeightFile& f) {
     return f.fd >= 0 && (!owner || f.owner == *owner);

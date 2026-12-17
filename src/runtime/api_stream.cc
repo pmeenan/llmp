@@ -909,7 +909,8 @@ void Server::Stream::Progress(std::optional<Phase> next, double expected) {
   std::optional<std::string> recovered;
   {
     const std::scoped_lock lock(server_.mutex_);
-    recovered = server_.BeatLocked(next.value_or(server_.watchdog_.health().phase), expected);
+    recovered = server_.BeatLocked(next.value_or(server_.watchdog_.health().phase), expected,
+                                   channel_.model);
   }
   server_.Recovered(recovered);
 }

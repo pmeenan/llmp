@@ -1059,6 +1059,9 @@ int RunServing(const config::NodeConfig& config, const config::RuntimeRoles& rol
     (void)std::fflush(log);
   };
   ServingOptions serving = command.serving;
+  // The swap table measures swaps (its rows are A<->B switches): every
+  // activation time-slices there, though a pair may fit together (M6 P4).
+  if (command.command == Command::kSwapTable) serving.single_resident_control = true;
   if (auto configured = ApplyServiceDiagnosticEnvironment(serving); !configured) {
     say(configured.error());
     return 1;

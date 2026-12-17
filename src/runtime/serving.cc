@@ -1678,42 +1678,45 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
   std::size_t spilled = 0;
   std::uint64_t bytes = 0;
   auto told = Clock::now();
-  if (Served* active = resident(); active != nullptr && active->llm()) {
+  // Every active model's idle conversations (co-resident placements), the
+  // most recently used first, so those that do not fit are the least
+  // recently used.
+  std::vector<std::pair<Llm*, Llm::Branch*>> idle;
+  for (Served* active : active_) {
+    if (!active->llm()) continue;
     auto& l = static_cast<Llm&>(*active);
-    // The most recently used first, so those that do not fit are the least
-    // recently used.
-    std::vector<Llm::Branch*> idle;
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i);
           b && !(*b)->history().empty() && l.BranchIdle(**b) && l.ResidentStateBytes(**b) != 0) {
-        idle.push_back(*b);
+        idle.emplace_back(&l, *b);
       }
     }
-    std::ranges::stable_sort(idle, [&l](const Llm::Branch* a, const Llm::Branch* b) {
-      return l.LastUsed(*a) > l.LastUsed(*b);
-    });
-    for (Llm::Branch* branch : idle) {
-      if (Clock::now() >= deadline) {
-        break;
-      }
-      const std::uint64_t held = l.ResidentStateBytes(*branch);
-      // Within the spill budget, as every spill, but deleting only spilled
-      // state used before it (the least recently used first): one that
-      // fits only by displacing a more recent conversation is not kept.
-      // Its whole state counts once spilled, not only what the spill
-      // writes.
-      if (held == 0 || held > spill_budget_ ||
-          !KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
-        continue;
-      }
-      if (auto r = l.SpillIdle(*branch); r) {
-        ++spilled;
-        bytes += held;
-      }
-      if (progress && Clock::now() - told >= std::chrono::seconds(1)) {
-        progress();
-        told = Clock::now();
-      }
+  }
+  std::ranges::stable_sort(idle, [](const auto& a, const auto& b) {
+    return a.first->LastUsed(*a.second) > b.first->LastUsed(*b.second);
+  });
+  for (const auto& [model, branch] : idle) {
+    if (Clock::now() >= deadline) {
+      break;
+    }
+    Llm& l = *model;
+    const std::uint64_t held = l.ResidentStateBytes(*branch);
+    // Within the spill budget, as every spill, but deleting only spilled
+    // state used before it (the least recently used first): one that
+    // fits only by displacing a more recent conversation is not kept.
+    // Its whole state counts once spilled, not only what the spill
+    // writes.
+    if (held == 0 || held > spill_budget_ ||
+        !KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
+      continue;
+    }
+    if (auto r = l.SpillIdle(*branch); r) {
+      ++spilled;
+      bytes += held;
+    }
+    if (progress && Clock::now() - told >= std::chrono::seconds(1)) {
+      progress();
+      told = Clock::now();
     }
   }
   // The models a swap wrote back have their records already queued. The
@@ -1961,15 +1964,24 @@ Served* Server::Find(std::string_view name) {
   return nullptr;
 }
 
-Served* Server::resident() const {
-  for (const auto& m : models_) {
-    if (m->residency_.active) return m.get();
-  }
-  return nullptr;
-}
-
 void Server::SetResident(Served* m) {
   for (const auto& model : models_) model->residency_.active = model.get() == m;
+  active_.clear();
+  if (m != nullptr) active_.push_back(m);
+  current_ = m;
+}
+
+void Server::AddResident(Served& m) {
+  m.residency_.active = true;
+  std::erase(active_, &m);
+  active_.push_back(&m);  // the most recently activated last
+  current_ = &m;
+}
+
+void Server::Deactivate(Served& m) {
+  m.residency_.active = false;
+  std::erase(active_, &m);
+  if (current_ == &m) current_ = nullptr;
 }
 
 ModelRegistrationState Server::RegistrationState(std::string_view name) const {

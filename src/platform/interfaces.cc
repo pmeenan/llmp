@@ -151,6 +151,14 @@ std::string HostName() {
   return Lower(name.data());
 }
 
+std::uint64_t OpenFileLimit() {
+  rlimit limit{};
+  if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return static_cast<std::uint64_t>(limit.rlim_cur);
+}
+
 std::uint64_t RaiseOpenFileLimit(std::uint64_t want) {
   rlimit limit{};
   if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {

@@ -3846,6 +3846,7 @@ class FakeBackend final : public api::Backend {
     }
     return api::ReleaseReport{
         .evicted_model = release_evicted_model,
+        .evicted_models = {release_evicted_model, "beta"},
         .spilled_bytes = 1048576,
         .reclaimed_bytes = 2097152,
         .released_backings = 8,
@@ -4019,6 +4020,11 @@ class FakeCooperative final : public api::CooperativeBackend {
       ++paused_units;
       return Unit{.phase = llmp::runtime::Phase::kPaused, .expected_seconds = 0};
     }
+    // A tiny cohort's units make its model resident (M6 P4's per-stream
+    // `loading`), as the node's backend's swap unit does.
+    if (swap_tiny.load() && static_cast<Job&>(*work.front()).request.options.model == "tiny") {
+      return Unit{.phase = llmp::runtime::Phase::kSwap, .expected_seconds = 1};
+    }
     return Unit{.phase = llmp::runtime::Phase::kDecode, .expected_seconds = 0};
   }
   std::expected<void, std::string> Advance(std::span<Work* const> work) override {
@@ -4105,7 +4111,7 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<unsigned> tiny_started_at_first_resume{0};
   std::atomic<unsigned> tiny_retired_ticks{0}, tiny_ticks_at_first_resume{0};
   std::atomic<bool> tiny_switchable{true};
-  std::atomic<bool> second_model{false}, pause_substitute{false};
+  std::atomic<bool> second_model{false}, pause_substitute{false}, swap_tiny{false};
   std::atomic<bool> literal_enabled{true}, disable_literal_after_yield{false};
   std::atomic<bool> substitute_entered{false}, release_substitute{false};
   // The model's request slots (Start defers past them).
@@ -5709,6 +5715,10 @@ TEST_F(ServerTest, MemoryReleaseEndpoint) {
   auto doc = json::Parse(BodyOf(post));
   ASSERT_TRUE(doc.has_value()) << post;
   EXPECT_EQ(In(doc->root(), {"evicted_model"}).string(), "alpha");
+  // Every model that went out (co-resident placements, M6 P4).
+  ASSERT_EQ(In(doc->root(), {"evicted_models"}).size(), 2U);
+  EXPECT_EQ(In(doc->root(), {"evicted_models"}).at(0).string(), "alpha");
+  EXPECT_EQ(In(doc->root(), {"evicted_models"}).at(1).string(), "beta");
   EXPECT_EQ(In(doc->root(), {"spilled_bytes"}).int64(), 1048576);
   EXPECT_EQ(In(doc->root(), {"reclaimed_bytes"}).int64(), 2097152);
   EXPECT_EQ(In(doc->root(), {"released_backings"}).int64(), 8);
@@ -5721,6 +5731,7 @@ TEST_F(ServerTest, MemoryReleaseEndpoint) {
   auto escaped_doc = json::Parse(BodyOf(escaped_post));
   ASSERT_TRUE(escaped_doc.has_value()) << escaped_post;
   EXPECT_EQ(In(escaped_doc->root(), {"evicted_model"}).string(), "alpha\"\\beta\n");
+  EXPECT_EQ(In(escaped_doc->root(), {"evicted_models"}).at(0).string(), "alpha\"\\beta\n");
   backend_.release_evicted_model = "alpha";
 
   // When backend returns error (e.g. busy with requests), 409 is returned.
@@ -7245,6 +7256,41 @@ TEST_F(ServerTest, AClientLeavingDuringASubstituteDropsItsContinuation) {
   EXPECT_THAT(Exchange(Post(Chat("after", R"(,"max_tokens":2)"))),
               HasSubstr(R"("completion_tokens":2)"));
   EXPECT_EQ(cooperative_->resumed.load(), 0U);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// Progress events while another model is made resident (M6 P4): only the
+// streams of the model being loaded hear `loading`; a stream of the model
+// set aside for it never does.
+TEST_F(ServerTest, LoadingProgressIsOnlyForTheModelBeingLoaded) {
+  api::ServerOptions options;
+  options.switching.quantum = std::chrono::milliseconds(50);
+  options.keepalive = std::chrono::milliseconds(20);
+  StartCooperative(options);
+  cooperative_->second_model.store(true);
+  cooperative_->swap_tiny.store(true);
+  cooperative_->pause_units.store(true);
+  cooperative_->pause_substitute.store(true);
+  constexpr std::string_view kProgress = "llmp-progress: true\r\n";
+  const int original = Connect(Post(Chat("long", R"(,"stream":true,"max_tokens":80)"), kProgress));
+  std::string o;
+  ReadUntil(original, o, R"(: llmp-progress {"state":"running"})");
+  ASSERT_THAT(o, HasSubstr(R"({"state":"running"})"));
+  const int loading =
+      Connect(Post(Chat("substitute", R"(,"stream":true,"max_tokens":4)", "tiny"), kProgress));
+  std::string l;
+  ReadUntil(loading, l, R"(: llmp-progress {"state":"queued")");
+  cooperative_->release.store(true);
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->substitute_entered.load(); }));
+  ReadUntil(loading, l, R"(: llmp-progress {"state":"loading"})");
+  EXPECT_THAT(l, HasSubstr(R"({"state":"loading"})"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // sweeps while tiny loads
+  cooperative_->release_substitute.store(true);
+  ReadUntil(loading, l, "data: [DONE]\n\n");
+  ReadUntil(original, o, "data: [DONE]\n\n");
+  EXPECT_THAT(o, Not(HasSubstr(R"("state":"loading")")));
+  (void)::close(original);
+  (void)::close(loading);
   EXPECT_FALSE(cooperative_->early_destruction.load());
 }
 

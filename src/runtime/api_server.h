@@ -962,7 +962,9 @@ class Server {
   // After a large request's memory is freed: the C library's free heap
   // back to the system.
   void TrimIfOwed();
-  void Progress(Phase next, double expected);
+  // `model`: the model a kSwap unit makes resident (its streams' progress
+  // events say `loading`; others keep theirs).
+  void Progress(Phase next, double expected, std::string_view model = {});
   // The driver's: the requests running and waiting per model, the
   // backend's values (Backend::SampleMetrics), then a new `/metrics`
   // snapshot (ServerOptions::metrics; nothing without one).
@@ -972,7 +974,7 @@ class Server {
   // Progress (with mutex_ held): the watchdog's beat; when the backend
   // recovered, the recovery's log line (Recovered, without mutex_, logs it
   // and calls on_health).
-  std::optional<std::string> BeatLocked(Phase next, double expected);
+  std::optional<std::string> BeatLocked(Phase next, double expected, std::string_view model = {});
   void Recovered(const std::optional<std::string>& line) const;
   // Backpressure: waits while `paused` (called with mutex_ held) holds and
   // the runtime is not stopping, the watchdog seeing a pause meanwhile,
@@ -1048,6 +1050,10 @@ class Server {
   bool blocked_ = false;
   bool trim_owed_ = false;  // the driver's (TrimIfOwed)
   Watchdog watchdog_;
+  // The model the current kSwap unit makes resident (empty in any other
+  // phase): only its streams' progress events say `loading` (M6 P4). Under
+  // mutex_.
+  std::string loading_model_;
   std::vector<std::shared_ptr<Channel>> running_;  // bounded, driver-owned active requests
   // Requests that yielded their place while their clients do not read:
   // queued again once their clients take their output (Flush), so they are

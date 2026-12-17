@@ -95,7 +95,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | P1 | Per-model residency records (no behaviour change) | — | CORE | landed |
 | P2 | Partial eviction in production (fix cold-arrival regression, drop flag, displacement record) | P1 | CORE | done (a42688a0f; restamp test → F19) |
 | P3 | Per-model / disjoint-range workspace backing | — | PN | landed |
-| P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | split: P4a (co-resident placements, per-model `loading`) in adversarial review; P4b (per-model workspaces mapped in serving, multi-lane cohorts, overlap vs interleave, C1/C2 timing, co-resident switch cost) next |
+| P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | split: P4a (co-resident placements, per-model `loading`) done; P4b (per-model workspaces mapped in serving, multi-lane cohorts, overlap vs interleave, C1/C2 timing, co-resident switch cost) next |
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
 | S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | landed |
 | S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | queued |

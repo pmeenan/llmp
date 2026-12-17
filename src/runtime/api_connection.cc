@@ -2523,7 +2523,9 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
                   } else {
                     state = std::format(R"({{"state":"queued","position":{}}})", at->second);
                   }
-                } else if (watchdog_.health().phase == Phase::kSwap) {
+                } else if (watchdog_.health().phase == Phase::kSwap && loading_model_ == ch.model) {
+                  // Its own model is being made resident (M6 P4: another
+                  // model's load is not this stream's).
                   state = R"({"state":"loading"})";
                 }
                 if (!state.empty() && state != ch.progress_sent) {

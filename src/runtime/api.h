@@ -1073,7 +1073,11 @@ class OutputText {
 
 // Report from releasing the working set in shared-machine or manual mode (D-124).
 struct ReleaseReport {
+  // The model that ran (empty: none), and every model that went out: the
+  // running one first, then each other whose state or weights were
+  // resident (co-resident placements, M6 P4), in configuration order.
   std::string evicted_model;
+  std::vector<std::string> evicted_models;
   std::uint64_t spilled_bytes = 0;
   std::uint64_t reclaimed_bytes = 0;
   std::size_t released_backings = 0;

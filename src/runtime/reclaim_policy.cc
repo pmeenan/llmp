@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -14,48 +15,69 @@
 
 namespace llmp::runtime {
 
-std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint64_t needed,
-                                      const IdleStateRates& rates,
-                                      const std::function<bool(std::uint64_t)>& fits) {
+std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint64_t needed,
+                                    const std::function<bool(std::uint64_t)>& fits) {
   std::vector<memory::ReclaimCandidate> candidates;
-  for (std::size_t slot = 0; slot < model.branches(); ++slot) {
-    auto b = model.branch(slot);
-    if (!b || !model.SpillsIdle(**b)) continue;
-    const std::uint64_t bytes = model.ResidentStateBytes(**b);
-    candidates.push_back(
-        {.kind = memory::ReclaimKind::kIdleState,
-         .owner = owner,
-         .id = slot,
-         .bytes = bytes,
-         .last_use = static_cast<std::uint64_t>(model.LastUsed(**b).time_since_epoch().count()),
-         .restore_seconds = (static_cast<double>(model.SpillWriteBytes(**b)) / rates.spill_rate) +
-                            (static_cast<double>(bytes) / rates.restore_rate),
-         .running = true});
-    memory::SetUse(candidates.back(), model.LastStamp(**b));
+  std::vector<RoomVictim> of;  // each candidate's model and branch
+  for (const RoomOwner& o : owners) {
+    Llm& model = *o.model;
+    for (std::size_t slot = 0; slot < model.branches(); ++slot) {
+      auto b = model.branch(slot);
+      if (!b || !model.SpillsIdle(**b)) continue;
+      const std::uint64_t bytes = model.ResidentStateBytes(**b);
+      candidates.push_back(
+          {.kind = memory::ReclaimKind::kIdleState,
+           .owner = o.owner,
+           .id = slot,
+           .bytes = bytes,
+           .last_use = static_cast<std::uint64_t>(model.LastUsed(**b).time_since_epoch().count()),
+           .restore_seconds =
+               (static_cast<double>(model.SpillWriteBytes(**b)) / o.rates.spill_rate) +
+               (static_cast<double>(bytes) / o.rates.restore_rate),
+           .running = true});
+      memory::SetUse(candidates.back(), model.LastStamp(**b));
+      of.push_back({.model = &model, .branch = *b});
+    }
   }
-  std::vector<Llm::Branch*> chosen;
+  std::vector<RoomVictim> chosen;
   std::uint64_t covered = 0;
   for (const std::size_t i : memory::ReclaimOrder(candidates)) {
     if (covered >= needed) break;
     const auto& c = candidates[i];
     if (!fits(covered + c.bytes)) continue;
-    chosen.push_back(*model.branch(c.id));
+    chosen.push_back(of[i]);
     covered += c.bytes;
   }
   if (covered < needed) chosen.clear();
   return chosen;
 }
 
-std::uint64_t SpillForRoom(Llm& model, std::span<Llm::Branch* const> victims,
+std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint64_t needed,
+                                      const IdleStateRates& rates,
+                                      const std::function<bool(std::uint64_t)>& fits) {
+  const std::array<RoomOwner, 1> one{RoomOwner{.model = &model, .owner = owner, .rates = rates}};
+  std::vector<Llm::Branch*> chosen;
+  for (const RoomVictim& v : RoomVictims(one, needed, fits)) chosen.push_back(v.branch);
+  return chosen;
+}
+
+std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
                            const std::function<Status(Llm::Branch&)>& spill) {
   std::uint64_t spilled = 0;
-  for (Llm::Branch* branch : victims) {
-    const std::uint64_t bytes = model.ResidentStateBytes(*branch);
-    const auto done = spill ? spill(*branch) : model.SpillIdle(*branch);
-    if (!done || !branch->spilled()) break;
+  for (const RoomVictim& v : victims) {
+    const std::uint64_t bytes = v.model->ResidentStateBytes(*v.branch);
+    const auto done = spill ? spill(*v.branch) : v.model->SpillIdle(*v.branch);
+    if (!done || !v.branch->spilled()) break;
     spilled += bytes;
   }
   return spilled;
+}
+
+std::uint64_t SpillForRoom(Llm& model, std::span<Llm::Branch* const> victims,
+                           const std::function<Status(Llm::Branch&)>& spill) {
+  std::vector<RoomVictim> each;
+  for (Llm::Branch* branch : victims) each.push_back({.model = &model, .branch = branch});
+  return SpillForRoom(each, spill);
 }
 
 std::optional<double> SpillRoomCost(std::vector<SpillVictim> victims, std::uint64_t spilled,

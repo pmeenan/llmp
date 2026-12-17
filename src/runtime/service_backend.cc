@@ -2513,7 +2513,7 @@ void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
     series.restores = spill.restores;
     series.restored_bytes = spill.restored_bytes;
     series.restore_seconds = spill.restore_seconds;
-    series.resident = server_.resident() == served.get();
+    series.resident = served->residency().active;
     series.kv_cache_usage = series.resident ? std::optional<double>(KvCacheUsage(l)) : std::nullopt;
   }
   metrics::NodeSeries& node = metrics.node();

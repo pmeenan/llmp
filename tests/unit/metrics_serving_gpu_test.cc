@@ -230,7 +230,8 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
   ExpectServed("a", a0, *a_done, a_turn);
   EXPECT_EQ(Node().swaps - start.swaps, 1U);
 
-  // B: A's counts stay, A is no longer resident and has no KV sample.
+  // B: A's counts stay. Two 0.5B models fit together, so A stays resident
+  // beside B (M6 P4, co-resident placements): its gauge and KV sample stay.
   const m::ModelSeries a1 = Series("a");
   const m::ModelSeries b0 = Series("b");
   CountingExchange b_turn;
@@ -241,8 +242,10 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
   const m::ModelSeries a2 = Series("a");
   EXPECT_EQ(a2.prompt_tokens, a1.prompt_tokens);
   EXPECT_EQ(a2.generation_tokens, a1.generation_tokens);
-  EXPECT_FALSE(a2.resident);
-  EXPECT_FALSE(a2.kv_cache_usage.has_value());
+  ASSERT_TRUE(server_->Find("a")->residency().active);
+  EXPECT_TRUE(a2.resident);
+  EXPECT_TRUE(a2.kv_cache_usage.has_value());
+  EXPECT_TRUE(Series("b").resident);
   EXPECT_EQ(Node().swaps - start.swaps, 2U);
 
   // A's conversation again: its reuse (restored or recomputed) is its hits,
@@ -255,7 +258,8 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
            again);
   ASSERT_TRUE(a_again) << a_again.error().message;
   ExpectServed("a", a2, *a_again, again);
-  EXPECT_FALSE(Series("b").resident);
+  ASSERT_TRUE(server_->Find("b")->residency().active);
+  EXPECT_TRUE(Series("b").resident);
   const m::NodeSeries end = Node();
   EXPECT_EQ(end.swaps - start.swaps, 3U);
   EXPECT_EQ(end.swap_seconds.count() - start.swap_seconds.count(), 3U);
@@ -275,7 +279,7 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
                                         a_end.prompt_tokens)));
   EXPECT_TRUE(text.contains(std::format("llmp_swaps_total {}.0\n", end.swaps)));
   EXPECT_TRUE(text.contains(R"(llmp_model_resident{model_name="a"} 1.0)"));
-  EXPECT_TRUE(text.contains(R"(llmp_model_resident{model_name="b"} 0.0)"));
+  EXPECT_TRUE(text.contains(R"(llmp_model_resident{model_name="b"} 1.0)"));
   for (const std::string_view said : {"colors", "five", "three more"})
     EXPECT_FALSE(text.contains(said)) << said;
   if (!a_turn.text.empty()) EXPECT_FALSE(text.contains(a_turn.text));

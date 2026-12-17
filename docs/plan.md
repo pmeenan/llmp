@@ -968,6 +968,16 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       memory run concurrently on one node without evicting each other;
       all-resident cohorts run under full-envelope checks, reporting whether
       requests ran concurrently or time-sliced.
+      *P4a (2026-12-17):* co-resident placements: an activation that fits
+      beside the active models keeps them active (state resident, nothing
+      written back or evicted; a switch back reads nothing), one that does
+      not time-slices; every active model's idle state is in the reclaim
+      order; `llmp-progress` `loading` only for the model being loaded
+      ([runtime-serving.md](runtime-serving.md#registration-and-the-swap)).
+      Open (P4b): concurrent cohorts across the active models (per-model
+      workspaces mapped in serving, units interleaved or overlapped, the
+      measurement of overlap on GB10), GB10 concurrent-serving `models`
+      tests and the C1/C2 concurrent vs time-sliced timing.
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

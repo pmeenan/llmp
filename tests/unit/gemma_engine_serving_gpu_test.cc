@@ -79,6 +79,14 @@
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
 
+namespace llmp::runtime {
+// The spill budget, set in whole GiB by configuration, made small enough
+// for a test's few-MiB conversations (M6 P4's admission checks).
+struct ServerTestAccess {
+  static std::uint64_t& spill_budget(Server& s) { return s.spill_budget_; }
+};
+}  // namespace llmp::runtime
+
 namespace {
 
 namespace rt = llmp::runtime;
@@ -2023,6 +2031,577 @@ TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherW
             2U << 20U);
 }
 
+// M6 P4: placements that fit together stay resident together. With room
+// for three models, each activation only loads the incoming one: the models
+// beside it stay active with their conversation state resident (nothing
+// written back, no weight evicted), and switching back reads nothing. The
+// first model's state and its output are the same after the round trip.
+TEST_P(GemmaEngineServingGpu, CoResidentPlacementsSwitchWithoutPagingAndKeepState) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  auto third = life->config.models.front();
+  third.name = "third";
+  third.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(third);
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  auto* last = dynamic_cast<rt::Llm*>(life->server->Find("third"));
+  ASSERT_NE(peer, nullptr);
+  ASSERT_NE(last, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  std::vector<float> expected;
+  rt::Llm::Branch& kept = **model->branch(0);
+  ASSERT_TRUE(kept.Prefill(prompt, expected));
+  const std::uint64_t held = model->ResidentStateBytes(kept);
+  ASSERT_GT(held, 0U);
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  EXPECT_FALSE(in_b.with_state);
+  EXPECT_EQ(in_b.spilled_bytes, 0U);
+  EXPECT_EQ(in_b.evicted_weight_bytes, 0U);
+  EXPECT_FALSE(life->server->node().InRequest(model->paged().stream()));
+  rt::SwapParts in_c;
+  ASSERT_TRUE(life->server->Activate(*last, in_c));
+  ASSERT_TRUE(life->server->FinishSwap(in_c));
+  EXPECT_EQ(in_c.evicted_weight_bytes, 0U);
+  ASSERT_EQ(life->server->active_models().size(), 3U);
+  EXPECT_EQ(life->server->resident(), last);
+  for (const rt::Served* m : {static_cast<rt::Served*>(model), static_cast<rt::Served*>(peer)}) {
+    EXPECT_TRUE(m->residency().active) << m->name();
+    EXPECT_FALSE(m->residency().written_back) << m->name();
+  }
+  EXPECT_EQ(model->ResidentStateBytes(kept), held);
+  // Back to the first: nothing to read, nothing to restore.
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(back.read_bytes, 0U);
+  EXPECT_EQ(back.reloaded_bytes, 0U);
+  EXPECT_EQ(back.evicted_weight_bytes, 0U);
+  EXPECT_EQ(life->server->resident(), model);
+  EXPECT_EQ(life->server->active_models().size(), 3U);
+  EXPECT_EQ(model->ResidentStateBytes(kept), held);
+  EXPECT_EQ(kept.history().size(), prompt.size());
+  const std::array<rt::Llm::Branch*, 1> resumed{&kept};
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, resumed));
+  ASSERT_TRUE(kept.Clear());
+  std::vector<float> actual;
+  ASSERT_TRUE(kept.Prefill(prompt, actual));
+  ASSERT_EQ(actual.size(), expected.size());
+  EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  // Every active model's idle conversation is in the reclaim order: under
+  // pressure the first one's (no longer running) spills like any other.
+  rt::SwapParts away;
+  ASSERT_TRUE(life->server->Activate(*peer, away));
+  ASSERT_TRUE(life->server->FinishSwap(away));
+  for (rt::Llm* m : {model, peer, last}) m->DropPlans();
+  EXPECT_GE(life->server->Reclaim(held, true, "co-resident idle state", peer, std::nullopt, false,
+                                  nullptr, 0, {}, nullptr, /*allow_weights=*/false),
+            held);
+  EXPECT_EQ(model->ResidentStateBytes(kept), 0U);
+  EXPECT_TRUE(model->residency().active);
+  // A release of the working set names every model that went out: the
+  // running one first, then the others in configuration order.
+  const auto released = life->server->ReleaseWorkingSet("co-resident test");
+  ASSERT_TRUE(released) << released.error();
+  EXPECT_EQ(released->evicted_model, "other");
+  EXPECT_EQ(released->evicted_models, (std::vector<std::string>{"other", "gemma", "third"}));
+  EXPECT_TRUE(life->server->active_models().empty());
+  for (const rt::Served* m : {static_cast<rt::Served*>(model), static_cast<rt::Served*>(peer),
+                              static_cast<rt::Served*>(last)})
+    EXPECT_FALSE(m->residency().active) << m->name();
+}
+
+// M6 P4: a room ask (Server::RelieveRoom, a scoring batch's) spills idle
+// conversations of every active model, not only the first one's; and when
+// an incoming placement does not fit beside the active models, the swap
+// sends every one of them out (their state written back, their records
+// inactive), and a return restores each one's conversation.
+TEST_P(GemmaEngineServingGpu, CoResidentsShareRoomAsksAndGoOutTogether) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  auto third = life->config.models.front();
+  third.name = "third";
+  third.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(third);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  const auto occupancy = [&] {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(life->server->node().Call(
+        [&]() -> rt::Status {
+          bytes = life->server->node()
+                      .catalog()
+                      .OccupancyOf(life->server->node().domain())
+                      .Total()
+                      .value();
+          return {};
+        },
+        "measuring occupancy"));
+    return bytes;
+  };
+  const auto prefill = [&](rt::Llm& l, std::vector<float>& out) {
+    rt::Llm::Branch& b = **l.branch(0);
+    const std::array<rt::Llm::Branch*, 1> on{&b};
+    ASSERT_TRUE(life->server->SelectRequestBranches(l, on));
+    ASSERT_TRUE(b.Clear());
+    ASSERT_TRUE(b.Prefill(prompt, out));
+    ASSERT_TRUE(life->server->RetireRequestBranches(l, true).references_retired);
+  };
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  auto* last = dynamic_cast<rt::Llm*>(life->server->Find("third"));
+  ASSERT_NE(peer, nullptr);
+  ASSERT_NE(last, nullptr);
+  std::uint64_t third_bytes = 0;
+  ASSERT_TRUE(life->server->node().Call(
+      [&]() -> rt::Status {
+        for (const auto extent : last->weights())
+          third_bytes += life->server->node().catalog().Describe(extent)->descriptor.size.value();
+        return {};
+      },
+      "summing the third model's weights"));
+  ASSERT_GT(third_bytes, 0U);
+  std::vector<float> a_head;
+  std::vector<float> b_head;
+  prefill(*model, a_head);
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_EQ(life->server->active_models().size(), 2U);
+  prefill(*peer, b_head);
+  rt::Llm::Branch& a_branch = **model->branch(0);
+  rt::Llm::Branch& b_branch = **peer->branch(0);
+  const std::uint64_t a_held = model->ResidentStateBytes(a_branch);
+  const std::uint64_t b_held = peer->ResidentStateBytes(b_branch);
+  ASSERT_GT(a_held, 0U);
+  ASSERT_GT(b_held, 0U);
+
+  // A room ask larger than either conversation alone: both spill (the
+  // first active model, not running, and the running one).
+  EXPECT_GE(life->server->RelieveRoom(std::max(a_held, b_held) + 1, "a co-resident room ask"),
+            std::max(a_held, b_held) + 1);
+  EXPECT_TRUE(a_branch.spilled());
+  EXPECT_TRUE(b_branch.spilled());
+  prefill(*peer, b_head);  // B's conversation resident again
+  const std::uint64_t b_again = peer->ResidentStateBytes(b_branch);
+  ASSERT_GT(b_again, 0U);
+
+  // The third does not fit beside them (the budget now holds what they
+  // hold and half the third's weights): both go out, written back.
+  constexpr std::uint64_t kTwoMiB = std::uint64_t{2} << 20U;
+  ASSERT_TRUE(life->server->node().SetBudget(
+      llmp::base::Bytes((occupancy() + (third_bytes / 2)) / kTwoMiB * kTwoMiB)));
+  rt::SwapParts in_c;
+  ASSERT_TRUE(life->server->Activate(*last, in_c));
+  ASSERT_TRUE(life->server->FinishSwap(in_c));
+  EXPECT_TRUE(in_c.with_state);  // B's write-back, as the outgoing model's
+  EXPECT_EQ(life->server->resident(), last);
+  ASSERT_EQ(life->server->active_models().size(), 1U);
+  for (rt::Llm* m : {model, peer}) {
+    EXPECT_FALSE(m->residency().active) << m->name();
+    EXPECT_TRUE(m->residency().written_back) << m->name();
+  }
+  EXPECT_EQ(b_branch.history().size(), prompt.size());
+  // B's conversation comes back whole.
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*peer, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(life->server->resident(), peer);
+  EXPECT_FALSE(peer->residency().written_back);
+  EXPECT_EQ(b_branch.history().size(), prompt.size());
+  EXPECT_EQ(peer->ResidentStateBytes(b_branch), b_again);
+}
+
+// M6 P4: weight-file descriptors are a real resource. Under a reserve that
+// holds two models' files, a third co-resident activation closes the files
+// of the least recently activated model that does not run; it stays active
+// with its weights and state, and its return opens them again (closing the
+// next one's) with nothing read and its state unchanged.
+TEST_P(GemmaEngineServingGpu, CoResidentWeightFilesStayWithinTheReserve) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  auto third = life->config.models.front();
+  third.name = "third";
+  third.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(third);
+  ASSERT_TRUE(Start());
+  const auto files = [&](int owner) { return life->server->node().weight_files(owner); };
+  const auto open = [&](int owner) { return life->server->node().open_weight_files(owner); };
+  const std::size_t a_files = files(0);
+  const std::size_t b_files = files(1);
+  ASSERT_GT(a_files, 0U);
+  ASSERT_GT(b_files, 0U);
+  ASSERT_EQ(files(2), a_files);  // the third is the first's artifact
+  ASSERT_TRUE(Retire());
+  life->options.diagnostic_weight_file_reserve = a_files + b_files;
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  auto* last = dynamic_cast<rt::Llm*>(life->server->Find("third"));
+  ASSERT_NE(peer, nullptr);
+  ASSERT_NE(last, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  rt::Llm::Branch& kept = **model->branch(0);
+  {
+    const std::array<rt::Llm::Branch*, 1> on{&kept};
+    ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+    std::vector<float> head;
+    ASSERT_TRUE(kept.Prefill(prompt, head));
+    ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  }
+  const auto before = StateHash(0);
+  ASSERT_TRUE(before) << before.error();
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  EXPECT_EQ(open(0), a_files);
+  EXPECT_EQ(open(1), b_files);
+  rt::SwapParts in_c;
+  ASSERT_TRUE(life->server->Activate(*last, in_c));
+  ASSERT_TRUE(life->server->FinishSwap(in_c));
+  ASSERT_EQ(life->server->active_models().size(), 3U);
+  EXPECT_EQ(open(0), 0U);  // the least recently activated gave its files up
+  EXPECT_EQ(open(1), b_files);
+  EXPECT_EQ(open(2), a_files);
+  EXPECT_LE(life->server->node().open_weight_files(), a_files + b_files);
+  EXPECT_TRUE(model->residency().active);
+  EXPECT_FALSE(model->residency().written_back);
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(back.read_bytes, 0U);
+  EXPECT_EQ(open(0), a_files);
+  EXPECT_EQ(open(1), 0U);  // now the least recently activated not running
+  EXPECT_EQ(open(2), a_files);
+  ASSERT_EQ(life->server->active_models().size(), 3U);
+  const auto after = StateHash(0);
+  ASSERT_TRUE(after) << after.error();
+  EXPECT_EQ(*after, *before);
+}
+
+// M6 P4: a request parked on a co-resident model that does not run (its
+// branch held, not idle) keeps nothing from the running model that a swap
+// would have given it: under the running model's pressure its model goes
+// out as a swap sends it (state written back, record inactive, files
+// closed), and its next activation restores the state exactly.
+TEST_P(GemmaEngineServingGpu, AParkedCoResidentRequestGivesItsStateBackAsASwapWould) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  rt::Llm::Branch& parked = **model->branch(0);
+  const std::array<rt::Llm::Branch*, 1> on{&parked};
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  // The reference: the same greedy generation, never set aside.
+  rt::Generation reference;
+  {
+    ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+    std::vector<float> head;
+    ASSERT_TRUE(parked.Prefill(prompt, head));
+    auto session = parked.BeginGeneration(head, options, reference);
+    ASSERT_TRUE(session) << session.error();
+    const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+    while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+    ASSERT_TRUE((*session)->Finish());
+    ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  }
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  ASSERT_TRUE(parked.Clear());
+  std::vector<float> head;
+  ASSERT_TRUE(parked.Prefill(prompt, head));
+  rt::Generation out;
+  auto session = parked.BeginGeneration(head, options, out);
+  ASSERT_TRUE(session) << session.error();
+  const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+  ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_FALSE((*session)->done());
+  const std::uint64_t held = model->ResidentStateBytes(parked);
+  ASSERT_GT(held, 0U);
+  // Set aside for the other model (its request parked, not retired).
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_EQ(life->server->active_models().size(), 2U);
+  ASSERT_FALSE(model->BranchIdle(parked));
+  // The running model's growth needs the parked request's room.
+  for (rt::Llm* m : {model, peer}) m->DropPlans();
+  EXPECT_GE(life->server->Reclaim(held, true, "the running model's growth", peer, std::nullopt,
+                                  false, nullptr, 0, {}, nullptr, /*allow_weights=*/false),
+            held);
+  EXPECT_FALSE(model->residency().active);
+  EXPECT_TRUE(model->residency().written_back);
+  EXPECT_EQ(life->server->active_models().size(), 1U);
+  EXPECT_EQ(life->server->resident(), peer);
+  EXPECT_EQ(life->server->node().open_weight_files(0), 0U);
+  // Its request resumes: its model's activation restores the state, and
+  // the generation ends as the one never set aside did.
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_GT(back.read_bytes, 0U);
+  EXPECT_FALSE(model->residency().written_back);
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_TRUE((*session)->Finish());
+  session->reset();
+  EXPECT_EQ(out.tokens, reference.tokens);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
+// M6 P4: a parked co-resident model's write-back that fails part way keeps
+// the model active: what went out comes back at once (only the real drop
+// counts), and its request resumes as if never set aside.
+TEST_P(GemmaEngineServingGpu, AFailedParkedWriteBackKeepsItsModelActiveAndResumes) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  rt::Llm::Branch& parked = **model->branch(0);
+  const std::array<rt::Llm::Branch*, 1> on{&parked};
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  rt::Generation reference;
+  {
+    ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+    std::vector<float> head;
+    ASSERT_TRUE(parked.Prefill(prompt, head));
+    auto session = parked.BeginGeneration(head, options, reference);
+    ASSERT_TRUE(session) << session.error();
+    const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+    while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+    ASSERT_TRUE((*session)->Finish());
+    ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  }
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  ASSERT_TRUE(parked.Clear());
+  std::vector<float> head;
+  ASSERT_TRUE(parked.Prefill(prompt, head));
+  rt::Generation out;
+  auto session = parked.BeginGeneration(head, options, out);
+  ASSERT_TRUE(session) << session.error();
+  const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+  ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_FALSE((*session)->done());
+  const std::uint64_t held = model->ResidentStateBytes(parked);
+  ASSERT_GT(held, 0U);
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_FALSE(model->BranchIdle(parked));
+  // The last of its resident state extents cannot be written: the ones
+  // before it are.
+  auto& node = life->server->node();
+  const auto resident_state = [&] {
+    std::vector<llmp::catalog::ExtentId> out_ids;
+    EXPECT_TRUE(node.Call(
+        [&]() -> rt::Status {
+          for (const auto extent : model->state()) {
+            const auto view = node.catalog().Describe(extent);
+            if (view && view->state == llmp::catalog::ExtentState::kResident)
+              out_ids.push_back(extent);
+          }
+          return {};
+        },
+        "listing resident state"));
+    return out_ids;
+  };
+  const auto before_ids = resident_state();
+  ASSERT_GE(before_ids.size(), 2U);
+  const auto failing = before_ids.back();
+  llmp::scheduler::PageSource original;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        original = *node.scheduler().SourceOf(failing);
+        auto bad = original;
+        bad.read.offset = std::uint64_t{1} << 60U;  // a clean write failure
+        if (!node.scheduler().SetSource(failing, bad))
+          return std::unexpected("the failing write-back place was refused");
+        return {};
+      },
+      "injecting a parked write-back failure"));
+  for (rt::Llm* m : {model, peer}) m->DropPlans();
+  (void)life->server->Reclaim(held, true, "the running model's growth", peer, std::nullopt, false,
+                              nullptr, 0, {}, nullptr, /*allow_weights=*/false);
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        if (!node.scheduler().SetSource(failing, original))
+          return std::unexpected("the write-back place was not repaired");
+        return {};
+      },
+      "repairing the write-back place"));
+  EXPECT_TRUE(model->residency().active);
+  EXPECT_FALSE(model->residency().written_back);
+  EXPECT_EQ(resident_state(), before_ids);  // what went out came back
+  EXPECT_EQ(model->ResidentStateBytes(parked), held);
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_TRUE((*session)->Finish());
+  session->reset();
+  EXPECT_EQ(out.tokens, reference.tokens);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
+// M6 P4: the spill budget admits every co-resident write-back together, on
+// both ways out: a time-slicing swap and the first load after a recovery
+// left a co-resident model active. Refused, nothing moves (the parked
+// model stays active, its state resident), and once the budget allows it
+// the parked request resumes as if never set aside.
+TEST_P(GemmaEngineServingGpu, CoResidentWriteBacksAreAdmittedBeforeAnythingMoves) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  auto third = life->config.models.front();
+  third.name = "third";
+  third.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(third);
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  auto* last = dynamic_cast<rt::Llm*>(life->server->Find("third"));
+  ASSERT_NE(peer, nullptr);
+  ASSERT_NE(last, nullptr);
+  auto& node = life->server->node();
+  std::uint64_t third_bytes = 0;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        for (const auto extent : last->weights())
+          third_bytes += node.catalog().Describe(extent)->descriptor.size.value();
+        return {};
+      },
+      "summing the third model's weights"));
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  rt::Llm::Branch& parked = **model->branch(0);
+  const std::array<rt::Llm::Branch*, 1> on{&parked};
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  rt::Generation reference;
+  {
+    ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+    std::vector<float> head;
+    ASSERT_TRUE(parked.Prefill(prompt, head));
+    auto session = parked.BeginGeneration(head, options, reference);
+    ASSERT_TRUE(session) << session.error();
+    const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+    while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+    ASSERT_TRUE((*session)->Finish());
+    ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  }
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  ASSERT_TRUE(parked.Clear());
+  std::vector<float> head;
+  ASSERT_TRUE(parked.Prefill(prompt, head));
+  rt::Generation out;
+  auto session = parked.BeginGeneration(head, options, out);
+  ASSERT_TRUE(session) << session.error();
+  const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+  ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_FALSE((*session)->done());
+  const std::uint64_t held = model->ResidentStateBytes(parked);
+  ASSERT_GT(held, 1U);
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_EQ(life->server->active_models().size(), 2U);
+  // The parked conversation cannot be deleted for room: a budget below it
+  // refuses its write-back.
+  std::uint64_t& budget = rt::ServerTestAccess::spill_budget(*life->server);
+  const std::uint64_t configured = budget;
+  budget = held / 2;
+  const auto still = [&](std::string_view where) {
+    EXPECT_TRUE(model->residency().active) << where;
+    EXPECT_FALSE(model->residency().written_back) << where;
+    EXPECT_EQ(model->ResidentStateBytes(parked), held) << where;
+    EXPECT_FALSE(last->residency().active) << where;
+  };
+  // A time-slicing swap: the third does not fit beside them.
+  const llmp::base::Bytes node_budget = node.budget();
+  constexpr std::uint64_t kTwoMiB = std::uint64_t{2} << 20U;
+  std::uint64_t occupied = 0;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        occupied = node.catalog().OccupancyOf(node.domain()).Total().value();
+        return {};
+      },
+      "measuring occupancy"));
+  ASSERT_TRUE(node.SetBudget(llmp::base::Bytes((occupied + (third_bytes / 2)) / kTwoMiB * kTwoMiB)));
+  rt::SwapParts refused;
+  const auto swapped = life->server->Activate(*last, refused);
+  ASSERT_FALSE(swapped);
+  EXPECT_NE(swapped.error().find("spill budget"), std::string::npos) << swapped.error();
+  still("after the refused swap");
+  EXPECT_TRUE(peer->residency().active);
+  EXPECT_EQ(life->server->resident(), peer);
+  ASSERT_TRUE(node.SetBudget(node_budget));
+  // A recovery of the running model leaves the parked one active: the next
+  // first load admits its write-back the same way.
+  ASSERT_TRUE(life->server->FenceModel(*peer));
+  ASSERT_TRUE(life->server->RecoverModel(*peer));
+  EXPECT_EQ(life->server->resident(), nullptr);
+  rt::SwapParts first;
+  const auto loaded = life->server->Activate(*last, first);
+  ASSERT_FALSE(loaded);
+  EXPECT_NE(loaded.error().find("spill budget"), std::string::npos) << loaded.error();
+  still("after the refused first load");
+  // Room on disk again: the parked request resumes.
+  budget = configured;
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_TRUE((*session)->Finish());
+  session->reset();
+  EXPECT_EQ(out.tokens, reference.tokens);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
 // M6 P2: partial eviction is the default. Under a capacity that holds the
 // outgoing model and only part of the incoming one beside it, A->B displaces
 // only the selected part of A's weights (its displacement record and the
@@ -2114,6 +2693,10 @@ TEST_P(GemmaEngineServingGpu, PartialSwitchDisplacesOnlySelectedWeightsAndReturn
   // extent (hundreds here), however many batches its prewarm adds.
   const std::uint64_t reclaims = llmp::memory::ReclaimsTaken() - reclaims_before;
   std::println("PARTIAL_SWITCH_RECLAIMS {}", reclaims);
+  // B does not fit beside A (M6 P4): the switch time-slices, A goes out.
+  EXPECT_FALSE(model->residency().active);
+  EXPECT_TRUE(peer->residency().active);
+  EXPECT_EQ(life->server->active_models().size(), 1U);
   EXPECT_LE(reclaims, 4U);
   // Only A's selected weights went: the record names A alone, with the
   // count and bytes the catalog shows missing, and the rest stays cached.
@@ -2391,6 +2974,9 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   life->config.models.push_back(inactive_entry);
   life->options.keep_conversations = true;
   life->config.memory.keep_across_restart = true;
+  // The swap's failure path (time-slicing): its switches write back the
+  // outgoing conversations, which M6 P4 would keep resident beside it.
+  life->options.single_resident_control = true;
   ASSERT_TRUE(Start());
   auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
   ASSERT_NE(peer, nullptr);
@@ -2600,6 +3186,10 @@ TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAnd
   life->options.diagnostic_budget_cap_bytes =
       std::max(fixed + largest + (en::kHandleReserve * en::kPagedExtent), *loan + fixed) +
       (std::uint64_t{1} << 30U);
+  // The swap's workspace (time-slicing): the smaller model fits in the
+  // cap's slack beside the larger, which M6 P4 would keep co-resident with
+  // both prefixes resident.
+  life->options.single_resident_control = true;
   if (const auto capped = Start(); !capped) FAIL() << capped.error() << "\n" << Log();
   auto& node = life->server->node();
   rt::Served* gemma = life->server->Find("gemma");

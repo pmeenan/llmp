@@ -1393,7 +1393,9 @@ beside the swap, and `swap-table --report` writes it in each row's parts.
 [The measurements](experiments/partial-weight-eviction/README.md) compare
 partial with the whole-model control.
 
-One model is active at a time. Activating another
+One model runs at a time (`Server::resident()`), but several may be
+active together when their placements fit (M6 P4, below). Activating a
+model whose placement does not fit beside the active ones
 (`Server::Activate`) is one `SwapProgram`: the resident LLM's conversation
 state written back through the zone to each slot's spill file in
 `storage.spill` (named and kept across a restart in the service,
@@ -1418,19 +1420,62 @@ cannot overwrite another activation's measurement. Host-phase diagnostics
 end with the activation; release endpoints come from its owned completion
 events, independent of when a response reads them.
 
+**Co-resident placements** (M6 P4). An activation first asks whether the
+incoming placement fits beside every active model: room for what of its
+closure is missing, from the budget's free room and the reclaim order,
+with every active model's weights, workspace and conversation state
+protected (plans, graphs and inactive models' weights may go). It is tried
+only when the free room and inactive models' resident weights alone could
+cover it, so a placement that cannot fit takes nothing before the swap
+that follows. When it fits, the activation only loads: the outgoing model
+stops running (its pipelined work drained, its request ended) but stays
+active, its conversation state resident and its weight files open, and a
+later switch back reads nothing (`SwapParts` reports no eviction, write-back
+or read). When it does not, the activation time-slices as before: the
+swap above, with every other active model sent out beside the outgoing one
+(its state written back, PrepareFirstLoad's rule), so no inactive model
+holds state the reclaim order cannot reach; the spill budget counts all
+their write-backs with the outgoing one's, and a swap they would not fit
+is refused before any of them moves. The first load after a recovery
+(D-102's rung 2) that left co-resident models active sends them out the
+same way. The fit test counts what an earlier activation's release tail
+is still evicting as room (the room it makes waits for it). A switch back to an active model
+that no longer fits beside the rest swaps too, and keeps that model
+active if the swap fails and is undone. The whole-model control, the
+time-slicing control (`ServingOptions::single_resident_control`, its
+matched-control arm, which `swap-table` sets: its rows measure swaps) and
+a caller asking for the outgoing state written back always swap. Every
+active model's idle conversations are in the reclaim order (each by its
+own index) and in a room ask's (`Server::RelieveRoom`), and a graceful
+stop writes back all of them. An active model that does not run but holds
+a parked or yielded request's state is one more candidate: taken, it goes
+out as a swap would send it (its whole state written back within the
+spill budget, its record inactive), and its request's next activation
+restores it, so co-residence never keeps from the running model what a
+swap would have given it (a write-back that fails part way loads back what
+went out at once, and the model stays active, only the real occupancy
+drop counted) (once R5b1 lands, a write the budget refuses
+drops that state and the request recomputes on resume); an active model's
+weights are idle weights to the order whenever it is not the running one,
+so its next activation pages in whatever the order took (the catalog, not
+the record, says what is resident). `/metrics` reports each active model as
+resident. Execution itself still runs one cohort at a time: concurrent
+cohorts across the active models (per-model workspaces, units interleaved
+or overlapped) are slice P4b.
+
 **Per-model residency records** (M6 P1; `ModelResidency` in
 `runtime/serving.h`). The server keeps what it holds of each configured
 model on that model's record, not in node-wide fields: whether its
-weights serve requests (`active`: the resident model, at most one record
-until M6's concurrent placements) and whether a swap out wrote its
+weights serve requests (`active`: admitted to the co-resident set; the
+active records are `Server::active_models()`, the running one among them
+`Server::resident()`) and whether a swap out wrote its
 conversation state back (`written_back`: all of it on disk until its next
 activation restores it; the spill budget counts it whole, `SpillView`).
 Every path that moves a model updates its record: an activation (the
 incoming record active, the outgoing one written back when its state
 went with it), a failed swap and its undo, a failed check after a load, a
 recovery (D-102's rung 2), a first load clearing the others, and a
-release of the working set. `Server::resident()` is the active record's
-model. The catalog stays the truth for which extents are resident; the
+release of the working set. The catalog stays the truth for which extents are resident; the
 record holds only the server's own decisions.
 
 **Weight files are open only while their model is active** (owner,
@@ -1440,13 +1485,21 @@ shards open on the driver when its activation begins (the page-in need),
 each checked against the size its installed manifest lists: a shard
 missing or of another size refuses the activation with that reason before
 anything moves, and leaves none of the model's shards open. When the
-activation ends, every model but the resident one is inactive and its
-shards are closed, each once no read that began on it is still in flight
+activation ends, every model but the active ones (the resident model and
+those co-resident beside it, M6 P4) is inactive and its shards are closed, each once no read that began on it is still in flight
 (one whose read is in flight closes at the next activation or page-in; a
 read whose completion is never proven keeps its file open to the
 process's end). A recovered model (D-102's rung 2) is inactive too. So
-the runtime holds the resident model's shards (two models' during a
-swap), not the library's, plus one directory descriptor per registered
+the runtime holds the active models' shards (and the incoming model's
+during an activation), not the library's, within a weight-file reserve
+derived from the descriptors themselves: the chat route's connections take
+the open-file limit less the 256 the runtime keeps (`kReservedFiles`), so
+the reserve is the smaller of those 256 and half the limit, less one
+directory descriptor a registered model and a fixed 32 for the node's own
+(spill and state files, the log, the drivers'), at least one: before an activation's files would pass it, or when an open
+is refused, active models that do not run close theirs, the least recently
+activated first (they stay active, their weights and state where they
+are, and open them again when they next run), plus one directory descriptor per registered
 artifact and component (each `artifact::Artifact`'s root). A page-in of
 an inactive model's weights reads nothing and fails. Raising the
 open-file limit (D-102) stays as it is, for the chat route's connections.
@@ -2254,8 +2307,10 @@ driver. The management listener's `/llmp/v1/health` keeps the detailed,
 authenticated view.
 
 `POST /llmp/v1/memory/release` (D-124; for local tooling such as `hostlock`)
-takes no body and answers 200 with `{"evicted_model","spilled_bytes",
-"reclaimed_bytes","released_backings"}` once the node is idle: it waits at
+takes no body and answers 200 with `{"evicted_model","evicted_models",
+"spilled_bytes","reclaimed_bytes","released_backings"}` once the node is
+idle (`evicted_model` the model that ran, `evicted_models` every model
+that went out, the running one first: co-resident models too, M6 P4): it waits at
 most for the running turn or cohort to end (the starvation bound comes first,
 see the scheduling section on pending releases), answers 409
 (`busy`) if work is then running, queued or parked on a client, and 500
@@ -2337,7 +2392,8 @@ before.
       : llmp-progress {"state":"paused"}
 
   `position` is its place in the node's FIFO queue (1: next); `loading`,
-  taken up while the node makes its model resident (a swap or a page-in);
+  taken up while the node makes its own model resident (a swap or a
+  page-in; another model's load leaves its state as it was, M6 P4);
   `running` otherwise, prefill and generation alike; `paused`, set aside at
   a completed unit for another model's turn (D-069) until it resumes. A
   request returned to the queue (a yield) reports its place again. They are bounded like keepalives:

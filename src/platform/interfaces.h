@@ -51,6 +51,8 @@ std::string HostName();
 // Raises the soft open-file limit (RLIMIT_NOFILE) toward `want`, as far as
 // the hard limit allows; the soft limit afterwards.
 std::uint64_t RaiseOpenFileLimit(std::uint64_t want);
+// The soft open-file limit now (unlimited, or unreadable: the largest value).
+std::uint64_t OpenFileLimit();
 
 }  // namespace llmp::platform
 

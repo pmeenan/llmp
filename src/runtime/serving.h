@@ -308,7 +308,10 @@ struct SwapParts {
   // from storage (a parked extent returns without a read and is not counted).
   std::uint64_t reloaded_extents = 0;
   std::uint64_t reloaded_bytes = 0;
-  std::uint64_t spilled_bytes = 0;  // the outgoing state written back
+  // The outgoing state written back, and that of every co-resident model
+  // a time-slicing swap sends out beside it (M6 P4; their evicted extents
+  // count in `evicted`, their write-backs' time in `evict`).
+  std::uint64_t spilled_bytes = 0;
   std::uint64_t handed_off = 0;
   std::uint64_t released_unused = 0;
   std::uint64_t dropped_graphs = 0;  // graphs the reclaim order took for the incoming model
@@ -337,11 +340,15 @@ struct PendingWeightEvictions {
 // What the node holds of one configured model (M6 P1; runtime-serving.md
 // "Registration and the swap"): each model carries its record, and only
 // the server writes it, as each swap, recovery, failed activation or
-// release of the working set moves the model. Until concurrent placements
-// (M6 P4) at most one model's record is active.
+// release of the working set moves the model. Several records are active
+// when their placements fit together (M6 P4, co-resident placements).
 struct ModelResidency {
-  // Its weights serve requests: an activation made it the resident model
-  // and nothing has evicted it since.
+  // Admitted to the node's co-resident set: an activation brought it in and
+  // no swap has sent it out since. Its conversation state stays resident
+  // (its idle state is in the reclaim order), its weight files stay open,
+  // and its weights stay unless the reclaim order takes them as idle
+  // weights (the catalog is the truth: its next activation pages in what
+  // is missing).
   bool active = false;
   // A swap out (or a recovery, a failed check after a load, a failed undo,
   // a first load clearing the others, a release of the working set) wrote
@@ -2689,12 +2696,28 @@ struct IdleStateRates {
   std::function<std::optional<double>(const Llm::Branch& branch, std::uint64_t bytes)> spill_room =
       {};
 };
-// A room ask's victims (Server::RelieveRoom, D3a-j): `model`'s idle
+// One model a room ask may spill from (Server::RelieveRoom): every active
+// model's (co-resident placements, M6 P4), each priced at its own rates.
+struct RoomOwner {
+  Llm* model = nullptr;
+  std::uint32_t owner = 0;
+  IdleStateRates rates;
+};
+// A room ask's victim: one model's idle conversation.
+struct RoomVictim {
+  Llm* model = nullptr;
+  Llm::Branch* branch = nullptr;
+};
+// A room ask's victims (Server::RelieveRoom, D3a-j): the owners' idle
 // conversations that spill exactly (Llm::SpillsIdle), in the reclaim
 // order's priority within their kind (memory::ReclaimOrder: reuse chance
-// and idle time, the least recently used first), each taken while `fits`
-// admits the spills chosen so far plus its bytes, until `needed` is
-// covered. Empty when they cannot cover it (all of it or nothing).
+// and idle time, the least recently used first) across all of them, each
+// taken while `fits` admits the spills chosen so far plus its bytes, until
+// `needed` is covered. Empty when they cannot cover it (all of it or
+// nothing).
+std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint64_t needed,
+                                    const std::function<bool(std::uint64_t)>& fits);
+// One model's (above, its conversations alone).
 std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint64_t needed,
                                       const IdleStateRates& rates,
                                       const std::function<bool(std::uint64_t)>& fits);
@@ -2702,6 +2725,8 @@ std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint
 // stopping at the first that fails (a spill that fails part way drops that
 // conversation, Llm::SpillIdle); earlier spills stay. What it spilled, as
 // counted (ResidentStateBytes before each spill).
+std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
+                           const std::function<Status(Llm::Branch&)>& spill = {});
 std::uint64_t SpillForRoom(Llm& model, std::span<Llm::Branch* const> victims,
                            const std::function<Status(Llm::Branch&)>& spill = {});
 // One spill Server::DeleteSpilledPast may delete for room: a restored
@@ -2735,6 +2760,12 @@ void AddIdleStateCandidates(Llm& model, std::uint32_t owner, bool running, const
 struct SpillView {
   const Served* out = nullptr;
   const Served* in = nullptr;
+  // The co-resident models a swap sends out beside `out` (M6 P4), counted
+  // whole as it is.
+  std::span<Served* const> retiring = {};
+  bool Out(const Served* m) const {
+    return m != in && (m == out || std::ranges::find(retiring, m) != retiring.end());
+  }
   // The conversation about to spill: the files it kept past its last
   // restore are part of the whole state the caller's `extra` counts, so
   // they are neither counted again nor released to make its room.
@@ -2778,8 +2809,12 @@ class Server {
 
   Served* Find(std::string_view name);
   std::span<const std::unique_ptr<Served>> models() const { return models_; }
-  // The model whose record is active (ModelResidency), or none.
-  Served* resident() const;
+  // The model that runs: the one last activated (its record active), or
+  // none. Others may be active beside it (active_models()).
+  Served* resident() const { return current_; }
+  // Every model whose record is active (co-resident placements, M6 P4), the
+  // least recently activated first; the resident one among them.
+  std::span<Served* const> active_models() const { return active_; }
 
   // Model lifecycle (M5-10): compact installed-model index cache, shallow
   // startup scan, background registration state, and idle detail drop.
@@ -2892,7 +2927,8 @@ class Server {
   Status UndoSwap(Served& out, Served& in, std::span<const catalog::ExtentId> preexisting = {});
   // Evicts a model's resident weights and conversation state (state
   // written back), never the shared workspace or its own pinned memory.
-  Status EvictPaged(Served& m, bool weights = true);
+  // `evicted`, if given, gets how many resident extents it sent out.
+  Status EvictPaged(Served& m, bool weights = true, std::uint64_t* evicted = nullptr);
   // The resident extents of the pageable shared workspace that `in`'s
   // closure does not name: what only the models going out used, which an
   // activation of `in` evicts with them (engine/paged_node.h MapWorkspace).
@@ -2901,8 +2937,13 @@ class Server {
   // while it is active, which is while it is resident and, during its
   // Activate, from the start. ActivateFiles opens `m`'s (each checked
   // against its installed manifest's size; the first refusal returned,
-  // none left open); DeactivateIdleModels marks every model but the
-  // resident one inactive, closing its files once no read uses them.
+  // none left open), first closing the files of active models that are not
+  // running, the least recently activated first, while `m`'s would pass the
+  // weight-file reserve (ServingOptions::diagnostic_weight_file_reserve) or
+  // an open is refused: such a model stays active with its weights and
+  // state, and its next activation opens them again (nothing else reads its
+  // weights while it does not run). DeactivateIdleModels marks every model
+  // but the active ones inactive, closing its files once no read uses them.
   Status ActivateFiles(const Served& m);
   void DeactivateIdleModels();
   Status RecordWeightUse(Served& m);
@@ -3076,8 +3117,8 @@ class Server {
   // Room for a request's work that is not state (a scoring batch's head
   // rows, Llm::RoomReclaim; docs/runtime-serving.md "The reclaim order").
   // First an earlier activation's release tail lands (as a swap's room
-  // waits for it), counted toward `needed`; then the resident model's idle
-  // conversations are spilled, never dropped, each within the spill
+  // waits for it), counted toward `needed`; then the active models' idle
+  // conversations (co-resident placements, M6 P4) are spilled, never dropped, each within the spill
   // budget's free room (no spilled conversation deleted for it), cheapest
   // restore a byte first, until `needed` is covered: all of it or nothing
   // (nothing is spilled when they cannot cover it). Nothing else is taken:
@@ -3111,7 +3152,12 @@ class Server {
   // (D-105), all together; and it is resident again (an activation restored
   // it: its files still hold what they held, so the engine is not told
   // otherwise) or there is none.
+  // `m` the only active model and the resident one (nullptr: none).
   void SetResident(Served* m);
+  // `m` active beside the models already active, and the resident one.
+  void AddResident(Served& m);
+  // `m` no longer active (no longer the resident one either).
+  void Deactivate(Served& m);
   static void WroteBack(Served& m);
   static void ClearWrittenBack(Served& m) { m.residency_.written_back = false; }
 
@@ -3163,6 +3209,10 @@ class Server {
   // Before models_, so it outlives every branch that reports to it.
   std::optional<ServingRetention> retention_entries_;
   std::vector<std::unique_ptr<Served>> models_;
+  // The records' active set and the resident model among it, written only
+  // through SetResident, AddResident and Deactivate.
+  std::vector<Served*> active_;
+  Served* current_ = nullptr;
   // Extra closure protection during a switch/rollback, also honored by
   // preliminary zero-state release and policy-managed acquisitions.
   std::vector<catalog::ExtentId> activation_protect_;

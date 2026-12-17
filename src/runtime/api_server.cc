@@ -274,8 +274,15 @@ void Server::HealthChanged() const {
   options_.on_health(health());
 }
 
-std::optional<std::string> Server::BeatLocked(Phase next, double expected) {
+std::optional<std::string> Server::BeatLocked(Phase next, double expected, std::string_view model) {
   const auto now = Clock::now();
+  // A kSwap beat names the model it loads; a beat that keeps the phase
+  // without naming one (a serial stream's poll) keeps it.
+  if (next != Phase::kSwap) {
+    loading_model_.clear();
+  } else if (!model.empty()) {
+    loading_model_ = model;
+  }
   const Health before = watchdog_.health();
   // The hang ladder (hang_ladder.h) sees the same beat: the unit that
   // follows and the allowance the watchdog gives it.

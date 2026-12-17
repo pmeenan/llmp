@@ -192,6 +192,10 @@ class WeightFilesServingGpu : public ::testing::Test {
     }
     log = std::tmpfile();
     ASSERT_NE(log, nullptr);
+    // These are the swap's tests (files, write-back, undo): every switch
+    // time-slices, though both models fit together (M6 P4's co-resident
+    // placements, tested in gemma_engine_serving_gpu_test.cc).
+    options.single_resident_control = true;
     server = std::make_unique<rt::Server>(config, roles, options, log);
     const auto started = server->Start(false);
     ASSERT_TRUE(started) << (started ? "" : started.error());
@@ -271,8 +275,8 @@ class RunningExchange final : public rt::api::Exchange {
   bool Continue() override { return true; }
 };
 
-// The models whose residency record is active (M6 P1): at most one, and
-// always the one `resident()` names.
+// The models whose residency record is active (M6 P1): under the
+// time-slicing control at most one, and always the one `resident()` names.
 std::size_t ActiveRecords(const rt::Server& server) {
   std::size_t active = 0;
   for (const auto& m : server.models()) active += m->residency().active ? 1U : 0U;
