@@ -12,17 +12,17 @@
 
 namespace llmp::kernels::exl3 {
 
-CcClass UpstreamCcClass(int major, int minor) {
-  if (major >= 10) {
+CcClass UpstreamCcClass(std::uint32_t features) {
+  if ((features & execution::kBlockScaledMma) != 0U) {
     return CcClass::kBlackwell;
   }
-  if (major >= 9) {
+  if ((features & execution::kTma) != 0U) {
     return CcClass::kHopper;
   }
-  if (major >= 8 && minor >= 9) {
+  if ((features & execution::kHwFp8) != 0U) {
     return CcClass::kAda;
   }
-  if (major >= 8) {
+  if ((features & execution::kBf16Mma) != 0U) {
     return CcClass::kAmpere;
   }
   return CcClass::kOld;

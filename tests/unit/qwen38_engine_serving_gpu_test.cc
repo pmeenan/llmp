@@ -403,6 +403,10 @@ std::expected<std::unique_ptr<Lifetime>, std::string> Run(
   entry.overrides["max_slots"] = std::int64_t{1};
   entry.overrides["draft_rows"] = static_cast<std::int64_t>(depth);
   entry.overrides["wave_read_align"] = std::int64_t{256};
+  // Every caller compares an arm bit for bit (with another server in this
+  // process, or with frozen digests): history drafts off, so that no arm
+  // verifies the process-wide pool's earlier histories (RE-105, RE-114).
+  entry.overrides["history_rows"] = std::int64_t{0};
   life->config.models.push_back(std::move(entry));
   life->options.diagnostic_drafter_policy = std::move(drafter_policy);
   life->options.diagnostic_startup_host_bytes = publication ? 0 : kAllowance;
@@ -521,7 +525,16 @@ std::expected<std::unique_ptr<Lifetime>, std::string> Run(
   // Any model-path failure is conservatively terminal for this test. Do
   // not destroy or partially tear down an environment with unknown work.
   if (!run) {
-    const std::string reason = run.error();
+    std::string reason = run.error();
+    // The server's own account (its settings, footprint and guard) beside the
+    // refusal; the log holds no prompt or KV (D-014).
+    if (life->log != nullptr && std::fflush(life->log) == 0 &&
+        std::fseek(life->log, 0, SEEK_SET) == 0) {
+      reason += "\n--- server log ---\n";
+      std::array<char, 4096> buffer{};
+      for (std::size_t n = 0; (n = std::fread(buffer.data(), 1, buffer.size(), life->log)) > 0;)
+        reason.append(buffer.data(), n);
+    }
     std::ignore = life.release();
     return std::unexpected(reason + "; complete arm retained");
   }
@@ -862,7 +875,11 @@ rt::Status Complete(const rt::Generation& out, std::size_t count, bool keep_logi
   if (out.tokens.size() != count ||
       (keep_logits ? out.logits.size() != count : !out.logits.empty()) || !out.drafted ||
       out.stopped || out.cancelled)
-    return std::unexpected("C2 generation omitted target rows or actual MTP work");
+    return std::unexpected(std::format(
+        "C2 generation omitted target rows or actual MTP work ({} of {} tokens, {} rows, "
+        "{} drafted, {} accepted, {} steps{}{})",
+        out.tokens.size(), count, out.logits.size(), out.drafted, out.accepted, out.steps,
+        out.stopped ? ", stopped" : "", out.cancelled ? ", cancelled" : ""));
   for (std::size_t i = 0; i < count; ++i) {
     if (out.tokens[i] < 0 || std::cmp_greater_equal(out.tokens[i], kVocab) ||
         (keep_logits &&
@@ -976,6 +993,10 @@ rt::Status Setup(Owner& owner, const fs::path& root, bool reopen, Owned* previou
   entry.overrides["max_slots"] = std::int64_t{2};
   entry.overrides["draft_rows"] = std::int64_t{2};
   entry.overrides["wave_read_align"] = std::int64_t{256};
+  // Every generation must do MTP work (Complete): speculative waves, since
+  // with "auto" the measured-cost policy may run a short C2 turn plain
+  // (0 drafted, RE-114).
+  entry.overrides["wave_form"] = std::string("speculative");
   life.config.models.push_back(std::move(entry));
   life.options.keep_conversations = true;
   // Current compiler is transient once: the two futures build sequentially
@@ -1159,6 +1180,16 @@ class Qwen38GgufKeptGpu : public testing::Test {
     if (mtp) entry.drafter = kMtp;
     entry.overrides["context"] = std::int64_t{2048};
     entry.overrides["max_slots"] = std::int64_t{2};
+    // These checks compare requests bit for bit (a repeat, the next server,
+    // a host- against a device-headed prompt): history drafts off, so that a
+    // later request does not verify an earlier one's published history in
+    // multi-row steps (RE-105, RE-114).
+    entry.overrides["history_rows"] = std::int64_t{0};
+    // MTP depths 2..7 choose each wave's verify width from measured step
+    // costs (VerifyWidthSelector, adaptive_verify since 14075e61b), which a
+    // repeat or a restart does not reproduce: one draft row a wave (a 2-row
+    // verify), whose composition is fixed (RE-114).
+    if (mtp) entry.overrides["draft_rows"] = std::int64_t{1};
     life->config.models.push_back(std::move(entry));
     log = std::tmpfile();
     ASSERT_NE(log, nullptr);

@@ -21,8 +21,8 @@ index 0000000..0634eee
 +#   llmp_ggml_base  GGML's tensor, allocator and backend-buffer code, for
 +#                     tensor descriptors over llmpalooza memory. Every profile.
 +#   llmp_ggml_cuda  ggml-cuda operation launchers and their kernels, for
-+#                     sm_121a and the discrete GPUs llmpalooza's toolchain names
-+#                     (LLMP_CUDA_DISCRETE_SASS, D-082). CUDA profiles only;
++#                     the profile's kernel architectures (the toolchain's
++#                     LLMP_CUDA_KERNEL_ARCHITECTURES, D-143). CUDA profiles only;
 +#                     elsewhere an empty placeholder, so the lock's targets
 +#                     exist in every build.
 +#
@@ -30,8 +30,8 @@ index 0000000..0634eee
 +# one. The flags reproduce the FP16 toolchain bridge's (P0,
 +# docs/experiments/backend-proof-p0/): -O3, C11/C++17 with GNU extensions
 +# for the host code, C++17 CUDA with -use_fast_math and -extended-lambda,
-+# SASS for sm_121a (the bridge's only architecture; a discrete target adds
-+# its own SASS beside it and leaves sm_121a's unchanged). Not reproduced: the bridge's GGML_CUDA_USE_GRAPHS
++# the profile's kernel architectures (the bridge built sm_121a only; D-143
++# adds every other target beside it, sm_121a's unchanged). Not reproduced: the bridge's GGML_CUDA_USE_GRAPHS
 +# and flash-attention instance definitions, which no file here reads.
 +cmake_minimum_required(VERSION 4.4.3)
 +project(llmp_ggml LANGUAGES C CXX)
@@ -88,7 +88,7 @@ index 0000000..0634eee
 +    string(TOUPPER "${type}" upper)
 +    list(APPEND mmq_definitions "GGML_LLMP_MMQ_${upper}")
 +  endforeach()
-+  set(architectures 121a-real ${LLMP_CUDA_DISCRETE_SASS})
++  set(architectures ${LLMP_CUDA_KERNEL_ARCHITECTURES})
 +  add_library(llmp_ggml_cuda STATIC
 +    "${cuda}/argsort.cu"
 +    "${cuda}/binbcast.cu"

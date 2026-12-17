@@ -77,6 +77,7 @@ runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& mo
   using State = typename decltype(state_hash(0))::value_type;
   std::array<State, 3> expected_state;
   std::vector<std::int32_t> expected_tokens, expected_history;
+  rt::Generation expected_counts;  // the host-headed request's drafts and steps
   std::vector<float> expected_head;
   for (const bool device : {false, true}) {
     if (auto cleared = branch.Clear(); !cleared) return cleared;
@@ -125,11 +126,16 @@ runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& mo
                    *generated_state != expected_state[1]))
       return std::unexpected(std::format(
           "prompt token changed endogenous generation or pending state: tokens {} vs host-head "
-          "{}, history {}, state {}",
+          "{}, history {}, state {}; drafted {} vs {}, accepted {} vs {}, steps {} vs {}",
           test_support::JoinTokens(out.tokens), test_support::JoinTokens(expected_tokens),
           branch.history() == expected_history ? "same" : "differs",
-          *generated_state == expected_state[1] ? "same" : "differs"));
+          *generated_state == expected_state[1] ? "same" : "differs", out.drafted,
+          expected_counts.drafted, out.accepted, expected_counts.accepted, out.steps,
+          expected_counts.steps));
     if (!device) {
+      expected_counts.drafted = out.drafted;
+      expected_counts.accepted = out.accepted;
+      expected_counts.steps = out.steps;
       expected_tokens = out.tokens;
       expected_history = branch.history();
       expected_state[1] = *generated_state;

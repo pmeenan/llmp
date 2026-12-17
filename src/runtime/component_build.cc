@@ -1182,7 +1182,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         }
         const auto resolved_budget = ResolveStartupResidencyBudget(
             {.node_budget = node.budget().value(),
-             .host_startup_cap = options.automatic_startup_cap,
+             .host_startup_cap = options.automatic_startup_cap != 0 ? options.automatic_startup_cap
+                                                                    : options.residency_cap,
              .device_startup_cap = options.automatic_device_budget_cap,
              .fixed_catalog_bytes = fixed_bytes,
              .host_available = platform::AvailableMemoryBytes(),
@@ -1322,20 +1323,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // (hybrid mode runs one or the other per step, never summed in one verify).
     std::uint32_t history_rows =
         (speculate || drafter_id.empty()) ? settings.history_rows.value : 0U;
+    // A derived default never builds a verify the stages' contracts refuse;
+    // an override wider than they admit is refused as asked.
     if (history_rows != 0 && settings.history_rows.source != SettingSource::kOverride) {
-      std::uint32_t max_verify = UINT32_MAX;
-      for (std::size_t stage = 0; stage < hold->layouts.size(); ++stage) {
-        const auto& layout = hold->layouts[stage];
-        max_verify = std::min(max_verify, layout.max_rows);
-        const auto subs = model::SubSegmentRows(layout);
-        if (!subs.empty()) max_verify = std::min(max_verify, subs.front());
-        if (stage >= 1) {
-          if (const auto* tap = model::FeatureTap(layout); tap != nullptr) {
-            max_verify =
-                static_cast<std::uint32_t>(std::min<std::uint64_t>(max_verify, tap->cells));
-          }
-        }
-      }
+      const std::uint32_t max_verify = model::VerifyRowsBound(hold->layouts);
       if (max_verify <= 1U) {
         history_rows = 0U;
       } else if (history_rows + 1U > max_verify) {
@@ -1504,7 +1495,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     }
     const auto residency = ResolveStartupResidencyBudget(
         {.node_budget = node.budget().value(),
-         .host_startup_cap = options.automatic_startup_cap,
+         .host_startup_cap = options.automatic_startup_cap != 0 ? options.automatic_startup_cap
+                                                                : options.residency_cap,
          .device_startup_cap = options.automatic_device_budget_cap,
          .fixed_catalog_bytes = fixed_catalog_bytes,
          .host_available = avail,

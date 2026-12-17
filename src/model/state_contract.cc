@@ -750,6 +750,14 @@ std::expected<bool, std::string> Saves(const Item& item, VerifyScope scope) {
   return Refused("an unknown rollback");
 }
 
+// The rows a verify writes into a ring before it writes one cell twice
+// (none for a tensor that is not a ring).
+std::optional<std::uint64_t> RingRows(const Item& item) {
+  const CellRule rule = item.contract.cells;
+  if (rule != CellRule::kRing && rule != CellRule::kPositionRing) return std::nullopt;
+  return item.cells;
+}
+
 }  // namespace
 
 std::expected<StateWrites, std::string> WritesFor(const StateLayoutDerived& layout,
@@ -763,9 +771,9 @@ std::expected<StateWrites, std::string> WritesFor(const StateLayoutDerived& layo
     if (!saves) return std::unexpected(saves.error());
     if (!*saves) continue;
     const StateTensorContract& t = item.contract;
-    if ((t.cells == CellRule::kRing || t.cells == CellRule::kPositionRing) && rows > item.cells) {
+    if (const auto ring = RingRows(item); ring && rows > *ring) {
       return Refused(std::format("a verify of {} rows writes layer {} state {}'s {} cells twice",
-                                 rows, item.layer, t.name, item.cells));
+                                 rows, item.layer, t.name, *ring));
     }
     std::uint64_t completed = 0;
     for (std::uint32_t i = 0; i < rows; ++i) {
@@ -871,6 +879,30 @@ std::expected<SaveBound, std::string> VerifySaveBound(const StateLayoutDerived& 
   }
   if (overflow) return Refused("the verify's save bound overflows");
   return out;
+}
+
+std::uint32_t VerifyRowsBound(std::span<const StateLayoutDerived> stages) {
+  std::uint64_t bound = std::numeric_limits<std::uint32_t>::max();
+  for (std::size_t stage = 0; stage < stages.size(); ++stage) {
+    const StateLayoutDerived& layout = stages[stage];
+    bound = std::min<std::uint64_t>(bound, layout.max_rows);
+    if (const auto subs = SubSegmentRows(layout); !subs.empty()) {
+      bound = std::min<std::uint64_t>(bound, subs.front());
+    }
+    if (stage >= 1) {
+      if (const Item* tap = FeatureTap(layout); tap != nullptr) {
+        bound = std::min(bound, tap->cells);
+      }
+    }
+    const VerifyScope scope{.commits = true, .drafter = stage >= 1};
+    for (const Item& item : layout.items) {
+      const auto ring = RingRows(item);
+      if (!ring) continue;
+      const auto saves = Saves(item, scope);
+      if (saves && *saves) bound = std::min(bound, *ring);
+    }
+  }
+  return static_cast<std::uint32_t>(bound);
 }
 
 std::expected<std::vector<StateRange>, std::string> CheckpointWrites(

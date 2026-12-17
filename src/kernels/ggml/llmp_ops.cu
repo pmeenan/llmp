@@ -23,7 +23,9 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "dequantize.cuh"
+#include "kernels/device/device_features.cuh"
 #include "kernels/device/float_formats.cuh"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_cutlass.h"
@@ -3976,11 +3978,10 @@ constexpr int kSampleDevices = 16;
 
 SampleDevice FindSampleDevice(int device) {
   SampleDevice out{};
-  int major = 0;
   int sms = 0;
-  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      major < 9) {
+  if (!::llmp::kernels::device::HasFeatures(device, execution::kClusters) ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+    (void)cudaGetLastError();
     return out;
   }
   cudaLaunchConfig_t config{};
@@ -4592,10 +4593,11 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmImpl(const LaunchContex
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_GB10 || !mxfp8::Available()) {
-    return std::unexpected(
-        KernelFailure{.error = KernelError::kRejected,
-                      .detail = "the MXFP8 product runs on a compute capability 12.1 device only"});
+  if (!BlockScaledMmaRuns(static_cast<std::uint32_t>(device.cc / 10), execution::kHwFp8) ||
+      !mxfp8::Available()) {
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kRejected,
+        .detail = "the MXFP8 product needs block-scaled MMA and its SASS for this device"});
   }
   const mxfp8::Gemm gemm = Mxfp8GemmOf(node, with_residual);
   if (UseCompactMxfp8Mma(gemm)) {
@@ -6175,13 +6177,8 @@ bool BlockMixClusterPdlSupported(int device) {
   static std::array<std::atomic<int>, 64> cache{};
   const int cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
   if (cached != 0) return cached == 2;
-  int major = 0;
   bool ok = false;
-  const cudaError_t dev_err =
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  if (dev_err != cudaSuccess) {
-    (void)cudaGetLastError();
-  } else if (major >= 9) {
+  if (::llmp::kernels::device::HasFeatures(device, execution::kClusters)) {
     cudaFuncAttributes attr{};
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(kBlockMixCluster);
@@ -6333,13 +6330,8 @@ bool BlockMixRmsNormClusterPdlSupported(int device) {
   static std::array<std::atomic<int>, 64> cache{};
   const int cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
   if (cached != 0) return cached == 2;
-  int major = 0;
   bool ok = false;
-  const cudaError_t dev_err =
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  if (dev_err != cudaSuccess) {
-    (void)cudaGetLastError();
-  } else if (major >= 9) {
+  if (::llmp::kernels::device::HasFeatures(device, execution::kClusters)) {
     cudaFuncAttributes attr{};
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(kBlockMixCluster);

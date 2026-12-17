@@ -96,8 +96,21 @@ TEST(Exl3ValidateTest, FrozenPackedTuningPreservesRecordedShapeAndGrid) {
 
 TEST(Exl3ValidateTest, FrozenPackedTuningRefusesUnrecordedProblemsAndDevices) {
   using exl3::FrozenCache;
-  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 120, 48, 1,
+  // Devices without the measured capabilities: no block-scaled MMA (sm_89),
+  // or another SM count (an sm_120 part with 170). A device with both
+  // (block-scaled MMA, 48 SMs) inherits the records, whatever its number.
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 89, 48, 1, 896,
+                                    896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 120, 170, 1,
                                     896, 896, 4, Output::kF16));
+  const auto inherited = exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 120,
+                                              48, 1, 896, 896, 4, Output::kF16);
+  const auto measured = exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121,
+                                             48, 1, 896, 896, 4, Output::kF16);
+  ASSERT_TRUE(inherited.has_value());
+  ASSERT_TRUE(measured.has_value());
+  EXPECT_EQ(inherited->shape, measured->shape);
+  EXPECT_EQ(inherited->blocks, measured->blocks);
   EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 47, 1,
                                     896, 896, 4, Output::kF16));
   EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 145,
@@ -265,9 +278,9 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
                                               5376, 2, exl3::Output::kF16, false, true, true);
   ASSERT_TRUE(p96_sm86.has_value());
   EXPECT_EQ(p96_sm86->shape, 6);
-  const auto p512_sm86_narrow = exl3::DefaultGemmPlan(
-      llmp::format::Codebook::kMul1, cap2_sm86, 512, 896, 4864, 2, exl3::Output::kF16, false, true,
-      true);
+  const auto p512_sm86_narrow =
+      exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 512, 896, 4864, 2,
+                            exl3::Output::kF16, false, true, true);
   ASSERT_TRUE(p512_sm86_narrow.has_value());
   EXPECT_EQ(p512_sm86_narrow->shape, 7);
   const auto p16_sm86 = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, cap2_sm86, 16, 5376,
@@ -377,7 +390,8 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   ASSERT_TRUE(down2.has_value());
   EXPECT_EQ(down2->config, 1);
   EXPECT_EQ(down2->blocks, 84);
-  // 3 bpw keeps GEMM; 4 bpw mul1 large decode (5120..10240) takes wide GEMV; 2 bpw with n % 512 == 0 keeps GEMM; other arch keeps upstream.
+  // 3 bpw keeps GEMM; 4 bpw mul1 large decode (5120..10240) takes wide GEMV; 2 bpw with n % 512 ==
+  // 0 keeps GEMM; other arch keeps upstream.
   EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5376, 3, 48, 96)
                    .has_value());
   const auto down4_5120 =
@@ -395,8 +409,8 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 2816, 2816, 2, 96, 144,
                                     /*half_bit=*/true)
                    .has_value());
-  const auto half_wide = exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 5376, 21504,
-                                              2, 96, 144, /*half_bit=*/true);
+  const auto half_wide = exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 5376, 21504, 2,
+                                              96, 144, /*half_bit=*/true);
   ASSERT_TRUE(half_wide.has_value());
   EXPECT_EQ(half_wide->config, 1);
   EXPECT_EQ(half_wide->blocks, 144);
@@ -741,12 +755,11 @@ TEST(Exl3ValidateTest, UpstreamPathsAndSlices) {
 // GB10 and the sm_86 parts launch as before and only Hopper-class parts
 // (PDL, no FP4 MMA) gain it.
 TEST(Exl3ValidateTest, MoeCoopChoicesFollowQueriedCapabilities) {
-  for (const std::uint32_t arch : {75U, 80U, 86U, 87U, 89U, 90U, 100U, 103U, 110U, 120U, 121U,
-                                   122U, 130U, 150U}) {
+  for (const std::uint32_t arch :
+       {75U, 80U, 86U, 87U, 89U, 90U, 100U, 103U, 110U, 120U, 121U, 122U, 130U, 150U}) {
     const auto choices = exl3::MoeCoopChoicesFor(llmp::execution::FeaturesForArch(arch));
     const bool upstream_blackwell =
-        exl3::UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10)) ==
-        exl3::CcClass::kBlackwell;
+        exl3::UpstreamCcClass(llmp::execution::FeaturesForArch(arch)) == exl3::CcClass::kBlackwell;
     EXPECT_EQ(choices.narrow_short_k, upstream_blackwell) << "sm_" << arch;
     EXPECT_EQ(choices.pdl, arch >= 90U) << "sm_" << arch;
     if (arch < 90U || arch >= 100U) EXPECT_EQ(choices.pdl, upstream_blackwell) << "sm_" << arch;
@@ -762,11 +775,30 @@ TEST(Exl3ValidateTest, MoeCoopChoicesFollowQueriedCapabilities) {
 }
 
 TEST(Exl3ValidateTest, UpstreamGemvChoiceOnTheFixturesShapes) {
-  EXPECT_EQ(exl3::UpstreamCcClass(12, 1), exl3::CcClass::kBlackwell);
-  EXPECT_EQ(exl3::UpstreamCcClass(9, 0), exl3::CcClass::kHopper);
-  EXPECT_EQ(exl3::UpstreamCcClass(8, 9), exl3::CcClass::kAda);
-  EXPECT_EQ(exl3::UpstreamCcClass(8, 6), exl3::CcClass::kAmpere);
-  EXPECT_EQ(exl3::UpstreamCcClass(7, 5), exl3::CcClass::kOld);
+  const auto cc_class = [](std::uint32_t arch) {
+    return exl3::UpstreamCcClass(llmp::execution::FeaturesForArch(arch));
+  };
+  EXPECT_EQ(cc_class(121), exl3::CcClass::kBlackwell);
+  EXPECT_EQ(cc_class(90), exl3::CcClass::kHopper);
+  EXPECT_EQ(cc_class(89), exl3::CcClass::kAda);
+  EXPECT_EQ(cc_class(86), exl3::CcClass::kAmpere);
+  EXPECT_EQ(cc_class(75), exl3::CcClass::kOld);
+  EXPECT_EQ(exl3::UpstreamCcClass(0U), exl3::CcClass::kOld);  // an unknown provider's device
+  // The queried features give every NVIDIA device the class upstream's
+  // DevCtx::get_cc gives it from its major and minor version.
+  const auto get_cc = [](int major, int minor) {
+    if (major >= 10) return exl3::CcClass::kBlackwell;
+    if (major >= 9) return exl3::CcClass::kHopper;
+    if (major >= 8 && minor >= 9) return exl3::CcClass::kAda;
+    if (major >= 8) return exl3::CcClass::kAmpere;
+    return exl3::CcClass::kOld;
+  };
+  for (int major = 5; major <= 15; ++major) {
+    for (int minor = 0; minor <= 9; ++minor) {
+      EXPECT_EQ(cc_class(static_cast<std::uint32_t>((major * 10) + minor)), get_cc(major, minor))
+          << "sm_" << major << minor;
+    }
+  }
   const auto bw = exl3::CcClass::kBlackwell;
   constexpr int kMcg = exl3::kCodebookMcg;
   // Qwen2.5-0.5B at 4 bits on 48 SMs with two narrow blocks per SM: every
@@ -808,8 +840,8 @@ namespace {
 TEST(Exl3ReconstructionTuning, CompleteMatricesUseOnlyApprovedSlicesAndOutputTypes) {
   namespace exl3 = llmp::kernels::exl3;
   for (const int rows : {145, 1023, 1024}) {
-    const auto head = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896,
-                                                     151936, exl3::Output::kF16);
+    const auto head = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows,
+                                                     896, 151936, exl3::Output::kF16);
     ASSERT_TRUE(head.has_value()) << head.error();
     ASSERT_EQ(head->size(), 5U);
     for (std::size_t i = 0; i < head->size(); ++i) {
@@ -819,50 +851,73 @@ TEST(Exl3ReconstructionTuning, CompleteMatricesUseOnlyApprovedSlicesAndOutputTyp
       EXPECT_EQ((*head)[i].ldc, 151936);
       EXPECT_EQ((*head)[i].output, exl3::Output::kF16);
     }
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896,
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
                                                 151936, exl3::Output::kF32));
     // A pinned slice is not a pinned standalone matrix of that width.
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 32768,
-                                                exl3::Output::kF16));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 20864,
-                                                exl3::Output::kF16));
-    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 128,
-                                               exl3::Output::kF16));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 128,
-                                                exl3::Output::kF32));
-    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 4864,
-                                               exl3::Output::kF32));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 4864,
-                                                exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                                32768, exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                                20864, exl3::Output::kF16));
+    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                               128, exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                                128, exl3::Output::kF32));
+    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                               4864, exl3::Output::kF32));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, rows, 896,
+                                                4864, exl3::Output::kF16));
   }
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 86, 145, 896, 896,
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 86, 48, 145, 896, 896,
                                               exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 144, 896, 896,
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, 144, 896, 896,
                                               exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 146, 896, 896,
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, 146, 896, 896,
                                               exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 1025, 896, 896,
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, 1025, 896, 896,
                                               exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 145, 0, 896,
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, 145, 0, 896,
                                               exl3::Output::kF32));
-  const auto pin = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 145, 896, 896,
-                                                  exl3::Output::kF32);
+  const auto pin = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 48, 145, 896,
+                                                  896, exl3::Output::kF32);
   ASSERT_TRUE(pin.has_value());
   EXPECT_EQ(pin->front().config, (std::array<std::uint64_t, 9>{67, 316, 1, 0, 0, 66, 35, 0, 0}));
 }
 
+// The frozen EXL3 tunings key on capabilities, not an architecture: upstream's
+// Blackwell class from the queried features (block-scaled MMA) and the SM
+// count the records were sized for. GB10 takes them and the RTX 3080 Ti
+// (sm_86, 80 SMs) does not, as before; an untested device with the same
+// capabilities inherits them, and one without falls to the generic default.
+TEST(Exl3ReconstructionTuning, MeasuredTuningsFollowQueriedCapabilities) {
+  namespace exl3 = llmp::kernels::exl3;
+  EXPECT_TRUE(exl3::MeasuredTuningDevice(121, 48));    // GB10
+  EXPECT_FALSE(exl3::MeasuredTuningDevice(86, 80));    // RTX 3080 Ti
+  EXPECT_FALSE(exl3::MeasuredTuningDevice(89, 80));    // RTX 4080 SUPER
+  EXPECT_FALSE(exl3::MeasuredTuningDevice(86, 48));    // no block-scaled MMA
+  EXPECT_FALSE(exl3::MeasuredTuningDevice(90, 48));    // Hopper class
+  EXPECT_FALSE(exl3::MeasuredTuningDevice(120, 170));  // another SM count
+  EXPECT_TRUE(exl3::MeasuredTuningDevice(120, 48));    // same capabilities
+  EXPECT_TRUE(exl3::MeasuredTuningDevice(130, 48));    // a later device
+  EXPECT_TRUE(exl3::ReconstructionTuning(120, 170).empty());
+  EXPECT_EQ(exl3::ReconstructionTuning(120, 48), exl3::ReconstructionTuning(121, 48));
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 84, 145, 896, 896,
+                                              exl3::Output::kF32));
+  EXPECT_TRUE(
+      exl3::ReconstructionPins(llmp::format::Codebook::kMcg, 145, 896, 896, exl3::Output::kF32));
+}
+
 TEST(Exl3ReconstructionTuning, PlannerFactsAreCompleteTypedAndOnTheApprovedPath) {
   namespace exl3 = llmp::kernels::exl3;
-  const auto facts = exl3::ReconstructionTuning(121);
+  const auto facts = exl3::ReconstructionTuning(121, 48);
   EXPECT_EQ(facts.size(), 18U);
-  EXPECT_TRUE(exl3::ReconstructionTuning(86).empty());
+  EXPECT_TRUE(exl3::ReconstructionTuning(86, 48).empty());
   for (const auto& fact : facts) {
     ASSERT_TRUE(fact.output_encoding.has_value());
     EXPECT_EQ(fact.implementation,
               fact.rows == 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct");
     EXPECT_TRUE(exl3::ReconstructionAlgorithms(
-        llmp::format::Codebook::kMcg, 121, static_cast<int>(fact.rows), static_cast<int>(fact.k),
-        static_cast<int>(fact.n),
+        llmp::format::Codebook::kMcg, 121, 48, static_cast<int>(fact.rows),
+        static_cast<int>(fact.k), static_cast<int>(fact.n),
         *fact.output_encoding == llmp::format::Encoding::kF16 ? exl3::Output::kF16
                                                               : exl3::Output::kF32));
   }
@@ -1242,8 +1297,8 @@ TEST(Exl3ValidateTest, SiblingPlanCoversRepresentativeQkvAndGateUpShapes) {
   EXPECT_EQ(p_lmhead->blocks, 48);
 
   // Narrow 8-bit decode GEMMs on kHwFp4 cap split-K blocks per column tile when col_tiles < 16.
-  const auto p_narrow =
-      exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 4096, 2048, 8, Output::kF32);
+  const auto p_narrow = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 4096,
+                                              2048, 8, Output::kF32);
   ASSERT_TRUE(p_narrow.has_value()) << p_narrow.error();
   EXPECT_EQ(p_narrow->shape, 2);
   EXPECT_EQ(p_narrow->blocks, 48);
@@ -1363,7 +1418,8 @@ TEST(Exl3ValidateTest, MoeFusedPromptScratchValidatesCompletenessAndCap) {
   o.weights = take(t * o.weights_stride);
   o.y = take(t * w * 4ULL);
   const std::uint64_t a = u * t;
-  const std::uint64_t temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
+  const std::uint64_t temp =
+      static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
   o.tables = take(9ULL * e * 8ULL);
   o.count = take((e + 1ULL) * 8ULL);
   o.slot_base = take(e * 8ULL);

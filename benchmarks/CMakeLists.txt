@@ -342,7 +342,8 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_gemma31_mmvq_pair_bench PRIVATE llmp_ggml_kernels
                           llmp_cuda_device_memory llmp_warnings)
-  set_target_properties(llmp_gemma31_mmvq_pair_bench PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  set_target_properties(llmp_gemma31_mmvq_pair_bench PROPERTIES CUDA_ARCHITECTURES
+                        "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
   target_link_options(llmp_gemma31_mmvq_pair_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
@@ -401,7 +402,8 @@ if(LLMP_CUDA)
   target_include_directories(llmp_qwen38_mxfp8_tune SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_qwen38_mxfp8_tune PRIVATE llmp_ggml_kernels llmp_warnings)
-  set_target_properties(llmp_qwen38_mxfp8_tune PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  set_target_properties(llmp_qwen38_mxfp8_tune PROPERTIES CUDA_ARCHITECTURES
+                        "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
   set_source_files_properties(qwen38_mxfp8_tune_kernels.cu PROPERTIES COMPILE_OPTIONS "-Xptxas=-v")
   target_link_options(llmp_qwen38_mxfp8_tune PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
@@ -526,7 +528,8 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_vmm_diag_bench PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
                                                       llmp_storage llmp_warnings)
-  set_target_properties(llmp_vmm_diag_bench PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  set_target_properties(llmp_vmm_diag_bench PROPERTIES CUDA_ARCHITECTURES
+                        "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
   target_link_options(llmp_vmm_diag_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
@@ -538,35 +541,40 @@ if(LLMP_CUDA)
   target_include_directories(llmp_wake_bench SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_wake_bench PRIVATE llmp_paged_node llmp_warnings)
-  set_target_properties(llmp_wake_bench PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  set_target_properties(llmp_wake_bench PROPERTIES CUDA_ARCHITECTURES
+                        "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
   target_link_options(llmp_wake_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
   # Dedicated benchmark and qualification harness for Humming (docs/experiments/m35-humming-screen/):
   # Evaluates Humming vs llmpalooza's native baselines (CUTLASS 79d, decode, GGML MXFP4).
-  # GB10 only (sm_121a in all profiles, D-082).
-  add_executable(llmp_humming_screen humming_screen.cc humming_screen_kernels.cu)
-  target_include_directories(llmp_humming_screen PRIVATE
-                             "${CMAKE_CURRENT_SOURCE_DIR}"
-                             "${PROJECT_SOURCE_DIR}")
-  target_include_directories(llmp_humming_screen SYSTEM PRIVATE
-                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(llmp_humming_screen PRIVATE
-                        llmp_humming_headers
-                        llmp_ggml_cutlass
-                        llmp_ggml_kernels
-                        llmp_decode_kernels
-                        llmp_decode_selected
-                        llmp_reference_kernels
-                        llmp_cuda_device_memory
-                        llmp_cuda_device_runtime
-                        llmp_format
-                        llmp_base
-                        llmp_warnings)
-  set_target_properties(llmp_humming_screen PROPERTIES CUDA_ARCHITECTURES 121a-real)
-  target_compile_options(llmp_humming_screen PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=177,550>)
-  target_link_options(llmp_humming_screen PRIVATE
-                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+  # SM120-family block-scaled MMA: built for the profile's block-scaled
+  # targets (D-143), absent from a build without them.
+  if(LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES)
+    add_executable(llmp_humming_screen humming_screen.cc humming_screen_kernels.cu)
+    target_include_directories(llmp_humming_screen PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}"
+                               "${PROJECT_SOURCE_DIR}")
+    target_include_directories(llmp_humming_screen SYSTEM PRIVATE
+                               "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+    target_link_libraries(llmp_humming_screen PRIVATE
+                          llmp_humming_headers
+                          llmp_ggml_cutlass
+                          llmp_ggml_kernels
+                          llmp_decode_kernels
+                          llmp_decode_selected
+                          llmp_reference_kernels
+                          llmp_cuda_device_memory
+                          llmp_cuda_device_runtime
+                          llmp_format
+                          llmp_base
+                          llmp_warnings)
+    set_target_properties(llmp_humming_screen PROPERTIES CUDA_ARCHITECTURES
+                          "${LLMP_CUDA_BLOCK_SCALED_MMA_ARCHITECTURES}")
+    target_compile_options(llmp_humming_screen PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=177,550>)
+    target_link_options(llmp_humming_screen PRIVATE
+                        "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+  endif()
 
   # R0: sharing immutable state by aliasing its extents' backing into a
   # branch's region, against today's copy (docs/state-block-sharing.md).

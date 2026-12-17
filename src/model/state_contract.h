@@ -467,6 +467,16 @@ struct SaveBound {
 std::expected<SaveBound, std::string> VerifySaveBound(const StateLayoutDerived& layout,
                                                       std::uint32_t rows, VerifyScope scope = {});
 
+// The widest verify every stage's contracts admit (stage 0 the target, the
+// rest drafters, as WritesFor's VerifyScope::drafter): no wider than a
+// stage's chunk bound, a sub-segmented window ring's sub-segment
+// (SubSegmentRows), a drafter's feature tap's cells, or the cells of a ring
+// its verify saves (WritesFor's ring rule; a ring it does not save, such as
+// a truncated or committed one, never bounds it). Any commit is assumed
+// present: a tensor whose saves WritesFor refuses whatever the rows bounds
+// nothing here (its refusal stays WritesFor's). UINT32_MAX for no stages.
+std::uint32_t VerifyRowsBound(std::span<const StateLayoutDerived> stages);
+
 // The ranges positions after `positions` may overwrite: a per-position
 // tensor's cells from `positions` on, a block tensor's from the block
 // `positions` falls in (and its dummy row, first), a ring, fixed,

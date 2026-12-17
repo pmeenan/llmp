@@ -28,6 +28,34 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-118: GGML's `integrated` device fact is always false, and `__CUDA_ARCH__ == 1210` cannot express a capability  (2026-12-17, status: worked-around)
+
+**Environment:** llmp's GGML device table (`kernels/ggml/ggml_support.cu`),
+GB10 and discrete NVIDIA, GPU-agnostic builds (D-143).
+
+**Observed (M6 F21):** replacing the GB10 SKU gates with queried facts, the
+obvious fact, `ggml_cuda_info().devices[d].integrated`, reads `false` on the
+GB10 too: llmp fills the table as upstream does, and upstream forces it off
+(llama.cpp #15034) so that GGML never takes its host-memory buffer paths. A
+gate keyed on it silently turns the measured fast paths off on the very
+device they were measured on. Separately, the device-side gates
+(`#if __CUDA_ARCH__ == 1210` L2 prefetches in `vecq.cu`, `mmvq_rows.cu`)
+key on the SASS image, not on the device: an integrated Thor or a later
+integrated part running the `compute_90` PTX never sees them, and a discrete
+`sm_121` part would.
+
+**Worked around:** query `cudaDevAttrIntegrated` directly
+(GGML's `internal::IntegratedBlockScaledDevice`, cached per device; outside
+GGML `kernels/device/device_features.cuh`) and combine it
+with the central probe's features (`IntegratedBlockScaledProfile`,
+`execution/registry.h`). Device-side choices become a `bool` template
+parameter that the host sets from that predicate at launch; on the GB10 the
+`true` instantiations compile to the old `== 1210` SASS (`vecq.cu`,
+`mmvq_rows.cu`, `decode_q8_0.cu`).
+
+**Impact:** a reviewer grepping for `integrated` finds a fact that looks
+right and is wrong; use the queried attribute.
+
 ## RE-117: A capability bit or compute-capability major is not proof the loaded kernel image has the code  (2026-12-16, status: fixed)
 
 **Environment:** GPU-agnostic builds (D-143): exact SASS for the listed
@@ -72,6 +100,71 @@ transformers and ExLlamaV3 (numbers in each JSON's `provenance`).
 - The oracles regenerate byte-identically in seconds from
   `docs/experiments/backend-proof-p0/fp16_reference.cc` in the pinned
   llama.cpp image; the tests pin their SHA-256s.
+
+## RE-114: Qwen3.8 and Gemma 4 serving checks compared requests whose speculation learns across requests, and a diagnostic budget cap never reached weight placement  (2026-12-17, status: fixed)
+
+**Environment:** `spark`, GB10, main at `3c1be7502`, `spark-native` narrowed
+to sm_121; Qwen3.8 GGUF (`f89c9e11`, re-imported 2026-12-15) and native
+ModelOpt (`3d39c092`, 97 GiB) with its MTP drafter; Gemma 4 26B-A4B and 31B
+with the assistant; label `models`, not run between 2026-11-30 and M6.
+
+**Observed and causes** (each traced on a run, jobs `m6-f16-q38base`,
+`m6-f16-all1`, `m6-f16-run2`, `m6-f16-run3`):
+
+- *Cross-request history drafts, again (RE-105).* `Qwen38EngineServingGpu.GgufPlain`,
+  the GGUF and native `PromptDeviceToken…` cases and the GGUF kept repeat
+  compared requests bit for bit with `history_rows` derived (15). The second
+  request drafted from the process-wide cross-history pool (drafted 1 vs 0,
+  steps 2 vs 3; the second server 3 vs 0). Beside a drafter the default is
+  hybrid since `fc7906866`, so the Gemma 4 assistant fixture, whose comment
+  said the setting was ignored there, also ran `history_rows=15 (fallback)`;
+  and `Qwen38JoinedMtpGpu`'s factory planned a `kVerify` of 1 + 15 rows,
+  which its paid domain (at most 3 an owner) refused as "the source does not
+  qualify these ordered owner rows".
+- *Measured-cost verify widths.* MTP and assistant drafters at depths 2..7
+  choose each wave's verify width from measured step costs
+  (`VerifyWidthSelector`, `adaptive_verify` since `14075e61b` and
+  `53c8623d7`, 2026-12-10). A repeat of the same request learns from the
+  first, so `Qwen38MtpKeptGpu`'s repeat drafted 13 vs 14 rows with equal
+  tokens and the assistant's 68 vs 60. Neither is a fixed composition. With
+  `wave_form` "auto" the same policy may run a short turn plain:
+  `NativeC2ServerDefaultOptionsReopen`, which requires MTP work in every
+  generation, saw 4 tokens in 3 steps with 0 drafted.
+- *A diagnostic cap the placement did not see.* A prepaid diagnostic startup
+  (`diagnostic_startup_host_bytes`) passed no startup cap to the component
+  build, so the row-table residency choice (`SelectPagedRowTables`) budgeted
+  from the host's free memory, kept every table resident (105.7 GB, 50,403
+  extents) and the startup guard then refused it against the 104 GiB cap
+  (9.6 GB fixed + 105.7 GB). The ordinary (automatic) start passes its cap and
+  pages ~27 GB of tables (76.8 GB resident). The bound was right; the
+  placement ignored it. `Qwen38JoinedMtpGpu` builds through the factory with
+  no cap at all and failed its own 104 GiB inventory check the same way.
+- *A stale paid domain.* `b8898c61a` (2026-12-02) prebuilds MTP catch-up draft
+  shapes (a lone owner's 1..3 rows and the 3 x 3 joined pairs): the factory
+  now returns 36 setup shapes against the test's 28 classes.
+- *Frozen digests:* every `qwen38_gguf` key moved, `heads.0` before any
+  decode: M3.7..M3.10 kernels and the artifact's re-import; not bisected.
+- *Kept restart:* "another build wrote it" after a restart is RE-110 (the
+  micro-tuner's re-race); with F12's cache the GGUF and MTP restarts pass.
+
+**Fix:** the bit-for-bit fixtures pin `history_rows = 0` (Qwen3.8 `Run()`,
+the kept fixtures, the joined MTP factory, the Gemma 4 assistant) and the MTP
+kept and assistant fixtures `draft_rows = 1` (a 2-row verify, outside the
+selector's range), the joined MTP factory `adaptive_verify = false` (its
+closed shape script pays fixed widths only), and the C2 reopen
+`wave_form = "speculative"`;
+`ComponentBuildOptions::residency_cap` carries the startup cap (the
+diagnostic cap below the measured ceiling) into placement when the start is
+not automatic, and the joined test passes its paid domain; that test's
+domain also counts the catch-up prebuild. `qwen38_gguf.json` was re-recorded after the Qwen3.8 GGUF
+depth-2k quality gate passed against llama.cpp v0.6.0 and b13043 (provenance
+in the file); two recording processes agreed. Failure messages now name the
+draft counts, the fields that differ and the budget's parts.
+
+**Lesson:** speculation that learns across requests (a shared history pool, a
+measured width policy) makes two identical requests different compositions;
+a bit-for-bit fixture fixes the composition explicitly (rule 11), and a test
+cap must reach every decision it bounds, not only the guard that checks it.
 
 ## RE-113: A cleanup removed the Sparks' test references and most staged test inputs, and nothing said so for two weeks  (2026-12-16, status: worked-around)
 
@@ -149,18 +242,48 @@ a kernel choice has to be recorded and reused, not re-measured. Otherwise
 restart exactness and kept state depend on noise. A frozen-digest test that
 races in a fresh state directory still depends on the race (RE-105).
 
-## RE-107: `llmp-runtime`'s log-probabilities differ between fresh runs of the same requests, and literal completions never reuse state  (2026-12-17, status: open)
+## RE-107: `llmp-runtime`'s log-probabilities differ between fresh runs of the same requests because two timed choices differ, and literal completions never reuse state  (2026-12-17, status: worked-around)
 
 On GB10 (`3c1be7502`, Qwen2.5-0.5B FP16 and EXL3 4.0), the same chat requests
 sent to a fresh process with a fresh data directory give the same greedy tokens
 but different log-probabilities: up to 3.4e-2 nats on the top token of an EXL3
-response after a model switch and reuse, 1.1e-3 on FP16. Some single-request
-prefills repeat bit for bit; turns after reuse rarely do. Starting every run
-from one saved `state/tuning/` directory changes nothing, so it is not the
-autotuner's race; the kernel was not isolated. A test that compares logits or
-log-probabilities of two runs bit for bit can pass by luck and fail later;
-compare within the measured floor
-([equivalence](experiments/m6-acceptance/equivalence.md#nondeterminism-floor)).
+response after a model switch and reuse, 1.1e-3 on FP16 (M0e). The RTX 3080 Ti
+(sm_86) shows the same, up to 6e-2 nats on FP16 (F20).
+
+**No kernel is nondeterministic.** With the startup kernel micro-tuner off
+(`--no-autotune`) and history-copy drafts off (`history_rows = 0`), four fresh
+processes gave bit-identical log-probabilities (top 20, every position) for
+every request of M0e's switch schedule: FP16 A1, A2, A3, EXL3 B, FP16 R
+reusing 5,795 tokens (F20, sm_86). Two choices made from wall-time
+measurements change the composition between processes:
+
+- **The startup micro-tuner** races layer-0 shapes for about 50 ms (4 timed
+  replays) and keeps a challenger 1.03x faster. Three fresh starts chose
+  `ggml.mul_mat.mmf` once (1.10x) and `llmp.decode.vector.f16.dense` twice
+  (1.20x, 1.12x) for FP16's one-row 896x896 product, so decode rows differed
+  from the first decoded token. At `3c1be7502` a saved `state/tuning/` did not
+  pin it: every start raced again and merged its winners into the cache.
+  F12 makes a workload's recorded result final, so a seeded
+  `state/tuning/kernels/` pins it.
+- **History-copy drafts** (on by default for these stores) choose a plain or a
+  verify step, and how many drafts, from measured verify costs
+  (`DecodingOrchestrator::HistoryPrefersPlain`, `VerifyWidthSelector`).
+  Verify rows are not one-row decode's bits without `exact_verify` (D-092,
+  qualified only on Gemma 3/4 GGUF). With the tuner off and drafts on, A1
+  first differed at decode position 99; with both on, at position 1.
+
+The adaptive `prefill_chunk` probe is a third timed choice; it did not act in
+these sequences (one prompt of 2,048 tokens or more per model and process).
+
+**Workaround:** a comparison that must be exact fixes the composition: the
+tuner off or its record seeded (with F12), `history_rows = 0` (or
+`exact_verify` where qualified), `prefill_chunk` set. Otherwise compare within
+the measured floor
+([equivalence](experiments/m6-acceptance/equivalence.md#nondeterminism-floor)),
+which is the timed policies' spread, not kernel noise. Regression:
+`ChatLogprobsServingGpu.FreshServersAtAFixedCompositionScoreBitForBit` (two
+fresh servers, a 2,565-token turn then a turn keeping it, bit for bit; with
+the two choices left on it failed 3 of 3 times on FP16 and 1 of 3 on EXL3).
 
 Also: `/v1/completions` requests reuse no prefix (`service_cohort.cc` sets
 `reusable` to 0 for a literal request) and report `cached_tokens` 0, so a

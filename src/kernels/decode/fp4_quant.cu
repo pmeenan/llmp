@@ -26,6 +26,7 @@
 #include <type_traits>
 
 #include "kernels/decode/fp4_gemm.h"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode::fp4 {
 
@@ -63,11 +64,9 @@ int LaunchPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaStream_t
       pdl = cached == 2;
     } else {
       cudaFuncAttributes attr{};
-      int major = 0;
-      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                cudaSuccess &&
-            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+            cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.binaryVersion >= 90 &&
+            attr.ptxVersion >= 90;
       cache[idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
     }
   }

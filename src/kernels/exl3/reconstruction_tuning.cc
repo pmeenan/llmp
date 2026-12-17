@@ -7,6 +7,8 @@
 #include <array>
 #include <format>
 
+#include "kernels/exl3/packed_tuning.h"
+
 namespace llmp::kernels::exl3 {
 namespace {
 // Exact copy of the 21 approved zero-workspace algorithms from
@@ -142,11 +144,12 @@ constexpr std::array kPins{
 };
 }  // namespace
 
-std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(
-    format::Codebook codebook, std::uint32_t arch, int rows, int k, int n, Output output) {
-  if (codebook != format::Codebook::kMcg || arch != 121 ||
-      (rows != 145 && rows != 1023 && rows != 1024) || k < 128 || k > kMaxDimension || n < 128 ||
-      n > kMaxDimension || k % 128 != 0 || n % 128 != 0) {
+std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionPins(format::Codebook codebook,
+                                                                        int rows, int k, int n,
+                                                                        Output output) {
+  if (codebook != format::Codebook::kMcg || (rows != 145 && rows != 1023 && rows != 1024) ||
+      k < 128 || k > kMaxDimension || n < 128 || n > kMaxDimension || k % 128 != 0 ||
+      n % 128 != 0) {
     return std::unexpected("no approved EXL3 reconstruction for this device and shape");
   }
   std::vector<LtAlgorithm> out;
@@ -164,14 +167,21 @@ std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(
   return out;
 }
 
-std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch) {
+std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(
+    format::Codebook codebook, std::uint32_t arch, int sms, int rows, int k, int n, Output output) {
+  if (!MeasuredTuningDevice(arch, sms)) {
+    return std::unexpected("no approved EXL3 reconstruction for this device and shape");
+  }
+  return ReconstructionPins(codebook, rows, k, n, output);
+}
+
+std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch, int sms) {
   std::vector<execution::TunedShape> out;
-  if (arch != 121) return out;
+  if (!MeasuredTuningDevice(arch, sms)) return out;
   for (const auto& p : kPins) {
     // A slice is not a tunable full matrix. All slices, their full output
     // pitch and their output encoding must have pins before publishing it.
-    if (!ReconstructionAlgorithms(format::Codebook::kMcg, arch, p.m, p.k, p.ldc, p.output))
-      continue;
+    if (!ReconstructionPins(format::Codebook::kMcg, p.m, p.k, p.ldc, p.output)) continue;
     const execution::TunedShape shape{
         .implementation = p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
         .rows = static_cast<std::uint32_t>(p.m),

@@ -8926,6 +8926,10 @@ TEST(GgmlLowerTest, BatchedF16MulMatWithF32ActivationsFoldsItsCopyWhereCublasWin
 }
 
 TEST(GgmlLowerTest, SinkhornCorridorNativeMxfp8ElidesQuantize) {
+  // The MXFP8 GEMM plans only where this build has sm_121a block-scaled code.
+  if (!kg::CompiledFor(kGb10) || !kg::CompiledForBlockScaledMma(kGb10))
+    GTEST_SKIP() << "plans for sm_121; this build has no sm_121 code (narrow "
+                    "LLMP_CUDA_ARCHITECTURES)";
   using llmp::format::Encoding;
   using llmp::format::Layout;
   using llmp::format::PartRole;

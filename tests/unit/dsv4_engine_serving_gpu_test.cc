@@ -39,8 +39,10 @@
 // Every server here takes the ordinary defaults (no LLMP_DIAGNOSTIC_*
 // tuple): the automatic startup payment against the node's measured
 // headroom; one (the logit-row case) takes the speed gate's diagnostic
-// tuple instead, `auto` under a 112 GiB cap, as the service applies it. Every test needs roughly
-// 116 GiB of headroom on a quiet host. A missing artifact fails with its reason.
+// tuple instead, `auto` under a 112 GiB cap, as the service applies it. A
+// server without a drafter pins history_rows to 0 (plain waves counted one
+// token each), except the case that starts its derived default. Every test
+// needs roughly 116 GiB of headroom on a quiet host. A missing artifact fails with its reason.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -80,6 +82,7 @@
 #include "kept_restart_serving_checks.h"
 #include "kernels/common/lower.h"
 #include "kernels/common/step_program.h"
+#include "model/state_contract.h"
 #include "plain_token_serving_checks.h"
 #include "runtime/commands.h"
 #include "runtime/component_build.h"
@@ -174,6 +177,7 @@ class Dsv4EngineBase : public testing::Test {
     bool lookahead = true;
     bool diagnostic_tuple = false;  // the speed gate's `auto` + cap
     bool keep = false;              // conversations kept across a restart (D-105)
+    bool history = false;           // the derived history_rows default, not 0
   };
   struct Lifetime {
     cfg::NodeConfig config;
@@ -225,6 +229,10 @@ class Dsv4EngineBase : public testing::Test {
     entry.overrides["context"] = std::int64_t{shape.context};
     entry.overrides["prefill_chunk"] = std::int64_t{shape.chunk};
     entry.overrides["max_slots"] = std::int64_t{shape.slots};
+    // Without a drafter these controls count exactly one token a wave;
+    // history-copy speculation (a qualified verify's default) is measured by
+    // its own experiment, as in the other serving fixtures.
+    if (!shape.drafter && !shape.history) entry.overrides["history_rows"] = std::int64_t{0};
     // Diagnostic: an alias's fp4_activation_encoding for an A/B of the
     // MXFP4 layers' activation arms (G6a); unset, the default.
     if (const char* fp4 =
@@ -444,6 +452,27 @@ TEST_F(Dsv4EngineTarget, PlainTokensAndRowsAgreeOnTheEngine) {
       [&] { return Engine().counts().greedy_tokens; });
   ASSERT_TRUE(r) << (r ? "" : r.error());
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+}
+
+// The derived history_rows default starts (F24): DeepSeek V4's 8-cell
+// compressor rings, which a verify saves, bound its verify below the
+// default's 16 rows, and the derived default is lowered to what every
+// stage's contracts admit rather than refused at startup.
+TEST_F(Dsv4EngineTarget, TheDerivedHistoryDefaultStartsWithinItsSavedRings) {
+  Shape shape;
+  shape.history = true;
+  const auto started = Start(shape);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto& history = model->settings().history_rows;
+  EXPECT_NE(history.source, rt::SettingSource::kOverride);
+  ASSERT_GT(history.value, 0U) << "history drafts are a qualified verify's default";
+  const en::ModelRunner& runner = Engine().runner();
+  std::vector<llmp::model::StateLayoutDerived> layouts;
+  for (std::size_t stage = 0; stage < runner.slots().stages(); ++stage)
+    layouts.push_back(runner.slots().layout(stage));
+  const std::uint32_t bound = llmp::model::VerifyRowsBound(layouts);
+  EXPECT_EQ(runner.max_verify_rows(), std::min(bound, history.value + 1U));
+  RecordProperty("max_verify_rows", std::to_string(runner.max_verify_rows()));
 }
 
 // With DSpark configured and joined waves forced plain, joined active

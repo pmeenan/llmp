@@ -982,6 +982,11 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   passes, so read those lines (or `-V`) before believing it (RE-053).
   `LLMP_TEST_CASES` that selects nothing in a suite fails it: narrow with
   `-R` too.
+- **Without building.** `mise run test` configures and builds first. On a tree
+  that is already built, `mise run test -- spark-native --no-build -- ...` runs
+  only CTest (it refuses an unconfigured build directory and does not notice
+  stale binaries). Jobs that may run at once in one tree use it: two builds of
+  one `build/<preset>` race.
 - **Both Sparks at once, split by memory** (ModelsSplit, owner 2026-11-17).
   `mise run test:models -- --tree ~/src/llmp-wt/X [-R REGEX] [--group G]
   [--class gpu]` (tools/models-split, from the workstation, with the tree
@@ -996,7 +1001,9 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   each registered `models` suite with its group (`ctest -N -L model:dsv4`) and
   `models-large` for a large or unmeasured group (`ctest -L models-large` is the
   exclusive part); the other cases (the CPU-only import, tokenizer and
-  discovered tests) are grouped by name only. Each job passes
+  discovered tests) are grouped by name only. The tool refuses a host whose
+  tree is not built, and its jobs run with `--no-build`; build on both hosts
+  again after a sync. Each job passes
   `--output-junit` (jobs of one tree run at once, so LastTest.log is not
   theirs alone), and the tool prints each job's failed tests and every skipped
   case from it, with `tests run: N of M selected`. Cases whose model is absent

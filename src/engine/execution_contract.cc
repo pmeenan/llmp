@@ -329,7 +329,11 @@ std::expected<void, std::string> NumericalDomain::CheckShape(
 
     if (segment.rows == 0 || segment.rows > phase->max_owner_rows ||
         (i != 0 && shape.segments[i - 1].slot >= segment.slot)) {
-      return std::unexpected("the source does not qualify these ordered owner rows");
+      return std::unexpected(std::format(
+          "the source does not qualify these ordered owner rows (stage {}, phase {}, owner {} of "
+          "{}: slot {}, {} rows; at most {} an owner)",
+          shape.stage, static_cast<int>(shape.phase), i, shape.segments.size(), segment.slot,
+          segment.rows, phase->max_owner_rows));
     }
     // At most 256 owners of uint32 rows, so this addition cannot overflow.
     rows += segment.rows;

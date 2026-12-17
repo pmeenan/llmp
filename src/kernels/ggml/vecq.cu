@@ -37,6 +37,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/vecq.h"
@@ -145,7 +146,11 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
 // mmvq_should_prefetch, of the types here: all but IQ1_M, which llmp.vecq
 // does not compute). Upstream prefetches only when built for the DGX Spark
 // (its measured gain on every type listed; on higher-bandwidth parts the
-// extra requests cost more than they save): PrefetchesOnDevice.
+// extra requests cost more than they save). Every image here carries both
+// forms; the host picks the prefetching one (kPrefetch) for a device of the
+// measured profile (Prefetching: IntegratedBlockScaledDevice, where memory
+// bandwidth decides and integrated memory is the queried fact that separates
+// it).
 [[maybe_unused]] constexpr __host__ __device__ bool Prefetches(ggml_type type) {
   switch (type) {
     case GGML_TYPE_Q4_0:
@@ -173,14 +178,8 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
   return type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
 }
-constexpr __device__ bool PrefetchesOnDevice(ggml_type type) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-  return Prefetches(type);
-#else
-  (void)type;
-  return false;
-#endif
-}
+// Whether this launch takes the prefetching kernels (kPrefetch).
+bool Prefetching() { return internal::IntegratedBlockScaledDevice(ggml_cuda_get_device()); }
 // The weights' first blocks fetched into L2 before the dependency wait:
 // only where programmatic dependent launch exists (upstream's Hopper-and-
 // newer condition), since without it the kernel before has already drained.
@@ -961,12 +960,11 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
 // through shared memory, as GGML's MMVQ does. Each (token, row) sum takes
 // the same arithmetic whatever else the block computes.
 template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows, bool kBias = false,
-          bool kColdWeights = false>
-__launch_bounds__(W * 32,
-                  (kWarpRows && W == 4 && P == 2 && !kGlu)
-                      ? 6
-                      : ((kWarpRows && W == 4 && P == 4 && !kGlu) ? 5 : 1))
-    __global__ void VecQKernel(const VecQDesc a) {
+          bool kColdWeights = false, bool kPrefetch = false>
+__launch_bounds__(W * 32, (kWarpRows && W == 4 && P == 2 && !kGlu)
+                              ? 6
+                              : ((kWarpRows && W == 4 && P == 4 && !kGlu) ? 5 : 1)) __global__
+    void VecQKernel(const VecQDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
   constexpr int vdr = VdrOf(type);
@@ -1034,7 +1032,7 @@ __launch_bounds__(W * 32,
     const bool valid_expert = expert >= 0 && (a.n_experts <= 0 || expert < a.n_experts);
     // Overlap the cold routed expert weight fetch into L2 with warp 0's slot
     // scan instead of leaving warps 1..W-1 idle until __syncthreads.
-    if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
+    if constexpr (!kColdWeights && kPrefetch && Prefetches(type)) {
       const int kbx0 = stride_id / (qi / vdr);
       if (valid_expert && (!kWarpRows || row0 < nrows) && kbx0 < a.ncols_x / qk) {
         const int kqs0 = vdr * (stride_id % (qi / vdr));
@@ -1122,7 +1120,7 @@ __launch_bounds__(W * 32,
       for (int kbx = stride_id / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (stride_id % (qi / vdr));
-        if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
+        if constexpr (!kColdWeights && kPrefetch && Prefetches(type)) {
           constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
           const int ahead = kbx + (kAheadIters * blocks_per_iter);
           if (ahead < blocks_per_row) {
@@ -1195,7 +1193,7 @@ __launch_bounds__(W * 32,
     for (int kbx = stride_id / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
       const int kby = kbx * (qk / QK8_1);
       const int kqs = vdr * (stride_id % (qi / vdr));
-      if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
+      if constexpr (!kColdWeights && kPrefetch && Prefetches(type)) {
         // GGML's MMVQ on the GB10: start the weight loads ahead into L2.
         // For short 2-bit warp-row loops (2-4 iters for Q2_K/IQ2_XXS), prefetch
         // 1 iteration ahead at the lane's byte offset so both cache sectors of
@@ -1333,7 +1331,7 @@ __launch_bounds__(W * 32,
 // SMEM slots, and packs block_q8_1 directly via warp_reduce_max / warp_reduce_sum
 // (bit-exact with quantize_q8_1), eliminating both the F32 intermediate DRAM
 // round-trip and standalone QuantizeQ8_1 launch.
-template <ggml_type type, int P>
+template <ggml_type type, int P, bool kPrefetch>
 __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -1381,7 +1379,7 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
     const int s = static_cast<int>(blockIdx.y);
     expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
     const bool valid_expert = expert >= 0 && (a.n_experts <= 0 || expert < a.n_experts);
-    if constexpr (PrefetchesOnDevice(type)) {
+    if constexpr (kPrefetch && Prefetches(type)) {
       const int kbx0 = lane / (qi / vdr);
       if (valid_expert && kbx0 < a.ncols_x / qk) {
         const int kqs0 = vdr * (lane % (qi / vdr));
@@ -1487,7 +1485,7 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
       for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (lane % (qi / vdr));
-        if constexpr (PrefetchesOnDevice(type)) {
+        if constexpr (kPrefetch && Prefetches(type)) {
           constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
           const int ahead = kbx + (kAheadIters * blocks_per_iter);
           if (ahead < blocks_per_row) {
@@ -1545,7 +1543,7 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
         for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
           const int kby = kbx * (qk / QK8_1);
           const int kqs = vdr * (lane % (qi / vdr));
-          if constexpr (PrefetchesOnDevice(type)) {
+          if constexpr (kPrefetch && Prefetches(type)) {
             constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
             const int ahead = kbx + (kAheadIters * blocks_per_iter);
             if (ahead < blocks_per_row) {
@@ -1609,7 +1607,7 @@ __launch_bounds__(128, 2) __global__ void VecQGluQ8Kernel(const VecQDesc a) {
         for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
           const int kby = kbx * (qk / QK8_1);
           const int kqs = vdr * (lane % (qi / vdr));
-          if constexpr (PrefetchesOnDevice(type)) {
+          if constexpr (kPrefetch && Prefetches(type)) {
             constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
             const int ahead = kbx + (kAheadIters * blocks_per_iter);
             if (ahead < blocks_per_row) {
@@ -1675,9 +1673,13 @@ void LaunchGluQ8Typed(const VecQDesc& d, cudaStream_t stream) {
   const dim3 block(32U, 4U);
   const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
   if (d.tokens == 1 && (d.ids == nullptr || d.used == 1)) {
-    ggml_cuda_kernel_launch(VecQGluQ8Kernel<type, 1>, params, d);
+    ggml_cuda_kernel_launch(
+        Prefetching() ? VecQGluQ8Kernel<type, 1, true> : VecQGluQ8Kernel<type, 1, false>, params,
+        d);
   } else {
-    ggml_cuda_kernel_launch(VecQGluQ8Kernel<type, 4>, params, d);
+    ggml_cuda_kernel_launch(
+        Prefetching() ? VecQGluQ8Kernel<type, 4, true> : VecQGluQ8Kernel<type, 4, false>, params,
+        d);
   }
 }
 
@@ -1691,7 +1693,7 @@ void LaunchGluQ8Typed(const VecQDesc& d, cudaStream_t stream) {
 // m16n8k32 tiles share each loaded/unpacked weight block in a single weight
 // pass. Fixed 4-warp reduction at the end keeps outputs deterministic and
 // bit-exact row-invariant across tokens 1..16.
-template <ggml_type type, bool kGlu, int kMaxTokens = 8>
+template <ggml_type type, bool kGlu, int kMaxTokens, bool kPrefetch>
 __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
@@ -1799,7 +1801,7 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
   };
 
   auto prefetch_ahead = [&](const char* mat_base, int kbx) {
-    if constexpr (PrefetchesOnDevice(type)) {
+    if constexpr (kPrefetch && Prefetches(type)) {
       if (kbx < blocks_per_row) {
         const int r = lane & 15;
         const int line_off = (lane >> 4) * 128;
@@ -2100,7 +2102,7 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 // tiles share each loaded/unpacked Q6_K block in a single weight pass. Fixed
 // 4-warp K-reduction keeps outputs deterministic and bit-exact row-invariant
 // across tokens 1..16.
-template <bool kGlu, int kMaxTokens = 8>
+template <bool kGlu, int kMaxTokens, bool kPrefetch>
 __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kMaxTokens == 8 || kMaxTokens == 16);
@@ -2303,7 +2305,7 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
   const auto* g_rowB = kGlu ? (g_rowA + (static_cast<std::size_t>(8) * a.stride_row)) : nullptr;
 
   for (int kbx = warp; kbx < blocks_per_row; kbx += 4) {
-    if constexpr (PrefetchesOnDevice(GGML_TYPE_Q6_K)) {
+    if constexpr (kPrefetch && Prefetches(GGML_TYPE_Q6_K)) {
       if (slab_bytes > kPrefetchCap && kbx + 4 < blocks_per_row) {
         const int r = lane & 15;
         const int line_off = (lane >> 4) * 128;
@@ -2448,15 +2450,24 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
   if constexpr (P == 1) {
     if (has_bias) {
       if (d.g != nullptr) {
-        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, true>, params, d);
+        ggml_cuda_kernel_launch(
+            Prefetching() ? VecQKernel<type, R, W, P, true, kWarpRows, true, false, true>
+                          : VecQKernel<type, R, W, P, true, kWarpRows, true, false, false>,
+            params, d);
       } else {
-        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows, true>, params, d);
+        ggml_cuda_kernel_launch(
+            Prefetching() ? VecQKernel<type, R, W, P, false, kWarpRows, true, false, true>
+                          : VecQKernel<type, R, W, P, false, kWarpRows, true, false, false>,
+            params, d);
       }
       return;
     }
   }
   if (d.g != nullptr) {
-    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, false>, params, d);
+    ggml_cuda_kernel_launch(Prefetching()
+                                ? VecQKernel<type, R, W, P, true, kWarpRows, false, false, true>
+                                : VecQKernel<type, R, W, P, true, kWarpRows, false, false, false>,
+                            params, d);
   } else {
     if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && !kWarpRows && W == 4 &&
                   (R == 4 || R == 1) && (P == 1 || P == 4 || P == 16)) {
@@ -2465,11 +2476,17 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
                                      static_cast<std::uint64_t>(d.stride_row) *
                                      static_cast<std::uint64_t>(ggml_cuda_type_traits<type>::bs));
       if (d.ids == nullptr && d.tokens <= P && weight_bytes > 4_MiB) {
-        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, false, false, true>, params, d);
+        ggml_cuda_kernel_launch(Prefetching()
+                                    ? VecQKernel<type, R, W, P, false, false, false, true, true>
+                                    : VecQKernel<type, R, W, P, false, false, false, true, false>,
+                                params, d);
         return;
       }
     }
-    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows, false>, params, d);
+    ggml_cuda_kernel_launch(Prefetching()
+                                ? VecQKernel<type, R, W, P, false, kWarpRows, false, false, true>
+                                : VecQKernel<type, R, W, P, false, kWarpRows, false, false, false>,
+                            params, d);
   }
 }
 
@@ -2531,15 +2548,23 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
         const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
         if (d.tokens <= 8) {
           if (d.g != nullptr) {
-            ggml_cuda_kernel_launch(VecQMmaKernel<type, true, 8>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaKernel<type, true, 8, true>
+                                                  : VecQMmaKernel<type, true, 8, false>,
+                                    params, d);
           } else {
-            ggml_cuda_kernel_launch(VecQMmaKernel<type, false, 8>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaKernel<type, false, 8, true>
+                                                  : VecQMmaKernel<type, false, 8, false>,
+                                    params, d);
           }
         } else {
           if (d.g != nullptr) {
-            ggml_cuda_kernel_launch(VecQMmaKernel<type, true, 16>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaKernel<type, true, 16, true>
+                                                  : VecQMmaKernel<type, true, 16, false>,
+                                    params, d);
           } else {
-            ggml_cuda_kernel_launch(VecQMmaKernel<type, false, 16>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaKernel<type, false, 16, true>
+                                                  : VecQMmaKernel<type, false, 16, false>,
+                                    params, d);
           }
         }
       } else if constexpr (type == GGML_TYPE_Q6_K) {
@@ -2548,15 +2573,23 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
         const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
         if (d.tokens <= 8) {
           if (d.g != nullptr) {
-            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true, 8>, params, d);
+            ggml_cuda_kernel_launch(
+                Prefetching() ? VecQMmaQ6KKernel<true, 8, true> : VecQMmaQ6KKernel<true, 8, false>,
+                params, d);
           } else {
-            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false, 8>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaQ6KKernel<false, 8, true>
+                                                  : VecQMmaQ6KKernel<false, 8, false>,
+                                    params, d);
           }
         } else {
           if (d.g != nullptr) {
-            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true, 16>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaQ6KKernel<true, 16, true>
+                                                  : VecQMmaQ6KKernel<true, 16, false>,
+                                    params, d);
           } else {
-            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false, 16>, params, d);
+            ggml_cuda_kernel_launch(Prefetching() ? VecQMmaQ6KKernel<false, 16, true>
+                                                  : VecQMmaQ6KKernel<false, 16, false>,
+                                    params, d);
           }
         }
       }
@@ -3364,7 +3397,7 @@ struct VecQSiblingsDesc {
   int tokens = 0;
 };
 
-template <ggml_type type, int R, int P>
+template <ggml_type type, int R, int P, bool kPrefetch>
 __device__ __forceinline__ void VecQSiblingsBody(const char* wbase, const block_q8_1* ybase,
                                                  float* dst_base, int ncols_x, int nrows,
                                                  int stride_row, int y_token, int dst_token,
@@ -3393,7 +3426,7 @@ __device__ __forceinline__ void VecQSiblingsBody(const char* wbase, const block_
     for (int kbx = tid / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
       const int kby = kbx * (qk / QK8_1);
       const int kqs = vdr * (tid % (qi / vdr));
-      if constexpr (PrefetchesOnDevice(type)) {
+      if constexpr (kPrefetch && Prefetches(type)) {
         const int ahead = kbx + (2 * blocks_per_iter);
         if (ahead < blocks_per_row) {
 #pragma unroll
@@ -3452,7 +3485,7 @@ __device__ __forceinline__ void VecQSiblingsBody(const char* wbase, const block_
   }
 }
 
-template <ggml_type type, int R, int P>
+template <ggml_type type, int R, int P, bool kPrefetch>
 __launch_bounds__(128, 1) __global__ void VecQSiblingsKernel(const VecQSiblingsDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -3493,12 +3526,12 @@ __launch_bounds__(128, 1) __global__ void VecQSiblingsKernel(const VecQSiblingsD
   }
   ggml_cuda_pdl_sync();
 
-  VecQSiblingsBody<type, R, P>(wbase, static_cast<const block_q8_1*>(a.y), a.dst[s], a.ncols_x,
-                               nrows, stride_row, a.y_token, a.dst_token[s], a.tokens, row0,
-                               partial);
+  VecQSiblingsBody<type, R, P, kPrefetch>(wbase, static_cast<const block_q8_1*>(a.y), a.dst[s],
+                                          a.ncols_x, nrows, stride_row, a.y_token, a.dst_token[s],
+                                          a.tokens, row0, partial);
 }
 
-template <int R, int P>
+template <int R, int P, bool kPrefetch>
 __launch_bounds__(128, 1) __global__ void VecQSiblingsKQuantKernel(const VecQSiblingsDesc a) {
   __shared__ float partial[3][P][R][32];
 
@@ -3527,27 +3560,31 @@ __launch_bounds__(128, 1) __global__ void VecQSiblingsKQuantKernel(const VecQSib
 
   switch (t) {
     case GGML_TYPE_Q4_K:
-      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q5_K:
-      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q6_K:
-      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q8_0:
-      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     default:
       break;
   }
 }
 
-template <int R, int P>
+template <int R, int P, bool kPrefetch>
 __launch_bounds__(128, 1) __global__ void VecQSiblingsMixedKernel(const VecQSiblingsDesc a) {
   __shared__ float partial[3][P][R][32];
 
@@ -3576,81 +3613,94 @@ __launch_bounds__(128, 1) __global__ void VecQSiblingsMixedKernel(const VecQSibl
 
   switch (t) {
     case GGML_TYPE_Q4_0:
-      VecQSiblingsBody<GGML_TYPE_Q4_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q4_0, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q4_1:
-      VecQSiblingsBody<GGML_TYPE_Q4_1, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q4_1, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q5_0:
-      VecQSiblingsBody<GGML_TYPE_Q5_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q5_0, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q5_1:
-      VecQSiblingsBody<GGML_TYPE_Q5_1, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q5_1, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q8_0:
-      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q8_0, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_MXFP4:
-      VecQSiblingsBody<GGML_TYPE_MXFP4, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                              a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_MXFP4, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                         stride_row, a.y_token, dst_token, a.tokens,
+                                                         row0, partial);
       break;
     case GGML_TYPE_Q2_K:
-      VecQSiblingsBody<GGML_TYPE_Q2_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q2_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q3_K:
-      VecQSiblingsBody<GGML_TYPE_Q3_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q3_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q4_K:
-      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q4_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q5_K:
-      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q5_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_Q6_K:
-      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                             a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_Q6_K, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                        stride_row, a.y_token, dst_token, a.tokens,
+                                                        row0, partial);
       break;
     case GGML_TYPE_IQ2_XXS:
-      VecQSiblingsBody<GGML_TYPE_IQ2_XXS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
-                                                stride_row, a.y_token, dst_token, a.tokens, row0,
-                                                partial);
+      VecQSiblingsBody<GGML_TYPE_IQ2_XXS, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                           stride_row, a.y_token, dst_token,
+                                                           a.tokens, row0, partial);
       break;
     case GGML_TYPE_IQ2_XS:
-      VecQSiblingsBody<GGML_TYPE_IQ2_XS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
-                                               stride_row, a.y_token, dst_token, a.tokens, row0,
-                                               partial);
+      VecQSiblingsBody<GGML_TYPE_IQ2_XS, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                          stride_row, a.y_token, dst_token,
+                                                          a.tokens, row0, partial);
       break;
     case GGML_TYPE_IQ2_S:
-      VecQSiblingsBody<GGML_TYPE_IQ2_S, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                              a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_IQ2_S, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                         stride_row, a.y_token, dst_token, a.tokens,
+                                                         row0, partial);
       break;
     case GGML_TYPE_IQ3_XXS:
-      VecQSiblingsBody<GGML_TYPE_IQ3_XXS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
-                                                stride_row, a.y_token, dst_token, a.tokens, row0,
-                                                partial);
+      VecQSiblingsBody<GGML_TYPE_IQ3_XXS, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                           stride_row, a.y_token, dst_token,
+                                                           a.tokens, row0, partial);
       break;
     case GGML_TYPE_IQ3_S:
-      VecQSiblingsBody<GGML_TYPE_IQ3_S, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows, stride_row,
-                                              a.y_token, dst_token, a.tokens, row0, partial);
+      VecQSiblingsBody<GGML_TYPE_IQ3_S, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                         stride_row, a.y_token, dst_token, a.tokens,
+                                                         row0, partial);
       break;
     case GGML_TYPE_IQ4_NL:
-      VecQSiblingsBody<GGML_TYPE_IQ4_NL, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
-                                               stride_row, a.y_token, dst_token, a.tokens, row0,
-                                               partial);
+      VecQSiblingsBody<GGML_TYPE_IQ4_NL, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                          stride_row, a.y_token, dst_token,
+                                                          a.tokens, row0, partial);
       break;
     case GGML_TYPE_IQ4_XS:
-      VecQSiblingsBody<GGML_TYPE_IQ4_XS, R, P>(wbase, ybase, dst_base, a.ncols_x, nrows,
-                                               stride_row, a.y_token, dst_token, a.tokens, row0,
-                                               partial);
+      VecQSiblingsBody<GGML_TYPE_IQ4_XS, R, P, kPrefetch>(wbase, ybase, dst_base, a.ncols_x, nrows,
+                                                          stride_row, a.y_token, dst_token,
+                                                          a.tokens, row0, partial);
       break;
     default:
       break;
@@ -3662,58 +3712,94 @@ bool LaunchVecQSiblingsHomogeneous(ggml_type type, const VecQSiblingsDesc& d,
                                    const ggml_cuda_kernel_launch_params& params) {
   switch (type) {
     case GGML_TYPE_Q4_0:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_0, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q4_0, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q4_0, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q4_1:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_1, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q4_1, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q4_1, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q5_0:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_0, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q5_0, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q5_0, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q5_1:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_1, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q5_1, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q5_1, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q8_0:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q8_0, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q8_0, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q8_0, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_MXFP4:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_MXFP4, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_MXFP4, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_MXFP4, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q2_K:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q2_K, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q2_K, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q2_K, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q3_K:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q3_K, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q3_K, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q3_K, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q4_K:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q4_K, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q4_K, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q4_K, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q5_K:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q5_K, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q5_K, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q5_K, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_Q6_K:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_Q6_K, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_Q6_K, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_Q6_K, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ2_XXS:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_XXS, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ2_XXS, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ2_XXS, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ2_XS:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_XS, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ2_XS, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ2_XS, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ2_S:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ2_S, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ2_S, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ2_S, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ3_XXS:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ3_XXS, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ3_XXS, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ3_XXS, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ3_S:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ3_S, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ3_S, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ3_S, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ4_NL:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ4_NL, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ4_NL, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ4_NL, R, P, false>,
+                              params, d);
       return true;
     case GGML_TYPE_IQ4_XS:
-      ggml_cuda_kernel_launch(VecQSiblingsKernel<GGML_TYPE_IQ4_XS, R, P>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKernel<GGML_TYPE_IQ4_XS, R, P, true>
+                                            : VecQSiblingsKernel<GGML_TYPE_IQ4_XS, R, P, false>,
+                              params, d);
       return true;
     default:
       return false;
@@ -3774,14 +3860,22 @@ std::expected<void, KernelFailure> RunVecQSiblings(LaunchContext& launch,
       }
     } else if (all_kquant_or_q8) {
       if (d.tokens == 1) {
-        ggml_cuda_kernel_launch(VecQSiblingsKQuantKernel<kRowsPerBlock, 1>, params, d);
+        ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKQuantKernel<kRowsPerBlock, 1, true>
+                                              : VecQSiblingsKQuantKernel<kRowsPerBlock, 1, false>,
+                                params, d);
       } else {
-        ggml_cuda_kernel_launch(VecQSiblingsKQuantKernel<kRowsPerBlock, 4>, params, d);
+        ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsKQuantKernel<kRowsPerBlock, 4, true>
+                                              : VecQSiblingsKQuantKernel<kRowsPerBlock, 4, false>,
+                                params, d);
       }
     } else if (d.tokens == 1) {
-      ggml_cuda_kernel_launch(VecQSiblingsMixedKernel<kRowsPerBlock, 1>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsMixedKernel<kRowsPerBlock, 1, true>
+                                            : VecQSiblingsMixedKernel<kRowsPerBlock, 1, false>,
+                              params, d);
     } else {
-      ggml_cuda_kernel_launch(VecQSiblingsMixedKernel<kRowsPerBlock, 4>, params, d);
+      ggml_cuda_kernel_launch(Prefetching() ? VecQSiblingsMixedKernel<kRowsPerBlock, 4, true>
+                                            : VecQSiblingsMixedKernel<kRowsPerBlock, 4, false>,
+                              params, d);
     }
   });
 }

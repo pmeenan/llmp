@@ -100,7 +100,6 @@ struct Fixture {
   }
 };
 
-
 // The SM120-family block-scaled MoE/NVFP4 kernels are gated on the queried
 // capability and this build's SASS (BlockScaledMmaRuns), never a device SKU:
 // GB10 (sm_121) runs them whenever the build carries its sm_121a SASS, as the
@@ -117,6 +116,31 @@ TEST(GgmlCapabilities, BlockScaledMmaRunsFollowsCapabilityAndBuild) {
     if (arch < 100U) EXPECT_FALSE(gg::BlockScaledMmaRuns(arch)) << "sm_" << arch;
   }
   EXPECT_EQ(gg::BlockScaledMmaRuns(121), gg::CompiledForBlockScaledMma(121));
+}
+
+// The GB10-measured fast paths key on queried facts (the central probe's
+// features and integrated memory), never a number: the GB10 (sm_121,
+// integrated) takes them as before; the RTX 3080 Ti (sm_86) and RTX 4080 SUPER
+// (sm_89) never; discrete Blackwell parts keep the generic default (the
+// measured gains hang on memory bandwidth); an integrated device with every
+// feature (Jetson Thor, sm_110) inherits them, untested.
+TEST(GgmlCapabilities, IntegratedBlockScaledProfileKeysOnQueriedFacts) {
+  namespace gg = llmp::kernels::ggml;
+  EXPECT_TRUE(gg::IntegratedBlockScaledProfile(121, true));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(121, false));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(86, false));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(89, false));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(120, false));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(100, false));
+  EXPECT_TRUE(gg::IntegratedBlockScaledProfile(110, true));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(87, true));  // Jetson Orin: no block-scaled MMA
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(90, true));
+  EXPECT_FALSE(gg::IntegratedBlockScaledProfile(0, true));  // an unknown provider's device
+  for (const std::uint32_t arch : {75U, 80U, 86U, 87U, 89U, 90U, 100U, 110U, 120U, 121U, 130U}) {
+    EXPECT_EQ(gg::IntegratedBlockScaledProfile(arch, true),
+              (ex::FeaturesForArch(arch) & ex::kBlockScaledMma) != 0U)
+        << "sm_" << arch;
+  }
 }
 TEST(FusionRanksTest, LatencyBandUsesTheDecompositionReferenceInBothDirections) {
   struct Case {

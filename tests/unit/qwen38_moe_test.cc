@@ -61,6 +61,17 @@
 
 namespace {
 
+// Whether device 0 runs the SM120-family block-scaled MMA kernels: its queried
+// capability and this build's SASS (BlockScaledMmaRuns), never its number.
+bool BlockScaledMmaDevice() {
+  int major = 0;
+  int minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess)
+    return false;
+  return llmp::kernels::ggml::BlockScaledMmaRuns(static_cast<std::uint32_t>((major * 10) + minor));
+}
+
 using llmp::base::Bytes;
 using llmp::kernels::ggml::LaunchContext;
 using llmp::kernels::ggml::TensorArena;
@@ -425,8 +436,8 @@ class Qwen38MoeTest : public ::testing::Test {
 // The prefill path against GGML's MMQ path, the grouped GEMM against the
 // FP64 product of its quantized inputs, and the whole against FP64.
 TEST_F(Qwen38MoeTest, ThePrefillPathMatchesMmqAndTheReference) {
-  if (!moe::GroupedGemmAvailable()) {
-    GTEST_SKIP() << "no sm_121a grouped GEMM in this build";
+  if (!BlockScaledMmaDevice() || !moe::GroupedGemmAvailable()) {
+    GTEST_SKIP() << "NVFP4 grouped GEMM needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   }
   for (const std::int64_t t : {1, 4, 9, 37, 300}) {
     const std::string what = "grouped t " + std::to_string(t);
@@ -1045,8 +1056,8 @@ TEST_F(Qwen38MoeTest, InputScaledRoutingWithAnUngatedSharedExpertMatchesTheRefer
   };
 
   // Prefill: the grouped GEMMs.
-  if (!moe::GroupedGemmAvailable()) {
-    std::cout << "no sm_121a grouped GEMM in this build: the prefill half skipped\n";
+  if (!BlockScaledMmaDevice() || !moe::GroupedGemmAvailable()) {
+    std::cout << "no block-scaled MMA or its SASS (BlockScaledMmaRuns): the prefill half skipped\n";
   } else {
     for (const std::int64_t t : {17, 37, 300}) {
       const std::string what = "input-scaled grouped t " + std::to_string(t);
@@ -1479,10 +1490,8 @@ TEST_F(Qwen38MoeTest, PrequantAndShortKTileGroupingBitExact) {
 // pass. Verifies both gated SwiGLU (unweighted and slot-weighted) and ungated
 // ReLU2 against exact FP64 references, and confirms d1 stays untouched.
 TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantEndToEnd) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12 || !moe::GroupedGemmAvailable()) {
-    GTEST_SKIP() << "NVFP4 grouped MMA requires Blackwell sm_121a";
+  if (!BlockScaledMmaDevice() || !moe::GroupedGemmAvailable()) {
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   }
   constexpr std::int64_t kE = 32;
   constexpr std::int64_t kT = 24;
@@ -1603,10 +1612,8 @@ TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantEndToEnd) {
 // CUTLASS-swizzled a2 scales) feeding CUTLASS RunGroupedGemm for down_proj at
 // avg_m > 96 (with empty experts and M not a multiple of 64).
 TEST_F(Qwen38MoeTest, FusedNvfp4GroupedMmaGluQuantBm64DecoupledEndToEnd) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12 || !moe::GroupedGemmAvailable()) {
-    GTEST_SKIP() << "NVFP4 grouped MMA requires Blackwell sm_121a";
+  if (!BlockScaledMmaDevice() || !moe::GroupedGemmAvailable()) {
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   }
   constexpr std::int64_t kE = 32;
   constexpr std::int64_t kT = 1088;  // slots = 4352, avg_m = 136 > 128 -> BM=64 + CUTLASS down

@@ -93,9 +93,12 @@ top-1 on FP16 (A2), 5.8e-4 and 2.3e-2 on EXL3 (A2).
   distinct output; 0 of 794 same-schedule pairs diverged.
 - **Log-probabilities are not bit-reproducible** across fresh processes of the
   same build, artifact and request sequence, most visibly after reuse.
-- **It is not the autotuner.** Starting every run from the same saved tuning
-  cache left the spread where it was (EXL3 R: 1 of 28 pairs identical). The
-  kernel responsible was not isolated ([RE-107](../../rough-edges.md)).
+- **It is the runtime's timed choices, not its kernels** (F20,
+  [RE-107](../../rough-edges.md)): the startup kernel race picks other winners
+  in a fresh process, and at `3c1be7502` raced again even from a saved tuning
+  directory (hence the pinned runs' spread), and history-copy drafts size
+  their verify steps from measured costs. With both pinned, fresh processes
+  are bit-identical.
 - **Altered B content did not move A's return** beyond this floor on either
   orientation.
 

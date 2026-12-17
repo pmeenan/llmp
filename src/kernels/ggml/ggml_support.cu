@@ -28,6 +28,7 @@
 //   fatal, since llmpalooza always lends a pool.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <map>
@@ -38,6 +39,7 @@
 #include <utility>
 
 #include "base/check.h"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/ggml_support.h"
 // GGML's CUDA definitions, with the driver and runtime headers.
 #include "common.cuh"
@@ -185,6 +187,27 @@ namespace llmp::kernels::ggml::internal {
 
 std::optional<std::string> TakeCudaError() { return std::exchange(recorded_error, std::nullopt); }
 
+bool IntegratedBlockScaledDevice(int device) {
+  // Read once, as the table is; an unreadable attribute is "not integrated".
+  static const std::array<bool, GGML_CUDA_MAX_DEVICES> integrated = [] {
+    std::array<bool, GGML_CUDA_MAX_DEVICES> out{};
+    const int count = ggml_cuda_info().device_count;
+    for (int id = 0; id < count; ++id) {
+      int value = 0;
+      if (cudaDeviceGetAttribute(&value, cudaDevAttrIntegrated, id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        value = 0;
+      }
+      out[static_cast<std::size_t>(id)] = value != 0;
+    }
+    return out;
+  }();
+  const auto& info = ggml_cuda_info();
+  if (device < 0 || device >= info.device_count) return false;
+  return IntegratedBlockScaledProfile(static_cast<std::uint32_t>(info.devices[device].cc / 10),
+                                      integrated[static_cast<std::size_t>(device)]);
+}
+
 bool CudaErrorPending() { return recorded_error.has_value(); }
 
 cublasContext* CublasHandleOf(ggml_backend_cuda_context& context) {
@@ -206,3 +229,7 @@ bool HoldsCublasWorkspace(const ggml_backend_cuda_context& context) {
 }
 
 }  // namespace llmp::kernels::ggml::internal
+
+bool ggml_llmp_measured_profile(int device) {
+  return llmp::kernels::ggml::internal::IntegratedBlockScaledDevice(device);
+}

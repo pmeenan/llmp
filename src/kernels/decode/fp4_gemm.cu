@@ -30,8 +30,10 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include "execution/registry.h"
 #include "kernels/decode/fp4_gemm.h"
 #include "kernels/device/cuda_smem_cache.cuh"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode::fp4 {
 
@@ -188,11 +190,10 @@ bool DeviceSupportsSm120Mma() {
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
   const auto probe = [&]() {
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        major < 12) {
-      return false;
-    }
+    // The queried capability (block-scaled FP4 MMA, execution::FeaturesForArch),
+    // then this build's image of the kernel for the device.
+    constexpr std::uint32_t kNeeds = execution::kBlockScaledMma | execution::kHwFp4;
+    if (!device::HasFeatures(device, kNeeds)) return false;
     cudaFuncAttributes attr{};
     if (cudaFuncGetAttributes(&attr, cutlass::device_kernel<Plain::Kernel>) != cudaSuccess) {
       (void)cudaGetLastError();

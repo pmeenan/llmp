@@ -57,6 +57,7 @@
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode {
 
@@ -3181,11 +3182,9 @@ Status LaunchWithPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaS
       pdl = cached == 2;
     } else {
       cudaFuncAttributes attr{};
-      int major = 0;
-      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                cudaSuccess &&
-            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+            cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.binaryVersion >= 90 &&
+            attr.ptxVersion >= 90;
       cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
     }
   }
@@ -3301,10 +3300,8 @@ inline bool VectorOutsDevice() {
   static std::atomic<int> supported[64] = {};  // 0 unknown, 1 yes, -1 no
   int v = supported[device].load(std::memory_order_relaxed);
   if (v == 0) {
-    int major = 0;
-    const bool ok =
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-        major >= 8 && BlockSharedBytes() >= (48ULL << 10U);
+    const bool ok = ::llmp::kernels::device::HasFeatures(device, execution::kF16Mma) &&
+                    BlockSharedBytes() >= (48ULL << 10U);
     v = ok ? 1 : -1;
     supported[device].store(v, std::memory_order_relaxed);
   }

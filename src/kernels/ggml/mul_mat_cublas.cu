@@ -347,11 +347,15 @@ void BuildPin(int device, cublasLtHandle_t lt_h, const LtPinShape& pin, int m, i
   }
 }
 
-bool TryLaunchPinnedLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream, int cc,
-                           int sm_count, std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n,
-                           int k, int lda, int ldb, int ldc, const void* a_ptr, const void* b_ptr,
+bool TryLaunchPinnedLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream, int sm_count,
+                           std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n, int k,
+                           int lda, int ldb, int ldc, const void* a_ptr, const void* b_ptr,
                            void* d_ptr, cudaDataType_t d_type) {
-  if (cc != 1210 || sm_count != 48 || lda != k || ldb != k || ldc != m) return false;
+  // cuBLASLt algorithms pinned on the GB10: its profile (IntegratedBlockScaledDevice)
+  // and the SM count they were sized for; cublasLtMatmulAlgoCheck still vets each.
+  if (!internal::IntegratedBlockScaledDevice(device) || sm_count != 48 || lda != k || ldb != k ||
+      ldc != m)
+    return false;
   if (reinterpret_cast<std::uintptr_t>(a_ptr) % 256 != 0 ||
       reinterpret_cast<std::uintptr_t>(b_ptr) % 256 != 0 ||
       reinterpret_cast<std::uintptr_t>(d_ptr) % 256 != 0) {
@@ -458,11 +462,12 @@ void BuildHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, cuda
   entry.valid = true;
 }
 
-bool TryLaunchHeuristicLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream, int cc,
+bool TryLaunchHeuristicLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream,
                               std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n, int k,
                               const void* a_ptr, const void* b_ptr, void* d_ptr,
                               cudaDataType_t d_type) {
-  if (cc != 1210 || n < 256) return false;
+  // Measured on the GB10: its profile (IntegratedBlockScaledDevice).
+  if (!internal::IntegratedBlockScaledDevice(device) || n < 256) return false;
   if (reinterpret_cast<std::uintptr_t>(a_ptr) % 16 != 0 ||
       reinterpret_cast<std::uintptr_t>(b_ptr) % 16 != 0 ||
       reinterpret_cast<std::uintptr_t>(d_ptr) % 16 != 0) {
@@ -712,11 +717,14 @@ ggml_type ComputeType(const ggml_tensor* node, int cc) {
 // Qwen2.5 FP16's prefill 7% faster there; docs/experiments/
 // m35-f11-llama33-70b, section 8). Other NVIDIA parts keep upstream's choice
 // until measured: GeForce tensor cores run F16 products with F32
-// accumulation at half rate.
-bool F32Output(ggml_type compute, int cc) {
+// accumulation at half rate. The GB10 choice keys on its profile
+// (`profile`: IntegratedBlockScaledDevice; the full-rate F32-accumulate
+// tensor cores decide it, integrated memory is the queried fact that
+// separates the measured device from the GeForce parts today).
+bool F32Output(ggml_type compute, int cc, bool profile) {
   if (compute == GGML_TYPE_F16) {
-    return cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_GB10 || GGML_CUDA_CC_IS_RDNA4(cc) ||
-           GGML_CUDA_CC_IS_CDNA(cc);
+    return cc == GGML_CUDA_CC_VOLTA || (GGML_CUDA_CC_IS_NVIDIA(cc) && profile) ||
+           GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
   }
   if (compute == GGML_TYPE_BF16) {
     return !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
@@ -1044,7 +1052,7 @@ bool internal::TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintpt
                                  std::size_t ws_bytes, int m, int n, int k, const void* weights,
                                  const void* x, void* out, bool bf16_out) {
   const auto& device = ggml_cuda_info().devices[context.device];
-  return TryLaunchPinnedLtGemm(context.device, context.cublas_handle(), context.stream(), device.cc,
+  return TryLaunchPinnedLtGemm(context.device, context.cublas_handle(), context.stream(),
                                device.nsm, ws_base, ws_bytes, m, n, k, k, k, m, weights, x, out,
                                bf16_out ? CUDA_R_16BF : CUDA_R_32F);
 }
@@ -1052,9 +1060,8 @@ bool internal::TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintpt
 bool internal::TryHeuristicBf16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                                     std::size_t ws_bytes, int m, int n, int k, const void* weights,
                                     const void* x, void* out, bool bf16_out) {
-  const auto& device = ggml_cuda_info().devices[context.device];
   return TryLaunchHeuristicLtGemm(context.device, context.cublas_handle(), context.stream(),
-                                  device.cc, ws_base, ws_bytes, m, n, k, weights, x, out,
+                                  ws_base, ws_bytes, m, n, k, weights, x, out,
                                   bf16_out ? CUDA_R_16BF : CUDA_R_32F);
 }
 
@@ -1459,7 +1466,7 @@ std::expected<CublasMulMat, KernelFailure> PlanMulMatCublas(const LaunchContext&
   }
   const ggml_type compute = ComputeType(node, device.cc);
   const bool f32_out =
-      F32Output(compute, device.cc) ||
+      F32Output(compute, device.cc, internal::IntegratedBlockScaledDevice(launch.device())) ||
       (compute != GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && !ggml_is_contiguous(node));
   return CheckMulMatCublas(node, compute, f32_out);
 }
@@ -1504,7 +1511,9 @@ std::expected<CublasMulMat, KernelFailure> PlanMulMatCublasQ(const LaunchContext
                            wtype == GGML_TYPE_IQ3_XXS || wtype == GGML_TYPE_IQ3_S;
   // Codebook IQ weights use FP32 accumulation (CUBLAS_COMPUTE_32F) for numerical
   // safety on large K reductions and direct F32 output without an F16 round-trip.
-  const bool f32_out = codebook_iq || F32Output(compute, device.cc);
+  const bool f32_out =
+      codebook_iq ||
+      F32Output(compute, device.cc, internal::IntegratedBlockScaledDevice(launch.device()));
   return CheckMulMatCublasQ(node, compute, f32_out);
 }
 

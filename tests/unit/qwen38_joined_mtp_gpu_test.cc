@@ -58,7 +58,12 @@ constexpr std::uint32_t kVocabulary = 248320, kDraftLimit = 32768;
 // decode (T6a-2) and verify (SampSpec). Actual
 // script: two lone prompts + two companion tails + three joined shapes.
 // Commit: three possible accepted widths for each of two real slots.
-constexpr std::size_t kFactoryClasses = 2 * (2 + 2 + 4 + 4 + 2);
+// Plus the MTP catch-up prebuild (ComponentSetupShapes, b8898c61a): a lone
+// owner's draft of each accepted-row count 1..3 and the 3 x 3 joined pairs
+// (r0, r1), some of which coincide with the classes above.
+constexpr std::size_t kVerifyRows = 3;
+constexpr std::size_t kFactoryClasses =
+    2 * (2 + 2 + 4 + 4 + 2) + kVerifyRows + kVerifyRows * kVerifyRows;
 constexpr std::size_t kClasses = kFactoryClasses + 2 * 2 + 5 + 2 * 3;
 constexpr std::uint64_t kProgram = 64 * kMiB;
 constexpr std::uint64_t kNodes = llmp::ir::Graph::kMaxNodes;
@@ -364,6 +369,10 @@ en::Status SetUp(Lifetime& life) {
   entry.overrides["wave_read_align"] = std::int64_t{256};
   entry.overrides["draft_rows"] = std::int64_t{2};
   entry.overrides["draft_vocab"] = std::int64_t{kDraftLimit};
+  // The paid domain above verifies the drafter's 1 + draft_rows rows. Beside
+  // a drafter, history drafts default on (hybrid, fc7906866) and would add
+  // 1 + history_rows-row verify setup shapes this fixture does not drive.
+  entry.overrides["history_rows"] = std::int64_t{0};
   auto facts = rt::ReadArtifactFacts(entry, store);
   if (!facts) return std::unexpected(facts.error());
   if (facts->drafter_selected_rows != 47172 || facts->composed_draft_vocab != kDraftLimit)
@@ -379,6 +388,9 @@ en::Status SetUp(Lifetime& life) {
       .prepare_state = false,
       .state_only_prefill = false,
       .execution_domain = std::make_shared<const en::NumericalDomain>(std::move(*domain))};
+  // Weight placement (row-table paging) fits the paid domain the inventory
+  // below is checked against, not the host's free memory (RE-114).
+  options.residency_cap = kDomain;
   options.validate_program = [&life](const kn::LowerInput& in,
                                      const kn::StepProgram& program) -> en::Status {
     if (!in.token) return std::unexpected("token source metadata is required");
@@ -416,9 +428,18 @@ en::Status SetUp(Lifetime& life) {
     return std::unexpected("actual factory spec differs from the resolved override identity");
   if (parts->logit_width != kVocabulary || parts->config.slots.stages.size() != 2 ||
       parts->config.setup_shapes.size() > kFactoryClasses || parts->caps.max_segments < 2 ||
-      parts->mode.drafters.size() != 1)
-    return std::unexpected(std::format("factory left the paid target/MTP domain ({} setup shapes)",
-                                       parts->config.setup_shapes.size()));
+      parts->mode.drafters.size() != 1) {
+    std::string shapes;
+    for (const auto& s : parts->config.setup_shapes) {
+      shapes += std::format(" {}/{}:", s.stage, static_cast<int>(s.phase));
+      for (const auto& g : s.segments)
+        shapes += std::format("{}x{}o{},", g.slot, g.rows, g.outputs);
+    }
+    return std::unexpected(std::format(
+        "factory left the paid target/MTP domain ({} setup shapes, at most {}; stage/phase: "
+        "slot x rows o outputs:{})",
+        parts->config.setup_shapes.size(), kFactoryClasses, shapes));
+  }
   const auto& ids = parts->mode.drafters[0].head_ids;
   auto width = en::DrafterHeadRows(parts->mode.drafters[0], kVocabulary);
   if (!width || *width != kDraftLimit || !ids || ids->size() != *width)
@@ -436,6 +457,10 @@ en::Status SetUp(Lifetime& life) {
   testing::Test::RecordProperty("draft_head_ids_sha256",
                                 llmp::base::ToHex(Hash(std::as_bytes(std::span(*ids)))));
   parts->mode.drafters[0].device_tokens = false;
+  // The fixture's closed shape script verifies every drafted row; a verify
+  // width chosen from measured step costs (VerifyWidthSelector, 14075e61b)
+  // would plan plain decodes and narrower verifies it does not pay (RE-114).
+  parts->mode.drafters[0].adaptive_verify = false;
   life.keep = parts->keep;
   parts->config.slots.spill_directory = life.scratch / "spill";
   for (const auto& s : parts->config.setup_shapes)

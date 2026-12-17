@@ -245,6 +245,17 @@
   flag, and `Gemv128PdlLaunch` takes the device's PDL support from the
   caller. Llmpalooza-specific (upstream keys these on its `DevCtx` CC
   class); nothing to send upstream.
+  M6 F21: llmpalooza assigns upstream's `DevCtx` CC classes from the
+  central probe's queried features (`UpstreamCcClass(features)`: block-scaled
+  MMA, TMA, hardware FP8, BF16 MMA), class for class what `get_cc` gives
+  every NVIDIA device. Upstream's three `__CUDA_ARCH__ == 860` code-generation
+  choices (`codebook.cuh` IMUL, `exl3_gemm_inner.cuh` FP16 accumulation,
+  `exl3_moe_coop_kernel.cuh` 3-bit register dequant) stay as upstream wrote
+  them: they select instructions inside the sm_86 SASS image only (no
+  dispatch; every other image, PTX JIT included, takes upstream's generic
+  code), and upstream marks them unvalidated elsewhere. Worth suggesting
+  upstream key them on a property (half-rate FP32-accumulate HMMA) rather
+  than one architecture.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

@@ -153,8 +153,16 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     // These controls count one token a wave and size one-row staging;
     // drafterless history-copy speculation (the recipe's default since slice
     // S3g, docs/experiments/m35-history-copy-drafts section 10) is covered by
-    // HistoryRowsGemmaGpu. Beside the assistant the setting is ignored.
-    if (!Assistant()) entry.overrides["history_rows"] = std::int64_t{0};
+    // HistoryRowsGemmaGpu. Beside the assistant, history drafts join its
+    // drafts by default (hybrid, fc7906866) from a process-wide pool, so a
+    // repeated request would verify the first one's history: off, so that
+    // the assistant's checks compare requests bit for bit (RE-105, RE-114).
+    entry.overrides["history_rows"] = std::int64_t{0};
+    // The assistant's depths 2..7 choose each wave's verify width from
+    // measured step costs (VerifyWidthSelector, 53c8623d7), which a repeated
+    // request does not reproduce: one draft row a wave (a 2-row verify),
+    // whose composition is fixed (RE-114).
+    if (Assistant()) entry.overrides["draft_rows"] = std::int64_t{1};
     config.models.push_back(entry);
     options.keep_conversations = true;
     options.debug_plans = Assistant();

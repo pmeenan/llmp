@@ -232,15 +232,11 @@ TEST(DescribeCuda, Gpu0MustBeTargeted) {
                           "(D-082)"));
 }
 
-// The code for each architecture assumes its class of memory: sm_121 the
-// GB10's unified budget, anything else a discrete GPU's own.
-TEST(DescribeCuda, ClassMustMatchTheTargetedArchitecture) {
+// A device's class of memory is its integrated attribute, whatever its
+// architecture; only a device that does not report it is a problem.
+TEST(DescribeCuda, ClassIsTheQueriedIntegratedAttribute) {
   using llmp::providers::cuda::CudaDeviceClass;
   using llmp::providers::cuda::DeviceClassOf;
-  using llmp::providers::cuda::TargetClass;
-  EXPECT_EQ(TargetClass(121), CudaDeviceClass::kUnified);
-  EXPECT_EQ(TargetClass(86), CudaDeviceClass::kDiscrete);
-  EXPECT_EQ(TargetClass(120), CudaDeviceClass::kDiscrete);
   EXPECT_EQ(DeviceClassOf(Gb10()), CudaDeviceClass::kUnified);
   EXPECT_EQ(DeviceClassOf(Rtx3080Ti()), CudaDeviceClass::kDiscrete);
 
@@ -248,15 +244,11 @@ TEST(DescribeCuda, ClassMustMatchTheTargetedArchitecture) {
   facts.devices[0].integrated = false;
   llmp::base::Report report = Describe(facts);
   EXPECT_EQ(Value(report, "GPU 0: NVIDIA GB10", "class"), "discrete (its own device memory)");
-  EXPECT_THAT(report.problems,
-              ElementsAre("GPU 0 is sm_121 but discrete, and this build's sm_121 code is for the "
-                          "GB10's unified memory (D-004)"));
+  EXPECT_THAT(report.problems, IsEmpty());
 
   facts = WorkstationFacts();
   facts.devices[0].integrated = true;
-  EXPECT_THAT(Describe(facts).problems,
-              ElementsAre("GPU 0 is sm_86 but integrated, and this build targets sm_86 as a "
-                          "discrete GPU (D-082)"));
+  EXPECT_THAT(Describe(facts).problems, IsEmpty());
 
   facts.devices[0].integrated.reset();
   EXPECT_EQ(DeviceClassOf(facts.devices[0]), std::nullopt);

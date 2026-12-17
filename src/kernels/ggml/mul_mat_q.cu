@@ -30,6 +30,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "kernels/ggml/cublas.h"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/mul_mat_q_glu.cuh"
 #include "kernels/ggml/mxfp4_mxfp8_mma.cuh"
@@ -246,7 +247,8 @@ void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& con
 
 bool Iq2Occ2Pair(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second,
                  bool compact_experts) {
-  return compact_experts && Device(launch).cc == GGML_CUDA_CC_GB10 &&
+  // Measured on the GB10 (patch 0021): its profile, not its number.
+  return compact_experts && internal::IntegratedBlockScaledDevice(launch.device()) &&
          IsMulMatIdQPairIq2Occ2(first, second);
 }
 
@@ -279,7 +281,9 @@ bool Mxfp4Mxfp8ImageAvailable(const ggml_tensor* node, int cc) {
 bool GluPair(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second,
              bool compact_experts) {
   const int cc = Device(launch).cc;
-  if (!compact_experts || cc != GGML_CUDA_CC_GB10 ||
+  // Measured on the GB10: its profile (IntegratedBlockScaledDevice), not its
+  // number; the launch (mul_mat_q_glu.cu) checks the same.
+  if (!compact_experts || !internal::IntegratedBlockScaledDevice(launch.device()) ||
       !IsMulMatIdQPairGluPair(first, second)) {
     return false;
   }
@@ -1773,7 +1777,8 @@ std::expected<void, KernelFailure> RunExpertProducts(
   const bool iq2_occ2 = Iq2Occ2Pair(launch, first, second, compact_experts);
   if (glu != nullptr && !GluPair(launch, first, second, compact_experts)) {
     return Rejected(
-        "the pair activation write-back takes the GB10 IQ2_XXS, IQ2_XS and MXFP4 F8 pairs only");
+        "the pair activation write-back takes the measured-profile IQ2_XXS, IQ2_XS and MXFP4 F8 "
+        "pairs only");
   }
   if (relu2_q8 != nullptr && !MulMatIdQCompactRelu2Q8Supported(launch, first)) {
     return Rejected("the relu2 Q8 write-back takes Ampere+ compact IQ2_XXS expert products only");

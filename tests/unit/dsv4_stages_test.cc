@@ -53,6 +53,7 @@
 #include "ggml.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
@@ -678,8 +679,9 @@ TEST_F(Dsv4StagesTest, D512FlashAttentionReadsF16QueriesAsItRoundsF32Ones) {
 }
 
 TEST_F(Dsv4StagesTest, TheDs4HcaCoreReadsF16QueriesAsItRoundsF32Ones) {
-  if (ComputeCapability() != 1210) {
-    GTEST_SKIP() << "the ds4 HCA core is GB10 only";
+  if (!kg::internal::IntegratedBlockScaledDevice(0)) {
+    GTEST_SKIP()
+        << "the ds4 HCA core runs on the measured profile only (IntegratedBlockScaledDevice)";
   }
   constexpr std::int64_t kRaw = 256;
   constexpr std::int64_t kCompressed = 256;
@@ -730,8 +732,8 @@ TEST_F(Dsv4StagesTest, TheDs4HcaCoreReadsF16QueriesAsItRoundsF32Ones) {
 }
 
 TEST_F(Dsv4StagesTest, OutputAsCoalescedRepackGivesTheSameProduct) {
-  if (ComputeCapability() != 1210 || !kg::Dsv4OutASupported(launch())) {
-    GTEST_SKIP() << "output-A is measured on GB10 only";
+  if (!kg::Dsv4OutASupported(launch())) {
+    GTEST_SKIP() << "output-A runs on the measured profile only (Dsv4OutASupported)";
   }
   auto* w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_Q8_0, 4096, 1024, 8),
                   RandomBlocks(GGML_TYPE_Q8_0, 4096, 8192, 411, {0}, 1.0f / 4096));
@@ -1045,8 +1047,8 @@ TEST_F(Dsv4StagesTest, DenseQ8PairsShareOneQuantizationExactly) {
 }
 
 TEST_F(Dsv4StagesTest, TheIq2PairWritesItsActivationAndTheDownProductsInputExactly) {
-  if (ComputeCapability() != 1210) {
-    GTEST_SKIP() << "the IQ2 occupancy-two pair is GB10 only";
+  if (!kg::internal::IntegratedBlockScaledDevice(0)) {
+    GTEST_SKIP() << "the IQ2 occupancy-two pair runs on the measured profile only";
   }
   // The measured shape: 256 experts, six routes a token, a full 4,096-token
   // chunk and a prompt's last, partial one; the community GGUF's IQ2_XXS
@@ -1235,8 +1237,8 @@ TEST_F(Dsv4StagesTest, Iq2CompactRelu2Q8MatchesSeparateRelu2AndCompactDown) {
 }
 
 TEST_F(Dsv4StagesTest, Mxfp4AndNvfp4ExpertPairAndGluWriteBackMatchSeparateProducts) {
-  if (ComputeCapability() != 1210) {
-    GTEST_SKIP() << "MXFP4/NVFP4 Blackwell MMA expert pair and GluPair require GB10";
+  if (!kg::internal::IntegratedBlockScaledDevice(0)) {
+    GTEST_SKIP() << "the MXFP4/NVFP4 expert pair and GluPair run on the measured profile only";
   }
   const auto quantized_fp4 = [](ggml_type type, std::int64_t k, std::int64_t rows,
                                 std::uint64_t seed) {
@@ -1378,8 +1380,8 @@ TEST_F(Dsv4StagesTest, Mxfp4AndNvfp4ExpertPairAndGluWriteBackMatchSeparateProduc
 }
 
 TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
-  if (ComputeCapability() != 1210) {
-    GTEST_SKIP() << "the compact GLU pair kernels target the GB10";
+  if (!kg::internal::IntegratedBlockScaledDevice(0)) {
+    GTEST_SKIP() << "the compact GLU pair kernels run on the measured profile only";
   }
   struct Case {
     ggml_type up_type;

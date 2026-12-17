@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "3a085a3f64cc67ab27d984349519bbe8e9d24f868c36e047544be345df5bf84e",
-  "heads.1": "25ce645d6a05a6aa3c34ada77999ddb5234e0a87729df5294a4abe084eb19fb2",
-  "history.0": "ccb9feacedebdc6c3c095c734b1fb19d8ba96b9d243b82ab32c531f85af3f4a8",
-  "history.1": "f0101e2c861fa01760f9939e1cd03f83b9294146e3e281e20f9b452588835e45",
-  "logits.0": "702a3118b05de321f697cfdde538eca0ec10986025667f12fe69c2e9210a4939",
-  "logits.1": "14b7a90b7a03518f3dbb59e87422f6c05bdf1d565345599688b8b2b2a7ca7a4d",
-  "state.0": "99e7e84c9b939bdc4504ce621ac5be92eb6f876ea6123fd3500a4c8b7e0c1aba:14:38",
-  "state.1": "99e7e84c9b939bdc4504ce621ac5be92eb6f876ea6123fd3500a4c8b7e0c1aba:14:38",
-  "state.2": "80141b69baf9d9361800893cbfb392b86a6b9ae9d924b0acce77887b528fb29f:22:38",
-  "tokens.0": "504,359,49300,837,198,285,638,7626",
-  "tokens.1": "9536,6298,10702,87,16,65,659,681"
+  "heads.0": "f4d17553e8a9646519bee610a09c3098cc1fd641668d67904bacce7403d0fe36",
+  "heads.1": "3ebf714bf69ad4ba9b36dcf8a1b727d1118f6df38daf1b45611b5ead617da95a",
+  "history.0": "f4ad339ccee238877b9552cf812b2cf229f64c41070b8c06a6f9dab50707c1a3",
+  "history.1": "7db749875f33df26fc437d08c00add612040c2ce1d25fa87322bb6274e7246bb",
+  "logits.0": "39ec2581a7c3cb1506330e01ad68ecb9d11d9b7b8c4db42256541b1ad1d42449",
+  "logits.1": "1d6b57c3f8d9997afce530abf7ce6a15fbc6b122551618d120061a6ac7dbb615",
+  "state.0": "9243b10f609d06321d5ff3cca416365343c8f97929b4643ef3ee0700542ed57a:14:38",
+  "state.1": "9243b10f609d06321d5ff3cca416365343c8f97929b4643ef3ee0700542ed57a:14:38",
+  "state.2": "d26e9317707d39236418387a0cbf5b5aa5ed352a38981dddc45b203f09f5a3f5:22:38",
+  "tokens.0": "5628,59,77,63,30,1510,248046,63",
+  "tokens.1": "1510,248046,63,632,44816,0,8020,3568"
  },
  "family": "qwen38_gguf",
- "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
+ "provenance": "spark (GB10), M6 slice F16, 2026-12-17: main 3c1be7502 plus F16's changes (qwen38_engine_serving_gpu_test with history_rows 0) and F12's micro-tuner cache, spark-native narrowed to sm_121. Re-recorded because heads, tokens, rows and states moved (every key; heads.0 before any decode) after the 2026-11-30 recording: M3.7-M3.10 kernel changes and the artifact's 2026-12-15 re-import (same stable ID, content eb498d72...); not bisected. Quality: the GGUF depth-2k teacher-forced quality gate (docs/experiments/m35-g4-fa-accumulation/qgate, committed bounds-qwen38-gguf-depth2k.json) passes on this artifact against llama.cpp v0.6.0 (PPL -0.90%, mean |dNLL| 0.165, 64 hard of 2047; bounds 2.0%, 0.221, 231) and b13043 (PPL -1.65%, mean |dNLL| 0.174, 75 hard) (jobs m6-f16-all1 steps 10-13). Two recording processes gave identical digests (m6-f16-run2 steps 5-6). RE-114."
 }

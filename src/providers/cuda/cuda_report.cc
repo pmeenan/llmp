@@ -181,23 +181,13 @@ void DescribeDevice(const CudaFacts& facts, const CudaDeviceFacts& device, base:
   if (!targeted) {
     return;
   }
-  // The build's code for this architecture assumes its class of memory:
-  // the GB10's unified budget (D-004) or a discrete GPU's own (D-082).
-  const int architecture = (device.major * 10) + device.minor;
-  if (const auto device_class = DeviceClassOf(device); !device_class) {
+  // Whether memory is unified (D-004) or the GPU's own (D-082) is the
+  // queried integrated attribute, whatever the architecture.
+  if (!DeviceClassOf(device)) {
     report.problems.push_back(std::format(
         "GPU {} does not report whether it is integrated, so whether its memory is unified or "
         "discrete is unknown (D-082)",
         device.ordinal));
-  } else if (*device_class != TargetClass(architecture)) {
-    report.problems.push_back(
-        TargetClass(architecture) == CudaDeviceClass::kUnified
-            ? std::format("GPU {} is sm_{} but discrete, and this build's sm_{} code is for the "
-                          "GB10's unified memory (D-004)",
-                          device.ordinal, architecture, architecture)
-            : std::format("GPU {} is sm_{} but integrated, and this build targets sm_{} as a "
-                          "discrete GPU (D-082)",
-                          device.ordinal, architecture, architecture));
   }
   if (device.compute_mode == CudaComputeMode::kProhibited) {
     report.problems.push_back(std::format(
@@ -312,10 +302,6 @@ std::optional<CudaDeviceClass> DeviceClassOf(const CudaDeviceFacts& device) {
     return std::nullopt;
   }
   return *device.integrated ? CudaDeviceClass::kUnified : CudaDeviceClass::kDiscrete;
-}
-
-CudaDeviceClass TargetClass(int architecture) {
-  return architecture == 121 ? CudaDeviceClass::kUnified : CudaDeviceClass::kDiscrete;
 }
 
 void DescribeCuda(const CudaFacts& facts, base::Report& report) {

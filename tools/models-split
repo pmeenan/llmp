@@ -11,7 +11,10 @@
 `mise run test:models` runs it, from the workstation. DIR is the source
 tree on every host (a path under the remote home, such as
 ~/src/llmp-wt/X), already synced and built there (`mise run build --
-spark-native --locked`); each host's `build/spark-native` lists its tests.
+spark-native --locked`); each host's `build/spark-native` lists its tests,
+and a host whose tree is not built is refused before anything starts. The
+jobs run `mise run test -- spark-native --no-build`: they never configure or
+build, since several run at once in one build directory.
 The `models` tests (with -R, those its regex also matches) are grouped by
 model (tests/unit/model_groups.json, which CMake also reads to label the
 suites `model:<group>` and `models-large`: a test belongs to the first group
@@ -116,6 +119,21 @@ def remote_dir(tree: str) -> str:
     if tree.startswith("~/"):
         return '"$HOME"/' + shlex.quote(tree[2:])
     return shlex.quote(tree)
+
+
+def check_built(host: str, tree: str) -> None:
+    """The jobs run with --no-build, so the host's tree must be configured and its test binaries built."""
+    build = f"{remote_dir(tree)}/build/{PRESET}"
+    # PRE_TEST discovery registers `<target>_NOT_BUILT` in place of a missing binary's tests.
+    script = (f"for f in CMakeCache.txt CTestTestfile.cmake llmp-receipt.json; do "
+              f'test -f {build}/"$f" || {{ echo "no build/{PRESET}/$f"; exit 0; }}; done; '
+              f"ctest=$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' {build}/CMakeCache.txt); "
+              f'listing=$("$ctest" --test-dir {build} -N) || {{ echo "ctest -N failed"; exit 0; }}; '
+              "printf '%s\\n' \"$listing\" | grep -m 3 _NOT_BUILT || true")
+    problem = ssh(host, script).stdout.strip()
+    if problem:
+        raise SetupError(f"{host}: {tree} is not built ({problem}); build the tree first: "
+                         f"`~/.local/bin/mise run build -- {PRESET} --locked` there, as a spark-job --shared job")
 
 
 def list_tests(host: str, tree: str) -> list[str]:
@@ -381,7 +399,7 @@ def start_job(job: Job, args, ctest_args: list[str]) -> None:
                   f'cat > "$HOME"/{q_listing} <<\'EOF\'\n' + "\n".join(job.tests) + "\nEOF")
     # Each CTest test here is one `models` suite, which loads its checkpoint: a longer per-test
     # timeout than spark-job's default 900 s (RE-089), still far below the job's.
-    test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {shlex.quote(PRESET)} --locked -- --tests-from-file \"$HOME\"/{q_listing} "
+    test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {shlex.quote(PRESET)} --no-build -- --tests-from-file \"$HOME\"/{q_listing} "
             f"--test-output-size-passed 4194304 --test-output-size-failed 4194304 --output-junit \"$HOME\"/{q_junit} {shlex.join(ctest_args)}").strip()
     timeout = args.timeout or share_timeout(job.expected)
     # -C names the tree; each job is its own owner under it (spark-job admits one waiting ticket per owner,
@@ -512,6 +530,8 @@ def main() -> int:
     hosts = [h for h in args.hosts.split(",") if h]
     pins = dict(p.split("=", 1) for p in args.pin)
     try:
+        for host in hosts:
+            check_built(host, args.tree)
         tests = list_tests(hosts[0], args.tree)
         for host in hosts[1:]:
             other = set(list_tests(host, args.tree))

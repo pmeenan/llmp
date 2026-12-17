@@ -89,6 +89,10 @@ bool CompiledForBlockScaledMma(std::uint32_t arch);
 // any further `needs` bits, and this build has their exact SASS for `arch`.
 bool BlockScaledMmaRuns(std::uint32_t arch, std::uint32_t needs = 0);
 
+// The measured integrated profile (execution/registry.h), which the module's
+// GB10-measured fast paths and tunings key on.
+using execution::IntegratedBlockScaledProfile;
+
 // Upstream's choice of its vector kernel (MMVQ) for a product of weights
 // in `weights` over `columns` activation columns on an NVIDIA device of
 // `arch` (ggml_cuda_should_use_mmvq at the pin, mmvq.cu, with GGML's

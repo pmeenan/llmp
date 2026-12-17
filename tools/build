@@ -5,6 +5,7 @@
 
     tools/build build [PRESET...] [--fresh] [--locked] [--modules LIST]
     tools/build test [PRESET...] [--host HOST | --gpu] [--fresh] [--locked] [--modules LIST] [-- CTEST_ARGS...]
+    tools/build test [PRESET...] --no-build [--gpu] [-- CTEST_ARGS...]
     tools/build deploy --host HOST [PRESET] [--fresh] [--locked] [--modules LIST]
     tools/build package [--fresh]
 
@@ -21,7 +22,10 @@ HOST and its tests, GPU tests included, run there over SSH; `cross-tsan`
 runs only that way. With --gpu, a native build (`native`) runs only its
 `gpu-discrete` tests, one at a time, on this host's discrete GPU with its
 driver (test preset `native-gpu`, D-082); nothing runs them by default, and
-on a shared host they belong under its lock for GPU work. `deploy` copies a
+on a shared host they belong under its lock for GPU work. With --no-build,
+nothing is configured or built: CTest runs on what build/<PRESET> already
+holds (stale or not), which is what jobs running side by side on one tree
+need, and a directory that is not configured is refused. `deploy` copies a
 cross build's executables and test files to HOST under
 ~/.cache/llmp/deploy/. Remote hosts are never implied
 (D-012): name one.
@@ -189,6 +193,18 @@ def configured_sdk(preset: str) -> str | None:
     except OSError:
         pass
     return None
+
+
+def require_configured(sdk: sdklib.Sdk, preset: str) -> None:
+    """For --no-build: build/<preset> must hold a completed configure with this SDK."""
+    hint = f"build the tree first: `mise run build -- {preset}` (with the options it is built with)"
+    # CMakeLists.txt removes the receipt first and writes it last, so it marks a completed configure.
+    for name in ("CMakeCache.txt", "CTestTestfile.cmake", "llmp-receipt.json"):
+        if not (build_dir(preset) / name).is_file():
+            raise SdkError(f"build/{preset} is not configured (no {name}); {hint}")
+    previous = configured_sdk(preset)
+    if not previous or os.path.normpath(previous) != os.path.normpath(sdk.root):
+        raise SdkError(f"build/{preset} was configured with {previous or 'no SDK'}, not {sdk.root}; {hint}")
 
 
 def normalize_modules(modules: str) -> str:
@@ -485,6 +501,8 @@ def main() -> int:
             where.add_argument("--host", help="run the cross build's tests on this host over SSH")
             where.add_argument("--gpu", action="store_true",
                                help="run only the native build's gpu-discrete tests on this host's GPU")
+            sub.add_argument("--no-build", action="store_true",
+                             help="run the tests on the already built tree, without configuring or building")
     sub = commands.add_parser("deploy", help="build, then copy the cross build to a host")
     sub.add_argument("preset", nargs="?", default="cross", metavar="PRESET")
     sub.add_argument("--host", required=True, help="the SSH host to copy to")
@@ -497,6 +515,11 @@ def main() -> int:
     args = parser.parse_args(argv)
     if ctest_args and args.command != "test":
         parser.error("arguments after `--` go to CTest, for `test` only")
+
+    no_build = getattr(args, "no_build", False)
+    if no_build and (args.host or args.fresh or args.locked or args.target or args.modules != "default"):
+        parser.error("--no-build configures and builds nothing: it takes no --host, --fresh, --locked, "
+                     "--modules or --target")
 
     sdk = ready_sdk()
     if args.command == "package":
@@ -527,7 +550,10 @@ def main() -> int:
     control = ssh_control_path() if remote else None
     targets = getattr(args, "target", None)
     for preset in presets:
-        build(sdk, preset, args.fresh, args.locked, targets, args.modules)
+        if no_build:
+            require_configured(sdk, preset)
+        else:
+            build(sdk, preset, args.fresh, args.locked, targets, args.modules)
         if args.command == "deploy":
             deploy(sdk, preset, args.host, control)
         elif args.command == "test":

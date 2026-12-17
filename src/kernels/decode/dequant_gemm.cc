@@ -24,19 +24,10 @@
 #include <mutex>
 
 #include "kernels/decode/launch.h"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
-
-int DeviceComputeCapability(int device) {
-  int major = 0;
-  int minor = 0;
-  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
-    return 0;
-  }
-  return (major * 10) + minor;
-}
 
 struct Descriptors {
   cublasLtMatmulDesc_t op = nullptr;
@@ -199,13 +190,15 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
   }
   int device = -1;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  // The cuBLASLt heuristic picks were measured on the integrated profile
+  // (bandwidth-bound memory; execution::IntegratedBlockScaledProfile).
   thread_local int cached_device = -1;
-  thread_local int cached_cc = 0;
+  thread_local bool cached_profile = false;
   if (cached_device != device) {
     cached_device = device;
-    cached_cc = DeviceComputeCapability(device);
+    cached_profile = ::llmp::kernels::device::IntegratedBlockScaledDevice(device);
   }
-  if (cached_cc != 121) return false;
+  if (!cached_profile) return false;
 
   const std::uint32_t align_a = PointerAlignment(a_addr);
   const std::uint32_t align_b = PointerAlignment(b_addr);

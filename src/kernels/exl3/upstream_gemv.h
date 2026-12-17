@@ -28,10 +28,15 @@
 
 namespace llmp::kernels::exl3 {
 
-// Upstream's compute-capability classes (quant/exl3_devctx.cuh) and how
-// DevCtx::get_cc assigns them from a device's major and minor version.
+// Upstream's compute-capability classes (quant/exl3_devctx.cuh), whose
+// tuning tables (exl3_gemv_cfg and the like) are upstream data. DevCtx::get_cc
+// assigns them from a device's major and minor version; we assign them from
+// the central probe's queried features (execution::FeaturesForArch), which
+// gives every NVIDIA device upstream's class (Blackwell: block-scaled MMA;
+// Hopper: TMA; Ada: hardware FP8; Ampere: BF16 MMA) and an unknown provider's
+// device the oldest.
 enum class CcClass : int { kOld = 1, kAmpere = 2, kAda = 3, kHopper = 4, kBlackwell = 5 };
-CcClass UpstreamCcClass(int major, int minor);
+CcClass UpstreamCcClass(std::uint32_t features);
 
 // The codebooks, as upstream numbers them: 0 3INST, 1 mcg, 2 mul1.
 inline constexpr int kCodebookMcg = 1;

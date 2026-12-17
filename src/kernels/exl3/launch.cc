@@ -208,7 +208,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
   }
   auto result = std::unique_ptr<LaunchContext>(new LaunchContext(
       device, execution, stream, *native, locks, sm_count, static_cast<std::uint64_t>(l2_cache),
-      UpstreamCcClass(major, minor), arch, features, fp8_prompt_moe_compiled));
+      UpstreamCcClass(features), arch, features, fp8_prompt_moe_compiled));
   result->needs_zero_ = defer_zero;
   return result;
 }
@@ -423,10 +423,9 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     args.svh[0] = Pointer(o.weights.svh);
     args.y[0] = Pointer(o.y);
     args.size_n[0] = o.weights.n;
-    const int status = llmp_exl3::Gemv128PdlLaunch(args, o.weights.bits,
-                                                   UpstreamCodebook(o.weights.codebook),
-                                                   o.output == Output::kF32, sm_count_, kLockBytes,
-                                                   (features_ & execution::kPdl) != 0U, *stream);
+    const int status = llmp_exl3::Gemv128PdlLaunch(
+        args, o.weights.bits, UpstreamCodebook(o.weights.codebook), o.output == Output::kF32,
+        sm_count_, kLockBytes, (features_ & execution::kPdl) != 0U, *stream);
     if (status == 0) {
       return End({});
     }
@@ -480,10 +479,9 @@ std::expected<void, KernelFailure> LaunchContext::Gemv(const LinearOperands& o,
   if (auto checked = CheckGemv(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  const void* kernel =
-      llmp_exl3::GemvKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
-                            o.output == Output::kF32, o.m == 1 ? 0 : 1, plan.config,
-                            o.weights.half_bit);
+  const void* kernel = llmp_exl3::GemvKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
+                                             o.output == Output::kF32, o.m == 1 ? 0 : 1,
+                                             plan.config, o.weights.half_bit);
   auto stream = Begin();
   if (!stream) {
     return std::unexpected(stream.error());
@@ -542,10 +540,9 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
     args.svh[1] = Pointer(o.second.svh);
     args.y[1] = Pointer(o.y + matrix_bytes);
     args.size_n[1] = o.second.n;
-    const int status = llmp_exl3::Gemv128PdlLaunch(args, o.first.bits,
-                                                   UpstreamCodebook(o.first.codebook),
-                                                   o.output == Output::kF32, sm_count_, kLockBytes,
-                                                   (features_ & execution::kPdl) != 0U, *stream);
+    const int status = llmp_exl3::Gemv128PdlLaunch(
+        args, o.first.bits, UpstreamCodebook(o.first.codebook), o.output == Output::kF32, sm_count_,
+        kLockBytes, (features_ & execution::kPdl) != 0U, *stream);
     if (status == 0) {
       return End({});
     }
@@ -978,15 +975,15 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
     const int bt = std::min(sub, o.tokens - t0);
     MoeFusedOperands sub_o = o;
     sub_o.tokens = bt;
-    sub_o.x = o.x + (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * x_elem_bytes);
+    sub_o.x =
+        o.x + (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * x_elem_bytes);
     sub_o.ids = o.ids + (static_cast<std::uint64_t>(t0) * o.ids_stride);
     sub_o.weights = o.weights + (static_cast<std::uint64_t>(t0) * o.weights_stride);
     sub_o.y = o.y + (static_cast<std::uint64_t>(t0) * static_cast<std::uint64_t>(lw) * 4ULL);
     const std::uint64_t x_half_addr = need_x_half ? sub_o.x_half : sub_o.x;
-    const bool chunk_heavy =
-        o.heavy_rows > 0 && bt > o.heavy_rows &&
-        (static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(bt)) >
-            static_cast<std::uint64_t>(o.heavy_rows);
+    const bool chunk_heavy = o.heavy_rows > 0 && bt > o.heavy_rows &&
+                             (static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(bt)) >
+                                 static_cast<std::uint64_t>(o.heavy_rows);
     if (!chunk_heavy) sub_o.heavy_rows = 0;
     {
       auto stream = Begin();

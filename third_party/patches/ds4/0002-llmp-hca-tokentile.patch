@@ -1012,7 +1012,7 @@ diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 @@ -16,8 +16,20 @@
    set_target_properties(llmp_ds4_d2r PROPERTIES
      CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-     CUDA_ARCHITECTURES "121a-real;${LLMP_CUDA_DISCRETE_SASS}")
+     CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
 +  # Only the reviewed original numerical helpers/core extracted from
 +  # ds4_cuda.cu, plus narrow launch wrappers. No ds4 runtime/cache code.
 +  set(attention "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/attention")
@@ -1023,7 +1023,7 @@ diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 +  target_compile_options(llmp_ds4_hca PRIVATE -O3 --use_fast_math -lineinfo --diag-suppress=177)
 +  set_target_properties(llmp_ds4_hca PROPERTIES
 +    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-+    CUDA_ARCHITECTURES "121a-real;${LLMP_CUDA_DISCRETE_SASS}")
++    CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
  else()
    # Every component target exists in CPU profiles, without CUDA includes
    # or links reaching llmpalooza's CPU-only model/plan modules.

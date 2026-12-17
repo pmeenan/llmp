@@ -133,6 +133,23 @@ constexpr std::uint32_t FeaturesForArch(std::uint32_t arch) {
   return features;
 }
 
+// Whether a device is of the profile the GB10-measured fast paths and
+// tunings stand for, from queried facts only: every feature the probe reports
+// for its architecture (block-scaled, FP4, FP8, F16/BF16/INT8 MMA, PDL, TMA,
+// clusters) and memory shared with the host (the provider's integrated
+// attribute, CUDA's cudaDevAttrIntegrated). The decisive fact at most sites
+// is memory bandwidth (upstream GGML measured its MMVQ prefetch as a loss on
+// the discrete, higher-bandwidth parts); integration is the queried fact
+// that separates the measured case today. Another integrated device of the
+// class (Jetson Thor) inherits them, untested; discrete parts and devices
+// without the features keep the generic default. Each site names what
+// decides it.
+constexpr bool IntegratedBlockScaledProfile(std::uint32_t arch, bool integrated) {
+  constexpr std::uint32_t kMeasured =
+      kInt8Mma | kF16Mma | kBf16Mma | kHwFp8 | kClusters | kPdl | kTma | kHwFp4 | kBlockScaledMma;
+  return integrated && (FeaturesForArch(arch) & kMeasured) == kMeasured;
+}
+
 // The device architectures (the provider's number: CUDA's major · 10 +
 // minor) and features an implementation runs on.
 struct DeviceRange {

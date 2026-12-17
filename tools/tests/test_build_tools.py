@@ -523,6 +523,52 @@ class TestDriverEnvironment(unittest.TestCase):
         self.assertIn("cross-tsan's tests run only on a Spark", stderr.getvalue())
 
 
+class NoBuild(unittest.TestCase):
+    SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="aarch64")
+
+    def drive(self, *argv, missing=None, configured="/sdk"):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("CMakeCache.txt", "CTestTestfile.cmake", "llmp-receipt.json"):
+                if name != missing:
+                    text = f"LLMP_SDK:PATH={configured}\n" if name == "CMakeCache.txt" else ""
+                    (pathlib.Path(root) / name).write_text(text)
+            with mock.patch.dict(os.environ, {"LLMP_CTEST_TIMEOUT": "2400"}), \
+                    mock.patch.object(sys, "argv", ["build", "test", "spark-native", "--no-build", *argv]), \
+                    mock.patch.object(build, "ready_sdk", return_value=self.SDK), \
+                    mock.patch.object(build, "build_dir", return_value=pathlib.Path(root)), \
+                    mock.patch.object(build, "run") as run:
+                try:
+                    self.assertEqual(build.main(), 0)
+                except BaseException:
+                    run.assert_not_called()
+                    raise
+        return run.call_args_list
+
+    def test_runs_only_ctest_with_the_preset_timeout_and_caller_arguments(self):
+        calls = self.drive("--", "--tests-from-file", "list.txt", "--output-junit", "out.xml")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args[0],
+                         [pathlib.Path("/sdk/bin/ctest"), "--preset", "spark-native", "--parallel", os.cpu_count() or 1,
+                          "--timeout", "2400", "--tests-from-file", "list.txt", "--output-junit", "out.xml"])
+        self.assertEqual(calls[0].args[1]["LLMP_SDK"], "/sdk")
+
+    def test_refuses_a_directory_without_a_completed_configure(self):
+        for name in ("CMakeCache.txt", "CTestTestfile.cmake", "llmp-receipt.json"):
+            with self.assertRaisesRegex(build.SdkError, f"not configured \\(no {name}\\); build the tree first"):
+                self.drive(missing=name)
+
+    def test_refuses_a_directory_configured_with_another_sdk(self):
+        with self.assertRaisesRegex(build.SdkError, "configured with /other, not /sdk; build the tree first"):
+            self.drive(configured="/other")
+
+    def test_takes_no_configure_build_or_deploy_options(self):
+        for options in (["--fresh"], ["--locked"], ["--modules", ""], ["--target", "x"], ["--host", "h"]):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                self.drive(*options)
+            self.assertIn("--no-build configures and builds nothing", stderr.getvalue())
+
+
 class PathMapping(unittest.TestCase):
     B, R = "/work/build/cross", "/home/u/.cache/llmp/deploy/cross-1"
 

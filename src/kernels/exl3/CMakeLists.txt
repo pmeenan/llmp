@@ -92,7 +92,7 @@ if(LLMP_CUDA)
   # hashed at build time into a generated source (module_digest.cmake), as
   # the GGML module does. A file added here without being listed fails the
   # next configure.
-  set(module_files ../device/mxfp8_cutlass.cu ../device/mxfp8_cutlass.h ../device/mxfp8_quant.cuh
+  set(module_files ../device/device_features.cuh ../device/mxfp8_cutlass.cu ../device/mxfp8_cutlass.h ../device/mxfp8_quant.cuh
                    CMakeLists.txt implementations.cc implementations.h launch.cc launch.h
                    launch_contract.h linear.cc linear.h mxfp8_recon.cu mxfp8_recon.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h heavy_moe.cu heavy_moe.h
                    recon_gemm.cc recon_gemm.h reconstruction_tuning.cc reconstruction_tuning.h upstream_gemv.cc upstream_gemv.h validate.cc

@@ -6,8 +6,11 @@ import importlib.machinery
 import importlib.util
 import argparse
 import io
+import os
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
@@ -136,6 +139,9 @@ class Partition(unittest.TestCase):
         self.assertEqual([h for h, _ in started], ["a"])
         self.assertIn('-C "$PWD" --owner "$PWD"/t-a --name t-a --timeout 3600', started[0][1])
         self.assertIn("--output-junit", started[0][1])
+        self.assertIn("LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- spark-native --no-build -- --tests-from-file",
+                      started[0][1])
+        self.assertNotIn("--locked", started[0][1])
         self.assertIn(("a", "~/.local/bin/spark-job kill t-a"), calls)
 
     def test_timeouts_scale_with_the_share(self):
@@ -199,6 +205,56 @@ class Partition(unittest.TestCase):
         write_text.assert_not_called()
         self.assertIn("meas-spark-dsv4", out.getvalue())
         self.assertIn("unit.Dsv4EngineTarget", out.getvalue())
+
+
+class BuiltTree(unittest.TestCase):
+    """check_built's remote script, run by a local shell against a fake tree and CTest."""
+
+    def check(self, listing="Test #1: unit.A", missing=None, ctest_exit=0):
+        with tempfile.TemporaryDirectory() as root:
+            build = pathlib.Path(root) / "a tree" / "build" / "spark-native"
+            build.mkdir(parents=True)
+            ctest = pathlib.Path(root) / "ctest"
+            ctest.write_text(f"#!/bin/sh\nprintf '%s\\n' '{listing}'\nexit {ctest_exit}\n")
+            ctest.chmod(0o755)
+            (build / "CMakeCache.txt").write_text(f"CMAKE_CTEST_COMMAND:INTERNAL={ctest}\n")
+            (build / "CTestTestfile.cmake").touch()
+            (build / "llmp-receipt.json").touch()
+            if missing:
+                (build / missing).unlink()
+
+            def local_ssh(host, script, check=True):
+                return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+
+            with mock.patch.object(split, "ssh", side_effect=local_ssh):
+                split.check_built("spark", os.path.join(root, "a tree"))
+
+    def test_a_built_tree_passes(self):
+        self.check()
+
+    def test_an_unconfigured_tree_is_refused(self):
+        for name in ("CMakeCache.txt", "CTestTestfile.cmake", "llmp-receipt.json"):
+            with self.assertRaisesRegex(split.SetupError, f"no build/spark-native/{name}.*build the tree first"):
+                self.check(missing=name)
+
+    def test_an_unbuilt_test_binary_is_refused(self):
+        with self.assertRaisesRegex(split.SetupError, "import_test_NOT_BUILT.*build the tree first"):
+            self.check(listing="Test #2: import_test_NOT_BUILT")
+
+    def test_a_tree_ctest_cannot_read_is_refused(self):
+        with self.assertRaisesRegex(split.SetupError, "ctest -N failed.*build the tree first"):
+            self.check(ctest_exit=8)
+
+    def test_an_unbuilt_host_stops_the_run_before_any_job(self):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["models-split", "--tree", "~/src/x"]), \
+                mock.patch.object(split, "check_built", side_effect=split.SetupError("spark: build the tree first")), \
+                mock.patch.object(split, "list_tests") as list_tests, \
+                mock.patch.object(split, "start_job") as start_job, redirect_stderr(stderr):
+            self.assertEqual(split.main(), 2)
+        list_tests.assert_not_called()
+        start_job.assert_not_called()
+        self.assertIn("build the tree first", stderr.getvalue())
 
 
 if __name__ == "__main__":

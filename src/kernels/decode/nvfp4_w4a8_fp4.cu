@@ -19,6 +19,7 @@
 #include <string>
 
 #include "kernels/decode/nvfp4_w4a8_fp4.h"
+#include "kernels/device/device_features.cuh"
 #include "kernels/device/nvfp4_quantize.cuh"
 
 namespace llmp::kernels::decode {
@@ -128,11 +129,9 @@ Status QuantizeNvfp4W4A8Fp4(const float* x, std::uint64_t x_stride, std::uint64_
       pdl = cached == 2;
     } else {
       cudaFuncAttributes attr{};
-      int major = 0;
-      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                cudaSuccess &&
-            major >= 9 && cudaFuncGetAttributes(&attr, QuantizeFp4) == cudaSuccess &&
-            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+            cudaFuncGetAttributes(&attr, QuantizeFp4) == cudaSuccess && attr.binaryVersion >= 90 &&
+            attr.ptxVersion >= 90;
       cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
     }
   }

@@ -133,11 +133,6 @@ std::string CudaVersionText(int version);
 // The device's class from its integrated attribute; nullopt if unknown.
 std::optional<CudaDeviceClass> DeviceClassOf(const CudaDeviceFacts& device);
 
-// The class of GPU this build's code for `architecture` is for: sm_121 is
-// the GB10's, unified; every other architecture a build targets is a
-// discrete GPU's (D-082).
-CudaDeviceClass TargetClass(int architecture);
-
 // Adds the `NVIDIA driver` section and one section per GPU, with the
 // problems and warnings they show. Only GPU 0 (kUsedDevice) is judged.
 void DescribeCuda(const CudaFacts& facts, base::Report& report);

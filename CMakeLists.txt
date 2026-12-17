@@ -336,17 +336,9 @@ endfunction()
 # above, so they build under the same toolchain and without exceptions.
 include(cmake/LlmpSources.cmake)
 llmp_sources_add()
-# Apply the profile's GPU-agnostic (or narrowed) CUDA architecture lists to
-# third-party CUDA libraries without modifying locked patches (D-143).
-if(LLMP_CUDA)
-  foreach(_llmp_tp_target IN ITEMS llmp_ggml_cuda llmp_ds4_d2r llmp_ds4_hca)
-    if(TARGET ${_llmp_tp_target})
-      set_target_properties(${_llmp_tp_target} PROPERTIES
-                            CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
-    endif()
-  endforeach()
-  # ExLlamaV3's build patch already takes CMAKE_CUDA_ARCHITECTURES (patch 0037).
-endif()
+# Third-party CUDA libraries take the profile's GPU-agnostic (or narrowed)
+# architecture lists in their own build patches (D-143): GGML's and DS4's
+# LLMP_CUDA_KERNEL_ARCHITECTURES, ExLlamaV3's CMAKE_CUDA_ARCHITECTURES (0037).
 if(TARGET llmp_pdfium)
   add_compile_definitions(LLMP_MODULE_PDF=1)
 else()

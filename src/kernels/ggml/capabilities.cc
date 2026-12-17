@@ -7463,6 +7463,8 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
   }
   if (!exact_arch && (q.features & ex::kHwFp4) != 0U) {
     for (const auto& gate : kConvGemmGates) {
+      // Measured gates for one device; a device without its own row and with
+      // hardware FP4 takes the GB10 row (the only measured FP4 device).
       if (gate.arch != 121) continue;
       if (gate_matches(gate)) {
         admitted = true;
@@ -8066,6 +8068,9 @@ bool IsIq2Q2VecQDenseEquivalent(const ex::CapabilityQuery& q, Encoding encoding)
   // 4-warp K-stride and shared-memory reduction order. On Ampere+ non-GB10
   // GPUs (MMVQ_PARAMETERS_GENERIC, arch >= 80), mmvq uses nwarps=4 for rows
   // 1..4 and VecQ uses W=4 (variant 0/2) when passes < 8 (lanes = (K/256)*8).
+  // Upstream GGML's own MMVQ_PARAMETERS_GB10 table (mmvq.cu) keys on the
+  // device number; this models upstream's routing, so it stays here in the
+  // module's probe, keyed as upstream keys it.
   if (q.arch == 121) return true;
   const std::uint64_t lanes = (q.k / 256) * 8;
   const std::uint64_t passes = (lanes + 127) / 128;
@@ -9493,6 +9498,8 @@ bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t colu
           default:
             return kMaxBatch;
         }
+      // Upstream's ggml_cuda_should_use_mmvq table, number for number: a model
+      // of upstream's routing (this module's probe), not a llmpalooza gate.
       case 1210:  // DGX Spark GB10
         return weights == Encoding::kQ2_K ? 6 : kMaxBatch;
       case 870:  // Jetson Orin

@@ -49,6 +49,7 @@
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
 #include "kernels/exl3/implementations.h"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/ggml_support.h"
@@ -70,7 +71,8 @@ namespace {
 using llmp::base::Bytes;
 
 // Whether this device's F16 cuBLAS products write F32 (mul_mat_cublas.cu
-// F32Output): the GB10 since F11, and Volta as upstream; other NVIDIA parts
+// F32Output): the GB10's measured profile since F11
+// (IntegratedBlockScaledDevice), and Volta as upstream; other NVIDIA parts
 // keep upstream's F16 output.
 bool F16ProductsWriteF32() {
   int device = 0;
@@ -80,7 +82,7 @@ bool F16ProductsWriteF32() {
     return false;
   }
   const int cc = (100 * props.major) + (10 * props.minor);
-  return cc == 700 || cc == 1210;
+  return cc == 700 || llmp::kernels::ggml::internal::IntegratedBlockScaledDevice(device);
 }
 using llmp::execution::CapabilityQuery;
 using llmp::execution::OperandFormat;
@@ -1287,6 +1289,9 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
 }
 
 TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) {
+  if (!llmp::kernels::ggml::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
   for (const auto& impl : llmp::kernels::decode::Implementations()) {
     impls.push_back(impl);
@@ -1483,6 +1488,9 @@ TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) 
 }
 
 TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
+  if (!llmp::kernels::ggml::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
   for (const auto& impl : llmp::kernels::decode::Implementations()) {
     impls.push_back(impl);
@@ -1531,6 +1539,9 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
 // implementation of the full registry (products, expert products, the GLU fusions, row
 // gathers) admits one, so none reads its codes unpermuted; planning selects it for products.
 TEST_F(GgmlCublasTest, PermutedAffineWeightsSelectOnlyTheirOwnDecoder) {
+  if (!llmp::kernels::ggml::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
   for (const auto& impl : llmp::kernels::decode::Implementations()) impls.push_back(impl);
   for (const auto& impl : llmp::kernels::exl3::Implementations()) impls.push_back(impl);
@@ -3124,7 +3135,42 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedTransposedOutputPlanAndLaunch) {
   const auto total = static_cast<std::size_t>(ggml_nelements(cont_ref));
   const std::vector<float> ref_f32 = Download(cont_addr, total);
   const std::vector<float> got_f32 = Download(strided_addr, total);
-  EXPECT_EQ(Bits(got_f32), Bits(ref_f32));
+  // Both against the FP64 product of the F16 inputs, in cont_ref's layout
+  // [M, heads, N]: cuBLAS may pick another algorithm (and summation order) for
+  // the strided output, so the two paths agree in quality, not in bits. Each
+  // error is relative to the element's sum of |w·x|; the strided path is held
+  // to the packed path's own error (twice it, or FP32 rounding at K=128).
+  std::vector<double> truth(total);
+  std::vector<double> magnitude(total);
+  for (std::int64_t n = 0; n < kN; ++n) {
+    for (std::int64_t h = 0; h < kBatchHeads; ++h) {
+      for (std::int64_t m = 0; m < kM; ++m) {
+        double sum = 0.0;
+        double abs_sum = 0.0;
+        for (std::int64_t k = 0; k < kK; ++k) {
+          const double wv =
+              ggml_fp16_to_fp32(w_h[static_cast<std::size_t>(k + (kK * (m + (kM * h))))]);
+          const double xv =
+              ggml_fp16_to_fp32(x_h[static_cast<std::size_t>(k + (kK * (h + (kBatchHeads * n))))]);
+          sum += wv * xv;
+          abs_sum += std::abs(wv * xv);
+        }
+        const auto at = static_cast<std::size_t>(m + (kM * (h + (kBatchHeads * n))));
+        truth[at] = sum;
+        magnitude[at] = std::max(abs_sum, 1e-30);
+      }
+    }
+  }
+  double worst_ref = 0.0;
+  double worst_got = 0.0;
+  for (std::size_t i = 0; i < total; ++i) {
+    worst_ref =
+        std::max(worst_ref, std::abs(static_cast<double>(ref_f32[i]) - truth[i]) / magnitude[i]);
+    worst_got =
+        std::max(worst_got, std::abs(static_cast<double>(got_f32[i]) - truth[i]) / magnitude[i]);
+  }
+  EXPECT_LE(worst_got, std::max(2.0 * worst_ref, static_cast<double>(kK) * 0x1p-24))
+      << "strided " << worst_got << " packed " << worst_ref;
 
   std::vector<ggml_fp16_t> got_f16_raw(total);
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -3133,7 +3179,8 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedTransposedOutputPlanAndLaunch) {
             cudaSuccess);
   double worst_f16 = 0.0;
   for (std::size_t i = 0; i < total; ++i) {
-    const auto ref_v = static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(ref_f32[i])));
+    const auto ref_v =
+        static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(static_cast<float>(truth[i]))));
     const auto got_v = static_cast<double>(ggml_fp16_to_fp32(got_f16_raw[i]));
     worst_f16 = std::max(worst_f16, std::abs(got_v - ref_v));
   }

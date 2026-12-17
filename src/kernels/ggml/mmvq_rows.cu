@@ -37,6 +37,8 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/device/device_features.cuh"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate.h"
@@ -51,7 +53,8 @@ namespace {
 
 // ---- From GGML's mmvq.cu (MIT) ----
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+// Upstream compiles these for the GB10 image only; here every image has
+// them and the host's IntegratedBlockScaledDevice selects them (kProfile).
 constexpr __host__ __device__ bool RowsShouldPrefetch(ggml_type type) {
   switch (type) {
     case GGML_TYPE_Q4_0:
@@ -74,7 +77,6 @@ constexpr __host__ __device__ bool RowsShouldPrefetch(ggml_type type) {
 __device__ __forceinline__ void RowsPrefetchL2(const void* p) {
   asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
 }
-#endif
 
 using VecDot = float (*)(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                          const int& kbx, const int& iqs);
@@ -188,7 +190,12 @@ enum RowsTable : std::uint8_t {
   kRowsGb10
 };
 
+// The table a kernel compiled with kProfile uses: upstream's GB10 table for
+// a device IntegratedBlockScaledDevice admits (chosen by the host, so every
+// image carries it), else this image's own.
+template <bool kProfile>
 constexpr __device__ RowsTable RowsDeviceTable() {
+  if constexpr (kProfile) return kRowsGb10;
 #if defined(RDNA4)
   return kRowsRdna4;
 #elif defined(RDNA3_0)
@@ -200,14 +207,14 @@ constexpr __device__ RowsTable RowsDeviceTable() {
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING && \
     __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
   return kRowsTuring;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-  return kRowsGb10;
 #else
   return kRowsGeneric;
 #endif
 }
 
-RowsTable RowsHostTable(int cc) {
+// `profile`: IntegratedBlockScaledDevice for the device, which takes
+// upstream's GB10 table (tuned for its memory bandwidth) in every image.
+RowsTable RowsHostTable(int cc, bool profile) {
   if (GGML_CUDA_CC_IS_RDNA4(cc)) {
     return kRowsRdna4;
   }
@@ -224,7 +231,7 @@ RowsTable RowsHostTable(int cc) {
       ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
     return kRowsTuring;
   }
-  if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
+  if (GGML_CUDA_CC_IS_NVIDIA(cc) && profile) {
     return kRowsGb10;
   }
   return kRowsGeneric;
@@ -317,8 +324,8 @@ constexpr __host__ __device__ int RowsPerBlock(ggml_type type, RowsTable table, 
 // `per_token` to one token of a mul_mat_id per grid z. Every column's
 // partial sums, their shared-memory reduction and the warp reduction are
 // the one-column kernel's.
-template <ggml_type type, int ncols, bool small_k, bool halve_iters, bool per_token>
-__launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
+template <ggml_type type, int ncols, bool small_k, bool halve_iters, bool per_token, bool kProfile>
+__launch_bounds__(RowsWarps(type, RowsDeviceTable<kProfile>(), small_k, halve_iters) *
                       ggml_cuda_get_physical_warp_size(),
                   1) __global__
     void MulMatVecQRowsKernel(const void* vx_ptr, const void* vy_ptr, const int32_t* ids_ptr,
@@ -338,7 +345,7 @@ __launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
   constexpr int vdr = RowsVdr(type);
-  constexpr RowsTable table_id = RowsDeviceTable();
+  constexpr RowsTable table_id = RowsDeviceTable<kProfile>();
   constexpr int nwarps = RowsWarps(type, table_id, small_k, halve_iters);
   constexpr int rows_per_cuda_block = RowsPerBlock(type, table_id, small_k, nwarps);
   constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -389,9 +396,8 @@ __launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
     // x block quant index when casting the quants to int
     const int kqs = vdr * (tid % (qi / vdr));
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10
     // start the next iterations' weight loads early
-    if constexpr (RowsShouldPrefetch(type)) {
+    if constexpr (kProfile && RowsShouldPrefetch(type)) {
       // loop iterations, not blocks; Q3_K and Q6_K keep the distance in
       // blocks they had with vdr 1 (llama.cpp v0.9.0)
       constexpr int pf_dist = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K ? 1 : 2;
@@ -407,7 +413,6 @@ __launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
         }
       }
     }
-#endif
 
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
@@ -512,15 +517,20 @@ void LaunchRows(const RowsArgs& a, RowsTable table, int warp_size, cudaStream_t 
   const uint3 sample_ratio_fd =
       init_fastdiv_values(static_cast<uint64_t>(a.nsamples_dst / a.nsamples_x));
   const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
+  // The kernel's table is the host's: upstream's GB10 table as kProfile.
+  const auto kernel =
+      table == kRowsGb10
+          ? MulMatVecQRowsKernel<type, ncols, small_k, halve_iters, per_token, true>
+          : MulMatVecQRowsKernel<type, ncols, small_k, halve_iters, per_token, false>;
   ggml_cuda_kernel_launch(
-      MulMatVecQRowsKernel<type, ncols, small_k, halve_iters, per_token>, params, a.vx, a.vy, a.ids,
-      a.dst, static_cast<uint32_t>(a.ncols_x), static_cast<uint32_t>(a.nrows_x), nchannels_y_fd,
-      static_cast<uint32_t>(a.stride_row_x), static_cast<uint32_t>(a.stride_col_y),
-      static_cast<uint32_t>(a.stride_col_dst), channel_ratio_fd,
-      static_cast<uint32_t>(a.stride_channel_x), static_cast<uint32_t>(a.stride_channel_y),
-      static_cast<uint32_t>(a.stride_channel_dst), sample_ratio_fd,
-      static_cast<uint32_t>(a.stride_sample_x), static_cast<uint32_t>(a.stride_sample_y),
-      static_cast<uint32_t>(a.stride_sample_dst), static_cast<uint32_t>(a.ids_stride));
+      kernel, params, a.vx, a.vy, a.ids, a.dst, static_cast<uint32_t>(a.ncols_x),
+      static_cast<uint32_t>(a.nrows_x), nchannels_y_fd, static_cast<uint32_t>(a.stride_row_x),
+      static_cast<uint32_t>(a.stride_col_y), static_cast<uint32_t>(a.stride_col_dst),
+      channel_ratio_fd, static_cast<uint32_t>(a.stride_channel_x),
+      static_cast<uint32_t>(a.stride_channel_y), static_cast<uint32_t>(a.stride_channel_dst),
+      sample_ratio_fd, static_cast<uint32_t>(a.stride_sample_x),
+      static_cast<uint32_t>(a.stride_sample_y), static_cast<uint32_t>(a.stride_sample_dst),
+      static_cast<uint32_t>(a.ids_stride));
 }
 
 // Row-invariant routed MUL_MAT_ID (D-092): matches patched GGML
@@ -670,8 +680,9 @@ bool SmallK(ggml_type type, RowsTable table, int cc, int blocks_per_row_x,
 // mul_mat_vec_q_switch_ncols_dst's one-column case (mmvq.cu:1068-1130):
 // the small-K and halved-iteration choices as ncols_dst = 1 makes them.
 template <ggml_type type>
-void LaunchType(const RowsArgs& a, bool per_token, int cc, int warp_size, cudaStream_t stream) {
-  const RowsTable table = RowsHostTable(cc);
+void LaunchType(const RowsArgs& a, bool per_token, int cc, bool profile, int warp_size,
+                cudaStream_t stream) {
+  const RowsTable table = RowsHostTable(cc, profile);
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
   constexpr int vdr = RowsVdr(type);
@@ -701,71 +712,71 @@ void LaunchType(const RowsArgs& a, bool per_token, int cc, int warp_size, cudaSt
   }
 }
 
-void LaunchSwitchType(ggml_type type, const RowsArgs& a, bool per_token, int cc, int warp_size,
-                      cudaStream_t stream) {
+void LaunchSwitchType(ggml_type type, const RowsArgs& a, bool per_token, int cc, bool profile,
+                      int warp_size, cudaStream_t stream) {
   switch (type) {
     case GGML_TYPE_Q4_0:
-      LaunchType<GGML_TYPE_Q4_0>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q4_0>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q4_1:
-      LaunchType<GGML_TYPE_Q4_1>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q4_1>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q5_0:
-      LaunchType<GGML_TYPE_Q5_0>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q5_0>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q5_1:
-      LaunchType<GGML_TYPE_Q5_1>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q5_1>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ4_NL:
-      LaunchType<GGML_TYPE_IQ4_NL>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ4_NL>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q8_0:
-      LaunchType<GGML_TYPE_Q8_0>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q8_0>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q2_K:
-      LaunchType<GGML_TYPE_Q2_K>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q2_K>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ2_XXS:
-      LaunchType<GGML_TYPE_IQ2_XXS>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ2_XXS>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_MXFP4:
-      LaunchType<GGML_TYPE_MXFP4>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_MXFP4>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q4_K:
-      LaunchType<GGML_TYPE_Q4_K>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q4_K>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q5_K:
-      LaunchType<GGML_TYPE_Q5_K>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q5_K>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q6_K:
-      LaunchType<GGML_TYPE_Q6_K>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q6_K>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ2_XS:
-      LaunchType<GGML_TYPE_IQ2_XS>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ2_XS>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ2_S:
-      LaunchType<GGML_TYPE_IQ2_S>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ2_S>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ3_XXS:
-      LaunchType<GGML_TYPE_IQ3_XXS>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ3_XXS>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q2_0:
-      LaunchType<GGML_TYPE_Q2_0>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q2_0>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_Q3_K:
-      LaunchType<GGML_TYPE_Q3_K>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_Q3_K>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ1_S:
-      LaunchType<GGML_TYPE_IQ1_S>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ1_S>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ3_S:
-      LaunchType<GGML_TYPE_IQ3_S>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ3_S>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_IQ4_XS:
-      LaunchType<GGML_TYPE_IQ4_XS>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_IQ4_XS>(a, per_token, cc, profile, warp_size, stream);
       break;
     case GGML_TYPE_NVFP4:
-      LaunchType<GGML_TYPE_NVFP4>(a, per_token, cc, warp_size, stream);
+      LaunchType<GGML_TYPE_NVFP4>(a, per_token, cc, profile, warp_size, stream);
       break;
     default:
       break;  // refused by the plan
@@ -773,8 +784,8 @@ void LaunchSwitchType(ggml_type type, const RowsArgs& a, bool per_token, int cc,
 }
 
 template <ggml_type type>
-int OriginalRowBlock(int k, int cc, int warp_size) {
-  const RowsTable table = RowsHostTable(cc);
+int OriginalRowBlock(int k, int cc, bool profile, int warp_size) {
+  const RowsTable table = RowsHostTable(cc, profile);
   const int blocks = k / ggml_cuda_type_traits<type>::qk;
   const int per_warp = RowsVdr(type) * warp_size / ggml_cuda_type_traits<type>::qi;
   const bool small = SmallK(type, table, cc, blocks, per_warp);
@@ -787,13 +798,14 @@ int OriginalRowBlock(int k, int cc, int warp_size) {
 
 int MmvqRowsPerBlock(const LaunchContext& launch, const ggml_tensor* node) {
   const auto& device = ggml_cuda_info().devices[launch.device()];
+  const bool profile = internal::IntegratedBlockScaledDevice(launch.device());
   const auto* w = node->src[0];
   const bool routed = node->op == GGML_OP_MUL_MAT_ID;
   const auto columns = routed ? node->ne[2] : node->src[1]->ne[1];
   if (columns > 1) {
     // The pinned dedicated MoE multi-token kernel uses two rows; dense
     // ncols2..8 uses two for generic/Turing/GB10 tables, one for RDNA.
-    const auto table = RowsHostTable(device.cc);
+    const auto table = RowsHostTable(device.cc, profile);
     return routed || table == kRowsGeneric || table == kRowsGcn || table == kRowsTuring ||
                    table == kRowsGb10
                ? 2
@@ -801,67 +813,67 @@ int MmvqRowsPerBlock(const LaunchContext& launch, const ggml_tensor* node) {
   }
   switch (w->type) {
     case GGML_TYPE_Q4_0:
-      return OriginalRowBlock<GGML_TYPE_Q4_0>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q4_0>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q4_1:
-      return OriginalRowBlock<GGML_TYPE_Q4_1>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q4_1>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q5_0:
-      return OriginalRowBlock<GGML_TYPE_Q5_0>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q5_0>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q5_1:
-      return OriginalRowBlock<GGML_TYPE_Q5_1>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q5_1>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_IQ4_NL:
-      return OriginalRowBlock<GGML_TYPE_IQ4_NL>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ4_NL>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                 device.warp_size);
     case GGML_TYPE_Q8_0:
-      return OriginalRowBlock<GGML_TYPE_Q8_0>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q8_0>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q2_K:
-      return OriginalRowBlock<GGML_TYPE_Q2_K>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q2_K>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_IQ2_XXS:
-      return OriginalRowBlock<GGML_TYPE_IQ2_XXS>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ2_XXS>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                  device.warp_size);
     case GGML_TYPE_MXFP4:
-      return OriginalRowBlock<GGML_TYPE_MXFP4>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_MXFP4>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                device.warp_size);
     case GGML_TYPE_Q4_K:
-      return OriginalRowBlock<GGML_TYPE_Q4_K>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q4_K>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q5_K:
-      return OriginalRowBlock<GGML_TYPE_Q5_K>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q5_K>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q6_K:
-      return OriginalRowBlock<GGML_TYPE_Q6_K>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q6_K>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_IQ2_XS:
-      return OriginalRowBlock<GGML_TYPE_IQ2_XS>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ2_XS>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                 device.warp_size);
     case GGML_TYPE_IQ3_XXS:
-      return OriginalRowBlock<GGML_TYPE_IQ3_XXS>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ3_XXS>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                  device.warp_size);
     case GGML_TYPE_Q2_0:
-      return OriginalRowBlock<GGML_TYPE_Q2_0>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q2_0>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_Q3_K:
-      return OriginalRowBlock<GGML_TYPE_Q3_K>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_Q3_K>(static_cast<int>(w->ne[0]), device.cc, profile,
                                               device.warp_size);
     case GGML_TYPE_IQ1_S:
-      return OriginalRowBlock<GGML_TYPE_IQ1_S>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ1_S>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                device.warp_size);
     case GGML_TYPE_IQ2_S:
-      return OriginalRowBlock<GGML_TYPE_IQ2_S>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ2_S>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                device.warp_size);
     case GGML_TYPE_IQ3_S:
-      return OriginalRowBlock<GGML_TYPE_IQ3_S>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ3_S>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                device.warp_size);
     case GGML_TYPE_IQ4_XS:
-      return OriginalRowBlock<GGML_TYPE_IQ4_XS>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_IQ4_XS>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                 device.warp_size);
     case GGML_TYPE_NVFP4:
-      return OriginalRowBlock<GGML_TYPE_NVFP4>(static_cast<int>(w->ne[0]), device.cc,
+      return OriginalRowBlock<GGML_TYPE_NVFP4>(static_cast<int>(w->ne[0]), device.cc, profile,
                                                device.warp_size);
     default:
       return 0;  // the ordinary plan rejects unknown geometry
@@ -966,7 +978,8 @@ std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_te
     a.stride_sample_dst = static_cast<int>(s3);
     a.ids_stride = has_ids ? static_cast<int>(elements(ids->nb[1], ids)) : 0;
     const auto& info = ggml_cuda_info().devices[device];
-    LaunchSwitchType(src0->type, a, has_ids, info.cc, info.warp_size, stream);
+    LaunchSwitchType(src0->type, a, has_ids, info.cc, internal::IntegratedBlockScaledDevice(device),
+                     info.warp_size, stream);
   });
 }
 
@@ -2116,7 +2129,7 @@ DeviceGemvProps GetDeviceGemvProps(int device) {
       major = 0;
     }
   }
-  const bool has_pdl = ok && major >= 9;
+  const bool has_pdl = ok && ::llmp::kernels::device::SupportsPdl(device);
   if (ok && device >= 0 && device < 16) {
     const auto idx = static_cast<std::size_t>(device);
     cached_nsm[idx].store(nsm, std::memory_order_relaxed);
@@ -2140,11 +2153,9 @@ void LaunchFloat16Vec256Pdl(KernelFn fn, dim3 grid, unsigned int threads, int de
       pdl = cached == 2;
     } else {
       cudaFuncAttributes attr{};
-      int major = 0;
-      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                cudaSuccess &&
-            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+            cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.binaryVersion >= 90 &&
+            attr.ptxVersion >= 90;
       if (device < 16) cache[dev_idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
     }
   }
@@ -2979,11 +2990,9 @@ void LaunchFloat16Vec256PdlSiblings(KernelFn fn, unsigned int blocks, unsigned i
       pdl = cached == 2;
     } else {
       cudaFuncAttributes attr{};
-      int major = 0;
-      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                cudaSuccess &&
-            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+            cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.binaryVersion >= 90 &&
+            attr.ptxVersion >= 90;
       if (device < 16) cache[dev_idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
     }
   }

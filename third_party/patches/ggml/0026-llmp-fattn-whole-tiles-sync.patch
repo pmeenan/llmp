@@ -2,10 +2,18 @@ diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-comm
 index 78133fc..ee87096 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -1520,14 +1520,45 @@ void launch_fattn(
+@@ -1520,14 +1520,52 @@ void launch_fattn(
      if (stream_k) {
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
-         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+-        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
++#if defined(GGML_LLMP)
++        // llmp: upstream's GB10 test keyed on the GB10's profile (llmpalooza's capability probe).
++        bool ggml_llmp_measured_profile(int device);
++        const bool gb10 = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_llmp_measured_profile(ctx.device);
++#else
++        const bool gb10 = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10;
++#endif
++        const bool prefer_whole_tiles = gb10 && async_kv_preload && scan_mask;
 -
 -        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
 +#if defined(GGML_LLMP)
@@ -28,7 +36,7 @@ index 78133fc..ee87096 100644
 +        const bool sync_depth_ok =
 +            (d576_g4 && int64_t(Q->ne[1])*4 >= n_kv_cols) ||
 +            (sync_other && int64_t(Q->ne[1])*2 >= n_kv_cols);
-+        const bool sync_causal_chunk = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 &&
++        const bool sync_causal_chunk = gb10 &&
 +            causal_mask && !async_kv_preload && scan_mask && sync_depth_ok;
 +        const int64_t sync_rows  = std::min<int64_t>(Q->ne[1], n_kv_cols);
 +        const int sync_visible_permille = n_kv_cols > 0 ? int(1000 - (500*sync_rows)/n_kv_cols) : 1000;

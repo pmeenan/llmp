@@ -314,7 +314,7 @@ index 0000000..8d47533
 +  target_compile_options(llmp_ds4_d2r PRIVATE -O3 -use_fast_math -extended-lambda)
 +  set_target_properties(llmp_ds4_d2r PROPERTIES
 +    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-+    CUDA_ARCHITECTURES "121a-real;${LLMP_CUDA_DISCRETE_SASS}")
++    CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
 +else()
 +  # Every component target exists in CPU profiles, without CUDA includes
 +  # or links reaching llmpalooza's CPU-only model/plan modules.

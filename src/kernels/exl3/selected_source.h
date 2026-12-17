@@ -17,6 +17,8 @@ namespace llmp::kernels::exl3 {
 // when the source launch is made; declarations include every rate's facts.
 struct GemvCapacity {
   std::array<std::array<std::array<std::array<int, 2>, 2>, 2>, kGemvVariants.size()> blocks{};
+  // Defaults model the native profile's planning device (GB10) where no
+  // device was queried (CPU planning); a queried device overwrites both.
   std::uint32_t arch = 121;
   int sms = 48;
   bool operator==(const GemvCapacity&) const = default;

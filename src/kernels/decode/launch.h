@@ -466,6 +466,11 @@ bool AffineDensePipeFits(const Operand& w);
 bool AffineDensePipeF16ZpFits(const Operand& w);
 std::uint32_t AffineDeviceArch();
 std::uint32_t AffineDeviceSms();
+// Whether the current device has every execution::DeviceFeature bit in `needs`.
+bool AffineDeviceHas(std::uint32_t needs);
+// Whether the current device is of the measured integrated profile
+// (execution::IntegratedBlockScaledProfile); an unreadable device is not.
+bool AffineDeviceIntegratedProfile();
 Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16Zp(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16ZpGlu(const Args& args, Stream stream);

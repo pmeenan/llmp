@@ -110,7 +110,7 @@ index 233d934..78ebf68 100644
 +    constexpr int64_t used = 6;
 +    constexpr int64_t experts = 256;
 +    const int64_t tokens = args.ncols_dst / used;
-+    if (ggml_cuda_info().devices[ctx.device].cc != 1210 || args.type_x != GGML_TYPE_IQ2_XXS ||
++    if (args.type_x != GGML_TYPE_IQ2_XXS ||  // the caller gates on the device profile
 +            args.ncols_x != 4096 || args.nrows_x != 2048 || args.ncols_dst % used != 0 || tokens < 256 ||
 +            tokens > 4096 || args.ncols_y != args.ncols_dst || args.nrows_dst != 2048 || args.fusion.gate != nullptr ||
 +            args.ids_dst == nullptr || args.tile_spec == nullptr || args.nchannels_x != experts || args.nchannels_y != 1 ||

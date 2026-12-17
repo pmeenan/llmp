@@ -113,12 +113,13 @@ std::span<const Record> Records(FrozenCache cache) {
   return {};
 }
 std::uint64_t Mix(std::uint64_t h, std::uint64_t v) { return (h ^ v) * 1099511628211ULL; }
+constexpr auto kTunedClass = CcClass::kBlackwell;
 std::expected<Record, std::string> Lookup(format::Codebook codebook, FrozenCache cache,
                                           std::uint32_t arch, int sms, int rows, int k, int n,
                                           int bits, Output output, bool multi, bool half_bit) {
-  if (half_bit || codebook != format::Codebook::kMcg || arch != 121 || sms != 48 || rows < 1 ||
-      rows > 144 || k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension || k % 128 ||
-      n % 128 || !RateCompiled(codebook, bits, half_bit))
+  if (half_bit || codebook != format::Codebook::kMcg || !MeasuredTuningDevice(arch, sms) ||
+      rows < 1 || rows > 144 || k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension ||
+      k % 128 || n % 128 || !RateCompiled(codebook, bits, half_bit))
     return std::unexpected("packed tuning does not cover this device or shape");
   const auto bucket =
       std::min(std::bit_ceil(static_cast<unsigned>(std::max(rows, multi ? 1 : 2))), 16U);
@@ -130,8 +131,8 @@ std::expected<Record, std::string> Lookup(format::Codebook codebook, FrozenCache
                                              static_cast<unsigned>(bits),
                                              output == Output::kF32 ? 1U : 0U,
                                              0,
-                                             5,
-                                             48,
+                                             static_cast<unsigned>(kTunedClass),
+                                             static_cast<unsigned>(kTunedSms),
                                              1};
   for (const auto value : values) key = Mix(key, value);
   if (multi) key = Mix(Mix(key, 1), 2);
@@ -146,6 +147,9 @@ std::expected<Record, std::string> Lookup(format::Codebook codebook, FrozenCache
   return *found;
 }
 }  // namespace
+bool MeasuredTuningDevice(std::uint32_t arch, int sms) {
+  return UpstreamCcClass(execution::FeaturesForArch(arch)) == kTunedClass && sms == kTunedSms;
+}
 std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
@@ -439,8 +443,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
         } else if (!enough_cols) {
           better = col_tiles > best_col_tiles ||
                    (col_tiles == best_col_tiles && area > best_area) ||
-                   (col_tiles == best_col_tiles && area == best_area &&
-                    total_slices < best.slices);
+                   (col_tiles == best_col_tiles && area == best_area && total_slices < best.slices);
         } else {
           better = area > best_area || (area == best_area && tile_n_better) ||
                    (area == best_area && kTileN[at] == best_tile_n && total_slices < best.slices);
@@ -475,8 +478,7 @@ bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n,
     // or on 4-bit mid-narrow outputs (512 <= n < 1024, e.g. 28 blocks on 48 SMs)
     // when k >= 4096 (e.g. 4864x896 across rows 1..4). Smaller k (e.g. 896x896
     // O-proj at C4) stays on GEMV to avoid split-K reduction overhead.
-    return plan.blocks < n / GemvColumns(0) ||
-           (bits == 4 && n >= 512 && n < 1024 && k >= 4096);
+    return plan.blocks < n / GemvColumns(0) || (bits == 4 && n >= 512 && n < 1024 && k >= 4096);
   }
   return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
 }
@@ -493,7 +495,7 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   if (tuned_prefer_gemv.has_value() && !*tuned_prefer_gemv) {
     return std::nullopt;
   }
-  const auto cc = UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10));
+  const auto cc = UpstreamCcClass(execution::FeaturesForArch(arch));
   const auto upstream = UpstreamGemvPlan(cc, rows, k, n, bits, UpstreamCodebook(codebook),
                                          narrow_coresident, wide_coresident, half_bit);
   if (tuned_prefer_gemv.has_value() && *tuned_prefer_gemv) {

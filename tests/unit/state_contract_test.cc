@@ -1288,6 +1288,62 @@ TEST(StateContractTest, VerifyScopesCommitsPositionRingsAndTheTargetsWritesIntoA
   EXPECT_EQ(md::BorrowedItem(*layout, elsewhere), nullptr);
 }
 
+// The widest verify a derived default may build (component_build's
+// history_rows clamp): a ring a verify saves bounds it at its cells, as
+// WritesFor refuses one row wider (what an explicit override still meets);
+// a ring it never saves does not.
+TEST(StateContractTest, VerifyRowsBoundIsTheWidestVerifyTheStagesSaves) {
+  const auto ring = [](std::uint32_t cells, Rollback rollback, bool target_writes = false) {
+    return StateTensorContract{
+        .name = "ring",
+        .kind = target_writes ? StateKind::kFeatures : StateKind::kCompressor,
+        .encoding = Encoding::kF32,
+        .cell_bytes = 512,
+        .cells = CellRule::kPositionRing,
+        .fixed_cells = cells,
+        .rollback = rollback,
+        .target_writes = target_writes};
+  };
+  const StateTensorContract kv{.name = "kv", .kind = StateKind::kKv, .cell_bytes = 256};
+  const auto stage = [&](std::vector<StateTensorContract> tensors) {
+    tensors.insert(tensors.begin(), kv);
+    return md::Layout(Layers{{0, {.tensors = std::move(tensors)}}}, 4096, 16).value();
+  };
+  // No ring: the chunk bound.
+  EXPECT_EQ(md::VerifyRowsBound(std::array{stage({})}), 16U);
+  EXPECT_EQ(md::VerifyRowsBound(std::span<const md::StateLayoutDerived>{}),
+            std::numeric_limits<std::uint32_t>::max());
+  // A saved 8-cell ring (DeepSeek V4's compressor state) bounds it at 8:
+  // WritesFor admits 8 rows from any past and refuses 9.
+  const auto saved = stage({ring(8, Rollback::kSnapshot)});
+  EXPECT_EQ(md::VerifyRowsBound(std::array{saved}), 8U);
+  for (const std::uint32_t past : {0U, 5U, 100U}) {
+    EXPECT_TRUE(md::WritesFor(saved, past, 8).has_value()) << past;
+    EXPECT_FALSE(md::WritesFor(saved, past, 9).has_value()) << past;
+  }
+  EXPECT_FALSE(md::VerifySaveBound(saved, 9).has_value());
+  // Rings a verify never saves bound nothing: one that truncates (rejected
+  // rows' cells never read), one a commit rebuilds, and in a drafter stage
+  // one the target's step never writes.
+  EXPECT_EQ(md::VerifyRowsBound(std::array{stage({ring(4, Rollback::kTruncate)})}), 16U);
+  EXPECT_EQ(md::VerifyRowsBound(std::array{stage({ring(4, Rollback::kCommit)})}), 16U);
+  EXPECT_EQ(md::VerifyRowsBound(std::array{stage({}), saved}), 16U);
+  // The target's writes into a drafter's saved ring bound it.
+  EXPECT_EQ(md::VerifyRowsBound(std::array{stage({}), stage({ring(8, Rollback::kSnapshot, true)})}),
+            8U);
+  // The real contracts: DeepSeek V4's compressor rings (2 x its CSA ratio)
+  // bound its verify; Qwen3.8 and its MTP drafter save no ring, so only the
+  // chunk bound does.
+  const auto dsv4 =
+      md::Layout(Dsv4Contracts(fam::Dsv4Flash(), fam::Dsv4Window::kRing), 4096, 512).value();
+  EXPECT_EQ(md::VerifyRowsBound(std::array{dsv4}), 2U * fam::kDsv4CsaRatio);
+  EXPECT_FALSE(md::WritesFor(dsv4, 0, (2U * fam::kDsv4CsaRatio) + 1).has_value());
+  const auto& qwen = fam::Qwen38Flash();
+  const std::array qwen_stages{md::Layout(QwenContracts(qwen), 8192, 512).value(),
+                               md::Layout(QwenMtpContracts(qwen), 8192, 512).value()};
+  EXPECT_EQ(md::VerifyRowsBound(qwen_stages), 512U);
+}
+
 // DeepSeek V4's verify (the retired runner's snapshot plan, in closed form):
 // each row's window cell, the compressor ring rows it persists and the
 // compressed rows it completes, and the dummy rows as scratch, in both

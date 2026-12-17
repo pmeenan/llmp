@@ -103,6 +103,14 @@ const pl::DeviceFacts& Gb10() {
   return facts;
 }
 
+// Planning against Gb10() needs this build's sm_121 code: the implementations
+// refuse an architecture the build has no SASS for (CompiledFor), the
+// block-scaled ones also without its sm_121a units. The GPU-agnostic default
+// build has both; a build narrowed by LLMP_CUDA_ARCHITECTURES may not.
+bool BuiltForGb10() { return kg::CompiledFor(kGb10) && kg::CompiledForBlockScaledMma(kGb10); }
+constexpr std::string_view kNotBuiltForGb10 =
+    "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
+
 std::optional<llmp::format::Encoding> EncodingOf(ggml_type type) {
   for (const auto& info : llmp::format::Encodings()) {
     if (info.ggml && info.ggml->type == static_cast<std::uint32_t>(type)) return info.id;
@@ -597,6 +605,9 @@ std::string_view FrozenPlacements(fx::Form form) {
 }
 
 TEST_P(GgmlLowerQwen38, SetupShapesLowerToTheFastFormsGraphs) {
+  // The GGUF form plans without sm_121a block-scaled code; the fast forms need it.
+  if (!kg::CompiledFor(kGb10) || (GetParam() != fx::Form::kGguf && !BuiltForGb10()))
+    GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(GetParam());
   const ex::Registry registry = PlanningRegistry();
   std::size_t shapes = 0, launches = 0;
@@ -635,6 +646,7 @@ INSTANTIATE_TEST_SUITE_P(Qwen38, GgmlLowerQwen38,
 // The lowering must prove their typed staging contract; diagnostic leaf names
 // alone cannot make arbitrary caller-supplied values satisfy that contract.
 TEST(GgmlLowerQwen38Test, QsaProofOnlyMasksDoNotReceivePhysicalBacking) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(fx::Form::kCutlass);
   const auto registry = PlanningRegistry();
   const auto lowered = Lower(im, {.kind = Kind::kHead, .past = 7000, .rows = 3}, registry);
@@ -648,6 +660,7 @@ TEST(GgmlLowerQwen38Test, QsaProofOnlyMasksDoNotReceivePhysicalBacking) {
 }
 
 TEST(GgmlLowerQwen38Test, QsaRefusesInputsWithoutItsStagingContract) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(fx::Form::kCutlass);
   const ex::Registry registry = PlanningRegistry();
   const Case c{.kind = Kind::kHead, .past = 7000, .rows = 3};
@@ -769,6 +782,7 @@ TEST(GgmlLowerQwen38Test, QsaRefusesInputsWithoutItsStagingContract) {
 // A small context does not select QSA attention: its exact causal mask
 // remains a primitive and must prove its own position substitution.
 TEST(GgmlLowerQwen38Test, UnselectedExactMasksProveTheirPositionSource) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(fx::Form::kCutlass);
   const ex::Registry registry = PlanningRegistry();
   const Case c{.kind = Kind::kHead, .past = 100, .rows = 3};
@@ -891,6 +905,7 @@ TEST(GgmlLowerQwen38Test, UnselectedExactMasksProveTheirPositionSource) {
 // each owner's fast kernels its own (a block pool, a recurrence and a
 // convolution each).
 TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const ex::Registry registry = PlanningRegistry();
   for (const fx::Form form : {fx::Form::kCutlass, fx::Form::kGgmlExperts, fx::Form::kGguf}) {
     const Import& im = ImportOf(form);
@@ -1010,6 +1025,7 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
 // gdn_chunk_bf16_out fuses all owners' gated chunks through the dim-1 Concat
 // join into the BF16-rounding out_proj.
 TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const ex::Registry registry = PlanningRegistry();
   constexpr std::uint32_t kRowsCap = 6144;
   const auto lower = [&](const Import& im, const std::vector<std::uint32_t>& owner_rows,
@@ -1220,6 +1236,7 @@ TEST(GgmlLowerQwen38Test, CommitsOfKeptRowsLower) {
 // DeltaNet's convolution is GGML's, its input padded to whole 32-token
 // windows past 32 tokens (RE-032), as the unfused builder pads it.
 TEST(GgmlLowerQwen38Test, GgmlsConvolutionPadsPartialWindows) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(fx::Form::kCutlass);
   const ex::Registry registry = PlanningRegistry();
   pl::Policy policy = im.policy;
@@ -1345,6 +1362,7 @@ TEST(GgmlLowerQwen38Test, KeptNormResultsAreNotReplacedByPreparedRows) {
 // which decode kernel takes each row count, with no row left uncovered, is
 // DecodeSelectedProducts.Nvfp4PlannerCoversEveryRowAcrossTheBands.
 TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const ex::Registry registry = PlanningRegistry();
   const auto chosen = [&](std::uint64_t rows, bool declared, llmp::format::Layout layout,
                           bool tensor_scale, const pl::DeviceFacts& device,
@@ -1441,6 +1459,7 @@ TEST(GgmlLowerQwen38Test, Nvfp4Int8AndDeclaredFp4DecodeProductsRoundTrip) {
 // W4A16 experts beside W4A4 linears keep the W4A16 products). Qwen3.8's
 // form (a gate logit, weighted sum) is unchanged by either.
 TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const ex::Registry registry = PlanningRegistry();
   const auto at = registry.Find("llmp.moe.experts.cutlass");
   ASSERT_TRUE(at.has_value());
@@ -2756,6 +2775,7 @@ struct ValidationFunding {
 };
 
 TEST(GgmlLowerQwen38Test, ReadOnlyValidationSeesRealProgramAndRefusesBothAddressModes) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const auto& im = ImportOf(fx::Form::kCutlass);
   auto registry = PlanningRegistry();
   std::uint32_t lowers = 0, validations = 0, destroyed = 0, positioned = 0;
@@ -2846,6 +2866,7 @@ TEST(GgmlLowerQwen38Test, ReadOnlyValidationSeesRealProgramAndRefusesBothAddress
 // Actual component emission and selection, with synthetic reserved addresses:
 // no model payload, device allocation or dispatch is needed to prove eligibility.
 TEST(GgmlLowerQwen38Test, ReservedWeightFactsSelectTypedProductsAndRejectBrokenPromises) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const auto& im = ImportOf(fx::Form::kCutlass);
   auto spec = *im.spec;
   spec.stages.front().layers.resize(fam::Qwen38Flash().ple_layer + 1);
@@ -3024,6 +3045,7 @@ Binding BindingOf(const kg::LoweredStep& step) {
 // the state the target writes for the drafter, alone and joined; rebound
 // back, what they first bound. ComponentsQwen2 covers the dense case.
 TEST(GgmlLowerQwen38Test, RebindBindsWhatLoweringForTheOtherSlotsBinds) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   const Import& im = ImportOf(fx::Form::kCutlass);
   ASSERT_TRUE(im.mtp());
   const ex::Registry registry = PlanningRegistry();
@@ -4538,6 +4560,7 @@ TEST(GgmlLowerQwen38Test, GdnConvSsmConvStepAndNormGateCapabilitiesAndFallbacks)
 }
 
 TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExactWrittenBytes) {
+  if (!BuiltForGb10()) GTEST_SKIP() << kNotBuiltForGb10;
   using llmp::format::Encoding;
   using llmp::format::Layout;
 

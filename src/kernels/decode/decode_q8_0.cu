@@ -6,12 +6,14 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/templates.cuh"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -36,14 +38,17 @@ __device__ __forceinline__ void LoadQ8HalfBlock(const std::uint8_t* wrow, std::u
   packed.y = __funnelshift_r(w1, w2, shift);
 }
 
+// The L2 prefetch measured on the integrated profile (bandwidth-bound LPDDR;
+// execution::IntegratedBlockScaledProfile), which the host selects at launch.
+template <bool Prefetch>
 __device__ __forceinline__ void PrefetchQ8BlockL2(const std::uint8_t* wrow, std::uint32_t kb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-  const std::uint8_t* at = wrow + (static_cast<std::uint64_t>(kb) * kQ8_0BlockBytes) + 2U;
-  asm volatile("prefetch.global.L2 [%0];" : : "l"(at));
-#else
-  (void)wrow;
-  (void)kb;
-#endif
+  if constexpr (Prefetch) {
+    const std::uint8_t* at = wrow + (static_cast<std::uint64_t>(kb) * kQ8_0BlockBytes) + 2U;
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(at));
+  } else {
+    (void)wrow;
+    (void)kb;
+  }
 }
 
 // Convert four signed int8 bytes in `word` to exact F32 values using full-rate
@@ -60,9 +65,10 @@ __device__ __forceinline__ float4 Int8x4ToFloat4(std::uint32_t word) {
 
 // Block-per-output-row F32-activation Q8_0 kernel (Warps * 32 threads/block,
 // 4 threads per 32-element block_q8_0). Double-buffered packed uint2 codes,
-// zero-I2F PRMT+FADD decode, factored per-block scale, GB10 L2 prefetch, and
+// zero-I2F PRMT+FADD decode, factored per-block scale, the measured profile's
+// L2 prefetch (Prefetch), and
 // deterministic row-invariant summation across C1..C4.
-template <int Cols, int Warps, bool ExactRows, bool Pdl>
+template <int Cols, int Warps, bool ExactRows, bool Pdl, bool Prefetch>
 __global__ void __launch_bounds__(Warps * 32) Q8BlockRowKernel(const Args a) {
   constexpr std::uint32_t kBlocksPerIter = static_cast<std::uint32_t>(Warps * 8);
   const std::uint32_t tid = threadIdx.x;
@@ -95,10 +101,11 @@ __global__ void __launch_bounds__(Warps * 32) Q8BlockRowKernel(const Args a) {
     uint2 cur_q;
     float cur_d;
     LoadQ8HalfBlock(wrow, kb, word, cur_q, cur_d);
-    if (kb + kBlocksPerIter < blocks) PrefetchQ8BlockL2(wrow, kb + kBlocksPerIter);
+    if (kb + kBlocksPerIter < blocks) PrefetchQ8BlockL2<Prefetch>(wrow, kb + kBlocksPerIter);
     for (; kb < blocks; kb += kBlocksPerIter) {
       const std::uint32_t next_kb = kb + kBlocksPerIter;
-      if (kb + (2U * kBlocksPerIter) < blocks) PrefetchQ8BlockL2(wrow, kb + (2U * kBlocksPerIter));
+      if (kb + (2U * kBlocksPerIter) < blocks)
+        PrefetchQ8BlockL2<Prefetch>(wrow, kb + (2U * kBlocksPerIter));
       uint2 nxt_q;
       float nxt_d;
       if (next_kb < blocks) {
@@ -163,7 +170,7 @@ __global__ void __launch_bounds__(Warps * 32) Q8BlockRowKernel(const Args a) {
 // activation float4 pair once and reuses it across both rows, halving F32
 // activation L1/L2 traffic while preserving bit-exact per-row arithmetic and
 // 4-warp reduction order with Q8BlockRowKernel<Cols, 4>.
-template <int Cols, bool Pdl>
+template <int Cols, bool Pdl, bool Prefetch>
 __global__ void __launch_bounds__(128) Q8BlockRow2Kernel(const Args a) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
@@ -203,14 +210,14 @@ __global__ void __launch_bounds__(128) Q8BlockRow2Kernel(const Args a) {
     LoadQ8HalfBlock(wrow0, kb, word, cur_q0, cur_d0);
     LoadQ8HalfBlock(wrow1, kb, word, cur_q1, cur_d1);
     if (kb + 32U < blocks) {
-      PrefetchQ8BlockL2(wrow0, kb + 32U);
-      PrefetchQ8BlockL2(wrow1, kb + 32U);
+      PrefetchQ8BlockL2<Prefetch>(wrow0, kb + 32U);
+      PrefetchQ8BlockL2<Prefetch>(wrow1, kb + 32U);
     }
     for (; kb < blocks; kb += 32U) {
       const std::uint32_t next_kb = kb + 32U;
       if (kb + 64U < blocks) {
-        PrefetchQ8BlockL2(wrow0, kb + 64U);
-        PrefetchQ8BlockL2(wrow1, kb + 64U);
+        PrefetchQ8BlockL2<Prefetch>(wrow0, kb + 64U);
+        PrefetchQ8BlockL2<Prefetch>(wrow1, kb + 64U);
       }
       uint2 nxt_q0, nxt_q1;
       float nxt_d0, nxt_d1;
@@ -315,22 +322,45 @@ Status LaunchWithPdl(KernelPdl kpdl, KernelPlain kplain, dim3 grid, dim3 block, 
   return Launched("llmp.decode.vector");
 }
 
-template <int Cols, bool ExactRows>
-Status LaunchQ8BlockRow(const Args& a, Stream stream) {
+template <int Cols, bool ExactRows, bool Prefetch>
+Status LaunchQ8BlockRowWith(const Args& a, Stream stream) {
   if constexpr (ExactRows && Cols >= 2 && Cols <= 4) {
     if (a.outputs >= 512U && (a.outputs & 1U) == 0U) {
-      return LaunchWithPdl(Q8BlockRow2Kernel<Cols, true>, Q8BlockRow2Kernel<Cols, false>,
-                           dim3(a.outputs / 2U), dim3(128U), a, stream);
+      return LaunchWithPdl(Q8BlockRow2Kernel<Cols, true, Prefetch>,
+                           Q8BlockRow2Kernel<Cols, false, Prefetch>, dim3(a.outputs / 2U),
+                           dim3(128U), a, stream);
     }
   }
   if (a.outputs <= 256U && a.w.k >= 2048U) {
-    return LaunchWithPdl(Q8BlockRowKernel<Cols, 8, ExactRows, true>,
-                         Q8BlockRowKernel<Cols, 8, ExactRows, false>, dim3(a.outputs), dim3(256U),
-                         a, stream);
+    return LaunchWithPdl(Q8BlockRowKernel<Cols, 8, ExactRows, true, Prefetch>,
+                         Q8BlockRowKernel<Cols, 8, ExactRows, false, Prefetch>, dim3(a.outputs),
+                         dim3(256U), a, stream);
   }
-  return LaunchWithPdl(Q8BlockRowKernel<Cols, 4, ExactRows, true>,
-                       Q8BlockRowKernel<Cols, 4, ExactRows, false>, dim3(a.outputs), dim3(128U), a,
-                       stream);
+  return LaunchWithPdl(Q8BlockRowKernel<Cols, 4, ExactRows, true, Prefetch>,
+                       Q8BlockRowKernel<Cols, 4, ExactRows, false, Prefetch>, dim3(a.outputs),
+                       dim3(128U), a, stream);
+}
+
+// Whether the current device is of the measured integrated profile, read
+// once per device.
+bool MeasuredProfile() {
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static std::atomic<int> cache[64] = {};
+  const int cached = cache[device].load(std::memory_order_relaxed);
+  if (cached != 0) return cached == 2;
+  const bool profile = ::llmp::kernels::device::IntegratedBlockScaledDevice(device);
+  cache[device].store(profile ? 2 : 1, std::memory_order_relaxed);
+  return profile;
+}
+
+template <int Cols, bool ExactRows>
+Status LaunchQ8BlockRow(const Args& a, Stream stream) {
+  return MeasuredProfile() ? LaunchQ8BlockRowWith<Cols, ExactRows, true>(a, stream)
+                           : LaunchQ8BlockRowWith<Cols, ExactRows, false>(a, stream);
 }
 
 Status LaunchQ8Vector(const Args& a, Stream stream) {

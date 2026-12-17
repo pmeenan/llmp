@@ -318,7 +318,10 @@ std::expected<void, std::string> CheckDiagnosticBudgetCap(const MemoryGuard& gua
   // Subtract the required terms rather than adding an overflowing minimum.
   if (guard.fixed > cap || guard.largest > cap - guard.fixed ||
       extra_pinned > cap - guard.fixed - guard.largest)
-    return std::unexpected("diagnostic budget cap is below the required startup footprint");
+    return std::unexpected(std::format(
+        "diagnostic budget cap ({} bytes) is below the required startup footprint ({} bytes "
+        "fixed + {} bytes largest model + {} bytes pinned)",
+        cap, guard.fixed, guard.largest, extra_pinned));
   return {};
 }
 

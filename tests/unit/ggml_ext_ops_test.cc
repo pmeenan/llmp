@@ -60,6 +60,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "kernels/ggml/attention_f32.h"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fa2_prefill.h"
@@ -67,6 +68,7 @@
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -317,12 +319,31 @@ class GgmlExtOpsTest : public ::testing::Test {
   // GGML_CUDA_CC_TURING: the vector D256 attention is selected from here (turing_mma_available).
   static constexpr int kTuring = 750;
 
+  // The device profile the GB10-measured fast paths key on
+  // (IntegratedBlockScaledDevice: queried features and integrated memory).
+  static bool MeasuredProfile() { return kg::internal::IntegratedBlockScaledDevice(0); }
+  // The exact cohort partitions some owner controls assert (a block count
+  // divisible by three, one cohort holding every owner) follow from the 48
+  // multiprocessors they were derived on; other counts plan other cohorts,
+  // checked by the controls that do not pin a partition.
+  static bool FortyEightSmCohorts() {
+    int sms = 0;
+    EXPECT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+    return sms == 48;
+  }
+
   static int ComputeCapability() {
     int major = 0;
     int minor = 0;
     EXPECT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
     EXPECT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
     return (100 * major) + (10 * minor);
+  }
+
+  // Whether device 0 runs the SM120-family block-scaled MMA kernels: the
+  // queried capability and this build's SASS (BlockScaledMmaRuns).
+  static bool BlockScaledMmaDevice() {
+    return kg::BlockScaledMmaRuns(static_cast<std::uint32_t>(ComputeCapability() / 10));
   }
 
   std::unique_ptr<DeviceExecution> execution_;
@@ -2857,6 +2878,9 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
 }
 
 TEST_F(GgmlExtOpsTest, RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch) {
+  if (!kg::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   constexpr std::int64_t k = 512;
   constexpr std::int64_t m = 130;
   constexpr std::int64_t experts = 16;
@@ -2973,12 +2997,12 @@ TEST_F(GgmlExtOpsTest, RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch)
   ASSERT_TRUE(d2r_plan);
   auto selected = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
   ASSERT_TRUE(selected.has_value()) << (selected ? "" : selected.error().detail);
-  // D2R's kernels are GB10's alone (MulMatIdQ2D2rFits: the DGX Spark's cc and
-  // 64 to 4,096 tokens); another device takes the ordinary MMQ product, and
-  // the policy never forces D2R onto it.
-  EXPECT_EQ(kg::MulMatIdQ2D2rFits(launch(), product), ComputeCapability() == 1210);
+  // D2R runs on the GB10's measured profile alone (MulMatIdQ2D2rFits:
+  // IntegratedBlockScaledDevice and 64 to 4,096 tokens); another device takes
+  // the ordinary MMQ product, and the policy never forces D2R onto it.
+  EXPECT_EQ(kg::MulMatIdQ2D2rFits(launch(), product), MeasuredProfile());
   EXPECT_EQ(selected->plan.steps[0].implementation,
-            ComputeCapability() == 1210 ? kg::kMulMatIdQ2D2r : kg::kMulMatIdQ);
+            MeasuredProfile() ? kg::kMulMatIdQ2D2r : kg::kMulMatIdQ);
 
   choices.q2_d2r_fits = [](const ggml_tensor*) {
     return false;
@@ -3041,7 +3065,7 @@ TEST_F(GgmlExtOpsTest, RawQ2D2rRowsDoNotDependOnTheChunkAndPartialChunksSelectIt
     }
     return kg::MulMatIdQ2D2rFits(launch(), node);
   };
-  if (ComputeCapability() == 1210) {
+  if (MeasuredProfile()) {
     for (const std::int64_t chunk :
          {kg::kDsv4StageMinRows, std::int64_t{2947}, kg::kDsv4StageMaxRows}) {
       EXPECT_TRUE(model(chunk)) << chunk;
@@ -6541,7 +6565,6 @@ TEST_F(GgmlExtOpsTest, GemmaLocalPrefillRefusesUnfundedQueryTilesBeforeSubmissio
 }
 
 TEST_F(GgmlExtOpsTest, EightStreamMmaMatchesTwoFourRootCohortPartitionsExactly) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
   for (const std::int64_t d : {256, 512})
     for (const std::int64_t cells : {256, 1024}) {
       SCOPED_TRACE(std::to_string(d) + "/" + std::to_string(cells));
@@ -6676,7 +6699,7 @@ TEST_F(GgmlExtOpsTest, EightStreamMmaMatchesTwoFourRootCohortPartitionsExactly) 
 }
 
 TEST_F(GgmlExtOpsTest, TwelveStreamMmaMatchesThreeFourRootCohortPartitionsExactly) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
+  if (!FortyEightSmCohorts()) GTEST_SKIP() << "asserts the cohort partition of 48 multiprocessors";
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, launch().device()),
             cudaSuccess);
@@ -7639,7 +7662,9 @@ TEST_F(GgmlExtOpsTest, TensorCoreIndexedRowsMatchExplicitlyGatheredDenseCache) {
 // and refuses a capture: its chunk's first position is a launch parameter
 // a replay would keep.
 TEST_F(GgmlExtOpsTest, Ds4HcaPlansItsWholeScratchRefusesCaptureAndPreservesOwnRepeats) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "the measured ds4 HCA arm is GB10 only";
+  if (!MeasuredProfile())
+    GTEST_SKIP()
+        << "the ds4 HCA arm runs on the measured profile only (IntegratedBlockScaledDevice)";
   const auto exact = [](const std::vector<float>& got, const std::vector<float>& want) {
     ASSERT_EQ(got.size(), want.size());
     EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)), 0);
@@ -7885,6 +7910,9 @@ TEST_F(GgmlExtOpsTest, StridedI32ContPreservesBitsAndOutputGuards) {
 }
 
 TEST_F(GgmlExtOpsTest, FusedRouteIdsMaterializeBeforeLogicalLayoutReaders) {
+  if (!kg::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   namespace ir = llmp::ir;
   namespace pl = llmp::planner;
   namespace fmt = llmp::format;
@@ -8490,7 +8518,6 @@ TEST_F(GgmlExtOpsTest, TheRegistryDeclaresAndBindsEveryNewImplementation) {
 // packed MMA while giving every inactive coordinate a different legal pitch.
 // This includes the one-row Q permutation canonicalized by native lowering.
 TEST_F(GgmlExtOpsTest, OwnerAttentionIgnoresOnlySingletonStrides) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
   constexpr std::int64_t cells = 512, owners = 2;
   for (const auto [d, heads, cap] :
        {std::array<std::int64_t, 3>{256, 8, 50}, {256, 8, 0}, {256, 16, 0}, {512, 32, 0}}) {
@@ -8591,7 +8618,6 @@ TEST_F(GgmlExtOpsTest, OwnerAttentionIgnoresOnlySingletonStrides) {
 
 void GgmlExtOpsTest::MultirowOwnerControl(
     std::span<const std::pair<std::int64_t, std::int64_t>> shapes) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
   constexpr std::int64_t d = 256, heads = 8, kvh = 4, owners = 2;
   const auto n = [](std::int64_t value) { return static_cast<std::size_t>(value); };
   const auto submission = execution_->Submission(stream_);
@@ -8814,7 +8840,6 @@ TEST_F(GgmlExtOpsTest, Gemma512LargestMaskMatchesPackedMmaEagerAndChangedReplay)
 }
 
 TEST_F(GgmlExtOpsTest, Gemma3PrefillCommonOperandsExposePackedAndSplitMmaGeometry) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 prefill diagnostic";
   constexpr std::int64_t d = 256, heads = 8, kvh = 4, rows = 128, owners = 2;
   const auto n = [](std::int64_t x) { return static_cast<std::size_t>(x); };
   int sms = 0;
@@ -9209,12 +9234,10 @@ void GgmlExtOpsTest::UnequalOwnerPaddingControl(std::int64_t heads, std::int64_t
 }
 
 TEST_F(GgmlExtOpsTest, Gemma3UnequalOwnerPaddingMatchesTheFundedCommonStream) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 two-owner control";
   UnequalOwnerPaddingControl(8, 256, 0.0625F, 0.25F, 0, "unequal padded owner FP64", "GEMMA3");
 }
 
 TEST_F(GgmlExtOpsTest, Gemma4UnequalOwnerPaddingMatchesBothHeadDimensions) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 two-owner control";
   for (const std::int64_t heads : {16, 32})
     for (const std::int64_t d : {256, 512})
       UnequalOwnerPaddingControl(heads, d, 0.0625F, 0.25F, 0, "unequal padded owner FP64",
@@ -9222,7 +9245,6 @@ TEST_F(GgmlExtOpsTest, Gemma4UnequalOwnerPaddingMatchesBothHeadDimensions) {
 }
 
 TEST_F(GgmlExtOpsTest, Gemma4BoundedOwnerRootsMatchBothHeadDimensionsAndThePaddedOracle) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 two-owner control";
   std::array<int, 2> empty_fixups_by_specialization{};
   for (const std::int64_t heads : {16, 32})
     for (const std::int64_t d : {256, 512}) {
@@ -9537,7 +9559,6 @@ TEST_F(GgmlExtOpsTest, Gemma4BoundedOwnerRootsMatchBothHeadDimensionsAndThePadde
 }
 
 void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_owners) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, launch().device()),
             cudaSuccess);
@@ -9838,7 +9859,6 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
 }
 
 TEST_F(GgmlExtOpsTest, Gemma2PackedPrefillMatchesTheSoftcappedPhysicalStream) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 softcap50 packed prefill control";
   constexpr std::int64_t d = 256, heads = 8, kvh = 4, rows = 128, owners = 2;
   const auto n = [](std::int64_t x) { return static_cast<std::size_t>(x); };
   int sms = 0;
@@ -10038,13 +10058,11 @@ TEST_F(GgmlExtOpsTest, Gemma2PackedPrefillMatchesTheSoftcappedPhysicalStream) {
 }
 
 TEST_F(GgmlExtOpsTest, Gemma2UnequalOwnerPaddingMatchesTheSoftcappedCommonStream) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 two-owner control";
   UnequalOwnerPaddingControl(8, 256, 0.75F, 1.5F, 50, "softcap50 unequal padded owner FP64",
                              "GEMMA2");
 }
 
 void GgmlExtOpsTest::BoundedOwnerControl(std::uint32_t cap) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "GB10 two-owner control";
   constexpr std::int64_t d = 256, heads = 8, kvh = 4;
   for (const auto widths : {std::array<std::int64_t, 2>{512, 1024}, {256, 1536}})
     for (const std::size_t short_owner : {0U, 1U}) {
@@ -10332,7 +10350,7 @@ TEST_F(GgmlExtOpsTest, Gemma2SoftcapOwnersMatchWholePhysicalStreamAndFp64) {
 }
 
 TEST_F(GgmlExtOpsTest, Gemma3GroupedWholeAndPartialRootsMatchThePhysicalCohortAndFp64) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
+  if (!FortyEightSmCohorts()) GTEST_SKIP() << "asserts the cohort partition of 48 multiprocessors";
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, launch().device()),
             cudaSuccess);
@@ -10646,7 +10664,7 @@ TEST_F(GgmlExtOpsTest, Gemma3GroupedWholeAndPartialRootsMatchThePhysicalCohortAn
 }
 
 TEST_F(GgmlExtOpsTest, Gemma3WholeTwelveBoundedRootsMatchPaddedCohortAndFp64) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
+  if (!FortyEightSmCohorts()) GTEST_SKIP() << "asserts the cohort partition of 48 multiprocessors";
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, launch().device()),
             cudaSuccess);
@@ -10999,7 +11017,6 @@ TEST_F(GgmlExtOpsTest, Gemma3WholeTwelveBoundedRootsMatchPaddedCohortAndFp64) {
 }
 
 TEST_F(GgmlExtOpsTest, PartialPhysicalStreamsMatchOffsetFilteredRealRootGroupsExactly) {
-  if (ComputeCapability() != 1210) GTEST_SKIP() << "Owner implementation is GB10 only";
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, launch().device()),
             cudaSuccess);
@@ -18800,11 +18817,8 @@ std::size_t PaddedScaleRows(std::size_t rows) { return (rows + 127U) / 128U * 12
 }  // namespace
 
 TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaAccuracyAndEdgeCases) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12) {
-    GTEST_SKIP() << "NVFP4 grouped MMA requires Blackwell sm_120+ (device major=" << major << ")";
-  }
+  if (!BlockScaledMmaDevice())
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   namespace moe = llmp::kernels::ggml::moe;
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
@@ -19020,11 +19034,8 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaAccuracyAndEdgeCases) {
 }
 
 TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12) {
-    GTEST_SKIP() << "NVFP4 grouped MMA requires Blackwell sm_120+";
-  }
+  if (!BlockScaledMmaDevice())
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   namespace moe = llmp::kernels::ggml::moe;
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
@@ -19365,11 +19376,8 @@ TEST_F(GgmlExtOpsTest, Nvfp4GroupedMmaFusedGluQuantMatchesReference) {
 }
 
 TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaCrossoverBench) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12) {
-    GTEST_SKIP() << "requires Blackwell sm_120+";
-  }
+  if (!BlockScaledMmaDevice())
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   namespace moe = llmp::kernels::ggml::moe;
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
@@ -19516,11 +19524,8 @@ TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaCrossoverBench) {
 }
 
 TEST_F(GgmlExtOpsTest, DISABLED_Nvfp4GroupedMmaFusedGluCrossoverBench) {
-  int major = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
-  if (major < 12) {
-    GTEST_SKIP() << "requires Blackwell sm_120+";
-  }
+  if (!BlockScaledMmaDevice())
+    GTEST_SKIP() << "NVFP4 grouped MMA needs block-scaled MMA and its SASS (BlockScaledMmaRuns)";
   namespace moe = llmp::kernels::ggml::moe;
   int sms = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);

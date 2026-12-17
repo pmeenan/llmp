@@ -11,6 +11,14 @@
 
 #include "kernels/exl3/validate.h"
 namespace llmp::kernels::exl3 {
+// Whether a device takes the frozen EXL3 tunings: the packed records, the
+// cuBLASLt reconstruction pins and the planner facts they publish. They were
+// measured on a device of upstream's Blackwell class (block-scaled MMA, from
+// the central probe's queried features) with kTunedSms SMs, the grid every
+// record, split and algorithm was sized for; the records key on both. A device
+// with those capabilities inherits them; any other takes the generic default.
+inline constexpr int kTunedSms = 48;
+bool MeasuredTuningDevice(std::uint32_t arch, int sms);
 // Four authenticated upstream caches at the existing reference pins.
 // These identify tuning data, not architecture graphs or runtime dispatchers.
 enum class FrozenCache : std::uint8_t { k40G, k45G, k40O, k45O };

@@ -14,6 +14,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "gemma31_mmvq_pair.h"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_util.h"
 #include "mmvq.cuh"
@@ -64,8 +65,11 @@ std::expected<std::uint64_t, kg::KernelFailure> PlanOrdinaryC2Pair(const kg::Lau
   for (int i = 2; i < GGML_MAX_SRC; ++i)
     if (gate->src[i] != nullptr || up->src[i] != nullptr)
       return Refuse("private ordinary MMVQ pair rejects additional source operands");
-  if (ggml_cuda_info().devices[launch.device()].cc != 1210)
-    return Refuse("private ordinary MMVQ pair is scoped to GB10");
+  // The pair's preparation size follows the measured profile's MMVQ plan
+  // (integrated memory with the block-scaled feature set, which decides the
+  // row tables by bandwidth; ggml_support.h).
+  if (!kg::internal::IntegratedBlockScaledDevice(launch.device()))
+    return Refuse("private ordinary MMVQ pair is scoped to the measured integrated profile");
   // Both complete original plans are required BEFORE a pool draw or enqueue.
   auto a = kg::PlanMulMatVecQ(launch, gate), b = kg::PlanMulMatVecQ(launch, up);
   if (!a) return std::unexpected(a.error());

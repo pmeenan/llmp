@@ -40,6 +40,7 @@
 #include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_mma_shape.cuh"
+#include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_ext.h"
@@ -180,15 +181,19 @@ struct MlaTile {
 
 // The ratio-20 branch is upstream's own rule for GLM-4.7-Flash, copied as it is;
 // AcceptMlaAttention admits ratio 20 and ratio % 16 == 0 (group-16).
-MlaTile ChooseMlaTile(int cc, std::int64_t head, std::int64_t rows, std::int64_t cells,
-                      std::int64_t ratio) {
+MlaTile ChooseMlaTile(int cc, bool profile, std::int64_t head, std::int64_t rows,
+                      std::int64_t cells, std::int64_t ratio) {
   int group = 4;
   if (head == 320) {
     group = 32;
   } else if (head == 512) {
     group = 8;
   } else if (ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {  // GLM 4.7 Flash
-    if (cc >= GGML_CUDA_CC_GB10) {
+    // Upstream (fattn.cu) tests `cc >= GGML_CUDA_CC_GB10`; its GB10 measurement
+    // keys here on the GB10's profile (IntegratedBlockScaledDevice), as every
+    // GB10-measured choice in this module does. Same on every device we know of;
+    // a later discrete part takes the Blackwell row below instead.
+    if (profile) {
       group = rows <= 8 ? 16 : 4;
     } else if (cc >= GGML_CUDA_CC_BLACKWELL) {
       group = rows <= 4 && cells >= 65536 ? 16 : 4;
@@ -247,7 +252,8 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   FlashAttnMmaPlan plan;
   plan.head = static_cast<int>(q->ne[0]);
   const std::int64_t ratio = q->ne[2] / k->ne[2];
-  const MlaTile tile = ChooseMlaTile(cc, q->ne[0], q->ne[1], k->ne[1], ratio);
+  const MlaTile tile = ChooseMlaTile(cc, internal::IntegratedBlockScaledDevice(launch.device()),
+                                     q->ne[0], q->ne[1], k->ne[1], ratio);
   plan.group = tile.group;
   plan.columns = tile.columns;
   auto shape = detail::FlashAttnMmaShapeMla(plan.head, plan.columns, plan.group, launch.device());
@@ -283,8 +289,8 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   // Patch 0026's whole tiles (MLA's one-stage D576/512 at ncols2 4 on a
   // causal chunk) are not mirrored: this plan may reserve stream-K blocks and
   // fixup scratch the launch leaves unused (never fewer than it uses).
-  const bool prefer_whole_tiles =
-      cc == GGML_CUDA_CC_GB10 && shape->async_kv_preload && plan.mask_prepass;
+  const bool prefer_whole_tiles = internal::IntegratedBlockScaledDevice(launch.device()) &&
+                                  shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =
       !(prefer_whole_tiles && efficiency >= 75) &&
       ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) || efficiency < 75);

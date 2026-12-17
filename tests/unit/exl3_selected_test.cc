@@ -30,9 +30,11 @@
 #include "kernels/exl3/heavy_moe.h"
 #include "kernels/exl3/implementations.h"
 #include "kernels/exl3/mxfp8_recon.h"
+#include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/reconstruction_tuning.h"
 #include "kernels/exl3/selected_source.h"
 #include "kernels/exl3/validate.h"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -151,6 +153,9 @@ Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int
 // GB10, DevThresh), preferred there but not row-invariant: D-092
 // verify plans keep the plain declarations, whose plan ignores the row count.
 TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixteenRows) {
+  if (!ex::CompiledForDevice(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   ex::PackedCapacity packed{.arch = 121, .sms = 48};
   for (auto* table : {&packed.gemm, &packed.multi})
     for (auto& output : *table)
@@ -503,6 +508,9 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
 // config 0 at any k), and the GEMM otherwise: Muse Glimmer's down projection (k 19,968, n 6,656)
 // has no GEMV plan and its k and v projections (k 6,656, n 256) have one.
 TEST(Exl3SelectedTest, GenericGemvIsOfferedWhereTheDeviceCountsGiveItAPlan) {
+  if (!ex::CompiledForDevice(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   ex::PackedCapacity packed{.arch = 121, .sms = 48};
   for (auto* table : {&packed.gemm, &packed.multi})
     for (auto& output : *table)
@@ -587,8 +595,8 @@ TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
     EXPECT_FALSE(ex::FrozenGemmPlan(fmt::Codebook::k3Inst, ex::FrozenCache::k40G, 121, 48, 1, 896,
                                     896, bits, ex::Output::kF16));
   }
-  EXPECT_FALSE(
-      ex::ReconstructionAlgorithms(fmt::Codebook::k3Inst, 121, 145, 896, 896, ex::Output::kF32));
+  EXPECT_FALSE(ex::ReconstructionAlgorithms(fmt::Codebook::k3Inst, 121, 48, 145, 896, 896,
+                                            ex::Output::kF32));
   auto missing = packed;
   for (std::size_t i = 0; i < ex::kCompiledVariants.size(); ++i)
     if (ex::kCompiledVariants[i].codebook == fmt::Codebook::k3Inst) missing.gemm[0][i].fill(0);
@@ -683,7 +691,7 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
     EXPECT_NE(fact.weight_codebook, fmt::Codebook::kMul1);
   }
   EXPECT_FALSE(
-      ex::ReconstructionAlgorithms(fmt::Codebook::kMul1, 121, 145, 896, 896, ex::Output::kF32));
+      ex::ReconstructionAlgorithms(fmt::Codebook::kMul1, 121, 48, 145, 896, 896, ex::Output::kF32));
 }
 
 TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins) {
@@ -717,11 +725,11 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
     EXPECT_FALSE(ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 257, 2048, 6144, 6,
                                      ex::Output::kF32));
     EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, {}, missing));
-    EXPECT_FALSE(ex::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, arch, 257, 2048, 6144,
-                                              ex::Output::kF32));
+    EXPECT_FALSE(ex::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, arch, 48, 257, 2048,
+                                              6144, ex::Output::kF32));
     EXPECT_FALSE(ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, capacity, 257, 2049, 6144, 6,
                                      ex::Output::kF32));
-    if (arch == 121) {
+    if (arch == 121 && ex::CompiledForDevice(121)) {
       namespace execution = llmp::execution;
       const auto operand = [](std::uint8_t index, const kg::SelectedOperand& value) {
         const auto& f = value.desc.format;
@@ -909,8 +917,8 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
   namespace de = llmp::kernels::decode;
   const auto hardware = llmp::providers::QueryDeviceFacts(0);
   ASSERT_TRUE(hardware);
-  if (hardware->architecture != 1210 || hardware->multiprocessors != 48)
-    GTEST_SKIP() << "the historical reconstruction pins require the measured GB10/48SM device";
+  if (!ex::MeasuredTuningDevice(hardware->architecture / 10, hardware->multiprocessors))
+    GTEST_SKIP() << "the reconstruction pins need the measured capabilities (packed_tuning.h)";
   const auto pinned = ex::SelectedSource(ex::FrozenCache::k40G);
   const auto decoders = de::DecodeResidentSelectedSource();
   const auto device = ex::DeviceSelectedSource(0);
@@ -1089,6 +1097,9 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
 }
 
 TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation) {
+  if (!ex::CompiledForDevice(121) || !kg::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   namespace co = llmp::components;
   namespace sp = llmp::spec;
   namespace pl = llmp::planner;
@@ -1428,6 +1439,9 @@ TEST(Exl3SelectedTest, BiasCandidatesRequireTheSamePackedGeometryAsLowering) {
 }
 
 TEST(Exl3SelectedTest, UncapturedComponentSelectionIsExplicitAndKeyed) {
+  if (!ex::CompiledForDevice(121) || !kg::CompiledFor(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   namespace co = llmp::components;
   namespace sp = llmp::spec;
   namespace pl = llmp::planner;
@@ -1569,6 +1583,9 @@ TEST(Exl3SelectedTest, AllProfilesCoverPackedPairsGemvAndReconstructionBoundarie
 }
 
 TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
+  if (!ex::CompiledForDevice(121))
+    GTEST_SKIP()
+        << "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
   ex::PackedCapacity capacity{.arch = 121, .sms = 48};
   for (auto* table : {&capacity.gemm, &capacity.multi}) {
     for (auto& output : *table) {
@@ -2369,8 +2386,7 @@ TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
   const auto gl_bf16 =
       ex::grouped::ScratchLayout(128, 8, 512, 768, 2816, 4, ex::grouped::OutputType::kBF16);
   EXPECT_LT(gl_bf16.total, gl_f32.total);
-  EXPECT_EQ(gl_f32.total - gl_bf16.total,
-            ex::grouped::AlignUp(8ULL * 512ULL * 2816ULL * 2ULL));
+  EXPECT_EQ(gl_f32.total - gl_bf16.total, ex::grouped::AlignUp(8ULL * 512ULL * 2816ULL * 2ULL));
 
   // 3. Capability declaration for exl3.device.moe.matmul_id.grouped accepts BF16 output.
   auto packed_cap = ex::QueryPackedCapacity(0);
@@ -2412,10 +2428,8 @@ TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
                                        .layout = fmt::Layout::kExl3Tiles,
                                        .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg},
                                        .ne = {768, 2816, 128, 1}},
-        llmp::execution::OperandFormat{.operand = 1,
-                                       .encoding = x_enc,
-                                       .layout = fmt::Layout::kDense,
-                                       .ne = {768, 8, 256, 1}},
+        llmp::execution::OperandFormat{
+            .operand = 1, .encoding = x_enc, .layout = fmt::Layout::kDense, .ne = {768, 8, 256, 1}},
         llmp::execution::OperandFormat{.operand = 2,
                                        .encoding = Encoding::kI32,
                                        .layout = fmt::Layout::kDense,
@@ -2436,9 +2450,9 @@ TEST(Exl3SelectedTest, HeavyL2SlabAndGroupedBf16Output) {
     q.row_invariant = false;
     const auto cands = llmp::execution::Candidates(*reg, q);
     ASSERT_FALSE(cands.empty()) << (x_enc == Encoding::kF32 ? "f32" : "f16");
-    EXPECT_EQ(reg->at(cands.front()).name,
-              x_enc == Encoding::kF32 ? "exl3.device.moe.matmul_id.grouped.f32_input"
-                                      : "exl3.device.moe.matmul_id.grouped");
+    EXPECT_EQ(reg->at(cands.front()).name, x_enc == Encoding::kF32
+                                               ? "exl3.device.moe.matmul_id.grouped.f32_input"
+                                               : "exl3.device.moe.matmul_id.grouped");
   }
 }
 
@@ -2509,8 +2523,8 @@ TEST(Exl3SelectedTest, MoeFusedPromptScratchSkipsAboveMaxExperts) {
   const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
   ASSERT_TRUE(source) << source.error();
   const auto declarations = (*source)->Implementations();
-  const auto impl =
-      std::ranges::find(declarations, "exl3.device.moe.fused", &llmp::execution::Implementation::name);
+  const auto impl = std::ranges::find(declarations, "exl3.device.moe.fused",
+                                      &llmp::execution::Implementation::name);
   ASSERT_NE(impl, declarations.end());
 
   constexpr int kTopK = 8;
@@ -2582,6 +2596,10 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
   ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
   auto packed_cap = ex::QueryPackedCapacity(0);
   ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  // DeviceGemvPlan plans the half-bit Mul1 wide GEMV only where it was
+  // measured (kHwFp4); elsewhere the planner keeps the packed GEMM for it.
+  if ((llmp::execution::FeaturesForArch(packed_cap->arch) & llmp::execution::kHwFp4) == 0U)
+    GTEST_SKIP() << "the half-bit Mul1 wide GEMV is planned on kHwFp4 devices only";
   auto source = ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
   ASSERT_TRUE(source.has_value()) << source.error();
   const auto declarations = (*source)->Implementations();
@@ -2595,8 +2613,8 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
   // and queried unavailable integer 1-bpw Mul1.
   constexpr int kK = 1024;
   constexpr int kN = 8192;
-  auto product = Make(arena.context(), 1, kK, kN, Encoding::kF16, /*bits=*/1,
-                      fmt::Codebook::kMul1, /*half_bit=*/true);
+  auto product = Make(arena.context(), 1, kK, kN, Encoding::kF16, /*bits=*/1, fmt::Codebook::kMul1,
+                      /*half_bit=*/true);
   auto call = (*source)->Lower(*implementation, product.node, product.inputs, product.output);
   ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
 
@@ -2742,8 +2760,7 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
     constexpr int kTokens = 16;
     constexpr int kHeavyRows = 4;
     const int batch = ex::heavy::BatchExperts(kExperts, kWidth, kHidden, 0);
-    const auto layout =
-        ex::heavy::ScratchLayout(kExperts, kTopK * kTokens, kWidth, kHidden, batch);
+    const auto layout = ex::heavy::ScratchLayout(kExperts, kTopK * kTokens, kWidth, kHidden, batch);
     ex::heavy::Operands h{};
     h.experts = kExperts;
     h.width = kWidth;
@@ -2819,8 +2836,8 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
                                             static_cast<unsigned>(kExperts)})};
     const auto extents = fmt::PartsOf(op.desc.format);
     for (const auto& extent : extents->parts()) {
-      auto* tensor =
-          ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8, static_cast<std::int64_t>(extent.readable));
+      auto* tensor = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                        static_cast<std::int64_t>(extent.readable));
       op.parts.push_back({extent.role, kg::Ref(tensor)});
     }
     op.tensor = op.parts[0].tensor;
@@ -2916,9 +2933,9 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
     }
     void* ids_dev = alloc(ids.size() * sizeof(std::int32_t));
     void* rw_dev = alloc(rw.size() * sizeof(float));
-    ASSERT_EQ(cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
     ASSERT_EQ(cudaMemcpy(rw_dev, rw.data(), rw.size() * sizeof(float), cudaMemcpyHostToDevice),
               cudaSuccess);
     kg::TensorOf(inputs[4].tensor)->data = ids_dev;
@@ -2930,10 +2947,10 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
   const auto submission = execution->Submission(stream).value();
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
-  auto launch =
-      (*source)->Launch(0, *execution, stream,
-                        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
-                         .bytes = persist_bytes});
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+       .bytes = persist_bytes});
   ASSERT_TRUE(launch);
 
   struct HeavyOverrideGuard {
@@ -3014,8 +3031,8 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
                                             static_cast<unsigned>(kExperts)})};
     const auto extents = fmt::PartsOf(op.desc.format);
     for (const auto& extent : extents->parts()) {
-      auto* tensor =
-          ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8, static_cast<std::int64_t>(extent.readable));
+      auto* tensor = ggml_new_tensor_1d(arena.context(), GGML_TYPE_I8,
+                                        static_cast<std::int64_t>(extent.readable));
       op.parts.push_back({extent.role, kg::Ref(tensor)});
     }
     op.tensor = op.parts[0].tensor;
@@ -3110,9 +3127,9 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
     }
     void* ids_dev = alloc(ids.size() * sizeof(std::int32_t));
     void* rw_dev = alloc(rw.size() * sizeof(float));
-    ASSERT_EQ(cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(ids_dev, ids.data(), ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
     ASSERT_EQ(cudaMemcpy(rw_dev, rw.data(), rw.size() * sizeof(float), cudaMemcpyHostToDevice),
               cudaSuccess);
     kg::TensorOf(inputs[4].tensor)->data = ids_dev;
@@ -3125,10 +3142,10 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
   const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
-  auto launch =
-      (*source)->Launch(0, *execution, stream,
-                        {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
-                         .bytes = persist_bytes});
+  auto launch = (*source)->Launch(
+      0, *execution, stream,
+      {.base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(persist_dev)),
+       .bytes = persist_bytes});
   ASSERT_TRUE(launch);
 
   struct HeavyOverrideGuard {

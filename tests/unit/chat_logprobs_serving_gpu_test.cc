@@ -16,7 +16,9 @@
 // prefills fresh, and each arm's reuse is printed); the entries' raw bytes
 // concatenate to the answer's text exactly (a token that splits a UTF-8
 // sequence keeps its bytes); the top lists have the asked count; a request
-// with tools is refused.
+// with tools is refused. RE-107: two fresh servers at one fixed composition
+// score a two-turn conversation, the second turn reusing the first's state,
+// bit for bit.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -93,6 +95,9 @@ class ChatLogprobsServingGpu : public ::testing::TestWithParam<const char*> {
   // The prefill chunk the current server runs (0: the model's default) and
   // how many servers the test started.
   std::uint32_t chunk = 0;
+  // No startup kernel race (--no-autotune): with a set prefill chunk (no
+  // drafts, Start), the server's composition is fixed (RE-107).
+  bool pinned = false;
   int starts = 0;
   long log_read = 0;
 
@@ -188,6 +193,7 @@ class ChatLogprobsServingGpu : public ::testing::TestWithParam<const char*> {
       entry.overrides["speculation"] = false;
       entry.overrides["history_rows"] = std::int64_t{0};
     }
+    options.autotune = !pinned;
     config.models.push_back(std::move(entry));
     server = std::make_unique<rt::Server>(config, roles, options, log);
     const auto started = server->Start(false);
@@ -466,6 +472,86 @@ TEST_P(ChatLogprobsServingGpu, ToolsAreRefusedNotScoredWithForcedTokens) {
   ASSERT_FALSE(prompt);
   EXPECT_EQ(prompt.error().status, 400);
   EXPECT_EQ(prompt.error().param, "logprobs");
+}
+
+// RE-107: two fresh servers (fresh state directories, as fresh processes
+// have) at one fixed composition answer the same conversation with the same
+// bits: a prompt of over 2,048 tokens prefilled in one chunk, greedy decode, then a
+// second turn that keeps the first's history and prefills only its new rows.
+// Reproducibility at a fixed composition is an invariant (AGENTS.md rule 11),
+// so this check is exact. The composition is fixed by pinning the runtime's
+// timed choices: the startup kernel race (its winners differ between
+// processes), history-copy drafts (a step's rows follow measured verify
+// costs, and verify rows are not one-row decode's bits without exact_verify,
+// D-092) and the adaptive prefill chunk. Left on, the first two moved the
+// logits while the greedy tokens held.
+TEST_P(ChatLogprobsServingGpu, FreshServersAtAFixedCompositionScoreBitForBit) {
+  constexpr std::uint32_t kTop = 20, kTokens = 48;
+  std::string records;
+  for (int i = 0; i < 100; ++i)
+    records += std::format("Record {}: sensor S{} read {} units at {:02}:00, status {}.\n", i,
+                           i % 7, (i * 37) % 1000, i % 24, i % 3 == 0 ? "ok" : "check");
+  const auto message = [](std::string_view role, std::string_view text) {
+    std::string quoted;
+    json::AppendQuoted(text, quoted);
+    return std::format(R"({{"role":"{}","content":{}}})", role, quoted);
+  };
+  const auto request = [&](const std::string& messages) {
+    auto parsed = api::ParseChatRequest(std::format(
+        R"({{"model":"m","messages":[{}],"max_tokens":{},"temperature":0,"logprobs":true,)"
+        R"("top_logprobs":{}}})",
+        messages, kTokens, kTop));
+    EXPECT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    return parsed ? std::move(*parsed) : api::ChatRequest{};
+  };
+  struct Turn {
+    std::vector<api::TokenLogprob> scores;
+    std::uint32_t cached = 0;
+  };
+  std::array<std::array<Turn, 2>, 2> runs;
+  pinned = true;
+  for (auto& run : runs) {
+    Restart(4096);
+    if (HasFatalFailure()) return;
+    rt::service_detail::NodeBackend backend(*server, config, memory, log);
+    std::string messages =
+        message("user", records + "\nList the first ten records exactly as written.");
+    for (std::size_t t = 0; t < run.size(); ++t) {
+      SCOPED_TRACE(std::format("server {}, turn {}", starts, t));
+      CaptureExchange out;
+      auto done = backend.Complete(request(messages), out);
+      ASSERT_TRUE(done) << done.error().message;
+      backend.AfterResponse();
+      ASSERT_FALSE(out.scores.empty());
+      run[t] = {.scores = std::move(out.scores), .cached = done->cached_tokens};
+      messages += "," + message("assistant", out.content) + "," +
+                  message("user", "Now list records 40 to 45 exactly as written.");
+    }
+    std::printf("[%s] server %d: turns keep %u and %u prompt tokens, answer %zu and %zu tokens\n",
+                GetParam(), starts, run[0].cached, run[1].cached, run[0].scores.size(),
+                run[1].scores.size());
+    // The second turn kept the first's state: only its new rows ran.
+    EXPECT_GT(run[1].cached, 2000U);
+  }
+  for (std::size_t t = 0; t < runs[0].size(); ++t) {
+    SCOPED_TRACE(std::format("turn {}", t));
+    EXPECT_EQ(runs[0][t].cached, runs[1][t].cached);
+    const auto& a = runs[0][t].scores;
+    const auto& b = runs[1][t].scores;
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      SCOPED_TRACE(std::format("token {}", i));
+      ASSERT_EQ(a[i].id, b[i].id);
+      ASSERT_TRUE(a[i].logprob && b[i].logprob);
+      EXPECT_EQ(*a[i].logprob, *b[i].logprob);
+      ASSERT_EQ(a[i].top.size(), kTop);
+      ASSERT_EQ(b[i].top.size(), kTop);
+      for (std::size_t j = 0; j < kTop; ++j) {
+        EXPECT_EQ(a[i].top[j].id, b[i].top[j].id) << "rank " << j;
+        EXPECT_EQ(a[i].top[j].logprob, b[i].top[j].logprob) << "rank " << j;
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Formats, ChatLogprobsServingGpu,

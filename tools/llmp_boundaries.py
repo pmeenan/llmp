@@ -110,10 +110,6 @@ EXCEPTIONS: dict[str, dict[str, str]] = {}
 # under src/kernels/ or src/runtime/ has an implicit cap of 0.
 ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
     # Permanent legitimate sites (measured device tables & metadata guards):
-    "src/kernels/exl3/packed_tuning.cc": (
-        1, "GB10-measured EXL3 packed tuning table (arch != 121)"),
-    "src/kernels/exl3/reconstruction_tuning.cc": (
-        2, "GB10-measured EXL3 reconstruction tuning table (arch != 121)"),
     "src/kernels/ggml/measured_ranks.h": (
         2, "Measured ConvGemm device-gate table fallback (arch >= 120 / >= 80)"),
     "src/runtime/kernel_autotune.cc": (
@@ -122,19 +118,13 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
         5, "Numerical-evidence minimum-arch provenance validation"),
     # Temporary ratchet entries (to be migrated to DeviceCapabilities/Feature):
     "src/kernels/decode/decode_affine.cu": (
-        19, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
-    "src/kernels/decode/dequant_gemm.cc": (
-        1, "Pending: migrate cached_cc != 121 cuBLASLt TMA guard to DeviceCapabilities/Feature"),
+        17, "Wave 34A: migrate device.arch checks to DeviceCapabilities/Feature"),
     "src/kernels/decode/implementations.cc": (
-        8, "Wave 34A: migrate q.arch checks to DeviceCapabilities/Feature"),
-    "src/kernels/decode/launch.h": (
-        1, "Pending: migrate Nvfp4VectorRows arch threshold to capability/table"),
+        5, "Wave 34A: migrate q.arch checks to DeviceCapabilities/Feature"),
     "src/kernels/decode/sm86_kernels.cu": (
-        26, "Wave 34A: migrate QueryDeviceArch() checks to DeviceCapabilities/Feature"),
+        14, "Wave 34A: migrate QueryDeviceArch() checks to DeviceCapabilities/Feature"),
     "src/kernels/exl3/selected_source.cc": (
-        27, "Pending: migrate EXL3 arch/min_arch/max_arch dispatch to capabilities"),
-    "src/kernels/exl3/upstream_gemv.cc": (
-        1, "Pending: migrate major/minor CC classification to capabilities"),
+        24, "Pending: migrate EXL3 arch/min_arch/max_arch dispatch to capabilities"),
     "src/kernels/ggml/biased_attn.cu": (
         1, "Pending: migrate cc < 80 guard to DeviceCapabilities/Feature"),
     "src/kernels/ggml/capabilities.cc": (
@@ -145,10 +135,8 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
         7, "Pending: migrate Sm8x / cc < 80 guards to DeviceCapabilities/Feature"),
     "src/kernels/ggml/llmp_ops.cu": (
         1, "Pending: migrate device.cc < 800 check to DeviceCapabilities/Feature"),
-    "src/kernels/ggml/mul_mat_cublas.cu": (
-        3, "Pending: migrate cc != 1210 guards to DeviceCapabilities/Feature"),
     "src/kernels/ggml/mul_mat_q.cu": (
-        3, "Pending: migrate blackwell_mma_available checks to DeviceCapabilities/Feature"),
+        2, "Pending: migrate blackwell_mma_available checks to DeviceCapabilities/Feature"),
     "src/kernels/ggml/mxfp4_mxfp8_mma.cu": (
         1, "Pending: migrate blackwell_mma_available check to DeviceCapabilities/Feature"),
 }
@@ -156,6 +144,9 @@ ARCH_GATING_ALLOWLIST: dict[str, tuple[int, str]] = {
 ARCH_FIELD_PATTERN = re.compile(r"\b(?:device|q)\s*(?:\.|->)\s*arch\b")
 ARCH_IDENT_PATTERN = re.compile(
     r"\b(?:QueryDeviceArch|min_arch|max_arch|kCutlassArch|kSm86Arch|blackwell_mma_available|DeviceIsSm121)\b"
+    # A queried architecture number is fine to pass on (to FeaturesForArch); comparing it is a gate.
+    r"|\bAffineDeviceArch\s*\(\s*\)\s*(?:==|!=|<=|>=|<(?!<)|>(?!>))"
+    r"|(?:==|!=|<=|>=|(?<!<)<|(?<![->])>)\s*(?:\w+\s*::\s*)*AffineDeviceArch\s*\(\s*\)"
 )
 ARCH_DEVCLASS_PATTERN = re.compile(
     r'\b(?P<ident>device_class)\s*(?:==|!=)\s*"sm_[^"]*"'
@@ -447,7 +438,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x80808080: "four-byte sign-bit XOR mask completing borrow-free (c - 1) int8 mapping",
     },
     "src/kernels/decode/decode_q8_0.cu": {
-        1210: "CUDA compute capability 12.1 (__CUDA_ARCH__ == 1210, DGX Spark GB10) L2 prefetch guard",
         0x4B000000: "IEEE-754 F32 bit pattern of 2^23 (8388608.0f) for exact int8-to-float conversion",
         0x80808080: "four-byte sign-bit XOR mask mapping signed int8 [-128,127] to unsigned [0,255]",
         0x7540: "__byte_perm selector inserting byte 0 into IEEE-754 2^23 magic exponent",

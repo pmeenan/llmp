@@ -243,7 +243,14 @@ runtime::Status CheckKeptRestart(Harness& h, const KeptRestartPlan& plan) {
     for (std::uint32_t id = 0; id < 2; ++id) {
       if (again.history[id] != want.history[id] ||
           again.turn1[id].tokens != want.turn1[id].tokens || again.state1[id] != want.state1[id])
-        return fail(std::format("owner {}'s first turn differs from its own repeat", id));
+        return fail(std::format(
+            "owner {}'s first turn differs from its own repeat (history {}, tokens {}, state {}; "
+            "drafted {} vs {}, accepted {} vs {}, steps {} vs {})",
+            id, again.history[id] == want.history[id] ? "same" : "differs",
+            again.turn1[id].tokens == want.turn1[id].tokens ? "same" : "differ",
+            again.state1[id] == want.state1[id] ? "same" : "differs", again.turn1[id].drafted,
+            want.turn1[id].drafted, again.turn1[id].accepted, want.turn1[id].accepted,
+            again.turn1[id].steps, want.turn1[id].steps));
       for (std::size_t r = 0; r < want.turn1[id].logits.size(); ++r)
         if (!same(again.turn1[id].logits[r], want.turn1[id].logits[r]))
           return fail(std::format("owner {}'s first-turn row {} differs from its repeat", id, r));

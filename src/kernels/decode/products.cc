@@ -890,7 +890,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       !f16 && (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted ||
                id == DecoderId::kNvfp4GgmlBlocks ||
                ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
-                Nvfp4DensePipeFits(*op) && AffineDeviceArch() >= 80));
+                // The BF16 output is cuBLAS's BF16 tensor-core GEMM's.
+                Nvfp4DensePipeFits(*op) && AffineDeviceHas(execution::kBf16Mma)));
   if (bf16_output && !bf16_out_ok)
     return Refused("dequant gemm: BF16 output requires BF16 affine or NVFP4");
   if (bf16_input) {
@@ -1061,8 +1062,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       op->bits == 4U && (op->scale_type & kAffineF16Tiles) == 0U &&
       ((op->scale_type & kAffineZeroPoint) == 0U || p.rows >= 64U) &&
       (op->group == 32U || (op->group >= 64U && (op->group % 64U) == 0U)) && (op->k % 64U) == 0U &&
-      (AffineDeviceArch() == 121U ||
-       (AffineDeviceArch() >= 80U && p.rows >= 128U &&
+      // Every shape on the measured integrated profile; elsewhere BF16
+      // mma.sync with cp.async (kBf16Mma), once the tiles fill the SMs.
+      (AffineDeviceIntegratedProfile() ||
+       (AffineDeviceHas(execution::kBf16Mma) && p.rows >= 128U &&
         ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
             static_cast<std::uint64_t>(AffineDeviceSms())));
   if (affine_dense_bf16) {
@@ -1150,8 +1153,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // dequantized F16 weights through DRAM when memory-bandwidth bound.
   if (id == DecoderId::kAffineSplit && f16 && !bf16_input && !bf16_output &&
       AffineDensePipeF16ZpFits(*op) &&
-      (AffineDeviceArch() == 121U ||
-       (AffineDeviceArch() >= 80U && p.rows >= 128U &&
+      // As above, for the F16 mma.sync kernel (kF16Mma).
+      (AffineDeviceIntegratedProfile() ||
+       (AffineDeviceHas(execution::kF16Mma) && p.rows >= 128U &&
         ((p.rows + 127U) / 128U) * ((p.outputs + 127U) / 128U) >=
             static_cast<std::uint64_t>(AffineDeviceSms()))) &&
       p.rows >= 64U && p.rows <= 1024U) {
@@ -1216,7 +1220,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       !ok)
     return ok;
   if (id == DecoderId::kQ1_0Blocks && !f16 && p.rows >= 512U && (op->k % 128U) == 0U &&
-      AffineDeviceArch() >= 80U) {
+      // Iq1DensePipe: mma.sync.m16n8k16.f32.bf16 with cp.async.
+      AffineDeviceHas(execution::kBf16Mma)) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
     std::uint64_t pipe_x_stride = p.x_stride;
     if (!bf16_input && p.outputs >= 512U) {
@@ -1571,8 +1576,9 @@ Status RunDequantGemmHcMix(const Product& p, Stream stream) {
   if (op->tensor_scale != nullptr)
     return Refused("dequant gemm hc_mix: tensor-scaled weight unsupported");
   if (p.weight.format.params.f16_activations || !AffineDensePipeFits(*op) ||
-      (op->scale_type & kAffineScaleElement) != 2U || AffineDeviceArch() < 80U)
-    return Refused("dequant gemm hc_mix: requires 4-bit bias-mode BF16-scale affine on sm_80+");
+      // The BF16 affine pipe's epilogue: BF16 mma.sync with cp.async.
+      (op->scale_type & kAffineScaleElement) != 2U || !AffineDeviceHas(execution::kBf16Mma))
+    return Refused("dequant gemm hc_mix: requires 4-bit bias-mode BF16-scale affine and BF16 MMA");
   if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || (p.outputs % 32U) != 0U ||
       p.first > op->rows || p.outputs > (op->rows - p.first) / 4U)
     return Refused("dequant gemm hc_mix: rows or width out of range");
@@ -2504,7 +2510,7 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     use = DecoderId::kAffineSplit;
   }
   if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
-      PipeTaken(a.tile_form, true, AffineDeviceArch() == 121) && AffineGroupedPipeFits(a.w) &&
+      PipeTaken(a.tile_form, true, AffineDeviceIntegratedProfile()) && AffineGroupedPipeFits(a.w) &&
       p.x_rows > 0 && p.x != nullptr && Aligned(p.x, 16) && (p.x_stride % 4U) == 0U &&
       p.x_stride >= k) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;

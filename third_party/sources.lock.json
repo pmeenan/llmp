@@ -56,11 +56,11 @@
       "patches": [
         {
           "path": "patches/ds4/0001-llmp-raw-q2-d2r.patch",
-          "sha256": "c2bb6612c1b0b8f7e4c37e819dd83b148aff06bba654babcbe040ebf1bedd27e"
+          "sha256": "1445a414fb689b476b2869df99d638867d4e1279e706e6620185cb823b5201a7"
         },
         {
           "path": "patches/ds4/0002-llmp-hca-tokentile.patch",
-          "sha256": "14bdcc456ff78504e7144157d1834df3afc19c9b93fd1bd78f59bc3fb9c43fb7"
+          "sha256": "53bf0571ab5a5dc74dd7b36371314d1be68e85331874c54daca0ee84648155bf"
         },
         {
           "path": "patches/ds4/0003-llmp-original-headers.patch",
@@ -71,7 +71,7 @@
           "sha256": "bff8ab8a551b6ca0fead3628ca50e2fee76210a85a5c107d398b4c854573df82"
         }
       ],
-      "tree_sha256": "d33071284c91548477acf27481b8c441bd2166b54bb28672db5ec5fbd723da07",
+      "tree_sha256": "761f3a7ab2b158ff9d6e1c6fe0dfaf4e06593efebf88589669eb5b23bd5c46f5",
       "depends": [
         "ggml"
       ],
@@ -146,7 +146,7 @@
         },
         {
           "path": "patches/ggml/0002-llmp-build.patch",
-          "sha256": "4520d8b6a172cbe27c9a7146ed0695424aed98a02963339e505cfe67982ca13f"
+          "sha256": "1c1007017e11830edbf7540b4ce1b5eac52cc4924742d8d4f0806ac2dd288651"
         },
         {
           "path": "patches/ggml/0003-llmp-wide-sparse-attention.patch",
@@ -198,7 +198,7 @@
         },
         {
           "path": "patches/ggml/0021-llmp-iq2-pair-occ2.patch",
-          "sha256": "1c15e1d92aa1cac2cd131024c2ae7d5bb79798abce99a1ef59acb9ff9fd7f753"
+          "sha256": "72b842249235c78233e255d3309e2a479d1fc39c310a4a7ee6b8dc3129a24cc9"
         },
         {
           "path": "patches/ggml/0022-llmp-fattn-f32-vkq.patch",
@@ -218,7 +218,7 @@
         },
         {
           "path": "patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch",
-          "sha256": "c3a7d34cb228e48d15ef711b4f754224aa6400f35a009dab836d1b8255a90b8b"
+          "sha256": "49381ea4a9a489f94c106c3edffde130548651065c262862d78270ad50aa53aa"
         },
         {
           "path": "patches/ggml/0027-llmp-mmvq-gb10-invariance.patch",
@@ -245,7 +245,7 @@
           "sha256": "58645c1f1556f32736eae52f5cacfe4c00717c7ae296bc1dbcf6aed2f6734e44"
         }
       ],
-      "tree_sha256": "0e22c9872f17558d0ebbfe6075cf34f4b0059f7b213eac3eef6a6458504a47e4",
+      "tree_sha256": "1bf32e5ce3fee947e8e838dba1398b9927dfd95fdc85f64000d7bb0067d10aed",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

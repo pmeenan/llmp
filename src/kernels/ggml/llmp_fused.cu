@@ -35,17 +35,18 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "convert.cuh"
+#include "kernels/device/device_features.cuh"
 #include "kernels/device/float_formats.cuh"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/imrope_section.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
-#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mul_mat_cublas_internal.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/mxfp8_quant.cuh"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/rms_norm_order.cuh"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_util.h"
@@ -7128,10 +7129,8 @@ std::expected<void, KernelFailure> RunAddSoftplusMul(LaunchContext& launch, ggml
         pdl = v == 2;
       } else {
         cudaFuncAttributes attr{};
-        int major = 0;
-        pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                  cudaSuccess &&
-              major >= 9 && cudaFuncGetAttributes(&attr, AddSoftplusMulKernel) == cudaSuccess &&
+        pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+              cudaFuncGetAttributes(&attr, AddSoftplusMulKernel) == cudaSuccess &&
               attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
         if (device < 16) cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
       }
@@ -7194,11 +7193,9 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
           pdl = v == 2;
         } else {
           cudaFuncAttributes attr{};
-          int major = 0;
-          pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                    cudaSuccess &&
-                major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-                attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+          pdl = ::llmp::kernels::device::SupportsPdl(device) &&
+                cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.binaryVersion >= 90 &&
+                attr.ptxVersion >= 90;
           if (device < 16) cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
         }
       }

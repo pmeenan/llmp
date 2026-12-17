@@ -23,6 +23,7 @@
 #include "cp-async.cuh"
 #include "fattn-common.cuh"
 #include "kernels/device/cuda_smem_cache.cuh"
+#include "kernels/ggml/ggml_support.h"
 #include "mma.cuh"
 
 // Defined in llmpalooza's fattn_mma.cu.
@@ -223,11 +224,15 @@ void launch_fattn_q16(
     dim3 blocks_num;
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
-        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+        // Upstream's (fattn-common.cuh) `cc == GGML_CUDA_CC_GB10`, keyed on the GB10's
+        // profile (IntegratedBlockScaledDevice) as the planner's mirror (fattn_mma.cu) is.
+        const bool gb10_profile = GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            llmp::kernels::ggml::internal::IntegratedBlockScaledDevice(ggml_cuda_get_device());
+        const bool prefer_whole_tiles = gb10_profile && async_kv_preload && scan_mask;
         // Patch 0026 (GLM-0026): whole tiles for one-stage D512/512 ncols2 == 8 when the graph
         // proves the mask is strictly causal (op_params[9] == 1) and 2R >= C.
         const bool causal_mask = ggml_get_op_params_i32(KQV, 9) == 1;
-        const bool sync_causal_chunk = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 &&
+        const bool sync_causal_chunk = gb10_profile &&
             causal_mask && Q->ne[0] == 512 && DV == 512 && ncols2 == 8 && !async_kv_preload &&
             scan_mask && int64_t(Q->ne[1]) * 2 >= K->ne[1];
         const int64_t sync_rows = std::min<int64_t>(Q->ne[1], K->ne[1]);

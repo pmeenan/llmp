@@ -1507,9 +1507,9 @@ class Call final : public SelectedCall {
           if (!narrow) return std::unexpected(Convert(narrow.error()));
           auto wide = runtime.launch->GemvCoresident(codebook, bits, output, rows, 1, half_bit);
           if (!wide) return std::unexpected(Convert(wide.error()));
-          const auto actual = DeviceGemvPlan(
-              gemv_device_arch, codebook, rows, k, n, bits, *narrow, *wide, half_bit,
-              gemv_tuned ? std::optional<bool>(true) : std::nullopt);
+          const auto actual =
+              DeviceGemvPlan(gemv_device_arch, codebook, rows, k, n, bits, *narrow, *wide, half_bit,
+                             gemv_tuned ? std::optional<bool>(true) : std::nullopt);
           if (!actual || actual->config != gemv.config || actual->blocks != gemv.blocks)
             return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
         } else {
@@ -2287,10 +2287,9 @@ bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto* b = operand(1);
   const auto* y = operand(execution::kOutputOperand);
   return (query.features & execution::kF16Mma) != 0U && x && b && y && packed(*x) && packed(*b) &&
-         packed(*y) &&
-         x->ne == y->ne && x->ne[0] >= 1 && x->ne[0] <= kMaxDimension && x->ne[1] >= 1 &&
-         x->ne[1] <= kMaxRows && x->ne[2] == 1 && x->ne[3] == 1 && b->ne[0] == x->ne[0] &&
-         b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+         packed(*y) && x->ne == y->ne && x->ne[0] >= 1 && x->ne[0] <= kMaxDimension &&
+         x->ne[1] >= 1 && x->ne[1] <= kMaxRows && x->ne[2] == 1 && x->ne[3] == 1 &&
+         b->ne[0] == x->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
          // CheckBias's (CheckExtent's) element bound, so a planned bias lowers.
          static_cast<std::uint64_t>(x->ne[0]) * static_cast<std::uint64_t>(x->ne[1]) <= INT32_MAX;
 }
@@ -2389,9 +2388,8 @@ std::optional<GemvPlan> GemvPlanAt(const GemvCapacity& capacity, format::Codeboo
   if (rows < 1 || rows > 8 || rate == kGemvVariants.end()) return {};
   const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
                                       [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
-  return UpstreamGemvPlan(
-      UpstreamCcClass(static_cast<int>(capacity.arch / 10), static_cast<int>(capacity.arch % 10)),
-      rows, k, n, bits, UpstreamCodebook(codebook), counts[0], counts[1]);
+  return UpstreamGemvPlan(UpstreamCcClass(execution::FeaturesForArch(capacity.arch)), rows, k, n,
+                          bits, UpstreamCodebook(codebook), counts[0], counts[1]);
 }
 
 // The generic source offers its GEMV exactly where GemvPlanAt plans one with the device's real
@@ -2432,8 +2430,7 @@ template <int Count>
 bool AcceptsSibling(const execution::CapabilityQuery& q) {
   static_assert(Count == 2 || Count == 3);
   if ((q.features & execution::kF16Mma) == 0U ||
-      q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
-      q.rows > 32) {
+      q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 || q.rows > 32) {
     return false;
   }
   if (!q.params.empty()) {
@@ -2584,10 +2581,10 @@ bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
     if (capacity.arch != q.arch) continue;
     const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
                                         [out == Output::kF32 ? 1 : 0][q.rows == 1 ? 0 : 1];
-    const auto plan = DeviceGemvPlan(q.arch, weight->params.codebook, static_cast<int>(q.rows),
-                                     static_cast<int>(q.k), static_cast<int>(q.n),
-                                     weight->params.k_bits, counts[0], counts[1],
-                                     weight->params.half_bit, tuned_prefer_gemv);
+    const auto plan =
+        DeviceGemvPlan(q.arch, weight->params.codebook, static_cast<int>(q.rows),
+                       static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
+                       counts[0], counts[1], weight->params.half_bit, tuned_prefer_gemv);
     if (plan && tuned_prefer_gemv.value_or(false)) {
       const TunedGemvKey key{.arch = q.arch,
                              .codebook = weight->params.codebook,
@@ -3163,7 +3160,7 @@ class Source final : public kernels::SelectedSource {
       if (companion.capability) {
         const bool is_grouped = declarations_[i].name.ends_with(".moe.matmul_id.grouped");
         companion.capability->operands =
-            is_grouped ? std::span<const execution::OperandRule>(kF32GroupedRules)
+            is_grouped  ? std::span<const execution::OperandRule>(kF32GroupedRules)
             : is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
                         : std::span<const execution::OperandRule>(kF32LinearRules);
         // The conversion is one more kernel on the owned stream: the companion
@@ -3190,20 +3187,21 @@ class Source final : public kernels::SelectedSource {
   std::vector<execution::TunedShape> Tuning(std::uint32_t arch) const override {
     if ((defaults_ && arch != defaults_->arch) || (capacity_ && arch != capacity_->arch)) return {};
     const bool pinned_device =
-        (!defaults_ || defaults_->sms == 48) && (!capacity_ || capacity_->sms == 48);
-    int sms = 48;
+        (!defaults_ || defaults_->sms == kTunedSms) && (!capacity_ || capacity_->sms == kTunedSms);
+    int sms = kTunedSms;
     if (defaults_) {
       sms = defaults_->sms;
     } else if (capacity_) {
       sms = capacity_->sms;
     }
-    auto result = pinned_device ? ReconstructionTuning(arch) : std::vector<execution::TunedShape>{};
+    auto result =
+        pinned_device ? ReconstructionTuning(arch, sms) : std::vector<execution::TunedShape>{};
     for (auto& fact : result) fact.implementation = Name(fact.implementation);
     // A declaration this source dropped (the generic unfused reconstruction
     // where the device's crossover has no unfused range) keeps no facts.
     std::erase_if(result,
                   [](const execution::TunedShape& fact) { return fact.implementation.empty(); });
-    if (generic_ || arch != 121) return result;
+    if (generic_ || !MeasuredTuningDevice(arch, sms)) return result;
     // Physical problems present in the authenticated caches, not model dispatch.
     constexpr std::array shapes{std::pair{896, 896}, std::pair{896, 128}, std::pair{896, 4864},
                                 std::pair{4864, 896}, std::pair{896, 151936}};
@@ -3433,7 +3431,7 @@ class Source final : public kernels::SelectedSource {
       if (!plan) return Reject("the frozen O profile does not select this GEMV");
       call->gemv = *plan;
     } else if (kind == Kind::kGemm) {
-      std::uint32_t arch = 121U;
+      std::uint32_t arch = 121U;  // no device facts: the planning device
       if (defaults_) {
         arch = defaults_->arch;
       } else if (capacity_) {
@@ -3478,24 +3476,27 @@ class Source final : public kernels::SelectedSource {
         return Reject(
             "EXL3 selected reconstruction path disagrees with the approved row threshold");
       if (!generic_) {
-        if ((defaults_ && (defaults_->arch != 121 || defaults_->sms != 48)) ||
-            (capacity_ && (capacity_->arch != 121 || capacity_->sms != 48)))
+        if ((defaults_ && !MeasuredTuningDevice(defaults_->arch, defaults_->sms)) ||
+            (capacity_ && !MeasuredTuningDevice(capacity_->arch, capacity_->sms)))
           return Reject("reconstruction requires the measured device; use the packed default");
-        auto algorithms = ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k,
-                                                   call->n, call->output);
+        auto algorithms =
+            ReconstructionPins(call->codebook, call->rows, call->k, call->n, call->output);
         if (!algorithms) return Reject(algorithms.error());
         call->algorithms = std::move(*algorithms);
       } else {
         std::uint32_t dev_arch = 0U;
+        int dev_sms = 0;
         if (defaults_) {
           dev_arch = defaults_->arch;
+          dev_sms = defaults_->sms;
         } else if (capacity_) {
           dev_arch = capacity_->arch;
+          dev_sms = capacity_->sms;
         }
         if (dev_arch == 0U)
           return Reject("generic EXL3 reconstruction requires a queried device architecture");
-        if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, call->rows, call->k,
-                                                   call->n, call->output)) {
+        if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, dev_sms, call->rows,
+                                                   call->k, call->n, call->output)) {
           call->algorithms = std::move(*pinned);
         } else {
           for (const int columns : ReconstructSlices(call->n)) {
@@ -3518,7 +3519,7 @@ class Source final : public kernels::SelectedSource {
         persistent.base + persistent.bytes < persistent.base)
       return Reject("EXL3 persistent locks lack their declared aligned workspace");
     const auto facts = providers::QueryDeviceFacts(device);
-    std::uint32_t arch = 121U;
+    std::uint32_t arch = 121U;  // no device facts: the planning device
     if (defaults_) {
       arch = defaults_->arch;
     } else if (capacity_) {
@@ -3567,8 +3568,7 @@ class Source final : public kernels::SelectedSource {
     const auto x_enc = convert_input ? format::Encoding::kF32 : format::Encoding::kF16;
     const bool is_grouped = call->kind == Kind::kGrouped;
     const auto out_enc = out.desc.format.encoding;
-    const bool valid_out = out_enc == format::Encoding::kF16 ||
-                           out_enc == format::Encoding::kF32 ||
+    const bool valid_out = out_enc == format::Encoding::kF16 || out_enc == format::Encoding::kF32 ||
                            (is_grouped && out_enc == format::Encoding::kBF16);
     if (!x.tensor || !x.parts.empty() || x.desc.format.encoding != x_enc ||
         x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
@@ -3713,10 +3713,10 @@ class Source final : public kernels::SelectedSource {
         used < 1 || tokens < 1 ||
         (!prefill && (tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
                       used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots))) ||
-        (prefill && ((tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) &&
-                      used * tokens <= static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
-                     used > 32 ||
-                     used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
+        (prefill &&
+         ((tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) &&
+           used * tokens <= static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
+          used > 32 || used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
         x.desc.ne(1) != tokens || weights.desc.ne(0) != used || weights.desc.ne(1) != tokens ||
         out.desc.ne(0) != logical_width || out.desc.ne(1) != tokens)
       return Reject("the fused EXL3 MoE's dimensions are out of bounds or mismatched");
@@ -3868,7 +3868,7 @@ class Source final : public kernels::SelectedSource {
     call->codebook = w.desc.format.params.codebook;
     call->half_bit = w.desc.format.params.half_bit;
     call->output = Output::kF32;
-    std::uint32_t arch = 121U;
+    std::uint32_t arch = 121U;  // no device facts: the planning device
     if (defaults_) {
       arch = defaults_->arch;
     } else if (capacity_) {
@@ -4170,8 +4170,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Selec
         for (const auto& rows : output)
           for (const auto count : rows)
             if ((execution::FeaturesForArch(capacity->arch) & execution::kF16Mma) == 0U ||
-                capacity->sms < 1 || count < capacity->sms ||
-                count > 32LL * capacity->sms || count % capacity->sms != 0)
+                capacity->sms < 1 || count < capacity->sms || count > 32LL * capacity->sms ||
+                count % capacity->sms != 0)
               return std::unexpected("invalid GEMV co-resident count");
   }
   if (defaults) {
@@ -4211,8 +4211,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Devic
     sources.push_back(
         std::make_shared<Source>(cache, *gemv, std::nullopt, false, true, facts->l2_cache_bytes));
   }
-  sources.push_back(
-      std::make_shared<Source>(FrozenCache::k45O, *gemv, *packed, true, false, facts->l2_cache_bytes));
+  sources.push_back(std::make_shared<Source>(FrozenCache::k45O, *gemv, *packed, true, false,
+                                             facts->l2_cache_bytes));
   return kernels::CompositeSelectedSource(std::move(sources));
 }
 

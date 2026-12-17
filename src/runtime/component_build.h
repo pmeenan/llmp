@@ -73,6 +73,11 @@ struct ComponentBuildOptions {
   // adaptive prefill_chunk headroom) reflect discrete VRAM. Zero on unified
   // devices or when unset.
   std::uint64_t automatic_device_budget_cap = 0;
+  // The startup cap that bounds weight residency decisions (row-table paging,
+  // adaptive prefill_chunk headroom) when automatic_startup_cap is zero: a
+  // prepaid diagnostic startup's diagnostic budget cap, so that placement
+  // fits the budget the startup guard then checks (RE-114). Zero: none.
+  std::uint64_t residency_cap = 0;
   // One driver-owned transient compiler payment across automatic aliases.
   // Sources retain this owner; per-alias source/spec/chat storage stays separate.
   std::shared_ptr<engine::SharedCompilerAllowance>

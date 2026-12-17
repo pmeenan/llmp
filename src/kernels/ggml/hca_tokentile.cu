@@ -71,7 +71,9 @@ __global__ void RawMirror(std::uint16_t* dst, const std::uint16_t* kv, std::uint
 
 bool Supported(const LaunchContext& launch) {
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  return device.cc == GGML_CUDA_CC_GB10 && device.smpbo >= 88576;
+  // Measured on the GB10: its profile (IntegratedBlockScaledDevice), plus the
+  // shared memory the kernel needs.
+  return internal::IntegratedBlockScaledDevice(launch.device()) && device.smpbo >= 88576;
 }
 
 bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node, std::uint64_t bytes) {

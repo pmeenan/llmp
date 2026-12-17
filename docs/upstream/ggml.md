@@ -21,7 +21,8 @@
   MMQ path with UE8M0 per-32 scales, guarded under `GGML_LLMP`, `0021` IQ2 occ2,
   `0022` F32 P·V accumulators, `0023` `GGML_MAX_SRC`, `0024` Q4_0 key dot,
   `0025` vector attention skips hidden cells, `0026` whole tiles for causal prompt
-  chunks on GB10, `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
+  chunks on GB10 (under `GGML_LLMP` keyed on the queried measured profile,
+  `ggml_llmp_measured_profile`, instead of `cc == GGML_CUDA_CC_GB10`; M6 F21), `0027` uniform GB10 MMVQ invariance, `0028` MXFP4 F8 occ2,
   `0029` MMQ add/GLU/Q8 writeback, `0030` fattn process-tile sync, and `0031`
   Q-resident K-looping MMA lightning indexer with all-masked tile early skip for
   multi-row prefill). Dropped as superseded upstream at `b13046`:

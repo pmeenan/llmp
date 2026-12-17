@@ -16,6 +16,7 @@
 #include "kernels/decode/launch.h"
 #include "kernels/decode/sm86_kernels.h"
 #include "kernels/decode/templates.cuh"
+#include "kernels/device/device_features.cuh"
 
 namespace llmp::kernels::decode {
 // Forward declaration for 128x128 pipelined BF16 affine dense prefill.
@@ -34,7 +35,8 @@ Status LaunchAffineMatrix(const Args& a, Stream stream) {
       return LaunchMatrix<AffineSplitF16, true>(a, stream);
     if (a.rows >= 128U && a.outputs >= 1U && a.w.k >= 128U && AffineDensePipeBf16Fits(a.w) &&
         a.x != nullptr && ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U) &&
-        ((a.x_stride & 3U) == 0U) && AffineDeviceArch() >= 80U) {
+        // BF16 mma.sync, staged with cp.async (both arrive with kBf16Mma).
+        ((a.x_stride & 3U) == 0U) && AffineDeviceHas(execution::kBf16Mma)) {
       return LaunchAffineDensePipe(a, stream);
     }
   }
@@ -3212,7 +3214,8 @@ AffineDevice AffineDeviceOf() {
       return {.sms = packed & 0xFFFF,
               .arch = arch,
               .mma = v > 0,
-              .clusters = arch >= 90,
+              .clusters = (execution::FeaturesForArch(static_cast<std::uint32_t>(arch)) &
+                           execution::kClusters) != 0U,
               .l2_bytes = cached_l2 > 0U ? cached_l2 - 1U : 0U,
               .smem_per_sm = cached_smem > 0U ? cached_smem - 1U : 0U};
     }
@@ -3238,10 +3241,11 @@ AffineDevice AffineDeviceOf() {
     (void)cudaGetLastError();
   }
   const int arch = (major * 10) + minor;
+  const std::uint32_t features = execution::FeaturesForArch(static_cast<std::uint32_t>(arch));
   const AffineDevice d{.sms = sms,
                        .arch = arch,
-                       .mma = major >= 8,
-                       .clusters = arch >= 90,
+                       .mma = (features & execution::kF16Mma) != 0U,
+                       .clusters = (features & execution::kClusters) != 0U,
                        .l2_bytes = static_cast<std::uint64_t>(l2),
                        .smem_per_sm = static_cast<std::uint64_t>(smem_sm)};
   const int packed = ((d.arch << 16) | sms) + 1;
@@ -3417,10 +3421,8 @@ bool AffineLaunch(void (*kernel)(Params...), dim3 grid, std::uint32_t bytes, cud
       programmatic = v == 2;
     } else {
       cudaFuncAttributes attributes{};
-      int major = 0;
-      programmatic = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
-                         cudaSuccess &&
-                     major >= 9 && cudaFuncGetAttributes(&attributes, kernel) == cudaSuccess &&
+      programmatic = ::llmp::kernels::device::SupportsPdl(device) &&
+                     cudaFuncGetAttributes(&attributes, kernel) == cudaSuccess &&
                      attributes.binaryVersion >= 90 && attributes.ptxVersion >= 90;
       if (device < 16) cache[device].store(programmatic ? 2 : 1, std::memory_order_relaxed);
     }
@@ -17675,6 +17677,28 @@ std::uint32_t AffineDeviceArch() {
 std::uint32_t AffineDeviceSms() {
   const int sms = AffineDeviceOf().sms;
   return sms > 0 ? static_cast<std::uint32_t>(sms) : 0U;
+}
+bool AffineDeviceHas(std::uint32_t needs) {
+  return (execution::FeaturesForArch(AffineDeviceArch()) & needs) == needs;
+}
+bool AffineDeviceIntegratedProfile() {
+  static std::atomic<int> cache[16] = {};  // 0 unread, 1 no, 2 yes
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  if (device < 16) {
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 2;
+  }
+  const std::uint32_t arch = AffineDeviceArch();
+  int integrated = 0;
+  if (arch == 0U) return false;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const bool profile = execution::IntegratedBlockScaledProfile(arch, integrated != 0);
+  if (device < 16) cache[device].store(profile ? 2 : 1, std::memory_order_relaxed);
+  return profile;
 }
 
 Status LaunchAffineDensePipeF16Zp(const Args& a, Stream stream) {

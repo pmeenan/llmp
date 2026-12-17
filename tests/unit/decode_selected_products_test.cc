@@ -52,6 +52,17 @@ constexpr std::uint32_t kK = 32;
 constexpr std::uint32_t kN = 64;
 constexpr std::uint32_t kRows = 4;
 
+// Whether this build plans the W4A4 NVFP4 GEMMs for sm_121: they refuse an
+// architecture without this build's sm_121a block-scaled code. The
+// GPU-agnostic default build has it; one narrowed by LLMP_CUDA_ARCHITECTURES
+// may not.
+bool Nvfp4GemmBuiltFor121() {
+  return kg::CompiledFor(121) && kg::CompiledForBlockScaledMma(121) &&
+         de::CompiledForBlockScaledMma(121);
+}
+constexpr std::string_view kNotBuiltFor121 =
+    "plans for sm_121; this build has no sm_121 code (narrow LLMP_CUDA_ARCHITECTURES)";
+
 fmt::TensorFormat AffineWeightFormat() {
   return {.encoding = fmt::Encoding::kAffine,
           .params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16},
@@ -484,6 +495,7 @@ TEST(DecodeSelectedProducts, MatrixAffineAcceptsLargeRows) {
 // plan: 7 from N 5120, 15 below; a verify
 // plan (row-invariant) and an unmeasured device keep 16.
 TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   auto source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(source);
   const auto impls = (*source)->Implementations();
@@ -549,6 +561,7 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
 // tensor-scaled weight (the GEMM's sum applies no tensor scale); the tiles keep
 // the rest.
 TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   auto source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(source);
   const auto impls = (*source)->Implementations();
@@ -591,6 +604,7 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
 // kDequantGemm products at prefill rows (>= kDequantGemmMinRows), skips lone quantized
 // products, skips F16-activation weights, and skips below the dequant GEMM threshold.
 TEST(DecodeSelectedProducts, AffineDequantGemmSharesBf16InputAcrossSiblingProducts) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -666,6 +680,7 @@ TEST(DecodeSelectedProducts, AffineDequantGemmSharesBf16InputAcrossSiblingProduc
 // Nvfp4GemmMinRows (4 from N 5120, 5 below). No row count is left without a
 // kernel.
 TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
+  if (!Nvfp4GemmBuiltFor121()) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -754,6 +769,7 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
 }
 
 TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -803,7 +819,7 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   const std::string gemm_name =
       de::fp4::Available() ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
                            : std::string(kg::kNvfp4GemmName);
-  EXPECT_EQ(plan_impl(down, 5, false, true), gemm_name);
+  if (Nvfp4GemmBuiltFor121()) EXPECT_EQ(plan_impl(down, 5, false, true), gemm_name);
 
   fmt::TensorFormat fp8{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,
@@ -904,6 +920,7 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
 }
 
 TEST(DecodeSelectedProducts, AffineGroup32SiblingProductsSelectedAsVectorMulti) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -1214,6 +1231,7 @@ TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
 }
 
 TEST(DecodeSelectedProducts, Q1SiblingProductsShareOneQuantization) {
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -1276,6 +1294,7 @@ TEST(DecodeSelectedProducts, Q1SiblingProductsShareOneQuantization) {
 // never keeps them from it: the vector kernels refuse a declared weight in
 // the GEMM's band (Nvfp4DeclaredGemmTakes).
 TEST(DecodeSelectedProducts, DeclaredNvfp4GluGivesWayToTheGemm) {
+  if (!Nvfp4GemmBuiltFor121()) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -2139,6 +2158,7 @@ TEST(DecodeSelectedProducts, PermutedSplitBf16IoAndBalancedSlice) {
   EXPECT_EQ(de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/true),
             de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/false, /*permuted=*/true));
 
+  if (!de::CompiledFor(121)) GTEST_SKIP() << kNotBuiltFor121;
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
   auto created = ex::Registry::Create(std::move(impls));
@@ -2386,7 +2406,14 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
     // P1 #3: explicit fp8_activation_encoding="bf16" (no kDeclaredFp8Inputs in
     // policy options) keeps W8A16 dequant_gemm / dequant_gemm_glu even when the
     // checkpoint sets fp8_inputs=true; enabling kDeclaredFp8Inputs on sm_89
-    // selects the declared .w8a8 form.
+    // selects the declared .w8a8 form. The .w8a8 kernels need an image with
+    // FP8 MMA for the probe architecture (CompiledFor(arch, kHwFp8)); a build
+    // narrowed below sm_89 has none, and there they must give way cleanly.
+    const bool w8a8_built = de::CompiledFor(probe_arch, ex::kHwFp8);
+    const std::string w8a8 = w8a8_built ? "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8"
+                                        : "llmp.decode.dequant_gemm.fp8_scaled.split";
+    const std::string glu_w8a8 = w8a8_built ? "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8"
+                                            : "llmp.decode.dequant_gemm_glu.fp8_scaled.split";
     {
       auto fp8_glu_declared = fp8_glu_ops;
       fp8_glu_declared[0].params.fp8_inputs = true;
@@ -2409,8 +2436,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       q_w8a8.policy.options = fp8_opts;
       const auto w8a8_cands = ex::Candidates(*created, q_w8a8);
       ASSERT_FALSE(w8a8_cands.empty());
-      EXPECT_EQ(created->at(w8a8_cands.front()).name,
-                "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+      EXPECT_EQ(created->at(w8a8_cands.front()).name, w8a8);
 
       ex::CapabilityQuery q_glu_bf16{.op = ir::Fused(ir::FusedKind::kMatMulGlu),
                                      .operands = fp8_glu_declared,
@@ -2428,8 +2454,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       q_glu_w8a8.policy.options = fp8_opts;
       const auto glu_w8a8_cands = ex::Candidates(*created, q_glu_w8a8);
       ASSERT_FALSE(glu_w8a8_cands.empty());
-      EXPECT_EQ(created->at(glu_w8a8_cands.front()).name,
-                "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+      EXPECT_EQ(created->at(glu_w8a8_cands.front()).name, glu_w8a8);
 
       // P2 #3: BF16-stored activations with kDeclaredFp8Inputs on sm_89 must
       // still select .w8a8 (dense and SwiGLU) rather than falling back to W8A16.
@@ -2440,8 +2465,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
         q_w8a8_bf16_x.operands = fp8_matmul_bf16_x;
         const auto cands = ex::Candidates(*created, q_w8a8_bf16_x);
         ASSERT_FALSE(cands.empty());
-        EXPECT_EQ(created->at(cands.front()).name,
-                  "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8");
+        EXPECT_EQ(created->at(cands.front()).name, w8a8);
 
         auto fp8_glu_bf16_x = fp8_glu_declared;
         fp8_glu_bf16_x[2].encoding = fmt::Encoding::kBF16;
@@ -2449,8 +2473,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
         q_glu_w8a8_bf16_x.operands = fp8_glu_bf16_x;
         const auto glu_cands = ex::Candidates(*created, q_glu_w8a8_bf16_x);
         ASSERT_FALSE(glu_cands.empty());
-        EXPECT_EQ(created->at(glu_cands.front()).name,
-                  "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8");
+        EXPECT_EQ(created->at(glu_cands.front()).name, glu_w8a8);
       }
 
       // P2 #3 (re-review): Ada's dense and fused-GLU W8A8 crossover at
@@ -2458,7 +2481,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
       // storage: rows 17, 64, 511 must NOT select .w8a8; row 512 MUST select .w8a8.
       for (const std::uint64_t rows :
            {std::uint64_t{17}, std::uint64_t{64}, std::uint64_t{511}, std::uint64_t{512}}) {
-        const bool expect_w8a8 = rows >= de::kDequantGemmMinRows;
+        const bool expect_w8a8 = w8a8_built && rows >= de::kDequantGemmMinRows;
         for (const bool bf16_x : {false, true}) {
           SCOPED_TRACE(std::format("rows={} bf16_x={}", rows, bf16_x));
           auto dense_ops = fp8_matmul_ops;
@@ -2535,8 +2558,7 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
         const auto pt_cands = ex::Candidates(*created, q_pt);
         ASSERT_FALSE(pt_cands.empty()) << "K=" << k;
         EXPECT_EQ(created->at(pt_cands.front()).name,
-                  k == 192 ? "llmp.decode.dequant_gemm.fp8_scaled.split"
-                           : "llmp.decode.dequant_gemm.fp8_scaled.split.w8a8")
+                  k == 192 ? std::string("llmp.decode.dequant_gemm.fp8_scaled.split") : w8a8)
             << "K=" << k;
 
         const std::array pt_glu_ops = {
@@ -2575,9 +2597,9 @@ TEST(DecodeSelectedProducts, CapabilityGatedDispatchCoversUntestedArchitectures)
                                      .policy = {.options = fp8_opts}};
         const auto pt_glu_cands = ex::Candidates(*created, q_pt_glu);
         ASSERT_FALSE(pt_glu_cands.empty()) << "GLU K=" << k;
-        EXPECT_EQ(created->at(pt_glu_cands.front()).name,
-                  k == 192 ? "llmp.decode.dequant_gemm_glu.fp8_scaled.split"
-                           : "llmp.decode.dequant_gemm_glu.fp8_scaled.split.w8a8")
+        EXPECT_EQ(
+            created->at(pt_glu_cands.front()).name,
+            k == 192 ? std::string("llmp.decode.dequant_gemm_glu.fp8_scaled.split") : glu_w8a8)
             << "GLU K=" << k;
       }
     }

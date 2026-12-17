@@ -501,6 +501,9 @@ class Check(unittest.TestCase):
             ("if (major == 12 && minor == 1) return true;", "compares compute-capability minor (minor == 1)"),
             ("if (blackwell_mma_available(cc)) return true;", "uses runtime arch-gating identifier blackwell_mma_available"),
             ("return Foo(q.arch);", "inspects runtime q.arch"),
+            ("return AffineDeviceArch() == 121U;", "uses runtime arch-gating identifier AffineDeviceArch() =="),
+            ("return AffineDeviceArch() >= kMin;", "uses runtime arch-gating identifier AffineDeviceArch() >="),
+            ("return kMin > decode::AffineDeviceArch();", "uses runtime arch-gating identifier > decode::AffineDeviceArch()"),
         )
         for path in ("src/kernels/ggml/custom.cc", "src/runtime/custom.cc"):
             for snippet, needle in violations:
@@ -517,6 +520,7 @@ class Check(unittest.TestCase):
             'auto key = std::format("arch={}", device.arch);\n'
             "hash.Update(q.arch);\n"
             'Log("arch={}", q.arch);\n'
+            "auto features = execution::FeaturesForArch(AffineDeviceArch());\n"
         )
         for path in ("src/kernels/ggml/custom.cc", "src/runtime/custom.cc"):
             with self.subTest(path=path):
