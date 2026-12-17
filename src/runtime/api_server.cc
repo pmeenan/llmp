@@ -378,6 +378,7 @@ void Server::FailStalledLocked(Clock::duration idle, std::vector<std::uint64_t>&
       ended.push_back(ch.connection);
     }
     pending_releases_.clear();
+    RefusePendingClosesLocked(Unresponsive(), lines, &ended);
   }
   drained_.notify_all();  // a paused request ends too
 }

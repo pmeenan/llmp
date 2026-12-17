@@ -851,7 +851,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   }
   static constexpr std::array<std::string_view, 4> kProtocols = {
       "openai", "anthropic", "ollama_discovery", "llmp"};
-  static constexpr std::array<std::string_view, 24> kRoutes = {
+  static constexpr std::array<std::string_view, 25> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -863,6 +863,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "GET /api/tags",
       "POST /api/show",
       "GET /llmp/v1/discovery",
+      "POST /llmp/v1/continuations/close",
       "GET /v1/models",
       "GET /v1/models/{id}",
       "POST /v1/chat/completions",

@@ -51,6 +51,7 @@
 #include "config/node_config.h"
 #include "runtime/intake_limits.h"
 #include "runtime/reasoning_sig.h"
+#include "runtime/retain_mode.h"
 
 namespace llmp::base::json {
 class Value;
@@ -252,6 +253,9 @@ struct ChatRequest {
   std::string claude_agent_id;
   // Parsed anthropic-beta header tokens (bounded, D-045).
   std::vector<std::string> anthropic_betas;
+  // What the request may retain (D-148): `llmp-retain: final` or `none`;
+  // absent, `auxiliary` requests retain nothing of their own (kNoRetain).
+  RetainMode retain = RetainMode::kRetain;
 };
 
 // Literal /v1/completions, with one text prompt or one exact token-ID

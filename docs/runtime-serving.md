@@ -2181,6 +2181,7 @@ without authentication. An optional API key is M5's.
     GET  /v1/models/{id}
     GET  /llmp/v1/ignored-fields the unknown fields seen (loopback peers only)
     POST /llmp/v1/memory/release  surrender the working set (loopback peers only; below)
+    POST /llmp/v1/continuations/close  release a conversation's continuations (below)
     GET  /healthz                 liveness probe (no credentials; below)
     GET  /readyz                  readiness probe (no credentials; below)
 
@@ -2206,6 +2207,44 @@ see the scheduling section on pending releases), answers 409
 (`busy`) if work is then running, queued or parked on a client, and 500
 (`release_failed`) on the runtime's own failure. A non-loopback peer gets 403
 and a method other than POST gets 405 with `Allow: POST`.
+
+### Continuation release
+
+The release machine of [retention-policy.md](retention-policy.md#retention-release-and-expiry)
+(`runtime/retention_release.h`) on the wire (D-148), on every chat-shaped
+route; a client that sends none of it is served as before.
+
+- **`llmp-continuation`** (response header): the lineage handle admission
+  returned (`Exchange::Admission::continuation`), 48 lowercase hex
+  characters, bound to the caller's scope. A stream's head carries it at
+  admission, a non-streaming response's with its outcome; absent when the
+  request may leave no continuation, and on a stream whose head was sent
+  while it still waited in the queue (the keepalive start).
+- **`llmp-retain: final | none`** (request header, `ChatRequest::retain`):
+  `final` publishes no continuation and releases the tip it continued;
+  `none` keeps nothing of its own. Another value or a repeated header is a
+  400 `invalid_header`. Without it, `x-claude-code-request-class:
+  auxiliary` means `none`.
+- **`POST /llmp/v1/continuations/close`** `{"handle":"…"}`: JSON only (415
+  otherwise), at most 4 KiB (413), behind `[client] api_keys` like the
+  inference routes; the scope is the presented key's. The I/O thread hands
+  it to the driver, which applies it between units (`Server::
+  ProcessPendingCloses`: at each cooperative pass, a cohort's wait for its
+  readers included, and between serial requests; never behind queued work,
+  never inside a backend call) through
+  `Backend::CloseContinuation`, then answers 200 `{"status":"ok"}` whatever
+  the handle was (live, closed, expired, forged, malformed or another
+  scope's); a body without a string `handle` is 400, a stop or a stalled
+  backend 503.
+- **`x-claude-code-context-compacted`** (with `x-claude-code-session-id`
+  and `x-claude-code-agent-id`, `ChatRequest::context_compacted`,
+  `claude_session_id`, `claude_agent_id`): the backend's ledger releases the
+  matching continuations in the caller's scope as the request is tracked.
+
+Release drops retention claims only: the state stays resident and becomes
+eligible for reclaim (D-007). The node backend issues handles once serving
+tracks its requests in the ledger (M6 R4); until then no response carries
+one and every close is the unknown-handle no-op.
 
 It is a strict subset of client-api-baseline.md's Chat Completions profile,
 not M5's front door. A request is stateless, as OpenAI's are: the whole

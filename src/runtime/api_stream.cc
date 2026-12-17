@@ -68,6 +68,16 @@ bool Server::Stream::Admit(const Admission& admission) {
                                           floors_, admission.swap_bytes, admission.prompt_tokens,
                                           admission.max_tokens);
   }
+  if (admission.continuation && !admission.continuation->empty() &&
+      std::ranges::all_of(*admission.continuation, [](char c) {
+        const auto b = static_cast<unsigned char>(c);
+        return b >= 0x21 && b <= 0x7E;  // a header value's visible characters
+      })) {
+    // Every head sent from here carries it: a stream's now, a
+    // non-streaming response's with its outcome (D-148).
+    const std::scoped_lock lock(server_.mutex_);
+    channel_.continuation = *admission.continuation;
+  }
   if (pending_.request.stream) {
     const std::scoped_lock lock(server_.mutex_);
     if (!channel_.gone && !channel_.stalled && !channel_.ended) {

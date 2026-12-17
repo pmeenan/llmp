@@ -41,16 +41,10 @@
 
 #include "base/xxh3.h"
 #include "runtime/prefix_key.h"
+#include "runtime/retain_mode.h"
 #include "runtime/retention_index.h"
 
 namespace llmp::runtime {
-
-// What a request may retain. kFinal (the final-request flag) publishes no
-// continuation and releases the active tip it continued at retirement;
-// kNoRetain (the no-retain hint, and Claude Code's `auxiliary` request class
-// by default) withholds only its own continuation. Neither refreshes the
-// continuation it reuses; both still use, create and refresh shared prefixes.
-enum class RetainMode : std::uint8_t { kRetain, kFinal, kNoRetain };
 
 using RequestId = std::uint64_t;
 

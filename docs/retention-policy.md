@@ -215,7 +215,7 @@ Ending an entry drops its claims. It never frees blocks that other entries
 claim or admitted work uses, and ending one class's entries never ends the
 other's.
 
-**Release** (D-041, D-045; wire names remain M6 API design):
+**Release** (D-041, D-045; wire names in D-148):
 
 - At admission, a request that may leave a continuation entry receives an
   opaque, server-issued handle for the lineage it continues or starts, bound
@@ -530,8 +530,11 @@ it, and a request arriving after a close is not covered by a repeated one.
 The suppression flag also withholds the record's handle and its lookup's
 refresh at admission; final and no-retain requests (and `auxiliary`, mapped to
 no-retain) never refresh or publish a continuation, and a final request's
-retirement releases the tip it continued. Wire names, the close route and
-the header schedule remain M6 API design.
+retirement releases the tip it continued. On the wire (D-148): the handle
+is the `llmp-continuation` response header, `llmp-retain: final|none` sets
+the mode, `POST /llmp/v1/continuations/close` closes, and
+`x-claude-code-context-compacted` signals compaction
+([runtime-serving.md](runtime-serving.md#continuation-release)).
 
 **As built: retention claims in the catalog (M6).** `catalog/catalog.h`'s
 claims are the node-side half: `AddClaim` takes a closure of resident

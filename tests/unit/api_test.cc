@@ -43,6 +43,7 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +57,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "catalog/catalog.h"
 #include "chat/document_intake.h"
 #include "chat/image_decode.h"
 #include "chat/media_intake.h"
@@ -73,6 +75,8 @@
 #include "runtime/intake_limits.h"
 #include "runtime/metrics.h"
 #include "runtime/pdf_extract.h"
+#include "runtime/retention_index.h"
+#include "runtime/retention_release.h"
 #include "runtime/watchdog.h"
 #include "spec/decision.h"
 #include "spec/mappings/clef.h"
@@ -3071,8 +3075,148 @@ TEST(ApiServerTest, PeerIsLoopbackIdentifiesLoopbackAddresses) {
 // otherwise, and after
 // "slow" and "wide", reasoning, then the last message's content echoed in
 // two pieces. Each is admitted with `admission`.
+namespace rt = llmp::runtime;
+namespace cat = llmp::catalog;
+
+// The release machine behind the wire (D-148), kept as the node backend
+// keeps it, by the driver alone: B1's ledger and index, and a catalog whose
+// resident live-state block each continuation entry claims (R2).
+struct FakeRetention {
+  std::mutex mutex;  // the driver's; tests read under it
+  cat::Catalog catalog;
+  cat::DomainId domain = catalog.AddDomain("spark");
+  rt::RetentionIndex index = *rt::RetentionIndex::Create({});
+  rt::ReleaseLedger ledger = *rt::ReleaseLedger::Create();
+  rt::PrefixDomain prefix{.artifact_id = "alpha", .plan_id = "plan-1", .conditioning = {}};
+  std::map<rt::EntryId, cat::ExtentId> blocks;  // each published entry's block
+  std::vector<rt::EntryId> published;           // in order
+
+  // A chat's tokens: each message's role, then its text's bytes.
+  static std::vector<std::int32_t> Tokens(const api::ChatRequest& request) {
+    std::vector<std::int32_t> tokens;
+    for (const auto& m : request.messages) {
+      tokens.push_back(m.role == api::Role::kAssistant ? 1001 : 1000);
+      for (const char ch : m.content.text().value_or("")) {
+        tokens.push_back(static_cast<unsigned char>(ch));
+      }
+    }
+    return tokens;
+  }
+  // Ended entries drop their claims; their blocks stay as they are.
+  void Ended(std::span<const rt::EndedEntry> ended) {
+    for (const rt::EndedEntry& entry : ended) {
+      if (entry.state != 0) EXPECT_TRUE(catalog.DropClaim(cat::ClaimFromHandle(entry.state)));
+    }
+  }
+  // A resident live-state block, claimed: its claim's handle.
+  std::pair<cat::ExtentId, rt::StateHandle> Claimed() {
+    const cat::ExtentId block = *catalog.AddExtent({.domain = domain,
+                                                    .memory_class = cat::MemoryClass::kLiveState,
+                                                    .recovery = cat::Recovery::kPreserve,
+                                                    .size = llmp::base::Bytes(2U << 20U),
+                                                    .content = {}});
+    const auto ticket = *catalog.BeginLoad(block, llmp::base::Bytes(1U << 30U));
+    EXPECT_TRUE(catalog.CompleteLoad(ticket));
+    const std::vector<cat::ExtentId> one{block};
+    const cat::ClaimId claim = *catalog.AddClaim(*catalog.ClosureOfExtents(one));
+    return {block, cat::ClaimHandle(claim)};
+  }
+  rt::RetentionLookup Look(const std::vector<std::int32_t>& tokens, std::string_view scope = {}) {
+    const std::scoped_lock lock(mutex);
+    return index.Lookup(
+        rt::RetentionQuery{
+            .domain = prefix, .scope = scope, .tokens = tokens, .refreshes_continuation = false},
+        rt::RetentionClock::now());
+  }
+  cat::ExtentView Block(rt::EntryId entry) {
+    const std::scoped_lock lock(mutex);
+    return *catalog.Describe(blocks.at(entry));
+  }
+  // Whether reclaim could take the entry's block now: an eviction with
+  // write-back (live state is kPreserve) may begin; it is cancelled at once.
+  bool Reclaimable(rt::EntryId entry) {
+    const std::scoped_lock lock(mutex);
+    auto ticket = catalog.BeginEvict(blocks.at(entry), /*write_back=*/true);
+    if (!ticket) return false;
+    EXPECT_TRUE(catalog.CancelEvict(*ticket));
+    return true;
+  }
+};
+
 class FakeBackend final : public api::Backend {
  public:
+  // Set before the server starts: chats run through the release machine.
+  std::unique_ptr<FakeRetention> retention;
+  std::atomic<unsigned> closes{0};
+  void CloseContinuation(std::string_view scope, std::string_view handle) override {
+    ++closes;
+    if (!retention) return;
+    const std::scoped_lock lock(retention->mutex);
+    retention->Ended(
+        retention->ledger.Close(retention->index, scope, handle, rt::RetentionClock::now()));
+  }
+  // One turn: tracked (applying a compaction signal), admitted with its
+  // lineage handle, answered "ok" and retired, publishing its continuation.
+  std::expected<api::Completion, api::Error> CompleteRetained(const api::ChatRequest& request,
+                                                              api::Exchange& exchange) {
+    FakeRetention& r = *retention;
+    std::vector<std::int32_t> tokens = FakeRetention::Tokens(request);
+    std::optional<rt::RequestId> id;
+    api::Exchange::Admission admitted = admission;
+    {
+      const std::scoped_lock lock(r.mutex);
+      const auto now = rt::RetentionClock::now();
+      std::optional<rt::Affinity> affinity;
+      if (!request.claude_session_id.empty()) {
+        affinity =
+            r.ledger.HashAffinity(request.claude_session_id,
+                                  request.claude_agent_id.empty()
+                                      ? std::nullopt
+                                      : std::optional<std::string_view>(request.claude_agent_id));
+      }
+      rt::Enqueued enqueued = r.ledger.Enqueue(r.index,
+                                               rt::TrackedRequest{
+                                                   .domain = r.prefix,
+                                                   .scope = request.principal_scope,
+                                                   .tokens = tokens,
+                                                   .affinity = affinity,
+                                                   .mode = request.retain,
+                                                   .context_compacted = request.context_compacted,
+                                               },
+                                               now);
+      r.Ended(enqueued.ended);
+      auto admission_result = r.ledger.Admit(r.index, enqueued.id, now);
+      EXPECT_TRUE(admission_result.has_value());
+      if (admission_result) admitted.continuation = admission_result->handle;
+      id = enqueued.id;
+    }
+    if (!exchange.Admit(admitted) || !exchange.Content("ok")) {
+      const std::scoped_lock lock(r.mutex);
+      r.ledger.Drop(*id);
+      return api::Completion{};
+    }
+    const std::size_t input_end = tokens.size();
+    tokens.push_back(1001);
+    tokens.push_back('o');
+    tokens.push_back('k');
+    const std::scoped_lock lock(r.mutex);
+    const auto [block, state] = r.Claimed();
+    auto retired = r.ledger.Retire(
+        r.index, *id,
+        rt::Continuation{.publication = {.tokens = tokens, .restore = {}, .state = state},
+                         .input_end = input_end},
+        rt::RetentionClock::now());
+    EXPECT_TRUE(retired.has_value());
+    if (retired && retired->entry) {
+      r.blocks[*retired->entry] = block;
+      r.published.push_back(*retired->entry);
+    } else {
+      EXPECT_TRUE(r.catalog.DropClaim(cat::ClaimFromHandle(state)));  // withheld
+    }
+    if (retired) r.Ended(retired->ended);
+    return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = true};
+  }
+
   std::optional<std::vector<api::ModelInfo>> custom_models;
   std::vector<api::ModelInfo> Models() const override {
     if (custom_models) return *custom_models;
@@ -3151,6 +3295,7 @@ class FakeBackend final : public api::Backend {
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
     ++chat_calls;
+    if (retention) return CompleteRetained(request, exchange);
     const std::string text = request.messages.back().content.parts() != nullptr
                                  ? std::string("parts")
                                  : request.messages.back().content.text().value_or("");
@@ -6051,6 +6196,9 @@ TEST_F(ServerTest, AStalledBackendTripsTheWatchdog) {
   EXPECT_EQ(health.phase, llmp::runtime::Phase::kStarting);  // where it hung
   EXPECT_EQ(reports->unhealthy.load(), 1);
   EXPECT_THAT(Exchange(Post(Chat("refused"))),
+              AllOf(StartsWith("HTTP/1.1 503 "), HasSubstr("backend_unresponsive")));
+  // A continuation close (D-148) is refused alike, never left waiting.
+  EXPECT_THAT(Exchange(PostPath("/llmp/v1/continuations/close", R"({"handle":"00"})")),
               AllOf(StartsWith("HTTP/1.1 503 "), HasSubstr("backend_unresponsive")));
   EXPECT_FALSE(backend_.cancelled.load());  // still hung
 
@@ -10300,7 +10448,8 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
   EXPECT_THAT(disc_body, HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","llmp"])"));
   EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
-  for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz"}) {
+  for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz",
+                            "POST /llmp/v1/continuations/close"}) {
     EXPECT_THAT(disc_body, HasSubstr(std::format(R"("{}")", route))) << route;
   }
 
@@ -10878,4 +11027,268 @@ TEST(ResponsesStreamEncoder, QueuedOutputGrowthAndFinishStayWithinFundedGrant) {
   run_queued(/*queued_deltas=*/130, /*finish_after=*/true);
   // 2) Append more deltas (forcing chunk growth) after 150 four-byte "aaaa" deltas queued.
   run_queued(/*queued_deltas=*/150, /*finish_after=*/false);
+}
+
+// ------------------------------------------------- continuation release (D-148)
+
+namespace {
+
+class ReleaseWireTest : public ServerTest {
+ protected:
+  void SetUp() override {}  // each test starts its server with the release machine
+
+  void StartRetained(const api::ServerOptions& options = {}) {
+    backend_.retention = std::make_unique<FakeRetention>();
+    Start(options);
+  }
+
+  // The value of a response head's header `name` (lowercase as sent), or "".
+  static std::string HeaderOf(const std::string& response, std::string_view name) {
+    const std::string head = response.substr(0, response.find("\r\n\r\n"));
+    const std::string key = std::format("\r\n{}: ", name);
+    const std::size_t at = head.find(key);
+    if (at == std::string::npos) return {};
+    const std::size_t from = at + key.size();
+    return head.substr(from, head.find("\r\n", from) - from);
+  }
+
+  // A conversation's chat body: user and assistant turns, alternating.
+  static std::string Turns(std::initializer_list<std::string_view> texts,
+                           std::string_view fields = "") {
+    std::string messages;
+    bool user = true;
+    for (const std::string_view text : texts) {
+      if (!messages.empty()) messages += ',';
+      messages +=
+          std::format(R"({{"role":"{}","content":"{}"}})", user ? "user" : "assistant", text);
+      user = !user;
+    }
+    return std::format(R"({{"model":"alpha","messages":[{}]{}}})", messages, fields);
+  }
+
+  // The tokens the fake renders for `texts` (FakeRetention::Tokens), with
+  // the reply the turn ended with when `replied`.
+  static std::vector<std::int32_t> TokensOf(std::initializer_list<std::string_view> texts,
+                                            bool replied) {
+    std::vector<std::int32_t> tokens;
+    bool user = true;
+    for (const std::string_view text : texts) {
+      tokens.push_back(user ? 1000 : 1001);
+      for (const char ch : text) tokens.push_back(static_cast<unsigned char>(ch));
+      user = !user;
+    }
+    if (replied) {
+      tokens.insert(tokens.end(), {1001, std::int32_t{'o'}, std::int32_t{'k'}});
+    }
+    return tokens;
+  }
+
+  static std::string Close(std::string_view handle, std::string_view extra = "") {
+    return PostPath("/llmp/v1/continuations/close", std::format(R"({{"handle":"{}"}})", handle),
+                    extra);
+  }
+
+  // A lookup of the conversation's next turn: `texts`, the reply, more.
+  rt::RetentionLookup Look(std::initializer_list<std::string_view> texts,
+                           std::string_view scope = {}) {
+    std::vector<std::int32_t> tokens = TokensOf(texts, true);
+    tokens.push_back(1000);
+    tokens.push_back('z');
+    return backend_.retention->Look(tokens, scope);
+  }
+  // Whether the conversation's published entry is held: its claim keeps
+  // its block from eviction.
+  void ExpectReleasedButResident(rt::EntryId entry) {
+    const cat::ExtentView block = backend_.retention->Block(entry);
+    EXPECT_EQ(block.state, cat::ExtentState::kResident);  // release is not eviction (D-007)
+    EXPECT_EQ(block.claims, 0U);
+    EXPECT_TRUE(backend_.retention->Reclaimable(entry));  // eligible for reclaim now
+  }
+  void ExpectHeld(rt::EntryId entry) {
+    const cat::ExtentView block = backend_.retention->Block(entry);
+    EXPECT_EQ(block.state, cat::ExtentState::kResident);
+    EXPECT_EQ(block.claims, 1U);
+    EXPECT_FALSE(backend_.retention->Reclaimable(entry));
+  }
+  rt::EntryId Published(std::size_t i) {
+    const std::scoped_lock lock(backend_.retention->mutex);
+    return backend_.retention->published.at(i);
+  }
+};
+
+bool IsHandle(const std::string& handle) {
+  return handle.size() == 48 && std::ranges::all_of(handle, [](char ch) {
+           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+         });
+}
+
+}  // namespace
+
+// Unmodified clients: a backend that issues no handle sends no header.
+TEST_F(ServerTest, NoContinuationHeaderWithoutAHandle) {
+  const std::string response = Exchange(Post(Chat("Hello world")));
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(response, Not(HasSubstr("llmp-continuation")));
+}
+
+// The handle is returned in `llmp-continuation` on JSON (with the outcome)
+// and SSE (at admission) alike; a later turn of the lineage gets the same
+// handle, another conversation another.
+TEST_F(ReleaseWireTest, TheHandleRoundTripsOnJsonAndStreams) {
+  StartRetained();
+  const std::string first = Exchange(Post(Turns({"a1"})));
+  EXPECT_THAT(first, StartsWith("HTTP/1.1 200 OK\r\n"));
+  const std::string handle = HeaderOf(first, "llmp-continuation");
+  EXPECT_TRUE(IsHandle(handle)) << first;
+  const std::string next = Exchange(Post(Turns({"a1", "ok", "a2"}, R"(,"stream":true)")));
+  EXPECT_THAT(next, HasSubstr("Content-Type: text/event-stream\r\n"));
+  EXPECT_EQ(HeaderOf(next, "llmp-continuation"), handle);
+  const std::string other = HeaderOf(Exchange(Post(Turns({"b1"}))), "llmp-continuation");
+  EXPECT_TRUE(IsHandle(other));
+  EXPECT_NE(other, handle);
+  // The same conversation under another API key is another lineage.
+  const std::string keyed =
+      HeaderOf(Exchange(Post(Turns({"a1"}), "Authorization: Bearer k2\r\n")), "llmp-continuation");
+  EXPECT_TRUE(IsHandle(keyed));
+  EXPECT_NE(keyed, handle);
+}
+
+// Close releases the lineage's entries (a later lookup misses as
+// "released") and makes their state eligible for reclaim without evicting
+// it; a repeated close answers alike. The next turn starts a new lineage.
+TEST_F(ReleaseWireTest, CloseReleasesWithoutEvicting) {
+  StartRetained();
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  ASSERT_TRUE(Look({"a1"}).hit.has_value());
+  const rt::EntryId entry = Published(0);
+  ExpectHeld(entry);
+
+  const std::string closed = Exchange(Close(handle));
+  EXPECT_THAT(closed, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(closed), R"({"status":"ok"})");
+  EXPECT_EQ(backend_.closes.load(), 1U);
+  const rt::RetentionLookup after = Look({"a1"});
+  EXPECT_FALSE(after.hit.has_value());
+  EXPECT_EQ(after.reason, rt::MissReason::kReleased);
+  ExpectReleasedButResident(entry);
+
+  EXPECT_EQ(BodyOf(Exchange(Close(handle))), R"({"status":"ok"})");  // idempotent
+  const std::string again =
+      HeaderOf(Exchange(Post(Turns({"a1", "ok", "a2"}))), "llmp-continuation");
+  EXPECT_TRUE(IsHandle(again));
+  EXPECT_NE(again, handle);
+}
+
+// Forged, malformed, unknown and foreign handles get the same answer and
+// change nothing; a malformed body or method is refused before any work.
+TEST_F(ReleaseWireTest, ForgedUnknownAndForeignHandlesChangeNothing) {
+  StartRetained();
+  const std::string key1 = "Authorization: Bearer k1\r\n";
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}), key1)), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  const std::string scope = api::PrincipalScopeForApiKey("k1");
+  std::string forged = handle;
+  forged[0] = forged[0] == '0' ? '1' : '0';
+  for (const std::string& attempt : {forged, std::string("zz"), std::string(), std::string(48, 'f'),
+                                     std::string(4000 - 20, 'a')}) {
+    const std::string answer = Exchange(Close(attempt, key1));
+    EXPECT_THAT(answer, StartsWith("HTTP/1.1 200 OK\r\n")) << attempt;
+    EXPECT_EQ(BodyOf(answer), R"({"status":"ok"})");
+  }
+  // The right handle under another key (scope), or none.
+  EXPECT_EQ(BodyOf(Exchange(Close(handle, "Authorization: Bearer k2\r\n"))), R"({"status":"ok"})");
+  EXPECT_EQ(BodyOf(Exchange(Close(handle))), R"({"status":"ok"})");
+  EXPECT_TRUE(Look({"a1"}, scope).hit.has_value());
+  ExpectHeld(Published(0));
+
+  EXPECT_THAT(Exchange(PostPath("/llmp/v1/continuations/close", R"({"handle":7})")),
+              StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(Exchange(PostPath("/llmp/v1/continuations/close", "[]")),
+              StartsWith("HTTP/1.1 400 "));
+  const std::string body = std::format(R"({{"handle":"{}"}})", handle);
+  EXPECT_THAT(Exchange(std::format("POST /llmp/v1/continuations/close HTTP/1.1\r\nHost: "
+                                   "127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: "
+                                   "{}\r\n\r\n{}",
+                                   body.size(), body)),
+              StartsWith("HTTP/1.1 415 "));
+  EXPECT_THAT(Exchange("GET /llmp/v1/continuations/close HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+              AllOf(StartsWith("HTTP/1.1 405 "), HasSubstr("Allow: POST\r\n")));
+  EXPECT_THAT(Exchange(Close(std::string(5000, 'a'))), StartsWith("HTTP/1.1 413 "));
+  EXPECT_TRUE(Look({"a1"}, scope).hit.has_value());
+}
+
+// With [client] API keys, a close needs one like every inference route, and
+// it closes only what that key's requests were issued.
+TEST_F(ReleaseWireTest, CloseFollowsTheApiKeys) {
+  api::ServerOptions options;
+  options.api_keys = {"k1", "k2"};
+  StartRetained(options);
+  const std::string key1 = "Authorization: Bearer k1\r\n";
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}), key1)), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  EXPECT_THAT(Exchange(Close(handle)), StartsWith("HTTP/1.1 401 "));
+  EXPECT_THAT(Exchange(Close(handle, "Authorization: Bearer nope\r\n")),
+              StartsWith("HTTP/1.1 401 "));
+  EXPECT_EQ(BodyOf(Exchange(Close(handle, "x-api-key: k2\r\n"))), R"({"status":"ok"})");
+  const std::string scope = api::PrincipalScopeForApiKey("k1");
+  EXPECT_TRUE(Look({"a1"}, scope).hit.has_value());
+  EXPECT_EQ(BodyOf(Exchange(Close(handle, "x-api-key: k1\r\n"))), R"({"status":"ok"})");
+  EXPECT_EQ(Look({"a1"}, scope).reason, rt::MissReason::kReleased);
+  ExpectReleasedButResident(Published(0));
+}
+
+// Claude Code's compaction signal releases the continuations of its
+// session (and agent: an absent agent matches only absent) within the
+// caller's scope, and leaves other sessions' and agents' alone.
+TEST_F(ReleaseWireTest, ContextCompactedReleasesThatSessionsContinuations) {
+  StartRetained();
+  const std::string s1 = "x-claude-code-session-id: s1\r\n";
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"a1"}), s1)), "llmp-continuation")));
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"b1"}), "x-claude-code-session-id: s2\r\n")),
+                                "llmp-continuation")));
+  ASSERT_TRUE(
+      IsHandle(HeaderOf(Exchange(Post(Turns({"c1"}), s1 + "x-claude-code-agent-id: agent-7\r\n")),
+                        "llmp-continuation")));
+  const std::string compacted =
+      Exchange(Post(Turns({"summary"}), s1 + "x-claude-code-context-compacted: true\r\n"));
+  EXPECT_THAT(compacted, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_TRUE(IsHandle(HeaderOf(compacted, "llmp-continuation")));  // it starts afresh
+  EXPECT_EQ(Look({"a1"}).reason, rt::MissReason::kReleased);
+  ExpectReleasedButResident(Published(0));
+  EXPECT_TRUE(Look({"b1"}).hit.has_value());
+  ExpectHeld(Published(1));
+  EXPECT_TRUE(Look({"c1"}).hit.has_value());
+  ExpectHeld(Published(2));
+  EXPECT_TRUE(Look({"summary"}).hit.has_value());
+}
+
+// `llmp-retain: none` (and Claude Code's auxiliary class) keeps nothing of
+// its own; `final` keeps nothing and releases the tip it continued. Neither
+// is issued a handle. Any other value, or the header twice, is a 400.
+TEST_F(ReleaseWireTest, RetainHeaderAndAuxiliaryRequests) {
+  StartRetained();
+  const std::string none = Exchange(Post(Turns({"n1"}), "llmp-retain: none\r\n"));
+  EXPECT_THAT(none, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(HeaderOf(none, "llmp-continuation"), "");
+  EXPECT_FALSE(Look({"n1"}).hit.has_value());
+  const std::string aux =
+      Exchange(Post(Turns({"x1"}), "x-claude-code-request-class: auxiliary\r\n"));
+  EXPECT_EQ(HeaderOf(aux, "llmp-continuation"), "");
+  EXPECT_FALSE(Look({"x1"}).hit.has_value());
+
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation")));
+  const std::string last = Exchange(Post(Turns({"a1", "ok", "a2"}), "llmp-retain: final\r\n"));
+  EXPECT_THAT(last, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(HeaderOf(last, "llmp-continuation"), "");
+  EXPECT_EQ(Look({"a1"}).reason, rt::MissReason::kReleased);
+  ExpectReleasedButResident(Published(0));
+  EXPECT_FALSE(Look({"a1", "ok", "a2"}).hit.has_value());
+
+  for (const std::string_view bad :
+       {"llmp-retain: forever\r\n", "llmp-retain: final\r\nllmp-retain: final\r\n"}) {
+    const std::string refused = Exchange(Post(Turns({"q"}), bad));
+    EXPECT_THAT(refused, StartsWith("HTTP/1.1 400 ")) << bad;
+    EXPECT_THAT(BodyOf(refused), HasSubstr("invalid_header"));
+  }
 }

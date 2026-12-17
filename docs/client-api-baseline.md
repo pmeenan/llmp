@@ -336,6 +336,13 @@ identify a conversation or grant retention (D-031):
   release, not erasure; shared-prefix retention and admitted work are
   untouched (D-041 close semantics), so a forged signal costs at most a
   recomputation.
+- Llmpalooza's own release extensions (D-148), which no standard client
+  needs: the `llmp-continuation` response header names the conversation's
+  opaque lineage handle, `POST /llmp/v1/continuations/close`
+  `{"handle":"…"}` releases it (same 200 for any handle), and the
+  `llmp-retain: final | none` request header marks a final turn or keeps a
+  request's own continuation out. Claude Code's `auxiliary` class means
+  `none`. Clients that send none of these are served unchanged.
 - `cache_control`, `prompt_cache_key` and OpenRouter's `session_id`, `user`
   and `metadata` (D-046): retention, affinity and attribution preferences,
   never authorization.

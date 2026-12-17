@@ -39,6 +39,61 @@ one Spark and on two.
 
 ---
 
+## D-148: Continuation release on the wire: `llmp-continuation`, `llmp-retain`, the close route and the compaction signal  (2026-12-16, status: accepted — M6 slice B2 under D-062's extension naming; fixes the wire names D-041, D-045 and retention-policy.md left to M6's API design)
+
+**Decision.** Every chat-shaped route (Chat Completions, Messages, Responses,
+Gemini, FIM) carries the release machine of retention-policy.md ("Retention,
+release and expiry") as follows:
+
+- **`llmp-continuation: <handle>`** (response header): the opaque lineage
+  handle (48 lowercase hex characters: an authenticated encryption of the
+  lineage under the caller's scope and a process-ephemeral key) of the
+  conversation the request continues or starts. SSE gets it in the head at
+  admission, JSON with its outcome (D-047). Absent when the request may
+  leave no continuation (`llmp-retain`, `auxiliary`, a closed lineage's
+  suppressed turn), when the backend issues none, and on a stream whose head
+  went out while it still waited in the queue (D-045's keepalive start).
+  It is no conversation identity or retention grant: reuse stays prefix
+  matching (D-031).
+- **`llmp-retain`** (request header): `final` publishes no continuation and
+  releases the tip the request continued; `none` keeps nothing of its own.
+  Any other value, or the header twice: 400 `invalid_header`. Absent:
+  retain, except Claude Code's `auxiliary` request class, which means `none`.
+- **`POST /llmp/v1/continuations/close`** with `{"handle":"…"}` (JSON only,
+  so a no-preflight browser request cannot release, D-045; at most 4 KiB):
+  behind `[client]` API keys like every inference route, the scope the
+  caller's key. Every well-formed close answers 200 `{"status":"ok"}`,
+  whether the handle is live, already closed, expired, forged, malformed or
+  another scope's, so a close is no oracle; a malformed body is 400. The
+  driver applies it between units (never behind queued work) and answers
+  after; 503 if the runtime stops first.
+- **`x-claude-code-context-compacted`** (any value but empty, `0`, `false`)
+  releases the continuations of the request's `x-claude-code-session-id`
+  and `x-claude-code-agent-id` affinity within the caller's scope (D-045).
+
+Release changes eligibility, never residency (D-007): it drops retention
+claims, never evicts, and leaves shared prefixes, other lineages, admitted
+work and weights alone.
+
+**Context.** D-062 sets the `llmp-` header prefix and a `/llmp/v1/` route
+namespace on the front door (discovery, memory release). Headers work on
+every protocol, where a body field would need each protocol's tolerance of
+unknown keys. A stateless handle (B1) needs no table, bound or expiry, and
+opens only in its own scope. POST with a JSON body, not `DELETE
+…/{handle}`, keeps the handle out of request lines and access logs.
+
+**Consequences.** Additive: the inference surface stays version 1;
+discovery lists the route; CORS allows `Llmp-Retain` and exposes
+`llmp-continuation`. Clients that send none of this behave as before. The
+handle reaches clients once serving tracks its requests in the ledger (M6
+R4); until then every close is the unknown-handle no-op.
+
+**Reopen if.** A named client needs the handle in the body (a stream
+started while queued), or M4's conductor needs handles valid across nodes
+or restarts.
+
+---
+
 ## D-147: Trace capture through the management API, exported as Chrome JSON for Perfetto  (2026-12-15, status: accepted — orchestrator for M6 slice D2 under D-064's public-surface rules; implements features.md's trace export and architecture.md's "Observability and privacy")
 
 **Decision.** The node records a timeline only while the local management API

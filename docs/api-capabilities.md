@@ -102,8 +102,8 @@ Ollama-native routes are not required for it.
 ### Lifecycle without cache confusion
 
 Use a server-issued opaque continuation handle, bound to the caller's authorized
-scope, branch and generation, for targeted release. Exact wire names remain
-proposed. An end flag means “do not retain this continuation after this final
+scope, branch and generation, for targeted release. The wire names are D-148's
+(`llmp-continuation`, `llmp-retain`, `POST /llmp/v1/continuations/close`). An end flag means “do not retain this continuation after this final
 request,” not “unload these weights” or “delete every matching prefix.” A
 request-scoped no-retain hint without a handle can govern newly produced
 private state, but cannot identify older continuations to delete.

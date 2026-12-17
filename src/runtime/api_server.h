@@ -169,10 +169,15 @@ class Exchange {
     std::uint32_t max_tokens = 0;     // the completion's limit
     std::uint64_t swap_bytes = 0;     // what making the model resident pages in (0: it is)
     Floors floors;                    // the model's (its settings, model_settings.h)
+    // The lineage handle of the conversation the request continues or
+    // starts (ReleaseLedger::Admit; D-148): returned in the `llmp-continuation`
+    // response header. None: the request may leave no continuation.
+    std::optional<std::string> continuation = std::nullopt;
   };
   // Once, after the model's own checks and before any model work: a
-  // streaming response starts here unless it already has, and a
-  // non-streaming one's deadline is set from the admission.
+  // streaming response starts here unless it already has (its head then
+  // carries the continuation handle), and a non-streaming one's deadline is
+  // set from the admission.
   virtual bool Admit(const Admission& admission) = 0;
   // Before a unit of work: a swap paging in `size` bytes, a prefill chunk
   // of `size` rows, decoding (`size` 0: each step is its own beat). The
@@ -422,6 +427,18 @@ class Backend {
                                  .message = "the literal request cannot continue",
                                  .param = {},
                                  .code = {}});
+  }
+  // `POST /llmp/v1/continuations/close` (D-148, D-041): releases the
+  // continuation entries of the lineage `handle` names in the caller's
+  // `scope` and suppresses the publications of the requests it covers
+  // (ReleaseLedger::Close). Idempotent; a malformed, unknown, expired,
+  // released or foreign handle changes nothing, and the caller answers every
+  // close alike. On Run's thread, between units; release changes
+  // eligibility, never residency (D-007). A backend that issues no handles
+  // has nothing to close.
+  virtual void CloseContinuation(std::string_view scope, std::string_view handle) {
+    (void)scope;
+    (void)handle;
   }
   virtual std::expected<std::uint32_t, Error> CountTokens(const ChatRequest& request) {
     (void)request;
@@ -806,6 +823,12 @@ class Server {
     std::uint64_t connection = 0;
     std::shared_ptr<Channel> channel;
   };
+  // A continuation close (D-148) waiting for the driver.
+  struct PendingClose {
+    std::shared_ptr<Channel> channel;
+    std::string scope;   // the caller's principal scope
+    std::string handle;  // as the client sent it
+  };
   struct Parse;
   struct SpeechInflightGuard;
   struct SystemOneInflightGuard;
@@ -885,6 +908,14 @@ class Server {
   // a 500 for any other failure), those whose clients left skipped.
   void AnswerReleasesLocked(std::span<const PendingRelease> releases,
                             const std::expected<ReleaseReport, std::string>& report);
+  // Driver thread, between units (never inside a backend call): applies the
+  // waiting continuation closes (Backend::CloseContinuation) and answers
+  // each 200; a close whose client left is applied all the same.
+  void ProcessPendingCloses();
+  // With mutex_ held: the waiting closes refused with `error` (the runtime
+  // stops or its backend stopped moving); their connections in `ended`.
+  void RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
+                                 std::vector<std::uint64_t>* ended);
   void Respond(Pending& pending, int status, std::string_view content_type, std::string body);
   void Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake);
   // A cohort from `first`; `substitute_for`, a substitute cohort's: the
@@ -1010,6 +1041,9 @@ class Server {
   // cohort admits, turns and rotates as it would without them (D-124 as
   // amended 2026-10-26).
   std::vector<PendingRelease> pending_releases_;
+  // POST /llmp/v1/continuations/close requests waiting for the driver
+  // (ProcessPendingCloses); one at most per connection.
+  std::vector<PendingClose> pending_closes_;
 
   // The parse thread's: bodies to parse and results to hand back (under
   // parse_mutex_), the I/O thread woken for each.

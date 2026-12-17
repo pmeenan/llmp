@@ -169,6 +169,54 @@ void Server::AnswerReleasesLocked(std::span<const PendingRelease> releases,
   }
 }
 
+void Server::ProcessPendingCloses() {
+  std::vector<PendingClose> closes;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (pending_closes_.empty()) return;
+    closes.swap(pending_closes_);
+  }
+  // Applied whether or not its client is still there; neither lock is held
+  // across the backend's bookkeeping (D-007).
+  for (const PendingClose& close : closes) {
+    backend_.CloseContinuation(close.scope, close.handle);
+  }
+  // Every close is answered alike: it reveals nothing about the handle.
+  static constexpr std::string_view kClosed = R"({"status":"ok"})";
+  {
+    const std::scoped_lock lock(mutex_);
+    for (const PendingClose& close : closes) {
+      Channel& ch = *close.channel;
+      if (ch.gone || ch.ended) continue;
+      ch.PutHead(200, server_detail::kJson, kClosed.size());
+      ch.PutBody(kClosed);
+      ch.PutEnd();
+      if (!ch.dirty) {
+        ch.dirty = true;
+        dirty_.push_back(ch.connection);
+      }
+    }
+  }
+  WakeIo();
+}
+
+void Server::RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
+                                       std::vector<std::uint64_t>* ended) {
+  for (const PendingClose& close : pending_closes_) {
+    Channel& ch = *close.channel;
+    ch.keep_alive = false;
+    lines.push_back(std::format("request {}: {}, {}", ch.id, error.status, error.message));
+    ch.PutError(error);
+    if (ended != nullptr) {
+      ended->push_back(ch.connection);
+    } else if (!ch.dirty) {
+      ch.dirty = true;
+      dirty_.push_back(ch.connection);
+    }
+  }
+  pending_closes_.clear();
+}
+
 void Server::Respond(Pending& pending, int status, std::string_view content_type,
                      std::string body) {
   Channel& channel = *pending.channel;
@@ -1285,6 +1333,8 @@ std::expected<void, std::string> Server::ServeCooperative(
       const std::scoped_lock lock(mutex_);
       stop = stopping_;
     }
+    // Between units: a close covers the cohort's requests before they retire.
+    ProcessPendingCloses();
     // Retire before admitting a replacement. The exchange and parsed
     // inputs survive even after their socket disappeared.
     retire(stop);
@@ -1498,10 +1548,11 @@ std::expected<void, std::string> Server::ServeCooperative(
         continue;
       }
       empty_pauses = 0;
+      // A continuation close ends the wait too: the next pass applies it.
       std::ignore = AwaitReaders(
           [this, &waiting, seen, releasing, yield_due] {
             return enqueued_ == seen && pending_releases_.empty() != releasing &&
-                   Clock::now() < yield_due &&
+                   pending_closes_.empty() && Clock::now() < yield_due &&
                    std::ranges::all_of(
                        waiting,
                        [](const Channel* ch) { return ch->paused && !ch->gone && !ch->stalled; });
@@ -1636,6 +1687,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     ready_.Drain();
     ProcessPendingRelease();
     for (;;) {
+      ProcessPendingCloses();
       ProcessPendingRelease();
       std::optional<Pending> next;
       {
@@ -1658,6 +1710,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       }
       next.reset();
       PublishMetrics();
+      ProcessPendingCloses();
       ProcessPendingRelease();
       TrimIfOwed();
       if (!result) {
@@ -1708,6 +1761,8 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       }
     }
     pending_releases_.clear();
+    RefusePendingClosesLocked(server_detail::Refusal(503, "the runtime is stopping"), lines,
+                              nullptr);
     queue_.clear();
   }
   for (const std::string& line : lines) {

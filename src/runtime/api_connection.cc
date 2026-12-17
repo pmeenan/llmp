@@ -164,6 +164,17 @@ std::optional<Error> ValidateInferenceAuth(const http::Request& request,
   return std::nullopt;
 }
 
+// The caller's principal scope (D-019, D-042): the keyed hash of the API key
+// it presented (bearer, then x-api-key, then x-goog-api-key), empty with none.
+std::string PrincipalScope(const http::Request& request) {
+  std::string_view api_key = ExtractBearerToken(request).value_or(std::string_view());
+  if (api_key.empty()) api_key = ExtractXApiKey(request).value_or(std::string_view());
+  if (const std::string* key = request.Find("x-goog-api-key"); api_key.empty() && key != nullptr) {
+    api_key = TrimOws(*key);
+  }
+  return api_key.empty() ? std::string() : PrincipalScopeForApiKey(api_key);
+}
+
 std::optional<std::string_view> QueryParam(std::string_view target, std::string_view key) {
   const std::size_t q = target.find('?');
   if (q == std::string_view::npos) return std::nullopt;
@@ -241,6 +252,24 @@ std::string LowercaseMediaType(const std::string* type) {
     }
   }
   return media;
+}
+
+// POST /llmp/v1/continuations/close (D-148): its body is
+// `{"handle":"<lineage handle>"}`, a few dozen bytes.
+constexpr std::string_view kClosePath = "/llmp/v1/continuations/close";
+constexpr std::size_t kMaxCloseBody = 4096;
+
+// The `llmp-retain` request header (D-148): absent, or sent once as `final`
+// or `none`.
+std::expected<std::optional<RetainMode>, Error> RetainHeader(const http::Request& request) {
+  const std::string* value = request.Find("llmp-retain");
+  if (value == nullptr) return std::nullopt;
+  if (CountHeader(request, "llmp-retain") == 1) {
+    if (TrimOws(*value) == "final") return RetainMode::kFinal;
+    if (TrimOws(*value) == "none") return RetainMode::kNoRetain;
+  }
+  return std::unexpected(Refusal(
+      400, R"(the llmp-retain header must be sent once, as "final" or "none")", "invalid_header"));
 }
 
 }  // namespace
@@ -870,6 +899,19 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
+  if (request.path == kClosePath) {
+    // JSON only, so a browser's no-preflight request cannot release (D-045).
+    if (request.method != "POST") {
+      return method_not_allowed("POST");
+    }
+    if (LowercaseMediaType(request.Find("content-type")) != kJson) {
+      return refuse(Refusal(415, "the body must be Content-Type: application/json"));
+    }
+    if (request.body_bytes > kMaxCloseBody) {
+      return refuse(Refusal(413, std::format("a close's body is at most {} bytes", kMaxCloseBody)));
+    }
+    return std::nullopt;
+  }
   // Prometheus scrapes (D-044): behind the key like every route but the
   // probes and discovery.
   if (request.path == "/metrics" && options_.metrics != nullptr) {
@@ -967,6 +1009,9 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     if (media != kJson) {
       return refuse(Refusal(415, "the body must be Content-Type: application/json"));
     }
+    if (auto retain = RetainHeader(request); !retain) {
+      return refuse(std::move(retain.error()));
+    }
     return std::nullopt;
   }
   if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
@@ -1003,6 +1048,9 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
+  }
+  if (auto retain = RetainHeader(request); !retain) {
+    return refuse(std::move(retain.error()));
   }
   const std::string* type = request.Find("content-type");
   std::string media;
@@ -1062,14 +1110,13 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (request.method == "OPTIONS") {
     {
       const std::scoped_lock lock(mutex_);
-      channel->PutHead(
-          204, {}, std::size_t{0},
-          {"Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS",
-           "Access-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, "
-           "Anthropic-Version, Anthropic-Beta, X-Claude-Code-Session-Id, "
-           "X-Claude-Code-Agent-Id, X-Claude-Code-Request-Class, "
-           "X-Claude-Code-Context-Compacted",
-           "Access-Control-Max-Age: 600"});
+      channel->PutHead(204, {}, std::size_t{0},
+                       {"Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS",
+                        "Access-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, "
+                        "Anthropic-Version, Anthropic-Beta, X-Claude-Code-Session-Id, "
+                        "X-Claude-Code-Agent-Id, X-Claude-Code-Request-Class, "
+                        "X-Claude-Code-Context-Compacted, Llmp-Retain",
+                        "Access-Control-Max-Age: 600"});
       channel->PutEnd();
     }
     Flush(c);
@@ -1208,6 +1255,41 @@ void Server::OnRequest(Connection& c, http::Request request) {
         std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout).count());
     info.keepalive_ms = static_cast<std::uint32_t>(options_.keepalive.count());
     answer(DiscoveryJson(info, models_));
+    return;
+  }
+  if (request.path == kClosePath) {
+    auto doc = base::json::Parse(request.body, {.max_depth = kMaxJsonDepth});
+    const auto handle = doc && doc->root().is_object() ? doc->root().find("handle") : std::nullopt;
+    if (!handle || !handle->is_string()) {
+      Refuse(c, Refusal(400, R"(the body must be a JSON object with a string "handle")"));
+      return;
+    }
+    // Applied and answered by the driver between units (ProcessPendingCloses),
+    // never behind queued work.
+    bool stopping = false;
+    bool unhealthy = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      stopping = stopping_;
+      // A backend already stalled answers nothing (the stall's refusal ran
+      // once, at the transition): refused now, not left waiting.
+      unhealthy = options_.stall_fails && !watchdog_.health().healthy;
+      if (!stopping && !unhealthy) {
+        pending_closes_.push_back({.channel = channel,
+                                   .scope = PrincipalScope(request),
+                                   .handle = std::string(handle->string())});
+        drained_.notify_all();  // a cohort waiting for its readers applies it now
+      }
+    }
+    if (stopping) {
+      Refuse(c, Refusal(503, "the runtime is stopping"));
+      return;
+    }
+    if (unhealthy) {
+      Refuse(c, Unresponsive(), {}, false);
+      return;
+    }
+    ready_.Signal();
     return;
   }
   if (request.path == "/llmp/v1/memory/release") {
@@ -1383,39 +1465,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (const std::string* ct = request.Find("content-type")) {
     parse->content_type = *ct;
   }
-  {
-    std::string_view api_key;
-    if (const std::string* auth = request.Find("authorization")) {
-      std::string_view sv = *auth;
-      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-      if (sv.size() > 7 &&
-          std::ranges::equal(sv.substr(0, 7), std::string_view("bearer "), [](char a, char b) {
-            return std::tolower(static_cast<unsigned char>(a)) == b;
-          })) {
-        sv.remove_prefix(7);
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-        api_key = sv;
-      }
-    }
-    if (api_key.empty()) {
-      if (const std::string* key = request.Find("x-api-key")) {
-        std::string_view sv = *key;
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-        api_key = sv;
-      }
-    }
-    if (api_key.empty()) {
-      if (const std::string* key = request.Find("x-goog-api-key")) {
-        std::string_view sv = *key;
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-        api_key = sv;
-      }
-    }
-    if (!api_key.empty()) parse->principal_scope = PrincipalScopeForApiKey(api_key);
-  }
+  parse->principal_scope = PrincipalScope(request);
   if (const std::string* req_class = request.Find("x-claude-code-request-class")) {
     const std::string_view cls = TrimOws(*req_class);
     if (cls == "auxiliary") {
@@ -1431,6 +1481,13 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (const std::string* sid = request.Find("x-claude-code-session-id")) {
     parse->claude_session_id = std::string(TrimOws(*sid).substr(0, 128));
+  }
+  // Screened: absent or valid. Absent, an auxiliary request keeps nothing of
+  // its own (docs/retention-policy.md "Hints").
+  if (const auto retain = RetainHeader(request); retain && *retain) {
+    parse->retain = **retain;
+  } else if (parse->background_priority) {
+    parse->retain = RetainMode::kNoRetain;
   }
   channel->principal_scope = parse->principal_scope;
   channel->session_id = parse->claude_session_id;

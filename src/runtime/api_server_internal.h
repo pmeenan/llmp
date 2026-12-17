@@ -495,6 +495,9 @@ struct Server::Channel {
   std::string cors_origin;       // Access-Control-Allow-Origin value to emit (empty: none)
   std::string principal_scope;   // bound into reasoning signatures
   std::string session_id;        // optional session scope (e.g. x-claude-code-session-id)
+  // The lineage handle admission returned (Exchange::Admission::continuation,
+  // D-148): the `llmp-continuation` header of every head sent after it.
+  std::string continuation;
   std::int64_t created = 0;
   bool stream = false;    // SSE
   StreamEncoder encoder;  // selected by the route before admission
@@ -534,9 +537,15 @@ struct Server::Channel {
         })) {
       extra.push_back(std::format("llmp-artifact-id: {}", artifact_id));
     }
+    if (!continuation.empty()) {
+      extra.push_back(std::format("llmp-continuation: {}", continuation));
+    }
     if (!cors_origin.empty()) {
       extra.push_back(std::format("Access-Control-Allow-Origin: {}", cors_origin));
       extra.push_back("Vary: Origin");
+      if (!continuation.empty()) {
+        extra.push_back("Access-Control-Expose-Headers: llmp-continuation");
+      }
     }
     chunked = !length && !http10;
     if (!length && http10) {
@@ -879,6 +888,7 @@ struct Server::Parse {
   std::string claude_session_id;
   std::string claude_agent_id;
   std::vector<std::string> anthropic_betas;
+  RetainMode retain = RetainMode::kRetain;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
@@ -1070,7 +1080,18 @@ struct Server::Parse {
       parsed->claude_session_id = claude_session_id;
       parsed->claude_agent_id = claude_agent_id;
       parsed->anthropic_betas = anthropic_betas;
-      if (literal) literal->options.principal_scope = principal_scope;
+      parsed->retain = retain;
+      if (literal) {
+        // The serial path hands FIM and /v1/completions their literal
+        // request, not `parsed`: the header metadata goes there too.
+        literal->options.principal_scope = principal_scope;
+        literal->options.background_priority = background_priority;
+        literal->options.context_compacted = context_compacted;
+        literal->options.claude_session_id = claude_session_id;
+        literal->options.claude_agent_id = claude_agent_id;
+        literal->options.anthropic_betas = anthropic_betas;
+        literal->options.retain = retain;
+      }
       if (audio_transcription) audio_transcription->principal_scope = principal_scope;
       const std::uint64_t bytes = [&] {
         if (video_job) return RequestBytes(*video_job);

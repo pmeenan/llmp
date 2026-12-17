@@ -988,4 +988,29 @@ TEST_F(GeminiFimServerFixture, LlamaCppInfillRoute) {
   EXPECT_EQ(err_doc->root().find("error")->find("code")->string(), "unsupported_fim");
 }
 
+// D-148: `llmp-retain` is screened on Gemini routes like every chat-shaped
+// route, and FIM's literal request carries it to the backend.
+TEST_F(GeminiFimServerFixture, RetainHeaderOnGeminiAndFim) {
+  const std::string gem = R"({"contents": [{"role": "user", "parts": [{"text": "Say hi"}]}]})";
+  for (const std::string_view bad :
+       {"llmp-retain: forever\r\n", "llmp-retain: final\r\nllmp-retain: final\r\n"}) {
+    auto refused = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", gem, bad);
+    EXPECT_EQ(refused.status, 400) << bad << refused.body;
+    // Gemini's error shape (INVALID_ARGUMENT) names the header.
+    EXPECT_NE(refused.body.find("llmp-retain"), std::string::npos) << refused.body;
+  }
+  auto none = SendHttp(port_, "POST", "/v1beta/models/gemini-vlm:generateContent", gem,
+                       "llmp-retain: none\r\n");
+  ASSERT_EQ(none.status, 200) << none.body;
+  ASSERT_TRUE(backend_.last_chat().has_value());
+  EXPECT_EQ(backend_.last_chat()->retain, llmp::runtime::RetainMode::kNoRetain);
+
+  const std::string fim =
+      R"({"model": "qwen-coder", "prompt": "def f():\n    return ", "suffix": "\n", "max_tokens": 4})";
+  auto final_fim = SendHttp(port_, "POST", "/v1/fim/completions", fim, "llmp-retain: final\r\n");
+  ASSERT_EQ(final_fim.status, 200) << final_fim.body;
+  ASSERT_TRUE(backend_.last_literal().has_value());
+  EXPECT_EQ(backend_.last_literal()->options.retain, llmp::runtime::RetainMode::kFinal);
+}
+
 }  // namespace

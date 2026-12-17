@@ -972,6 +972,16 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
 - [ ] **Release** (D-041, D-045): the final-turn flag, idempotent
       continuation close and the context-compacted release, with their wire
       names fixed here.
+      - [x] **Release machine** (slice B1): `runtime/retention_release.h`'s
+            ledger: lineage handles, close, compaction, final and no-retain,
+            publication suppression (host-only).
+      - [x] **Wire contract** (slice B2, D-148): `llmp-continuation`,
+            `llmp-retain`, `POST /llmp/v1/continuations/close`, the
+            compaction signal into the backend (runtime-serving.md
+            "Continuation release").
+      - [ ] **Serving issues handles:** the node backend tracks its requests
+            in the ledger from arrival (so a close covers queued turns) and
+            answers closes (with R4's retention entries).
 - [ ] **Warm jobs** (D-041): capacity-constrained, never an implicit
       download. *Lead (2026-12-12, measure first):* in single-node over-memory
       A→B→A switching, once a turn ends (`finish_reason` `tool_calls` or
