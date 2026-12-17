@@ -61,6 +61,7 @@ class SpecModelsTest : public testing::TestWithParam<Case> {};
 
 TEST_P(SpecModelsTest, StoredSpecIsTheTensorTablesSpec) {
   const Case& c = GetParam();
+  LLMP_SKIP_UNLESS_PUBLISHED(c.name);
   auto artifact = OpenPublished(c.name);
   if (!artifact) GTEST_FAIL() << "no published v1 " << c.name << " in " << test_support::V1Store();
   const Mapping* mapping = FindMapping(artifact->model().architecture);
@@ -129,6 +130,7 @@ INSTANTIATE_TEST_SUITE_P(
 // their tensor tables give (spec_test), every binding resolved in its
 // stage's artifact.
 TEST(SpecModelsTest, Gemma4SpecsFromTheirArtifacts) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma26", "gemma31", "gemma26-assistant");
   const auto target26 = OpenPublished("gemma26");
   const auto target31 = OpenPublished("gemma31");
   const auto assistant26 = OpenPublished("gemma26-assistant");
@@ -201,8 +203,13 @@ TEST(SpecModelsTest, GemmaServingStateLayoutsPutEachTensorOnItsOwnExtents) {
     std::string_view name;
     std::uint32_t context, chunk;
   };
+  std::string absent;
   for (const Serving& c : {Serving{"gemma2", 8192, 128}, Serving{"gemma3", 4096, 128},
                            Serving{"gemma26", 8192, 1024}, Serving{"gemma31", 8192, 256}}) {
+    if (const auto missing = test_support::AbsentPublishedOf(c.name); !missing.empty()) {
+      absent += missing;
+      continue;
+    }
     auto artifact = OpenPublished(c.name);
     if (!artifact)
       GTEST_FAIL() << "no published v1 " << c.name << " in " << test_support::V1Store();
@@ -214,6 +221,7 @@ TEST(SpecModelsTest, GemmaServingStateLayoutsPutEachTensorOnItsOwnExtents) {
     EXPECT_EQ(f.rule.growths, f.spread.growths) << c.name;
     EXPECT_LE(f.rule.growths, f.packed.growths) << c.name;
   }
+  if (!absent.empty()) GTEST_SKIP() << absent;
 }
 
 }  // namespace

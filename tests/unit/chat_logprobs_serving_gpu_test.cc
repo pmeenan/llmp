@@ -211,6 +211,7 @@ class ChatLogprobsServingGpu : public ::testing::TestWithParam<const char*> {
   }
 
   void SetUp() override {
+    LLMP_SKIP_UNLESS_PUBLISHED(GetParam());
     std::error_code error;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
     const char* base = std::getenv("LLMP_TEST_SCRATCH");

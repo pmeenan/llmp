@@ -225,6 +225,7 @@ TEST(Qwen3OmniVisionTowerGpu, MatchesHfPyTorchReferenceWithDeepStack) {
   }
 
   TowerHarness h;
+  LLMP_SKIP_UNLESS_PUBLISHED(env_id);
   auto init = h.Init(env_id);
   ASSERT_TRUE(init) << init.error();
   auto* pipeline = dynamic_cast<rt::EnginePipeline*>(h.server->Find("vision"));
@@ -290,6 +291,7 @@ TEST(Qwen3OmniVisionTowerGpu, EndToEndThinkerWithDeepStackMatchesPyTorch) {
   }
   const fs::path published = StoreDir();
   std::error_code ec;
+  LLMP_SKIP_UNLESS_PUBLISHED(vis_id, llm_id);
   ASSERT_TRUE(fs::is_directory(published / vis_id, ec));
   ASSERT_TRUE(fs::is_directory(published / llm_id, ec));
 

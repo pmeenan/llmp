@@ -28,6 +28,72 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-117: A capability bit or compute-capability major is not proof the loaded kernel image has the code  (2026-12-16, status: fixed)
+
+**Environment:** GPU-agnostic builds (D-143): exact SASS for the listed
+architectures plus `compute_90` PTX that the driver JITs on any later GPU.
+
+**Observed (M6 F6 sweep):** the NVFP4 grouped MoE MMA gated on
+`major >= 12`, and three GGML MoE/NVFP4 plans on `cc == GB10`. Their device
+code sits under `__CUDA_ARCH__ >= 1200` and builds only for the
+`120a`/`121a` targets. On a later GPU (say sm_130) `major >= 12` holds, but
+the driver JITs the `compute_90` PTX, where that body is compiled out: an
+empty kernel and silent garbage instead of a refusal. A SKU gate avoids that
+only by locking out every other device that could run the kernel.
+
+**Expected:** gate on both the queried capability
+(`execution::FeaturesForArch`, e.g. `kBlockScaledMma`) and exact SASS for the
+device in this build (`CompiledForBlockScaledMma` / `CompiledFor`, or the
+kernel's `cudaFuncAttributes` binary/PTX version for a PDL body):
+`ggml::BlockScaledMmaRuns`. Third-party build patches had the same problem one
+level up: ExLlamaV3's `set(architectures 121-real …)` held only because the
+top-level `CMakeLists.txt` silently overwrote the property. Patch 0037 now
+reads `CMAKE_CUDA_ARCHITECTURES` directly. The GGML and DS4 patches still
+depend on that override.
+
+## RE-116: Qwen2 frozen digests went stale behind their Spark-only models tests, four of them hidden by missing oracle files  (2026-12-17, status: fixed)
+
+M6 merge checks found the `qwen2_fp16` selected-default digests and the
+`qwen2_exl3` rows and final states failing; the same pins reproduce at
+`77836a794` (2026-11-30, the commit that recorded them) and at `627f69ce0`
+(2026-12-04) on the current stack, so later kernel or planner changes moved
+them, as in RE-105, in at least two steps: EXL3 and the Q8-KV digest by
+`fa0fc26c0` (12-07), the F16 selected-default and Bridge digests after it. The four Bridge `checkpoint_state` digests had moved too,
+but no run showed it: those tests stop earlier, on "fixture is not a readable
+regular file", when `~/.local/share/llmp/references/qwen2-oracles/` lacks the
+four `fp16-*.f32le` logit files. Re-recorded after quality held against FP32
+transformers and ExLlamaV3 (numbers in each JSON's `provenance`).
+
+- A digest mismatch says the bits moved, nothing about quality. Gate against
+  the test's independent truth first, with the previous pin built beside main.
+- A test that fails on a missing input has checked none of its later
+  assertions. After restoring a fixture, expect stale pins behind it and run
+  the test before calling the fixture fix complete.
+- The oracles regenerate byte-identically in seconds from
+  `docs/experiments/backend-proof-p0/fp16_reference.cc` in the pinned
+  llama.cpp image; the tests pin their SHA-256s.
+
+## RE-113: A cleanup removed the Sparks' test references and most staged test inputs, and nothing said so for two weeks  (2026-12-16, status: worked-around)
+
+Environment: both Sparks, `~/.local/share/llmp/`. Observed 2026-12-16: `references/`
+held almost none of the inputs `models` tests read, and the shared store lacked
+many pinned artifacts. On both hosts `artifacts/` was created at 2026-11-30 23:43:30,
+within a second of each other, shortly after the M3.5 closeout, which fits one
+cleanup run over both hosts; no job record survives to prove what removed them.
+Expected: `references/` is a standing store that no slice or milestone cleanup touches.
+
+Still lost: `qwen2-oracles/corpus256.i32le` (pinned `095ed5e2`, no recorded offset);
+`ComponentRunnerExl3Gpu.Corpus256Scores*` skip as `reference input lost` while it is absent.
+
+Impact: affected tests failed or skipped, but `models` tests run by touched group,
+so later slices did not see it. Restoring took reference reruns, and some inputs
+had no runnable recipe: a golden whose provenance pins only a hash is not
+reproducible unless the input's selection (offset, seed, capture command) is
+committed with it. Commit the command and every input choice in the change that
+pins the hash. Cleanups delete only paths their own slice created, never
+`references/` or a subdirectory of it
+([workflow-reference.md](workflow-reference.md), "Generated references").
+
 ## RE-112: `swap-table` fails its exactness check with adaptive drafting on, and budget caps below startup's host allowance refuse to start  (2026-12-16, status: worked-around)
 
 `llmp_swap_pager swap-table` compares each continued step's logits with the
@@ -45,6 +111,43 @@ so small models cannot be put under switch pressure that way. Tests set
 `ServingOptions::diagnostic_startup_host_bytes` (32 MiB) beside a small cap;
 `llmp_swap_pager` has no such flag, so its pairs need a cap above the loan.
 Size a cap from an uncapped run's occupancy (M6 P2).
+
+## RE-110: The startup kernel micro-tuner raced again on every start, so a restart could refuse every kept conversation  (2026-12-16, status: fixed)
+
+**Environment:** `spark`, GB10, main `5d2c3dac4` plus F8's test changes;
+Gemma 2 v1 store; `GemmaEngineServingGpu.JoinedPromptsPastTheRingKeepHeadsStateAndRestartExactly/gemma2`
+(label `models`), intermittent since M3.7's micro-tuner (`59476fea7`).
+
+**Observed:** the case failed about one run in three, at "history after
+restart" (the kept branches were empty) or on heads and state between two
+servers. The server log said `slot N's kept conversation was refused: a kept
+conversation's record: another build wrote it`. A per-server dump of
+`<state>/tuning/kernels/` showed why: each start raced the layer-0 shapes
+again (wall-time medians of four runs, a 1.03× bar, a 50 ms budget) and
+merged the result into the cache. On this model the `mma_gqa2` attention
+candidate sits on that bar, so it won on some starts and not on others. The
+declared tuning is hashed into the execution identity (since `f0ca7ef49`),
+and that identity is part of a kept record's build. Ten runs with autotune
+on failed three times, every time with no winner on server 2 and the
+attention winner on server 3 (job `m6-f12-t2`). Six runs with autotune off
+all passed. The F8 runs' head and state mismatches between servers 1 and 2
+are probably the same class, though they did not reproduce here. The test
+cleared the state directory between servers, so each server raced anew, and
+a winner at a row count a joined wave uses (256) would change the prefill's
+bits. In these ten runs the servers differed only in winners the prefill does
+not use.
+
+**Fix:** the cache is keyed by workload too (`AutotuneWorkloadDigest`: the
+stage policy, layer-0 shapes, rows and bar; format v2). A workload that was
+raced keeps its result, including "no winner", and later starts reuse it
+without racing. A start declares only its own workload's winners, no longer
+every model's in the shared file. The engine suite's `ClearStorage` keeps
+`tuning/kernels`, as a restart on the machine does.
+
+**Lesson:** anything timed at startup that feeds an identity, a cache key or
+a kernel choice has to be recorded and reused, not re-measured. Otherwise
+restart exactness and kept state depend on noise. A frozen-digest test that
+races in a fresh state directory still depends on the race (RE-105).
 
 ## RE-107: `llmp-runtime`'s log-probabilities differ between fresh runs of the same requests, and literal completions never reuse state  (2026-12-17, status: open)
 
@@ -270,6 +373,62 @@ reference, not an independent truth), with rates and bounds from the independent
 Independent quality coverage stays in the golden tests. Exact checks stay for invariants: each
 owner's history is its prompt plus its tokens, a sampled token lies within its row's top-k, and
 fixed compositions (`row_invariant` mode) match.
+
+## RE-100: A GGML lowering bound into exactly its measured extent refused its own provisional placement  (2026-12-15, status: fixed)
+
+Environment: `spark-b`, GB10, `components_catalog_gpu_test`
+(`KdaFusedPipelineEndToEndMatchesReferenceOnGpu`, `decode_t1`), which binds
+each step into exactly the extent its measurement reported. Observed:
+`the activations (46080 bytes) exceed their region (43776 bytes)`; the same
+lowering with any larger region reported 43776. `Lowering::Run` binds twice:
+a descriptor-only provisional binding of the logical placement before
+`EmitSchedule`, then the physical placement of the emitted schedule.
+Fusions that absorb nodes (`llmp.kda.owners_step_fused`, 1f6b1ea0) shrink the
+physical placement below the logical one, and the provisional binding checked
+the real region against the larger, never-funded logical extent. Callers with a
+generous region (a whole workspace) never saw it; an exactly funded one
+(per-model workspaces) would. Fix: the provisional binding places activations
+from the measurement's placeholder base (`kDistinct`) and checks no region,
+so a binding emits the schedule its measurement emitted and funded; the
+finalized binding alone binds and checks the real region (bank-attention
+checks moved after it). Because the schedule's aliasing decisions (a selected
+vector product's disjoint operands, fusions declined on an overlap) now see
+placeholder activations apart from every caller address, the finalized binding
+also refuses a weight, weight part, state, save or commit input that overlaps
+the activation extent it binds: those decisions hold physically only then. Related drift found in the same sweep: `lower.cc`
+moved the strided-batched F16 cuBLAS route to `M >= 2` (1b012a8b) while the
+cuBLAS launcher's mirror kept `M >= 9`, so planned F32-input products at
+`M` 2..8 were refused at launch; both now read one predicate
+(`StridedBatchedF16Gemm`, validate.h). When a selection rule has a launch-side
+mirror, share the predicate rather than copying it. The 2..16-column route had been
+timed with F16 activations only. With F32 activations, interleaved per-kernel
+timing on `spark-b` (GB10; 8-10 alternating rounds of 200 launches; medians,
+microseconds) measured cuBLAS, with its F16 conversion of the activations,
+behind the device's MMF selection on nearly every shape up to MMF's 16 columns:
+
+| K x N x batch | M | cuBLAS | MMF | MMF + Permute/Cont |
+| --- | --- | --- | --- | --- |
+| 192x512x64 (GLM-5.3 W_kb) | 2 / 8 / 12 / 16 | 47.6 / 22.6 / 26.4 / 26.6 | 12.3 / 14.3 / 16.4 / 18.4 | - |
+| 512x256x64 (GLM-5.3 W_vb) | 2 / 8 / 12 / 16 | 22.5 / 22.4 / 25.0 / 26.6 | 14.3 / 16.4 / 20.3 / 22.4 | 18.4 / 20.5 / 24.6 / 27.3 |
+| 512x128x128 (DSV3 W_vb) | 2 / 8 / 12 / 16 | 20.6 / 35.6 / 27.2 / 45.7 | 14.3 / 27.0 / 20.5 / 23.7 | 16.9 / 34.3 / 26.7 / 34.0 |
+| 512x128x16 | 2 / 8 / 12 / 16 | 8.2 / 8.2 / 8.2 / 8.3 | 4.1 / 5.6 / 6.1 / 6.1 | 6.2 / 8.1 / 9.8 / 10.0 |
+| 512x512x8 | 12 / 16 | 9.9 / 10.3 | 8.2 / 8.2 | 12.3 / 12.3 |
+| 1024x1024x8 | 2 / 8 / 12 / 16 | 20.5 / 22.7 / 24.2 / 24.3 | 19.9 / 22.6 / 26.9 / 28.6 | - / - / 31.0 / 32.8 |
+| 1024x1024x16 | 12 / 16 | 128.9 / 132.6 | 120.8 / 122.5 | 125.7 / 132.6 |
+| 4096x1024x8 | 2 / 8 / 12 / 16 | 259.0 / 256.7 / 297.7 / 304.8 | 254.8 / 260.2 / 281.1 / 286.9 | 259.1 / 265.7 / 287.0 / 293.5 |
+
+The `mmvf_rows` kernel the lowering chose at 2..8 columns before 1b012a8b
+was slower than both (47-227 us on the MLA shapes). F32 activations therefore
+keep the device's MMF selection up to its 16 columns. Where the product is
+followed by the Permute+Cont that a strided cuBLAS product writes directly
+(W_vb), the fold decides past 8 columns: with it, cuBLAS measured 1.0-1.35x
+MMF plus the copy at batches of at most 16, a tie at 64 (0.98-1.03) and
+0.74-0.98x at 128, and up to 8 columns MMF plus the copy won at every batch
+(0.75-0.98x), so the lowering folds onto cuBLAS past 8 columns at batches of at
+most 16. Measured but not encoded: 1024x1024x8 at 9..16 columns, where cuBLAS
+leads MMF alone by 8-18% while its neighbours (512x512x8, 1024x1024x16,
+2048x1024x8) favour MMF or tie, so no shape class was found. F16 activations
+keep cuBLAS from 2 columns (the GLM-5.3 wave's measurement).
 
 ## RE-099: A host's older `ctest` fails on this tree with `Unknown CMake command "discover_tests"`  (2026-12-15, status: worked-around)
 

@@ -243,12 +243,15 @@ review → commit loop, the heavy path, the ground rules in brief.
    2026-11-17).** Goal: all three machines busy on project work at all times,
    non-timing work stacked as heavily as each machine supports, and exclusive
    time spent only on the timed measurement (no builds, staging or setup in it).
-   Work goes to whichever host can start it soonest; an idle Spark wins. The workstation is available, never preferred, for work it can
-   run (`native`, `cpu` and `cross` builds, CPU and qemu tests, every GPU test
-   the RTX 3080 Ti can run (sm_86, 12 GB), lint, tool tests) under `hostlock
-   shared`, which yields to measurements. GB10, large staged models, GB10
-   timing and each slice's final checks (rule 10) stay on the Sparks, via
-   `~/.local/bin/spark-job`:
+   Work goes to whichever host can start it soonest; an idle Spark wins.
+   Work that needs no Spark (GB10, its memory, or sparkDash) may run on the
+   workstation or `wsl` (RTX 4080 SUPER, sm_89, 16 GB; docs/environment.md)
+   whenever they can run it (owner, 2026-12-16): `native`, `cpu` and `cross`
+   builds, CPU and qemu tests, every GPU test their GPUs can run, lint, tool
+   tests; on the workstation under `hostlock shared`, which yields to
+   measurements, one build at a time (no memory admission there). GB10,
+   large staged models, GB10 timing and each slice's final checks (rule 10)
+   stay on the Sparks, via `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)
      and the `models` tests whose model needs more than 80 GB (label
      `models-large`; owner, 2026-11-17); the other `models` tests run as
@@ -423,7 +426,10 @@ review → commit loop, the heavy path, the ground rules in brief.
     or checkpoint copies; a new import replaces the old one (keep both only
     while an import A/B needs them). Each staged checkpoint is kept on one
     Spark; the other gets a temporary peer copy over the direct link and
-    releases it (`stage --release`), unless pinned with `--keep`.
+    releases it (`stage --release`), unless pinned with `--keep`. Models are
+    not kept pinned on the Sparks (owner, 2026-12-16): a `models` test skips
+    when its artifact or staged checkpoint is absent, and check runs report
+    which cases were skipped for that reason.
 
 ## Current status
 

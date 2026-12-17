@@ -77,8 +77,8 @@ if(LLMP_CUDA)
   target_compile_definitions(llmp_exl3_kernels PRIVATE
     "LLMP_EXL3_CONVERSION_GGML_TREE=\"${conversion_ggml_tree}\"")
   string(REPLACE ";" "+" sanitize "${LLMP_SANITIZE}")
-  # The kernels' architectures as their target builds them: sm_121, and in
-  # the native profile its discrete GPUs' too (D-082).
+  # The kernels' architectures as their target builds them: the profile's
+  # CMAKE_CUDA_ARCHITECTURES (patch 0037; D-143).
   get_target_property(architectures llmp_exl3_cuda CUDA_ARCHITECTURES)
   if(NOT architectures)
     message(FATAL_ERROR "llmp_exl3_cuda names no CUDA architectures for the registry's identities")
@@ -124,7 +124,7 @@ if(LLMP_CUDA)
   # own with the flags CUTLASS's headers need.
   add_library(llmp_exl3_grouped STATIC grouped_moe.cu heavy_moe.cu)
   target_include_directories(llmp_exl3_grouped PUBLIC "${PROJECT_SOURCE_DIR}/src")
-  target_link_libraries(llmp_exl3_grouped PRIVATE llmp_cutlass_headers)
+  target_link_libraries(llmp_exl3_grouped PRIVATE llmp_cutlass_headers llmp_execution)
   set_target_properties(llmp_exl3_grouped PROPERTIES CUDA_ARCHITECTURES "${architectures}")
   target_compile_options(llmp_exl3_grouped PRIVATE --expt-relaxed-constexpr)
 

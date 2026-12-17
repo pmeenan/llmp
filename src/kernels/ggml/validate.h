@@ -67,6 +67,14 @@ std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* mul_
 // rather than MMVF/MMF's paired-load alignment. Also admits F16 activations
 // of F16 weights, read directly as its F16 compute type.
 std::expected<void, KernelFailure> CheckMulMatCublasOperands(const ggml_tensor* node);
+// A strided-batched F16 product (MLA's W_kb/W_vb [512, 128, 64]) of at
+// least two columns, which cuBLAS's strided-batched F16 Tensor-Core GEMM
+// computes in place of MMF/MMVF (1b012a8b): F16 weights batched in their
+// third dimension, a contiguous output and rows no narrower than their
+// elements. The lowering's selection (which keeps the device's MMF for F32
+// activations up to MMF's 16 columns) and the cuBLAS launcher's acceptance both
+// read it, so a planned cuBLAS step is never refused at launch.
+bool StridedBatchedF16Gemm(const ggml_tensor* node);
 // CheckMulMat plus MMF's own limits: at most 16 columns and paired strides.
 std::expected<void, KernelFailure> CheckMulMatF(const ggml_tensor* node);
 

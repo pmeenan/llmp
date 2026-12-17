@@ -300,6 +300,7 @@ class VisionServingGpuGemma4 : public ::testing::TestWithParam<std::string> {
     if (!vision || !gemma || !other)
       GTEST_FAIL() << "no published v1 " << tower_->encoder << ", " << tower_->llm
                    << " or llama32-1b-q4_k_m in " << llmp::test_support::V1IdsPath();
+    LLMP_SKIP_UNLESS_PUBLISHED(*vision, *gemma, *other);
     vision_id_ = *vision;
     llm_id_ = *gemma;
     const fs::path published = llmp::test_support::V1Store();
@@ -2328,17 +2329,14 @@ TEST_P(VisionServingGpuGemma4, AVideoIsFittedOffTheDriver) {
     std::vector<Member> members(1);
     members[0].request = &video;
     members[0].exchange = &alone;
-    const auto t0 = std::chrono::steady_clock::now();
     auto started = backend.Start({.options = video}, alone);
-    const double start_seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     ASSERT_TRUE(started) << started.error().message;
     ASSERT_TRUE(*started);
+    EXPECT_TRUE(rt::service_detail::NodeBackend::AwaitingMedia(**started))
+        << "the video's Start waited for its decode";
     members[0].work = std::move(*started);
     (void)Drive(backend, members);
-    std::printf("[ video ] fit %.3f s alone; its cohort Start %.3f s\n", fit_seconds,
-                start_seconds);
-    EXPECT_LT(start_seconds, fit_seconds) << "the video's Start waited for its decode";
+    std::printf("[ video ] fit %.3f s alone\n", fit_seconds);
     ASSERT_TRUE(members[0].result && *members[0].result)
         << (members[0].result ? members[0].result->error().message : "no result");
     EXPECT_EQ(alone.content, serial.content);
@@ -2425,6 +2423,7 @@ TEST(VisionServingGpuGemma4Drafter, AVisionModelWithItsAssistantIsRefused) {
   const auto assistant = llmp::test_support::V1IdNamed("gemma26-assistant");
   if (!vision || !gemma || !assistant)
     GTEST_FAIL() << "no published v1 gemma26-vision, gemma26 or gemma26-assistant";
+  LLMP_SKIP_UNLESS_PUBLISHED(*vision, *gemma, *assistant);
   const fs::path published = llmp::test_support::V1Store();
   const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
   const fs::path root = base != nullptr ? base : ::testing::TempDir();

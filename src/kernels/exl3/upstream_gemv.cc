@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "execution/registry.h"
 #include "kernels/exl3/validate.h"
 
 namespace llmp::kernels::exl3 {
@@ -25,6 +26,11 @@ CcClass UpstreamCcClass(int major, int minor) {
     return CcClass::kAmpere;
   }
   return CcClass::kOld;
+}
+
+MoeCoopChoices MoeCoopChoicesFor(std::uint32_t features) {
+  return MoeCoopChoices{.narrow_short_k = (features & execution::kHwFp4) != 0U,
+                        .pdl = (features & execution::kPdl) != 0U};
 }
 
 // exl3_gemv_cfg(cc, size_m, size_k, size_n, K, cb, mode = 1,

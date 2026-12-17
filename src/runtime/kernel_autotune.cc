@@ -1864,13 +1864,13 @@ namespace fs = std::filesystem;
 namespace json = llmp::base::json;
 
 constexpr std::string_view kKernelCacheSubdir = "tuning/kernels";
-constexpr std::string_view kKernelCacheFormat = "llmp-kernel-autotune-v1";
+constexpr std::string_view kKernelCacheFormat = "llmp-kernel-autotune-v2";
 constexpr std::size_t kMaxKernelCacheBytes = std::size_t{256} << 10U;
 constexpr std::size_t kMaxCachedWinners = 2048;
 
 std::string KernelCacheFilename(const KernelAutotuneCacheKey& key) {
   const std::string material =
-      std::format("{}\n{}\n{}", key.device_class, key.driver, key.build_digest);
+      std::format("{}\n{}\n{}\n{}", key.device_class, key.driver, key.build_digest, key.workload);
   const std::string digest = base::ToHex(base::Sha256().Update(material).Finish());
   return std::format("{}.json", std::string_view(digest).substr(0, 24));
 }
@@ -1909,6 +1909,34 @@ std::optional<ir::OpKey> ParseOpKeyName(std::string_view name) {
 
 }  // namespace
 
+std::string AutotuneWorkloadDigest(const base::Sha256Digest& policy,
+                                   std::span<const AutotuneShapeCandidate> shapes,
+                                   const AutotuneOptions& options) {
+  base::Sha256 hash;
+  hash.Update("llmp-kernel-autotune-workload-v1;");
+  hash.Update(std::as_bytes(std::span(policy)));
+  hash.Update(std::format(";min_speedup:{};rows:", options.min_speedup));
+  for (const std::uint64_t rows : options.rows_to_tune) hash.Update(std::format("{},", rows));
+  for (const AutotuneShapeCandidate& s : shapes) {
+    const format::EncodingParams& p = s.weight_params;
+    hash.Update(std::format(";{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                            static_cast<int>(s.op.op), static_cast<int>(s.op.fused),
+                            static_cast<int>(s.weight_encoding), static_cast<int>(s.weight_layout),
+                            static_cast<int>(s.input_encoding), static_cast<int>(s.input_layout),
+                            static_cast<int>(s.output_encoding), static_cast<int>(s.output_layout),
+                            s.k, s.n, static_cast<int>(s.glu_kind), s.experts, s.active_experts,
+                            s.heads, s.kv_heads, s.kv_len));
+    hash.Update(std::format("|{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", p.k_bits,
+                            static_cast<int>(p.codebook), p.tensor_scale, p.bits, p.group,
+                            static_cast<int>(p.scale), static_cast<int>(p.zero_point),
+                            static_cast<int>(p.symmetric), static_cast<int>(p.f16_activations),
+                            static_cast<int>(p.fp4_inputs), static_cast<int>(p.fp8_inputs),
+                            static_cast<int>(p.half_bit), static_cast<int>(p.ring_signs),
+                            static_cast<int>(p.mla_fp8_split), p.block_rows, p.block_cols));
+  }
+  return base::ToHex(hash.Finish());
+}
+
 std::filesystem::path KernelAutotuneCachePath(const std::filesystem::path& state_dir,
                                               const KernelAutotuneCacheKey& key) {
   return state_dir / kKernelCacheSubdir / KernelCacheFilename(key);
@@ -1933,11 +1961,13 @@ std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::p
   const auto dev = root.find("device_class");
   const auto drv = root.find("driver");
   const auto bld = root.find("build_digest");
+  const auto work = root.find("workload");
   const auto winners = root.find("winners");
   if (!fmt || !fmt->is_string() || fmt->string() != kKernelCacheFormat || !dev ||
       !dev->is_string() || dev->string() != key.device_class || !drv || !drv->is_string() ||
       drv->string() != key.driver || !bld || !bld->is_string() ||
-      bld->string() != key.build_digest || !winners || !winners->is_array() ||
+      bld->string() != key.build_digest || !work || !work->is_string() ||
+      work->string() != key.workload || !winners || !winners->is_array() ||
       winners->size() > kMaxCachedWinners) {
     return std::nullopt;
   }
@@ -2052,10 +2082,6 @@ std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::
   if (state_dir.empty() || key.device_class.empty() || key.build_digest.empty()) {
     return std::unexpected("kernel autotune cache requires state_dir, device_class, and build");
   }
-  if (shapes.empty()) {
-    return std::unexpected("kernel autotune cache has no winners to persist");
-  }
-
   OwnedTunedShapes merged;
   if (auto existing = LoadKernelAutotuneCache(state_dir, key)) {
     merged = std::move(*existing);
@@ -2076,9 +2102,10 @@ std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::
   }
 
   std::string payload = std::format(
-      "{{\"format\":\"{}\",\"device_class\":{},\"driver\":{},\"build_digest\":{},\"winners\":[",
+      "{{\"format\":\"{}\",\"device_class\":{},\"driver\":{},\"build_digest\":{},"
+      "\"workload\":{},\"winners\":[",
       kKernelCacheFormat, JsonEscape(key.device_class), JsonEscape(key.driver),
-      JsonEscape(key.build_digest));
+      JsonEscape(key.build_digest), JsonEscape(key.workload));
   const auto list = merged.shapes();
   const auto sp = merged.speedups();
   for (std::size_t i = 0; i < list.size() && i < kMaxCachedWinners; ++i) {

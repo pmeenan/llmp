@@ -600,6 +600,7 @@ TEST(ImportDrafterNormalizeModelsTest,
     ASSERT_TRUE(bound) << bound.error().ToString();
 
     NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+    LLMP_SKIP_UNLESS_PUBLISHED("gemma26", "gemma31");
     auto target_art = PublishedTarget(size == 26 ? "gemma26" : "gemma31");
     ASSERT_TRUE(target_art) << target_art.error();
     auto target = TargetOf(*target_art);
@@ -698,6 +699,7 @@ TEST(ImportDrafterNormalizeModelsTest,
   ASSERT_TRUE(bound) << bound.error().ToString();
 
   NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+  LLMP_SKIP_UNLESS_PUBLISHED("deepseek", "gemma26");
   auto target_art = PublishedTarget("deepseek");
   ASSERT_TRUE(target_art) << target_art.error();
   auto target = TargetOf(*target_art);

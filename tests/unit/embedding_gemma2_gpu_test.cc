@@ -56,7 +56,7 @@ double MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
 TEST(EmbeddingGemma2GpuTest, ImportSoloBatchedAndMatryoshka) {
   const fs::path ckpt(kCheckpointPath);
   if (!fs::exists(ckpt / "config.json")) {
-    GTEST_SKIP() << "archived checkpoint not present at " << kCheckpointPath;
+    GTEST_SKIP() << "model absent: archived checkpoint not present at " << kCheckpointPath;
   }
 
   const char* scratch_env = std::getenv("LLMP_TEST_SCRATCH");

@@ -115,6 +115,7 @@ pl::Segment Seg(std::uint8_t slot, std::uint32_t rows, std::uint32_t past, std::
 }
 
 TEST(ComponentsDsv4Models, EveryInstalledTargetAndItsDrafterMakeTheirSpecs) {
+  LLMP_SKIP_UNLESS_PUBLISHED("deepseek", "dspark");
   const fm::Dsv4Profile& p = fm::Dsv4Flash();
   const fm::DsparkProfile& d = fm::DsparkDeepSeekV4Flash();
   const auto values = fm::Dsv4Values(p);
@@ -238,6 +239,7 @@ TEST(ComponentsDsv4Models, EveryInstalledTargetAndItsDrafterMakeTheirSpecs) {
 // context the same, at the gate's within an extent and a straddle for
 // each growing tensor of an extent or more.
 TEST(ComponentsDsv4Models, ServingStateLayoutsKeepBanksAndPackedCapacity) {
+  LLMP_SKIP_UNLESS_PUBLISHED("deepseek", "dspark");
   const auto& mapping = sp::mappings::Dsv4Mapping();
   const auto& drafter_mapping = sp::mappings::DsparkMapping();
   auto target = Open("deepseek", mapping);
@@ -339,6 +341,7 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadGraphMatchesSameAuthorFormulaOnRe
   const auto target_id = llmp::test_support::V1IdNamed("deepseek");
   const auto drafter_id = llmp::test_support::V1IdNamed("dspark");
   ASSERT_TRUE(target_id.has_value() && drafter_id.has_value());
+  LLMP_SKIP_UNLESS_PUBLISHED(*target_id, *drafter_id);
   const fs::path target_root = fs::path(llmp::test_support::V1Store()) / *target_id;
   const fs::path drafter_root = fs::path(llmp::test_support::V1Store()) / *drafter_id;
 

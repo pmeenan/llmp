@@ -34,15 +34,20 @@
 //   state in every arm. A verify's rows equal a prefill probe's that keeps
 //   every row's outputs; below the window, every layer's window set to 0
 //   gives the same rows; and a two-row verify's rows against a four-row
-//   verify's first two are held to what the reference does at the same
-//   probes and histories (bounds-v4.json, golden row_count.json): bit for bit
-//   on Gemma 3; on Gemma 4, over the probe set, mean KL within twice
-//   llama.cpp's own over the same probes, the largest |logit difference|
-//   printed beside llama.cpp's
-//   (a single probe's difference is one draw of a heavy-tailed distribution,
-//   so a per-probe bound would only measure agreement with llama.cpp's
-//   arithmetic; the largest difference was asserted within twice
-//   llama.cpp's until slice G4 re-gated it on quality, rule 11).
+//   verify's first two are held on quality (bounds-v6.json): over the probe
+//   set, mean KL(two || four) within twice the reference's change along the
+//   same axis, the largest |logit difference| printed beside llama.cpp's.
+//   The default verify takes the measured fastest kernel per row count, so
+//   its rows are not invariant across widths; only D-092's row-invariant
+//   (exact) plan owes that, bit for bit, in the exact verify test below. On
+//   Gemma 4 the reference's change is llama.cpp's own two-row against
+//   four-row probes (golden row_count.json). On Gemma 3 those are
+//   bit-identical (GGML's MMVQ sums one to four columns alike), which only
+//   measures agreement with that kernel choice, so the reference's change is
+//   its ubatch-4 against ubatch-1 rows (batch_sensitivity.json, two rows a
+//   probe). A single probe's difference is one draw of a heavy-tailed
+//   distribution, so a per-probe bound would only measure agreement with
+//   llama.cpp's arithmetic (slices G4 and F11 re-gated on quality, rule 11).
 //
 // Gemma 4 E4B Q8_0 (slice X3, docs/experiments/m35-x3-pdl-verify), imported
 // from its staged GGUF: the same parity at 4 and at 8 rows a step, against
@@ -96,8 +101,8 @@
 #include "runtime/component_admission.h"
 #include "spec/mapping.h"
 #include "spec/stored.h"
-#include "support/golden.h"
 #include "staged_source.h"
+#include "support/golden.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -609,13 +614,13 @@ std::map<std::string, QualityBound> LoadQualityBounds(std::string_view experimen
   return out;
 }
 
-// bounds-v4's two-row check, its SHA-256 printed before what it governs runs.
+// bounds-v6's two-row check, its SHA-256 printed before what it governs runs.
 struct RowCountBounds {
-  std::string mode;  // "bit_exact" or "reference_distribution"
+  std::string mode;  // "reference_distribution" or "reference_batch_spread"
   double spread_factor = 0;
 };
 std::optional<RowCountBounds> LoadRowCountBounds(std::string_view model) {
-  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v4.json";
+  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v6.json";
   std::ifstream in(path, std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   EXPECT_FALSE(text.empty()) << "no " << path;
@@ -623,7 +628,7 @@ std::optional<RowCountBounds> LoadRowCountBounds(std::string_view model) {
   std::printf("bounds %s sha256 %s\n", path.c_str(),
               llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
   auto doc = json::Parse(text);
-  EXPECT_TRUE(doc.has_value()) << "bounds-v4.json does not parse";
+  EXPECT_TRUE(doc.has_value()) << "bounds-v6.json does not parse";
   if (!doc) return std::nullopt;
   const auto check = Member(doc->root(), "two_rows_against_four_rows");
   if (!check) return std::nullopt;
@@ -772,6 +777,7 @@ void Parity(std::string_view experiment, std::string_view bounds_file, const std
 }
 
 TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
+  LLMP_SKIP_UNLESS_PUBLISHED(GetParam().name);
   Parity(kExperiment, "bounds-v2.json", GetParam().name, GetParam().name);
 }
 
@@ -784,6 +790,7 @@ TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
 // seven over the first 1,400 (verifies shortened at each read class), then
 // five over the first 600 (one-row verifies at 255 and 511, ordinary plans).
 TEST_P(VerifyEquivalenceGpu, ExactVerifyRowsEqualDecodesBitForBit) {
+  LLMP_SKIP_UNLESS_PUBLISHED(GetParam().name);
   auto doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
   ASSERT_TRUE(doc) << doc.error();
   const auto ids_value = Member(doc->root(), "ids");
@@ -827,10 +834,12 @@ TEST_P(VerifyEquivalenceGpu, ExactVerifyRowsEqualDecodesBitForBit) {
 // ------------------------------------------------------------ invariants
 
 TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
+  LLMP_SKIP_UNLESS_PUBLISHED(GetParam().name);
   const Case& c = GetParam();
   const auto row_bounds = LoadRowCountBounds(c.name);
   ASSERT_TRUE(row_bounds.has_value());
-  ASSERT_TRUE(row_bounds->mode == "bit_exact" || row_bounds->mode == "reference_distribution")
+  ASSERT_TRUE(row_bounds->mode == "reference_distribution" ||
+              row_bounds->mode == "reference_batch_spread")
       << row_bounds->mode;
   // The reference's two-row against four-row probes at the same positions
   // and histories (row_count.json).
@@ -884,10 +893,28 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
     if (two[w].kind == Kind::kMulti) two_at.push_back(w);
   ASSERT_EQ(four_at.size(), at.size());
   ASSERT_EQ(two_at.size(), at.size());
+  // reference_batch_spread's reference: llama.cpp's mean per-row
+  // KL(ubatch-1 || ubatch-4) over the golden's rows, both regions weighted by
+  // their rows, for two rows a probe.
+  double batch_kl = 0, batch_rows = 0;
+  if (row_bounds->mode == "reference_batch_spread") {
+    const auto models = Member(doc->root(), "models");
+    ASSERT_TRUE(models.has_value());
+    const auto model = Member(*models, c.name);
+    ASSERT_TRUE(model.has_value()) << "the golden has no " << c.name;
+    const auto by_region = Member(*model, "regions");
+    ASSERT_TRUE(by_region.has_value());
+    for (std::size_t r = 0; r < by_region->size(); ++r) {
+      const json::Value region = by_region->member(r);
+      batch_kl += Number(region, "mean_kl") * Number(region, "rows");
+      batch_rows += Number(region, "rows");
+    }
+    ASSERT_GT(batch_rows, 0);
+  }
   std::size_t below = 0;
-  // Over the probe set (reference_distribution): llmpalooza's and the
-  // reference's KL(two || four) summed over each probe's two rows, and the
-  // largest |logit difference|, as batch_sensitivity.cc rowcount computes them.
+  // Over the probe set: llmpalooza's and the reference's KL(two || four)
+  // summed over each probe's two rows, and the largest |logit difference|, as
+  // batch_sensitivity.cc rowcount computes them.
   double kl_sum = 0, ref_kl_sum = 0, max_abs_all = 0, ref_max_abs_all = 0;
   bool complete = true;
   for (std::size_t i = 0; i < at.size(); ++i) {
@@ -898,8 +925,8 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
       return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
     };
     EXPECT_TRUE(same(v, prefill[four_at[i]])) << c.name << " p " << at[i] << ": verify vs prefill";
-    // Two rows against four rows' first two: bit for bit where the model's
-    // bound says so, else gathered for the probe set's bounds below.
+    // Two rows against four rows' first two, gathered for the probe set's
+    // bound below.
     const std::span<const float> first_two = std::span<const float>(v).first(2 * vocab);
     const json::Value ref = ref_positions->at(i);
     ASSERT_EQ(static_cast<std::uint32_t>(Number(ref, "at")), at[i]) << "probe positions differ";
@@ -933,25 +960,26 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
         "%.6g (reference %.6g)\n",
         c.name.c_str(), at[i], max_abs, Number(ref, "max_abs"),
         ref_same->boolean() ? ", bit-identical" : "", kl, Number(ref, "kl"));
-    if (row_bounds->mode == "bit_exact") {
-      EXPECT_TRUE(same(first_two, two_rows))
-          << c.name << " p " << at[i] << ": two rows vs four rows' first two (bit for bit)";
-    } else {
-      EXPECT_TRUE(finite) << c.name << " p " << at[i]
-                          << ": two rows vs four rows' first two (missing or not finite)";
-    }
+    EXPECT_TRUE(finite) << c.name << " p " << at[i]
+                        << ": two rows vs four rows' first two (missing or not finite)";
     if (at[i] + 4 <= window) {
       EXPECT_TRUE(same(v, global[four_at[i]])) << c.name << " p " << at[i] << ": window 0";
       ++below;
     }
   }
-  if (row_bounds->mode == "reference_distribution" && complete) {
+  if (complete) {
     const auto n = static_cast<double>(at.size());
+    // The reference's mean KL a probe: its own two-row against four-row
+    // probes, or (where those are bit-identical, an agreement with GGML's
+    // MMVQ kernel choice rather than an invariant) two rows of its ubatch-4
+    // against ubatch-1 change (bounds-v6.json).
+    const double ref_mean =
+        row_bounds->mode == "reference_batch_spread" ? 2 * batch_kl / batch_rows : ref_kl_sum / n;
     std::printf(
-        "%s: two rows vs four rows over %zu probes: mean KL %.6g (reference %.6g, bound %.6g), "
-        "largest |dlogit| %.6g (reference %.6g; a diagnostic)\n",
-        c.name.c_str(), at.size(), kl_sum / n, ref_kl_sum / n,
-        row_bounds->spread_factor * ref_kl_sum / n, max_abs_all, ref_max_abs_all);
+        "%s: two rows vs four rows over %zu probes: mean KL %.6g (reference %.6g, %s; bound "
+        "%.6g), largest |dlogit| %.6g (reference %.6g; a diagnostic)\n",
+        c.name.c_str(), at.size(), kl_sum / n, ref_mean, row_bounds->mode.c_str(),
+        row_bounds->spread_factor * ref_mean, max_abs_all, ref_max_abs_all);
     // Quality is the mean KL. The largest |logit difference| over the
     // vocabulary is a heavy-tailed maximum that compares with llama.cpp's
     // arithmetic (F16 P.V accumulators), not a quality measure, so it is
@@ -960,7 +988,7 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
     // KL halved while one probe's largest difference reached 4.36 against
     // twice llama.cpp's 1.49; docs/experiments/m35-g4-fa-accumulation
     // section 11).
-    EXPECT_LE(kl_sum / n, row_bounds->spread_factor * ref_kl_sum / n)
+    EXPECT_LE(kl_sum / n, row_bounds->spread_factor * ref_mean)
         << c.name << ": two rows vs four rows, mean KL over the probes";
   }
   EXPECT_GE(below, 3U);

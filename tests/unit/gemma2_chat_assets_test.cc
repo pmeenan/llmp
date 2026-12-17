@@ -30,6 +30,7 @@ class Gemma2ChatAssets : public ::testing::Test {
   void SetUp() override {
     const auto id = llmp::test_support::V1IdNamed("gemma2");
     if (!id) GTEST_FAIL() << "no published v1 Gemma2 in " << llmp::test_support::V1Store();
+    LLMP_SKIP_UNLESS_PUBLISHED(*id);
     const std::filesystem::path path = std::filesystem::path(llmp::test_support::V1Store()) / *id;
     auto artifact = llmp::artifact::Artifact::Open(path, {.expected_id = {}});
     ASSERT_TRUE(artifact) << llmp::test_support::Failed(artifact)->ToString();

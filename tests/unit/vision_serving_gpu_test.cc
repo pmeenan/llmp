@@ -268,6 +268,7 @@ class VisionServingGpu : public ::testing::Test {
     if (!vision || !gemma || !other)
       GTEST_FAIL() << "no published v1 gemma3-vision, gemma3 or llama32-1b-q4_k_m in "
                    << llmp::test_support::V1IdsPath();
+    LLMP_SKIP_UNLESS_PUBLISHED(*vision, *gemma, *other);
     const fs::path published = llmp::test_support::V1Store();
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();

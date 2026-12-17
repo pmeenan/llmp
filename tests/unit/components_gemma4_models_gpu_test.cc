@@ -450,6 +450,7 @@ std::optional<fs::path> Installed(std::string_view name) {
 
 TEST(ComponentsGemma4ModelsGpu, Gemma26MatchesTheServedModel) {
   const auto target = Installed("gemma26");
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma26");
   if (!target) GTEST_FAIL() << "no published v1 Gemma 4 26B in " << llmp::test_support::V1Store();
   const Production production = RunProduction(*target, true);
   ASSERT_FALSE(production.prompt.empty());
@@ -505,6 +506,7 @@ TEST(ComponentsGemma4ModelsGpu, Gemma26MatchesTheServedModel) {
 
 TEST(ComponentsGemma4ModelsGpu, Gemma31MatchesTheServedModel) {
   const auto target = Installed("gemma31");
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma31");
   if (!target) GTEST_FAIL() << "no published v1 Gemma 4 31B in " << llmp::test_support::V1Store();
   const Production production = RunProduction(*target, false);
   ASSERT_FALSE(production.prompt.empty());

@@ -564,8 +564,8 @@ void Compare(const Result& got, const Result& want, bool rows) {
 
 void Screen(std::string_view id, bool mtp, bool rows, std::uint32_t depth) {
   const auto store = Store();
-  if (!fs::exists(store / id) || (mtp && !fs::exists(store / kMtp)))
-    GTEST_FAIL() << "the published Qwen3.8 v1 artifacts are absent (" << store << ")";
+  LLMP_SKIP_UNLESS_PUBLISHED(id);
+  if (mtp) LLMP_SKIP_UNLESS_PUBLISHED(kMtp);
   auto fixed = CheckFixture(id, mtp);
   ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
   auto first = Run(id, mtp, true, rows, depth);
@@ -599,8 +599,10 @@ TEST(Qwen38EngineServingGpu, PublishedGgufMatchesFrozenHeadsStateAndSpill) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
   }));
   std::error_code error;
-  if (!fs::exists(store / id, error))
-    GTEST_FAIL() << "no Qwen3.8 GGUF v1 artifact " << id << " in " << store;
+  if (const auto absent = llmp::test_support::AbsentPublished(std::array{std::string(id)},
+                                                              store.string());
+      !absent.empty())
+    GTEST_SKIP() << absent;
   if (id == kGguf && root == nullptr) {
     auto fixed = CheckFixture(kGguf, false);
     ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());

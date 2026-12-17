@@ -345,10 +345,7 @@ if(LLMP_CUDA)
                             CUDA_ARCHITECTURES "${LLMP_CUDA_KERNEL_ARCHITECTURES}")
     endif()
   endforeach()
-  if(TARGET llmp_exl3_cuda)
-    set_target_properties(llmp_exl3_cuda PROPERTIES
-                          CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  endif()
+  # ExLlamaV3's build patch already takes CMAKE_CUDA_ARCHITECTURES (patch 0037).
 endif()
 if(TARGET llmp_pdfium)
   add_compile_definitions(LLMP_MODULE_PDF=1)

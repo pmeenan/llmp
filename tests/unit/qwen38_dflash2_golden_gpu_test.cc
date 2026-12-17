@@ -135,6 +135,7 @@ TEST(Qwen38Dflash2GoldenGpu, DraftLogitsAndWalksMatchLlamaCppsWithinItsOwnVarian
   const auto target = llmp::test_support::V1IdNamed("qwen38-27b-q4_k_m");
   const auto drafter = llmp::test_support::V1IdNamed("qwen38-27b-dflash2-q4_0");
   ASSERT_TRUE(target && drafter) << "no published Qwen3.8-27B DFlash2 pair in v1-ids.json";
+  LLMP_SKIP_UNLESS_PUBLISHED(*target, *drafter);
   // NOLINTNEXTLINE(concurrency-mt-unsafe): the test environment is immutable
   const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
   const std::filesystem::path dir =

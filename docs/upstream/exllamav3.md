@@ -238,6 +238,13 @@
   `red.global.add.v2.f32`, while `GatherKernel` adds onto `out` when the
   non-direct / heavy-expert gather path runs. Llmpalooza-specific fusion
   wrapper; nothing to send upstream.
+  Patch `0037-llmp-exl3-capability-gating.patch` (M6 F6) builds `llmp/` for
+  the profile's `CMAKE_CUDA_ARCHITECTURES` instead of a fixed `121-real`.
+  `MoeCoopLaunch` now takes `MoeCoopDevice` (narrow tiles at short K, PDL)
+  derived from the caller's queried capabilities instead of a Blackwell
+  flag, and `Gemv128PdlLaunch` takes the device's PDL support from the
+  caller. Llmpalooza-specific (upstream keys these on its `DevCtx` CC
+  class); nothing to send upstream.
 - **Last upstream check:** 2026-12-07, release v1.7.0 = `56e529875124`
   (rebased all 18 patches onto v1.7.0 and verified build and EXL3 tests).
 

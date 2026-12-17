@@ -116,6 +116,28 @@ std::string FixturePath(std::string_view path) {
   return llmp::test_support::V1Store() + "/" + *id + "/meta/" + std::string(path.substr(slash + 1));
 }
 
+// The skip message for a configuration whose model (published artifact or
+// staged checkpoint) is not on this host; empty when it is.
+std::string AbsentFixture(std::string_view config) {
+  const json::Document fixture = LoadJson("tokenizer/" + std::string(config) + ".json");
+  const json::Value source = Get(fixture.root(), "source");
+  std::string_view path = Get(source, "path").string();
+  constexpr std::string_view kArtifact = "artifact:";
+  if (path.starts_with(kArtifact)) {
+    path.remove_prefix(kArtifact.size());
+    return llmp::test_support::AbsentPublishedOf(path.substr(0, path.find('/')));
+  }
+  const std::filesystem::path file = FixturePath(path);
+  return llmp::test_support::StagedSourceMissing(file) ? llmp::test_support::StageMessage(file)
+                                                       : "";
+}
+#define LLMP_SKIP_UNLESS_FIXTURE(config)                                        \
+  do {                                                                          \
+    if (const std::string llmp_fixture_absent = AbsentFixture(config);          \
+        !llmp_fixture_absent.empty())                                           \
+      GTEST_SKIP() << llmp_fixture_absent;                                      \
+  } while (false)
+
 // Loads a tokenizer configuration's model file, as the fixture names it.
 Loaded Load(std::string_view config, std::string_view kind) {
   const json::Document fixture = LoadJson("tokenizer/" + std::string(config) + ".json");
@@ -212,6 +234,7 @@ class Agreement : public testing::TestWithParam<Config> {};
 
 TEST_P(Agreement, TokenForTokenWithTheReference) {
   const Config& config = GetParam();
+  LLMP_SKIP_UNLESS_FIXTURE(config.name);
   const Loaded loaded = Load(config.name, config.kind);
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;
@@ -332,7 +355,12 @@ INSTANTIATE_TEST_SUITE_P(Models, Agreement, testing::ValuesIn(kConfigs),
 // shorter: both references take "<｜/table>｜"; the corpus holds that case.)
 TEST(Vocabularies, SpecialTokensCannotSplitDifferently) {
   std::size_t checked = 0;
+  std::string absent;
   for (const Config& config : kConfigs) {
+    if (const auto missing = AbsentFixture(config.name); !missing.empty()) {
+      absent += missing + "\n";
+      continue;
+    }
     const Loaded loaded = Load(config.name, config.kind);
     if (loaded.tokenizer == nullptr) {
       continue;
@@ -369,6 +397,7 @@ TEST(Vocabularies, SpecialTokensCannotSplitDifferently) {
     }
     ++checked;
   }
+  if (!absent.empty()) GTEST_SKIP() << absent;
   if (checked == 0) {
     GTEST_FAIL() << "no model files under " << ModelsDir();
   }
@@ -377,6 +406,7 @@ TEST(Vocabularies, SpecialTokensCannotSplitDifferently) {
 // The 0731 GGUF replaced revision e3aa0d6a on the Sparks: its tokenizer is
 // the same (only the chat template changed).
 TEST(Vocabularies, DeepSeek0731TokenizerEqualsE3aa0d6a) {
+  LLMP_SKIP_UNLESS_FIXTURE("deepseek-v4-0731-gguf");
   const Loaded now = Load("deepseek-v4-0731-gguf", "gguf");
   const auto before =
       ReadFile(ModelsDir() +
@@ -414,6 +444,8 @@ std::string CommunityKvPath() {
 }
 
 TEST(Vocabularies, DeepSeekCommunityTokenizerEquals0731) {
+  LLMP_SKIP_UNLESS_FIXTURE("deepseek-v4-0731-gguf");
+  LLMP_SKIP_UNLESS_PUBLISHED(kCommunityKvRel.substr(0, 64));
   const Loaded now = Load("deepseek-v4-0731-gguf", "gguf");
   const auto community = ReadFile(CommunityKvPath());
   const auto current = ReadFile(now.path);
@@ -478,6 +510,7 @@ void CheckChatTokens(const tok::Tokenizer& t, std::string_view fixture_name,
 }
 
 TEST(ChatTokens, DeepSeekV4OnTheGguf) {
+  LLMP_SKIP_UNLESS_FIXTURE("deepseek-v4-0731-gguf");
   const Loaded loaded = Load("deepseek-v4-0731-gguf", "gguf");
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;
@@ -492,6 +525,7 @@ TEST(ChatTokens, DeepSeekV4OnTheGguf) {
 // chat-v2's fixture against llama.cpp on the community GGUF itself, here
 // through the tokenizer its artifact keeps.
 TEST(ChatTokens, DeepSeekV4ChatV2OnTheCommunityGguf) {
+  LLMP_SKIP_UNLESS_PUBLISHED(kCommunityKvRel.substr(0, 64));
   const auto bytes = ReadFile(CommunityKvPath());
   if (!bytes) {
     GTEST_FAIL() << "no community artifact in " << llmp::test_support::V1Store();
@@ -506,6 +540,7 @@ TEST(ChatTokens, DeepSeekV4ChatV2OnTheCommunityGguf) {
 }
 
 TEST(ChatTokens, DeepSeekV4ChatV2OnItsTokenizerJson) {
+  LLMP_SKIP_UNLESS_FIXTURE("deepseek-v4-0731-hf");
   const Loaded loaded = Load("deepseek-v4-0731-hf", "hf");
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;
@@ -515,6 +550,7 @@ TEST(ChatTokens, DeepSeekV4ChatV2OnItsTokenizerJson) {
 }
 
 TEST(ChatTokens, DeepSeekV4OnItsTokenizerJson) {
+  LLMP_SKIP_UNLESS_FIXTURE("deepseek-v4-0731-hf");
   const Loaded loaded = Load("deepseek-v4-0731-hf", "hf");
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;
@@ -524,6 +560,7 @@ TEST(ChatTokens, DeepSeekV4OnItsTokenizerJson) {
 }
 
 TEST(ChatTokens, Qwen38OnTheNvfp4TokenizerJson) {
+  LLMP_SKIP_UNLESS_FIXTURE("qwen3.8-nvfp4");
   const Loaded loaded = Load("qwen3.8-nvfp4", "hf");
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;
@@ -539,6 +576,7 @@ TEST(ChatTokens, Qwen38OnTheNvfp4TokenizerJson) {
 }
 
 TEST(ChatTokens, QwenImagePrompt) {
+  LLMP_SKIP_UNLESS_FIXTURE("qwen-image-2.1");
   const Loaded loaded = Load("qwen-image-2.1", "hf");
   if (!loaded.skip.empty()) {
     GTEST_FAIL() << loaded.skip;

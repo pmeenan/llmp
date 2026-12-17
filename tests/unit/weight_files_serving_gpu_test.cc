@@ -149,6 +149,7 @@ class WeightFilesServingGpu : public ::testing::Test {
     const auto id2 = llmp::test_support::V1IdNamed("gemma2");
     const auto id3 = llmp::test_support::V1IdNamed("gemma3");
     if (!id2 || !id3) GTEST_FAIL() << "no published v1 Gemma 2 and Gemma 3 in " << models;
+    LLMP_SKIP_UNLESS_PUBLISHED(*id2, *id3);
     gemma2 = models / *id2;
     gemma3 = models / *id3;
     std::error_code error;

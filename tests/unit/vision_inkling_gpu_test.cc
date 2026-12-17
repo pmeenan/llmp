@@ -219,6 +219,7 @@ TEST(InklingVisionTowerGpu, MatchesHfPyTorchReferenceAcrossAspectRatios) {
   }
 
   TowerHarness h;
+  LLMP_SKIP_UNLESS_PUBLISHED(env_id);
   auto init = h.Init(env_id);
   ASSERT_TRUE(init) << init.error();
   auto* pipeline = dynamic_cast<rt::EnginePipeline*>(h.server->Find("vision"));
@@ -302,7 +303,7 @@ TEST(InklingVisionTowerGpu, ContractAdmissionAndDynamicAspectRatiosOnGpu) {
   const fs::path published = llmp::test_support::V1Store();
   std::error_code ec;
   if (!fs::is_directory(published / env_id, ec)) {
-    GTEST_SKIP() << "artifact " << env_id << " missing in " << published;
+    GTEST_SKIP() << "model absent: published v1 artifact " << env_id << " is not in " << published.string();
   }
 
   auto artifact = rt::OpenInstalled(published, std::string(env_id));
@@ -327,6 +328,7 @@ TEST(InklingVisionTowerGpu, ContractAdmissionAndDynamicAspectRatiosOnGpu) {
   EXPECT_EQ(contract->input.max_pixels, 4096ULL * 1600ULL);
 
   TowerHarness h;
+  LLMP_SKIP_UNLESS_PUBLISHED(env_id);
   auto init = h.Init(env_id);
   ASSERT_TRUE(init) << init.error();
   auto* pipeline = dynamic_cast<rt::EnginePipeline*>(h.server->Find("vision"));

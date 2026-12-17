@@ -644,6 +644,7 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
   // digests (which its v0 import also met, bit for bit).
   const std::string store = ts::V1Store();
   const auto mapped = ts::V1IdNamed("qwen2-fp16");
+  LLMP_SKIP_UNLESS_PUBLISHED("qwen2-fp16");
   if (!mapped) GTEST_FAIL() << "no published v1 FP16 fixture in " << store;
   const std::string artifact_id = *mapped;
   const fs::path root = fs::path(store) / artifact_id;

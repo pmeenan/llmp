@@ -19,6 +19,7 @@
 #include <tuple>
 #include <vector>
 
+#include "execution/registry.h"
 #include "expected_error.h"
 #include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/reconstruction_tuning.h"
@@ -730,6 +731,34 @@ TEST(Exl3ValidateTest, UpstreamPathsAndSlices) {
   head.n = 151936;
   EXPECT_EQ(exl3::ReconstructScratchBytes(head), 896ULL * 32768 * 2);
   EXPECT_EQ(exl3::ReconstructScratchBytes(Q()), 896ULL * 896 * 2);
+}
+
+// The fused decode MoE's tile and launch choices come from the central
+// probe's capabilities (MoeCoopChoicesFor over execution::FeaturesForArch),
+// not upstream's architecture class. Every architecture the GPU-agnostic
+// build targets, plus untested and hypothetical later ones, keeps the tile
+// rule upstream's CC_BLACKWELL class gave it; PDL follows the capability, so
+// GB10 and the sm_86 parts launch as before and only Hopper-class parts
+// (PDL, no FP4 MMA) gain it.
+TEST(Exl3ValidateTest, MoeCoopChoicesFollowQueriedCapabilities) {
+  for (const std::uint32_t arch : {75U, 80U, 86U, 87U, 89U, 90U, 100U, 103U, 110U, 120U, 121U,
+                                   122U, 130U, 150U}) {
+    const auto choices = exl3::MoeCoopChoicesFor(llmp::execution::FeaturesForArch(arch));
+    const bool upstream_blackwell =
+        exl3::UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10)) ==
+        exl3::CcClass::kBlackwell;
+    EXPECT_EQ(choices.narrow_short_k, upstream_blackwell) << "sm_" << arch;
+    EXPECT_EQ(choices.pdl, arch >= 90U) << "sm_" << arch;
+    if (arch < 90U || arch >= 100U) EXPECT_EQ(choices.pdl, upstream_blackwell) << "sm_" << arch;
+  }
+  // The two development devices exactly: GB10 (sm_121) narrow at short K with
+  // PDL; the RTX 3080 Ti (sm_86) wide tiles without PDL.
+  EXPECT_EQ(exl3::MoeCoopChoicesFor(llmp::execution::FeaturesForArch(121)),
+            (exl3::MoeCoopChoices{.narrow_short_k = true, .pdl = true}));
+  EXPECT_EQ(exl3::MoeCoopChoicesFor(llmp::execution::FeaturesForArch(86)),
+            (exl3::MoeCoopChoices{.narrow_short_k = false, .pdl = false}));
+  // A device reporting no features (an unknown provider) takes neither.
+  EXPECT_EQ(exl3::MoeCoopChoicesFor(0U), exl3::MoeCoopChoices{});
 }
 
 TEST(Exl3ValidateTest, UpstreamGemvChoiceOnTheFixturesShapes) {

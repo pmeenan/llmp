@@ -1142,6 +1142,9 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     std::size_t gdn_history = 0;
     std::size_t kda_fused_step = 0;
     std::size_t kda_chunk_norm_gate = 0;
+    std::size_t kda_conv_chunk_norm_gate = 0;  // gdn.conv + kda.chunk_norm_gate in one launch
+    std::size_t gdn_owners_conv = 0;           // equal-row owners' convolution
+    std::size_t kda_owners_step = 0;           // equal-row owners' recurrence (fused or not)
     std::size_t gdn_norm_gate = 0;
     std::size_t bf16_siblings = 0;
     std::size_t recurrent_set_rows = 0;
@@ -1254,6 +1257,7 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
 
     std::size_t gdn_conv = 0, gdn_history = 0, kda_fused_step = 0, kda_chunk_norm_gate = 0;
+    std::size_t kda_conv_chunk_norm_gate = 0, gdn_owners_conv = 0, kda_owners_step = 0;
     std::size_t gdn_norm_gate = 0, bf16_siblings = 0, recurrent_set_rows = 0;
     for (const ggml_tensor* n : lowered->nodes) {
       if (n->op == GGML_OP_SET_ROWS &&
@@ -1261,7 +1265,9 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
         ++recurrent_set_rows;
       }
     }
+    std::string implementations;  // Names the plan on a count mismatch.
     for (const kg::PlanStep& ls : lowered->plan.steps) {
+      implementations.append(ls.implementation).append(" ");
       if (ls.implementation == kg::kGdnConvName) {
         ++gdn_conv;
       } else if (ls.implementation == kg::kGdnHistoryName) {
@@ -1274,18 +1280,33 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
         ++kda_chunk_norm_gate;
         if (want.write_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 0), *want.write_flag);
         if (want.state_only_flag) EXPECT_EQ(kg::LlmpOpInt(ls.nodes[0], 1), *want.state_only_flag);
+      } else if (ls.implementation == kg::kKdaConvDecayChunkNormGateName) {
+        // Nodes {conv, [decay,] chunk, norm_gate}: the chunk carries the flags.
+        ++kda_conv_chunk_norm_gate;
+        ASSERT_GE(ls.nodes.size(), 3U);
+        const ggml_tensor* chunk = ls.nodes[ls.nodes.size() - 2];
+        if (want.write_flag) EXPECT_EQ(kg::LlmpOpInt(chunk, 0), *want.write_flag);
+        if (want.state_only_flag) EXPECT_EQ(kg::LlmpOpInt(chunk, 1), *want.state_only_flag);
+      } else if (ls.implementation == kg::kGdnOwnersConvName) {
+        ++gdn_owners_conv;
+      } else if (ls.implementation == kg::kKdaOwnersStepName ||
+                 ls.implementation == kg::kKdaOwnersStepFusedName) {
+        ++kda_owners_step;
       } else if (ls.implementation == kg::kGdnNormGateName) {
         ++gdn_norm_gate;
       } else if (ls.implementation == kg::kMulMatBf16Siblings) {
         ++bf16_siblings;
       }
     }
-    EXPECT_EQ(gdn_conv, want.gdn_conv);
-    EXPECT_EQ(gdn_history, want.gdn_history);
-    EXPECT_EQ(kda_fused_step, want.kda_fused_step);
-    EXPECT_EQ(kda_chunk_norm_gate, want.kda_chunk_norm_gate);
-    EXPECT_EQ(gdn_norm_gate, want.gdn_norm_gate);
-    EXPECT_EQ(bf16_siblings, want.bf16_siblings);
+    EXPECT_EQ(gdn_conv, want.gdn_conv) << implementations;
+    EXPECT_EQ(gdn_history, want.gdn_history) << implementations;
+    EXPECT_EQ(kda_fused_step, want.kda_fused_step) << implementations;
+    EXPECT_EQ(kda_chunk_norm_gate, want.kda_chunk_norm_gate) << implementations;
+    EXPECT_EQ(kda_conv_chunk_norm_gate, want.kda_conv_chunk_norm_gate) << implementations;
+    EXPECT_EQ(gdn_owners_conv, want.gdn_owners_conv) << implementations;
+    EXPECT_EQ(kda_owners_step, want.kda_owners_step) << implementations;
+    EXPECT_EQ(gdn_norm_gate, want.gdn_norm_gate) << implementations;
+    EXPECT_EQ(bf16_siblings, want.bf16_siblings) << implementations;
     EXPECT_EQ(recurrent_set_rows, want.recurrent_set_rows);
 
     for (const kn::InputSlot& slot : lowered->inputs) {
@@ -1340,7 +1361,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     }
   };
 
-  // 1. Prefill (T=40 >= 32, slot 0): exercises gdn.conv + gdn.history + kda.chunk_norm_gate.
+  // 1. Prefill (T=40 >= 32, slot 0): exercises gdn.conv + gdn.history + kda.chunk_norm_gate
+  //    (fused into one kda.conv_decay_chunk_norm_gate launch with BF16 MMA).
   {
     const pl::StepShape prefill{
         .stage = 0,
@@ -1350,11 +1372,14 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     ASSERT_TRUE(step.has_value()) << step.error();
     std::vector<std::int32_t> tokens(40);
     for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % kVocab);
+    // With BF16 MMA the chunked recurrence also absorbs the convolution
+    // (llmp.kda.conv_decay_chunk_norm_gate, 1f6b1ea0).
     run_step(*step, prefill, tokens,
-             {.gdn_conv = 1,
+             {.gdn_conv = gpu_facts->bf16_mma ? 0U : 1U,
               .gdn_history = 1,
               .kda_fused_step = gpu_facts->bf16_mma ? 0U : 1U,
-              .kda_chunk_norm_gate = gpu_facts->bf16_mma ? 1U : 0U,
+              .kda_chunk_norm_gate = 0,
+              .kda_conv_chunk_norm_gate = gpu_facts->bf16_mma ? 1U : 0U,
               .gdn_norm_gate = gpu_facts->bf16_mma ? 0U : 1U,
               .bf16_siblings = 0,
               .recurrent_set_rows = 0,
@@ -1363,8 +1388,8 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
              "prefill_t40");
   }
 
-  // 2. Decode (T=1, slot 0 chained from prefill): exercises gdn.conv + gdn.history + F16 siblings
-  //    + fused_step.
+  // 2. Decode (T=1, slot 0 chained from prefill): exercises the one-owner gdn.owners_conv (its
+  //    history included) + kda.owners_step[_fused] + F16 siblings.
   {
     const pl::StepShape decode{
         .stage = 0,
@@ -1374,20 +1399,24 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
     ASSERT_TRUE(step.has_value()) << step.error();
     const std::array<std::int32_t, 1> tokens{19};
     run_step(*step, decode, tokens,
-             {.gdn_conv = 1,
-              .gdn_history = 1,
-              .kda_fused_step = 1,
+             {.gdn_conv = 0,
+              .gdn_history = 0,
+              .kda_fused_step = 0,
               .kda_chunk_norm_gate = 0,
+              .gdn_owners_conv = 1,
+              .kda_owners_step = 1,
               .gdn_norm_gate = 1,
               .bf16_siblings = gpu_facts->bf16_mma ? 1U : 0U,
               .recurrent_set_rows = 0,
-              .write_flag = 0,
-              .state_only_flag = 0},
+              // The owners step carries no write or state-only flags.
+              .write_flag = std::nullopt,
+              .state_only_flag = std::nullopt},
              "decode_t1");
   }
 
   // 3. Multi-segment kVerify (slot 0 drafted=4, slot 1 drafted=3): read-only fused_step (write=1),
-  //    F16 siblings, saves written via MakeSaves, BOTH slot 0 & slot 1 GPU states untouched.
+  //    saves written via MakeSaves, BOTH slot 0 & slot 1 GPU states untouched. Its 7 rows pass
+  //    the BF16/F16 siblings' measured 4-row SIMT cutoff (652096a2), so no siblings.
   {
     const pl::StepShape verify{
         .stage = 0,
@@ -1403,7 +1432,7 @@ TEST(ComponentsCatalogGpuTest, KdaFusedPipelineEndToEndMatchesReferenceOnGpu) {
               .kda_fused_step = 2,
               .kda_chunk_norm_gate = 0,
               .gdn_norm_gate = 1,
-              .bf16_siblings = gpu_facts->bf16_mma ? 1U : 0U,
+              .bf16_siblings = 0,
               .recurrent_set_rows = 0,
               .write_flag = 1,
               .state_only_flag = 0,

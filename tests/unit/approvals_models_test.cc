@@ -62,14 +62,25 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   const auto pinned = llmp::test_support::V1IdsPath();
   const auto names = llmp::test_support::ReadStringMap(pinned, "artifacts");
   ASSERT_FALSE(names.empty()) << "no pinned v1 IDs at " << pinned;
-  ASSERT_TRUE(std::filesystem::is_directory(store))
-      << "no published v1 store at " << store << " (LLMP_TEST_V1_STORE)";
+  // Absent artifacts are listed and skipped; the present ones are checked.
+  std::string absent;
   std::size_t targets = 0, drafters = 0, served = 0, pipelines = 0, image_components = 0,
               speech_pipelines = 0, speech_components = 0, encoders = 0;
   for (const auto& [v0, v1] : names) {
     SCOPED_TRACE(v1);
     // An image or speech pipeline's composition: it and its components
     // admitted together, its stored spec the pinned one.
+    {
+      std::string missing = llmp::test_support::AbsentPublishedOf(v1);
+      if (missing.empty())
+        if (auto parts = llmp::artifact::OpenComposition(std::filesystem::path(store) / v1, v1))
+          for (const auto& c : parts->components())
+            missing += llmp::test_support::AbsentPublishedOf(c.artifact);
+      if (!missing.empty()) {
+        absent += missing;
+        continue;
+      }
+    }
     if (auto composition = llmp::artifact::OpenComposition(std::filesystem::path(store) / v1, v1)) {
       std::vector<llmp::artifact::Artifact> opened;
       for (const auto& c : composition->components()) {
@@ -215,6 +226,8 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       ++served;
     }
   }
+  // The counts and pairs below are the whole pinned store's.
+  if (!absent.empty()) GTEST_SKIP() << absent;
   EXPECT_GE(targets, 1U);
   EXPECT_GE(drafters, 1U);
   EXPECT_GE(served, 1U);
@@ -327,13 +340,23 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
 
 TEST(ApprovalsModels, ApprovedSpeechPipelinesMatchPublishedStore) {
   const auto store = llmp::test_support::V1Store();
-  ASSERT_TRUE(std::filesystem::is_directory(store))
-      << "no published v1 store at " << store << " (LLMP_TEST_V1_STORE)";
+  std::string absent;
   ASSERT_FALSE(rt::SpeechApprovals().empty());
   for (const rt::SpeechApproval& approval : rt::SpeechApprovals()) {
     SCOPED_TRACE(approval.name);
     const auto id = llmp::test_support::V1IdNamed(approval.name);
     ASSERT_TRUE(id.has_value()) << "no pinned v1 ID named " << approval.name;
+    {
+      std::string missing = llmp::test_support::AbsentPublishedOf(approval.name);
+      if (missing.empty())
+        if (auto parts = llmp::artifact::OpenComposition(std::filesystem::path(store) / *id, *id))
+          for (const auto& c : parts->components())
+            missing += llmp::test_support::AbsentPublishedOf(c.artifact);
+      if (!missing.empty()) {
+        absent += missing;
+        continue;
+      }
+    }
     auto composition = llmp::artifact::OpenComposition(std::filesystem::path(store) / *id, *id);
     ASSERT_TRUE(composition) << composition.error().ToString();
     std::vector<llmp::artifact::Artifact> opened;
@@ -352,6 +375,7 @@ TEST(ApprovalsModels, ApprovedSpeechPipelinesMatchPublishedStore) {
     EXPECT_EQ(admitted->speech_approval, &approval);
     EXPECT_EQ(llmp::base::ToHex(admitted->spec.Digest()), approval.spec);
   }
+  if (!absent.empty()) GTEST_SKIP() << absent;
 }
 
 }  // namespace

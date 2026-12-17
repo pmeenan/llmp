@@ -6561,12 +6561,16 @@ TEST(GgmlLowerQwen38Test, Wave7CMlaF16OutAndF16GemmRouting) {
 
   // 1. KDA g_b ([128, 4096] F16 at M=6) -> llmp.mul_mat.mmvf_rows (exact F32 activation
   //    precision; no F32->F16 truncation via cuBLAS).
-  // 2. Strided-batched F16 W_vb ([512, 128, 64] F16 at M=16) -> ggml.mul_mat.cublas (not mmf).
-  const auto lower_matmul_impl = [&](llmp::format::Shape w_shape, llmp::format::Shape x_shape,
-                                     kg::MulMatPath fake_path) -> std::string {
+  // 2. Strided-batched F16 W_vb ([512, 128, 64] F16 at M=16): F16 activations ->
+  //    ggml.mul_mat.cublas; F32 activations with no Permute+Cont to fold keep the
+  //    device's MMF selection up to its 16 columns, which measured faster than cuBLAS
+  //    plus the activations' F16 conversion on GB10 (RE-100).
+  const auto lower_matmul_impl =
+      [&](llmp::format::Shape w_shape, llmp::format::Shape x_shape, kg::MulMatPath fake_path,
+          llmp::format::Encoding x_encoding = llmp::format::Encoding::kF32) -> std::string {
     ir::Builder b;
     const auto w = b.Weight(ir::Dense(llmp::format::Encoding::kF16, w_shape), ir::WeightRef{}, "w");
-    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, x_shape), "x");
+    const auto x = b.Input(ir::Dense(x_encoding, x_shape), "x");
     b.Output(b.MatMul(w, x));
     auto g = std::move(b).Finish();
     EXPECT_TRUE(g.has_value()) << g.error().detail;
@@ -6601,8 +6605,11 @@ TEST(GgmlLowerQwen38Test, Wave7CMlaF16OutAndF16GemmRouting) {
       lower_matmul_impl(ir::ShapeOf({128, 4096}), ir::ShapeOf({128, 6}), kg::MulMatPath::kVector),
       "llmp.mul_mat.mmvf_rows");
   EXPECT_EQ(lower_matmul_impl(ir::ShapeOf({512, 128, 64}), ir::ShapeOf({512, 16, 64}),
-                              kg::MulMatPath::kTensorCore),
+                              kg::MulMatPath::kTensorCore, llmp::format::Encoding::kF16),
             "ggml.mul_mat.cublas");
+  EXPECT_EQ(lower_matmul_impl(ir::ShapeOf({512, 128, 64}), ir::ShapeOf({512, 16, 64}),
+                              kg::MulMatPath::kTensorCore),
+            "ggml.mul_mat.mmf");
 
   // 3. Absorbed NoPE D=512/512 split-prefix prefill (rows=4096, index_topk=2048):
   //    both Op::kAttention emit Encoding::kF16, join in F16 before ONE w_vb MatMul,

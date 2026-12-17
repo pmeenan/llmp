@@ -430,9 +430,13 @@ void PublishedScreen(bool dspark) {
       id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
   const std::string drafter = dspark ? std::string(kDsparkArtifact) : std::string();
   std::error_code ec;
-  if (!fs::exists(store / id, ec) || (dspark && !fs::exists(store / drafter, ec)))
-    GTEST_FAIL() << "no DeepSeek V4 v1 artifact " << id << (dspark ? " or DSpark " : "") << drafter
-                 << " in " << store;
+  {
+    std::vector<std::string> needed{id};
+    if (dspark) needed.push_back(drafter);
+    if (const auto absent = llmp::test_support::AbsentPublished(needed, store.string());
+        !absent.empty())
+      GTEST_SKIP() << absent;
+  }
   if (id == kArtifact) {
     auto checked = Metadata(store / kArtifact);
     ASSERT_TRUE(checked) << Failed(checked).value_or("");
@@ -488,12 +492,13 @@ TEST(Dsv4EngineTargetGpu, PublishedDsparkMatchesFrozenHeadsStateAndSpill) { Publ
 // the same screen as the UD target: the prompt's head, two eight-token turns
 // with their logit rows, the state after each turn and after a spill and
 // restore, against its frozen digests (tests/unit/data/v1_frozen/
-// dsv4_iq2xxs.json). Fails when the store does not hold it.
+// dsv4_iq2xxs.json).
 TEST(Dsv4EngineTargetGpu, PublishedIq2xxsMatchesFrozenHeadsStateAndSpill) {
   const auto id = llmp::test_support::V1IdNamed("deepseek-iq2xxs");
   ASSERT_TRUE(id) << "no deepseek-iq2xxs in " << llmp::test_support::V1IdsPath();
   const fs::path store = Store();
   std::error_code ec;
+  LLMP_SKIP_UNLESS_PUBLISHED(*id);
   if (!fs::exists(store / *id / "manifest.json", ec))
     GTEST_FAIL() << "no DeepSeek V4 community IQ2_XXS v1 artifact " << *id << " in " << store;
   auto native = native_target::Run(store, *id);

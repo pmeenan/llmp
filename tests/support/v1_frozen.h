@@ -34,6 +34,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -191,9 +192,9 @@ inline std::string V1Store() {
 }
 // The published v1 IDs, pinned in-tree: tests/unit/data/v1_frozen/v1-ids.json
 // (a copy of the store's), read from LLMP_TEST_DATA (else ctest's working
-// directory's data/). A models test that names an artifact fails, rather
-// than skips, when the store does not hold it: its ID never depends on the
-// store being there.
+// directory's data/). A models test that needs an artifact the store does not
+// hold skips (LLMP_SKIP_UNLESS_PUBLISHED below); one that is there and wrong
+// fails.
 inline std::string V1IdsPath() {
   const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
   return std::string(data != nullptr ? data : "data") + "/v1_frozen/v1-ids.json";
@@ -221,6 +222,37 @@ inline std::optional<std::string> V1IdNamed(std::string_view name) {
   return std::nullopt;
 }
 
+// What a models test prints when a model it needs is not on this host (owner,
+// 2026-12-16: models are not kept on the Sparks, so their tests skip). Each
+// argument is a name of the pinned map or a 64-digit v1 ID. Empty when nothing
+// is absent. Only a store entry that does not exist is absent: an entry that
+// is there and does not open, or has another ID, is the test's to fail, and so
+// is a name the pinned map lacks. tools/models-split reads the `model absent:`
+// prefix; keep it at the start of each line.
+inline std::string AbsentPublished(std::span<const std::string> needed,
+                                   const std::string& store = V1Store()) {
+  std::string out;
+  for (const auto& what : needed) {
+    const bool is_id = what.size() == 64 && what.find_first_not_of("0123456789abcdef") == what.npos;
+    const auto id = is_id ? std::optional<std::string>(what) : V1IdNamed(what);
+    if (!id || store.empty()) continue;
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(std::filesystem::path(store) / *id, error);
+    if (status.type() != std::filesystem::file_type::not_found) continue;
+    out += "model absent: published v1 artifact " + (is_id ? *id : what + " (" + *id + ")") +
+           " is not in " + store + ". Import it: llmp import <checkpoint> --store " + store +
+           "   # checkpoint: mise run archive:catalog -- show " + (is_id ? "<model>" : what) +
+           ", staged first with mise run stage -- <org/repo@rev>; the import must publish " + *id +
+           "\n";
+  }
+  return out;
+}
+template <class... Names>
+std::string AbsentPublishedOf(const Names&... names) {
+  const std::array<std::string, sizeof...(Names)> needed{std::string(names)...};
+  return AbsentPublished(needed);
+}
+
 namespace v1_store {
 
 inline constexpr std::string_view kQwen38ModelOptTarget =
@@ -232,6 +264,33 @@ inline constexpr std::string_view kQwen38ModelOptDrafter =
 
 }  // namespace v1_store
 
+// For a reference input that was lost and has no recorded recipe: the skip
+// message when nothing is at `path`, empty otherwise (a file that is there but
+// wrong still fails its test). Not a "model absent" skip, so models-split
+// reports it as an unexpected one.
+inline std::string LostReferenceInput(const std::string& path) {
+  std::error_code error;
+  if (std::filesystem::symlink_status(path, error).type() != std::filesystem::file_type::not_found)
+    return "";
+  return "reference input lost: " + path +
+         " is absent and no recipe regenerates its pinned bytes (RE-113); put the original file "
+         "back to run this case";
+}
+
 }  // namespace llmp::test_support
+
+
+// GTEST_SKIPs, naming each absent one, unless the published store holds every
+// named artifact. It returns from the enclosing void function: in a helper,
+// the caller checks IsSkipped().
+//
+//   LLMP_SKIP_UNLESS_PUBLISHED("gemma3", "gemma3-vision");
+#define LLMP_SKIP_UNLESS_PUBLISHED(...)                                                \
+  do {                                                                                 \
+    if (const std::string llmp_absent =                                                \
+            ::llmp::test_support::AbsentPublishedOf(__VA_ARGS__);                      \
+        !llmp_absent.empty())                                                          \
+      GTEST_SKIP() << llmp_absent;                                                     \
+  } while (false)
 
 #endif  // LLMP_TESTS_SUPPORT_V1_FROZEN_H_

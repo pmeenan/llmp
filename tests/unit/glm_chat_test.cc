@@ -72,6 +72,7 @@ TEST(GlmChat, TemplateRendersAsTransformersDoesThroughTheInterpreter) {
   // The published artifact's kept GGUF metadata prefix (GLM-4.7-Flash-Q8_0.kv.gguf).
   const auto id = llmp::test_support::V1IdNamed("glm-4.7-flash-q8_0");
   ASSERT_TRUE(id.has_value()) << "no v1 artifact named glm-4.7-flash-q8_0";
+  LLMP_SKIP_UNLESS_PUBLISHED(*id);
   const auto gguf_path = std::filesystem::path(llmp::test_support::V1Store()) / *id / "meta" /
                          "GLM-4.7-Flash-Q8_0.kv.gguf";
   const std::vector<std::byte> prefix = GgufPrefix(gguf_path);

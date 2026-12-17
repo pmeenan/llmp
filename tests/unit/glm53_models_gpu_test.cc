@@ -120,7 +120,7 @@ class Glm53ModelsGpu : public ::testing::Test {
     target_id = TargetId();
     std::error_code ec;
     if (!fs::is_directory(store / target_id, ec)) {
-      GTEST_SKIP() << "staged GLM-5.3-Flash EXL3 artifact " << target_id << " absent from "
+      GTEST_SKIP() << "model absent: published v1 GLM-5.3-Flash EXL3 artifact " << target_id << " absent from "
                    << store;
     }
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -237,7 +237,7 @@ TEST_F(Glm53ModelsGpu, PlainLoadZeroMissingQualificationsAndGreedySanity) {
 TEST_F(Glm53ModelsGpu, DFlash2LoadZeroMissingQualificationsAndGreedyParity) {
   const auto drafter_id = FindDrafterId(store);
   if (!drafter_id) {
-    GTEST_SKIP() << "staged GLM-5.3 DFlash2 artifact (" << kDefaultDrafterPrefix
+    GTEST_SKIP() << "model absent: published v1 GLM-5.3 DFlash2 artifact (" << kDefaultDrafterPrefix
                  << "*) absent from " << store;
   }
 

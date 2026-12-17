@@ -269,6 +269,7 @@ class QwenTowerGpu : public ::testing::Test {
       const auto id = llmp::test_support::V1IdNamed(Named());
       if (!id)
         GTEST_FAIL() << "no published v1 " << Named() << " in " << llmp::test_support::V1IdsPath();
+      LLMP_SKIP_UNLESS_PUBLISHED(*id);
       published = llmp::test_support::V1Store();
       id_ = *id;
     }
@@ -935,6 +936,7 @@ class QwenVisionLlmGpu : public ::testing::Test {
     if (!target || !vision)
       GTEST_FAIL() << "no published v1 qwen38-27b-q4_k_m or qwen38-vision in "
                    << llmp::test_support::V1IdsPath();
+    LLMP_SKIP_UNLESS_PUBLISHED(*target, *vision);
     const fs::path published = llmp::test_support::V1Store();
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();

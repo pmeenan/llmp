@@ -21,6 +21,7 @@
 #ifndef LLMP_KERNELS_EXL3_UPSTREAM_GEMV_H_
 #define LLMP_KERNELS_EXL3_UPSTREAM_GEMV_H_
 
+#include <cstdint>
 #include <optional>
 
 #include "kernels/exl3/validate.h"
@@ -48,6 +49,20 @@ int UpstreamGemvConfig(CcClass cc, int m, int k, int n, int bits, int codebook,
 std::optional<GemvPlan> UpstreamGemvPlan(CcClass cc, int m, int k, int n, int bits, int codebook,
                                          int narrow_coresident, int wide_coresident,
                                          bool half_bit = false);
+
+// The fused decode MoE's device choices (llmp_exl3_kernels.h MoeCoopDevice)
+// from the central capability probe's DeviceFeature bits
+// (execution::FeaturesForArch), never an architecture class or SKU.
+// `narrow_short_k`: upstream's tile rule for its CC_BLACKWELL class (narrow
+// tiles at short K), keyed on the capability that class introduced, FP4 MMA,
+// as DeviceDeclinesGemv is (a measured tile preference, not an FP4 need).
+// `pdl`: programmatic dependent launch of the rotation, A and B kernels.
+struct MoeCoopChoices {
+  bool narrow_short_k = false;
+  bool pdl = false;
+  bool operator==(const MoeCoopChoices&) const = default;
+};
+MoeCoopChoices MoeCoopChoicesFor(std::uint32_t features);
 
 }  // namespace llmp::kernels::exl3
 

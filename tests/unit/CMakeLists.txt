@@ -37,8 +37,18 @@ add_executable(management_install_test management_install_test.cc)
 target_link_libraries(management_install_test PRIVATE llmp_cli llmp_import llmp_install
                                                       llmp_management llmp_config llmp_base
                                                       llmp_json llmp_openssl)
-llmp_gtest(management_install_test TEST_PREFIX unit. PROPERTIES LABELS unit
+llmp_gtest(management_install_test TEST_PREFIX unit.
+             TEST_FILTER "-HfInstallTest.*:ManagementInstallTest.CliInstall*" PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+# InstallToArchive takes the per-user host-local writer flock at the fixed
+# /tmp/llmp-archive-writer-<uid>.lock, host-global by design (D-115,
+# docs/model-archive.md) so writers through different paths to one archive
+# still serialize; it fails fast when held, so parallel ctest serializes the
+# tests that archive (InstallToArchive directly or through `llmp install`).
+gtest_discover_tests(management_install_test DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120
+                     TEST_PREFIX unit. TEST_FILTER "HfInstallTest.*:ManagementInstallTest.CliInstall*"
+                     PROPERTIES LABELS unit RESOURCE_LOCK llmp_archive_writer
+                     ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 add_executable(mcp_media_test mcp_media_test.cc)
 target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)
@@ -436,6 +446,7 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(cuda_graph_test PRIVATE llmp_paged_node llmp_ggml_kernels llmp_decode_selected)
   llmp_gpu_gtest(cuda_graph_test
+                   TIMING "CudaConditionalGraphTest.PipelinedConditionalGraphEliminatesInterStepGap"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
   add_executable(live_state_test live_state_test.cc)
@@ -1432,7 +1443,11 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(decode_gpu_test PRIVATE llmp_decode_selected llmp_reference_kernels
                                               llmp_ggml_kernels llmp_cublas)
-  llmp_gpu_gtest(decode_gpu_test DISCRETE ALL)
+  llmp_gpu_gtest(decode_gpu_test DISCRETE ALL
+                   TIMING "DecodeGpuTest.Nvfp4SmallMCancelGuardSingleOutputRepairFast"
+                          "DecodeGpuTest.Nvfp4SmallMExceptionOverflowTileLocalFast"
+                          "DecodeGpuTest.Nvfp4SmallMMixedTinyPrescaledFast"
+                          "DecodeGpuTest.Nvfp4SmallMTileLocalF32OverflowFast")
 
   # Block-quantized KV caches (kernels/ggml/kv_quant.h): the quantizing
   # stores byte for byte against the reference encoder, the quantized vector
@@ -1510,7 +1525,7 @@ if(LLMP_CUDA)
   target_include_directories(kda_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(kda_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
-  llmp_gpu_gtest(kda_gpu_test)
+  llmp_gpu_gtest(kda_gpu_test TIMING "KdaGpuTest.StrongDecayPrefillBenchH64D128")
 
   # Qwen3.8's fast path (kernels/ggml/llmp_ops.h, D-085): the MXFP8
   # tensor-core products, the fused hyper-connections, routing, Gated
@@ -1548,7 +1563,8 @@ if(LLMP_CUDA)
   target_link_libraries(ggml_cublas_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
                                                  llmp_decode_selected llmp_planner
                                                  llmp_reference_kernels llmp_exl3_kernels)
-  llmp_gpu_gtest(ggml_cublas_test)
+  # The crossover benchmark asserts a measured speedup and nothing else.
+  llmp_gpu_gtest(ggml_cublas_test TIMING "GgmlCublasTest.PrefillDequantCublasCrossoverBenchmark")
 
   # llmp.gemm.bf16_lt's GB10 pins build under the SDK's cuBLASLt (D5).
   add_executable(ggml_pinned_lt_gpu_test ggml_pinned_lt_gpu_test.cc)
@@ -2701,5 +2717,6 @@ if(LLMP_CUDA)
   target_link_libraries(kernel_autotune_gpu_test PRIVATE llmp_runtime_llm llmp_cuda_probe
                                                          llmp_device_runtime llmp_exl3_kernels
                                                          llmp_kernel_set llmp_ggml_kernels)
-  llmp_gpu_gtest(kernel_autotune_gpu_test DISCRETE ALL)
+  llmp_gpu_gtest(kernel_autotune_gpu_test DISCRETE ALL
+                   TIMING "KernelAutotuneGpuTest.RealStreamEventTimingPicksFasterFillWithinBudget")
 endif()

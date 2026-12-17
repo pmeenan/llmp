@@ -78,6 +78,7 @@ TEST(GptOssChat, HarmonyRendersAsTransformersDoesThroughTheInterpreter) {
   // tokenizer travel in its kept GGUF header, not the staged source).
   const auto id = V1IdNamed("gpt-oss-120b-mxfp4");
   ASSERT_TRUE(id) << "the pinned map names no gpt-oss-120b-mxfp4";
+  LLMP_SKIP_UNLESS_PUBLISHED(*id);
   const auto gguf_path =
       std::filesystem::path(V1Store()) / *id / "meta" / "gpt-oss-120b-MXFP4.kv.gguf";
   ASSERT_TRUE(std::filesystem::exists(gguf_path)) << "no published artifact: " << gguf_path;

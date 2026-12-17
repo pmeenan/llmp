@@ -534,7 +534,9 @@ class Lowering {
   bool IsCausalMask(const ir::Graph& graph, TensorId mask) const;
   std::expected<void, KernelFailure> Matches(const ir::TensorDesc& want, const ggml_tensor* got,
                                              std::string_view what) const;
-  std::expected<void, KernelFailure> Bind();
+  // `provisional`: the descriptor-only binding before EmitSchedule, which
+  // places activations from kDistinct as a measurement does (see Bind).
+  std::expected<void, KernelFailure> Bind(bool provisional);
   std::expected<void, KernelFailure> MakeRouting();
   std::expected<void, KernelFailure> EmitSchedule();
   std::expected<void, KernelFailure> CheckSelectedHc();
@@ -3259,10 +3261,17 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
   return {};
 }
 
-std::expected<void, KernelFailure> Lowering::Bind() {
+std::expected<void, KernelFailure> Lowering::Bind(bool provisional) {
   const Addresses& addresses = in_.addresses;
-  const std::uint64_t base = addresses.measuring() ? kDistinct : addresses.activations;
-  if (!addresses.measuring() && placement_.extent > addresses.activation_bytes) {
+  // The provisional binding only makes recipes checkable for EmitSchedule;
+  // nothing runs on it. It binds the logical placement, which may exceed the
+  // physical one the measurement reports and the caller funds, so it takes
+  // the measurement's placeholders: the schedule a binding emits is then the
+  // one its measurement emitted and funded. The finalized binding alone
+  // binds, and checks, the real region.
+  const bool stand_in = addresses.measuring() || provisional;
+  const std::uint64_t base = stand_in ? kDistinct : addresses.activations;
+  if (!stand_in && placement_.extent > addresses.activation_bytes) {
     return Refused(std::format("the activations ({} bytes) exceed their region ({} bytes)",
                                placement_.extent, addresses.activation_bytes));
   }
@@ -3507,7 +3516,7 @@ std::expected<void, KernelFailure> Lowering::Bind() {
         __builtin_add_overflow(base, *offset, &address) ||
         __builtin_add_overflow(address, size, &address))
       return Refused("a saved CONT activation-tail extent overflows");
-    if (!addresses.measuring() && end > addresses.activation_bytes)
+    if (!stand_in && end > addresses.activation_bytes)
       return Refused("a saved CONT copy exceeds the paid activation region");
     TensorArena::Bind(save.packed, base + *offset);
     save.scratch_offset = *offset;
@@ -3516,7 +3525,32 @@ std::expected<void, KernelFailure> Lowering::Bind() {
   }
   save_aux_extent_ = save_cursor;
   BindViews(out_.nodes);
-  if (!addresses.measuring()) {
+  if (!stand_in) {
+    // What the caller binds (weights and their parts, state, saves) never
+    // shares the activations this binding writes. EmitSchedule chose its
+    // recipes and fusions on the provisional binding, whose activations sit
+    // at kDistinct, apart from every caller address: those aliasing
+    // decisions hold physically only while the two stay disjoint here.
+    const std::uint64_t begin = addresses.activations;
+    std::uint64_t end = 0;
+    if (__builtin_add_overflow(begin, save_aux_extent_, &end))
+      return Refused("the activation region overflows");
+    const auto apart = [&](const ggml_tensor* t) {
+      const auto at = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
+      std::uint64_t last = 0;
+      return !__builtin_add_overflow(at, static_cast<std::uint64_t>(ggml_nbytes(t)), &last) &&
+             (last <= begin || at >= end);
+    };
+    for (const auto& [t, w] : weight_leaves_)
+      if (!apart(t)) return Refused("a weight overlapping the activation region");
+    for (const auto& [t, w, role] : part_leaves_)
+      if (!apart(t)) return Refused("a weight's part overlapping the activation region");
+    for (const auto& [t, s] : state_leaves_)
+      if (!apart(t)) return Refused("a state tensor overlapping the activation region");
+    for (const auto& [t, s] : save_leaves_)
+      if (!apart(t)) return Refused("a verify's save overlapping the activation region");
+    for (const auto& [t, input] : external_)
+      if (!apart(t)) return Refused("a commit's saved rows overlapping the activation region");
     for (const auto& fact : plan_.root_alignments) {
       if (!fact.root.valid() || fact.root.v >= made_.size() || fact.alignment == 0 ||
           (fact.alignment & (fact.alignment - 1)) != 0)
@@ -4299,17 +4333,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (node->type == GGML_TYPE_F16 && CheckMulMatCublasOperands(node)) return kMulMatCublas;
     // Strided-batched F16 products (e.g. MLA W_kb/W_vb [512, 128, 64]) at
     // M >= 2 bypass mul_mat_f<__half2> / mul_mat_vec_f to cuBLAS
-    // strided-batched F16 Tensor-Core GEMM.
-    if (!explicit_vector_float && node->src[0]->type == GGML_TYPE_F16 && node->src[1] &&
-        node->src[0]->ne[3] == 1 && ggml_is_contiguous(node) && CheckMulMatCublasOperands(node)) {
-      const ggml_tensor* w = node->src[0];
-      const ggml_tensor* x = node->src[1];
-      const std::size_t w_row = static_cast<std::size_t>(w->ne[0]) * ggml_type_size(w->type);
-      const std::size_t x_row = static_cast<std::size_t>(x->ne[0]) * ggml_type_size(x->type);
-      const bool strides_ok =
-          (w->ne[1] <= 1 || w->nb[1] >= w_row) && (x->ne[1] <= 1 || x->nb[1] >= x_row);
-      const bool batched_f16_gemm = w->ne[2] > 1 && x->ne[1] >= 2;
-      if (strides_ok && batched_f16_gemm) return kMulMatCublas;
+    // strided-batched F16 Tensor-Core GEMM, except F32 activations where
+    // the device selects MMF (up to its 16 columns): there MMF measured as
+    // fast as cuBLAS plus its activations' F16 conversion, up to 3.9x faster
+    // on MLA shapes, on GB10 (RE-100; 3a below takes cuBLAS back where its
+    // folded Permute+Cont wins).
+    if (!explicit_vector_float && StridedBatchedF16Gemm(node) && CheckMulMatCublasOperands(node)) {
+      if (node->src[1]->type == GGML_TYPE_F32 && device_.mul_mat) {
+        const auto path = device_.mul_mat(node);
+        if (!path) return std::unexpected(path.error());
+        if (*path == MulMatPath::kTensorCore && CheckMulMatF(node)) return kMulMatTensorCore;
+      }
+      return kMulMatCublas;
     }
     if ((explicit_vector_float ||
          (node->src[0]->type == GGML_TYPE_F16 && node->src[1] && node->src[1]->ne[1] >= 2)) &&
@@ -5485,9 +5520,24 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     //    [+ ggml.unary(gelu_tanh) + ggml.mul_mat.cublas(F16 W2) + ggml.add(1D bias)
     //      -> llmp.mlp_gelu_f16]
     //    or -> llmp.mul_mat_cublas_bias (leaving add+gelu_erf for exact-erf fusions).
-    if (is_cublas_mm(i)) {
+    // 3a'. A strided-batched F16 product with F32 activations planned on
+    //     MMF takes cuBLAS back for the fold past 8 columns at batches of
+    //     at most 16: there cuBLAS with the fold measured 1.0-1.35x MMF
+    //     plus the copy, MMF's lead growing with the batch (a tie at 64,
+    //     MMF ahead at 128) and holding at every batch up to 8 columns
+    //     (RE-100).
+    const auto folds_past_mmf = [&](const ggml_tensor* mm) {
+      const bool mmf = plan_.steps[i].group == kMulMatGroupName
+                           ? product(want[0]) == kMulMatTensorCore
+                           : impl.name == kMulMatTensorCore;
+      return mmf && StridedBatchedF16Gemm(mm) && mm->src[1]->type == GGML_TYPE_F32 &&
+             mm->src[1]->ne[1] > 8 && mm->ne[2] <= 16 && CheckMulMatCublasOperands(mm);
+    };
+    const bool mmf_fold = want.size() == 1 && want[0] != nullptr && folds_past_mmf(want[0]);
+    const bool cublas_mm = is_cublas_mm(i);
+    if (cublas_mm || mmf_fold) {
       if (const auto a_idx = next_real(i);
-          a_idx && registry_.at(plan_.steps[*a_idx].implementation).name == kAddName &&
+          cublas_mm && a_idx && registry_.at(plan_.steps[*a_idx].implementation).name == kAddName &&
           wanted[*a_idx].size() == 1 && dead_tensor(want[0], wanted[*a_idx][0]) &&
           MulMatCublasBiasPairs(want[0], wanted[*a_idx][0])) {
         bool followed_by_gelu_erf = false;
@@ -5668,7 +5718,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       //     bit-exact, eliminates Copy4dContigDim0Vec4Kernel).
       const bool exact_cublas_mm =
           impl.name == kMulMatCublas ||
-          (plan_.steps[i].group == kMulMatGroupName && product(want[0]) == kMulMatCublas);
+          (plan_.steps[i].group == kMulMatGroupName && product(want[0]) == kMulMatCublas) ||
+          mmf_fold;
       if (exact_cublas_mm) {
         ggml_tensor* mm = want[0];
         if (mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->ne[2] > 1 && mm->ne[3] == 1 &&
@@ -13572,12 +13623,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
     if (auto made = MakeNode(NodeId{i}); !made) return std::unexpected(made.error());
   }
   if (auto saved = MakeSaves(); !saved) return std::unexpected(saved.error());
-  if (auto bound = Bind(); !bound) return std::unexpected(bound.error());
+  if (auto bound = Bind(/*provisional=*/true); !bound) return std::unexpected(bound.error());
   if (auto checked = BindSelectedHc(); !checked) return std::unexpected(checked.error());
   if (auto checked = BindOwnerProducts(); !checked) return std::unexpected(checked.error());
-  for (const auto* node : bank_attentions_) {
-    if (auto valid = CheckFlashAttnMma(node); !valid) return std::unexpected(valid.error());
-  }
   if (auto compared = EmitSchedule(); !compared) return std::unexpected(compared.error());
   // Descriptor-only provisional binding made group recipes checkable. No work
   // was submitted. Fund the real schedule, including moved paired products,
@@ -13598,7 +13646,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         return Refused("HC carry copy/view differs from its final physical contract");
     }
   }
-  if (auto bound = Bind(); !bound) return std::unexpected(bound.error());
+  if (auto bound = Bind(/*provisional=*/false); !bound) return std::unexpected(bound.error());
+  for (const auto* node : bank_attentions_) {
+    if (auto valid = CheckFlashAttnMma(node); !valid) return std::unexpected(valid.error());
+  }
   if (auto checked = BindSelectedHc(); !checked) return std::unexpected(checked.error());
   owner_recipes_.clear();
   if (auto checked = BindOwnerProducts(); !checked) return std::unexpected(checked.error());

@@ -8800,6 +8800,131 @@ TEST(GgmlLowerTest, BatchedF16MulMatRoutesToCublasFromTwoRows) {
   }
 }
 
+// With F32 activations, the strided-batched F16 product keeps the device's
+// MMF selection up to MMF's 16 columns: on GB10, MMF measured as fast as
+// cuBLAS plus the activations' F16 conversion, up to 3.9x faster (RE-100).
+// A device that does not select MMF, and 17 columns, keep cuBLAS.
+TEST(GgmlLowerTest, BatchedF16MulMatWithF32ActivationsKeepsMmfToSixteenRows) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kK = 192;
+  constexpr std::uint64_t kN = 512;
+  constexpr std::uint64_t kBatch = 64;
+  for (const bool mmf : {true, false}) {
+    for (const std::uint64_t m : {2ULL, 4ULL, 8ULL, 9ULL, 16ULL, 17ULL}) {
+      SCOPED_TRACE("mmf=" + std::to_string(mmf) + " m=" + std::to_string(m));
+      ir::Builder b;
+      b.SetOwner(0);
+      const ir::WeightRef ref{.component = 1, .role = 0};
+      const auto w = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kK, kN, kBatch})), ref);
+      const std::array<co::StepWeight, 1> weights = {co::StepWeight{
+          .tensor = w,
+          .ref = ref,
+          .parts = {{"w_kb", PartRole::kData}},
+      }};
+      const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kK, m, kBatch})));
+      b.Output(b.MatMul(w, x));
+      const auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      const pl::PlanOptions opts{
+          .written = &kg::WrittenBytes,
+          .within = &kg::WithinRoot,
+          .activation_alignment = 256,
+      };
+      const auto plan = pl::Plan(graph->Clone(), registry, Gb10(), pl::Policy{}, opts);
+      ASSERT_TRUE(plan) << plan.error().detail;
+      const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), weights};
+      auto dev = Device();
+      dev.mul_mat = [mmf](const ggml_tensor*) {
+        return mmf ? kg::MulMatPath::kTensorCore : kg::MulMatPath::kCublas;
+      };
+      const auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, dev);
+      ASSERT_TRUE(lowered) << lowered.error().detail;
+      ASSERT_EQ(lowered->plan.steps.size(), 1U);
+      EXPECT_EQ(lowered->plan.steps[0].implementation,
+                mmf && m <= 16 ? kg::kMulMatTensorCore : kg::kMulMatCublas);
+    }
+  }
+}
+
+// W_vb's product with F32 activations followed by Permute+Cont keeps the
+// copy, except past 8 columns at batches of at most 16, where cuBLAS writing
+// the copy's layout directly (3a) measured faster than MMF and the copy
+// (RE-100).
+TEST(GgmlLowerTest, BatchedF16MulMatWithF32ActivationsFoldsItsCopyWhereCublasWins) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  struct Case {
+    std::uint64_t heads, rows;
+    bool folded;
+  };
+  for (const Case want : {Case{16, 12, true}, Case{16, 16, true}, Case{16, 8, false},
+                          Case{64, 12, false}, Case{64, 16, false}, Case{64, 4, false}}) {
+    SCOPED_TRACE("heads=" + std::to_string(want.heads) + " rows=" + std::to_string(want.rows));
+    ir::Builder b;
+    const ir::TensorId w_vb =
+        b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({512, 128, want.heads, 1})),
+                 ir::WeightRef{.component = 1, .role = 0});
+    const ir::TensorId att =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({512, want.heads, want.rows, 1})));
+    const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att, {0, 2, 1, 3}));
+    const ir::TensorId v_cont = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
+    b.Output(b.Reshape(v_cont, ir::ShapeOf({128ULL * want.heads, want.rows})));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << built.error().detail;
+    const co::StepGraph step{
+        .graph = std::move(*built),
+        .inputs = {{.tensor = att, .kind = co::InputKind::kFeatures}},
+        .weights = {{.tensor = w_vb,
+                     .ref = {.component = 1, .role = 0},
+                     .parts = {{"vb", PartRole::kData}}}},
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.rows = static_cast<std::uint32_t>(want.rows), .outputs = 1}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{att},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy{};
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef&, PartRole) -> std::uint64_t { return 0x60000000ULL; };
+    auto dev = Device();
+    dev.mul_mat = [](const ggml_tensor*) { return kg::MulMatPath::kTensorCore; };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, dev);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    int cublas = 0, mmf = 0, conts = 0;
+    std::string names;  // The plan, on a mismatch.
+    for (const auto& s : lowered->plan.steps) {
+      names.append(s.implementation).append(" ");
+      cublas += s.implementation == kg::kMulMatCublas ? 1 : 0;
+      mmf += s.implementation == kg::kMulMatTensorCore ? 1 : 0;
+      conts += s.implementation == "ggml.cont" ? 1 : 0;
+    }
+    // Unfolded, the product keeps whatever the planner chose (up to 8 columns
+    // its vector kernel) and the copy stays.
+    EXPECT_EQ(cublas, want.folded ? 1 : 0) << names;
+    if (want.folded) EXPECT_EQ(mmf, 0) << names;
+    EXPECT_EQ(conts, want.folded ? 0 : 1) << names;
+  }
+}
+
 TEST(GgmlLowerTest, SinkhornCorridorNativeMxfp8ElidesQuantize) {
   using llmp::format::Encoding;
   using llmp::format::Layout;

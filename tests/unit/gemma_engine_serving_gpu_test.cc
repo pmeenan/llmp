@@ -136,10 +136,10 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   // A ring cell count that two owners' prompts pass: the local layers'
   // ring (window and chunk, padded to 256 cells).
   std::uint32_t Ring() const { return GetParam() == 2 ? 4352U : 1280U; }
-  static fs::path Models() { return llmp::test_support::ModelsDir(); }
   // Whether the store holds the published v1 artifact `id` (v1-ids.json's
-  // `name`). A case fails, never skips, when it does not: the host that runs
-  // the group holds its artifacts (tests/unit/model_groups.json).
+  // `name`). Cases skip first on an artifact the store does not hold
+  // (LLMP_SKIP_UNLESS_PUBLISHED); this fails the case on anything less than a
+  // published ID with its directory.
   static ::testing::AssertionResult Held(std::string_view name, const std::string& id) {
     const fs::path store = llmp::test_support::V1Store();
     std::error_code error;
@@ -151,6 +151,7 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   void SetUp() override {
     const fs::path installed = llmp::test_support::V1Store();
     std::error_code error;
+    LLMP_SKIP_UNLESS_PUBLISHED(GetParam() == 2 ? "gemma2" : "gemma3");
     ASSERT_TRUE(GetParam() == 2 ? Held("gemma2", gemma2) : Held("gemma3", gemma3));
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -230,12 +231,24 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     if (log != nullptr) (void)std::fclose(log);
     if (!scratch.empty()) fs::remove_all(scratch);
   }
-  // The next arm starts with no kept metadata or spill backing.
+  // The next arm starts with no kept metadata or spill backing. It keeps the
+  // startup kernel tuning, as a restart on this machine does: a fresh race
+  // picks kernels by wall time, and a flipped near tie changes their bits,
+  // so two servers are one composition only with one tuning (rule 11).
   void ClearStorage() {
+    const fs::path kernels = life->roles.state / "tuning/kernels", aside = scratch / "kernels";
+    std::error_code error;
+    fs::rename(kernels, aside, error);  // absent when nothing was raced
     for (const auto& path : {life->roles.spill, life->roles.state}) {
       fs::remove_all(path);
       ASSERT_TRUE(fs::create_directory(path));
       ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+    }
+    if (!error) {
+      ASSERT_TRUE(fs::create_directory(kernels.parent_path()));
+      ASSERT_EQ(chmod(kernels.parent_path().c_str(), 0700), 0);
+      fs::rename(aside, kernels, error);
+      ASSERT_FALSE(error) << error.message();
     }
   }
   std::string Log() const {
@@ -986,6 +999,7 @@ TEST_P(GemmaEngineNativeV1Gpu, MixedCausalAndMixedOutputsMatchSeparateBaselineAn
 // verify plan holds the expected per-owner kinds.
 TEST_P(GemmaEngineNativeV1Gpu,
        MixedGreedyAndSampledSpeculativeVerifyMeetsReferenceAndMeasuresTiming) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma26", "gemma26-assistant");
   const std::string target = Published("gemma26");
   const std::string assistant = Published("gemma26-assistant");
   ASSERT_TRUE(Held("gemma26", target));
@@ -1737,22 +1751,11 @@ TEST_P(GemmaEngineServingGpu, JoinedPromptsPastTheRingKeepHeadsStateAndRestartEx
 // chunks (the public chunk), its continuation, and both through a spill and
 // a restore, the same from one server to the next.
 TEST_P(GemmaEngineGemma3Gpu, Admitted8448ContextKeepsAPromptItsContinuationAndASpillExact) {
-  const auto input = Models() / "references/gemma3-depth/ids.i32";
-  std::error_code error;
-  const auto bytes = fs::file_size(input, error);
-  if (error) GTEST_FAIL() << "no Gemma3 depth reference at " << input;
-  ASSERT_EQ(bytes, 33024U);
-  std::vector<std::int32_t> ids(8256);
-  std::ifstream stream(input, std::ios::binary);
-  ASSERT_TRUE(stream.read(reinterpret_cast<char*>(ids.data()),
-                          static_cast<std::streamsize>(ids.size() * sizeof(ids[0]))));
-  llmp::base::Sha256 hash;
-  ASSERT_EQ(llmp::base::ToHex(hash.Update(std::as_bytes(std::span(ids))).Finish()),
-            "44196b939c8b53b535a59e1c139f6dc4a7959f7880cd8c8a9d91688818f5ad67");
-  ASSERT_TRUE(std::ranges::all_of(ids, [](std::int32_t id) { return id >= 0 && id < 262208; }));
-  ASSERT_EQ(ids.front(), 2);
-  ASSERT_EQ(ids[8192], 496);
-  const std::vector<std::int32_t> prompt(ids.begin(), ids.begin() + 8192);
+  // BOS, then a fixed spread of vocabulary IDs: every comparison is with this
+  // test's own first server, so the prompt needs depth, not text.
+  std::vector<std::int32_t> prompt(8192, 2);
+  for (std::uint32_t i = 1; i < prompt.size(); ++i)
+    prompt[i] = static_cast<std::int32_t>(1000U + (i * 2654435761U) % 200000U);
   auto continued = prompt;
   continued.push_back(496);
   life->config.models.front().overrides["context"] = std::int64_t{8448};
@@ -1797,7 +1800,7 @@ TEST_P(GemmaEngineGemma3Gpu, Admitted8448ContextKeepsAPromptItsContinuationAndAS
     EXPECT_FALSE(life->server->node().has_pending_state_preparation());
     EXPECT_EQ(Engine().counts().joined_prefill_steps, 0U);
     std::vector<float> next;
-    ASSERT_TRUE(branch.Prefill(std::span(ids).subspan(8192, 1), next));
+    ASSERT_TRUE(branch.Prefill(std::span(continued).last(1), next));
     ASSERT_TRUE(Finite(next, 262208U));
     EXPECT_EQ(branch.history(), continued);
     EXPECT_EQ(Engine().runner().slots().positions(0), 8193U);
@@ -1929,6 +1932,7 @@ TEST_P(GemmaEngineServingGpu, DiagnosticBudgetCapLeavesDefaultsAndChecksActualAd
 // Small real adapters exercise Server's shared transaction, not a second
 // synthetic approximation of its request and restart-record behavior.
 TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherWeights) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
   ASSERT_TRUE(Held("gemma2", gemma2));
   ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();
@@ -2372,6 +2376,7 @@ TEST_P(GemmaEngineServingGpu, WholeModelControlTakesPlansWhenItsWeightsFallShort
 }
 
 TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedRecord) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3", "gemma26");
   ASSERT_TRUE(Held("gemma2", gemma2));
   ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();
@@ -2563,6 +2568,7 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
 // it; and a swap whose page-in fails is undone with the outgoing model's
 // prefix back and nothing of the incoming model's tail left resident.
 TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAndUndo) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
   ASSERT_TRUE(Held("gemma2", gemma2));
   ASSERT_TRUE(Held("gemma3", gemma3));
   auto other = life->config.models.front();

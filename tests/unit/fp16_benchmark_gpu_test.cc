@@ -50,6 +50,7 @@ void Exercise(bool heldout) {
   // store's v1-ids.json "qwen2-fp16").
   auto artifact = Env("LLMP_FP16_BENCH_ARTIFACT");
   if (artifact.empty()) {
+    LLMP_SKIP_UNLESS_PUBLISHED("qwen2-fp16");
     if (const auto id = ts::V1IdNamed("qwen2-fp16"); id) artifact = ts::V1Store() + "/" + *id;
   }
   auto tokens = Env(heldout ? "LLMP_QWEN2_FP16_HELDOUT_IDS" : "LLMP_QWEN2_FP16_TOKENS");

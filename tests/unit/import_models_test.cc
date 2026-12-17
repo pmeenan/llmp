@@ -271,6 +271,7 @@ TEST_P(ImportGemmaTest, SourceGgufGivesTheV1ArtifactsSpec) {
   if (!id) {
     GTEST_FAIL() << "no published v1 " << c.artifact << " in " << test_support::V1Store();
   }
+  LLMP_SKIP_UNLESS_PUBLISHED(c.artifact);
   const std::filesystem::path path = std::filesystem::path(test_support::V1Store()) / *id;
   auto checkpoint = ReadCheckpoint(gguf);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
@@ -462,6 +463,7 @@ TEST_P(ImportV1FormatsTest, SourceFormatsAreTheArtifacts) {
   if (!id) {
     GTEST_FAIL() << "no published v1 " << c.artifact << " in " << test_support::V1Store();
   }
+  LLMP_SKIP_UNLESS_PUBLISHED(c.artifact);
   const std::filesystem::path path = std::filesystem::path(test_support::V1Store()) / *id;
   const auto checkpoint = ReadGguf(gguf);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
@@ -507,6 +509,7 @@ TEST_P(ImportV1FormatsTest, SourceFormatsAreTheArtifacts) {
                                                                                : "deepseek";
       const auto target_id = test_support::V1IdNamed(target_name);
       ASSERT_TRUE(target_id) << target_name;
+      LLMP_SKIP_UNLESS_PUBLISHED(target_name);
       auto opened_target =
           artifact::Artifact::Open(std::filesystem::path(test_support::V1Store()) / *target_id);
       ASSERT_TRUE(opened_target);
@@ -804,6 +807,7 @@ TEST(ImportPipelineModelsTest, QwenImageComponentsAreTheV1Imports) {
   ASSERT_TRUE(id.has_value());
   const std::filesystem::path composition = store / *id;
   LLMP_SKIP_UNLESS_STAGED(path);
+  LLMP_SKIP_UNLESS_PUBLISHED("qwen-image", "qwen-image-text-encoder", "qwen-image-transformer", "qwen-image-vae");
   if (!Exists(composition)) GTEST_FAIL() << "no published qwen-image composition " << composition;
   const auto c = ReadCheckpoint(path);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();
@@ -920,6 +924,7 @@ TEST_P(ImportExl3ModelsTest, FixturesAreTheirV1Imports) {
   if (!id) {
     GTEST_FAIL() << "no published v1 " << e.artifact << " in " << test_support::V1Store();
   }
+  LLMP_SKIP_UNLESS_PUBLISHED(e.artifact);
   const std::filesystem::path root = std::filesystem::path(test_support::V1Store()) / *id;
   const auto c = ReadCheckpoint(path);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();

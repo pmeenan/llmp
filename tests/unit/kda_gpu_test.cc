@@ -176,6 +176,10 @@ class KdaGpuTest : public ::testing::Test {
     }
   }
 
+  // The strong-decay prefill against the recurrent step; `bound_time` adds the
+  // fast-over-slow speedup bound, which holds only on an unshared GPU.
+  void RunStrongDecayPrefill(bool bound_time);
+
   void Finish() {
     const auto fence = execution_->Record(stream_).value();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -1125,7 +1129,7 @@ TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
              });
 }
 
-TEST_F(KdaGpuTest, StrongDecayPrefillBenchH64D128) {
+void KdaGpuTest::RunStrongDecayPrefill(bool bound_time) {
   const auto facts = llmp::providers::QueryDeviceFacts(0);
   if (!facts || !facts->bf16_mma) {
     GTEST_SKIP() << "Requires BF16 MMA";
@@ -1192,6 +1196,7 @@ TEST_F(KdaGpuTest, StrongDecayPrefillBenchH64D128) {
   const std::vector<float> got_fast = Download(n_fast);
   std::vector<double> step_fp64(got_step.begin(), got_step.end());
   EXPECT_LE(Nmse(got_fast, step_fp64), 1e-7);
+  if (!bound_time) return;
 
   cudaEvent_t ev0{}, ev1{};
   ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
@@ -1228,6 +1233,13 @@ TEST_F(KdaGpuTest, StrongDecayPrefillBenchH64D128) {
             << " ms (speedup = " << std::setprecision(2) << speedup << "x)\n";
   EXPECT_GT(speedup, 2.0f);
 }
+
+TEST_F(KdaGpuTest, StrongDecayPrefillMatchesStepH64D128) {
+  RunStrongDecayPrefill(/*bound_time=*/false);
+}
+
+// Label `timing`.
+TEST_F(KdaGpuTest, StrongDecayPrefillBenchH64D128) { RunStrongDecayPrefill(/*bound_time=*/true); }
 
 TEST_F(KdaGpuTest, GdnConvAndHistoryAcceptF16Qkv) {
   auto reg = llmp::execution::Registry::Create(kg::Implementations());

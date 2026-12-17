@@ -906,6 +906,7 @@ class ComponentRunnerQwen38Gpu : public testing::TestWithParam<Case> {
     if (!llmp::test_support::V1IdNamed(GetParam().v1_name))
       GTEST_FAIL() << "no Qwen3.8 v1 artifact " << GetParam().v1_name << " in "
                    << llmp::test_support::V1Store();
+    LLMP_SKIP_UNLESS_PUBLISHED(GetParam().v1_name);
   }
   void TearDown() override {
     if (HasFailure()) DropShared();

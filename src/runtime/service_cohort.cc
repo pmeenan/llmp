@@ -1627,6 +1627,11 @@ bool NodeBackend::DecodingMedia(const api::CooperativeBackend::Work& work) {
          frame->media_job != nullptr && !frame->media_job->done();
 }
 
+bool NodeBackend::AwaitingMedia(const api::CooperativeBackend::Work& work) {
+  const auto* frame = dynamic_cast<const ChatWork*>(&work);
+  return frame != nullptr && frame->stage == ChatWork::Stage::kMedia;
+}
+
 void NodeBackend::CollectFittedMedia() {
   for (ChatWork* frame : cohort_) {
     if (frame == nullptr || frame->stage != ChatWork::Stage::kMedia || frame->media_job == nullptr)

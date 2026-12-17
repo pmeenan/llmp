@@ -223,6 +223,7 @@ TEST(RadioVisionTowerGpu, MatchesHfPyTorchReferenceAcrossAspectRatios) {
   }
 
   TowerHarness h;
+  LLMP_SKIP_UNLESS_PUBLISHED(env_id);
   auto init = h.Init(env_id);
   ASSERT_TRUE(init) << init.error();
   auto* pipeline = dynamic_cast<rt::EnginePipeline*>(h.server->Find("vision"));

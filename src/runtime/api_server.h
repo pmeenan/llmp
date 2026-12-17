@@ -773,6 +773,18 @@ class Server {
   // The backend's health as the watchdog sees it (for M5's management
   // listener; the log says each change).
   Health health() const;
+  // The coalescing windows, for tests that must not time them: what a window
+  // waits for now, how many windows the driver has armed, and how many times
+  // a wait ended at its deadline.
+  struct CoalesceState {
+    std::size_t reading_head = 0;
+    std::size_t speech = 0;
+    std::size_t systemone = 0;
+    std::size_t cooperative = 0;
+    std::uint64_t armed = 0;
+    std::uint64_t expired = 0;
+  };
+  CoalesceState coalesce_state() const;
 
   VideoJobStore& video_jobs() { return video_jobs_; }
   const VideoJobStore& video_jobs() const { return video_jobs_; }
@@ -1022,6 +1034,8 @@ class Server {
   std::size_t systemone_inflight_ = 0;  // /v1/systemone reading body or parsing (under mutex_)
   std::size_t coop_inflight_ = 0;       // cooperative routes reading body or parsing (under mutex_)
   std::size_t reading_head_ = 0;        // connections currently reading HTTP head (under mutex_)
+  std::uint64_t coalesce_armed_ = 0;    // CoalesceState::armed (under mutex_)
+  std::uint64_t coalesce_expired_ = 0;  // CoalesceState::expired (under mutex_)
   std::vector<std::uint64_t> dirty_;    // connections whose channels have new output
   bool stopping_ = false;
   // Requests ahead of the queue that the active ones keep waiting: a

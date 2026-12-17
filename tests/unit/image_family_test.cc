@@ -753,12 +753,15 @@ TEST(ImageFamily, TheFrozenFamilyIsTheApprovedOne) {
   ASSERT_EQ(approvals.size(), 2U);
   EXPECT_EQ(approvals[0].architecture, family.mapping->architecture);
   EXPECT_EQ(llmp::base::ToHex(family.spec.Digest()), approvals[0].spec);
-  // Its tensor lists are its components' approved inventories' sizes.
+  // Its tensor lists are its components' approved inventories' sizes: the
+  // VAE's, its decoder's and the encoder's it keeps for edits.
   ASSERT_EQ(approvals[0].components.size(), 3U);
   EXPECT_EQ(llmp::test_support::QwenImageTextTensors().size(), approvals[0].components[0].tensors);
   EXPECT_EQ(llmp::test_support::QwenImageDenoiserTensors().size(),
             approvals[0].components[1].tensors);
-  EXPECT_EQ(llmp::test_support::QwenImageVaeTensors().size(), approvals[0].components[2].tensors);
+  EXPECT_EQ(llmp::test_support::QwenImageVaeTensors().size() +
+                llmp::test_support::QwenImageVaeEncoderTensors().size(),
+            approvals[0].components[2].tensors);
   for (std::size_t i = 0; i < 3; ++i) {
     const auto& c = approvals[0].components[i];
     SCOPED_TRACE(c.name);

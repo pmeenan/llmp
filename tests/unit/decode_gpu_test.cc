@@ -15002,6 +15002,107 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMFp16SubnormalAndW4A8CrossLaneSubnormalExact) {
   }
 }
 
+// GPU milliseconds per RunVector of `weight` on `x`: 4 warmup launches, then
+// the mean of 16. For the `timing` cases.
+void TimeRunVector(const decode::Weight& weight, std::uint64_t outputs, std::uint64_t rows,
+                   std::uint64_t k, const float* x, float* y, float& ms_per_run) {
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+  ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
+  for (int i = 0; i < 20; ++i) {
+    if (i == 4) {
+      EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
+    }
+    EXPECT_TRUE(decode::RunVector({.weight = weight,
+                                   .first = 0,
+                                   .outputs = outputs,
+                                   .x = x,
+                                   .rows = rows,
+                                   .x_stride = k,
+                                   .y = y,
+                                   .y_stride = outputs,
+                                   .vector_path = decode::VectorPath::kAutoRows},
+                                  nullptr)
+                    .has_value());
+  }
+  EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
+  EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
+  float ms = 0.0F;
+  EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
+  ms_per_run = ms / 16.0F;
+  EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+}
+
+// Per-tile overflow of BOTH prescaled ([2^-24, 32]) and unscaled ([2^-14, 8192])
+// without triggering Sm86ElemWholeF64 ([2^-45, 2^18]): 30 cancelling +/-16384 values
+// plus one 2^-25 remainder per row in tile 0 (93 > kMaxExcept=64 in both modes).
+std::vector<float> MakeExceptionOverflowInput(std::uint64_t rows, std::uint64_t k_dim) {
+  std::vector<float> x(rows * k_dim, 0.0F);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t k = 0; k < 15U; ++k) {
+      x[(r * k_dim) + (k * 16U) + 3U] = 16384.0F;
+      x[(r * k_dim) + (k * 16U) + 4U] = -16384.0F;
+    }
+    x[(r * k_dim) + 250U] = static_cast<float>(r + 1U) * std::ldexp(1.0F, -25);
+  }
+  return x;
+}
+
+// Normal values with, in each 512-K tile, 75 subnormal-range values in
+// [2^-24, 2^-14) and 7 values > 32.
+template <class Rng>
+std::vector<float> MakeMixedTinyInput(std::uint64_t rows, std::uint64_t k_dim, Rng& rng) {
+  std::uniform_real_distribution<float> norm_dist(std::ldexp(1.0F, -14), 2.0F);
+  std::uniform_real_distribution<float> sub_dist(std::ldexp(1.0F, -24), std::ldexp(1.0F, -14));
+  std::vector<float> x(rows * k_dim);
+  for (std::uint64_t i = 0; i < rows * k_dim; ++i) {
+    x[i] = (((i & 1U) == 0U) ? 1.0F : -1.0F) * norm_dist(rng);
+  }
+  for (std::uint64_t tile = 0; tile < k_dim / 512U; ++tile) {
+    const std::uint64_t k0 = tile * 512U;
+    for (std::uint64_t j = 0; j < 75U; ++j) {
+      const std::uint64_t r = j % rows;
+      const std::uint64_t k = k0 + ((j * 6U) % 512U);
+      x[(r * k_dim) + k] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * sub_dist(rng);
+    }
+    for (std::uint64_t j = 0; j < 7U; ++j) {
+      const std::uint64_t r = j % rows;
+      const std::uint64_t k = k0 + 5U + (j * 64U);
+      x[(r * k_dim) + k] =
+          (((j & 1U) == 0U) ? 1.0F : -1.0F) * (40.0F + (static_cast<float>(j) * 11.0F));
+    }
+  }
+  return x;
+}
+
+// An all-normal input, and the same with 40 x (+/-2^-25) and 40 x (+/-16384) in
+// tile 0 (k in [0, 128)), so BOTH prescaled and unscaled exception counts exceed
+// 64 for any kWarpsK in {1, 2, 4}, without triggering Sm86ElemWholeF64.
+struct TileOverflowInputs {
+  std::vector<float> ordinary;
+  std::vector<float> overflowing;
+};
+
+template <class Rng>
+TileOverflowInputs MakeTileOverflowInputs(std::uint64_t rows, std::uint64_t k_dim, Rng& rng) {
+  std::uniform_real_distribution<float> norm_dist(std::ldexp(1.0F, -10), 2.0F);
+  TileOverflowInputs x;
+  x.ordinary.resize(rows * k_dim);
+  for (std::uint64_t i = 0; i < rows * k_dim; ++i) {
+    x.ordinary[i] = (((i & 1U) == 0U) ? 1.0F : -1.0F) * norm_dist(rng);
+  }
+  x.overflowing = x.ordinary;
+  for (std::uint64_t j = 0; j < 40U; ++j) {
+    const std::uint64_t r0 = j % rows;
+    const std::uint64_t k0 = (j / rows) * 2U;
+    x.overflowing[(r0 * k_dim) + k0] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * std::ldexp(1.0F, -25);
+    x.overflowing[(r0 * k_dim) + k0 + 1U] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * 16384.0F;
+  }
+  return x;
+}
+
 // Regression (M3.7 re-review Findings #1 and #2 on Nvfp4Sm86SmallMMmaKernel):
 // - Finding #2: M=3, K=N=256, every activation = 1.25 * 2^-24, all weights = 1.0,
 //   unit block & tensor scales -> exact 1.25 * 2^-16 in all 768 outputs (split & atoms),
@@ -15188,15 +15289,7 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
     //     plus one 2^-25 remainder per row in tile 0 (93 > kMaxExcept=64 in both modes).
     //     In F32/FP16, 16384 + 2^-25 rounds to 16384 and erases the remainder; only the
     //     promoted whole-K FP64 fallback preserves exact (r + 1) * 2^-25.
-    const float kTwoNeg25 = std::ldexp(1.0F, -25);
-    std::vector<float> x_ovf(kSmallRows * kK, 0.0F);
-    for (std::uint64_t r = 0; r < kSmallRows; ++r) {
-      for (std::uint64_t k = 0; k < 15U; ++k) {
-        x_ovf[(r * kK) + (k * 16U) + 3U] = 16384.0F;
-        x_ovf[(r * kK) + (k * 16U) + 4U] = -16384.0F;
-      }
-      x_ovf[(r * kK) + 250U] = static_cast<float>(r + 1U) * kTwoNeg25;
-    }
+    const std::vector<float> x_ovf = MakeExceptionOverflowInput(kSmallRows, kK);
 
     // (c) Cross-tile cancellation at max w=6 (0x77), max sc=448 (0x7E), ts = 1.9 * 2^80:
     //     52 * (+2^30) in tile 0 + 52 * (-2^30) in tile 1 -> exact 0.0f.
@@ -15243,7 +15336,8 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
 
       // Verify (b) exception-buffer overflow routes to tile-local F32
       // (Sm86AccumTileF32FromRegs1, NOT whole-row FP64): Higham forward-error
-      // bound <= 1e-5 * sum(|w_i * x_i|) and stays fast vs ordinary all-normal input.
+      // bound <= 1e-5 * sum(|w_i * x_i|); its latency is
+      // Nvfp4SmallMExceptionOverflowTileLocalFast.
       ASSERT_TRUE(decode::RunVector({.weight = w_unit->weight(),
                                      .first = 0,
                                      .outputs = kNOut,
@@ -15273,55 +15367,6 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
               << "ovf r=" << r << " o=" << o << " got=" << g << " want=" << want;
         }
       }
-      {
-        const std::vector<float> x_ord(kSmallRows * kK, 1.0F);
-        const Buffer x_ord_dev(x_ord);
-        cudaEvent_t ev0 = nullptr;
-        cudaEvent_t ev1 = nullptr;
-        ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
-        ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
-        const auto time_ovf = [&](const Buffer& x_buf) -> float {
-          for (int i = 0; i < 4; ++i) {
-            EXPECT_TRUE(decode::RunVector({.weight = w_unit->weight(),
-                                           .first = 0,
-                                           .outputs = kNOut,
-                                           .x = x_buf.as<float>(),
-                                           .rows = kSmallRows,
-                                           .x_stride = kK,
-                                           .y = y_dev.as<float>(),
-                                           .y_stride = kNOut,
-                                           .vector_path = decode::VectorPath::kAutoRows},
-                                          nullptr)
-                            .has_value());
-          }
-          EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
-          for (int i = 0; i < 16; ++i) {
-            EXPECT_TRUE(decode::RunVector({.weight = w_unit->weight(),
-                                           .first = 0,
-                                           .outputs = kNOut,
-                                           .x = x_buf.as<float>(),
-                                           .rows = kSmallRows,
-                                           .x_stride = kK,
-                                           .y = y_dev.as<float>(),
-                                           .y_stride = kNOut,
-                                           .vector_path = decode::VectorPath::kAutoRows},
-                                          nullptr)
-                            .has_value());
-          }
-          EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
-          EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
-          float ms = 0.0F;
-          EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
-          return ms / 16.0F;
-        };
-        const float ord_ms = time_ovf(x_ord_dev);
-        const float ovf_ms = time_ovf(x_ovf_dev);
-        EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
-        EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
-        EXPECT_LT(ovf_ms, std::max(0.05F, ord_ms * 4.0F))
-            << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
-      }
-
       // Verify (c) cross-tile cancellation at max w=6, sc=448, ts=1.9*2^80, |x|=2^30.
       const auto w_max = make_const_weight(id, 0x77U, 0x7EU, kTsMax);
       ASSERT_TRUE(decode::RunVector({.weight = w_max->weight(),
@@ -15611,28 +15656,8 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
   {
     constexpr std::uint64_t kK = 4096;
     constexpr std::uint64_t kNOut = 512;
-    std::uniform_real_distribution<float> norm_dist(std::ldexp(1.0F, -14), 2.0F);
-    std::uniform_real_distribution<float> sub_dist(std::ldexp(1.0F, -24), std::ldexp(1.0F, -14));
     for (const std::uint64_t rows : {6ULL, 8ULL}) {
-      std::vector<float> x_mix(rows * kK);
-      for (std::uint64_t i = 0; i < rows * kK; ++i) {
-        x_mix[i] = (((i & 1U) == 0U) ? 1.0F : -1.0F) * norm_dist(rng_);
-      }
-      // In each 512-K tile, inject 75 subnormal-range values in [2^-24, 2^-14) and 7 > 32.
-      for (std::uint64_t tile = 0; tile < kK / 512U; ++tile) {
-        const std::uint64_t k0 = tile * 512U;
-        for (std::uint64_t j = 0; j < 75U; ++j) {
-          const std::uint64_t r = j % rows;
-          const std::uint64_t k = k0 + ((j * 6U) % 512U);
-          x_mix[(r * kK) + k] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * sub_dist(rng_);
-        }
-        for (std::uint64_t j = 0; j < 7U; ++j) {
-          const std::uint64_t r = j % rows;
-          const std::uint64_t k = k0 + 5U + (j * 64U);
-          x_mix[(r * kK) + k] =
-              (((j & 1U) == 0U) ? 1.0F : -1.0F) * (40.0F + (static_cast<float>(j) * 11.0F));
-        }
-      }
+      const std::vector<float> x_mix = MakeMixedTinyInput(rows, kK, rng_);
       const Buffer x_dev(x_mix);
       const Buffer y_dev(rows * kNOut * sizeof(float));
       for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
@@ -15668,56 +15693,6 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
         }
         const double rel_rms = std::sqrt(err_sq / ref_sq);
         EXPECT_LT(rel_rms, 2.5e-4) << "rel_rms=" << rel_rms;
-
-        // Guard against silent FP64 fallback regression: compare mixed-input latency
-        // against an ordinary all-normal vector of the same shape (FP64 fallback is ~50-100x
-        // slower, while staying in prescaled mode matches ordinary latency within ~2x).
-        std::vector<float> x_ord(rows * kK, 1.0F);
-        const Buffer x_ord_dev(x_ord);
-        cudaEvent_t ev0 = nullptr;
-        cudaEvent_t ev1 = nullptr;
-        ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
-        ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
-        const auto time_runs = [&](const Buffer& x_buf) -> float {
-          for (int i = 0; i < 4; ++i) {
-            EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
-                                           .first = 0,
-                                           .outputs = kNOut,
-                                           .x = x_buf.as<float>(),
-                                           .rows = rows,
-                                           .x_stride = kK,
-                                           .y = y_dev.as<float>(),
-                                           .y_stride = kNOut,
-                                           .vector_path = decode::VectorPath::kAutoRows},
-                                          nullptr)
-                            .has_value());
-          }
-          EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
-          for (int i = 0; i < 16; ++i) {
-            EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
-                                           .first = 0,
-                                           .outputs = kNOut,
-                                           .x = x_buf.as<float>(),
-                                           .rows = rows,
-                                           .x_stride = kK,
-                                           .y = y_dev.as<float>(),
-                                           .y_stride = kNOut,
-                                           .vector_path = decode::VectorPath::kAutoRows},
-                                          nullptr)
-                            .has_value());
-          }
-          EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
-          EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
-          float ms = 0.0F;
-          EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
-          return ms / 16.0F;
-        };
-        const float ord_ms = time_runs(x_ord_dev);
-        const float mix_ms = time_runs(x_dev);
-        EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
-        EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
-        EXPECT_LT(mix_ms, std::max(0.05F, ord_ms * 10.0F))
-            << "mix_ms=" << mix_ms << " ord_ms=" << ord_ms;
       }
     }
   }
@@ -16087,52 +16062,67 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations) {
   }
 }
 
-// Higham forward-error & latency contract for single-output cancellation stress:
-// M=3, K=N=4096 with 1 cancelling column (col=3478, m=2: 2^17 - (2^17 + 2^-10)).
-// Verifies finite output within Higham bound, determinism, and fast latency.
-TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
-  constexpr std::uint64_t kSmallRows = 3;
-  constexpr std::uint64_t kK = 4096;
-  constexpr std::uint64_t kNOut = 4096;
-  constexpr std::uint64_t kCancelCol = 3478;
+// The single-output cancellation case: M=3, K=N=4096, unit weights, and with
+// `with_cancel_col` one column whose second half of K is -1.
+constexpr std::uint64_t kP1Rows = 3;
+constexpr std::uint64_t kP1K = 4096;
+constexpr std::uint64_t kP1NOut = 4096;
+constexpr std::uint64_t kP1CancelCol = 3478;
+
+template <class Rng>
+HostWeight MakeP1Weight(DecoderId id, bool with_cancel_col, Rng& rng) {
   const float kOne = 1.0F;
-  const float kEps = std::ldexp(1.0F, -10);
-  const auto make_p1_weight = [&](DecoderId id, bool with_cancel_col) {
-    HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
-    for (std::size_t i = 0; i < host.roles.size(); ++i) {
-      if (host.roles[i] == PartRole::kCodes) {
-        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x22U));
-        if (with_cancel_col) {
-          // Set second half of K (bytes [kK/4, kK/2)) of row kCancelCol to -1.0 (0xAA).
-          const std::size_t row_bytes = static_cast<std::size_t>(kK / 2U);
-          const std::size_t row_off = static_cast<std::size_t>(kCancelCol) * row_bytes;
-          std::fill(host.bytes[i].begin() + row_off + (row_bytes / 2U),
-                    host.bytes[i].begin() + row_off + row_bytes, static_cast<std::byte>(0xAAU));
-        }
-      } else if (host.roles[i] == PartRole::kBlockScales) {
-        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
-      } else if (host.roles[i] == PartRole::kTensorScale) {
-        for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
-             off += sizeof(float)) {
-          std::memcpy(host.bytes[i].data() + off, &kOne, sizeof(float));
-        }
+  HostWeight host = MakeWeight(id, kP1K, kP1NOut, 1, rng, /*tensor_scale=*/true, 1);
+  for (std::size_t i = 0; i < host.roles.size(); ++i) {
+    if (host.roles[i] == PartRole::kCodes) {
+      std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x22U));
+      if (with_cancel_col) {
+        // Set second half of K (bytes [K/4, K/2)) of the column to -1.0 (0xAA).
+        const std::size_t row_bytes = static_cast<std::size_t>(kP1K / 2U);
+        const std::size_t row_off = static_cast<std::size_t>(kP1CancelCol) * row_bytes;
+        std::fill(host.bytes[i].begin() + row_off + (row_bytes / 2U),
+                  host.bytes[i].begin() + row_off + row_bytes, static_cast<std::byte>(0xAAU));
+      }
+    } else if (host.roles[i] == PartRole::kBlockScales) {
+      std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+    } else if (host.roles[i] == PartRole::kTensorScale) {
+      for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size(); off += sizeof(float)) {
+        std::memcpy(host.bytes[i].data() + off, &kOne, sizeof(float));
       }
     }
-    return Upload(host);
-  };
-  std::vector<float> x_p1(kSmallRows * kK, 64.0F);
-  for (std::uint64_t r = 0; r < 2U; ++r) {
-    const auto base = static_cast<std::ptrdiff_t>(r * kK);
-    std::fill(x_p1.begin() + base, x_p1.begin() + base + static_cast<std::ptrdiff_t>(kK / 2U),
-              128.0F);
   }
-  x_p1[(2U * kK) + (kK / 2U)] = 64.0F + kEps;
+  return host;
+}
+
+std::vector<float> MakeP1Input(float eps) {
+  std::vector<float> x(kP1Rows * kP1K, 64.0F);
+  for (std::uint64_t r = 0; r < 2U; ++r) {
+    const auto base = static_cast<std::ptrdiff_t>(r * kP1K);
+    std::fill(x.begin() + base, x.begin() + base + static_cast<std::ptrdiff_t>(kP1K / 2U), 128.0F);
+  }
+  x[(2U * kP1K) + (kP1K / 2U)] = 64.0F + eps;
+  return x;
+}
+
+// Higham forward-error contract for single-output cancellation stress:
+// M=3, K=N=4096 with 1 cancelling column (col=3478, m=2: 2^17 - (2^17 + 2^-10)).
+// Verifies finite output within Higham bound and determinism; the repair's
+// latency is Nvfp4SmallMCancelGuardSingleOutputRepairFast.
+TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepair) {
+  constexpr std::uint64_t kSmallRows = kP1Rows;
+  constexpr std::uint64_t kK = kP1K;
+  constexpr std::uint64_t kNOut = kP1NOut;
+  constexpr std::uint64_t kCancelCol = kP1CancelCol;
+  const float kEps = std::ldexp(1.0F, -10);
+  const auto make_p1_weight = [&](DecoderId id, bool with_cancel_col) {
+    return Upload(MakeP1Weight(id, with_cancel_col, rng_));
+  };
+  std::vector<float> x_p1 = MakeP1Input(kEps);
   const double kCancelAbsSum = (static_cast<double>(kK) * 64.0) + static_cast<double>(kEps);
   const Buffer x_dev(x_p1);
   const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
   for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
     SCOPED_TRACE(std::format("rereview3_p1 id={}", decode::DecoderName(id)));
-    const auto w_ctrl = make_p1_weight(id, /*with_cancel_col=*/false);
     const auto w_cancel = make_p1_weight(id, /*with_cancel_col=*/true);
     std::vector<float> first_got;
     for (int launch = 0; launch < 4; ++launch) {
@@ -16170,6 +16160,18 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
         ASSERT_EQ(got, first_got) << "launch=" << launch;
       }
     }
+  }
+}
+
+// Label `timing`: one cancelling output must cost a per-output repair, not a
+// whole-row fallback, which only the launch's GPU time shows.
+TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
+  const Buffer x_dev(MakeP1Input(std::ldexp(1.0F, -10)));
+  const Buffer y_dev(kP1Rows * kP1NOut * sizeof(float));
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    SCOPED_TRACE(std::format("rereview3_p1 id={}", decode::DecoderName(id)));
+    const auto w_ctrl = Upload(MakeP1Weight(id, /*with_cancel_col=*/false, rng_));
+    const auto w_cancel = Upload(MakeP1Weight(id, /*with_cancel_col=*/true, rng_));
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
     ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
@@ -16178,12 +16180,12 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
       for (int i = 0; i < 4; ++i) {
         EXPECT_TRUE(decode::RunVector({.weight = dw.weight(),
                                        .first = 0,
-                                       .outputs = kNOut,
+                                       .outputs = kP1NOut,
                                        .x = x_dev.as<float>(),
-                                       .rows = kSmallRows,
-                                       .x_stride = kK,
+                                       .rows = kP1Rows,
+                                       .x_stride = kP1K,
                                        .y = y_dev.as<float>(),
-                                       .y_stride = kNOut,
+                                       .y_stride = kP1NOut,
                                        .vector_path = decode::VectorPath::kAutoRows},
                                       nullptr)
                         .has_value());
@@ -16192,12 +16194,12 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMCancelGuardSingleOutputRepairFast) {
       for (int i = 0; i < 16; ++i) {
         EXPECT_TRUE(decode::RunVector({.weight = dw.weight(),
                                        .first = 0,
-                                       .outputs = kNOut,
+                                       .outputs = kP1NOut,
                                        .x = x_dev.as<float>(),
-                                       .rows = kSmallRows,
-                                       .x_stride = kK,
+                                       .rows = kP1Rows,
+                                       .x_stride = kP1K,
                                        .y = y_dev.as<float>(),
-                                       .y_stride = kNOut,
+                                       .y_stride = kP1NOut,
                                        .vector_path = decode::VectorPath::kAutoRows},
                                       nullptr)
                         .has_value());
@@ -17067,33 +17069,17 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMInPlaceResidualRepairExact) {
   }
 }
 
-// Tile-local F32 register fallback timing & accuracy test: 1 overflowing tile
-// (tile 0 has 40 x 2^-25 + 40 x 16384 = 80 > 64 exceptions in BOTH prescaled
-// and unscaled modes, while staying in the F32-safe window) runs tile 0 via
-// Sm86AccumTileF32FromRegs1 and tiles 1..7 on FP16 MMA — zero whole-projection
-// FP64 latency cliff.
-TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32OverflowFast) {
+// Tile-local F32 register fallback: 1 overflowing tile (tile 0 has 40 x 2^-25 +
+// 40 x 16384 = 80 > 64 exceptions in BOTH prescaled and unscaled modes, while
+// staying in the F32-safe window) runs tile 0 via Sm86AccumTileF32FromRegs1 and
+// tiles 1..7 on FP16 MMA. Accuracy here; the latency is
+// Nvfp4SmallMTileLocalF32OverflowFast.
+TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32Overflow) {
   constexpr std::uint64_t kK = 4096;
   constexpr std::uint64_t kNOut = 4096;
-  std::uniform_real_distribution<float> norm_dist(std::ldexp(1.0F, -10), 2.0F);
-  const float kTwoNeg25 = std::ldexp(1.0F, -25);
   for (const std::uint64_t rows : {3ULL, 8ULL}) {
-    std::vector<float> x_ord(rows * kK);
-    for (std::uint64_t i = 0; i < rows * kK; ++i) {
-      x_ord[i] = (((i & 1U) == 0U) ? 1.0F : -1.0F) * norm_dist(rng_);
-    }
-    std::vector<float> x_ovf = x_ord;
-    // Tile 0 (k in [0, 128)): inject 40 x (+/-2^-25) and 40 x (+/-16384)
-    // across rows so BOTH prescaled and unscaled exception counts exceed 64
-    // (80 > 64) for any kWarpsK in {1, 2, 4}, without triggering Sm86ElemWholeF64.
-    for (std::uint64_t j = 0; j < 40U; ++j) {
-      const std::uint64_t r0 = j % rows;
-      const std::uint64_t k0 = (j / rows) * 2U;
-      x_ovf[(r0 * kK) + k0] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * kTwoNeg25;
-      x_ovf[(r0 * kK) + k0 + 1U] = (((j & 1U) == 0U) ? 1.0F : -1.0F) * 16384.0F;
-    }
-    const Buffer x_ord_dev(x_ord);
-    const Buffer x_ovf_dev(x_ovf);
+    const TileOverflowInputs x = MakeTileOverflowInputs(rows, kK, rng_);
+    const Buffer x_ovf_dev(x.overflowing);
     const Buffer y_dev(rows * kNOut * sizeof(float));
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
       SCOPED_TRACE(std::format("tile_f32_ovf rows={} id={}", rows, decode::DecoderName(id)));
@@ -17117,7 +17103,7 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32OverflowFast) {
         const auto wrow = w->row(0, o);
         for (std::uint64_t r = 0; r < rows; ++r) {
           double sum = 0.0;
-          const float* xp = x_ovf.data() + (r * kK);
+          const float* xp = x.overflowing.data() + (r * kK);
           for (std::uint64_t k = 0; k < kK; ++k) {
             sum += static_cast<double>(wrow[k]) * static_cast<double>(xp[k]);
           }
@@ -17128,54 +17114,89 @@ TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32OverflowFast) {
       }
       const double rel_rms = std::sqrt(err_sq / ref_sq);
       EXPECT_LT(rel_rms, 2.5e-4) << "rel_rms=" << rel_rms;
+    }
+  }
+}
 
-      cudaEvent_t ev0 = nullptr;
-      cudaEvent_t ev1 = nullptr;
-      ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
-      ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
-      const auto time_runs = [&](const Buffer& x_buf) -> float {
-        for (int i = 0; i < 4; ++i) {
-          EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
-                                         .first = 0,
-                                         .outputs = kNOut,
-                                         .x = x_buf.as<float>(),
-                                         .rows = rows,
-                                         .x_stride = kK,
-                                         .y = y_dev.as<float>(),
-                                         .y_stride = kNOut,
-                                         .vector_path = decode::VectorPath::kAutoRows},
-                                        nullptr)
-                          .has_value());
+// Label `timing`: an exception-buffer overflow must stay tile-local (case (b) of
+// Nvfp4SmallMIsolatesSubnormalAndMixedTinyActivations), not promote to whole-row FP64.
+TEST_F(DecodeGpuTest, Nvfp4SmallMExceptionOverflowTileLocalFast) {
+  constexpr std::uint64_t kSmallRows = 3;
+  constexpr std::uint64_t kK = 1024;
+  constexpr std::uint64_t kNOut = 256;
+  const Buffer x_ord_dev(std::vector<float>(kSmallRows * kK, 1.0F));
+  const Buffer x_ovf_dev(MakeExceptionOverflowInput(kSmallRows, kK));
+  const Buffer y_dev(kSmallRows * kNOut * sizeof(float));
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    SCOPED_TRACE(std::format("isolation_edge id={}", decode::DecoderName(id)));
+    HostWeight host = MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1);
+    const float kOne = 1.0F;
+    for (std::size_t i = 0; i < host.roles.size(); ++i) {
+      if (host.roles[i] == PartRole::kCodes) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x22U));
+      } else if (host.roles[i] == PartRole::kBlockScales) {
+        std::fill(host.bytes[i].begin(), host.bytes[i].end(), static_cast<std::byte>(0x38U));
+      } else if (host.roles[i] == PartRole::kTensorScale) {
+        for (std::size_t off = 0; off + sizeof(float) <= host.bytes[i].size();
+             off += sizeof(float)) {
+          std::memcpy(host.bytes[i].data() + off, &kOne, sizeof(float));
         }
-        EXPECT_EQ(cudaEventRecord(ev0), cudaSuccess);
-        for (int i = 0; i < 16; ++i) {
-          EXPECT_TRUE(decode::RunVector({.weight = w->weight(),
-                                         .first = 0,
-                                         .outputs = kNOut,
-                                         .x = x_buf.as<float>(),
-                                         .rows = rows,
-                                         .x_stride = kK,
-                                         .y = y_dev.as<float>(),
-                                         .y_stride = kNOut,
-                                         .vector_path = decode::VectorPath::kAutoRows},
-                                        nullptr)
-                          .has_value());
-        }
-        EXPECT_EQ(cudaEventRecord(ev1), cudaSuccess);
-        EXPECT_EQ(cudaEventSynchronize(ev1), cudaSuccess);
-        float ms = 0.0F;
-        EXPECT_EQ(cudaEventElapsedTime(&ms, ev0, ev1), cudaSuccess);
-        return ms / 16.0F;
-      };
-      const float ord_ms = time_runs(x_ord_dev);
-      const float ovf_ms = time_runs(x_ovf_dev);
-      EXPECT_EQ(cudaEventDestroy(ev0), cudaSuccess);
-      EXPECT_EQ(cudaEventDestroy(ev1), cudaSuccess);
+      }
+    }
+    const auto w = Upload(host);
+    float ord_ms = 0.0F;
+    float ovf_ms = 0.0F;
+    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ord_dev.as<float>(), y_dev.as<float>(), ord_ms);
+    TimeRunVector(w->weight(), kNOut, kSmallRows, kK, x_ovf_dev.as<float>(), y_dev.as<float>(), ovf_ms);
+    EXPECT_LT(ovf_ms, std::max(0.05F, ord_ms * 4.0F))
+        << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
+  }
+}
+
+// Label `timing`: guard against a silent FP64 fallback on the mixed-tiny input
+// (the fallback is ~50-100x slower; prescaled mode matches ordinary latency within ~2x).
+TEST_F(DecodeGpuTest, Nvfp4SmallMMixedTinyPrescaledFast) {
+  constexpr std::uint64_t kK = 4096;
+  constexpr std::uint64_t kNOut = 512;
+  for (const std::uint64_t rows : {6ULL, 8ULL}) {
+    const Buffer x_dev(MakeMixedTinyInput(rows, kK, rng_));
+    const Buffer x_ord_dev(std::vector<float>(rows * kK, 1.0F));
+    const Buffer y_dev(rows * kNOut * sizeof(float));
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("rereview_f1 rows={} id={}", rows, decode::DecoderName(id)));
+      const auto w = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      float ord_ms = 0.0F;
+      float mix_ms = 0.0F;
+      TimeRunVector(w->weight(), kNOut, rows, kK, x_ord_dev.as<float>(), y_dev.as<float>(), ord_ms);
+      TimeRunVector(w->weight(), kNOut, rows, kK, x_dev.as<float>(), y_dev.as<float>(), mix_ms);
+      EXPECT_LT(mix_ms, std::max(0.05F, ord_ms * 10.0F))
+          << "mix_ms=" << mix_ms << " ord_ms=" << ord_ms;
+    }
+  }
+}
+
+// Label `timing`.
+TEST_F(DecodeGpuTest, Nvfp4SmallMTileLocalF32OverflowFast) {
+  constexpr std::uint64_t kK = 4096;
+  constexpr std::uint64_t kNOut = 4096;
+  for (const std::uint64_t rows : {3ULL, 8ULL}) {
+    const TileOverflowInputs x = MakeTileOverflowInputs(rows, kK, rng_);
+    const Buffer x_ord_dev(x.ordinary);
+    const Buffer x_ovf_dev(x.overflowing);
+    const Buffer y_dev(rows * kNOut * sizeof(float));
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+      SCOPED_TRACE(std::format("tile_f32_ovf rows={} id={}", rows, decode::DecoderName(id)));
+      const auto w = Upload(MakeWeight(id, kK, kNOut, 1, rng_, /*tensor_scale=*/true, 1));
+      float ord_ms = 0.0F;
+      float ovf_ms = 0.0F;
+      TimeRunVector(w->weight(), kNOut, rows, kK, x_ord_dev.as<float>(), y_dev.as<float>(), ord_ms);
+      TimeRunVector(w->weight(), kNOut, rows, kK, x_ovf_dev.as<float>(), y_dev.as<float>(), ovf_ms);
       EXPECT_LT(ovf_ms, std::max(0.08F, ord_ms * 3.0F))
           << "ovf_ms=" << ovf_ms << " ord_ms=" << ord_ms;
     }
   }
 }
+
 // Regression (M3.7 re-review Findings #4 and #5 on W4A8):
 // - Precomputed per-row row_unsafe[t] in Scratch preserves quantized==true reuse
 //   (including rows > 8 multi-launch), D-092 row-invariance on mixed safe/unsafe

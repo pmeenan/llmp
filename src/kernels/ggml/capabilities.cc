@@ -9460,6 +9460,12 @@ bool CompiledForBlockScaledMma(std::uint32_t arch) {
   return ::llmp::kernels::CompiledForBlockScaledMma(arch);
 }
 
+bool BlockScaledMmaRuns(std::uint32_t arch, std::uint32_t needs) {
+  const std::uint32_t required = execution::kBlockScaledMma | needs;
+  return (execution::FeaturesForArch(arch) & required) == required &&
+         CompiledForBlockScaledMma(arch);
+}
+
 bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t columns) {
   // MMVQ_MAX_BATCH_SIZE (mmvq.cuh), and the compute capabilities upstream
   // tunes for (common.cuh GGML_CUDA_CC_*).

@@ -20,6 +20,7 @@
 #include "cutlass/epilogue/thread/linear_combination.h"
 #include "cutlass/gemm/device/gemm_grouped.h"
 #include "cutlass/gemm/kernel/default_gemm_grouped.h"
+#include "execution/registry.h"
 #include "kernels/exl3/grouped_moe.h"
 
 namespace llmp::kernels::exl3::grouped {
@@ -48,7 +49,22 @@ using GemmBF16_64 = GroupedGemm<cutlass::bfloat16_t, 8, 64, 32>;
 
 constexpr unsigned kRouteThreads = 1024;
 
-// Helper to launch a kernel with Programmatic Dependent Launch (PDL) on SM 9.0+.
+// Whether device `dev` supports programmatic dependent launch, by the central
+// capability probe (execution::FeaturesForArch), never its architecture.
+bool DeviceSupportsPdl(int dev) {
+  int major = 0;
+  int minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return (execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor)) &
+          execution::kPdl) != 0U;
+}
+
+// Helper to launch a kernel with Programmatic Dependent Launch (PDL) where the
+// device supports it and its image carries the grid-dependency code.
 template <typename Kernel, typename... Args>
 cudaError_t LaunchWithPdl(Kernel kernel, dim3 grid, dim3 block, std::size_t smem,
                           cudaStream_t stream, Args&&... args) {
@@ -58,24 +74,18 @@ cudaError_t LaunchWithPdl(Kernel kernel, dim3 grid, dim3 block, std::size_t smem
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
     int state = pdl_by_device[dev].load(std::memory_order_relaxed);
     if (state == 0) {
-      int major = 0;
       cudaFuncAttributes attrs{};
-      const bool ok =
-          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-          major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
-          attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+      const bool ok = DeviceSupportsPdl(dev) && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+                      attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
       state = ok ? 2 : 1;
       pdl_by_device[dev].store(state, std::memory_order_relaxed);
     }
     use_pdl = state == 2;
   } else {
-    int major = 0;
     cudaFuncAttributes attrs{};
-    use_pdl = dev >= 0 &&
-              cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
-                  cudaSuccess &&
-              major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
-              attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+    use_pdl = dev >= 0 && DeviceSupportsPdl(dev) &&
+              cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess && attrs.binaryVersion >= 90 &&
+              attrs.ptxVersion >= 90;
   }
   if (use_pdl) {
     cudaLaunchConfig_t config{};

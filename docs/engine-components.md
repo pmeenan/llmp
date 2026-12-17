@@ -3880,6 +3880,10 @@ stage's layout. When the source supplies a prepared execution identity,
 `ModelRunner::Setup` folds it into that same opaque layout once, before
 registration. Both kept-record validation and slot adoption/checkpoint restore
 therefore reject a different declared backend, tuning or numerical domain.
+The startup kernel micro-tuner records each workload's result (winners or
+none) under `<state>/tuning/kernels/` and later starts reuse it unraced, so
+timing noise never changes a restart's tuning and with it the identity
+(RE-110).
 The fold reuses the existing digest storage; legacy/null sources retain their
 original layout. Ordinary serving currently supplies no required execution
 domain, so this is protection for sources that actually declare one, not a

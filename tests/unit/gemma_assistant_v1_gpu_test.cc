@@ -297,6 +297,7 @@ TEST_P(GemmaAssistantV1Gpu, PublishedPairMatchesTheFrozenDigests) {
   if (!target || !assistant) {
     GTEST_FAIL() << "no published v1 " << profile.target << " and its assistant in " << store;
   }
+  LLMP_SKIP_UNLESS_PUBLISHED(profile.target, profile.assistant);
   const auto v1 = RunArm(profile, {store, *target, *assistant});
   ASSERT_TRUE(v1) << (v1 ? "" : v1.error());
   ts::FrozenDigests frozen(std::string("gemma_assistant_") + profile.name);

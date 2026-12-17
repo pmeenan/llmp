@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/registry.h"
 #include "kernels/exl3/launch.h"
 #include "kernels/exl3/packed_tuning.h"
 #include "kernels/exl3/validate.h"
@@ -516,7 +517,10 @@ void RunGemvGemmCrossover(cudaStream_t native, const ex::PackedCapacity& cap,
         args.y[0] = y1.ptr();
         args.size_n[0] = s.n;
         const int st = llmp_exl3::Gemv128PdlLaunch(args, s.bits, 2, s.out == ex::Output::kF32,
-                                                   cap.sms, ex::kLockBytes, native);
+                                                   cap.sms, ex::kLockBytes,
+                                                   (llmp::execution::FeaturesForArch(cap.arch) &
+                                                    llmp::execution::kPdl) != 0U,
+                                                   native);
         Require(st == 0, "Gemv128PdlLaunch count=1");
       };
 
@@ -571,7 +575,10 @@ void RunGemvGemmCrossover(cudaStream_t native, const ex::PackedCapacity& cap,
         args.y[1] = DevicePtr(y2.address() + m_y1_bytes);
         args.size_n[1] = s.n;
         const int st = llmp_exl3::Gemv128PdlLaunch(args, s.bits, 2, s.out == ex::Output::kF32,
-                                                   cap.sms, ex::kLockBytes, native);
+                                                   cap.sms, ex::kLockBytes,
+                                                   (llmp::execution::FeaturesForArch(cap.arch) &
+                                                    llmp::execution::kPdl) != 0U,
+                                                   native);
         Require(st == 0, "Gemv128PdlLaunch count=2");
       };
 

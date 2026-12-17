@@ -820,6 +820,7 @@ TEST(Qwen38JoinedMtpGpu, OwnedUnequalPendingRestoresAndChangedInputCapture) {
   if (ts::V1IdNamed("qwen38-modelopt") != kTarget ||
       ts::V1IdNamed("qwen38-modelopt-mtp") != kDrafter)
     GTEST_FAIL() << "no Qwen3.8 ModelOpt v1 target and MTP drafter in " << ts::V1Store();
+  LLMP_SKIP_UNLESS_PUBLISHED(kTarget, kDrafter);
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available);
   ASSERT_GE(*available, kDomain + rt::kUncountedMargin);

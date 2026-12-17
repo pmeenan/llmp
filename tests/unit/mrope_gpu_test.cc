@@ -246,6 +246,7 @@ class MropeGpu : public ::testing::Test {
     } else {
       const auto id = llmp::test_support::V1IdNamed("qwen38-27b-q4_k_m");
       if (!id) GTEST_FAIL() << "no published v1 qwen38-27b-q4_k_m";
+      LLMP_SKIP_UNLESS_PUBLISHED(*id);
       published = llmp::test_support::V1Store();
       artifact_ = *id;
     }

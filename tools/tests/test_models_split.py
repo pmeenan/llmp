@@ -51,8 +51,10 @@ class Partition(unittest.TestCase):
         shares = split.partition(["unit.Dsv4EngineTarget", "unit.Qwen38EngineServingGpu"], ["a", "b"],
                                  known, held, {})
         self.assertEqual(self.families(shares), {"a": ["qwen38"], "b": ["dsv4"]})
-        with self.assertRaises(split.SetupError):
-            split.partition(["unit.Dsv4EngineTarget"], ["a"], known, {"a": ALL - {"deepseek"}}, {})
+        # No host holds them all: the group still runs, where the fewest are missing.
+        held = {"a": ALL - {"deepseek", "dspark"}, "b": ALL - {"dspark"}}
+        shares = split.partition(["unit.Dsv4EngineTarget"], ["a", "b"], known, held, {})
+        self.assertEqual(self.families(shares), {"a": [], "b": ["dsv4"]})
 
     def test_pins_choose_the_host(self):
         shares = split.partition(["unit.Dsv4EngineTarget", "unit.Qwen38EngineServingGpu"], ["a", "b"],
@@ -100,6 +102,19 @@ class Partition(unittest.TestCase):
     def test_skipped_cases_are_read_once(self):
         text = "12: [  SKIPPED ] A.b (0 ms)\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] A.b\n"
         self.assertEqual(split.skipped_cases(text), ["A.b"])
+
+    def test_absent_models_are_their_own_category(self):
+        text = ("[ RUN      ] A.gone\nx.cc:5: Skipped\nmodel absent: published v1 artifact gemma3 is not in /s\n\n"
+                "[  SKIPPED ] A.gone (0 ms)\n[ RUN      ] A.other\nx.cc:9: Skipped\nno device\n"
+                "[  SKIPPED ] A.other (0 ms)\n[ RUN      ] A.bad\nx.cc:7: Failure\n[  FAILED  ] A.bad (3 ms)\n")
+        self.assertEqual(split.absent_cases(text),
+                         {"A.gone": ["model absent: published v1 artifact gemma3 is not in /s"]})
+
+    def test_a_suite_skipped_by_return_code_completed(self):
+        xml = ('<testsuite><testcase name="unit.A" status="notrun"><skipped message="SKIP_RETURN_CODE=77"/>'
+               '</testcase><testcase name="unit.B" status="notrun"><skipped message="Disabled"/></testcase>'
+               '</testsuite>')
+        self.assertEqual(split.completed_suites(xml), {"unit.A"})
 
     def test_a_failed_list_write_on_the_second_host_kills_the_first_hosts_job(self):
         jobs = [split.Job("a", "t-a", ["dsv4"], ["unit.Dsv4EngineTarget"], 600.0, ["--gpu"]),

@@ -82,7 +82,7 @@ TEST(MingImageServing, RealWeightsGenerateAndRefuseUnsupported) {
             "be69bc1ce9c00c624bb9523e9bd330af1f79d33e54bbd75d3c2ecccda6e27a44");
   std::error_code ec;
   if (!fs::is_directory(store / comp_id, ec)) {
-    GTEST_SKIP() << "Ming-Image composition " << comp_id << " not present in " << store;
+    GTEST_SKIP() << "model absent: Ming-Image composition " << comp_id << " not present in " << store;
   }
 
   const std::uint32_t size = EnvUintOr("LLMP_TEST_MING_IMAGE_SIZE", 512);

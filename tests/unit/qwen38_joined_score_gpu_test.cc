@@ -1023,6 +1023,7 @@ void Screen(TeacherPolicy policy) {
   ASSERT_FALSE(retirement_failed) << "prior owner retirement remains unknown";
   if (ts::V1IdNamed("qwen38-modelopt") != kArtifact)
     GTEST_FAIL() << "no Qwen3.8 ModelOpt v1 target in " << ts::V1Store();
+  LLMP_SKIP_UNLESS_PUBLISHED(kArtifact);
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available);
   ASSERT_GE(*available, kDomainBytes + rt::kUncountedMargin);

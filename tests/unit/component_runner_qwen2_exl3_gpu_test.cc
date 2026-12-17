@@ -963,6 +963,11 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                : "exl3-screen-ids.i64le");
   }
   ASSERT_FALSE(ids_path.empty());
+  if (corpus && corpus_chunk_rows == 8 && !reference_quality) {
+    // An absent model is reported as such before a lost reference input.
+    LLMP_SKIP_UNLESS_PUBLISHED(mixed_rate ? "qwen2-exl3-4.5" : "qwen2-exl3-4.0");
+    if (const auto lost = ts::LostReferenceInput(ids_path); !lost.empty()) GTEST_SKIP() << lost;
+  }
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available.has_value()) << "unknown physical availability";
   ASSERT_TRUE(FitsDomain(*available)) << "the complete domain and driver margin do not fit";
@@ -1072,6 +1077,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   // v0 import also met, bit for bit).
   const std::string store = ts::V1Store();
   const auto mapped = ts::V1IdNamed(mixed_rate ? "qwen2-exl3-4.5" : "qwen2-exl3-4.0");
+  LLMP_SKIP_UNLESS_PUBLISHED(mixed_rate ? "qwen2-exl3-4.5" : "qwen2-exl3-4.0");
   if (!mapped) GTEST_FAIL() << "no published v1 EXL3 fixture in " << store;
   const std::string artifact_id = *mapped;
   const fs::path root = fs::path(store) / artifact_id;

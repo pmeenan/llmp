@@ -120,6 +120,7 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   void SetUp() override {
     const std::filesystem::path installed = llmp::test_support::V1Store();
     const std::string artifact = Published(ArtifactName());
+    LLMP_SKIP_UNLESS_PUBLISHED(ArtifactName());
     if (artifact.empty()) GTEST_FAIL() << "no published v1 Gemma 4 in " << installed;
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -142,6 +143,7 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     if (Assistant()) {
       const std::string assistant =
           Published(GetParam() == 26 ? "gemma26-assistant" : "gemma31-assistant");
+      LLMP_SKIP_UNLESS_PUBLISHED(GetParam() == 26 ? "gemma26-assistant" : "gemma31-assistant");
       if (assistant.empty()) GTEST_FAIL() << "no published v1 Gemma 4 assistant in " << installed;
       entry.drafter = assistant;
     }
@@ -1827,6 +1829,7 @@ TEST_P(Gemma4ServingGpu, CallbackStopPublishesCompletedPeerAndReleasesEachSample
 }
 
 TEST_P(Gemma4ServingGpu, CrossVariantKeptTagIsRejectedBeforeAdoptionWhilePeerRestores) {
+  LLMP_SKIP_UNLESS_PUBLISHED(OtherName(GetParam()));
   ASSERT_TRUE(Select(2));
   std::vector<float> first, peer;
   ASSERT_TRUE(Branch(0).Prefill(prompt, first));
@@ -2009,6 +2012,7 @@ TEST_P(Gemma4ServingGpu, CapacityRefusalPreservesCompletedPrefixAndPeerProgress)
 }
 
 TEST_P(Gemma4ServingGpu, PausedGenerationSurvivesOppositeProfileSwitchAndOwnedOutput) {
+  LLMP_SKIP_UNLESS_PUBLISHED(OtherName(GetParam()));
   auto opposite = config.models[0];
   opposite.name = "other";
   opposite.artifact = Published(OtherName(GetParam()));

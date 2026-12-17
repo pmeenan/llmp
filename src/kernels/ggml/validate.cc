@@ -285,6 +285,22 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
   return {};
 }
 
+bool StridedBatchedF16Gemm(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
+      node->src[1] == nullptr) {
+    return false;
+  }
+  const ggml_tensor* w = node->src[0];
+  const ggml_tensor* x = node->src[1];
+  if (w->type != GGML_TYPE_F16 || w->ne[3] != 1 || w->ne[2] <= 1 || x->ne[1] < 2 ||
+      !ggml_is_contiguous(node)) {
+    return false;
+  }
+  const std::size_t w_row = static_cast<std::size_t>(w->ne[0]) * ggml_type_size(w->type);
+  const std::size_t x_row = static_cast<std::size_t>(x->ne[0]) * ggml_type_size(x->type);
+  return (w->ne[1] <= 1 || w->nb[1] >= w_row) && x->nb[1] >= x_row;
+}
+
 std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
   if (auto checked = CheckMulMatInto(node, node, /*cublas=*/true, /*bf16_vec=*/true); !checked) {
     return checked;

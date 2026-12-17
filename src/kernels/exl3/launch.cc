@@ -426,7 +426,7 @@ std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
     const int status = llmp_exl3::Gemv128PdlLaunch(args, o.weights.bits,
                                                    UpstreamCodebook(o.weights.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
-                                                   *stream);
+                                                   (features_ & execution::kPdl) != 0U, *stream);
     if (status == 0) {
       return End({});
     }
@@ -545,7 +545,7 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
     const int status = llmp_exl3::Gemv128PdlLaunch(args, o.first.bits,
                                                    UpstreamCodebook(o.first.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
-                                                   *stream);
+                                                   (features_ & execution::kPdl) != 0U, *stream);
     if (status == 0) {
       return End({});
     }
@@ -644,7 +644,7 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
     }
     const int status = llmp_exl3::Gemv128PdlLaunch(args, w0.bits, UpstreamCodebook(w0.codebook),
                                                    o.output == Output::kF32, sm_count_, kLockBytes,
-                                                   *stream);
+                                                   (features_ & execution::kPdl) != 0U, *stream);
     if (status == 0) {
       return End({});
     }
@@ -871,9 +871,12 @@ std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands&
   if (auto checked = CheckCoop(o); !checked) return checked;
   auto stream = Begin();
   if (!stream) return std::unexpected(stream.error());
+  const MoeCoopChoices choices = MoeCoopChoicesFor(features_);
   const int status = llmp_exl3::MoeCoopLaunch(
       CoopArgs(o), CoopRate(o.bits_gu, o.half_gu), CoopRate(o.bits_d, o.half_d),
-      UpstreamCodebook(o.codebook), sm_count_, cc_class_ == CcClass::kBlackwell, *stream);
+      UpstreamCodebook(o.codebook), sm_count_,
+      llmp_exl3::MoeCoopDevice{.narrow_short_k = choices.narrow_short_k, .pdl = choices.pdl},
+      *stream);
   if (status == 1) return End(Rejected("the fused MoE refused its launch arguments"));
   return End(status == 0 ? std::expected<void, KernelFailure>{}
                          : Fault("the fused MoE launch failed"));
@@ -1156,7 +1159,9 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
-      sms < 1 || major < 8) {
+      sms < 1 ||
+      (execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor)) &
+       execution::kF16Mma) == 0U) {
     (void)cudaGetLastError();
     return std::unexpected("packed EXL3 occupancy requires a current compiled CUDA device");
   }

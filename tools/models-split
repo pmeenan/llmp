@@ -16,10 +16,12 @@ The `models` tests (with -R, those its regex also matches) are grouped by
 model (tests/unit/model_groups.json, which CMake also reads to label the
 suites `model:<group>` and `models-large`: a test belongs to the first group
 whose regex matches its name, the rest to `other`), and each group goes whole
-to one host: a group that needs v1 artifacts goes only to a host whose
-published store holds them all, and the groups are balanced by their expected
-time (the hosts' CTest cost data, a suite's estimated from its cases' entries
-until it has its own).
+to one host: among the hosts whose published store is missing the fewest of
+the group's v1 artifacts, and the groups are balanced by their expected time
+(the hosts' CTest cost data, a suite's estimated from its cases' entries until
+it has its own). Models are not kept on the Sparks (owner, 2026-12-16): a case
+whose model is absent skips with a `model absent:` line naming the import or
+stage command, and the summary lists it under `model absent`.
 
 `--class split` (the default; owner, 2026-11-17) runs the groups whose
 measured peak (the table's `peak_gb`) is above `large_gb` (80 GiB), or not
@@ -34,7 +36,7 @@ group already known to be large or named by `--exclusive`), and prints each
 group's `host_peak_used` from spark-job's record; with `--write` it stores the
 peaks, in GiB rounded up, in the table. Run it on idle hosts: the peak is the
 host's, not the job's alone. Exit status: 0 when every job succeeded with no
-unexpected skip, 3 when they passed but skipped a case not in EXPECTED_SKIPS
+skip but absent models and EXPECTED_SKIPS, 3 when they passed but skipped a case not in EXPECTED_SKIPS
 (every skip is named in the summary), 1 when one failed or could not start
 (the others are then killed), 2 for a usage or setup error. Each job's
 --timeout is twice its expected time plus 10 min, at least 3600 s, unless
@@ -225,13 +227,13 @@ def partition(tests: list[str], hosts: list[str], known: dict[str, float], held:
     shares: dict[str, list[tuple]] = {h: [] for h in hosts}
     load = {h: 0.0 for h in hosts}
     for family, members, total in sorted(groups.values(), key=lambda g: -g[2]):
-        able = [h for h in hosts if needs(family) <= held[h]]
         if family[0] in pins:
-            able = [h for h in able if h == pins[family[0]]]
-        if not able:
-            missing = {h: sorted(needs(family) - held[h]) for h in hosts}
-            raise SetupError(f"no host can run family {family[0]}: missing artifacts {missing}"
-                             + (f" (pinned to {pins[family[0]]})" if family[0] in pins else ""))
+            able = [h for h in hosts if h == pins[family[0]]]
+            if not able:
+                raise SetupError(f"family {family[0]} is pinned to {pins[family[0]]}, which is not in --hosts")
+        else:
+            missing = {h: len(needs(family) - held[h]) for h in hosts}
+            able = [h for h in hosts if missing[h] == min(missing.values())]
         host = min(able, key=lambda h: load[h])
         shares[host].append((family, members, total))
         load[host] += total
@@ -243,6 +245,25 @@ def skipped_cases(text: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"^(?:\d+: )?\[  SKIPPED \] ([^\s,]+\.[^\s,]+)", text, re.M)))
 
 
+
+
+def absent_cases(text: str) -> dict[str, list[str]]:
+    """The skipped GoogleTest cases whose skip message says their model is absent, each with its
+    `model absent:` lines (tests/support/v1_frozen.h, staged_source.h)."""
+    out: dict[str, list[str]] = {}
+    block: list[str] = []
+    for raw in text.splitlines():
+        line = re.sub(r"^\d+: ", "", raw)
+        if line.startswith("[ RUN      ]"):
+            block = []
+        elif m := re.match(r"\[  SKIPPED \] ([^\s,]+\.[^\s,]+) \(\d+ ms\)", line):
+            found = [x for x in block if x.startswith("model absent: ")]
+            if found:
+                out[m.group(1)] = list(dict.fromkeys(found))
+            block = []
+        else:
+            block.append(line)
+    return out
 
 
 def wait_job(host: str, name: str) -> subprocess.CompletedProcess:
@@ -279,17 +300,28 @@ def completed_suites(xml: str) -> set[str] | None:
     for tc in root.iter("testcase"):
         name = tc.attrib.get("name")
         status = tc.attrib.get("status", "run")
-        if name and status not in ("notrun", "disabled"):
+        # A suite whose every case skipped exits 77: CTest writes it notrun, but it ran.
+        skip = tc.find("skipped")
+        by_code = skip is not None and skip.attrib.get("message", "").startswith("SKIP_RETURN_CODE")
+        if name and (by_code or status not in ("notrun", "disabled")):
             ran.add(name)
     return ran
+
+
+def junit_output(xml: str) -> str:
+    """The tests' output in a CTest JUnit file, unescaped; empty when it does not parse."""
+    try:
+        return "\n".join(e.text or "" for e in ET.fromstring(xml).iter("system-out"))
+    except ET.ParseError:
+        return ""
 
 
 def summary(job: Job, tree: str) -> tuple[str, str]:
     """Waits for the job; its outcome (done, incomplete or failed) and its summary.
 
-    A job that passed with skipped cases is incomplete: a skip in the models
-    set means a missing checkpoint or artifact, so the set did not run whole
-    (RE-053). A job whose JUnit XML is missing/malformed or omits any selected
+    A case skipped because its model is absent is listed with the command that
+    brings the model. A job that passed with any other skipped case not in
+    EXPECTED_SKIPS is incomplete (RE-053). A job whose JUnit XML is missing/malformed or omits any selected
     suite fails. The cases come from the job's own JUnit file (jobs of one tree
     run at once, so LastTest.log is not theirs alone).
     """
@@ -307,10 +339,17 @@ def summary(job: Job, tree: str) -> tuple[str, str]:
         elif keep and keep[-1].startswith("The following tests") and line.startswith("\t"):
             keep.append(line)
     skipped = skipped_cases(xml)
-    unexpected = [c for c in skipped if c not in EXPECTED_SKIPS]
+    absent = absent_cases(junit_output(xml) or xml)
+    unexpected = [c for c in skipped if c not in EXPECTED_SKIPS and c not in absent]
     for case in skipped:
-        keep.append(f"skipped: {case}" + (f" (expected: {EXPECTED_SKIPS[case]})" if case in EXPECTED_SKIPS
-                                          else " (NOT EXPECTED)"))
+        if case not in absent:
+            keep.append(f"skipped: {case}" + (f" (expected: {EXPECTED_SKIPS[case]})" if case in EXPECTED_SKIPS
+                                              else " (NOT EXPECTED)"))
+    if absent:
+        keep.append(f"model absent: {len(absent)} case{'s' if len(absent) != 1 else ''} skipped")
+        for case, lines in absent.items():
+            keep.append(f"  {case}")
+            keep += [f"    {x.removeprefix('model absent: ')}" for x in lines]
     completed = completed_suites(xml)
     missing: list[str] = []
     if completed is None:
@@ -343,7 +382,7 @@ def start_job(job: Job, args, ctest_args: list[str]) -> None:
     # Each CTest test here is one `models` suite, which loads its checkpoint: a longer per-test
     # timeout than spark-job's default 900 s (RE-089), still far below the job's.
     test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {shlex.quote(PRESET)} --locked -- --tests-from-file \"$HOME\"/{q_listing} "
-            f"--output-junit \"$HOME\"/{q_junit} {shlex.join(ctest_args)}").strip()
+            f"--test-output-size-passed 4194304 --test-output-size-failed 4194304 --output-junit \"$HOME\"/{q_junit} {shlex.join(ctest_args)}").strip()
     timeout = args.timeout or share_timeout(job.expected)
     # -C names the tree; each job is its own owner under it (spark-job admits one waiting ticket per owner,
     # and a split sweep's jobs are meant to wait side by side).

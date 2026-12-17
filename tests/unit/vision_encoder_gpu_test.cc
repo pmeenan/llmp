@@ -172,6 +172,7 @@ class VisionEncoderGpu : public ::testing::Test {
   void SetUp() override {
     const auto id = llmp::test_support::V1IdNamed("gemma3-vision");
     if (!id) GTEST_FAIL() << "no published v1 gemma3-vision in " << llmp::test_support::V1Store();
+    LLMP_SKIP_UNLESS_PUBLISHED("gemma3-vision", "gemma3");
     vision_ = *id;
     const fs::path published = llmp::test_support::V1Store();
     std::error_code error;
@@ -459,6 +460,7 @@ class VisionEncoderGpuGemma4 : public ::testing::TestWithParam<Gemma4Tower> {
     if (!id)
       GTEST_FAIL() << "no published v1 " << GetParam().artifact << " in "
                    << llmp::test_support::V1IdsPath();
+    LLMP_SKIP_UNLESS_PUBLISHED(*id);
     const fs::path published = llmp::test_support::V1Store();
     std::error_code error;
     ASSERT_TRUE(fs::is_directory(published / *id, error)) << published / *id;

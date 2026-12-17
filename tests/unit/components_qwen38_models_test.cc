@@ -174,7 +174,12 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
   const auto& p = fm::Qwen38Flash();
   std::optional<std::vector<std::vector<std::string>>> kinds;
   std::size_t opened = 0;
+  std::string absent;
   for (const std::string_view name : {"qwen38-modelopt", "qwen38-gguf"}) {
+    if (const auto missing = llmp::test_support::AbsentPublishedOf(name); !missing.empty()) {
+      absent += missing;
+      continue;
+    }
     SCOPED_TRACE(name);
     auto t = Open(name);
     if (!t) continue;
@@ -273,12 +278,15 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
     ASSERT_TRUE(commit.has_value()) << commit.error();
     EXPECT_EQ(Count(commit->graph, llmp::ir::Op::kGatedDeltaNet), 36U);
   }
+  if (opened == 0 && !absent.empty()) GTEST_SKIP() << absent;
   if (opened == 0) GTEST_FAIL() << "no Qwen3.8 v1 artifact in " << llmp::test_support::V1Store();
   ASSERT_TRUE(kinds.has_value());
   EXPECT_EQ(kinds->size(), p.layers);
+  if (!absent.empty()) GTEST_SKIP() << absent;
 }
 
 TEST(ComponentsQwen38Models, TheMtpDrafterComposesWithItsTargets) {
+  LLMP_SKIP_UNLESS_PUBLISHED("qwen38-modelopt", "qwen38-modelopt-mtp");
   const auto& p = fm::Qwen38Flash();
   auto drafter = OpenNamed("qwen38-modelopt-mtp");
   if (!drafter) GTEST_FAIL() << "no Qwen3.8 MTP v1 drafter in " << llmp::test_support::V1Store();
@@ -350,6 +358,7 @@ TEST(ComponentsQwen38Models, TheMtpDrafterComposesWithItsTargets) {
 // Their small fixed tensors (recurrent and convolution state) pack; each
 // tensor of an extent or more starts on its own.
 TEST(ComponentsQwen38Models, ServingStateLayouts) {
+  LLMP_SKIP_UNLESS_PUBLISHED("qwen38-modelopt", "qwen38-modelopt-mtp", "qwen38-gguf");
   auto drafter = OpenNamed("qwen38-modelopt-mtp");
   auto t = Open("qwen38-modelopt");
   auto gguf = Open("qwen38-gguf");

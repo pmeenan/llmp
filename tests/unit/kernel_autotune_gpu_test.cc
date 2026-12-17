@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "execution/registry.h"
@@ -87,7 +89,10 @@ TEST(KernelAutotuneGpuTest, Exl3DeviceGemvPlanRespectsTunedOverride) {
   EXPECT_FALSE(forced_off.has_value());
 }
 
-TEST(KernelAutotuneGpuTest, RealStreamEventTimingBoundedInMemory) {
+// Races two fills of different sizes through the real stream-event timer.
+// `bound_time` adds the startup budget and the measured winner, which hold
+// only on an unshared GPU; without it the race runs to completion.
+void RaceRealStreamFills(bool bound_time) {
   auto dev = providers::OpenDevice(0);
   ASSERT_TRUE(dev.has_value());
   auto facts = providers::QueryDeviceFacts(0);
@@ -164,16 +169,51 @@ TEST(KernelAutotuneGpuTest, RealStreamEventTimingBoundedInMemory) {
 
   AutotuneOptions opts;
   opts.rows_to_tune = {1, 2, 4, 8, 16};
-  opts.max_total_ms = 50.0;
+  opts.max_total_ms = bound_time ? 50.0 : 0.0;
 
   auto res = RunStartupAutotune(sel, shapes, timer, opts);
   ASSERT_TRUE(res.has_value());
-  EXPECT_LT(res->elapsed_ms, 50.0);
-  EXPECT_EQ(res->winners_found, 5U);
-  EXPECT_EQ(res->tuned.shapes()[0].implementation, "gpu.bench.fast");
+  if (bound_time) {
+    EXPECT_LT(res->elapsed_ms, 50.0);
+    EXPECT_EQ(res->winners_found, 5U);
+    ASSERT_FALSE(res->tuned.shapes().empty());
+    EXPECT_EQ(res->tuned.shapes()[0].implementation, "gpu.bench.fast");
+  } else {
+    // Both candidates of all five row counts, each a positive event duration.
+    EXPECT_EQ(res->shapes_tested, 5U);
+    EXPECT_EQ(res->candidates_timed, 10U);
+    EXPECT_EQ(res->candidates_succeeded, 10U) << res->last_error;
+
+    // The budget: once it has passed, no further candidate is timed.
+    opts.max_total_ms = 20.0;
+    std::size_t calls = 0;
+    const CandidateTimer outlasts_budget =
+        [&](std::string_view impl, const AutotuneShapeCandidate& shape,
+            std::uint64_t rows) -> std::expected<double, std::string> {
+      ++calls;
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      auto ms = timer(impl, shape, rows);
+      std::this_thread::sleep_until(until);
+      return ms;
+    };
+    auto cut = RunStartupAutotune(sel, shapes, outlasts_budget, opts);
+    ASSERT_TRUE(cut.has_value());
+    EXPECT_LE(calls, 1U);
+    EXPECT_EQ(cut->candidates_timed, calls);
+    EXPECT_EQ(cut->winners_found, 0U);
+  }
 
   EXPECT_TRUE(dev->execution->DestroyStream(*stream).has_value());
   (void)cudaFree(scratch);
+}
+
+TEST(KernelAutotuneGpuTest, RealStreamEventTimingBoundedInMemory) {
+  RaceRealStreamFills(/*bound_time=*/false);
+}
+
+// Label `timing`.
+TEST(KernelAutotuneGpuTest, RealStreamEventTimingPicksFasterFillWithinBudget) {
+  RaceRealStreamFills(/*bound_time=*/true);
 }
 
 TEST(KernelAutotuneGpuTest, RealGgmlBackendStartupAutotuneLowersAndMeasures) {

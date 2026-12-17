@@ -737,17 +737,10 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
     return true;
   }
   const std::int64_t ne11 = src1->ne[1];
-  // Match lower.cc's strided-batched F16 Tensor-Core GEMM override
-  // (e.g. MLA W_kb/W_vb [512, 128, 64]) at M >= 9.
-  if (src0->type == GGML_TYPE_F16 && src0->ne[3] == 1 && ggml_is_contiguous(node)) {
-    const std::size_t w_row = static_cast<std::size_t>(src0->ne[0]) * ggml_type_size(src0->type);
-    const std::size_t x_row = static_cast<std::size_t>(src1->ne[0]) * ggml_type_size(src1->type);
-    const bool strides_ok =
-        (src0->ne[1] <= 1 || src0->nb[1] >= w_row) && (ne11 <= 1 || src1->nb[1] >= x_row);
-    const bool batched_f16_gemm = src0->ne[2] > 1 && ne11 >= 9;
-    if (strides_ok && batched_f16_gemm) {
-      return true;
-    }
+  // lower.cc's strided-batched F16 Tensor-Core GEMM override (e.g. MLA
+  // W_kb/W_vb [512, 128, 64]), by the predicate it selects with.
+  if (StridedBatchedF16Gemm(node)) {
+    return true;
   }
   // Match lower.cc's D-126 TF32 cuBLAS routing for F16/BF16 weights under
   // GGML_PREC_F32 at M >= 17 (above MMVF's 8-column and MMF's 16-column caps;

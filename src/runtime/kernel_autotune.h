@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Bounded, in-memory startup kernel micro-tuner (Wave 8 Slice 2):
-// runs on model load with zero disk cache and zero stale-cache risk.
+// Bounded startup kernel micro-tuner (Wave 8 Slice 2): races a model's
+// layer-0 shapes on its first load on a build, driver and device; the result
+// is recorded per workload under the state directory and reused, unraced, by
+// later starts (KernelAutotuneCacheKey).
 // Races ONLY candidates already numerically qualified by planner::SelectionView
 // (never bypassing NumericalEvidence, D-126/D-130), borrows existing activation
 // scratch and layer-0 weights (zero extra allocations), runs 1 warmup + 4
@@ -28,6 +30,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/sha256.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -136,23 +139,36 @@ std::vector<AutotuneShapeCandidate> ExtractLayer0MatMulShapes(const ir::Graph& g
 std::vector<AutotuneShapeCandidate> ExtractLayer0AutotuneShapes(const ir::Graph& graph);
 
 // Persistent cache key for measured kernel autotune winners, keyed by
-// (device_class, driver, build_digest).
+// (device_class, driver, build_digest, workload). A cached workload is not
+// raced again: a restart declares the same tuning, so its kernels and its
+// execution identity (which kept conversations are checked against) do not
+// flip with timing noise.
 struct KernelAutotuneCacheKey {
   std::string device_class;
   std::string driver;
   std::string build_digest;
+  // AutotuneWorkloadDigest of what the startup race covers.
+  std::string workload{};
 };
+
+// The workload a startup race covers, hex: the stage policy's digest
+// (which candidates qualify), the shapes and the race's rows and threshold.
+std::string AutotuneWorkloadDigest(const base::Sha256Digest& policy,
+                                   std::span<const AutotuneShapeCandidate> shapes,
+                                   const AutotuneOptions& options);
 
 std::filesystem::path KernelAutotuneCachePath(const std::filesystem::path& state_dir,
                                               const KernelAutotuneCacheKey& key);
 
-// Loads persisted autotune winners for `key`, or returns std::nullopt when
-// absent, stale, truncated, or invalid (never refuses serving).
+// Loads persisted autotune winners for `key` (possibly none: a raced
+// workload where every default stood), or returns std::nullopt when absent,
+// stale, truncated, or invalid (never refuses serving).
 std::optional<OwnedTunedShapes> LoadKernelAutotuneCache(const std::filesystem::path& state_dir,
                                                         const KernelAutotuneCacheKey& key);
 
-// Atomically persists autotune winners under `<state_dir>/tuning/kernels/`
-// (0700 dir / atomic replace), merging with any existing winners for `key`.
+// Atomically persists autotune winners (possibly none) under
+// `<state_dir>/tuning/kernels/` (0700 dir / atomic replace), merging with
+// any existing winners for `key`.
 std::expected<void, std::string> SaveKernelAutotuneCache(const std::filesystem::path& state_dir,
                                                          const KernelAutotuneCacheKey& key,
                                                          const OwnedTunedShapes& shapes);

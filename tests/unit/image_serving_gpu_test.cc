@@ -75,6 +75,11 @@ class ImageGenerationServing : public testing::Test {
                         ? std::string(override_id)
                         : llmp::test_support::QwenImageComposition();
     ASSERT_FALSE(id.empty());
+    LLMP_SKIP_UNLESS_PUBLISHED(id);
+    if (override_id == nullptr || override_id[0] == '\0')
+      LLMP_SKIP_UNLESS_PUBLISHED(llmp::test_support::QwenImageText(),
+                                 llmp::test_support::QwenImageTransformer(),
+                                 llmp::test_support::QwenImageVae());
     ASSERT_TRUE(fs::is_directory(installed / id, error))
         << "no published Qwen-Image composition " << id << " in " << installed;
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -367,6 +372,7 @@ TEST(Flux2KleinServing, MatchedNoiseMatchesDiffusersReference) {
   const fs::path installed = llmp::test_support::V1Store();
   const std::string comp_id(comp_env);
   std::error_code error;
+  LLMP_SKIP_UNLESS_PUBLISHED(comp_id);
   ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
       << "no Flux2-klein composition " << comp_id << " in " << installed;
 
@@ -534,6 +540,7 @@ TEST(Flux2KleinServing, WarmSpeedBench) {
   const fs::path installed = llmp::test_support::V1Store();
   const std::string comp_id(comp_env);
   std::error_code error;
+  LLMP_SKIP_UNLESS_PUBLISHED(comp_id);
   ASSERT_TRUE(fs::is_directory(installed / comp_id, error));
 
   const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -618,6 +625,7 @@ TEST(Ideogram4Serving, MatchedNoiseAndBatchedServing) {
   const fs::path installed = llmp::test_support::V1Store();
   const std::string comp_id(comp_env);
   std::error_code error;
+  LLMP_SKIP_UNLESS_PUBLISHED(comp_id);
   ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
       << "no Ideogram 4 composition " << comp_id << " in " << installed;
 
@@ -806,6 +814,7 @@ TEST(Ltx25Serving, MatchedNoiseAndVideoGeneration) {
   const fs::path installed = llmp::test_support::V1Store();
   const std::string comp_id(comp_env);
   std::error_code error;
+  LLMP_SKIP_UNLESS_PUBLISHED(comp_id);
   ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
       << "no LTX-2.5 composition " << comp_id << " in " << installed;
 

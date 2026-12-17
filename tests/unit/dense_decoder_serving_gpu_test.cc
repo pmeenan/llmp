@@ -265,6 +265,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
       GTEST_FAIL() << "no published v1 " << profile().v1_name << " in "
                    << llmp::test_support::V1Store();
     }
+    LLMP_SKIP_UNLESS_PUBLISHED(profile().v1_name);
     life->native_id = *id;
     ASSERT_EQ(life->native_id.size(), 64U);
     life->native_store = llmp::test_support::V1Store();
@@ -933,7 +934,8 @@ TEST(DenseGrammarServingGpu, JsonSchemaMultiTokenConstrainedGeneration) {
     }
   }
   if (chosen_id.empty()) {
-    GTEST_SKIP() << "no staged dense/gemma4 v1 artifact in " << store;
+    GTEST_SKIP() << llmp::test_support::AbsentPublishedOf("qwen2-fp16", "gemma4-e2b-q8_0",
+                                                         "gemma4-12b-q8_0", "llama32-1b-q8_0");
   }
 
   const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)

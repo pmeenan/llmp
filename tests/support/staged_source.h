@@ -46,13 +46,13 @@ inline std::string StagedRevisionOf(const std::filesystem::path& path) {
 inline std::string StageMessage(const std::filesystem::path& path) {
   const std::string revision = StagedRevisionOf(path);
   if (revision.empty()) {
-    return "needs the local source " + path.string() +
+    return "model absent: needs the local source " + path.string() +
            ", absent (a copy of an archived checkpoint outside models/: restore it from the NAS "
            "archive, docs/model-archive.md)";
   }
   std::string name = revision.substr(revision.find('/') + 1);
   name = name.substr(0, name.find('@')).substr(0, 24);
-  return "needs the staged source " + revision + " (" + path.string() +
+  return "model absent: needs the staged source " + revision + " (" + path.string() +
          " is absent). Stage with: ~/.local/bin/spark-job start --shared --timeout 7200 --name "
          "stage-" +
          name + " -- ~/.local/bin/mise run stage -- " + revision +

@@ -263,6 +263,7 @@ class ComponentsModelsGpu : public testing::TestWithParam<Case> {};
 TEST_P(ComponentsModelsGpu, StepsMatchTheServedModel) {
   const Case& c = GetParam();
   const auto id = llmp::test_support::V1IdNamed(c.name);
+  LLMP_SKIP_UNLESS_PUBLISHED(c.name);
   if (!id) GTEST_FAIL() << "no published v1 " << c.name << " in " << llmp::test_support::V1Store();
   const fs::path root = fs::path(llmp::test_support::V1Store()) / *id;
   const std::vector<std::vector<float>> production = Production(root, c.name);

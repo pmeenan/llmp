@@ -53,6 +53,7 @@
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
+#include "kernels/ggml/validate.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -313,6 +314,26 @@ class Qwen38FusedTest : public ::testing::Test {
       plan.steps.push_back(
           {.operation = registry_->at(*at).operation, .implementation = name, .nodes = {node}});
     }
+    auto bound = kg::BoundGraph::Bind(*registry_, plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    ASSERT_TRUE(bound->Run(launch()).has_value());
+  }
+
+  // Fills `tensor` with NaN bytes, so a launch that writes nothing fails.
+  void Poison(const ggml_tensor* tensor) {
+    Finish();
+    ASSERT_EQ(cudaMemset(tensor->data, 0xFF, ggml_nbytes(tensor)), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+
+  // Binds and runs `node` alone as `implementation`.
+  void RunAs(ggml_tensor* node, std::string_view implementation) {
+    const auto at = registry_->Find(implementation);
+    ASSERT_TRUE(at.has_value()) << implementation;
+    kg::GraphPlan plan;
+    plan.steps.push_back({.operation = registry_->at(*at).operation,
+                          .implementation = implementation,
+                          .nodes = {node}});
     auto bound = kg::BoundGraph::Bind(*registry_, plan);
     ASSERT_TRUE(bound.has_value()) << bound.error().detail;
     ASSERT_TRUE(bound->Run(launch()).has_value());
@@ -968,9 +989,12 @@ TEST_F(Qwen38FusedTest, Bf16ProductIsGgmlsCublasProduct) {
   }
 }
 
-// The draft-head experiment retains GGML's F32-input vector arithmetic
-// after BF16 round-to-nearest-even and exact widening. Include halfway
-// cases, signed zero and a partial output tile, independently of the graph.
+// The draft-head experiment retains the F32-input vector arithmetic after
+// BF16 round-to-nearest-even and exact widening: the widened input plans
+// the same product kernel as the rounded vector does (whichever the device's
+// capabilities select) and matches it bit for bit, within the FP64 bound.
+// Include halfway cases, signed zero and a partial output tile, independently
+// of the graph.
 TEST_F(Qwen38FusedTest, RoundedDraftInputKeepsTheOriginalVectorProduct) {
   constexpr std::int64_t kRows = 260;
   auto x_h = Normal(231, static_cast<std::size_t>(kWidth));
@@ -992,10 +1016,31 @@ TEST_F(Qwen38FusedTest, RoundedDraftInputKeepsTheOriginalVectorProduct) {
   ggml_tensor* got = ggml_mul_mat(c(), w, widened);
   ggml_tensor* control = ggml_mul_mat(c(), w, expected);
   Run({got, control});
-  EXPECT_EQ(PlannedFor(got), kg::kMulMatVector);
-  EXPECT_EQ(PlannedFor(control), kg::kMulMatVector);
+  EXPECT_EQ(PlannedFor(got), PlannedFor(control));
   ExpectSame(Download(widened), rounded_h, "draft BF16 round/widen");
-  ExpectSame(Download(got), Download(control), "original vector product over rounded input");
+  const auto product = Download(got);
+  ExpectSame(product, Download(control), "original vector product over rounded input");
+  std::vector<double> want(static_cast<std::size_t>(kRows), 0.0);
+  for (std::int64_t o = 0; o < kRows; ++o) {
+    double sum = 0.0;
+    for (std::int64_t i = 0; i < kWidth; ++i) {
+      sum += static_cast<double>(FromBf16(w_h[static_cast<std::size_t>((o * kWidth) + i)])) *
+             rounded_h[static_cast<std::size_t>(i)];
+    }
+    want[static_cast<std::size_t>(o)] = sum;
+  }
+  ExpectNear(product, want, "vector product over rounded input");
+  // Run() binds GGML's vector product; the product the device plans may be
+  // another kernel (llmp.mul_mat.bf16_vec on BF16-MMA parts). It too keeps
+  // the rounded input's arithmetic, bit for bit.
+  const std::string planned = PlannedFor(got);
+  Poison(got);
+  Poison(control);
+  RunAs(got, planned);
+  RunAs(control, planned);
+  const auto planned_product = Download(got);
+  ExpectSame(planned_product, Download(control), planned + " over rounded input");
+  ExpectNear(planned_product, want, planned + " over rounded input");
 }
 
 // Llmpalooza's column-blocked recurrence is upstream's gated_delta_net bit for
@@ -4316,6 +4361,61 @@ TEST_F(Qwen38FusedTest, HcCorridorTiledQuantizedAndAffineMatchUnfused) {
     ASSERT_EQ(tiled_y.size(), ref_y.size());
     for (std::size_t i = 0; i < ref_y.size(); ++i) {
       EXPECT_NEAR(tiled_y[i], ref_y[i], 2e-3f) << "affine bits=" << int(bits) << " i=" << i;
+    }
+  }
+}
+
+// A strided-batched F16 product with F32 activations at 2 to 8 columns:
+// the lowering plans MMF where MMF takes its strides, else cuBLAS
+// (StridedBatchedF16Gemm), and the launcher of each runs it. An activation
+// column stride MMF refuses (not a multiple of four floats) keeps cuBLAS,
+// whose launcher must accept what the lowering planned (RE-100: it once
+// refused M < 9). Activations exact in F16, so FP64 is the truth.
+TEST_F(Qwen38FusedTest, StridedBatchedF16ProductRunsWhereTheLoweringPlansIt) {
+  constexpr std::int64_t kK = 192;
+  constexpr std::int64_t kN = 256;
+  constexpr std::int64_t kB = 8;
+  const auto w_f = Normal(510, static_cast<std::size_t>(kK * kN * kB), 0.05f);
+  std::vector<std::uint16_t> w_h(w_f.size());
+  std::ranges::transform(w_f, w_h.begin(), [](float v) { return ggml_fp32_to_fp16(v); });
+  ggml_tensor* w = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F16, kK, kN, kB), w_h);
+  for (const bool mmf_strides : {false, true}) {
+    for (const std::int64_t m : {2, 5, 8}) {
+      SCOPED_TRACE("mmf_strides=" + std::to_string(mmf_strides) + " m=" + std::to_string(m));
+      // Columns padded by 2 floats (odd pairs, MMF refuses) or by 4.
+      const std::int64_t row = kK + (mmf_strides ? 4 : 2);
+      auto x_h =
+          Normal(static_cast<std::uint64_t>(511 + m), static_cast<std::size_t>(row * m * kB));
+      for (float& v : x_h) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+      ggml_tensor* base = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, row, m, kB), x_h);
+      ggml_tensor* x = ggml_view_3d(c(), base, kK, m, kB, base->nb[1], base->nb[2], 0);
+      ggml_tensor* product = ggml_mul_mat(c(), w, x);
+      TensorArena::Bind(product, Allocate(ggml_nbytes(product)));
+      kg::BindViews(std::vector<ggml_tensor*>{x, product});
+      ASSERT_TRUE(kg::StridedBatchedF16Gemm(product));
+      ASSERT_TRUE(kg::CheckMulMatCublasOperands(product).has_value());
+      EXPECT_EQ(kg::CheckMulMatF(product).has_value(), mmf_strides);
+      std::vector<double> want(static_cast<std::size_t>(kN * m * kB), 0.0);
+      for (std::int64_t b = 0; b < kB; ++b) {
+        for (std::int64_t r = 0; r < m; ++r) {
+          for (std::int64_t o = 0; o < kN; ++o) {
+            double sum = 0.0;
+            for (std::int64_t i = 0; i < kK; ++i) {
+              sum += static_cast<double>(ggml_fp16_to_fp32(
+                         w_h[static_cast<std::size_t>((((b * kN) + o) * kK) + i)])) *
+                     x_h[static_cast<std::size_t>((((b * m) + r) * row) + i)];
+            }
+            want[static_cast<std::size_t>((((b * m) + r) * kN) + o)] = sum;
+          }
+        }
+      }
+      std::vector<std::string_view> runs{kg::kMulMatCublas};
+      if (mmf_strides) runs.push_back(kg::kMulMatTensorCore);
+      for (const std::string_view implementation : runs) {
+        Poison(product);
+        RunAs(product, implementation);
+        ExpectNear(Download(product), want, std::string(implementation));
+      }
     }
   }
 }

@@ -1,0 +1,196 @@
+Capability gating (M6 F6; AGENTS.md "Gate kernels and dispatch on queried
+device capabilities"):
+
+1. llmp/CMakeLists.txt: build the units for the profile's CMAKE_CUDA_ARCHITECTURES
+   (the GPU-agnostic default or a narrowed LLMP_CUDA_ARCHITECTURES, D-143)
+   instead of a fixed `121-real` plus the discrete SASS.
+2. llmp/llmp_exl3_moe.cu, llmp_exl3_kernels.h: MoeCoopLaunch takes MoeCoopDevice
+   (narrow tiles at short K; PDL) that the caller derives from its queried
+   capabilities, instead of a Blackwell-class flag.
+3. llmp/llmp_exl3_kernels.cu: Gemv128PdlLaunch takes the device's PDL support
+   from the caller; the kernel-image check (binary/PTX >= 90) stays here.
+
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -31,15 +31,16 @@
+ #                     down kernels for every rate the GEMM units take,
+ #                     from upstream's comp_units/exl3_moe_coop_inst_*.cu)
+ #                     with llmp_exl3_moe.cu, the port of its launcher
+-#                     (patch 0009). For sm_121 and the discrete
+-#                     GPUs llmpalooza's toolchain names (LLMP_CUDA_DISCRETE_SASS,
+-#                     D-082). CUDA profiles only; elsewhere an empty
+-#                     placeholder, so the lock's targets exist in every build.
++#                     (patch 0009). For the profile's CUDA architectures
++#                     (CMAKE_CUDA_ARCHITECTURES: the GPU-agnostic default or
++#                     a narrowed LLMP_CUDA_ARCHITECTURES, D-143). CUDA profiles
++#                     only; elsewhere an empty placeholder, so the lock's
++#                     targets exist in every build.
+ #
+ # The flags reproduce what upstream's extension builds with, as the P0
+ # reference was built (docs/experiments/backend-proof-p0/): NVCC -O3
+-# --use_fast_math, SASS for sm_121 (not sm_121a; a discrete target adds its
+-# own SASS beside it), C++20, and the half and bfloat16 macros and
++# --use_fast_math, the profile's SASS (never an arch-specific `a` target) and
++# its forward-compatible PTX, C++20, and the half and bfloat16 macros and
+ # --expt-relaxed-constexpr that PyTorch's extension builder adds. Not
+ # reproduced: -lineinfo, PyTorch's include paths and extension-name macros,
+ # which no file here reads and which leave the SASS unchanged.
+@@ -100,7 +101,7 @@
+   foreach(rate IN ITEMS k1 k2 k3 k4 k5 k6 k7 k8 h1 h2 h3)
+     list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_prompt_moe_${rate}.cu")
+   endforeach()
+-  set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
++  set(architectures ${CMAKE_CUDA_ARCHITECTURES})
+   add_library(llmp_exl3_cuda STATIC ${units})
+   target_link_libraries(llmp_exl3_cuda PUBLIC llmp_exl3_headers)
+   target_compile_definitions(llmp_exl3_cuda
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -328,30 +328,27 @@
+     return best_ks;
+ }
+ 
+-bool KernelSupportsPdl(const void* kernel) {
++// Whether the kernel image the device loads carries the PDL grid-dependency
++// code (built for sm_90 or later); the device's own support is the caller's
++// queried capability (Gemv128PdlLaunch's `pdl`).
++bool KernelImageSupportsPdl(const void* kernel) {
+     int dev = -1;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+     static std::atomic<int> pdl_by_device[32];
+     if (dev < 32) {
+         int state = pdl_by_device[dev].load(std::memory_order_acquire);
+         if (state == 0) {
+-            int major = 0;
+             cudaFuncAttributes attrs{};
+-            const bool ok =
+-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+-                    cudaSuccess &&
+-                major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+-                attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
++            const bool ok = cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
++                            attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+             state = ok ? 2 : 1;
+             pdl_by_device[dev].store(state, std::memory_order_release);
+         }
+         return state == 2;
+     }
+-    int major = 0;
+     cudaFuncAttributes attrs{};
+-    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+-           major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+-           attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
++    return cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess && attrs.binaryVersion >= 90 &&
++           attrs.ptxVersion >= 90;
+ }
+ 
+ }  // namespace
+@@ -372,7 +369,7 @@
+ }
+ 
+ int Gemv128PdlLaunch(const Gemv128PdlArgs& in_args, int bits, int codebook, bool fp32, int sms,
+-                     std::uint64_t lock_bytes, void* stream_handle) {
++                     std::uint64_t lock_bytes, bool pdl, void* stream_handle) {
+     if (in_args.x == nullptr || in_args.size_m < 1 || in_args.size_m > 32 ||
+         in_args.size_k < 128 || (in_args.size_k % 128) != 0 ||
+         in_args.count < 1 || in_args.count > 4 || sms < 1 ||
+@@ -444,7 +441,7 @@
+     const size_t smem = p.a_global ? smem_red : std::max(smem_a, smem_red);
+     const auto stream = static_cast<cudaStream_t>(stream_handle);
+     void* kargs[] = {static_cast<void*>(&p)};
+-    const bool use_pdl = KernelSupportsPdl(kernel);
++    const bool use_pdl = pdl && KernelImageSupportsPdl(kernel);
+     auto launch = [&](const void* fn, unsigned fn_grid, size_t fn_smem) -> cudaError_t {
+         if (use_pdl) {
+             cudaLaunchConfig_t cfg{};
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -92,8 +92,10 @@
+ void Gemv128PdlPrepare();
+ // Launches exl3_gemv_128_pdl_kernel on `stream`. 0 when queued; 1 when
+ // arguments, rate or codebook are unsupported (nothing queued); 2 on launch failure.
++// `pdl`: the device supports programmatic dependent launch (the caller's queried
++// capability); a kernel image without it (built below sm_90) launches without.
+ int Gemv128PdlLaunch(const Gemv128PdlArgs& args, int bits, int codebook, bool fp32, int sms,
+-                     std::uint64_t lock_bytes, void* stream);
++                     std::uint64_t lock_bytes, bool pdl, void* stream);
+ 
+ // The fused decode MoE of upstream's exl3_moe_coop (quant/exl3_moe_coop_kernel.cuh,
+ // instantiated by comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu): for 1 to 8 token rows,
+@@ -172,8 +174,16 @@
+ int MoeCoopPrepare(float k_gu, float k_d, int codebook, int Hi);
+ // exl3_moe_coop_launch on `stream` (a cudaStream_t). 0 when queued; 1 when the arguments or
+ // rates are unsupported (nothing queued); 2 when a launch failed.
++// The device inputs of a launch, which the caller derives from its queried
++// capabilities (never an architecture or SKU): `narrow_short_k` takes the narrow
++// tiles at short K (upstream's tile rule for its CC_BLACKWELL class),
++// `pdl` launches the rotation, A and B kernels with programmatic dependent launch.
++struct MoeCoopDevice {
++  bool narrow_short_k = false;
++  bool pdl = false;
++};
+ int MoeCoopLaunch(const MoeCoopArgs& args, float k_gu, float k_d, int codebook, int sms,
+-                  bool blackwell, void* stream);
++                  const MoeCoopDevice& device, void* stream);
+ 
+ // ExLlamaV3's fused prefill MoE (quant/exl3_moe_kernel.cuh, exl3_moe in exl3_moe.cu, which
+ // llmpalooza does not compile; llmp_exl3_moe_fused.cu ports its launch): expert groups of
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -8,7 +8,8 @@
+ // compile): the same kernel choice by rate, codebook and half bit, the same
+ // wide/narrow tile and k-split picks and the same rotation, A and B launches,
+ // without ATen, getenv or the device context. The caller passes the SM count
+-// and whether the device is Blackwell; the testing overrides
++// and the tile and launch choices its queried device capabilities make
++// (MoeCoopDevice); the testing overrides
+ // (EXL3_MOE_COOP_KSPLIT, EXL3_MOE_COOP_WIDE, EXL3_MOE_COOP_DBG) are dropped,
+ // and the shared-memory opt-in moves to MoeCoopPrepare, before any capture.
+ // The kernels themselves are upstream's, unchanged but for patch 0009's
+@@ -173,11 +174,12 @@
+   return best_ks;
+ }
+ 
+-// Wide 128-column tile (WIDE=1, GPC=1, WKK=4) on non-Blackwell, or on Blackwell
+-// whenever upstream's rule triggers, kslices >= 128 with N >= 2048, or the wide
+-// grid already fills >= 1 wave of SMs.
+-bool PickWide(int kslices, int slots, int base_wide, int n, int sms, bool blackwell) {
+-  if (!blackwell) return true;
++// Wide 128-column tile (WIDE=1, GPC=1, WKK=4) unless the device takes narrow
++// tiles at short K (upstream's CC_BLACKWELL rule, keyed by the caller on a
++// queried capability); there wide whenever upstream's rule triggers, kslices
++// >= 128 with N >= 2048, or the wide grid already fills >= 1 wave of SMs.
++bool PickWide(int kslices, int slots, int base_wide, int n, int sms, bool narrow_short_k) {
++  if (!narrow_short_k) return true;
+   return kslices >= 256 || (kslices >= 128 && (slots >= 32 || n >= 2048)) ||
+          (base_wide >= sms && kslices >= 32);
+ }
+@@ -212,7 +214,7 @@
+ }
+ 
+ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int sms,
+-                  bool blackwell, void* stream_handle) {
++                  const MoeCoopDevice& device, void* stream_handle) {
+   const int slots = a.bsz * a.topk;
+   // Upstream's per-call and prepare checks (exl3_moe_coop_prepare, _run), as refusals.
+   if (a.bsz < 1 || a.topk < 1 || slots > a.slots_max || a.slots_max > 256 ||
+@@ -303,8 +305,8 @@
+   const int kslices_b = p.I / 16;
+   const int base_wide_a = slots * nproj * (p.I / 128);
+   const int base_wide_b = slots * (p.Ho / 128);
+-  const bool wide_a = PickWide(kslices_a, slots, base_wide_a, p.I, sms, blackwell);
+-  const bool wide_b = PickWide(kslices_b, slots, base_wide_b, p.Ho, sms, blackwell);
++  const bool wide_a = PickWide(kslices_a, slots, base_wide_a, p.I, sms, device.narrow_short_k);
++  const bool wide_b = PickWide(kslices_b, slots, base_wide_b, p.Ho, sms, device.narrow_short_k);
+   const int max_split = std::max(1, p.slots_max / slots);
+   const int base_a_fused = slots * (p.I / 128);
+   const BitsK bk_gu = bits_from_K(k_gu);
+@@ -345,7 +347,7 @@
+ 
+   void* args[] = {static_cast<void*>(&p)};
+   auto launch_pdl = [&](const void* fn, int grid, int threads, int smem) -> cudaError_t {
+-    if (blackwell) {
++    if (device.pdl) {
+       cudaLaunchConfig_t cfg{};
+       cfg.gridDim = dim3(static_cast<unsigned>(grid));
+       cfg.blockDim = dim3(static_cast<unsigned>(threads));

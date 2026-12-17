@@ -4694,13 +4694,17 @@ constexpr std::array kQwenImageComponents{
              .inventory = "65a615a8477280973ff8771714d47189a733a8c42c2f4c5c06753fd4e9ad7a29",
              .spec = "3adbff4e47d168ceafceb41e3da1961b1be3692be4a3af40e28329b356f07a43",
              .policy = ApprovedPolicy::kNone},
+    // The decoder's 128 tensors and, since edits (P7a, a2693222b), the
+    // encoder's 98 (`encoder.*` and `quant_conv.*`, less the unused temporal
+    // downsampling convs) the importer keeps for /v1/images/edits. The spec,
+    // which the encoder tensors do not enter, is unchanged.
     Approval{.name = "qwen-image-2.1-vae",
              .label = "QwenImage21",
              .architecture = "AutoencoderKLQwenImage21",
              .container = "safetensors",
              .sources = kQwenImageVaeSources,
-             .tensors = 128,
-             .inventory = "dc21b79eddff66b8cc71a7297ab47cebb7875ee18509cde02312c30e934a485b",
+             .tensors = 226,
+             .inventory = "fabe24531f5207c49a4341cfd5724f3e5fba7914ba893d15b6e54ee4181d1cc5",
              .spec = "acadec6d800a6971f6e8a28e6cc91090077c081b2631bddd7c232847f2d2de72",
              .policy = ApprovedPolicy::kNone},
 };

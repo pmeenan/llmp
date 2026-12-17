@@ -80,6 +80,8 @@ Inputs:
     the invariants below).
   - [`bounds-v4.json`](bounds-v4.json) replaces v3's two-row check (see
     "The two-row check re-gated on quality" below).
+  - [`bounds-v6.json`](bounds-v6.json) replaces v4's two-row check (see
+    "Gemma 3's two-row check re-gated on quality" below).
   - Correction to v2's own text: the release's default is a cell a position
     (`swa_full` true). The geometry that matches llmpalooza's ring is
     `--swa-full 0`, and the golden's `regions` are that geometry. v2's rule and
@@ -271,6 +273,49 @@ digit.
   changes (203), 88 hard (92); across the window and ring 0.3257 (0.3457),
   203 (189), 101 (88), each within its v2 bound.
 
+
+### Gemma 3's two-row check re-gated on quality (bounds v6, 2026-12-16)
+
+On main `c252511d0` the invariant test failed on Gemma 3 only: its two-row
+rows differed from a four-row probe's first two at all seven probes (spark
+`m6-gx-rv-mr2`, the same on M6 slice F4's tree). Max |dlogit| 0.12 to 0.21,
+KL(two ‖ four) 2.5e-5 to 1.8e-3 a probe (mean 4.8e-4). Every other check
+passed.
+
+- **Cause: the default verify's kernel choice by row count.** On the GB10
+  the default plan ranks GGML's MMVQ first for Q4_0 products from 4 columns
+  and keeps `llmp.vecq` at 2 and 3 (`kernels/ggml/measured_ranks.h`, the
+  [vecq-columns](../vecq-columns/README.md) rule: MMVQ from the first column
+  count at which it was more than 10% faster on both shapes; at 2 columns it
+  measured 0.98 and 0.86 of `llmp.vecq`). The two kernels sum in different
+  orders. A diagnostic build with MMVQ ranked from 2 columns (spark
+  `m6-f11-diag2`, not landed) gave Gemma 3's two-row rows bit for bit at all
+  seven probes. When Gemma 3's two-row check last passed bit for bit
+  (November) was not bisected.
+- **Why v4 measured agreement.** v4 held Gemma 3 bit for bit because
+  llama.cpp's rows were bit-identical at every probe. That holds because
+  GGML's MMVQ launches one to four columns with the same four warps
+  (`calc_nwarps`, generic table), not because a verify owes it. D-092 owes
+  row-count invariance only to the row-invariant (`exact_verify`) plan,
+  which `ExactVerifyRowsEqualDecodesBitForBit` still holds bit for bit; the
+  default verify takes the measured fastest product at each width. v4
+  already dropped the same agreement-only bit-identity for the 31B at p 40.
+- **bounds-v6** (written before any run under it; the per-probe numbers
+  above had been seen). Gemma 4 keeps v4's rule. Gemma 3's reference spread
+  on this axis is zero at 2 against 4 rows, so it is held to llama.cpp's own
+  change when its step's row count changes: its ubatch-4 against ubatch-1
+  rows over the golden's 2,048 IDs (`batch_sensitivity.json`, mean per-row
+  KL 8.87e-4), two rows a probe. Mean KL(two ‖ four) over the probes must be
+  at most 2 × 2 × 8.87e-4 = 3.55e-3. The largest |dlogit| is printed.
+- **Run under v6: passes** for all three models (spark `m6-f11-t1`, main
+  `c252511d0` plus this change; bounds-v6 SHA-256 `58b5cd64…b859` printed
+  first). Over the seven probes:
+
+| Model | mean KL(two ‖ four) | reference | bound | largest \|dlogit\| (reference) |
+| --- | --- | --- | --- | --- |
+| Gemma 3 4B | 4.769e-4 | 1.774e-3 (two rows of ubatch-4 against ubatch-1) | 3.548e-3 | 0.212 (0) |
+| Gemma 4 26B-A4B | 0.01311 | 0.1099 | 0.2198 | 1.358 (9.169) |
+| Gemma 4 31B | 0.03456 | 0.02124 | 0.04249 | 1.892 (1.485) |
 
 ## Exact verify (slice VQ, 2026-11-14)
 

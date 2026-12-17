@@ -107,6 +107,7 @@ class PipelineServingGpu : public ::testing::Test {
   void SetUp() override {
     const auto id = llmp::test_support::V1IdNamed("qwen2-fp16");
     if (!id) GTEST_FAIL() << "no published v1 qwen2-fp16 in " << llmp::test_support::V1Store();
+    LLMP_SKIP_UNLESS_PUBLISHED(*id);
     qwen_ = *id;
     const fs::path published = llmp::test_support::V1Store();
     std::error_code error;

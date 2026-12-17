@@ -1644,18 +1644,25 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                  .windowed_spans = options.injected_prompts && options.windowed_spans});
             if (step_graph) {
               const auto shapes = ExtractLayer0AutotuneShapes(step_graph->graph);
-              if (!shapes.empty()) {
-                const KernelAutotuneCacheKey cache_key{
-                    .device_class = dev_facts.device_class,
-                    .driver = CurrentDeviceFingerprint(),
-                    .build_digest = BuildIdentity(),
-                };
-                if (!options.state_dir.empty()) {
-                  if (auto cached = LoadKernelAutotuneCache(options.state_dir, cache_key)) {
-                    autotuned = std::move(*cached);
-                  }
-                }
-                const StartupAutotuneConfig autotune_cfg{.enabled = options.autotune};
+              const StartupAutotuneConfig autotune_cfg{.enabled = options.autotune};
+              const KernelAutotuneCacheKey cache_key{
+                  .device_class = dev_facts.device_class,
+                  .driver = CurrentDeviceFingerprint(),
+                  .build_digest = BuildIdentity(),
+                  .workload = AutotuneWorkloadDigest(planner::Digest(stage0_policy), shapes,
+                                                     autotune_cfg.options),
+              };
+              // A workload raced before on this build, driver and device keeps
+              // its recorded result (winners or none): racing again by wall
+              // time could flip a near tie, and with it the kernels' bits and
+              // the execution identity a kept conversation is adopted by.
+              std::optional<OwnedTunedShapes> cached;
+              if (!shapes.empty() && !options.state_dir.empty()) {
+                cached = LoadKernelAutotuneCache(options.state_dir, cache_key);
+              }
+              if (cached) {
+                autotuned = std::move(*cached);
+              } else if (!shapes.empty()) {
                 const auto probe_expert_stride = MakeProbeExpertStride(shapes);
                 auto tuned = RunBackendStartupAutotune(
                     autotune_cfg, dev_facts, hold->backend->registry(), stage0_policy, shapes,
@@ -1688,11 +1695,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                     [&node](std::uint64_t bytes) { node.UnchargeHost(bytes); },
                     probe_expert_stride);
                 if (!tuned) return Error(tuned.error());
-                if (!tuned->tuned.empty()) {
-                  autotuned.MergeFrom(tuned->tuned);
-                  if (!options.state_dir.empty()) {
-                    (void)SaveKernelAutotuneCache(options.state_dir, cache_key, autotuned);
-                  }
+                autotuned = std::move(tuned->tuned);
+                // Only a race that ran is recorded: a skipped one (no probe
+                // backend or budget this start) leaves the next start to race.
+                if (tuned->shapes_tested != 0 && !options.state_dir.empty()) {
+                  (void)SaveKernelAutotuneCache(options.state_dir, cache_key, autotuned);
                 }
               }
             }

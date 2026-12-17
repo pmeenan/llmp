@@ -390,6 +390,7 @@ TEST_P(ComponentRunnerGpu, ServingRecipeScriptIsFiniteAndTheSameRunToRun) {
   const Case& c = GetParam();
   const auto id = llmp::test_support::V1IdNamed(c.name);
   if (!id) GTEST_FAIL() << "no published v1 " << c.name << " in " << llmp::test_support::V1Store();
+  LLMP_SKIP_UNLESS_PUBLISHED(c.name);
   const fs::path root = fs::path(llmp::test_support::V1Store()) / *id;
   // NOLINTNEXTLINE(concurrency-mt-unsafe): the test environment is immutable
   const char* scratch = std::getenv("LLMP_TEST_SCRATCH");

@@ -193,10 +193,8 @@ class Dsv4EngineBase : public testing::Test {
   void SetUp() override {
     const fs::path installed = Installed();
     std::error_code error;
-    if (!fs::exists(installed / kTarget, error))
-      GTEST_FAIL() << "no DeepSeek V4 Flash artifact " << kTarget << " in " << installed;
-    if (needs_drafter && !fs::exists(installed / kDrafter, error))
-      GTEST_FAIL() << "no DSpark drafter artifact " << kDrafter << " in " << installed;
+    LLMP_SKIP_UNLESS_PUBLISHED(kTarget);
+    if (needs_drafter) LLMP_SKIP_UNLESS_PUBLISHED(kDrafter);
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
@@ -1230,10 +1228,7 @@ TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
 // diagnostic bridge's program checks, on the serving route.)
 TEST(Dsv4EngineLowering, EveryServingProgramBindsTheCompleteExpertDomain) {
   const fs::path installed = llmp::test_support::V1Store();
-  std::error_code error;
-  if (!fs::exists(installed / kTarget, error) || !fs::exists(installed / kDrafter, error))
-    GTEST_FAIL() << "no DeepSeek V4 Flash artifact " << kTarget << " or DSpark " << kDrafter
-                 << " in " << installed;
+  LLMP_SKIP_UNLESS_PUBLISHED(kTarget, kDrafter);
   cfg::ModelEntry entry;
   entry.name = "deepseek";
   entry.artifact = kTarget;

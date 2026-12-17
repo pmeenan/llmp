@@ -656,6 +656,7 @@ TEST(InjectedRowsGpu, Gemma3ImageMatchesLlamaCppMtmd) {
   ASSERT_EQ(g.rows.size(), 51U);
   const auto id = llmp::test_support::V1IdNamed("gemma3");
   if (!id) GTEST_FAIL() << "no published v1 gemma3 in " << llmp::test_support::V1Store();
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma3");
   const fs::path root = fs::path(llmp::test_support::V1Store()) / *id;
   auto artifact = ar::Artifact::Open(root, {.expected_id = {}});
   ASSERT_TRUE(artifact.has_value()) << artifact.error().ToString();

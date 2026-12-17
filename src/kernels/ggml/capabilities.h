@@ -83,6 +83,12 @@ bool CompiledFor(std::uint32_t arch);
 // (`sm_120a`/`sm_121a`) for `arch`.
 bool CompiledForBlockScaledMma(std::uint32_t arch);
 
+// Whether the SM120-family block-scaled MMA kernels (the NVFP4 and MXFP8
+// grouped MoE GEMMs, the NVFP4 W4A4 GEMM) run on a device of `arch`: the
+// central probe reports block-scaled MMA (execution::FeaturesForArch) plus
+// any further `needs` bits, and this build has their exact SASS for `arch`.
+bool BlockScaledMmaRuns(std::uint32_t arch, std::uint32_t needs = 0);
+
 // Upstream's choice of its vector kernel (MMVQ) for a product of weights
 // in `weights` over `columns` activation columns on an NVIDIA device of
 // `arch` (ggml_cuda_should_use_mmvq at the pin, mmvq.cu, with GGML's

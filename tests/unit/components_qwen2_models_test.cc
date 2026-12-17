@@ -32,6 +32,7 @@ TEST_P(ComponentsQwen2Models, ApprovedArtifactBindsEveryPartAndBuildsTheRecorded
   const char* name = names.at(static_cast<std::size_t>(GetParam()));
   const auto id = llmp::test_support::V1IdNamed(name);
   if (!id) GTEST_FAIL() << "no published v1 " << name << " in " << llmp::test_support::V1Store();
+  LLMP_SKIP_UNLESS_PUBLISHED(name);
   const fs::path root = fs::path(llmp::test_support::V1Store()) / *id;
   const auto artifact = ar::Artifact::Open(root);
   ASSERT_TRUE(artifact.has_value()) << root;

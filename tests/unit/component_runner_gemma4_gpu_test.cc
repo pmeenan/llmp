@@ -650,6 +650,8 @@ class ComponentRunnerGemma4Gpu : public testing::TestWithParam<Case> {};
 
 TEST_P(ComponentRunnerGemma4Gpu, ServingRecipeStepsAreFiniteAndRepeatBitForBit) {
   const Case& c = GetParam();
+  LLMP_SKIP_UNLESS_PUBLISHED(TargetName(c.size));
+  if (c.assistant) LLMP_SKIP_UNLESS_PUBLISHED(AssistantName(c.size));
   const auto target = Installed(TargetName(c.size));
   const auto assistant = Installed(AssistantName(c.size));
   if (!target || (c.assistant && !assistant)) {

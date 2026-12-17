@@ -245,6 +245,21 @@ def case_report(text: str) -> list[str]:
             r"^(?:\d+: )?\[  " + marker + r"\] ([^\s,]+\.[^\s,]+)", text, re.M))
         if cases:
             lines.append(f"{word} cases: " + ", ".join(cases))
+    absent: dict[str, list[str]] = {}
+    block: list[str] = []
+    for raw in text.splitlines():
+        line = re.sub(r"^\d+: ", "", raw)
+        if line.startswith("[ RUN      ]"):
+            block = []
+        elif m := re.match(r"\[  SKIPPED \] ([^\s,]+\.[^\s,]+) \(\d+ ms\)", line):
+            found = [x for x in block if x.startswith("model absent: ")]
+            if found:
+                absent[m.group(1)] = list(dict.fromkeys(found))
+            block = []
+        else:
+            block.append(line)
+    for case, found in absent.items():
+        lines += [f"skipped, {case}: {x}" for x in found]
     return lines
 
 

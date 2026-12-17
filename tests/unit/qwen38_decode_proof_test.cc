@@ -504,7 +504,7 @@ class Qwen38DecodeProofTest : public ::testing::Test {
     root_ = Root();
     std::error_code exists_error;
     if (root_.empty() || !fs::exists(root_, exists_error)) {
-      GTEST_SKIP() << "no Qwen3.8 v1 ModelOpt import at "
+      GTEST_SKIP() << "model absent: published v1 artifact qwen38-modelopt is not at "
                    << (root_.empty() ? llmp::test_support::V1Store() : root_.string())
                    << ": set LLMP_QWEN38_PROOF_ARTIFACT to its root, or a partial copy of it";
     }

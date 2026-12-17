@@ -7638,7 +7638,8 @@ TEST_F(ServerTest, SpeechCoalescesConcurrentLargePayloadRequests) {
   Stop();
   backend_.speech_batch_capacity = 4;
   api::ServerOptions options;
-  options.speech_coalesce_window = std::chrono::milliseconds(100);
+  // Far past the test's own steps: the wait ends when both are queued.
+  options.speech_coalesce_window = std::chrono::seconds(10);
   Start(options);
 
   // Build a >64 KiB /v1/audio/speech payload with base64 reference_audio so it
@@ -7660,11 +7661,9 @@ TEST_F(ServerTest, SpeechCoalescesConcurrentLargePayloadRequests) {
   const int fd2 = Connect(std::string_view(req).substr(0, split));
   ASSERT_GE(fd1, 0);
   ASSERT_GE(fd2, 0);
-  // Give the I/O thread a moment to read both heads and enter kBody.
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().speech == 2; }));
 
   EXPECT_TRUE(llmp::runtime::http::WriteAll(fd1, std::string_view(req).substr(split)));
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
   EXPECT_TRUE(llmp::runtime::http::WriteAll(fd2, std::string_view(req).substr(split)));
 
   std::string pending1, pending2;
@@ -7698,13 +7697,10 @@ TEST_F(ServerTest, SpeechSingleRequestDoesNotWaitForCoalesceWindow) {
       api::Base64Encode(*wav));
   const std::string req = PostPath("/v1/audio/speech", speech_body);
 
-  const auto t0 = std::chrono::steady_clock::now();
   const std::string raw = Exchange(req);
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
 
   EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_LT(elapsed.count(), 250) << "C1 request should not wait for speech_coalesce_window";
+  EXPECT_EQ(server_->coalesce_state().armed, 0U) << "C1 request waited for speech_coalesce_window";
   {
     const std::scoped_lock lock(backend_.speech_batches_mutex);
     ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
@@ -7727,16 +7723,17 @@ TEST_F(ServerTest, SpeechCoalesceCapsWaitOnSlowPeer) {
   // Open a stalled peer that sends headers + partial body and stops.
   const int stalled_fd = Connect(std::string_view(req).substr(0, split));
   ASSERT_GE(stalled_fd, 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().speech == 1; }));
 
-  const auto t0 = std::chrono::steady_clock::now();
   const std::string raw = Exchange(req);
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
+  // Answered with the peer still in flight: one window, ended by its deadline.
+  const auto state = server_->coalesce_state();
   (void)::close(stalled_fd);
 
   EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
-  EXPECT_LT(elapsed.count(), 300) << "stalled peer must not block past speech_coalesce_window";
+  EXPECT_EQ(state.speech, 1U);
+  EXPECT_EQ(state.armed, 1U);
+  EXPECT_EQ(state.expired, 1U);
   {
     const std::scoped_lock lock(backend_.speech_batches_mutex);
     ASSERT_EQ(backend_.speech_batch_sizes.size(), 1U);
@@ -7749,19 +7746,17 @@ TEST_F(ServerTest, CooperativeSingleRequestDoesNotWaitForCoalesceWindow) {
   options.coop_coalesce_window = std::chrono::milliseconds(500);
   StartCooperative(options);
 
-  const auto t0 = std::chrono::steady_clock::now();
   const std::string raw = Exchange(Post(Chat("hello", R"(,"max_tokens":4)")));
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
 
   EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
-  EXPECT_LT(elapsed.count(), 250) << "C1 request must not wait for coop_coalesce_window";
+  EXPECT_EQ(server_->coalesce_state().armed, 0U) << "C1 request waited for coop_coalesce_window";
   EXPECT_EQ(cooperative_->first_wave_size.load(), 1U);
 }
 
 TEST_F(ServerTest, CooperativeCoalescesConcurrentRequestsIntoOnePrefillWave) {
   api::ServerOptions options;
-  options.coop_coalesce_window = std::chrono::milliseconds(100);
+  // Far past the test's own steps: the wait ends as the peers are queued.
+  options.coop_coalesce_window = std::chrono::seconds(10);
   StartCooperative(options);
   cooperative_->capacity.store(4);
 
@@ -7782,11 +7777,9 @@ TEST_F(ServerTest, CooperativeCoalescesConcurrentRequestsIntoOnePrefillWave) {
     fds[i] = Connect(std::string_view(reqs[i]).substr(0, splits[i]));
     ASSERT_GE(fds[i], 0);
   }
-  // Let the I/O thread read all 4 heads and enter kBody (coop_inflight_ == 4).
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().cooperative == 4; }));
 
   EXPECT_TRUE(llmp::runtime::http::WriteAll(fds[0], std::string_view(reqs[0]).substr(splits[0])));
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
   for (std::size_t i = 1; i < reqs.size(); ++i) {
     EXPECT_TRUE(llmp::runtime::http::WriteAll(fds[i], std::string_view(reqs[i]).substr(splits[i])));
   }
@@ -7810,20 +7803,23 @@ TEST_F(ServerTest, CooperativeCoalesceReleasesOnErrorAndDisconnect) {
   const std::size_t split = req.find("\r\n\r\n") + 4 + 16;
   const int dropped_fd = Connect(std::string_view(req).substr(0, split));
   ASSERT_GE(dropped_fd, 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().cooperative == 1; }));
   (void)::close(dropped_fd);
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().cooperative == 0; }));
 
   // 2) Malformed JSON peer must decrement coop_inflight_ via Refuse()/Parse dtor.
   const std::string bad_raw = Exchange(PostPath("/v1/chat/completions", "{not-json"));
   EXPECT_THAT(bad_raw, StartsWith("HTTP/1.1 400 "));
 
-  // 3) Subsequent C1 request must not wedge waiting on a leaked counter.
-  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(WaitFor([&] {
+    const auto state = server_->coalesce_state();
+    return state.cooperative == 0 && state.reading_head == 0;
+  }));
+
+  // 3) Subsequent C1 request arms no window: nothing is left to wait for.
   const std::string ok_raw = Exchange(req);
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
   EXPECT_THAT(ok_raw, StartsWith("HTTP/1.1 200 "));
-  EXPECT_LT(elapsed.count(), 250) << "leaked coop_inflight_ must not delay C1";
+  EXPECT_EQ(server_->coalesce_state().armed, 0U);
 }
 
 TEST_F(ServerTest, CooperativeActiveDecodeWavesAreNotStalledBySlowUnrelatedHttpConnection) {
@@ -7835,19 +7831,18 @@ TEST_F(ServerTest, CooperativeActiveDecodeWavesAreNotStalledBySlowUnrelatedHttpC
   // `reading_head_ > 0` for the entire duration of active generation.
   const int slow_fd = Connect("GET /health HTTP/1.1\r\n");
   ASSERT_GE(slow_fd, 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().reading_head == 1; }));
 
-  // A 12-token generation runs 12+ cooperative decode waves. If coalescing were
-  // re-armed on every pass, this would stall >= 12 * 50 ms = 600 ms. Bounding
-  // coalescing to the initial arrival pass charges at most one 50 ms window.
-  const auto t0 = std::chrono::steady_clock::now();
+  // A 12-token generation runs 12+ cooperative decode waves, the slow head
+  // unfinished throughout. Coalescing belongs to the initial arrival pass, so
+  // one window is armed, not one a wave.
   const std::string raw = Exchange(Post(Chat("hello", R"(,"max_tokens":12)")));
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
+  const auto state = server_->coalesce_state();
 
   (void)::close(slow_fd);
   EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
-  EXPECT_LT(elapsed.count(), 250)
+  EXPECT_EQ(state.reading_head, 1U);
+  EXPECT_EQ(state.armed, 1U)
       << "unrelated slow HTTP connection must not stall every active decode wave";
 }
 
@@ -8866,7 +8861,8 @@ TEST_F(ServerTest, SystemOneCoalescesConcurrentRequestsIntoOneBatch) {
   Stop();
   backend_.decision_capacity.store(4);
   api::ServerOptions options;
-  options.systemone_coalesce_window = std::chrono::milliseconds(100);
+  // Far past the test's own steps: the wait ends when the batch is full.
+  options.systemone_coalesce_window = std::chrono::seconds(10);
   Start(options);
 
   const std::string body = R"({"model":"alpha","state":"x","questions":{"q":{"type":"noul"}}})";
@@ -8878,12 +8874,10 @@ TEST_F(ServerTest, SystemOneCoalescesConcurrentRequestsIntoOneBatch) {
     fd = Connect(std::string_view(req).substr(0, split));
     ASSERT_GE(fd, 0);
   }
-  // Let the I/O thread read all 4 heads and arm SystemOneInflightGuard.
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().systemone == 4; }));
 
   for (int fd : fds) {
     EXPECT_TRUE(llmp::runtime::http::WriteAll(fd, std::string_view(req).substr(split)));
-    std::this_thread::sleep_for(std::chrono::milliseconds(3));
   }
 
   for (int fd : fds) {
@@ -8906,13 +8900,11 @@ TEST_F(ServerTest, SystemOneSingleRequestDoesNotWaitForCoalesceWindow) {
   Start(options);
 
   const std::string body = R"({"model":"alpha","state":"x","questions":{"q":{"type":"noul"}}})";
-  const auto t0 = std::chrono::steady_clock::now();
   const std::string raw = Exchange(PostSystemOne(body));
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - t0);
 
   EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n")) << raw;
-  EXPECT_LT(elapsed.count(), 250) << "C1 request should not wait for systemone_coalesce_window";
+  EXPECT_EQ(server_->coalesce_state().armed, 0U)
+      << "C1 request waited for systemone_coalesce_window";
   const std::scoped_lock lock(backend_.batch_mutex);
   EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1}));
 }

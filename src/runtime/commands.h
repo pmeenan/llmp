@@ -78,8 +78,9 @@ struct ServingOptions {
   bool plain = false;
   // Debug: detailed plan records once per paid cache installation.
   bool debug_plans = false;
-  // Bounded, in-memory startup kernel micro-tuner (Wave 8 Slice 2): runs on
-  // model load (< 50 ms, no disk cache); --no-autotune disables it cleanly.
+  // Bounded startup kernel micro-tuner (Wave 8 Slice 2): races on a model's
+  // first load (< 50 ms) and records its result in the state directory for
+  // later starts to reuse; --no-autotune disables it cleanly.
   bool autotune = true;
   // Internal matched common-path measurement candidates, default off.
   bool diagnostic_mixed_causal = false, diagnostic_mixed_outputs = false;

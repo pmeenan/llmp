@@ -319,6 +319,7 @@ TEST(PixtralTowerGpu, MatchesMtmdEncoderRowsAcrossAspectRatios) {
   const char* env_id = std::getenv("LLMP_TEST_PIXTRAL_VISION_ARTIFACT");
   const std::string id =
       (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultPixtralArtifact);
+  LLMP_SKIP_UNLESS_PUBLISHED(id);
   TowerHarness h;
   auto init = h.Init(id);
   ASSERT_TRUE(init) << init.error();
@@ -386,6 +387,7 @@ TEST(Llama4TowerGpu, MatchesMtmdEncoderRowsSingleAndMultiTile) {
   const char* env_id = std::getenv("LLMP_TEST_LLAMA4_VISION_ARTIFACT");
   const std::string id =
       (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultLlama4Artifact);
+  LLMP_SKIP_UNLESS_PUBLISHED(id);
   TowerHarness h;
   auto init = h.Init(id);
   ASSERT_TRUE(init) << init.error();
@@ -481,6 +483,7 @@ void RunEndToEndVisionChat(std::string_view model_name, std::string_view llm_v1_
   ASSERT_TRUE(llm_id) << "missing v1 id for " << llm_v1_name;
   const fs::path published = llmp::test_support::V1Store();
   std::error_code ec;
+  LLMP_SKIP_UNLESS_PUBLISHED(*llm_id, encoder_id);
   ASSERT_TRUE(fs::is_directory(published / *llm_id, ec)) << published / *llm_id;
   ASSERT_TRUE(fs::is_directory(published / encoder_id, ec)) << published / encoder_id;
 

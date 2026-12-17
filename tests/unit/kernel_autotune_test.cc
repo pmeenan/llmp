@@ -4491,5 +4491,67 @@ TEST(KernelAutotuneTest, BackendStartupAutotuneRecoveredFenceDestroysDeferredTim
   }
 }
 
+// A raced workload is recorded under its own key, even when every default
+// stood, so a restart reuses it instead of racing again by wall time; any
+// other workload (policy, shapes, rows) misses.
+TEST(KernelAutotuneTest, CacheKeepsEachWorkloadsResultIncludingNoWinners) {
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+                        ("llmp-autotune-workload-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(temp_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{temp_dir};
+
+  AutotuneShapeCandidate shape{};
+  shape.k = 3584;
+  shape.n = 14336;
+  shape.weight_encoding = format::Encoding::kQ4_0;
+  const std::array<AutotuneShapeCandidate, 1> shapes{shape};
+  const base::Sha256Digest policy_a{}, policy_b{1};
+  const AutotuneOptions options;
+  const std::string workload = AutotuneWorkloadDigest(policy_a, shapes, options);
+  EXPECT_EQ(workload, AutotuneWorkloadDigest(policy_a, shapes, options));
+  EXPECT_NE(workload, AutotuneWorkloadDigest(policy_b, shapes, options));
+  auto other_shape = shape;
+  other_shape.weight_params.k_bits = 4;
+  EXPECT_NE(workload, AutotuneWorkloadDigest(
+                          policy_a, std::array<AutotuneShapeCandidate, 1>{other_shape}, options));
+  AutotuneOptions other_rows;
+  other_rows.rows_to_tune = {1, 2};
+  EXPECT_NE(workload, AutotuneWorkloadDigest(policy_a, shapes, other_rows));
+
+  const KernelAutotuneCacheKey none{.device_class = "sm_121",
+                                    .driver = "580.178.04",
+                                    .build_digest = "test-workload",
+                                    .workload = workload};
+  EXPECT_FALSE(LoadKernelAutotuneCache(temp_dir, none).has_value());
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, none, OwnedTunedShapes{}).has_value());
+  const auto kept = LoadKernelAutotuneCache(temp_dir, none);
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_TRUE(kept->empty());
+
+  execution::TunedShape mm{};
+  mm.rows = 256;
+  mm.k = 3584;
+  mm.n = 14336;
+  mm.measured_winner = true;
+  mm.op = ir::Primitive(ir::Op::kMatMul);
+  OwnedTunedShapes won;
+  won.Add("mm.winner", mm, 1.2F);
+  auto other = none;
+  other.workload = AutotuneWorkloadDigest(policy_b, shapes, options);
+  ASSERT_TRUE(SaveKernelAutotuneCache(temp_dir, other, won).has_value());
+  const auto loaded = LoadKernelAutotuneCache(temp_dir, other);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_EQ(loaded->size(), 1U);
+  EXPECT_EQ(loaded->shapes()[0].implementation, "mm.winner");
+  // The first workload's record is its own, still without winners.
+  const auto again = LoadKernelAutotuneCache(temp_dir, none);
+  ASSERT_TRUE(again.has_value());
+  EXPECT_TRUE(again->empty());
+  EXPECT_NE(KernelAutotuneCachePath(temp_dir, none), KernelAutotuneCachePath(temp_dir, other));
+}
+
 }  // namespace
 }  // namespace llmp::runtime

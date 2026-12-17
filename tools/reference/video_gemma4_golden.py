@@ -239,7 +239,8 @@ def cmd_inputs(a) -> None:
     entries, skipped = [], []
     if a.seed_dir:
         for p in sorted(Path(a.seed_dir).iterdir()):
-            if p.suffix in VIDEO_EXT:
+            # vp9-vfr.webm is the `vfr` mode's clip: it has no rate to sample by.
+            if p.suffix in VIDEO_EXT and p.name != "vp9-vfr.webm":
                 shutil.copyfile(p, out / p.name)
                 data = p.read_bytes()
                 entries.append({"file": p.name, "bytes": len(data), "sha256": sha256(data),

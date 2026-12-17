@@ -142,7 +142,7 @@ TEST(MiniMaxH3GpuTest, RealWeightsT2VMatchesDiffusersReferenceAndEncodesValidMp4
       env_store ? fs::path(env_store) : fs::path("/mnt/llm/.llmp-m35-p8-minimax-h3-store");
   const std::string comp_id = FindMiniMaxComposition(store);
   if (comp_id.empty()) {
-    GTEST_SKIP() << "no imported MiniMaxH3ModularPipeline composition in " << store;
+    GTEST_SKIP() << "model absent: no imported MiniMaxH3ModularPipeline composition in " << store;
   }
 
   const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -313,7 +313,7 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
     }
   }
   if (art_path.empty()) {
-    GTEST_SKIP() << "no imported minimax_h3_vae_encoder artifact in " << store;
+    GTEST_SKIP() << "model absent: no imported minimax_h3_vae_encoder artifact in " << store;
   }
   const auto png_bytes = ReadBytesBin(ref_dir / "ref_image.png");
   const auto ref_moments_tiled = ReadFloatBin(ref_dir / "ref_moments_tiled_f32.bin");

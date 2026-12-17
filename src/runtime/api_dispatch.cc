@@ -101,6 +101,16 @@ void Server::AdjustHeadReading(int delta) {
   }
 }
 
+Server::CoalesceState Server::coalesce_state() const {
+  const std::scoped_lock lock(mutex_);
+  return {.reading_head = reading_head_,
+          .speech = speech_inflight_,
+          .systemone = systemone_inflight_,
+          .cooperative = coop_inflight_,
+          .armed = coalesce_armed_,
+          .expired = coalesce_expired_};
+}
+
 void Server::ProcessPendingRelease() {
   std::vector<PendingRelease> releases;
   bool idle = false;
@@ -317,9 +327,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
           options_.systemone_coalesce_window > std::chrono::milliseconds::zero() &&
           (systemone_inflight_ > 0 || reading_head_ > 0)) {
         const auto deadline = Clock::now() + options_.systemone_coalesce_window;
+        ++coalesce_armed_;
         while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
                (systemone_inflight_ > 0 || reading_head_ > 0)) {
           if (Clock::now() >= deadline) {
+            ++coalesce_expired_;
             break;
           }
           drained_.wait_until(lock, deadline);
@@ -530,9 +542,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
           options_.speech_coalesce_window > std::chrono::milliseconds::zero() &&
           (speech_inflight_ > 0 || reading_head_ > 0)) {
         const auto deadline = Clock::now() + options_.speech_coalesce_window;
+        ++coalesce_armed_;
         while (!stopping_ && !pending.channel->gone && 1 + peers.size() < capacity &&
                (speech_inflight_ > 0 || reading_head_ > 0)) {
           if (Clock::now() >= deadline) {
+            ++coalesce_expired_;
             break;
           }
           drained_.wait_until(lock, deadline);
@@ -1408,10 +1422,12 @@ std::expected<void, std::string> Server::ServeCooperative(
             !ReleaseWaitingLocked() && (coop_inflight_ > 0 || reading_head_ > 0)) {
           if (!coalesce_deadline) {
             coalesce_deadline = Clock::now() + options_.coop_coalesce_window;
+            ++coalesce_armed_;
           }
           while (!stopping_ && queue_.empty() && !ReleaseWaitingLocked() &&
                  (coop_inflight_ > 0 || reading_head_ > 0)) {
             if (Clock::now() >= *coalesce_deadline) {
+              ++coalesce_expired_;
               break;
             }
             drained_.wait_until(lock, *coalesce_deadline);

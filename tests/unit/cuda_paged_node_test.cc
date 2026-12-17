@@ -1253,6 +1253,7 @@ TEST(CudaPagedNodeTest, AStuckReadOutlivesItsCancelledWait) {
   });
   std::vector<ts::LoadStats> log;
   ran = node.Load(first.weights(), "a page-in on a stuck drive", log);
+  const bool returned_while_held = hold.load();
   const auto returned = std::chrono::steady_clock::now();
   const auto oldest = node.oldest_io();
   const double seconds = std::chrono::duration<double>(returned - start).count();
@@ -1260,7 +1261,7 @@ TEST(CudaPagedNodeTest, AStuckReadOutlivesItsCancelledWait) {
   EXPECT_NE(ran.error().find("a hang"), std::string::npos) << ran.error();
   EXPECT_TRUE(node.TakeHangCancelled());
   EXPECT_EQ(patience.cancels.load(), 1);
-  EXPECT_LT(seconds, 4.5);  // the wait returned while the read was held
+  EXPECT_TRUE(returned_while_held);
   ASSERT_TRUE(oldest.has_value());
   EXPECT_LE(oldest.value_or(returned), start + std::chrono::seconds(1));
   std::println(

@@ -83,7 +83,11 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   [plan.md](plan.md), and each reviewed sub-task lands as one squashed
   commit; main always builds and passes.
 - **Sparks first, the workstation as overflow (owner, 2026-11-17; was "stays
-  quiet"): an idle Spark wins; the workstation is available, never preferred.** Heavy local work runs under `hostlock shared`, which yields to the
+  quiet"): an idle Spark wins; the workstation is available, never preferred.**
+  Since 2026-12-16 (owner) anything that needs no Spark (GB10, its memory,
+  or sparkDash) may run on the workstation or `wsl` (RTX 4080 SUPER, sm_89)
+  whenever they can run it, rather than waiting in a Spark queue; workstation
+  builds stay one at a time (2026-12-01 OOM). Heavy local work runs under `hostlock shared`, which yields to the
   owner's latency-sensitive measurements. Light commands need no hold (file edits, version control, rsync/ssh,
   grep, quick scripts, `rm`, clang-format on a handful of changed files).
   Anything that keeps cores busy for more than a moment (builds, test suites,
@@ -920,6 +924,14 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   artifact; the server suites do not yet, since each case configures its
   own server.
 - **Generated references.** Some `models` tests read references generated on the Sparks under `<models dir>/references/<experiment>/` (`~/.local/share/llmp` by default, `LLMP_TEST_MODELS` to override). The PDF page gate needs `references/m35-docin2c/reference` (command in `docs/experiments/m35-docin2c/README.md`); it fails with that command when the pages are missing and skips only when llmp-pdf is not built.
+  A case checks its model first: with the model absent it skips (below); with
+  the model present and its reference missing it fails.
+  Everything under `references/` is a test input, whatever its subdirectory is
+  named: `m35-*` directories look like a closed milestone's output and are not.
+  No slice or milestone cleanup deletes `references/` or a subdirectory of it,
+  and a sweep of `~/.local/share/llmp` names the paths it deletes rather than
+  deleting what it does not recognise (RE-113). A test that pins a new reference
+  commits the command that makes it, including offsets, seeds and capture steps.
 - **One artifact per model and quant per machine** (owner, 2026-11-17). Slices
   import straight into the shared store (`~/.local/share/llmp/artifacts`), not
   a slice-private `m35-<slice>/store`; the artifact ID is stable (D-138), so a
@@ -931,13 +943,21 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
 - **Sources and artifacts** (SelfArt-2, owner 2026-11-16). A `models` test reads
   the published v1 artifacts (`LLMP_TEST_V1_STORE`, else `<models dir>/artifacts`;
   IDs from `tests/unit/data/v1_frozen/v1-ids.json`) and never a staged checkpoint.
+  Models are not kept pinned on the Sparks (owner, 2026-12-16), so a case whose
+  artifact is not in the store skips, through `LLMP_SKIP_UNLESS_PUBLISHED(name...)`
+  (tests/support/v1_frozen.h): the message starts `model absent:` and names the
+  store, the expected ID and the import command. Only a store entry that does
+  not exist is absent; one that does not open or has another ID fails, as does
+  a name the pinned map lacks. A new `models` case puts the macro before its
+  first read of the store (in a helper, the caller checks `IsSkipped()`), and a
+  case that loops over several models runs the present ones and skips at the end.
   A test whose purpose is the importer on a real checkpoint reads the staged
   source through `tests/support/staged_source.h` (`LLMP_SKIP_UNLESS_STAGED(path)`),
   which skips with `tools/require-staged`'s stage command when the copy is absent:
   stage it as its own `spark-job --shared` job queued before the GPU job, never
   inside it. So `LLMP_TEST_MODELS` pointing at a directory that holds only
-  `artifacts` and `references` runs every serving and numerics test and skips
-  (never fails) the importer tests; read every `Skipped` with `-V`. Reference
+  `artifacts` and `references` runs the serving and numerics tests of the models
+  it holds and skips (never fails) the rest and the importer tests; read every `Skipped` with `-V`. Reference
   harnesses read the NAS archive (`/mnt/llm/checkpoints/hf`) or stage through
   `tools/require-staged` (`gpt_oss_forward.sh`, and `-` as the model directory in
   `llama_quant_forward.sh` and `llama4_nvfp4_forward.sh`).
@@ -946,7 +966,8 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   `LLMP_TEST_CASES='*Lookahead*' mise run test -- spark-native --locked --
   -R Dsv4EngineTarget` runs only the matching cases of that suite.
 - **Reading results.** `mise run test` prints `failed cases: ...` and
-  `skipped cases: ...` from the run's `LastTest.log` after every run. A
+  `skipped cases: ...` from the run's `LastTest.log` after every run, and a
+  `skipped, <case>: model absent: ...` line per case whose model is absent. A
   suite is `Skipped` only when every selected case skipped; a partial skip
   passes, so read those lines (or `-V`) before believing it (RE-053).
   `LLMP_TEST_CASES` that selects nothing in a suite fails it: narrow with
@@ -956,8 +977,8 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   [--class gpu]` (tools/models-split, from the workstation, with the tree
   synced and built on both) groups the selected `models` tests by model
   (`tests/unit/model_groups.json`: a regex per group, the v1 artifacts it
-  needs, and its measured `peak_gb`), puts each group on a host holding its
-  artifacts, balanced by CTest's cost data, and submits what the table says:
+  needs, and its measured `peak_gb`), puts each group on a host missing the
+  fewest of its artifacts, balanced by CTest's cost data, and submits what the table says:
   one exclusive `--gpu` job per host for the groups above `large_gb` (80 GiB)
   or not measured yet, and one `--gpu-functional --mem <peak x 1.15 + 2 GiB>`
   job per remaining group, so builds and other functional work run beside
@@ -968,12 +989,13 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   discovered tests) are grouped by name only. Each job passes
   `--output-junit` (jobs of one tree run at once, so LastTest.log is not
   theirs alone), and the tool prints each job's failed tests and every skipped
-  case from it, with `tests run: N of M selected`. It exits 3, "incomplete",
-  on a skip outside its `EXPECTED_SKIPS` (each listed with its reason: the
-  opt-in MLX publication store and the two confined ModelOpt proofs); a
-  missing reference or checkpoint on a Spark is a real gap. If a job cannot
-  start, the jobs already started are killed. Tests no group names go to
-  `other`, only to a host holding the whole pinned store.
+  case from it, with `tests run: N of M selected`. Cases whose model is absent
+  are their own category, `model absent: N cases skipped`, each with its import
+  or stage command, and do not make the run incomplete. It exits 3, "incomplete",
+  on any other skip outside its `EXPECTED_SKIPS` (each listed with its reason: the
+  opt-in MLX publication store and the two confined ModelOpt proofs). If a job
+  cannot start, the jobs already started are killed. Tests no group names go to
+  `other`, on the host missing the fewest pinned artifacts.
 - **Measuring a group's peak (new model or group).** Add its regex and
   artifacts to `model_groups.json` with `"peak_gb": null` (treated as large:
   exclusive, so a new model is safe before it is measured), build, then
@@ -1137,7 +1159,8 @@ rule 14); "It runs latency-sensitive measurements".
 
 ```
 9. **Hosts: the Sparks first, the workstation as overflow (owner, 2026-11-17;
-   formerly "stays quiet").** An idle Spark wins. Heavy local work runs under `hostlock shared`; light
+   formerly "stays quiet"; widened 2026-12-16: work needing no Spark may run
+   on the workstation or `wsl`).** An idle Spark wins. Heavy local work runs under `hostlock shared`; light
    commands need no hold (edits, version control,
    rsync/ssh, grep, short scripts, clang-format on a few files). Builds of every
    preset, CPU, qemu and `gpu-discrete` tests and lint run locally under the

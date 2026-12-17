@@ -86,6 +86,16 @@ inline std::vector<model::ImageTensor> QwenImageDenoiserTensors() {
 inline std::vector<model::ImageTensor> QwenImageVaeTensors() {
   return model::VaeDecoderTensors(QwenImageProfile().vae, QwenImageNames().vae);
 }
+// The VAE encoder's tensors the importer keeps beside the decoder's for
+// edits (src/import/image_pipeline.cc), from the same profile.
+inline std::vector<model::ImageTensor> QwenImageVaeEncoderTensors() {
+  const auto& vae = QwenImageProfile().vae;
+  model::ImageVaeEncoderProfile encoder;
+  encoder.z_dim = vae.z_dim;
+  encoder.dim_mult = vae.dim_mult;
+  encoder.res_blocks = vae.res_blocks;
+  return model::VaeEncoderTensors(encoder);
+}
 
 }  // namespace llmp::test_support
 

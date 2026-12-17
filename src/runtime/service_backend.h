@@ -336,6 +336,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // Whether `work`'s video is still on the media worker (its job not yet
   // done), for tests and diagnostics; false for any other work.
   static bool DecodingMedia(const api::CooperativeBackend::Work& work);
+  // Whether the member waits on the media worker's fit, finished or not: only
+  // the driver's next unit ends it (for tests).
+  static bool AwaitingMedia(const api::CooperativeBackend::Work& work);
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual") override;
 

@@ -577,6 +577,7 @@ class HiddenExportGpu : public testing::TestWithParam<Case> {};
 
 TEST_P(HiddenExportGpu, MatchesTheReferenceBatchedAndSoloWithoutRetainedState) {
   const Case& c = GetParam();
+  LLMP_SKIP_UNLESS_PUBLISHED(c.artifact);
   const auto bounds = LoadBounds(c.bounds);
   ASSERT_TRUE(bounds.has_value()) << bounds.error();
   const auto golden = LoadGolden(c.golden_dir, c.golden_file, c.truth);

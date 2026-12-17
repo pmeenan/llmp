@@ -1570,7 +1570,10 @@ TEST(CudaConditionalGraphTest, GuardAndRelaySemanticsOnDevice) {
   (void)cudaStreamDestroy(stream);
 }
 
-TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) {
+// 30 decode-shaped steps, unpipelined and then queued one step ahead. Every
+// pipelined step must run. `bound_gap` adds the GPU idle-gap bounds, which
+// hold only on an unshared GPU.
+void RunPipelinedConditionalSteps(bool bound_gap) {
   ASSERT_TRUE(llmp::providers::SupportsConditionalReplay());
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
@@ -1683,6 +1686,8 @@ TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) 
   const auto pipe_t0 = std::chrono::steady_clock::now();
   const auto submit_cond = [&](std::size_t i) {
     const std::size_t slot = i & 1U;
+    // The slot's previous step has been waited for; only this step sets it.
+    ran_host[slot] = 0;
     ASSERT_EQ(cudaEventRecord(start_ev[i], stream), cudaSuccess);
     ASSERT_EQ(cudaMemcpyAsync(params_dev, &params_host[slot], sizeof(params_host[slot]),
                               cudaMemcpyHostToDevice, stream),
@@ -1716,9 +1721,11 @@ TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) 
                "pipelined gap={:.3f} ms/step (wall={:.2f} ms)",
                kPipeSteps, base_gap_ms, base_wall_ms, pipe_gap_ms, pipe_wall_ms);
 
-  // Pipelining must eliminate almost the entire inter-step GPU idle gap!
-  EXPECT_LT(pipe_gap_ms, 0.05);
-  EXPECT_LT(pipe_gap_ms, base_gap_ms * 0.25);
+  if (bound_gap) {
+    // Pipelining must eliminate almost the entire inter-step GPU idle gap.
+    EXPECT_LT(pipe_gap_ms, 0.05);
+    EXPECT_LT(pipe_gap_ms, base_gap_ms * 0.25);
+  }
 
   for (std::size_t i = 0; i < kPipeSteps; ++i) {
     (void)cudaEventDestroy(start_ev[i]);
@@ -1734,6 +1741,16 @@ TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) 
   (void)cudaFree(head_out_dev);
   (void)cudaFree(token_in_dev);
   (void)cudaStreamDestroy(stream);
+}
+
+TEST(CudaConditionalGraphTest, PipelinedConditionalGraphRunsEveryQueuedStep) {
+  RunPipelinedConditionalSteps(/*bound_gap=*/false);
+}
+
+// Label `timing`: the gap is measured in GPU time, which other jobs' work
+// stretches.
+TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) {
+  RunPipelinedConditionalSteps(/*bound_gap=*/true);
 }
 
 TEST(CudaConditionalGraphTest, GuardAndRelayRowTableCopiesBlockStraddlingRowAndSkipsOnMiss) {

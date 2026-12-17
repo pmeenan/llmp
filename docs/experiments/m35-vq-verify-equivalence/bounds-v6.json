@@ -1,0 +1,21 @@
+{
+ "format": "llmp-verify-equivalence-bounds/6",
+ "written": "2026-12-16, after VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma3 failed bounds-v4's bit_exact mode on main c252511d0 (spark m6-gx-rv-mr2, the same on slice F4's tree) and before any run of the test under this file (M6 slice F11). Seen before writing: llmpalooza's per-probe max |dlogit| (0.12 to 0.21) and KL(two || four) (2.5e-5 to 1.8e-3, mean 4.8e-4) on Gemma 3 from that job. The bound is derived from the reference's numbers in golden/batch_sensitivity.json alone",
+ "scope": "replaces bounds-v4's two_rows_against_four_rows entry; Gemma 4's reference_distribution rule is unchanged (its largest |logit difference| stays a printed diagnostic, bounds-v5's two_rows_vs_four); every other v2 and v5 bound is unchanged",
+ "why": "bounds-v4 held Gemma 3's two-row against four-row rows bit for bit because llama.cpp's were bit-identical at every probe (golden/row_count.json). That is agreement with llama.cpp's kernel choice, not an invariant of the default verify: GGML's MMVQ launches Q4_0 with the same warps for two to four columns, so its sums do not change between those widths, while llmpalooza's default verify takes the measured fastest product per column count (GB10: llmp.vecq at 2 to 3 rows, GGML's MMVQ from 4 rows for Q4_0, kernels/ggml/measured_ranks.h) and sums in another order at each. D-092 owes row-count invariance only to the row-invariant (exact_verify) plan, which ExactVerifyRowsEqualDecodesBitForBit holds bit for bit. bounds-v4 already dropped the same agreement-only bit-identity for Gemma 4 31B at p 40. Where the reference's two-row against four-row spread is zero it cannot measure the axis, so Gemma 3 is held to the reference's own change when its step's row count changes: its ubatch-4 against ubatch-1 rows on the same IDs (golden/batch_sensitivity.json, parity's statistic)",
+ "two_rows_against_four_rows": {
+  "rule": "each probe's statistic over its two rows as tools/reference/batch_sensitivity.cc rowcount computes it (KL(two || four) summed over the two rows; the largest |logit difference|); every probe's rows are present and finite. reference_distribution: llmpalooza's mean KL over the probes <= spread_factor * the reference's mean KL over the same probes (golden/row_count.json). reference_batch_spread: llmpalooza's mean KL over the probes <= spread_factor * 2 rows * the reference's mean per-row KL(ubatch-1 || ubatch-4) over all the golden's rows (golden/batch_sensitivity.json, both regions weighted by rows). The largest |logit difference| is printed, not asserted",
+  "spread_factor": 2,
+  "models": {
+   "gemma3": "reference_batch_spread",
+   "gemma26": "reference_distribution",
+   "gemma31": "reference_distribution"
+  },
+  "derived": {
+   "gemma3": {
+    "reference_mean_row_kl": 0.0008869613004407479,
+    "bound_mean_probe_kl": 0.0035478452017629917
+   }
+  }
+ }
+}

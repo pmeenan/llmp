@@ -25,6 +25,7 @@
 
 #include "common.cuh"
 #include "kernels/device/cuda_smem_cache.cuh"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/nvfp4_grouped_mma.cuh"
 
@@ -1130,16 +1131,20 @@ int LaunchGemmConfig(const Nvfp4GroupedGemm& gemm, int sms, cudaStream_t stream)
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
-bool ActiveDeviceIsBlackwell() {
+// Whether the active device runs this unit's block-scaled MMA kernels: its
+// queried capability and this build's SM120-family SASS (BlockScaledMmaRuns),
+// never its architecture.
+bool ActiveDeviceRunsBlockScaledMma() {
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) {
-    return false;
-  }
   int major = 0;
-  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+  int minor = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
     return false;
   }
-  return major >= 12;
+  return BlockScaledMmaRuns(static_cast<std::uint32_t>((major * 10) + minor));
 }
 
 int SelectGluQuantBm(int groups, int slots, int force_bm) {
@@ -1160,7 +1165,7 @@ int SelectGluQuantBm(int groups, int slots, int force_bm) {
 
 }  // namespace
 
-bool Nvfp4GroupedMmaAvailable() { return ActiveDeviceIsBlackwell(); }
+bool Nvfp4GroupedMmaAvailable() { return ActiveDeviceRunsBlockScaledMma(); }
 
 std::size_t Nvfp4GroupedGemmScratch(int groups, int slots) {
   // Sized for the smallest BM (8) so any auto/forced BM fits.
@@ -1185,7 +1190,7 @@ std::size_t Nvfp4GroupedGemmGluQuantScratch(int groups, int slots, int ffn, int 
 }
 
 int RunNvfp4GroupedGemm(const Nvfp4GroupedGemm& gemm, int sms, void* stream) {
-  if (!ActiveDeviceIsBlackwell()) {
+  if (!ActiveDeviceRunsBlockScaledMma()) {
     return 1;
   }
   if (gemm.groups <= 0 || gemm.slots <= 0 || gemm.n <= 0 || gemm.k <= 0 || (gemm.k % 64) != 0 ||
@@ -1238,7 +1243,7 @@ int RunNvfp4GroupedGemm(const Nvfp4GroupedGemm& gemm, int sms, void* stream) {
 }
 
 int RunNvfp4GroupedGemmGluQuant(const Nvfp4GroupedGemmGluQuant& gemm, int sms, void* stream) {
-  if (!ActiveDeviceIsBlackwell()) {
+  if (!ActiveDeviceRunsBlockScaledMma()) {
     return 1;
   }
   if (gemm.groups <= 0 || gemm.slots <= 0 || gemm.ffn <= 0 || (gemm.ffn % 64) != 0 ||

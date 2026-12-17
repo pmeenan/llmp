@@ -1023,9 +1023,14 @@ std::unique_ptr<Linear> Load(const fs::path& root, const ar::Artifact& a, const 
 
 TEST_F(Exl3TrellisTest, FixturesDecodeAsUpstreamAndTheirCandidatesComputeTheirProducts) {
   std::size_t found = 0;
+  std::string absent;
   for (const auto& [fixture, what] : kFixtures) {
     const auto id = llmp::test_support::V1IdNamed(fixture);
     if (!id) {
+      continue;
+    }
+    if (const auto missing = llmp::test_support::AbsentPublishedOf(fixture); !missing.empty()) {
+      absent += missing;
       continue;
     }
     const fs::path root = fs::path(llmp::test_support::V1Store()) / *id;
@@ -1075,6 +1080,7 @@ TEST_F(Exl3TrellisTest, FixturesDecodeAsUpstreamAndTheirCandidatesComputeTheirPr
     ASSERT_NE(up, nullptr);
     for (const int rows : {8, 40, 96, 144}) CheckMulti(*gate, gate->Rows(), *up, up->Rows(), rows);
   }
+  if (!absent.empty()) GTEST_SKIP() << absent;
   if (found == 0) {
     GTEST_FAIL() << "no published v1 EXL3 fixture in " << llmp::test_support::V1Store();
   }

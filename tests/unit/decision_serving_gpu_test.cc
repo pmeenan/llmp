@@ -271,8 +271,14 @@ class DecisionServingGpu : public ::testing::Test {
   void Open(std::string_view backbone, std::string_view golden_dir, std::string_view truth_mode,
             std::string_view gguf = {}, std::vector<std::size_t> compared = {}) {
     const fs::path published = llmp::test_support::V1Store();
+    LLMP_SKIP_UNLESS_PUBLISHED(backbone);
+    if (!encoder_.empty()) LLMP_SKIP_UNLESS_PUBLISHED(encoder_);
     auto id = FindComposition(published, backbone);
-    ASSERT_TRUE(id) << "no decision composition over " << backbone << " in " << published;
+    if (!id)
+      GTEST_SKIP() << "model absent: published v1 decision composition over " << backbone
+                   << " is not in " << published.string()
+                   << ". Import it: llmp import <checkpoint> --store " << published.string()
+                   << " --decision-backbone " << backbone;
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
     std::error_code error;
@@ -1354,6 +1360,7 @@ class DecisionServingGpu : public ::testing::Test {
 
 TEST_F(DecisionServingGpu, ClefFlashBf16AgainstUpstream) {
   Open(kP1cFlashBf16, kExperiment, "fp32");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunAll(kExperiment, "clef-flash-bf16");
 }
@@ -1364,6 +1371,7 @@ TEST_F(DecisionServingGpu, ClefFlashBf16AgainstUpstream) {
 // axes, registered after v2 failed on Q8_0; README).
 TEST_F(DecisionServingGpu, ClefFlashQ4KmAgainstLlamaCpp) {
   Open(kP1cFlashQ4, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   // Request 2 joined: 0.00207 and 0.00215 from llama.cpp in two batches of
   // 4 against its alone bound of 0.00205 (twice llama.cpp's own spread for
@@ -1373,6 +1381,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ4KmAgainstLlamaCpp) {
 }
 TEST_F(DecisionServingGpu, ClefFlashQ80AgainstLlamaCpp) {
   Open(kP1cFlashQ8, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q8-0", kGgufCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunAll("m35-p1-clef-decision-gguf-q8-0", "clef-flash-gguf", "bounds-v4.json");
 }
@@ -1386,6 +1395,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ80AgainstLlamaCpp) {
 TEST_F(DecisionServingGpu, BackendBatchAnswersEachMemberAlone) {
   twin_ = true;
   Open(kP1cFlashBf16, kExperiment, "fp32");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   ASSERT_GE(decision_->batch_capacity(), 4U);
   for (auto& request : requests_) request.model = "clef";
@@ -1497,11 +1507,13 @@ TEST_F(DecisionServingGpu, BackendBatchAnswersEachMemberAlone) {
 constexpr std::string_view kClefExperiment = "m35-p1-clef-decision-clef";
 TEST_F(DecisionServingGpu, ClefBf16AgainstUpstream) {
   Open(kP1cClefBf16, kClefExperiment, "bf16");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunAll(kClefExperiment, "clef-bf16");
 }
 TEST_F(DecisionServingGpu, ClefQ4KmAgainstLlamaCpp) {
   Open(kP1cClefQ4, kClefExperiment, "bf16", "m35-p1-clef-decision-clef-gguf-q4-k-m", kGgufCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   // Request 1 joined (patch 0022's F32 attention): 0.01496 from llama.cpp in
   // batch {1,0} against its alone bound of 0.0141, and 0.0220 from the F32
@@ -1517,6 +1529,7 @@ TEST_F(DecisionServingGpu, ClefQ4KmAgainstLlamaCpp) {
 
 TEST_F(DecisionServingGpu, ClefQ80AgainstLlamaCpp) {
   Open(kP1cClefQ8, kClefExperiment, "bf16", "m35-p1-clef-decision-clef-gguf-q8-0", kGgufCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunAll("m35-p1-clef-decision-clef-gguf-q8-0", "clef-gguf");
 }
@@ -1534,18 +1547,21 @@ constexpr std::string_view kImagesClef = "m35-p1c-clef-images/clef-bf16";
 TEST_F(DecisionServingGpu, ClefFlashImagesBf16AgainstUpstream) {
   encoder_ = "clef-flash-vision";
   Open(kP1cFlashBf16, kImagesFlash, "fp32");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunImages(kImages, "flash-bf16", "bounds.json");
 }
 TEST_F(DecisionServingGpu, ClefFlashImagesQ4KmAgainstLlamaCpp) {
   encoder_ = "clef-flash-vision";
   Open(kP1cFlashQ4, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q4_k_m", kImagesCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunImages(kImages, "flash-q4_k_m", "bounds.json");
 }
 TEST_F(DecisionServingGpu, ClefFlashImagesQ80AgainstLlamaCpp) {
   encoder_ = "clef-flash-vision";
   Open(kP1cFlashQ8, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q8_0", kImagesCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunImages(kImages, "flash-q8_0", "bounds.json");
 }
@@ -1558,6 +1574,7 @@ TEST_F(DecisionServingGpu, ClefFlashImagesQ80AgainstLlamaCpp) {
 TEST_F(DecisionServingGpu, ClefImagesBf16AgainstUpstreamFp32Tower) {
   encoder_ = "clef-vision";
   Open(kP1cClefBf16, "m35-p1c-clef-images/clef-bf16-t32", "bf16");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   LoadReplaced("m35-p1c-clef-images/clef-bf16-nt", "bf16");
   if (HasFatalFailure()) return;
@@ -1566,12 +1583,14 @@ TEST_F(DecisionServingGpu, ClefImagesBf16AgainstUpstreamFp32Tower) {
 TEST_F(DecisionServingGpu, ClefImagesQ4KmAgainstLlamaCpp) {
   encoder_ = "clef-vision";
   Open(kP1cClefQ4, kImagesClef, "bf16", "m35-p1c-clef-images/clef-q4_k_m", kImagesCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunImages(kImages, "clef-q4_k_m", "bounds.json");
 }
 TEST_F(DecisionServingGpu, ClefImagesQ80AgainstLlamaCpp) {
   encoder_ = "clef-vision";
   Open(kP1cClefQ8, kImagesClef, "bf16", "m35-p1c-clef-images/clef-q8_0", kImagesCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunImages(kImages, "clef-q8_0", "bounds.json");
 }
@@ -1584,6 +1603,7 @@ TEST_F(DecisionServingGpu, ClefImagesQ80AgainstLlamaCpp) {
 TEST_F(DecisionServingGpu, ClefFlashQ80FreshRecordsAgainstF32Truth) {
   fresh_ = {"m35-dsf3-fresh/flash-q8_0", "fresh-text-requests.json"};
   Open(kP1cFlashQ8, "", "");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunFresh(
       "flash-q8_0",
@@ -1593,6 +1613,7 @@ TEST_F(DecisionServingGpu, ClefImagesQ4KmFreshRecordsAgainstF32Truth) {
   encoder_ = "clef-vision";
   fresh_ = {"m35-dsf3-fresh/clef-q4_k_m", "fresh-image-requests.json"};
   Open(kP1cClefQ4, "", "");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunFresh("clef-q4_k_m", {{0, 1, 2, 3}, {3, 2, 1, 0}, {4, 0, 1, 2}, {2, 1, 0, 4}});
 }
@@ -1606,6 +1627,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ80TextRecordEqualWithAndWithoutEncoder) {
   for (const bool with : {false, true}) {
     encoder_ = with ? "clef-flash-vision" : "";
     Open(kP1cFlashQ8, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q8_0", kImagesCompared);
+    if (IsSkipped()) return;
     if (HasFatalFailure()) return;
     auto out = Decide(std::array{std::size_t{4}});
     ASSERT_TRUE(out) << out.error();
@@ -1630,6 +1652,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ80TextRecordEqualWithAndWithoutEncoder) {
 TEST_F(DecisionServingGpu, ClefFlashQ4KmExplicit262144Context) {
   context_ = 262144;
   Open(kP1cFlashQ4, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   auto bounds = LoadBounds("m35-p1-clef-decision-gguf-q4-k-m", "clef-flash-gguf", "bounds-v4.json");
   ASSERT_TRUE(bounds) << bounds.error();
@@ -1657,6 +1680,7 @@ TEST_F(DecisionServingGpu, ClefOmniBf16AgainstUpstream) {
   execution_cap_ = 88ULL << 30U;
   context_ = 16384;
   Open(env_id, "m35-p1b-clef-omni", "bf16");
+  if (IsSkipped()) return;
   if (HasFatalFailure()) return;
   RunAll("m35-p1b-clef-omni", "clef-omni-bf16", "bounds.json");
 }

@@ -126,6 +126,7 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
       GTEST_FAIL() << "no published v1 " << profile().v1_name << " in "
                    << llmp::test_support::V1Store();
     }
+    LLMP_SKIP_UNLESS_PUBLISHED(profile().v1_name);
     life->native_id = *id;
     ASSERT_EQ(life->native_id.size(), 64U);
     ASSERT_TRUE(std::ranges::all_of(

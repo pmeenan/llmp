@@ -37,6 +37,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "kernels/device/float_formats.cuh"
+#include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_cutlass.h"
@@ -2663,8 +2664,9 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_GB10 || !moe::GroupedGemmAvailable()) {
-    return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
+  if (!BlockScaledMmaRuns(static_cast<std::uint32_t>(device.cc / 10)) ||
+      !moe::GroupedGemmAvailable()) {
+    return Refused("the NVFP4 grouped GEMM needs block-scaled MMA and its SASS for this device");
   }
   const int experts = LlmpOpInt(node, 0);
   const int used = LlmpOpInt(node, 1);
@@ -2806,8 +2808,8 @@ std::expected<std::uint64_t, KernelFailure> PlanNvfp4Gemm(const LaunchContext& l
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_GB10 || !nvfp4::Available()) {
-    return Refused("the NVFP4 W4A4 GEMM runs on a compute capability 12.1 device only");
+  if (!BlockScaledMmaRuns(static_cast<std::uint32_t>(device.cc / 10)) || !nvfp4::Available()) {
+    return Refused("the NVFP4 W4A4 GEMM needs block-scaled MMA and its SASS for this device");
   }
   return DenseRowsOf(node).bytes() + WeightAtomBytes(node) +
          nvfp4::Scratch(DenseGemmOf(node, nullptr, nullptr), device.nsm, launch.device());
@@ -2876,8 +2878,9 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
       return d1_ok;
     }
     const auto& device = ggml_cuda_info().devices[launch.device()];
-    if (device.cc != GGML_CUDA_CC_GB10 || !moe::GroupedGemmAvailable()) {
-      return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
+    if (!BlockScaledMmaRuns(static_cast<std::uint32_t>(device.cc / 10)) ||
+        !moe::GroupedGemmAvailable()) {
+      return Refused("the NVFP4 grouped GEMM needs block-scaled MMA and its SASS for this device");
     }
     const int experts = LlmpOpInt(node, 0);
     const int used = LlmpOpInt(node, 1);
@@ -3622,8 +3625,9 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != GGML_CUDA_CC_GB10 || !mxfp8::GroupedGemmAvailable()) {
-    return Refused("the MXFP8 grouped GEMM runs on a compute capability 12.1 device only");
+  if (!BlockScaledMmaRuns(static_cast<std::uint32_t>(device.cc / 10), execution::kHwFp8) ||
+      !mxfp8::GroupedGemmAvailable()) {
+    return Refused("the MXFP8 grouped GEMM needs block-scaled MMA and its SASS for this device");
   }
   return static_cast<std::uint64_t>(
       mxfp8::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm, launch.device()));

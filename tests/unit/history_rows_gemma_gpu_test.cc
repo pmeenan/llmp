@@ -110,6 +110,7 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
     const std::filesystem::path installed = llmp::test_support::V1Store();
     const auto artifact = llmp::test_support::V1IdNamed(GetParam());
     if (!artifact) GTEST_FAIL() << "no published v1 " << GetParam() << " in " << installed;
+    LLMP_SKIP_UNLESS_PUBLISHED(*artifact);
     auto doc = golden::LoadJson("m35-vq-verify-equivalence", "batch_sensitivity.json");
     ASSERT_TRUE(doc) << doc.error();
     const auto ids = doc->root().find("ids");

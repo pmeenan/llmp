@@ -100,6 +100,24 @@ struct Fixture {
   }
 };
 
+
+// The SM120-family block-scaled MoE/NVFP4 kernels are gated on the queried
+// capability and this build's SASS (BlockScaledMmaRuns), never a device SKU:
+// GB10 (sm_121) runs them whenever the build carries its sm_121a SASS, as the
+// former compute-capability-12.1 gate did; sm_86/89/90 never (no block-scaled
+// MMA); sm_100 and later parts only where the build has exact SASS for them.
+TEST(GgmlCapabilities, BlockScaledMmaRunsFollowsCapabilityAndBuild) {
+  namespace gg = llmp::kernels::ggml;
+  for (const std::uint32_t arch : {80U, 86U, 89U, 90U, 100U, 103U, 110U, 120U, 121U, 122U, 130U}) {
+    const bool capable = (ex::FeaturesForArch(arch) & ex::kBlockScaledMma) != 0U;
+    EXPECT_EQ(gg::BlockScaledMmaRuns(arch), capable && gg::CompiledForBlockScaledMma(arch))
+        << "sm_" << arch;
+    EXPECT_EQ(gg::BlockScaledMmaRuns(arch, ex::kHwFp8), gg::BlockScaledMmaRuns(arch))
+        << "sm_" << arch;
+    if (arch < 100U) EXPECT_FALSE(gg::BlockScaledMmaRuns(arch)) << "sm_" << arch;
+  }
+  EXPECT_EQ(gg::BlockScaledMmaRuns(121), gg::CompiledForBlockScaledMma(121));
+}
 TEST(FusionRanksTest, LatencyBandUsesTheDecompositionReferenceInBothDirections) {
   struct Case {
     std::uint64_t fused;
