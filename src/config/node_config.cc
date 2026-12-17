@@ -46,6 +46,9 @@ namespace llmp::config {
 constexpr std::array<std::string_view, 3> kSwitchingPolicies = {
     "priority_aware", "run_to_completion", "time_slicing"};
 
+// `max_request_class`'s spellings (D-069's cap on D-042's classes).
+constexpr std::array<std::string_view, 2> kRequestClasses = {"interactive", "background"};
+
 std::string_view ToString(SwitchingPolicy policy) {
   switch (policy) {
     case SwitchingPolicy::kPriorityAware:
@@ -2259,6 +2262,12 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .least = 0,
      .most = kU32Max,
      .summary = "how often one request is set aside for a switch at most (0: no cap)"},
+    // The highest class a request for this model may have (D-069, D-042):
+    // "background" makes every one background, whatever its client hints.
+    {.key = "max_request_class",
+     .type = ModelKeyType::kChoice,
+     .choices = kRequestClasses,
+     .summary = "the highest request class a client's hint may give this model's requests"},
     {.key = "image_size",
      .kinds = kCompositionModels,
      .least = 64,

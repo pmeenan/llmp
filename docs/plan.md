@@ -973,6 +973,11 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       configuration keys and per-alias overrides.
 - [ ] **Request control** (D-042): interactive and background classes,
       maximum queue waits, cancellation and bounded progress events.
+      *B3 (2026-12-17, D-149):* `llmp-request-class`, a model's
+      `max_request_class`, the client's `llmp-max-queue-wait` (streams
+      included; refuses only work that never started) and `llmp-progress`
+      SSE comment events (queue place, loading, running, paused); cancellation is a
+      client leaving, as before ([runtime-serving.md](runtime-serving.md#request-control)).
 - [ ] **Release** (D-041, D-045): the final-turn flag, idempotent
       continuation close and the context-compacted release, with their wire
       names fixed here.

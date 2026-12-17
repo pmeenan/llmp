@@ -405,6 +405,9 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       options.switching = rules(client.switching);
       for (const config::ModelEntry& model : config.models) {
         options.model_switching.insert_or_assign(model.name, rules(model.switching));
+        if (model.background_only()) {
+          options.background_models.insert(model.name);
+        }
       }
       options.api_keys = client.api_keys;
       if (started && client.api_key_file) {

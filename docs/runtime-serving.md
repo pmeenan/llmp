@@ -2302,6 +2302,54 @@ carries the turn's handle and a close ends that lineage's entries. A turn
 still queued is not yet tracked, so a close does not cover it (tracking
 from arrival is open, plan.md); the serial chat path issues no handle.
 
+### Request control
+
+D-042's request control on the wire (D-149), on every chat-shaped route.
+Each header is optional; sent twice, or with another value, it is a 400
+`invalid_header` before any work. A client that sends none is served as
+before.
+
+- **`llmp-request-class: interactive | background`**: the request's class
+  for the [switching policy](#switching-policies), winning over Claude
+  Code's `x-claude-code-request-class` hint. It sets the class alone
+  (`background` keeps its continuation; `llmp-retain` decides that).
+- **`[models.NAME] max_request_class`** (`"interactive"`, the default, or
+  `"background"`): the highest class a hint may give that model's
+  requests (D-069's cap); `"background"` makes every one background.
+- **`llmp-max-queue-wait: <seconds>`** (1 to 2,592,000): the client's own
+  bound on its wait for its turn, a stream's included. A request still
+  waiting when it runs out, never yet started, is refused: before its head
+  with a 429 (`Retry-After: 10`, `x-should-retry: true`, naming the
+  header), and a stream whose head already went out (it waited past the
+  15 s keepalive start) with its protocol's in-stream error
+  (`rate_limit_error`) and no success marker. It never cuts work short: a
+  request that started, even one yielded or paused since, is not refused
+  (D-102). For a non-streaming request the smaller of it and `[client]
+  queue_wait_seconds` applies.
+- **`llmp-progress: true | false`**: a stream that asks gets progress
+  events, SSE comment lines that every streaming protocol's parsers skip
+  (Chat Completions, Responses, Messages, Gemini), one at each change of
+  its state:
+
+      : llmp-progress {"state":"queued","position":2}
+      : llmp-progress {"state":"loading"}
+      : llmp-progress {"state":"running"}
+      : llmp-progress {"state":"paused"}
+
+  `position` is its place in the node's FIFO queue (1: next); `loading`,
+  taken up while the node makes its model resident (a swap or a page-in);
+  `running` otherwise, prefill and generation alike; `paused`, set aside at
+  a completed unit for another model's turn (D-069) until it resumes. A
+  request returned to the queue (a yield) reports its place again. They are bounded like keepalives:
+  none before the stream's head, none while its output awaits its reader
+  (the latest state follows once it reads), and a state is not repeated, so
+  their number follows the queue it waited in and the swaps it waited for.
+  They name no request content (D-014). Keepalives go on unchanged. A
+  non-streaming response has no slot for them and gets none.
+
+Cancellation needs no header: a client that leaves cancels its request,
+queued or running (at the next completed unit).
+
 It is a strict subset of client-api-baseline.md's Chat Completions profile,
 not M5's front door. A request is stateless, as OpenAI's are: the whole
 conversation is rendered by the model's template, and the state's tokens
@@ -2383,7 +2431,8 @@ sees it accepted. From its headers on, a stream that has sent nothing for
 15 s gets a `: keepalive` comment line while queued, swapping or prefilling,
 when no earlier response bytes await delivery, well inside the named
 clients' 300 s stream-idle bounds (client-api-baseline.md). A stream has no fixed queue wait: it
-waits its turn. A stream admitted early can then only fail in the stream:
+waits its turn, unless its client set its own (`llmp-max-queue-wait`,
+[request control](#request-control)). A stream admitted early can then only fail in the stream:
 the model's refusal (the context exceeded) is an in-stream
 `invalid_request_error`, and with `stall_action = "fail"` the backend
 stalling an in-stream `server_error`, both without `[DONE]`; a stream that
@@ -2505,7 +2554,7 @@ brackets are a DGX Spark's serving DeepSeek V4 Flash:
 | Idle connection | 60 s between requests (`idle_seconds`), told to the client (`Keep-Alive: timeout=60`) | closed | An idle connection costs a descriptor and a small buffer (at most 16 KiB each way: a larger one, a body's or a response's, is freed once its request is done); a minute spans a client's pauses between turns |
 | Connections | the open-file hard limit less 256 (`max_connections`; 524,032 under systemd's default hard limit of 524,288) | the oldest idle one is closed for the new one; with none idle, 503 | Descriptors: the open-file limit is raised to its hard limit (to `max_connections` + 256 when set) |
 | A stream's unread output | 1/64 of the request memory's floor, 1 to 64 MiB [4 MiB] (`stream_buffer_bytes`), charged as it grows; nothing reserved while the stream waits its turn | the request pauses at its next completed step until its client has taken it (backpressure), and also when the request memory cannot take more; nothing is dropped; if it keeps queued requests waiting for 10 s it yields its place (below) | Host memory: a reader that stops cannot grow a buffer; with `write_inactivity_seconds` set, one that takes nothing that long is dropped, its generation ending at the next step. The kernel's socket buffers take several megabytes first, so on loopback a reader that stops is noticed only after that much output |
-| Queue | no count, no wait (`max_queued`, `queue_wait_seconds`); queued requests hold at most three quarters of the request memory's current grant | with them set, 429, `Retry-After: 10`, `x-should-retry: true`; past the share, 503 `request_memory_busy` | The driver's headroom in the request memory, and descriptors for the connections |
+| Queue | no count, no wait (`max_queued`, `queue_wait_seconds`, a client's `llmp-max-queue-wait`); queued requests hold at most three quarters of the request memory's current grant | with them set, 429, `Retry-After: 10`, `x-should-retry: true` (a stream already started: its in-stream error); past the share, 503 `request_memory_busy` | The driver's headroom in the request memory, and descriptors for the connections |
 | A response | a non-streaming one's text and body, and a literal one's score rows, within the request memory | 413/503 for the request memory | Host memory, charged as they are made and until the socket has taken the body |
 | A request | no deadline; a stall (120 s without progress, `stall_seconds`, each unit allowed its expected time) is reported (`stall_action`) | with `stall_action = "fail"`, 504 (in-stream error when streaming), then 503 to every request until the backend moves; with `deadline_cap_seconds` set, a non-streaming request's scaled deadline, 504 | — (detection is not a limit; [progress and deadlines](#progress-and-deadlines)) |
 
@@ -2873,7 +2922,9 @@ its own cohorts (the settings command lists each with its source):
 | `max_switch_pauses` | 0 (no cap) | how often the policy sets one request aside for a switch; a cohort pauses as a unit, so one with a member at its cap pauses only at the starvation bound |
 
 A request is interactive unless its client marks it background
-(`x-claude-code-request-class: auxiliary`, D-045); a cohort is interactive
+(`llmp-request-class: background`, or `x-claude-code-request-class:
+auxiliary`, D-045) or its model's `max_request_class` is `"background"`
+([request control](#request-control)); a cohort is interactive
 if any member is. A primary cohort weighs the first request for another
 model (the substitute it would run; the queue stays FIFO across classes);
 a substitute weighs the original cohort set aside for it, of that cohort's
@@ -3231,7 +3282,9 @@ non-streaming one in silence; the request memory bounds what queued
 requests hold (each parsed request is charged to it while it waits) and
 descriptors their connections. With `max_queued` set, a request past it gets
 a 429 with `Retry-After`; with `queue_wait_seconds` set, a non-streaming
-request that waits longer gets the same. With `stall_action = "fail"`, a
+request that waits longer gets the same, and so does any request that
+waits longer than its client's `llmp-max-queue-wait` ([request
+control](#request-control)). With `stall_action = "fail"`, a
 stall refuses the queue (above).
 
 **The defaults.** `stall_seconds` 120 (1 to 2,592,000): a decode step takes

@@ -39,6 +39,59 @@ one Spark and on two.
 
 ---
 
+## D-149: Request control on the wire: `llmp-request-class`, `llmp-max-queue-wait`, `llmp-progress` and a model's `max_request_class`  (2026-12-17, status: proposed — M6 slice B3 under D-062's extension naming; fixes the wire names D-042 left to M6's API design within D-045, D-069 and D-102)
+
+**Decision.** Every chat-shaped route takes three optional request headers,
+each sent once with a valid value (otherwise 400 `invalid_header` before any
+work), and a model may cap its requests' class:
+
+- **`llmp-request-class: interactive | background`**: the request's D-042
+  class for the switching policy (D-069), winning over Claude Code's
+  `x-claude-code-request-class` hint. It sets the class alone: unlike
+  `auxiliary`, `background` does not imply `llmp-retain: none`.
+- **`[models.NAME] max_request_class = "interactive" | "background"`**
+  (default `interactive`): D-069's cap on the hint. `background` makes every
+  request for the model background, an interactive hint included.
+- **`llmp-max-queue-wait: <seconds>`** (1 to 2,592,000): the client's own
+  bound on its wait for its turn, streaming or not. A request that never
+  started and has waited that long is refused: a 429 with `Retry-After` and
+  `x-should-retry: true` before its head; a stream whose head went out at
+  D-045's keepalive start ends with its protocol's in-stream error
+  (`rate_limit_error`) and no success marker. Nothing that ran is cut
+  short: a request that started (and was yielded or paused since) is never
+  refused. The owner's `[client] queue_wait_seconds` stays a non-streaming
+  bound; the smaller of the two applies to a non-streaming request.
+- **`llmp-progress: true | false`**: a stream that asks gets SSE comment
+  lines `: llmp-progress {"state":…}` at each change of its state:
+  `{"state":"queued","position":N}` (its place in the node's FIFO queue,
+  1 first), `{"state":"loading"}` (taken up, its model being made
+  resident), `{"state":"running"}` and `{"state":"paused"}` (set aside for
+  another model's turn, D-069). Not before
+  the stream's head, not while its output awaits its reader (as keepalives),
+  never request content (D-014). Keepalives go on unchanged. A non-streaming
+  response has no slot and gets none.
+
+**Context.** D-042 accepted priorities, maximum queue waits, cancellation
+and bounded progress events; D-069 made the class an input to switching and
+named the per-alias cap; D-102 removed server-imposed time limits. A
+client-requested bound refuses only work that never ran, so it is no time
+cap on work. Comment lines are the one slot every SSE protocol here
+(Chat Completions, Responses, Messages, Gemini) defines as ignored by its
+parsers, so standard clients that do not ask, or ask, keep working; named
+events would break the OpenAI SDK's Chat Completions stream parser, and
+Messages' `ping` and Responses' `response.in_progress` carry no state.
+Cancellation needs no new wire: a client that leaves cancels its request
+(queued or running) as before.
+
+**Consequences.** Additive API (D-062). Queue order stays FIFO across
+classes (S1); the class orders work only through the switching policy,
+within the starvation bound (D-102). Progress events report the queue and
+residency, not prefill progress or an ETA (no fabricated ETA, the API
+assessment).
+
+**Reopen if.** A standard client defines a progress or priority signal of
+its own; a protocol gains a progress event; or the queue's order changes.
+
 ## D-148: Continuation release on the wire: `llmp-continuation`, `llmp-retain`, the close route and the compaction signal  (2026-12-16, status: accepted — M6 slice B2 under D-062's extension naming; fixes the wire names D-041, D-045 and retention-policy.md left to M6's API design)
 
 **Decision.** Every chat-shaped route (Chat Completions, Messages, Responses,

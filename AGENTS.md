@@ -274,8 +274,9 @@ review → commit loop, the heavy path, the ground rules in brief.
      `nohup`, no log-marker or `pgrep` polling. Every job has a timeout: 600 s
      default, longer when splitting would repeat a load or long prefill, or the
      work is indivisible (owner, 2026-11-05).
-   - Sync with `rsync -rlpc --exclude=/build --exclude=/.env` (the token never
-     leaves the workstation); never copy a build directory between paths; job
+   - Sync with `rsync -rlpc --exclude=/build --exclude=/.env --exclude=/.git`
+     (the token never leaves the workstation; a worktree's `.git` link file
+     breaks configure on the copy); never copy a build directory between paths; job
      steps call `~/.local/bin/mise`. Kill only your own jobs (the orchestrator
      may kill superseded ones); sudo only for `fstrim`.
    Procedure: docs/workflow-reference.md ("Long runs on the Sparks"); hosts:

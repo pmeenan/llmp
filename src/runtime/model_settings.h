@@ -445,6 +445,8 @@ struct ModelSettings {
   Setting<std::uint32_t> model_turn_seconds;
   Setting<std::uint32_t> minimum_run_seconds;
   Setting<std::uint32_t> max_switch_pauses;
+  // The highest request class its clients' hints may give (D-069, D-042).
+  Setting<std::string> max_request_class;
   Setting<std::uint32_t> draft_rows;
   // Without a drafter: drafts copied from the request's own history (0: off).
   Setting<std::uint32_t> history_rows;

@@ -1198,8 +1198,9 @@ rule 14); "It runs latency-sensitive measurements".
    ends before a waiting `--gpu` job could start anyway is backfilled ahead
    of it), and never
    copy a build directory between paths (CMake caches absolute paths; sync
-   sources with `rsync -rlpc --exclude=/build --exclude=/.env`: the token
-   never leaves the workstation). Job steps call
+   sources with `rsync -rlpc --exclude=/build --exclude=/.env --exclude=/.git`:
+   the token never leaves the workstation, and a worktree's `.git` link file
+   breaks configure on the copy). Job steps call
    `~/.local/bin/mise`. Checkpoints come from the model archive (rule 14),
    staged on one Spark; the other takes a temporary peer copy over the direct link (`stage --release` when done). Details: docs/workflow.md
    ("Long runs on the Sparks"), docs/environment.md.

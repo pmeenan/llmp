@@ -259,17 +259,78 @@ std::string LowercaseMediaType(const std::string* type) {
 constexpr std::string_view kClosePath = "/llmp/v1/continuations/close";
 constexpr std::size_t kMaxCloseBody = 4096;
 
-// The `llmp-retain` request header (D-148): absent, or sent once as `final`
-// or `none`.
-std::expected<std::optional<RetainMode>, Error> RetainHeader(const http::Request& request) {
-  const std::string* value = request.Find("llmp-retain");
-  if (value == nullptr) return std::nullopt;
-  if (CountHeader(request, "llmp-retain") == 1) {
-    if (TrimOws(*value) == "final") return RetainMode::kFinal;
-    if (TrimOws(*value) == "none") return RetainMode::kNoRetain;
+// Llmpalooza's request-control headers, each absent or sent once with a
+// valid value, anything else a 400 `invalid_header` before any work:
+// `llmp-retain` (D-148), and `llmp-request-class`, `llmp-max-queue-wait`
+// and `llmp-progress` (D-042; docs/runtime-serving.md "Request control").
+struct ControlHeaders {
+  std::optional<RetainMode> retain;
+  std::optional<bool> background;  // llmp-request-class
+  std::optional<std::chrono::seconds> max_queue_wait;
+  bool progress = false;
+};
+
+// Thirty days: the bound of every [client] seconds key (kMaxClientSeconds),
+// spelled out in the header's refusal below.
+constexpr std::uint32_t kMaxQueueWaitSeconds = 2'592'000;
+
+std::expected<ControlHeaders, Error> ControlHeadersOf(const http::Request& request) {
+  ControlHeaders control;
+  const auto bad = [](std::string_view name, std::string_view expect) {
+    return std::unexpected(
+        Refusal(400, std::format("the {} header must be sent once, as {}", name, expect),
+                "invalid_header"));
+  };
+  // The header's one value; null when absent; an error when repeated.
+  const auto once = [&](std::string_view name,
+                        std::string_view expect) -> std::expected<const std::string*, Error> {
+    const std::string* value = request.Find(name);
+    if (value == nullptr || CountHeader(request, name) == 1) return value;
+    return bad(name, expect);
+  };
+  constexpr std::string_view kRetain = R"("final" or "none")";
+  auto retain = once("llmp-retain", kRetain);
+  if (!retain) return std::unexpected(std::move(retain.error()));
+  if (*retain != nullptr) {
+    const std::string_view v = TrimOws(**retain);
+    if (v == "final") {
+      control.retain = RetainMode::kFinal;
+    } else if (v == "none") {
+      control.retain = RetainMode::kNoRetain;
+    } else {
+      return bad("llmp-retain", kRetain);
+    }
   }
-  return std::unexpected(Refusal(
-      400, R"(the llmp-retain header must be sent once, as "final" or "none")", "invalid_header"));
+  constexpr std::string_view kClass = R"("interactive" or "background")";
+  auto cls = once("llmp-request-class", kClass);
+  if (!cls) return std::unexpected(std::move(cls.error()));
+  if (*cls != nullptr) {
+    const std::string_view v = TrimOws(**cls);
+    if (v != "interactive" && v != "background") return bad("llmp-request-class", kClass);
+    control.background = v == "background";
+  }
+  constexpr std::string_view wait_expect = "whole seconds from 1 to 2592000";
+  auto wait = once("llmp-max-queue-wait", wait_expect);
+  if (!wait) return std::unexpected(std::move(wait.error()));
+  if (*wait != nullptr) {
+    const std::string_view v = TrimOws(**wait);
+    std::uint32_t seconds = 0;
+    const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), seconds);
+    if (v.empty() || ec != std::errc{} || end != v.data() + v.size() || seconds < 1 ||
+        seconds > kMaxQueueWaitSeconds) {
+      return bad("llmp-max-queue-wait", wait_expect);
+    }
+    control.max_queue_wait = std::chrono::seconds(seconds);
+  }
+  constexpr std::string_view kProgress = R"("true" or "false")";
+  auto progress = once("llmp-progress", kProgress);
+  if (!progress) return std::unexpected(std::move(progress.error()));
+  if (*progress != nullptr) {
+    const std::string_view v = TrimOws(**progress);
+    if (v != "true" && v != "false") return bad("llmp-progress", kProgress);
+    control.progress = v == "true";
+  }
+  return control;
 }
 
 }  // namespace
@@ -1009,8 +1070,8 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     if (media != kJson) {
       return refuse(Refusal(415, "the body must be Content-Type: application/json"));
     }
-    if (auto retain = RetainHeader(request); !retain) {
-      return refuse(std::move(retain.error()));
+    if (auto control = ControlHeadersOf(request); !control) {
+      return refuse(std::move(control.error()));
     }
     return std::nullopt;
   }
@@ -1049,8 +1110,8 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   if (request.method != "POST") {
     return method_not_allowed("POST");
   }
-  if (auto retain = RetainHeader(request); !retain) {
-    return refuse(std::move(retain.error()));
+  if (auto control = ControlHeadersOf(request); !control) {
+    return refuse(std::move(control.error()));
   }
   const std::string* type = request.Find("content-type");
   std::string media;
@@ -1482,12 +1543,18 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (const std::string* sid = request.Find("x-claude-code-session-id")) {
     parse->claude_session_id = std::string(TrimOws(*sid).substr(0, 128));
   }
-  // Screened: absent or valid. Absent, an auxiliary request keeps nothing of
-  // its own (docs/retention-policy.md "Hints").
-  if (const auto retain = RetainHeader(request); retain && *retain) {
-    parse->retain = **retain;
-  } else if (parse->background_priority) {
-    parse->retain = RetainMode::kNoRetain;
+  // Screened: absent or valid. Without `llmp-retain`, Claude Code's
+  // auxiliary request keeps nothing of its own (docs/retention-policy.md
+  // "Hints"); `llmp-request-class` sets the class alone (D-042).
+  if (const auto control = ControlHeadersOf(request)) {
+    if (control->retain) {
+      parse->retain = *control->retain;
+    } else if (parse->background_priority) {
+      parse->retain = RetainMode::kNoRetain;
+    }
+    parse->background_priority = control->background.value_or(parse->background_priority);
+    channel->max_queue_wait = control->max_queue_wait;
+    channel->progress = control->progress;
   }
   channel->principal_scope = parse->principal_scope;
   channel->session_id = parse->claude_session_id;
@@ -2295,38 +2362,65 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
   std::vector<std::uint64_t> expired;
   WatchBackend(now, expired);
   WatchHang(now);
-  // The queue: only with queue_wait set does a non-streaming request that
-  // waited that long get a 429 (D-102); a stream, held by keepalives,
-  // waits its turn.
+  // The queue (D-102, D-042): a request that never started is refused once
+  // it has waited its bound: the client's own (`llmp-max-queue-wait`), or,
+  // for a non-streaming request, an owner's [client] queue_wait_seconds. By
+  // default there is none and every request waits its turn, a stream held
+  // by keepalives. Refused before its head, it gets a 429; a stream whose
+  // head went out while it waited ends with its protocol's in-stream error.
+  // No work is cancelled: the request never ran.
   std::vector<std::string> lines;  // logged once mutex_ is released
+  // Each waiting stream's place, for the progress events of those that
+  // asked: in the queue from 1, or 0 when set aside for another model.
+  std::vector<std::pair<const Channel*, std::size_t>> places;
   {
     const std::scoped_lock lock(mutex_);
     if (const auto due = watchdog_.due()) {
       soon(*due);
     }
-    if (const auto wait = options_.queue_wait) {
-      std::erase_if(queue_, [&](const Pending& p) {
-        Channel& ch = *p.channel;
-        if (ch.stream || p.started || p.route == Route::kVideoJob) {
-          // A model-paused or reader-yielded request is already admitted.
-          // Returning it to the FIFO cannot turn it into a new 429 refusal.
-          return false;
-        }
-        if (now - ch.queued_at < *wait) {
-          soon(ch.queued_at + *wait);
-          return false;
-        }
-        ch.queued = false;
-        lines.push_back(
-            std::format("request {}: 429 after waiting {} s in the queue", ch.id,
-                        std::chrono::duration_cast<std::chrono::seconds>(*wait).count()));
-        ch.PutError(Refusal(429,
-                            "the request waited longer than [client] queue_wait_seconds behind "
-                            "others; retry later"));
-        expired.push_back(ch.connection);
-        return true;
-      });
+    std::erase_if(queue_, [&](const Pending& p) {
+      Channel& ch = *p.channel;
+      if (p.started || p.route == Route::kVideoJob) {
+        // A model-paused or reader-yielded request is already admitted.
+        // Returning it to the FIFO cannot turn it into a new 429 refusal.
+        return false;
+      }
+      std::optional<Clock::duration> wait = ch.max_queue_wait;
+      const bool owner =
+          !ch.stream && options_.queue_wait && (!wait || *options_.queue_wait < *wait);
+      if (owner) {
+        wait = *options_.queue_wait;
+      }
+      if (!wait) {
+        return false;
+      }
+      if (now - ch.queued_at < *wait) {
+        soon(ch.queued_at + *wait);
+        return false;
+      }
+      ch.queued = false;
+      const auto waited = std::chrono::duration_cast<std::chrono::seconds>(*wait).count();
+      lines.push_back(std::format("request {}: 429 after waiting {} s in the queue ({})", ch.id,
+                                  waited, owner ? "[client] queue_wait_seconds" : "its own bound"));
+      ch.PutError(Refusal(
+          429, owner ? "the request waited longer than [client] queue_wait_seconds behind "
+                       "others; retry later"
+                     : "the request waited longer than its llmp-max-queue-wait behind others; "
+                       "retry later"));
+      expired.push_back(ch.connection);
+      return true;
+    });
+    for (std::size_t i = 0; i < queue_.size(); ++i) {
+      if (queue_[i].channel->progress) {
+        places.emplace_back(queue_[i].channel.get(), i + 1);
+      }
     }
+    for (const Channel* channel : suspended_) {  // set aside for another model's turn: place 0
+      if (channel->progress) {
+        places.emplace_back(channel, 0);
+      }
+    }
+    std::ranges::sort(places);
   }
   for (const std::string& line : lines) {
     Log(line);
@@ -2400,6 +2494,7 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
               if (now >= ch.queued_at + options_.keepalive) {
                 ch.PutStart();
                 added = true;
+                soon(now + options_.keepalive);  // its first keepalive
               } else {
                 soon(ch.queued_at + options_.keepalive);
               }
@@ -2407,7 +2502,36 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
               // Pending bytes already keep the stream alive as soon as the
               // client reads. A paused reader must not accumulate comments
               // forever outside the generation's bounded output buffer.
-              const bool pending = c.pending_output() || !ch.out.empty();
+              bool pending = c.pending_output() || !ch.out.empty();
+              // Progress events (D-042), for a stream that asked: one at each
+              // change of its state, under the keepalives' rule (none while
+              // output awaits its reader; the latest state follows once it
+              // reads), so their number is bounded by the queue it waited in
+              // and the swaps it waited for. Looked at before the keepalive:
+              // an event is traffic too, and a sweep woken by the keepalive's
+              // deadline must not find the comment ahead of it every time.
+              if (ch.progress && !pending) {
+                // (Queued since `places` was taken: its place comes next sweep.)
+                std::string state = R"({"state":"running"})";
+                if (ch.queued) {
+                  const auto at = std::ranges::lower_bound(
+                      places, &ch, std::less<>{}, [](const auto& place) { return place.first; });
+                  if (at == places.end() || at->first != &ch) {
+                    state = ch.progress_sent;
+                  } else if (at->second == 0) {
+                    state = R"({"state":"paused"})";
+                  } else {
+                    state = std::format(R"({{"state":"queued","position":{}}})", at->second);
+                  }
+                } else if (watchdog_.health().phase == Phase::kSwap) {
+                  state = R"({"state":"loading"})";
+                }
+                if (!state.empty() && state != ch.progress_sent) {
+                  ch.PutProgress(std::move(state));
+                  added = true;
+                  pending = true;
+                }
+              }
               if (!pending && now >= ch.last_out + options_.keepalive) {
                 ch.PutKeepalive();
                 added = true;

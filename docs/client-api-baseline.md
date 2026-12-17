@@ -312,7 +312,7 @@ Documented streaming client bounds the profiles must stay inside:
 | Unknown model ID | 404 in the protocol's shape (`model_not_found`, `not_found_error`, Ollama's `model 'x' not found`) |
 | Known model with no prepared artifact on any node | 503 with `x-should-retry: false`; the message names the install job route; inference never downloads |
 | Oversized request or headers | 413 before expensive work |
-| Queue full, maximum queue wait exceeded, over budget now | 429 with integer `retry-after` of at most 60 and `x-should-retry: true`; only for limits an owner configured (`[client] max_queued`, `queue_wait_seconds`; none by default, D-102), and the message names the key |
+| Queue full, maximum queue wait exceeded, over budget now | 429 with integer `retry-after` of at most 60 and `x-should-retry: true`; only for limits an owner configured (`[client] max_queued`, `queue_wait_seconds`; none by default, D-102) or a client asked for (`llmp-max-queue-wait`, D-149; a stream whose head already went out gets its in-stream error instead), and the message names the key or header |
 | Overloaded or draining | 503 with `retry-after` of at most 60 (a request's memory past what the request memory has free now, too many connections for the descriptors, the runtime stopping); a request larger than the whole request memory is a 413 |
 | Switch, warm or prefill in progress | Not an error: for SSE, admit, send headers and the first event, keep alive; for non-streaming, await the JSON outcome (within a configured request deadline, D-047; none by default, D-102) |
 | Non-streaming server request deadline expires | Only with `[client] deadline_cap_seconds` set (D-102): 504 in the protocol's JSON error shape before headers; initiate completion-safe cancellation (D-047) |
@@ -336,6 +336,12 @@ identify a conversation or grant retention (D-031):
   release, not erasure; shared-prefix retention and admitted work are
   untouched (D-041 close semantics), so a forged signal costs at most a
   recomputation.
+- Llmpalooza's own request-control extensions (D-149), which no standard
+  client needs: `llmp-request-class: interactive | background` (the D-042
+  class, winning over the hint above), `llmp-max-queue-wait: <seconds>` (a
+  request that never started is refused once it has waited that long) and
+  `llmp-progress: true` (SSE comment progress events, which every protocol's
+  parsers skip); runtime-serving.md "Request control".
 - Llmpalooza's own release extensions (D-148), which no standard client
   needs: the `llmp-continuation` response header names the conversation's
   opaque lineage handle, `POST /llmp/v1/continuations/close`

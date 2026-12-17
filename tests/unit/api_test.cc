@@ -4133,6 +4133,21 @@ bool Recv(int fd, std::string& into) {
   return true;
 }
 
+// A whole read's deadline. The socket's receive timeout bounds only silence,
+// and a stream's keepalives are never silent: a read waiting for something
+// that never comes fails here instead of hanging the binary.
+constexpr auto kReadDeadline = std::chrono::seconds(180);
+
+// Recv, until `deadline`.
+bool RecvBy(int fd, std::string& into, std::chrono::steady_clock::time_point deadline) {
+  if (std::chrono::steady_clock::now() > deadline) {
+    ADD_FAILURE() << "a read ran past its deadline; the last bytes: "
+                  << into.substr(into.size() - std::min<std::size_t>(into.size(), 300));
+    return false;
+  }
+  return Recv(fd, into);
+}
+
 std::size_t Number(std::string_view text, int base) {
   std::size_t n = 0;
   (void)std::from_chars(text.data(), text.data() + text.size(), n, base);
@@ -4143,9 +4158,10 @@ std::size_t Number(std::string_view text, int base) {
 // decoded (by Content-Length, chunks, or to the close); what follows stays
 // in `pending`. What a connection sent before closing, if no head.
 std::string ReadResponse(int fd, std::string& pending) {
+  const auto deadline = std::chrono::steady_clock::now() + kReadDeadline;
   std::size_t head_end = 0;
   while ((head_end = pending.find("\r\n\r\n")) == std::string::npos) {
-    if (!Recv(fd, pending)) {
+    if (!RecvBy(fd, pending, deadline)) {
       return std::exchange(pending, {});
     }
   }
@@ -4155,7 +4171,7 @@ std::string ReadResponse(int fd, std::string& pending) {
   std::size_t used = 0;
   if (const std::size_t field = head.find("Content-Length: "); field != std::string::npos) {
     const std::size_t length = Number(std::string_view(head).substr(field + 16), 10);
-    while (pending.size() < head_end + length && Recv(fd, pending)) {
+    while (pending.size() < head_end + length && RecvBy(fd, pending, deadline)) {
     }
     body = pending.substr(head_end, length);
     used = std::min(pending.size(), head_end + length);
@@ -4164,19 +4180,19 @@ std::string ReadResponse(int fd, std::string& pending) {
     for (;;) {
       std::size_t eol = 0;
       while ((eol = pending.find("\r\n", at)) == std::string::npos) {
-        if (!Recv(fd, pending)) {
+        if (!RecvBy(fd, pending, deadline)) {
           pending.clear();
           return head + body;
         }
       }
       const std::size_t size = Number(std::string_view(pending).substr(at, eol - at), 16);
       if (size == 0) {
-        while (pending.size() < eol + 4 && Recv(fd, pending)) {
+        while (pending.size() < eol + 4 && RecvBy(fd, pending, deadline)) {
         }
         used = std::min(pending.size(), eol + 4);
         break;
       }
-      while (pending.size() < eol + 2 + size + 2 && Recv(fd, pending)) {
+      while (pending.size() < eol + 2 + size + 2 && RecvBy(fd, pending, deadline)) {
       }
       body += pending.substr(eol + 2, size);
       at = eol + 2 + size + 2;
@@ -4186,7 +4202,7 @@ std::string ReadResponse(int fd, std::string& pending) {
       }
     }
   } else {
-    while (Recv(fd, pending)) {
+    while (RecvBy(fd, pending, deadline)) {
     }
     body = pending.substr(head_end);
     used = pending.size();
@@ -4197,7 +4213,8 @@ std::string ReadResponse(int fd, std::string& pending) {
 
 // Reads until `needle` has arrived (or the connection ends); all of it.
 std::string ReadUntil(int fd, std::string& pending, std::string_view needle) {
-  while (!pending.contains(needle) && Recv(fd, pending)) {
+  const auto deadline = std::chrono::steady_clock::now() + kReadDeadline;
+  while (!pending.contains(needle) && RecvBy(fd, pending, deadline)) {
   }
   return pending;
 }
@@ -5433,6 +5450,126 @@ TEST_F(ServerTest, KeepsStreamsAliveWhileTheyWait) {
   }
 }
 
+// A client's own queue bound (`llmp-max-queue-wait`, D-042) applies to
+// streams too: one still queued when it runs out ends with the protocol's
+// in-stream error if its head went out (it never ran: nothing is cut
+// short), or gets a 429 if not; a non-streaming request gets the 429. A
+// stream without the header waits its turn.
+TEST_F(ServerTest, AClientsMaxQueueWaitEndsAStreamThatNeverStarted) {
+  Stop();
+  backend_.release.store(false);
+  api::ServerOptions options;
+  options.keepalive = std::chrono::milliseconds(100);
+  Start(options);
+  const int blocker = Connect(Post(Chat("block")));
+  WaitStarted();
+  constexpr std::string_view kBound = "llmp-max-queue-wait: 1\r\n";
+  const int bounded = Connect(Post(Chat("b", R"(,"stream":true)"), kBound));
+  const int plain = Connect(Post(Chat("p"), kBound));
+  const int patient = Connect(Post(Chat("w", R"(,"stream":true)")));
+  std::string b;
+  std::string p;
+  std::string w;
+  EXPECT_THAT(ReadUntil(bounded, b, ": keepalive\n\n"), StartsWith("HTTP/1.1 200 OK"));
+  EXPECT_THAT(ReadUntil(bounded, b, "\r\n0\r\n\r\n"),
+              AllOf(HasSubstr("rate_limit_error"), HasSubstr("llmp-max-queue-wait"),
+                    Not(HasSubstr("data: [DONE]"))));
+  EXPECT_THAT(ReadResponse(plain, p),
+              AllOf(StartsWith("HTTP/1.1 429 "), HasSubstr("Retry-After: 10\r\n"),
+                    HasSubstr("llmp-max-queue-wait")));
+  backend_.release.store(true);
+  std::string done;
+  EXPECT_THAT(ReadResponse(blocker, done), StartsWith("HTTP/1.1 200 OK"));
+  EXPECT_THAT(ReadUntil(patient, w, "data: [DONE]\n\n"),
+              AllOf(HasSubstr(R"("delta":{"content":"w"})"), Not(HasSubstr("rate_limit_error"))));
+  for (const int fd : {blocker, bounded, plain, patient}) {
+    (void)::close(fd);
+  }
+  // A bound shorter than the keepalive interval: the stream is refused
+  // before its head, with the 429.
+  Stop();
+  backend_.started.store(false);
+  backend_.release.store(false);
+  options.keepalive = std::chrono::seconds(30);
+  Start(options);
+  const int again = Connect(Post(Chat("block")));
+  WaitStarted();
+  const int early = Connect(Post(Chat("e", R"(,"stream":true)"), kBound));
+  std::string e;
+  EXPECT_THAT(ReadResponse(early, e),
+              AllOf(StartsWith("HTTP/1.1 429 "), HasSubstr("x-should-retry: true\r\n")));
+  backend_.release.store(true);
+  EXPECT_THAT(ReadResponse(again, done), StartsWith("HTTP/1.1 200 OK"));
+  (void)::close(again);
+  (void)::close(early);
+}
+
+// Progress events (D-042) for a stream that asks (`llmp-progress: true`):
+// SSE comments, one at each change of its state: its place in the queue,
+// then running. A stream that did not ask hears only keepalives.
+TEST_F(ServerTest, ProgressEventsFollowAStreamThroughTheQueue) {
+  Stop();
+  backend_.release.store(false);
+  api::ServerOptions options;
+  options.keepalive = std::chrono::milliseconds(100);
+  Start(options);
+  constexpr std::string_view kProgress = "llmp-progress: true\r\n";
+  // Running, its model busy before its first token.
+  const int blocker = Connect(Post(Chat("block", R"(,"stream":true)"), kProgress));
+  WaitStarted();
+  std::string b;
+  EXPECT_THAT(ReadUntil(blocker, b, ": llmp-progress {\"state\":\"running\"}\n\n"),
+              AllOf(StartsWith("HTTP/1.1 200 OK"), Not(HasSubstr("\"state\":\"queued\""))));
+  const int first = Connect(Post(Chat("f", R"(,"stream":true)"), kProgress));
+  std::string f;
+  EXPECT_THAT(ReadUntil(first, f, R"(: llmp-progress {"state":"queued","position":1})"),
+              HasSubstr(R"(: llmp-progress {"state":"queued","position":1})"
+                        "\n\n"));
+  const int second = Connect(Post(Chat("s", R"(,"stream":true)"), kProgress));
+  const int quiet = Connect(Post(Chat("q", R"(,"stream":true)")));
+  std::string s;
+  std::string q;
+  EXPECT_THAT(ReadUntil(second, s, R"(: llmp-progress {"state":"queued","position":2})"),
+              HasSubstr(R"("position":2)"));
+  EXPECT_THAT(ReadUntil(quiet, q, ": keepalive\n\n"), Not(HasSubstr("llmp-progress")));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // keepalives, no repeats
+  backend_.release.store(true);
+  EXPECT_THAT(ReadUntil(blocker, b, "data: [DONE]\n\n"), HasSubstr("data: [DONE]"));
+  EXPECT_THAT(ReadUntil(first, f, "data: [DONE]\n\n"), HasSubstr(R"("delta":{"content":"f"})"));
+  EXPECT_THAT(ReadUntil(second, s, "data: [DONE]\n\n"), HasSubstr(R"("delta":{"content":"s"})"));
+  EXPECT_THAT(ReadUntil(quiet, q, "data: [DONE]\n\n"), Not(HasSubstr("llmp-progress")));
+  // A state is sent once, not again at each keepalive; a later place in
+  // the queue only after an earlier one.
+  EXPECT_EQ(f.find(R"("position":1)"), f.rfind(R"("position":1)"));
+  EXPECT_EQ(s.find(R"("position":2)"), s.rfind(R"("position":2)"));
+  if (const std::size_t up = s.find(R"("position":1)"); up != std::string::npos) {
+    EXPECT_LT(s.find(R"("position":2)"), up);
+  }
+  for (const int fd : {blocker, first, second, quiet}) {
+    (void)::close(fd);
+  }
+}
+
+// The request-control headers (D-042) are screened like `llmp-retain`: a
+// value outside their spelling, or one sent twice, is a 400 before any work.
+TEST_F(ServerTest, RequestControlHeadersAreScreened) {
+  for (const std::string_view bad :
+       {"llmp-request-class: urgent\r\n",
+        "llmp-request-class: background\r\nllmp-request-class: background\r\n",
+        "llmp-max-queue-wait: 0\r\n", "llmp-max-queue-wait: 1.5\r\n",
+        "llmp-max-queue-wait: 2592001\r\n", "llmp-max-queue-wait: -3\r\n",
+        "llmp-progress: yes\r\n"}) {
+    const std::string refused = Exchange(Post(Chat("x"), bad));
+    EXPECT_THAT(refused, StartsWith("HTTP/1.1 400 ")) << bad;
+    EXPECT_THAT(BodyOf(refused), AllOf(HasSubstr("invalid_header"), HasSubstr("llmp-"))) << bad;
+  }
+  for (const std::string_view good :
+       {"llmp-request-class: interactive\r\n", "llmp-max-queue-wait: 2592000\r\n",
+        "llmp-progress: false\r\n"}) {
+    EXPECT_THAT(Exchange(Post(Chat("x"), good)), StartsWith("HTTP/1.1 200 ")) << good;
+  }
+}
+
 // A client that stalls mid-request, or stops reading its response, holds
 // up nobody else's connection. One that stops reading a stream gets
 // backpressure (D-102): its request pauses at a completed step, the
@@ -6437,6 +6574,77 @@ TEST_F(ServerTest, AnInteractiveRequestPausesABackgroundCohortBeforeTheQuantum) 
   EXPECT_FALSE(cooperative_->early_destruction.load());
 }
 
+// `llmp-request-class: background` (D-042) marks a request background as
+// Claude Code's auxiliary hint does; a model whose `max_request_class` is
+// background (D-069) caps every request's class, an interactive hint too.
+TEST_F(ServerTest, TheRequestClassHeaderAndAModelsCapMakeABackgroundCohort) {
+  for (const bool capped : {false, true}) {
+    api::ServerOptions options;
+    options.switching = {.quantum = std::chrono::seconds(30)};
+    if (capped) {
+      options.background_models = {"alpha"};
+    }
+    Stop();
+    StartCooperative(options);
+    const int background = Connect(
+        Post(Chat("long", R"(,"max_tokens":300)"), capped ? "llmp-request-class: interactive\r\n"
+                                                          : "llmp-request-class: background\r\n"));
+    ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+    EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+    EXPECT_EQ(cooperative_->yielded.load(), 1U) << capped;
+    std::string pending;
+    EXPECT_THAT(ReadResponse(background, pending),
+                AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+    (void)::close(background);
+    EXPECT_FALSE(cooperative_->early_destruction.load());
+  }
+}
+
+// A stream set aside at a completed unit for another model's turn reports
+// `paused` (llmp-progress, D-042) until it resumes, then finishes whole.
+TEST_F(ServerTest, ProgressEventsReportAPauseForAnotherModel) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50)};
+  options.keepalive = std::chrono::milliseconds(50);
+  StartCooperative(options);
+  const int original =
+      Connect(Post(Chat("long", R"(,"stream":true,"max_tokens":300)"), "llmp-progress: true\r\n"));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  backend_.release.store(false);  // the substitute (served serially) holds its turn
+  const int substitute = Connect(Post(Chat("block", "", "tiny")));
+  std::string received;
+  EXPECT_THAT(ReadUntil(original, received, R"(: llmp-progress {"state":"paused"})"),
+              HasSubstr(R"(: llmp-progress {"state":"paused"})"));
+  backend_.release.store(true);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(substitute, pending), StartsWith("HTTP/1.1 200 "));
+  EXPECT_THAT(ReadUntil(original, received, "data: [DONE]\n\n"), HasSubstr("data: [DONE]"));
+  EXPECT_EQ(ContentBytes(received), 300U);
+  (void)::close(original);
+  (void)::close(substitute);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// `llmp-request-class: interactive` wins over Claude Code's auxiliary hint
+// for scheduling: the request pauses an interactive cohort at the quantum,
+// as an interactive one does, where an auxiliary one waits (below).
+TEST_F(ServerTest, TheRequestClassHeaderWinsOverTheAuxiliaryHint) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::milliseconds(50)};
+  StartCooperative(options);
+  const int cohort = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"),
+                            std::string(kAuxiliary) + "llmp-request-class: interactive\r\n")),
+              StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(cohort, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  (void)::close(cohort);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
 // ... and a background one waits for an interactive cohort past the quantum
 // (no starvation bound set here).
 TEST_F(ServerTest, ABackgroundRequestWaitsForAnInteractiveCohort) {
@@ -6719,6 +6927,31 @@ TEST_F(ServerTest, ACohortsPausedReaderYieldsToAPendingSwitch) {
   (void)::close(slow);
   EXPECT_EQ(cooperative_->cancelled.load(), 0U);
   EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// A client's queue bound (`llmp-max-queue-wait`, D-042) refuses only work
+// that never started: a stream that ran, yielded its place to a switch and
+// was parked past its bound is queued again and finishes whole.
+TEST_F(ServerTest, AStartedRequestIsNeverRefusedForItsQueueWait) {
+  api::ServerOptions options;
+  options.intake.stream_buffer = std::size_t{64} << 10U;
+  options.yield_after = std::chrono::milliseconds(200);
+  StartCooperative(options);
+  const int slow = Open(4096);
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      slow,
+      Post(Chat("pour", R"(,"stream":true,"max_tokens":2000)"), "llmp-max-queue-wait: 1\r\n")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->paused_units.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("serial"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // past its bound
+  std::string streamed;
+  ReadUntil(slow, streamed, "data: [DONE]\n\n");
+  EXPECT_EQ(cooperative_->resumed.load(), 1U);
+  EXPECT_THAT(streamed, AllOf(HasSubstr("data: [DONE]"), Not(HasSubstr("rate_limit_error"))));
+  EXPECT_EQ(ContentBytes(streamed), std::size_t{2000} * 8192);
+  (void)::close(slow);
+  EXPECT_EQ(cooperative_->cancelled.load(), 0U);
 }
 
 // A pending release is not a waiter a paused reader yields its place to:
@@ -11268,6 +11501,14 @@ TEST_F(ReleaseWireTest, RetainHeaderAndAuxiliaryRequests) {
       Exchange(Post(Turns({"x1"}), "x-claude-code-request-class: auxiliary\r\n"));
   EXPECT_EQ(HeaderOf(aux, "llmp-continuation"), "");
   EXPECT_FALSE(Look({"x1"}).hit.has_value());
+  // `llmp-request-class: interactive` changes its class, not its retention:
+  // it keeps auxiliary's no-retain default.
+  const std::string promoted = Exchange(Post(Turns({"i1"}),
+                                             "x-claude-code-request-class: auxiliary\r\n"
+                                             "llmp-request-class: interactive\r\n"));
+  EXPECT_THAT(promoted, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(HeaderOf(promoted, "llmp-continuation"), "");
+  EXPECT_FALSE(Look({"i1"}).hit.has_value());
 
   ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation")));
   const std::string last = Exchange(Post(Turns({"a1", "ok", "a2"}), "llmp-retain: final\r\n"));
@@ -11283,4 +11524,8 @@ TEST_F(ReleaseWireTest, RetainHeaderAndAuxiliaryRequests) {
     EXPECT_THAT(refused, StartsWith("HTTP/1.1 400 ")) << bad;
     EXPECT_THAT(BodyOf(refused), HasSubstr("invalid_header"));
   }
+  // `llmp-request-class` sets the scheduling class alone: a background
+  // request keeps its continuation (D-042).
+  EXPECT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"g1"}), "llmp-request-class: background\r\n")),
+                                "llmp-continuation")));
 }

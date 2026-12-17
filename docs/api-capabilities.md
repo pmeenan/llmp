@@ -203,7 +203,11 @@ older lifecycle/negotiation assumptions need not match this checked revision.
 ## Additional cluster API recommendations
 
 D-042 accepts application permissions, interactive/background priorities, maximum
-queue waits, cancellation and bounded progress events. D-041 accepts retry
+queue waits, cancellation and bounded progress events. M6 (D-149) put the request
+side on the wire: `llmp-request-class`, a model's `max_request_class`,
+`llmp-max-queue-wait` and `llmp-progress` stream events
+([runtime-serving.md](runtime-serving.md#request-control)); application
+permissions stay M10. D-041 accepts retry
 support for management jobs. Other mechanisms in this table, including capability
 filters/alternative-model fallback and affinity controls, remain design suggestions.
 If fallback is ever accepted, D-046 reserves OpenRouter's `models` array with

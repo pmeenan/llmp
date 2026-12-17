@@ -235,6 +235,9 @@ struct ModelEntry {
   // Its cohorts' switching: [client]'s, with this table's overrides
   // (resolved as the configuration is read).
   Switching switching;
+  // `max_request_class = "background"`: every request for it is background
+  // (D-069's cap on the client's class hint, D-042); default "interactive".
+  bool background_only() const { return Text("max_request_class") == "background"; }
 
   // An override's value, if set (of the key's type, as ModelKeys says).
   std::optional<bool> Bool(std::string_view key) const;

@@ -1928,6 +1928,13 @@ TEST(ModelSettings, ListsSwitchingFromTheOverrideOrTheClient) {
   EXPECT_EQ(s.model_turn_seconds.basis, "client.model_turn_seconds");
   EXPECT_THAT(s.Summary(), HasSubstr("switching_policy=\"time_slicing\" (override)"));
   EXPECT_THAT(s.Summary(), HasSubstr("max_switch_pauses=0 (derived)"));
+  EXPECT_EQ(s.max_request_class.value, "interactive");  // D-069's cap: none by default
+  EXPECT_EQ(s.max_request_class.source, SettingSource::kFallback);
+  entry.overrides["max_request_class"] = std::string("background");
+  const ModelSettings capped = Resolved(entry, Facts("deepseek4"));
+  EXPECT_EQ(capped.max_request_class.value, "background");
+  EXPECT_EQ(capped.max_request_class.source, SettingSource::kOverride);
+  EXPECT_EQ(capped.max_request_class.basis, "models.ds.max_request_class");
 }
 
 TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {

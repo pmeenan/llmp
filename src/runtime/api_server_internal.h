@@ -526,6 +526,13 @@ struct Server::Channel {
   bool parked = false;          // yielded and waiting for its client to read (Server::parked_)
   bool dirty = false;           // on Server::dirty_
   Clock::time_point last_out;
+  // Request control (D-042; docs/runtime-serving.md "Request control"):
+  // the client's own bound on its wait in the queue (`llmp-max-queue-wait`),
+  // and whether it asked for progress events (`llmp-progress`), with the
+  // last one sent (none yet: empty).
+  std::optional<Clock::duration> max_queue_wait;
+  bool progress = false;
+  std::string progress_sent;
 
   // Everything below: with Server::mutex_ held.
   void PutHead(int status, std::string_view type, std::optional<std::size_t> length,
@@ -623,6 +630,14 @@ struct Server::Channel {
     }
   }
   void PutKeepalive() { encoder.Keepalive(sink()); }
+  // A progress event (D-042): an SSE comment line, which every streaming
+  // protocol's parsers skip, so clients that did not ask lose nothing.
+  // `state` is a small JSON object without request content (D-014).
+  void PutProgress(std::string state) {
+    if (ended || !head_sent || !stream) return;
+    PutBody(std::format(": llmp-progress {}\n\n", state));
+    progress_sent = std::move(state);
+  }
   void PutEnd() {
     if (chunked) {
       out.Append("0\r\n\r\n");

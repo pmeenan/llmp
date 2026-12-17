@@ -329,6 +329,22 @@ TEST(NodeConfigTest, SwitchingIsConfiguredNodeWideAndPerModel) {
               ElementsAre(HasSubstr("models.p.max_switch_pauses is a model artifact's key")));
 }
 
+// A model's cap on its requests' class (D-069's `max_request_class`, D-042):
+// "interactive" (the default, a client's hint gives either class) or
+// "background" (every request background).
+TEST(NodeConfigTest, AModelMayCapItsRequestsClass) {
+  const std::string model =
+      "schema_version = 2\n[models.a]\nartifact = \"" + std::string(64, 'a') + "\"\n";
+  EXPECT_FALSE(Parsed(model).models.front().background_only());
+  EXPECT_FALSE(
+      Parsed(model + "max_request_class = \"interactive\"\n").models.front().background_only());
+  EXPECT_TRUE(
+      Parsed(model + "max_request_class = \"background\"\n").models.front().background_only());
+  EXPECT_THAT(Failures(model + "max_request_class = \"batch\"\n"),
+              ElementsAre(HasSubstr(R"(models.a.max_request_class must be "interactive" or )"
+                                    R"("background")")));
+}
+
 // Conversation state under memory pressure (D-055 as amended 2026-10-02):
 // its retention and the spill budget, with their defaults and ranges.
 TEST(NodeConfigTest, MemoryKeepsConversationsAsConfigured) {

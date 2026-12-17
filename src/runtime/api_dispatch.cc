@@ -1197,10 +1197,13 @@ std::expected<void, std::string> Server::ServeCooperative(
   Policy policy(rules == options_.model_switching.end() ? options_.switching : rules->second,
                 Clock::now(), substitute_for ? Policy::Role::kSubstitute : Policy::Role::kPrimary,
                 substitute_for.value_or(RequestClass::kInteractive));
-  // A request's class (D-042): its client's advisory hint (D-045). A set
-  // of requests is interactive if any member is.
-  const auto class_of = [](const Pending& p) {
-    return p.request.background_priority ? RequestClass::kBackground : RequestClass::kInteractive;
+  // A request's class (D-042): its client's advisory hint (D-045), capped
+  // by its model's `max_request_class` (D-069). A set of requests is
+  // interactive if any member is.
+  const auto class_of = [this](const Pending& p) {
+    return p.request.background_priority || options_.background_models.contains(p.request.model)
+               ? RequestClass::kBackground
+               : RequestClass::kInteractive;
   };
   const auto interactive = [&](const Pending& p) {
     return class_of(p) == RequestClass::kInteractive;

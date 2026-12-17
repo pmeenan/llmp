@@ -1007,6 +1007,13 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.model_turn_seconds = switching("model_turn_seconds", entry.switching.model_turn_seconds);
   s.minimum_run_seconds = switching("minimum_run_seconds", entry.switching.minimum_run_seconds);
   s.max_switch_pauses = switching("max_switch_pauses", entry.switching.max_switch_pauses);
+  if (const auto cls = entry.Text("max_request_class")) {
+    s.max_request_class =
+        Setting<std::string>{*cls, SettingSource::kOverride, basis("max_request_class")};
+  } else {
+    s.max_request_class = Setting<std::string>{"interactive", SettingSource::kFallback,
+                                               "the default: hints may give either class"};
+  }
 
   if (s.composition) {
     s.image_size = Pick<std::uint32_t>(U32(entry.Integer("image_size")), basis("image_size"), {},
@@ -1743,6 +1750,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, minimum_run_seconds);
     } else if (k == "max_switch_pauses") {
       add(k, max_switch_pauses);
+    } else if (k == "max_request_class") {
+      add(k, max_request_class);
     } else if (k == "image_size") {
       add(k, image_size);
     } else if (k == "image_steps") {

@@ -120,6 +120,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -657,6 +658,9 @@ struct ServerOptions {
       .quantum = std::chrono::seconds(30)};
   std::map<std::string, scheduler::SwitchingRules<std::chrono::steady_clock::duration>, std::less<>>
       model_switching;
+  // The models whose `max_request_class` is "background" (D-069): every
+  // request for one is background, whatever its client's hint (D-042).
+  std::set<std::string, std::less<>> background_models;
   // Hang recovery (D-102; hang_ladder.h). The I/O thread feeds `ladder` the
   // backend's activity (`activity`: the node's progress count, read each
   // sweep) and advances it; the server's beats tell it each unit and its
