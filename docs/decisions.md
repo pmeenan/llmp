@@ -39,7 +39,7 @@ one Spark and on two.
 
 ---
 
-## D-149: Request control on the wire: `llmp-request-class`, `llmp-max-queue-wait`, `llmp-progress` and a model's `max_request_class`  (2026-12-17, status: proposed — M6 slice B3 under D-062's extension naming; fixes the wire names D-042 left to M6's API design within D-045, D-069 and D-102)
+## D-149: Request control on the wire: `llmp-request-class`, `llmp-max-queue-wait`, `llmp-progress` and a model's `max_request_class`  (2026-12-17, status: accepted (owner, 2026-12-17) — M6 slice B3 under D-062's extension naming; fixes the wire names D-042 left to M6's API design within D-045, D-069 and D-102)
 
 **Decision.** Every chat-shaped route takes three optional request headers,
 each sent once with a valid value (otherwise 400 `invalid_header` before any
