@@ -381,6 +381,17 @@ std::vector<ExtentId> SlotLifecycle::kept_state() const {
   return all;
 }
 
+std::vector<ExtentId> SlotLifecycle::detached_state() const {
+  std::vector<ExtentId> all;
+  for (const Slot& slot : slots_) {
+    for (const Stage& stage : slot.stages) {
+      const auto detached = stage.live->detached_extents();
+      all.insert(all.end(), detached.begin(), detached.end());
+    }
+  }
+  return all;
+}
+
 std::vector<ExtentId> SlotLifecycle::unchanged_state() const {
   std::vector<ExtentId> all;
   for (const Slot& slot : slots_) {
@@ -789,10 +800,29 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   if (std::ranges::all_of(slot.stages, [](const Stage& s) { return s.live->extents().empty(); })) {
     return {};  // nothing initialized: nothing to spill
   }
+  // Until R5's block-granular spill (D-146): blocks mapped from other
+  // branches are made private first and written back with the rest; own
+  // blocks other holders keep stay resident, left to them.
+  // The copies run as jobs of their own, so the cohort's held request ends
+  // first (as a growing state's Clear ends it); the next step opens one.
+  for (Stage& stage : slot.stages) {
+    if (!stage.live->aliased()) continue;
+    if (node_.InRequest(stream_)) {
+      if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+    }
+    if (auto unshared = stage.live->Unshare(node_, stream_, &stage.track); !unshared) {
+      return unshared;
+    }
+  }
   std::vector<std::vector<ExtentId>> written(slot.stages.size());
   std::vector<std::vector<ExtentId>> unchanged(slot.stages.size());
+  std::vector<std::vector<Range>> left(slot.stages.size());  // changed, not written back
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     SplitForSpill(index, s, written[s], unchanged[s]);
+    if (auto kept = slot.stages[s].live->LeaveShared(node_, written[s], unchanged[s], left[s]);
+        !kept) {
+      return kept;
+    }
   }
   // Out of every closure first, so the held request no longer leases it
   // (its peers stay protected); then written back and released. A restore
@@ -820,8 +850,10 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
         return evicted;
       }
     }
-    // An empty stage's file holds nothing either.
+    // An empty stage's file holds nothing either. What was left to other
+    // holders unwritten stays behind it, recorded as written since.
     FileHolds(Settled(slot), slot.stages[s].track);
+    if (slot.stages[s].track.on_disk) slot.stages[s].track.Wrote(left[s]);
   }
   LLMP_INVARIANT_PASS(ResidencyPass(index));
   return {};
@@ -1411,6 +1443,8 @@ std::expected<SlotMask, std::string> SlotLifecycle::RecoverInPlace(
   // whose Return the failure may have skipped; one returned later returns
   // nothing (its epoch is gone).
   ++borrow_epoch_;
+  const bool stateless =
+      std::ranges::all_of(options_.stages, [](const StageState& s) { return s.layout.bytes == 0; });
   for (Slot& slot : slots_) {
     for (Stage& stage : slot.stages) {
       stage.borrows = 0;
@@ -1421,10 +1455,13 @@ std::expected<SlotMask, std::string> SlotLifecycle::RecoverInPlace(
     // refuse every selection that drops it).
     const bool interrupted = slot.restoring.has_value() || verify_pending(slot.index);
     // On disk since before the failure, and nothing ran on it (or holding
-    // nothing at all): kept. Every stage must be, or the slot goes whole.
-    if (!interrupted && (slot.spilled || std::ranges::all_of(slot.stages, [](const Stage& s) {
-                           return s.live->extents().empty();
-                         }))) {
+    // nothing at all, and owing nothing: no positions, or no state to hold
+    // them; a branch whose copy on write failed once its blocks were
+    // unmapped holds no extent but still its positions, its state lost):
+    // kept. Every stage must be, or the slot goes whole.
+    const bool empty =
+        std::ranges::all_of(slot.stages, [](const Stage& s) { return s.live->extents().empty(); });
+    if (!interrupted && (slot.spilled || (empty && (slot.positions == 0 || stateless)))) {
       bool preserved = true;
       for (Stage& stage : slot.stages) preserved = stage.live->LiftIfPreserved(node_) && preserved;
       if (preserved) continue;
@@ -1564,7 +1601,14 @@ std::expected<void, std::string> SlotLifecycle::CheckResidency(
                       id.ToString(), at->second.first, at->second.second));
     }
   }
-  return {};
+  // Every alias place on these regions' blocks is a branch's here (D-146).
+  std::vector<const LiveState*> states;
+  for (const Slot& slot : slots_) {
+    for (const Stage& stage : slot.stages) {
+      if (stage.live != nullptr) states.push_back(stage.live.get());
+    }
+  }
+  return LiveState::CheckAliases(catalog, states);
 }
 
 std::expected<void, std::string> SlotLifecycle::ResidencyPass(

@@ -583,7 +583,14 @@ Status PagedNode::MapRegion(Mapped& mapped, std::string name, std::uint64_t byte
   return {};
 }
 
-Status PagedNode::Region(sc::RegionWork work, std::string_view what) {
+Status PagedNode::Alias(sc::RegionWork work, std::string_view what) {
+  if (work.kind != sc::RegionWork::Kind::kAlias && work.kind != sc::RegionWork::Kind::kUnalias) {
+    return Error("alias work maps or unmaps places only");
+  }
+  return Region(std::move(work), what, /*unknown_returns=*/true);
+}
+
+Status PagedNode::Region(sc::RegionWork work, std::string_view what, bool unknown_returns) {
   class RegionProgram final : public sc::ReportingProgram {
    public:
     RegionProgram(Done& done, sc::RegionWork work)
@@ -615,6 +622,10 @@ Status PagedNode::Region(sc::RegionWork work, std::string_view what) {
   // Task cancellation can follow positive provider completion. Its effects
   // still belong to this caller and must be published/retired, never refunded.
   if (result->outcome == sc::RegionResult::Outcome::kComplete) return {};
+  if (unknown_returns && result->outcome == sc::RegionResult::Outcome::kUnknown) {
+    return Error(std::format("{}: outcome unknown{}", what,
+                             result->failure ? ": " + result->failure->detail : ""));
+  }
   base::Check(result->outcome != sc::RegionResult::Outcome::kUnknown,
               "unknown region completion cannot return to its owner");
   if (result->failure) return Error(std::format("{}: {}", what, result->failure->detail));

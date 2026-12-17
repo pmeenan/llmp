@@ -3,6 +3,7 @@
 
 #include "scheduler/services.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -80,9 +81,114 @@ std::expected<void, providers::Failure> UndoCarry(providers::DeviceMemory* memor
   return {};
 }
 
+// kAlias and kUnalias (commands.h): places of backing other places map,
+// with no create or release.
+void CarryAlias(providers::DeviceMemory* memory, CompletionBoard& board, OperationId operation,
+                const RegionWork& work, HandoffStash* stash) {
+  auto& result = *work.result;
+  const auto unknown = [](const providers::Failure& failure) {
+    return failure.error == providers::ProviderError::kUnknown ||
+           failure.error == providers::ProviderError::kUndetermined;
+  };
+  const auto finish = [&](std::optional<providers::Failure> failure, bool any_changed) {
+    if (!failure) {
+      result.outcome = RegionResult::Outcome::kComplete;
+      (void)board.Accept(operation, Acceptance::kAccepted);
+      (void)board.Complete(operation, Terminal{.outcome = Outcome::kSucceeded,
+                                               .bytes = work.size.value(),
+                                               .no_further_access = true});
+      return;
+    }
+    const bool lost = unknown(*failure);
+    result.failure = std::move(failure);
+    if (lost) {
+      // Unknown is the provider's state (which places map), not pending
+      // access: the call has returned, the provider keeps the reservation
+      // and backing undetermined, and the caller keeps the places charged
+      // and its branch quarantined (LiveState). The operation, which leases
+      // nothing, concludes, so the caller hears of it; left unproven it
+      // would hold its task, and the caller's wait, until the node gave up.
+      result.outcome = RegionResult::Outcome::kUnknown;
+      (void)board.Accept(operation, Acceptance::kUnknown);
+      (void)board.Complete(
+          operation, Terminal{.outcome = Outcome::kFailed, .bytes = 0, .no_further_access = true});
+      return;
+    }
+    result.outcome =
+        any_changed ? RegionResult::Outcome::kRolledBack : RegionResult::Outcome::kUntouched;
+    (void)board.Accept(operation, Acceptance::kNotStarted);
+  };
+  const auto extent = work.extent_size.value();
+  const auto range = memory->RangeOf(work.reservation);
+  const std::uint64_t count = work.kind == RegionWork::Kind::kAlias
+                                  ? work.sources.size()
+                                  : work.size.value() / std::max<std::uint64_t>(extent, 1);
+  if (!range || extent == 0 || count == 0 || work.offset.value() % extent != 0 ||
+      (work.kind == RegionWork::Kind::kUnalias && work.size.value() != count * extent) ||
+      work.offset.value() > range->size.value() ||
+      count * extent > range->size.value() - work.offset.value()) {
+    finish(range ? providers::Failure{.error = providers::ProviderError::kInvalid,
+                                      .detail = "alias place geometry"}
+                 : range.error(),
+           false);
+    return;
+  }
+  result.mapped = 0;
+  if (work.kind == RegionWork::Kind::kUnalias) {
+    for (std::uint64_t i = 0; i < count; ++i) {
+      const auto at = Bytes(work.offset.value() + (i * extent));
+      if (auto unmapped = memory->Unmap(work.reservation, at, Bytes(extent)); !unmapped) {
+        finish(unmapped.error(), result.mapped != 0);
+        return;
+      }
+      ++result.mapped;
+    }
+    finish(std::nullopt, true);
+    return;
+  }
+  std::vector<providers::BackingId> backings;
+  backings.reserve(count);
+  for (const auto& [reservation, offset] : work.sources) {
+    const auto backing = memory->MappedAt(reservation, offset);
+    if (!backing || memory->SizeOf(*backing) != Bytes(extent)) {
+      finish(providers::Failure{.error = providers::ProviderError::kInvalid,
+                                .detail = "an alias source maps no backing of one extent"},
+             false);
+      return;
+    }
+    backings.push_back(*backing);
+  }
+  // Backing a lazy handoff parked at one of the places leaves it first,
+  // still kept (as a load's map does): refused, it stays there and the
+  // run is refused with nothing mapped.
+  for (std::uint64_t i = 0; stash != nullptr && i < count; ++i) {
+    const HandoffStash::Place place{.reservation = work.reservation,
+                                    .offset = Bytes(work.offset.value() + (i * extent))};
+    const auto here = stash->TakeAt(place, work.allocation_class, Bytes(extent));
+    if (!here) continue;
+    if (auto unmapped = memory->Unmap(place.reservation, place.offset, Bytes(extent)); !unmapped) {
+      if (!unknown(unmapped.error())) {
+        stash->Put(work.allocation_class, Bytes(extent), *here, /*oldest=*/true);
+      }
+      finish(unmapped.error(), false);
+      return;
+    }
+    stash->Put(work.allocation_class, Bytes(extent),
+               {.backing = here->backing, .at = std::nullopt});
+  }
+  if (auto mapped = memory->MapAliases(work.reservation, work.offset, backings,
+                                       providers::Access::kReadWrite);
+      !mapped) {
+    finish(mapped.error(), false);
+    return;
+  }
+  result.mapped = count;
+  finish(std::nullopt, true);
+}
+
 void CarryRegion(providers::DeviceMemory* memory, CompletionBoard& board, OperationId operation,
                  const RegionWork& work, HandleReserve* reserve = nullptr,
-                 BackingCreateCounters* creates = nullptr) {
+                 BackingCreateCounters* creates = nullptr, HandoffStash* stash = nullptr) {
   if (memory == nullptr || !work.result) {
     (void)board.Accept(operation, Acceptance::kNotStarted);
     return;
@@ -90,6 +196,10 @@ void CarryRegion(providers::DeviceMemory* memory, CompletionBoard& board, Operat
   auto& result = *work.result;
   result.outcome = RegionResult::Outcome::kUntouched;
   result.failure.reset();
+  if (work.kind == RegionWork::Kind::kAlias || work.kind == RegionWork::Kind::kUnalias) {
+    CarryAlias(memory, board, operation, work, stash);
+    return;
+  }
   const auto fail = [&](providers::Failure failure) {
     const bool unknown = failure.error == providers::ProviderError::kUnknown ||
                          failure.error == providers::ProviderError::kUndetermined;
@@ -1129,7 +1239,7 @@ void DeviceService::Launch(DeviceCommand& command) {
         } else if constexpr (std::is_same_v<Work, LaunchWork>) {
           Run(command.operation, work);
         } else if constexpr (std::is_same_v<Work, RegionWork>) {
-          CarryRegion(memory_, board_, command.operation, work);
+          CarryRegion(memory_, board_, command.operation, work, nullptr, nullptr, &stash_);
         } else {
           Back(command.operation, work);
         }
@@ -1564,7 +1674,7 @@ void BackingService::Handle(DeviceCommand& command) {
     return;
   }
   if (const auto* work = std::get_if<RegionWork>(&command.work)) {
-    CarryRegion(memory_, board_, command.operation, *work, &reserve_, &creates_);
+    CarryRegion(memory_, board_, command.operation, *work, &reserve_, &creates_, &stash_);
     return;
   }
   (void)board_.Accept(command.operation, Acceptance::kNotStarted);  // not VMM work

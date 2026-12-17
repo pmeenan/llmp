@@ -773,8 +773,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // the same shared domain).
   std::expected<void*, std::string> Pinned(std::uint64_t bytes, int owner,
                                            std::vector<catalog::ExtentId>& staging,
-                                           bool* over_budget = nullptr,
-                                           bool host_domain = false);
+                                           bool* over_budget = nullptr, bool host_domain = false);
   // Pinned staging set apart once, at the runtime's start, for one user at
   // a time (a turn checkpoint's capture or restore, engine/
   // checkpoint_file.h), so a budget full of reclaimable plans, graphs and
@@ -1102,6 +1101,9 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // drops. Nothing is acknowledged when the fence is refused.
   Status RecoverAfterFence(PagedModel& model);
   bool InRequest(std::uint32_t stream) const { return requests_.contains(stream); }
+  // Whether the request open on `stream` leases `extent` (its closure, as
+  // its lease holds it); false with none open. The driver's books only.
+  bool RequestLeases(std::uint32_t stream, catalog::ExtentId extent) const;
   // How many requests are open (any stream), from any thread: a snapshot
   // the driver updates as requests open and end (a background worker's
   // "is the node busy", runtime/state_keeper.h SetBusy).
@@ -1160,8 +1162,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // Waits for a PendingJob submitted by SubmitDirectJob to retire on the
   // device, releases its fence, and decrements the request's external count.
   Status AwaitDirectJob(PendingJob& pending, std::string_view what,
-                        const std::function<void()>& meanwhile = {},
-                        JobReport* report = nullptr);
+                        const std::function<void()>& meanwhile = {}, JobReport* report = nullptr);
   // One-shot host callback invoked on the driver thread immediately after the
   // next DirectStep queues its GPU work and records its fence (while the GPU
   // executes). Used to overlap host bookkeeping (such as streaming token
@@ -1240,6 +1241,14 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // open there, if one is). Returns once the copy's fence completed.
   Status Copy(std::uint32_t stream, const catalog::Closure& closure, std::uint64_t device,
               void* host, std::uint64_t bytes, bool to_host, std::string_view what);
+  // A branch's places of shared state blocks (D-146) mapped (kAlias) or
+  // unmapped (kUnalias) on the VMM lane, between jobs, with no create or
+  // release (scheduler::RegionWork). The provider's outcome is left in
+  // `work.result`, an unknown one included (unlike the node's own region
+  // work, which fails stop on it): its caller keeps what that leaves
+  // charged and quarantined (LiveState). The lane concludes it (the call
+  // returned and it leases nothing), so the scheduler serves on.
+  Status Alias(scheduler::RegionWork work, std::string_view what);
 
  private:
   friend struct PagedWeightsTestAccess;
@@ -1291,7 +1300,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   Status RetireOwned(Mapped& mapped, bool pinned);
   Status RetireBacking(Mapped& mapped, bool pinned,
                        const std::shared_ptr<scheduler::RegionResult>& result);
-  Status Region(scheduler::RegionWork work, std::string_view what);
+  Status Region(scheduler::RegionWork work, std::string_view what, bool unknown_returns = false);
   Status RegionCatalog(std::function<Status()> mutation, std::string_view what);
   // The driver, after a charge for memory outside the pool (host payments,
   // pinned staging) shed the pool's empty handles it displaced (G3): waits

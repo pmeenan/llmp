@@ -330,6 +330,98 @@ block stays charged, invariant 8). R3d's tests cover a cancelled
 adoption's unwind in that order; R3c's cover the catalog's refusals while
 a place outlives its lease.
 
+**As built (R3d, 2026-12-16): `LiveState`** (`engine/live_state.h`,
+`live_state_sharing.cc`). A branch's region records, per extent, the
+block mapped there from another branch (its place, and the block's home
+address, the copy-on-write source); its own extent there stays
+nonresident, and `extents()` names the block, so the branch's closures
+lease it. Everything below runs between jobs with no request open on the
+stream it names (R3e wires it into requests).
+
+- `Adopt` follows the fork order: one `Call` resolves the blocks (an
+  entry's `ClaimClosure`, whose chain they must be, sealed: another
+  history's blocks with matching tokens are refused; or an idle peer's
+  current contents), leases them with the copies' source extents, checks
+  each place free and adds the places; the VMM lane maps each run
+  (`RegionWork::kAlias`: the home place's backing by `MapAliases`, after
+  moving a lazily parked handoff backing off the place); `Use` grows the
+  private extents from the zero source; one job copies `ForkCopies`
+  device to device; the lease ends last. A known failure unwinds in
+  reverse (unmapped, places removed, private extents discarded, lease
+  ended: a miss); a copy whose end is unproven quarantines the branch
+  with its places kept until a fence and `Clear`. An unknown map or unmap
+  outcome quarantines it for good (its places never removed, the blocks
+  charged, the reservation and their backing undetermined; teardown leaves
+  them). The VMM lane concludes such an operation (`no_further_access`:
+  the call returned, and it leases nothing), so the node serves on; region
+  work's unknown outcomes, which stay unproven, would hold the caller's
+  wait until the node gave up.
+- `Publish` claims whole used extents (own or mapped) for an entry (R4).
+  It and `Adopt` mark the owner's extents shared, a host hint: `Guard`
+  checks hinted extents in the catalog (a claim, a registration, a place,
+  or a lease but the writer's request's, counted only where that
+  request's closure holds the extent: `PagedNode::RequestLeases`, the
+  driver's books) and refuses the owner's write in place, since shareable blocks lie below the cut and only a rewind
+  meets one; a mapped extent is copied on write (lease the block, unmap
+  the place, remove it, grow the own extent, copy from home). A restore
+  `Copy` into a mapped extent is refused, and into a hinted one while the
+  catalog shows another holder (the guard's check; a hint outlives an
+  expired entry). Promotion maps fresh
+  backing at the branch's own place, never re-grants access on an alias
+  (R3a's poison note). Until R3e, the owner cannot move off a block
+  others hold, since its catalog identity is the region's extent at that
+  offset: a continuation's private part stays a copied checkpoint until
+  R3e/R4, and `Publish` claims shareable blocks only.
+- Slot recycling: `Clear`/`DiscardGrowingState` and `Retain` unmap the
+  branch's places (`kUnalias`, then `RemovePlace`) and leave an own block
+  others hold (a claim or place) to them, **detached**: out of the state,
+  its saved spill generation forgotten. Growth over a detached offset is
+  refused while any holder remains (the branch needs a fresh region,
+  R3e); `CollectDetached` (also run by that growth) invalidates and evicts
+  it once the last holder ended, and the offset grows from zeros again.
+  A detached block keeps its write-back place (a clear resets only the
+  state's own sources), so an eviction once its holders let it writes it
+  back, and teardown evicts detached blocks with the state
+  (`SlotLifecycle::detached_state`, in `ModelRunner::managed_extents`).
+  `DropAliases` clears an unmapped place's alias and used flag together,
+  so a partly failed unmap leaves the books consistent.
+  This is the pre-R5 recovery's unmap path: `DropClaimsOn` frees nothing
+  while a branch maps the block, and that branch's trim or clear (its
+  entry missed) is what releases it, bounded by one unmap per run.
+- Spill (pre-R5, `SlotLifecycle::Spill`): `Unshare` makes every mapped
+  block private first (the cohort's held request ended first, as a
+  `Clear` ends it; recorded as written in its `SpillTrack`, so it is
+  written back; sharing lost on restore, contents exact), and
+  `LeaveShared` drops from the evictions the own blocks a claim or place
+  holds (not a lease: the spilling slot's held request leases all of
+  them), which stay resident and in the state (a later eviction writes
+  them back like any other). Unshare grows each mapped block's private
+  extent before the spill frees anything, 2 MiB a block beyond the
+  state's own; a growth refused for room after the places were unmapped
+  quarantines the branch, its state lost: recovery discards such a slot
+  (one holding no extent is kept only with no positions), never keeps it
+  (R5's block-granular spill, written from the block's home, has no such
+  transient). A block left from what the spill would write is not in the
+  file: a write in place advances no content generation, so its saved
+  generation, which the catalog would still call current, is forgotten
+  (`ForgetSaved`: no eviction skips writing it), and its range is
+  recorded as written in the `SpillTrack` after the spill marked the file
+  current, so `kept_whole` never vouches for the file and the next spill
+  writes the block. R5 replaces both.
+- Audits: `CheckResidency` checks a mapped extent's block is resident live
+  state at a place and its own extent nonresident, and lets a spilled
+  slot's block that others hold stay resident; `CheckAliases`
+  (`SlotLifecycle::CheckResidency`) matches every catalog place on a
+  model's extents to a branch's recorded one, so a leaked place is caught,
+  and refuses an own extent a claim, place or registration holds that is
+  neither marked shared nor detached (a holder the guard would miss).
+
+For R4 and R5: R4's entries publish through `Publish` (only shareable
+extents) and fork through `Adopt` with the entry's claim, R4 drops claims
+and runs `Retain`/`Clear` on idle branches whose entries missed; R5's
+block store replaces `Unshare`/`LeaveShared` and the write-back of
+detached blocks.
+
 ### Operations
 
 - **Fork,** in this order:

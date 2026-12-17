@@ -162,7 +162,7 @@ std::uint64_t ModelRunner::weight_read_bytes() const {
 
 std::vector<catalog::ExtentId> ModelRunner::managed_extents() const {
   auto result = weight_extents();
-  for (const auto& extents : {slots_.state(), slots_.kept_state()}) {
+  for (const auto& extents : {slots_.state(), slots_.kept_state(), slots_.detached_state()}) {
     result.insert(result.end(), extents.begin(), extents.end());
   }
   return result;

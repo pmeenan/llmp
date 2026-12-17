@@ -31,7 +31,7 @@
 #   CUDA's headers and names no kernel library (docs/portability.md).
 #   llmp-runtime links it, and so do the paged harnesses and their tests.
 add_library(llmp_engine_core STATIC paged_node.cc paged_node_regions.cc paged_node_accounting.cc paged_node_requests.cc
-                                      paged_weights.cc live_state.cc checkpoint_file.cc
+                                      paged_weights.cc live_state.cc live_state_sharing.cc checkpoint_file.cc
                                       request_cohort.cc slot_lifecycle.cc ple_rows.cc runner_memory.cc
                                       plan_account.cc plan_share.cc coverage.cc program_lifecycle.cc step_runs.cc step_source.cc model_runner.cc runner_owner.cc
                                       step_transaction.cc step_inputs.cc

@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -158,8 +159,19 @@ struct RegionResult {
   std::size_t mapped = 0;
   std::shared_ptr<RegionPoolTransfer> pool_transfer;
 };
+// kAlias and kUnalias (D-146, docs/state-block-sharing.md): a branch's
+// places of shared state blocks, mapped and unmapped without creating or
+// releasing backing. kAlias maps, end to end from `offset`, the backing
+// mapped at each of `sources` (a block's home place, one extent each), by
+// MapAliases: all or nothing on a known failure (kRolledBack, nothing
+// mapped), kUnknown otherwise. A backing a lazy handoff kept at one of the
+// places first leaves it, still kept. kUnalias unmaps the `size` bytes'
+// places one extent at a time: `mapped` counts those unmapped, a known
+// failure stops it (kRolledBack: the places from `mapped` on still map).
+// Either's kUnknown concludes with no further access (the call returned;
+// the provider keeps what it touched undetermined), unlike the others'.
 struct RegionWork {
-  enum class Kind : std::uint8_t { kReserve, kFree, kGrow, kRetire };
+  enum class Kind : std::uint8_t { kReserve, kFree, kGrow, kRetire, kAlias, kUnalias };
   Kind kind = Kind::kReserve;
   Bytes size;
   // Catalog extent size, an explicit multiple of the provider's minimum.
@@ -169,6 +181,8 @@ struct RegionWork {
   std::size_t allocation_class = 0;
   providers::ReservationId reservation;
   std::shared_ptr<RegionResult> result;
+  // kAlias: each place's reservation and offset (NOLINT: designated initializers)
+  std::vector<std::pair<providers::ReservationId, Bytes>> sources = {};  // NOLINT
 };
 
 // Device submission lane: a job that queues kernel work on one of the

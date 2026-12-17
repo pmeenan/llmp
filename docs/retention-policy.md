@@ -543,8 +543,9 @@ without write-back), invalidate or replace (`ReplaceContents`) a claimed
 extent, so its backing is released only once no claim, lease or
 registration remains. Writes the catalog never sees, such as a decode step
 appending to the state it leases, are kept off claimed blocks by
-`LiveState`'s copy-on-write guard (R3d), which checks `ExtentView::claims`;
-the catalog's generation audit cannot detect such a write. `DropClaim`
+`LiveState`'s copy-on-write guard (R3d, `LiveState::Guard`), which checks
+`ExtentView::claims`, `places`, `registrations` and any lease but the
+writer's own; the catalog's generation audit cannot detect such a write. `DropClaim`
 changes eligibility, never residency, and a second drop is refused. A
 claimed extent that no lease holds counts as `kRetainedState` (against
 `M_state`), in the occupancy's own `retained` bucket unless a registration
@@ -561,8 +562,9 @@ recorded generation. Tests cover the catalog-level parts of D-050's M6 rows
 ([reservation-policy.md](reservation-policy.md#worked-cases-and-implementation-gates)): expiry
 while an admitted request is suspended, a fork with divergent growth,
 copy-on-write growth, and promotion racing expiry, retirement and
-publication; the parts that need state blocks with places, `LiveState`
-adoption and admission grants follow in R3d–R3e and R4.
+publication; `LiveState`'s adoption, copy on write and recycling with
+places are R3d's (docs/state-block-sharing.md, "As built (R3d)"), and
+admission grants follow in R3e and R4.
 
 **As built: shared state blocks in the catalog (M6 R3c).** A shared state
 block is one catalog extent (one backing, counted once). Besides its home

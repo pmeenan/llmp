@@ -1,0 +1,853 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// LiveState's shared state blocks (D-146, docs/state-block-sharing.md):
+// adoption in the fork order, publication, the copy-on-write guard, and
+// what a clear, trim or spill leaves to a block's other holders.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <format>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "engine/live_state.h"
+#include "engine/support.h"
+#include "platform/direct_io.h"
+#include "providers/device_runtime.h"
+#include "scheduler/commands.h"
+
+namespace llmp::engine {
+
+namespace {
+
+namespace sc = llmp::scheduler;
+using base::Bytes;
+using catalog::ExtentId;
+using support::Error;
+using support::Pointer;
+
+constexpr std::uint64_t kExtent = kPagedExtent;
+
+std::string Why(catalog::CatalogError error) {
+  return std::format("catalog error {}", static_cast<int>(error));
+}
+
+}  // namespace
+
+void LiveState::SizeTables(Region& r) {
+  const std::size_t n = r.mapped.extents.size();
+  r.kept.assign(n, 0);
+  r.aliases.assign(n, Alias{});
+  r.shared.assign(n, 0);
+  r.detached.assign(n, 0);
+}
+
+ExtentId LiveState::Holding(const Region& r, std::size_t i) const {
+  return r.aliases[i].block.valid() ? r.aliases[i].block : r.mapped.extents[i];
+}
+
+bool LiveState::aliased() const {
+  return std::ranges::any_of(regions_, [](const Region& r) {
+    return std::ranges::any_of(r.aliases, [](const Alias& a) { return a.block.valid(); });
+  });
+}
+
+bool LiveState::Maps(ExtentId block) const {
+  return std::ranges::any_of(regions_, [&](const Region& r) {
+    return std::ranges::any_of(r.aliases, [&](const Alias& a) { return a.block == block; });
+  });
+}
+
+std::vector<ExtentId> LiveState::detached_extents() const {
+  std::vector<ExtentId> all;
+  for (const Region& r : regions_) {
+    for (std::size_t i = 0; i < r.detached.size(); ++i) {
+      if (r.detached[i] != 0) all.push_back(r.mapped.extents[i]);
+    }
+  }
+  return all;
+}
+
+LiveState::Status LiveState::DropAliases(PagedNode& node, std::span<const At> at) {
+  InvalidatePlaces();
+  std::vector<At> sorted(at.begin(), at.end());
+  std::ranges::sort(sorted);
+  std::vector<At> unmapped;
+  std::string failed;
+  for (std::size_t b = 0; b < sorted.size();) {
+    std::size_t e = b + 1;
+    while (e < sorted.size() && sorted[e].first == sorted[b].first &&
+           sorted[e].second == sorted[e - 1].second + 1) {
+      ++e;
+    }
+    Region& r = regions_[sorted[b].first];
+    // A place whose map or unmap outcome is unknown is never unmapped or
+    // removed again: its block stays charged (invariant 8).
+    if (std::any_of(sorted.begin() + static_cast<std::ptrdiff_t>(b),
+                    sorted.begin() + static_cast<std::ptrdiff_t>(e),
+                    [&](const At& a) { return r.aliases[a.second].unknown; })) {
+      failed = "a shared block's place has an unknown outcome";
+      b = e;
+      continue;
+    }
+    auto result = std::make_shared<sc::RegionResult>();
+    auto done = node.Alias({.kind = sc::RegionWork::Kind::kUnalias,
+                            .size = Bytes((e - b) * kExtent),
+                            .extent_size = Bytes(kExtent),
+                            .offset = Bytes(sorted[b].second * kExtent),
+                            .allocation_class = r.mapped.allocation_class,
+                            .reservation = r.mapped.reservation,
+                            .result = result},
+                           "unmapping shared state blocks");
+    for (std::size_t k = 0; k < result->mapped && b + k < e; ++k) unmapped.push_back(sorted[b + k]);
+    if (!done) {
+      failed = done.error();
+      if (result->outcome == sc::RegionResult::Outcome::kUnknown) {
+        for (std::size_t k = b + result->mapped; k < e; ++k)
+          r.aliases[sorted[k].second].unknown = true;
+      }
+    }
+    b = e;
+  }
+  auto removed = node.Call(
+      [&]() -> Status {
+        for (const auto& [ri, i] : unmapped) {
+          if (auto gone = node.catalog().RemovePlace(regions_[ri].aliases[i].place); !gone) {
+            return Error(std::format("removing an unmapped place: {}", Why(gone.error())));
+          }
+          regions_[ri].aliases[i] = Alias{};
+          regions_[ri].used[i] = 0;
+        }
+        return {};
+      },
+      "removing unmapped places");
+  if (!removed || !failed.empty()) {
+    Quarantine();
+    return Error(!removed ? removed.error() : failed);
+  }
+  return {};
+}
+
+LiveState::Status LiveState::Detach(PagedNode& node, std::vector<At>& at) {
+  if (at.empty()) return {};
+  std::vector<std::uint8_t> held(at.size(), 0);
+  auto checked = node.Call(
+      [&]() -> Status {
+        for (std::size_t k = 0; k < at.size(); ++k) {
+          const ExtentId id = regions_[at[k].first].mapped.extents[at[k].second];
+          const auto view = node.catalog().Describe(id);
+          if (!view || (view->places == 0 && view->claims == 0)) continue;
+          held[k] = 1;
+          // Its spill place is the state's, which a clear gives back: no
+          // eviction may trust what a write-back once saved there.
+          if (view->state == catalog::ExtentState::kResident) (void)node.catalog().ForgetSaved(id);
+        }
+        return {};
+      },
+      "leaving shared state blocks to their holders");
+  if (!checked) return checked;
+  std::size_t kept = 0;
+  for (std::size_t k = 0; k < at.size(); ++k) {
+    const auto [ri, i] = at[k];
+    if (held[k] == 0) {
+      at[kept++] = at[k];
+      continue;
+    }
+    Region& r = regions_[ri];
+    r.used[i] = 0;
+    r.shared[i] = 0;
+    r.detached[i] = 1;
+  }
+  at.resize(kept);
+  return {};
+}
+
+LiveState::Status LiveState::CollectDetached(PagedNode& node) {
+  if (auto finished = FinishPreparation(); !finished) return finished;
+  std::vector<At> free;
+  std::vector<ExtentId> evict;
+  auto checked = node.Call(
+      [&]() -> Status {
+        for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+          const Region& r = regions_[ri];
+          for (std::size_t i = 0; i < r.detached.size(); ++i) {
+            if (r.detached[i] == 0) continue;
+            const ExtentId id = r.mapped.extents[i];
+            const auto view = node.catalog().Describe(id);
+            if (!view || view->leases != 0 || view->claims != 0 || view->places != 0 ||
+                view->registrations != 0) {
+              continue;  // still held: left to its holders
+            }
+            if (view->state == catalog::ExtentState::kResident) {
+              if (!view->discarded && !node.catalog().InvalidateContents(id)) {
+                return Error("invalidating a block its holders left");
+              }
+              evict.push_back(id);
+            } else if (view->state == catalog::ExtentState::kNonresident) {
+              if (view->preserved && !node.catalog().ForgetPreserved(id)) {
+                return Error("forgetting a block its holders left");
+              }
+            } else {
+              continue;  // an operation in flight: next time
+            }
+            free.emplace_back(ri, i);
+          }
+        }
+        return {};
+      },
+      "collecting blocks their holders left");
+  if (!checked) return checked;
+  if (free.empty()) return {};
+  if (!evict.empty()) {
+    if (auto evicted = node.Evict(evict); !evicted) return evicted;
+  }
+  for (const auto& [ri, i] : free) {
+    if (!platform::DiscardFileRange(spill_fd_, regions_[ri].sources[i].read.offset, kExtent)) {
+      return Error("discarding a collected block's spill place");
+    }
+  }
+  return node.Call(
+      [&]() -> Status {
+        for (const auto& [ri, i] : free) {
+          Region& r = regions_[ri];
+          if (r.sources[i].write_back) {
+            const auto view = node.catalog().Describe(r.mapped.extents[i]);
+            if (view && view->preserved && !node.catalog().ForgetPreserved(r.mapped.extents[i])) {
+              return Error("forgetting a collected block");
+            }
+            r.sources[i].write_back = false;
+            if (!node.scheduler().SetSource(r.mapped.extents[i], r.sources[i])) {
+              return Error("restoring a collected block's initial source");
+            }
+          }
+          r.detached[i] = 0;
+        }
+        return {};
+      },
+      "taking back blocks their holders left");
+}
+
+std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
+                                                                std::span<const Range> blocks) {
+  if (auto finished = FinishPreparation(); !finished) return Error(finished.error());
+  if (auto usable = Usable(); !usable) return Error(usable.error());
+  if (owed() || verify_rows_ != 0) return Error("publishing state a verify still owes");
+  std::vector<At> at;
+  for (const Range& range : blocks) {
+    if (range.region >= regions_.size() || !regions_[range.region].growing ||
+        range.offset % kExtent != 0 || range.bytes % kExtent != 0 || range.bytes == 0 ||
+        range.offset > regions_[range.region].bytes ||
+        range.bytes > regions_[range.region].mapped.extents.size() * kExtent - range.offset) {
+      return Error("a published block is not whole extents of a growing region");
+    }
+    for (std::uint64_t i = range.offset / kExtent; i < (range.offset + range.bytes) / kExtent;
+         ++i) {
+      if (regions_[range.region].used[i] == 0) return Error("a published block is not initialized");
+      at.emplace_back(range.region, i);
+    }
+  }
+  if (at.empty()) return Error("publishing no blocks");
+  std::vector<ExtentId> ids;
+  for (const auto& [ri, i] : at) ids.push_back(Holding(regions_[ri], i));
+  catalog::ClaimId claim;
+  auto claimed = node.Call(
+      [&]() -> Status {
+        auto closure = node.catalog().ClosureOfExtents(ids);
+        if (!closure) return Error("a published closure");
+        auto added = node.catalog().AddClaim(*closure);
+        if (!added) return Error(std::format("claiming published blocks: {}", Why(added.error())));
+        claim = *added;
+        return {};
+      },
+      "publishing state blocks");
+  if (!claimed) return Error(claimed.error());
+  for (const auto& [ri, i] : at) {
+    if (!regions_[ri].aliases[i].block.valid()) regions_[ri].shared[i] = 1;
+  }
+  InvalidatePlaces();
+  return claim;
+}
+
+LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
+  LiveState* from = adoption.from;
+  if (from == nullptr || from == this) return Error("a fork adopts another branch's state");
+  if (auto finished = FinishPreparation(); !finished) return finished;
+  if (auto usable = Usable(); !usable) return usable;
+  if (auto usable = from->Usable(); !usable)
+    return Error(std::format("a fork's source: {}", usable.error()));
+  if (from->preparing() || from->owed() || from->verify_rows() != 0) {
+    return Error("a fork's source is preparing or owes a verify's restore");
+  }
+  if (node.InRequest(adoption.stream))
+    return Error("a fork runs with no request open on its stream");
+  if (regions_.empty() || regions_.size() != from->regions_.size()) {
+    return Error("a fork's regions are not its source's");
+  }
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    const Region& r = regions_[ri];
+    const Region& f = from->regions_[ri];
+    if (!r.growing || !f.growing || r.bytes != f.bytes ||
+        r.mapped.extents.size() != f.mapped.extents.size()) {
+      return Error("a fork's regions are not its source's");
+    }
+  }
+  if (!extents().empty() || !kept_extents().empty() || !detached_extents().empty()) {
+    return Error("a fork adopts into an empty branch");
+  }
+  // The fork's extents: shared (mapped), private (grown), and the source
+  // extents its copies read.
+  const auto inside = [](const Region& r, const Range& range) {
+    return range.offset <= r.bytes && range.bytes <= r.bytes - range.offset;
+  };
+  const auto each = [](const Range& range, auto&& f) {
+    if (range.bytes == 0) return;
+    for (std::uint64_t i = range.offset / kExtent; i <= (range.offset + range.bytes - 1) / kExtent;
+         ++i) {
+      f(static_cast<std::size_t>(i));
+    }
+  };
+  std::vector<At> shared;
+  for (const Range& range : adoption.shared) {
+    if (range.region >= regions_.size() || range.offset % kExtent != 0 ||
+        range.bytes % kExtent != 0 ||
+        range.offset > regions_[range.region].mapped.extents.size() * kExtent ||
+        range.bytes > (regions_[range.region].mapped.extents.size() * kExtent) - range.offset) {
+      return Error("a fork's shared blocks are not whole extents of a region");
+    }
+    each(range, [&](std::size_t i) { shared.emplace_back(range.region, i); });
+  }
+  std::ranges::sort(shared);
+  const auto [dup, dup_end] = std::ranges::unique(shared);
+  shared.erase(dup, dup_end);
+  std::vector<At> fresh;
+  for (const Range& range : adoption.used) {
+    if (range.region >= regions_.size() || !inside(regions_[range.region], range)) {
+      return Error("a fork's private range is outside its layout");
+    }
+    each(range, [&](std::size_t i) { fresh.emplace_back(range.region, i); });
+  }
+  std::ranges::sort(fresh);
+  std::vector<At> reads;
+  for (const Range& range : adoption.copies) {
+    if (range.region >= regions_.size() || !inside(regions_[range.region], range)) {
+      return Error("a fork's copy is outside its layout");
+    }
+    bool ok = true;
+    each(range, [&](std::size_t i) {
+      ok = ok && std::ranges::binary_search(fresh, At{range.region, i}) &&
+           from->regions_[range.region].used[i] != 0;
+      reads.emplace_back(range.region, i);
+    });
+    if (!ok) return Error("a fork's copy reads or writes no initialized private extent");
+  }
+  for (const At& at : shared) {
+    if (from->regions_[at.first].used[at.second] == 0 || std::ranges::binary_search(fresh, at)) {
+      return Error("a fork's shared block is not its source's, or is also private");
+    }
+  }
+  std::vector<ExtentId> blocks;
+  for (const auto& [ri, i] : shared) blocks.push_back(from->Holding(from->regions_[ri], i));
+  std::vector<ExtentId> sources;
+  for (const auto& [ri, i] : reads) sources.push_back(from->Holding(from->regions_[ri], i));
+
+  // 1. One catalog transaction: the lookup's generations, a lease on the
+  // blocks and the copies' sources, and a place per block.
+  InvalidatePlaces();
+  catalog::LeaseId lease;
+  std::vector<catalog::PlaceId> places(blocks.size());
+  std::vector<std::pair<providers::ReservationId, Bytes>> homes(blocks.size());
+  std::vector<std::uint64_t> home_addresses(blocks.size());
+  std::size_t alias_class = 0;
+  auto& catalog = node.catalog();
+  auto looked = node.Call(
+      [&]() -> Status {
+        std::vector<ExtentId> all = blocks;
+        all.insert(all.end(), sources.begin(), sources.end());
+        auto closure = catalog.ClosureOfExtents(all);
+        if (!closure) return Error("a fork's closure");
+        std::vector<std::uint64_t> generations(blocks.size());
+        std::optional<catalog::Closure> entry;
+        if (adoption.entry.valid()) {
+          auto claimed = catalog.ClaimClosure(adoption.entry);
+          if (!claimed) return Error("the adopted entry is gone (a miss)");
+          entry = std::move(*claimed);
+        }
+        for (std::size_t k = 0; k < blocks.size(); ++k) {
+          const auto view = catalog.Describe(blocks[k]);
+          if (!view) return Error("a fork's block is gone");
+          generations[k] = view->content_generation;
+          if (entry) {
+            // Only the entry's exact chain: blocks of another history with
+            // the same tokens are other extents (never mixed).
+            const auto found = std::ranges::lower_bound(entry->extents, blocks[k], {},
+                                                        [](const auto& e) { return e.first; });
+            if (found == entry->extents.end() || found->first != blocks[k] || view->lineage == 0) {
+              return Error("a fork's block is not the adopted entry's");
+            }
+            generations[k] = found->second;
+          }
+          for (auto& [id, generation] : closure->extents) {
+            if (id == blocks[k]) generation = generations[k];
+          }
+          // The place's own extent is free: nothing mapped there.
+          const auto& [ri, i] = shared[k];
+          const auto own = catalog.Describe(regions_[ri].mapped.extents[i]);
+          if (!own || own->state != catalog::ExtentState::kNonresident) {
+            return Error("a fork's place is not free");
+          }
+          const sc::PageSource* source = node.scheduler().SourceOf(blocks[k]);
+          if (source == nullptr || !source->backing)
+            return Error("a fork's block has no home place");
+          homes[k] = {source->backing->reservation, source->backing->offset};
+          alias_class = source->backing->allocation_class;  // the node's one device class
+          home_addresses[k] = source->destination;
+        }
+        auto leased = catalog.AcquireLease(*closure);
+        if (!leased) {
+          return Error(
+              std::format("a fork's blocks changed since the lookup: {}", Why(leased.error())));
+        }
+        lease = *leased;
+        for (std::size_t k = 0; k < blocks.size(); ++k) {
+          auto place = catalog.AddPlace(lease, blocks[k], generations[k]);
+          if (!place) {
+            for (std::size_t j = 0; j < k; ++j) (void)catalog.RemovePlace(places[j]);
+            (void)catalog.ReleaseLease(lease);
+            lease = {};
+            return Error(std::format("a fork's place: {}", Why(place.error())));
+          }
+          places[k] = *place;
+        }
+        // The owner's guard checks these in the catalog from now on.
+        for (const auto& [ri, i] : shared) {
+          if (!from->regions_[ri].aliases[i].block.valid()) from->regions_[ri].shared[i] = 1;
+        }
+        from->InvalidatePlaces();
+        return {};
+      },
+      "adopting shared state blocks");
+  if (!looked) return looked;
+  const auto end_lease = [&] {
+    return node.Call(
+        [&]() -> Status {
+          if (!catalog.ReleaseLease(lease)) return Error("ending a fork's lease");
+          return {};
+        },
+        "ending a fork's lease");
+  };
+  // Clears what was adopted, in reverse; the lease ends last.
+  const auto unwind = [&](std::string why) -> Status {
+    auto discarded = DiscardGrowingState(node);
+    auto ended = end_lease();
+    if (!discarded) why += std::format("; unwinding it: {}", discarded.error());
+    if (!ended) why += std::format("; {}", ended.error());
+    return Error(std::move(why));
+  };
+
+  // 2. The VMM lane maps each run of blocks at its offset.
+  std::vector<std::size_t> unrecorded;  // places of runs never mapped
+  for (std::size_t b = 0; b < shared.size();) {
+    std::size_t e = b + 1;
+    while (e < shared.size() && shared[e].first == shared[b].first &&
+           shared[e].second == shared[e - 1].second + 1) {
+      ++e;
+    }
+    Region& r = regions_[shared[b].first];
+    auto result = std::make_shared<sc::RegionResult>();
+    auto mapped = node.Alias({.kind = sc::RegionWork::Kind::kAlias,
+                              .size = Bytes((e - b) * kExtent),
+                              .extent_size = Bytes(kExtent),
+                              .offset = Bytes(shared[b].second * kExtent),
+                              .allocation_class = alias_class,
+                              .reservation = r.mapped.reservation,
+                              .result = result,
+                              .sources = std::vector<std::pair<providers::ReservationId, Bytes>>(
+                                  homes.begin() + static_cast<std::ptrdiff_t>(b),
+                                  homes.begin() + static_cast<std::ptrdiff_t>(e))},
+                             "mapping shared state blocks");
+    if (!mapped && result->outcome != sc::RegionResult::Outcome::kUnknown) {
+      // Nothing of this run was mapped: its places, and the later runs',
+      // map nothing.
+      for (std::size_t k = b; k < shared.size(); ++k) unrecorded.push_back(k);
+      auto removed = node.Call(
+          [&]() -> Status {
+            for (const std::size_t k : unrecorded) {
+              if (!catalog.RemovePlace(places[k])) return Error("removing a place never mapped");
+            }
+            return {};
+          },
+          "removing places never mapped");
+      if (!removed) {
+        Quarantine();
+        (void)end_lease();
+        return removed;
+      }
+      return unwind(mapped.error());
+    }
+    for (std::size_t k = b; k < e; ++k) {
+      const auto& [ri, i] = shared[k];
+      regions_[ri].aliases[i] = {
+          .block = blocks[k], .place = places[k], .home = home_addresses[k], .unknown = !mapped};
+      regions_[ri].used[i] = 1;
+    }
+    if (!mapped) {
+      // Unknown: these places stay, and the later runs' never map.
+      Quarantine();
+      for (std::size_t k = e; k < shared.size(); ++k) unrecorded.push_back(k);
+      (void)node.Call(
+          [&]() -> Status {
+            for (const std::size_t k : unrecorded) (void)catalog.RemovePlace(places[k]);
+            return {};
+          },
+          "removing places never mapped");
+      (void)end_lease();
+      return Error(mapped.error());
+    }
+    b = e;
+  }
+
+  // 3. Fresh private extents, zeroed whole (Use's zero source).
+  if (!adoption.used.empty()) {
+    if (auto grown = Use(node, adoption.used); !grown) return unwind(grown.error());
+  }
+
+  // 4. The copies, on the job's stream; the lease stays until they retire.
+  if (!adoption.copies.empty()) {
+    catalog::Closure fence;
+    auto described = node.Call(
+        [&]() -> Status {
+          std::vector<ExtentId> all = extents();
+          all.insert(all.end(), sources.begin(), sources.end());
+          auto closure = catalog.ClosureOfExtents(all);
+          if (!closure) return Error("a fork's copy closure");
+          fence = std::move(*closure);
+          return {};
+        },
+        "describing a fork's copies");
+    if (!described) return unwind(described.error());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> moves;  // (from, to)
+    std::vector<std::uint64_t> lengths;
+    for (const Range& range : adoption.copies) {
+      if (range.bytes == 0) continue;
+      moves.emplace_back(from->base(range.region) + range.offset,
+                         base(range.region) + range.offset);
+      lengths.push_back(range.bytes);
+    }
+    JobReport report;
+    auto copied = node.Job(
+        fence,
+        [&](providers::NativeStream native) {
+          for (std::size_t k = 0; k < moves.size(); ++k) {
+            if (!providers::CopyAsync(native, Pointer(moves[k].second), Pointer(moves[k].first),
+                                      lengths[k], providers::CopyKind::kDeviceToDevice)
+                     .ok()) {
+              return sc::JobResult::kUnknown;
+            }
+          }
+          return sc::JobResult::kQueued;
+        },
+        "copying a fork's private state", adoption.stream, {}, &report);
+    if (!copied) {
+      // A job with no request open (RunProgram) reports a submitted job
+      // whose end was never seen as kNotSubmitted, not kUnproven: what
+      // proves the copies ended is their retirement, or a callback that
+      // queued nothing.
+      const bool ended = report.retirement == JobReport::Retirement::kRetired ||
+                         !report.callback_result.has_value() ||
+                         *report.callback_result == sc::JobResult::kNotStarted;
+      if (!ended) {
+        // The copies may still run: nothing is unmapped or discarded until
+        // a fence proves them ended (the job's own lease holds what they
+        // touch); Clear then clears it.
+        Quarantine();
+        (void)end_lease();
+        return copied;
+      }
+      return unwind(copied.error());
+    }
+  }
+  return end_lease();
+}
+
+LiveState::Status LiveState::Promote(PagedNode& node, std::uint32_t stream, std::span<const At> at,
+                                     SpillTrack* track) {
+  if (at.empty()) return {};
+  if (node.InRequest(stream)) return Error("copy on write runs with no request open on its stream");
+  std::vector<ExtentId> blocks;
+  std::vector<ExtentId> own;
+  std::vector<Range> ranges;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> moves;  // (home, here)
+  for (const auto& [ri, i] : at) {
+    const Region& r = regions_[ri];
+    if (!r.aliases[i].block.valid() || r.aliases[i].unknown) {
+      return Error("copy on write of an extent no known place maps");
+    }
+    blocks.push_back(r.aliases[i].block);
+    own.push_back(r.mapped.extents[i]);
+    ranges.push_back({.region = ri, .offset = i * kExtent, .bytes = kExtent});
+    moves.emplace_back(r.aliases[i].home, r.mapped.base + (i * kExtent));
+  }
+  // The blocks stay resident at their home places through the copy: a
+  // lease from before their places here are unmapped.
+  catalog::LeaseId lease;
+  auto& catalog = node.catalog();
+  auto leased = node.Call(
+      [&]() -> Status {
+        auto closure = catalog.ClosureOfExtents(blocks);
+        if (!closure) return Error("a copy on write's blocks");
+        auto held = catalog.AcquireLease(*closure);
+        if (!held)
+          return Error(std::format("leasing a copy on write's blocks: {}", Why(held.error())));
+        lease = *held;
+        return {};
+      },
+      "leasing blocks to copy on write");
+  if (!leased) return leased;
+  const auto end_lease = [&] {
+    (void)node.Call(
+        [&]() -> Status {
+          (void)catalog.ReleaseLease(lease);
+          return {};
+        },
+        "ending a copy on write's lease");
+  };
+  if (auto dropped = DropAliases(node, at); !dropped) {
+    end_lease();
+    return dropped;
+  }
+  // From here the extents hold nothing until the copy lands: a failure
+  // leaves the state quarantined until Clear (and a slot holding nothing
+  // but its positions is discarded, never kept: SlotLifecycle's recovery).
+  if (auto grown = Use(node, ranges); !grown) {
+    Quarantine();
+    end_lease();
+    return Error(grown.error());
+  }
+  catalog::Closure fence;
+  auto described = node.Call(
+      [&]() -> Status {
+        std::vector<ExtentId> all = own;
+        all.insert(all.end(), blocks.begin(), blocks.end());
+        auto closure = catalog.ClosureOfExtents(all);
+        if (!closure) return Error("a copy on write's closure");
+        fence = std::move(*closure);
+        return {};
+      },
+      "describing a copy on write");
+  if (!described) {
+    Quarantine();
+    end_lease();
+    return described;
+  }
+  auto copied = node.Job(
+      fence,
+      [&](providers::NativeStream native) {
+        for (const auto& [home, here] : moves) {
+          if (!providers::CopyAsync(native, Pointer(here), Pointer(home), kExtent,
+                                    providers::CopyKind::kDeviceToDevice)
+                   .ok()) {
+            return sc::JobResult::kUnknown;
+          }
+        }
+        return sc::JobResult::kQueued;
+      },
+      "copying shared state blocks on write", stream);
+  end_lease();
+  if (!copied) {
+    Quarantine();
+    return copied;
+  }
+  if (track != nullptr) track->Wrote(ranges);
+  InvalidatePlaces();
+  return {};
+}
+
+LiveState::Status LiveState::RefuseHeld(PagedNode& node, std::span<const At> at,
+                                        std::uint32_t stream) {
+  if (at.empty()) return {};
+  // The request open on the stream (the writer's) holds one lease, counted
+  // only where its closure holds the extent: the driver's books, read here
+  // with no catalog lookup; any other lease is another holder's.
+  std::vector<std::uint8_t> own(at.size(), 0);
+  for (std::size_t k = 0; k < at.size(); ++k) {
+    own[k] = node.RequestLeases(stream, regions_[at[k].first].mapped.extents[at[k].second]) ? 1 : 0;
+  }
+  std::string refused;
+  auto checked = node.Call(
+      [&]() -> Status {
+        for (std::size_t k = 0; k < at.size(); ++k) {
+          const auto [ri, i] = at[k];
+          const auto view = node.catalog().Describe(regions_[ri].mapped.extents[i]);
+          if (!view) return Error("a guarded extent is gone");
+          if (view->places != 0 || view->claims != 0 || view->registrations != 0 ||
+              view->leases > own[k]) {
+            refused = std::format(
+                "a write would change state block {} in place while {} claims, {} places and "
+                "{} other leases hold it (D-146: fork the writer to a fresh region)",
+                regions_[ri].mapped.extents[i].ToString(), view->claims, view->places,
+                view->leases - std::min<std::uint32_t>(view->leases, own[k]));
+            return {};
+          }
+          regions_[ri].shared[i] = 0;  // its holders all ended: the writer's alone
+        }
+        return {};
+      },
+      "guarding writes to shared state");
+  if (!checked) return checked;
+  if (!refused.empty()) return Error(refused);
+  return {};
+}
+
+std::expected<bool, std::string> LiveState::Guard(PagedNode& node, std::span<const Range> writes,
+                                                  std::uint32_t stream) {
+  if (auto usable = Usable(); !usable) return Error(usable.error());
+  std::vector<At> promote;
+  std::vector<At> check;
+  for (const Range& range : writes) {
+    if (range.region >= regions_.size() || range.offset > regions_[range.region].bytes ||
+        range.bytes > regions_[range.region].bytes - range.offset) {
+      return Error("a guarded write is outside its layout");
+    }
+    if (range.bytes == 0) continue;
+    const Region& r = regions_[range.region];
+    for (std::uint64_t i = range.offset / kExtent; i <= (range.offset + range.bytes - 1) / kExtent;
+         ++i) {
+      if (r.used[i] == 0) continue;
+      if (r.aliases[i].block.valid()) {
+        promote.emplace_back(range.region, i);
+      } else if (r.shared[i] != 0) {
+        check.emplace_back(range.region, i);
+      }
+    }
+  }
+  std::ranges::sort(promote);
+  promote.erase(std::ranges::unique(promote).begin(), promote.end());
+  if (auto alone = RefuseHeld(node, check, stream); !alone) return Error(alone.error());
+  if (promote.empty()) return false;
+  if (auto promoted = Promote(node, stream, promote, nullptr); !promoted) {
+    return Error(promoted.error());
+  }
+  return true;
+}
+
+LiveState::Status LiveState::Unshare(PagedNode& node, std::uint32_t stream, SpillTrack* track) {
+  if (auto usable = Usable(); !usable) return usable;
+  std::vector<At> all;
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    for (std::size_t i = 0; i < regions_[ri].aliases.size(); ++i) {
+      if (regions_[ri].aliases[i].block.valid()) all.emplace_back(ri, i);
+    }
+  }
+  return Promote(node, stream, all, track);
+}
+
+LiveState::Status LiveState::LeaveShared(PagedNode& node, std::vector<ExtentId>& written,
+                                         std::vector<ExtentId>& unchanged,
+                                         std::vector<Range>& left) const {
+  // Only Publish and Adopt make holders of an own extent, and they mark it.
+  const bool hinted = std::ranges::any_of(
+      regions_, [](const Region& r) { return std::ranges::find(r.shared, 1) != r.shared.end(); });
+  if ((written.empty() && unchanged.empty()) || (!hinted && !aliased())) return {};
+  for (const auto* list : {&written, &unchanged}) {
+    if (std::ranges::any_of(*list, [&](ExtentId id) { return Maps(id); })) {
+      return Error("a spill of a branch that maps shared blocks follows its Unshare");
+    }
+  }
+  // A claim or a place, as Detach and CheckResidency count holders: never
+  // a lease, since the spilling slot's own held request (SlotLifecycle's
+  // cohort) still leases all of its state here, and another branch leases
+  // a block only where it maps it.
+  std::vector<ExtentId> unsaved;
+  auto checked = node.Call(
+      [&]() -> Status {
+        auto& catalog = node.catalog();
+        std::erase_if(unchanged, [&](ExtentId id) {
+          const auto view = catalog.Describe(id);
+          return view && (view->places != 0 || view->claims != 0);
+        });
+        std::erase_if(written, [&](ExtentId id) {
+          const auto view = catalog.Describe(id);
+          if (!view || (view->places == 0 && view->claims == 0)) return false;
+          // Its place saved an older generation the catalog still calls
+          // current (a write in place bumps none): no eviction may trust it.
+          if (view->state == catalog::ExtentState::kResident) (void)catalog.ForgetSaved(id);
+          unsaved.push_back(id);
+          return true;
+        });
+        return {};
+      },
+      "leaving shared state blocks to their holders");
+  if (!checked) return checked;
+  std::ranges::sort(unsaved);
+  for (std::size_t ri = 0; ri < regions_.size() && !unsaved.empty(); ++ri) {
+    const Region& r = regions_[ri];
+    for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
+      if (std::ranges::binary_search(unsaved, r.mapped.extents[i])) {
+        left.push_back({.region = ri, .offset = i * kExtent, .bytes = kExtent});
+      }
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> LiveState::CheckAliases(const catalog::Catalog& catalog,
+                                                         std::span<const LiveState* const> states) {
+  std::map<ExtentId, std::uint32_t> counted;
+  for (const LiveState* state : states) {
+    for (const Region& r : state->regions_) {
+      for (const Alias& alias : r.aliases) {
+        if (!alias.block.valid()) continue;
+        if (!catalog.HasPlace(alias.place)) {
+          return std::unexpected(
+              std::format("KV state invariant: {} maps block {} at place {} "
+                          "the catalog does not hold",
+                          state->model_, alias.block.ToString(), alias.place.ToString()));
+        }
+        ++counted[alias.block];
+      }
+    }
+  }
+  std::size_t seen = 0;
+  for (const LiveState* state : states) {
+    for (const Region& r : state->regions_) {
+      for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
+        const ExtentId id = r.mapped.extents[i];
+        const auto view = catalog.Describe(id);
+        if (!view) continue;  // CheckResidency's to report
+        // Every holder of an own extent came through Publish or Adopt,
+        // which mark it (or a clear left it, detached): an unmarked one
+        // the guard would let its owner write in place.
+        if (r.shared[i] == 0 && r.detached[i] == 0 &&
+            (view->claims != 0 || view->places != 0 || view->registrations != 0)) {
+          return std::unexpected(std::format(
+              "KV state invariant: block {} of {} has {} claims, {} places and {} "
+              "registrations but is not marked shared (its guard would write it in "
+              "place)",
+              id.ToString(), state->model_, view->claims, view->places, view->registrations));
+        }
+        const auto found = counted.find(id);
+        const std::uint32_t recorded = found != counted.end() ? found->second : 0;
+        seen += found != counted.end() ? 1 : 0;
+        if (view->places != recorded) {
+          return std::unexpected(std::format(
+              "KV state invariant: block {} of {} has {} places in the catalog but {} in its "
+              "branches (a leaked or lost place)",
+              id.ToString(), state->model_, view->places, recorded));
+        }
+      }
+    }
+  }
+  if (seen != counted.size()) {
+    return std::unexpected("KV state invariant: a branch maps a block of no branch here");
+  }
+  return {};
+}
+
+}  // namespace llmp::engine

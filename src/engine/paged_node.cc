@@ -983,6 +983,29 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
       const auto workspace = workspace_extents();
       managed.insert(managed.end(), workspace.begin(), workspace.end());
     }
+    if (fenced_all) {
+      // A block an alias place still maps (D-146) is never released, and
+      // its eviction would wait for the place forever: at teardown one
+      // outlives its branch's clear only after an unknown map or unmap
+      // outcome, whose backing the provider keeps undetermined. Left, and
+      // reported.
+      std::size_t placed = 0;
+      auto found = Call(
+          [&]() -> Status {
+            std::erase_if(managed, [&](ExtentId id) {
+              const auto view = catalog_.Describe(id);
+              const bool held = view && view->places != 0;
+              placed += held ? 1 : 0;
+              return held;
+            });
+            return {};
+          },
+          "finding blocks alias places still map");
+      if (!found) problems.push_back(found.error());
+      if (placed != 0) {
+        problems.push_back(std::format("{} blocks alias places still map were left", placed));
+      }
+    }
     if (fenced_all && !Evict(managed)) {
       problems.emplace_back("the weights and the workspace could not be evicted at the end");
     }

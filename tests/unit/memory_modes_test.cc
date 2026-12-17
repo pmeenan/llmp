@@ -295,6 +295,54 @@ TEST(BackingServicePool, UnknownRegionWorkRetainsUnconsumedTransfersAndPhysicalO
   retained->Settle();
 }
 
+// A branch's alias places (D-146): an unknown map outcome concludes with no
+// further access (the call returned; it leases nothing), so the caller
+// hears of it and keeps the places charged, while the provider keeps the
+// reservation and the backing undetermined; an unmap there is refused as
+// undetermined and concludes the same way, never left unproven.
+TEST(BackingServicePool, UnknownAliasOutcomesConcludeWithTheReservationUndetermined) {
+  pr::fake::FakeDeviceMemory memory(2_MiB, 32_MiB);
+  const auto home = memory.Reserve(Bytes(kExtent)).value();
+  const auto branch = memory.Reserve(Bytes(2 * kExtent)).value();
+  const auto backing = memory.Create(0, Bytes(kExtent)).value();
+  ASSERT_TRUE(memory.Map(home, Bytes(0), backing));
+  ASSERT_TRUE(memory.SetAccess(home, Bytes(0), Bytes(kExtent), pr::Access::kReadWrite));
+  llmp::base::WakeFlag wake;
+  sc::CompletionBoard board(16, wake);
+  sc::BackingService lane(&memory, board, {}, Pool(4));
+  const auto run = [&](sc::RegionWork::Kind kind) {
+    auto result = std::make_shared<sc::RegionResult>();
+    const auto operation = board.Open();
+    EXPECT_EQ(lane.Submit({.operation = operation,
+                           .work = sc::RegionWork{.kind = kind,
+                                                  .size = Bytes(kExtent),
+                                                  .extent_size = Bytes(kExtent),
+                                                  .offset = Bytes(kExtent),
+                                                  .allocation_class = 0,
+                                                  .reservation = branch,
+                                                  .result = result,
+                                                  .sources = {{home, Bytes(0)}}}}),
+              llmp::base::PushResult::kAccepted);
+    EXPECT_TRUE(lane.Turn());
+    const auto seen = board.Harvest(4);
+    EXPECT_EQ(seen.size(), 1U);
+    if (seen.size() == 1) {
+      EXPECT_TRUE(seen[0].terminal);
+      if (seen[0].terminal) EXPECT_TRUE(seen[0].terminal->no_further_access);
+    }
+    EXPECT_TRUE(board.Close(operation));
+    return result->outcome;
+  };
+  memory.FailNext(pr::fake::Operation::kMap, ProviderError::kUnknown, /*applied=*/true);
+  EXPECT_EQ(run(sc::RegionWork::Kind::kAlias), sc::RegionResult::Outcome::kUnknown);
+  EXPECT_TRUE(memory.Undetermined(branch));
+  EXPECT_TRUE(memory.Undetermined(backing));
+  EXPECT_EQ(run(sc::RegionWork::Kind::kUnalias), sc::RegionResult::Outcome::kUnknown);
+  EXPECT_TRUE(memory.Unmap(home, Bytes(0), Bytes(kExtent))) << "its other places still unmap";
+  lane.Close();
+  lane.Run();
+}
+
 TEST(BackingServicePool, PreallocatedHandlesAreTakenAndKeptOneForOne) {
   pr::fake::FakeDeviceMemory memory(2_MiB, 32_MiB);
   const auto place = memory.Reserve(Bytes(4 * kExtent)).value();

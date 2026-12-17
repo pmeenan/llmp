@@ -1550,6 +1550,37 @@ TEST_F(ModelRunnerTest, PrefillsWritesItsCellsAndReturnsItsFrontier) {
   EXPECT_EQ(runner_->slots().positions(0), 100U);
 }
 
+// D-146: an own block a clear left to a claim (detached) is still the
+// runner's to evict once the claim ended with no regrowth to take it back:
+// teardown names it with the state (managed_extents), so its backing is
+// released before the regions are.
+TEST_F(ModelRunnerTest, TeardownEvictsABlockAClearLeftToAnEndedClaim) {
+  const auto tokens = Tokens(16, 7);
+  auto ran = Run(Shape(pl::Phase::kPrefill, {Seg(0, 0, 16, 1)}), {tokens});
+  ASSERT_TRUE(ran.has_value()) << ran.error().what;
+  auto& live = runner_->slots().live(0, 0);
+  const std::array blocks = {en::LiveState::Range{.region = 0, .offset = 0, .bytes = kExtent}};
+  auto claim = live.Publish(node_, blocks);
+  ASSERT_TRUE(claim) << claim.error();
+  ASSERT_TRUE(runner_->slots().Clear(0));
+  const auto detached = live.detached_extents();
+  ASSERT_EQ(detached.size(), 1U);
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().DropClaim(*claim)) return std::unexpected("test drop");
+        return {};
+      },
+      "test entry expiry"));
+  EXPECT_EQ(runner_->slots().detached_state(), detached);
+  const auto managed = runner_->managed_extents();
+  EXPECT_NE(std::ranges::find(managed, detached[0]), managed.end());
+  // Still live for the holder it had, its write-back place kept: evictable
+  // (written back), as teardown evicts it.
+  if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
+  auto evicted = node_.Evict(detached);
+  EXPECT_TRUE(evicted) << llmp::test_support::Failed(evicted).value_or("");
+}
+
 // I2: a hidden step's final-norm rows (kHidden outputs) go to the host and,
 // by its segment's HiddenWrites, into the consumer's port inside the step's
 // job; a port outside its owner's reserved runtime or live-state memory (the

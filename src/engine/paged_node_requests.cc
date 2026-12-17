@@ -1199,6 +1199,15 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   return Error(std::format("{} failed", what));
 }
 
+bool PagedNode::RequestLeases(std::uint32_t stream, ExtentId extent) const {
+  const auto open = requests_.find(stream);
+  if (open == requests_.end()) return false;
+  const auto& held = open->second->closure.extents;  // sorted by extent
+  const auto at =
+      std::ranges::lower_bound(held, extent, {}, &std::pair<ExtentId, std::uint64_t>::first);
+  return at != held.end() && at->first == extent;
+}
+
 bool PagedNode::CanSubmitDirect(std::uint32_t stream, const catalog::Closure& closure) const {
   if (!settings_.direct_steps || stream >= streams_.size()) return false;
   const auto found = requests_.find(stream);

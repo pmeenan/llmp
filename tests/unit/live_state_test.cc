@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,7 +37,10 @@
 #include "providers/device_runtime.h"
 #if defined(LLMP_TEST_FAKE_DEVICE)
 #include "providers/fake/fake_device_execution.h"
+#include "providers/fake/fake_device_memory.h"
+#include "providers/fake/fake_device_runtime.h"
 #endif
+#include "model/state_contract.h"
 #include "runtime/intake_limits.h"
 #include "scheduler/commands.h"
 
@@ -62,9 +67,16 @@ class BareState final : public en::PagedModel {
   std::uint32_t stream() const override { return 0; }
   const llmp::catalog::Closure& fence_closure() const override { return fence_; }
   std::vector<llmp::catalog::ExtentId> managed_extents() const override {
-    auto result = live.extents();
+    // Its own extents only: a block mapped from another branch is that
+    // branch's to evict.
+    std::vector<llmp::catalog::ExtentId> result;
+    for (const auto id : live.extents()) {
+      if (!live.Maps(id)) result.push_back(id);
+    }
     const auto kept = live.kept_extents();
     result.insert(result.end(), kept.begin(), kept.end());
+    const auto detached = live.detached_extents();
+    result.insert(result.end(), detached.begin(), detached.end());
     return result;
   }
   en::Status Refresh() {
@@ -95,8 +107,12 @@ class BareState final : public en::PagedModel {
 
 class LiveStateTest : public ::testing::Test {
  protected:
-  en::PagedNode node_{
-      en::NodeSettings{.compute_streams = 1, .slots = 2, .copy_lane = true, .slot_bytes = kExtent}};
+  static en::NodeSettings Settings() {
+    return {.compute_streams = 1, .slots = 2, .copy_lane = true, .slot_bytes = kExtent};
+  }
+  LiveStateTest() : LiveStateTest(Settings()) {}
+  explicit LiveStateTest(const en::NodeSettings& settings) : node_(settings) {}
+  en::PagedNode node_;
   BareState model_{node_};
   std::uint64_t fixed_ = 0;
   bool running_ = false;
@@ -104,6 +120,9 @@ class LiveStateTest : public ::testing::Test {
   virtual en::Status RegisterState(const std::filesystem::path& scratch) {
     return model_.live.RegisterSpill(node_, scratch);
   }
+  // More branches' states (ForkStateTest): added before Start, registered
+  // after it, and torn down with the model's.
+  virtual std::vector<BareState*> Branches() { return {}; }
 
   void SetUp() override {
     auto opened = node_.Open();
@@ -111,6 +130,10 @@ class LiveStateTest : public ::testing::Test {
     fixed_ = node_.catalog().OccupancyOf(node_.domain()).Total().value();
     auto added = model_.live.AddGrowing(node_, "a cache", 8 * kExtent, 0);
     ASSERT_TRUE(added) << llmp::test_support::Failed(added).value_or("");
+    for (BareState* branch : Branches()) {
+      auto more = branch->live.AddGrowing(node_, "a cache", 8 * kExtent, 0);
+      ASSERT_TRUE(more) << llmp::test_support::Failed(more).value_or("");
+    }
     auto started = node_.Start(Bytes(fixed_ + (BudgetExtents() * kExtent)));
     ASSERT_TRUE(started) << llmp::test_support::Failed(started).value_or("");
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
@@ -118,18 +141,39 @@ class LiveStateTest : public ::testing::Test {
     ASSERT_NE(scratch, nullptr);
     auto registered = RegisterState(std::filesystem::path(scratch));
     ASSERT_TRUE(registered) << llmp::test_support::Failed(registered).value_or("");
+    for (BareState* branch : Branches()) {
+      auto spill = branch->live.RegisterSpill(node_, std::filesystem::path(scratch));
+      ASSERT_TRUE(spill) << llmp::test_support::Failed(spill).value_or("");
+    }
     node_.Run();
     running_ = true;
   }
   void TearDown() override {
     if (running_) {
+      // A branch's places go before the blocks they map can be evicted.
+      for (BareState* branch : Branches()) {
+        if (!branch->live.extents().empty() && !branch->live.quarantined()) {
+          auto cleared = branch->live.DiscardGrowingState(node_);
+          EXPECT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+        }
+        EXPECT_TRUE(branch->Refresh());
+      }
       auto refreshed = model_.Refresh();
       EXPECT_TRUE(refreshed) << llmp::test_support::Failed(refreshed).value_or("");
     }
-    std::array<en::PagedModel*, 1> models = {&model_};
+    std::vector<en::PagedModel*> models = {&model_};
+    for (BareState* branch : Branches()) models.push_back(branch);
     auto closed = node_.TearDown(models);
-    EXPECT_TRUE(closed) << llmp::test_support::Failed(closed).value_or("");
+    if (leaks_) {
+      // Undetermined backing (an unknown provider outcome) is left as it is.
+      EXPECT_FALSE(closed);
+    } else {
+      EXPECT_TRUE(closed) << llmp::test_support::Failed(closed).value_or("");
+    }
   }
+  // An unknown provider outcome left undetermined backing (the test
+  // asserts it): teardown leaves it and reports so.
+  bool leaks_ = false;
 
   bool PlacementMemoHit() {
     bool hit = false;
@@ -2054,4 +2098,711 @@ TEST(PagedNodePreStartAccountingTest, PreStartTryChargeHostEnforcesConfiguredBud
   EXPECT_FALSE(node.TryChargeHost(1));
   node.UnchargeHost(2 * kExtent);
   ASSERT_TRUE(node.TearDown({}).has_value());
+}
+
+// ------------------------------------------------- shared state blocks (D-146)
+//
+// Branches of one model on one node, each its own growing region laid out
+// alike (docs/state-block-sharing.md, R3d): the model's state (`model_`)
+// is the fork's source, `child_` adopts, `peer_` is an independent second
+// history with the same tokens.
+class ForkStateTest : public LiveStateTest {
+ protected:
+  ForkStateTest() = default;
+  explicit ForkStateTest(const en::NodeSettings& settings) : LiveStateTest(settings) {}
+  using R = en::LiveState::Range;
+  using ExtentId = llmp::catalog::ExtentId;
+  BareState child_{node_};
+  BareState peer_{node_};
+  std::vector<llmp::catalog::ClaimId> claims_;  // published: dropped before teardown
+  std::uint64_t BudgetExtents() const override { return 24; }
+  std::vector<BareState*> Branches() override { return {&child_, &peer_}; }
+  void TearDown() override {
+    if (running_) {
+      EXPECT_TRUE(node_.Call(
+          [&]() -> en::Status {
+            for (const auto claim : claims_)
+              if (node_.catalog().HasClaim(claim)) (void)node_.catalog().DropClaim(claim);
+            return {};
+          },
+          "test claims"));
+    }
+    LiveStateTest::TearDown();
+  }
+
+  static R Ext(std::uint64_t first, std::uint64_t count) {
+    return {.region = 0, .offset = first * kExtent, .bytes = count * kExtent};
+  }
+  // Fills `ranges` of a state with `value` (a job over its fence), as a
+  // model's step would compute them, bypassing the guard.
+  en::Status Fill(BareState& s, const std::vector<R>& ranges, std::uint8_t value) {
+    if (auto refreshed = s.Refresh(); !refreshed) return refreshed;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    for (const R& r : ranges) spans.emplace_back(s.live.base(r.region) + r.offset, r.bytes);
+    return node_.Job(
+        s.fence_closure(),
+        [spans, value](pr::NativeStream native) {
+          for (const auto& [base, bytes] : spans)
+            if (!pr::FillAsync(native, en::support::Pointer(base), value, bytes).ok())
+              return llmp::scheduler::JobResult::kUnknown;
+          return llmp::scheduler::JobResult::kQueued;
+        },
+        "test fill", 0);
+  }
+  // A state's region as it holds it (unused extents zero).
+  std::vector<std::byte> ReadOf(BareState& s) {
+    std::vector<std::byte> out(static_cast<std::size_t>(s.live.bytes(0)), std::byte{0});
+    EXPECT_TRUE(s.Refresh());
+    const auto ranges = s.live.used_ranges();
+    std::uint64_t total = 0;
+    for (const auto& range : ranges) total += range.bytes;
+    if (total == 0) return out;
+    std::vector<ExtentId> staging;
+    auto host = node_.Pinned(total, 0, staging);
+    EXPECT_TRUE(host);
+    if (!host) return out;
+    auto copied = s.live.Copy(node_, s.fence_closure(), 0, *host, ranges, true);
+    EXPECT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+    std::uint64_t at = 0;
+    for (const auto& range : ranges) {
+      std::memcpy(out.data() + range.offset, static_cast<const std::byte*>(*host) + at,
+                  static_cast<std::size_t>(range.bytes));
+      at += range.bytes;
+    }
+    EXPECT_TRUE(node_.FreePinned(*host));
+    return out;
+  }
+  ExtentId Own(const BareState& s, std::size_t i) { return s.live.reserved_extents().at(i); }
+  // The catalog's books and every branch's agree (the invariant passes).
+  void ExpectAudited() {
+    std::vector<const en::LiveState*> states = {&model_.live, &child_.live, &peer_.live};
+    auto audited = node_.Call(
+        [&]() -> en::Status {
+          if (auto books = node_.catalog().CheckInvariants(); !books) return books;
+          for (const auto* state : states) {
+            if (auto residency = state->CheckResidency(node_.catalog(), node_.scheduler(),
+                                                       en::LiveState::Residency::kActive);
+                !residency)
+              return residency;
+          }
+          return en::LiveState::CheckAliases(node_.catalog(), states);
+        },
+        "test audit");
+    EXPECT_TRUE(audited) << llmp::test_support::Failed(audited).value_or("");
+  }
+  // The source holding four extents, each its own value (1 to 4).
+  void History(BareState& s) {
+    const std::array used = {Ext(0, 4)};
+    ASSERT_TRUE(s.live.Use(node_, used));
+    for (std::uint8_t e = 0; e < 4; ++e) ASSERT_TRUE(Fill(s, {Ext(e, 1)}, e + 1));
+  }
+  llmp::catalog::ClaimId Publish(BareState& s, std::uint64_t first, std::uint64_t count) {
+    const std::array blocks = {Ext(first, count)};
+    auto claim = s.live.Publish(node_, blocks);
+    EXPECT_TRUE(claim) << llmp::test_support::Failed(claim).value_or("");
+    if (claim) claims_.push_back(*claim);
+    return claim.value_or(llmp::catalog::ClaimId{});
+  }
+  en::Status Fork(BareState& to, BareState& from, llmp::catalog::ClaimId entry = {}) {
+    const std::array shared = {Ext(0, 2)};
+    const std::array used = {Ext(2, 2)};
+    const std::array copies = {R{.region = 0, .offset = 2 * kExtent, .bytes = 4096},
+                               R{.region = 0, .offset = 3 * kExtent, .bytes = 100}};
+    return to.live.Adopt(node_, {.from = &from.live,
+                                 .shared = shared,
+                                 .used = used,
+                                 .copies = copies,
+                                 .entry = entry,
+                                 .stream = 0});
+  }
+};
+
+// A fork maps the shared blocks (one backing, counted once, a place each),
+// grows its private extents zeroed and copies only the named ranges; the
+// fork's lease ends with it, and writes through either place show at both.
+TEST_F(ForkStateTest, AForkMapsSharedBlocksZeroesPrivateExtentsAndCopiesTheRest) {
+  History(model_);
+  const auto before = Occupancy();
+  auto forked = Fork(child_, model_);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  EXPECT_EQ(Occupancy(), before + (2 * kExtent)) << "the shared blocks are counted once";
+  const auto blocks = child_.live.extents();
+  ASSERT_EQ(blocks.size(), 4U);
+  EXPECT_EQ(blocks[0], Own(model_, 0));
+  EXPECT_EQ(blocks[1], Own(model_, 1));
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto view = Describe(Own(model_, i));
+    EXPECT_EQ(view.places, 1U);
+    EXPECT_EQ(view.leases, 0U) << "the fork's lease ended with it";
+    EXPECT_EQ(Describe(Own(child_, i)).state, llmp::catalog::ExtentState::kNonresident);
+  }
+  const auto bytes = ReadOf(child_);
+  const auto at = [&](std::uint64_t offset) { return std::to_integer<int>(bytes[offset]); };
+  EXPECT_EQ(at(0), 1);
+  EXPECT_EQ(at((2 * kExtent) - 1), 2);
+  EXPECT_EQ(at(2 * kExtent), 3);
+  EXPECT_EQ(at((2 * kExtent) + 4095), 3);
+  EXPECT_EQ(at((2 * kExtent) + 4096), 0) << "a private extent is zeroed past its copies";
+  EXPECT_EQ(at(3 * kExtent + 99), 4);
+  EXPECT_EQ(at(3 * kExtent + 100), 0);
+  ExpectAudited();
+  // One backing: the source's write (no guard: the test's) shows at the alias.
+  ASSERT_TRUE(Fill(model_, {Ext(1, 1)}, 9));
+  EXPECT_EQ(ReadOf(child_)[kExtent], std::byte{9});
+  // The branch's clear unmaps its places; the blocks stay the source's.
+  ASSERT_TRUE(child_.live.DiscardGrowingState(node_));
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  EXPECT_EQ(ReadOf(model_)[0], std::byte{1});
+  ExpectAudited();
+}
+
+// The copy-on-write guard: the owner never writes a block another branch
+// maps in place; the mapping branch copies it into private backing first.
+TEST_F(ForkStateTest, TheGuardRefusesTheOwnersInPlaceWriteAndCopiesTheForksOnWrite) {
+  History(model_);
+  ASSERT_TRUE(Fork(child_, model_));
+  const std::array write = {R{.region = 0, .offset = 16, .bytes = 64}};
+  EXPECT_FALSE(model_.live.Guard(node_, write, 0)) << "the owner's block is mapped elsewhere";
+  std::vector<ExtentId> staging;
+  auto host = node_.Pinned(kExtent, 0, staging);
+  ASSERT_TRUE(host);
+  ASSERT_TRUE(model_.Refresh());
+  EXPECT_FALSE(model_.live.Copy(node_, model_.fence_closure(), 0, *host, write, false))
+      << "a restore into a shared block is refused too";
+  ASSERT_TRUE(node_.FreePinned(*host));
+  auto copied = child_.live.Guard(node_, write, 0);
+  ASSERT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+  EXPECT_TRUE(*copied);
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  EXPECT_EQ(Describe(Own(child_, 0)).state, llmp::catalog::ExtentState::kResident);
+  EXPECT_EQ(child_.live.extents()[0], Own(child_, 0));
+  EXPECT_EQ(ReadOf(child_)[kExtent - 1], std::byte{1}) << "the copy holds the block's bytes";
+  ExpectAudited();
+  // Its own now: the fork writes it, the source is unchanged; extent 1 is
+  // still mapped, so the owner may write extent 0 only.
+  ASSERT_TRUE(Fill(child_, {Ext(0, 1)}, 7));
+  EXPECT_EQ(ReadOf(model_)[0], std::byte{1});
+  auto alone = model_.live.Guard(node_, write, 0);
+  ASSERT_TRUE(alone) << llmp::test_support::Failed(alone).value_or("");
+  EXPECT_FALSE(*alone);
+  const std::array second = {R{.region = 0, .offset = kExtent, .bytes = 64}};
+  EXPECT_FALSE(model_.live.Guard(node_, second, 0));
+}
+
+// Clear and trim leave claimed blocks to their claims (the catalog refuses
+// both kHeld): the offsets are detached until the claims end, growth over
+// them is refused meanwhile, and the region takes them back after.
+TEST_F(ForkStateTest, ClearAndTrimLeaveClaimedBlocksToTheirClaimsUntilTheyEnd) {
+  History(model_);
+  const auto claim = Publish(model_, 0, 1);
+  const auto trailing = Publish(model_, 3, 1);
+  const std::array keep = {Ext(0, 3)};
+  ASSERT_TRUE(model_.live.Retain(node_, keep)) << "a trim leaves the claimed tail";
+  EXPECT_EQ(model_.live.detached_extents(), std::vector<ExtentId>{Own(model_, 3)});
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(model_.live.Clear(node_, model_.fence_closure(), 0, "test clear"));
+  EXPECT_EQ(model_.live.detached_extents().size(), 2U);
+  EXPECT_TRUE(model_.live.extents().empty());
+  const auto view = Describe(Own(model_, 0));
+  EXPECT_EQ(view.state, llmp::catalog::ExtentState::kResident);
+  EXPECT_EQ(view.claims, 1U);
+  const std::array grow = {Ext(0, 1)};
+  EXPECT_FALSE(model_.live.Use(node_, grow)) << "never over bytes a claim still holds";
+  ExpectAudited();
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().DropClaim(claim) || !node_.catalog().DropClaim(trailing))
+          return std::unexpected("test drop");
+        return {};
+      },
+      "test drop claims"));
+  auto regrown = model_.live.Use(node_, grow);
+  ASSERT_TRUE(regrown) << llmp::test_support::Failed(regrown).value_or("");
+  EXPECT_TRUE(model_.live.detached_extents().empty()) << "both taken back";
+  EXPECT_EQ(ReadOf(model_)[0], std::byte{0}) << "grown fresh: the old contents are gone";
+  ExpectAudited();
+}
+
+// Pre-R5 recovery: DropClaimsOn frees nothing while a branch maps the block;
+// the branch's unmap (its trim) is what lets it go.
+TEST_F(ForkStateTest, ADroppedBlockIsFreedOnceTheBranchMappingItUnmaps) {
+  History(model_);
+  const auto claim = Publish(model_, 0, 2);
+  ASSERT_TRUE(Fork(child_, model_, claim));
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(model_.live.Clear(node_, model_.fence_closure(), 0, "test clear"));
+  ASSERT_EQ(model_.live.detached_extents().size(), 2U);
+  std::vector<llmp::catalog::ClaimId> dropped;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        auto gone = node_.catalog().DropClaimsOn(Own(model_, 0));
+        if (!gone) return std::unexpected("test recovery");
+        dropped = *gone;
+        return {};
+      },
+      "test recovery"));
+  EXPECT_EQ(dropped, std::vector{claim});
+  EXPECT_FALSE(llmp::catalog::Catalog::Evictable(Describe(Own(model_, 0))))
+      << "still mapped at the branch's place";
+  ASSERT_TRUE(model_.live.CollectDetached(node_));
+  EXPECT_EQ(model_.live.detached_extents().size(), 2U) << "nothing freed yet";
+  EXPECT_TRUE(child_.live.Maps(Own(model_, 0)));
+  const std::array rest = {Ext(2, 2)};
+  ASSERT_TRUE(child_.live.Retain(node_, rest)) << "the branch's entry missed: it drops the blocks";
+  EXPECT_FALSE(child_.live.aliased());
+  const auto before = Occupancy();
+  ASSERT_TRUE(model_.live.CollectDetached(node_));
+  EXPECT_TRUE(model_.live.detached_extents().empty());
+  EXPECT_EQ(Occupancy(), before - (2 * kExtent));
+  EXPECT_TRUE(Released({Own(model_, 0), Own(model_, 1)}));
+  ExpectAudited();
+}
+
+// Two independently computed histories with the same tokens have other
+// blocks (other lineages): an entry's fork adopts only its own chain.
+TEST_F(ForkStateTest, TwoHistoriesWithMatchingTokensAreNeverMixed) {
+  History(model_);
+  History(peer_);
+  ASSERT_EQ(ReadOf(model_), ReadOf(peer_)) << "the same tokens, the same bytes";
+  const auto mine = Publish(model_, 0, 2);
+  const auto theirs = Publish(peer_, 0, 2);
+  EXPECT_NE(Describe(Own(model_, 0)).lineage, Describe(Own(peer_, 0)).lineage);
+  EXPECT_FALSE(Fork(child_, peer_, mine)) << "the peer's blocks are not the entry's";
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_EQ(Describe(Own(model_, 0)).places + Describe(Own(peer_, 0)).places, 0U);
+  ExpectAudited();
+  ASSERT_TRUE(Fork(child_, peer_, theirs));
+  EXPECT_EQ(child_.live.extents()[0], Own(peer_, 0));
+  const auto child = ReadOf(child_);
+  const auto peer = ReadOf(peer_);
+  constexpr auto kShared = static_cast<std::ptrdiff_t>(2 * kExtent);
+  EXPECT_TRUE(std::equal(child.begin(), child.begin() + kShared, peer.begin()))
+      << "the shared blocks are the peer's";
+  ExpectAudited();
+}
+
+#if defined(LLMP_TEST_FAKE_DEVICE)
+// A failed adoption unwinds in reverse and leaves the branch empty (a
+// miss): a refused map maps nothing; a failed copy unmaps the places, once
+// its work is proven ended, before removing them.
+TEST_F(ForkStateTest, AFailedOrCancelledAdoptionUnwindsItsPlacesAndLease) {
+  History(model_);
+  auto& memory = static_cast<llmp::providers::fake::FakeDeviceMemory&>(node_.memory());
+  memory.FailNext(llmp::providers::fake::Operation::kMap, llmp::providers::ProviderError::kFailed);
+  EXPECT_FALSE(Fork(child_, model_));
+  const auto empty = [&] {
+    EXPECT_TRUE(child_.live.extents().empty());
+    EXPECT_FALSE(child_.live.quarantined());
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto view = Describe(Own(model_, i));
+      EXPECT_EQ(view.places, 0U);
+      EXPECT_EQ(view.leases, 0U);
+    }
+    ExpectAudited();
+  };
+  empty();
+  // A refused copy (nothing queued) still ends in the job's fence, which
+  // the scheduler sees retire: the copies are proven ended, so the fork
+  // unwinds as a miss (places unmapped, then removed) and never
+  // quarantines; only a job whose end is never seen would.
+  llmp::providers::fake::FailNextCopy(llmp::providers::CopyKind::kDeviceToDevice, 4096);
+  auto copy_failed = Fork(child_, model_);
+  ASSERT_FALSE(copy_failed);
+  EXPECT_NE(copy_failed.error().find("copying a fork's private state"), std::string::npos)
+      << copy_failed.error();
+  empty();
+  ASSERT_TRUE(Fork(child_, model_)) << "a later fork succeeds";
+}
+
+// An unknown map outcome (the provider may have mapped the blocks): the
+// call returned, so the operation concludes and Adopt hears of it; the
+// provider keeps the reservation and the blocks' backing undetermined, and
+// the branch is quarantined for good with its places kept and the blocks
+// charged (never unmapped again: no fence proves a VMM call's effect). The
+// node serves on; its teardown leaves that backing as it is.
+TEST_F(ForkStateTest, AnUnknownMapOutcomeKeepsThePlacesChargedForGood) {
+  History(model_);
+  const auto before = Occupancy();
+  auto& memory = static_cast<llmp::providers::fake::FakeDeviceMemory&>(node_.memory());
+  memory.FailNext(llmp::providers::fake::Operation::kMap, llmp::providers::ProviderError::kUnknown,
+                  /*applied=*/true);
+  auto forked = Fork(child_, model_);
+  ASSERT_FALSE(forked);
+  EXPECT_NE(forked.error().find("outcome unknown"), std::string::npos) << forked.error();
+  leaks_ = true;
+  const auto kept = [&] {
+    EXPECT_TRUE(child_.live.quarantined());
+    for (std::size_t i = 0; i < 2; ++i) {
+      EXPECT_TRUE(child_.live.Maps(Own(model_, i)))
+          << "its places are kept: the map may have landed";
+      const auto view = Describe(Own(model_, i));
+      EXPECT_EQ(view.places, 1U);
+      EXPECT_EQ(view.leases, 0U) << "the fork's lease ended; the place holds the block";
+      EXPECT_FALSE(llmp::catalog::Catalog::Evictable(view));
+    }
+    EXPECT_EQ(Occupancy(), before) << "the blocks stay charged, once";
+    ExpectAudited();
+  };
+  kept();
+  EXPECT_GE(memory.UndeterminedBytes().value(), kExtent);
+  EXPECT_FALSE(child_.live.DiscardGrowingState(node_)) << "a clear never unmaps an unknown place";
+  kept();
+  ASSERT_TRUE(node_.RecoverAfterFence(child_));
+  EXPECT_FALSE(child_.live.DiscardGrowingState(node_)) << "nor after a fence";
+  kept();
+  // The owner's own clear leaves the blocks to the place (detached).
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(model_.live.Clear(node_, model_.fence_closure(), 0, "test clear"));
+  EXPECT_EQ(model_.live.detached_extents().size(), 2U);
+  ASSERT_TRUE(model_.live.CollectDetached(node_));
+  EXPECT_EQ(model_.live.detached_extents().size(), 2U) << "never collected";
+}
+#endif
+
+// A restore into an own block is refused while another holder keeps it,
+// and allowed once its holders ended (the hint does not outlive them).
+TEST_F(ForkStateTest, ARestoreIntoABlockIsAllowedOnceItsHoldersEnded) {
+  History(model_);
+  const auto claim = Publish(model_, 0, 1);
+  const std::array write = {R{.region = 0, .offset = 0, .bytes = 64}};
+  std::vector<ExtentId> staging;
+  auto host = node_.Pinned(kExtent, 0, staging);
+  ASSERT_TRUE(host);
+  std::memset(*host, 0x5a, 64);
+  ASSERT_TRUE(model_.Refresh());
+  EXPECT_FALSE(model_.live.Copy(node_, model_.fence_closure(), 0, *host, write, false))
+      << "the entry's claim holds it";
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().DropClaim(claim)) return std::unexpected("test drop");
+        return {};
+      },
+      "test entry expiry"));
+  auto restored = model_.live.Copy(node_, model_.fence_closure(), 0, *host, write, false);
+  EXPECT_TRUE(restored) << llmp::test_support::Failed(restored).value_or("");
+  ASSERT_TRUE(node_.FreePinned(*host));
+  EXPECT_EQ(ReadOf(model_)[63], std::byte{0x5a});
+}
+
+// A spill keeps resident only the own blocks a claim or place holds: the
+// spilling slot's own held request leases all of its state then, and a
+// lease is no other holder.
+//
+// One the spill would write (changed since its file held it) is not in the
+// file: its saved generation, which the catalog still calls current (a
+// write in place bumps none), is forgotten and its range handed back as
+// still written. One unchanged since keeps its saved contents.
+TEST_F(ForkStateTest, ASpillUnderItsOwnRequestLeavesOnlyClaimedOrMappedBlocks) {
+  History(model_);
+  // Written back once and loaded again: the file holds extents 0 and 1.
+  ASSERT_TRUE(node_.Evict({Own(model_, 0), Own(model_, 1)}));
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(node_.BeginRequest(0, model_.fence_closure(), "the cohort's held request"));
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto view = Describe(Own(model_, i));
+    ASSERT_NE(view.saved_generation, 0U);
+    ASSERT_EQ(view.saved_generation, view.content_generation);
+  }
+  ASSERT_TRUE(node_.EndRequest(0));
+  (void)Publish(model_, 0, 2);
+  ASSERT_TRUE(node_.BeginRequest(0, model_.fence_closure(), "the cohort's held request"));
+  std::vector<ExtentId> written = {Own(model_, 0), Own(model_, 2), Own(model_, 3)};
+  std::vector<ExtentId> unchanged = {Own(model_, 1)};
+  std::vector<R> left;
+  auto kept = model_.live.LeaveShared(node_, written, unchanged, left);
+  ASSERT_TRUE(kept) << llmp::test_support::Failed(kept).value_or("");
+  EXPECT_EQ(written, (std::vector<ExtentId>{Own(model_, 2), Own(model_, 3)}));
+  EXPECT_TRUE(unchanged.empty());
+  ASSERT_EQ(left.size(), 1U);
+  EXPECT_EQ(left[0].offset, 0U);
+  EXPECT_EQ(left[0].bytes, kExtent);
+  EXPECT_EQ(Describe(Own(model_, 0)).saved_generation, 0U) << "no eviction may skip writing it";
+  EXPECT_NE(Describe(Own(model_, 1)).saved_generation, 0U) << "its file holds it as it is";
+  ASSERT_TRUE(node_.EndRequest(0));
+}
+
+// A shared range is checked by subtraction, as every range is: an offset
+// near the top of the address space never wraps past the region's end.
+TEST_F(ForkStateTest, ASharedRangeThatWouldWrapAroundIsRefused) {
+  History(model_);
+  const std::array shared = {R{.region = 0,
+                               .offset = std::numeric_limits<std::uint64_t>::max() - kExtent + 1,
+                               .bytes = kExtent}};
+  EXPECT_FALSE(child_.live.Adopt(node_, {.from = &model_.live, .shared = shared}));
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_FALSE(child_.live.quarantined());
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  ExpectAudited();
+}
+
+// The guard counts the writer's lease only where its request's closure
+// holds the extent: a registration alone, or another holder's lease while
+// the writer's request leases other extents, refuses a write in place;
+// the writer's own lease alone does not.
+TEST_F(ForkStateTest, TheGuardRefusesARegistrationOrAnotherHoldersLease) {
+  namespace ct = llmp::catalog;
+  History(model_);
+  const auto claim = Publish(model_, 0, 1);
+  ct::RegistrationId registration;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        auto added = node_.catalog().AddRegistration(Own(model_, 0));
+        if (!node_.catalog().DropClaim(claim) || !added) return std::unexpected("test holders");
+        registration = *added;
+        return {};
+      },
+      "test registration"));
+  const std::array write = {R{.region = 0, .offset = 16, .bytes = 64}};
+  EXPECT_FALSE(model_.live.Guard(node_, write, 0)) << "a registration holds it";
+  ct::LeaseId lease;
+  ct::Closure other;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        const std::array mine = {Own(model_, 0)};
+        const std::array theirs = {Own(model_, 1)};
+        auto closure = node_.catalog().ClosureOfExtents(mine);
+        auto rest = node_.catalog().ClosureOfExtents(theirs);
+        if (!node_.catalog().RetireRegistration(registration) || !closure || !rest)
+          return std::unexpected("test lease");
+        auto held = node_.catalog().AcquireLease(*closure);
+        if (!held) return std::unexpected("test lease");
+        lease = *held;
+        other = std::move(*rest);
+        return {};
+      },
+      "test lease"));
+  ASSERT_TRUE(node_.BeginRequest(0, other, "a request over other extents"));
+  EXPECT_FALSE(model_.live.Guard(node_, write, 0)) << "the lease is not the request's";
+  ASSERT_TRUE(node_.EndRequest(0));
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().ReleaseLease(lease)) return std::unexpected("test release");
+        return {};
+      },
+      "test release"));
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(node_.BeginRequest(0, model_.fence_closure(), "the writer's request"));
+  auto alone = model_.live.Guard(node_, write, 0);
+  ASSERT_TRUE(alone) << llmp::test_support::Failed(alone).value_or("");
+  EXPECT_FALSE(*alone);
+  ASSERT_TRUE(node_.EndRequest(0));
+  ExpectAudited();
+}
+
+// Every holder of an own extent comes through Publish or Adopt, which mark
+// it: the invariant pass names one that did not, which the guard would let
+// its owner write in place.
+TEST_F(ForkStateTest, TheInvariantPassNamesAnUnmarkedHolder) {
+  History(model_);
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        const std::array ids = {Own(model_, 2)};
+        auto closure = node_.catalog().ClosureOfExtents(ids);
+        if (!closure) return std::unexpected("test closure");
+        auto claim = node_.catalog().AddClaim(*closure);
+        if (!claim) return std::unexpected("test claim");
+        claims_.push_back(*claim);
+        return {};
+      },
+      "test unmarked claim"));
+  std::vector<const en::LiveState*> states = {&model_.live, &child_.live, &peer_.live};
+  std::string found;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        auto audited = en::LiveState::CheckAliases(node_.catalog(), states);
+        if (!audited) found = audited.error();
+        return {};
+      },
+      "test audit"));
+  EXPECT_NE(found.find("not marked shared"), std::string::npos) << found;
+}
+
+#if defined(LLMP_TEST_FAKE_DEVICE)
+// A partly failed unmap (one run refused, the other unmapped and its place
+// removed): the unmapped extent leaves the state with its alias, the
+// refused one stays mapped and used, so extents() and the audits agree;
+// a later clear unmaps the rest.
+TEST_F(ForkStateTest, APartlyFailedUnmapLeavesTheBooksConsistent) {
+  History(model_);
+  const std::array shared = {Ext(0, 1), Ext(2, 1)};
+  ASSERT_TRUE(child_.live.Adopt(node_, {.from = &model_.live, .shared = shared}));
+  auto& memory = static_cast<llmp::providers::fake::FakeDeviceMemory&>(node_.memory());
+  memory.FailNext(llmp::providers::fake::Operation::kUnmap,
+                  llmp::providers::ProviderError::kFailed);
+  EXPECT_FALSE(child_.live.Retain(node_, std::span<const R>{})) << "the first run is refused";
+  EXPECT_TRUE(child_.live.quarantined());
+  EXPECT_EQ(child_.live.extents(), std::vector<ExtentId>{Own(model_, 0)});
+  EXPECT_TRUE(child_.live.Maps(Own(model_, 0)));
+  EXPECT_FALSE(child_.live.Maps(Own(model_, 2)));
+  EXPECT_EQ(Describe(Own(model_, 2)).places, 0U);
+  EXPECT_TRUE(child_.live.CheckInvariants());
+  ExpectAudited();
+  auto cleared = child_.live.DiscardGrowingState(node_);
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  ExpectAudited();
+}
+#endif
+
+// A real cancellation after the blocks were mapped: the fork's private
+// extents read the spill file's holes, the reads hang (held, as a stuck
+// drive's), and the node's patience cancels the load's request. The fork
+// unwinds as a miss: its places unmapped and removed, its lease ended; the
+// cancelled loads retire, and nothing stays charged; the next fork
+// succeeds.
+class HungForkTest : public ForkStateTest {
+ protected:
+  static en::NodeSettings Hung() {
+    auto settings = Settings();
+    settings.zero_state = false;  // fresh extents are read from the file's holes
+    settings.quiet = std::chrono::milliseconds(500);
+    settings.hold_reads = &hold_;
+    settings.hold_cancellable = true;
+    return settings;
+  }
+  HungForkTest() : ForkStateTest(Hung()) {}
+  void TearDown() override {
+    hold_.store(false);
+    ForkStateTest::TearDown();
+  }
+  static inline std::atomic<bool> hold_{false};
+};
+
+TEST_F(HungForkTest, AnAdoptionCancelledAfterMappingUnwinds) {
+  History(model_);
+  const auto before = Occupancy();
+  hold_.store(true);
+  auto forked = Fork(child_, model_);
+  hold_.store(false);
+  ASSERT_FALSE(forked);
+  EXPECT_TRUE(node_.TakeHangCancelled()) << forked.error();
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_FALSE(child_.live.quarantined());
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto view = Describe(Own(model_, i));
+    EXPECT_EQ(view.places, 0U);
+    EXPECT_EQ(view.leases, 0U);
+    EXPECT_EQ(Describe(Own(child_, i)).state, llmp::catalog::ExtentState::kNonresident);
+  }
+  // The cancelled loads of its private extents are the scheduler's: they
+  // retire on their own (the held reads complete as cancelled), never used
+  // by the branch, and their charge goes with them.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  const auto settled = [&] {
+    return Describe(Own(child_, 2)).state == llmp::catalog::ExtentState::kNonresident &&
+           Describe(Own(child_, 3)).state == llmp::catalog::ExtentState::kNonresident;
+  };
+  while (!settled() && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(settled()) << "the cancelled loads retired";
+  EXPECT_EQ(Occupancy(), before);
+  ExpectAudited();
+  auto again = Fork(child_, model_);
+  ASSERT_TRUE(again) << llmp::test_support::Failed(again).value_or("") << " (a later fork)";
+}
+
+class LowCapacityForkTest : public ForkStateTest {
+ protected:
+  std::uint64_t BudgetExtents() const override { return 5; }
+};
+
+// Refused for room after its blocks were mapped: unmapped, places removed,
+// the lease ended, nothing charged.
+TEST_F(LowCapacityForkTest, AnAdoptionRefusedForRoomUnwindsAfterMapping) {
+  History(model_);
+  const auto before = Occupancy();
+  const std::array shared = {Ext(0, 2)};
+  const std::array used = {Ext(2, 6)};
+  EXPECT_FALSE(child_.live.Adopt(node_, {.from = &model_.live, .shared = shared, .used = used}));
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  EXPECT_EQ(Describe(Own(model_, 0)).leases, 0U);
+  EXPECT_EQ(Occupancy(), before);
+  ExpectAudited();
+}
+
+// A hybrid state (per-position KV and fixed recurrent state) forked by its
+// contract and restored from a spill: exact, every byte, sharing lost
+// (the branch's own backing) and the shared source left resident.
+TEST_F(ForkStateTest, ARestoredHybridSnapshotIsExactAndSharesNothing) {
+  namespace md = llmp::model;
+  const md::StateTensorContract kv{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512};
+  const md::StateTensorContract conv{.name = "conv",
+                                     .kind = md::StateKind::kConvolution,
+                                     .cell_bytes = 4096,
+                                     .cells = md::CellRule::kFixed,
+                                     .fixed_cells = 3};
+  const md::StateTensorContract recurrent{.name = "recurrent",
+                                          .kind = md::StateKind::kRecurrent,
+                                          .cell_bytes = 64 << 10,
+                                          .cells = md::CellRule::kFixed,
+                                          .fixed_cells = 1};
+  const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+      {0, md::StateContract{.tensors = {kv}}},
+      {1, md::StateContract{.tensors = {conv, recurrent}}}};
+  const auto layout = md::ExtentLayout(layers, 16384, 128, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  ASSERT_LE(layout->bytes, 8 * kExtent);
+  constexpr std::uint32_t n = 9000;
+  const auto shareable = md::ShareableExtents(*layout, n);
+  ASSERT_TRUE(shareable.has_value()) << shareable.error();
+  ASSERT_EQ(*shareable, (std::vector<std::uint64_t>{0, 1})) << "KV cells below 8,192";
+  const auto used = md::UsedThrough(*layout, n);
+  ASSERT_TRUE(used.has_value()) << used.error();
+  std::vector<R> source;
+  std::vector<std::uint64_t> footprint;
+  for (const auto& r : *used) {
+    source.push_back({.region = 0, .offset = r.offset, .bytes = r.bytes});
+    for (std::uint64_t e = r.offset / kExtent; e <= (r.offset + r.bytes - 1) / kExtent; ++e)
+      if (footprint.empty() || footprint.back() < e) footprint.push_back(e);
+  }
+  ASSERT_TRUE(model_.live.Use(node_, source));
+  // The history: committed KV cells below n and the fixed state, each its
+  // own value; nothing past n (the restore boundary's zeros).
+  ASSERT_TRUE(Fill(model_, {{.region = 0, .offset = 0, .bytes = std::uint64_t{n} * 512}}, 0x11));
+  ASSERT_TRUE(Fill(
+      model_, {{.region = 0, .offset = layout->items[1].offset, .bytes = layout->items[1].bytes}},
+      0x22));
+  ASSERT_TRUE(Fill(
+      model_, {{.region = 0, .offset = layout->items[2].offset, .bytes = layout->items[2].bytes}},
+      0x33));
+  const auto copies = md::ForkCopies(*layout, n, footprint, *shareable);
+  ASSERT_TRUE(copies.has_value()) << copies.error();
+  std::vector<R> copy;
+  for (const auto& r : *copies) copy.push_back({.region = 0, .offset = r.offset, .bytes = r.bytes});
+  std::vector<R> private_used;
+  for (const std::uint64_t e : footprint)
+    if (e > 1) private_used.push_back(Ext(e, 1));
+  const std::array shared = {Ext(0, 2)};
+  auto forked = child_.live.Adopt(
+      node_, {.from = &model_.live, .shared = shared, .used = private_used, .copies = copy});
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  const auto expected = ReadOf(model_);
+  EXPECT_EQ(ReadOf(child_), expected);
+  // Spilled (pre-R5): its mapped blocks made private and written back with
+  // the rest; the source's blocks stay with the source.
+  en::SpillTrack track;
+  ASSERT_TRUE(child_.live.Unshare(node_, 0, &track));
+  EXPECT_FALSE(child_.live.aliased());
+  EXPECT_EQ(track.written.size(), 1U) << "the two copied extents, recorded as written";
+  auto evicting = child_.live.extents();
+  std::vector<ExtentId> none;
+  std::vector<R> left;
+  ASSERT_TRUE(child_.live.LeaveShared(node_, evicting, none, left));
+  EXPECT_EQ(evicting.size(), footprint.size());
+  EXPECT_TRUE(left.empty());
+  ASSERT_TRUE(node_.Evict(evicting));
+  EXPECT_TRUE(Released(evicting));
+  EXPECT_EQ(ReadOf(child_), expected) << "restored exactly";
+  EXPECT_EQ(Describe(Own(model_, 0)).places, 0U);
+  // The source's own spill leaves a block another holder keeps resident.
+  const auto claim = Publish(model_, 0, 2);
+  (void)claim;
+  auto source_evicting = model_.live.extents();
+  ASSERT_TRUE(model_.live.LeaveShared(node_, source_evicting, none, left));
+  EXPECT_EQ(source_evicting.size(), footprint.size() - 2);
+  EXPECT_EQ(left.size(), 2U);
+  ExpectAudited();
 }

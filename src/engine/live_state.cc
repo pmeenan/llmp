@@ -278,7 +278,7 @@ LiveState::Status LiveState::Add(PagedNode& node, std::string name, std::uint64_
       node.MapResident(region.mapped, std::move(name), bytes, providers::BackingKind::kDevice,
                        catalog::MemoryClass::kLiveState, catalog::Recovery::kPreserve, owner);
   region.used.assign(region.mapped.extents.size(), 1);
-  region.kept.assign(region.mapped.extents.size(), 0);
+  SizeTables(region);
   return mapped;
 }
 
@@ -291,7 +291,7 @@ LiveState::Status LiveState::AddGrowing(PagedNode& node, std::string name, std::
   auto reserved = node.ReserveState(region.mapped, std::move(name), bytes, owner);
   region.growing = true;
   region.used.assign(region.mapped.extents.size(), 0);
-  region.kept.assign(region.mapped.extents.size(), 0);
+  SizeTables(region);
   return reserved;
 }
 
@@ -316,7 +316,7 @@ std::vector<ExtentId> LiveState::extents() const {
   for (const Region& r : regions_) {
     for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
       if (r.used[i] != 0) {
-        all.push_back(r.mapped.extents[i]);
+        all.push_back(Holding(r, i));
       }
     }
   }
@@ -328,7 +328,8 @@ void LiveState::SplitExtents(std::span<const Range> changed, std::vector<ExtentI
   for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
     const Region& r = regions_[ri];
     for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
-      if (r.used[i] == 0) {
+      // Another branch's block is not this state's to write back (Unshare).
+      if (r.used[i] == 0 || r.aliases[i].block.valid()) {
         continue;
       }
       const std::uint64_t begin = i * kExtent;
@@ -352,7 +353,13 @@ LiveState::Status LiveState::ReleaseSpillFile(PagedNode& node) {
   if (spill_fd_ < 0) return {};
   std::uint64_t file_bytes = 0;
   for (const Region& r : regions_) file_bytes += r.mapped.bytes;
-  const auto used = extents();
+  // Its own extents: a block mapped from another branch saves nothing here.
+  std::vector<ExtentId> used;
+  for (const Region& r : regions_) {
+    for (std::size_t i = 0; i < r.used.size(); ++i) {
+      if (r.used[i] != 0 && !r.aliases[i].block.valid()) used.push_back(r.mapped.extents[i]);
+    }
+  }
   // On the scheduler's thread, where every eviction begins: none can start
   // writing the file back between the check and the truncation.
   return node.Call(
@@ -403,7 +410,8 @@ std::expected<void, std::string> LiveState::CheckInvariants() const {
     };
     // The tables are sized once, with the region; this guards the loop's
     // indexing rather than claiming anything that could drift.
-    if (r.used.size() != extents || r.kept.size() != extents) {
+    if (r.used.size() != extents || r.kept.size() != extents || r.aliases.size() != extents ||
+        r.shared.size() != extents || r.detached.size() != extents) {
       return std::unexpected(
           std::format("KV state invariant: {} has {} extents but {} used flags and {} kept flags",
                       where(), extents, r.used.size(), r.kept.size()));
@@ -413,6 +421,15 @@ std::expected<void, std::string> LiveState::CheckInvariants() const {
         return std::unexpected(
             std::format("KV state invariant: {} extent {} ({}) is both used and kept", where(), i,
                         r.mapped.extents[i].ToString()));
+      }
+      // A block mapped here is used; a detached own extent is neither used
+      // nor kept, nor mapped over (D-146).
+      if ((r.aliases[i].block.valid() && (r.used[i] == 0 || r.detached[i] != 0)) ||
+          (r.detached[i] != 0 && (r.used[i] != 0 || r.kept[i] != 0))) {
+        return std::unexpected(std::format(
+            "KV state invariant: {} extent {} ({}) is {} but {}used and {}kept", where(), i,
+            r.mapped.extents[i].ToString(), r.detached[i] != 0 ? "detached" : "mapped from a block",
+            r.used[i] != 0 ? "" : "not ", r.kept[i] != 0 ? "" : "not "));
       }
     }
   }
@@ -451,6 +468,28 @@ std::expected<void, std::string> LiveState::CheckResidency(const catalog::Catalo
       // preparation at any boundary; their code tolerates each, so nothing
       // is claimed about them here.
       if (i >= r.used.size() || r.used[i] == 0) continue;
+      if (r.aliases[i].block.valid()) {
+        // Another branch's block mapped here (D-146): its own extent stays
+        // nonresident, and the block is live state held at its place.
+        if (view->state != catalog::ExtentState::kNonresident) {
+          return std::unexpected(std::format(
+              "KV state invariant: {} maps another branch's block but is itself in state {}",
+              where(i), static_cast<int>(view->state)));
+        }
+        const auto block = catalog.Describe(r.aliases[i].block);
+        if (!block || block->state != catalog::ExtentState::kResident || block->discarded ||
+            block->places == 0 ||
+            block->descriptor.memory_class != catalog::MemoryClass::kLiveState) {
+          return std::unexpected(std::format(
+              "KV state invariant: {} maps block {} which is not resident live state at a place",
+              where(i), r.aliases[i].block.ToString()));
+        }
+        if (residency != Residency::kActive) {
+          return std::unexpected(std::format(
+              "KV state invariant: {} belongs to a spilled slot but still maps a block", where(i)));
+        }
+        continue;
+      }
       // Its contents are never lost: resident, on their way in or out, or
       // written back whole by an eviction, and any eviction of them writes
       // them back (their place is a write-back one).
@@ -472,6 +511,9 @@ std::expected<void, std::string> LiveState::CheckResidency(const catalog::Catalo
             where(i), view->content_generation));
       }
       if (residency == Residency::kActive) continue;
+      // A block other branches hold stays resident through a spill, left to
+      // them (LeaveShared): its leases and places are theirs.
+      if (view->places != 0 || view->claims != 0) continue;
       // A spilled slot's state is out of every closure (RefreshClosures).
       if (view->leases != 0 || view->registrations != 0) {
         return std::unexpected(
@@ -608,6 +650,17 @@ std::expected<bool, std::string> LiveState::Use(PagedNode& node, std::span<const
   fresh.erase(begin, end);
   if (fresh.empty()) {
     return false;
+  }
+  // An offset whose block a clear left to other holders grows only once
+  // they ended (D-146's slot recycling rule): never over their bytes.
+  const auto detached = [&](const auto& f) { return regions_[f.first].detached[f.second] != 0; };
+  if (std::ranges::any_of(fresh, detached)) {
+    if (auto collected = CollectDetached(node); !collected) return Error(collected.error());
+    if (std::ranges::any_of(fresh, detached)) {
+      return Error(
+          "state growth meets a block other branches still hold; the branch needs a fresh "
+          "region (D-146)");
+    }
   }
   InvalidatePlaces();
   zeroed_ = false;
@@ -890,6 +943,20 @@ LiveState::Status LiveState::Retain(PagedNode& node, std::span<const Range> rang
       }
     }
   }
+  // D-146: a block mapped from another branch is unmapped, its place
+  // removed; an own block other holders keep is left to them.
+  std::vector<At> aliases;
+  std::erase_if(removed, [&](const At& at) {
+    if (!regions_[at.first].aliases[at.second].block.valid()) return false;
+    aliases.push_back(at);
+    return true;
+  });
+  if (!aliases.empty()) {
+    if (auto dropped = DropAliases(node, aliases); !dropped) return dropped;
+  }
+  if (auto detached = Detach(node, removed); !detached) return detached;
+  drop.clear();
+  for (const auto& [ri, i] : removed) drop.push_back(regions_[ri].mapped.extents[i]);
   if (drop.empty()) {
     return {};
   }
@@ -936,6 +1003,7 @@ LiveState::Status LiveState::Retain(PagedNode& node, std::span<const Range> rang
             return Error("restoring the initial source of a discarded state tail");
           }
           r.used[i] = 0;
+          r.shared[i] = 0;  // no holder kept it (Detach): nothing to guard
         }
         return {};
       },
@@ -961,6 +1029,7 @@ LiveState::Status LiveState::Copy(PagedNode& node, const catalog::Closure& fence
     *retirement = CopyRetirement::kProven;
   }
   std::uint64_t total = 0;
+  std::vector<At> hinted;  // own extents a restore writes that may be held
   for (const Range& range : ranges) {
     if (range.region >= regions_.size() || range.offset > bytes(range.region) ||
         range.bytes > bytes(range.region) - range.offset ||
@@ -975,6 +1044,10 @@ LiveState::Status LiveState::Copy(PagedNode& node, const catalog::Closure& fence
         if (r.used[i] == 0) {
           return Error("a state snapshot would touch an unused extent");
         }
+        if (!to_host && r.aliases[i].block.valid()) {
+          return Error("a state restore would write a shared state block in place (Guard first)");
+        }
+        if (!to_host && r.shared[i] != 0) hinted.emplace_back(range.region, i);
       }
     }
     total += range.bytes;
@@ -982,6 +1055,9 @@ LiveState::Status LiveState::Copy(PagedNode& node, const catalog::Closure& fence
   if (total == 0) {
     return {};
   }
+  // The hint may outlive its holders (an entry expired): the catalog says
+  // whether one still keeps the block, as for Guard.
+  if (auto alone = RefuseHeld(node, hinted, stream); !alone) return alone;
   if (host == nullptr) {
     return Error("a state snapshot has no host buffer");
   }
@@ -1055,6 +1131,22 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
   const bool keep = keep_zeroed && zeroed_;
   zeroed_ = false;
   quarantined_ = true;
+  // D-146 first: blocks mapped from other branches unmapped and their
+  // places removed; own blocks other holders keep left to them (detached).
+  {
+    std::vector<At> aliases;
+    std::vector<At> own;
+    for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+      for (std::size_t i = 0; i < regions_[ri].used.size(); ++i) {
+        if (regions_[ri].used[i] == 0) continue;
+        (regions_[ri].aliases[i].block.valid() ? aliases : own).emplace_back(ri, i);
+      }
+    }
+    if (!aliases.empty()) {
+      if (auto dropped = DropAliases(node, aliases); !dropped) return dropped;
+    }
+    if (auto detached = Detach(node, own); !detached) return detached;
+  }
   const auto used = extents();
   std::vector<ExtentId> all = used;
   const auto kept = kept_extents();
@@ -1089,7 +1181,9 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
         if (keep && std::ranges::all_of(resident, [](std::uint8_t r) { return r != 0; })) {
           for (Region& r : regions_) {
             for (std::size_t i = 0; i < r.sources.size(); ++i) {
-              if (!r.sources[i].write_back) continue;
+              // A detached block keeps its write-back place: live contents its
+              // holders read, written back when evicted like any other.
+              if (!r.sources[i].write_back || r.detached[i] != 0) continue;
               auto initial = r.sources[i];
               initial.write_back = false;
               if (!node.scheduler().SetSource(r.mapped.extents[i], initial)) {
@@ -1127,7 +1221,7 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
           }
           for (Region& r : regions_) {
             for (std::size_t i = 0; i < r.sources.size(); ++i) {
-              if (!r.sources[i].write_back) continue;
+              if (!r.sources[i].write_back || r.detached[i] != 0) continue;  // as above
               auto initial = r.sources[i];
               initial.write_back = false;
               if (!node.scheduler().SetSource(r.mapped.extents[i], initial)) {
@@ -1165,6 +1259,7 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
       r.used[i] = 0;
     }
   }
+  for (Region& r : regions_) std::ranges::fill(r.shared, 0);
   restore_count_ = 0;
   commit_keep_ = 0;
   save_count_ = 0;
@@ -1184,7 +1279,11 @@ std::expected<bool, std::string> LiveState::ZeroForReuse(PagedNode& node,
       !std::ranges::all_of(regions_, [](const Region& r) { return r.growing; })) {
     return Error("zeroing for reuse requires nonempty growing state");
   }
-  if (quarantined_) {
+  // Bytes shared with other branches are never zeroed in place: the
+  // discard leaves them to their holders (D-146).
+  if (quarantined_ || aliased() || std::ranges::any_of(regions_, [](const Region& r) {
+        return std::ranges::find(r.shared, 1) != r.shared.end();
+      })) {
     return false;
   }
   const auto used = extents();

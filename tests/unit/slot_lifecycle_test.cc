@@ -121,8 +121,9 @@ class Runner final : public en::PagedModel {
   const llmp::catalog::Closure& fence_closure() const override { return slots.fence(); }
   std::vector<llmp::catalog::ExtentId> managed_extents() const override {
     auto all = slots.state();
-    const auto kept = slots.kept_state();
-    all.insert(all.end(), kept.begin(), kept.end());
+    for (const auto& more : {slots.kept_state(), slots.detached_state()}) {
+      all.insert(all.end(), more.begin(), more.end());
+    }
     return all;
   }
   en::Status Release() override {
@@ -620,6 +621,56 @@ TEST_F(SlotLifecycleTest, ARestoredSlotsRetainedFilesCountAndCanBeReleased) {
   ASSERT_TRUE(slots().Restore(0));
   EXPECT_TRUE(All(0, used, 0xC3));
   EXPECT_TRUE(slots().CheckPlaces());
+}
+
+// D-146: a block a claim keeps stays resident through a spill, unwritten
+// (left to its holder). Its file is behind it until a spill writes it back:
+// never kept whole meanwhile, and once the claim ended the next spill
+// writes it (never released as unchanged), so a restore reads its new
+// bytes.
+TEST_F(SlotLifecycleTest, ASpillLeavesAClaimedBlockBehindItsFileUntilWrittenBack) {
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, 300));
+  ASSERT_TRUE(slots().SetPositions(0, 300));
+  Fill(0, Used(0), 0xA1);
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_TRUE(slots().Restore(0));
+  ASSERT_TRUE(slots().kept_whole(0));
+  // Written in place, then published (an entry's claim on the extent).
+  ASSERT_TRUE(slots().RecordWrite(0, 0));
+  const std::array<Range, 1> first = {Range{.region = 0, .offset = 0, .bytes = 8192}};
+  Fill(0, first, 0xB2);
+  const std::array<Range, 1> block = {Range{.region = 0, .offset = 0, .bytes = kExtent}};
+  auto claim = slots().live(0, 0).Publish(node_, block);
+  ASSERT_TRUE(claim) << claim.error();
+  const auto extent = slots().live(0, 0).reserved_extents().at(0);
+  ASSERT_TRUE(slots().Spill(0));
+  llmp::catalog::ExtentView view;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        view = node_.catalog().Describe(extent).value();
+        return {};
+      },
+      "test view"));
+  EXPECT_EQ(view.state, llmp::catalog::ExtentState::kResident) << "left to its claim";
+  EXPECT_EQ(view.saved_generation, 0U);
+  EXPECT_FALSE(slots().kept_whole(0)) << "its file lacks the block's new bytes";
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_FALSE(slots().kept_whole(0));
+  EXPECT_EQ(slots().spill_write_bytes(0), kExtent) << "the block alone is behind";
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().DropClaim(*claim)) return std::unexpected("test drop");
+        return {};
+      },
+      "test entry expiry"));
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_TRUE(slots().kept_whole(0));
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_TRUE(All(0, first, 0xB2));
+  const std::array<Range, 1> rest = {
+      Range{.region = 0, .offset = 8192, .bytes = (300 * 8192) - 8192}};
+  EXPECT_TRUE(All(0, rest, 0xA1));
 }
 
 TEST_F(SlotLifecycleTest, ACheckpointRestoresInThreeStepsAndRefusesOutOfOrder) {
@@ -1665,6 +1716,46 @@ TEST_F(LowCapacitySlotTest, AnAdoptedRestoreRefusedPartwayResumesFromTheFiles) {
   EXPECT_EQ(p[0], 0x50);
   EXPECT_EQ(p[1], 0x51);
   EXPECT_EQ(p[2], 0x52);
+}
+
+// One stage only, the target's, in a small budget.
+class OneStageSlotTest : public SlotLifecycleTest {
+ protected:
+  std::uint64_t BudgetExtents() const override { return 16; }
+  std::vector<en::StageState> MakeStages() const override { return {Stages().front()}; }
+};
+
+// D-146: a branch that maps all of its state from another slot, whose
+// spill's copy on write is refused for room once its blocks were unmapped,
+// holds no extent but its positions: its state is lost, so recovery
+// discards the slot (positions reset, its consumers told), never keeps it
+// as one holding nothing.
+TEST_F(OneStageSlotTest, RecoveryDiscardsABranchWhoseCopyOnWriteLostItsState) {
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, 300));
+  ASSERT_TRUE(slots().SetPositions(0, 300));
+  const auto used = Used(0);
+  Fill(0, used, 0xA1);
+  // Slot 1 maps every extent slot 0 uses: the cache's first two and the
+  // fixed state's.
+  const std::array<Range, 2> shared = {Range{.region = 0, .offset = 0, .bytes = 2 * kExtent},
+                                       Range{.region = 0, .offset = 4 * kExtent, .bytes = kExtent}};
+  auto adopted = slots().live(1, 0).Adopt(node_, {.from = &slots().live(0, 0), .shared = shared});
+  ASSERT_TRUE(adopted) << llmp::test_support::Failed(adopted).value_or("");
+  ASSERT_TRUE(slots().SetPositions(1, 300));
+  ASSERT_NE(Leave(0), nullptr);  // no room for its private copies
+  invalidated_.clear();
+  EXPECT_FALSE(slots().Spill(1));
+  EXPECT_TRUE(slots().live(1, 0).quarantined());
+  EXPECT_TRUE(slots().live(1, 0).extents().empty());
+  auto recovered = slots().RecoverInPlace({});
+  ASSERT_TRUE(recovered) << recovered.error();
+  EXPECT_EQ(*recovered, 0b010U);
+  EXPECT_EQ(slots().positions(1), 0U);
+  EXPECT_EQ(invalidated_, std::vector<std::string>{"1"});
+  EXPECT_FALSE(slots().live(1, 0).quarantined());
+  EXPECT_TRUE(slots().usable(1));
+  EXPECT_TRUE(All(0, used, 0xA1)) << "the source keeps its blocks";
 }
 
 TEST_F(SlotLifecycleTest, RecoverInPlaceRefusesWhileStreamHasUnprovenPinnedWork) {

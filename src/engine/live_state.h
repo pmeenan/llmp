@@ -62,6 +62,7 @@
 namespace llmp::engine {
 
 class RunnerMemory;
+struct SpillTrack;
 
 class LiveState {
  public:
@@ -272,6 +273,97 @@ class LiveState {
   // Kept zeroed backing (ZeroForReuse) not in the state: what teardown
   // must evict besides extents().
   std::vector<catalog::ExtentId> kept_extents() const;
+
+  // ------------------------------------------------- shared state blocks
+  //
+  // D-146 (docs/state-block-sharing.md): a branch maps another branch's
+  // block (one extent, one backing, charged once) at the same offset of
+  // its own growing region, an alias place the catalog records; its own
+  // extent there stays nonresident while it does, and extents() names the
+  // block. Every claim or place on a state's own extent goes through
+  // Publish or Adopt, which mark it shared: a host hint the guard checks
+  // in the catalog. All of these run between jobs, with no request open
+  // on the stream they name and no work in flight through either state.
+
+  // A fork (the design's order): one catalog transaction looks the blocks
+  // up and leases them with `from`'s copy sources, and records a place per
+  // block; the VMM lane maps them; `used` grows as fresh private extents,
+  // zeroed whole; `copies` are copied from `from` at their offsets; the
+  // lease ends once the copies retired. Into an empty growing state laid
+  // out as `from` (same regions and sizes). Any refusal or known failure
+  // unwinds in reverse (places unmapped, then removed; private extents
+  // discarded; the lease ended) and leaves this state empty: a miss. A
+  // copy whose end is unproven quarantines it, its places kept until a
+  // fence and Clear. An unknown map outcome quarantines it for good, its
+  // places kept and the blocks charged (the reservation undetermined).
+  struct Adoption {
+    // NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit them
+    LiveState* from = nullptr;
+    // `from`'s whole extents this branch maps (ShareableExtents at the
+    // fork's count), each used there.
+    std::span<const Range> shared{};
+    // What this branch uses besides them (UsedThrough at the count),
+    // outside the shared extents: fresh extents, zeroed whole.
+    std::span<const Range> used{};
+    // `from`'s ranges copied into them (ForkCopies at the count), inside
+    // `used`'s extents.
+    std::span<const Range> copies{};
+    // The retained entry adopted, whose claim must name every shared block
+    // at the contents it sealed (another history with matching tokens has
+    // other blocks: refused, never mixed). None: `from`'s current
+    // contents, an idle peer's.
+    catalog::ClaimId entry{};
+    std::uint32_t stream = 0;
+    // NOLINTEND(readability-redundant-member-init)
+  };
+  Status Adopt(PagedNode& node, const Adoption& adoption);
+  // A retention claim (D-055) on these whole used extents (own or mapped
+  // here), sealing them: the entry R4 records. Only extents no later
+  // position writes (ShareableExtents); the owner's guard then refuses to
+  // write them in place.
+  std::expected<catalog::ClaimId, std::string> Publish(PagedNode& node,
+                                                       std::span<const Range> blocks);
+  // The copy-on-write guard, before a job writes `writes`: an extent it
+  // maps from another branch is first copied into private backing (its
+  // place unmapped, its own extent grown and the block's bytes copied
+  // from its home place), true then; a write into its own extent another
+  // holder keeps (a lease but the request's own on `stream`, a claim, a
+  // registration or a place) is refused: shared blocks lie below the cut,
+  // so a writer only meets one by rewinding into it, and moves to a fresh
+  // region instead (R3e). A failed copy quarantines the state.
+  std::expected<bool, std::string> Guard(PagedNode& node, std::span<const Range> writes,
+                                         std::uint32_t stream);
+  // Every extent mapped from another branch made private, as Guard does
+  // (recorded in `track` as written): a spill's first step until R5's
+  // block-granular spill (sharing lost on restore, contents exact).
+  Status Unshare(PagedNode& node, std::uint32_t stream, SpillTrack* track = nullptr);
+  // A spill's evictions, `written` (changed since its file last held them)
+  // and `unchanged`, less the own extents another holder keeps (a claim or
+  // a place; not a lease, which the spilling slot's own held request has
+  // on all of them): left resident and in the state, to their holders; an
+  // eviction of one later writes it back like any other. One left from
+  // `written` is not in the file: its saved contents are forgotten in the
+  // catalog (no eviction may skip writing it back) and its extent's range
+  // appended to `left`, which the caller records as written once the spill
+  // marked its file current, so the file never vouches for it.
+  Status LeaveShared(PagedNode& node, std::vector<catalog::ExtentId>& written,
+                     std::vector<catalog::ExtentId>& unchanged, std::vector<Range>& left) const;
+  bool aliased() const;
+  bool Maps(catalog::ExtentId block) const;
+  // Own extents a Clear or trim left to their other holders (claims or
+  // places): out of the state; their offsets grow again only once
+  // CollectDetached took them back after the last holder ended (the slot
+  // recycling rule). Teardown evicts them with the rest.
+  std::vector<catalog::ExtentId> detached_extents() const;
+  Status CollectDetached(PagedNode& node);
+  // The catalog's thread, over every branch of one model: each alias
+  // place the catalog counts on their extents is one of theirs, and each
+  // they record is live (a leaked place is invisible to
+  // Catalog::CheckInvariants); and every own extent a claim, a place or a
+  // registration holds is marked shared or detached, so the guard checks
+  // it before a write in place.
+  static std::expected<void, std::string> CheckAliases(const catalog::Catalog& catalog,
+                                                       std::span<const LiveState* const> states);
   // ------------------------------------------------------------- the guard
 
   bool quarantined() const { return quarantined_; }
@@ -380,6 +472,16 @@ class LiveState {
   mutable scheduler::PlacementStamp checked_places_;
   void InvalidatePlaces() const { checked_places_ = {}; }
 
+  // Another branch's block mapped at this extent: its catalog place, and
+  // its home address (where its load mapped it), the copy-on-write source.
+  // `unknown`: a map or unmap whose outcome is unknown, never removed.
+  struct Alias {
+    catalog::ExtentId block;
+    catalog::PlaceId place;
+    std::uint64_t home = 0;
+    bool unknown = false;
+  };
+
   struct Region {
     Mapped mapped;
     bool growing = false;
@@ -389,7 +491,31 @@ class LiveState {
     // Zero backing outside logical state, invalidated and reclaimable:
     // 1 from a clear, 2 from preparation (never also used).
     std::vector<std::uint8_t> kept;
+    // D-146, by extent: the block mapped here (none: own backing), own
+    // extents marked shared (Publish, Adopt from here) and own extents
+    // left to their other holders (detached, never also used).
+    std::vector<Alias> aliases;
+    std::vector<std::uint8_t> shared;
+    std::vector<std::uint8_t> detached;
   };
+  using At = std::pair<std::size_t, std::size_t>;  // (region, extent)
+  catalog::ExtentId Holding(const Region& r, std::size_t i) const;
+  static void SizeTables(Region& r);
+  // The aliases at `at` unmapped on the VMM lane, in runs, and their places
+  // removed: gone from the books, used no more. An unknown outcome, or a
+  // known failure that left some mapped, quarantines the state with those
+  // kept (still mapped and used).
+  Status DropAliases(PagedNode& node, std::span<const At> at);
+  // Refused while another holder keeps an own extent of `at` (a claim, a
+  // place, a registration, or a lease but the one of the request open on
+  // `stream` if its closure holds the extent);
+  // the hints of those with none left are cleared (Guard, a restore Copy).
+  Status RefuseHeld(PagedNode& node, std::span<const At> at, std::uint32_t stream);
+  // Guard's and Unshare's copy on write of the aliases at `at`.
+  Status Promote(PagedNode& node, std::uint32_t stream, std::span<const At> at, SpillTrack* track);
+  // Own used extents of `at` another holder keeps leave the state
+  // (detached) and `at`; the rest stay for the caller to invalidate.
+  Status Detach(PagedNode& node, std::vector<At>& at);
 
   std::string model_;
   std::vector<Region> regions_;

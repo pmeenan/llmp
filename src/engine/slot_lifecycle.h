@@ -232,11 +232,14 @@ class SlotLifecycle {
   // ReserveStateThrough; a verify's snapshot is the stage's own).
   LiveState& live(std::uint32_t slot, std::size_t stage);
   const LiveState& live(std::uint32_t slot, std::size_t stage) const;
-  // Every slot's used extents, kept zeroed backing, and the extents of
-  // resident slots an incremental write-back may skip (unchanged since
-  // their spill file last held them).
+  // Every slot's used extents, kept zeroed backing, own blocks a clear or
+  // trim left to their other holders (D-146: never victims, but teardown
+  // evicts them with the rest), and the extents of resident slots an
+  // incremental write-back may skip (unchanged since their spill file last
+  // held them).
   std::vector<catalog::ExtentId> state() const;
   std::vector<catalog::ExtentId> kept_state() const;
+  std::vector<catalog::ExtentId> detached_state() const;
   std::vector<catalog::ExtentId> unchanged_state() const;
 
   std::uint32_t positions(std::uint32_t slot) const;
