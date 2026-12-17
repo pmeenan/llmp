@@ -925,7 +925,36 @@ TEST(ReclaimOrder, WeightBatchesCreditCompletedVictimsAndRetryOnlyUntriedOnes) {
   EXPECT_EQ(run.freed, 300U);
   EXPECT_FALSE(run.short_of_need);
   EXPECT_THAT(batches, ElementsAre(ElementsAre(1U, 2U, 3U), ElementsAre(4U)));
-  EXPECT_EQ(llmp::memory::ReclaimsTaken() - reclaims, 3U);
+  // One reclaim per model a batch took weights from: the first batch's two
+  // completed extents count once, the second's one once more.
+  EXPECT_EQ(llmp::memory::ReclaimsTaken() - reclaims, 2U);
+}
+
+TEST(ReclaimOrder, AWeightBatchAgesOtherCandidatesOnceAModelNotOncePerExtent) {
+  // 512 extents of two models' weights (1 GiB) go in one batch: two
+  // reclaims, so a plan last used just before keeps a quarter of its
+  // chance of reuse rather than none.
+  const auto gather = [](std::vector<ReclaimCandidate>& out, double&) {
+    for (std::uint64_t id = 1; id <= 512; ++id) {
+      out.push_back({.kind = ReclaimKind::kIdleWeights,
+                     .owner = static_cast<std::uint32_t>(id % 2),
+                     .id = id,
+                     .bytes = 2U << 20U,
+                     .last_use = id,
+                     .restore_seconds = 0.0002});
+    }
+  };
+  const auto take = [](const ReclaimCandidate&) -> std::uint64_t { return 0; };
+  const auto batch = [](std::span<const ReclaimCandidate> victims, std::span<std::uint64_t> freed) {
+    for (std::size_t i = 0; i < victims.size(); ++i) freed[i] = victims[i].bytes;
+  };
+  const llmp::memory::ReclaimStamp used = llmp::memory::StampUse();
+  const auto run = RunReclaim(std::uint64_t{1} << 30U, false, gather, take, batch);
+  EXPECT_EQ(run.freed, std::uint64_t{1} << 30U);
+  ReclaimCandidate plan{.kind = ReclaimKind::kPlan, .owner = 2, .id = 1, .bytes = 1U << 20U};
+  llmp::memory::SetUse(plan, used);
+  EXPECT_EQ(plan.reclaims_since, 2U);
+  EXPECT_NEAR(llmp::memory::ReuseChance(plan), 0.25, 1e-3);
 }
 
 TEST(ReclaimOrder, WeightExtentPopulationKeepsTheSameDeterministicOrder) {

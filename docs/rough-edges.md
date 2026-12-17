@@ -28,6 +28,24 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-112: `swap-table` fails its exactness check with adaptive drafting on, and budget caps below startup's host allowance refuse to start  (2026-12-16, status: worked-around)
+
+`llmp_swap_pager swap-table` compares each continued step's logits with the
+unswapped continuation bit for bit. A GGUF model on a qualified recipe has
+history-copy drafting on by default (`history_rows = 7`), and a Gemma 4
+safetensors pair drafted too; the drafter's composition differs between the
+two runs (`steps/drafted/accepted 5/10/10 against 14/10/1`), so the logits
+differ and the table exits 1 though the swap is exact. Set
+`history_rows = 0` (and `speculation = false` where a drafter attaches) in
+each model's settings for swap measurements. Separately, `--budget-bytes`
+(`diagnostic_budget_cap_bytes`) below the startup host allowance fails with
+`invalid startup host allowance or execution cap` (`memory_guard.cc`): the
+automatic startup's parser loan (about 9 GB) must fit under the cap first,
+so small models cannot be put under switch pressure that way. Tests set
+`ServingOptions::diagnostic_startup_host_bytes` (32 MiB) beside a small cap;
+`llmp_swap_pager` has no such flag, so its pairs need a cap above the loan.
+Size a cap from an uncapped run's occupancy (M6 P2).
+
 ## RE-107: `llmp-runtime`'s log-probabilities differ between fresh runs of the same requests, and literal completions never reuse state  (2026-12-17, status: open)
 
 On GB10 (`3c1be7502`, Qwen2.5-0.5B FP16 and EXL3 4.0), the same chat requests

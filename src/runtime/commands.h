@@ -144,8 +144,12 @@ struct ServingOptions {
   // (engine::NodeSettings::lazy_handoff); off is an internal override for
   // matched controls only.
   bool lazy_handoff = true;
-  // Internal full/partial swap factor; remains off until measured qualification.
-  bool partial_weight_eviction = false;
+  // The whole-model control arm (D-036, D-055), internal for matched
+  // controls only, not a product mode: every swap and first load evicts all
+  // of every other model's resident weights through the same swap
+  // transaction, as M3's whole-model swap did, so partial eviction (the
+  // default, D-008) is measured against it.
+  bool whole_model_control = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.

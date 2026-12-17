@@ -240,6 +240,14 @@ add_executable(swap_room_test swap_room_test.cc)
 target_link_libraries(swap_room_test PRIVATE llmp_runtime)
 llmp_gtest(swap_room_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# A swap's displacement record: its log text and trace events (no GPU;
+# the serving library is built only with CUDA).
+if(LLMP_CUDA)
+  add_executable(serving_trace_test serving_trace_test.cc)
+  target_link_libraries(serving_trace_test PRIVATE llmp_runtime_serving)
+  llmp_gtest(serving_trace_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+endif()
+
 # Voice cloning's seam (C7): refusal without bound encoders, the voice
 # cache's key, invalidation and trimming, over recording test encoders.
 add_executable(voice_test voice_test.cc)

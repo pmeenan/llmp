@@ -26,6 +26,7 @@
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/engine_video.h"
+#include "runtime/serving_trace.h"
 #include "runtime/voice.h"
 
 namespace llmp::runtime::service_detail {
@@ -2294,12 +2295,11 @@ void NodeBackend::CollectSwaps() {
                               parts.release, parts.handed_off, parts.released_unused));
       } else {
         Say(log_, std::format("swap {} -> {}: ready in {:.3f} s (evict {:.3f}, restore {:.3f}, "
-                              "page-in {:.3f}, setup {:.3f}; {} graphs reclaimed for it); backing "
-                              "released {:.3f} s "
-                              "later",
+                              "page-in {:.3f}, setup {:.3f}; {} graphs reclaimed for it; {}); "
+                              "backing released {:.3f} s later",
                               parts.from.empty() ? "(nothing)" : parts.from, parts.to, parts.total,
                               parts.evict, parts.restore, parts.page_in, parts.setup,
-                              parts.dropped_graphs, parts.release));
+                              parts.dropped_graphs, DescribeDisplacement(parts), parts.release));
       }
     }
     it = pending_swaps_.erase(it);

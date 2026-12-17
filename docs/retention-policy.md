@@ -306,8 +306,8 @@ compared on recorded traces in M9 before replacing it (features.md).
 baseline with the owner's cost-aware order before M6, for what M3 holds:
 one conversation branch per request slot and no shared-prefix entries. One
 order (`memory/reclaim.h`) covers everything reclaimable, whoever holds it:
-captured graphs, plans and idle conversation state (idle weights once
-partial eviction produces them). It is GreedyDual-Size over measured
+captured graphs, plans and idle conversation state, and since M6 P2 the
+idle weights partial eviction keeps. It is GreedyDual-Size over measured
 costs: a candidate's priority is the inflation value at its last use plus
 its kind's cost to restore a GiB freed, the lowest goes first, and each
 reclaim raises the inflation to what it took. So a costly kind outlasts a

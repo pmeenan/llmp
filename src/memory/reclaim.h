@@ -48,7 +48,9 @@
 namespace llmp::memory {
 
 // The chance of reuse halves with every reclaim since a candidate's last
-// use and with every this many seconds idle (ReclaimPriority).
+// use and with every this many seconds idle (ReclaimPriority). A reclaim is
+// one victim taken; one model's weights taken together, however many
+// extents, count as one.
 inline constexpr double kReuseHalfLifeReclaims = 1.0;
 inline constexpr double kReuseHalfLifeSeconds = 300.0;
 

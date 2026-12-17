@@ -8,6 +8,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <new>
@@ -196,6 +197,28 @@ std::expected<std::vector<catalog::ExtentId>, std::string> Server::SpareWorkspac
   return spare;
 }
 
+void AddDisplaced(std::vector<DisplacedWeights>& record, std::string_view model,
+                  std::uint64_t extents, std::uint64_t bytes) {
+  if (extents == 0) return;
+  auto at = std::ranges::find(record, model, &DisplacedWeights::model);
+  if (at == record.end()) {
+    record.push_back(DisplacedWeights{.model = std::string(model)});
+    at = std::prev(record.end());
+  }
+  at->extents += extents;
+  at->bytes += bytes;
+}
+
+void Server::WroteBack(Served& m) {
+  if (!m.llm()) return;
+  m.StateWrittenBack(true);
+  m.residency_.written_back = true;
+  auto& l = static_cast<Llm&>(m);
+  for (std::size_t i = 0; i < l.branches(); ++i) {
+    if (auto b = l.branch(i); b && !(*b)->spilled()) l.KeepBranch(**b);
+  }
+}
+
 Status Server::FenceModel(Served& m) {
   // A request still open on its stream may have ended with the
   // cancellation: ending it only frees what it held (PagedNode::FenceStream).
@@ -228,16 +251,8 @@ Status Server::RecoverModel(Served& m) {
   }
   DeactivateIdleModels();  // its weight files close: it pages in again only once activated
   if (m.llm() && m.HasRetainedState() && !m.residency().written_back) {
-    // As a swap's write-back: the conversations it kept are wholly on disk,
-    // and their records follow (D-105).
-    m.StateWrittenBack(true);
-    SetWrittenBack(m, true);
-    auto& l = static_cast<Llm&>(m);
-    for (std::size_t i = 0; i < l.branches(); ++i) {
-      if (auto b = l.branch(i); b && !(*b)->spilled()) {
-        l.KeepBranch(**b);
-      }
-    }
+    // As a swap's write-back: the conversations it kept are wholly on disk.
+    WroteBack(m);
   }
   return {};
 }
@@ -336,8 +351,15 @@ struct Server::Activation {
   std::uint64_t submitted_before = 0;
   bool restoring = false;
   bool outgoing_published = false;
-  bool outgoing_transfer_complete = false;
   catalog::Closure saved_outgoing;
+  // The whole-model control's victims (ServingOptions::whole_model_control):
+  // every other model's resident weights, and whose they are.
+  std::vector<catalog::ExtentId> whole;
+  std::vector<std::pair<std::size_t, std::uint64_t>> whole_owners;  // model index, bytes
+  // What of the incoming closure is not resident: reported as reloaded only
+  // once the swap commits.
+  std::uint64_t reloading_extents = 0;
+  std::uint64_t reloading_bytes = 0;
   std::vector<catalog::ExtentId> extents;
   std::vector<catalog::ExtentId> unchanged;
   Clock::time_point evicted;
@@ -350,12 +372,17 @@ struct Server::Activation {
         spill_state(spill),
         outgoing_model(owner.resident()),
         protected_before(owner.activation_protect_.size()),
-        evicted(measurement.requested) {}
+        evicted(measurement.requested) {
+    server.displacing_ = &parts;
+  }
   Activation(const Activation&) = delete;
   Activation& operator=(const Activation&) = delete;
   Activation(Activation&&) = delete;
   Activation& operator=(Activation&&) = delete;
-  ~Activation() { server.activation_protect_.resize(protected_before); }
+  ~Activation() {
+    server.displacing_ = nullptr;
+    server.activation_protect_.resize(protected_before);
+  }
 
   Status SnapshotIncoming() {
     auto before = server.node_.Stats();
@@ -374,7 +401,14 @@ struct Server::Activation {
                 if (!view || view->content_generation != generation || view->discarded ||
                     view->state == catalog::ExtentState::kQuarantined)
                   return Error("the incoming activation closure is stale or invalid");
-                if (view->state == catalog::ExtentState::kResident) preexisting.push_back(extent);
+                if (view->state == catalog::ExtentState::kResident) {
+                  preexisting.push_back(extent);
+                } else if (view->state == catalog::ExtentState::kNonresident) {
+                  // Paged in from its source (an extent still parked from an
+                  // eviction returns without a read and is not counted).
+                  ++reloading_extents;
+                  reloading_bytes += view->descriptor.size.value();
+                }
               }
               for (const auto extent : m.state()) {
                 const auto view = server.node_.catalog().Describe(extent);
@@ -427,10 +461,7 @@ struct Server::Activation {
         },
         "proving a failed incoming load still has whole saved generations");
     if (!checked || !intact) return;
-    m.StateWrittenBack(true);
-    auto& in = static_cast<Llm&>(m);
-    for (std::size_t i = 0; i < in.branches(); ++i)
-      if (auto branch = in.branch(i); branch && !(*branch)->spilled()) in.KeepBranch(**branch);
+    Server::WroteBack(m);
   }
 
   Status DiscardNewIncoming() {
@@ -454,38 +485,86 @@ struct Server::Activation {
   }
 
   void AccountPendingWeights() {
-    std::vector<double> priorities;
+    // One reclaim per model whose weights went, at their highest priority,
+    // as memory::RunReclaim counts a weight batch: a model's weights are one
+    // thing to restore, however many 2 MiB extents they span. The
+    // whole-model control's weights are displaced, not reclaims: the
+    // control evicts them whole, not through the order.
+    std::vector<std::optional<double>> priorities(server.models_.size());
+    std::vector<DisplacedWeights> by_model(server.models_.size());
     std::ignore = server.node_.Call(
         [&]() -> Status {
+          const auto gone = [&](catalog::ExtentId extent,
+                                std::optional<std::uint64_t> generation) {
+            const auto view = server.node_.catalog().Describe(extent);
+            return view && (!generation || view->content_generation == *generation) &&
+                   (view->state == catalog::ExtentState::kNonresident ||
+                    server.node_.scheduler().EvictionUnmapped(extent));
+          };
           for (const auto& selected : pending.selected) {
-            const auto view = server.node_.catalog().Describe(selected.extent);
-            if (view && view->content_generation == selected.generation &&
-                (view->state == catalog::ExtentState::kNonresident ||
-                 server.node_.scheduler().EvictionUnmapped(selected.extent))) {
-              parts.evicted_weight_bytes += selected.candidate.bytes;
-              priorities.push_back(selected.priority);
+            if (!gone(selected.extent, selected.generation)) continue;
+            parts.evicted_weight_bytes += selected.candidate.bytes;
+            if (const auto owner = selected.candidate.owner; owner < by_model.size()) {
+              ++by_model[owner].extents;
+              by_model[owner].bytes += selected.candidate.bytes;
+              priorities[owner] =
+                  std::max(priorities[owner].value_or(selected.priority), selected.priority);
+            }
+          }
+          for (std::size_t i = 0; i < whole.size(); ++i) {
+            if (!gone(whole[i], std::nullopt)) continue;
+            const auto [owner, bytes] = whole_owners[i];
+            parts.evicted_weight_bytes += bytes;
+            ++by_model[owner].extents;
+            by_model[owner].bytes += bytes;
+          }
+          return {};
+        },
+        "accounting only completed or parked weight evictions");
+    for (const auto& priority : priorities)
+      if (priority) memory::RaiseReclaimInflation(*priority);
+    for (std::size_t i = 0; i < by_model.size(); ++i)
+      AddDisplaced(parts.displaced, server.models_[i]->name(), by_model[i].extents,
+                   by_model[i].bytes);
+  }
+
+  // The whole-model control (D-036, D-055): every other model's resident
+  // weights go with the swap, whatever the reclaim order would keep.
+  Status CollectWhole() {
+    whole.clear();
+    whole_owners.clear();
+    if (!server.options_.whole_model_control) return {};
+    const std::set<catalog::ExtentId> incoming = [&] {
+      std::set<catalog::ExtentId> ids;
+      for (const auto& [extent, generation] : m.everything().extents) ids.insert(extent);
+      return ids;
+    }();
+    return server.node_.Call(
+        [&]() -> Status {
+          for (std::size_t i = 0; i < server.models_.size(); ++i) {
+            if (server.models_[i].get() == &m) continue;
+            for (const auto extent : server.models_[i]->weights()) {
+              const auto view = server.node_.catalog().Describe(extent);
+              if (view && view->state == catalog::ExtentState::kResident &&
+                  !incoming.contains(extent)) {
+                whole.push_back(extent);
+                whole_owners.emplace_back(i, view->descriptor.size.value());
+              }
             }
           }
           return {};
         },
-        "accounting only completed or parked selected weight evictions");
-    for (const auto priority : priorities) memory::RaiseReclaimInflation(priority);
+        "listing the whole-model control's weights");
   }
 
   void PublishOutgoing() {
     if (outgoing_published || outgoing_model == nullptr || !parts.with_state) return;
     outgoing_published = true;
-    outgoing_model->StateWrittenBack(true);
-    SetWrittenBack(*outgoing_model, true);
-    auto& out = static_cast<Llm&>(*outgoing_model);
-    for (std::size_t i = 0; i < out.branches(); ++i)
-      if (auto branch = out.branch(i); branch && !(*branch)->spilled()) out.KeepBranch(**branch);
+    Server::WroteBack(*outgoing_model);
   }
 
   void KeepOutgoingAfterFailedUndo() {
-    if (!outgoing_transfer_complete || outgoing_model == nullptr || !parts.with_state ||
-        saved_outgoing.extents.empty())
-      return;
+    if (outgoing_model == nullptr || !parts.with_state || saved_outgoing.extents.empty()) return;
     std::vector<catalog::ExtentId> restored;
     auto proved = server.node_.Call(
         [&]() -> Status {
@@ -506,7 +585,7 @@ struct Server::Activation {
           return {};
         },
         "proving the completed outgoing spill after failed undo");
-    // The successful original transfer saved every extent. The undo only
+    // Every extent is proven saved at its snapshot generation. An undo only
     // restored it; no outgoing request ran. Release that restored subset
     // unchanged before advertising the model as wholly spilled again.
     if (proved && !restored.empty()) proved = server.node_.Evict(restored, {.unchanged = true});
@@ -531,7 +610,7 @@ struct Server::Activation {
 
   Status PartitionBacking(std::span<const catalog::ExtentId> selected,
                           std::vector<catalog::ExtentId>& release) {
-    if (!server.options_.partial_weight_eviction || !server.handoff_) return {};
+    if (!server.handoff_) return {};
     const SwapPhaseTimer timer(server.options_.diagnostic_budget_cap_bytes
                                    ? &server.swap_host_phases_.partition_seconds
                                    : nullptr);
@@ -605,10 +684,10 @@ struct Server::Activation {
   }
 
   // A failed post-load check must never leave an unchecked incoming model
-  // available. Partial activation restores the old model and cached backing;
-  // full activation evicts the incoming model and preserves its saved state.
+  // available: a swap restores the old model and its cached backing; a first
+  // load removes only what it added.
   Status UnloadInvalidIncoming(std::string error) {
-    if (server.options_.partial_weight_eviction && outgoing_model != nullptr) {
+    if (outgoing_model != nullptr) {
       if (auto undone = server.UndoSwap(*outgoing_model, m, preexisting); undone) {
         server.SetResident(outgoing_model);
       } else {
@@ -619,29 +698,10 @@ struct Server::Activation {
       RekeepIncoming();
       return Error(std::move(error));
     }
-    if (server.options_.partial_weight_eviction) {
-      if (auto cleaned = DiscardNewIncoming(); !cleaned)
-        error += std::format("; cleaning its new extents: {}", cleaned.error());
-      server.SetResident(nullptr);
-      RekeepIncoming();
-      return Error(std::move(error));
-    }
-    if (auto removed = server.EvictPaged(m); !removed) {
-      error += std::format("; evicting it: {}", removed.error());
-      m.StateWrittenBack(false);
-    } else if (m.llm() && m.HasRetainedState() && !m.residency().written_back) {
-      // As a swap's write-back: its conversations are wholly on disk, and
-      // their records follow (D-105).
-      m.StateWrittenBack(true);
-      SetWrittenBack(m, true);
-      auto& l = static_cast<Llm&>(m);
-      for (std::size_t i = 0; i < l.branches(); ++i) {
-        if (auto b = l.branch(i); b && !(*b)->spilled()) {
-          l.KeepBranch(**b);
-        }
-      }
-    }
+    if (auto cleaned = DiscardNewIncoming(); !cleaned)
+      error += std::format("; cleaning its new extents: {}", cleaned.error());
     server.SetResident(nullptr);
+    RekeepIncoming();
     return Error(std::move(error));
   }
 
@@ -653,10 +713,9 @@ struct Server::Activation {
     // not be undone goes out first (state written back).
     for (const auto& other : server.models_) {
       if (other.get() != &m) {
-        if (auto r = server.EvictPaged(*other, !server.options_.partial_weight_eviction); !r) {
-          return r;
-        }
-        if (other->llm() && other->HasRetainedState()) SetWrittenBack(*other, true);
+        if (auto r = server.EvictPaged(*other, /*weights=*/false); !r) return r;
+        if (other->HasRetainedState() && !other->residency().written_back)
+          Server::WroteBack(*other);
       }
     }
     // And the workspace only they used: the incoming closure names its own.
@@ -669,42 +728,25 @@ struct Server::Activation {
     // for the whole load is made through the reclaim order first, as a
     // swap's is, or a load after a failed swap (or a recovery) could be
     // refused for room again and again with nothing to free it.
-    if (auto room = server.MakeRoomForSwap(
-            m, {}, server.options_.partial_weight_eviction ? &pending : nullptr);
-        !room) {
-      return room;
-    }
-    return {};
+    if (auto r = CollectWhole(); !r) return r;
+    return server.MakeRoomForSwap(m, whole, &pending);
   }
 
   Status LoadFirst() {
-    std::vector<engine::LoadStats> log;
-    std::vector<catalog::ExtentId> all;
-    for (const auto& [extent, generation] : m.everything().extents) {
-      (void)generation;
-      all.push_back(extent);
-    }
-    Status loaded_result;
-    if (server.options_.partial_weight_eviction) {
-      std::vector<catalog::ExtentId> victims;
-      victims.reserve(pending.selected.size());
-      for (const auto& selected : pending.selected) victims.push_back(selected.extent);
-      std::vector<catalog::ExtentId> release;
-      if (auto partition = PartitionBacking(victims, release); !partition) return partition;
-      scheduler::SwapReport report;
-      UnkeepIncoming();
-      loaded_result = server.node_.Swap(std::move(victims), m.everything(), server.handoff_, report,
-                                        std::move(release), SelectedWeights());
-      AccountPendingWeights();
-      if (loaded_result) RecordEvictionSplit(report);
-      evicted = report.evicted == Clock::time_point{} ? evicted : report.evicted;
-      parts.evicted = report.evictions;
-      parts.loaded = report.loads;
-    } else {
-      UnkeepIncoming();
-      loaded_result = server.node_.Load(all, std::format("{}'s first load", m.name()), log);
-      parts.loaded = log.empty() ? 0 : log.front().extents;
-    }
+    std::vector<catalog::ExtentId> victims = whole;
+    for (const auto& selected : pending.selected) victims.push_back(selected.extent);
+    std::vector<catalog::ExtentId> release;
+    if (auto partition = PartitionBacking(victims, release); !partition) return partition;
+    scheduler::SwapReport report;
+    UnkeepIncoming();
+    const Status loaded_result =
+        server.node_.Swap(std::move(victims), m.everything(), server.handoff_, report,
+                          std::move(release), SelectedWeights());
+    AccountPendingWeights();
+    if (loaded_result) RecordEvictionSplit(report);
+    evicted = report.evicted == Clock::time_point{} ? evicted : report.evicted;
+    parts.evicted = report.evictions;
+    parts.loaded = report.loads;
     if (!loaded_result) {
       if (auto cleaned = DiscardNewIncoming(); !cleaned)
         server.Log(
@@ -758,7 +800,7 @@ struct Server::Activation {
         }
       }
     }
-    if (server.options_.partial_weight_eviction && parts.with_state) {
+    if (parts.with_state) {
       if (auto saved = server.node_.Call(
               [&]() -> Status {
                 for (const auto extent : out.state()) {
@@ -776,22 +818,23 @@ struct Server::Activation {
     // inside the budget, they go only when the reclaim order needs their
     // room, here first if the incoming model does not fit beside them. The
     // room is checked again after each reclaim, and a swap it cannot make
-    // room for is refused before anything moves. What goes out is its
-    // weights and, with its state, all of that (how much a write-back
-    // writes, and whether the budget deletes some of it, does not change
-    // what the swap frees; the reclaim order spills no idle state here).
-    const std::vector<catalog::ExtentId> weights = out.weights();
+    // room for is refused before anything moves. What goes out is its kept
+    // state and, with its conversation state, all of that (how much a
+    // write-back writes, and whether the budget deletes some of it, does
+    // not change what the swap frees; the reclaim order spills no idle
+    // state here); of its weights, only what the reclaim order selects
+    // (partial eviction), or all of them under the whole-model control.
     const std::vector<catalog::ExtentId> kept = out.kept_state();
     // What of the shared workspace only the outgoing model used goes out
-    // with its weights (scratch: nothing is written back), so the incoming
+    // with it (scratch: nothing is written back), so the incoming
     // model's closure, which names its own prefix, fits beside the rest.
     auto spare = server.SpareWorkspace(m);
     if (!spare) return std::unexpected(spare.error());
     const std::uint64_t graphs_before = out.graphs().kept + m.graphs().kept;
     {
-      std::vector<catalog::ExtentId> going =
-          server.options_.partial_weight_eviction ? std::vector<catalog::ExtentId>{} : weights;
-      going.insert(going.end(), kept.begin(), kept.end());
+      if (auto r = CollectWhole(); !r) return r;
+      std::vector<catalog::ExtentId> going = kept;
+      going.insert(going.end(), whole.begin(), whole.end());
       going.insert(going.end(), spare->begin(), spare->end());
       if (parts.with_state) {
         const std::vector<catalog::ExtentId> state = out.state();
@@ -802,11 +845,7 @@ struct Server::Activation {
           }
         }
       }
-      if (auto room = server.MakeRoomForSwap(
-              m, going, server.options_.partial_weight_eviction ? &pending : nullptr);
-          !room) {
-        return room;
-      }
+      if (auto room = server.MakeRoomForSwap(m, going, &pending); !room) return room;
     }
     if (parts.with_state) {
       auto& l = static_cast<Llm&>(out);
@@ -834,11 +873,8 @@ struct Server::Activation {
       }
     }
     extents.insert(extents.end(), kept.begin(), kept.end());
-    if (server.options_.partial_weight_eviction) {
-      for (const auto& selected : pending.selected) extents.push_back(selected.extent);
-    } else {
-      extents.insert(extents.end(), weights.begin(), weights.end());
-    }
+    extents.insert(extents.end(), whole.begin(), whole.end());
+    for (const auto& selected : pending.selected) extents.push_back(selected.extent);
     extents.insert(extents.end(), spare->begin(), spare->end());
     const std::uint64_t graphs_after = out.graphs().kept + m.graphs().kept;
     parts.dropped_graphs = graphs_before > graphs_after ? graphs_before - graphs_after : 0;
@@ -884,15 +920,13 @@ struct Server::Activation {
             std::format("swap {} -> {} failed ({}) and could not be undone ({}): no model is "
                         "resident until the next one loads whole",
                         out.name(), m.name(), r.error(), undone.error()));
-        if (parts.with_state) SetWrittenBack(out, true);
+        KeepOutgoingAfterFailedUndo();
         server.SetResident(nullptr);
       }
       RekeepIncoming();
       return r;
     }
-    outgoing_transfer_complete = true;
     RecordEvictionSplit(report);
-    if (!server.options_.partial_weight_eviction) PublishOutgoing();
     evicted = report.evicted;
     loaded = report.loaded;
     parts.evicted = report.evictions;
@@ -908,28 +942,11 @@ struct Server::Activation {
     if (restoring) {
       restored = std::max(restored, server.times_.Latest(m.state()));
       parts.restore = Seconds(restored - evicted);
-      if (!server.options_.partial_weight_eviction) SetWrittenBack(m, false);
     }
     parts.page_in = Seconds(loaded - restored);
     parts.read_bytes = server.node_.counting().read_completed_bytes.load() - completed_before;
     parts.read_submitted_bytes =
         server.node_.counting().read_submitted_bytes.load() - submitted_before;
-    if (outgoing_model != nullptr) {
-      std::ignore = server.node_.Call(
-          [&]() -> Status {
-            for (const auto extent : outgoing_model->weights()) {
-              const auto view = server.node_.catalog().Describe(extent);
-              if (view && view->state == catalog::ExtentState::kResident)
-                parts.retained_outgoing_weight_bytes += view->descriptor.size.value();
-              else if (!server.options_.partial_weight_eviction && view &&
-                       (view->state == catalog::ExtentState::kNonresident ||
-                        server.node_.scheduler().EvictionUnmapped(extent)))
-                parts.evicted_weight_bytes += view->descriptor.size.value();
-            }
-            return {};
-          },
-          "measuring actual retained outgoing weights");
-    }
   }
 
   Status ValidateIncoming() {
@@ -969,7 +986,23 @@ struct Server::Activation {
 
   Status Commit() {
     PublishOutgoing();
-    if (restoring) SetWrittenBack(m, false);
+    parts.reloaded_extents = reloading_extents;
+    parts.reloaded_bytes = reloading_bytes;
+    // After the prewarm, which may displace more of the outgoing weights:
+    // what stays resident and what the record displaced add up to what was.
+    if (outgoing_model != nullptr) {
+      std::ignore = server.node_.Call(
+          [&]() -> Status {
+            for (const auto extent : outgoing_model->weights()) {
+              const auto view = server.node_.catalog().Describe(extent);
+              if (view && view->state == catalog::ExtentState::kResident)
+                parts.retained_outgoing_weight_bytes += view->descriptor.size.value();
+            }
+            return {};
+          },
+          "measuring actual retained outgoing weights");
+    }
+    if (restoring) Server::ClearWrittenBack(m);
     server.page_read_bytes_ += parts.read_bytes;
     server.page_read_seconds_ += parts.page_in + parts.restore;
     if (parts.read_bytes > 0 && (parts.page_in + parts.restore) > 0.0) {

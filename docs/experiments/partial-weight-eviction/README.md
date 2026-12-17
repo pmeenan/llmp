@@ -3,16 +3,15 @@
 
 # Partial weight eviction and exact switch recovery
 
-Status: the internal partial-weight foundation and focused recovery controls
-pass, but ordinary partial eviction remains disabled and its adoption gate
-stays open. The final current-source full/partial comparison saves 18.3%
-prepared first-output time and 19.5% read bytes. Cold first-arrival is 11.9%
-slower with nonoverlapping ranges, and one partial cold return also regresses.
-That fails the ordinary never-worse-than-full floor. Shared WakeFlag and bounded
-completion harvesting retain narrow work-removal benefits; neither is claimed
-to repair the intermittent long retirement tail. Historical diagnostic and
-candidate factors below remain separate. No further unchanged attribution
-ladder or automatic default change follows this decision.
+Status (M6 P2, 2026-12-16): partial eviction is the default (the
+`partial_weight_eviction` option is gone); the whole-model control stays as a
+measurement arm (`ServingOptions::whole_model_control`, `llmp_swap_pager
+full`). On the current stack partial is faster than the control in 19 of 20
+gate rows and at parity in the last (gg at 90%, cold first arrival, within
+the predeclared 1% bound), never slower; the cause of the one cell it lost
+earlier, re-planning after a switch, is fixed (below, "M6 P2"). The history after that section records how the
+earlier 11.9% cold first-arrival regression was measured and attributed on
+the 2026-11 stack (driver 580.178); it did not reproduce on the 2026-12 stack.
 
 The runtime can keep clean inactive prepared weights at their existing
 addresses, make room only for the incoming closure's missing extents, and
@@ -25,7 +24,8 @@ Selection uses actual catalog occupancy and missing closure bytes. Source,
 generation, lease, registration and protected-closure eligibility are checked
 before work and again at execution. Consecutive selected weights are evicted
 in a batch; pending selection does not count as physical memory freed. Cache
-charges for optional plans and graphs continue to displace only plans/graphs.
+charges for optional plans and graphs displace plans, graphs and, since M6
+P2, inactive models' idle weights (never conversation state).
 Runtime-managed state acquisition now uses the same global reclaim preflight
 and cannot silently fall back to the standalone harness's catalog LRU.
 
@@ -74,6 +74,98 @@ The independent challenge found and closed two adjacent late-failure defects:
 successful undo initially left stale spill membership/records; failed undo
 then lacked outgoing durable publication. Integration3 proves both recovery
 paths. No ordinary adoption or all-family performance claim is made.
+
+## M6 P2: default on, the re-planning cause, the gate (2026-12-16)
+
+**Method.** `llmp_swap_pager swap-table` (scratch driver, raw outputs
+deleted), `spark` (GB10, driver 580.196.07, CUDA 13.0), one `--gpu` job
+(`m6-p2-gate4`), page cache dropped before it, narrowed
+`-DLLMP_CUDA_ARCHITECTURES=121` build of this change rebased on `3c1be7502`.
+One binary, two arms interleaved F N N F F N N F F N (5 runs per arm, a fresh
+data directory each): F is the whole-model control (`full`), N the partial
+default (`on`). Each arm runs `--context-tokens 4096 --continue 16 --cycles 2
+--zero-context off --handoff on --plain`, `context = 8192`, `max_slots = 1`
+(`history_rows = 0` so the continuation check compares one composition, and
+`speculation = false` on the safetensors pair, RE-112). The budget cap puts
+the pair under pressure: an uncapped probe measures both models resident;
+the cap is that less 50% or 90% of the smaller model's weights, so B's load
+must displace that much of A. Pairs: **nat** Qwen3.8 native (safetensors,
+75.1 GB of weights) with Gemma 4 31B GGUF (18.9 GB); **gg** Gemma 4 31B GGUF
+with Gemma 4 26B-A4B GGUF (17.0 GB); **st** Gemma 4 31B with Gemma 4 26B-A4B,
+both safetensors (31.6 and 17.7 GB). Metric: request to first output
+(`total`); every row's tokens and logits exact against the unswapped
+continuation. Each F/N pair of runs is one block for `tools/parity_gate.py
+--equiv-bound 0.01` (latency: ratio F/N, > 1 means partial faster).
+
+**Cause found.** The first pressure run (`m6-p2-gate1`, F the merge base
+`c80403980` with M3's full swap, F N D D N F F N D) had one losing
+cell: gg at 90%, prepared A->B, 1.749 s against full's 1.611 (0.92x). Per
+stage, page-in fell 0.04 s, but setup rose from 0.0015 to 0.121 s and
+ready-to-first-output from 0.110 to 0.144 s: the incoming model prewarmed
+2 plans and a graph again (5 prewarms per run against full's 3). A
+diagnostic build logging every reclaim taken showed the swap's room taking
+the *outgoing* model's plans and graphs, each freeing 0 bytes of charge
+(plans are charged in whole 2 MiB steps), with 37–64 reclaims counted since
+their last use. The chance of reuse halves per reclaim, and every selected
+2 MiB weight extent counted as one: a partial switch aged every plan and
+graph in the node by thousands of reclaims, so the order took them as
+nearly free. Full eviction never selects weights through the order, so it
+never showed. **Fix:** one model's weights taken together count as one
+reclaim at their highest priority (`memory::RunReclaim`'s weight batches and
+the swap's pending selection); and the room for an activation counts the
+incoming model's own plans and graphs as used now. A pool-aware variant
+(displace enough that every incoming load takes handed-off or pooled
+backing) measured the same as plain partial in every cell (3 on-path
+creates a run) and was dropped. No cold first-arrival regression appeared
+in any cell, with or without pressure.
+
+**Gate** (`m6-p2-gate4`): seconds, mean [min, max] of 5 runs per arm;
+ratio, 95% CI and status as `tools/parity_gate.py --equiv-bound 0.01` printed
+them (the geometric mean of the 5 paired blocks, F/N). Its aggregate:
+`D-142 Parity Gate: QUALIFIED (P2 partial vs whole-model control)`, 20
+cells, no failing cell, 19 faster and 1 parity (gg 90%, cold arrival:
+one-sided 95% lower bound 1.0005 against the 0.99 bound).
+
+| Cell | Row | Control F, s | Partial N, s | F/N [95% CI] | Gate | Read GiB F / N |
+| --- | --- | --- | --- | --- | --- | --- |
+| nat 50% | A->B first use (cold arrival) | 2.005 [2.002, 2.010] | 1.971 [1.952, 1.986] | 1.0173x [1.0086, 1.0261] | faster | 17.52 / 17.52 |
+| nat 50% | B->A first use (cold return) | 6.203 [6.184, 6.213] | 1.286 [1.277, 1.297] | 4.8218x [4.7807, 4.8632] | faster | 70.04 / 9.22 |
+| nat 50% | A->B prepared | 1.646 [1.637, 1.659] | 0.926 [0.917, 0.939] | 1.7775x [1.7524, 1.8030] | faster | 17.52 / 9.24 |
+| nat 50% | B->A prepared | 5.763 [5.754, 5.776] | 0.860 [0.850, 0.869] | 6.6996x [6.6252, 6.7749] | faster | 70.04 / 9.22 |
+| nat 90% | A->B first use (cold arrival) | 2.013 [1.987, 2.051] | 1.956 [1.942, 1.976] | 1.0289x [1.0045, 1.0539] | faster | 17.52 / 17.52 |
+| nat 90% | B->A first use (cold return) | 6.089 [6.072, 6.106] | 1.708 [1.676, 1.721] | 3.5646x [3.5110, 3.6190] | faster | 68.85 / 14.20 |
+| nat 90% | A->B prepared | 1.654 [1.639, 1.676] | 1.332 [1.318, 1.343] | 1.2413x [1.2212, 1.2617] | faster | 17.52 / 14.21 |
+| nat 90% | B->A prepared | 5.663 [5.652, 5.670] | 1.265 [1.259, 1.272] | 4.4759x [4.4530, 4.4989] | faster | 68.85 / 14.20 |
+| gg 50% | A->B first use (cold arrival) | 1.961 [1.938, 1.987] | 1.910 [1.881, 1.924] | 1.0266x [1.0098, 1.0438] | faster | 15.80 / 15.80 |
+| gg 50% | B->A first use (cold return) | 1.834 [1.827, 1.844] | 1.091 [1.079, 1.122] | 1.6807x [1.6534, 1.7084] | faster | 19.39 / 9.89 |
+| gg 50% | A->B prepared | 1.613 [1.602, 1.627] | 1.177 [1.170, 1.195] | 1.3702x [1.3507, 1.3900] | faster | 15.80 / 9.97 |
+| gg 50% | B->A prepared | 1.670 [1.662, 1.678] | 0.921 [0.915, 0.929] | 1.8131x [1.8022, 1.8241] | faster | 19.39 / 9.89 |
+| gg 90% | A->B first use (cold arrival) | 1.867 [1.844, 1.892] | 1.842 [1.832, 1.848] | 1.0135x [0.9966, 1.0306] | parity | 15.80 / 15.80 |
+| gg 90% | B->A first use (cold return) | 1.851 [1.833, 1.878] | 1.518 [1.512, 1.541] | 1.2191x [1.1941, 1.2446] | faster | 19.39 / 15.23 |
+| gg 90% | A->B prepared | 1.615 [1.590, 1.673] | 1.547 [1.537, 1.554] | 1.0438x [1.0175, 1.0708] | faster | 15.80 / 15.30 |
+| gg 90% | B->A prepared | 1.680 [1.660, 1.737] | 1.343 [1.338, 1.347] | 1.2507x [1.2241, 1.2780] | faster | 19.39 / 15.22 |
+| st 50% | A->B first use (cold arrival) | 1.991 [1.982, 2.007] | 1.806 [1.789, 1.822] | 1.1025x [1.0905, 1.1146] | faster | 16.43 / 16.43 |
+| st 50% | B->A first use (cold return) | 2.942 [2.938, 2.944] | 1.226 [1.220, 1.235] | 2.3986x [2.3836, 2.4138] | faster | 31.20 / 9.82 |
+| st 50% | A->B prepared | 1.656 [1.644, 1.662] | 1.175 [1.157, 1.201] | 1.4095x [1.3844, 1.4351] | faster | 16.43 / 9.88 |
+| st 50% | B->A prepared | 2.684 [2.676, 2.691] | 0.972 [0.965, 0.978] | 2.7622x [2.7490, 2.7756] | faster | 31.20 / 9.82 |
+
+The previously losing cell (gg 90%, prepared A->B) wins 1.0438x. Cold first
+arrival (A->B first use, where nothing of B was cached) is faster in four
+cells (1.0173x–1.1025x) and at parity at gg 90% (1.0135x, CI [0.9966,
+1.0306]), never slower: B's load reads the same bytes in both arms
+there and partial keeps A's undisplaced tenth. Partial is never worse, so no
+crossover is needed. st at 90% has no cell: the control itself cannot
+initialize the conversation state under that cap ("the acquisition remains
+over budget"). The control's B->A reads at nat differ by cap (70.04 GiB at
+50%, 68.85 at 90%): A's closure nonresident at the request was that much
+smaller under the tighter cap (`reloaded_bytes` 75.26 against 73.99 GB);
+which extents differ was not traced, and it is within the control arm.
+EXL3 and NVFP4 pairs under pressure are left to M0b/M0d. The earlier 3-run gate against the merge base's full swap
+(`m6-p2-gate2`, `m6-p2-gate3`) gave the same picture within a few percent.
+Without pressure (both resident, nat at 115,964,116,992 bytes) the cold
+return reads 0.19 GiB instead of 70 GiB (6.19 -> 0.52 s, `m6-p2-diag2`). A
+pair of EXL3 models could not be put under pressure: the only EXL3 artifact
+on the Sparks is Qwen2.5 0.5B, below startup's minimum host allowance.
 
 ## Matched comparison: prepared gain, cold regression
 

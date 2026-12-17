@@ -376,14 +376,21 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
         }
         std::vector<std::uint64_t> freed(batch.size(), 0);
         weights(batch, freed);
+        // One reclaim per model whose weights went, at their highest
+        // priority: its weights are one thing to restore, not one per
+        // extent, or a single switch would age every other candidate's
+        // chance of reuse (ReuseChance) by thousands of reclaims.
+        std::map<std::uint32_t, double> raised;
         for (std::size_t i = 0; i < batch.size(); ++i) {
           base::Check(freed[i] <= batch[i].bytes, "a weight batch credits only its own bytes");
           if (freed[i] != 0) {
-            RaiseReclaimInflation(plan.priorities[v + i]);
+            const auto [at, added] = raised.try_emplace(batch[i].owner, plan.priorities[v + i]);
+            if (!added) at->second = std::max(at->second, plan.priorities[v + i]);
             run.freed += freed[i];
             got_round += freed[i];
           }
         }
+        for (const auto& [owner, priority] : raised) RaiseReclaimInflation(priority);
         v = end - 1;
         continue;
       }

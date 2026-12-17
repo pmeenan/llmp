@@ -974,7 +974,8 @@ reclaim order (`memory/reclaim.h`, `Server::Reclaim`) already weighs
 restore cost: every reclaimable kind, captured graphs, plans (host and
 driver memory charged inside the budget past one step's floor, D-090 as
 amended) and idle conversation state (spilled, not cleared, writing only
-what changed), and idle weights once partial eviction produces them, goes
+what changed), and inactive models' clean weights (partial eviction, the
+default since M6 P2), goes
 by GreedyDual-Size over its measured cost to restore a byte freed (stale
 entries fall behind fresh cheap ones as reclaims go on), least recently
 used within a kind, the running model's last; the scheduler's

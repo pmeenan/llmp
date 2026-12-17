@@ -8423,7 +8423,9 @@ give every arm and engine identical inputs.
 values in the policy. M4 entry pins the transcript and its per-model hashes,
 the budgets and their displacement record, the reference paths, the arm
 order and the rejection criteria. The whole-model control and no-retention
-policies must be selectable. D-041's handle and close wire names remain M4
+policies must be selectable (M6 P2 keeps the whole-model control beside the
+partial default: `ServingOptions::whole_model_control`, internal, off by
+default, `llmp_swap_pager full`). D-041's handle and close wire names remain M4
 API design under these semantics. At this model size, M4 proves mechanics,
 the switching floor and correctness under policy-forced pressure;
 physical-pressure and state-dominated evidence waits for M5's Gemma/Ornith
@@ -8460,7 +8462,9 @@ entries yet); M6's entry classes keep the rules above.
   1,157 MiB). L alone ages a stale plan too slowly (at ~6 s a GiB against
   idle state's ~0.2, about 30 spills before it goes), so p decays with
   staleness directly: it halves with every reclaim taken since the last
-  use and every 5 minutes idle. A plan unused for three reclaims, or a
+  use and every 5 minutes idle (one model's weights taken together count
+  as one reclaim, not one per 2 MiB extent: M6 P2, 2026-12-16, after a
+  partial switch aged every plan by thousands). A plan unused for three reclaims, or a
   quarter of an hour, then ranks below a conversation used just now. Both
   terms only fall with staleness, so candidates of one cost (one kind)
   keep strict least recent use, never largest first, the running model's
@@ -8480,7 +8484,8 @@ entries yet); M6's entry classes keep the rules above.
   cannot cover it, nothing is taken and the caller waits or refuses (a
   capacity refusal counts as relieved only when all of it was freed, and
   each refused member's need is reclaimed on its own). Cache charges (a
-  plan, a graph's capture) displace only other plans and graphs, never
+  plan, a graph's capture) displace other plans and graphs and, since M6
+  P2, inactive models' idle weights (cheapest to restore), never
   conversation state, which only state needs, swaps and pressure from
   outside displace; a graph's capture takes only what costs less to
   restore than a graph, and one refused is not asked again for the next

@@ -234,6 +234,21 @@ struct SwapDiagnostic {
   scheduler::BackingCreateCounts creates_finished;
 };
 
+// One model's prepared weights a switch displaced (M6 P2): the extents the
+// swap evicted (selected through the reclaim order, or every one under the
+// whole-model control) whose eviction completed (or parked for a handoff),
+// and those any reclaim inside the activation took (its prewarm's plan
+// charges among them), so S2's per-request breakdown and M0b's displacement
+// measurement read what moved, not what was planned.
+struct DisplacedWeights {
+  std::string model;
+  std::uint64_t extents = 0;
+  std::uint64_t bytes = 0;
+};
+// Adds one model's displaced extents to a switch's record, one entry a model.
+void AddDisplaced(std::vector<DisplacedWeights>& record, std::string_view model,
+                  std::uint64_t extents, std::uint64_t bytes);
+
 // One swap's parts, in seconds, each from the end of the one before.
 struct SwapParts {
  private:
@@ -278,9 +293,20 @@ struct SwapParts {
   std::uint64_t occupancy_requested = 0;
   std::uint64_t occupancy_released = 0;
   std::uint64_t retained_incoming_weight_bytes = 0;
+  // At commit, after the prewarm: with the outgoing model's displaced
+  // bytes, all of its weights resident at the request.
   std::uint64_t retained_outgoing_weight_bytes = 0;
   std::uint64_t evicted_weight_bytes = 0;  // logical, includes parked backing; not freed credit
-  std::uint64_t spilled_bytes = 0;         // the outgoing state written back
+  // One entry a model, the swap's own evictions first (configuration
+  // order), then any model the reclaim order displaced later inside the
+  // activation, in the order it did.
+  std::vector<DisplacedWeights> displaced;
+  // The incoming closure's extents (weights, state, workspace) nonresident
+  // at the request, set when the swap commits: what it paged in or restored
+  // from storage (a parked extent returns without a read and is not counted).
+  std::uint64_t reloaded_extents = 0;
+  std::uint64_t reloaded_bytes = 0;
+  std::uint64_t spilled_bytes = 0;  // the outgoing state written back
   std::uint64_t handed_off = 0;
   std::uint64_t released_unused = 0;
   std::uint64_t dropped_graphs = 0;  // graphs the reclaim order took for the incoming model
@@ -2342,8 +2368,7 @@ class Llm : public Served {
   // even when it proposes nothing, since a wave may promote it to verify its
   // anchor (filled).
   bool FillsVerifyFor(const Branch& branch) const {
-    return speculate_ && history_only_ && slots_ > 1 &&
-           branch.grammar_constraint_ == nullptr &&
+    return speculate_ && history_only_ && slots_ > 1 && branch.grammar_constraint_ == nullptr &&
            (!sampling(branch) || samples_on_device());
   }
   // Funds `branch`'s history index for `tokens` tokens: `granted` within the
@@ -3032,12 +3057,15 @@ class Server {
   Status PrepareKept();
   void AdoptKept();
   // Each model's residency record (ModelResidency) written only through
-  // these: `m`'s record the one active (nullptr: none), and whether a swap
-  // out wrote its conversation state back.
+  // these: `m`'s record the one active (nullptr: none); an eviction wrote
+  // its conversation state back, so the engine's slots are told their files
+  // hold it, the record says so and its kept conversations' records follow
+  // (D-105), all together; and it is resident again (an activation restored
+  // it: its files still hold what they held, so the engine is not told
+  // otherwise) or there is none.
   void SetResident(Served* m);
-  static void SetWrittenBack(Served& m, bool written_back) {
-    m.residency_.written_back = written_back;
-  }
+  static void WroteBack(Served& m);
+  static void ClearWrittenBack(Served& m) { m.residency_.written_back = false; }
 
   const config::NodeConfig& config_;
   const config::RuntimeRoles& roles_;
@@ -3133,6 +3161,10 @@ class Server {
   bool snapshot_enabled_ = false;
   Llm* snapshot_model_ = nullptr;
   SwapHostPhases swap_host_phases_;  // cap-only cumulative attribution, driver owned
+  // The running activation's parts (Activation): weights any reclaim inside
+  // it takes (its prewarm's plan charges, the idle settling, an undo's
+  // room) count in its displacement record and evicted weight bytes.
+  SwapParts* displacing_ = nullptr;
   // The reclaim order's state (Reclaim, Maintain).
   bool reclaiming_ = false;
   std::uint64_t reclaims_short_ = 0;  // reclaims that took nothing: too little to take

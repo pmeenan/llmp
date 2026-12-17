@@ -432,7 +432,18 @@ struct Server::Reclamation {
     weight_views.clear();
     std::uint32_t resident_index = 0;
     for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
+      const std::size_t first_candidate = candidates.size();
       server.models_[i]->ReclaimCandidates(i, server.models_[i].get() == running, candidates);
+      if (pending != nullptr && server.models_[i].get() == running) {
+        // Room for an activation: its incoming model's plans and graphs are
+        // used now (its prewarm and first output run them), however long it
+        // sat idle. Their own stamps would count every reclaim since its
+        // last turn as lost reuse and let the order take them, nearly free,
+        // to make room for the model that is about to rebuild them (M6 P2).
+        const memory::ReclaimStamp now = memory::StampUse();
+        for (std::size_t c = first_candidate; c < candidates.size(); ++c)
+          memory::SetUse(candidates[c], now);
+      }
       if (states && server.models_[i]->llm()) {
         auto& model = static_cast<Llm&>(*server.models_[i]);
         for (std::size_t slot = 0; slot < model.branches(); ++slot) {
@@ -451,7 +462,7 @@ struct Server::Reclamation {
         resident_index = i;
       }
     }
-    if (server.options_.partial_weight_eviction && allow_weights) {
+    if (allow_weights) {
       std::set<catalog::ExtentId> pending_ids;
       if (pending != nullptr) {
         pending_ids = pending->rejected;
@@ -668,10 +679,7 @@ struct Server::Reclamation {
         ++dropped;
       }
     } else {
-      std::optional<std::uint64_t> before_charge;
-      if (server.options_.partial_weight_eviction) {
-        before_charge = Occupancy();
-      }
+      const std::optional<std::uint64_t> before_charge = Occupancy();
       got = server.models_[c.owner]->Reclaim(c.kind, c.id);
       if (before_charge) {
         const auto after = Occupancy();
@@ -722,11 +730,18 @@ struct Server::Reclamation {
         },
         "reconciling completed idle weight releases");
     if (!reconciled) return;
-    for (const auto bytes : freed) {
-      if (bytes != 0) {
+    for (std::size_t i = 0; i < freed.size(); ++i) {
+      if (freed[i] != 0) {
         took = true;
         ++count[KindIndex(memory::ReclaimKind::kIdleWeights)];
-        freed_by[KindIndex(memory::ReclaimKind::kIdleWeights)] += bytes;
+        freed_by[KindIndex(memory::ReclaimKind::kIdleWeights)] += freed[i];
+        // Inside an activation (its prewarm's plan charges): the switch's
+        // displacement record counts them.
+        if (auto* parts = server.displacing_;
+            parts != nullptr && victims[i].owner < server.models_.size()) {
+          parts->evicted_weight_bytes += freed[i];
+          AddDisplaced(parts->displaced, server.models_[victims[i].owner]->name(), 1, freed[i]);
+        }
       }
     }
   }
@@ -984,8 +999,12 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
     }
     if (!progress.Shrank(need - credit)) break;
     const auto selected_before = pending == nullptr ? 0 : pending->selected.size();
+    // What the swap itself evicts (`out`, credited above) is protected: the
+    // order neither offers it again (a weight selected twice would be
+    // dropped as counted next round, and the room refused with plans and
+    // graphs untried) nor releases it ahead of the swap.
     const auto freed = Reclaim(need - credit, false, "a swap's incoming model", &m, std::nullopt,
-                               false, nullptr, 0, {}, pending);
+                               false, nullptr, 0, out, pending);
     if (freed == 0 && (pending == nullptr || pending->selected.size() == selected_before)) break;
   }
   const Served* const outgoing = resident();
@@ -1248,18 +1267,11 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     // a failure further on leaves the ones before it consistent.
     const auto evicted = EvictPaged(*m);
     if (m->llm() && evicted) {
-      auto& l = static_cast<Llm&>(*m);
       if (m->HasRetainedState()) {
-        m->StateWrittenBack(true);
-        SetWrittenBack(*m, true);
-        for (std::size_t i = 0; i < l.branches(); ++i) {
-          if (auto b = l.branch(i); b && !(*b)->spilled()) {
-            l.KeepBranch(**b);
-          }
-        }
+        WroteBack(*m);
       } else {
         m->StateWrittenBack(false);
-        SetWrittenBack(*m, false);
+        ClearWrittenBack(*m);
       }
     }
     if (!evicted) {

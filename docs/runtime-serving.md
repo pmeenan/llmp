@@ -1095,15 +1095,17 @@ diagnostic arms such as an unqualified `candidate_numerics` proposal.
 amended 2026-10-02). Whatever can give memory back goes through one
 order: captured graphs, plans, and idle conversations' state (a branch
 with no session whose state no request leases), spilled to its slot's
-spill file (idle weights too, once partial eviction produces them; M3's
-full swap evicts an inactive model's weights whole). The order is
+spill file, and inactive models' clean prepared weights (partial
+eviction, M6 P2: re-read from their artifact at the measured page-read
+rate). The order is
 GreedyDual-Size over expected costs: a candidate's priority is the
 inflation value at its last use plus its kind's measured cost to restore
 a GiB (a plan's planning time, a graph's capture, a spill's write of what
 changed and its restore at the node's rates, 11.0 and 14.5 GB/s on a
 GB10 until the runtime has measured its own) times its chance of reuse,
 which halves with every reclaim since its last use and every 5 minutes
-idle. The lowest goes first, and each reclaim raises the inflation to
+idle (one model's weights taken together count as one reclaim, not one per
+2 MiB extent: M6 P2). The lowest goes first, and each reclaim raises the inflation to
 what it took. Measured on `spark-b`, idle state (0.17 s a GiB) goes
 before graphs (0.2–0.4) and plans (2–15) used at the same time, while a
 plan or graph unused for three reclaims or a quarter of an hour falls
@@ -1126,8 +1128,9 @@ idle conversation that could only be dropped while a continuation holds
 it is never a candidate. The order ranks a GiB, so a reclaim takes the
 same order over each smaller set of the kinds too and keeps whichever covers the need at
 the least total expected cost to restore: 55 MiB comes from a few stale
-graphs, not a 704 MiB idle conversation (D-104). Cache charges (a plan, a graph's capture) displace only other
-plans and graphs, never conversation state; a graph's capture takes only
+graphs, not a 704 MiB idle conversation (D-104). Cache charges (a plan, a graph's capture) displace other plans
+and graphs and inactive models' idle weights (M6 P2: partial eviction
+keeps them, cheapest to restore), never conversation state; a graph's capture takes only
 what costs less to restore than a graph, and one refused is not asked
 again for the next 1, 2, 4 … 256 uses of its plan. Conversation state is
 displaced only for state (a growth, a restore, pinned staging), a swap,
@@ -1341,36 +1344,60 @@ that growing back-off (once a minute at most once it settles), never four
 times a second. Each reclaim, deletion and pressure event is one log line
 of counts, bytes and the measured costs (D-014).
 
-Ordinary activation below remains a full eviction. The internal
-`llmp_swap_pager full|partial` benchmark also qualifies a shared partial
-transaction: whole outgoing state spill, global GreedyDual selection of only
-the missing incoming capacity deficit, and missing-only reload with retained
-clean weights. It ends the completed outgoing request even for an entirely
-cached incoming closure; protects generation/lease/registration eligibility;
-and preserves preexisting incoming and unrelated caches through failure.
-Mixed backing classes release the needed incompatible selected subset before
-handoff; parked backing remains charged. Read bytes count actual positive
-completed storage reads, including aligned padding and state, rather than a
-whole-model estimate. Both optional plan/graph caches remain restricted to
-reclaiming plans/graphs. Runtime state acquisition uses the same protected
-reclaim preflight, with no autonomous LRU fallback. The internal capacity
-control retains startup physical/required-footprint guards.
+**Partial eviction** (D-008; M6 P2, the default since 2026-12-16). A switch displaces only what the incoming closure
+needs: the outgoing model's conversation state spills whole as before, but
+its weights, like every other inactive model's, stay resident unless the
+reclaim order selects them. The room is the incoming closure's missing
+bytes past the budget's free room (`MakeRoomForSwap`), selected by the same
+GreedyDual order across every inactive model (cheapest restore per byte,
+LRU within a kind); pending selections count as credit, never as freed
+memory, and are checked again (generation, lease, registration, protection)
+when the swap runs. The incoming model's own plans and graphs count as
+used at that moment (its prewarm and first output run them), so the room
+ranks them as just used, behind every older candidate of their kind,
+however long the model sat idle (taking them would only have its setup
+rebuild them); the order still takes them when nothing else covers the
+room. Only the incoming model's missing extents load; its
+retained ones are not read again. The swap ends the completed outgoing
+request even when the incoming closure is wholly cached. Selected donors
+hand their parked backing to the incoming loads (D-033); a donor whose
+class or size no missing extent takes is released before the handoff
+(`ReleaseForHandoff`). A failed activation removes only what it added and
+restores only what the outgoing model lost; preexisting incoming weights
+and unrelated caches stay. Read bytes count actual completed storage reads.
 
-Partial eviction is not exposed by production configuration, CLI or HTTP,
-and remains off by default: prepared first-output/read savings do not satisfy
-the measured cold-switch floor. [The final comparison and exact rollback
-controls](experiments/partial-weight-eviction/README.md) retain that open gate.
+The **whole-model control** (D-036, D-055; `ServingOptions::whole_model_control`,
+`llmp_swap_pager full`) is a measurement arm, not a product mode: off by
+default, with no configuration key. With it each swap and first load also
+evicts every resident weight of every other model through the same swap
+transaction (the same room, handoff, undo and accounting), as M3's
+whole-model swap did, so partial eviction's deltas are measured against it.
 
-One model is resident at a time (M3's full swap). Activating another
+Each switch keeps a **displacement record** (`SwapParts::displaced`,
+`reloaded_extents`, `reloaded_bytes`): per model, the weight extents and
+bytes it actually displaced (completed or parked), including weights the
+reclaim order took for plan charges inside the activation (its prewarm),
+and, once the swap commits, what of the incoming closure was nonresident
+and paged in from storage (an extent still parked from an eviction
+returns without a read and is not counted; a failed switch reports no
+reload). What stays of the outgoing model's weights is measured at commit,
+after the prewarm, so retained and displaced add up to what was resident. The service's swap log line
+ends with it, a trace capture (D-147) adds one `displaced` event per model
+beside the swap, and `swap-table --report` writes it in each row's parts.
+[The measurements](experiments/partial-weight-eviction/README.md) compare
+partial with the whole-model control.
+
+One model is active at a time. Activating another
 (`Server::Activate`) is one `SwapProgram`: the resident LLM's conversation
 state written back through the zone to each slot's spill file in
 `storage.spill` (named and kept across a restart in the service,
 [below](#conversations-kept-across-a-restart); unnamed for the commands)
 if it holds a conversation (a model with none keeps its
-state resident), its weights and the workspace only it used evicted with
-their backing parked for the incoming loads (D-033's handoff), and the
-incoming model's whole closure (its workspace prefix with it) paged in,
-its state restored if it had been spilled. Then the model's own
+state resident), the weights the reclaim order selected and the workspace
+only it used evicted with their backing parked for the incoming loads
+(D-033's handoff), and the incoming model's missing extents (its
+workspace prefix with them) paged in, its state restored if it had been
+spilled. Then the model's own
 checks (DeepSeek's hash-routing tables, Qwen3.8's n-gram hash) and its
 places checked still pinned (D-090). The backing no load took is released
 after the first output, off the swap's path. Each part is timed. The
@@ -3585,8 +3612,8 @@ curl -s -X DELETE -H 'Content-Type: application/json' \
 
 ## Limits
 
-- One process, one model resident at a time: M3's full swap. Partial
-  eviction, admission and the switching policy come with M5 and M6.
+- One process, one model active at a time; inactive models keep what
+  partial eviction left resident. Concurrent placements come with M6 (P4).
 - The chat route adds M3.5 tool calls (bounded qualification passed for one run identity; broader qualification open), but no reasoning controls,
   no credentials (the optional API key is M5's), no CORS, no Responses or
   Messages routes. Qwen and DeepSeek chat and literal completions share up to their request slots

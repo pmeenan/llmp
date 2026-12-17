@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -166,18 +167,30 @@ std::string SwapDiagnosticJson(const SwapDiagnostic& d) {
                      CreateCountsJson(d.creates_ready), CreateCountsJson(d.creates_finished));
 }
 
+std::string DisplacedJson(std::span<const DisplacedWeights> displaced) {
+  std::string out;
+  for (const DisplacedWeights& d : displaced) {
+    out += std::format(R"({}{{"model":{},"extents":{},"bytes":{}}})", out.empty() ? "" : ",",
+                       Quoted(d.model), d.extents, d.bytes);
+  }
+  return "[" + out + "]";
+}
+
 std::string PartsJson(const SwapParts& p) {
   return std::format(
       R"({{"from":{},"to":{},"with_state":{},"evict":{:.6f},"restore":{:.6f},"page_in":{:.6f},)"
       R"("setup":{:.6f},"ready":{:.6f},"release_after":{:.6f},"diagnostic":{},"evicted":{},"loaded":{},)"
       R"("read_bytes":{},"read_submitted_bytes":{},"occupancy_requested":{},"occupancy_released":{},)"
       R"("retained_incoming_weight_bytes":{},)"
-      R"("retained_outgoing_weight_bytes":{},"evicted_weight_bytes":{},"spilled_bytes":{},"handed_off":{},"released_unused":{}}})",
+      R"("retained_outgoing_weight_bytes":{},"evicted_weight_bytes":{},"displaced":{},)"
+      R"("reloaded_extents":{},"reloaded_bytes":{},"spilled_bytes":{},"handed_off":{},)"
+      R"("released_unused":{}}})",
       Quoted(p.from), Quoted(p.to), p.with_state ? "true" : "false", p.evict, p.restore, p.page_in,
       p.setup, p.total, p.release, SwapDiagnosticJson(p.diagnostic), p.evicted, p.loaded,
       p.read_bytes, p.read_submitted_bytes, p.occupancy_requested, p.occupancy_released,
       p.retained_incoming_weight_bytes, p.retained_outgoing_weight_bytes, p.evicted_weight_bytes,
-      p.spilled_bytes, p.handed_off, p.released_unused);
+      DisplacedJson(p.displaced), p.reloaded_extents, p.reloaded_bytes, p.spilled_bytes,
+      p.handed_off, p.released_unused);
 }
 
 std::string PartsLine(const SwapParts& p) {

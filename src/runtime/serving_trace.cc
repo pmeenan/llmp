@@ -7,6 +7,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <format>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -38,7 +40,19 @@ void TraceSwap(const SwapParts& parts, Clock::time_point ended) {
   swap.Add("loaded_extents", parts.loaded);
   swap.Add("dropped_graphs", parts.dropped_graphs);
   swap.Add("with_state", parts.with_state ? 1U : 0U);
+  swap.Add("reloaded_bytes", parts.reloaded_bytes);
   trace::Process().Record(swap);
+  for (const DisplacedWeights& d : parts.displaced) {
+    trace::Event displaced{};
+    displaced.track = trace::Track::kSwap;
+    displaced.name = "displaced";
+    displaced.start_ns = start;
+    displaced.SetModel(d.model);
+    displaced.SetDetail(parts.to);
+    displaced.Add("weight_extents", d.extents);
+    displaced.Add("weight_bytes", d.bytes);
+    trace::Process().Record(displaced);
+  }
   // Its parts follow one another from the request (SwapParts), each
   // clamped inside the swap so they nest in it.
   std::uint64_t at = start;
@@ -55,6 +69,18 @@ void TraceSwap(const SwapParts& parts, Clock::time_point ended) {
     trace::RecordSpan(trace::Track::kSwap, name, parts.to, at, to);
     at = to;
   }
+}
+
+std::string DescribeDisplacement(const SwapParts& parts) {
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  std::string text;
+  for (const DisplacedWeights& d : parts.displaced) {
+    text += std::format("{}{} {} weight extents ({:.3f} GiB)", text.empty() ? "displaced " : ", ",
+                        d.model, d.extents, static_cast<double>(d.bytes) / kGiB);
+  }
+  if (text.empty()) text = "displaced nothing";
+  return text + std::format("; reloaded {} extents ({:.3f} GiB)", parts.reloaded_extents,
+                            static_cast<double>(parts.reloaded_bytes) / kGiB);
 }
 
 void TraceReclaim(std::uint64_t began_ns, std::string_view why, std::uint64_t needed,

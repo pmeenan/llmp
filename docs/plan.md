@@ -941,8 +941,12 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       mutable snapshot and uniquely claimed blocks atomically so no dead KV
       remains past the deepest surviving snapshot
       ([FlashStates](flashstates-assessment.md)).
-- [ ] **Partial eviction** of a quiescent model, reloading only missing
-      dependencies (D-008).
+- [x] **Partial eviction** of a quiescent model, reloading only missing
+      dependencies (D-008). *(M6 P2, 2026-12-16: the default; the whole-model
+      control stays as a measurement arm; against it, faster or at parity
+      in every gated cell (5 runs per arm, `parity_gate.py`), cold first
+      arrival included; per-switch displacement record;
+      [evidence](experiments/partial-weight-eviction/README.md#m6-p2-default-on-the-re-planning-cause-the-gate-2026-12-16))*
 - [ ] **Swap pipelining and load order** (owner, 2026-10-02): explore
       overlapping page-in with execution, so each layer runs once its
       extents are resident instead of after the whole closure (graphs wait

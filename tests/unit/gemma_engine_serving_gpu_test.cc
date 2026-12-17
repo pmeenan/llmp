@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -70,6 +71,7 @@
 #include "execution/sampling.h"
 #include "plain_token_serving_checks.h"
 #include "platform/crash_policy.h"
+#include "memory/reclaim.h"
 #include "runtime/memory_guard.h"
 #include "runtime/runtime.h"
 #include "runtime/serving.h"
@@ -1841,7 +1843,6 @@ TEST_P(GemmaEngineGemma3Gpu, Admitted8448ContextKeepsAPromptItsContinuationAndAS
 }
 
 TEST_P(GemmaEngineServingGpu, DiagnosticBudgetCapLeavesDefaultsAndChecksActualAdmission) {
-  EXPECT_FALSE(life->options.partial_weight_eviction);
   EXPECT_FALSE(life->options.diagnostic_budget_cap_bytes);
   ASSERT_TRUE(Start());
   EXPECT_EQ(life->server->budget(), life->server->dynamic_budget());
@@ -1859,7 +1860,9 @@ TEST_P(GemmaEngineServingGpu, DiagnosticBudgetCapLeavesDefaultsAndChecksActualAd
   EXPECT_EQ(life->server->budget(), kCap);
   EXPECT_GE(life->server->dynamic_budget(), kCap);
   ASSERT_TRUE(first_activation.diagnostic.enabled);
-  EXPECT_FALSE(first_activation.diagnostic.eviction_split_available);  // direct first Load
+  // A first load runs the swap's transaction too (M6 P2), with no outgoing
+  // model: its eviction half is whatever inactive weights the room selected.
+  EXPECT_TRUE(first_activation.diagnostic.eviction_split_available);
   EXPECT_GT(first_activation.diagnostic.ready.room_seconds,
             first_activation.diagnostic.requested.room_seconds);
   const auto& diagnostic = first_activation.diagnostic;
@@ -1933,7 +1936,6 @@ TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherW
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
   other.overrides["context"] = std::int64_t{4096};
   life->config.models.push_back(other);
-  life->options.partial_weight_eviction = true;
   life->options.diagnostic_budget_cap_bytes = std::uint64_t{16} << 30U;
   const auto started = Start();
   ASSERT_TRUE(started) << started.error();
@@ -2017,6 +2019,358 @@ TEST_P(GemmaEngineServingGpu, PartialCachedSwitchReleasesRequestAndRetainsOtherW
             2U << 20U);
 }
 
+// M6 P2: partial eviction is the default. Under a capacity that holds the
+// outgoing model and only part of the incoming one beside it, A->B displaces
+// only the selected part of A's weights (its displacement record and the
+// catalog agree), B->A reloads only what was displaced, and A's output after
+// the round trip equals its output before it at the same composition.
+TEST_P(GemmaEngineServingGpu, PartialSwitchDisplacesOnlySelectedWeightsAndReturnsExact) {
+  if (gemma2.empty() || gemma3.empty()) {
+    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
+  }
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  // Size the capacity from an uncapped start: A's actual occupancy, plus B's
+  // weights less half of A's, so B fits only by displacing part of A.
+  ASSERT_TRUE(Start());
+  const auto weight_bytes = [&](const rt::Served& served) {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(life->server->node().Call(
+        [&]() -> rt::Status {
+          for (const auto extent : served.weights())
+            bytes += life->server->node().catalog().Describe(extent)->descriptor.size.value();
+          return {};
+        },
+        "summing a model's weight bytes"));
+    return bytes;
+  };
+  const std::uint64_t a_bytes = weight_bytes(*model);
+  const std::uint64_t b_bytes = weight_bytes(*life->server->Find("other"));
+  std::uint64_t occupancy = 0;
+  ASSERT_TRUE(life->server->node().Call(
+      [&]() -> rt::Status {
+        occupancy = life->server->node()
+                        .catalog()
+                        .OccupancyOf(life->server->node().domain())
+                        .Total()
+                        .value();
+        return {};
+      },
+      "measuring the outgoing model's occupancy"));
+  ASSERT_GT(a_bytes, 0U);
+  ASSERT_TRUE(Retire());
+  constexpr std::uint64_t kTwoMiB = std::uint64_t{2} << 20U;
+  // The fixed 32 MiB startup prepayment: the automatic parser loan (about
+  // 9 GB) would not fit under a cap this small.
+  life->options.diagnostic_startup_host_bytes = 32ULL << 20U;
+  life->options.diagnostic_budget_cap_bytes =
+      (occupancy + b_bytes - (a_bytes / 2)) / kTwoMiB * kTwoMiB;
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  std::vector<float> expected;
+  ASSERT_TRUE((*model->branch(0))->Prefill(prompt, expected));
+
+  const auto states = [&](const rt::Served& served) {
+    std::vector<llmp::catalog::ExtentState> out;
+    EXPECT_TRUE(life->server->node().Call(
+        [&]() -> rt::Status {
+          for (const auto extent : served.weights())
+            out.push_back(life->server->node().catalog().Describe(extent)->state);
+          return {};
+        },
+        "listing weight states"));
+    return out;
+  };
+  // The runner's count of plans and graphs the reclaim order took.
+  const auto reclaimed = [](const rt::Llm& l) {
+    const std::string extra = l.extra();
+    std::uint64_t total = 0;
+    for (const std::string_view key : {R"("reclaimed_plans":)", R"("reclaimed_graphs":)"}) {
+      const auto at = extra.find(key);
+      EXPECT_NE(at, std::string::npos) << key;
+      std::uint64_t count = 0;
+      if (at != std::string::npos)
+        std::from_chars(extra.data() + at + key.size(), extra.data() + extra.size(), count);
+      total += count;
+    }
+    return total;
+  };
+  const std::uint64_t plans_reclaimed = reclaimed(*model) + reclaimed(*peer);
+  const std::uint64_t reclaims_before = llmp::memory::ReclaimsTaken();
+  rt::SwapParts there;
+  ASSERT_TRUE(life->server->Activate(*peer, there));
+  ASSERT_TRUE(life->server->FinishSwap(there));
+  // One model's weights taken in a switch count one reclaim, not one per
+  // extent (hundreds here), however many batches its prewarm adds.
+  const std::uint64_t reclaims = llmp::memory::ReclaimsTaken() - reclaims_before;
+  std::println("PARTIAL_SWITCH_RECLAIMS {}", reclaims);
+  EXPECT_LE(reclaims, 4U);
+  // Only A's selected weights went: the record names A alone, with the
+  // count and bytes the catalog shows missing, and the rest stays cached.
+  const auto a_states = states(*model);
+  const auto a_missing = static_cast<std::uint64_t>(std::ranges::count_if(
+      a_states, [](auto s) { return s != llmp::catalog::ExtentState::kResident; }));
+  ASSERT_EQ(there.displaced.size(), 1U);
+  EXPECT_EQ(there.displaced.front().model, "gemma");
+  EXPECT_EQ(there.displaced.front().extents, a_missing);
+  EXPECT_EQ(there.displaced.front().bytes, there.evicted_weight_bytes);
+  EXPECT_GT(a_missing, 0U);
+  EXPECT_LT(a_missing, a_states.size());
+  EXPECT_GT(there.retained_outgoing_weight_bytes, 0U);
+  ASSERT_GT(a_missing, 8U);
+  // Measured at commit, after the prewarm: retained and displaced add up
+  // to all of A's weights, resident at the request.
+  EXPECT_EQ(there.retained_outgoing_weight_bytes + there.displaced.front().bytes, a_bytes);
+  EXPECT_GE(there.reloaded_bytes, b_bytes);  // B's whole closure was cold
+  for (const auto s : states(*peer)) EXPECT_EQ(s, llmp::catalog::ExtentState::kResident);
+  // The switch took no plan or graph while idle weights covered its room.
+  EXPECT_EQ(reclaimed(*model) + reclaimed(*peer), plans_reclaimed);
+
+  // A sat idle through many reclaims while B served (a reuse chance halved
+  // 64 times): the room for A's return still takes none of A's own plans
+  // and graphs. (The restamp of the incoming model's plans is one reason;
+  // on this pair B's weights cover the room without it too, so this does
+  // not isolate it.)
+  for (int i = 0; i < 64; ++i) llmp::memory::RaiseReclaimInflation(0.0);
+  {
+    const std::array<rt::Llm::Branch*, 1> on_b{*peer->branch(0)};
+    ASSERT_TRUE(life->server->SelectRequestBranches(*peer, on_b));
+    ASSERT_TRUE(on_b[0]->Clear());
+    std::vector<float> b_head;
+    ASSERT_TRUE(on_b[0]->Prefill(prompt, b_head));
+    EXPECT_TRUE(life->server->RetireRequestBranches(*peer, true).references_retired);
+  }
+  // (B's prefill may itself take A's aged plans or more of its weights.)
+  const std::uint64_t a_reclaimed = reclaimed(*model);
+  std::uint64_t a_resident = 0;
+  ASSERT_TRUE(life->server->node().Call(
+      [&]() -> rt::Status {
+        for (const auto extent : model->weights()) {
+          const auto view = life->server->node().catalog().Describe(extent);
+          if (view->state == llmp::catalog::ExtentState::kResident)
+            a_resident += view->descriptor.size.value();
+        }
+        return {};
+      },
+      "summing A's resident weights"));
+
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(reclaimed(*model), a_reclaimed);
+  const std::uint64_t plans_after_back = reclaimed(*model) + reclaimed(*peer);
+  // The return reloads only what A lost: its retained part counts as cached.
+  EXPECT_EQ(back.retained_incoming_weight_bytes, a_resident);
+  for (const auto s : states(*model)) EXPECT_EQ(s, llmp::catalog::ExtentState::kResident);
+  std::uint64_t displaced_b = 0;
+  for (const auto& d : back.displaced) {
+    EXPECT_EQ(d.model, "other");
+    displaced_b += d.bytes;
+  }
+  EXPECT_EQ(displaced_b, back.evicted_weight_bytes);
+  // More round trips take no plan or graph either while weights cover the
+  // room (this pair is too small to show the per-extent aging the gate
+  // measured; memory_test's weight-batch case covers the count itself).
+  for (int round = 0; round < 3; ++round) {
+    rt::SwapParts out_again, in_again;
+    ASSERT_TRUE(life->server->Activate(*peer, out_again));
+    ASSERT_TRUE(life->server->FinishSwap(out_again));
+    ASSERT_TRUE(life->server->Activate(*model, in_again));
+    ASSERT_TRUE(life->server->FinishSwap(in_again));
+  }
+  EXPECT_EQ(reclaimed(*model) + reclaimed(*peer), plans_after_back);
+
+  const std::array<rt::Llm::Branch*, 1> resumed{*model->branch(0)};
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, resumed));
+  ASSERT_TRUE(resumed[0]->Clear());
+  std::vector<float> actual;
+  ASSERT_TRUE(resumed[0]->Prefill(prompt, actual));
+  ASSERT_EQ(actual.size(), expected.size());
+  EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
+// The whole-model control (D-036, D-055): a switch takes every one of the
+// outgoing model's weights through the same swap transaction, records them
+// as displaced, and the return reloads them all, exactly.
+TEST_P(GemmaEngineServingGpu, WholeModelControlDisplacesEveryWeightAndReturnsExact) {
+  if (gemma2.empty() || gemma3.empty()) {
+    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
+  }
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->options.whole_model_control = true;
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  std::vector<float> expected;
+  ASSERT_TRUE((*model->branch(0))->Prefill(prompt, expected));
+  const auto resident = [&](const rt::Served& served, std::uint64_t& bytes) {
+    std::uint64_t count = 0;
+    bytes = 0;
+    EXPECT_TRUE(life->server->node().Call(
+        [&]() -> rt::Status {
+          for (const auto extent : served.weights()) {
+            const auto view = life->server->node().catalog().Describe(extent);
+            if (view->state == llmp::catalog::ExtentState::kResident) {
+              ++count;
+              bytes += view->descriptor.size.value();
+            }
+          }
+          return {};
+        },
+        "counting resident weights"));
+    return count;
+  };
+  std::uint64_t a_bytes = 0;
+  const std::uint64_t a_extents = resident(*model, a_bytes);
+  ASSERT_EQ(a_extents, model->weights().size());
+
+  rt::SwapParts there;
+  ASSERT_TRUE(life->server->Activate(*peer, there));
+  ASSERT_TRUE(life->server->FinishSwap(there));
+  std::uint64_t left = 0;
+  EXPECT_EQ(resident(*model, left), 0U);
+  ASSERT_EQ(there.displaced.size(), 1U);
+  EXPECT_EQ(there.displaced.front().model, "gemma");
+  EXPECT_EQ(there.displaced.front().extents, a_extents);
+  EXPECT_EQ(there.displaced.front().bytes, a_bytes);
+  EXPECT_EQ(there.evicted_weight_bytes, a_bytes);
+  EXPECT_EQ(there.retained_outgoing_weight_bytes, 0U);
+
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(back.retained_incoming_weight_bytes, 0U);
+  EXPECT_GE(back.reloaded_bytes, a_bytes);
+  std::uint64_t b_left = 0;
+  EXPECT_EQ(resident(*peer, b_left), 0U);
+  std::uint64_t a_back = 0;
+  EXPECT_EQ(resident(*model, a_back), a_extents);
+
+  const std::array<rt::Llm::Branch*, 1> resumed{*model->branch(0)};
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, resumed));
+  ASSERT_TRUE(resumed[0]->Clear());
+  std::vector<float> actual;
+  ASSERT_TRUE(resumed[0]->Prefill(prompt, actual));
+  ASSERT_EQ(actual.size(), expected.size());
+  EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
+// The whole-model control under pressure: all of the outgoing model's
+// weights, credited to the swap, fall just short, so the room takes its plans
+// and graphs too; the credited weights are never offered to the order again
+// (selected twice, the next round would drop them and refuse the room).
+TEST_P(GemmaEngineServingGpu, WholeModelControlTakesPlansWhenItsWeightsFallShort) {
+  if (gemma2.empty() || gemma3.empty()) {
+    GTEST_FAIL() << "no published v1 Gemma2 and Gemma3 in " << life->roles.installed;
+  }
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->options.whole_model_control = true;
+  // A small budget, so the filler below pins little host memory.
+  life->options.diagnostic_startup_host_bytes = 32ULL << 20U;
+  life->options.diagnostic_budget_cap_bytes = std::uint64_t{20} << 30U;
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto& node = life->server->node();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const auto bytes_of = [&](const rt::Served& served, bool missing) {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(node.Call(
+        [&]() -> rt::Status {
+          for (const auto& [extent, generation] : served.everything().extents) {
+            const auto view = node.catalog().Describe(extent);
+            if (!missing || view->state != llmp::catalog::ExtentState::kResident)
+              bytes += view->descriptor.size.value();
+          }
+          return {};
+        },
+        "summing a closure"));
+    return bytes;
+  };
+  const auto weight_bytes = [&](const rt::Served& served) {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(node.Call(
+        [&]() -> rt::Status {
+          for (const auto extent : served.weights())
+            bytes += node.catalog().Describe(extent)->descriptor.size.value();
+          return {};
+        },
+        "summing weights"));
+    return bytes;
+  };
+  // From the model with fewer weights to the one with more, so evicting all
+  // of the first cannot cover the second; each has run once (plans built).
+  rt::Llm* small = weight_bytes(*model) < weight_bytes(*peer) ? model : peer;
+  rt::Llm* large = small == model ? peer : model;
+  rt::SwapParts swap;
+  for (rt::Llm* next : {static_cast<rt::Llm*>(peer), model, small}) {
+    if (life->server->resident() != next) {
+      ASSERT_TRUE(life->server->Activate(*next, swap));
+      ASSERT_TRUE(life->server->FinishSwap(swap));
+    }
+  }
+  const auto reclaimed = [](const rt::Llm& l) {
+    const std::string extra = l.extra();
+    std::uint64_t total = 0;
+    for (const std::string_view key : {R"("reclaimed_plans":)", R"("reclaimed_graphs":)"}) {
+      const auto at = extra.find(key);
+      EXPECT_NE(at, std::string::npos) << key;
+      std::uint64_t count = 0;
+      if (at != std::string::npos)
+        std::from_chars(extra.data() + at + key.size(), extra.data() + extra.size(), count);
+      total += count;
+    }
+    return total;
+  };
+  const std::uint64_t small_weights = weight_bytes(*small);
+  const std::uint64_t large_missing = bytes_of(*large, /*missing=*/true);
+  ASSERT_GT(large_missing, small_weights + (8ULL << 20U));
+  std::uint64_t occupied = 0;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        occupied = node.catalog().OccupancyOf(node.domain()).Total().value();
+        return {};
+      },
+      "reading the occupancy"));
+  // Free room after the filler: the large model's missing bytes less all of
+  // the small model's weights, short by 4 MiB.
+  constexpr std::uint64_t kShort = std::uint64_t{4} << 20U;
+  const std::uint64_t free_room = large_missing - small_weights - kShort;
+  ASSERT_GT(node.budget().value(), occupied + free_room);
+  std::vector<llmp::catalog::ExtentId> staging;
+  auto filler = node.Pinned(node.budget().value() - occupied - free_room, 0, staging);
+  ASSERT_TRUE(filler) << (filler ? "" : filler.error());
+  const std::uint64_t small_reclaimed = reclaimed(*small);
+  const auto switched = life->server->Activate(*large, swap);
+  ASSERT_TRUE(switched) << (switched ? "" : switched.error());
+  ASSERT_TRUE(life->server->FinishSwap(swap));
+  EXPECT_EQ(life->server->resident(), large);
+  EXPECT_GT(reclaimed(*small), small_reclaimed);
+  std::uint64_t displaced_small = 0;
+  for (const auto& d : swap.displaced)
+    if (d.model == small->name()) displaced_small += d.bytes;
+  EXPECT_EQ(displaced_small, small_weights);
+  ASSERT_TRUE(node.FreePinned(*filler));
+}
+
 TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedRecord) {
   ASSERT_TRUE(Held("gemma2", gemma2));
   ASSERT_TRUE(Held("gemma3", gemma3));
@@ -2030,7 +2384,6 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   ASSERT_TRUE(Held("gemma26", gemma4));
   inactive_entry.artifact = gemma4;
   life->config.models.push_back(inactive_entry);
-  life->options.partial_weight_eviction = true;
   life->options.keep_conversations = true;
   life->config.memory.keep_across_restart = true;
   ASSERT_TRUE(Start());
@@ -2095,6 +2448,9 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   const auto failed = life->server->Activate(*peer, swap);
   EXPECT_FALSE(failed);
   EXPECT_EQ(life->server->resident(), model);
+  // A failed switch reloaded nothing: its record reports no reload.
+  EXPECT_EQ(swap.reloaded_extents, 0U);
+  EXPECT_EQ(swap.reloaded_bytes, 0U);
   ASSERT_TRUE(life->server->node().Call(
       [&]() -> rt::Status {
         for (std::size_t i = 0; i + 1 < weights.size(); ++i)
@@ -2283,7 +2639,19 @@ TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAnd
     EXPECT_EQ(resident(), prefix(*next)) << next->name();
   }
   // Refused for room: the free room held by staging, the larger footprint
-  // does not fit beside it; nothing of the workspace moves.
+  // does not fit beside it; nothing of the workspace moves. Its weights the
+  // earlier switches retained (partial eviction) go first, or only the
+  // missing ones would need room and it could fit.
+  std::vector<llmp::catalog::ExtentId> retained;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        for (const auto extent : large->weights())
+          if (node.catalog().Describe(extent)->state == llmp::catalog::ExtentState::kResident)
+            retained.push_back(extent);
+        return {};
+      },
+      "listing the larger model's retained weights"));
+  if (!retained.empty()) ASSERT_TRUE(node.Evict(std::move(retained)));
   std::uint64_t occupied = 0;
   ASSERT_TRUE(node.Call(
       [&]() -> rt::Status {
