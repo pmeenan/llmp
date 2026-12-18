@@ -7,7 +7,7 @@
 // its accounting; quarantine of an uncertain write; corruption, truncation
 // and stale-slot injection caught before any state is used; writes racing
 // a close, a fork and expiry; punching only after I/O retires; and the one
-// durable manifest's adoption across a restart or wipe at startup. The
+// durable entry records' adoption across a restart or wipe at startup. The
 // transfers the storage lane makes in production are made here
 // synchronously with direct I/O, in the build tree's scratch
 // (LLMP_TEST_SCRATCH), on a filesystem with direct I/O.
@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -40,6 +42,7 @@
 #include "memory/spill_budget.h"
 #include "platform/direct_io.h"
 #include "platform/kept_files.h"
+#include "runtime/durable_record.h"
 
 namespace {
 
@@ -436,13 +439,13 @@ TEST(SpillStore, TheLastSlabHoldsOnlyWhatSSpillLeaves) {
   auto budget = Budget();
   ASSERT_TRUE((*store)->Persist(budget, Clock::time_point{}, kNow).has_value());
   store->reset();
-  // A short slab before the last is not a file it names.
+  // A slab cut short no longer holds the blocks past its end: refused.
   fs::resize_file(root / "entries" / "slab-0.spill", kSlot);
   std::vector<std::string> notes;
   auto refused = SpillStore::Open(spill.fd, Settings(6, true), &notes);
   ASSERT_TRUE(refused.has_value());
   EXPECT_THAT((*refused)->entries(), IsEmpty());
-  EXPECT_THAT(notes, ElementsAre(HasSubstr("is not the file it names")));
+  EXPECT_THAT(notes, ElementsAre(HasSubstr("a block is past its slab's end")));
 }
 
 TEST(SpillStore, AWriteNeverStartedIsRefundedAndOnlyRetiredWritesCount) {
@@ -512,6 +515,29 @@ TEST(SpillStore, TheBudgetLevelOutlivesTheProcessWhetherOrNotEntriesDo) {
   ASSERT_TRUE((*store)->kept_budget().has_value());
   EXPECT_EQ((*store)->kept_budget().value_or(llmp::memory::SpillBudgetLevel{.bytes = 1}).bytes, 0U);
   EXPECT_THAT(notes, ElementsAre(HasSubstr("starts empty")));
+}
+
+TEST(SpillStore, AnotherWritersChargeIsKeptFirstAndAllOrNothing) {
+  // A slot's write-back or a checkpoint (Server::ChargeSpillWrite):
+  // charged through the store so a crash cannot forget it.
+  const fs::path root = Scratch("charge");
+  Dir spill(root);
+  {
+    auto store = SpillStore::Open(spill.fd, Settings(16));
+    ASSERT_TRUE(store.has_value());
+    auto budget = Budget(8 * kSlot, 0.001);
+    EXPECT_TRUE((*store)->Charge(budget, 0, Clock::time_point{}, kNow));  // nothing written
+    EXPECT_TRUE((*store)->Charge(budget, 3 * kSlot, Clock::time_point{}, kNow));
+    EXPECT_FALSE((*store)->Charge(budget, 6 * kSlot, Clock::time_point{}, kNow));  // whole or none
+    EXPECT_EQ(budget.Available(Clock::time_point{}), 5 * kSlot);
+    EXPECT_EQ(budget.refusals(), 1U);
+    auto disabled = Budget(8 * kSlot, 0.0);
+    EXPECT_FALSE((*store)->Charge(disabled, 1, Clock::time_point{}, kNow));
+  }  // a crash before any Persist
+  auto store = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(store.has_value());
+  ASSERT_TRUE((*store)->kept_budget().has_value());
+  EXPECT_EQ((*store)->kept_budget().value_or(llmp::memory::SpillBudgetLevel{}).bytes, 5 * kSlot);
 }
 
 TEST(SpillStore, AnUncertainWriteQuarantinesItsSlotAndEndsItsEntries) {
@@ -644,6 +670,27 @@ TEST(SpillStore, WritesRacingACloseOrExpiryFreeTheirSlotsOnlyOnceTheyRetire) {
   EXPECT_EQ(s.punch_failures(), 0U);
 }
 
+// The entry records beneath root/entries, by name.
+std::vector<std::string> Records(const fs::path& root) {
+  std::vector<std::string> out;
+  for (const auto& entry : fs::directory_iterator(root / "entries")) {
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with("entry-") && name.ends_with(".rec")) out.push_back(name);
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+std::string ReadText(const fs::path& path) {
+  std::ifstream in(path);
+  return {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
+}
+
+void WriteText(const fs::path& path, const std::string& text) {
+  fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+  std::ofstream(path, std::ios::trunc) << text;
+}
+
 TEST(SpillStore, KeptEntriesAreAdoptedAfterARestartAndEverythingElseIsWiped) {
   const fs::path root = Scratch("restart");
   Dir spill(root);
@@ -652,7 +699,7 @@ TEST(SpillStore, KeptEntriesAreAdoptedAfterARestartAndEverythingElseIsWiped) {
     ASSERT_TRUE(store.has_value());
     SpillStore& s = **store;
     auto budget = Budget();
-    const std::vector<BlockKey> prefix = {{.lineage = 1, .generation = 1}};
+    const std::vector<BlockKey> prefix = {{.incarnation = 1, .lineage = 1, .generation = 1}};
     auto a = s.BeginSpill(Spec(prefix, 1, {5, 6, 7}), budget, Clock::time_point{}, kNow);
     auto b = s.BeginSpill(Spec(prefix, 2, {5, 6, 8}), budget, Clock::time_point{}, kNow);
     EntrySpec old = Spec({}, 1);
@@ -664,18 +711,22 @@ TEST(SpillStore, KeptEntriesAreAdoptedAfterARestartAndEverythingElseIsWiped) {
     WriteAll(s, budget, *b, 11);
     WriteAll(s, budget, *expired);
     ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+    EXPECT_EQ(s.recorded(), 3U);
     (void)s.FinishWrite(writing->writes[0].slot, WriteOutcome::kDone, budget,
                         {});  // retired, unpersisted
   }
-  ASSERT_TRUE(fs::exists(root / "entries" / "manifest"));
-  // A slab file the manifest does not name goes at adoption.
+  EXPECT_EQ(Records(root).size(), 3U);  // one a spilled entry
+  // A slab file no record needs goes at adoption, as does a crashed write.
   std::ofstream(root / "entries" / "slab-9.spill") << "x";
+  std::ofstream(root / "entries" / "entry-7.rec.tmp") << "partial";
   std::vector<std::string> notes;
   auto store = SpillStore::Open(spill.fd, Settings(16, true), &notes);
   ASSERT_TRUE(store.has_value()) << store.error();
   SpillStore& s = **store;
   EXPECT_THAT(notes, ElementsAre(HasSubstr("1 spilled entries past their retention")));
   EXPECT_FALSE(fs::exists(root / "entries" / "slab-9.spill"));
+  EXPECT_FALSE(fs::exists(root / "entries" / "entry-7.rec.tmp"));
+  EXPECT_EQ(Records(root).size(), 2U);  // the expired one's removed
   ASSERT_EQ(s.entries().size(), 2U);
   const spill::SpilledEntry* first = s.Find(s.entries()[0]);
   ASSERT_NE(first, nullptr);
@@ -689,58 +740,85 @@ TEST(SpillStore, KeptEntriesAreAdoptedAfterARestartAndEverythingElseIsWiped) {
   EXPECT_EQ(s.used_bytes(), 4 * kSlot);  // a shared block counted once
   EXPECT_TRUE(RestoreAll(s, s.entries()[0]));
   EXPECT_TRUE(RestoreAll(s, s.entries()[1]));
-  // The expired entry's slot was freed: the manifest was withdrawn.
-  EXPECT_FALSE(fs::exists(root / "entries" / "manifest"));
+  // An adopted block has no key: the same lineage from this process's
+  // catalog (a reissued number) writes a block of its own.
   auto budget = Budget();
+  auto again = s.BeginSpill(Spec({{.incarnation = 1, .lineage = 1, .generation = 1}}, 0), budget,
+                            Clock::time_point{}, kNow);
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(again->writes.size(), 1U);
   ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
   store->reset();
 
-  // Another build, a cut-short or edited manifest, or no keeping: wiped.
+  // Another build: every record refused, alone, and the slabs with them.
   auto foreign = Settings(16, true);
   foreign.build = "build-2";
   notes.clear();
   auto other = SpillStore::Open(spill.fd, foreign, &notes);
   ASSERT_TRUE(other.has_value());
   EXPECT_THAT((*other)->entries(), IsEmpty());
-  EXPECT_THAT(notes, ElementsAre(HasSubstr("another build")));
+  EXPECT_EQ(notes.size(), 2U);
+  EXPECT_THAT(notes[0], HasSubstr("another build"));
+  EXPECT_THAT(Records(root), IsEmpty());
+  EXPECT_FALSE(fs::exists(root / "entries" / "slab-0.spill"));
+  other->reset();
+  // Without keeping, entries/ goes whole.
+  {
+    auto kept = SpillStore::Open(spill.fd, Settings(16, true));
+    ASSERT_TRUE(kept.has_value());
+    auto plan = (*kept)->BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(plan.has_value());
+    WriteAll(**kept, budget, *plan);
+    ASSERT_TRUE((*kept)->Persist(budget, Clock::time_point{}, kNow).has_value());
+    ASSERT_EQ(Records(root).size(), 1U);
+  }
+  auto plain = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_THAT(Records(root), IsEmpty());
   EXPECT_FALSE(fs::exists(root / "entries" / "slab-0.spill"));
 }
 
-TEST(SpillStore, ACutShortOrChangedManifestIsRefusedWhole) {
+TEST(SpillStore, ACutShortOrChangedRecordIsRefusedAloneAndTheOthersAdopted) {
   const fs::path root = Scratch("tamper");
   Dir spill(root);
   const auto persist = [&] {
+    fs::remove_all(root / "entries");
     auto store = SpillStore::Open(spill.fd, Settings(16, true));
     ASSERT_TRUE(store.has_value());
     auto budget = Budget();
     auto a = (*store)->BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
-    ASSERT_TRUE(a.has_value());
+    auto b = (*store)->BeginSpill(Spec({}, 1, {9, 9}), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(a && b);
     WriteAll(**store, budget, *a);
+    WriteAll(**store, budget, *b);
     ASSERT_TRUE((*store)->Persist(budget, Clock::time_point{}, kNow).has_value());
   };
-  const fs::path manifest = root / "entries" / "manifest";
-  const auto rewrite = [&](auto edit) {
-    std::ifstream in(manifest);
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    edit(text);
-    fs::permissions(manifest, fs::perms::owner_read | fs::perms::owner_write);
-    std::ofstream(manifest, std::ios::trunc) << text;
-  };
-  for (int variant = 0; variant < 3; ++variant) {
+  for (int variant = 0; variant < 4; ++variant) {
     persist();
-    rewrite([&](std::string& text) {
-      if (variant == 0) text.resize(text.size() / 2);                      // cut short
-      if (variant == 1) text.replace(text.find("[1,2,3]"), 7, "[1,2,4]");  // edited
-      if (variant == 2) text.replace(text.find("\"build-1\""), 9, "\"build-x\"");
-    });
+    ASSERT_EQ(Records(root).size(), 2U);
+    const fs::path first = root / "entries" / Records(root)[0];
+    std::string text = ReadText(first);
+    if (variant == 0) text.resize(text.size() / 2);                      // cut short
+    if (variant == 1) text.replace(text.find("[1,2,3]"), 7, "[1,2,4]");  // edited
+    if (variant == 2) text.replace(text.find("\"build-1\""), 9, "\"build-x\"");
+    if (variant == 3) {
+      // A forged record claiming the other entry's private block: sealed
+      // anew, so only the cross-check refuses it.
+      text = ReadText(root / "entries" / Records(root)[1]);
+      text.replace(text.find("[9,9]"), 5, "[1,2,3]");
+      text.resize(text.rfind(",\"digest\""));
+      text += '}';
+      llmp::runtime::durable::Seal(text);
+    }
+    WriteText(first, text);
     std::vector<std::string> notes;
     auto store = SpillStore::Open(spill.fd, Settings(16, true), &notes);
     ASSERT_TRUE(store.has_value());
-    EXPECT_THAT((*store)->entries(), IsEmpty()) << variant;
-    ASSERT_EQ(notes.size(), 1U);
+    ASSERT_EQ((*store)->entries().size(), 1U) << variant;
+    EXPECT_TRUE(RestoreAll(**store, (*store)->entries()[0])) << variant;
+    ASSERT_EQ(notes.size(), 1U) << variant;
     EXPECT_THAT(notes[0], HasSubstr("not kept"));
-    EXPECT_FALSE(fs::exists(root / "entries" / "slab-0.spill")) << variant;
+    EXPECT_EQ(Records(root).size(), 1U) << variant;
   }
   // A slab replaced by another file of the same name: not the file named.
   persist();
@@ -754,48 +832,193 @@ TEST(SpillStore, ACutShortOrChangedManifestIsRefusedWhole) {
   auto store = SpillStore::Open(spill.fd, Settings(16, true), &notes);
   ASSERT_TRUE(store.has_value());
   EXPECT_THAT((*store)->entries(), IsEmpty());
-  ASSERT_EQ(notes.size(), 1U);
+  ASSERT_EQ(notes.size(), 2U);
   EXPECT_THAT(notes[0], HasSubstr("is not the file it names"));
 }
 
-TEST(SpillStore, APersistPastTheManifestBoundKeepsTheMostRecentlyUsedEntries) {
-  // Every entry repeats its whole token list: a manifest of long entries
-  // could outgrow what a start reads back, and one refused whole wipes
-  // every entry. Persist keeps the most recently used that fit instead.
+TEST(SpillStore, ARecordPastItsBoundIsNotKeptAndTheOthersAre) {
+  // Every entry repeats its whole token list: a record of a long entry
+  // could outgrow what a start reads back. That entry alone is not kept.
   const fs::path root = Scratch("bound");
   Dir spill(root);
   auto settings = Settings(16, true);
-  settings.most_manifest_bytes = 4096;
+  settings.most_record_bytes = 1024;
   {
     auto store = SpillStore::Open(spill.fd, settings);
     ASSERT_TRUE(store.has_value());
     auto budget = Budget();
-    for (std::int32_t i = 0; i < 4; ++i) {
-      EntrySpec spec = Spec({}, 1, std::vector<std::int32_t>(200, 1'000'000 + i));
-      spec.used_unix_ms = kNow - (4 - i);  // the last the most recent
-      auto plan = (*store)->BeginSpill(std::move(spec), budget, Clock::time_point{}, kNow);
-      ASSERT_TRUE(plan.has_value());
-      WriteAll(**store, budget, *plan);
-    }
+    auto shorter = (*store)->BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
+    auto longer = (*store)->BeginSpill(Spec({}, 1, std::vector<std::int32_t>(200, 1'000'000)),
+                                       budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(shorter && longer);
+    WriteAll(**store, budget, *shorter);
+    WriteAll(**store, budget, *longer);
     ASSERT_TRUE((*store)->Persist(budget, Clock::time_point{}, kNow).has_value());
-    EXPECT_LE(fs::file_size(root / "entries" / "manifest"), settings.most_manifest_bytes);
+    EXPECT_EQ((*store)->recorded(), 1U);
   }
   std::vector<std::string> notes;
   auto store = SpillStore::Open(spill.fd, settings, &notes);
   ASSERT_TRUE(store.has_value());
   EXPECT_THAT(notes, IsEmpty());
-  ASSERT_FALSE((*store)->entries().empty());
-  EXPECT_LT((*store)->entries().size(), 4U);
-  for (const spill::EntryId id : (*store)->entries()) {
-    EXPECT_EQ((*store)->Find(id)->tokens.front(), 1'000'003 - static_cast<std::int32_t>(id) + 1)
-        << "the most recently used first";
-    EXPECT_TRUE(RestoreAll(**store, id));
+  ASSERT_EQ((*store)->entries().size(), 1U);
+  EXPECT_THAT((*store)->Find((*store)->entries()[0])->tokens, ElementsAre(1, 2, 3));
+  EXPECT_TRUE(RestoreAll(**store, (*store)->entries()[0]));
+}
+
+TEST(SpillStore, PersistWritesOnlyNewOrTouchedEntriesRecords) {
+  const fs::path root = Scratch("incremental");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16, true));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  auto a = s.BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(a.has_value());
+  WriteAll(s, budget, *a);
+  ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  ASSERT_EQ(Records(root).size(), 1U);
+  const fs::path record = root / "entries" / Records(root)[0];
+  struct stat before{};
+  ASSERT_EQ(::stat(record.c_str(), &before), 0);
+  auto b = s.BeginSpill(Spec({}, 1, {4}), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(b.has_value());
+  WriteAll(s, budget, *b);
+  ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  struct stat after{};
+  ASSERT_EQ(::stat(record.c_str(), &after), 0);
+  EXPECT_EQ(after.st_ino, before.st_ino) << "an unchanged record is not written again";
+  EXPECT_EQ(Records(root).size(), 2U);
+  s.Touch(a->entry, kNow + 5);
+  ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  EXPECT_THAT(ReadText(record), HasSubstr(std::format("\"used_unix_ms\":{}", kNow + 5)));
+}
+
+TEST(SpillStore, EndingAPersistedEntryRemovesItsRecordEvenWithItsBlocksKept) {
+  const fs::path root = Scratch("withdraw");
+  Dir spill(root);
+  {
+    auto store = SpillStore::Open(spill.fd, Settings(16, true));
+    ASSERT_TRUE(store.has_value());
+    SpillStore& s = **store;
+    auto budget = Budget();
+    const std::vector<BlockKey> prefix = {{.incarnation = 1, .lineage = 1, .generation = 1}};
+    auto a = s.BeginSpill(Spec(prefix, 1), budget, Clock::time_point{}, kNow);
+    auto b = s.BeginSpill(Spec(prefix, 0, {8}), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(a && b);
+    WriteAll(s, budget, *a);
+    ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+    ASSERT_EQ(Records(root).size(), 2U);
+    const std::uint64_t used = s.used_bytes();
+    // Closed: every block it uses is the other's too, so no slot is freed.
+    EXPECT_TRUE(s.Drop(b->entry));
+    EXPECT_EQ(s.used_bytes(), used);
+    EXPECT_EQ(Records(root).size(), 1U);
+  }  // a crash before the next Persist
+  auto store = SpillStore::Open(spill.fd, Settings(16, true));
+  ASSERT_TRUE(store.has_value());
+  ASSERT_EQ((*store)->entries().size(), 1U);  // the closed entry never comes back
+  EXPECT_THAT((*store)->Find((*store)->entries()[0])->tokens, ElementsAre(1, 2, 3));
+}
+
+// A record whose removal fails (here: the directory cannot be written)
+// keeps every slot its ended entry used held, so a restart that adopts it
+// again finds its blocks as it wrote them; each Persist retries, and once
+// the record is gone its slots go.
+TEST(SpillStore, AFailedWithdrawalHoldsItsSlotsUntilARetrySucceeds) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root writes a read-only directory";
+  const fs::path root = Scratch("withdraw-fail");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16, true));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  const std::vector<BlockKey> prefix = {{.incarnation = 1, .lineage = 1, .generation = 1}};
+  auto a = s.BeginSpill(Spec(prefix, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(a);
+  WriteAll(s, budget, *a);
+  auto b = s.BeginSpill(Spec(prefix, 1, {8}), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(b);
+  WriteAll(s, budget, *b, 11);
+  ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  ASSERT_EQ(Records(root).size(), 2U);
+  const std::uint64_t used = s.used_bytes();
+  ASSERT_EQ(::chmod((root / "entries").c_str(), 0500), 0);
+  EXPECT_TRUE(s.Drop(b->entry));
+  EXPECT_EQ(s.withdrawing(), 1U);
+  EXPECT_EQ(s.used_bytes(), used);  // its private block is held, not freed
+  EXPECT_EQ(Records(root).size(), 2U);
+  // A retry that fails again changes nothing.
+  (void)s.Persist(budget, Clock::time_point{}, kNow);
+  EXPECT_EQ(s.withdrawing(), 1U);
+  EXPECT_EQ(s.used_bytes(), used);
+  ASSERT_EQ(::chmod((root / "entries").c_str(), 0700), 0);
+  ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  EXPECT_EQ(s.withdrawing(), 0U);
+  EXPECT_EQ(s.used_bytes(), used - kSlot);  // the shared block stays with its sharer
+  EXPECT_EQ(Records(root).size(), 1U);
+  ASSERT_EQ(s.entries().size(), 1U);
+  EXPECT_TRUE(RestoreAll(s, a->entry));
+}
+
+// S_spill shrunk across a restart: an adopted slab's slots past it are
+// never used (absent), and what they held is discarded.
+TEST(SpillStore, AnAdoptedSlabPastAShrunkCapacityExposesNoSlotPastIt) {
+  const fs::path root = Scratch("shrunk");
+  Dir spill(root);
+  {
+    auto store = SpillStore::Open(spill.fd, Settings(8, true));
+    ASSERT_TRUE(store.has_value());
+    SpillStore& s = **store;
+    auto budget = Budget();
+    auto a = s.BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(a);
+    WriteAll(s, budget, *a);
+    ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  }
+  auto store = SpillStore::Open(spill.fd, Settings(3, true));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  ASSERT_EQ(s.entries().size(), 1U);
+  auto budget = Budget();
+  // Two more slots, then full: never a slot past the three S_spill holds.
+  auto b = s.BeginSpill(Spec({}, 2), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(b);
+  WriteAll(s, budget, *b);
+  for (const std::uint32_t slot : {b->writes[0].slot.slot, b->writes[1].slot.slot}) {
+    EXPECT_LT(slot, 3U);
+  }
+  auto c = s.BeginSpill(Spec({}, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_FALSE(c);
+  EXPECT_EQ(c.error(), spill::Refusal::kSpillFull);
+  EXPECT_EQ(s.used_bytes(), 3 * kSlot);
+  EXPECT_LE(AllocatedBytes(root / "entries" / "slab-0.spill"), 3 * kSlot);
+}
+
+// An entry whose record is past its bound is not kept, and asked once:
+// later Persists neither write it nor fail over it.
+TEST(SpillStore, AnUnrecordableEntryIsMarkedOnce) {
+  const fs::path root = Scratch("unrecordable");
+  Dir spill(root);
+  auto settings = Settings(16, true);
+  settings.most_record_bytes = 256;
+  auto store = SpillStore::Open(spill.fd, settings);
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  std::vector<std::int32_t> tokens(200, 5);
+  auto a = s.BeginSpill(Spec({}, 1, tokens), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(a);
+  WriteAll(s, budget, *a);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+    EXPECT_EQ(s.recorded(), 0U);
+    EXPECT_TRUE(Records(root).empty());
   }
 }
 
 TEST(SpillStore, AnAdoptedLastUseFromTheFutureStillExpires) {
-  // A wall clock stepped back after a manifest was written: its entries'
-  // last use counts as now, so retention still ends them.
+  // A wall clock stepped back after a record was written: its entry's
+  // last use counts as now, so retention still ends it.
   const fs::path root = Scratch("future");
   Dir spill(root);
   {
@@ -816,38 +1039,86 @@ TEST(SpillStore, AnAdoptedLastUseFromTheFutureStillExpires) {
   EXPECT_EQ((*store)->SweepExpired(kNow + (8 * kDay), 7 * kDay).size(), 1U);
 }
 
-TEST(SpillStore, EndingAPersistedEntryWithdrawsTheManifestEvenWithItsBlocksKept) {
-  const fs::path root = Scratch("withdraw");
+TEST(SpillStore, AnEarlierSlabNoEntryNeedsIsUsedOrMadeAgainSparse) {
+  const fs::path root = Scratch("slabs");
   Dir spill(root);
-  const fs::path manifest = root / "entries" / "manifest";
   {
     auto store = SpillStore::Open(spill.fd, Settings(16, true));
     ASSERT_TRUE(store.has_value());
     SpillStore& s = **store;
     auto budget = Budget();
-    const std::vector<BlockKey> prefix = {{.lineage = 1, .generation = 1}};
-    auto a = s.BeginSpill(Spec(prefix, 1), budget, Clock::time_point{}, kNow);
-    auto b = s.BeginSpill(Spec(prefix, 0), budget, Clock::time_point{}, kNow);
-    ASSERT_TRUE(a && b);
-    WriteAll(s, budget, *a);
+    auto first = s.BeginSpill(Spec({}, kSlabSlots), budget, Clock::time_point{}, kNow);
+    auto second = s.BeginSpill(Spec({}, 1, {4}), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(first && second);
+    WriteAll(s, budget, *first);
+    WriteAll(s, budget, *second);
+    ASSERT_TRUE(s.Drop(first->entry));  // slab 0 holds nothing now
     ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
-    ASSERT_TRUE(fs::exists(manifest));
-    const std::uint64_t used = s.used_bytes();
-    // Closed: every block it uses is the other's too, so no slot is freed.
-    EXPECT_TRUE(s.Drop(b->entry));
-    EXPECT_EQ(s.used_bytes(), used);
-    EXPECT_FALSE(fs::exists(manifest));
-  }  // a crash before the next Persist
+  }
+  fs::remove(root / "entries" / "slab-0.spill");
   auto store = SpillStore::Open(spill.fd, Settings(16, true));
   ASSERT_TRUE(store.has_value());
-  EXPECT_THAT((*store)->entries(), IsEmpty());  // the closed entry never comes back
+  SpillStore& s = **store;
+  ASSERT_EQ(s.entries().size(), 1U);
+  EXPECT_TRUE(RestoreAll(s, s.entries()[0]));
+  ASSERT_TRUE(fs::exists(root / "entries" / "slab-0.spill"));
+  EXPECT_EQ(AllocatedBytes(root / "entries" / "slab-0.spill"), 0U);  // sparse
+  EXPECT_EQ(s.slabs(), 2U);
+  // Its slots are reserved (allocated) as spills need them.
+  auto budget = Budget();
+  auto again = s.BeginSpill(Spec({}, 1, {5}), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(again.has_value());
+  WriteAll(s, budget, *again);
+  EXPECT_TRUE(RestoreAll(s, again->entry));
+  EXPECT_EQ(SpillStore::OnDiskBytes(spill.fd),
+            AllocatedBytes(root / "entries" / "slab-0.spill") +
+                AllocatedBytes(root / "entries" / "slab-1.spill"));
+  EXPECT_GE(SpillStore::OnDiskBytes(spill.fd), 2 * kSlot);
+}
 
-  // A crashed replacement's temporary file goes at startup.
-  store->reset();
-  std::ofstream(root / "entries" / "manifest.tmp") << "partial";
-  store = SpillStore::Open(spill.fd, Settings(16, true));
+TEST(SpillStore, APartialPrefixRestoreReadsAndHoldsOnlyTheBlocksItNeeds) {
+  const fs::path root = Scratch("prefix");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16));
   ASSERT_TRUE(store.has_value());
-  EXPECT_FALSE(fs::exists(root / "entries" / "manifest.tmp"));
+  SpillStore& s = **store;
+  auto budget = Budget();
+  const std::vector<BlockKey> lineage = {{.incarnation = 1, .lineage = 1, .generation = 1},
+                                         {.incarnation = 1, .lineage = 2, .generation = 1},
+                                         {.incarnation = 1, .lineage = 3, .generation = 1}};
+  auto plan = s.BeginSpill(Spec(lineage, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(plan.has_value());
+  WriteAll(s, budget, *plan);
+  auto reads = s.BeginRestore(plan->entry, {.shared_blocks = 2, .with_private = false});
+  ASSERT_TRUE(reads.has_value());
+  ASSERT_EQ(reads->size(), 2U);
+  EXPECT_TRUE((*reads)[0].shared && (*reads)[0].index == 0);
+  EXPECT_TRUE((*reads)[1].shared && (*reads)[1].index == 1);
+  EXPECT_EQ(s.outstanding(), 2U);  // only what it reads is held
+  Buffer buffer(kSlot);
+  for (const Transfer& t : *reads) {
+    ASSERT_TRUE(pf::TransferDirectFile(t.fd, t.offset, buffer.span(), false).has_value());
+    EXPECT_TRUE(s.Verify(t, buffer.span()));
+    s.EndRead(t.slot);
+  }
+  EXPECT_EQ(s.outstanding(), 0U);
+}
+
+TEST(SpillStore, AnotherCatalogsLineageNeverDedupesOntoABlock) {
+  const fs::path root = Scratch("incarnation");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  auto a = s.BeginSpill(Spec({{.incarnation = 1, .lineage = 7, .generation = 1}}, 0), budget,
+                        Clock::time_point{}, kNow);
+  auto b = s.BeginSpill(Spec({{.incarnation = 2, .lineage = 7, .generation = 1}}, 0), budget,
+                        Clock::time_point{}, kNow);
+  ASSERT_TRUE(a && b);
+  EXPECT_EQ(a->writes.size(), 1U);
+  EXPECT_EQ(b->writes.size(), 1U);  // a block of its own
+  EXPECT_EQ(b->shared_bytes, 0U);
 }
 
 TEST(SpillStore, ASpillWhoseSpaceCannotBeMadeRefundsItsChargeAndKeepsTheRefund) {

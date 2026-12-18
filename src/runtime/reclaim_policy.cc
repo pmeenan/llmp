@@ -25,6 +25,11 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
       auto b = model.branch(slot);
       if (!b || !model.SpillsIdle(**b)) continue;
       const std::uint64_t bytes = model.ResidentStateBytes(**b);
+      // A write the spill write budget refuses is a drop (as the reclaim
+      // order prices it): priced at its recompute, and a paused request's is
+      // passed over.
+      const bool dropped = o.rates.spill_room && !o.rates.spill_room(**b, bytes);
+      if (dropped && (*b)->HeldByContinuation()) continue;
       candidates.push_back(
           {.kind = memory::ReclaimKind::kIdleState,
            .owner = o.owner,
@@ -32,8 +37,10 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
            .bytes = bytes,
            .last_use = static_cast<std::uint64_t>(model.LastUsed(**b).time_since_epoch().count()),
            .restore_seconds =
-               (static_cast<double>(model.SpillWriteBytes(**b)) / o.rates.spill_rate) +
-               (static_cast<double>(bytes) / o.rates.restore_rate),
+               dropped ? static_cast<double>((*b)->history().size()) *
+                             model.settings().recompute_ms_per_token.value / 1000.0
+                       : (static_cast<double>(model.SpillWriteBytes(**b)) / o.rates.spill_rate) +
+                             (static_cast<double>(bytes) / o.rates.restore_rate),
            .running = true});
       memory::SetUse(candidates.back(), model.LastStamp(**b));
       of.push_back({.model = &model, .branch = *b});
@@ -61,14 +68,46 @@ std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint
   return chosen;
 }
 
+std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node) {
+  std::optional<std::uint64_t> total;
+  if (!node.Call(
+          [&]() -> Status {
+            total = node.catalog().OccupancyOf(node.domain()).Total().value();
+            return {};
+          },
+          "measuring the catalog's occupancy")) {
+    return std::nullopt;
+  }
+  return total;
+}
+
+std::uint64_t MeasuredFree(engine::PagedNode* node,
+                           const std::function<std::optional<std::uint64_t>()>& step) {
+  const std::optional<std::uint64_t> before =
+      node != nullptr ? CatalogOccupancy(*node) : std::nullopt;
+  const std::optional<std::uint64_t> unmeasured = step();
+  if (!unmeasured) return 0;
+  const std::optional<std::uint64_t> after = before ? CatalogOccupancy(*node) : std::nullopt;
+  return before && after ? *before - std::min(*before, *after) : *unmeasured;
+}
+
 std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
                            const std::function<Status(Llm::Branch&)>& spill) {
   std::uint64_t spilled = 0;
   for (const RoomVictim& v : victims) {
     const std::uint64_t bytes = v.model->ResidentStateBytes(*v.branch);
-    const auto done = spill ? spill(*v.branch) : v.model->SpillIdle(*v.branch);
-    if (!done || !v.branch->spilled()) break;
-    spilled += bytes;
+    bool went = false;
+    // Spilled, or dropped instead (the spill write budget refused its
+    // write: its memory is free all the same, so the next victim goes on).
+    // A spill that failed stops the ask; what it freed part way still
+    // counts.
+    spilled += MeasuredFree(v.model->paged_node(), [&]() -> std::optional<std::uint64_t> {
+      const auto done = spill ? spill(*v.branch) : v.model->SpillIdle(*v.branch);
+      went = (done && v.branch->spilled()) ||
+             (v.model->ResidentStateBytes(*v.branch) == 0 && !v.branch->spilled());
+      return went ? bytes : 0;
+    });
+    if (!went) break;
   }
   return spilled;
 }

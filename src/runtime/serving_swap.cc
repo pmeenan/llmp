@@ -150,38 +150,154 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
   // are), with the zeroed backing its clears kept. State is written back
   // to its places, its entries' claims dropped first (R4: claimed blocks
   // refuse eviction; the entries follow the write-back).
+  // Each write-back is charged to the spill write budget first, or its
+  // state dropped (ChargeWriteBacks), as a swap's.
+  WriteBacks charged;
   if (m.llm()) {
     auto& l = static_cast<Llm&>(m);
+    auto writes = ChargeWriteBacks(l);
+    if (!writes) return std::unexpected(writes.error());
+    charged = *writes;
+    if (charged.dropped + charged.paused != 0) {
+      Log(
+          std::format("evicting {}: {} idle conversations and {} paused requests' state dropped, "
+                      "not written back (the spill write budget): paused requests prefill again",
+                      m.name(), charged.dropped, charged.paused));
+    }
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
     }
     // A forked branch's blocks mapped from another refuse eviction (D-146):
-    // each made its own first, until R5's block-granular spill.
+    // each made its own first, until R5's block-granular spill. Its copies
+    // are device copies, never charged; a branch whose copy failed was
+    // released, so its write-back's charge goes back.
     l.UnshareState();
+    RefundDeleted(l, charged);
   }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
-  const std::vector<catalog::ExtentId> state = m.state();
-  own.insert(own.end(), state.begin(), state.end());
+  // What nothing wrote since its spill file last held it is released
+  // without writing (as a swap's incremental write-back): only the rest
+  // is charged, and only the rest is written.
+  const std::vector<catalog::ExtentId> unchanged = m.unchanged_state();
+  for (const catalog::ExtentId extent : m.state()) {
+    if (std::ranges::find(unchanged, extent) == unchanged.end()) own.push_back(extent);
+  }
   const std::vector<catalog::ExtentId> kept = m.kept_state();
   own.insert(own.end(), kept.begin(), kept.end());
   std::vector<catalog::ExtentId> resident;
+  std::vector<catalog::ExtentId> clean;
   auto listed = node_.Call(
       [&]() -> Status {
         const catalog::Catalog& catalog = node_.catalog();
-        for (const catalog::ExtentId extent : own) {
-          if (const auto view = catalog.Describe(extent);
-              view && view->state == catalog::ExtentState::kResident) {
-            resident.push_back(extent);
+        const auto collect = [&](std::span<const catalog::ExtentId> from,
+                                 std::vector<catalog::ExtentId>& to) {
+          for (const catalog::ExtentId extent : from) {
+            if (const auto view = catalog.Describe(extent);
+                view && view->state == catalog::ExtentState::kResident) {
+              to.push_back(extent);
+            }
           }
-        }
+        };
+        collect(own, resident);
+        collect(unchanged, clean);
         return {};
       },
       "listing a model's resident extents");
   if (!listed) {
+    spill_writes_.Refund(charged.charged);  // nothing started
     return listed;
   }
-  if (evicted != nullptr) *evicted = resident.size();
-  return resident.empty() ? Status{} : node_.Evict(resident);
+  if (evicted != nullptr) *evicted = resident.size() + clean.size();
+  if (!clean.empty()) {
+    if (auto released = node_.Evict(clean, {.unchanged = true}); !released) {
+      spill_writes_.Refund(charged.charged);  // releases without writing: nothing written
+      return released;
+    }
+  }
+  if (resident.empty()) {
+    spill_writes_.Refund(charged.charged);  // nothing to write
+    return {};
+  }
+  // A failed eviction that submitted a write may have written some: its
+  // charge stays; one that submitted none gives it back.
+  const std::uint64_t writes_before =
+      node_.counting().write_submitted_bytes.load(std::memory_order_relaxed);
+  auto written = node_.Evict(resident);
+  if (!written &&
+      node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) == writes_before) {
+    spill_writes_.Refund(charged.charged);
+  }
+  if (written) spill_writes_.Wrote(charged.charged);
+  return written;
+}
+
+std::set<const Llm::Branch*> Server::PlannedDrops(std::span<Llm* const> models) {
+  std::set<const Llm::Branch*> drops;
+  std::uint64_t admitted = 0;  // what the bucket must cover for those before
+  for (Llm* const l : models) {
+    for (std::size_t i = 0; i < l->branches(); ++i) {
+      auto b = l->branch(i);
+      if (!b || l->ResidentStateBytes(**b) == 0) continue;
+      const std::uint64_t bytes = l->SpillWriteBytes(**b);
+      if (bytes == 0) continue;
+      if (SpillWriteAdmits(*l, **b, bytes, std::max(bytes, l->ResidentStateBytes(**b))) &&
+          spill_writes_.Covers(admitted + bytes, Clock::now())) {
+        admitted += bytes;
+      } else {
+        drops.insert(*b);
+      }
+    }
+  }
+  return drops;
+}
+
+void Server::RefundDeleted(const Llm& l, WriteBacks& charged) {
+  std::erase_if(charged.charges, [&](const auto& charge) {
+    if (l.ResidentStateBytes(*charge.first) != 0) return false;
+    spill_writes_.Refund(charge.second);
+    charged.charged -= charge.second;
+    return true;
+  });
+}
+
+bool Server::LiveDrop(const std::set<const Llm::Branch*>& drops) {
+  return std::ranges::any_of(drops,
+                             [](const Llm::Branch* b) { return !b->model().BranchIdle(*b); });
+}
+
+std::expected<Server::WriteBacks, std::string> Server::ChargeWriteBacks(Llm& l) {
+  WriteBacks out;
+  std::set<const Llm::Branch*> refused;
+  for (std::size_t i = 0; i < l.branches(); ++i) {
+    auto b = l.branch(i);
+    if (!b || l.ResidentStateBytes(**b) == 0) continue;
+    const std::uint64_t bytes = l.SpillWriteBytes(**b);
+    if (ChargeSpillWrite(l, **b, bytes, std::max(bytes, l.ResidentStateBytes(**b)))) {
+      out.charged += bytes;
+      out.charges.emplace_back(*b, bytes);
+      continue;
+    }
+    refused.insert(*b);
+  }
+  // A live request's state (its session open, its branch not idle) is
+  // never dropped under it: the write-back is refused whole, nothing
+  // dropped and nothing charged.
+  if (LiveDrop(refused)) {
+    spill_writes_.Refund(out.charged);
+    return std::unexpected(std::format(
+        "the spill write budget refuses the write-back of a live request's state on {}", l.name()));
+  }
+  for (std::size_t i = 0; i < l.branches(); ++i) {
+    auto b = l.branch(i);
+    if (!b || !refused.contains(*b)) continue;
+    const bool held = (*b)->HeldByContinuation();
+    if (auto released = (*b)->DropUnwritten(); !released) {
+      spill_writes_.Refund(out.charged);  // nothing written yet
+      return std::unexpected(released.error());
+    }
+    ++(held ? out.paused : out.dropped);
+  }
+  return out;
 }
 
 std::expected<std::vector<catalog::ExtentId>, std::string> Server::SpareWorkspace(
@@ -423,6 +539,13 @@ struct Server::Activation {
   std::uint64_t reloading_bytes = 0;
   std::vector<catalog::ExtentId> extents;
   std::vector<catalog::ExtentId> unchanged;
+  // What the outgoing state's write-back newly writes, charged to the
+  // spill write budget: counted written once the swap retired it; given
+  // back if the swap fails before it starts (RefundWriteBack); kept by a
+  // swap that fails once it may have started (memory/spill_budget.h).
+  std::uint64_t write_back_bytes = 0;
+  WriteBacks write_backs;
+  std::set<const Llm::Branch*> planned_drops;
   Clock::time_point evicted;
   Clock::time_point loaded;
 
@@ -646,8 +769,17 @@ struct Server::Activation {
   void PublishOutgoing() {
     if (outgoing_published || outgoing_model == nullptr || !parts.with_state) return;
     outgoing_published = true;
-    Server::WroteBack(*outgoing_model);
+    // Every conversation dropped instead (the spill write budget refused
+    // their write-backs): nothing of it is on disk to restore.
+    if (outgoing_model->HasRetainedState()) {
+      Server::WroteBack(*outgoing_model);
+    } else {
+      outgoing_model->StateWrittenBack(false);
+      Server::ClearWrittenBack(*outgoing_model);
+    }
   }
+
+  void RefundWriteBack() { server.spill_writes_.Refund(std::exchange(write_back_bytes, 0)); }
 
   void KeepOutgoingAfterFailedUndo() {
     if (outgoing_model == nullptr || !parts.with_state || saved_outgoing.extents.empty()) return;
@@ -971,8 +1103,21 @@ struct Server::Activation {
     for (Served* other : server.active_)
       if (other != &m && other != outgoing_model) retiring.push_back(other);
     if (retiring.empty()) return {};
-    if (!server.SpillBudgetFits(
-            0, {.out = parts.with_state ? outgoing_model : nullptr, .in = &m, .retiring = retiring}))
+    // Less what the spill write budget will drop instead of writing back
+    // (EvictPaged's ChargeWriteBacks): the retiring models' write-backs are
+    // charged first, in this order, then the outgoing model's (its own
+    // preflight, PrepareOutgoing's, asks again once these are charged).
+    std::vector<Llm*> charged;
+    for (Served* other : retiring)
+      if (other->llm()) charged.push_back(&static_cast<Llm&>(*other));
+    if (parts.with_state) charged.push_back(&static_cast<Llm&>(*outgoing_model));
+    const std::set<const Llm::Branch*> dropping = server.PlannedDrops(charged);
+    if (Server::LiveDrop(dropping))
+      return Error("the spill write budget refuses the write-back of a live request's state");
+    if (!server.SpillBudgetFits(0, {.out = parts.with_state ? outgoing_model : nullptr,
+                                    .in = &m,
+                                    .retiring = retiring,
+                                    .dropping = &dropping}))
       return Error("the swap's retained request state exceeds the spill budget");
     for (Served* other : retiring) {
       if (other->llm()) {
@@ -991,7 +1136,7 @@ struct Server::Activation {
       }
       std::uint64_t written = 0;
       if (other->llm()) {
-        if (!server.KeepWithinSpillBudget(0, {.out = other, .in = &m}))
+        if (!server.KeepWithinSpillBudget(0, {.out = other, .in = &m, .dropping = &dropping}))
           return Error("the swap's retained request state exceeds the spill budget");
         auto& l = static_cast<Llm&>(*other);
         for (std::size_t i = 0; i < l.branches(); ++i)
@@ -1024,7 +1169,17 @@ struct Server::Activation {
       // but only once the swap's room is made below: one a request holds
       // is not, and a swap that would not fit even with every other one
       // deleted is refused here, before anything moves or is deleted.
-      if (!server.SpillBudgetFits(0, view)) {
+      // Less what the spill write budget will drop instead (applied below,
+      // once the room is made): a paused request too large to write back
+      // past it never blocks the switch.
+      const std::array<Llm*, 1> charged{&l};
+      planned_drops = server.PlannedDrops(charged);
+      if (Server::LiveDrop(planned_drops)) {
+        return Error(std::format(
+            "the spill write budget refuses the write-back of a live request's state on {}",
+            out.name()));
+      }
+      if (!server.SpillBudgetFits(0, {.out = &out, .in = &m, .dropping = &planned_drops})) {
         return Error("the swap's retained request state exceeds the spill budget");
       }
       // Kept across a restart (D-105): each conversation's last verify's
@@ -1045,20 +1200,6 @@ struct Server::Activation {
       // The copies grow under the budget; one refused releases its branch
       // (its next turn prefills), which frees its state for the swap too.
       l.UnshareState();
-    }
-    if (parts.with_state) {
-      if (auto saved = server.node_.Call(
-              [&]() -> Status {
-                for (const auto extent : out.state()) {
-                  const auto view = server.node_.catalog().Describe(extent);
-                  if (!view) return Error("the settled outgoing state extent is absent");
-                  saved_outgoing.extents.emplace_back(extent, view->content_generation);
-                }
-                return {};
-              },
-              "snapshotting settled outgoing state generations");
-          !saved)
-        return saved;
     }
     // Its plans and graphs stay (D-090 as amended 2026-10-02): charged
     // inside the budget, they go only when the reclaim order needs their
@@ -1095,12 +1236,51 @@ struct Server::Activation {
     }
     if (parts.with_state) {
       auto& l = static_cast<Llm&>(out);
-      // The room is made: the budget's deletions now, which the check above
-      // found enough (nothing since spilled or restored; a deletion that
-      // fails still refuses the swap before anything moves).
+      // The room is made, so the swap goes ahead unless the node fails it.
+      // Each conversation's write-back is worth its writes and within the
+      // spill write budget (D-055 as amended 2026-12-17), or its state is
+      // dropped now (the miss reason `write budget`), never written past
+      // the budget nor charged in part: after the swap's refusals, so a
+      // swap refused keeps every state resident. A paused request's state
+      // too: its continuation keeps every token and input (ChatResume), so
+      // it prefills them again when it resumes. Its charge goes back if
+      // the swap fails before its write-back starts (SwapResident).
+      auto charged = server.ChargeWriteBacks(l);
+      if (!charged) return std::unexpected(charged.error());
+      write_backs = std::move(*charged);
+      write_back_bytes = write_backs.charged;
+      if (write_backs.dropped + write_backs.paused != 0) {
+        server.Log(std::format(
+            "swap {} -> {}: {} idle conversations and {} paused requests' state dropped, not "
+            "written back (the spill write budget): paused requests prefill again",
+            out.name(), m.name(), write_backs.dropped, write_backs.paused));
+      }
+      // The generations it saves (a failed undo proves them), once the
+      // drops above changed what it holds.
+      if (auto saved = server.node_.Call(
+              [&]() -> Status {
+                for (const auto extent : out.state()) {
+                  const auto view = server.node_.catalog().Describe(extent);
+                  if (!view) return Error("the settled outgoing state extent is absent");
+                  saved_outgoing.extents.emplace_back(extent, view->content_generation);
+                }
+                return {};
+              },
+              "snapshotting settled outgoing state generations");
+          !saved) {
+        RefundWriteBack();
+        return saved;
+      }
+      // The budget's deletions now, which the check above found enough
+      // (nothing since spilled or restored; a deletion that fails still
+      // refuses the swap before anything moves).
       if (!server.KeepWithinSpillBudget(0, view)) {
+        RefundWriteBack();
         return Error("the swap's retained request state exceeds the spill budget");
       }
+      // What it deleted of the outgoing model's own is not written back.
+      server.RefundDeleted(l, write_backs);
+      write_back_bytes = write_backs.charged;
       // The swap moves its state from here: its entries' claims drop (R4;
       // claimed blocks are not evicted), and until R5 an entry's state
       // follows its branch's write-back. A swap refused above, before
@@ -1139,6 +1319,7 @@ struct Server::Activation {
     UnkeepIncoming();
     if (!unchanged.empty()) {
       if (auto r = server.node_.Evict(unchanged, {.unchanged = true}); !r) {
+        RefundWriteBack();  // releases without writing: nothing written yet
         out.StateWrittenBack(false);
         if (auto undone = server.UndoSwap(out, m, preexisting); !undone) {
           Revert(nullptr);  // the next activation loads one whole
@@ -1150,15 +1331,23 @@ struct Server::Activation {
     scheduler::SwapReport report;
     std::vector<catalog::ExtentId> release;
     if (auto partition = PartitionBacking(extents, release); !partition) {
+      RefundWriteBack();
       if (auto undone = server.UndoSwap(out, m, preexisting); !undone) Revert(nullptr);
       RekeepIncoming();
       return partition;
     }
+    const std::uint64_t writes_before =
+        server.node_.counting().write_submitted_bytes.load(std::memory_order_relaxed);
     const auto swapped = server.node_.Swap(std::move(extents), m.everything(), server.handoff_,
                                            report, std::move(release), SelectedWeights());
     AccountPendingWeights();
     if (!swapped) {
       const auto& r = swapped;
+      // No write submitted: the charge goes back; otherwise it stays.
+      if (server.node_.counting().write_submitted_bytes.load(std::memory_order_relaxed) ==
+          writes_before) {
+        RefundWriteBack();
+      }
       if (parts.with_state) {
         out.StateWrittenBack(false);
       }
@@ -1180,6 +1369,7 @@ struct Server::Activation {
       return r;
     }
     RecordEvictionSplit(report);
+    if (parts.with_state) server.spill_writes_.Wrote(write_back_bytes);
     evicted = report.evicted;
     loaded = report.loaded;
     parts.evicted += report.evictions;

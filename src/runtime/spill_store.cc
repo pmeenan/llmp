@@ -4,6 +4,7 @@
 #include "runtime/spill_store.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -40,10 +41,10 @@ std::string Errno(int error) { return std::strerror(error); }  // NOLINT(concurr
 
 std::string SlabName(std::size_t slab) { return std::format("slab-{}.spill", slab); }
 
-// The slab a name gives (slab-<N>.spill), if it is one.
-std::optional<std::size_t> SlabOf(std::string_view name) {
-  constexpr std::string_view kPrefix = "slab-";
-  constexpr std::string_view kSuffix = ".spill";
+// The number a name gives (<prefix><N><suffix>, N decimal without leading
+// zeros, at most 9 digits), if it is one.
+std::optional<std::size_t> NumberIn(std::string_view name, std::string_view kPrefix,
+                                    std::string_view kSuffix) {
   if (!name.starts_with(kPrefix) || !name.ends_with(kSuffix) ||
       name.size() <= kPrefix.size() + kSuffix.size()) {
     return std::nullopt;
@@ -61,13 +62,26 @@ std::optional<std::size_t> SlabOf(std::string_view name) {
   return out;
 }
 
+// The slab a name gives (slab-<N>.spill), if it is one.
+std::optional<std::size_t> SlabOf(std::string_view name) {
+  return NumberIn(name, "slab-", ".spill");
+}
+
+std::string RecordName(std::uint64_t number) { return std::format("entry-{}.rec", number); }
+// The record a name gives (entry-<N>.rec), if it is one.
+std::optional<std::size_t> RecordOfName(std::string_view name) {
+  return NumberIn(name, "entry-", ".rec");
+}
+
 std::unexpected<std::string> Bad(std::string_view what) {
-  return std::unexpected(std::format("the spill manifest: {}", what));
+  return std::unexpected(std::string(what));
 }
 
 //   {"format":"llmp-spill-write-budget","version":1,"bytes":N,"unix_ms":N,
 //    "digest":"xxh3"}
 constexpr std::string_view kBudgetFormat = "llmp-spill-write-budget";
+// Its own version: the entry records' (kVersion) moving leaves it valid.
+constexpr std::uint32_t kBudgetVersion = 1;
 constexpr std::size_t kMostBudgetRecordBytes = 4096;
 
 std::string BudgetRecord(const memory::SpillBudgetLevel& level) {
@@ -76,7 +90,7 @@ std::string BudgetRecord(const memory::SpillBudgetLevel& level) {
   base::json::AppendQuoted(kBudgetFormat, out);
   out += ',';
   durable::AppendKey("version", out);
-  durable::AppendNumber(kVersion, out);
+  durable::AppendNumber(kBudgetVersion, out);
   out += ',';
   durable::AppendKey("bytes", out);
   durable::AppendNumber(level.bytes, out);
@@ -104,7 +118,7 @@ std::optional<memory::SpillBudgetLevel> ParseBudgetRecord(std::string_view text)
   const base::json::Value root = parsed->root();
   if (!durable::HasExactly(root, {"format", "version", "bytes", "unix_ms", "digest"}) ||
       !At(root, "format").is_string() || At(root, "format").string() != kBudgetFormat ||
-      durable::Unsigned(At(root, "version")) != std::optional<std::uint64_t>(kVersion) ||
+      durable::Unsigned(At(root, "version")) != std::optional<std::uint64_t>(kBudgetVersion) ||
       !At(root, "unix_ms").is_integer()) {
     return std::nullopt;
   }
@@ -234,44 +248,33 @@ std::expected<std::unique_ptr<SpillStore>, std::string> SpillStore::Open(
   if (!settings.keep_across_restart) {
     return store;
   }
-  // A crashed replacement's temporary file is no manifest.
-  (void)::unlinkat(*dir, (std::string(kManifest) + ".tmp").c_str(), 0);
-  auto text =
-      platform::ReadPrivateFile(*dir, std::string(kManifest).c_str(), settings.most_manifest_bytes);
-  std::string problem;
-  if (text) {
-    auto adopted = store->Adopt(*text, notes);
-    if (adopted) {
-      return store;
-    }
-    problem = adopted.error();
-  } else if (text.error() != ENOENT) {
-    problem = std::format("the spill manifest: {}", Errno(text.error()));
-  }
-  if (!problem.empty() && notes != nullptr) {
-    notes->push_back(problem + "; its entries are not kept");
-  }
-  // Nothing adopted: whatever an earlier process left goes, whole.
-  const int budget_fd = std::exchange(store->budget_fd_, -1);
-  store.reset();  // closes the directory and any slab it opened
-  if (auto removed = platform::RemovePrivate(spill, name.c_str()); !removed) {
-    (void)::close(budget_fd);
-    return std::unexpected(std::format("removing {}: {}", name, Errno(removed.error())));
-  }
-  dir = platform::OpenPrivateDirectory(spill, name.c_str());
-  if (!dir) {
-    (void)::close(budget_fd);
-    return std::unexpected(std::format("{}: {}", name, Errno(dir.error())));
-  }
-  store.reset(new SpillStore(*dir, settings));
-  store->kept_budget_ = kept_budget;
-  store->budget_fd_ = budget_fd;
+  store->Adopt(notes);
   return store;
+}
+
+std::uint64_t SpillStore::OnDiskBytes(int spill) {
+  const std::string name(kDirectory);
+  const int dir = ::openat(spill, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir < 0) {
+    return 0;
+  }
+  std::uint64_t bytes = 0;
+  if (auto listed = platform::ListPrivateDirectory(dir); listed) {
+    for (const platform::DirectoryEntry& entry : *listed) {
+      struct stat st{};
+      if (entry.regular && SlabOf(entry.name) &&
+          ::fstatat(dir, entry.name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_blocks > 0) {
+        bytes += static_cast<std::uint64_t>(st.st_blocks) * 512U;
+      }
+    }
+  }
+  (void)::close(dir);
+  return bytes;
 }
 
 // ------------------------------------------------------------------ slots
 
-std::expected<void, Refusal> SpillStore::AddSlab() {
+std::expected<void, Refusal> SpillStore::AddSlab(bool allocate) {
   const std::size_t index = slabs_.size();
   // The last slab holds only the slots S_spill leaves. (An adopted short
   // last slab's absent tail still counts against S_spill's slab count
@@ -289,11 +292,18 @@ std::expected<void, Refusal> SpillStore::AddSlab() {
   if (!file) {
     return std::unexpected(Refusal::kIo);
   }
-  // Its space before anything is written there (D-055).
-  if (auto allocated = platform::AllocateFileRange(file->fd, 0, bytes); !allocated) {
+  // Its space before anything is written there (D-055); sparse (each
+  // slot's allocated as it is reserved) for one made at adoption.
+  std::expected<void, int> made;
+  if (allocate) {
+    made = platform::AllocateFileRange(file->fd, 0, bytes);
+  } else if (::ftruncate(file->fd, static_cast<off_t>(bytes)) != 0) {
+    made = std::unexpected(errno);
+  }
+  if (!made) {
     (void)::close(file->fd);
     std::ignore = platform::RemovePrivate(dir_, name.c_str());
-    return std::unexpected(allocated.error() == ENOSPC ? Refusal::kSpillFull : Refusal::kIo);
+    return std::unexpected(made.error() == ENOSPC ? Refusal::kSpillFull : Refusal::kIo);
   }
   slabs_.push_back({.name = name, .fd = file->fd, .identity = file->identity});
   const auto first = static_cast<std::uint32_t>(slots_.size());
@@ -303,8 +313,8 @@ std::expected<void, Refusal> SpillStore::AddSlab() {
   }
   // Taken from the back: the slab's slots in order.
   for (std::uint32_t i = count; i > 0; --i) {
-    slots_[first + i - 1].allocated = true;
-    free_allocated_.push_back(first + i - 1);
+    slots_[first + i - 1].allocated = allocate;
+    (allocate ? free_allocated_ : free_punched_).push_back(first + i - 1);
   }
   return {};
 }
@@ -371,19 +381,7 @@ void SpillStore::Punch(std::uint32_t slot) {
   }
 }
 
-void SpillStore::Withdraw() {
-  if (manifest_) {
-    manifest_ = false;
-    // Synced: an entry ended (or a slot freed) must not return after a power
-    // loss either. Were the sync to fail, the digests still refuse a reused
-    // slot's contents.
-    (void)::unlinkat(dir_, std::string(kManifest).c_str(), 0);
-    std::ignore = platform::SyncDirectory(dir_);
-  }
-}
-
 void SpillStore::Free(std::uint32_t slot) {
-  Withdraw();
   Slot& s = slots_[slot];
   for (const BlockKey& key : s.keys) {
     if (const auto found = keys_.find(key); found != keys_.end() && found->second == slot) {
@@ -410,22 +408,38 @@ void SpillStore::Unuse(std::uint32_t slot, EntryId entry) {
   }
 }
 
+bool SpillStore::Withdraw(const std::string& record) {
+  if (::unlinkat(dir_, record.c_str(), 0) != 0 && errno != ENOENT) {
+    return false;
+  }
+  return platform::SyncDirectory(dir_).has_value();
+}
+
+void SpillStore::Release(EntryId id, const Entry& e) {
+  for (const std::uint32_t slot : e.shared) {
+    Unuse(slot, id);
+  }
+  for (const std::uint32_t slot : e.privates) {
+    Unuse(slot, id);
+  }
+}
+
 void SpillStore::DropEntry(EntryId entry) {
   const auto found = entries_.find(entry);
   if (found == entries_.end()) {
     return;
   }
-  const Entry e = std::move(found->second);
+  Entry e = std::move(found->second);
   entries_.erase(found);
-  if (e.persisted) {
-    Withdraw();  // a restart must not bring it back
+  // Its record gone before any of its slots is freed, and synced: a
+  // restart, even after a power loss, never brings it back. Until that
+  // succeeds its slots stay held (retried at each Persist): a record that
+  // outlives it names only blocks still as it wrote them.
+  if (!e.record.empty() && !Withdraw(e.record)) {
+    withdrawing_.emplace_back(entry, std::move(e));
+    return;
   }
-  for (const std::uint32_t slot : e.shared) {
-    Unuse(slot, entry);
-  }
-  for (const std::uint32_t slot : e.privates) {
-    Unuse(slot, entry);
-  }
+  Release(entry, e);
 }
 
 void SpillStore::EndEntries(std::uint32_t slot, std::vector<EntryId>& ended) {
@@ -467,6 +481,23 @@ Transfer SpillStore::TransferOf(std::uint32_t slot, bool shared, std::uint32_t i
 
 // ------------------------------------------------------------------ writes
 
+bool SpillStore::Charge(memory::SpillWriteBudget& budget, std::uint64_t bytes,
+                        memory::SpillWriteBudget::Clock::time_point now, std::int64_t now_unix_ms) {
+  if (bytes == 0) {
+    return true;
+  }
+  if (!budget.Covers(bytes, now)) {
+    std::ignore = budget.TryCharge(bytes, now);  // counted as refused
+    return false;
+  }
+  memory::SpillBudgetLevel level = budget.Level(now, now_unix_ms);
+  level.bytes -= bytes;
+  if (!KeepBudget(budget_fd_, level)) {
+    return false;
+  }
+  return budget.TryCharge(bytes, now);
+}
+
 std::expected<SpillPlan, Refusal> SpillStore::BeginSpill(
     EntrySpec spec, memory::SpillWriteBudget& budget,
     memory::SpillWriteBudget::Clock::time_point now, std::int64_t now_unix_ms) {
@@ -490,12 +521,9 @@ std::expected<SpillPlan, Refusal> SpillStore::BeginSpill(
       std::ignore = budget.TryCharge(charge, now);  // counted as refused
       return std::unexpected(Refusal::kWriteBudget);
     }
-    memory::SpillBudgetLevel level = budget.Level(now, now_unix_ms);
-    level.bytes -= charge;
-    if (!KeepBudget(budget_fd_, level)) {
+    if (!Charge(budget, charge, now, now_unix_ms)) {
       return std::unexpected(Refusal::kIo);
     }
-    std::ignore = budget.TryCharge(charge, now);
   }
   std::vector<std::uint32_t> reserved;
   reserved.reserve(needed);
@@ -623,7 +651,8 @@ SpillStore::Settled SpillStore::FinishWrite(SlotRef ref, WriteOutcome outcome,
 
 // ------------------------------------------------------------------ reads
 
-std::expected<std::vector<Transfer>, Refusal> SpillStore::BeginRestore(EntryId id) {
+std::expected<std::vector<Transfer>, Refusal> SpillStore::BeginRestore(EntryId id,
+                                                                       RestoreScope scope) {
   const auto found = entries_.find(id);
   if (found == entries_.end()) {
     return std::unexpected(Refusal::kUnknownEntry);
@@ -632,12 +661,14 @@ std::expected<std::vector<Transfer>, Refusal> SpillStore::BeginRestore(EntryId i
   if (e.info.state != EntryState::kSpilled) {
     return std::unexpected(Refusal::kNotSpilled);
   }
+  const auto shared =
+      static_cast<std::uint32_t>(std::min<std::size_t>(scope.shared_blocks, e.shared.size()));
   std::vector<Transfer> reads;
-  reads.reserve(e.shared.size() + e.privates.size());
-  for (std::uint32_t i = 0; i < e.shared.size(); ++i) {
+  reads.reserve(shared + (scope.with_private ? e.privates.size() : 0));
+  for (std::uint32_t i = 0; i < shared; ++i) {
     reads.push_back(TransferOf(e.shared[i], true, i));
   }
-  for (std::uint32_t i = 0; i < e.privates.size(); ++i) {
+  for (std::uint32_t i = 0; scope.with_private && i < e.privates.size(); ++i) {
     reads.push_back(TransferOf(e.privates[i], false, i));
   }
   for (const Transfer& t : reads) {
@@ -702,7 +733,7 @@ std::vector<EntryId> SpillStore::SweepExpired(std::int64_t now_unix_ms, std::int
   return ended;
 }
 
-// A Touch after the last Persist is not in the manifest: after a crash, the
+// A Touch after the last Persist is not in its record: after a crash, the
 // entry's older last use can end it early, by at most the time since.
 void SpillStore::Touch(EntryId entry, std::int64_t used_unix_ms) {
   if (const auto found = entries_.find(entry); found != entries_.end()) {
@@ -734,38 +765,19 @@ std::vector<EntryId> SpillStore::entries() const {
   return out;
 }
 
-// ------------------------------------------------------------------ manifest
+// ------------------------------------------------------------------ records
 //
-//   {"format":"llmp-spill-store","version":1,"build":B,"slot_bytes":N,
+//   {"format":"llmp-spill-entry","version":2,"build":B,"slot_bytes":N,
 //    "slab_slots":N,
-//    "slabs":[{"file":F,"device":N,"inode":N,"generation":N|null},...],
-//    "blocks":[[slot,shared(0|1),"xxh3"],...],
-//    "entries":[{"artifact":A,"layout":L,"used_unix_ms":N,"tokens":[N,...],
-//      "shared":[block,...],"private":[block,...]},...],
+//    "slabs":[{"slab":N,"device":N,"inode":N,"generation":N|null},...],
+//    "artifact":A,"layout":L,"used_unix_ms":N,"tokens":[N,...],
+//    "shared":[[slot,"xxh3"],...],"private":[[slot,"xxh3"],...],
 //    "digest":"xxh3"}
 //
-// A slot is slab * slab_slots + index; a block is an index into "blocks".
+// A slot is slab * slab_slots + index; "slabs" names each slab its blocks
+// are in, once, in slab order.
 
-std::expected<void, std::string> SpillStore::Persist(
-    memory::SpillWriteBudget& budget, memory::SpillWriteBudget::Clock::time_point now,
-    std::int64_t now_unix_ms) {
-  // The budget's level first, with entries kept or not: refunds since the
-  // last charge (a write that never started) are not lost to a restart.
-  if (!KeepBudget(budget_fd_, budget.Level(now, now_unix_ms))) {
-    return std::unexpected(std::string("keeping the spill write budget's level failed"));
-  }
-  if (!settings_.keep_across_restart) {
-    return {};
-  }
-  // The blocks it names reach the device before it does: no write is
-  // synced on the way, and a manifest outliving its blocks would only cost
-  // integrity failures at restore.
-  for (const Slab& slab : slabs_) {
-    if (auto synced = platform::SyncFileData(slab.fd); !synced) {
-      return std::unexpected(
-          std::format("syncing {} for the spill manifest: {}", slab.name, Errno(synced.error())));
-    }
-  }
+std::string SpillStore::RecordOf(const Entry& e) const {
   std::string out = "{";
   durable::AppendKey("format", out);
   json::AppendQuoted(kFormat, out);
@@ -782,13 +794,19 @@ std::expected<void, std::string> SpillStore::Persist(
   durable::AppendKey("slab_slots", out);
   durable::AppendNumber(settings_.slab_slots, out);
   out += ',';
+  std::set<std::size_t> used;
+  for (const auto& list : {e.shared, e.privates}) {
+    for (const std::uint32_t slot : list) {
+      used.insert(slot / settings_.slab_slots);
+    }
+  }
   durable::AppendKey("slabs", out);
   out += '[';
-  for (std::size_t i = 0; i < slabs_.size(); ++i) {
-    const platform::FileIdentity& id = slabs_[i].identity;
-    out += i == 0 ? "{" : ",{";
-    durable::AppendKey("file", out);
-    json::AppendQuoted(slabs_[i].name, out);
+  for (const std::size_t slab : used) {
+    const platform::FileIdentity& id = slabs_[slab].identity;
+    out += out.back() == '[' ? "{" : ",{";
+    durable::AppendKey("slab", out);
+    durable::AppendNumber(slab, out);
     out += ',';
     durable::AppendKey("device", out);
     durable::AppendNumber(id.device, out);
@@ -805,126 +823,137 @@ std::expected<void, std::string> SpillStore::Persist(
     out += '}';
   }
   out += "],";
-  // The spilled entries, the most recently used first, each with the
-  // blocks it adds, as many as fit (the rest are not kept).
-  std::vector<Entry*> order;
-  for (auto& [id, e] : entries_) {
-    e.persisted = false;
-    if (e.info.state == EntryState::kSpilled) {
-      order.push_back(&e);
-    }
-  }
-  std::vector<Entry*> kept;
-  std::ranges::stable_sort(order, [](const Entry* a, const Entry* b) {
-    return a->info.used_unix_ms > b->info.used_unix_ms;
-  });
-  constexpr std::string_view kTail = R"("blocks":[],"entries":[]})";
-  const std::size_t fixed = out.size() + kTail.size() + durable::kSuffixBytes;
-  std::map<std::uint32_t, std::size_t> blocks;  // slot -> its index in "blocks"
-  std::string block_list;
-  std::string list;
-  for (Entry* e : order) {
-    std::map<std::uint32_t, std::size_t> added;
-    std::string more;
-    const auto index_of = [&](std::uint32_t slot) {
-      if (const auto found = blocks.find(slot); found != blocks.end()) {
-        return found->second;
-      }
-      const auto [at, fresh] = added.emplace(slot, blocks.size() + added.size());
-      if (fresh) {
-        const Slot& s = slots_[slot];
-        more += block_list.empty() && more.empty() ? "[" : ",[";
-        durable::AppendNumber(slot, more);
-        more += s.shared ? ",1,\"" : ",0,\"";
-        more += base::ToHex(s.digest);
-        more += "\"]";
-      }
-      return at->second;
-    };
-    const auto slot_list = [&](const std::vector<std::uint32_t>& slots, std::string& text) {
-      text += '[';
-      for (std::size_t i = 0; i < slots.size(); ++i) {
-        if (i != 0) {
-          text += ',';
-        }
-        durable::AppendNumber(index_of(slots[i]), text);
-      }
-      text += ']';
-    };
-    std::string one = list.empty() ? "{" : ",{";
-    durable::AppendKey("artifact", one);
-    json::AppendQuoted(e->info.artifact, one);
-    one += ',';
-    durable::AppendKey("layout", one);
-    json::AppendQuoted(e->info.layout, one);
-    one += ',';
-    durable::AppendKey("used_unix_ms", one);
-    durable::AppendSigned(e->info.used_unix_ms, one);
-    one += ',';
-    durable::AppendKey("tokens", one);
-    one += '[';
-    for (std::size_t i = 0; i < e->info.tokens.size(); ++i) {
-      if (i != 0) {
-        one += ',';
-      }
-      durable::AppendSigned(e->info.tokens[i], one);
-    }
-    one += "],";
-    durable::AppendKey("shared", one);
-    slot_list(e->shared, one);
-    one += ',';
-    durable::AppendKey("private", one);
-    slot_list(e->privates, one);
-    one += '}';
-    if (fixed + block_list.size() + more.size() + list.size() + one.size() >
-        settings_.most_manifest_bytes) {
-      continue;  // past the bound: not kept
-    }
-    blocks.insert(added.begin(), added.end());
-    block_list += more;
-    list += one;
-    kept.push_back(e);
-  }
-  durable::AppendKey("blocks", out);
+  durable::AppendKey("artifact", out);
+  json::AppendQuoted(e.info.artifact, out);
+  out += ',';
+  durable::AppendKey("layout", out);
+  json::AppendQuoted(e.info.layout, out);
+  out += ',';
+  durable::AppendKey("used_unix_ms", out);
+  durable::AppendSigned(e.info.used_unix_ms, out);
+  out += ',';
+  durable::AppendKey("tokens", out);
   out += '[';
-  out += block_list;
+  for (std::size_t i = 0; i < e.info.tokens.size(); ++i) {
+    if (i != 0) {
+      out += ',';
+    }
+    durable::AppendSigned(e.info.tokens[i], out);
+  }
   out += "],";
-  durable::AppendKey("entries", out);
-  out += '[';
-  out += list;
-  out += "]}";
+  const auto blocks = [&](std::string_view key, const std::vector<std::uint32_t>& slots) {
+    durable::AppendKey(key, out);
+    out += '[';
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      out += i == 0 ? "[" : ",[";
+      durable::AppendNumber(slots[i], out);
+      out += ",\"";
+      out += base::ToHex(slots_[slots[i]].digest);
+      out += "\"]";
+    }
+    out += ']';
+  };
+  blocks("shared", e.shared);
+  out += ',';
+  blocks("private", e.privates);
+  out += '}';
   durable::Seal(out);
-  // Were the replacement to fail after its rename, a manifest is there all
-  // the same: the next slot freed withdraws it.
-  manifest_ = true;
-  for (Entry* e : kept) {
-    e->persisted = true;
+  return out;
+}
+
+std::size_t SpillStore::recorded() const {
+  return static_cast<std::size_t>(
+      std::ranges::count_if(entries_, [](const auto& e) { return !e.second.record.empty(); }));
+}
+
+std::expected<void, std::string> SpillStore::Persist(
+    memory::SpillWriteBudget& budget, memory::SpillWriteBudget::Clock::time_point now,
+    std::int64_t now_unix_ms) {
+  // The budget's level first, with entries kept or not: refunds since the
+  // last charge (a write that never started) are not lost to a restart.
+  if (!KeepBudget(budget_fd_, budget.Level(now, now_unix_ms))) {
+    return std::unexpected(std::string("keeping the spill write budget's level failed"));
   }
-  if (auto written = platform::ReplacePrivateFile(dir_, std::string(kManifest).c_str(), out);
-      !written) {
-    return std::unexpected(std::format("writing the spill manifest: {}", Errno(written.error())));
+  // Withdrawals that failed before, again: their slots go once they did.
+  std::erase_if(withdrawing_, [&](auto& pending) {
+    if (!Withdraw(pending.second.record)) return false;
+    Release(pending.first, pending.second);
+    return true;
+  });
+  if (!settings_.keep_across_restart) {
+    return {};
+  }
+  // Each due record's text first: one past the bound is never kept (and
+  // never asked again), so it costs no sync.
+  std::vector<std::pair<Entry*, std::string>> due;
+  for (auto& [id, e] : entries_) {
+    if (e.info.state == EntryState::kSpilled && !e.unrecordable &&
+        (e.record.empty() || e.recorded_used_ms != e.info.used_unix_ms)) {
+      std::string text = RecordOf(e);
+      if (text.size() > settings_.most_record_bytes) {
+        e.unrecordable = true;  // not kept (an older record of it still names it)
+        continue;
+      }
+      due.emplace_back(&e, std::move(text));
+    }
+  }
+  if (due.empty()) {
+    return {};
+  }
+  // The blocks a record names reach the device before it does: no write
+  // is synced on the way, and a record outliving its blocks would only
+  // cost integrity failures at restore.
+  for (const Slab& slab : slabs_) {
+    if (slab.fd < 0) {
+      continue;
+    }
+    if (auto synced = platform::SyncFileData(slab.fd); !synced) {
+      return std::unexpected(
+          std::format("syncing {} for the spill records: {}", slab.name, Errno(synced.error())));
+    }
+  }
+  for (auto& [e, text] : due) {
+    const std::string name = e->record.empty() ? RecordName(next_record_++) : e->record;
+    if (auto written = platform::ReplacePrivateFile(dir_, name.c_str(), text); !written) {
+      return std::unexpected(std::format("writing {}: {}", name, Errno(written.error())));
+    }
+    e->record = name;
+    e->recorded_used_ms = e->info.used_unix_ms;
   }
   return {};
 }
 
-std::expected<void, std::string> SpillStore::Adopt(std::string_view text,
-                                                   std::vector<std::string>* notes) {
+namespace {
+
+// One record as read: its blocks by slot, the slabs it names.
+struct ReadRecord {
+  std::string name;
+  SpilledEntry info;
+  std::vector<std::pair<std::uint32_t, Digest>> shared;
+  std::vector<std::pair<std::uint32_t, Digest>> privates;
+  std::map<std::size_t, platform::FileIdentity> slabs;
+};
+
+std::expected<ReadRecord, std::string> ParseRecord(std::string_view text,
+                                                   const StoreSettings& settings,
+                                                   std::uint64_t capacity_slots) {
   if (auto sealed = durable::CheckSeal(text); !sealed) {
     return Bad(sealed.error());
   }
   json::Limits limits;
-  limits.max_bytes = settings_.most_manifest_bytes;
+  limits.max_bytes = settings.most_record_bytes;
   limits.max_depth = 8;
   // Every value takes a byte and a separator: the byte bound is the bound.
-  limits.max_values = settings_.most_manifest_bytes / 2;
+  limits.max_values = settings.most_record_bytes / 2;
   auto parsed = json::Parse(text, limits);
   if (!parsed) {
     return Bad(parsed.error().ToString());
   }
   using durable::At;
   const json::Value root = parsed->root();
-  if (!durable::HasExactly(root, {"format", "version", "build", "slot_bytes", "slab_slots", "slabs",
-                                  "blocks", "entries", "digest"})) {
+  if (!durable::HasExactly(
+          root, {"format", "version", "build", "slot_bytes", "slab_slots", "slabs", "artifact",
+                 "layout", "used_unix_ms", "tokens", "shared", "private", "digest"})) {
     return Bad("it is not an object of its fields");
   }
   const auto number = [](json::Value v) { return durable::Unsigned(v); };
@@ -932,165 +961,297 @@ std::expected<void, std::string> SpillStore::Adopt(std::string_view text,
       number(At(root, "version")) != std::optional<std::uint64_t>(kVersion)) {
     return Bad(std::format("it is not version {} of {}", kVersion, kFormat));
   }
-  if (!At(root, "build").is_string() || At(root, "build").string() != settings_.build) {
+  if (!At(root, "build").is_string() || At(root, "build").string() != settings.build) {
     return Bad("another build wrote it");
   }
-  if (number(At(root, "slot_bytes")) != std::optional<std::uint64_t>(settings_.slot_bytes) ||
-      number(At(root, "slab_slots")) != std::optional<std::uint64_t>(settings_.slab_slots)) {
+  if (number(At(root, "slot_bytes")) != std::optional<std::uint64_t>(settings.slot_bytes) ||
+      number(At(root, "slab_slots")) != std::optional<std::uint64_t>(settings.slab_slots)) {
     return Bad("its slots are not this build's");
   }
-  // The slabs: each the very file named, whole.
+  ReadRecord out;
   const json::Value slabs = At(root, "slabs");
-  if (!slabs.is_array() || slabs.size() > (capacity_slots_ / settings_.slab_slots) + 1) {
-    return Bad("its slabs are not a list within the spill capacity");
+  if (!slabs.is_array()) {
+    return Bad("its slabs are not a list");
   }
-  const std::uint64_t slab_bytes = settings_.slot_bytes * settings_.slab_slots;
   for (std::size_t i = 0; i < slabs.size(); ++i) {
     const json::Value slab = slabs.at(i);
-    if (!durable::HasExactly(slab, {"file", "device", "inode", "generation"}) ||
-        !At(slab, "file").is_string() || At(slab, "file").string() != SlabName(i)) {
-      return Bad("a slab is not named in order");
+    if (!durable::HasExactly(slab, {"slab", "device", "inode", "generation"})) {
+      return Bad("a slab is not an object of its fields");
     }
-    platform::FileIdentity expected;
+    const auto index = number(At(slab, "slab"));
     const auto device = number(At(slab, "device"));
     const auto inode = number(At(slab, "inode"));
-    if (!device || !inode) {
-      return Bad("a slab's identity is not numbers");
+    if (!index || !device || !inode || *index > capacity_slots / settings.slab_slots ||
+        (!out.slabs.empty() && out.slabs.rbegin()->first >= *index)) {
+      return Bad("a slab is not one of the spill capacity's, in order");
     }
-    expected.device = *device;
-    expected.inode = *inode;
+    platform::FileIdentity id;
+    id.device = *device;
+    id.inode = *inode;
     if (!At(slab, "generation").is_null()) {
       const auto generation = number(At(slab, "generation"));
       if (!generation) {
         return Bad("a slab's generation is not a number");
       }
-      expected.generation = generation;
+      id.generation = generation;
     }
-    const std::string name = SlabName(i);
-    auto file = platform::OpenPrivateFile(dir_, name.c_str(), {.write = true, .direct = true});
-    if (!file) {
-      return Bad(std::format("{}: {}", name, Errno(file.error())));
+    out.slabs.emplace(*index, id);
+  }
+  if (!At(root, "artifact").is_string() || !At(root, "layout").is_string() ||
+      !At(root, "used_unix_ms").is_integer() || !At(root, "used_unix_ms").int64() ||
+      !At(root, "tokens").is_array() || !At(root, "shared").is_array() ||
+      !At(root, "private").is_array()) {
+    return Bad("its entry is not of its fields' types");
+  }
+  out.info.artifact = std::string(At(root, "artifact").string());
+  out.info.layout = std::string(At(root, "layout").string());
+  // A last use past this start's clock (it was stepped back) counts as
+  // now, so retention still ends it.
+  out.info.used_unix_ms = std::min(*At(root, "used_unix_ms").int64(), settings.now_unix_ms);
+  out.info.state = EntryState::kSpilled;
+  out.info.adopted = true;
+  const json::Value tokens = At(root, "tokens");
+  out.info.tokens.reserve(tokens.size());
+  for (std::size_t t = 0; t < tokens.size(); ++t) {
+    const auto token = tokens.at(t).int64();
+    if (!tokens.at(t).is_integer() || !token || *token < 0 ||
+        *token > std::numeric_limits<std::int32_t>::max()) {
+      return Bad("a token is not a token ID");
     }
-    slabs_.push_back({.name = name, .fd = file->fd, .identity = file->identity});
-    // Whole slots; every slab whole but the last (S_spill may cut it short).
-    const bool last = i + 1 == slabs.size();
-    if (file->identity != expected || file->bytes == 0 || file->bytes % settings_.slot_bytes != 0 ||
-        file->bytes > slab_bytes || (!last && file->bytes != slab_bytes)) {
-      return Bad(std::format("{} is not the file it names", name));
-    }
-    slots_.resize(slabs_.size() * settings_.slab_slots);
-    for (std::uint64_t slot = file->bytes / settings_.slot_bytes; slot < settings_.slab_slots;
-         ++slot) {
-      slots_[(i * settings_.slab_slots) + slot].state = SlotState::kAbsent;
+    out.info.tokens.push_back(static_cast<std::int32_t>(*token));
+  }
+  for (const auto& [field, list] :
+       {std::pair{"shared", &out.shared}, std::pair{"private", &out.privates}}) {
+    const json::Value blocks = At(root, field);
+    for (std::size_t b = 0; b < blocks.size(); ++b) {
+      const json::Value block = blocks.at(b);
+      if (!block.is_array() || block.size() != 2) {
+        return Bad("a block is not [slot, digest]");
+      }
+      const auto slot = number(block.at(0));
+      const auto digest =
+          block.at(1).is_string() ? durable::ParseDigest(block.at(1).string()) : std::nullopt;
+      if (!slot || *slot >= capacity_slots || !digest ||
+          !out.slabs.contains(*slot / settings.slab_slots)) {
+        return Bad("a block names no slot of its slabs, or no digest");
+      }
+      list->emplace_back(static_cast<std::uint32_t>(*slot), *digest);
     }
   }
-  slots_.resize(slabs_.size() * settings_.slab_slots);
-  // The blocks.
-  const json::Value blocks = At(root, "blocks");
-  if (!blocks.is_array() || blocks.size() > slots_.size() || blocks.size() > capacity_slots_) {
-    return Bad("its blocks are not a list within its slabs");
+  if (out.shared.empty() && out.privates.empty()) {
+    return Bad("it names no block");
   }
-  std::vector<std::uint32_t> block_slots;
-  block_slots.reserve(blocks.size());
-  for (std::size_t i = 0; i < blocks.size(); ++i) {
-    const json::Value b = blocks.at(i);
-    if (!b.is_array() || b.size() != 3) {
-      return Bad("a block is not [slot, shared, digest]");
+  out.info.shared_blocks = static_cast<std::uint32_t>(out.shared.size());
+  out.info.private_blocks = static_cast<std::uint32_t>(out.privates.size());
+  return out;
+}
+
+}  // namespace
+
+void SpillStore::Adopt(std::vector<std::string>* notes) {
+  const auto note = [&](std::string text) {
+    if (notes != nullptr) {
+      notes->push_back(std::move(text));
     }
-    const auto slot = number(b.at(0));
-    const auto shared = number(b.at(1));
-    const auto digest = b.at(2).is_string() ? durable::ParseDigest(b.at(2).string()) : std::nullopt;
-    if (!slot || *slot >= slots_.size() || !shared || *shared > 1 || !digest ||
-        slots_[*slot].state != SlotState::kFree) {
-      return Bad("a block names no slot of its slabs once, or no digest");
-    }
-    Slot& s = slots_[*slot];
-    s.state = SlotState::kPublished;
-    s.shared = *shared == 1;
-    s.digest = *digest;
-    s.serial = next_serial_++;
-    s.allocated = true;
-    block_slots.push_back(static_cast<std::uint32_t>(*slot));
+  };
+  auto listed = platform::ListPrivateDirectory(dir_);
+  if (!listed) {
+    note(std::format("{}: {}; no spilled entry is kept", kDirectory, Errno(listed.error())));
+    return;  // its slabs are made anew (truncated) as they are needed
   }
-  // The entries: within retention, each block an index; private ones its own.
-  const json::Value entries = At(root, "entries");
-  if (!entries.is_array()) {
-    return Bad("its entries are not a list");
-  }
-  std::vector<std::uint32_t> private_users(slots_.size(), 0);
+  // The records, each on its own: one that does not validate goes alone.
+  std::vector<ReadRecord> records;
+  std::set<std::size_t> slab_files;
   std::size_t expired = 0;
-  std::vector<Entry> adopted;
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    const json::Value v = entries.at(i);
-    if (!durable::HasExactly(
-            v, {"artifact", "layout", "used_unix_ms", "tokens", "shared", "private"}) ||
-        !At(v, "artifact").is_string() || !At(v, "layout").is_string() ||
-        !At(v, "used_unix_ms").is_integer() || !At(v, "used_unix_ms").int64() ||
-        !At(v, "tokens").is_array() || !At(v, "shared").is_array() ||
-        !At(v, "private").is_array()) {
-      return Bad("an entry is not an object of its fields");
-    }
-    Entry e;
-    e.info.artifact = std::string(At(v, "artifact").string());
-    e.info.layout = std::string(At(v, "layout").string());
-    // A last use past this start's clock (it was stepped back) counts as
-    // now, so retention still ends it.
-    e.info.used_unix_ms = std::min(*At(v, "used_unix_ms").int64(), settings_.now_unix_ms);
-    e.info.state = EntryState::kSpilled;
-    e.info.adopted = true;
-    e.persisted = true;
-    const json::Value tokens = At(v, "tokens");
-    e.info.tokens.reserve(tokens.size());
-    for (std::size_t t = 0; t < tokens.size(); ++t) {
-      const auto token = tokens.at(t).int64();
-      if (!tokens.at(t).is_integer() || !token || *token < 0 ||
-          *token > std::numeric_limits<std::int32_t>::max()) {
-        return Bad("an entry's token is not a token ID");
-      }
-      e.info.tokens.push_back(static_cast<std::int32_t>(*token));
-    }
-    for (const auto& [field, shared] : {std::pair{"shared", true}, std::pair{"private", false}}) {
-      const json::Value list = At(v, field);
-      auto& slots = shared ? e.shared : e.privates;
-      for (std::size_t b = 0; b < list.size(); ++b) {
-        const auto block = number(list.at(b));
-        if (!block || *block >= block_slots.size() ||
-            slots_[block_slots[*block]].shared != shared) {
-          return Bad("an entry names a block it cannot have");
-        }
-        const std::uint32_t slot = block_slots[*block];
-        if (!shared && ++private_users[slot] > 1) {
-          return Bad("two entries name one private block");
-        }
-        slots.push_back(slot);
-      }
-    }
-    e.info.shared_blocks = static_cast<std::uint32_t>(e.shared.size());
-    e.info.private_blocks = static_cast<std::uint32_t>(e.privates.size());
-    if (e.info.used_unix_ms <= settings_.now_unix_ms - settings_.retention_ms) {
-      ++expired;
+  for (const platform::DirectoryEntry& entry : *listed) {
+    if (entry.name.ends_with(".tmp")) {
+      std::ignore = platform::RemovePrivate(dir_, entry.name.c_str());  // a crashed write's
       continue;
     }
-    adopted.push_back(std::move(e));
+    if (const auto slab = SlabOf(entry.name); slab && entry.regular) {
+      slab_files.insert(*slab);
+      continue;
+    }
+    const auto number = RecordOfName(entry.name);
+    if (!number) {
+      continue;
+    }
+    next_record_ = std::max<std::uint64_t>(next_record_, std::uint64_t{*number} + 1);
+    auto text = platform::ReadPrivateFile(dir_, entry.name.c_str(), settings_.most_record_bytes);
+    auto record = text ? ParseRecord(*text, settings_, capacity_slots_)
+                       : std::expected<ReadRecord, std::string>(Bad(Errno(text.error())));
+    if (record && record->info.used_unix_ms <= settings_.now_unix_ms - settings_.retention_ms) {
+      ++expired;
+      record = Bad("expired");
+    } else if (!record) {
+      note(std::format("{}: {}; its entry is not kept", entry.name, record.error()));
+    }
+    if (!record) {
+      std::ignore = platform::RemovePrivate(dir_, entry.name.c_str());
+      continue;
+    }
+    record->name = entry.name;
+    records.push_back(std::move(*record));
   }
-  // Valid: the state becomes the store's. Every block counts as used until
-  // the entries that need it are in; then the unwanted ones are freed.
-  used_ = block_slots.size();
-  for (Entry& e : adopted) {
+  // The slabs records name, opened once each (never created here).
+  std::map<std::size_t, platform::PrivateFile> opened;
+  for (const ReadRecord& r : records) {
+    for (const auto& [slab, id] : r.slabs) {
+      if (opened.contains(slab) || !slab_files.contains(slab)) {
+        continue;
+      }
+      const std::string name = SlabName(slab);
+      if (auto file =
+              platform::OpenPrivateFile(dir_, name.c_str(), {.write = true, .direct = true});
+          file) {
+        opened.emplace(slab, *file);
+      }
+    }
+  }
+  // Each record against the slabs and the records adopted before it: its
+  // slabs the very files, its slots within them, a slot one shared block
+  // (one digest) or one entry's private block.
+  struct Held {
+    bool shared = false;
+    Digest digest{};
+  };
+  const std::uint64_t slab_bytes = settings_.slot_bytes * settings_.slab_slots;
+  const auto whole = [&](const platform::PrivateFile& f) {
+    return f.bytes != 0 && f.bytes <= slab_bytes && f.bytes % settings_.slot_bytes == 0;
+  };
+  std::map<std::uint32_t, Held> held;
+  std::vector<ReadRecord> adopted;
+  for (ReadRecord& r : records) {
+    std::string why;
+    for (const auto& [slab, id] : r.slabs) {
+      const auto file = opened.find(slab);
+      if (file == opened.end() || file->second.identity != id || !whole(file->second)) {
+        why = std::format("{} is not the file it names", SlabName(slab));
+        break;
+      }
+    }
+    std::map<std::uint32_t, Held> mine;
+    for (const auto& [list, shared] : {std::pair{&r.shared, true}, std::pair{&r.privates, false}}) {
+      for (const auto& [slot, digest] : *list) {
+        if (!why.empty()) {
+          break;
+        }
+        const std::uint64_t within =
+            std::uint64_t{slot % settings_.slab_slots + 1} * settings_.slot_bytes;
+        const auto file = opened.find(slot / settings_.slab_slots);
+        const auto other = held.find(slot);
+        const auto again = mine.find(slot);
+        if (file == opened.end() || within > file->second.bytes) {
+          why = "a block is past its slab's end";
+        } else if (other != held.end() &&
+                   (!shared || !other->second.shared || other->second.digest != digest)) {
+          why = "a block another entry holds otherwise";
+        } else if (again != mine.end() &&
+                   (!shared || !again->second.shared || again->second.digest != digest)) {
+          why = "it names a block twice";
+        }
+        mine.emplace(slot, Held{.shared = shared, .digest = digest});
+      }
+    }
+    if (!why.empty()) {
+      note(std::format("{}: {}; its entry is not kept", r.name, why));
+      std::ignore = platform::RemovePrivate(dir_, r.name.c_str());
+      continue;
+    }
+    held.insert(mine.begin(), mine.end());
+    adopted.push_back(std::move(r));
+  }
+  // The slabs up to the last an adopted entry needs, in order: a slab file
+  // no entry needs is used as free space if it is whole slots, a sparse one
+  // made in its place otherwise; those past it go.
+  std::size_t needed = 0;
+  for (const auto& [slot, h] : held) {
+    needed = std::max<std::size_t>(needed, (slot / settings_.slab_slots) + 1);
+  }
+  std::vector<bool> from_file;
+  for (std::size_t i = 0; i < needed; ++i) {
+    if (!opened.contains(i) && slab_files.contains(i)) {
+      if (auto file =
+              platform::OpenPrivateFile(dir_, SlabName(i).c_str(), {.write = true, .direct = true});
+          file) {
+        opened.emplace(i, *file);
+      }
+    }
+    if (const auto file = opened.find(i); file != opened.end()) {
+      const platform::PrivateFile f = file->second;
+      opened.erase(file);
+      if (whole(f)) {
+        slabs_.push_back({.name = SlabName(i), .fd = f.fd, .identity = f.identity});
+        from_file.push_back(true);
+        const auto first = static_cast<std::uint32_t>(slots_.size());
+        slots_.resize(slots_.size() + settings_.slab_slots);
+        // Only the slots its file holds within this start's S_spill (it
+        // may have shrunk since: those past it are never used, and what
+        // they hold goes, D-014; no adopted block is there).
+        const std::uint64_t within =
+            std::min<std::uint64_t>(f.bytes / settings_.slot_bytes, capacity_slots_ - first);
+        for (std::uint64_t slot = within; slot < settings_.slab_slots; ++slot) {
+          slots_[first + slot].state = SlotState::kAbsent;
+        }
+        if (within * settings_.slot_bytes < f.bytes &&
+            !platform::DiscardFileRange(f.fd, within * settings_.slot_bytes,
+                                        f.bytes - (within * settings_.slot_bytes))) {
+          ++punch_failures_;
+        }
+        continue;
+      }
+      (void)::close(f.fd);  // no adopted block is in it (whole() held for those)
+    }
+    from_file.push_back(false);
+    if (auto added = AddSlab(/*allocate=*/false); !added) {
+      // Never used: its slots absent (it numbers the slabs after it).
+      slabs_.push_back({.name = SlabName(i), .fd = -1, .identity = {}});
+      slots_.resize(slots_.size() + settings_.slab_slots);
+      for (std::size_t slot = slots_.size() - settings_.slab_slots; slot < slots_.size(); ++slot) {
+        slots_[slot].state = SlotState::kAbsent;
+      }
+    }
+  }
+  for (auto& [slab, file] : opened) {
+    (void)::close(file.fd);
+  }
+  for (const std::size_t slab : slab_files) {
+    if (slab >= needed) {
+      std::ignore = platform::RemovePrivate(dir_, SlabName(slab).c_str());
+    }
+  }
+  // The adopted entries' blocks.
+  for (const auto& [slot, h] : held) {
+    Slot& s = slots_[slot];
+    s.state = SlotState::kPublished;
+    s.shared = h.shared;
+    s.digest = h.digest;
+    s.serial = next_serial_++;
+    s.allocated = true;
+    ++used_;
+  }
+  for (ReadRecord& r : adopted) {
     const EntryId id = next_entry_++;
-    for (const auto& list : {e.shared, e.privates}) {
-      for (const std::uint32_t slot : list) {
-        if (std::ranges::find(slots_[slot].users, id) == slots_[slot].users.end()) {
-          slots_[slot].users.push_back(id);
+    Entry e;
+    e.info = std::move(r.info);
+    e.record = std::move(r.name);
+    e.recorded_used_ms = e.info.used_unix_ms;
+    for (const auto& [list, slots] :
+         {std::pair{&r.shared, &e.shared}, std::pair{&r.privates, &e.privates}}) {
+      for (const auto& [slot, digest] : *list) {
+        slots->push_back(slot);
+        auto& users = slots_[slot].users;
+        if (std::ranges::find(users, id) == users.end()) {
+          users.push_back(id);
         }
       }
     }
     entries_.emplace(id, std::move(e));
   }
-  manifest_ = true;
-  // What free slots hold goes (D-014), a run of them at a time.
+  // What free slots of the slabs found hold goes (D-014), a run of them at
+  // a time (a slab made here listed its own).
   for (std::uint32_t slot = 0; slot < slots_.size();) {
-    if (slots_[slot].state != SlotState::kFree) {
+    if (slots_[slot].state != SlotState::kFree || !from_file[slot / settings_.slab_slots]) {
       ++slot;
       continue;
     }
@@ -1113,23 +1274,9 @@ std::expected<void, std::string> SpillStore::Adopt(std::string_view text,
     }
     slot = end;
   }
-  for (std::uint32_t slot = 0; slot < slots_.size(); ++slot) {
-    if (slots_[slot].state == SlotState::kPublished && slots_[slot].users.empty()) {
-      Free(slot);  // an expired entry's: withdraws the manifest
-    }
+  if (expired != 0) {
+    note(std::format("{} spilled entries past their retention were not kept", expired));
   }
-  // Slab files past those named are not this store's any more.
-  if (auto listed = platform::ListPrivateDirectory(dir_); listed) {
-    for (const platform::DirectoryEntry& entry : *listed) {
-      if (const auto slab = SlabOf(entry.name); slab && *slab >= slabs_.size()) {
-        std::ignore = platform::RemovePrivate(dir_, entry.name.c_str());
-      }
-    }
-  }
-  if (notes != nullptr && expired != 0) {
-    notes->push_back(std::format("{} spilled entries past their retention were not kept", expired));
-  }
-  return {};
 }
 
 }  // namespace llmp::runtime::spill

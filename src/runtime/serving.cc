@@ -103,6 +103,10 @@ static_assert(Llm::kMaxBranches == engine::kMaxRequestSlots);
 static_assert(config::kMaxModelSlots == engine::kMaxRequestSlots);
 static_assert(config::kMaxWaveCostWidths == execution::AdaptiveWaveMode::kMaxWidth);
 constexpr auto kMaintenanceInterval = std::chrono::milliseconds(250);
+// How often idle maintenance keeps the entry spill store (its budget level
+// and new records) and ends its expired entries: retention-policy.md's
+// maintenance interval.
+constexpr auto kEntryPersistInterval = std::chrono::seconds(60);
 
 // ------------------------------------------- conversations kept (D-105)
 
@@ -211,21 +215,26 @@ engine::NodeSettings MakeNodeSettings(const config::NodeConfig& config,
 
 // The spill write budget's settings: 2% of the spill filesystem's capacity
 // a day unless configured, its burst the effective S_spill, the budget
-// within the filesystem's free space less its reserve (D-055 as amended
-// 2026-12-17). A filesystem whose size cannot be read refills nothing
-// unless configured; one whose free space cannot be read has a burst of 0,
-// which disables spill writes. The free space is read at start, before the
-// spill store counts its own files as room (R5b).
+// within the filesystem's free space less its reserve, the entry spill
+// store's own files (`own` bytes) counted as free, since the store reuses
+// them (D-055 as amended 2026-12-17). A filesystem whose size cannot be
+// read refills nothing unless configured; one whose free space cannot be
+// read has a burst of 0, which disables spill writes.
 memory::SpillBudgetSettings SpillWritesFor(const config::NodeConfig& config,
-                                           const config::RuntimeRoles& roles) {
+                                           const config::RuntimeRoles& roles,
+                                           std::uint64_t own = 0) {
   const auto& per_day = config.memory.spill_write_gib_per_day;
   const std::uint64_t filesystem =
       roles.spill.empty() ? 0 : platform::FilesystemCapacityBytes(roles.spill).value_or(0);
-  const std::uint64_t free =
-      roles.spill.empty() ? 0 : platform::FilesystemFreeBytes(roles.spill).value_or(0);
+  std::uint64_t room = 0;
+  if (!roles.spill.empty()) {
+    if (const auto free = platform::FilesystemFreeBytes(roles.spill); free) {
+      room = *free + std::min(own, std::numeric_limits<std::uint64_t>::max() - *free);
+    }
+  }
   return memory::SpillBudgetFor(
       filesystem,
-      memory::EffectiveSpillBytes(std::uint64_t{config.memory.spill_budget_gib} << 30U, free),
+      memory::EffectiveSpillBytes(std::uint64_t{config.memory.spill_budget_gib} << 30U, room),
       per_day.set ? std::optional(per_day.value) : std::nullopt);
 }
 }  // namespace
@@ -1101,6 +1110,9 @@ Status Server::Start(bool snapshot) {
   if (auto kept = PrepareKept(); !kept) {
     return kept;
   }
+  if (auto store = OpenEntryStore(); !store) {
+    return store;
+  }
   // Pageable: virtually reserved and cataloged at the largest need, each model's
   // closure naming only its own prefix, so a swap brings in what the
   // incoming model uses and evicts what only the outgoing one did. Nothing
@@ -1375,9 +1387,23 @@ Status Server::Start(bool snapshot) {
       llm.set_retention(retention_);
       llm.set_source_change([this](const Llm::Branch& branch, SourceChange change) {
         retention_entries_->Changed(branch.model().SourceOf(branch), change);
+        // A spill, a write-back or a drop for the write budget reclaimed
+        // persistable state (ModelResidency::pressure).
+        if (change != SourceChange::kLost) NotePersistableReclaim();
       });
       llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
+      llm.set_spill_writes(
+          {.charge =
+               [this, &llm](const Llm::Branch& branch, std::uint64_t bytes, std::uint64_t restore) {
+                 return ChargeSpillWrite(llm, branch, bytes, restore);
+               },
+           .admits =
+               [this, &llm](const Llm::Branch& branch, std::uint64_t bytes, std::uint64_t restore) {
+                 return SpillWriteAdmits(llm, branch, bytes, restore);
+               },
+           .wrote = [this](std::uint64_t bytes) { spill_writes_.Wrote(bytes); },
+           .pressure = [&llm] { return llm.residency().pressure; }});
       llm.set_prefix_checkpoints(spill_budget_ != 0);
       llm.set_turn_checkpoint_capture(spill_budget_ != 0);
       llm.set_log([this](std::string_view text) { Log(text); });
@@ -1718,8 +1744,67 @@ void Server::AdoptKept() {
   token_memory_.Settle(0, std::chrono::milliseconds{0});
 }
 
+Status Server::OpenEntryStore() {
+  // A command neither adopts nor wipes what the service keeps.
+  if (!options_.keep_conversations || roles_.spill.empty()) {
+    return {};
+  }
+  const int spill = ::open(roles_.spill.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (spill < 0) {
+    return Error(std::format("the spill directory {}: {}", roles_.spill.string(), Errno(errno)));
+  }
+  // S_spill counts the store's own files as free: it reuses them.
+  const memory::SpillBudgetSettings writes =
+      SpillWritesFor(config_, roles_, spill::SpillStore::OnDiskBytes(spill));
+  const bool keep = config_.memory.keep_across_restart && spill_budget_ != 0 &&
+                    platform::RunningExecutableStamp().has_value();
+  std::vector<std::string> notes;
+  auto opened = spill::SpillStore::Open(
+      spill,
+      {.capacity_bytes = writes.burst_bytes,
+       .build = KeptBuild(),
+       .keep_across_restart = keep,
+       .now_unix_ms = NowUnixMs(),
+       .retention_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_).count()},
+      &notes);
+  (void)::close(spill);
+  for (const std::string& note : notes) {
+    Log(std::format("the entry spill store: {}", note));
+  }
+  if (!opened) {
+    return Error(
+        std::format("the entry spill store in {}: {}", roles_.spill.string(), opened.error()));
+  }
+  entry_store_ = std::move(*opened);
+  // The level the process before kept: a restart refills it only for the
+  // wall time since (memory/spill_budget.h).
+  const auto now = Clock::now();
+  spill_writes_ = memory::SpillWriteBudget(writes, now);
+  if (const auto& kept = entry_store_->kept_budget()) {
+    spill_writes_.Restore(*kept, now, NowUnixMs());
+  }
+  next_entry_persist_ = now + kEntryPersistInterval;
+  return {};
+}
+
+void Server::PersistEntryStore() {
+  if (entry_store_ == nullptr) {
+    return;
+  }
+  if (auto kept = entry_store_->Persist(spill_writes_, Clock::now(), NowUnixMs()); !kept) {
+    Log(std::format("the entry spill store: {}", kept.error()));
+  }
+}
+
 void Server::Persist(Clock::time_point deadline, const std::function<void()>& progress) {
-  if (keeper_ == nullptr || !started_ || torn_down_) {
+  if (!started_ || torn_down_) {
+    return;
+  }
+  // The write budget's level (refunds included) and the spilled entries'
+  // records, kept or not as configured, whatever else is kept: after the
+  // spills below, so they are kept too.
+  if (keeper_ == nullptr) {
+    PersistEntryStore();
     return;
   }
   std::size_t spilled = 0;
@@ -1753,7 +1838,9 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
     // fits only by displacing a more recent conversation is not kept.
     // Its whole state counts once spilled, not only what the spill
     // writes.
-    if (held == 0 || held > spill_budget_ ||
+    // Nor is one the spill write budget refuses (asked before anything
+    // is deleted for it): it stays as it is.
+    if (held == 0 || held > spill_budget_ || !SpillWriteAdmits(l, *branch) ||
         !KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
       continue;
     }
@@ -1790,6 +1877,7 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
       progress();
     }
   }
+  PersistEntryStore();
   const StateKeeper::Stats stats = keeper_->stats();
   Log(
       std::format("kept for the next start: {} conversations spilled ({:.1f} MiB); records {} "
@@ -2012,13 +2100,19 @@ Served* Server::Find(std::string_view name) {
 }
 
 void Server::SetResident(Served* m) {
-  for (const auto& model : models_) model->residency_.active = model.get() == m;
+  for (const auto& model : models_) {
+    const bool active = model.get() == m;
+    // A residency begins or ends: its pressure with it.
+    if (active != model->residency_.active) model->residency_.pressure = false;
+    model->residency_.active = active;
+  }
   active_.clear();
   if (m != nullptr) active_.push_back(m);
   current_ = m;
 }
 
 void Server::AddResident(Served& m) {
+  if (!m.residency_.active) m.residency_.pressure = false;  // a residency begins
   m.residency_.active = true;
   std::erase(active_, &m);
   active_.push_back(&m);  // the most recently activated last
@@ -2065,8 +2159,15 @@ Status Server::OpenLane(Served& m) {
 
 void Server::Deactivate(Served& m) {
   m.residency_.active = false;
+  m.residency_.pressure = false;  // its residency ends
   std::erase(active_, &m);
   if (current_ == &m) current_ = nullptr;
+}
+
+void Server::NotePersistableReclaim() {
+  // Memory is node-wide: whichever model's state went out, every active
+  // model is under pressure.
+  for (Served* active : active_) active->residency_.pressure = true;
 }
 
 ModelRegistrationState Server::RegistrationState(std::string_view name) const {
@@ -2319,6 +2420,16 @@ void Server::Maintain() {
   // turn while a followed cost moved (DeepSeek V4 C4, SpeedPolicy-1). Costs
   // already take effect in the driver as its waves settle them.
   if (!HasActiveTurnWork()) RecordCalibrations();
+  if (entry_store_ != nullptr && now >= next_entry_persist_ && !HasActiveTurnWork()) {
+    next_entry_persist_ = now + kEntryPersistInterval;
+    const auto kept_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_);
+    if (const auto ended = entry_store_->SweepExpired(NowUnixMs(), kept_ms.count());
+        !ended.empty()) {
+      Log(std::format("deleted {} spilled entries past their retention of {} h", ended.size(),
+                      config_.memory.retention_hours));
+    }
+    PersistEntryStore();
+  }
   if (policy_.idle_release && !HasActiveTurnWork()) {
     const auto idle_limit = std::chrono::seconds(config_.memory.idle_release_seconds.value);
     if (now >= last_activity_ + idle_limit && (resident() != nullptr || AnyResidentState())) {

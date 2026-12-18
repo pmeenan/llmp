@@ -72,12 +72,14 @@ std::uint64_t Server::SpilledBytes(SpillView view) {
         m.get() != view.in && (view.Out(m.get()) || m->residency().written_back);
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) {
+        // A conversation a swap drops instead writes nothing back.
+        const bool dropping = view.dropping != nullptr && view.dropping->contains(*b);
         // Otherwise its spilled conversations, and the files restored ones
         // keep for their next (incremental) spill: not the incoming model's
         // (its conversations stop counting once it is resident), nor those
         // of the one about to spill, whose whole state the caller counts.
         const bool retained = m.get() != view.in && *b != view.spilling;
-        bytes += written_back
+        bytes += written_back && !dropping
                      ? l.StateBytes(**b)
                      : l.SpilledStateBytes(**b) + (retained ? l.RetainedSpillBytes(**b) : 0);
       }
@@ -102,11 +104,14 @@ void Server::ForEachDeletableSpill(
           (older_than && l.LastUsed(**b) >= *older_than)) {
         continue;
       }
-      const std::uint64_t counted = written_back ? l.StateBytes(**b) : l.SpilledStateBytes(**b);
+      // Counted as SpilledBytes counts it: one a swap drops instead holds
+      // only its files on disk.
+      const bool whole = written_back && (view.dropping == nullptr || !view.dropping->contains(*b));
+      const std::uint64_t counted = whole ? l.StateBytes(**b) : l.SpilledStateBytes(**b);
       if (counted != 0) {
         each(l, **b, counted, false);
       } else if (const std::uint64_t retained =
-                     written_back || *b == view.spilling ? 0 : l.RetainedSpillBytes(**b);
+                     whole || *b == view.spilling ? 0 : l.RetainedSpillBytes(**b);
                  retained != 0) {
         each(l, **b, retained, true);
       }
@@ -147,6 +152,50 @@ std::uint64_t Server::TurnCheckpointBytes(bool held_only) {
     }
   }
   return checkpoints;
+}
+
+bool Server::WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                          std::uint64_t restore, Clock::time_point now) {
+  // Worth writing (D-055's value gate), a paused request's state too: its
+  // tokens are known, so recomputing it is the alternative.
+  const RuntimeTuningRecord& tuning = pager_tuning_.record();
+  const double spill_rate = tuning.spill_samples > 0 && tuning.spill_bytes_per_sec > 0.0
+                                ? tuning.spill_bytes_per_sec
+                                : kSpillBytesPerSecond;
+  const double restore_rate = tuning.restore_samples > 0 && tuning.restore_bytes_per_sec > 0.0
+                                  ? tuning.restore_bytes_per_sec
+                                  : kRestoreBytesPerSecond;
+  const double recompute = static_cast<double>(branch.history().size()) *
+                           model.settings().recompute_ms_per_token.value / 1000.0;
+  return spill_writes_.WorthSpilling(recompute, static_cast<double>(bytes) / spill_rate,
+                                     static_cast<double>(restore) / restore_rate, now);
+}
+
+bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                              std::uint64_t restore) {
+  const auto now = Clock::now();
+  return bytes == 0 ||
+         (WorthWriting(model, branch, bytes, restore, now) && spill_writes_.Covers(bytes, now));
+}
+
+bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch) {
+  const std::uint64_t bytes = model.SpillWriteBytes(branch);
+  return SpillWriteAdmits(model, branch, bytes, std::max(bytes, model.ResidentStateBytes(branch)));
+}
+
+bool Server::ChargeSpillWrite(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                              std::uint64_t restore) {
+  if (bytes == 0) {
+    return true;  // nothing newly written
+  }
+  const auto now = Clock::now();
+  if (!WorthWriting(model, branch, bytes, restore, now)) {
+    return false;
+  }
+  if (entry_store_ != nullptr) {
+    return entry_store_->Charge(spill_writes_, bytes, now, serving_support::NowUnixMs());
+  }
+  return spill_writes_.TryCharge(bytes, now);
 }
 
 bool Server::TrimTurnCheckpoints(std::uint64_t extra, SpillView view) {
@@ -432,15 +481,22 @@ struct Server::Reclamation {
   // a swap would (M6 P4): its whole conversation state written back within
   // the spill budget, the model sent out (inactive), its state restored at
   // its next activation. One candidate a model (kParkedModel), offered only
-  // while the budget could hold the write-back. Merge point with R5b1: a
-  // write the budget refuses (ChargeSpillWrite) drops the parked state
-  // instead (DropUnwritten) and its request recomputes on resume.
+  // while the budget could hold the write-back. Each conversation's
+  // write-back is charged to the spill write budget as a swap's
+  // (EvictPaged): an idle one it refuses is dropped instead (DropUnwritten,
+  // the miss reason `write budget`), priced so (its recompute) and not
+  // counted on disk; while it would refuse the parked request's own (a
+  // live session, never dropped under it) the candidate is not offered.
   static constexpr std::uint64_t kParkedModel = ~std::uint64_t{0};
   void AddParkedCandidate(std::uint32_t i, std::vector<memory::ReclaimCandidate>& candidates) {
     auto& l = static_cast<Llm&>(*server.models_[i]);
+    const std::array<Llm*, 1> one{&l};
+    const std::set<const Llm::Branch*> dropping = server.PlannedDrops(one);
     bool parked = false;
     std::uint64_t bytes = 0;
     std::uint64_t writes = 0;
+    std::uint64_t restored = 0;
+    double recompute = 0;
     const Llm::Branch* latest = nullptr;
     for (std::size_t slot = 0; slot < l.branches(); ++slot) {
       auto b = l.branch(slot);
@@ -449,10 +505,18 @@ struct Server::Reclamation {
       if (held == 0) continue;
       parked = parked || !l.BranchIdle(**b);
       bytes += held;
-      writes += l.SpillWriteBytes(**b);
+      if (dropping.contains(*b)) {
+        recompute += static_cast<double>((*b)->history().size()) *
+                     l.settings().recompute_ms_per_token.value / 1000.0;
+      } else {
+        writes += l.SpillWriteBytes(**b);
+        restored += held;
+      }
       if (latest == nullptr || l.LastUsed(**b) > l.LastUsed(*latest)) latest = *b;
     }
-    if (!parked || !server.SpillBudgetFits(0, {.out = &l})) return;
+    if (!parked || Server::LiveDrop(dropping) ||
+        !server.SpillBudgetFits(0, {.out = &l, .dropping = &dropping}))
+      return;
     candidates.push_back(
         {.kind = memory::ReclaimKind::kIdleState,
          .owner = i,
@@ -460,17 +524,25 @@ struct Server::Reclamation {
          .bytes = bytes,
          .last_use = static_cast<std::uint64_t>(l.LastUsed(*latest).time_since_epoch().count()),
          .restore_seconds = (static_cast<double>(writes) / spill_rate) +
-                            (static_cast<double>(bytes) / restore_rate),
+                            (static_cast<double>(restored) / restore_rate) + recompute,
          .running = false});
     memory::SetUse(candidates.back(), l.LastStamp(*latest));
   }
 
   // Takes a kParkedModel candidate: what its write-back freed.
   std::uint64_t TakeParked(Served& owner) {
-    if (!owner.residency().active || Running(&owner) || &owner == server.current_ || !owner.llm() ||
-        !server.KeepWithinSpillBudget(0, {.out = &owner}))
+    if (!owner.residency().active || Running(&owner) || &owner == server.current_ || !owner.llm())
       return 0;
     auto& l = static_cast<Llm&>(owner);
+    // The spill budget's room first, less what the write budget will drop
+    // (as a swap's preflight): EvictPaged charges each write-back, or drops
+    // it, only once that room is made, and gives back a charge whose write
+    // never started.
+    const std::array<Llm*, 1> one{&l};
+    const std::set<const Llm::Branch*> dropping = server.PlannedDrops(one);
+    if (Server::LiveDrop(dropping) ||
+        !server.KeepWithinSpillBudget(0, {.out = &owner, .dropping = &dropping}))
+      return 0;
     const auto before = Occupancy();
     if (auto drained = l.DrainPipelined(/*discard_if_ran=*/false); !drained) {
       server.Log(std::format("{}'s parked state: {}", owner.name(), drained.error()));
@@ -665,10 +737,15 @@ struct Server::Reclamation {
                              {.spill_rate = spill_rate,
                               .restore_rate = restore_rate,
                               .spill_budget = server.spill_budget_,
-                              .spill_room =
-                                  [this](const Llm::Branch& branch, std::uint64_t bytes) {
-                                    return server.SpillRoomSeconds(bytes, {.spilling = &branch});
-                                  }},
+                              .spill_room = [this, of = static_cast<Llm*>(active)](
+                                                const Llm::Branch& branch,
+                                                std::uint64_t bytes) -> std::optional<double> {
+                                // A write the budget refuses is a drop.
+                                if (!server.SpillWriteAdmits(*of, branch)) {
+                                  return std::nullopt;
+                                }
+                                return server.SpillRoomSeconds(bytes, {.spilling = &branch});
+                              }},
                              candidates);
       if (!Running(active) && active != server.current_) AddParkedCandidate(i, candidates);
     }
@@ -684,18 +761,7 @@ struct Server::Reclamation {
     }
   }
 
-  std::optional<std::uint64_t> Occupancy() {
-    std::optional<std::uint64_t> total;
-    if (!server.node_.Call(
-            [&]() -> Status {
-              total = server.node_.catalog().OccupancyOf(server.node_.domain()).Total().value();
-              return {};
-            },
-            "sizing a reclaim's catalog charge")) {
-      return std::nullopt;
-    }
-    return total;
-  }
+  std::optional<std::uint64_t> Occupancy() { return CatalogOccupancy(server.node_); }
 
   std::uint64_t Take(const memory::ReclaimCandidate& c) {
     const SwapPhaseTimer timer(diagnostic ? &server.swap_host_phases_.take_seconds : nullptr);
@@ -779,23 +845,36 @@ struct Server::Reclamation {
       if (held == 0) {
         return 0;  // gone meanwhile: nothing to give back
       }
-      if (held <= server.spill_budget_ && server.KeepWithinSpillBudget(held, {.spilling = *b})) {
-        const auto before = Occupancy();
-        if (auto spilled = idle_owner->SpillIdle(**b); spilled) {
-          got = c.bytes;
-        } else {
+      // Within the spill write budget, asked first: nothing is deleted for
+      // a write it refuses (dropped instead, with the reason `write budget`).
+      const bool writable = server.SpillWriteAdmits(*idle_owner, **b);
+      // Each way it goes is credited with what it actually freed (its
+      // eviction or discard has landed): none of a state already out of
+      // residence (a lease that could not page it in asked for this room),
+      // none of blocks other holders keep. A victim that gives back less
+      // than its count leaves the rest to the next round, or the room is
+      // refused.
+      got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
+        if (held <= server.spill_budget_ && writable &&
+            server.KeepWithinSpillBudget(held, {.spilling = *b})) {
+          const Status spilled = idle_owner->SpillIdle(**b);
+          if (spilled) return c.bytes;
           server.Log(std::format("{}'s idle conversation in slot {}: {}", idle_owner->name(), c.id,
                                  spilled.error()));
           // A spill that failed part way counts as spilled (its slot is out
-          // of every closure) though some of it stays resident: what it
-          // actually freed, never its whole state.
-          const auto after = Occupancy();
-          got = before && after ? *before - std::min(*before, *after) : 0;
+          // of every closure) though some of it stays resident: never its
+          // whole state.
+          return 0;
         }
-      } else if (auto released = (*b)->ReleaseIdleState(); released) {
-        got = c.bytes;
+        if (auto released = !writable && !(*b)->HeldByContinuation() ? (*b)->DropUnwritten()
+                                                                     : (*b)->ReleaseIdleState();
+            !released) {
+          return std::nullopt;
+        }
         ++dropped;
-      }
+        server.NotePersistableReclaim();  // dropped for room: pressure
+        return c.bytes;
+      });
     } else {
       const std::optional<std::uint64_t> before_charge = Occupancy();
       got = server.models_[c.owner]->Reclaim(c.kind, c.id);
@@ -1164,22 +1243,33 @@ std::uint64_t Server::SharedFloor() const {
 }
 
 std::uint64_t Server::RelieveRefusedState(std::uint64_t needed, std::string_view why) {
-  std::uint64_t freed = Reclaim(needed, true, why);
-  if (freed >= needed || !policy_.shrink_budget || configured_budget_ == 0) return freed;
+  // Room is what the budget leaves: while more than it is occupied (a
+  // budget lowered below what is held, as shared mode's shrink may), the
+  // excess goes first, so it is asked for with the need, and only what is
+  // made past it relieves the refusal (a drop that frees a little of the
+  // excess makes no room).
+  const std::optional<std::uint64_t> occupied = CatalogOccupancy(node_);
+  if (!occupied) return 0;
+  const std::uint64_t budget = node_.budget().value();
+  const std::uint64_t over = *occupied > budget ? *occupied - budget : 0;
+  const auto past = [over](std::uint64_t made) { return made > over ? made - over : 0; };
+  const std::uint64_t want = needed > UINT64_MAX - over ? UINT64_MAX : needed + over;
+  std::uint64_t freed = Reclaim(want, true, why);
+  if (freed >= want || !policy_.shrink_budget || configured_budget_ == 0) return past(freed);
   // Shared mode, the budget shrunk by pressure from outside: the state a
   // request holds is its own (D-050), so its growth is lent the budget back
   // (toward the configured one) rather than refused or kept waiting; the
   // floor then holds it (SharedFloor).
   const std::uint64_t current = node_.budget().value();
-  const std::uint64_t lifted = LiftSharedBudget(current, configured_budget_, needed - freed);
-  if (lifted <= current) return freed;
+  const std::uint64_t lifted = LiftSharedBudget(current, configured_budget_, want - freed);
+  if (lifted <= current) return past(freed);
   const auto applied = node_.SetBudget(base::Bytes(lifted));
-  if (!applied || applied->value() <= current) return freed;
+  if (!applied || applied->value() <= current) return past(freed);
   budget_ = applied->value();
   // Kept for the retry: a shrink in the maintenance before it would take
   // back what was lent (the floor holds the state only once it has grown).
   lent_at_ = Clock::now();
-  return LiftRelief(needed, freed, current, budget_, configured_budget_);
+  return past(LiftRelief(want, freed, current, budget_, configured_budget_));
 }
 
 std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
@@ -1215,6 +1305,15 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   const std::uint64_t landed = free_after > free_before ? free_after - free_before : 0;
   if (landed >= needed) return landed;
   const std::uint64_t short_of = needed - landed;
+  // Room is what the budget leaves (RelieveRefusedState's rule): while more
+  // than it is occupied, the excess is asked for with the shortfall, all of
+  // it or nothing, and only what is made past it is room (with an excess,
+  // nothing landed: free was none before and after).
+  const std::optional<std::uint64_t> occupied = CatalogOccupancy(node_);
+  if (!occupied) return landed;
+  const std::uint64_t budget = node_.budget().value();
+  const std::uint64_t over = *occupied > budget ? *occupied - budget : 0;
+  const std::uint64_t ask = short_of > UINT64_MAX - over ? UINT64_MAX : short_of + over;
   // Every active model's idle conversations (co-resident placements, M6
   // P4), each priced at the rates the reclaim order prices its spill at:
   // its measured ones once a GiB has moved, else the GB10's.
@@ -1224,6 +1323,13 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
     auto& model = static_cast<Llm&>(*models_[i]);
     IdleStateRates rates{.spill_rate = kSpillBytesPerSecond,
                          .restore_rate = kRestoreBytesPerSecond};
+    // No spilled conversation is deleted for this room (below): a spill's
+    // room costs nothing more, unless the spill write budget refuses it.
+    rates.spill_room = [this, of = &model](const Llm::Branch& branch,
+                                           std::uint64_t) -> std::optional<double> {
+      if (!SpillWriteAdmits(*of, branch)) return std::nullopt;
+      return 0.0;
+    };
     const Llm::SpillStats& s = model.spill_stats();
     constexpr std::uint64_t kEnough = std::uint64_t{1} << 30U;
     if (s.spilled_bytes >= kEnough && s.spill_seconds > 0)
@@ -1237,7 +1343,7 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   // conversation deleted, no turn checkpoint trimmed for it (D3a-k).
   const std::uint64_t spilled_now = SpilledBytes({});
   const std::uint64_t checkpoints = TurnCheckpointBytes();
-  const auto victims = RoomVictims(owners, short_of, [&](std::uint64_t bytes) {
+  const auto victims = RoomVictims(owners, ask, [&](std::uint64_t bytes) {
     return TurnCheckpointFits(spill_budget_, spilled_now, checkpoints, bytes);
   });
   if (victims.empty()) {
@@ -1255,14 +1361,14 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
     ~Guard() { active = false; }
   } guard{reclaiming_};
   const std::uint64_t spilled = SpillForRoom(victims);
-  const std::uint64_t made = landed + spilled;
+  const std::uint64_t made = landed + (spilled > over ? spilled - over : 0);
   const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
   // Counts and bytes only (D-014).
-  Log(
-      std::format("room for {}: {:.1f} MiB short ({:.1f} MiB landed from a release tail); {} idle "
-                  "conversations chosen, {:.1f} MiB spilled{}",
-                  why, mib(short_of), mib(landed), victims.size(), mib(spilled),
-                  made < needed ? "; a spill failed and the rest were not tried" : ""));
+  Log(std::format(
+      "room for {}: {:.1f} MiB short ({:.1f} MiB landed from a release tail, {:.1f} MiB occupied "
+      "past the budget); {} idle conversations chosen, {:.1f} MiB freed{}",
+      why, mib(short_of), mib(landed), mib(over), victims.size(), mib(spilled),
+      made < needed ? "; short (a spill failed, or freed less than its state counted)" : ""));
   if (spilled != 0) platform::ReleaseFreeHeap();
   return made;
 }
@@ -1370,7 +1476,10 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     const std::uint64_t held = l->ResidentStateBytes(*branch);
     if (held == 0) continue;
     went.insert(l);
-    if (spill_budget_ > 0 && held <= spill_budget_ &&
+    // Within the spill write budget, asked first: nothing is deleted for a
+    // write it refuses (dropped instead, with the reason `write budget`).
+    const bool writable = SpillWriteAdmits(*l, *branch);
+    if (spill_budget_ > 0 && held <= spill_budget_ && writable &&
         KeepWithinSpillBudget(held, {.spilling = branch}, l->LastUsed(*branch))) {
       if (auto spilled = l->SpillIdle(*branch); spilled) {
         report.spilled_bytes += held;
@@ -1380,7 +1489,8 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
               std::format("releasing state of {}: {}", l->name(), released.error()));
         }
       }
-    } else if (auto released = branch->ReleaseIdleState(); !released) {
+    } else if (auto released = writable ? branch->ReleaseIdleState() : branch->DropUnwritten();
+               !released) {
       return std::unexpected(std::format("releasing state of {}: {}", l->name(), released.error()));
     }
   }

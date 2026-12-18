@@ -180,6 +180,25 @@ TEST_F(ServingRetentionTest, ALostSourceEndsItsEntriesAndASpillDropsOnlyTheirCla
   EXPECT_EQ(dropped.size(), 2U);
 }
 
+TEST_F(ServingRetentionTest, AStateDroppedForTheWriteBudgetEndsItsEntriesWithThatReason) {
+  auto a = Admit(Seq(1, 10), kT0);
+  const auto ea = Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry;
+  ASSERT_TRUE(ea);
+
+  retention->Changed(branch0, rt::SourceChange::kRefused);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  EXPECT_EQ(retention->index().Get(*ea), nullptr);
+  auto again = Seq(1, 12);
+  again.push_back(9);
+  const auto miss = Admit(again, kT0);
+  EXPECT_FALSE(miss.lookup.hit.has_value());
+  EXPECT_EQ(miss.lookup.reason, rt::MissReason::kWriteBudget);
+  retention->Drop(miss.id);
+  // The release that follows loses nothing more.
+  retention->Changed(branch0, rt::SourceChange::kLost);
+  EXPECT_EQ(dropped.size(), 1U);
+}
+
 TEST_F(ServingRetentionTest, ExpiryAndCloseDropEveryClaimOnce) {
   rt::RetentionBounds bounds;
   bounds.continuation_idle = hours(2);

@@ -151,8 +151,10 @@ void ServingRetention::Changed(EntrySource source, SourceChange change) {
   for (auto& [id, entry] : sources_) {
     if (entry.branch != source) continue;
     Unclaim(entry);
-    if (change == SourceChange::kLost) {
-      if (auto ended = index_.End(id, MissReason::kEvicted)) lost.push_back(*ended);
+    if (change != SourceChange::kSpilled) {
+      const MissReason reason =
+          change == SourceChange::kRefused ? MissReason::kWriteBudget : MissReason::kEvicted;
+      if (auto ended = index_.End(id, reason)) lost.push_back(*ended);
     }
   }
   Ended(lost);

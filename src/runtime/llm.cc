@@ -326,6 +326,7 @@ Llm::Branch::~Branch() {
 Status Llm::Branch::Clear() { return model_.Clear(*this); }
 
 Status Llm::Branch::ReleaseIdleState() { return model_.ReleaseIdleState(*this); }
+Status Llm::Branch::DropUnwritten() { return model_.DropUnwritten(*this); }
 
 bool Llm::Branch::spilled() const { return model_.SpilledFor(*this); }
 
@@ -1853,6 +1854,20 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   // What it writes (only what changed since its last spill): the measured
   // rate's bytes.
   const std::uint64_t bytes = SpillWriteBytesFor(branch);
+  // Worth its writes and within the spill write budget, or dropped
+  // instead (a member set aside: cleared by its caller, recomputed).
+  if (spill_writes_.charge &&
+      !spill_writes_.charge(branch, bytes, std::max(bytes, ResidentStateBytes(branch)))) {
+    constexpr std::string_view kRefused = "the spill write budget refuses its write-back";
+    if (set_aside) {
+      return Error(std::string(kRefused));
+    }
+    // A paused request's too: it prefills its tokens again when it resumes.
+    if (auto released = DropUnwritten(branch); !released) {
+      return Error(std::format("{}; clearing it instead: {}", kRefused, released.error()));
+    }
+    return Error(std::format("{}: cleared instead", kRefused));
+  }
   const auto started = Clock::now();
   SourceChanged(branch, SourceChange::kSpilled);
   if (auto spilled = SpillFor(branch); !spilled) {
@@ -1868,6 +1883,9 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   ++spill_stats_.spills;
   spill_stats_.spilled_bytes += bytes;
   spill_stats_.spill_seconds += Seconds(Clock::now() - started);
+  if (spill_writes_.wrote) {
+    spill_writes_.wrote(bytes);
+  }
   if (base::trace::Enabled()) {
     base::trace::RecordSpan(base::trace::Track::kState, "spill", name(), base::trace::Ns(started),
                             base::trace::Now(), {{.key = "bytes", .value = bytes}});
@@ -1975,6 +1993,15 @@ Status Llm::ReleaseIdleState(Branch& branch) {
   if (branch.HeldByContinuation()) {
     return Error("an in-flight continuation holds this conversation's state");
   }
+  return DropState(branch);
+}
+
+Status Llm::DropUnwritten(Branch& branch) {
+  SourceChanged(branch, SourceChange::kRefused);
+  return DropState(branch);
+}
+
+Status Llm::DropState(Branch& branch) {
   CheckIdleGeneration(branch);
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
@@ -2045,8 +2072,25 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
     if (padded > most - file_bytes) return {};
     file_bytes += padded;
   }
+  // A reuse cache, written only under memory pressure, unless the
+  // conversation is kept across a restart (D-105: a durability write the
+  // configuration opts into; D-055 as amended 2026-12-17).
+  if (kept_.keeper == nullptr && spill_writes_.pressure && !spill_writes_.pressure()) {
+    return {};
+  }
+  // Within the spill write budget, asked before the disk budget's room is
+  // made (older checkpoints deleted) for a file the budget would refuse.
+  if (spill_writes_.admits && !spill_writes_.admits(branch, file_bytes, file_bytes)) {
+    return {};
+  }
   if (checkpoint_admission_ && !checkpoint_admission_(file_bytes)) {
     return {};  // the disk budget has no room for this optional cache
+  }
+  // Charged here, nothing else refusing it before the write; a capture
+  // that fails after keeps its charge (it may have written some), and one
+  // that succeeds counts as written.
+  if (spill_writes_.charge && !spill_writes_.charge(branch, file_bytes, file_bytes)) {
+    return {};
   }
   // Staging can synchronously reclaim idle state after the admission.
   // Hold its disk capacity in the branch's accounting throughout capture;
@@ -2103,6 +2147,9 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
                             .taps = runner_->SaveTapRows(Slot(branch))};
   branch.turn_checkpoints_.push_back(std::move(checkpoint));
   capacity.bytes = 0;  // its retained file now carries the charge
+  if (spill_writes_.wrote) {
+    spill_writes_.wrote(file_bytes);  // written: counted like every budget write
+  }
   // The kept record's format bound; the disk's is the spill budget's
   // (Server::TrimTurnCheckpoints, between units).
   if (branch.turn_checkpoints_.size() > kept::kMostCheckpoints) {
@@ -2618,6 +2665,16 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
     if (padded > most - file_bytes) return {};
     file_bytes += padded;
   }
+  // A reuse cache: written only under memory pressure (D-055 as amended
+  // 2026-12-17).
+  if (spill_writes_.pressure && !spill_writes_.pressure()) {
+    return {};
+  }
+  // Within the spill write budget, asked before older checkpoints are
+  // dropped to make room for a file the budget would refuse.
+  if (spill_writes_.admits && !spill_writes_.admits(branch, file_bytes, file_bytes)) {
+    return {};
+  }
   if (checkpoint_admission_) {
     (void)ExpireSharedPrefixCheckpoints(Clock::now());
     while (!checkpoint_admission_(file_bytes)) {
@@ -2643,6 +2700,12 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
   std::vector<std::int32_t> tokens;
   if (!ReserveTokens(branch, tokens, tokens_charge, position)) {
     return {};
+  }
+  // Charged once nothing else can refuse it before the write: a capture
+  // that fails after it keeps its charge (it may have written some).
+  if (spill_writes_.charge && !spill_writes_.charge(branch, file_bytes, file_bytes)) {
+    ReleaseTokens(tokens, tokens_charge);
+    return {};  // the spill write budget has none for this optional cache
   }
   tokens.assign(branch.history_.begin(), branch.history_.end());
 
@@ -2692,6 +2755,9 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
   shared_prefix_checkpoints_.push_back(std::move(cp));
   prefix_index_.Insert(key, handle, now, now, 0);
   capacity.bytes = 0;
+  if (spill_writes_.wrote) {
+    spill_writes_.wrote(file_bytes);  // written: counted like every budget write
+  }
   return {};
 }
 

@@ -113,6 +113,7 @@
 #include "runtime/retention_serving.h"
 #include "runtime/runtime_tuning_store.h"
 #include "runtime/snapshot_store.h"
+#include "runtime/spill_store.h"
 #include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
 #include "runtime/watchdog.h"
@@ -355,6 +356,12 @@ struct ModelResidency {
   // its conversation state back: all of it is on disk until its next
   // activation restores it (Server::SpilledBytes counts it whole).
   bool written_back = false;
+  // Memory pressure (D-055 as amended 2026-12-17): during this residency
+  // the server reclaimed persistable state (spilled, wrote back or dropped
+  // an idle conversation's state to make room), any active model's, as
+  // memory is node-wide (Server::NotePersistableReclaim). Cleared when the
+  // model becomes active and when it stops being so.
+  bool pressure = false;
 };
 
 // A configured model on the node.
@@ -711,6 +718,12 @@ class Llm : public Served {
     // Clears an idle branch's retained state (its finished conversation's
     // reuse cache) while it is outside the selected cohort.
     Status ReleaseIdleState();
+    // Drops its state because its write-back was refused (the spill write
+    // budget or its value gate, D-055): its entries end with the miss
+    // reason `write budget`. A paused request's too: its continuation
+    // keeps every token and input (ChatResume), so it prefills them again
+    // when it resumes.
+    Status DropUnwritten();
     // Whether its state is spilled (Llm::SpillIdle): resident again only
     // once its next prompt's first unit restores it.
     bool spilled() const;
@@ -1083,6 +1096,29 @@ class Llm : public Served {
   void set_checkpoint_admission(std::function<bool(std::uint64_t)> admit) {
     checkpoint_admission_ = std::move(admit);
   }
+  // The spill write budget (D-055 as amended 2026-12-17; Server's
+  // ChargeSpillWrite): `charge` asks, before a slot's write-back or a
+  // checkpoint's file is written, whether `bytes` (what it newly writes;
+  // the branch whose state it is, if any) are worth writing and within
+  // the budget, charging them if so; `admits` asks the same without
+  // charging (before room is made for a checkpoint, so nothing is deleted
+  // for one the budget refuses); `wrote` reports a write-back's bytes
+  // once it retired whole. A refused write-back drops the state instead
+  // (`write budget`), a refused checkpoint is not made. Unset: no budget.
+  // Each is asked with the conversation the write is cut from, the bytes
+  // it newly writes and the bytes its restore would read.
+  struct SpillWrites {
+    std::function<bool(const Branch& branch, std::uint64_t bytes, std::uint64_t restore)> charge;
+    std::function<bool(const Branch& branch, std::uint64_t bytes, std::uint64_t restore)> admits;
+    std::function<void(std::uint64_t bytes)> wrote;
+    // Whether the model is under memory pressure (ModelResidency::pressure):
+    // a reuse cache's checkpoint (a shared prefix's, a turn's of a
+    // conversation not kept across a restart) is written only then; a kept
+    // conversation's turn checkpoints (D-105) are durability writes the
+    // configuration opts into, exempt. Unset: always.
+    std::function<bool()> pressure;
+  };
+  void set_spill_writes(SpillWrites writes) { spill_writes_ = std::move(writes); }
   // After a capacity refusal of `branch` (StateRefusedFor): the bytes its
   // refused growth or restore asked for (0: unknown).
   std::uint64_t RefusedBytes(const Branch& branch) const {
@@ -2279,6 +2315,9 @@ class Llm : public Served {
   Status Clear(Branch& branch, const PromptSession* prompt = nullptr,
                Conversation conversation = Conversation::kNew);
   Status ReleaseIdleState(Branch& branch);
+  Status DropUnwritten(Branch& branch);
+  // ReleaseIdleState's and DropUnwritten's release, whoever holds it.
+  Status DropState(Branch& branch);
   void Forget(Branch& branch, const PromptSession* prompt = nullptr);
   // Immediately doubles max_rows_ when an un-overridden adaptive model sees a
   // long remaining prompt (>= threshold) with >= 8 GiB free VRAM, provided the
@@ -2368,6 +2407,7 @@ class Llm : public Served {
   bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
   bool prefix_checkpoints_ = true;       // set_prefix_checkpoints
   std::function<bool(std::uint64_t)> checkpoint_admission_;
+  SpillWrites spill_writes_;
   std::list<SharedPrefixCheckpoint> shared_prefix_checkpoints_;
   std::uint64_t next_shared_prefix_handle_ = 1;
   std::uint64_t shared_prefix_capture_bytes_ = 0;
@@ -2735,10 +2775,23 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
 std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint64_t needed,
                                       const IdleStateRates& rates,
                                       const std::function<bool(std::uint64_t)>& fits);
+// The node's catalog occupancy in its domain (Total, as the budget counts
+// it); nullopt when the node cannot be asked.
+std::optional<std::uint64_t> CatalogOccupancy(engine::PagedNode& node);
+// Runs one reclaim `step` and credits what it actually freed: the drop in
+// `node`'s catalog occupancy across it. None of a state already out of
+// residence (counted state the node evicted unspilled: ResidentStateBytes
+// still counts it), none of blocks other holders keep. `step` returns
+// nullopt when nothing went (credited nothing, unmeasured), else what to
+// credit only when occupancy cannot be measured (no node, or it cannot be
+// asked).
+std::uint64_t MeasuredFree(engine::PagedNode* node,
+                           const std::function<std::optional<std::uint64_t>()>& step);
 // Spills `victims` in order with `spill` (Llm::SpillIdle when empty),
 // stopping at the first that fails (a spill that fails part way drops that
-// conversation, Llm::SpillIdle); earlier spills stay. What it spilled, as
-// counted (ResidentStateBytes before each spill).
+// conversation, Llm::SpillIdle); earlier spills stay. What it freed, each
+// spill or drop credited as MeasuredFree measures it on the victim's node
+// (its counted ResidentStateBytes only when that cannot be measured).
 std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
                            const std::function<Status(Llm::Branch&)>& spill = {});
 std::uint64_t SpillForRoom(Llm& model, std::span<Llm::Branch* const> victims,
@@ -2784,6 +2837,9 @@ struct SpillView {
   // restore are part of the whole state the caller's `extra` counts, so
   // they are neither counted again nor released to make its room.
   const Llm::Branch* spilling = nullptr;
+  // The outgoing model's conversations a swap will drop, not write back
+  // (the spill write budget refuses them): only their files on disk count.
+  const std::set<const Llm::Branch*>* dropping = nullptr;
 };
 
 // Whether `needed` bytes are free (`free`, unknown: yes), or `reclaim` of
@@ -3117,11 +3173,35 @@ class Server {
   // that moves while weights or state page in. Any thread.
   std::uint64_t page_in_events() const { return times_.events(); }
   // The spill write budget (D-055 as amended 2026-12-17;
-  // memory/spill_budget.h), sized at construction from the spill
-  // filesystem's capacity, S_spill and `[memory] spill_write_gib_per_day`.
-  // Driver only. The entry spill store charges it (R5b).
+  // memory/spill_budget.h), sized from the spill filesystem's capacity,
+  // S_spill (the entry store's own files counted as free) and
+  // `[memory] spill_write_gib_per_day`, its level the one the process
+  // before kept (OpenEntryStore). Every spill write is charged to it: the
+  // entry store's, the slots' write-backs (Llm::Spill, a swap's) and
+  // turn and shared-prefix checkpoints (ChargeSpillWrite). Driver only.
   memory::SpillWriteBudget& spill_writes() { return spill_writes_; }
   const memory::SpillWriteBudget& spill_writes() const { return spill_writes_; }
+  // The entry spill store (runtime/spill_store.h): opened once, at a
+  // service's start; none in a command (which must neither adopt nor wipe
+  // what the service keeps) or before Start. Driver only.
+  spill::SpillStore* entry_store() { return entry_store_.get(); }
+  // A spill write of `bytes` newly written, cut from `branch`'s
+  // conversation (a slot's write-back of its state, or a turn or
+  // shared-prefix checkpoint's file), whose restore reads `restore` bytes:
+  // the value gate at the node's measured rates (recomputing the
+  // conversation against writing and restoring it, a paused request's
+  // state too), then the budget's charge, its level kept first. False:
+  // nothing charged; the write is not made.
+  bool ChargeSpillWrite(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                        std::uint64_t restore);
+  // Whether ChargeSpillWrite would pass now, charging nothing: asked before
+  // anything is deleted to make room for a write (spilled conversations,
+  // checkpoints), so nothing is deleted for a write the budget refuses.
+  bool SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                        std::uint64_t restore);
+  // For `branch`'s spill (what it would newly write; its restore reads
+  // all its resident state).
+  bool SpillWriteAdmits(const Llm& model, const Llm::Branch& branch);
   // The node's progress count (engine::PagedNode::progress): moves with any
   // lane's completion or any wait of the driver's ending. Any thread, once
   // started.
@@ -3152,7 +3232,8 @@ class Server {
   // A request's refused state growth of `needed` bytes (both execution
   // paths): the reclaim order first, then in shared mode, the budget lent
   // back by what it fell short (LiftSharedBudget). What it made available
-  // (`needed` once the budget is lent back to the configured one). `why`
+  // (`needed` once the budget is lent back to the configured one), past
+  // whatever is occupied beyond the budget, which is asked for too. `why`
   // names the need in the reclaim's log: an image encoder's refused
   // workspace (VisionLlm::encoder_bytes) is relieved the same way, the
   // budget lent for a request's transient scratch, which the floor does
@@ -3166,9 +3247,11 @@ class Server {
   // conversations (co-resident placements, M6 P4) are spilled, never dropped, each within the spill
   // budget's free room (no spilled conversation deleted for it), cheapest
   // restore a byte first, until `needed` is covered: all of it or nothing
-  // (nothing is spilled when they cannot cover it). Nothing else is taken:
-  // no plans, graphs, weights, token histories or spill files. What it
-  // made available (at least `needed`, or what the tail alone gave).
+  // (nothing is spilled when they cannot cover it). Whatever is occupied
+  // beyond the budget is asked for too, and only what is freed past it
+  // counts (RelieveRefusedState's rule). Nothing else is taken: no plans,
+  // graphs, weights, token histories or spill files. What it made
+  // available (at least `needed`, or what the tail alone gave).
   std::uint64_t RelieveRoom(std::uint64_t needed, std::string_view why);
   // Work in a request that is not conversation state (an image model's) or
   // a reclaim: a shared-mode shrink waits for its end.
@@ -3189,6 +3272,41 @@ class Server {
   // models' directories removed, and each model told where its files are;
   // after the node runs, the conversations adopted.
   Status PrepareKept();
+  // The entry spill store opened and the write budget sized and restored
+  // (at a service's start); kept (its level, its records) at idle, at most
+  // once an interval, and at a graceful stop.
+  Status OpenEntryStore();
+  void PersistEntryStore();
+  bool WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
+                    std::uint64_t restore, Clock::time_point now);
+  // Each of `l`'s resident conversations' write-back (a swap's or an
+  // eviction's) charged to the spill write budget (ChargeSpillWrite), or
+  // its state dropped instead (Branch::DropUnwritten, a paused request's
+  // too: it prefills again when it resumes). The bytes charged (counted
+  // written once the write-back retires, refunded if it never starts) and
+  // how many idle and paused states were dropped. Refused whole, nothing
+  // charged or dropped, when it would drop a live request's state
+  // (LiveDrop).
+  struct WriteBacks {
+    std::uint64_t charged = 0;
+    std::size_t dropped = 0;
+    std::size_t paused = 0;
+    // Each charged conversation's charge, to give back if it is deleted
+    // before it is written (RefundDeleted).
+    std::vector<std::pair<const Llm::Branch*, std::uint64_t>> charges;
+  };
+  std::expected<WriteBacks, std::string> ChargeWriteBacks(Llm& l);
+  // The conversations ChargeWriteBacks would drop now, charging nothing,
+  // when `models` are charged in this order: a spill budget preflight (a
+  // swap's, its co-residents', a parked model's) leaves them out.
+  std::set<const Llm::Branch*> PlannedDrops(std::span<Llm* const> models);
+  // Whether any of `drops` holds a live request's state (its branch not
+  // idle: a session open on it), which is never dropped: what would drop
+  // it is refused instead.
+  static bool LiveDrop(const std::set<const Llm::Branch*>& drops);
+  // Gives back the charge of each conversation in `charged` deleted since
+  // (no resident state left to write).
+  void RefundDeleted(const Llm& l, WriteBacks& charged);
   void AdoptKept();
   // Each model's residency record (ModelResidency) written only through
   // these: `m`'s record the one active (nullptr: none); an eviction wrote
@@ -3203,6 +3321,9 @@ class Server {
   void AddResident(Served& m);
   // `m` no longer active (no longer the resident one either).
   void Deactivate(Served& m);
+  // Persistable state was reclaimed (any model's): every active model is
+  // under pressure.
+  void NotePersistableReclaim();
   static void WroteBack(Served& m);
   static void ClearWrittenBack(Served& m) { m.residency_.written_back = false; }
 
@@ -3325,6 +3446,8 @@ class Server {
   Clock::duration retention_;
   std::uint64_t spill_budget_ = 0;
   memory::SpillWriteBudget spill_writes_;
+  std::unique_ptr<spill::SpillStore> entry_store_;
+  Clock::time_point next_entry_persist_;
   Clock::time_point next_maintenance_;
   // When the shared budget was last lent back to a refused state growth
   // (RelieveRefusedState): no shrink before its retry.

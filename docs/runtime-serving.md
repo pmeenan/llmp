@@ -210,9 +210,9 @@ composition = "62497918…"  # a pipeline (D-089)
 # spill_write_gib_per_day = 0  # the spill write budget's refill (D-055 as amended
                              #   2026-12-17): unset, 2% of the spill filesystem's
                              #   capacity a day, its burst the spill budget within the
-                             #   free space less 16 GiB; 0 disables the entry store's
-                             #   spill writes (state dropped instead; the slots'
-                             #   write-backs once R5b routes them through it): 0 to 1,048,576
+                             #   free space less 16 GiB; 0 disables spill writes (state
+                             #   dropped instead, a paused request's too: it
+                             #   prefills again): 0 to 1,048,576
 ```
 
 A model names exactly one artifact or composition; every other key is a
@@ -1136,8 +1136,10 @@ in-use floor (its most recently used plans up to its `plan_floor_bytes`,
 with their graphs) nor anything a step under way holds. A reclaim takes
 all it was asked for or nothing (the caller then waits or refuses), and
 no more, with one exception: a victim that gives back less than it
-counted (held, or gone meanwhile) has the order select again for the rest
-without it, and if the rest cannot be covered the reclaim ends short,
+counted (held, or gone meanwhile; a spilled or dropped idle conversation
+is credited with what it actually freed, none for a state already out of
+residence)
+has the order select again for the rest without it, and if the rest cannot be covered the reclaim ends short,
 keeping what it took (its caller waits or refuses as for nothing). An
 idle conversation that could only be dropped while a continuation holds
 it is never a candidate. The order ranks a GiB, so a reclaim takes the
@@ -1172,9 +1174,18 @@ from the order above:
 - Victims go in the reclaim order's priority within their kind (reuse chance
   and idle time), so the least recently used goes first, and only as many as
   cover the shortfall.
+- While more than the budget is occupied (a shared-mode shrink, a lowered
+  budget), the excess is asked for with the shortfall, as a refused
+  request's relief asks (`Server::RelieveRefusedState`), and only what is
+  freed past it counts as room.
 - If those spills cannot cover the shortfall, nothing is spilled.
 - It stops at the first spill that fails. That spill's I/O failure drops
   the conversation (`Llm::SpillIdle`'s own rule), and earlier spills stay.
+- Each spill is credited with what it actually freed, as the reclaim order
+  credits an idle conversation (`MeasuredFree`, the drop in the catalog's
+  occupancy): none for a state the node already evicted unspilled, so an
+  ask that such a state was chosen for comes back short and the chunk
+  halves.
 - A request's leased branches (its own and its cohort peers') are never
   taken.
 
@@ -1342,7 +1353,10 @@ budget refuses, once the reclaim order has given what it has, is lent the
 budget back by the shortfall (`Server::RelieveRefusedState`; a lift to the
 configured budget relieves the whole growth, and no shrink in the next
 maintenance takes the lent budget back before the growth's retry), so no
-admitted request waits or fails for a shrink; and
+admitted request waits or fails for a shrink (a budget below what is
+occupied makes no room until that excess goes, so the relief asks for
+the excess with the growth and counts only what it made past it: a refused
+growth is not retried on a reclaim that freed only part of the excess); and
 back toward the configured budget in steps of what is available past the
 target once the pressure ends. A full memory stall of 5% of
 the last 10 seconds only raises the trigger to that target: a stall
@@ -1444,8 +1458,10 @@ or read). When it does not, the activation time-slices as before: the
 swap above, with every other active model sent out beside the outgoing one
 (its state written back, PrepareFirstLoad's rule), so no inactive model
 holds state the reclaim order cannot reach; the spill budget counts all
-their write-backs with the outgoing one's, and a swap they would not fit
-is refused before any of them moves. The first load after a recovery
+their write-backs with the outgoing one's, less what the spill write
+budget will drop instead (each charged as a swap's write-back, theirs
+first, then the outgoing model's), and a swap they would not fit is
+refused before any of them moves. The first load after a recovery
 (D-102's rung 2) that left co-resident models active sends them out the
 same way. The fit test counts what an earlier activation's release tail
 is still evicting as room (the room it makes waits for it). A switch back to an active model
@@ -1463,8 +1479,12 @@ spill budget, its record inactive), and its request's next activation
 restores it, so co-residence never keeps from the running model what a
 swap would have given it (a write-back that fails part way loads back what
 went out at once, and the model stays active, only the real occupancy
-drop counted) (once R5b1 lands, a write the budget refuses
-drops that state and the request recomputes on resume); an active model's
+drop counted). Its write-backs are charged to the spill write budget as
+a swap's: one the budget refuses drops that state instead (a parked
+request's too, which recomputes on resume), priced so in the order and
+left out of the spill budget's room, which is made before anything is
+dropped; the charge of a write-back that never started goes back. Its
+write-back marks memory pressure on every active model; an active model's
 weights are idle weights to the order whenever it is not the running one,
 so its next activation pages in whatever the order took (the catalog, not
 the record, says what is resident). `/metrics` reports each active model as
@@ -1894,7 +1914,10 @@ that state (D-146, M6 R3e1): the extents wholly below each stage's settled
 count are mapped from the peer, copied only when either side writes into
 them, and the rest is copied device to device; a cut never falls inside a
 bidirectional media span (D-129). A swap's eviction makes every fork's
-state its own first. See
+state its own first, before the swap sizes its room and charges its
+write-backs, so both see the private copies; those copies are device
+copies, never charged to the spill write budget, and the fork's entry
+they drop gives nothing back to it (owner, 2026-12-17). See
 [state block sharing](state-block-sharing.md) ("As built (R3e1)").
 This is computation reuse within one model's current branch, not session
 identity or the independent shared-prefix and branch cache planned under
@@ -1926,12 +1949,28 @@ commands keep nothing and leave what the service kept alone.
 Retained entries spill into a separate store beneath the same role,
 `entries/` (`runtime/spill_store.h`, D-055 as amended 2026-12-17): 2 MiB
 slots in preallocated slab files, shared blocks written once, every block
-digest-checked on restore, and one manifest written at idle or a graceful
-stop, adopted at the next start with `keep_across_restart` and removed with
-the rest of `entries/` otherwise ([retention-policy.md](retention-policy.md#victims-spill-and-exhaustion),
+digest-checked on restore, and a sealed record per spilled entry written
+at idle or a graceful stop, each adopted on its own at the next start with
+`keep_across_restart` and removed with the rest of `entries/` otherwise
+([retention-policy.md](retention-policy.md#victims-spill-and-exhaustion),
 "As built: the spill store"). Its records share this one's sealed-JSON
-form (`runtime/durable_record.h`); R5b moves the slots' conversations onto
-it, retiring the per-slot record.
+form (`runtime/durable_record.h`); R5b's second part moves the slots'
+conversations onto it, retiring the per-slot record. The service opens
+it once at its start; the serving commands never do. Every slot
+write-back and checkpoint is charged to the spill write budget
+(retention-policy.md, "The spill write budget in serving"): an idle
+conversation whose write the budget refuses is dropped, not written. Memory pressure is set per residency: from the first persistable reclaim
+after a model becomes resident (the server spilled, wrote back or dropped an
+idle conversation's state to make room, a parked co-resident model's
+write-back included) until it is swapped out or evicted, its next
+residency starting without it. Memory is node-wide, so a reclaim of any
+model's state marks every active (co-resident) model
+(`ModelResidency::pressure`; owner, 2026-12-17).
+Shared-prefix checkpoints, and turn checkpoints of conversations not
+kept across a restart, are reuse caches written only then; a kept
+conversation's turn checkpoints (`keep_across_restart`, D-105) are
+durability writes the configuration opts into, exempt from the pressure
+rule but still on the budget and its value gate.
 
 **The files** (beneath the spill role, `conversations/<artifact ID>/`,
 created mode 0700; each file created 0600, owned by the runtime's user; a
@@ -3738,8 +3777,8 @@ live values (about 0.2 µs a registered alias on GB10, measured).
   `llmp_restores_total`, `llmp_restored_bytes_total`,
   `llmp_restore_seconds_total`, `llmp_page_in_events_total`,
   `llmp_spill_write_bytes_total` (bytes written to the spill directory's
-  state: the models' write-backs and the entry spill store's writes retired
-  whole, D-055 as amended 2026-12-17),
+  state, each write once when it retired whole: the entry spill store's
+  and the conversations' write-backs, D-055 as amended 2026-12-17),
   `llmp_memory_budget_bytes` and `llmp_memory_charged_bytes{part}` (`fixed`,
   `workspace`, `plan_floor`, `request`, `token`).
 

@@ -374,6 +374,8 @@ class CountingStorage final : public providers::Storage {
   // counts positive bytes harvested, including short reads.
   std::atomic<std::uint64_t> read_submitted_bytes{0};
   std::atomic<std::uint64_t> read_completed_bytes{0};
+  // Storage writes (write-backs) handed to the inner provider.
+  std::atomic<std::uint64_t> write_submitted_bytes{0};
   // Reads held so far (the test hook). Any thread.
   std::atomic<std::uint64_t> held{0};
 

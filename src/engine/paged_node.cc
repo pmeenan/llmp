@@ -52,6 +52,8 @@ void CountingStorage::Started(const providers::IoRequest& request, bool submitte
                                                        .submitted = submitted});
   if (submitted && request.kind == providers::IoKind::kRead) {
     read_submitted_bytes.fetch_add(request.length, std::memory_order_relaxed);
+  } else if (submitted) {
+    write_submitted_bytes.fetch_add(request.length, std::memory_order_relaxed);
   }
   Publish();
 }

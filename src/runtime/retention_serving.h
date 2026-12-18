@@ -83,9 +83,11 @@ struct PublishedBlocks {
   std::vector<SnapshotBacking> snapshots;
 };
 
-// How a source branch's state changed: lost (cleared, released, rewound)
-// or spilled whole (its history kept, restorable in place).
-enum class SourceChange : std::uint8_t { kLost, kSpilled };
+// How a source branch's state changed: lost (cleared, released, rewound),
+// dropped because its write-back was refused (the spill write budget or
+// its value gate: the miss reason `write budget`), or spilled whole (its
+// history kept, restorable in place).
+enum class SourceChange : std::uint8_t { kLost, kRefused, kSpilled };
 
 struct ServingRetentionStats {
   RetentionStats index;

@@ -303,6 +303,10 @@ class VisionServingGpu : public ::testing::Test {
     // multi-row steps where its first run decoded plain, which differ in
     // bits without exact_verify (RE-105).
     llm.overrides["history_rows"] = std::int64_t{0};
+    // A checkpoint of a short shared prefix (Gemma 3's BOS row) is worth
+    // writing (the spill write budget's value gate, D-055 as amended
+    // 2026-12-17): these tests follow its reuse, not the gate.
+    llm.overrides["recompute_ms_per_token"] = 1000.0;
     cfg::ModelEntry away;
     away.name = "llama";
     away.artifact = *other;
@@ -821,8 +825,9 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   // The cooperative route: an image request and a text request in one
   // cohort answer what each answers alone (greedy). Both share a system
   // prompt longer than the serving floor of a shared prefix
-  // (kMinServingSharedPrefixTokens, 64 tokens): the alone runs leave one
-  // shared-prefix checkpoint, its rows up to the prefix boundary.
+  // (kMinServingSharedPrefixTokens, 64 tokens): under memory pressure the
+  // alone runs leave one shared-prefix checkpoint, its rows up to the prefix
+  // boundary.
   rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
   const auto with_system = [](rt::api::ChatRequest request) {
     request.messages.insert(
@@ -847,6 +852,14 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
     return exchange.content;
   };
   const std::string image_alone = alone(image_request);
+  // A shared-prefix checkpoint is a reuse cache, written only under memory
+  // pressure (D-055 as amended 2026-12-17): a reclaim of the image request's
+  // idle conversation puts this residency under it before the text request.
+  ASSERT_GT(server_->Reclaim(1, true, "shared-prefix test pressure", nullptr, std::nullopt, false,
+                             nullptr, 0, {}, nullptr, /*allow_weights=*/false),
+            0U)
+      << Log();
+  ASSERT_TRUE(vision_->residency().pressure);
   const std::string text_alone = alone(text_request);
   std::printf("image alone: %s\ntext alone: %s\n", image_alone.c_str(), text_alone.c_str());
   EXPECT_FALSE(image_alone.empty());
@@ -1135,6 +1148,13 @@ TEST_F(VisionServingGpu, AJoinedImagePromptScoresWithinTheBounds) {
   const std::uint32_t boundary = prompt->prefix_boundary;
   ASSERT_GE(boundary, 1U) << "the prompt declares no shared prefix";
   ASSERT_LE(boundary, start);
+  // A shared-prefix checkpoint is a reuse cache, written only under memory
+  // pressure (D-055 as amended 2026-12-17): a reclaim of the arms' idle
+  // conversations puts this residency under it.
+  ASSERT_GT(server_->Reclaim(1, true, "shared-prefix test pressure", nullptr, std::nullopt, false,
+                             nullptr, 0, {}, nullptr, /*allow_weights=*/false),
+            0U);
+  ASSERT_TRUE(vision_->residency().pressure);
   while (vision_->shared_prefix_checkpoints() > 0)
     (void)vision_->DropOldestSharedPrefixCheckpoint();
   (void)arm(false, boundary);  // captures the checkpoint at the boundary

@@ -2523,12 +2523,10 @@ void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
   node.swap_seconds = swap_seconds_;
   node.swap_read_bytes = swap_read_bytes_;
   node.page_in_events = server_.page_in_events();
-  // Every spill write: the conversations' write-backs and the store's
-  // retired writes (R5b drops the former once they go through the store).
+  // Every spill write retired whole, each counted once: the entry store's
+  // and the slots' write-backs (a spill's or a swap's), all charged to the
+  // spill write budget.
   node.spill_write_bytes = server_.spill_writes().written_bytes();
-  for (const metrics::ModelSeries& series : metrics.models()) {
-    node.spill_write_bytes += series.spilled_bytes;
-  }
   node.budget_bytes = server_.budget();
   const auto charged = [&node](metrics::MemoryPart part) -> std::uint64_t& {
     return node.charged_bytes.at(static_cast<std::size_t>(part));

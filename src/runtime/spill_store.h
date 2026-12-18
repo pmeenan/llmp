@@ -40,27 +40,33 @@
 //   mismatch is an integrity failure (Corrupt): every entry using that
 //   block ends, and its owner recomputes. A slot read is freed (and
 //   punched) only after EndRead says its read retired.
-// - Durability (keep_across_restart, D-105): no write is synced. Persist,
-//   at idle or a graceful stop, writes one manifest (`entries/manifest`):
-//   versioned, sealed with its own XXH3-128 (durable_record.h), written
+// - Durability (keep_across_restart, D-105): no write is synced. Each
+//   spilled entry is kept by a record of its own (`entries/entry-<N>.rec`,
+//   the one durable format, shared with D-105's kept conversations through
+//   durable_record.h): versioned, sealed with its own XXH3-128, written
 //   atomically (a synced temporary file renamed over it, the directory
-//   synced), recording the build, the slab files' identities, every spilled
-//   entry's identity (artifact, layout), tokens and last use, and its blocks
-//   with their digests; the slabs' data is synced first, so a manifest
-//   that survives a power loss names blocks that did too. The next process
-//   adopts the entries a valid manifest names (within retention, a last use
-//   past the start's clock counting as now, their digests checked at restore);
-//   slab files it does not name are removed, and slots no adopted entry
-//   uses are punched. Without
-//   keep_across_restart, or with a manifest that does not validate, startup
-//   removes `entries/` whole (a crashed write's `manifest.tmp` goes either
-//   way). The first slot freed, or entry it names ended, after a manifest
-//   was written or adopted withdraws it (removed, the directory synced), so
-//   an entry ended is never adopted again, even after a power loss; were a crash to beat that, the
-//   digests still refuse what a reused slot holds since.
+//   synced), naming the build, the slab files its blocks are in (their
+//   identities), the entry's identity (artifact, layout), tokens and last
+//   use, and its blocks with their digests. Persist, at idle and at a
+//   graceful stop, writes the records of entries spilled (or touched)
+//   since, never the others again, after syncing the slabs' data, so a
+//   record that survives a power loss names blocks that did too. An entry
+//   that ends has its record removed (the directory synced) before any of
+//   its slots is freed, so an entry ended is never adopted again, even
+//   after a power loss; if that removal fails, its slots stay held (never
+//   freed or reused) and each Persist retries it. The next process adopts each record that
+//   validates on its own (within retention, a last use past the start's
+//   clock counting as now, its blocks' digests checked at restore): one
+//   that does not (cut short, edited, another build, a slab that is not
+//   the file it names, a block another record holds otherwise, past the
+//   spill capacity) is removed alone, never the others. Slab files no
+//   adopted record needs are removed (or punched, below the last needed),
+//   as are slots no adopted entry uses. Without keep_across_restart,
+//   startup removes `entries/` whole; a crashed write's `*.tmp` goes
+//   either way.
 //
 // The driver thread owns the store: no lock, and its own file operations
-// (a slab's creation and allocation, a punch, the manifest) are short
+// (a slab's creation and allocation, a punch, a record) are short
 // system calls at the points named; transfers are the owner's, on its
 // storage lane. No prompt, token or state content is logged (D-014).
 
@@ -71,6 +77,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -86,25 +93,27 @@
 
 namespace llmp::runtime::spill {
 
-inline constexpr std::string_view kFormat = "llmp-spill-store";
-inline constexpr std::uint32_t kVersion = 1;
+inline constexpr std::string_view kFormat = "llmp-spill-entry";
+inline constexpr std::uint32_t kVersion = 2;
 inline constexpr std::string_view kDirectory = config::kSpillEntriesDirectory;
-inline constexpr std::string_view kManifest = "manifest";
 // The write budget's kept level, beside kDirectory in the spill role.
 inline constexpr std::string_view kBudgetRecord = "write-budget";
 inline constexpr std::uint64_t kSlotBytes = std::uint64_t{2} << 20U;  // one state block
 inline constexpr std::uint32_t kSlabSlots = 512;                      // 1 GiB slabs
-// The largest manifest written or read. Every entry repeats its whole token
-// list, so a store of many long entries can outgrow it: Persist then keeps
-// the most recently used entries that fit (StoreSettings::most_manifest_bytes).
-inline constexpr std::size_t kMostManifestBytes = std::size_t{256} << 20U;
+// The largest entry record written or read: an entry repeats its whole
+// token list, so one past it is not kept (StoreSettings::most_record_bytes).
+inline constexpr std::size_t kMostRecordBytes = std::size_t{64} << 20U;
 
 using Digest = base::Xxh3Digest;
 using EntryId = std::uint64_t;  // never 0, never reused within a process
 
-// A shared block's identity: its catalog lineage (never reissued while the
-// catalog lives) and content generation.
+// A shared block's identity: the issuing catalog's incarnation (unique in
+// the process: catalog::Catalog::incarnation), its lineage there (never
+// reissued while that catalog lives) and content generation. A block
+// adopted from an earlier process has no key until Bind gives it one, so
+// a lineage a new catalog reissues never matches it.
 struct BlockKey {
+  std::uint64_t incarnation = 0;
   std::uint64_t lineage = 0;
   std::uint64_t generation = 0;
   auto operator<=>(const BlockKey&) const = default;
@@ -155,7 +164,7 @@ struct SpilledEntry {
   std::uint32_t shared_blocks = 0;
   std::uint32_t private_blocks = 0;
   EntryState state = EntryState::kWriting;
-  bool adopted = false;  // from an earlier process's manifest
+  bool adopted = false;  // from an earlier process's record
 };
 
 // Why a spill is refused (the miss reasons it becomes: retention-policy.md
@@ -183,25 +192,31 @@ struct SpillPlan {
   std::uint64_t shared_bytes = 0;  // claimed from blocks already on disk
 };
 
+// What a restore reads of an entry (SpillStore::BeginRestore).
+struct RestoreScope {
+  std::uint32_t shared_blocks = std::numeric_limits<std::uint32_t>::max();
+  bool with_private = true;
+};
+
 struct StoreSettings {
   std::uint64_t capacity_bytes = 0;  // S_spill
   std::uint64_t slot_bytes = kSlotBytes;
   std::uint32_t slab_slots = kSlabSlots;
-  // What a manifest must name to be adopted (the executable's identity).
+  // What a record must name to be adopted (the executable's identity).
   std::string build;
   bool keep_across_restart = false;
   // Adoption: entries last used at or before now - retention are not kept.
   std::int64_t now_unix_ms = 0;
   std::int64_t retention_ms = 0;
-  std::size_t most_manifest_bytes = kMostManifestBytes;
+  std::size_t most_record_bytes = kMostRecordBytes;
 };
 
 class SpillStore {
  public:
   // Opens the store beneath the open spill directory `spill` (its marker
-  // and safety checked by config::PrepareRuntimeRoles), adopting a valid
-  // manifest's entries or removing what is left (above). `notes` gets why
-  // a manifest was not adopted. errno text on failure.
+  // and safety checked by config::PrepareRuntimeRoles), adopting the
+  // entries valid records name and removing what is left (above). `notes`
+  // gets why a record was not adopted. errno text on failure.
   static std::expected<std::unique_ptr<SpillStore>, std::string> Open(
       int spill, const StoreSettings& settings, std::vector<std::string>* notes = nullptr);
 
@@ -217,6 +232,14 @@ class SpillStore {
   // SpillWriteBudget::Restore), as Open read it: none on a node's first
   // start; empty at this start's time if the record did not validate.
   const std::optional<memory::SpillBudgetLevel>& kept_budget() const { return kept_budget_; }
+
+  // Charges `bytes` about to be newly written to the spill directory by
+  // anything else (a slot's write-back, a checkpoint): all or nothing, the
+  // level less the charge kept first (a crash cannot forget it), as
+  // BeginSpill charges. False (nothing charged): the budget is disabled,
+  // cannot cover them, or its level could not be kept.
+  bool Charge(memory::SpillWriteBudget& budget, std::uint64_t bytes,
+              memory::SpillWriteBudget::Clock::time_point now, std::int64_t now_unix_ms);
 
   // Starts spilling an entry: claims the shared blocks already on disk or
   // being written, charges the budget for the other blocks (keeping its
@@ -239,9 +262,17 @@ class SpillStore {
   Settled FinishWrite(SlotRef ref, WriteOutcome outcome, memory::SpillWriteBudget& budget,
                       const Digest& digest = {});
 
+  // Bytes the store's files hold on disk beneath `spill` (allocated, not
+  // sized): what sizing S_spill counts as free, since the store may reuse
+  // it (EffectiveSpillBytes). 0 without the directory.
+  static std::uint64_t OnDiskBytes(int spill);
+
   // Reads of a spilled entry's blocks, its shared lineage then its private
-  // blob; each counts as outstanding until EndRead.
-  std::expected<std::vector<Transfer>, Refusal> BeginRestore(EntryId id);
+  // blob; each counts as outstanding until EndRead. A partial prefix's
+  // restore asks only for the first `shared_blocks` of its shared lineage
+  // (at most its length) and, `with_private` false, none of its private
+  // blob: only the slots it reads are held (RestoreScope).
+  std::expected<std::vector<Transfer>, Refusal> BeginRestore(EntryId id, RestoreScope scope = {});
   // Whether `bytes`, a restore transfer's slot as it landed, is what was
   // written there (its size and digest), for a slot still current.
   bool Verify(const Transfer& transfer, std::span<const std::byte> bytes) const;
@@ -263,9 +294,9 @@ class SpillStore {
 
   // At idle and at a graceful stop: keeps the budget's level (refunds
   // since the last charge included), then, with keep_across_restart, syncs
-  // the slabs' data and writes the manifest of every spilled entry, the
-  // most recently used first, as many as fit within most_manifest_bytes
-  // (the rest are not kept). A Touch since is not kept until the next.
+  // the slabs' data and writes the record of every spilled entry that has
+  // none or whose last use changed since (one past most_record_bytes is
+  // not kept). A Touch since is not kept until the next.
   std::expected<void, std::string> Persist(memory::SpillWriteBudget& budget,
                                            memory::SpillWriteBudget::Clock::time_point now,
                                            std::int64_t now_unix_ms);
@@ -280,6 +311,10 @@ class SpillStore {
   // Writes and reads whose I/O has not been reported retired.
   std::size_t outstanding() const { return writing_ + reads_; }
   std::size_t slabs() const { return slabs_.size(); }
+  // Entries kept by a record on disk.
+  std::size_t recorded() const;
+  // Ended entries whose record could not be removed yet (their slots held).
+  std::size_t withdrawing() const { return withdrawing_.size(); }
   std::uint64_t punch_failures() const { return punch_failures_; }
 
  private:
@@ -311,20 +346,31 @@ class SpillStore {
     std::vector<std::uint32_t> shared;    // slots, in lineage order
     std::vector<std::uint32_t> privates;  // slots, in blob order
     std::uint32_t pending = 0;            // slots still being written
-    bool persisted = false;               // named by the manifest on disk
+    std::string record;                   // its record's name; empty: none on disk
+    std::int64_t recorded_used_ms = 0;    // the last use its record holds
+    bool unrecordable = false;            // its record is past most_record_bytes
   };
 
   SpillStore(int dir, StoreSettings settings);
-  std::expected<void, std::string> Adopt(std::string_view text, std::vector<std::string>* notes);
+  void Adopt(std::vector<std::string>* notes);
+  std::string RecordOf(const Entry& e) const;
   std::expected<std::uint32_t, Refusal> Reserve();
-  std::expected<void, Refusal> AddSlab();
+  std::expected<void, Refusal> AddSlab(bool allocate = true);
   void Unreserve(std::uint32_t slot);  // a reserved slot never written
   void Unuse(std::uint32_t slot, EntryId entry);
   void Free(std::uint32_t slot);
   void Punch(std::uint32_t slot);
   void EndEntries(std::uint32_t slot, std::vector<EntryId>& ended);
   void DropEntry(EntryId entry);
-  void Withdraw();
+  // Removes an ended entry's record (the directory synced); false if that
+  // failed, the record possibly still on disk.
+  bool Withdraw(const std::string& record);
+  // Its slots released (an entry ended whose record is gone).
+  void Release(EntryId id, const Entry& e);
+  // Withdrawals that failed, retried at each Persist: until one succeeds
+  // its entry's slots stay held (never freed or reused), so a record that
+  // survives names only what it wrote.
+  std::vector<std::pair<EntryId, Entry>> withdrawing_;
   Transfer TransferOf(std::uint32_t slot, bool shared, std::uint32_t index) const;
   Slot* Current(SlotRef ref);
   const Slot* Current(SlotRef ref) const;
@@ -340,12 +386,12 @@ class SpillStore {
   std::map<EntryId, Entry> entries_;
   EntryId next_entry_ = 1;
   std::uint64_t next_serial_ = 1;
+  std::uint64_t next_record_ = 1;  // past every adopted record's number
   std::uint64_t used_ = 0;
   std::uint64_t quarantined_ = 0;
   std::size_t writing_ = 0;
   std::size_t reads_ = 0;
   std::uint64_t punch_failures_ = 0;
-  bool manifest_ = false;  // a manifest on disk names entries still held
   int budget_fd_ = -1;     // the kept write-budget level, in the spill role
   std::optional<memory::SpillBudgetLevel> kept_budget_;
 };

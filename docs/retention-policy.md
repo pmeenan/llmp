@@ -330,11 +330,10 @@ refusal for capacity is typed and retried after a reclaim). A cohort
 member set aside for its peers is spilled the same way and resumes from
 its restored state. State is dropped instead only when its contents are
 not exactly known, past the spill budget, or with a budget of 0. The
-spill write budget below is built (M6 R5a, `memory/spill_budget.h`) and
-counted in `llmp_spill_write_bytes_total`; the slots' write-backs are
-charged to it once R5b moves them onto the entry spill store. Until then
-the spill budget bounds capacity, and writing only what changed reduces
-the writes.
+spill write budget below (M6 R5a, `memory/spill_budget.h`) charges these
+write-backs too since R5b ("The spill write budget in serving", below):
+an idle conversation whose write is not worth it or not covered is
+dropped instead, and `llmp_spill_write_bytes_total` counts them.
 Retention is `[memory] retention_hours` (below), enforced by the driver
 between units and while idle for resident and spilled state alike; the
 spill budget is `[memory] spill_budget_gib`, past which the least
@@ -401,7 +400,7 @@ conversations (D-105): named owner-only spill files with a versioned,
 hashed record a slot, read back only by the same build
 ([runtime-serving](runtime-serving.md#conversations-kept-across-a-restart)).
 M6 made it for retained entries (D-055 as amended 2026-12-17): one durable
-format, the entry spill store's manifest, adopted by the same build with
+format, the entry spill store's per-entry records, adopted by the same build with
 `keep_across_restart` and removed at startup otherwise (below).
 
 Spill and weight transfers share one drive and one memory bandwidth. Demand
@@ -444,40 +443,109 @@ integrity failure that ends every entry using the block (`Corrupt`), and
 those recompute. A slot is freed when no entry uses it, and punched only
 once every transfer touching it has retired. A restored block keeps its
 slot: `Bind` adds the lineage it is claimed under again, so evicting it
-again writes nothing. With `keep_across_restart`, `Persist` (at idle or a
-graceful stop) syncs the slab files' data, then writes one manifest,
-`entries/manifest` (at most 256 MiB: past that, the least recently used
-entries are left out, not kept): strict JSON sealed
-with its own XXH3-128 (`runtime/durable_record.h`, shared with D-105's
-record), written atomically, naming the build, the slab files' identities,
-the blocks with their digests, and each spilled entry's artifact, layout,
-tokens, last use and blocks. The next start adopts the entries within
-retention (a last use past its clock counts as now), removes slab files it
-does not name and a crashed write's `manifest.tmp`, and punches slots no
-adopted entry uses; the first slot freed, or entry it names ended,
-afterwards withdraws the manifest (the directory synced), so a closed
-entry never comes back, even after a power loss (a
-reused slot is caught by the digests). Without keeping, or with a
-manifest that does not validate (cut short, edited, another build, a slab
-that is not the file named), startup removes `entries/` whole. The driver
-thread owns the store; its own file operations are short system calls and
-never run under the catalog's or scheduler's lock.
+again writes nothing. With `keep_across_restart`, each spilled entry
+is kept by a record of its own (`entries/entry-<N>.rec`): strict JSON
+sealed with its own XXH3-128 (`runtime/durable_record.h`, the form D-105's
+record has), written atomically, naming the build, the slab files its
+blocks are in (their identities), the entry's artifact, layout, tokens and
+last use, and its blocks with their digests. `Persist` (at idle, at most
+once a minute, and at a graceful stop) syncs the slab files' data, then
+writes only the records of entries spilled or touched since (one past
+64 MiB, a very long entry's tokens, is not kept). An entry that ends has
+its record removed, the directory synced, before any of its slots is
+freed, so a closed entry never comes back, even after a power loss (a
+reused slot is caught by the digests). The next start adopts each record
+that validates on its own and is within retention (a last use past its
+clock counts as now); one that does not (cut short, edited, another
+build, a slab that is not the file it names, a block another record holds
+otherwise) is removed alone. Slab files past the last an adopted entry
+needs are removed, one below it no entry needs is reused (or made again,
+sparse), slots no adopted entry uses are punched, and a crashed write's
+`*.tmp` goes. A block adopted has no key: a shared block's key carries
+the issuing catalog's incarnation, so a lineage a restarted catalog
+reissues never dedupes onto it before `Bind`. Without keeping, startup
+removes `entries/` whole. The service opens the store once at its start
+(a serving command never does: it would adopt or wipe what the service
+keeps), sizing `S_spill` with the store's own files counted as free and
+restoring the bucket's kept level. A restore may read a partial prefix:
+`BeginRestore` then holds only the shared blocks it reads. The
+driver thread owns the store; its own file operations are short system
+calls and never run under the catalog's or scheduler's lock.
 
-**What R5b must do with it.** Move ServingRetention, LiveState and Reclaim
-onto the store with the storage lane's I/O (`background` for writes not
-relieving pressure), calling `WorthSpilling` before a spill; route the
-slots' write-backs through the store and the budget (only then does
-`spill_write_gib_per_day = 0` stop every spill write), and drop the
-per-model `spilled_bytes` from `llmp_spill_write_bytes_total` then, which
-would count them twice; converge the durable format with D-105's kept
-record through per-entry sealed records or a journal, not whole-manifest
-rewrites; tie `BlockKey` to the issuing catalog's incarnation, so a
-restarted catalog's lineages never match an adopted block before `Bind`;
-open the store (and restore the budget's kept level) once at startup and
-never from a serving command; keep a restored entry alive until its
-re-evicted successor has spilled, so re-eviction writes nothing; count the
-store's own files as free space when sizing `S_spill`; and pin a partial
-prefix restore's blocks while it reads.
+**The spill write budget in serving (M6 R5b).** Every spill write is
+charged to the one budget (`Server::ChargeSpillWrite`): a slot's
+write-back (`Llm::Spill`: the reclaim order's, a graceful stop's, a
+cohort member set aside), a swap's write-back of the outgoing model's
+conversations and an eviction's (`Server::EvictPaged`: the working set's
+release, a hung model's recovery, a first load after a failed undo), each
+conversation's only what changed since its file last held it; and turn
+and shared-prefix checkpoints' files. Whatever would delete something to
+make room for a write (spilled conversations past the spill budget, older
+checkpoints past the disk budget) asks the budget first
+(`Server::SpillWriteAdmits`), so nothing is deleted for a write it
+refuses; the reclaim order prices a conversation whose write it would
+refuse as dropped (its recompute), and passes over a paused request's.
+A swap charges its write-backs (dropping what is refused) only once its
+room is made, so a swap refused keeps every state resident, and its
+spill-budget preflight leaves out what the write budget will drop; what
+its spill-budget deletions then take of the outgoing model's own is
+given back, as is the whole charge of a swap or eviction that fails
+before submitting any write (one that submitted some keeps it). An
+eviction, like a swap, releases state unchanged since its spill files
+last held it without writing it. A checkpoint is gated as the
+conversation it is cut from (its history's recompute against writing and
+restoring the file), a shared prefix's too. Memory pressure is set per residency: from the first persistable reclaim
+after a model becomes resident (the server spilled, wrote back or dropped an
+idle conversation's state to make room, a parked co-resident model's
+write-back included) until it is swapped out or evicted, its next
+residency starting without it. Memory is node-wide, so a reclaim of any
+model's state marks every active (co-resident) model
+(`ModelResidency::pressure`; owner, 2026-12-17).
+Shared-prefix checkpoints, and turn checkpoints of conversations not
+kept across a restart, are reuse caches written only then; a kept
+conversation's turn checkpoints (`keep_across_restart`, D-105) are
+durability writes the configuration opts into, exempt from the pressure
+rule but still on the budget and its value gate. An idle
+conversation's write, and a paused request's, passes the value gate first
+(its recompute at the model's measured rate against writing and restoring
+it at the pager's), then the bucket, all or nothing, its level kept before
+the charge. Refused, the state is dropped, its entries ending with the
+miss reason `write budget` (`SourceChange::kRefused`), or the checkpoint
+not made. A paused request (a continuation holds its branch through a
+switch) is no exception: its continuation keeps every token and input
+(`ChatResume`: the rendered prompt with its media, the generation so far),
+so when it resumes it prefills what was dropped and continues from its
+anchor. A request whose session is still open on its branch (parked on
+its client, or on a co-resident model that does not run, M6 P4) cannot be
+recomputed under it: what would drop its state is refused instead (a
+swap or eviction before anything moves, the parked model's reclaim never
+offered), so it stays resident, never written past the budget. A member set
+aside is cleared within its request and recomputed. So
+`spill_write_gib_per_day = 0` stops every spill write.
+`llmp_spill_write_bytes_total` counts each write once, through the
+budget, when it retired whole (a checkpoint's once its file is complete;
+one that fails keeps its charge, since it may have written some).
+
+**What R5b's second part must do.** Move retained entries' state onto
+the store block by block with the storage lane's I/O (`background` for
+writes not relieving pressure), calling `WorthSpilling` before a spill,
+an entry that cannot be spilled dropped with its miss reason (write
+budget, spill full, evicted); key published blocks by (incarnation,
+lineage, content generation) and make an entry's private tail and
+snapshot one spillable unit, so `SourceChange::kSpilled` moves its blocks
+from resident to spilled; restore them into a branch (the digest checked
+in the host landing zone before any GPU copy, a mismatch, short read or
+I/O error ending the entry for recompute), a partial prefix's pinning only
+its blocks, keeping or re-binding lineage and generation for R3e; keep a
+restored entry alive until its re-evicted successor has spilled, so
+re-eviction writes nothing; move D-105's per-slot conversations onto the
+same records; count the store's used slots in the spill budget
+(`S_spill`'s accounting, `Server::SpilledBytes`) beside the slots' files;
+register the entries the store adopts at startup in the `RetentionIndex`
+(today they are kept on disk but no lookup finds them); expose R6's per-entry reclaim query (`Demote(entry,
+allow_spill)`, `SweepExpired`, which maintenance already runs on the
+store); and run GB10 `models` tests of spill, restore and partial-prefix
+restore against recompute within its measured variance.
 
 ## Bounds and defaults
 
@@ -493,7 +561,7 @@ write budget is device-agnostic (owner, 2026-12-15; D-055 as amended
 | `T_cont`, `T_prefix` | Maximum idle age per class | 7 days each (owner decision, 2026-10-20; 24 hours before); configurable: M3's runtime has `[memory] retention_hours`, 1 to 8,760, for its conversations and their turn checkpoints, default 168 | M0 / M3.5 |
 | `M_state` | Resident retained-state cap | Dynamic ceiling `max(0, B − F − J − max_m(R_m + E_m))` (hard invariant so idle state never stops the node from holding its largest supported request), default soft cap `min(ceiling, 16 GiB)` — holds up to ~170 full 8K `96 MiB` fixture states (or ~22–36 large-model 451–712 MiB states) on GB10 without starving weights (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | `S_spill` | Spill capacity | `min(spill_budget_gib, max(0, fs_free − 16 GiB))` — default `[memory] spill_budget_gib = 128 GiB` with a `16 GiB` fixed filesystem reserve, held back from installs (D-054); least recently used deleted past it. Holds up to `1,365` full 8K `96 MiB` fixture states or ~184–290 large-model states (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
-| Spill write budget | Bytes newly written to spill | Writes only under pressure, never a block twice; a value gate (recompute > `1/fill` × (spill + restore) at measured rates, the margin at most 1,024) and a token bucket of burst `S_spill` refilled at 2% of the spill filesystem's capacity a day; `[memory] spill_write_gib_per_day` overrides the refill, 0 disables the entry store's spill writes (the slots' write-backs too once R5b routes them through it); past it, entries are dropped instead of spilled (`write budget`); the level survives a restart; `llmp_spill_write_bytes_total` counts writes retired whole (judgement defaults; the M6 acceptance reports the writes) | M6 R5a (owner, 2026-12-15) |
+| Spill write budget | Bytes newly written to spill | Writes only under pressure, never a block twice; a value gate (recompute > `1/fill` × (spill + restore) at measured rates, the margin at most 1,024) and a token bucket of burst `S_spill` refilled at 2% of the spill filesystem's capacity a day; `[memory] spill_write_gib_per_day` overrides the refill, 0 disables every spill write (the entry store's, the slots' write-backs, checkpoints, a paused request's write-back: dropped and prefilled again); past it, state is dropped instead of spilled (`write budget`); the level survives a restart; `llmp_spill_write_bytes_total` counts writes retired whole, each once (judgement defaults; the M6 acceptance reports the writes) | M6 R5a (owner, 2026-12-15) |
 | `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | `N_prefix = 256` (node-wide), `N_cont = 1,024` total (`256` per caller scope). Worst-case index metadata (`<= 300 KiB/entry` at 64K context; `< 64 MiB` total at 8K context, plus `~841–1,053 B/artifact` model-index cache) stays well inside `F` (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | `L_prefix` | Minimum shared-prefix length | `256` tokens (aligned to KV block granularity). Below 256 tokens, recomputation costs less than lookup, hashing, and block-metadata maintenance relative to measured index-scan (`1.743–2.329 ms`) and on-demand detail-build (`3.865–6.204 ms`) overheads (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | Maintenance interval | Maximum delay before expiry and release are processed | `60 s` periodic background sweep, plus immediate trigger on admission pressure or explicit close/eviction. Independent of inference queues; warm index scans take `1.743–2.329 ms` (`< 0.01%` CPU duty cycle) (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
@@ -956,7 +1024,7 @@ without a vendor SDK, as M2's did.
 | Shared-prefix boundary inside a state block; spill of an entry whose blocks were reused from freed backing; lookup of an entry past its cap before maintenance runs | The prefix entry keeps its exact endpoint with a private, zeroed-past-the-boundary copy of the partly covered extent (D-146) and holds no later tokens; spilled blocks carry no bytes past the entry length; the expired entry misses |
 | Demotion while an admitted branch leases most of the victim's blocks | Only unleased, unclaimed blocks are credited; the admitted request never waits on its own blocks |
 | Cancellation during decode with late I/O | Only a prefix confirmed by retirement is published; uncertain completion publishes nothing and quarantines (D-048) |
-| Expiry, release or eviction aimed at an admitted or suspended request's state | Refused; admitted state is outside retention (D-050) |
+| Expiry, release or eviction aimed at an admitted or suspended request's state | Refused; admitted state is outside retention (D-050). One exception: a switch's write-back of a paused request's state that the spill write budget refuses drops it, and the request prefills it again when it resumes (D-055 as amended 2026-12-17) |
 | Ten times more distinct conversations than the entry caps | Metadata stays within its bound; least recently refreshed entries go; no unbounded growth |
 | Restart with spill present; a planted link or wrong owner in the spill directory | Startup deletes spill and refuses an unsafe directory; no entry survives (M3's runtime keeps a conversation only through a record it validates whole, D-105: a link, a wrong owner or mode, another build or a digest that differs is refused and removed) |
 | Entry chosen for a queued request is evicted before admission | Lookup repeats at admission; a miss recomputes; nothing was pinned while queued |

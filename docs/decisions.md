@@ -8713,7 +8713,17 @@ serving") has the detail.
 durable spill format).** The spill write budget is no longer pinned from a
 drive's rated endurance: writes are "minimized but available when needed",
 device-agnostic. Spill writes happen only under memory pressure (lazy spill
-stands); a block already on disk is never written twice (block-granular,
+stands; R5b: memory pressure is set per residency: from the first persistable reclaim
+after a model becomes resident (the server spilled, wrote back or dropped an
+idle conversation's state to make room, a parked co-resident model's
+write-back included) until it is swapped out or evicted, its next
+residency starting without it. Memory is node-wide, so a reclaim of any
+model's state marks every active (co-resident) model
+(`ModelResidency::pressure`; owner, 2026-12-17). Shared-prefix checkpoints, and turn checkpoints of conversations not kept across a
+restart, are reuse caches written only then; a kept conversation's turn
+checkpoints (`keep_across_restart`, D-105) are durability writes the
+configuration opts into, exempt from the pressure rule but still on the
+budget and its value gate); a block already on disk is never written twice (block-granular,
 content-identified spill: shared blocks keyed by catalog lineage and content
 generation are written and charged once, and a restored block keeps its slot
 so evicting it again writes nothing); a **value gate** spills only when
@@ -8757,6 +8767,45 @@ state onto them and retires D-105's per-slot record into the same manifest.
 **Reopen if** the acceptance workload's spill writes approach the refill
 rate, or a measured drive shows the 2% default costs it a meaningful share
 of its endurance.
+
+**Amended 2026-12-17 (M6 R5b, first part: the durable format, the budget
+in serving).** The one durable format is now a sealed record per spilled
+entry (`entries/entry-<N>.rec`, `llmp-spill-entry` version 2), not a
+whole-store manifest: the form D-105's per-slot record already has (strict
+sealed JSON, `runtime/durable_record.h`, replaced atomically), so a store
+never rewrites what did not change. `Persist` (at idle, at most once a
+minute, and at a graceful stop) syncs the slabs' data and then writes only
+the records of entries spilled or touched since; an entry that ends has
+its record removed, the directory synced, before any of its slots is
+freed, so it never returns after a power loss. Each record names the slab
+files its blocks are in by identity and validates alone: a record that
+is cut short, edited, of another build, names a slab that is not the file,
+or holds a block another record holds otherwise is removed alone, never
+the others. A shared block's key carries its catalog's incarnation, so a
+restarted catalog's reissued lineage never dedupes onto another block.
+The service (never a command) opens the store once at start, sizes
+`S_spill` with the store's own files counted as free and restores the
+bucket's kept level there. Every spill write is charged: a slot's
+write-back (`Llm::Spill`, a swap's write-back of the outgoing model's
+idle conversations) and turn and shared-prefix checkpoints pass the value
+gate (recompute against write and restore at the pager's measured rates)
+and the bucket (all or nothing), their level kept before the charge;
+refused, the state is dropped (the miss reason `write budget`; its next
+turn recomputes) or the checkpoint not made. A paused request's state is
+no exception: its continuation keeps every token and input, so it
+prefills what was dropped when it resumes (the one place D-050's
+preserved suspended state gives way: its bytes, not its tokens), but a
+request whose session is still open (parked on its client, or on a
+co-resident model that does not run) is never dropped under it: what
+would drop it (a swap, an eviction, a parked co-resident model's reclaim,
+whose write-backs are charged the same way) is refused instead; a member
+set aside is cleared by its request and recomputed. With 0 every spill
+write stops. `llmp_spill_write_bytes_total` now counts each write
+once, through the budget (no per-model term). Not yet: entries' state
+moving onto the store block by block through the storage lane, its
+restore (and partial-prefix restore) into a branch, D-105's per-slot
+conversations moving onto the same records, and R6's per-entry reclaim
+query: R5b's second part.
 
 ## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10; replication and archive keys amended by D-138 (stable ID plus content digest))
 

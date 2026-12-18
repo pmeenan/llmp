@@ -810,9 +810,9 @@ void ExpectSameTokens(const Result& was, const Result& now, std::string_view arm
 // as a device without FP4): the default arm's tokens, accepting at most 2
 // fewer drafts.
 TEST(Qwen38EngineServingGpu, NativeMtpLadderDrafterKeepsTokens) {
-  std::error_code error;
-  if (!fs::exists(Store() / kModelOpt, error) || !fs::exists(Store() / kMtp, error))
-    GTEST_FAIL() << "the published Qwen3.8 v1 pair is absent (" << Store() << ")";
+  // Skipped when the store does not hold the pair (models are not pinned
+  // on every host, owner 2026-12-16).
+  LLMP_SKIP_UNLESS_PUBLISHED(kModelOpt, kMtp);
   auto fixed = CheckFixture(kModelOpt, true);
   ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
   auto default_arm = ::Run(kModelOpt, true, true, true, 3, nullptr, {}, true);
@@ -1102,6 +1102,7 @@ rt::Status Run(Owner& owner, bool reopen) {
 }
 
 TEST(Qwen38EngineServingGpu, NativeC2ServerDefaultOptionsReopen) {
+  LLMP_SKIP_UNLESS_PUBLISHED(kModelOpt, kMtp);
   const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
   ASSERT_NE(scratch, nullptr);
   fs::create_directories(scratch);
@@ -1160,12 +1161,12 @@ class Qwen38GgufKeptGpu : public testing::Test {
     // 2026-12-16), as Screen's cases do.
     LLMP_SKIP_UNLESS_PUBLISHED(id);
     if (mtp) LLMP_SKIP_UNLESS_PUBLISHED(kMtp);
-    std::error_code error;
     const auto fixed = CheckFixture(id, mtp);
     ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
+    std::error_code error;
     fs::create_directories(root, error);
     std::string name = (root / "qwen-gguf-kept-XXXXXX").string();
     ASSERT_NE(mkdtemp(name.data()), nullptr);

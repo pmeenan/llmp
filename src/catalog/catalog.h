@@ -317,7 +317,12 @@ struct Closure {
 
 class Catalog {
  public:
-  Catalog() = default;
+  Catalog();
+
+  // This catalog's incarnation: nonzero and unique in the process, so a
+  // lineage (unique only within one catalog) names one block in the
+  // process together with it (the entry spill store's BlockKey).
+  std::uint64_t incarnation() const { return incarnation_; }
 
   DomainId AddDomain(std::string name);
   // The domain's occupancy; empty for an unknown domain.
@@ -607,6 +612,7 @@ class Catalog {
   base::SlotTable<ClaimTag, Claim> claims_;
   base::SlotTable<PlaceTag, Place> places_;
   std::uint64_t next_lineage_ = 1;
+  std::uint64_t incarnation_ = 0;
 };
 
 }  // namespace llmp::catalog

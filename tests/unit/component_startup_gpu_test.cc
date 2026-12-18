@@ -881,6 +881,42 @@ TEST_F(ComponentStartupGpu, RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNo
     EXPECT_TRUE(now[3]);
     ASSERT_TRUE(node.EndRequest(llm.paged().stream()));
   });
+  // More than the budget occupied (a shared-mode shrink, a lowered budget):
+  // the excess is asked for with the shortfall, and only what is freed past
+  // it is room; what the ask reports is free, all of it or nothing. `lower`
+  // sets the budget `over` below what is occupied (`now`: what it is over).
+  const auto lower = [](en::PagedNode& node, std::uint64_t over, std::uint64_t& now) {
+    const auto occupied = rt::CatalogOccupancy(node);
+    ASSERT_TRUE(occupied);
+    ASSERT_GT(*occupied, over);
+    const auto applied = node.SetBudget(llmp::base::Bytes(*occupied - over));
+    ASSERT_TRUE(applied) << Failed(applied).value_or("");
+    ASSERT_LT(applied->value(), *occupied);
+    now = *occupied - applied->value();
+  };
+  run(1, [&](rt::Server& server, rt::Llm& llm, en::PagedNode& node) {
+    const auto one = resident(llm, 1);
+    ASSERT_GT(one, 1U);
+    // One and a half conversations over: the shortfall takes two spills.
+    std::uint64_t over = 0;
+    ASSERT_NO_FATAL_FAILURE(lower(node, one + one / 2, over));
+    ASSERT_GE(over, one);
+    ASSERT_LT(over, 2 * one);
+    const auto made = server.RelieveRoom(1, "a test's head rows");
+    EXPECT_GE(made, 1U);
+    EXPECT_EQ(std::ranges::count(spilled(llm), true), 2);
+    const auto free = node.FreeBytes();
+    ASSERT_TRUE(free);
+    EXPECT_GE(*free, made) << "the ask reported room the budget does not leave";
+  });
+  run(1, [&](rt::Server& server, rt::Llm& llm, en::PagedNode& node) {
+    // More over than every idle conversation holds: nothing is spilled.
+    std::uint64_t over = 0;
+    ASSERT_NO_FATAL_FAILURE(lower(node, 4 * resident(llm, 1), over));
+    ASSERT_GE(over, 3 * resident(llm, 1));
+    EXPECT_EQ(server.RelieveRoom(1, "a test's head rows"), 0U);
+    EXPECT_EQ(std::ranges::count(spilled(llm), true), 0);
+  });
 }
 
 // No decision, speech, transcription or video pipeline is served yet: on a

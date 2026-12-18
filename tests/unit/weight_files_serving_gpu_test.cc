@@ -188,6 +188,10 @@ class WeightFilesServingGpu : public ::testing::Test {
       entry.overrides["context"] = std::int64_t{context};
       entry.overrides["prefill_chunk"] = std::int64_t{128};
       entry.overrides["max_slots"] = std::int64_t{1};
+      // A served request's conversation is worth writing back and spilling
+      // (the spill write budget's value gate, D-055 as amended 2026-12-17):
+      // these tests follow its write-back and its room, not its drop.
+      entry.overrides["recompute_ms_per_token"] = 1000.0;
       config.models.push_back(entry);
     }
     log = std::tmpfile();
@@ -501,6 +505,10 @@ TEST_F(WeightFilesServingGpu, ARequestThatCannotOpenForRoomIsRefusedAndTheRuntim
   EXPECT_EQ(refused.error().status, 503) << refused.error().message << "\n" << Log();
   EXPECT_EQ(refused.error().code, "capacity_refused");
   EXPECT_NE(Log().find("could not open for room"), std::string::npos) << Log();
+  // The conversation the lease could not page in was out of residence: a
+  // spill of it frees nothing, so no relief is credited and nothing opens
+  // again only to fail its prefill for the same room (a 500).
+  EXPECT_EQ(Log().find("opening again"), std::string::npos) << Log();
   EXPECT_TRUE(backend.healthy()) << backend.failure();
   const auto next = backend.Complete(Request("gemma2"), exchange);
   ASSERT_TRUE(next) << llmp::test_support::Failed(next, &rt::api::Error::message).value_or("")

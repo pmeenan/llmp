@@ -142,10 +142,10 @@ struct NodeSeries {
   Histogram swap_seconds{kSwapBuckets};  // llmp_swap_seconds (SwapParts::total)
   std::uint64_t swap_read_bytes = 0;     // llmp_swap_read_bytes_total (SwapParts::read_bytes)
   std::uint64_t page_in_events = 0;      // llmp_page_in_events_total
-  // llmp_spill_write_bytes_total: every byte written to the spill
-  // directory's state (D-055 as amended 2026-12-17): conversations'
-  // write-backs (each model's spilled_bytes) and the entry spill store's
-  // writes (the spill write budget's charge).
+  // llmp_spill_write_bytes_total: every byte of a spill write retired
+  // whole (D-055 as amended 2026-12-17), counted once by the spill write
+  // budget: the entry spill store's slots and the conversations'
+  // write-backs (a spill's or a swap's).
   std::uint64_t spill_write_bytes = 0;
   std::uint64_t budget_bytes = 0;  // llmp_memory_budget_bytes (Server::budget())
   std::array<std::uint64_t, static_cast<std::size_t>(MemoryPart::kCount)> charged_bytes{};

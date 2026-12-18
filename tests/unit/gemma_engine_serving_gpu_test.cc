@@ -121,6 +121,8 @@ std::vector<std::int32_t> Tokens(std::uint32_t owner, std::size_t rows, std::siz
 
 class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
  protected:
+  // The parent's scratch, for a death test's re-executed child.
+  static constexpr const char* kDeathScratch = "LLMP_GEMMA_DEATH_TEST_SCRATCH";
   struct Lifetime {
     cfg::NodeConfig config;
     cfg::RuntimeRoles roles;
@@ -165,13 +167,22 @@ class GemmaEngineServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
     fs::create_directories(root, error);
-    std::string name = (root / "gemma-engine-XXXXXX").string();
-    ASSERT_NE(mkdtemp(name.data()), nullptr);
-    scratch = name;
+    // A death test's child (re-executed: the threadsafe style) works in its
+    // parent's scratch, which the parent removes; it never returns to
+    // TearDown.
+    const char* parents = std::getenv(kDeathScratch);  // NOLINT(concurrency-mt-unsafe)
+    if (parents != nullptr) {
+      scratch = parents;
+    } else {
+      std::string name = (root / "gemma-engine-XXXXXX").string();
+      ASSERT_NE(mkdtemp(name.data()), nullptr);
+      scratch = name;
+    }
     life->roles.installed = installed;
     life->roles.spill = scratch / "spill";
     life->roles.state = scratch / "state";
     for (const auto& path : {life->roles.spill, life->roles.state}) {
+      if (parents != nullptr) continue;
       ASSERT_TRUE(fs::create_directory(path));
       ASSERT_EQ(chmod(path.c_str(), 0700), 0);
     }
@@ -2130,6 +2141,10 @@ TEST_P(GemmaEngineServingGpu, CoResidentsShareRoomAsksAndGoOutTogether) {
   LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
   ASSERT_TRUE(Held("gemma2", gemma2));
   ASSERT_TRUE(Held("gemma3", gemma3));
+  // Its six-token conversations are worth writing (the spill write
+  // budget's value gate, D-055 as amended 2026-12-17): spilled and written
+  // back, not dropped.
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
   auto other = life->config.models.front();
   other.name = "other";
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
@@ -2313,6 +2328,9 @@ TEST_P(GemmaEngineServingGpu, AParkedCoResidentRequestGivesItsStateBackAsASwapWo
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
   other.overrides["context"] = std::int64_t{4096};
   life->config.models.push_back(other);
+  // Its six-token state is worth writing back (the spill write budget's
+  // value gate, D-055 as amended 2026-12-17), which is charged to it.
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
   ASSERT_TRUE(Start());
   auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
   ASSERT_NE(peer, nullptr);
@@ -2354,6 +2372,9 @@ TEST_P(GemmaEngineServingGpu, AParkedCoResidentRequestGivesItsStateBackAsASwapWo
   ASSERT_EQ(life->server->active_models().size(), 2U);
   ASSERT_FALSE(model->BranchIdle(parked));
   // The running model's growth needs the parked request's room.
+  const std::uint64_t writes = model->SpillWriteBytes(parked);
+  ASSERT_GT(writes, 0U);
+  const std::uint64_t written = life->server->spill_writes().written_bytes();
   for (rt::Llm* m : {model, peer}) m->DropPlans();
   EXPECT_GE(life->server->Reclaim(held, true, "the running model's growth", peer, std::nullopt,
                                   false, nullptr, 0, {}, nullptr, /*allow_weights=*/false),
@@ -2363,6 +2384,10 @@ TEST_P(GemmaEngineServingGpu, AParkedCoResidentRequestGivesItsStateBackAsASwapWo
   EXPECT_EQ(life->server->active_models().size(), 1U);
   EXPECT_EQ(life->server->resident(), peer);
   EXPECT_EQ(life->server->node().open_weight_files(0), 0U);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), written + writes);
+  // Memory is node-wide: the reclaim marked the running model's residency.
+  EXPECT_TRUE(peer->residency().pressure);
+  EXPECT_FALSE(model->residency().pressure);
   // Its request resumes: its model's activation restores the state, and
   // the generation ends as the one never set aside did.
   rt::SwapParts back;
@@ -2594,6 +2619,515 @@ TEST_P(GemmaEngineServingGpu, CoResidentWriteBacksAreAdmittedBeforeAnythingMoves
   rt::SwapParts back;
   ASSERT_TRUE(life->server->Activate(*model, back));
   ASSERT_TRUE(life->server->FinishSwap(back));
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_TRUE((*session)->Finish());
+  session->reset();
+  EXPECT_EQ(out.tokens, reference.tokens);
+  EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+}
+
+// D-055 as amended 2026-12-17: `spill_write_gib_per_day = 0` stops every
+// spill write, a paused request's too. A switch whose write-back the budget
+// refuses drops the paused request's state (nothing written), and the
+// request prefills its tokens again when it resumes (reusing nothing): its
+// continuation is the uninterrupted run's (greedy tokens).
+TEST_P(GemmaEngineServingGpu, AZeroWriteBudgetDropsAPausedRequestsStateAndItResumesByPrefill) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->config.memory.spill_write_gib_per_day = cfg::Setting<std::uint64_t>(0, true);
+  life->options.single_resident_control = true;  // the switch a swap (M6 P4)
+  const auto started = Start(1);
+  ASSERT_TRUE(started) << started.error();
+  ASSERT_FALSE(life->server->spill_writes().enabled());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  rt::Llm::Branch& branch = **model->branch(0);
+  const std::vector<std::int32_t> prompt{2, 818, 5279, 529, 7001, 563, 1105, 674, 3165, 235265};
+  rt::GenerateOptions options;
+  options.max_tokens = 8;
+  options.stop = false;
+  // The uninterrupted run.
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  rt::Generation expected;
+  ASSERT_TRUE(branch.Generate(last, options, expected));
+  ASSERT_EQ(expected.tokens.size(), 8U);
+  // The same request, paused after its first wave for a switch.
+  ASSERT_TRUE(branch.Clear());
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  rt::Generation output;
+  auto paused = branch.BeginGeneration(last, options, output);
+  ASSERT_TRUE(paused) << paused.error();
+  const std::array<rt::Llm::GenerationSession*, 1> one{paused->get()};
+  const auto ran = model->RunGenerationWave(one);
+  (*paused)->Cancel();
+  const auto ended = (*paused)->Finish();
+  paused->reset();
+  ASSERT_TRUE(ran) << ran.error();
+  ASSERT_TRUE(ended) << ended.error();
+  const std::vector<std::int32_t> held = branch.history();
+  ASSERT_GT(held.size(), prompt.size());
+  ASSERT_GT(model->ResidentStateBytes(branch), 0U);
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  branch.HoldContinuation();
+  const std::uint64_t written = life->server->spill_writes().written_bytes();
+  const auto exercised = [&]() -> rt::Status {
+    rt::SwapParts out;
+    if (auto r = life->server->Activate(*peer, out); !r) return r;
+    if (auto r = life->server->FinishSwap(out); !r) return r;
+    // Dropped, not written: nothing of it is left to restore.
+    if (life->server->spill_writes().written_bytes() != written)
+      return std::unexpected("the switch wrote spill bytes past a zero budget");
+    if (!branch.history().empty() || branch.spilled() || model->ResidentStateBytes(branch) != 0)
+      return std::unexpected("the paused request's state was kept");
+    if (model->residency().written_back)
+      return std::unexpected("a model with nothing on disk is recorded as written back");
+    rt::SwapParts back;
+    if (auto r = life->server->Activate(*model, back); !r) return r;
+    if (auto r = life->server->FinishSwap(back); !r) return r;
+    if (auto r = Select(1); !r) return r;
+    auto session = branch.BeginPrompt(held, 0, false, true);
+    if (!session) return std::unexpected(session.error());
+    auto prefilled = [&]() -> rt::Status {
+      while (!(*session)->done())
+        if (auto r = (*session)->Advance({}, true); !r) return r;
+      return {};
+    }();
+    if (prefilled && (*session)->reused() != 0) prefilled = std::unexpected("it reused state");
+    if (!prefilled) (*session)->Cancel();
+    const auto finished = (*session)->Finish();
+    if (!prefilled) return prefilled;
+    if (!finished) return finished;
+    auto resumed = branch.ResumeGeneration((*session)->last(), options, output);
+    if (!resumed) return std::unexpected(resumed.error());
+    const std::array<rt::Llm::GenerationSession*, 1> active{resumed->get()};
+    auto continued = [&]() -> rt::Status {
+      while (!(*resumed)->done())
+        if (auto r = model->RunGenerationWave(active); !r) return r;
+      return {};
+    }();
+    if (!continued) (*resumed)->Cancel();
+    const auto closed = (*resumed)->Finish();
+    return continued ? closed : continued;
+  }();
+  branch.ReleaseContinuation();
+  ASSERT_TRUE(exercised) << (exercised ? "" : exercised.error());
+  EXPECT_EQ(output.tokens, expected.tokens);
+  EXPECT_NE(Log().find("1 paused requests' state dropped"), std::string::npos);
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), written);
+}
+
+// Every write-back is on the spill write budget, an eviction's too
+// (Server::EvictPaged: a hung model's recovery, which may find a paused
+// request's state, a first load after a failed undo, the working set's
+// release). With `spill_write_gib_per_day = 0` it writes nothing: a paused
+// request's state is dropped (it prefills again when it resumes).
+TEST_P(GemmaEngineServingGpu, AZeroWriteBudgetDropsAPausedRequestsStateAnEvictionWouldWriteBack) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  life->config.memory.spill_write_gib_per_day = cfg::Setting<std::uint64_t>(0, true);
+  const auto started = Start(1);
+  ASSERT_TRUE(started) << started.error();
+  ASSERT_FALSE(life->server->spill_writes().enabled());
+  rt::Llm::Branch& branch = **model->branch(0);
+  const std::vector<std::int32_t> prompt{2, 818, 5279, 529, 7001, 563, 1105, 674, 3165, 235265};
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  ASSERT_GT(model->ResidentStateBytes(branch), 0U);
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  branch.HoldContinuation();
+  const auto released = life->server->EvictPaged(*model, /*weights=*/false);  // state only
+  const bool kept = !branch.history().empty() || branch.spilled();
+  branch.ReleaseContinuation();
+  ASSERT_TRUE(released) << (released ? "" : released.error()) << "\n" << Log();
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), 0U);
+  EXPECT_FALSE(kept) << "the paused request's state was written back past a zero budget";
+  EXPECT_NE(Log().find("1 paused requests' state dropped"), std::string::npos) << Log();
+}
+
+// The same eviction within the budget writes the paused request's state
+// back, charged and counted once (llmp_spill_write_bytes_total).
+TEST_P(GemmaEngineServingGpu, AnEvictionsWriteBackIsChargedAndCountedOnce) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  // Its ten-token conversation is worth writing back (the value gate).
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
+  const auto started = Start(1);
+  ASSERT_TRUE(started) << started.error();
+  ASSERT_TRUE(life->server->spill_writes().enabled());
+  rt::Llm::Branch& branch = **model->branch(0);
+  const std::vector<std::int32_t> prompt{2, 818, 5279, 529, 7001, 563, 1105, 674, 3165, 235265};
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  const std::uint64_t bytes = model->SpillWriteBytes(branch);
+  ASSERT_GT(bytes, 0U);
+  const std::uint64_t written = life->server->spill_writes().written_bytes();
+  branch.HoldContinuation();
+  const auto released = life->server->EvictPaged(*model, /*weights=*/false);  // state only
+  const std::vector<std::int32_t> history = branch.history();
+  branch.ReleaseContinuation();
+  ASSERT_TRUE(released) << (released ? "" : released.error()) << "\n" << Log();
+  EXPECT_EQ(history, prompt);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), written + bytes) << Log();
+}
+
+// An eviction writes only what changed since the state's spill files last
+// held it (as a swap's incremental write-back): state a swap restored and
+// nothing changed since is released without writing, charged nothing, so
+// even a zero budget keeps it (no write to refuse).
+TEST_P(GemmaEngineServingGpu, AnEvictionOfRestoredUnchangedStateWritesNothing) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
+  life->config.models.push_back(other);
+  life->options.single_resident_control = true;  // the switches swaps (M6 P4)
+  const auto started = Start(1);
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  rt::Llm::Branch& branch = **model->branch(0);
+  const std::vector<std::int32_t> prompt{2, 818, 5279, 529, 7001, 563, 1105, 674, 3165, 235265};
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  // Written back by a switch away (the counter sees the write), restored
+  // by the switch back.
+  const std::uint64_t before = life->server->node().counting().write_submitted_bytes.load();
+  rt::SwapParts out;
+  ASSERT_TRUE(life->server->Activate(*peer, out)) << Log();
+  ASSERT_TRUE(life->server->FinishSwap(out)) << Log();
+  ASSERT_GT(life->server->spill_writes().written_bytes(), 0U);
+  ASSERT_GT(life->server->node().counting().write_submitted_bytes.load(), before);
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back)) << Log();
+  ASSERT_TRUE(life->server->FinishSwap(back)) << Log();
+  ASSERT_GT(model->ResidentStateBytes(branch), 0U);
+  EXPECT_EQ(model->SpillWriteBytes(branch), 0U);
+  // Writes disabled from here: nothing is left to write, so nothing drops.
+  life->server->spill_writes() =
+      llmp::memory::SpillWriteBudget({}, std::chrono::steady_clock::now());
+  const std::uint64_t written = life->server->spill_writes().written_bytes();
+  const std::uint64_t submitted = life->server->node().counting().write_submitted_bytes.load();
+  const auto evicted = life->server->EvictPaged(*model, /*weights=*/false);  // state only
+  ASSERT_TRUE(evicted) << (evicted ? "" : evicted.error()) << "\n" << Log();
+  EXPECT_EQ(life->server->node().counting().write_submitted_bytes.load(), submitted);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), written);
+  EXPECT_EQ(branch.history(), prompt);
+}
+
+// D-055 as amended 2026-12-17: a swap's spill budget preflight leaves out
+// what the spill write budget will drop (Server::PlannedDrops feeds
+// SpillView::dropping), so a paused request whose write-back the budget
+// refuses never blocks the switch, even past a spill budget smaller than
+// its state (dropped, it holds nothing on disk). The drop waits for the
+// swap's room: a swap refused for room keeps the paused state resident.
+TEST_P(GemmaEngineServingGpu, APlannedDropPassesTheSpillPreflightAndWaitsForTheRoom) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->config.memory.spill_write_gib_per_day = cfg::Setting<std::uint64_t>(0, true);
+  life->options.single_resident_control = true;  // every switch a swap
+  const auto started = Start(1);
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  auto& node = life->server->node();
+  const auto weight_bytes = [&](const rt::Served& m) {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(node.Call(
+        [&]() -> rt::Status {
+          for (const auto extent : m.weights())
+            bytes += node.catalog().Describe(extent)->descriptor.size.value();
+          return {};
+        },
+        "summing a model's weights"));
+    return bytes;
+  };
+  // The paused request on the smaller model: the larger then cannot fit in
+  // a budget that holds only what is resident.
+  rt::Llm* small = weight_bytes(*model) <= weight_bytes(*peer) ? model : peer;
+  rt::Llm* large = small == model ? peer : model;
+  if (life->server->resident() != small) {
+    rt::SwapParts to_small;
+    ASSERT_TRUE(life->server->Activate(*small, to_small)) << Log();
+    ASSERT_TRUE(life->server->FinishSwap(to_small)) << Log();
+  }
+  rt::Llm::Branch& branch = **small->branch(0);
+  const std::array<rt::Llm::Branch*, 1> on{&branch};
+  ASSERT_TRUE(life->server->SelectRequestBranches(*small, on));
+  ASSERT_TRUE(branch.Clear());
+  const std::vector<std::int32_t> prompt{2, 818, 5279, 529, 7001, 563, 1105, 674, 3165, 235265};
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  ASSERT_TRUE(life->server->RetireRequestBranches(*small, true).references_retired);
+  const std::uint64_t held = small->ResidentStateBytes(branch);
+  ASSERT_GT(held, 1U);
+  ASSERT_GT(weight_bytes(*large), weight_bytes(*small) + held + (std::uint64_t{64} << 20U));
+  // A spill budget below the paused state, which no deletion can make
+  // room for: only leaving out the planned drop lets the swap through.
+  rt::ServerTestAccess::spill_budget(*life->server) = held / 2;
+  branch.HoldContinuation();
+  // Refused for room: the larger model's weights an earlier switch left
+  // resident go first, and the budget holds only what is resident now.
+  std::vector<llmp::catalog::ExtentId> retained;
+  std::uint64_t occupied = 0;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        for (const auto extent : large->weights())
+          if (node.catalog().Describe(extent)->state == llmp::catalog::ExtentState::kResident)
+            retained.push_back(extent);
+        return {};
+      },
+      "listing the larger model's retained weights"));
+  if (!retained.empty()) ASSERT_TRUE(node.Evict(std::move(retained)));
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        occupied = node.catalog().OccupancyOf(node.domain()).Total().value();
+        return {};
+      },
+      "reading the occupancy"));
+  const llmp::base::Bytes node_budget = node.budget();
+  ASSERT_TRUE(node.SetBudget(llmp::base::Bytes((occupied + (2 * en::kPagedExtent) - 1) /
+                                               en::kPagedExtent * en::kPagedExtent)));
+  rt::SwapParts refused;
+  const auto denied = life->server->Activate(*large, refused);
+  const bool kept = small->ResidentStateBytes(branch) == held && branch.history() == prompt;
+  ASSERT_TRUE(node.SetBudget(node_budget));
+  EXPECT_FALSE(denied) << "the swap found room beside the staging";
+  EXPECT_TRUE(kept) << "the paused state was dropped for a swap refused for room";
+  EXPECT_EQ(life->server->resident(), small);
+  // With room: the preflight passes, and the state is dropped, not written.
+  rt::SwapParts out;
+  const auto moved = life->server->Activate(*large, out);
+  const auto finished = moved ? life->server->FinishSwap(out) : moved;
+  const bool dropped =
+      branch.history().empty() && !branch.spilled() && small->ResidentStateBytes(branch) == 0;
+  branch.ReleaseContinuation();
+  ASSERT_TRUE(moved) << (moved ? "" : moved.error()) << "\n" << Log();
+  ASSERT_TRUE(finished) << (finished ? "" : finished.error());
+  EXPECT_TRUE(dropped);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), 0U);
+  EXPECT_NE(Log().find("1 paused requests' state dropped"), std::string::npos) << Log();
+}
+
+// A swap's write-back is charged before its spill budget deletions (the
+// least recently used spilled conversations, the outgoing model's own
+// among them): what they delete of the outgoing model's is not written,
+// and its charge goes back (Server::RefundDeleted), so the bucket and
+// `llmp_spill_write_bytes_total` (written_bytes) count only what was.
+TEST_P(GemmaEngineServingGpu, ASwapsWriteBackChargeOfADeletedConversationIsGivenBack) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  // Both conversations are worth writing back (the value gate).
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->options.single_resident_control = true;  // every switch a swap
+  const auto started = Start(2);
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  rt::Llm::Branch& older = **model->branch(1);
+  rt::Llm::Branch& paused = **model->branch(0);
+  std::vector<float> last;
+  ASSERT_TRUE(older.Prefill(Tokens(1, 40), last));
+  ASSERT_TRUE(paused.Prefill(Tokens(0, 40), last));
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  const std::uint64_t older_held = model->ResidentStateBytes(older);
+  const std::uint64_t paused_held = model->ResidentStateBytes(paused);
+  const std::uint64_t older_writes = model->SpillWriteBytes(older);
+  const std::uint64_t paused_writes = model->SpillWriteBytes(paused);
+  ASSERT_GT(older_writes, 0U);
+  ASSERT_GT(paused_writes, 0U);
+  // Room on disk for the paused request's state, not both: the older one
+  // is deleted for it, after both were charged.
+  rt::ServerTestAccess::spill_budget(*life->server) = paused_held + (older_held / 2);
+  // A large bucket refilling at a byte a second: its level shows every
+  // charge and refund.
+  constexpr std::uint64_t kBurst = std::uint64_t{1} << 40U;
+  life->server->spill_writes() = llmp::memory::SpillWriteBudget(
+      {.burst_bytes = kBurst, .refill_bytes_per_second = 1.0}, std::chrono::steady_clock::now());
+  paused.HoldContinuation();
+  rt::SwapParts out;
+  const auto moved = life->server->Activate(*peer, out);
+  const auto finished = moved ? life->server->FinishSwap(out) : moved;
+  const std::vector<std::int32_t> kept = paused.history();
+  const bool deleted = older.history().empty() && model->StateBytes(older) == 0;
+  paused.ReleaseContinuation();
+  ASSERT_TRUE(moved) << (moved ? "" : moved.error()) << "\n" << Log();
+  ASSERT_TRUE(finished) << (finished ? "" : finished.error());
+  EXPECT_EQ(kept, Tokens(0, 40));
+  EXPECT_TRUE(deleted) << "the older conversation was not deleted for the swap";
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), paused_writes);
+  const std::uint64_t level =
+      life->server->spill_writes().Available(std::chrono::steady_clock::now());
+  EXPECT_GE(level, kBurst - paused_writes);
+  EXPECT_LT(level, kBurst - paused_writes + (older_writes / 2)) << "refunded too much";
+}
+
+// Memory pressure (D-055 as amended 2026-12-17), through a real server: a
+// conversation not kept across a restart checkpoints no turn boundary
+// until persistable state is reclaimed; a reclaim of any active model's
+// idle state marks every active (co-resident) model; the next boundary
+// then checkpoints; and a residency's end clears it (the next starts
+// without it).
+TEST_P(GemmaEngineServingGpu, TurnCheckpointsWaitForMemoryPressureOfTheResidency) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  // Worth checkpointing and spilling (the value gate).
+  life->config.models.front().overrides["recompute_ms_per_token"] = 1000.0;
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  const auto started = Start(2);
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  rt::Llm::Branch& idle = **model->branch(1);
+  rt::Llm::Branch& turn = **model->branch(0);
+  std::vector<float> last;
+  ASSERT_TRUE(idle.Prefill(Tokens(1, 40), last));
+  const std::vector<std::int32_t> first = Tokens(0, 36);
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(turn.PreparePrompt(first, 32, last, reused));
+  EXPECT_EQ(turn.turn_checkpoints(), 0U) << "a checkpoint before any reclaim";
+  EXPECT_FALSE(model->residency().pressure);
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  // A co-resident activation reclaims no conversation: still none.
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b)) << Log();
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_EQ(life->server->active_models().size(), 2U);
+  EXPECT_FALSE(model->residency().pressure);
+  EXPECT_FALSE(peer->residency().pressure);
+  // The running model's growth spills the first model's idle conversation:
+  // every active model is under pressure from here.
+  const std::uint64_t held = model->ResidentStateBytes(idle);
+  ASSERT_GT(held, 0U);
+  for (rt::Llm* m : {model, peer}) m->DropPlans();
+  EXPECT_GE(life->server->Reclaim(held, true, "the running model's growth", peer, std::nullopt,
+                                  false, nullptr, 0, {}, nullptr, /*allow_weights=*/false),
+            held);
+  EXPECT_TRUE(model->residency().pressure);
+  EXPECT_TRUE(peer->residency().pressure);
+  // Back to the first model (still active: its residency goes on), whose
+  // next boundary checkpoints.
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back)) << Log();
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_TRUE(model->residency().pressure);
+  const std::array<rt::Llm::Branch*, 1> on{&turn};
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  ASSERT_TRUE(turn.Clear());
+  ASSERT_TRUE(turn.PreparePrompt(first, 32, last, reused));
+  EXPECT_EQ(turn.turn_checkpoints(), 1U) << Log();
+  ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  // The residencies end (the working set released): the pressure with
+  // them, and the next residency starts without it.
+  const auto released = life->server->ReleaseWorkingSet("pressure test");
+  ASSERT_TRUE(released) << released.error();
+  EXPECT_FALSE(model->residency().pressure);
+  EXPECT_FALSE(peer->residency().pressure);
+  rt::SwapParts again;
+  ASSERT_TRUE(life->server->Activate(*model, again)) << Log();
+  ASSERT_TRUE(life->server->FinishSwap(again));
+  EXPECT_FALSE(model->residency().pressure);
+}
+
+// M6 P4 with the spill write budget: a parked co-resident model's
+// write-back is charged like a swap's. With `spill_write_gib_per_day = 0`
+// it would have to drop the parked request's state under its open session,
+// which never happens: the model is no reclaim candidate (nothing written,
+// nothing dropped, it stays active), and its request ends as if never set
+// aside.
+TEST_P(GemmaEngineServingGpu, AZeroWriteBudgetNeverTakesAParkedCoResidentsLiveState) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  ASSERT_TRUE(Held("gemma2", gemma2));
+  ASSERT_TRUE(Held("gemma3", gemma3));
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  life->config.memory.spill_write_gib_per_day = cfg::Setting<std::uint64_t>(0, true);
+  ASSERT_TRUE(Start());
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  const std::array<std::int32_t, 6> prompt{2, 818, 5279, 529, 7001, 563};
+  rt::Llm::Branch& parked = **model->branch(0);
+  const std::array<rt::Llm::Branch*, 1> on{&parked};
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  rt::Generation reference;
+  {
+    ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+    std::vector<float> head;
+    ASSERT_TRUE(parked.Prefill(prompt, head));
+    auto session = parked.BeginGeneration(head, options, reference);
+    ASSERT_TRUE(session) << session.error();
+    const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+    while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
+    ASSERT_TRUE((*session)->Finish());
+    ASSERT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
+  }
+  ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
+  ASSERT_TRUE(parked.Clear());
+  std::vector<float> head;
+  ASSERT_TRUE(parked.Prefill(prompt, head));
+  rt::Generation out;
+  auto session = parked.BeginGeneration(head, options, out);
+  ASSERT_TRUE(session) << session.error();
+  const std::array<rt::Llm::GenerationSession*, 1> waves{session->get()};
+  ASSERT_TRUE(model->RunGenerationWave(waves));
+  ASSERT_FALSE((*session)->done());
+  const std::uint64_t held = model->ResidentStateBytes(parked);
+  ASSERT_GT(held, 0U);
+  rt::SwapParts in_b;
+  ASSERT_TRUE(life->server->Activate(*peer, in_b));
+  ASSERT_TRUE(life->server->FinishSwap(in_b));
+  ASSERT_EQ(life->server->active_models().size(), 2U);
+  ASSERT_FALSE(model->BranchIdle(parked));
+  for (rt::Llm* m : {model, peer}) m->DropPlans();
+  (void)life->server->Reclaim(held, true, "the running model's growth", peer, std::nullopt, false,
+                              nullptr, 0, {}, nullptr, /*allow_weights=*/false);
+  EXPECT_TRUE(model->residency().active);
+  EXPECT_FALSE(model->residency().written_back);
+  EXPECT_EQ(model->ResidentStateBytes(parked), held);
+  EXPECT_EQ(life->server->spill_writes().written_bytes(), 0U);
+  // Its request resumes where it was (nothing to restore).
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_EQ(back.read_bytes, 0U);
   ASSERT_TRUE(life->server->SelectRequestBranches(*model, on));
   while (!(*session)->done()) ASSERT_TRUE(model->RunGenerationWave(waves));
   ASSERT_TRUE((*session)->Finish());
@@ -3062,6 +3596,11 @@ TEST_P(GemmaEngineServingGpu, FailedPartialLoadPreservesCachesAndRecreatesSavedR
   other.name = "other";
   other.artifact = GetParam() == 2 ? gemma3 : gemma2;
   other.overrides["context"] = std::int64_t{4096};
+  // Its six-token conversation is worth writing back (the spill write
+  // budget's value gate, D-055 as amended 2026-12-17): at the default
+  // recompute cost, recomputing it costs less than writing and restoring
+  // it, so the swap would drop it and keep no record.
+  other.overrides["recompute_ms_per_token"] = 1000.0;
   life->config.models.push_back(other);
   auto inactive_entry = other;
   inactive_entry.name = "inactive";
@@ -3388,14 +3927,15 @@ TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAnd
 }
 
 TEST_P(GemmaEngineGemma3Gpu, UnprovenPreparationStopsServerBeforeOwnerDestruction) {
-  // Parent SetUp only creates paths/configuration; CUDA/node threads are
-  // first created inside the child. An earlier case of the same process may
-  // have initialized CUDA, which a forked child cannot use (Start() fails):
-  // the child re-executes the binary for this case alone instead (RE-123).
-  // The re-executed child runs this line too, so it runs the statement
-  // rather than forking again. No fork of an active provider and no
-  // production fault hook are involved.
+  // The child is a fresh process (the threadsafe style re-executes the
+  // binary for this case alone), so it runs whatever ran before it in this
+  // one: a forked child ("fast") inherits the parent's CUDA context and
+  // node threads from earlier cases, which a fork does not carry, and fails
+  // before the guard it tests. Parent SetUp only creates paths and
+  // configuration; CUDA/node threads are first created inside the child,
+  // in the parent's scratch (RE-123). No production fault hook is involved.
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EQ(setenv(kDeathScratch, scratch.c_str(), 1), 0);  // NOLINT(concurrency-mt-unsafe)
   EXPECT_EXIT(
       ([&] {
         if (!llmp::platform::InstallCrashPolicy("prepared-owner-control")) std::_Exit(61);
@@ -3474,6 +4014,7 @@ TEST_P(GemmaEngineGemma3Gpu, UnprovenPreparationStopsServerBeforeOwnerDestructio
       }()),
       ::testing::ExitedWithCode(llmp::runtime::kExitFailure),
       "unproven service retirement; exiting before owner destruction:");
+  ASSERT_EQ(unsetenv(kDeathScratch), 0);  // NOLINT(concurrency-mt-unsafe)
 }
 
 INSTANTIATE_TEST_SUITE_P(Q8Cache, GemmaEngineQ8CacheGpu, ::testing::Values(2U),

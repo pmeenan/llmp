@@ -15,6 +15,7 @@
 // that adopts the conversation from its kept record (D-105, version 2: a
 // spill file a stage), where an old record of version 1 is refused.
 
+#include <gmock/gmock.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -666,6 +667,55 @@ TEST_F(ScoringRoomTest, RoomVictimsTakeTheLeastRecentlyUsedAllOrNothing) {
   Close();
 }
 
+// R5b1: a room ask's credit is what its spills actually freed. An idle
+// conversation whose state the node already evicted unspilled (still
+// counted: ResidentStateBytes counts it) frees nothing when it spills for
+// room, so it earns none, where its count was credited before.
+TEST_F(ScoringRoomTest, AlreadyEvictedStateEarnsARoomAskNoCredit) {
+  SetUpRoom();
+  Idle(1, 300);
+  auto& idle = BranchAt(1);
+  const auto counted = llm_->ResidentStateBytes(idle);
+  ASSERT_GT(counted, 0U);
+  ASSERT_TRUE(node_->Evict(llm_->state()));
+  ASSERT_FALSE(idle.spilled());
+  ASSERT_EQ(llm_->ResidentStateBytes(idle), counted);  // out of residence, still counted
+  const auto victims = rt::RoomVictims(*llm_, 0, 1, kRates, [](std::uint64_t) { return true; });
+  ASSERT_EQ(victims.size(), 1U);
+  EXPECT_EQ(rt::SpillForRoom(*llm_, victims), 0U);
+  EXPECT_TRUE(idle.spilled());  // it went (spilled), it freed nothing
+}
+
+// The reclaim order's idle-state take (Server::Reclaim) and a room ask's
+// spills (SpillForRoom) credit through one measure: the drop in the node's
+// catalog occupancy across the step, never what the step claims.
+TEST_F(ScoringRoomTest, MeasuredFreeCreditsOnlyTheOccupancyDrop) {
+  SetUpRoom();
+  Idle(1, 300);
+  const auto counted = llm_->ResidentStateBytes(BranchAt(1));
+  ASSERT_GT(counted, 0U);
+  const auto claim = [counted]() -> std::optional<std::uint64_t> { return counted; };
+  // Nothing went: nothing, unmeasured; no node to ask: what it claims.
+  EXPECT_EQ(rt::MeasuredFree(node_.get(), [] { return std::optional<std::uint64_t>(); }), 0U);
+  EXPECT_EQ(rt::MeasuredFree(nullptr, claim), counted);
+  // A step that frees nothing: none of its claim.
+  EXPECT_EQ(rt::MeasuredFree(node_.get(), claim), 0U);
+  // A step that evicts the resident state: what left residence.
+  const auto before = rt::CatalogOccupancy(*node_);
+  ASSERT_TRUE(before);
+  const auto evict = [&]() -> std::optional<std::uint64_t> {
+    if (!node_->Evict(llm_->state())) return std::nullopt;
+    return counted;
+  };
+  const auto freed = rt::MeasuredFree(node_.get(), evict);
+  const auto after = rt::CatalogOccupancy(*node_);
+  ASSERT_TRUE(after);
+  EXPECT_GT(freed, 0U);
+  EXPECT_EQ(freed, *before - *after);
+  // Already out: evicting it again earns nothing.
+  EXPECT_EQ(rt::MeasuredFree(node_.get(), evict), 0U);
+}
+
 TEST_F(EngineLlmTest, ScoringSourceRefusalIsNotRetriedAsCapacityOrPublished) {
   private_score_ = true;
   Start(false, false);
@@ -743,6 +793,195 @@ TEST_F(EngineLlmTest, ScoringCallbackStopKeepsRetiredRowsThroughSpillAndResumedP
   EXPECT_EQ(branch.history(), prompt);
   Close();
   branch.ReleaseContinuation();
+}
+
+// The spill write budget gates a slot's write-back (D-055 as amended
+// 2026-12-17; Llm::set_spill_writes): asked for what the spill newly
+// writes, a refusal drops the idle state instead (its next turn
+// recomputes), and a spill that went ahead reports its bytes once.
+TEST_F(EngineLlmTest, TheSpillWriteBudgetGatesAWriteBackAndCountsItOnce) {
+  Start(false, false);
+  std::vector<std::uint64_t> asked;
+  std::uint64_t wrote = 0;
+  bool allow = false;
+  llm_->set_spill_writes({.charge =
+                              [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t) {
+                                asked.push_back(bytes);
+                                return allow;
+                              },
+                          .admits = {},
+                          .wrote = [&](std::uint64_t bytes) { wrote += bytes; },
+                          .pressure = {}});
+  auto& branch = BranchAt(0);
+  Open({&branch});
+  std::vector<float> last;
+  const auto prompt = Prompt(2 * kChunk + 5, 3);
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  Close();
+  const std::uint64_t bytes = llm_->SpillWriteBytes(branch);
+  ASSERT_GT(bytes, 0U);
+  // Refused: nothing written, the state dropped.
+  const auto refused = llm_->SpillIdle(branch);
+  ASSERT_FALSE(refused);
+  EXPECT_THAT(ts::Failed(refused).value_or(""), ::testing::HasSubstr("spill write budget"));
+  EXPECT_THAT(asked, ::testing::ElementsAre(bytes));
+  EXPECT_EQ(wrote, 0U);
+  EXPECT_FALSE(branch.spilled());
+  EXPECT_EQ(llm_->ResidentStateBytes(branch), 0U);
+  EXPECT_TRUE(branch.history().empty());
+  // Allowed: spilled, its bytes counted once.
+  allow = true;
+  Open({&branch});
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  Close();
+  const std::uint64_t again = llm_->SpillWriteBytes(branch);
+  ASSERT_TRUE(llm_->SpillIdle(branch));
+  EXPECT_TRUE(branch.spilled());
+  EXPECT_EQ(asked.back(), again);
+  EXPECT_EQ(wrote, again);
+}
+
+// A paused request's state is no exception to the budget: refused, it is
+// dropped (its entries end with `write budget`), and its continuation
+// prefills it again; nothing is written.
+TEST_F(EngineLlmTest, TheSpillWriteBudgetDropsAPausedRequestsStateItRefuses) {
+  Start(false, false);
+  std::uint64_t wrote = 0;
+  llm_->set_spill_writes(
+      {.charge = [](const rt::Llm::Branch&, std::uint64_t, std::uint64_t) { return false; },
+       .admits = {},
+       .wrote = [&](std::uint64_t bytes) { wrote += bytes; },
+       .pressure = {}});
+  std::vector<rt::SourceChange> heard;
+  llm_->set_source_change(
+      [&](const rt::Llm::Branch&, rt::SourceChange change) { heard.push_back(change); });
+  auto& branch = BranchAt(0);
+  Open({&branch});
+  std::vector<float> last;
+  const auto prompt = Prompt(2 * kChunk + 5, 3);
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  Close();
+  branch.HoldContinuation();
+  const auto refused = llm_->SpillIdle(branch);
+  ASSERT_FALSE(refused);
+  EXPECT_THAT(ts::Failed(refused).value_or(""), ::testing::HasSubstr("cleared instead"));
+  EXPECT_EQ(wrote, 0U);
+  EXPECT_FALSE(branch.spilled());
+  EXPECT_EQ(llm_->ResidentStateBytes(branch), 0U);
+  EXPECT_TRUE(branch.history().empty());
+  ASSERT_FALSE(heard.empty());
+  EXPECT_EQ(heard.front(), rt::SourceChange::kRefused);
+  // Its continuation prefills what was dropped: the same chain.
+  Open({&branch});
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  Close();
+  branch.ReleaseContinuation();
+  EXPECT_EQ(branch.history(), prompt);
+  llm_->set_source_change({});
+}
+
+// A turn checkpoint's file is a spill write: charged before it is written,
+// counted once it is complete, and skipped (no checkpoint) when refused.
+TEST_F(EngineLlmTest, ATurnCheckpointIsChargedAndCountedOnceWritten) {
+  Start(true, true);
+  std::vector<std::uint64_t> asked;
+  std::uint64_t wrote = 0;
+  bool allow = false;
+  llm_->set_spill_writes({.charge =
+                              [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t) {
+                                asked.push_back(bytes);
+                                return allow;
+                              },
+                          .admits = {},
+                          .wrote = [&](std::uint64_t bytes) { wrote += bytes; },
+                          .pressure = {}});
+  rt::Llm::Branch& branch = BranchAt(0);
+  Turned turn = Turn(0, Prompt(300, 4), 8, false, /*boundary=*/200);
+  EXPECT_EQ(branch.turn_checkpoints(), 0U);
+  ASSERT_EQ(asked.size(), 1U);
+  EXPECT_GT(asked.front(), 0U);
+  EXPECT_EQ(wrote, 0U);
+  EXPECT_EQ(turn.out.tokens, Chain(Prompt(300, 4), 8));
+  allow = true;
+  const auto next = Continue(0, turn.out, Prompt(40, 5));
+  turn = Turn(0, next, 8, false, static_cast<std::uint32_t>(next.size() - 10));
+  ASSERT_EQ(branch.turn_checkpoints(), 1U);
+  ASSERT_EQ(asked.size(), 2U);
+  EXPECT_EQ(wrote, asked.back());
+  EXPECT_EQ(turn.out.tokens, Chain(next, 8));
+}
+
+// A checkpoint the spill write budget would refuse deletes nothing for its
+// room: the budget is asked before the disk budget's admission (which
+// deletes older checkpoints), and neither charged nor admitted.
+TEST_F(EngineLlmTest, ATurnCheckpointTheBudgetRefusesMakesNoRoom) {
+  Start(true, true);
+  std::size_t charged = 0;
+  std::size_t admitted = 0;
+  llm_->set_spill_writes(
+      {.charge =
+           [&](const rt::Llm::Branch&, std::uint64_t, std::uint64_t) {
+             ++charged;
+             return true;
+           },
+       .admits = [](const rt::Llm::Branch&, std::uint64_t, std::uint64_t) { return false; },
+       .wrote = {},
+       .pressure = {}});
+  llm_->set_checkpoint_admission([&](std::uint64_t) {
+    ++admitted;
+    return true;
+  });
+  rt::Llm::Branch& branch = BranchAt(0);
+  const Turned turn = Turn(0, Prompt(300, 4), 8, false, /*boundary=*/200);
+  EXPECT_EQ(branch.turn_checkpoints(), 0U);
+  EXPECT_EQ(admitted, 0U);
+  EXPECT_EQ(charged, 0U);
+  EXPECT_EQ(turn.out.tokens, Chain(Prompt(300, 4), 8));
+}
+
+// A turn checkpoint of a conversation not kept across a restart is a reuse
+// cache: written only under memory pressure (D-055 as amended 2026-12-17).
+TEST_F(EngineLlmTest, AnUnkeptTurnCheckpointWaitsForMemoryPressure) {
+  Start(true, true);
+  bool pressure = false;
+  llm_->set_spill_writes(
+      {.charge = {}, .admits = {}, .wrote = {}, .pressure = [&] { return pressure; }});
+  rt::Llm::Branch& branch = BranchAt(0);
+  Turned turn = Turn(0, Prompt(300, 4), 8, false, /*boundary=*/200);
+  EXPECT_EQ(branch.turn_checkpoints(), 0U);  // no pressure: none
+  pressure = true;                           // the server reclaimed persistable state since
+  const auto next = Continue(0, turn.out, Prompt(40, 5));
+  turn = Turn(0, next, 8, false, static_cast<std::uint32_t>(next.size() - 10));
+  EXPECT_EQ(branch.turn_checkpoints(), 1U);
+  EXPECT_EQ(turn.out.tokens, Chain(next, 8));
+}
+
+// A kept conversation's turn checkpoints (D-105) are durability writes the
+// configuration opts into: made with no pressure.
+TEST_F(EngineLlmTest, AKeptTurnCheckpointNeedsNoPressure) {
+  const fs::path directory = root_ / "kept-no-pressure";
+  auto opened = pf::OpenPrivateDirectory(-1, directory.c_str());
+  ASSERT_TRUE(opened.has_value());
+  const int dir = *opened;
+  rt::StateKeeper keeper(1, {});
+  const std::size_t model = keeper.AddModel(::dup(dir));
+  Start(true, true, [&](rt::Llm& llm) {
+    llm.set_kept({.keeper = &keeper,
+                  .model = model,
+                  .directory = dir,
+                  .identity = {.build = "a test build",
+                               .artifact = "abcdef",
+                               .drafter = "",
+                               .layout = llm.KeptLayout()},
+                  .adopt = {}});
+  });
+  llm_->set_spill_writes(
+      {.charge = {}, .admits = {}, .wrote = {}, .pressure = [] { return false; }});
+  const Turned first = Turn(0, Prompt(220, 6), 10, false, /*boundary=*/150);
+  EXPECT_EQ(BranchAt(0).turn_checkpoints(), 1U);
+  EXPECT_EQ(first.out.tokens, Chain(Prompt(220, 6), 10));
+  ASSERT_TRUE(keeper.Drain(std::chrono::steady_clock::now() + std::chrono::seconds(30)));
+  Stop();
 }
 
 TEST_F(EngineLlmTest, AnUnbuiltStateEstimateIsAnErrorNotZeroBytes) {

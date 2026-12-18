@@ -31,6 +31,77 @@ namespace {
 using namespace llmp::test_support::llm_fixture;
 class LlmServingTest : public LlmFixture {};
 
+// A shared-prefix checkpoint passes the spill write budget's value gate
+// like every spill write: asked with the conversation it is cut from (its
+// history the prefix, whose recompute the gate weighs) and the file's
+// bytes, and one the gate refuses (cheap to recompute) is not made, nor
+// room made for it.
+TEST_F(LlmServingTest, ASharedPrefixCheckpointTheValueGateRefusesIsNotMade) {
+  Start(false, false);
+  std::vector<std::size_t> histories;
+  std::size_t charged = 0;
+  std::size_t admitted = 0;
+  llm_->set_spill_writes(
+      {.charge =
+           [&](const rt::Llm::Branch&, std::uint64_t, std::uint64_t) {
+             ++charged;
+             return true;
+           },
+       .admits =
+           [&](const rt::Llm::Branch& branch, std::uint64_t bytes, std::uint64_t restore) {
+             EXPECT_GT(bytes, 0U);
+             EXPECT_EQ(restore, bytes);
+             histories.push_back(branch.history().size());
+             return false;  // its 128 tokens recompute for less than writing them
+           },
+       .wrote = {},
+       .pressure = {}});
+  llm_->set_checkpoint_admission([&](std::uint64_t) {
+    ++admitted;
+    return true;
+  });
+  auto prompt = Prompt(128, 7);
+  const auto suffix = Prompt(64, 13);
+  prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  rt::PrefillRun run;
+  auto prepared = BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, &run, /*fresh=*/false,
+                                            /*state_only=*/false, /*prefix_boundary=*/128);
+  ASSERT_TRUE(prepared) << Why(prepared);
+  Close();
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
+  EXPECT_EQ(histories, std::vector<std::size_t>{128});
+  EXPECT_EQ(charged, 0U);
+  EXPECT_EQ(admitted, 0U);
+}
+
+// A shared-prefix checkpoint is a reuse cache: written only under memory
+// pressure (D-055 as amended 2026-12-17), and once there is some.
+TEST_F(LlmServingTest, ASharedPrefixCheckpointWaitsForMemoryPressure) {
+  Start(false, false);
+  bool pressure = false;
+  llm_->set_spill_writes(
+      {.charge = {}, .admits = {}, .wrote = {}, .pressure = [&] { return pressure; }});
+  for (const std::size_t slot : {std::size_t{0}, std::size_t{1}}) {
+    auto prompt = Prompt(128, 7);
+    const auto suffix = Prompt(64, slot == 0 ? 13 : 29);
+    prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+    Open({&BranchAt(slot)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    rt::PrefillRun run;
+    auto prepared = BranchAt(slot).PreparePrompt(prompt, 0, head, reused, {}, &run,
+                                                 /*fresh=*/false, /*state_only=*/false,
+                                                 /*prefix_boundary=*/128);
+    ASSERT_TRUE(prepared) << Why(prepared);
+    Close();
+    EXPECT_EQ(llm_->shared_prefix_checkpoints(), slot == 0 ? 0U : 1U);
+    pressure = true;  // the server reclaimed persistable state since
+  }
+}
+
 TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   Start(false, false);
 

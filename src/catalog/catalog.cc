@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -19,6 +20,11 @@
 #include "base/check.h"
 
 namespace llmp::catalog {
+
+Catalog::Catalog() {
+  static std::atomic<std::uint64_t> incarnations{0};
+  incarnation_ = incarnations.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 namespace {
 
 Bytes Add(Bytes a, Bytes b) {
