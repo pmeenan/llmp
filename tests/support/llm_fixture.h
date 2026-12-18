@@ -79,7 +79,13 @@ inline std::string Why(const rt::Status& s) { return Failed(s).value_or(""); }
 // writes). The DSpark-like drafter: a ring both it and the target write.
 inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t context = kContext,
                                                std::uint32_t chunk = kChunk,
-                                               std::uint64_t cell_bytes = 256) {
+                                               std::uint64_t cell_bytes = 256,
+                                               bool by_extent = false) {
+  // By extent (D-146): what a fork may share; otherwise uniform.
+  const auto lay = [&](const auto& layers) {
+    return by_extent ? md::ExtentLayout(layers, context, chunk, kExtent).value()
+                     : md::Layout(layers, context, chunk).value();
+  };
   const Layers target = {{0,
                           {.tensors = {C{.name = "kv",
                                          .kind = md::StateKind::kKv,
@@ -103,13 +109,10 @@ inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t cont
                                         .fixed_cells = 256,
                                         .rollback = md::Rollback::kSnapshot,
                                         .target_writes = true}}}}};
-  std::vector<en::StageState> stages = {
-      {.name = "target", .layout = md::Layout(target, context, chunk).value(), .read_align = 0}};
+  std::vector<en::StageState> stages = {{.name = "target", .layout = lay(target), .read_align = 0}};
   if (drafters) {
-    stages.push_back(
-        {.name = "mtp", .layout = md::Layout(mtp, context, chunk).value(), .read_align = 512});
-    stages.push_back(
-        {.name = "block", .layout = md::Layout(block, context, chunk).value(), .read_align = 0});
+    stages.push_back({.name = "mtp", .layout = lay(mtp), .read_align = 512});
+    stages.push_back({.name = "block", .layout = lay(block), .read_align = 0});
   }
   return stages;
 }
@@ -235,9 +238,9 @@ class LlmFixture : public ::testing::Test {
                const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
       EXPECT_EQ(settings.context.value, context_rows_);
       rt::LlmBuildParts parts;
-      std::vector<en::StageState> stages =
-          StageStates(drafters, context_rows_,
-                      drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_, cell_bytes_);
+      std::vector<en::StageState> stages = StageStates(
+          drafters, context_rows_, drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_,
+          cell_bytes_, extent_layouts_);
       ts::FakeSourceOptions o;
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
@@ -658,6 +661,7 @@ class LlmFixture : public ::testing::Test {
 
   std::uint32_t compute_streams_ = 1;
   std::uint64_t cell_bytes_ = 256;
+  bool extent_layouts_ = false;  // StageStates' by_extent
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
   fs::path root_;
   llmp::config::RuntimeRoles roles_;

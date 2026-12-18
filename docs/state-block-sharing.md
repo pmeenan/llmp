@@ -431,6 +431,61 @@ model's stream, which a cohort holds while any member runs, and a
 slot-level adoption that sets the slot's positions and drafters; R3e wires
 it (with `Guard` in chunk planning) once branch regions leave slots.
 
+**As built (R3e1, 2026-12-17): forks between slots.** `SlotLifecycle::Fork`
+(`engine/slot_lifecycle.h`) is the slot-level adoption: an active,
+unborrowed destination takes a resident, settled source slot's whole state
+at the source's positions. Per stage it maps the extents
+`ShareableExtents` gives at the stage's own count (the target's
+positions; a catch-up drafter's `min(positions, cursor)`,
+`DecodingOrchestrator::Settled`, the positions while its reset is
+pending; so a drafter's stale rows below the positions are copied, never
+shared) intersected with the source's initialized extents, and copies the
+rest device to device (`ForkCopies` at the positions, a replayable
+tensor's bytes always among them); a layout without the extent grain
+copies its whole footprint. The destination is byte for byte the source's
+(the fake backend's `ForkSlotTest`). The adoption leases and copies on
+its own, so the cohort's held request ends first (as a spill's copy on
+write ends it) and opens again once it is done; the private extents grow under
+the budget, and a capacity refusal is `state_refused` with the
+destination empty. Serving (`Llm::ForkPeerFor`) forks an idle peer's
+pages and a shared-prefix leader's restored state this way, replacing the
+pinned-staging copy through the host; a fork cuts only at a peer's whole
+history (a prefix of the prompt and media-safe, as before), never inside
+a bidirectional span. Until R3e2's branch regions, the owner cannot move
+off a block, so: a slot that clears, or restores over its own state,
+first has every slot mapping its blocks copy them on write
+(`ReleaseSharers`); a slot restoring into its own mapped blocks first
+unmaps them (a whole snapshot) or copies them (one reaching below a
+stage's share bound); and a swap, paged (`EvictPaged`) or whole
+(`PrepareOutgoing`, before it sizes room or snapshots generations),
+first makes every branch's mapped blocks its own
+(`SlotLifecycle::Unshare`, `Llm::UnshareState`; the catalog refuses to
+evict a block mapped elsewhere); a branch whose copy fails is released.
+A slot's mapped blocks becoming its own first drops its branch's
+published entry (`SlotLifecycleOptions::before_unshare`): that entry's
+claims name the source's backing, which the copy no longer is (R3e2
+rebinds them instead). The copy-on-write guard runs in `RecordWrite`
+for a slot whose state shares (`LiveState::may_share`), and only for a
+stage whose write starts below the highest count it shared at
+(`LiveState::share_bound`, Publish's and Adopt's count; a block
+shareable at n is one no write from n on changes), so an append, an
+entry's owner's included, is one compare: the
+stage's `CheckpointWrites` from the write's position (the step's own
+stage; the others, which a step writes only from the positions on, from
+there, so a lagging drafter's catch-up never meets the target's blocks)
+against its mapped and marked extents (a mapped one is copied when no request is open,
+refused inside one; a marked one another holder keeps is refused), so
+only a rewind into shared blocks ever meets it. R4's source-change hook
+now clears marks only (`LiveState::Unhint`), never copying a mapped block.
+Measured on GB10 (`DenseForkGpu`, exclusive, 21 rounds, 2026-12-17): the
+fork continues bit-identically to its source continuing its own state
+(heads, tokens, logits; Qwen2.5 0.5B FP16 and EXL3 4.0). EXL3 at a 32K
+context with a 9,000-token peer maps one extent of each of its 48 K and V
+tensors: median 7.65 ms and 96 MiB private against 12.60 ms and 192 MiB
+copying everything device to device. The FP16 artifact admits 8,192
+positions, one extent a tensor, never whole below a fork's count: nothing
+maps (6.36 ms against 6.34 ms, 96 MiB either way).
+
 ### Operations
 
 - **Fork,** in this order:
@@ -612,4 +667,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3b | Contract: `ShareableExtents`, `ForkCopies`, byte-exact over every family's layout, including the unaligned bank and packed-tensor fixture | — (model) | R0 |
 | R3c | Catalog: state blocks counted once with places and lineage, holders being R2's claims and leases (R2 already accounts a claimed unleased extent as `kRetainedState`, `AccountedClass`); pre-R5 recovery (drop unleased, preserve leased); invariant passes; adversarial tests of expiry, eviction and drop racing a fork between lookup and mapping | CAT | R3a, R2 |
 | R3d | `LiveState`: adopt in the fork order above (zeroed private extents, no read of absent backing), publish, copy-on-write guard (in-place writes only to an extent the writer's lease holds alone: no other lease, no `ExtentView::claims`, `ExtentView::registrations` or `ExtentView::places`; `Clear`/trim invalidation and spill leave claimed blocks to their claims, since the catalog refuses both with `kHeld`), `SpillTrack` for shared blocks; tests of a failed or cancelled adoption's unwind, two independently computed histories with matching tokens (never mixed), a restored hybrid snapshot | LLM | R3a–R3c |
-| R3e | Serving: branch regions decoupled from slots; peer pages and shared-prefix checkpoints as forks over blocks; models tests (Qwen2.5 FP16/EXL3 exact against copy-based restore, Qwen3.8 hybrid, DeepSeek compressed); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |
+| R3e1 | Serving: slot-level forks (`SlotLifecycle::Fork`, each stage at its own settled count), peer pages and the shared-prefix leader's state forked instead of copied through the host, the guard in `RecordWrite`, sharers copied on write before a source clears or restores and before a swap; models tests (Qwen2.5 FP16/EXL3 exact against copy, Qwen3.8 hybrid); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |
+| R3e2 | Branch regions decoupled from slots (a pool of regions, the owner moving off claimed blocks instead of its sharers copying), entries outliving their source with an entry-owned private part (tail and snapshot, writable apart from Branch checkpoints), forks from entries at any restore point through `Adopt` with the entry's claim (shared-prefix checkpoints as entries over blocks), per-stage claims for drafter models, lineage kept or re-bound across restore (R5b2's interface); DeepSeek compressed models test | LLM, CORE | R3e1 |

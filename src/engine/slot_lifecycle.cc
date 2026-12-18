@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <utility>
@@ -717,6 +718,10 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
     auto discarded = slot.stages[s].live->DiscardGrowingState(node_, keep[s]);
     if (!discarded && cleared) cleared = discarded;
   }
+  // Blocks other slots map stay theirs, copied on write there, so this
+  // slot's next conversation grows over its offsets (best effort: a slot
+  // whose copy fails is quarantined, and growth refuses until it ends).
+  if (cleared) std::ignore = ReleaseSharers(slot, /*all=*/false);
   if (cleared) cleared = ResetSlot(slot);
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   return cleared;
@@ -749,6 +754,7 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
     slot.stages[s].track.Lost();
     if (!discarded && cleared) cleared = discarded;
   }
+  if (cleared) std::ignore = ReleaseSharers(slot, /*all=*/false);  // as Clear's
   if (cleared) cleared = ResetSlot(slot);
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   return cleared;
@@ -807,6 +813,7 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   // first (as a growing state's Clear ends it); the next step opens one.
   for (Stage& stage : slot.stages) {
     if (!stage.live->aliased()) continue;
+    if (options_.before_unshare) options_.before_unshare(index);
     if (node_.InRequest(stream_)) {
       if (auto ended = node_.EndRequest(stream_); !ended) return ended;
     }
@@ -1193,6 +1200,28 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   if (options_.before_content_change) {
     if (auto ok = options_.before_content_change(index, false); !ok) return ok;
   }
+  // What other slots map of this one's blocks is theirs from here (copied
+  // on write there): the restore rewrites and trims every own extent.
+  if (auto released = ReleaseSharers(slot, /*all=*/true); !released) return released;
+  for (Stage& stage : slot.stages) {
+    if (auto unhinted = stage.live->Unhint(node_, stream_); !unhinted) return unhinted;
+  }
+  // And what this slot maps from another (a fork's blocks), which neither
+  // Retain nor a restore's Copy writes: a full restore overwrites them all
+  // (unmapped, no copy); one below a stage's share bound may write into
+  // them (copied on write first). Above every bound none is in reach.
+  {
+    bool reach = false;
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      const LiveState& live = *slot.stages[s].live;
+      reach = reach || (live.aliased() &&
+                        (full_footprint || std::min(positions, options_.stages[s].layout.context) <
+                                               live.share_bound()));
+    }
+    if (reach) {
+      if (auto own = UnshareSlot(index, slot, /*drop=*/full_footprint); !own) return own;
+    }
+  }
   // Retain needs this destination unleased; every selected peer stays held.
   if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
     return others;
@@ -1363,6 +1392,252 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
   return {};
 }
 
+Status SlotLifecycle::ReleaseSharers(Slot& slot, bool all) {
+  bool copied = false;
+  bool held = false;
+  Status failed;
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    LiveState& live = *slot.stages[s].live;
+    if (live.has_detached()) {
+      if (auto collected = live.CollectDetached(node_); !collected) {
+        if (failed) failed = collected;
+        break;
+      }
+    }
+    if (!live.has_detached() && !(all && live.may_share())) continue;
+    std::vector<ExtentId> blocks = live.detached_extents();
+    if (all) {
+      // Its own extents (a sharer maps only used ones), never the blocks
+      // it maps itself from a third slot.
+      const auto own = live.reserved_extents();
+      blocks.insert(blocks.end(), own.begin(), own.end());
+    }
+    std::ranges::sort(blocks);
+    for (Slot& other : slots_) {
+      if (&other == &slot || other.spilled) continue;
+      Stage& stage = other.stages[s];
+      if (!stage.live->MapsAny(blocks)) continue;
+      if (!copied) {
+        if (options_.before_content_change) {
+          if (auto ok =
+                  options_.before_content_change(std::numeric_limits<std::uint32_t>::max(), true);
+              !ok) {
+            return ok;  // nothing copied yet
+          }
+        }
+        held = node_.InRequest(stream_);
+        if (held) {
+          if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+        }
+        copied = true;
+      }
+      if (options_.before_unshare) {
+        options_.before_unshare(static_cast<std::uint32_t>(&other - slots_.data()));
+      }
+      // Same addresses and bytes: its runner's derived state stays valid.
+      // A failed copy loses that slot's state (quarantined), not the
+      // others' copies: every sharer is still released.
+      if (auto unshared = stage.live->Unshare(node_, stream_, &stage.track); !unshared) {
+        InvalidateReserved(other);
+        if (failed) failed = std::move(unshared);
+      }
+    }
+    if (live.has_detached()) {
+      if (auto collected = live.CollectDetached(node_); !collected && failed) failed = collected;
+    }
+  }
+  if (!copied) return failed;
+  auto refreshed = RefreshClosures();
+  Reopen(held && refreshed.has_value(), "a cohort's request after its sharers' copies");
+  if (!refreshed) return refreshed;
+  return failed;
+}
+
+void SlotLifecycle::Reopen(bool held, std::string_view what) {
+  // Best effort: the caller sees its request as it left it; a refusal
+  // leaves none open, which the next step's transaction opens again.
+  if (held && !node_.InRequest(stream_))
+    std::ignore = node_.BeginRequest(stream_, execution_, what);
+}
+
+Status SlotLifecycle::Unshare(std::uint32_t index) {
+  auto found = Find(index);
+  if (!found) return std::unexpected(found.error());
+  Slot& slot = **found;
+  // Nothing mapped, nothing to do (a swap asks of every branch, faulted
+  // cohorts included: refusing would release state it never shared).
+  if (slot.spilled ||
+      std::ranges::none_of(slot.stages, [](const Stage& st) { return st.live->aliased(); })) {
+    return {};
+  }
+  if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, true); !ok) return ok;
+  }
+  return UnshareSlot(index, slot, /*drop=*/false);
+}
+
+Status SlotLifecycle::UnshareSlot(std::uint32_t index, Slot& slot, bool drop) {
+  if (options_.before_unshare) options_.before_unshare(index);
+  const bool held = node_.InRequest(stream_);
+  if (held) {
+    if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+  }
+  Status unshared;
+  for (Stage& stage : slot.stages) {
+    if (!stage.live->aliased()) continue;
+    unshared =
+        drop ? stage.live->DropMapped(node_) : stage.live->Unshare(node_, stream_, &stage.track);
+    if (!unshared) break;
+  }
+  if (!unshared) {
+    InvalidateReserved(slot);
+    if (drop) Quarantine(slot);  // an unmap's outcome unknown
+  }
+  auto refreshed = RefreshClosures();
+  Reopen(held && refreshed.has_value(), "a cohort's request after a slot's copies");
+  if (!refreshed) return refreshed;
+  return unshared;
+}
+
+Status SlotLifecycle::DropMappedAfterFence() {
+  Status dropped;
+  for (Slot& slot : slots_) {
+    for (Stage& stage : slot.stages) {
+      if (!stage.live || !stage.live->aliased()) continue;
+      stage.track.Lost();
+      if (auto r = stage.live->DropMapped(node_); !r && dropped) dropped = r;
+    }
+  }
+  return dropped;
+}
+
+Status SlotLifecycle::Fork(std::uint32_t index, std::uint32_t from,
+                           std::span<const std::uint32_t> settled) {
+  if (index == from) return Refuse("a fork adopts another slot's state");
+  auto found = Find(index);
+  if (!found) return std::unexpected(found.error());
+  auto source = Find(from);
+  if (!source) return std::unexpected(source.error());
+  Slot& slot = **found;
+  const Slot& src = **source;
+  if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
+  if (settled.size() != slot.stages.size()) return Refuse("a fork names every stage's count");
+  if (Borrowed(slot) || verify_pending(index) || owed(index) || slot.restoring) {
+    return Refuse("a fork's destination is borrowed, restoring or owes a verify");
+  }
+  if (auto active = CheckActive(index); !active) return active;
+  if (src.spilled || src.restoring || !Usable(src) || !Settled(src) || src.positions == 0) {
+    return Refuse("a fork's source is not resident, usable, settled state");
+  }
+  const std::uint32_t positions = src.positions;
+  if (std::ranges::any_of(settled, [&](std::uint32_t n) { return n > positions; })) {
+    return Refuse("a stage's count passes the fork's positions");
+  }
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(from, true); !ok) return ok;
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+  }
+  if (options_.invalidate) options_.invalidate(index);
+  if (options_.content_changed) options_.content_changed(index);
+  // The adoption leases and copies on its own (LiveState::Adopt runs with
+  // no request open on its stream): the held request ends first, as a
+  // spill's copy on write ends it, and opens again once the fork is done.
+  const bool held = node_.InRequest(stream_);
+  if (held) {
+    if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+  }
+  InvalidateReserved(slot);
+  for (Stage& stage : slot.stages) stage.track.Lost();
+  bool over_budget = false;
+  Status forked = [&]() -> Status {
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      if (options_.stages[s].layout.bytes == 0) continue;
+      LiveState& live = *slot.stages[s].live;
+      if (!live.extents().empty() || !live.kept_extents().empty()) {
+        if (auto discarded = live.DiscardGrowingState(node_); !discarded) return discarded;
+      }
+    }
+    if (auto released = ReleaseSharers(slot, /*all=*/false); !released) return released;
+    if (auto reset = ResetSlot(slot); !reset) return reset;
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      const model::StateLayoutDerived& layout = options_.stages[s].layout;
+      if (layout.bytes == 0) continue;
+      LiveState& from_live = *src.stages[s].live;
+      const std::vector<Range> footprint = from_live.used_ranges();
+      if (footprint.empty()) continue;
+      std::vector<std::uint64_t> extents;
+      for (const Range& r : footprint) {
+        for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes;
+             ++e) {
+          if (extents.empty() || extents.back() != e) extents.push_back(e);
+        }
+      }
+      std::vector<std::uint64_t> shared;
+      std::vector<Range> copies;
+      const std::uint32_t n = std::min(positions, layout.context);
+      std::uint32_t count = 0;  // nothing shared without the extent grain
+      if (layout.extent == kPagedExtent) {
+        count = std::min(settled[s], n);
+        auto shareable = model::ShareableExtents(layout, count);
+        if (!shareable) return std::unexpected(shareable.error());
+        std::ranges::set_intersection(*shareable, extents, std::back_inserter(shared));
+        auto fork = model::ForkCopies(layout, n, extents, shared);
+        if (!fork) return std::unexpected(fork.error());
+        copies = AsRanges(*fork);
+      } else {
+        copies = footprint;  // no extent grain: every initialized byte
+      }
+      std::vector<Range> blocks;
+      std::vector<Range> used;
+      for (const std::uint64_t e : extents) {
+        const Range whole{.region = 0,
+                          .offset = e * kPagedExtent,
+                          .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))};
+        auto& into = std::ranges::binary_search(shared, e) ? blocks : used;
+        if (!into.empty() && into.back().offset + into.back().bytes == whole.offset) {
+          into.back().bytes += whole.bytes;
+        } else {
+          into.push_back(whole);
+        }
+      }
+      for (Range& r : copies) r.region = 0;
+      // A shared run is whole extents (Adopt's rule), even past the layout.
+      for (Range& r : blocks) r.bytes = (r.bytes + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+      if (auto adopted = slot.stages[s].live->Adopt(node_, {.from = &from_live,
+                                                            .shared = blocks,
+                                                            .used = used,
+                                                            .copies = copies,
+                                                            .entry = {},
+                                                            .stream = stream_,
+                                                            .over_budget = &over_budget,
+                                                            .count = count});
+          !adopted) {
+        return adopted;
+      }
+    }
+    slot.positions = positions;
+    return {};
+  }();
+  if (!forked) {
+    slot.positions = 0;
+    if (std::ranges::any_of(slot.stages, [](const Stage& st) { return st.live->quarantined(); })) {
+      Quarantine(slot);
+    } else {
+      // A miss: the stages adopted before the failure are dropped too.
+      for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+        LiveState& live = *slot.stages[s].live;
+        if (options_.stages[s].layout.bytes == 0 || live.extents().empty()) continue;
+        if (auto discarded = live.DiscardGrowingState(node_); !discarded) Quarantine(slot);
+      }
+      slot.state_refused = over_budget && Usable(slot);
+    }
+  }
+  if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
+  Reopen(held, "a cohort's request after a fork");
+  return forked;
+}
+
 Status SlotLifecycle::Adopt(std::uint32_t index, std::uint32_t positions,
                             std::span<const Range> footprint, std::string_view source_layout) {
   if (source_layout.empty() || source_layout != kept_layout_id_) {
@@ -1500,11 +1775,45 @@ std::expected<SlotMask, std::string> SlotLifecycle::RecoverInPlace(
 // (CheckActive), and an adopted slot's Restore would drop it unseen (its
 // files hold the state then). Mid-restore a record is harmless: Prepare
 // left every stage's file behind, and the restore's copies record theirs.
-Status SlotLifecycle::RecordWrite(std::uint32_t index, std::uint32_t position) {
+Status SlotLifecycle::RecordWrite(std::uint32_t index, std::uint32_t position, std::size_t stage) {
   auto found = Find(index);
   if (!found) return std::unexpected(found.error());
   if ((*found)->spilled) return Refuse(std::format("slot {} is spilled: nothing writes it", index));
-  for (Stage& stage : (*found)->stages) stage.track.Wrote(position);
+  // D-146's copy-on-write guard, for a slot that shares: nothing a write
+  // from `position` may change (CheckpointWrites, a superset of the job's)
+  // is a block another branch holds. Shared blocks lie below every stage's
+  // count, so this refuses only a write that rewinds into one (the
+  // request open on the stream cannot copy on write: refused, never
+  // written in place). A step of one stage writes the others only from
+  // the positions on (a verify's rows) or in mutable state (owed
+  // commits): a drafter's catch-up from its cursor rewinds its own stage
+  // alone, never the target's blocks below the positions.
+  const std::uint32_t positions = (*found)->positions;
+  bool copied = false;
+  for (std::size_t s = 0; s < (*found)->stages.size(); ++s) {
+    LiveState& live = *(*found)->stages[s].live;
+    if (!live.may_share()) continue;
+    const std::uint32_t from =
+        stage == kEveryStage || s == stage ? position : std::max(position, positions);
+    // An append (from the positions on) starts at or above every count
+    // the stage shared at: no shared block in reach, one compare.
+    if (from >= live.share_bound()) continue;
+    const model::StateLayoutDerived& layout = options_.stages[s].layout;
+    auto writes = model::CheckpointWrites(layout, std::min(from, layout.context));
+    auto guarded = writes ? live.Guard(node_, AsRanges(*writes), stream_)
+                          : std::expected<bool, std::string>(std::unexpected(writes.error()));
+    if (!guarded) {
+      // An earlier stage's copy on write changed the closures all the same.
+      if (copied) std::ignore = RefreshClosures();
+      return std::unexpected(guarded.error());
+    }
+    copied = copied || *guarded;
+  }
+  // A copy on write replaced mapped blocks with the slot's own extents.
+  if (copied) {
+    if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
+  }
+  for (Stage& st : (*found)->stages) st.track.Wrote(position);
   return {};
 }
 

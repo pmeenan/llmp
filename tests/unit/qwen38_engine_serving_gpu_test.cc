@@ -1152,12 +1152,15 @@ class Qwen38GgufKeptGpu : public testing::Test {
   void CheckKeptRestartContinuesExactly(bool expect_drafts);
   bool native = false;
   bool mtp = false;  // the native target with its MTP drafter (a per-row tap)
+  std::int64_t context = 2048;
 
   void SetUp() override {
     const std::string_view id = mtp || native ? kModelOpt : kGguf;
+    // Models are not kept staged: an absent artifact skips (owner,
+    // 2026-12-16), as Screen's cases do.
+    LLMP_SKIP_UNLESS_PUBLISHED(id);
+    if (mtp) LLMP_SKIP_UNLESS_PUBLISHED(kMtp);
     std::error_code error;
-    if (!fs::exists(Store() / id, error))
-      GTEST_FAIL() << "no Qwen3.8 artifact " << id << " in " << Store();
     const auto fixed = CheckFixture(id, mtp);
     ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
     // Spill files need direct I/O: scratch in the build tree.
@@ -1178,7 +1181,7 @@ class Qwen38GgufKeptGpu : public testing::Test {
     entry.name = "qwen";
     entry.artifact = id;
     if (mtp) entry.drafter = kMtp;
-    entry.overrides["context"] = std::int64_t{2048};
+    entry.overrides["context"] = context;
     entry.overrides["max_slots"] = std::int64_t{2};
     // These checks compare requests bit for bit (a repeat, the next server,
     // a host- against a device-headed prompt): history drafts off, so that a
@@ -1380,3 +1383,86 @@ TEST_F(Qwen38NativePromptGpu, PromptDeviceTokenPreservesStateAndContinuation) {
       [&] { return Engine().counts().greedy_tokens; });
   ASSERT_TRUE(checked) << (checked ? "" : checked.error());
 }
+
+// D-146 (R3e1) on a hybrid: an idle peer's pages forked over state blocks.
+// At an 8K context each attention layer's K or V tensor lies on whole
+// extents, so a 5,000-token peer shares the extents wholly below its count
+// and the fork copies the rest: the partial extents, and the recurrent
+// layers' mutable state, which stays private. With the MTP drafter its stage
+// forks at its own settled count (min(positions, its catch-up cursor)).
+// Owner 1 forks owner 0's prompt and continues it with a suffix; owner 0
+// then continues its own live state with the same suffix, one owner at a
+// time (a fixed composition): heads, tokens and logits are bit-identical.
+class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
+ protected:
+  static constexpr std::size_t kPeer = 5000;
+  Qwen38ForkGpu() { context = 8192; }
+  rt::Status Alone(std::uint32_t id) {
+    std::array<rt::Llm::Branch*, 1> one{&Branch(id)};
+    return life->server->SelectRequestBranches(*model, one);
+  }
+  void CheckForkContinuesExactly() {
+    const auto started = Start();
+    ASSERT_TRUE(started) << (started ? "" : started.error());
+    const auto tokens = [](std::uint32_t owner, std::size_t count) {
+      std::vector<std::int32_t> out;
+      out.reserve(count);
+      for (std::size_t p = 0; p < count; ++p)
+        out.push_back(static_cast<std::int32_t>(100 + ((p * 7919U + 13U + owner * 17U) % 150000U)));
+      return out;
+    };
+    const auto ok = [](const rt::Status& r) { return r ? std::string() : r.error(); };
+    const auto peer = tokens(0, kPeer);
+    auto forked = peer;
+    const auto suffix = tokens(3, 37);
+    forked.insert(forked.end(), suffix.begin(), suffix.end());
+    rt::GenerateOptions options;
+    options.max_tokens = 4;
+    options.stop = false;
+    options.keep_logits = true;
+    std::uint32_t reused = 0;
+    rt::Status r = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(r) << ok(r);
+
+    std::vector<float> head;
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(peer, 0, head, reused)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+
+    std::vector<float> head_fork;
+    rt::Generation fork_out;
+    ASSERT_TRUE(r = Alone(1)) << ok(r);
+    ASSERT_TRUE(r = Branch(1).Clear()) << ok(r);
+    ASSERT_TRUE(r = Branch(1).PreparePrompt(forked, 0, head_fork, reused)) << ok(r);
+    EXPECT_EQ(reused, kPeer) << "the peer's pages\n" << Log();
+    const auto& slots = Engine().runner().slots();
+    for (std::size_t stage = 0; stage < slots.stages(); ++stage) {
+      std::size_t mapped = 0;
+      for (const auto id : slots.live(1, stage).extents()) mapped += slots.live(1, stage).Maps(id);
+      if (stage == 0) EXPECT_GT(mapped, 0U) << "the target's attention extents below the count";
+      std::printf("stage %zu: %zu extents mapped\n", stage, mapped);
+    }
+    ASSERT_TRUE(r = Branch(1).Generate(head_fork, options, fork_out)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+
+    std::vector<float> head_own;
+    rt::Generation own_out;
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(forked, 0, head_own, reused)) << ok(r);
+    EXPECT_EQ(reused, kPeer) << "its live history";
+    ASSERT_TRUE(r = Branch(0).Generate(head_own, options, own_out)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    EXPECT_TRUE(head_fork == head_own) << "the forked head";
+    EXPECT_EQ(fork_out.tokens, own_out.tokens);
+    EXPECT_TRUE(fork_out.logits == own_out.logits) << "the forked turn's logits";
+    EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+  }
+};
+TEST_F(Qwen38ForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }
+
+class Qwen38MtpForkGpu : public Qwen38ForkGpu {
+ protected:
+  Qwen38MtpForkGpu() { mtp = true; }
+};
+TEST_F(Qwen38MtpForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }

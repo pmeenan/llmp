@@ -46,6 +46,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -105,6 +106,13 @@ struct SlotLifecycleOptions {
   // position (spill or checkpoint readback) rather than replacing it.
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<Status(std::uint32_t slot, bool preserve_state)> before_content_change = {};
+  // D-146: before a slot's blocks mapped from another become its own
+  // (copied on write, or dropped for a full restore). What its retention
+  // entries claimed of them is the other slot's backing, which would then
+  // outlive the mapping and keep that slot from growing over it: the
+  // runtime drops those entries here (R3e2 rebinds them instead).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::function<void(std::uint32_t slot)> before_unshare = {};
 };
 
 class SlotLifecycle;
@@ -360,6 +368,29 @@ class SlotLifecycle {
   Status CopyState(std::uint32_t index, void* pinned, std::span<const Range> ranges, bool to_host,
                    CopyRetirement* retirement = nullptr,
                    const std::function<void()>& meanwhile = {});
+  // D-146: `index`'s state becomes a fork of `from`'s whole state at
+  // `from`'s positions, which it takes (from resident, usable and settled;
+  // `index` active and not borrowed, restoring or owing a verify). Per
+  // stage, the extents shareable at `settled[s]` (the stage's own count:
+  // the target's positions, a catch-up drafter's min(positions, cursor),
+  // DecodingOrchestrator::Settled) are mapped from `from`
+  // (LiveState::Adopt), the rest of `from`'s initialized state copied
+  // device to device (model::ForkCopies at the positions); a layout with
+  // no extent grain copies it all. `from` is unchanged. The held request
+  // ends first (the next step opens one). A refusal or known failure
+  // leaves `index` empty at 0 positions (a miss; state_refused when its
+  // private extents were refused for capacity); an unproven one
+  // quarantines it.
+  Status Fork(std::uint32_t index, std::uint32_t from, std::span<const std::uint32_t> settled);
+  // Every block the slot maps from another slot made private (copy on
+  // write, recorded as written): before a swap's write-back, which the
+  // catalog refuses for a block mapped elsewhere. The held request ends
+  // first. A failure quarantines the slot (its state is lost).
+  Status Unshare(std::uint32_t index);
+  // At retirement, once the stream's fence proved its work ended: every
+  // slot's blocks mapped from another slot unmapped, no copy (D-146), so
+  // the node's teardown finds no alias place left.
+  Status DropMappedAfterFence();
   // A kept conversation (D-105) into an empty, idle slot: its layout ID
   // and footprint checked; spilled until Restore reads it.
   Status Adopt(std::uint32_t index, std::uint32_t positions, std::span<const Range> footprint,
@@ -394,8 +425,12 @@ class SlotLifecycle {
   Status CheckActive(std::uint32_t index) const;
   // Before posting a job that may write the slot's state from `position`
   // on (every stage), or a copy that writes `ranges`. Refused for a
-  // spilled (or adopted, unread) slot, which no job may write.
-  Status RecordWrite(std::uint32_t index, std::uint32_t position);
+  // spilled (or adopted, unread) slot, which no job may write. With
+  // `stage`, a step of that stage: it writes the others only from the
+  // slot's positions on, which D-146's guard checks there (its record for
+  // incremental spill still covers every stage from `position`).
+  static constexpr std::size_t kEveryStage = std::numeric_limits<std::size_t>::max();
+  Status RecordWrite(std::uint32_t index, std::uint32_t position, std::size_t stage = kEveryStage);
   Status RecordWrite(std::uint32_t index, std::span<const Range> ranges);
   // After a step's completed positions retired. Refused mid-restore or
   // while spilled.
@@ -524,6 +559,17 @@ class SlotLifecycle {
               std::optional<std::size_t> ordered_reader);
   // No stage's verify awaits its Accept or owes a restore or commit.
   static bool Settled(const Slot& slot);
+  // D-146 until R3e2's branch regions: other slots that map `slot`'s own
+  // blocks (detached by a clear, or all of them before a restore
+  // overwrites them, `all`) copy them on write, so the slot's offsets can
+  // grow and be written again. Ends the held request if it must copy.
+  Status ReleaseSharers(Slot& slot, bool all);
+  // Every block `slot` maps from another made its own: copied on write,
+  // or with `drop` unmapped without a copy (a full restore overwrites
+  // them). Ends and reopens the held request; a failure quarantines the
+  // state.
+  Status UnshareSlot(std::uint32_t index, Slot& slot, bool drop);
+  void Reopen(bool held, std::string_view what);
   // CheckActive, or within a checkpoint restore (its copies in and its
   // completion).
   Status Ready(std::uint32_t index, bool within_restore) const;

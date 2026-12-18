@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -256,6 +257,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
   rt::Llm* model = nullptr;
   bool uncertain = false;
   const Profile& profile() const { return kProfiles.at(GetParam()); }
+  virtual std::int64_t Context() const { return 4096; }
   rt::Llm::Branch& Branch(std::uint32_t id) { return **model->branch(id); }
   rt::Llm& Engine() { return dynamic_cast<rt::Llm&>(*model); }
 
@@ -291,7 +293,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     }
     cfg::ModelEntry entry;
     entry.name = "dense";
-    entry.overrides["context"] = std::int64_t{4096};
+    entry.overrides["context"] = Context();
     entry.overrides["max_slots"] = static_cast<std::int64_t>(profile().slots);
     // These controls count exactly one token a wave; history-copy speculation
     // (the dense recipe's default, docs/experiments/m35-history-copy-drafts) is
@@ -373,7 +375,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     if (model->logit_width() != profile().vocab ||
         model->choice_vocabulary() != profile().choices ||
         model->settings().prefill_chunk.value != 4096U ||
-        model->settings().context.value != 4096U ||
+        model->settings().context.value != static_cast<std::uint64_t>(Context()) ||
         model->settings().max_slots.value != profile().slots)
       return std::unexpected("published artifact did not receive kDefaultServingRecipe settings");
     rt::SwapParts activation;
@@ -907,6 +909,184 @@ TEST_P(DensePlansAcrossSlotsGpu, OneProgramBoundToEachSlotRunsWhatFreshLowerings
     if (owner != 0) EXPECT_FALSE(shared.own_heads[owner] == shared.own_heads[0]);
   }
 }
+// D-146 (R3e1): an idle peer's pages forked over state blocks, exact against
+// the state it was forked from. At a 32K context each K or V tensor of
+// Qwen2.5 0.5B lies on its own extents (8,192 positions an extent), so a
+// 9,000-token peer shares one extent of each of its 48 tensors and the fork
+// copies the rest. The FP16 artifact admits at most 8,192 positions (its
+// stored spec and runner): one extent a tensor, never whole below a fork's
+// count, so its 7,000-token fork maps nothing and copies everything (the
+// copy path, exact the same way). Owner 1 forks owner 0's prompt and
+// continues it with a suffix; owner 0 then continues its own live state
+// with the same suffix, one owner at a time (a fixed composition): heads,
+// tokens and logits are bit-identical. Then the fork's latency and private
+// memory against a fork that copies everything device to device
+// (LLMP_FORK_ROUNDS rounds, 3 by default; the timing job runs more),
+// printed, not judged here.
+class DenseForkGpu : public DenseDecoderServingGpu {
+ protected:
+  bool Short() const { return std::string_view(profile().v1_name) == "qwen2-fp16"; }
+  std::int64_t Context() const override { return Short() ? 8192 : 32768; }
+  std::size_t Peer() const { return Short() ? 7000 : 9000; }
+  std::size_t Blocks() const { return Short() ? 0 : 48; }
+  // The server's log's tail (what a refused fork said).
+  std::string LogTail() {
+    std::FILE* f = life->log.get();
+    std::string out;
+    if (f == nullptr) return out;
+    std::fflush(f);
+    std::rewind(f);
+    std::array<char, 4096> buf{};
+    for (std::size_t n; (n = std::fread(buf.data(), 1, buf.size(), f)) > 0;)
+      out.append(buf.data(), n);
+    std::fseek(f, 0, SEEK_END);
+    return out.size() > 4000 ? out.substr(out.size() - 4000) : out;
+  }
+  rt::Status Prompt(std::uint32_t owner, std::span<const std::int32_t> tokens,
+                    std::vector<float>& head, std::uint32_t& reused) {
+    // The turn's cohort is this owner alone, as the server selects it
+    // first: a peer in the request is leased, not idle.
+    std::array<rt::Llm::Branch*, 1> alone{&Branch(owner)};
+    if (auto selected = life->server->SelectRequestBranches(*model, alone); !selected)
+      return selected;
+    auto begun = Branch(owner).BeginPrompt(tokens);
+    if (!begun) return std::unexpected(begun.error());
+    life->sessions[owner] = std::move(*begun);
+    while (!life->sessions[owner]->done())
+      if (auto advanced = life->sessions[owner]->Advance(); !advanced) {
+        uncertain = true;
+        return advanced;
+      }
+    head = life->sessions[owner]->last();
+    reused = life->sessions[owner]->reused();
+    return FinishSessions();
+  }
+};
+
+TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto peer = Tokens(0, Peer());
+  auto forked = peer;
+  const auto suffix = Tokens(3, 37);
+  forked.insert(forked.end(), suffix.begin(), suffix.end());
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(Branch(0).Clear());
+  ASSERT_TRUE(Branch(1).Clear());
+  {
+    auto ran = Prompt(0, peer, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+
+  std::vector<float> head_fork;
+  {
+    auto ran = Prompt(1, forked, head_fork, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, Peer()) << "the peer's pages:\n" << LogTail();
+  const auto& slots = Engine().runner().slots();
+  std::size_t mapped = 0;
+  for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
+  EXPECT_EQ(mapped, Blocks()) << "one extent of each K and V tensor, if whole below";
+  rt::Generation fork_out;
+  {
+    auto ran = Branch(1).Generate(head_fork, life->generate, fork_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = FinishSessions();
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+
+  std::vector<float> head_own;
+  {
+    auto ran = Prompt(0, forked, head_own, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, Peer()) << "its live history";
+  rt::Generation own_out;
+  {
+    auto ran = Branch(0).Generate(head_own, life->generate, own_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = FinishSessions();
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_TRUE(head_fork == head_own) << "the forked head";
+  EXPECT_EQ(fork_out.tokens, own_out.tokens);
+  EXPECT_TRUE(fork_out.logits == own_out.logits) << "the forked turn's logits";
+
+  // Latency and memory: owner 1 forks owner 0's settled state again and
+  // again, sharing its blocks or (counts 0) copying all of it.
+  ASSERT_TRUE(Branch(0).Clear());
+  {
+    auto ran = Prompt(0, peer, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  auto& lifecycle = Engine().runner().slots();
+  std::array<rt::Llm::Branch*, 1> alone{&Branch(1)};
+  const char* env = std::getenv("LLMP_FORK_ROUNDS");  // NOLINT(concurrency-mt-unsafe)
+  const int rounds = env != nullptr ? std::max(1, std::atoi(env)) : 3;
+  for (const bool share : {true, false}) {
+    std::vector<double> ms;
+    std::uint64_t private_bytes = 0;
+    for (int round = 0; round < rounds; ++round) {
+      // Owner 1's request alone (the source idle, as a fork finds it),
+      // emptied first so the fork's own work is what is timed.
+      {
+        auto selected = life->server->SelectRequestBranches(*model, alone);
+        ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+        auto cleared = Branch(1).Clear();
+        ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+      }
+      const std::array<std::uint32_t, 1> settled = {share ? static_cast<std::uint32_t>(Peer())
+                                                          : 0U};
+      const auto t0 = std::chrono::steady_clock::now();
+      auto done = lifecycle.Fork(1, 0, settled);
+      const auto t1 = std::chrono::steady_clock::now();
+      ASSERT_TRUE(done) << (done ? "" : done.error());
+      ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      private_bytes = 0;
+      for (const auto& r : lifecycle.live(1, 0).used_ranges()) private_bytes += r.bytes;
+      std::size_t maps = 0;
+      for (const auto id : lifecycle.live(1, 0).extents()) maps += lifecycle.live(1, 0).Maps(id);
+      private_bytes -= std::min<std::uint64_t>(private_bytes, maps * llmp::engine::kPagedExtent);
+      auto ended = life->server->EndRequestBranches(*model);
+      ASSERT_TRUE(ended) << (ended ? "" : ended.error());
+    }
+    std::ranges::sort(ms);
+    std::printf("fork %s %s: median %.3f ms (min %.3f, max %.3f, %d rounds), private %.1f MiB\n",
+                profile().name, share ? "shared" : "copied", ms[ms.size() / 2], ms.front(),
+                ms.back(), rounds, static_cast<double>(private_bytes) / (1 << 20));
+  }
+  auto selected = life->server->SelectRequestBranches(*model, alone);
+  ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+  auto cleared = Branch(1).Clear();
+  EXPECT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  auto ended = life->server->EndRequestBranches(*model);
+  EXPECT_TRUE(ended) << (ended ? "" : ended.error());
+}
+INSTANTIATE_TEST_SUITE_P(Owners, DenseForkGpu, ::testing::Values(4U, 7U),
+                         [](const auto& info) { return kProfiles[info.param].name; });
+
 // Plain GGML products (Qwen2 FP16, four owners) and EXL3's selected calls,
 // whose bound launches a rebind binds again (Qwen2 EXL3 4.0, four owners).
 INSTANTIATE_TEST_SUITE_P(Owners, DensePlansAcrossSlotsGpu, ::testing::Values(4U, 7U),

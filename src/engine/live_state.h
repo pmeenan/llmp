@@ -314,6 +314,13 @@ class LiveState {
     // contents, an idle peer's.
     catalog::ClaimId entry{};
     std::uint32_t stream = 0;
+    // If given, whether a refusal was the private extents' growth refused
+    // for capacity (Use's `over_budget`): a miss the caller may retry once
+    // room is made.
+    bool* over_budget = nullptr;
+    // The count `shared` is shareable at (ShareableExtents'): both states'
+    // share_bound() rises to it. Unknown: every later write is guarded.
+    std::uint32_t count = kUnboundedShare;
     // NOLINTEND(readability-redundant-member-init)
   };
   Status Adopt(PagedNode& node, const Adoption& adoption);
@@ -321,8 +328,10 @@ class LiveState {
   // here), sealing them: the entry R4 records. Only extents no later
   // position writes (ShareableExtents); the owner's guard then refuses to
   // write them in place.
+  // `count`: the positions `blocks` are shareable at (share_bound()).
   std::expected<catalog::ClaimId, std::string> Publish(PagedNode& node,
-                                                       std::span<const Range> blocks);
+                                                       std::span<const Range> blocks,
+                                                       std::uint32_t count = kUnboundedShare);
   // The copy-on-write guard, before a job writes `writes`: an extent it
   // maps from another branch is first copied into private backing (its
   // place unmapped, its own extent grown and the block's bytes copied
@@ -350,6 +359,35 @@ class LiveState {
                      std::vector<catalog::ExtentId>& unchanged, std::vector<Range>& left) const;
   bool aliased() const;
   bool Maps(catalog::ExtentId block) const;
+  // Whether any of `blocks` (sorted) is mapped here.
+  bool MapsAny(std::span<const catalog::ExtentId> blocks) const;
+  // A host hint, never cleared by a write: some alias or shared mark was
+  // made (Publish, Adopt either way) since the state was last discarded or
+  // an Unhint left neither. A writer whose state does not share skips the
+  // guard (SlotLifecycle's RecordWrite) without scanning its tables.
+  bool may_share() const { return sharing_; }
+  // Above may_share(): the highest count any shared mark or mapped block
+  // here was made at (Publish's and Adopt's `count`), raised only until a
+  // discard or an Unhint that leaves neither. A shareable extent at n is
+  // one no write from n on changes (CheckpointWrites shrinks as its start
+  // rises), so a write from this bound on meets none: the guard is one
+  // compare there (SlotLifecycle::RecordWrite).
+  static constexpr std::uint32_t kUnboundedShare = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t share_bound() const { return share_bound_; }
+  // How many times Guard examined a write's extents (tests).
+  std::uint64_t guard_scans() const { return guard_scans_; }
+  // The shared marks of own extents no holder keeps any more cleared (an
+  // entry's claims dropped, R4): never a promotion, never a refusal. The
+  // marks of extents still held stay for the guard (the request open on
+  // `stream`, this state's own cohort's, is no other holder).
+  Status Unhint(PagedNode& node, std::uint32_t stream);
+  // Every block this state maps from another unmapped and its place
+  // removed, its offsets unused (no copy): the retirement's, after the
+  // stream's fence proved every reader ended (D-146 forks at teardown).
+  Status DropMapped(PagedNode& node);
+  // Own extents a Clear or trim left to their other holders (detached), a
+  // count kept with the tables.
+  bool has_detached() const { return detached_ != 0; }
   // Own extents a Clear or trim left to their other holders (claims or
   // places): out of the state; their offsets grow again only once
   // CollectDetached took them back after the last holder ended (the slot
@@ -519,6 +557,10 @@ class LiveState {
 
   std::string model_;
   std::vector<Region> regions_;
+  bool sharing_ = false;           // may_share()
+  std::uint32_t share_bound_ = 0;  // share_bound()
+  std::uint64_t guard_scans_ = 0;  // guard_scans()
+  std::size_t detached_ = 0;       // has_detached()
   int spill_fd_ = -1;
   // ZeroForReuse zeroed every used extent and nothing has changed since:
   // the next DiscardGrowingState keeps their resident backing.

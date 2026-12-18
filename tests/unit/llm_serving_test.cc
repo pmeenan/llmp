@@ -730,6 +730,68 @@ TEST_F(LlmServingTest, IdlePeerCopyOnForkAndShortContextStageCheckpointRestore) 
   Stop();
 }
 
+// D-146 (R3e1): an idle peer's pages forked over state blocks. KV of 8 KiB
+// a position laid out by extent: 256 positions an extent, so a fork of a
+// 384-token peer maps its first extent and copies the rest. The forked
+// branch's head is a fresh prefill's; a new conversation on the peer then
+// grows over the offsets its sharer mapped (the sharer copies them on
+// write first), and the sharer's continued turn is still exact.
+TEST_F(LlmServingTest, AnIdlePeersForkMapsItsBlocksAndStaysExact) {
+  cell_bytes_ = 8192;
+  extent_layouts_ = true;
+  Start(/*drafters=*/false, /*speculate=*/false);
+  const auto peer_prompt = Prompt(384, 11);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(peer_prompt, 0, head, reused, {}, nullptr, false, false, 0));
+  Close();
+
+  auto forked_prompt = peer_prompt;
+  const auto suffix = Prompt(64, 23);
+  forked_prompt.insert(forked_prompt.end(), suffix.begin(), suffix.end());
+  Open({&BranchAt(1)});
+  std::vector<float> head_forked;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, 0, head_forked, reused, {}, nullptr, false,
+                                        false, 0));
+  EXPECT_EQ(reused, 384U);
+  Close();
+  const auto& slots = llm_->runner().slots();
+  std::size_t mapped = 0;
+  for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
+  EXPECT_EQ(mapped, 1U) << "positions 0 to 255";
+
+  // A new conversation on the peer: its sharer copies the block on write.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(Prompt(512, 31), 0, head, reused, {}, nullptr,
+                                        /*fresh=*/true));
+  Close();
+  EXPECT_FALSE(slots.live(1, 0).aliased());
+
+  auto continued = forked_prompt;
+  const auto more = Prompt(32, 41);
+  continued.insert(continued.end(), more.begin(), more.end());
+  Open({&BranchAt(1)});
+  std::vector<float> head_continued;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(continued, 0, head_continued, reused, {}, nullptr, false,
+                                        false, 0));
+  EXPECT_EQ(reused, forked_prompt.size()) << "its live history";
+  Close();
+
+  Open({&BranchAt(0), &BranchAt(1)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  std::vector<float> fresh_forked;
+  std::vector<float> fresh_continued;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, 0, fresh_forked, reused, {}, nullptr, true));
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(continued, 0, fresh_continued, reused, {}, nullptr, true));
+  Close();
+  EXPECT_EQ(head_forked, fresh_forked);
+  EXPECT_EQ(head_continued, fresh_continued);
+  Stop();
+}
+
 TEST_F(LlmServingTest, MessagePrefixAndReplyDivergenceBoundariesRoundTrip) {
   llmp::tokenizer::TokenizerSpec spec;
   char32_t next = 256;

@@ -490,6 +490,10 @@ class DecodingOrchestrator {
   // stopped. The steps run.
   std::uint32_t CatchUpPrompt(std::span<const PromptCatchUp> work);
   std::uint32_t cursor(std::uint32_t slot, std::size_t drafter) const;
+  // How far a slot's stage holds rows no later step rewrites (D-146's
+  // stage count): the slot's positions, or a drafter stage's
+  // min(positions, cursor), since its catch-up rewrites from the cursor.
+  std::uint32_t Settled(std::uint32_t slot, std::size_t stage) const;
   // A slot's drafter's adaptive depth (a kept conversation's, D-105).
   const execution::DraftSchedule& depth(std::uint32_t slot, std::size_t drafter) const;
   void SetDepth(std::uint32_t slot, std::size_t drafter, const execution::DraftSchedule& depth);

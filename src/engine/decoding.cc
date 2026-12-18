@@ -375,6 +375,14 @@ std::uint32_t DecodingOrchestrator::cursor(std::uint32_t slot, std::size_t draft
   return cursor_.at(At(slot, drafter));
 }
 
+std::uint32_t DecodingOrchestrator::Settled(std::uint32_t slot, std::size_t stage) const {
+  std::uint32_t settled = runner_->slots().positions(slot);
+  for (std::size_t d = 0; d < mode_.drafters.size(); ++d) {
+    if (mode_.drafters[d].stage == stage) settled = std::min(settled, cursor_.at(At(slot, d)));
+  }
+  return settled;
+}
+
 const execution::DraftSchedule& DecodingOrchestrator::depth(std::uint32_t slot,
                                                             std::size_t drafter) const {
   return adaptive_.at(At(slot, drafter));

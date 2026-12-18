@@ -33,6 +33,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -126,6 +127,10 @@ class Runner final : public en::PagedModel {
     }
     return all;
   }
+  // As ModelRunner's: forks' mapped blocks go once the fence proved them unread.
+  en::Status RetireAfterFence(const en::FenceProof& /*proof*/) override {
+    return slots.DropMappedAfterFence();
+  }
   en::Status Release() override {
     std::vector<std::string> problems;
     slots.Release(node_.memory(), problems);
@@ -147,6 +152,8 @@ class SlotLifecycleTest : public ::testing::Test {
   int kept_dir_ = -1;
   std::vector<std::string> invalidated_;
   int dropped_ = 0;
+  // The runtime's before_unshare (it drops the slot's entries' claims).
+  std::function<void(std::uint32_t)> on_unshare_;
   void* host_ = nullptr;
   bool running_ = false;
 
@@ -177,6 +184,9 @@ class SlotLifecycleTest : public ::testing::Test {
       invalidated_.push_back(std::format("{}", slot));
     };
     options.drop_plans = [this] { ++dropped_; };
+    options.before_unshare = [this](std::uint32_t slot) {
+      if (on_unshare_) on_unshare_(slot);
+    };
     // Slot 2's state lives in named files kept from "the process before"
     // (D-105): marked bytes at known places.
     kept_ = std::filesystem::path(scratch) / std::format("slot-lifecycle-{}", ::getpid());
@@ -1771,6 +1781,377 @@ TEST_F(SlotLifecycleTest, RecoverInPlaceRefusesWhileStreamHasUnprovenPinnedWork)
   ASSERT_TRUE(node_.FenceStream(0U));
   EXPECT_FALSE(node_.HasUnprovenWork(0U));
   EXPECT_TRUE(slots().RecoverInPlace());
+}
+
+// D-146 forks between slots (SlotLifecycle::Fork, R3e1): a hybrid target
+// (512-byte KV cells, 4,096 positions an extent, and fixed recurrent state
+// packed after them) and a catch-up drafter's KV, laid out by extent.
+std::vector<en::StageState> ExtentStages() {
+  using C = md::StateTensorContract;
+  const auto layout = [](std::vector<C> tensors) {
+    const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+        {0, {.tensors = std::move(tensors)}}};
+    return md::ExtentLayout(layers, 16384, 64, kExtent).value();
+  };
+  return {
+      {.name = "target",
+       .layout = layout({{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512},
+                         {.name = "state",
+                          .kind = md::StateKind::kRecurrent,
+                          .encoding = md::Encoding::kF32,
+                          .cell_bytes = 4096,
+                          .cells = md::CellRule::kFixed,
+                          .fixed_cells = 1,
+                          .rollback = md::Rollback::kSnapshot}})},
+      {.name = "mtp",
+       .layout = layout({{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512}})},
+  };
+}
+
+class ForkSlotTest : public SlotLifecycleTest {
+ protected:
+  static constexpr std::uint32_t kN = 9000;  // KV extents 0 and 1 wholly below it
+  std::uint64_t BudgetExtents() const override { return 64; }
+  std::vector<en::StageState> MakeStages() const override { return ExtentStages(); }
+  // The node's teardown runs with forks still mapping their sources'
+  // blocks: the runner's retirement unmaps them after the fence
+  // (SlotLifecycle::DropMappedAfterFence), so no alias place is left.
+
+  // Slot 0 holds kN positions: each stage's KV cells below kN 0xA1 (0xA3
+  // in the drafter's), the target's recurrent state 0xA2, nothing past kN.
+  void Source() {
+    Select({0});
+    ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+    ASSERT_TRUE(slots().SetPositions(0, kN));
+    const std::array kv = {Range{.region = 0, .offset = 0, .bytes = std::uint64_t{kN} * 512}};
+    const std::array mtp = {Range{.region = 1, .offset = 0, .bytes = std::uint64_t{kN} * 512}};
+    const auto& state = slots().layout(0).items[1];
+    const std::array fixed = {Range{.region = 0, .offset = state.offset, .bytes = state.bytes}};
+    Fill(0, kv, 0xA1);
+    Fill(0, fixed, 0xA2);
+    Fill(0, mtp, 0xA3);
+  }
+  // The slot's used bytes, stage by stage (copied to the host).
+  std::vector<std::uint8_t> Read(std::uint32_t slot) {
+    const bool opened = !node_.InRequest(0);
+    if (opened) Hold();
+    std::vector<std::uint8_t> out;
+    for (const Range& r : Used(slot)) {
+      const std::array one = {r};
+      EXPECT_LE(r.bytes, 8 * kExtent);
+      auto copied = slots().CopyState(slot, host_, one, true);
+      EXPECT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+      if (!copied) break;
+      const auto* p = static_cast<const std::uint8_t*>(host_);
+      out.insert(out.end(), p, p + r.bytes);
+    }
+    if (opened && node_.InRequest(0)) EXPECT_TRUE(node_.EndRequest(0));
+    return out;
+  }
+  // The cohort's held request (two active slots need one), as a step holds
+  // it; Fork ends it for its copies and opens it again.
+  void Hold() {
+    if (!node_.InRequest(0)) ASSERT_TRUE(node_.BeginRequest(0, slots().execution(), "a test step"));
+  }
+  void Drop() {
+    EXPECT_TRUE(node_.InRequest(0)) << "the request open as the fork found it";
+    if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
+  }
+  std::size_t Mapped(std::uint32_t slot, std::size_t stage) {
+    std::size_t n = 0;
+    for (const auto id : slots().live(slot, stage).extents()) {
+      n += slots().live(slot, stage).Maps(id) ? 1 : 0;
+    }
+    return n;
+  }
+};
+
+TEST_F(ForkSlotTest, AForkMapsTheSettledBlocksAndCopiesTheRestExactly) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  auto forked = slots().Fork(1, 0, settled);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kN);
+  EXPECT_EQ(Mapped(1, 0), 2U) << "the target's KV extents wholly below kN";
+  EXPECT_EQ(Mapped(1, 1), 2U);
+  EXPECT_EQ(Used(1).size(), Used(0).size());
+  EXPECT_EQ(Read(1), expected) << "byte for byte the source's";
+  EXPECT_EQ(Read(0), expected) << "the source unchanged";
+  EXPECT_TRUE(slots().usable(1));
+}
+
+TEST_F(ForkSlotTest, ACatchUpDraftersStageSharesOnlyBelowItsCursor) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1, 2});
+  Hold();
+  // The drafter's catch-up rewrites from 4,000: no extent of it is whole
+  // below there, so it maps nothing and copies its cells.
+  const std::array<std::uint32_t, 2> settled = {kN, 4000};
+  auto forked = slots().Fork(1, 0, settled);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  const std::array<std::uint32_t, 2> past = {kN + 1, kN};
+  auto refused = slots().Fork(2, 0, past);
+  EXPECT_FALSE(refused) << "a count past the positions";
+  EXPECT_NE(llmp::test_support::Failed(refused).value_or("").find("passes"), std::string::npos);
+  Drop();
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  EXPECT_EQ(Mapped(1, 1), 0U);
+  EXPECT_EQ(Read(1), expected);
+}
+
+TEST_F(ForkSlotTest, TheGuardRefusesARewindIntoSharedBlocksOnEitherSide) {
+  Source();
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  // Writes from the positions on meet no shared block.
+  EXPECT_TRUE(slots().RecordWrite(0, kN));
+  EXPECT_TRUE(slots().RecordWrite(1, kN));
+  // A rewind into the blocks: refused in place for the owner (slot 1 maps
+  // them); the sharer's guard copies them on write (no request is open).
+  EXPECT_FALSE(slots().RecordWrite(0, 100));
+  auto sharer = slots().RecordWrite(1, 100);
+  EXPECT_TRUE(sharer) << llmp::test_support::Failed(sharer).value_or("");
+  EXPECT_EQ(Mapped(1, 0), 0U) << "copied on write";
+  EXPECT_TRUE(slots().RecordWrite(0, 100)) << "the owner's blocks are its alone again";
+}
+
+// A source's drafter whose cursor lags its positions catches up from the
+// cursor after a fork: a step of the drafter's stage writes that stage
+// alone, so the target's blocks below the positions (mapped by the fork)
+// are no rewind and nothing refuses it; a target step from there is one.
+TEST_F(ForkSlotTest, ALaggingDraftersCatchUpOnTheSourceIsNoRewindOfTheTarget) {
+  Source();
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, 4000};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  auto drafter = slots().RecordWrite(0, 4000, /*stage=*/1);
+  EXPECT_TRUE(drafter) << llmp::test_support::Failed(drafter).value_or("");
+  EXPECT_FALSE(slots().RecordWrite(0, 4000, /*stage=*/0)) << "the target's rewind";
+  EXPECT_FALSE(slots().RecordWrite(0, 4000)) << "every stage from there";
+  EXPECT_EQ(Mapped(1, 0), 2U) << "the sharer still maps the blocks";
+  Drop();
+}
+
+// The guard's cost on the hot path: a step from at or above the count a
+// stage shared at (an append) is one compare, no scan of the state; a
+// write below it is still examined and copied on write.
+TEST_F(ForkSlotTest, AnAppendAboveTheShareBoundSkipsTheGuardsScan) {
+  Source();
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, 4000};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  const auto scans = [&](std::uint32_t slot) {
+    return slots().live(slot, 0).guard_scans() + slots().live(slot, 1).guard_scans();
+  };
+  for (std::uint32_t slot : {0U, 1U}) {
+    EXPECT_TRUE(slots().live(slot, 0).may_share());
+    EXPECT_EQ(slots().live(slot, 0).share_bound(), kN);
+    // The drafter's stage shared nothing below its cursor: no guard there.
+    EXPECT_FALSE(slots().live(slot, 1).may_share());
+    EXPECT_EQ(slots().live(slot, 1).share_bound(), 0U);
+  }
+  const auto before0 = scans(0);
+  const auto before1 = scans(1);
+  for (std::uint32_t p : {kN, kN + 1, kN + 700}) {
+    EXPECT_TRUE(slots().RecordWrite(0, p, /*stage=*/0));
+    EXPECT_TRUE(slots().RecordWrite(1, p));
+  }
+  EXPECT_TRUE(slots().RecordWrite(0, 4000, /*stage=*/1)) << "the drafter's own count";
+  EXPECT_EQ(scans(0), before0) << "appends never scan";
+  EXPECT_EQ(scans(1), before1);
+  // Below the bound: examined, and the sharer copies on write.
+  auto rewind = slots().RecordWrite(1, 100);
+  EXPECT_TRUE(rewind) << llmp::test_support::Failed(rewind).value_or("");
+  EXPECT_GT(scans(1), before1);
+  EXPECT_EQ(Mapped(1, 0), 0U) << "copied on write";
+}
+
+TEST_F(ForkSlotTest, AClearedSourceGrowsAgainOnceItsSharersCopiedTheBlocks) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  Hold();
+  auto cleared = slots().Clear(0);
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  EXPECT_TRUE(node_.InRequest(0)) << "open again after the sharer's copies";
+  EXPECT_EQ(Mapped(1, 0), 0U);
+  EXPECT_EQ(Mapped(1, 1), 0U);
+  EXPECT_TRUE(slots().live(0, 0).detached_extents().empty());
+  auto grown = slots().ReserveStateThrough(0, kN);
+  EXPECT_TRUE(grown) << llmp::test_support::Failed(grown).value_or("");
+  EXPECT_EQ(Read(1), expected) << "the sharer keeps the history";
+}
+
+// A fork that published an entry claims the blocks it maps, which are its
+// source's backing: before its copy on write the runtime drops that entry
+// (before_unshare), so the cleared source collects its blocks and grows
+// over them again.
+TEST_F(ForkSlotTest, AClearedSourceOfAPublishedForkGrowsAgain) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  const std::array blocks = {Range{.region = 0, .offset = 0, .bytes = 2 * kExtent}};
+  auto claim = slots().live(1, 0).Publish(node_, blocks, kN);
+  ASSERT_TRUE(claim) << claim.error();
+  std::vector<std::uint32_t> unshared;
+  on_unshare_ = [&](std::uint32_t slot) {
+    unshared.push_back(slot);
+    if (slot != 1 || !claim) return;
+    ASSERT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          if (!node_.catalog().DropClaim(*claim)) return std::unexpected("test drop");
+          return {};
+        },
+        "the fork's entry dropped"));
+    claim = std::unexpected("dropped");
+  };
+  Hold();
+  auto cleared = slots().Clear(0);
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  ASSERT_FALSE(unshared.empty());
+  EXPECT_EQ(unshared.front(), 1U);
+  EXPECT_EQ(Mapped(1, 0), 0U);
+  EXPECT_TRUE(slots().live(0, 0).detached_extents().empty()) << "collected";
+  auto grown = slots().ReserveStateThrough(0, kN);
+  EXPECT_TRUE(grown) << llmp::test_support::Failed(grown).value_or("");
+  EXPECT_EQ(Read(1), expected);
+}
+
+// A whole snapshot restored straight into a fork: its mapped blocks are
+// unmapped (no copy, the restore overwrites them), never written in
+// place, and the source keeps its bytes.
+TEST_F(ForkSlotTest, AFullSnapshotRestoresIntoAFork) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  // Held through the restore, as a step's cohort holds it: the unmapping
+  // ends and reopens it.
+  const auto footprint = Used(1);
+  std::vector<std::uint8_t> snapshot(expected.size());
+  for (std::size_t i = 0; i < snapshot.size(); ++i) {
+    snapshot[i] = static_cast<std::uint8_t>(0x30 + (i / kExtent));
+  }
+  auto prepared = slots().PrepareRestore(1, kN, footprint, slots().kept_layout_id(),
+                                         /*full_footprint=*/true);
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  EXPECT_FALSE(slots().live(1, 0).aliased());
+  EXPECT_FALSE(slots().live(1, 1).aliased());
+  std::size_t at = 0;
+  for (const Range& r : footprint) {
+    std::memcpy(host_, snapshot.data() + at, r.bytes);
+    const std::array one = {r};
+    auto copied = slots().CopyState(1, host_, one, false);
+    ASSERT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+    at += r.bytes;
+  }
+  auto completed = slots().CompleteRestore(1, kN);
+  ASSERT_TRUE(completed) << llmp::test_support::Failed(completed).value_or("");
+  Drop();
+  EXPECT_TRUE(slots().usable(1));
+  EXPECT_EQ(Read(1), snapshot);
+  EXPECT_EQ(Read(0), expected) << "the source unchanged";
+}
+
+TEST_F(ForkSlotTest, ARestoredSourceAndAnUnsharedSlotKeepTheirBytes) {
+  Source();
+  const auto expected = Read(0);
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  ASSERT_TRUE(slots().Unshare(1));  // a swap's first step
+  EXPECT_EQ(Mapped(1, 0), 0U);
+  EXPECT_FALSE(slots().live(1, 1).aliased());
+  EXPECT_EQ(Read(1), expected);
+  // No holder keeps the source's blocks now: its marks clear, and its
+  // steps skip the guard again.
+  for (std::size_t s = 0; s < 2; ++s) {
+    EXPECT_TRUE(slots().live(0, s).may_share());
+    ASSERT_TRUE(slots().live(0, s).Unhint(node_, 0));
+    EXPECT_FALSE(slots().live(0, s).may_share());
+  }
+  // The whole state writes back and comes back: nothing refuses eviction.
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_TRUE(slots().Spill(1));
+  ASSERT_TRUE(slots().Restore(0));
+  ASSERT_TRUE(slots().Restore(1));
+  EXPECT_EQ(Read(0), expected);
+  EXPECT_EQ(Read(1), expected);
+}
+
+TEST_F(ForkSlotTest, ARefusedForkLeavesTheDestinationEmpty) {
+  Source();
+  Select({0, 1});
+  Hold();
+  ASSERT_TRUE(slots().ReserveStateThrough(1, 300));
+  ASSERT_TRUE(slots().SetPositions(1, 300));
+  ASSERT_TRUE(slots().Spill(0));
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  auto spilled = slots().Fork(1, 0, settled);
+  EXPECT_FALSE(spilled) << "a spilled source";
+  EXPECT_NE(llmp::test_support::Failed(spilled).value_or("").find("source"), std::string::npos);
+  auto restored = slots().Restore(0);
+  ASSERT_TRUE(restored) << llmp::test_support::Failed(restored).value_or("");
+  // Too little room for the private extents (the target's partial KV
+  // extent and recurrent state, and the drafter's three KV extents, none
+  // whole below its cursor, against one free and the three the
+  // destination's own state gives back): a clean capacity refusal.
+  ASSERT_NE(Leave(1), nullptr);
+  Hold();
+  const std::array<std::uint32_t, 2> behind = {kN, 4000};
+  auto refused = slots().Fork(1, 0, behind);
+  EXPECT_FALSE(refused);
+  EXPECT_TRUE(slots().state_refused(1));
+  EXPECT_TRUE(slots().usable(1));
+  EXPECT_EQ(slots().positions(1), 0U);
+  EXPECT_TRUE(slots().live(1, 0).extents().empty());
+  EXPECT_TRUE(slots().live(1, 1).extents().empty());
 }
 
 }  // namespace

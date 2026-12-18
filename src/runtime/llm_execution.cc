@@ -222,6 +222,14 @@ Status Llm::Setup() {
     if (slot < reset_.size()) reset_[slot] = true;
     if (also) also(slot);
   };
+  // A fork's blocks about to become its own (D-146): its entries' claims on
+  // them are the source's backing, so they drop first (R3e2 rebinds them).
+  slots.before_unshare = [this, also = std::move(slots.before_unshare)](std::uint32_t slot) {
+    if (slot < branch_count_) {
+      SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kLost);
+    }
+    if (also) also(slot);
+  };
   const bool drafters =
       parts->mode.kind == en::DecodingMode::Kind::kSpeculative && !parts->mode.drafters.empty();
   // Speculation on names a drafter (the settings', D-103): a model whose

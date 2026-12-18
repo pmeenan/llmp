@@ -49,7 +49,7 @@ std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
       blocks.push_back({.region = 0, .offset = e * layout.extent, .bytes = layout.extent});
     }
   }
-  auto claim = slots.live(slot, 0).Publish(*node_, blocks);
+  auto claim = slots.live(slot, 0).Publish(*node_, blocks, positions);
   if (!claim) return Error(std::format("{}'s published state: {}", name_, claim.error()));
   out.claim = catalog::ClaimHandle(*claim);
   auto described = node_->Call(
@@ -110,26 +110,67 @@ std::vector<SnapshotBacking> Llm::SnapshotBackings(const Branch& branch) {
   return out;
 }
 
+std::expected<bool, std::string> Llm::ForkPeerFor(Branch& branch, const Branch& peer,
+                                                  std::uint32_t position) {
+  if (!runner_ || node_ == nullptr) return false;
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  const std::uint32_t from = Slot(peer);
+  if (slots.positions(from) != position) return false;
+  // Each stage forks at its own settled count: a catch-up drafter's rows
+  // from its cursor are rewritten (min(n, cursor)); a pending reset means
+  // its catch-up restarts at the positions.
+  std::vector<std::uint32_t> settled(slots.stages(), position);
+  if (speculative_ && !(from < reset_.size() && reset_[from])) {
+    for (std::size_t s = 1; s < settled.size(); ++s) settled[s] = speculative_->Settled(from, s);
+  }
+  SourceChanged(branch, SourceChange::kLost);
+  if (auto forked = slots.Fork(slot, from, settled); !forked) {
+    if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(forked.error());
+    Say(
+        std::format("{}: an idle peer's state of {} tokens was not forked ({}): the prompt is "
+                    "prefilled from its start",
+                    name_, position, forked.error()));
+    return false;
+  }
+  ResetDrafters(slot);
+  DropHistoryIndex(branch);
+  return true;
+}
+
+void Llm::UnshareState() {
+  if (!runner_ || node_ == nullptr) return;
+  en::SlotLifecycle& slots = runner_->slots();
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+    if (auto unshared = slots.Unshare(Slot(branch)); !unshared) {
+      Say(
+          std::format("{}: a forked conversation's shared state could not be made its own ({}): "
+                      "its next turn prefills",
+                      name_, unshared.error()));
+      std::ignore = ReleaseIdleState(branch);
+    }
+  }
+}
+
 void Llm::SourceChanged(Branch& branch, SourceChange change) {
   // Without the hook (no retention, or torn down) nothing was published.
   if (!source_change_) return;
   source_change_(branch, change);
   if (!runner_ || node_ == nullptr) return;
   // The claims are gone; a restore may now write what Publish marked
-  // shared. Guard clears each mark whose holders all ended. Its refusal (a
-  // block another holder still keeps) is not this hook's to report: the
-  // write that follows checks the catalog again (a restore Copy's own
-  // check, ZeroForReuse's marks) and refuses then, never writing a held
-  // block. No branch maps another's block before R3e's forks, so Guard
-  // copies nothing here. (`change` matters only to the hook: a spill's
+  // shared. Unhint clears each mark whose holders all ended, and only
+  // marks: a block mapped from another branch stays mapped (a fork's), and
+  // one another holder still keeps (a branch forked from this one) stays
+  // marked, so the write that follows checks the catalog again (the guard,
+  // a restore Copy's own check, ZeroForReuse's marks) and never writes a
+  // held block in place. (`change` matters only to the hook: a spill's
   // restore writes too.)
   en::SlotLifecycle& slots = runner_->slots();
   const std::uint32_t slot = Slot(branch);
   if (!slots.usable(slot)) return;
   for (std::size_t s = 0; s < slots.stages(); ++s) {
-    en::LiveState& live = slots.live(slot, s);
-    const auto used = live.used_ranges();
-    if (!used.empty()) std::ignore = live.Guard(*node_, used, paged().stream());
+    std::ignore = slots.live(slot, s).Unhint(*node_, paged().stream());
   }
 }
 

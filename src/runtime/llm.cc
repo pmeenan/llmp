@@ -2449,154 +2449,16 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           if (source_slot.has_value() && *source_slot != my_slot && *source_slot < branch_count_) {
             Branch& leader_branch =
                 *source_slot == 0 ? default_branch_ : *extra_branches_[*source_slot - 1];
-            struct PeerSelectionGuard {
-              engine::ModelRunner* runner = nullptr;
-              engine::PagedNode* node = nullptr;
-              std::uint32_t stream = 0;
-              std::vector<std::uint32_t> original_slots;
-              bool changed = false;
-              bool refreshed = false;
-              bool ok = false;
-              PeerSelectionGuard(engine::ModelRunner* r, engine::PagedNode* n, std::uint32_t s_id,
-                                 std::uint32_t count, std::uint32_t peer_slot)
-                  : runner(r), node(n), stream(s_id) {
-                if (runner == nullptr) return;
-                const engine::SlotMask active_mask = runner->slots().active();
-                if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
-                  ok = true;
-                  return;
-                }
-                std::vector<std::uint32_t> with_peer;
-                for (std::uint32_t s = 0; s < count; ++s) {
-                  if ((active_mask & (engine::SlotMask{1} << s)) != 0) {
-                    original_slots.push_back(s);
-                    with_peer.push_back(s);
-                  }
-                }
-                with_peer.push_back(peer_slot);
-                if (runner->slots().SelectSlots(with_peer)) {
-                  if (node != nullptr && node->InRequest(stream)) {
-                    if (node->TryRefreshRequest(stream, runner->slots().execution())) {
-                      refreshed = true;
-                      changed = true;
-                      ok = true;
-                    } else {
-                      std::ignore = runner->slots().SelectSlots(original_slots);
-                    }
-                  } else {
-                    changed = true;
-                    ok = true;
-                  }
-                }
-              }
-              PeerSelectionGuard(const PeerSelectionGuard&) = delete;
-              PeerSelectionGuard& operator=(const PeerSelectionGuard&) = delete;
-              PeerSelectionGuard(PeerSelectionGuard&&) = delete;
-              PeerSelectionGuard& operator=(PeerSelectionGuard&&) = delete;
-              ~PeerSelectionGuard() {
-                if (changed && runner != nullptr) {
-                  std::ignore = runner->slots().SelectSlots(original_slots);
-                  if (refreshed && node != nullptr && node->InRequest(stream)) {
-                    std::ignore = node->TryRefreshRequest(stream, runner->slots().execution());
-                  }
-                }
-              }
-            } peer_selection{runner_ ? &*runner_ : nullptr, node_, paged().stream(), branch_count_,
-                             *source_slot};
-            if (peer_selection.ok && BranchIdle(leader_branch) &&
-                !leader_branch.HeldByContinuation() && !leader_branch.needs_clear_ &&
-                StateUsableFor(leader_branch) && !SpilledFor(leader_branch) &&
-                SettleFor(leader_branch) && CursorFor(leader_branch) == position &&
-                leader_branch.history_.size() == position &&
+            // The leader's restored state, forked (D-146): its blocks
+            // mapped, the rest copied device to device.
+            if (BranchIdle(leader_branch) && !leader_branch.HeldByContinuation() &&
+                !leader_branch.needs_clear_ && StateUsableFor(leader_branch) &&
+                !SpilledFor(leader_branch) && SettleFor(leader_branch) &&
+                CursorFor(leader_branch) == position && leader_branch.history_.size() == position &&
                 CommonPrefix(leader_branch.history_, c.tokens) == position) {
-              const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
-              struct SlotCopyStaging {
-                engine::PagedNode& node;
-                void* base = nullptr;
-                bool reserved = false;
-                bool proven = true;
-                explicit SlotCopyStaging(engine::PagedNode& n, std::uint64_t bytes) : node(n) {
-                  if (void* taken = node.TakeStaging(bytes); taken != nullptr) {
-                    base = taken;
-                    reserved = true;
-                  } else {
-                    std::vector<catalog::ExtentId> extents;
-                    if (auto pinned = node.Pinned(bytes, engine::kShared, extents); pinned) {
-                      base = *pinned;
-                    }
-                  }
-                }
-                SlotCopyStaging(const SlotCopyStaging&) = delete;
-                SlotCopyStaging& operator=(const SlotCopyStaging&) = delete;
-                SlotCopyStaging(SlotCopyStaging&&) = delete;
-                SlotCopyStaging& operator=(SlotCopyStaging&&) = delete;
-                ~SlotCopyStaging() {
-                  if (base == nullptr) return;
-                  if (reserved) {
-                    node.ReturnStaging(base, proven);
-                  } else if (!proven || !node.FreePinned(base)) {
-                    node.KeepPinned(base);
-                  }
-                }
-              } staging_guard{*node_, kStagingBytes};
-              void* staging_base = staging_guard.base;
-              if (staging_base != nullptr) {
-                if (auto prep = PreparePositionRestoreFor(branch, position, restored_cursor,
-                                                          c.footprint, c.layout,
-                                                          /*full_footprint=*/true);
-                    prep) {
-                  bool copy_ok = true;
-                  for (const auto& page : c.footprint) {
-                    if (page.bytes == 0) {
-                      copy_ok = false;
-                      break;
-                    }
-                    std::uint64_t sub_off = 0;
-                    while (sub_off < page.bytes) {
-                      if (go_on && !go_on(0)) {
-                        copy_ok = false;
-                        break;
-                      }
-                      const std::uint64_t chunk_bytes =
-                          std::min<std::uint64_t>(kStagingBytes, page.bytes - sub_off);
-                      const engine::LiveState::Range chunk{
-                          .region = page.region,
-                          .offset = page.offset + sub_off,
-                          .bytes = chunk_bytes,
-                      };
-                      auto ret = engine::LiveState::CopyRetirement::kProven;
-                      if (!CopyCheckpointStateFor(leader_branch, staging_base, std::span(&chunk, 1),
-                                                  /*to_host=*/true, &ret)) {
-                        if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                          staging_guard.proven = false;
-                        copy_ok = false;
-                        break;
-                      }
-                      ret = engine::LiveState::CopyRetirement::kProven;
-                      if (!CopyCheckpointStateFor(branch, staging_base, std::span(&chunk, 1),
-                                                  /*to_host=*/false, &ret)) {
-                        if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                          staging_guard.proven = false;
-                        copy_ok = false;
-                        break;
-                      }
-                      sub_off += chunk_bytes;
-                    }
-                    if (!copy_ok) break;
-                  }
-                  if (copy_ok && CompletePositionRestoreFor(branch, position)) {
-                    shared_from_leader = true;
-                  } else {
-                    std::ignore = Clear(branch, prompt, conversation);
-                    if (!ReserveTokens(branch, branch.history_, branch.history_charge_, position) ||
-                        !SettleFor(branch)) {
-                      return Clear(branch, prompt, conversation);
-                    }
-                  }
-                } else if (StateRefusedFor(branch) && StateUsableFor(branch)) {
-                  return Error(prep.error());
-                }
-              }
+              auto forked = ForkPeerFor(branch, leader_branch, position);
+              if (!forked) return Error(forked.error());
+              shared_from_leader = *forked;
             }
           }
 
@@ -2657,9 +2519,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     }
   }
 
-  // Copy-on-fork: if an idle resident peer branch holds a prefix of this
-  // request's prompt, copy its live KV and recurrent state pages into this
-  // branch's slot so the forked turn skips re-prefilling the shared prefix.
+  // A fork (D-146): if an idle resident peer branch holds a prefix of this
+  // request's prompt, this branch maps its state blocks no later step
+  // rewrites and copies the rest device to device, so the forked turn
+  // skips re-prefilling the shared prefix.
   if (!fresh && !turnless_ && tokens.size() > 1 && branch_count_ > 1) {
     const std::uint32_t my_slot = Slot(branch);
     std::optional<std::uint32_t> best_slot{};
@@ -2681,162 +2544,33 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     if (best_slot.has_value()) {
       Branch& peer = *best_slot == 0 ? default_branch_ : *extra_branches_[*best_slot - 1];
       const auto position = static_cast<std::uint32_t>(best_len);
-      struct PeerSelectionGuard {
-        engine::ModelRunner* runner = nullptr;
-        engine::PagedNode* node = nullptr;
-        std::uint32_t stream = 0;
-        std::vector<std::uint32_t> original_slots;
-        bool changed = false;
-        bool refreshed = false;
-        bool ok = false;
-        PeerSelectionGuard(engine::ModelRunner* r, engine::PagedNode* n, std::uint32_t s_id,
-                           std::uint32_t count, std::uint32_t peer_slot)
-            : runner(r), node(n), stream(s_id) {
-          if (runner == nullptr) return;
-          const engine::SlotMask active_mask = runner->slots().active();
-          if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
-            ok = true;
-            return;
-          }
-          std::vector<std::uint32_t> with_peer;
-          for (std::uint32_t s = 0; s < count; ++s) {
-            if ((active_mask & (engine::SlotMask{1} << s)) != 0) {
-              original_slots.push_back(s);
-              with_peer.push_back(s);
-            }
-          }
-          with_peer.push_back(peer_slot);
-          if (runner->slots().SelectSlots(with_peer)) {
-            if (node != nullptr && node->InRequest(stream)) {
-              if (node->TryRefreshRequest(stream, runner->slots().execution())) {
-                refreshed = true;
-                changed = true;
-                ok = true;
-              } else {
-                std::ignore = runner->slots().SelectSlots(original_slots);
-              }
-            } else {
-              changed = true;
-              ok = true;
-            }
-          }
-        }
-        PeerSelectionGuard(const PeerSelectionGuard&) = delete;
-        PeerSelectionGuard& operator=(const PeerSelectionGuard&) = delete;
-        PeerSelectionGuard(PeerSelectionGuard&&) = delete;
-        PeerSelectionGuard& operator=(PeerSelectionGuard&&) = delete;
-        ~PeerSelectionGuard() {
-          if (changed && runner != nullptr) {
-            std::ignore = runner->slots().SelectSlots(original_slots);
-            if (refreshed && node != nullptr && node->InRequest(stream)) {
-              std::ignore = node->TryRefreshRequest(stream, runner->slots().execution());
-            }
-          }
-        }
-      } peer_selection{runner_ ? &*runner_ : nullptr, node_, paged().stream(), branch_count_,
-                       *best_slot};
-      if (peer_selection.ok && SettleFor(peer) && CursorFor(peer) == position &&
-          peer.history_.size() == position) {
+      // Cut only where no bidirectional span crosses (D-129): its cells
+      // below would depend on rows past the cut.
+      if ((prompt == nullptr || prompt->MediaSafePrefix(position) == position) && SettleFor(peer) &&
+          CursorFor(peer) == position && peer.history_.size() == position) {
         if (auto r = Clear(branch, prompt, conversation); !r) {
           return r;
         }
         if (ReserveTokens(branch, branch.history_, branch.history_charge_, position) &&
             SettleFor(branch)) {
-          const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
-          struct SlotCopyStaging {
-            engine::PagedNode& node;
-            void* base = nullptr;
-            bool reserved = false;
-            bool proven = true;
-            explicit SlotCopyStaging(engine::PagedNode& n, std::uint64_t bytes) : node(n) {
-              if (void* taken = node.TakeStaging(bytes); taken != nullptr) {
-                base = taken;
-                reserved = true;
-              } else {
-                std::vector<catalog::ExtentId> extents;
-                if (auto pinned = node.Pinned(bytes, engine::kShared, extents); pinned) {
-                  base = *pinned;
-                }
-              }
-            }
-            SlotCopyStaging(const SlotCopyStaging&) = delete;
-            SlotCopyStaging& operator=(const SlotCopyStaging&) = delete;
-            SlotCopyStaging(SlotCopyStaging&&) = delete;
-            SlotCopyStaging& operator=(SlotCopyStaging&&) = delete;
-            ~SlotCopyStaging() {
-              if (base == nullptr) return;
-              if (reserved) {
-                node.ReturnStaging(base, proven);
-              } else if (!proven || !node.FreePinned(base)) {
-                node.KeepPinned(base);
-              }
-            }
-          } staging_guard{*node_, kStagingBytes};
-          void* staging_base = staging_guard.base;
-          if (staging_base != nullptr) {
-            const auto peer_footprint = UsedStateRangesFor(peer);
-            const auto restored_cursor = CursorFor(peer);
-            const auto restored_taps = runner_->SaveTapRows(Slot(peer));
-            const auto layout = KeptLayout();
-            if (PreparePositionRestoreFor(branch, position, restored_cursor, peer_footprint, layout,
-                                          /*full_footprint=*/true)) {
-              bool copy_ok = true;
-              for (const auto& page : peer_footprint) {
-                if (page.bytes == 0) {
-                  copy_ok = false;
-                  break;
-                }
-                std::uint64_t sub_off = 0;
-                while (sub_off < page.bytes) {
-                  if (go_on && !go_on(0)) {
-                    copy_ok = false;
-                    break;
-                  }
-                  const std::uint64_t chunk_bytes =
-                      std::min<std::uint64_t>(kStagingBytes, page.bytes - sub_off);
-                  const engine::LiveState::Range chunk{
-                      .region = page.region,
-                      .offset = page.offset + sub_off,
-                      .bytes = chunk_bytes,
-                  };
-                  auto ret = engine::LiveState::CopyRetirement::kProven;
-                  if (!CopyCheckpointStateFor(peer, staging_base, std::span(&chunk, 1),
-                                              /*to_host=*/true, &ret)) {
-                    if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                      staging_guard.proven = false;
-                    copy_ok = false;
-                    break;
-                  }
-                  ret = engine::LiveState::CopyRetirement::kProven;
-                  if (!CopyCheckpointStateFor(branch, staging_base, std::span(&chunk, 1),
-                                              /*to_host=*/false, &ret)) {
-                    if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                      staging_guard.proven = false;
-                    copy_ok = false;
-                    break;
-                  }
-                  sub_off += chunk_bytes;
-                }
-                if (!copy_ok) break;
-              }
-              if (copy_ok && CompletePositionRestoreFor(branch, position)) {
-                PublishCrossHistory(branch);
-                DropHistoryIndex(branch);
-                branch.history_.assign(peer.history_.begin(), peer.history_.end());
-                branch.cross_published_len_ = 0;
-                branch.conv_id_ = NextCrossHistoryConvId();
-                // The draft schedule stays the branch's (Clear's), as for an
-                // uncached prefill: the peer's statistics are its own.
-                if (restored_taps.stages != 0 && position == tokens.size())
-                  std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
-                branch.turn_checkpoints_.clear();
-                reused = position;
-                branch.last_reuse_ = "peer pages";
-                branch.needs_clear_ = false;
-                branch.history_used_ = now;
-                return {};
-              }
-            }
+          auto forked = ForkPeerFor(branch, peer, position);
+          if (!forked) return Error(forked.error());
+          if (*forked) {
+            PublishCrossHistory(branch);
+            DropHistoryIndex(branch);
+            branch.history_.assign(peer.history_.begin(), peer.history_.end());
+            branch.cross_published_len_ = 0;
+            branch.conv_id_ = NextCrossHistoryConvId();
+            // The draft schedule stays the branch's (Clear's), as for an
+            // uncached prefill: the peer's statistics are its own. No tap
+            // rows: a peer's history is shorter than the prompt, so the
+            // forked turn always prefills (and taps) its last row.
+            branch.turn_checkpoints_.clear();
+            reused = position;
+            branch.last_reuse_ = "peer pages";
+            branch.needs_clear_ = false;
+            branch.history_used_ = now;
+            return {};
           }
         }
       }

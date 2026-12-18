@@ -2129,6 +2129,9 @@ Status ModelRunner::RetireAfterFence(const FenceProof& proof) {
   closing_ = true;
   if (programs_.launch()) programs_.launch()->Retire();
   ClearAfterFence(proof);
+  // Forks' mapped blocks (D-146) go before the node's teardown looks for
+  // alias places: the fence proved nothing still reads them.
+  if (auto dropped = slots_.DropMappedAfterFence(); !dropped) return dropped;
   if (resource_leases_.load(std::memory_order_acquire) != 0)
     return Error("private resource views still retain this runner's launch and backing");
   return {};

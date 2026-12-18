@@ -1260,6 +1260,8 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
     }
   }
   for (Region& r : regions_) std::ranges::fill(r.shared, 0);
+  sharing_ = false;  // every alias dropped above, every mark cleared
+  share_bound_ = 0;
   restore_count_ = 0;
   commit_keep_ = 0;
   save_count_ = 0;

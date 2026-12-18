@@ -2309,7 +2309,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   }
   // What the step writes, recorded before the job (incremental spill).
   for (const pl::Segment& s : shape.segments) {
-    if (auto recorded = runner_.slots_.RecordWrite(s.slot, s.past); !recorded) {
+    if (auto recorded = runner_.slots_.RecordWrite(s.slot, s.past, shape.stage); !recorded) {
       const bool reads_ok = drain_read_aheads();
       if (!transaction.FinishPreparations() || !reads_ok) return Refused(recorded.error(), false);
       return Refused(recorded.error(), true, s.slot);
@@ -3705,7 +3705,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     for (std::size_t p = 1; p < k; ++p) {
       min_past = std::min(min_past, passes[p].shape.segments[s].past);
     }
-    if (auto recorded = runner.slots_.RecordWrite(slot, min_past); !recorded) {
+    if (auto recorded = runner.slots_.RecordWrite(slot, min_past, stage); !recorded) {
       return std::unexpected(ChainedDraftError{
           .fallback = false, .refusal = {.what = recorded.error(), .slot = slot}});
     }

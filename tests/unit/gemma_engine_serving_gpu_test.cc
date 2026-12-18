@@ -2856,6 +2856,102 @@ TEST_P(GemmaEngineServingGpu, WholeModelControlDisplacesEveryWeightAndReturnsExa
   EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
 }
 
+// D-146 (R3e1): a fork's state survives an A->B->A activation. Owner 1
+// forks owner 0's idle state (mapping the global layers' whole extents
+// below the cut); the swap away makes each branch's mapped blocks its own
+// before its write-back, and back again owner 1 continues its own history
+// exactly as owner 0 continues the same tokens.
+TEST_P(GemmaEngineServingGpu, AForkSurvivesASwapAwayAndBack) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  // A time-sliced swap, the write-back path: placements that fit together
+  // would stay co-resident (P4a) and write nothing back.
+  life->options.single_resident_control = true;
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto* peer_model = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer_model, nullptr);
+  const auto tokens = [](std::size_t count, std::uint32_t seed) {
+    std::vector<std::int32_t> out(count);
+    for (std::size_t p = 0; p < count; ++p)
+      out[p] = static_cast<std::int32_t>(100 + ((p * 7919U + 13U + seed * 31U) % 50000U));
+    return out;
+  };
+  const std::size_t cut = GetParam() == 2 ? 1500 : 1200;
+  const auto peer = tokens(cut, 0);
+  auto forked = peer;
+  const auto suffix = tokens(9, 3);
+  forked.insert(forked.end(), suffix.begin(), suffix.end());
+  auto continued = forked;
+  const auto more = tokens(11, 5);
+  continued.insert(continued.end(), more.begin(), more.end());
+  // Each turn's cohort is its owner alone, as the server selects it: the
+  // other owner is idle, a fork's source.
+  const auto prompt = [&](std::uint32_t owner, std::span<const std::int32_t> prompt_tokens,
+                          std::vector<float>& head, std::uint32_t& reused) -> rt::Status {
+    const std::array<rt::Llm::Branch*, 1> alone{*model->branch(owner)};
+    if (auto selected = life->server->SelectRequestBranches(*model, alone); !selected)
+      return selected;
+    if (auto ran = alone[0]->PreparePrompt(prompt_tokens, 0, head, reused); !ran) return ran;
+    return life->server->EndRequestBranches(*model);
+  };
+  ASSERT_TRUE((*model->branch(0))->Clear());
+  ASSERT_TRUE((*model->branch(1))->Clear());
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(prompt(0, peer, head, reused));
+  std::vector<float> head_fork;
+  {
+    auto ran = prompt(1, forked, head_fork, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, cut) << "the peer's pages";
+  const auto mapped = [&] {
+    const auto& slots = model->runner().slots();
+    std::size_t n = 0;
+    for (const auto id : slots.live(1, 0).extents()) n += slots.live(1, 0).Maps(id) ? 1 : 0;
+    return n;
+  };
+  if (GetParam() == 2) EXPECT_GT(mapped(), 0U) << "the global layers' first extents";
+  std::vector<float> head_own;
+  ASSERT_TRUE(prompt(0, forked, head_own, reused));
+  EXPECT_EQ(reused, cut) << "its live history";
+  EXPECT_TRUE(head_fork == head_own) << "the forked head";
+
+  rt::SwapParts there;
+  {
+    auto swapped = life->server->Activate(*peer_model, there);
+    ASSERT_TRUE(swapped) << (swapped ? "" : swapped.error());
+    ASSERT_TRUE(life->server->FinishSwap(there));
+  }
+  rt::SwapParts back;
+  {
+    auto swapped = life->server->Activate(*model, back);
+    ASSERT_TRUE(swapped) << (swapped ? "" : swapped.error());
+    ASSERT_TRUE(life->server->FinishSwap(back));
+  }
+  EXPECT_EQ(mapped(), 0U) << "made its own before the write-back";
+
+  std::vector<float> head_fork_back;
+  {
+    auto ran = prompt(1, continued, head_fork_back, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, forked.size()) << "the fork's own history, back from the swap";
+  std::vector<float> head_own_back;
+  {
+    auto ran = prompt(0, continued, head_own_back, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, forked.size());
+  ASSERT_FALSE(head_fork_back.empty());
+  EXPECT_TRUE(head_fork_back == head_own_back) << "the fork continues exactly";
+}
+
 // The whole-model control under pressure: all of the outgoing model's
 // weights, credited to the swap, fall just short, so the room takes its plans
 // and graphs too; the credited weights are never offered to the order again

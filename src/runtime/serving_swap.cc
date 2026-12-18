@@ -155,6 +155,9 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
     }
+    // A forked branch's blocks mapped from another refuse eviction (D-146):
+    // each made its own first, until R5's block-granular spill.
+    l.UnshareState();
   }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
   const std::vector<catalog::ExtentId> state = m.state();
@@ -1033,6 +1036,13 @@ struct Server::Activation {
           }
         }
       }
+      // A fork's blocks mapped from another branch refuse eviction, and
+      // would be counted and written back twice: each branch's made its own
+      // first (D-146, as EvictPaged does), before the generations are
+      // captured and the room is sized, so both see the private copies.
+      // The copies grow under the budget; one refused releases its branch
+      // (its next turn prefills), which frees its state for the swap too.
+      l.UnshareState();
     }
     if (parts.with_state) {
       if (auto saved = server.node_.Call(

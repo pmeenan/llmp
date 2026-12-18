@@ -1836,6 +1836,14 @@ next turn's first unit restores its state exactly from the slot's spill
 file before reusing it (refused for capacity like a chunk, and run again
 once the order made room) and prefills only its new tokens. A turn that
 does not continue it discards the spilled state as a clear would.
+A turn whose prompt extends an idle resident peer branch's history (its
+"peer's pages"), or follows a shared-prefix leader's restored state, forks
+that state (D-146, M6 R3e1): the extents wholly below each stage's settled
+count are mapped from the peer, copied only when either side writes into
+them, and the rest is copied device to device; a cut never falls inside a
+bidirectional media span (D-129). A swap's eviction makes every fork's
+state its own first. See
+[state block sharing](state-block-sharing.md) ("As built (R3e1)").
 This is computation reuse within one model's current branch, not session
 identity or the independent shared-prefix and branch cache planned under
 D-031. The native control and measurements are in

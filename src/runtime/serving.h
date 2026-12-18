@@ -1598,11 +1598,17 @@ class Llm : public Served {
   // the branch's alone. Every path that loses or spills a branch's state
   // calls it first.
   void SourceChanged(Branch& branch, SourceChange change);
+  // Before a swap's write-back: every block a branch maps from another made
+  // its own (copy on write), since the catalog refuses to evict a block
+  // still mapped elsewhere; a branch whose copy fails is released (its
+  // next turn prefills).
+  void UnshareState();
   // A retiring branch's whole state blocks no later position writes
   // (model::ShareableExtents at its positions), claimed for its
   // continuation entry (engine::LiveState::Publish): the claim and its
   // extents' identities. None while nothing is shareable, and for a model
-  // with drafter stages (a catch-up drafter's count is its own: R3e).
+  // with drafter stages (an entry claims each stage at its own count:
+  // R3e2).
   std::expected<PublishedBlocks, std::string> PublishBlocks(Branch& branch);
   // Where the branch's state can resume (docs/retention-policy.md,
   // "Restore boundaries"): any position for per-position, non-replayable
@@ -2152,6 +2158,14 @@ class Llm : public Served {
                                     std::uint32_t cursor,
                                     std::span<const engine::LiveState::Range> footprint) const;
   Status CompletePositionRestoreFor(Branch& branch, std::uint32_t position);
+  // D-146: `branch` (cleared, its tokens reserved) takes `peer`'s whole
+  // state at its `position` positions as a fork (engine::SlotLifecycle::
+  // Fork, each stage at its own settled count): blocks no later step
+  // rewrites mapped, the rest copied device to device. False on a miss
+  // (the branch empty, or unusable after an unproven failure); an error
+  // for a capacity refusal (StateRefusedFor, the state usable).
+  std::expected<bool, std::string> ForkPeerFor(Branch& branch, const Branch& peer,
+                                               std::uint32_t position);
   Status RestoreSnapshotFor(Branch& branch, void* host,
                             std::span<const engine::LiveState::Range> ranges, std::uint32_t cursor,
                             std::string_view layout,

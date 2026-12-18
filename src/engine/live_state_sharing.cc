@@ -49,6 +49,72 @@ void LiveState::SizeTables(Region& r) {
   r.detached.assign(n, 0);
 }
 
+bool LiveState::MapsAny(std::span<const ExtentId> blocks) const {
+  if (blocks.empty()) return false;
+  return std::ranges::any_of(regions_, [&](const Region& r) {
+    return std::ranges::any_of(r.aliases, [&](const Alias& a) {
+      return a.block.valid() && std::ranges::binary_search(blocks, a.block);
+    });
+  });
+}
+
+LiveState::Status LiveState::Unhint(PagedNode& node, std::uint32_t stream) {
+  if (!sharing_) return {};
+  std::vector<At> hinted;
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    for (std::size_t i = 0; i < regions_[ri].shared.size(); ++i) {
+      if (regions_[ri].shared[i] != 0) hinted.emplace_back(ri, i);
+    }
+  }
+  if (hinted.empty()) {
+    sharing_ = aliased();
+    if (!sharing_) share_bound_ = 0;
+    return {};
+  }
+  // As RefuseHeld: the request open on the stream (this state's own
+  // cohort's) holds one lease where its closure holds the extent; any
+  // other lease is another holder's.
+  std::vector<std::uint8_t> own(hinted.size(), 0);
+  for (std::size_t k = 0; k < hinted.size(); ++k) {
+    const auto [ri, i] = hinted[k];
+    own[k] = node.RequestLeases(stream, regions_[ri].mapped.extents[i]) ? 1 : 0;
+  }
+  bool kept = false;
+  auto cleared = node.Call(
+      [&]() -> Status {
+        for (std::size_t k = 0; k < hinted.size(); ++k) {
+          const auto [ri, i] = hinted[k];
+          const auto view = node.catalog().Describe(regions_[ri].mapped.extents[i]);
+          if (!view) return Error("a hinted extent is gone");
+          if (view->places == 0 && view->claims == 0 && view->registrations == 0 &&
+              view->leases <= own[k]) {
+            regions_[ri].shared[i] = 0;
+          } else {
+            kept = true;
+          }
+        }
+        return {};
+      },
+      "clearing shared-state hints");
+  // Every mark cleared and nothing mapped: the guard has nothing to check.
+  if (cleared && !kept) {
+    sharing_ = aliased();
+    if (!sharing_) share_bound_ = 0;
+  }
+  return cleared;
+}
+
+LiveState::Status LiveState::DropMapped(PagedNode& node) {
+  std::vector<At> all;
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    for (std::size_t i = 0; i < regions_[ri].aliases.size(); ++i) {
+      if (regions_[ri].aliases[i].block.valid()) all.emplace_back(ri, i);
+    }
+  }
+  if (all.empty()) return {};
+  return DropAliases(node, all);
+}
+
 ExtentId LiveState::Holding(const Region& r, std::size_t i) const {
   return r.aliases[i].block.valid() ? r.aliases[i].block : r.mapped.extents[i];
 }
@@ -164,6 +230,7 @@ LiveState::Status LiveState::Detach(PagedNode& node, std::vector<At>& at) {
     r.used[i] = 0;
     r.shared[i] = 0;
     r.detached[i] = 1;
+    ++detached_;
   }
   at.resize(kept);
   return {};
@@ -228,6 +295,7 @@ LiveState::Status LiveState::CollectDetached(PagedNode& node) {
             }
           }
           r.detached[i] = 0;
+          --detached_;
         }
         return {};
       },
@@ -235,7 +303,8 @@ LiveState::Status LiveState::CollectDetached(PagedNode& node) {
 }
 
 std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
-                                                                std::span<const Range> blocks) {
+                                                                std::span<const Range> blocks,
+                                                                std::uint32_t count) {
   if (auto finished = FinishPreparation(); !finished) return Error(finished.error());
   if (auto usable = Usable(); !usable) return Error(usable.error());
   if (owed() || verify_rows_ != 0) return Error("publishing state a verify still owes");
@@ -271,6 +340,8 @@ std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
   for (const auto& [ri, i] : at) {
     if (!regions_[ri].aliases[i].block.valid()) regions_[ri].shared[i] = 1;
   }
+  sharing_ = true;
+  share_bound_ = std::max(share_bound_, count);
   InvalidatePlaces();
   return claim;
 }
@@ -429,6 +500,12 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
         for (const auto& [ri, i] : shared) {
           if (!from->regions_[ri].aliases[i].block.valid()) from->regions_[ri].shared[i] = 1;
         }
+        if (!shared.empty()) {  // nothing mapped, nothing for a guard
+          from->sharing_ = true;
+          sharing_ = true;
+          from->share_bound_ = std::max(from->share_bound_, adoption.count);
+          share_bound_ = std::max(share_bound_, adoption.count);
+        }
         from->InvalidatePlaces();
         return {};
       },
@@ -515,7 +592,9 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
 
   // 3. Fresh private extents, zeroed whole (Use's zero source).
   if (!adoption.used.empty()) {
-    if (auto grown = Use(node, adoption.used); !grown) return unwind(grown.error());
+    if (auto grown = Use(node, adoption.used, nullptr, adoption.over_budget); !grown) {
+      return unwind(grown.error());
+    }
   }
 
   // 4. The copies, on the job's stream; the lease stays until they retire.
@@ -708,6 +787,7 @@ LiveState::Status LiveState::RefuseHeld(PagedNode& node, std::span<const At> at,
 std::expected<bool, std::string> LiveState::Guard(PagedNode& node, std::span<const Range> writes,
                                                   std::uint32_t stream) {
   if (auto usable = Usable(); !usable) return Error(usable.error());
+  ++guard_scans_;
   std::vector<At> promote;
   std::vector<At> check;
   for (const Range& range : writes) {

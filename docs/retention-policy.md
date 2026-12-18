@@ -722,7 +722,9 @@ over-committed (`refused` counts only publications the ledger would have
 made). Maintenance sweeps idle caps with the existing 60 s pass;
 teardown drops every claim before state is torn down. Reuse itself still
 runs the existing paths (live history, turn checkpoints, peer pages,
-shared-prefix checkpoints): usage counts report that actual reuse, and
+shared-prefix checkpoints; since R3e1 a peer's pages, and a shared-prefix
+leader's restored state, are forked over blocks: `SlotLifecycle::Fork`,
+[state-block-sharing.md](state-block-sharing.md#r3-slicing)): usage counts report that actual reuse, and
 the lookup's hits and miss reasons are the index's statistics (a hit
 on a shared chat-template preamble alone counts; `continued` counts the
 admissions that reuse through an entry's recorded input end). Forks
