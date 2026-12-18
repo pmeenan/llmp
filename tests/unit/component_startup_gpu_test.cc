@@ -837,8 +837,10 @@ TEST_F(ComponentStartupGpu, RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNo
     for (std::size_t i = 0; i < llm.branches(); ++i) out.push_back((*llm.branch(i))->spilled());
     return out;
   };
+  // What a conversation's spill frees, as a room ask counts it (M6 R5b2a):
+  // its whole catalog extents, never its used bytes alone.
   const auto resident = [](rt::Llm& llm, std::size_t i) {
-    return llm.ResidentStateBytes(**llm.branch(i));
+    return llm.SpillSizesOf(**llm.branch(i)).frees;
   };
   // Idle state much larger than the shortfall: one conversation spilled.
   run(1, [&](rt::Server& server, rt::Llm& llm, en::PagedNode&) {

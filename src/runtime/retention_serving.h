@@ -242,6 +242,10 @@ class ServingRetention {
   bool End(EntryId id, MissReason reason);
 
   std::optional<EntrySource> SourceOf(EntryId entry) const;
+  // The claims (never 0) of the entries published from `source`: what its
+  // spill drops first (Changed), so a spill's sizing does not count them as
+  // other holders (Llm::SpillSizesOf).
+  std::vector<StateHandle> ClaimsOf(EntrySource source) const;
   const RetentionIndex& index() const { return index_; }
   ServingRetentionStats Stats() const;
 

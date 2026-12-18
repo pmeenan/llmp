@@ -1674,14 +1674,16 @@ TEST_F(LlmScores, AdmissionsReclaimSparesTheChosenBranch) {
   // even past every deletable spill is a drop (a held one no candidate), and
   // one it can is charged the recomputation of the spills it deletes.
   rt::IdleStateRates full = rates;
-  full.spill_room = [](const rt::Llm::Branch&, std::uint64_t) { return std::optional<double>(); };
+  full.spill_room = [](const rt::Llm::Branch&, const llmp::engine::LiveState::SpillSizes&) {
+    return std::optional<double>();
+  };
   (*held)->HoldContinuation();
   std::vector<llmp::memory::ReclaimCandidate> no_room;
   rt::AddIdleStateCandidates(model, 0, true, nullptr, full, no_room);
   EXPECT_THAT(ids(no_room), ElementsAre(0U, 1U));
   (*held)->ReleaseContinuation();
   rt::IdleStateRates deleting = rates;
-  deleting.spill_room = [](const rt::Llm::Branch&, std::uint64_t) {
+  deleting.spill_room = [](const rt::Llm::Branch&, const llmp::engine::LiveState::SpillSizes&) {
     return std::optional<double>(5.0);
   };
   std::vector<llmp::memory::ReclaimCandidate> charged;

@@ -884,6 +884,70 @@ LiveState::Status LiveState::LeaveShared(PagedNode& node, std::vector<ExtentId>&
   return {};
 }
 
+std::expected<LiveState::SpillSizes, std::string> LiveState::SizeSpill(
+    PagedNode& node, std::span<const ExtentId> written, std::span<const ExtentId> unchanged,
+    std::span<const catalog::ClaimId> own) const {
+  SpillSizes out;
+  // The blocks mapped from other branches, wherever the split puts them (a
+  // split from a file skips them; a whole one lists them): the spill's
+  // Unshare first copies each into its own extent, marked written. Sorted
+  // once, so sizing a large state stays O(n log n) on the scheduler.
+  std::vector<ExtentId> mapped;
+  for (const Region& r : regions_) {
+    for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
+      if (r.used[i] != 0 && r.aliases[i].block.valid()) mapped.push_back(r.aliases[i].block);
+    }
+  }
+  std::ranges::sort(mapped);
+  out.file = extents().size() * kExtent;
+  if (written.empty() && unchanged.empty() && mapped.empty()) return out;
+  auto sized = node.Call(
+      [&]() -> Status {
+        const catalog::Catalog& catalog = node.catalog();
+        // How many of the spilling branch's own entries claim each block:
+        // those claims drop before the spill, so they keep nothing.
+        std::map<ExtentId, std::uint32_t> mine;
+        for (const catalog::ClaimId claim : own) {
+          const auto closure = catalog.ClaimClosure(claim);
+          if (!closure) continue;  // ended meanwhile: it holds nothing
+          for (const auto& [extent, generation] : closure->extents) {
+            (void)generation;
+            ++mine[extent];
+          }
+        }
+        for (const ExtentId id : mapped) {
+          const auto view = catalog.Describe(id);
+          if (!view) continue;
+          out.restores += view->descriptor.size.value();
+          if (view->state == catalog::ExtentState::kResident) {
+            out.writes += view->descriptor.size.value();
+          }
+        }
+        const auto add = [&](ExtentId id, bool write) {
+          if (std::ranges::binary_search(mapped, id)) return;  // counted above
+          const auto view = catalog.Describe(id);
+          if (!view) return;
+          const std::uint64_t bytes = view->descriptor.size.value();
+          if (view->state != catalog::ExtentState::kResident) {
+            out.restores += bytes;  // read back, never written or freed here
+            return;
+          }
+          const auto at = mine.find(id);
+          const std::uint32_t claims = at == mine.end() ? 0 : at->second;
+          if (view->places != 0 || view->claims > claims) return;  // left to its holders
+          if (write) out.writes += bytes;
+          out.frees += bytes;
+          out.restores += bytes;
+        };
+        for (const ExtentId id : written) add(id, true);
+        for (const ExtentId id : unchanged) add(id, false);
+        return {};
+      },
+      "sizing a spill by its blocks");
+  if (!sized) return std::unexpected(sized.error());
+  return out;
+}
+
 LiveState::Status LiveState::SwapRegions(LiveState& other) {
   if (&other == this) return Error("a region moves between two states");
   for (const LiveState* state :

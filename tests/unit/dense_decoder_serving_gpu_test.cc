@@ -1323,6 +1323,105 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
   auto ended = life->server->EndRequestBranches(*model);
   EXPECT_TRUE(ended) << (ended ? "" : ended.error());
 }
+// M6 R5b2a on real state: a forked source's spill is sized by the blocks
+// only it holds. The fork's places keep the blocks it maps, so the source's
+// spill neither writes nor frees them, and its resident bytes no longer
+// count as enough room alone; the spill then frees and writes exactly what
+// was sized.
+TEST_P(DenseForkGpu, ASpillIsSizedByTheBlocksOnlyItHolds) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto peer = Tokens(0, Peer());
+  auto forked = peer;
+  const auto suffix = Tokens(3, 37);
+  forked.insert(forked.end(), suffix.begin(), suffix.end());
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  for (std::uint32_t owner : {0U, 1U}) {
+    auto cleared = Branch(owner).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  }
+  {
+    auto ran = Prompt(0, peer, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto alone = model->SpillSizesOf(Branch(0));
+  EXPECT_GT(alone.frees, 0U);
+  EXPECT_EQ(alone.restores, alone.frees);
+  EXPECT_EQ(alone.writes, model->SpillWriteBytes(Branch(0))) << "nothing on disk yet";
+  {
+    auto ran = Prompt(1, forked, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  ASSERT_EQ(reused, Peer()) << "the peer's pages:\n" << LogTail();
+  const auto& slots = Engine().runner().slots();
+  std::uint64_t mapped = 0;
+  for (std::size_t s = 0; s < slots.stages(); ++s) {
+    for (const auto id : slots.live(1, s).extents()) {
+      mapped += slots.live(1, s).Maps(id) ? llmp::engine::kPagedExtent : 0;
+    }
+  }
+  EXPECT_EQ(mapped, Blocks() * llmp::engine::kPagedExtent);
+  const auto source = model->SpillSizesOf(Branch(0));
+  EXPECT_EQ(source.frees, alone.frees - mapped) << "the fork's places keep its mapped blocks";
+  EXPECT_EQ(source.writes, alone.writes - mapped);
+  const auto fork = model->SpillSizesOf(Branch(1));
+  EXPECT_EQ(fork.restores, fork.frees + mapped) << "mapped blocks are copied, freeing nothing";
+  if (mapped != 0) {
+    // The decision this changes: a room of the source's resident bytes was
+    // covered by the source alone; now only with the fork's own blocks.
+    const std::uint64_t resident = model->ResidentStateBytes(Branch(0));
+    EXPECT_LT(source.frees, resident);
+    const auto chosen =
+        rt::RoomVictims(*model, 0, resident, {.spill_rate = 1e9, .restore_rate = 1e9},
+                        [](std::uint64_t) { return true; });
+    EXPECT_FALSE(chosen.size() == 1 && chosen[0] == &Branch(0))
+        << "the source alone frees less than its resident bytes";
+  }
+  // The source's spill is charged and frees what was sized (the write
+  // budget's gate itself is the Gemma and retention suites'; here it
+  // admits, recording what it was asked).
+  std::uint64_t charged = 0;
+  std::uint64_t restore = 0;
+  model->set_spill_writes(
+      {.charge =
+           [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t reads) {
+             charged = bytes;
+             restore = reads;
+             return true;
+           },
+       .admits = {},
+       .wrote = {},
+       .pressure = {}});
+  const auto before = rt::CatalogOccupancy(*model->paged_node());
+  ASSERT_TRUE(before);
+  const std::uint64_t spilled = model->spill_stats().spilled_bytes;
+  {
+    auto done = model->SpillIdle(Branch(0));
+    ASSERT_TRUE(done) << (done ? "" : done.error());
+  }
+  ASSERT_TRUE(Branch(0).spilled());
+  const auto after = rt::CatalogOccupancy(*model->paged_node());
+  ASSERT_TRUE(after);
+  EXPECT_EQ(*before - *after, source.frees);
+  EXPECT_EQ(slots.spilled_bytes(0), source.file) << "what the spill budget counts";
+  EXPECT_EQ(charged, source.writes);
+  EXPECT_EQ(restore, source.restores);
+  EXPECT_EQ(model->spill_stats().spilled_bytes - spilled, source.writes);
+  EXPECT_TRUE(slots.live(1, 0).aliased() || mapped == 0) << "the fork still maps its blocks";
+  std::array<rt::Llm::Branch*, 1> fork_alone{&Branch(1)};
+  auto selected = life->server->SelectRequestBranches(*model, fork_alone);
+  ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+  auto cleared = Branch(1).Clear();
+  EXPECT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  auto ended = life->server->EndRequestBranches(*model);
+  EXPECT_TRUE(ended) << (ended ? "" : ended.error());
+}
+
 INSTANTIATE_TEST_SUITE_P(Owners, DenseForkGpu, ::testing::Values(4U, 7U),
                          [](const auto& info) { return kProfiles[info.param].name; });
 

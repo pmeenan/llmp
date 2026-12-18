@@ -161,6 +161,12 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
   WriteBacks charged;
   if (m.llm()) {
     auto& l = static_cast<Llm&>(m);
+    // A forked branch's blocks mapped from another refuse eviction (D-146):
+    // each made its own first, until R5's block-granular spill, as a swap
+    // does before it charges, so the charge counts the private copies
+    // written back too. The copies are device copies, never charged; a
+    // branch whose copy failed was released and is charged nothing.
+    l.UnshareState();
     auto writes = ChargeWriteBacks(l);
     if (!writes) return std::unexpected(writes.error());
     charged = *writes;
@@ -173,12 +179,6 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
     }
-    // A forked branch's blocks mapped from another refuse eviction (D-146):
-    // each made its own first, until R5's block-granular spill. Its copies
-    // are device copies, never charged; a branch whose copy failed was
-    // released, so its write-back's charge goes back.
-    l.UnshareState();
-    RefundDeleted(l, charged);
   }
   std::vector<catalog::ExtentId> own = weights ? m.weights() : std::vector<catalog::ExtentId>{};
   // What nothing wrote since its spill file last held it is released

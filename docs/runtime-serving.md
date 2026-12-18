@@ -1137,7 +1137,15 @@ model's `recompute_ms_per_token`, 1.4 ms until calibrated: 23 s for
 ([memory-pressure](experiments/memory-pressure/README.md)). An idle
 conversation is priced as what taking it will do: a spill when the spill
 budget can make room for it, the recomputation of the spilled
-conversations that room deletes added to its cost; otherwise its drop. Within a kind
+conversations that room deletes added to its cost; otherwise its drop.
+It is sized by its blocks (M6 R5b2a, `Llm::SpillSizesOf`): counted for
+the resident blocks its spill frees, none another holder keeps (a fork's
+place, another branch's entry; its own entries' claims, which the spill
+drops first, keep nothing), so a conversation whose every block is kept
+is no candidate; charged for the blocks it writes (a fork's mapped blocks
+are copied and written, freeing nothing); its restore priced at what it
+reads back; and fitted to the spill budget by its whole file (every used
+extent whole). Within a kind
 the least recently used goes first, the running model's last; never its
 in-use floor (its most recently used plans up to its `plan_floor_bytes`,
 with their graphs) nor anything a step under way holds. A reclaim takes
@@ -1195,6 +1203,10 @@ from the order above:
 - If those spills cannot cover the shortfall, nothing is spilled.
 - It stops at the first spill that fails. That spill's I/O failure drops
   the conversation (`Llm::SpillIdle`'s own rule), and earlier spills stay.
+- Victims are counted for the blocks their spill frees, as the reclaim
+  order sizes an idle conversation (above), never their whole resident
+  state; the spill budget's fit still counts each one's whole state, which
+  its spill file holds.
 - Each spill is credited with what it actually freed, as the reclaim order
   credits an idle conversation (`MeasuredFree`, the drop in the catalog's
   occupancy): none for a state the node already evicted unspilled, so an

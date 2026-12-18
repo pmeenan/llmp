@@ -1851,13 +1851,15 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   if (!set_aside && kept_.keeper != nullptr) {
     (void)SettleIdle(branch);
   }
-  // What it writes (only what changed since its last spill): the measured
-  // rate's bytes.
-  const std::uint64_t bytes = SpillWriteBytesFor(branch);
+  // What it writes (only what changed since its last spill, block by
+  // block: none of a block another holder keeps) and what its restore
+  // reads back, from the catalog (M6 R5b2a): the write budget's charge and
+  // the value gate's restore, and the measured rate's bytes.
+  const engine::LiveState::SpillSizes sizes = SpillSizesOf(branch);
+  const std::uint64_t bytes = sizes.writes;
   // Worth its writes and within the spill write budget, or dropped
   // instead (a member set aside: cleared by its caller, recomputed).
-  if (spill_writes_.charge &&
-      !spill_writes_.charge(branch, bytes, std::max(bytes, ResidentStateBytes(branch)))) {
+  if (spill_writes_.charge && !spill_writes_.charge(branch, bytes, sizes.restores)) {
     constexpr std::string_view kRefused = "the spill write budget refuses its write-back";
     if (set_aside) {
       return Error(std::string(kRefused));

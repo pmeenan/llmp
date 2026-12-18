@@ -565,6 +565,32 @@ std::uint64_t SlotLifecycle::spill_write_bytes(std::uint32_t slot) const {
   return total;
 }
 
+std::expected<LiveState::SpillSizes, std::string> SlotLifecycle::SizeSpill(
+    std::uint32_t slot, std::span<const catalog::ClaimId> own) const {
+  const Slot& s = slots_.at(slot);
+  LiveState::SpillSizes total;
+  if (s.spilled) return total;
+  for (std::size_t i = 0; i < s.stages.size(); ++i) {
+    std::vector<ExtentId> written;
+    std::vector<ExtentId> unchanged;
+    SplitForSpill(slot, i, written, unchanged);
+    auto sized = s.stages[i].live->SizeSpill(node_, written, unchanged, own);
+    if (!sized) return std::unexpected(sized.error());
+    total.writes += sized->writes;
+    total.frees += sized->frees;
+    total.restores += sized->restores;
+    total.file += sized->file;
+  }
+  return total;
+}
+std::uint64_t SlotLifecycle::spill_file_bytes(std::uint32_t slot) const {
+  const Slot& s = slots_.at(slot);
+  if (s.spilled) return 0;
+  std::uint64_t total = 0;
+  for (const Stage& stage : s.stages) total += stage.live->extents().size() * kPagedExtent;
+  return total;
+}
+
 // ------------------------------------------------------------------ closures
 
 Status SlotLifecycle::RefreshClosures(SlotMask protect) {

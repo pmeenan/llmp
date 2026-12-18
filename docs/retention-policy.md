@@ -479,7 +479,18 @@ cohort member set aside), a swap's write-back of the outgoing model's
 conversations and an eviction's (`Server::EvictPaged`: the working set's
 release, a hung model's recovery, a first load after a failed undo), each
 conversation's only what changed since its file last held it; and turn
-and shared-prefix checkpoints' files. Whatever would delete something to
+and shared-prefix checkpoints' files. A slot's write-back is sized from
+the catalog, block by block (M6 R5b2a, `Llm::SpillSizesOf`): charged for
+the blocks it writes, none another holder keeps (left resident to it:
+a fork's place, another branch's entry; its own entries' claims drop
+first), a fork's mapped blocks counted since it copies and writes them;
+the value gate's restore priced at what it reads back (every used
+extent, one already out of residence too), the reclaim order credited
+only with the blocks it frees, and the spill budget's fit asked of its
+whole file (every used extent whole, as the budget counts it once
+spilled). A swap's or eviction's write-backs still charge a model's
+state as `SplitForSpill` splits it, having made every fork's blocks its
+own first (`Llm::UnshareState`, before the charge). Whatever would delete something to
 make room for a write (spilled conversations past the spill budget, older
 checkpoints past the disk budget) asks the budget first
 (`Server::SpillWriteAdmits`), so nothing is deleted for a write it

@@ -191,6 +191,31 @@ Status Llm::CollectDetached() {
   return {};
 }
 
+en::LiveState::SpillSizes Llm::SpillSizesOf(const Branch& branch) const {
+  CheckBranch(branch);
+  if (SpilledFor(branch)) return {};
+  // Where the catalog cannot size it: its whole used state, as before
+  // block-granular sizing (R5b1's counts).
+  const auto whole = [&]() {
+    const std::uint64_t used = UsedStateBytesFor(branch);
+    const std::uint64_t writes = SpillWriteBytesFor(branch);
+    return en::LiveState::SpillSizes{
+        .writes = writes,
+        .frees = used,
+        .restores = std::max(writes, used),
+        .file = runner_ ? runner_->slots().spill_file_bytes(Slot(branch)) : 0};
+  };
+  if (!runner_ || node_ == nullptr) return whole();
+  std::vector<catalog::ClaimId> own;
+  if (entry_claims_) {
+    for (const StateHandle claim : entry_claims_(branch)) {
+      own.push_back(catalog::ClaimFromHandle(claim));
+    }
+  }
+  auto sized = runner_->slots().SizeSpill(Slot(branch), own);
+  return sized ? *sized : whole();
+}
+
 void Llm::SourceChanged(Branch& branch, SourceChange change) {
   // Without the hook (no retention, or torn down) nothing was published.
   if (!source_change_) return;

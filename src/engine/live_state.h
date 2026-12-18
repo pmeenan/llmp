@@ -357,6 +357,29 @@ class LiveState {
   // marked its file current, so the file never vouches for it.
   Status LeaveShared(PagedNode& node, std::vector<catalog::ExtentId>& written,
                      std::vector<catalog::ExtentId>& unchanged, std::vector<Range>& left) const;
+  // What a spill of `written` and `unchanged` (SplitForSpill's split)
+  // would write, free and later read back, block by block from the catalog
+  // (M6 R5b2a), sized before the spilling branch's own entries' claims
+  // (`own`, which the spill drops first) are gone. A block mapped from
+  // another branch is copied (Unshare), written and read back, and frees
+  // nothing (its original is its owner's); an own block another holder
+  // keeps (a place, or a claim besides `own`) is left to it (LeaveShared):
+  // neither written nor freed; any other resident block is freed, written
+  // if in `written`. A block already out of residence (evicted, its copy
+  // kept) is neither written nor freed but read back: its restore acquires
+  // every used extent. `file` is what the spill budget counts once it
+  // spilled (SlotLifecycle::spilled_bytes): every used extent whole, those
+  // left to other holders too.
+  struct SpillSizes {
+    std::uint64_t writes = 0;
+    std::uint64_t frees = 0;
+    std::uint64_t restores = 0;
+    std::uint64_t file = 0;
+  };
+  std::expected<SpillSizes, std::string> SizeSpill(PagedNode& node,
+                                                   std::span<const catalog::ExtentId> written,
+                                                   std::span<const catalog::ExtentId> unchanged,
+                                                   std::span<const catalog::ClaimId> own) const;
   bool aliased() const;
   bool Maps(catalog::ExtentId block) const;
   // Whether any of `blocks` (sorted) is mapped here.

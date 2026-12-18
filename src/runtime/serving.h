@@ -1078,6 +1078,13 @@ class Llm : public Served {
   // What spilling its resident state would write: only what changed since
   // the slot's spill file last held it (written back, or restored from it).
   std::uint64_t SpillWriteBytes(const Branch& branch) const;
+  // A spill of its idle state sized block by block from the catalog (M6
+  // R5b2a; engine::LiveState::SizeSpill): what it writes (the write budget's
+  // charge), what it frees (the reclaim order's credit: its own resident
+  // blocks no other holder keeps, its own entries' claims aside since the
+  // spill drops them) and what its restore reads back (the value gate's).
+  // Falls back to the whole used state where the catalog cannot size it.
+  engine::LiveState::SpillSizes SpillSizesOf(const Branch& branch) const;
   // What of `tokens` a prompt on `branch` would reuse, as its first unit
   // decides (host-only): its live history when the prompt continues it,
   // else the latest turn checkpoint inside their common prefix; 0 when
@@ -1646,6 +1653,11 @@ class Llm : public Served {
   // writes no extent a dropped claim left marked shared (LiveState::Guard).
   using SourceChangeHook = std::function<void(const Branch&, SourceChange)>;
   void set_source_change(SourceChangeHook hook) { source_change_ = std::move(hook); }
+  // The claims of the retention entries published from a branch (the node's
+  // ServingRetention::ClaimsOf), which its spill drops first: SpillSizesOf
+  // does not count them as other holders. Unset: none.
+  using EntryClaimsHook = std::function<std::vector<StateHandle>(const Branch&)>;
+  void set_entry_claims(EntryClaimsHook hook) { entry_claims_ = std::move(hook); }
   // Tells the hook, then clears the marks Publish left on extents whose
   // holders all ended (LiveState::Guard), so a restore or spill finds them
   // the branch's alone. Every path that loses or spills a branch's state
@@ -2429,6 +2441,7 @@ class Llm : public Served {
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;
   SourceChangeHook source_change_;
+  EntryClaimsHook entry_claims_;
   bool turn_checkpoints_ = true;         // set_turn_checkpoints
   bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
   bool prefix_checkpoints_ = true;       // set_prefix_checkpoints
@@ -2769,12 +2782,15 @@ struct IdleStateRates {
   // `[memory] spill_budget_gib`: state larger is dropped, not spilled, and
   // recomputed at its next turn (all of it with a budget of 0).
   std::uint64_t spill_budget = std::numeric_limits<std::uint64_t>::max();
-  // Whether a spill of so many bytes fits the budget, and what the spilled
-  // conversations it deletes then cost (Server::SpillRoomSeconds); unset,
-  // any spill within spill_budget fits at no further cost.
+  // Whether a spill of `sizes` (Llm::SpillSizesOf, sized once by its
+  // caller) is worth its writes and within the write budget, and fits the
+  // spill budget by its file, and what the spilled conversations it deletes
+  // then cost (Server::SpillRoomSeconds); unset, any spill within
+  // spill_budget fits at no further cost.
+  using SpillRoom = std::function<std::optional<double>(
+      const Llm::Branch& branch, const engine::LiveState::SpillSizes& sizes)>;
   // NOLINTNEXTLINE(readability-redundant-member-init)
-  std::function<std::optional<double>(const Llm::Branch& branch, std::uint64_t bytes)> spill_room =
-      {};
+  SpillRoom spill_room = {};
 };
 // One model a room ask may spill from (Server::RelieveRoom): every active
 // model's (co-resident placements, M6 P4), each priced at its own rates.
@@ -2792,9 +2808,10 @@ struct RoomVictim {
 // conversations that spill exactly (Llm::SpillsIdle), in the reclaim
 // order's priority within their kind (memory::ReclaimOrder: reuse chance
 // and idle time, the least recently used first) across all of them, each
-// taken while `fits` admits the spills chosen so far plus its bytes, until
-// `needed` is covered. Empty when they cannot cover it (all of it or
-// nothing).
+// taken while `fits` admits the spills chosen so far plus its whole state
+// (what its spill adds to the spill budget), until what their spills free
+// (Llm::SpillSizesOf) covers `needed`. Empty when they cannot cover it (all
+// of it or nothing).
 std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint64_t needed,
                                     const std::function<bool(std::uint64_t)>& fits);
 // One model's (above, its conversations alone).

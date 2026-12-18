@@ -19,16 +19,24 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
                                     const std::function<bool(std::uint64_t)>& fits) {
   std::vector<memory::ReclaimCandidate> candidates;
   std::vector<RoomVictim> of;  // each candidate's model and branch
+  // What each spill adds to the spill budget: its whole file (every used
+  // extent whole, those left to other holders too), not its credit.
+  std::vector<std::uint64_t> files;
   for (const RoomOwner& o : owners) {
     Llm& model = *o.model;
     for (std::size_t slot = 0; slot < model.branches(); ++slot) {
       auto b = model.branch(slot);
       if (!b || !model.SpillsIdle(**b)) continue;
-      const std::uint64_t bytes = model.ResidentStateBytes(**b);
+      // Sized by its blocks (M6 R5b2a): credited with what its spill frees,
+      // never a block another holder keeps; one that frees nothing is no
+      // victim.
+      const engine::LiveState::SpillSizes sizes = model.SpillSizesOf(**b);
+      const std::uint64_t bytes = sizes.frees;
+      if (bytes == 0) continue;
       // A write the spill write budget refuses is a drop (as the reclaim
       // order prices it): priced at its recompute, and a paused request's is
       // passed over.
-      const bool dropped = o.rates.spill_room && !o.rates.spill_room(**b, bytes);
+      const bool dropped = o.rates.spill_room && !o.rates.spill_room(**b, sizes);
       if (dropped && (*b)->HeldByContinuation()) continue;
       candidates.push_back(
           {.kind = memory::ReclaimKind::kIdleState,
@@ -39,21 +47,24 @@ std::vector<RoomVictim> RoomVictims(std::span<const RoomOwner> owners, std::uint
            .restore_seconds =
                dropped ? static_cast<double>((*b)->history().size()) *
                              model.settings().recompute_ms_per_token.value / 1000.0
-                       : (static_cast<double>(model.SpillWriteBytes(**b)) / o.rates.spill_rate) +
-                             (static_cast<double>(bytes) / o.rates.restore_rate),
+                       : (static_cast<double>(sizes.writes) / o.rates.spill_rate) +
+                             (static_cast<double>(sizes.restores) / o.rates.restore_rate),
            .running = true});
       memory::SetUse(candidates.back(), model.LastStamp(**b));
       of.push_back({.model = &model, .branch = *b});
+      files.push_back(sizes.file);
     }
   }
   std::vector<RoomVictim> chosen;
   std::uint64_t covered = 0;
+  std::uint64_t filed = 0;
   for (const std::size_t i : memory::ReclaimOrder(candidates)) {
     if (covered >= needed) break;
     const auto& c = candidates[i];
-    if (!fits(covered + c.bytes)) continue;
+    if (!fits(filed + files[i])) continue;
     chosen.push_back(of[i]);
     covered += c.bytes;
+    filed += files[i];
   }
   if (covered < needed) chosen.clear();
   return chosen;
@@ -95,7 +106,9 @@ std::uint64_t SpillForRoom(std::span<const RoomVictim> victims,
                            const std::function<Status(Llm::Branch&)>& spill) {
   std::uint64_t spilled = 0;
   for (const RoomVictim& v : victims) {
-    const std::uint64_t bytes = v.model->ResidentStateBytes(*v.branch);
+    // Credited, where the catalog cannot measure it, with what its blocks
+    // free (never one another holder keeps).
+    const std::uint64_t bytes = v.model->SpillSizesOf(*v.branch).frees;
     bool went = false;
     // Spilled, or dropped instead (the spill write budget refused its
     // write: its memory is free all the same, so the next victim goes on).
@@ -146,7 +159,12 @@ void AddIdleStateCandidates(Llm& model, std::uint32_t owner, bool running, const
     if (!b || *b == spare || !model.BranchIdle(**b) || (*b)->history().empty()) {
       continue;
     }
-    const std::uint64_t bytes = model.ResidentStateBytes(**b);
+    // The spill budget counts its whole file (sizes.file); the reclaim
+    // order credits only what its spill frees, block by block (M6 R5b2a):
+    // none of a block another holder keeps (a fork's place, another
+    // branch's entry), so one whose every block is kept is no candidate.
+    const engine::LiveState::SpillSizes sizes = model.SpillSizesOf(**b);
+    const std::uint64_t bytes = sizes.frees;
     if (bytes == 0) {
       continue;
     }
@@ -155,17 +173,17 @@ void AddIdleStateCandidates(Llm& model, std::uint32_t owner, bool running, const
     // charged to it; otherwise dropped, which a continuation holding it
     // refuses.
     std::optional<double> room;
-    if (bytes <= rates.spill_budget) {
-      room = rates.spill_room ? rates.spill_room(**b, bytes) : std::optional<double>(0.0);
+    if (sizes.file <= rates.spill_budget) {
+      room = rates.spill_room ? rates.spill_room(**b, sizes) : std::optional<double>(0.0);
     }
     const bool dropped = !room.has_value();
     if (dropped && (*b)->HeldByContinuation()) {
       continue;
     }
-    // A spill writes only what changed since its last one; a restore reads
-    // it all.
-    const auto size = static_cast<double>(bytes);
-    const auto writes = static_cast<double>(model.SpillWriteBytes(**b));
+    // A spill writes only what changed since its last one, none of a block
+    // left to another holder; a restore reads back what it evicted.
+    const auto size = static_cast<double>(sizes.restores);
+    const auto writes = static_cast<double>(sizes.writes);
     out.push_back(
         {.kind = memory::ReclaimKind::kIdleState,
          .owner = owner,

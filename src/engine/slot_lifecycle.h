@@ -314,6 +314,14 @@ class SlotLifecycle {
   std::uint64_t retained_spill_bytes(std::uint32_t slot) const;
   // What a Spill now would write (0 while spilled).
   std::uint64_t spill_write_bytes(std::uint32_t slot) const;
+  // A spill of the slot sized block by block (LiveState::SizeSpill, every
+  // stage), `own` the claims of the entries its spill drops first; none
+  // for a spilled slot.
+  std::expected<LiveState::SpillSizes, std::string> SizeSpill(
+      std::uint32_t slot, std::span<const catalog::ClaimId> own) const;
+  // What its spill files would hold once spilled (spilled_bytes): every
+  // used extent whole; none for a spilled slot.
+  std::uint64_t spill_file_bytes(std::uint32_t slot) const;
 
   // ---------------------------------------------------------------- verbs
 

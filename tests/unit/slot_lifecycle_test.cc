@@ -1951,6 +1951,108 @@ TEST_F(ForkSlotTest, AForkMapsTheSettledBlocksAndCopiesTheRestExactly) {
   EXPECT_TRUE(slots().usable(1));
 }
 
+// M6 R5b2a: a spill is sized block by block from the catalog: it writes
+// and frees none of a block another holder keeps (another entry's claim, a
+// fork's place), its own entries' claims aside (the spill drops them
+// first); a fork's mapped blocks are copied and written but free nothing.
+// The spills that follow free what was sized.
+TEST_F(ForkSlotTest, ASpillIsSizedByTheBlocksOnlyItHolds) {
+  Source();
+  const auto blocks_of = [&](std::uint32_t slot) {
+    return (slots().live(slot, 0).extents().size() + slots().live(slot, 1).extents().size()) *
+           kExtent;
+  };
+  const auto size = [&](std::uint32_t slot, std::span<const llmp::catalog::ClaimId> own) {
+    auto sized = slots().SizeSpill(slot, own);
+    EXPECT_TRUE(sized) << llmp::test_support::Failed(sized).value_or("");
+    return sized.value_or(en::LiveState::SpillSizes{});
+  };
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          total = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const std::uint64_t source_blocks = blocks_of(0);
+  ASSERT_GT(source_blocks, 4 * kExtent);
+  const auto alone = size(0, {});
+  EXPECT_EQ(alone.frees, source_blocks);
+  EXPECT_EQ(alone.restores, source_blocks);
+  EXPECT_EQ(alone.file, source_blocks);
+  EXPECT_EQ(alone.writes, slots().spill_write_bytes(0)) << "nothing on disk yet: all of it";
+  EXPECT_EQ(alone.writes, source_blocks);
+
+  // A published entry: its own (the spill drops its claim first) keeps
+  // nothing; anyone else's keeps the block, neither written nor freed.
+  const std::array block = {Range{.region = 0, .offset = 0, .bytes = kExtent}};
+  auto claim = slots().live(0, 0).Publish(node_, block);
+  ASSERT_TRUE(claim) << claim.error();
+  const std::array own = {*claim};
+  const auto with_own = size(0, own);
+  EXPECT_EQ(with_own.frees, source_blocks);
+  EXPECT_EQ(with_own.writes, alone.writes);
+  const auto with_other = size(0, {});
+  EXPECT_EQ(with_other.frees, source_blocks - kExtent);
+  EXPECT_EQ(with_other.restores, source_blocks - kExtent);
+  EXPECT_EQ(with_other.writes, alone.writes - kExtent);
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().DropClaim(*claim)) return std::unexpected("test drop");
+        return {};
+      },
+      "test entry end"));
+  EXPECT_EQ(size(0, {}).frees, source_blocks);
+
+  // Forked: the fork's places keep the source's mapped blocks.
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  auto forked = slots().Fork(1, 0, settled);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
+  ASSERT_EQ(mapped, 4 * kExtent);
+  const auto source = size(0, {});
+  EXPECT_EQ(source.frees, source_blocks - mapped) << "the fork's places keep them";
+  EXPECT_EQ(source.writes, source_blocks - mapped);
+  EXPECT_EQ(source.restores, source_blocks - mapped);
+  EXPECT_EQ(source.file, source_blocks) << "its file counts every block, those left too";
+  const std::uint64_t fork_blocks = blocks_of(1);
+  const auto fork = size(1, {});
+  EXPECT_EQ(fork.frees, fork_blocks - mapped) << "its own copies alone";
+  EXPECT_EQ(fork.writes, fork_blocks) << "the mapped blocks copied and written too";
+  EXPECT_EQ(fork.restores, fork_blocks);
+  EXPECT_EQ(fork.file, fork_blocks);
+
+  // The spills free what was sized: the fork's copies its mapped blocks
+  // (allocated, then evicted with the rest); once nothing maps the
+  // source's blocks, its spill frees them all.
+  const std::uint64_t before_fork = occupancy();
+  ASSERT_TRUE(slots().Spill(1));
+  EXPECT_EQ(before_fork - occupancy(), fork.frees);
+  EXPECT_EQ(Mapped(1, 0) + Mapped(1, 1), 0U);
+  const auto source_after = size(0, {});
+  EXPECT_EQ(source_after.frees, source_blocks) << "nothing maps its blocks any more";
+  const std::uint64_t before_source = occupancy();
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(before_source - occupancy(), source_after.frees);
+  EXPECT_EQ(slots().spilled_bytes(0), source_after.file) << "what the spill budget counts";
+  EXPECT_EQ(size(0, {}).frees, 0U) << "a spilled slot frees nothing more";
+  // Restored, its file still holds it: spilled again it writes nothing,
+  // and frees and reads back all of it.
+  ASSERT_TRUE(slots().Restore(0));
+  const auto again = size(0, {});
+  EXPECT_EQ(again.writes, 0U) << "unchanged since its file last held it";
+  EXPECT_EQ(again.frees, source_blocks);
+  EXPECT_EQ(again.restores, source_blocks);
+  EXPECT_EQ(again.file, source_blocks);
+  EXPECT_EQ(slots().spill_write_bytes(0), 0U);
+}
+
 TEST_F(ForkSlotTest, ACatchUpDraftersStageSharesOnlyBelowItsCursor) {
   Source();
   const auto expected = Read(0);

@@ -313,6 +313,14 @@ std::optional<EntrySource> ServingRetention::SourceOf(EntryId entry) const {
   return it->second.branch;
 }
 
+std::vector<StateHandle> ServingRetention::ClaimsOf(EntrySource source) const {
+  std::vector<StateHandle> out;
+  for (const auto& [id, s] : sources_) {
+    if (s.branch == source && s.claim != 0) out.push_back(s.claim);
+  }
+  return out;
+}
+
 ServingRetentionStats ServingRetention::Stats() const {
   return {.index = index_.Stats(),
           .published = published_,

@@ -225,6 +225,28 @@ TEST_F(ServingRetentionTest, BlocksOnlySeveralEntriesClaimTogetherEndWithAllOfTh
   EXPECT_EQ(dropped, (std::vector<rt::StateHandle>{1, 2}));
 }
 
+// M6 R5b2a: a branch's spill is sized without its own entries' claims,
+// which it drops first: ClaimsOf names every claim published from that
+// branch (a superseded one in its grace window too), none of another's,
+// and none once a spill dropped them.
+TEST_F(ServingRetentionTest, ClaimsOfNamesTheClaimsABranchsSpillDrops) {
+  auto a = Admit(Seq(1, 10), kT0);
+  ASSERT_TRUE(Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry);
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  auto b = Admit(next, kT0 + hours(1));
+  ASSERT_TRUE(Retire(b.id, next, Seq(1, 16), branch0, 2, {10, 11}, kT0 + hours(1)).entry);
+  auto c = Admit(Seq(100, 10), kT0 + hours(2));
+  ASSERT_TRUE(Retire(c.id, Seq(100, 10), Seq(100, 12), branch1, 3, {10, 20}, kT0 + hours(2)).entry);
+  auto mine = retention->ClaimsOf(branch0);
+  std::ranges::sort(mine);
+  EXPECT_EQ(mine, (std::vector<rt::StateHandle>{1, 2}));
+  EXPECT_EQ(retention->ClaimsOf(branch1), (std::vector<rt::StateHandle>{3}));
+  retention->Changed(branch0, rt::SourceChange::kSpilled);
+  EXPECT_TRUE(retention->ClaimsOf(branch0).empty());
+  EXPECT_EQ(retention->ClaimsOf(branch1), (std::vector<rt::StateHandle>{3}));
+}
+
 TEST_F(ServingRetentionTest, AnEntryPastItsIdleCapThatTheCapEndsEndsExpired) {
   // An entry past its idle cap is the first victim; the cap ending it ends
   // it as `expired` (as the count caps do: RetentionIndex::MakeRoom), so

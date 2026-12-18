@@ -544,12 +544,12 @@ class ScoringRoomTest : public EngineLlmTest {
         "setting the scoring room test budget");
     ASSERT_TRUE(set);
   }
-  void SetUpRoom() {
+  void SetUpRoom(std::uint64_t cell_bytes = 64 * 1024) {
     private_score_ = true;
     // 256 KiB logits a row: a whole 64-row batch's head (device, DMA and
     // host) is 48 MiB, an idle 900-position conversation 56 MiB.
     score_width_ = 1U << 16;
-    cell_bytes_ = 64 * 1024;
+    cell_bytes_ = cell_bytes;
     slot_count_ = 4;
     Start(false, false);
   }
@@ -669,21 +669,92 @@ TEST_F(ScoringRoomTest, RoomVictimsTakeTheLeastRecentlyUsedAllOrNothing) {
 
 // R5b1: a room ask's credit is what its spills actually freed. An idle
 // conversation whose state the node already evicted unspilled (still
-// counted: ResidentStateBytes counts it) frees nothing when it spills for
-// room, so it earns none, where its count was credited before.
+// counted by ResidentStateBytes) frees nothing when it spills for room, so
+// it earns none, where its count was credited before; since R5b2a a room
+// ask sizes it by its resident blocks (none), so it is not even chosen. A
+// block out of residence is neither written nor freed by a spill, but its
+// restore reads it back, and its file still counts it.
 TEST_F(ScoringRoomTest, AlreadyEvictedStateEarnsARoomAskNoCredit) {
   SetUpRoom();
   Idle(1, 300);
   auto& idle = BranchAt(1);
   const auto counted = llm_->ResidentStateBytes(idle);
   ASSERT_GT(counted, 0U);
+  const auto whole = llm_->SpillSizesOf(idle);
+  ASSERT_GE(whole.file, 2 * kExtent);
+  EXPECT_EQ(whole.frees, whole.file);
+  EXPECT_EQ(whole.restores, whole.file);
+  EXPECT_EQ(whole.writes, whole.file) << "never spilled: all of it";
+  // One block evicted (written back to its place): the rest as before.
+  const auto blocks = llm_->runner().slots().live(1, 0).extents();
+  ASSERT_GE(blocks.size(), 2U);
+  ASSERT_TRUE(node_->Evict(std::vector{blocks.front()}));
+  const auto part = llm_->SpillSizesOf(idle);
+  EXPECT_EQ(part.frees, whole.frees - kExtent);
+  EXPECT_EQ(part.writes, whole.writes - kExtent);
+  EXPECT_EQ(part.restores, whole.restores) << "a restore reads back every used extent";
+  EXPECT_EQ(part.file, whole.file);
   ASSERT_TRUE(node_->Evict(llm_->state()));
   ASSERT_FALSE(idle.spilled());
   ASSERT_EQ(llm_->ResidentStateBytes(idle), counted);  // out of residence, still counted
-  const auto victims = rt::RoomVictims(*llm_, 0, 1, kRates, [](std::uint64_t) { return true; });
-  ASSERT_EQ(victims.size(), 1U);
-  EXPECT_EQ(rt::SpillForRoom(*llm_, victims), 0U);
+  const auto evicted = llm_->SpillSizesOf(idle);
+  EXPECT_EQ(evicted.frees, 0U) << "no resident block to free";
+  EXPECT_EQ(evicted.writes, 0U);
+  EXPECT_EQ(evicted.restores, whole.restores);
+  EXPECT_EQ(evicted.file, whole.file);
+  EXPECT_TRUE(rt::RoomVictims(*llm_, 0, 1, kRates, [](std::uint64_t) { return true; }).empty());
+  // Spilled for room all the same (chosen by an older count), it earns
+  // nothing.
+  const std::array<rt::Llm::Branch*, 1> chosen{&idle};
+  EXPECT_EQ(rt::SpillForRoom(*llm_, chosen), 0U);
   EXPECT_TRUE(idle.spilled());  // it went (spilled), it freed nothing
+}
+
+// M6 R5b2a review: a room ask credits a victim with what its spill frees,
+// but its spill adds its whole file to the spill budget (every used extent
+// whole, those left to other holders too, as SlotLifecycle::spilled_bytes
+// counts it once spilled), so the budget's fit is asked of that, never of
+// the smaller credit nor of its used bytes. The layout here is not
+// extent-aligned (1,024 cells of 64.5 KiB: its last extent a quarter
+// used) and the conversation reaches its last extent, so its file is more
+// than its used bytes: a budget between the two does not fit it.
+TEST_F(ScoringRoomTest, ARoomAskFitsTheSpillBudgetByTheWholeState) {
+  SetUpRoom(64 * 1024 + 512);
+  Idle(1, 1020);
+  auto& idle = BranchAt(1);
+  const auto held = llm_->ResidentStateBytes(idle);
+  ASSERT_GT(held, 4 * kExtent);
+  const auto file = llm_->SpillSizesOf(idle).file;
+  ASSERT_GT(file, held) << "the layout's last extent is used in part";
+  ASSERT_EQ(file % kExtent, 0U);
+  // Another holder's claim (no entry of this branch's: no hook names it)
+  // keeps its first blocks: its spill neither writes nor frees them.
+  const std::array blocks = {
+      llmp::engine::LiveState::Range{.region = 0, .offset = 0, .bytes = 4 * kExtent}};
+  auto claim = llm_->runner().slots().live(1, 0).Publish(*node_, blocks);
+  ASSERT_TRUE(claim) << claim.error();
+  const auto sizes = llm_->SpillSizesOf(idle);
+  EXPECT_GT(sizes.frees, 0U);
+  EXPECT_LT(sizes.frees, held);
+  EXPECT_EQ(sizes.file, file) << "its file counts the blocks left to the claim too";
+  std::vector<std::uint64_t> asked;
+  const auto victims = rt::RoomVictims(*llm_, 0, 1, kRates, [&](std::uint64_t bytes) {
+    asked.push_back(bytes);
+    return true;
+  });
+  EXPECT_EQ(victims.size(), 1U);
+  EXPECT_EQ(asked, std::vector<std::uint64_t>{file})
+      << "the spill budget fits its whole file, not what it frees";
+  EXPECT_TRUE(
+      rt::RoomVictims(*llm_, 0, 1, kRates, [&](std::uint64_t bytes) { return bytes <= held; })
+          .empty())
+      << "a budget between its used bytes and its file does not fit it";
+  ASSERT_TRUE(node_->Call(
+      [&]() -> rt::Status {
+        if (!node_->catalog().DropClaim(*claim)) return std::unexpected("dropping the test claim");
+        return {};
+      },
+      "ending the test's claim"));
 }
 
 // The reclaim order's idle-state take (Server::Reclaim) and a room ask's

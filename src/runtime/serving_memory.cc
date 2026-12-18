@@ -180,8 +180,8 @@ bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::
 }
 
 bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch) {
-  const std::uint64_t bytes = model.SpillWriteBytes(branch);
-  return SpillWriteAdmits(model, branch, bytes, std::max(bytes, model.ResidentStateBytes(branch)));
+  const engine::LiveState::SpillSizes sizes = model.SpillSizesOf(branch);
+  return SpillWriteAdmits(model, branch, sizes.writes, sizes.restores);
 }
 
 bool Server::ChargeSpillWrite(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
@@ -795,20 +795,22 @@ struct Server::Reclamation {
     for (std::uint32_t i = 0; states && i < server.models_.size(); ++i) {
       Served* active = server.models_[i].get();
       if (!active->residency().active || !active->llm()) continue;
-      AddIdleStateCandidates(static_cast<Llm&>(*active), i, active == running, spare,
-                             {.spill_rate = spill_rate,
-                              .restore_rate = restore_rate,
-                              .spill_budget = server.spill_budget_,
-                              .spill_room = [this, of = static_cast<Llm*>(active)](
-                                                const Llm::Branch& branch,
-                                                std::uint64_t bytes) -> std::optional<double> {
-                                // A write the budget refuses is a drop.
-                                if (!server.SpillWriteAdmits(*of, branch)) {
-                                  return std::nullopt;
-                                }
-                                return server.SpillRoomSeconds(bytes, {.spilling = &branch});
-                              }},
-                             candidates);
+      AddIdleStateCandidates(
+          static_cast<Llm&>(*active), i, active == running, spare,
+          {.spill_rate = spill_rate,
+           .restore_rate = restore_rate,
+           .spill_budget = server.spill_budget_,
+           .spill_room = [this, of = static_cast<Llm*>(active)](
+                             const Llm::Branch& branch,
+                             const engine::LiveState::SpillSizes& sizes) -> std::optional<double> {
+             // A write the budget refuses is a drop; its
+             // file is what the spill budget counts.
+             if (!server.SpillWriteAdmits(*of, branch, sizes.writes, sizes.restores)) {
+               return std::nullopt;
+             }
+             return server.SpillRoomSeconds(sizes.file, {.spilling = &branch});
+           }},
+          candidates);
       if (active != running && active != server.current_) AddParkedCandidate(i, candidates);
     }
     if (states) AddEntryCandidates(candidates);
@@ -921,13 +923,15 @@ struct Server::Reclamation {
       // spilled state deleted first; once spilled its whole state counts);
       // past it, or with none, dropped. A state larger than the whole
       // budget deletes nothing else first.
-      const std::uint64_t held = idle_owner->ResidentStateBytes(**b);
-      if (held == 0) {
+      if (idle_owner->ResidentStateBytes(**b) == 0) {
         return 0;  // gone meanwhile: nothing to give back
       }
+      // Sized once (M6 R5b2a): its file is what the spill budget counts.
+      const engine::LiveState::SpillSizes sizes = idle_owner->SpillSizesOf(**b);
+      const std::uint64_t held = sizes.file;
       // Within the spill write budget, asked first: nothing is deleted for
       // a write it refuses (dropped instead, with the reason `write budget`).
-      const bool writable = server.SpillWriteAdmits(*idle_owner, **b);
+      const bool writable = server.SpillWriteAdmits(*idle_owner, **b, sizes.writes, sizes.restores);
       // Each way it goes is credited with what it actually freed (its
       // eviction or discard has landed): none of a state already out of
       // residence (a lease that could not page it in asked for this room),
@@ -1532,9 +1536,10 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
                          .restore_rate = kRestoreBytesPerSecond};
     // No spilled conversation is deleted for this room (below): a spill's
     // room costs nothing more, unless the spill write budget refuses it.
-    rates.spill_room = [this, of = &model](const Llm::Branch& branch,
-                                           std::uint64_t) -> std::optional<double> {
-      if (!SpillWriteAdmits(*of, branch)) return std::nullopt;
+    rates.spill_room = [this, of = &model](
+                           const Llm::Branch& branch,
+                           const engine::LiveState::SpillSizes& sizes) -> std::optional<double> {
+      if (!SpillWriteAdmits(*of, branch, sizes.writes, sizes.restores)) return std::nullopt;
       return 0.0;
     };
     const Llm::SpillStats& s = model.spill_stats();
@@ -1683,11 +1688,13 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     const std::uint64_t held = l->ResidentStateBytes(*branch);
     if (held == 0) continue;
     went.insert(l);
+    // Sized once (M6 R5b2a): its file is what the spill budget counts.
+    const engine::LiveState::SpillSizes sizes = l->SpillSizesOf(*branch);
     // Within the spill write budget, asked first: nothing is deleted for a
     // write it refuses (dropped instead, with the reason `write budget`).
-    const bool writable = SpillWriteAdmits(*l, *branch);
-    if (spill_budget_ > 0 && held <= spill_budget_ && writable &&
-        KeepWithinSpillBudget(held, {.spilling = branch}, l->LastUsed(*branch))) {
+    const bool writable = SpillWriteAdmits(*l, *branch, sizes.writes, sizes.restores);
+    if (spill_budget_ > 0 && sizes.file <= spill_budget_ && writable &&
+        KeepWithinSpillBudget(sizes.file, {.spilling = branch}, l->LastUsed(*branch))) {
       if (auto spilled = l->SpillIdle(*branch); spilled) {
         report.spilled_bytes += held;
       } else if (l->ResidentStateBytes(*branch) != 0) {

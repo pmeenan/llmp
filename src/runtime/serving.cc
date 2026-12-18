@@ -1411,6 +1411,9 @@ Status Server::Start(bool snapshot) {
         // persistable state (ModelResidency::pressure).
         if (change != SourceChange::kLost) NotePersistableReclaim();
       });
+      llm.set_entry_claims([this](const Llm::Branch& branch) {
+        return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));
+      });
       llm.set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
       llm.set_spill_writes(
@@ -1985,7 +1988,10 @@ Status Server::TearDown() {
     // Entries end with the process (retention-policy.md "Restart"): their
     // claims drop before any state is torn down, and no hook outlives this.
     for (const auto& m : models_) {
-      if (m->llm()) static_cast<Llm&>(*m).set_source_change({});
+      if (m->llm()) {
+        static_cast<Llm&>(*m).set_source_change({});
+        static_cast<Llm&>(*m).set_entry_claims({});
+      }
     }
     if (retention_entries_) retention_entries_->ReleaseClaims();
     lifecycle_.Stop();
