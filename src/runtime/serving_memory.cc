@@ -24,6 +24,7 @@
 #include "base/trace.h"
 #include "memory/reclaim.h"
 #include "platform/memory_pressure.h"
+#include "runtime/node_diagnostics.h"
 #include "runtime/serving.h"
 #include "runtime/serving_internal.h"
 #include "runtime/serving_support.h"
@@ -379,6 +380,10 @@ struct Server::Reclamation {
   std::array<double, memory::kReclaimKinds> cost{};
   std::size_t dropped = 0;
   bool took = false;
+  // Why the order chose its victims (M6 D1): each selection, as made.
+  memory::ReclaimExplanation explanation{};
+  bool preview = false;  // a what-if (PlanReclaim): records and changes nothing
+  double below_bound = std::numeric_limits<double>::infinity();  // Gather's last bound
   struct HistoryVictim {
     Llm* model;
     Llm::Branch* branch;
@@ -406,9 +411,14 @@ struct Server::Reclamation {
   }
 
   void MeasureRates() {
+    // A what-if (preview) folds the transfers seen since the last reclaim
+    // into a copy: the rates the next reclaim will use, nothing recorded.
+    std::optional<RuntimeTuningTracker> copy;
+    if (preview) copy.emplace(server.pager_tuning_);
+    RuntimeTuningTracker& tuning = copy ? *copy : server.pager_tuning_;
     // Seed from persisted live-observed device transfer rates if available.
     {
-      const RuntimeTuningRecord& pr = server.pager_tuning_.record();
+      const RuntimeTuningRecord& pr = tuning.record();
       if (pr.spill_samples > 0 && pr.spill_bytes_per_sec > 0.0) {
         spill_rate = pr.spill_bytes_per_sec;
       }
@@ -433,21 +443,23 @@ struct Server::Reclamation {
       }
       if (all.spilled_bytes > server.last_observed_spilled_bytes_ &&
           all.spill_seconds > server.last_observed_spill_seconds_) {
-        server.pager_tuning_.ObserveSpillTransfer(
-            all.spilled_bytes - server.last_observed_spilled_bytes_,
-            all.spill_seconds - server.last_observed_spill_seconds_);
-        server.last_observed_spilled_bytes_ = all.spilled_bytes;
-        server.last_observed_spill_seconds_ = all.spill_seconds;
+        tuning.ObserveSpillTransfer(all.spilled_bytes - server.last_observed_spilled_bytes_,
+                                    all.spill_seconds - server.last_observed_spill_seconds_);
+        if (!preview) {
+          server.last_observed_spilled_bytes_ = all.spilled_bytes;
+          server.last_observed_spill_seconds_ = all.spill_seconds;
+        }
       }
       if (all.restored_bytes > server.last_observed_restored_bytes_ &&
           all.restore_seconds > server.last_observed_restore_seconds_) {
-        server.pager_tuning_.ObserveRestoreTransfer(
-            all.restored_bytes - server.last_observed_restored_bytes_,
-            all.restore_seconds - server.last_observed_restore_seconds_);
-        server.last_observed_restored_bytes_ = all.restored_bytes;
-        server.last_observed_restore_seconds_ = all.restore_seconds;
+        tuning.ObserveRestoreTransfer(all.restored_bytes - server.last_observed_restored_bytes_,
+                                      all.restore_seconds - server.last_observed_restore_seconds_);
+        if (!preview) {
+          server.last_observed_restored_bytes_ = all.restored_bytes;
+          server.last_observed_restore_seconds_ = all.restore_seconds;
+        }
       }
-      const RuntimeTuningRecord& pr = server.pager_tuning_.record();
+      const RuntimeTuningRecord& pr = tuning.record();
       if (pr.spill_samples > 0 && pr.spill_bytes_per_sec > 0.0) {
         spill_rate = pr.spill_bytes_per_sec;
       }
@@ -464,9 +476,9 @@ struct Server::Reclamation {
     }
     if (server.page_read_bytes_ >= (std::uint64_t{1} << 30U) && server.page_read_seconds_ > 0) {
       weight_rate = static_cast<double>(server.page_read_bytes_) / server.page_read_seconds_;
-    } else if (server.pager_tuning_.record().weight_read_samples > 0 &&
-               server.pager_tuning_.record().weight_read_bytes_per_sec > 0.0) {
-      weight_rate = server.pager_tuning_.record().weight_read_bytes_per_sec;
+    } else if (tuning.record().weight_read_samples > 0 &&
+               tuning.record().weight_read_bytes_per_sec > 0.0) {
+      weight_rate = tuning.record().weight_read_bytes_per_sec;
     } else {
       weight_rate = kWeightReadBytesPerSecond;
     }
@@ -810,6 +822,7 @@ struct Server::Reclamation {
       }
       below = memory::ReclaimInflation() + charged;
     }
+    below_bound = below;
   }
 
   std::optional<std::uint64_t> Occupancy() { return CatalogOccupancy(server.node_); }
@@ -1025,7 +1038,8 @@ struct Server::Reclamation {
           needed - kept, partial,
           [this](auto& candidates, double& below) { Gather(candidates, below); },
           [this](const auto& candidate) { return Take(candidate); },
-          [this](auto victims, auto freed) { TakeWeights(victims, freed); });
+          [this](auto victims, auto freed) { TakeWeights(victims, freed); },
+          [this](auto candidates, const memory::ReclaimPlan& plan) { Explain(candidates, plan); });
       if (diagnostic) {
         server.swap_host_phases_.selection_bookkeeping_seconds +=
             std::max(0.0, Seconds(Clock::now() - begin) -
@@ -1042,6 +1056,7 @@ struct Server::Reclamation {
             diagnostic ? &server.swap_host_phases_.selection_bookkeeping_seconds : nullptr);
         plan = memory::SelectReclaim(candidates, needed - kept, below);
       }
+      Explain(candidates, plan);
       if (!plan.sufficient) {
         run.short_of_need = true;
       } else {
@@ -1072,8 +1087,28 @@ struct Server::Reclamation {
     return run;
   }
 
+  void Explain(std::span<const memory::ReclaimCandidate> candidates,
+               const memory::ReclaimPlan& plan) {
+    // The first selection's need: what the order was asked after the
+    // backing released first (later rounds select for what is still short).
+    memory::ExplainSelection(candidates, plan, needed - kept, below_bound, explanation);
+  }
+
   std::uint64_t Finish(const memory::ReclaimRun& run) {
     const std::uint64_t freed = run.freed + kept;
+    if (explanation.rounds != 0) {
+      memory::ReclaimRecord record{
+          .unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count(),
+          .why = std::string(why),
+          .needed = needed,
+          .freed = freed,
+          .first = kept,
+          .freed_by = freed_by,
+          .explanation = std::move(explanation)};
+      std::ignore = server.reclaim_log_.Push(std::move(record));  // kept only with victims
+    }
     if (freed == 0 && run.short_of_need) {
       ++server.reclaims_short_;
     } else if (pending == nullptr && !partial && freed != 0 && freed < needed) {
@@ -1171,6 +1206,106 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
   return freed;
 }
 
+ReclaimWhatIf Server::PlanReclaim(std::uint64_t needed, bool states, const Served* running,
+                                  std::span<const catalog::ExtentId> protect, bool swap) {
+  ReclaimWhatIf plan{.needed = needed};
+  if (needed == 0 || !started_ || torn_down_ || reclaiming_) return plan;
+  // A swap's room defers its weight victims to the swap (MakeRoomForSwap):
+  // its gather refreshes the incoming model's stamps as the swap's does.
+  PendingWeightEvictions pending;
+  Reclamation reclaim{.server = *this,
+                      .needed = needed,
+                      .states = states,
+                      .why = "a what-if",
+                      .running = running != nullptr ? running : resident(),
+                      .below_kind = std::nullopt,
+                      .partial = false,
+                      .spare = nullptr,
+                      .token_incoming = 0,
+                      .pending = swap ? &pending : nullptr,
+                      .allow_weights = true,
+                      .diagnostic = false,
+                      .protected_ids = {},
+                      .histories = {},
+                      .history_groups = {},
+                      .weight_views = {}};
+  // ReleaseEmptyBacking's, listed and not evicted.
+  reclaim.protected_ids.insert(activation_protect_.begin(), activation_protect_.end());
+  reclaim.protected_ids.insert(protect.begin(), protect.end());
+  const std::vector<catalog::ExtentId> held(reclaim.protected_ids.begin(),
+                                            reclaim.protected_ids.end());
+  if (auto kept = ListKeptBacking(needed, reclaim.running, held); kept) {
+    plan.empty_backing = kept->bytes;
+  }
+  if (plan.empty_backing >= needed) return plan;
+  reclaim.kept = plan.empty_backing;
+  reclaim.preview = true;
+  reclaim.MeasureRates();
+  std::vector<memory::ReclaimCandidate> candidates;
+  double below = std::numeric_limits<double>::infinity();
+  reclaim.Gather(candidates, below);
+  const memory::ReclaimPlan selected =
+      memory::SelectReclaim(candidates, needed - plan.empty_backing, below);
+  memory::ExplainSelection(candidates, selected, needed - plan.empty_backing, below,
+                           plan.selection);
+  return plan;
+}
+
+Status Server::SizeSwapRoom(const Served& m, std::span<const catalog::ExtentId> out,
+                            SwapRoomSize& size) {
+  const auto add = [](std::uint64_t& value, std::uint64_t bytes) {
+    if (bytes > UINT64_MAX - value) return false;
+    value += bytes;
+    return true;
+  };
+  // Physical occupancy afresh, including required charges above B.
+  const auto& catalog = node_.catalog();
+  const auto occupancy = catalog.OccupancyOf(node_.domain());
+  size.occupancy = occupancy;
+  std::uint64_t after = occupancy.Total().value();
+  size.evicting = occupancy.evicting.value();
+  for (const auto& [extent, generation] : m.everything().extents) {
+    const auto view = catalog.Describe(extent);
+    if (!view || view->descriptor.domain != node_.domain() ||
+        view->content_generation != generation || view->discarded ||
+        view->state == catalog::ExtentState::kQuarantined)
+      return Error("a swap's incoming closure is stale or invalid");
+    const std::uint64_t bytes = view->descriptor.size.value();
+    if (!add(after, IncomingCharge(view->state, bytes)))
+      return Error("a swap's incoming occupancy overflows");
+    if (view->state == catalog::ExtentState::kResident) {
+      size.resident += bytes;
+    } else if (view->state == catalog::ExtentState::kNonresident) {
+      switch (view->descriptor.memory_class) {
+        case catalog::MemoryClass::kWeights:
+        case catalog::MemoryClass::kRoutedExperts:
+          size.read += bytes;
+          break;
+        case catalog::MemoryClass::kLiveState:
+        case catalog::MemoryClass::kRetainedState:
+          size.restored += bytes;
+          break;
+        default:
+          size.created += bytes;
+          break;
+      }
+    }
+    // The incoming model's own evicting bytes free no room for it: a
+    // release tail of its own extents is not waited for.
+    if (view->state == catalog::ExtentState::kEvicting)
+      size.evicting -= std::min(size.evicting, bytes);
+  }
+  for (const auto extent : out) {
+    const auto view = catalog.Describe(extent);
+    if (size.counted.insert(extent).second && view &&
+        view->state == catalog::ExtentState::kResident &&
+        !add(size.credit, view->descriptor.size.value()))
+      return Error("a swap's outgoing credit overflows");
+  }
+  size.need = after > node_.budget().value() ? after - node_.budget().value() : 0;
+  return {};
+}
+
 Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out,
                                PendingWeightEvictions* pending) {
   const SwapPhaseTimer timer(options_.diagnostic_budget_cap_bytes ? &swap_host_phases_.room_seconds
@@ -1189,12 +1324,6 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
       }
     }
   }
-  // Size physical occupancy afresh, including required charges above B.
-  const auto add = [](std::uint64_t& value, std::uint64_t bytes) {
-    if (bytes > UINT64_MAX - value) return false;
-    value += bytes;
-    return true;
-  };
   // Round after round while each makes progress (RoomProgress): the bytes
   // still short shrink every round, so this ends.
   RoomProgress progress;
@@ -1207,40 +1336,25 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
     std::uint64_t evicting = 0;
     auto sized = node_.Call(
         [&]() -> Status {
+          SwapRoomSize size;
+          if (auto counted = SizeSwapRoom(m, out, size); !counted) return counted;
+          need = size.need;
+          credit = size.credit;
+          evicting = size.evicting;
           const auto& catalog = node_.catalog();
-          const auto occupancy = catalog.OccupancyOf(node_.domain());
-          seen = occupancy;
-          std::uint64_t after = occupancy.Total().value();
-          evicting = occupancy.evicting.value();
-          for (const auto& [extent, generation] : m.everything().extents) {
-            const auto view = catalog.Describe(extent);
-            if (!view || view->descriptor.domain != node_.domain() ||
-                view->content_generation != generation || view->discarded ||
-                view->state == catalog::ExtentState::kQuarantined)
-              return Error("a swap's incoming closure is stale or invalid");
-            if (!add(after, IncomingCharge(view->state, view->descriptor.size.value())))
-              return Error("a swap's incoming occupancy overflows");
-            // The incoming model's own evicting bytes free no room for it:
-            // a release tail of its own extents is not waited for.
-            if (view->state == catalog::ExtentState::kEvicting)
-              evicting -= std::min(evicting, view->descriptor.size.value());
-          }
-          std::set<catalog::ExtentId> counted;
-          for (const auto extent : out) {
-            const auto view = catalog.Describe(extent);
-            if (counted.insert(extent).second && view &&
-                view->state == catalog::ExtentState::kResident &&
-                !add(credit, view->descriptor.size.value()))
-              return Error("a swap's outgoing credit overflows");
-          }
-          need = after > node_.budget().value() ? after - node_.budget().value() : 0;
+          seen = size.occupancy;
+          const auto add = [](std::uint64_t& value, std::uint64_t bytes) {
+            if (bytes > UINT64_MAX - value) return false;
+            value += bytes;
+            return true;
+          };
           if (pending != nullptr) {
             std::erase_if(pending->selected, [&](const auto& selected) {
               const auto view = catalog.Describe(selected.extent);
               const bool valid = view && view->content_generation == selected.generation &&
                                  view->descriptor.size.value() == selected.candidate.bytes &&
                                  catalog::Catalog::Evictable(*view) &&
-                                 !counted.contains(selected.extent);
+                                 !size.counted.contains(selected.extent);
               if (!valid) pending->rejected.insert(selected.extent);
               return !valid;
             });

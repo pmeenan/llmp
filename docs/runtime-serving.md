@@ -3912,6 +3912,84 @@ curl -s -X DELETE -H 'Content-Type: application/json' \
 - **Privacy (D-014):** names, aliases, the code's reasons and integers only;
   never prompt or output text, never token IDs.
 
+## Node diagnostics
+
+The management API (D-064, D-150) answers what the node holds, what admitting
+a model or a request would take, and why each reclaim chose its victims, and
+takes two controls. Each query goes to the serving driver, which answers it
+between units (or at once when idle) from its own state, never while it holds
+the catalog lock across a wait (D-007):
+
+    GET  /llmp/v1/node/status     budget, occupancy by class and bucket, charges,
+                                  retention, spill store, write budget, reclaim
+                                  counters, and each model's residency
+    POST /llmp/v1/node/what-if    {"model": NAME}: what its activation would do;
+                                  {"model": NAME, "tokens": N}: what a new
+                                  conversation's N-token prompt on it would take
+    GET  /llmp/v1/node/evictions  the last reclaims, each with its explanation
+    POST /llmp/v1/node/priority   {"model": NAME, "max_request_class":
+                                  "background" | "interactive" | null}
+    POST /llmp/v1/node/memory     {"retained_state_gib": N | null}
+
+```sh
+curl -s localhost:8115/llmp/v1/node/status
+curl -s -X POST -H 'Content-Type: application/json' -d '{"model":"qwen"}' \
+  localhost:8115/llmp/v1/node/what-if
+curl -s localhost:8115/llmp/v1/node/evictions
+```
+
+- **The what-if is the decision, not an estimate.** It runs the activation's
+  own sizing (`SizeSwapRoom`, the swap's outgoing set, `PlannedDrops`, the
+  spill and write-budget preflights) and the reclaim order's own gather and
+  selection (`SelectReclaim` over the same candidates, protections and
+  measured restore rates), and takes nothing. `path` is `resident`,
+  `co_resident`, `swap` or `first_load`; `admitted` false carries the
+  refusal the activation would answer (`refused`). Bytes to come in are
+  split by how they come: `read_bytes` (weights from the artifact),
+  `restore_bytes` (state from spill) and `create_bytes` (workspace and
+  runtime objects created afresh); `out` lists the models sent out (the
+  running one first) with `out_bytes`, the state `written_back_bytes` and the
+  conversations `dropped_conversations` instead (the spill write budget's
+  value gate). `room` is the reclaim order's selection for the rest:
+  `needed_bytes`, kept empty backing released first (`empty_backing_bytes`),
+  `covered`, and `selection` (below). It models the first round only (a
+  swap's reclaim may run up to four while each makes progress), a shared
+  mode's raise toward its configured budget before a swap is not modelled,
+  and a request's what-if assumes a new conversation in a free slot of a
+  model already running (409 otherwise: ask about the model first).
+- **Explanations** (`selection`, and each record of `evictions`): the bytes
+  needed and selected, `sufficient`, rounds and candidates, the order's
+  inflation `L` and the bound below which the cheaper kinds were taken, the
+  measured restore cost per GiB by kind, the victims in selection order
+  merged by kind and model (count, bytes, lowest priority, highest reuse
+  chance, summed restore seconds, stale, running), and the cheapest
+  candidates passed over (`kept`). Bounded: 12 victim rows (the rest counted
+  in `victims_past_rows`), 4 kept rows, the occasion's text at 96 bytes, and
+  the log at 64 records (the oldest dropped and counted). A reclaim that
+  selected nothing records nothing.
+- **Controls** last until the process ends (the configuration is unchanged;
+  `null` restores it, and each answer shows both): `priority` is the model's
+  `max_request_class` (D-149), the class ceiling its requests run at;
+  `memory` is `[memory] retained_state_gib` (`M_state`), applied at once
+  with a retention sweep. Weight pins and per-model quotas are not offered
+  (features.md defers them).
+- **Bounds and failures:** a query waits for the driver's next unit
+  boundary however long the unit runs (no time cap, D-102), on a management
+  worker of its own, so the listener's other routes stay answered meanwhile.
+  At most 16 wait (a 503 past that); the driver's side alone refuses the
+  rest with a 503: while a stalled backend fails its requests (`[client]
+  stall_action = "fail"`, the queries waiting refused with them, as the
+  requests queued) and once the runtime stops. A control the driver has
+  taken up is always answered as it ran, so none takes effect after its
+  client was told it failed. Bodies are
+  JSON objects with only the listed fields (400 otherwise); an unknown model
+  is a 404. A what-if changes nothing: where admission's reclaim would run
+  the retention sweep first, the entries it would end appear as the order's
+  first (stale) candidates instead.
+- **Privacy (D-014):** model aliases, byte counts, rates and the code's own
+  reason texts only; never prompt or output text, token IDs or state
+  contents.
+
 ## Limits
 
 - One process, one model active at a time; inactive models keep what

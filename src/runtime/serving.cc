@@ -2278,8 +2278,17 @@ std::uint64_t Server::RetainedCap() const {
   // The hard ceiling keeps idle entries from ever stopping the node holding
   // its largest supported request; the budget it reads follows a shared
   // mode's shrink, and the next sweep trims the entries to it.
-  return RetainedStateCap(budget_, fixed_, retained_reserve_,
-                          config_.memory.retained_state_gib.value);
+  return RetainedStateCap(budget_, fixed_, retained_reserve_, retained_state_gib());
+}
+
+std::uint64_t Server::retained_state_gib() const {
+  return retained_state_gib_override_.value_or(config_.memory.retained_state_gib.value);
+}
+
+void Server::SetRetainedStateGib(std::optional<std::uint64_t> gib) {
+  retained_state_gib_override_ = gib;
+  // The cap in force at once; a lower one trims the entries in victim order.
+  (void)SweepRetention();
 }
 
 std::uint64_t Server::SweepRetention(std::chrono::nanoseconds later, const Llm::Branch* spare) {

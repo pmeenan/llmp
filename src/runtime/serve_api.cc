@@ -638,6 +638,19 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                 .models_failed = failed,
             };
           };
+          // The node's diagnostics and controls (M6 D1): answered by the
+          // driver at its next unit boundary, however long the unit runs
+          // (D-102), on a management worker of the query's own; refused
+          // once the runtime stops (CloseNodeQueries below).
+          mgmt_cfg.node = [&http](std::string_view route,
+                                  std::string_view body) -> management::NodeReply {
+            auto answered = http->AskNode(route, body);
+            if (!answered) {
+              return std::unexpected(management::NodeRefusal{.status = answered.error().status,
+                                                             .message = answered.error().message});
+            }
+            return std::move(*answered);
+          };
           if (started) {
             mgmt_server.emplace(std::move(mgmt_cfg), *mgmt_jobs, *mgmt_leases);
             if (auto ms = mgmt_server->Start(); !ms) {
@@ -654,7 +667,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
                                      e.address, e.ipv6 ? "]" : "", ports[i]);
               }
               Say(log, std::format("the management route listens on {} (/llmp/v1/health, "
-                                   "/llmp/v1/models, /llmp/v1/jobs, /llmp/v1/trace)",
+                                   "/llmp/v1/models, /llmp/v1/jobs, /llmp/v1/trace, /llmp/v1/node)",
                                    where));
             }
           }
@@ -697,6 +710,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         };
         auto ran = http->Run(signals.descriptor(), on_wake);
         if (mgmt_server) {
+          http->CloseNodeQueries();  // no node worker outlives the driver
           mgmt_server->Stop();
           mgmt_server.reset();
         }
@@ -725,6 +739,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       }
     }
     if (mgmt_server) {
+      // A path where Run never ran (no signal watch): its node workers end.
+      if (http) http->CloseNodeQueries();
       mgmt_server->Stop();
       mgmt_server.reset();
     }

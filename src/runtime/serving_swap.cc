@@ -102,8 +102,8 @@ Status Server::FinishSwap(SwapParts& parts) {
   }
 }
 
-std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
-                                  std::span<const catalog::ExtentId> protect) {
+std::expected<Server::KeptBacking, std::string> Server::ListKeptBacking(
+    std::uint64_t needed, const Served* last, std::span<const catalog::ExtentId> protect) {
   const std::set<catalog::ExtentId> protected_ids(protect.begin(), protect.end());
   std::vector<catalog::ExtentId> kept;
   for (const bool running : {false, true}) {
@@ -115,33 +115,39 @@ std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
       kept.insert(kept.end(), own.begin(), own.end());
     }
   }
+  KeptBacking listed;
   if (kept.empty()) {
-    return 0;
+    return listed;
   }
-  std::vector<catalog::ExtentId> resident;
-  std::uint64_t bytes = 0;
-  auto listed = node_.Call(
+  auto read = node_.Call(
       [&]() -> Status {
         const catalog::Catalog& catalog = node_.catalog();
         for (const catalog::ExtentId extent : kept) {
           if (protected_ids.contains(extent)) continue;
-          if (bytes >= needed) {
+          if (listed.bytes >= needed) {
             break;
           }
           if (const auto view = catalog.Describe(extent);
               view && view->state == catalog::ExtentState::kResident && view->discarded &&
               view->leases == 0 && view->registrations == 0) {
-            resident.push_back(extent);
-            bytes += view->descriptor.size.value();
+            listed.extents.push_back(extent);
+            listed.bytes += view->descriptor.size.value();
           }
         }
         return {};
       },
       "listing kept state backing");
-  if (!listed || resident.empty() || !node_.Evict(resident)) {
+  if (!read) return std::unexpected(read.error());
+  return listed;
+}
+
+std::uint64_t Server::ReleaseKept(std::uint64_t needed, const Served* last,
+                                  std::span<const catalog::ExtentId> protect) {
+  auto listed = ListKeptBacking(needed, last, protect);
+  if (!listed || listed->extents.empty() || !node_.Evict(listed->extents)) {
     return 0;
   }
-  return bytes;
+  return listed->bytes;
 }
 
 Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {

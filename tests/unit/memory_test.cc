@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <set>
 #include <span>
 #include <string>
@@ -23,6 +24,7 @@
 #include "memory/commitment.h"
 #include "memory/materialize.h"
 #include "memory/reclaim.h"
+#include "memory/reclaim_explain.h"
 #include "memory/victims.h"
 
 namespace {
@@ -913,6 +915,127 @@ TEST(ReclaimOrder, AReclaimSelectsAgainWithoutAVictimThatGaveNothing) {
   EXPECT_THAT(taken, ElementsAre(1U, 2U));
   EXPECT_EQ(rounds, 2);
   EXPECT_LE(rounds, llmp::memory::kReclaimRounds);
+}
+
+// Eviction explanations (M6 D1): built from a selection itself, so a
+// what-if's (SelectReclaim on the same candidates, nothing taken) names
+// the victims the reclaim then takes, each row a kind and an owner with
+// its count, bytes and lowest priority, and the cheapest candidates passed
+// over as kept, each priority at least the victims'.
+TEST(ReclaimExplanation, AWhatIfNamesTheVictimsTheReclaimTakes) {
+  using llmp::memory::ExplainSelection;
+  using llmp::memory::ReclaimExplanation;
+  std::vector<ReclaimCandidate> candidates;
+  // Owner 1's idle weights in eight extents, owner 0's idle state, graphs
+  // and plans: a need of 2.5 extents takes three of the weights first.
+  for (std::uint64_t i = 0; i < 8; ++i) {
+    candidates.push_back({.kind = ReclaimKind::kIdleWeights,
+                          .owner = 1,
+                          .id = 10 + i,
+                          .bytes = kGiB / 8,
+                          .last_use = 1 + i,
+                          .restore_seconds = 0.01});
+  }
+  for (const auto& c : Measured()) {
+    if (c.kind != ReclaimKind::kIdleWeights) candidates.push_back(c);
+  }
+  const std::uint64_t needed = (kGiB / 8) * 5 / 2;
+  ReclaimExplanation what_if;
+  ExplainSelection(candidates, SelectReclaim(candidates, needed), needed,
+                   std::numeric_limits<double>::infinity(), what_if);
+  EXPECT_EQ(what_if.rounds, 1U);
+  EXPECT_TRUE(what_if.sufficient);
+  EXPECT_EQ(what_if.needed, needed);
+  EXPECT_EQ(what_if.candidates, candidates.size());
+  ASSERT_EQ(what_if.victims.size(), 1U);
+  EXPECT_EQ(what_if.victims[0].kind, ReclaimKind::kIdleWeights);
+  EXPECT_EQ(what_if.victims[0].owner, 1U);
+  EXPECT_EQ(what_if.victims[0].count, 3U);
+  EXPECT_EQ(what_if.victims[0].bytes, 3 * (kGiB / 8));
+  EXPECT_NEAR(what_if.victims[0].restore_seconds, 0.03, 1e-9);
+  // Kept: the next weights (one row for the owner), then the other kinds.
+  ASSERT_FALSE(what_if.kept.empty());
+  EXPECT_EQ(what_if.kept[0].kind, ReclaimKind::kIdleWeights);
+  EXPECT_EQ(what_if.kept[0].count, 5U);
+  for (const auto& kept : what_if.kept) {
+    EXPECT_GE(kept.priority, what_if.victims[0].priority);
+  }
+  EXPECT_LE(what_if.kept.size(), llmp::memory::kExplainedKeptRows);
+
+  // The reclaim over the same candidates, told each selection as made.
+  ReclaimExplanation taken;
+  std::vector<std::uint64_t> gone;
+  const auto run = RunReclaim(
+      needed, false, [&](auto& out, double&) { out = candidates; },
+      [&](const ReclaimCandidate& c) {
+        gone.push_back(c.id);
+        return c.bytes;
+      },
+      {},
+      [&](auto offered, const auto& plan) {
+        ExplainSelection(offered, plan, needed, std::numeric_limits<double>::infinity(), taken);
+      });
+  EXPECT_EQ(run.freed, 3 * (kGiB / 8));
+  EXPECT_THAT(gone, ElementsAre(10U, 11U, 12U));
+  ASSERT_EQ(taken.victims.size(), what_if.victims.size());
+  EXPECT_EQ(taken.victims[0].kind, what_if.victims[0].kind);
+  EXPECT_EQ(taken.victims[0].owner, what_if.victims[0].owner);
+  EXPECT_EQ(taken.victims[0].count, what_if.victims[0].count);
+  EXPECT_EQ(taken.victims[0].bytes, what_if.victims[0].bytes);
+  EXPECT_EQ(taken.selected_bytes, what_if.selected_bytes);
+}
+
+// Bounded: victims past the row bound are counted, not kept; a stale
+// candidate's row says so; the log keeps the last records, the oldest
+// dropped and counted, each occasion cut to its bound.
+TEST(ReclaimExplanation, RowsAndTheLogAreBounded) {
+  using llmp::memory::ExplainSelection;
+  using llmp::memory::ReclaimExplanation;
+  using llmp::memory::ReclaimLog;
+  using llmp::memory::ReclaimRecord;
+  std::vector<ReclaimCandidate> candidates;
+  for (std::uint32_t owner = 0; owner < 20; ++owner) {
+    candidates.push_back({.kind = ReclaimKind::kPlan,
+                          .owner = owner,
+                          .id = owner,
+                          .bytes = 100,
+                          .last_use = owner,
+                          .restore_seconds = 0.01,
+                          .stale = owner == 0});
+  }
+  ReclaimExplanation e;
+  ExplainSelection(candidates, SelectReclaim(candidates, 100 * 20), 100 * 20, 0.0, e);
+  EXPECT_TRUE(e.sufficient);
+  EXPECT_EQ(e.victims.size(), llmp::memory::kExplainedVictimRows);
+  EXPECT_EQ(e.victims_past_rows, 20U - llmp::memory::kExplainedVictimRows);
+  EXPECT_TRUE(e.kept.empty());
+  EXPECT_TRUE(e.victims[0].stale);  // the stale one goes first
+  EXPECT_EQ(e.victims[0].reuse, 0.0);
+  EXPECT_EQ(e.below, 0.0);
+
+  ReclaimLog log(3);
+  // A selection that chose nothing (no candidate, or none needed) is not
+  // logged: the ring holds only decisions that took something.
+  ReclaimRecord nothing;
+  ExplainSelection({}, SelectReclaim({}, kGiB), kGiB, 0.0, nothing.explanation);
+  EXPECT_EQ(nothing.explanation.rounds, 1U);
+  EXPECT_TRUE(nothing.explanation.victims.empty());
+  EXPECT_FALSE(log.Push(std::move(nothing)));
+  EXPECT_EQ(log.recorded(), 0U);
+  EXPECT_TRUE(log.records().empty());
+  for (int i = 0; i < 5; ++i) {
+    ReclaimRecord record;
+    record.why = std::string(200, 'x');
+    record.needed = static_cast<std::uint64_t>(i);
+    record.explanation = e;  // twenty victims, past the rows included
+    EXPECT_TRUE(log.Push(std::move(record)));
+  }
+  EXPECT_EQ(log.recorded(), 5U);
+  EXPECT_EQ(log.dropped(), 2U);
+  ASSERT_EQ(log.records().size(), 3U);
+  EXPECT_EQ(log.records().front().sequence, 3U);
+  EXPECT_EQ(log.records().back().needed, 4U);
+  EXPECT_EQ(log.records().back().why.size(), llmp::memory::kReclaimWhyBytes);
 }
 
 TEST(ReclaimOrder, WeightBatchesCreditCompletedVictimsAndRetryOnlyUntriedOnes) {

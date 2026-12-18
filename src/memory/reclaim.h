@@ -183,8 +183,15 @@ using TakeReclaim = std::function<std::uint64_t(const ReclaimCandidate& victim)>
 // completed release (at most its bytes), including releases before a failure.
 using TakeWeightBatch =
     std::function<void(std::span<const ReclaimCandidate> victims, std::span<std::uint64_t> freed)>;
+// Told each round's selection (its candidates and SelectReclaim's plan for
+// them) before any of it is taken: the eviction explanations (M6 D1,
+// reclaim_explain.h) record why each victim was chosen. Never changes the
+// selection.
+using ReclaimSelected =
+    std::function<void(std::span<const ReclaimCandidate> candidates, const ReclaimPlan& plan)>;
 ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& gather,
-                      const TakeReclaim& take, const TakeWeightBatch& weights = {});
+                      const TakeReclaim& take, const TakeWeightBatch& weights = {},
+                      const ReclaimSelected& selected = {});
 
 // Takes the running model's in-use floor out of `candidates`: its most
 // recently used plans, newest first, until their own bytes (without their

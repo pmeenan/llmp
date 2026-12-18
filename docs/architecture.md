@@ -1867,7 +1867,11 @@ front door's and TLS keys and M6 the switching policy's.
   counts the drop; it never blocks the scheduler or grows.
 - **Explanations.** The what-if query and eviction events read the same
   ledgers the scheduler decides from, so an explanation describes the
-  decision actually made (vision.md).
+  decision actually made (vision.md): the what-if runs the activation's
+  sizing and the reclaim order's selection without taking anything, and
+  each reclaim records its selection's explanation in a bounded ring (D-150,
+  `runtime/node_diagnostics.h`,
+  [runtime-serving.md](runtime-serving.md#node-diagnostics)).
 - **Metrics** follow D-044's monitoring contract. **Traces** export the I/O
   timeline and scheduling in Perfetto/Chrome trace-event format for an
   explicitly requested capture window (D-147; the process recorder in

@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <poll.h>
@@ -13,17 +14,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "artifact/composition.h"
@@ -1276,6 +1279,134 @@ TEST(ManagementServerTest, TraceCaptureStartStopWriteAndRead) {
     EXPECT_TRUE(fs::exists(state_dir / "traces" / file));
   }
   server.Stop();
+}
+
+// The node's routes (M6 D1, D-150): each forwarded to the runtime's driver
+// by name with its body, its method checked first; the driver's refusals
+// pass through; mutations keep D-064's JSON guard; no node, no routes.
+TEST(ManagementServerTest, NodeRoutesForwardToTheDriverByName) {
+  TempDir tmp("node");
+  const fs::path installed_dir = tmp.path / "installed";
+  fs::create_directories(installed_dir);
+  llmp::management::JobRunnerConfig jcfg;
+  jcfg.state_dir = tmp.path / "state";
+  jcfg.installed_dir = installed_dir;
+  jcfg.checkpoints_dir = tmp.path / "checkpoints";
+  llmp::management::JobManager mgr(jcfg);
+  llmp::management::ArtifactLeaseTracker leases;
+  std::mutex asked_mutex;  // node routes are answered on workers
+  std::vector<std::pair<std::string, std::string>> asked;
+  // "status" waits for `release` once `hold` is set: the driver busy in a unit.
+  std::mutex hold_mutex;
+  std::condition_variable held;
+  bool hold = false;
+  bool holding = false;
+  bool release = false;
+  const auto start = [&](bool with_node) {
+    llmp::management::ManagementServerConfig scfg;
+    scfg.endpoints = {{.address = "127.0.0.1", .ipv6 = false, .port = 0}};
+    scfg.installed_dir = installed_dir;
+    if (with_node) {
+      scfg.node = [&](std::string_view route,
+                      std::string_view body) -> llmp::management::NodeReply {
+        {
+          const std::scoped_lock lock(asked_mutex);
+          asked.emplace_back(route, body);
+        }
+        if (route == "status") {
+          std::unique_lock lock(hold_mutex);
+          if (hold) {
+            holding = true;
+            held.notify_all();
+            held.wait(lock, [&] { return release; });
+          }
+        }
+        if (route == "memory") {
+          return std::unexpected(llmp::management::NodeRefusal{.status = 400, .message = "bad"});
+        }
+        return std::format("{{\"route\":\"{}\"}}\n", route);
+      };
+    }
+    return std::make_unique<llmp::management::ManagementServer>(std::move(scfg), mgr, leases);
+  };
+  auto server = start(true);
+  ASSERT_TRUE(server->Start().has_value());
+  const std::uint16_t port = server->port();
+  const auto get = [&](std::string_view path) {
+    return RawHttpExchange(
+        port, std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", path, port));
+  };
+  const auto post = [&](std::string_view path, std::string_view body) {
+    return RawHttpExchange(port,
+                           std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: "
+                                       "application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                       path, port, body.size(), body));
+  };
+  std::string resp = get("/llmp/v1/node/status");
+  ASSERT_EQ(ParseStatusCode(resp), 200) << resp;
+  EXPECT_NE(resp.find("{\"route\":\"status\"}"), std::string::npos);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/evictions")), 200);
+  resp = post("/llmp/v1/node/what-if", R"({"model":"a"})");
+  EXPECT_EQ(ParseStatusCode(resp), 200) << resp;
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/priority", R"({"model":"a"})")), 200);
+  // The driver's refusal, as it gave it.
+  resp = post("/llmp/v1/node/memory", "{}");
+  EXPECT_EQ(ParseStatusCode(resp), 400);
+  EXPECT_NE(resp.find("bad"), std::string::npos);
+  ASSERT_EQ(asked.size(), 5U);
+  EXPECT_EQ(asked[2], (std::pair<std::string, std::string>("what-if", R"({"model":"a"})")));
+  EXPECT_EQ(asked[4].first, "memory");
+  // The method first, then nothing is asked.
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/status", "{}")), 405);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/what-if")), 405);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/priority")), 405);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/nothing")), 404);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/")), 404);
+  // A mutation without D-064's JSON content type does no work.
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("POST /llmp/v1/node/priority HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Content-Length: 2\r\n\r\n{{}}",
+                                  port))),
+            415);
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("GET /llmp/v1/node/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Origin: http://example.com\r\n\r\n",
+                                  port))),
+            403);
+  EXPECT_EQ(asked.size(), 5U);
+  // A query waiting for the driver holds up no other route: it runs on a
+  // worker of its own, answered when the driver is.
+  {
+    const std::scoped_lock lock(hold_mutex);
+    hold = true;
+  }
+  std::string waited;
+  std::thread waiting([&] { waited = get("/llmp/v1/node/status"); });
+  {
+    std::unique_lock lock(hold_mutex);
+    held.wait(lock, [&] { return holding; });
+  }
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/evictions")), 200);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/nothing")), 404);
+  {
+    const std::scoped_lock lock(hold_mutex);
+    release = true;
+  }
+  held.notify_all();
+  waiting.join();
+  EXPECT_EQ(ParseStatusCode(waited), 200) << waited;
+  server->Stop();
+  server.reset();
+
+  // No node (a runtime without the chat route's driver): no node routes.
+  server = start(false);
+  ASSERT_TRUE(server->Start().has_value());
+  const std::uint16_t bare = server->port();
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                bare, std::format("GET /llmp/v1/node/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                                  bare))),
+            404);
+  server->Stop();
 }
 
 TEST(ManagementInstallTest, ConfiguredArtifactLeasesBlockRemoval) {

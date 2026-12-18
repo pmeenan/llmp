@@ -357,6 +357,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // Each served LLM's series (registered here once it is served), copied
   // from its counts, and the node's (docs/runtime-serving.md#metrics).
   void SampleMetrics(metrics::Metrics& metrics) override;
+  // The node's status, the admission what-if, the eviction explanations
+  // and the M_state control (M6 D1; node_diagnostics.h).
+  std::expected<std::string, api::Error> Diagnose(
+      std::string_view query, std::string_view body,
+      std::span<const ModelPriority> priorities) override;
   bool healthy() const override;
   std::string failure() const override;
   // Whether `work`'s video is still on the media worker (its job not yet

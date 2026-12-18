@@ -138,6 +138,7 @@
 #include "runtime/intake_limits.h"
 #include "runtime/metrics.h"
 #include "runtime/model_index_cache.h"
+#include "runtime/node_diagnostics.h"
 #include "runtime/request_breakdown.h"
 #include "runtime/watchdog.h"
 #include "scheduler/switching_policy.h"
@@ -588,6 +589,24 @@ class Backend {
                                  .param = {},
                                  .code = "video_unsupported"});
   }
+  // The node's diagnostics and controls (M6 D1, D-150; node_diagnostics.h,
+  // docs/runtime-serving.md#node-diagnostics), on Run's thread between
+  // completed units and while idle (never inside a unit): `query` names
+  // the management route ("status", "what-if", "evictions", "memory"),
+  // `body` its JSON; `priorities` each model's request class ceiling in
+  // force (the driver's, for the status). A 200's body, or a refusal; a
+  // backend without a node has none (404).
+  virtual std::expected<std::string, Error> Diagnose(std::string_view query, std::string_view body,
+                                                     std::span<const ModelPriority> priorities) {
+    (void)query;
+    (void)body;
+    (void)priorities;
+    return std::unexpected(Error{.status = 404,
+                                 .type = "not_found_error",
+                                 .message = "this backend has no node diagnostics",
+                                 .param = {},
+                                 .code = {}});
+  }
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -787,6 +806,26 @@ class Server {
   // The backend's health as the watchdog sees it (for M5's management
   // listener; the log says each change).
   Health health() const;
+  // The management API's node routes (M6 D1, D-150; management/server.h):
+  // thread-safe. Queued for the driver, which answers between completed
+  // units and while idle, as it applies continuation closes: "priority" it
+  // applies itself (a model's `max_request_class` in force, D-069, D-149:
+  // `{"model": NAME, "max_request_class": "background" | "interactive" |
+  // null}`, null the configuration's again; the requests queued after it
+  // take it), the rest the backend's (Backend::Diagnose). Waits for the
+  // answer however long the running unit takes (no time cap, D-102); only
+  // the driver's side refuses, with a 503: when kMaxNodeQueries already
+  // wait, while a stalled backend fails its requests (FailStalledLocked),
+  // and once the runtime stops (or CloseNodeQueries). A mutation
+  // ("priority", "memory") the driver has taken up is always answered by
+  // it, so none runs after its asker was told it failed. Never on the
+  // driver's thread.
+  static constexpr std::size_t kMaxNodeQueries = 16;
+  std::expected<std::string, Error> AskNode(std::string_view query, std::string_view body);
+  // Refuses every node query waiting and every later one (503), so no
+  // AskNode outlives the driver: before the management listener stops on a
+  // path where Run never ran or has returned.
+  void CloseNodeQueries();
   // The coalescing windows, for tests that must not time them: what a window
   // waits for now, how many windows the driver has armed, and how many times
   // a wait ended at its deadline.
@@ -940,6 +979,11 @@ class Server {
   // waiting continuation closes (Backend::CloseContinuation) and answers
   // each 200; a close whose client left is applied all the same.
   void ProcessPendingCloses();
+  // Driver thread, between units: answers the waiting node queries
+  // (AskNode); with mutex_ held, refuses them (the runtime stops).
+  void ProcessNodeQueries();
+  void RefuseNodeQueriesLocked(const Error& error);
+  std::expected<std::string, Error> SetPriority(std::string_view body);
   // With mutex_ held: the waiting closes refused with `error` (the runtime
   // stops or its backend stopped moving); their connections in `ended`.
   void RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
@@ -1080,6 +1124,54 @@ class Server {
   // POST /llmp/v1/continuations/close requests waiting for the driver
   // (ProcessPendingCloses); one at most per connection.
   std::vector<PendingClose> pending_closes_;
+  // Node queries waiting for the driver (AskNode), under mutex_; each
+  // answered once, through its own slot: the first answer stands.
+  struct NodeAnswer {
+    std::mutex mutex;
+    std::condition_variable answered;
+    std::optional<std::expected<std::string, Error>> reply;
+    bool mutation = false;  // "priority" or "memory": changes the node
+    bool claimed = false;   // the driver took it up
+    void Put(std::expected<std::string, Error> value) {
+      {
+        const std::scoped_lock lock(mutex);
+        if (reply) return;
+        reply = std::move(value);
+      }
+      answered.notify_all();
+    }
+    // The driver takes it up; false when it was refused meanwhile (it is
+    // then never run).
+    bool Claim() {
+      const std::scoped_lock lock(mutex);
+      if (reply) return false;
+      claimed = true;
+      return true;
+    }
+    // A refusal, unless a mutation is already under way (the driver
+    // answers that one, as it ran).
+    void Refuse(const Error& error) {
+      {
+        const std::scoped_lock lock(mutex);
+        if (reply || (claimed && mutation)) return;
+        reply = std::unexpected(error);
+      }
+      answered.notify_all();
+    }
+  };
+  struct NodeQuery {
+    std::string query;
+    std::string body;
+    std::shared_ptr<NodeAnswer> answer;
+  };
+  std::vector<NodeQuery> node_queries_;
+  // The batch the driver is answering (ProcessNodeQueries), under mutex_:
+  // a stall or a stop refuses those it has not finished.
+  std::vector<std::shared_ptr<NodeAnswer>> node_answering_;
+  bool node_closed_ = false;  // CloseNodeQueries; under mutex_
+  // The models whose requests are background by configuration (D-069), as
+  // options_.background_models was set: what a priority's null restores.
+  std::set<std::string, std::less<>> configured_background_;
 
   // The parse thread's: bodies to parse and results to hand back (under
   // parse_mutex_), the I/O thread woken for each.

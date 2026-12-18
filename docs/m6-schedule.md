@@ -109,7 +109,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | M1 | D-055 acceptance runs | all | — | queued |
 | M2 | A→B→A in `check:spark` with thresholds | M1 | TOOLS | queued |
 | M3 | Named-client A→B→A + context-compacted release | B2, R5 | — | queued |
-| D1 | Diagnostics: status, what-if, eviction explanations, management controls | R6, S1 | — | queued |
+| D1 | Diagnostics: status, what-if, eviction explanations, management controls | R6, S1 | — | review (builder done: `/llmp/v1/node/` status, what-if, evictions, priority, memory via a bounded driver mailbox; what-if from `SizeSwapRoom` and the reclaim order's own gather/selection, taking nothing; explanations recorded from each selection (`RunReclaim` observer) into a 64-record ring; D-150; runtime-serving.md "Node diagnostics") |
 | D2 | Perfetto trace export | — | — | landed |
 | W1 | Warm jobs (measure first) | P2 | — | queued |
 | G1 | Discrete-GPU A→B→A (secondary, not an exit criterion) | P2, R5 | — | queued |

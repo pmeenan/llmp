@@ -17,9 +17,12 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "base/json.h"
@@ -467,6 +470,8 @@ void ManagementServer::Stop() {
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  // Each ends once the runtime answers (a refusal once it stops).
+  ReapNodeWorkers(/*all=*/true);
   for (int fd : listen_fds_) {
     if (fd >= 0) {
       ::close(fd);
@@ -496,10 +501,18 @@ void ManagementServer::AcceptLoop() {
       (void)::fcntl(cfd, F_SETFD, FD_CLOEXEC);
       timeval snd_tv{.tv_sec = 5, .tv_usec = 0};
       (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-      HandleConnection(cfd);
-      ::close(cfd);
+      ReapNodeWorkers(/*all=*/false);
+      if (HandleConnection(cfd)) ::close(cfd);
     }
   }
+}
+
+void ManagementServer::ReapNodeWorkers(bool all) {
+  std::erase_if(node_workers_, [all](NodeWorker& worker) {
+    if (!all && !worker.done->load()) return false;
+    if (worker.thread.joinable()) worker.thread.join();
+    return true;
+  });
 }
 
 bool ManagementServer::CheckHostAllowed(std::string_view host_header) const {
@@ -548,11 +561,11 @@ bool ManagementServer::CheckBearerAuth(std::string_view auth_header) const {
   return ConstantTimeEquals(auth_header.substr(kPrefix.size()), *config_.bearer_token);
 }
 
-void ManagementServer::HandleConnection(int client_fd) {
+bool ManagementServer::HandleConnection(int client_fd) {
   auto parsed = ReadHttpRequest(client_fd);
   if (!parsed) {
     SendError(client_fd, parsed.error().first, parsed.error().second);
-    return;
+    return true;
   }
   const ParsedHttpRequest& req = *parsed;
 
@@ -560,29 +573,29 @@ void ManagementServer::HandleConnection(int client_fd) {
   // 1. Host header DNS-rebinding guard.
   if (req.headers.count("host") != 1) {
     SendError(client_fd, 403, "missing or duplicate Host header");
-    return;
+    return true;
   }
   const std::string& host_val = req.headers.find("host")->second;
   if (!CheckHostAllowed(host_val)) {
     SendError(client_fd, 403, "Host header rejected by loopback DNS-rebinding guard (D-064)");
-    return;
+    return true;
   }
 
   // 2. Reject any Origin header (including `null`). No CORS, no preflight.
   if (req.headers.contains("origin")) {
     SendError(client_fd, 403, "browser Origin header rejected on management API (D-064)");
-    return;
+    return true;
   }
 
   // 3. Reject cross-site or duplicate Sec-Fetch-Site.
   if (const std::size_t sfs_count = req.headers.count("sec-fetch-site"); sfs_count > 1) {
     SendError(client_fd, 403, "duplicate Sec-Fetch-Site header rejected (D-064)");
-    return;
+    return true;
   } else if (sfs_count == 1) {
     const std::string v = LowerAscii(req.headers.find("sec-fetch-site")->second);
     if (v != "none" && v != "same-origin") {
       SendError(client_fd, 403, "Sec-Fetch-Site rejected on management API (D-064)");
-      return;
+      return true;
     }
   }
 
@@ -591,7 +604,7 @@ void ManagementServer::HandleConnection(int client_fd) {
     if (req.headers.count("authorization") != 1 ||
         !CheckBearerAuth(req.headers.find("authorization")->second)) {
       SendError(client_fd, 401, "management API authentication required");
-      return;
+      return true;
     }
   }
 
@@ -604,7 +617,7 @@ void ManagementServer::HandleConnection(int client_fd) {
       SendError(client_fd, 415,
                 "mutating management requests require a single Content-Type: application/json "
                 "(D-064)");
-      return;
+      return true;
     }
     const auto ct = req.headers.find("content-type");
     std::string media = LowerAscii(ct->second);
@@ -614,7 +627,7 @@ void ManagementServer::HandleConnection(int client_fd) {
     if (media != "application/json") {
       SendError(client_fd, 415,
                 "mutating management requests require Content-Type: application/json (D-064)");
-      return;
+      return true;
     }
   }
 
@@ -624,7 +637,7 @@ void ManagementServer::HandleConnection(int client_fd) {
   if (req.path == "/llmp/v1/health") {
     if (req.method != "GET") {
       SendError(client_fd, 405, "method not allowed");
-      return;
+      return true;
     }
     std::size_t installed_count = 0;
     std::error_code ec;
@@ -654,14 +667,14 @@ void ManagementServer::HandleConnection(int client_fd) {
         health.models_pending, health.models_registered, health.models_served,
         JsonEscape(health.phase), JsonEscape(status_str));
     SendResponse(client_fd, status_code, body);
-    return;
+    return true;
   }
 
   // GET /llmp/v1/models
   if (req.path == "/llmp/v1/models") {
     if (req.method != "GET") {
       SendError(client_fd, 405, "method not allowed");
-      return;
+      return true;
     }
     std::vector<std::string> ids;
     std::error_code ec;
@@ -687,24 +700,24 @@ void ManagementServer::HandleConnection(int client_fd) {
     }
     out << "]}\n";
     SendResponse(client_fd, 200, out.str());
-    return;
+    return true;
   }
 
   // POST /llmp/v1/models/import
   if (req.path == "/llmp/v1/models/import") {
     if (req.method != "POST") {
       SendError(client_fd, 405, "method not allowed");
-      return;
+      return true;
     }
     auto doc = base::json::Parse(req.body);
     if (!doc || !doc->root().is_object()) {
       SendError(client_fd, 400, "import request body must be a JSON object");
-      return;
+      return true;
     }
     const auto src = doc->root().find("source");
     if (!src || !src->is_string() || src->string().empty()) {
       SendError(client_fd, 400, "import request requires non-empty string 'source'");
-      return;
+      return true;
     }
     std::string conflict_key;
     if (const auto ck = doc->root().find("conflict_key"); ck && ck->is_string()) {
@@ -714,10 +727,10 @@ void ManagementServer::HandleConnection(int client_fd) {
     if (!submitted) {
       const int code = submitted.error().find("outside") != std::string::npos ? 403 : 400;
       SendError(client_fd, code, submitted.error());
-      return;
+      return true;
     }
     SendResponse(client_fd, 202, SerializeJobRecord(*submitted));
-    return;
+    return true;
   }
 
   // GET or DELETE /llmp/v1/models/{id}
@@ -726,14 +739,14 @@ void ManagementServer::HandleConnection(int client_fd) {
     const std::string_view id = std::string_view(req.path).substr(kModelsPrefix.size());
     if (id.find('/') != std::string_view::npos || !IsValidArtifactId(id)) {
       SendError(client_fd, 400, "invalid artifact ID");
-      return;
+      return true;
     }
     if (req.method == "GET") {
       const std::filesystem::path dir = config_.installed_dir / id;
       std::error_code ec;
       if (!std::filesystem::is_directory(dir, ec) || ec) {
         SendError(client_fd, 404, "artifact not found");
-        return;
+        return true;
       }
       const std::uint64_t bytes = DirectoryBytes(dir);
       const bool is_comp = std::filesystem::is_regular_file(dir / "composition.json", ec);
@@ -754,7 +767,7 @@ void ManagementServer::HandleConnection(int client_fd) {
           leases_.ActiveLeases(id), bytes, dep_json,
           JsonEscape(id), is_comp ? "\"composition\"" : "\"artifact\"", manifest_raw);
       SendResponse(client_fd, 200, body);
-      return;
+      return true;
     }
     if (req.method == "DELETE") {
       auto removed =
@@ -762,20 +775,20 @@ void ManagementServer::HandleConnection(int client_fd) {
       if (!removed) {
         const int status = removed.error().ends_with("not found in store") ? 404 : 409;
         SendError(client_fd, status, removed.error());
-        return;
+        return true;
       }
       SendResponse(client_fd, 200, std::format("{{\"removed\":{}}}\n", JsonEscape(id)));
-      return;
+      return true;
     }
     SendError(client_fd, 405, "method not allowed");
-    return;
+    return true;
   }
 
   // GET /llmp/v1/jobs
   if (req.path == "/llmp/v1/jobs") {
     if (req.method != "GET") {
       SendError(client_fd, 405, "method not allowed");
-      return;
+      return true;
     }
     const auto all = jobs_.ListJobs();
     std::ostringstream out;
@@ -788,7 +801,7 @@ void ManagementServer::HandleConnection(int client_fd) {
     }
     out << "]}\n";
     SendResponse(client_fd, 200, out.str());
-    return;
+    return true;
   }
 
   // /llmp/v1/jobs/{id}, /llmp/v1/jobs/{id}/cancel, /llmp/v1/jobs/{id}/retry
@@ -803,50 +816,96 @@ void ManagementServer::HandleConnection(int client_fd) {
 
     if (!IsValidJobId(job_id)) {
       SendError(client_fd, 400, "invalid job ID");
-      return;
+      return true;
     }
     if (!has_slash) {
       if (req.method != "GET") {
         SendError(client_fd, 405, "method not allowed");
-        return;
+        return true;
       }
       auto job = jobs_.GetJob(job_id);
       if (!job) {
         SendError(client_fd, 404, "job not found");
-        return;
+        return true;
       }
       SendResponse(client_fd, 200, SerializeJobRecord(*job));
-      return;
+      return true;
     }
     if (action == "cancel") {
       if (req.method != "POST") {
         SendError(client_fd, 405, "method not allowed");
-        return;
+        return true;
       }
       auto cancelled = jobs_.CancelJob(job_id);
       if (!cancelled) {
         const int code = cancelled.error().find("not found") != std::string::npos ? 404 : 409;
         SendError(client_fd, code, cancelled.error());
-        return;
+        return true;
       }
       const int code = cancelled->status == JobStatus::kRunning ? 202 : 200;
       SendResponse(client_fd, code, SerializeJobRecord(*cancelled));
-      return;
+      return true;
     }
     if (action == "retry") {
       if (req.method != "POST") {
         SendError(client_fd, 405, "method not allowed");
-        return;
+        return true;
       }
       auto retried = jobs_.RetryJob(job_id);
       if (!retried) {
         const int code = retried.error().find("not found") != std::string::npos ? 404 : 409;
         SendError(client_fd, code, retried.error());
-        return;
+        return true;
       }
       SendResponse(client_fd, 202, SerializeJobRecord(*retried));
-      return;
+      return true;
     }
+  }
+
+  // The node's diagnostics and controls (M6 D1, D-150), answered by the
+  // runtime's driver between units: GET status and evictions, POST
+  // what-if, priority and memory (JSON bodies, D-064's guards above).
+  constexpr std::string_view kNode = "/llmp/v1/node/";
+  if (config_.node && req.path.starts_with(kNode)) {
+    const std::string_view route = std::string_view(req.path).substr(kNode.size());
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kRoutes = {{
+        {"status", "GET"},
+        {"evictions", "GET"},
+        {"what-if", "POST"},
+        {"priority", "POST"},
+        {"memory", "POST"},
+    }};
+    const auto* const found =
+        std::ranges::find(kRoutes, route, &std::pair<std::string_view, std::string_view>::first);
+    if (found == kRoutes.end()) {
+      SendError(client_fd, 404, "management route not found");
+      return true;
+    }
+    if (req.method != found->second) {
+      SendError(client_fd, 405, "method not allowed");
+      return true;
+    }
+    // The driver answers at its next unit boundary, however long the unit
+    // runs (D-102): on a worker of its own, so the other routes stay
+    // answered meanwhile.
+    if (node_workers_.size() >= kMaxNodeWorkers) {
+      SendError(client_fd, 503, "node queries are waiting for the driver: retry");
+      return true;
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    node_workers_.push_back({.thread = std::thread([this, client_fd, done,
+                                                    name = std::string(route), body = req.body]() {
+                               const NodeReply reply = config_.node(name, body);
+                               if (reply) {
+                                 SendResponse(client_fd, 200, *reply);
+                               } else {
+                                 SendError(client_fd, reply.error().status, reply.error().message);
+                               }
+                               ::close(client_fd);
+                               done->store(true);
+                             }),
+                             .done = done});
+    return false;
   }
 
   // The trace capture (D-147): GET /llmp/v1/trace, POST /llmp/v1/trace/start
@@ -861,7 +920,7 @@ void ManagementServer::HandleConnection(int client_fd) {
     const bool deleting = file_route && req.method == "DELETE";
     if (!deleting && req.method != (start_route || stop_route ? "POST" : "GET")) {
       SendError(client_fd, 405, "method not allowed");
-      return;
+      return true;
     }
     const std::string_view file = std::string_view(req.path).substr(
         file_route ? kTraceFiles.size() : req.path.size());
@@ -882,10 +941,11 @@ void ManagementServer::HandleConnection(int client_fd) {
     } else {
       SendError(client_fd, reply.error().status, reply.error().message);
     }
-    return;
+    return true;
   }
 
   SendError(client_fd, 404, "management route not found");
+  return true;
 }
 
 }  // namespace llmp::management

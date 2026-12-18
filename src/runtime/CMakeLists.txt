@@ -26,7 +26,7 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   durable_record.cc kept_record.cc spill_store.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
-                                  memory_policy.cc metrics.cc prefix_key.cc prefill.cc pressure_trim.cc request_breakdown.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
+                                  memory_policy.cc metrics.cc node_diagnostics.cc prefix_key.cc prefill.cc pressure_trim.cc request_breakdown.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
                                   vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_memory llmp_platform
@@ -48,7 +48,7 @@ target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp
 # The serving commands themselves (serving.h, D-096): the configured models
 # on the engine's paged node, in CUDA builds; elsewhere a refusal.
 if(LLMP_CUDA)
-  add_library(llmp_runtime_serving STATIC serving.cc serving_memory.cc serving_swap.cc
+  add_library(llmp_runtime_serving STATIC serving.cc serving_diagnostics.cc serving_memory.cc serving_swap.cc
                                           serving_trace.cc service_backend.cc service_cohort.cc
                                           component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc engine_video.cc serve_commands.cc
                                           serve_api.cc)

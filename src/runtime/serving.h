@@ -94,6 +94,7 @@
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
+#include "memory/reclaim_explain.h"
 #include "memory/spill_budget.h"
 #include "platform/memory_pressure.h"
 #include "runtime/api.h"
@@ -124,6 +125,11 @@ namespace llmp::runtime {
 namespace serving_support {
 struct Paid;
 }
+// Node diagnostics (runtime/node_diagnostics.h).
+struct NodeStatusReport;
+struct ReclaimWhatIf;
+struct ActivationWhatIf;
+struct RequestWhatIf;
 
 using Status = std::expected<void, std::string>;
 using Clock = std::chrono::steady_clock;
@@ -3010,6 +3016,25 @@ class Server {
   // state is spilled by the swap itself).
   Status MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out,
                          PendingWeightEvictions* pending = nullptr);
+  // MakeRoomForSwap's sizing, inside a node_.Call: the occupancy with what
+  // of `m`'s closure is missing charged (`need`: past the budget), what of
+  // `out` is resident (`credit`, each extent once: `counted`), an earlier
+  // activation's evicting bytes but `m`'s own, and `m`'s closure's bytes
+  // already resident and to come in, by how: weights read from the
+  // artifact, state restored from spill, the rest (workspace, runtime)
+  // created afresh. Refuses a stale closure.
+  struct SwapRoomSize {
+    std::uint64_t need = 0;
+    std::uint64_t credit = 0;
+    std::uint64_t evicting = 0;
+    std::uint64_t resident = 0;
+    std::uint64_t read = 0;
+    std::uint64_t restored = 0;
+    std::uint64_t created = 0;
+    catalog::Occupancy occupancy;  // as sized
+    std::set<catalog::ExtentId> counted;
+  };
+  Status SizeSwapRoom(const Served& m, std::span<const catalog::ExtentId> out, SwapRoomSize& size);
   // After a swap from `out` to `in` failed partway: what of `in` came in
   // (its weights and state) evicted again and `out` loaded back whole, so
   // `out` stays resident and usable; an error when that could not be done
@@ -3042,6 +3067,39 @@ class Server {
   // so the cheapest of reclaims. The bytes it freed.
   std::uint64_t ReleaseKept(std::uint64_t needed, const Served* last,
                             std::span<const catalog::ExtentId> protect = {});
+  // What ReleaseKept would evict, in its order: listed, not evicted.
+  struct KeptBacking {
+    std::vector<catalog::ExtentId> extents;
+    std::uint64_t bytes = 0;
+  };
+  std::expected<KeptBacking, std::string> ListKeptBacking(
+      std::uint64_t needed, const Served* last, std::span<const catalog::ExtentId> protect = {});
+  // Node diagnostics (M6 D1; runtime/node_diagnostics.h,
+  // docs/runtime-serving.md#node-diagnostics), on the driver's thread
+  // between completed units. The reclaims taken so far, each with why its
+  // victims were chosen (bounded: memory::ReclaimLog).
+  const memory::ReclaimLog& reclaim_log() const { return reclaim_log_; }
+  // The node's memory and every model's residency, now.
+  NodeStatusReport DescribeNode();
+  // What activating `m` now would do: its path (resident, beside the
+  // active models, a swap, a first load), what goes out and what the
+  // reclaim order would take for the rest, from the activation's own
+  // sizing and selection (Activate, MakeRoomForSwap), none of it taken,
+  // as the budget stands (shared mode's raise toward the configured budget
+  // before a swap is not modelled).
+  std::expected<ActivationWhatIf, std::string> WhatIfActivation(Served& m);
+  // What admitting a new conversation of `tokens` prompt tokens on the
+  // running model `m` would take: its state's room in the budget, free or
+  // through the reclaim order (RoomFor's, none of it taken). Changes
+  // nothing: the retention sweep admission's reclaim runs first is not run;
+  // the entries it would end are the order's first (stale) candidates.
+  std::expected<RequestWhatIf, std::string> WhatIfRequest(Llm& m, std::size_t tokens);
+  // `[memory] retained_state_gib` in force: the configuration's, or the
+  // management API's override (nullopt: the configuration's again) until
+  // the process ends. A lower cap trims the entries now (the sweep).
+  std::uint64_t retained_state_gib() const;
+  bool retained_state_overridden() const { return retained_state_gib_override_.has_value(); }
+  void SetRetainedStateGib(std::optional<std::uint64_t> gib);
   // D-102's hang recovery. FenceModel: the model's stream fenced, any
   // request still open on it ended first: proof that nothing it queued
   // still runs (a fence that never completes is the hang ladder's to
@@ -3445,6 +3503,12 @@ class Server {
   // Reclaims that took part of what they needed: a victim gave back less
   // than it counted and the rest could not be covered (memory::RunReclaim).
   std::uint64_t reclaims_cut_short_ = 0;
+  memory::ReclaimLog reclaim_log_;  // why each reclaim took what it took (D1)
+  std::optional<std::uint64_t> retained_state_gib_override_;
+  // The order's selection for `needed` as Reclaim would make it (none of
+  // it taken): the what-if's (WhatIfActivation, WhatIfRequest).
+  ReclaimWhatIf PlanReclaim(std::uint64_t needed, bool states, const Served* running,
+                            std::span<const catalog::ExtentId> protect, bool swap);
   Clock::duration retention_;
   std::uint64_t spill_budget_ = 0;
   memory::SpillWriteBudget spill_writes_;

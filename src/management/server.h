@@ -11,7 +11,11 @@
 //   /llmp/v1/jobs, /llmp/v1/jobs/{id}, /llmp/v1/jobs/{id}/cancel,
 //   /llmp/v1/jobs/{id}/retry; with a trace directory, the trace capture
 //   (management/trace.h): GET /llmp/v1/trace, POST /llmp/v1/trace/start,
-//   POST /llmp/v1/trace/stop, GET and DELETE /llmp/v1/trace/files/{name}
+//   POST /llmp/v1/trace/stop, GET and DELETE /llmp/v1/trace/files/{name};
+//   with a node, its diagnostics and controls (M6 D1, D-150):
+//   GET /llmp/v1/node/status, GET /llmp/v1/node/evictions,
+//   POST /llmp/v1/node/what-if, POST /llmp/v1/node/priority,
+//   POST /llmp/v1/node/memory
 
 #ifndef LLMP_MANAGEMENT_SERVER_H_
 #define LLMP_MANAGEMENT_SERVER_H_
@@ -22,6 +26,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +48,20 @@ struct ManagementHealth {
   std::size_t models_failed = 0;
 };
 
+// A node route's refusal: its status and message.
+struct NodeRefusal {
+  int status = 500;
+  std::string message;
+};
+using NodeReply = std::expected<std::string, NodeRefusal>;
+// Asks the runtime's driver (api::Server::AskNode) with the route's name
+// ("status", "evictions", "what-if", "priority", "memory") and the
+// request's body; the JSON body of a 200, or the refusal. It may wait for
+// the driver's next unit boundary (no time cap, D-102), so it runs on a
+// worker of its own, off the accept loop, and is called from several at
+// once; it must answer (a refusal) once the runtime stops, or Stop() waits.
+using NodeProvider = std::function<NodeReply(std::string_view route, std::string_view body)>;
+
 struct ManagementServerConfig {
   std::string bind_address = "127.0.0.1";
   std::uint16_t port = 8115;  // 0 picks an ephemeral loopback port
@@ -58,6 +77,9 @@ struct ManagementServerConfig {
   std::chrono::milliseconds quiescence_timeout{std::chrono::seconds(5)};
   // Optional live health provider wired to runtime::Server / watchdog Health.
   std::function<ManagementHealth()> health_provider;
+  // The node's diagnostics and controls (M6 D1); empty: no node routes.
+  // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers omit it
+  NodeProvider node{};
 };
 
 class ManagementServer {
@@ -76,8 +98,15 @@ class ManagementServer {
   const std::string& bind_address() const { return config_.bind_address; }
 
  private:
+  // The node routes' answers in flight at once (the runtime's queue bound,
+  // api::Server::kMaxNodeQueries); past it a node route answers 503.
+  static constexpr std::size_t kMaxNodeWorkers = 16;
+
   void AcceptLoop();
-  void HandleConnection(int client_fd);
+  // False when the connection went to a node worker, which closes it.
+  bool HandleConnection(int client_fd);
+  // Joins the node workers that are done (all of them with `all`).
+  void ReapNodeWorkers(bool all);
   bool CheckHostAllowed(std::string_view host_header) const;
   bool CheckBearerAuth(std::string_view auth_header) const;
 
@@ -89,6 +118,12 @@ class ManagementServer {
   std::uint16_t bound_port_ = 0;
   std::atomic<bool> stop_{false};
   std::thread accept_thread_;
+  // The accept loop's (and Stop()'s, once it is joined).
+  struct NodeWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::vector<NodeWorker> node_workers_;
 };
 
 }  // namespace llmp::management

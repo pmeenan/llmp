@@ -246,6 +246,123 @@ void Server::ProcessPendingCloses() {
   WakeIo();
 }
 
+std::expected<std::string, Error> Server::AskNode(std::string_view query, std::string_view body) {
+  auto answer = std::make_shared<NodeAnswer>();
+  answer->mutation = query == "priority" || query == "memory";
+  {
+    const std::scoped_lock lock(mutex_);
+    if (stopping_ || node_closed_) {
+      return std::unexpected(server_detail::Refusal(503, "the runtime is stopping"));
+    }
+    if (options_.stall_fails && !watchdog_.health().healthy)
+      return std::unexpected(server_detail::Unresponsive());
+    if (node_queries_.size() >= kMaxNodeQueries) {
+      return std::unexpected(
+          server_detail::Refusal(503, "node queries are waiting for the driver: retry"));
+    }
+    node_queries_.push_back(
+        {.query = std::string(query), .body = std::string(body), .answer = answer});
+  }
+  ready_.Signal();
+  drained_.notify_all();  // a cohort paused for its readers answers it now
+  std::unique_lock lock(answer->mutex);
+  answer->answered.wait(lock, [&] { return answer->reply.has_value(); });
+  if (!answer->reply)
+    return std::unexpected(server_detail::Refusal(500, "no answer"));  // unreached
+  return std::move(*answer->reply);
+}
+
+void Server::CloseNodeQueries() {
+  const std::scoped_lock lock(mutex_);
+  node_closed_ = true;
+  RefuseNodeQueriesLocked(server_detail::Refusal(503, "the runtime is stopping"));
+}
+
+void Server::ProcessNodeQueries() {
+  std::vector<NodeQuery> queries;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (node_queries_.empty()) return;
+    queries.swap(node_queries_);
+    for (const NodeQuery& q : queries) node_answering_.push_back(q.answer);
+  }
+  // Neither lock is held across the backend's work (D-007). Each query in
+  // turn, so a status after a priority in the same batch sees it.
+  std::vector<ModelPriority> priorities;
+  for (NodeQuery& q : queries) {
+    if (!q.answer->Claim()) continue;  // refused meanwhile: never run
+    if (q.query == "priority") {
+      q.answer->Put(SetPriority(q.body));
+      continue;
+    }
+    priorities.clear();
+    priorities.reserve(models_.size());
+    for (const ModelInfo& model : models_) {
+      priorities.push_back({.alias = model.name,
+                            .background = options_.background_models.contains(model.name),
+                            .configured_background = configured_background_.contains(model.name)});
+    }
+    q.answer->Put(backend_.Diagnose(q.query, q.body, priorities));
+  }
+  const std::scoped_lock lock(mutex_);
+  node_answering_.clear();
+}
+
+void Server::RefuseNodeQueriesLocked(const Error& error) {
+  for (NodeQuery& q : node_queries_) q.answer->Refuse(error);
+  node_queries_.clear();
+  // The batch under way: its reads end refused now; a mutation it has
+  // taken up is answered as it ran.
+  for (const auto& answer : node_answering_) answer->Refuse(error);
+}
+
+std::expected<std::string, Error> Server::SetPriority(std::string_view body) {
+  auto doc = base::json::Parse(body);
+  if (!doc || !doc->root().is_object()) {
+    return std::unexpected(server_detail::Refusal(400, "the body must be a JSON object"));
+  }
+  const auto root = doc->root();
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    if (root.key(i) != "model" && root.key(i) != "max_request_class") {
+      return std::unexpected(server_detail::Refusal(400, "unknown field in a priority"));
+    }
+  }
+  const auto model = root.find("model");
+  if (!model || !model->is_string()) {
+    return std::unexpected(server_detail::Refusal(400, "a priority names its \"model\""));
+  }
+  const std::string name(model->string());
+  if (std::ranges::none_of(models_, [&](const ModelInfo& m) { return m.name == name; })) {
+    return std::unexpected(server_detail::Refusal(404, "no such model"));
+  }
+  const auto ceiling = root.find("max_request_class");
+  if (!ceiling) {
+    return std::unexpected(
+        server_detail::Refusal(400, "a priority sets \"max_request_class\" (null: as configured)"));
+  }
+  bool background = configured_background_.contains(name);
+  if (ceiling->is_string() && ceiling->string() == "background") {
+    background = true;
+  } else if (ceiling->is_string() && ceiling->string() == "interactive") {
+    background = false;
+  } else if (!ceiling->is_null()) {
+    return std::unexpected(server_detail::Refusal(
+        400, R"("max_request_class" is "background", "interactive" or null)"));
+  }
+  if (background) {
+    options_.background_models.insert(name);
+  } else {
+    options_.background_models.erase(name);
+  }
+  std::string out = R"({"model":)";
+  base::json::AppendQuoted(name, out);
+  out += std::format(R"(,"max_request_class":"{}","configured_max_request_class":"{}"}})",
+                     background ? "background" : "interactive",
+                     configured_background_.contains(name) ? "background" : "interactive");
+  out += '\n';
+  return out;
+}
+
 void Server::RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
                                        std::vector<std::uint64_t>* ended) {
   for (const PendingClose& close : pending_closes_) {
@@ -1412,6 +1529,7 @@ std::expected<void, std::string> Server::ServeCooperative(
     }
     // Between units: a close covers the cohort's requests before they retire.
     ProcessPendingCloses();
+    ProcessNodeQueries();
     // Retire before admitting a replacement. The exchange and parsed
     // inputs survive even after their socket disappeared.
     retire(stop);
@@ -1631,7 +1749,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       std::ignore = AwaitReaders(
           [this, &waiting, seen, releasing, yield_due] {
             return enqueued_ == seen && pending_releases_.empty() != releasing &&
-                   pending_closes_.empty() && Clock::now() < yield_due &&
+                   pending_closes_.empty() && node_queries_.empty() && Clock::now() < yield_due &&
                    std::ranges::all_of(
                        waiting,
                        [](const Channel* ch) { return ch->paused && !ch->gone && !ch->stalled; });
@@ -1767,6 +1885,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     ProcessPendingRelease();
     for (;;) {
       ProcessPendingCloses();
+      ProcessNodeQueries();
       ProcessPendingRelease();
       std::optional<Pending> next;
       {
@@ -1790,6 +1909,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       next.reset();
       PublishMetrics();
       ProcessPendingCloses();
+      ProcessNodeQueries();
       ProcessPendingRelease();
       TrimIfOwed();
       if (!result) {
@@ -1842,6 +1962,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     pending_releases_.clear();
     RefusePendingClosesLocked(server_detail::Refusal(503, "the runtime is stopping"), lines,
                               nullptr);
+    RefuseNodeQueriesLocked(server_detail::Refusal(503, "the runtime is stopping"));
     queue_.clear();
   }
   for (const std::string& line : lines) {

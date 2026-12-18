@@ -344,7 +344,8 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
 }
 
 ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& gather,
-                      const TakeReclaim& take, const TakeWeightBatch& weights) {
+                      const TakeReclaim& take, const TakeWeightBatch& weights,
+                      const ReclaimSelected& selected) {
   ReclaimRun run;
   // Every victim tried so far, by kind, owner and handle: taken (gone) or
   // failed, never offered again within this reclaim.
@@ -357,6 +358,7 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
       return tried.contains(std::tuple(c.kind, c.owner, c.id));
     });
     const ReclaimPlan plan = SelectReclaim(candidates, needed - run.freed, below);
+    if (selected) selected(candidates, plan);
     if (!plan.sufficient) {
       run.short_of_need = true;
       if (!partial || plan.victims.empty()) {

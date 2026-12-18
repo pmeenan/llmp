@@ -3162,6 +3162,18 @@ struct FakeRetention {
 
 class FakeBackend final : public api::Backend {
  public:
+  // The node's diagnostics (M6 D1): the query asked last and the priorities
+  // the driver gave it, as the body.
+  std::expected<std::string, api::Error> Diagnose(
+      std::string_view query, std::string_view body,
+      std::span<const rt::ModelPriority> priorities) override {
+    std::string out = std::format(R"({{"query":"{}","body":"{}")", query, body.size());
+    for (const rt::ModelPriority& p : priorities) {
+      out += std::format(R"(,"{}":"{}/{}")", p.alias, p.background ? "background" : "interactive",
+                         p.configured_background ? "background" : "interactive");
+    }
+    return out + "}";
+  }
   // Set before the server starts: chats run through the release machine.
   std::unique_ptr<FakeRetention> retention;
   std::atomic<unsigned> closes{0};
@@ -11525,6 +11537,119 @@ bool IsHandle(const std::string& handle) {
 }
 
 }  // namespace
+
+// The management API's node queries (M6 D1) reach the driver between
+// units and come back: a priority (a model's request class ceiling) is the
+// driver's to apply, null the configuration's again; the rest are the
+// backend's, told the ceilings in force.
+TEST_F(ServerTest, NodeQueriesAreAnsweredByTheDriverAndAPrioritySetsTheCeiling) {
+  Stop();
+  api::ServerOptions options;
+  options.background_models = {"alpha"};
+  Start(options);
+  auto status = server_->AskNode("status", "");
+  ASSERT_TRUE(status) << status.error().message;
+  EXPECT_THAT(*status, HasSubstr(R"("query":"status")"));
+  EXPECT_THAT(*status, HasSubstr(R"("alpha":"background/background")"));
+  auto set = server_->AskNode("priority", R"({"model":"alpha","max_request_class":"interactive"})");
+  ASSERT_TRUE(set) << set.error().message;
+  EXPECT_EQ(*set,
+            "{\"model\":\"alpha\",\"max_request_class\":\"interactive\","
+            "\"configured_max_request_class\":\"background\"}\n");
+  status = server_->AskNode("what-if", R"({"model":"alpha"})");
+  ASSERT_TRUE(status);
+  EXPECT_THAT(*status, HasSubstr(R"("alpha":"interactive/background")"));
+  EXPECT_THAT(*status, HasSubstr(R"("body":"17")"));
+  set = server_->AskNode("priority", R"({"model":"image","max_request_class":"background"})");
+  ASSERT_TRUE(set);
+  set = server_->AskNode("priority", R"({"model":"alpha","max_request_class":null})");
+  ASSERT_TRUE(set);
+  status = server_->AskNode("status", "");
+  ASSERT_TRUE(status);
+  EXPECT_THAT(*status, HasSubstr(R"("alpha":"background/background")"));
+  EXPECT_THAT(*status, HasSubstr(R"("image":"background/interactive")"));
+  // Refusals: no such model, a bad ceiling, an unknown or missing field.
+  const auto refused = [&](std::string_view body) {
+    auto r = server_->AskNode("priority", body);
+    return r ? 200 : r.error().status;
+  };
+  EXPECT_EQ(refused(R"({"model":"nobody","max_request_class":null})"), 404);
+  EXPECT_EQ(refused(R"({"model":"alpha","max_request_class":"urgent"})"), 400);
+  EXPECT_EQ(refused(R"({"model":"alpha","max_request_class":null,"x":1})"), 400);
+  EXPECT_EQ(refused(R"({"model":"alpha"})"), 400);
+  EXPECT_EQ(refused("[]"), 400);
+  // Once the runtime stops (or its node queries close), a query is
+  // refused, never left waiting.
+  server_->CloseNodeQueries();
+  auto closed = server_->AskNode("status", "");
+  ASSERT_FALSE(closed);
+  EXPECT_EQ(closed.error().status, 503);
+  Stop();
+  auto late = server_->AskNode("status", "");
+  ASSERT_FALSE(late);
+  EXPECT_EQ(late.error().status, 503);
+}
+
+// No time cap (D-102): queries asked while a unit holds the driver wait
+// for its end, then are answered in order, each seeing the ones before it
+// (a status behind a priority in the same batch reports the new ceiling).
+TEST_F(ServerTest, NodeQueriesWaitForTheUnitAndAnswerInOrder) {
+  Stop();
+  backend_.release.store(false);
+  api::ServerOptions options;
+  options.background_models = {"alpha"};
+  Start(options);
+  const int hung = Connect(Post(Chat("hang")));
+  WaitStarted();
+  std::expected<std::string, api::Error> set = std::unexpected(api::Error{});
+  std::expected<std::string, api::Error> status = std::unexpected(api::Error{});
+  std::thread first([&] {
+    set = server_->AskNode("priority", R"({"model":"alpha","max_request_class":"interactive"})");
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  std::thread second([&] { status = server_->AskNode("status", ""); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  backend_.release.store(true);
+  first.join();
+  second.join();
+  ASSERT_TRUE(set) << set.error().message;
+  ASSERT_TRUE(status) << status.error().message;
+  EXPECT_THAT(*status, HasSubstr(R"("alpha":"interactive/background")"));
+  std::string response;
+  EXPECT_THAT(ReadResponse(hung, response), StartsWith("HTTP/1.1 200 OK"));
+  (void)::close(hung);
+}
+
+// With stall_fails, a stall refuses the node queries waiting (503, as the
+// requests queued) and never runs a refused mutation; while the backend is
+// unhealthy a new query is refused at once.
+TEST_F(ServerTest, AStallRefusesWaitingNodeQueriesAndNeverRunsThem) {
+  Stop();
+  backend_.release.store(false);
+  api::ServerOptions options;
+  options.stall = std::chrono::milliseconds(500);
+  options.stall_fails = true;
+  options.background_models = {"alpha"};
+  Start(options);
+  const int hung = Connect(Post(Chat("hang")));
+  WaitStarted();
+  auto set = server_->AskNode("priority", R"({"model":"alpha","max_request_class":"interactive"})");
+  ASSERT_FALSE(set);
+  EXPECT_EQ(set.error().status, 503);
+  EXPECT_FALSE(BackendHealth().healthy);
+  auto status = server_->AskNode("status", "");
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error().status, 503);
+  backend_.release.store(true);
+  ASSERT_TRUE(WaitFor([&] { return BackendHealth().healthy; }));
+  status = server_->AskNode("status", "");
+  ASSERT_TRUE(status) << status.error().message;
+  EXPECT_THAT(*status, HasSubstr(R"("alpha":"background/background")"));  // never applied
+  std::string response;
+  (void)ReadResponse(hung, response);
+  (void)::close(hung);
+  Stop();
+}
 
 // Unmodified clients: a backend that issues no handle sends no header.
 TEST_F(ServerTest, NoContinuationHeaderWithoutAHandle) {

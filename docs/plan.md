@@ -1085,6 +1085,20 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             ([runtime-serving.md](runtime-serving.md#trace-capture)); an
             A→B→A capture (Qwen2.5-0.5B FP16 ↔ EXL3 4.0bpw) validated on
             `spark` 2026-12-15: 1,993 events, no drops, 16 page-in rows.
+      - [x] **Status, the admission what-if, eviction explanations and
+            management controls** (slice D1, D-150): `/llmp/v1/node/`
+            `status`, `what-if` (a model's activation or a new prompt's
+            room, from the activation's sizing and the reclaim order's
+            selection, taking nothing), `evictions` (each reclaim's
+            explanation, recorded from its selection, bounded) and the
+            runtime overrides `priority` (`max_request_class`) and `memory`
+            (`retained_state_gib`)
+            ([runtime-serving.md](runtime-serving.md#node-diagnostics));
+            validated 2026-12-18 on Qwen2.5-0.5B FP16 ↔ EXL3 4.0bpw
+            (`NodeDiagnosticsGpu`, `spark` and the RTX 3080 Ti): the
+            what-if's path, outgoing model, written-back bytes and weights
+            read match the activation that follows, and the order's
+            selection matches the reclaim it then records.
       - [ ] **vLLM-compatible Prometheus `/metrics` for sparkDash** (owner,
             2026-10-22; D-044): this item's first slice. The snapshot and
             its text (slice A2) and the route with its counting hooks (slice

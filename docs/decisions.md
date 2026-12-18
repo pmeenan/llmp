@@ -39,6 +39,56 @@ one Spark and on two.
 
 ---
 
+## D-150: Node diagnostics and controls through the management API: status, the admission what-if, eviction explanations, priority and `M_state`  (2026-12-18, status: proposed — orchestrator for M6 slice D1 under D-064's public-surface rules; implements plan.md's M6 diagnostics item)
+
+**Decision.** The local management listener (D-064: its Host and browser
+guards, optional bearer token, JSON content type on mutations) gains five
+routes under `/llmp/v1/node/`: `GET status`, `POST what-if`, `GET
+evictions`, `POST priority`, `POST memory` (runtime-serving.md "Node
+diagnostics" has the bodies and fields).
+
+- **One source of truth.** The management thread never reads serving state:
+  each query is a bounded mailbox entry (16) the serving driver answers
+  between units or when idle, however long the unit runs (D-102: no time
+  cap); only the driver's side refuses (503: the bound, a stall that fails
+  its requests, a stop), and a control it has taken up is always answered
+  as it ran. Node queries run on management workers of their own (at most
+  16), so the listener's other routes stay answered. The what-if runs the activation's own sizing and the reclaim
+  order's own gather and selection, changing nothing (no sweep, rates
+  folded into a copy); there is no parallel estimator to drift from the
+  policy.
+- **Explanations are recorded at reclaim time** from the selection the
+  order actually made (a `RunReclaim` observer), aggregated by kind and
+  model with fixed row bounds, into a ring of 64 records (only reclaims
+  that chose a victim): memory is bounded whatever the reclaim rate, and
+  the oldest are dropped and counted.
+- **Controls are runtime overrides,** lost at exit and reset by `null`:
+  `priority` sets a model's `max_request_class` (D-149) and `memory` sets
+  `[memory] retained_state_gib` (D-055's `M_state`, swept at once). Writing
+  them back to the configuration, weight pins and per-model quotas are not
+  part of this surface (features.md defers quotas).
+- **Privacy (D-014):** aliases, integers, rates and the code's own reason
+  texts; no prompt, output, token or state content.
+
+**Context.** plan.md's M6 diagnostics item asks for status, the admission
+what-if, eviction explanations and management controls for priorities,
+residency policies and trace capture (D-147 took the last). The reclaim
+order (D-055, rule 11's cost-per-byte policy) is the hardest decision to
+see from outside; its own selection is the only honest explanation of it.
+
+**Consequences.** Additive management surface (D-062). A query waits for
+the driver's next boundary, so a long unit delays its answer as long as the
+unit runs (a client wanting less sets its own timeout); the driver's cost is
+one mutex check per loop. The what-if models one reclaim
+round and the budget as it stands (runtime-serving.md lists the gaps).
+
+**Reopen if.** Controls need to persist (then they belong in the
+configuration with `llmp config`), units grow long enough that node
+answers need a path that does not wait for the driver, or M4's cluster
+needs node queries through the conductor.
+
+---
+
 ## D-149: Request control on the wire: `llmp-request-class`, `llmp-max-queue-wait`, `llmp-progress` and a model's `max_request_class`  (2026-12-17, status: accepted (owner, 2026-12-17) — M6 slice B3 under D-062's extension naming; fixes the wire names D-042 left to M6's API design within D-045, D-069 and D-102)
 
 **Decision.** Every chat-shaped route takes three optional request headers,

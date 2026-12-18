@@ -150,6 +150,7 @@ Server::Server(Backend& backend, ServerOptions options)
       io_wake_(platform::Waker::Open()),
       ready_(platform::Waker::Open()),
       watchdog_(options_.stall, Clock::now()) {
+  configured_background_ = options_.background_models;
   video_jobs_.set_retention_seconds(options_.video_job_retention.count());
   if (!options_.video_job_spill_dir.empty()) {
     video_jobs_.set_spill_dir(options_.video_job_spill_dir);
@@ -386,6 +387,7 @@ void Server::FailStalledLocked(Clock::duration idle, std::vector<std::uint64_t>&
     }
     pending_releases_.clear();
     RefusePendingClosesLocked(Unresponsive(), lines, &ended);
+    RefuseNodeQueriesLocked(Unresponsive());
   }
   drained_.notify_all();  // a paused request ends too
 }

@@ -26,6 +26,7 @@
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/engine_video.h"
+#include "runtime/node_diagnostics.h"
 #include "runtime/serving_trace.h"
 #include "runtime/voice.h"
 
@@ -2554,6 +2555,75 @@ void NodeBackend::SampleMetrics(metrics::Metrics& metrics) {
   charged(metrics::MemoryPart::kPlanFloor) = server_.plan_floor_bytes();
   charged(metrics::MemoryPart::kRequest) = server_.node().request_charged();
   charged(metrics::MemoryPart::kToken) = server_.node().token_charged();
+}
+
+std::expected<std::string, api::Error> NodeBackend::Diagnose(
+    std::string_view query, std::string_view body, std::span<const ModelPriority> priorities) {
+  std::vector<std::string> names;
+  for (const auto& served : server_.models()) names.push_back(served->name());
+  if (query == "status") return RenderStatus(server_.DescribeNode(), priorities);
+  if (query == "evictions") return RenderReclaimLog(server_.reclaim_log(), names);
+  if (query != "what-if" && query != "memory")
+    return std::unexpected(Failure(404, "no such route"));
+  auto doc = base::json::Parse(body);
+  if (!doc || !doc->root().is_object()) {
+    return std::unexpected(Failure(400, "the body must be a JSON object"));
+  }
+  const auto root = doc->root();
+  if (query == "memory") {
+    // A residency policy (D-055's M_state): `[memory] retained_state_gib`
+    // in force until the process ends; null, the configuration's again.
+    if (root.size() != 1 || root.key(0) != "retained_state_gib") {
+      return std::unexpected(Failure(400, "the body sets \"retained_state_gib\" alone"));
+    }
+    const auto value = root.member(0);
+    std::optional<std::uint64_t> gib;
+    if (!value.is_null()) {
+      gib = value.uint64();
+      // The configuration's bounds (config::NodeConfig, `[memory]`).
+      constexpr std::uint64_t kMostGib = 1048576;
+      if (!gib || *gib > kMostGib) {
+        return std::unexpected(
+            Failure(400, "\"retained_state_gib\" is an integer from 0 to 1048576, or null"));
+      }
+    }
+    server_.SetRetainedStateGib(gib);
+    return std::format(
+        "{{\"retained_state_gib\":{},\"configured_retained_state_gib\":{},\"overridden\":{},"
+        "\"cap_bytes\":{}}}\n",
+        server_.retained_state_gib(), config_.memory.retained_state_gib.value,
+        server_.retained_state_overridden() ? "true" : "false", server_.RetainedCap());
+  }
+  // The admission what-if: {"model": NAME} for its activation, with
+  // "tokens": N for a new conversation's prompt on it once it runs.
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    if (root.key(i) != "model" && root.key(i) != "tokens") {
+      return std::unexpected(Failure(400, "unknown field in a what-if"));
+    }
+  }
+  const auto model = root.find("model");
+  if (!model || !model->is_string()) {
+    return std::unexpected(Failure(400, "a what-if names its \"model\""));
+  }
+  Served* const m = server_.Find(model->string());
+  if (m == nullptr) return std::unexpected(Failure(404, "no such model"));
+  if (const auto tokens = root.find("tokens"); tokens) {
+    const auto count = tokens->uint64();
+    if (!count || *count == 0) {
+      return std::unexpected(Failure(400, "\"tokens\" is a positive integer"));
+    }
+    if (!m->llm()) return std::unexpected(Failure(400, "\"tokens\" applies to a language model"));
+    auto& l = static_cast<Llm&>(*m);
+    if (*count > l.context()) {
+      return std::unexpected(Failure(400, "\"tokens\" exceeds the model's context"));
+    }
+    auto what_if = server_.WhatIfRequest(l, static_cast<std::size_t>(*count));
+    if (!what_if) return std::unexpected(Failure(409, what_if.error()));
+    return RenderRequestWhatIf(m->name(), *what_if, names);
+  }
+  auto what_if = server_.WhatIfActivation(*m);
+  if (!what_if) return std::unexpected(Failure(500, what_if.error()));
+  return RenderActivationWhatIf(m->name(), *what_if, names);
 }
 
 std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(

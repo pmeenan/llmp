@@ -36,6 +36,7 @@
 #include "base/json.h"
 #include "expected_error.h"
 #include "runtime/metrics.h"
+#include "runtime/node_diagnostics.h"
 #include "runtime/service_backend.h"
 #include "runtime/serving.h"
 #include "v1_frozen.h"
@@ -368,6 +369,171 @@ TEST_F(BreakdownServingGpu, EachTurnsSwapIsItsPagingAndItsUnitsItsCompute) {
   // activation took of it (possibly nothing, when the budget held both).
   EXPECT_GT(a.exchange.paged.read_bytes, 0U);
   EXPECT_GT(b.exchange.paged.read_bytes, 0U);
+}
+
+}  // namespace
+
+namespace llmp::runtime {
+// The reclaim order's selection for a need, as Reclaim would make it (M6
+// D1's what-if), none of it taken.
+struct ServerTestAccess {
+  static ReclaimWhatIf Plan(Server& s, std::uint64_t needed) {
+    return s.PlanReclaim(needed, true, nullptr, {}, /*swap=*/false);
+  }
+};
+}  // namespace llmp::runtime
+
+namespace {
+
+// The node's diagnostics (M6 D1) on real weights, through the backend's
+// management queries as the driver answers them: each activation's
+// what-if names the path, what goes out and what is read, and the swap
+// that follows reads exactly that; the status follows the swaps; a
+// reclaim takes the victims the what-if named for the same need, and its
+// explanation is in the log. Aliases, reasons and numbers only (D-014).
+class NodeDiagnosticsGpu : public MetricsServingGpu {
+ protected:
+  void SetUp() override {
+    options_.single_resident_control = true;  // every activation a swap
+    SetUpServer();
+  }
+  // A query's answer, parsed (the answer kept alive with it).
+  struct Answer {
+    std::string text;
+    json::Document doc;
+  };
+  Answer Ask(std::string_view query, std::string_view body) {
+    auto answered = backend_->Diagnose(query, body, {});
+    EXPECT_TRUE(answered) << query << ": " << (answered ? "" : answered.error().message);
+    Answer a{.text = answered ? *answered : std::string("{}"), .doc = {}};
+    auto parsed = json::Parse(a.text);
+    EXPECT_TRUE(parsed) << a.text;
+    if (parsed) a.doc = std::move(*parsed);
+    return a;
+  }
+  static std::uint64_t U(const json::Value& v, std::string_view name) {
+    const auto found = v.find(name);
+    return found && found->uint64() ? *found->uint64() : ~std::uint64_t{0};
+  }
+  static std::string_view S(const json::Value& v, std::string_view name) {
+    const auto found = v.find(name);
+    return found ? found->string() : std::string_view{};
+  }
+  static bool B(const json::Value& v, std::string_view name) {
+    const auto found = v.find(name);
+    return found && found->boolean();
+  }
+};
+
+TEST_F(NodeDiagnosticsGpu, TheWhatIfIsTheDecisionTheNodeThenMakes) {
+  backend_->SampleMetrics(registry_);
+  registry_.Publish();
+  // Nothing runs: A's first load reads its closure.
+  const Answer a_if = Ask("what-if", R"({"model":"a"})");
+  const json::Value a_root = a_if.doc.root();
+  EXPECT_EQ(S(a_root, "path"), "first_load") << a_if.text;
+  EXPECT_TRUE(B(a_root, "admitted")) << a_if.text;
+  const std::uint64_t a_read = U(a_root, "read_bytes");
+  EXPECT_GT(a_read, 0U);
+  const std::uint64_t read0 = Node().swap_read_bytes;
+  const std::string first =
+      std::format(R"({{"role":"user","content":{}}})", Quoted("Name three colors."));
+  CountingExchange a_turn;
+  ASSERT_TRUE(Turn("a", first, a_turn));
+  // The weights it named came in; the bytes read are their files' (the
+  // backing rounds each extent up to the allocation granule).
+  const Answer loaded = Ask("status", "");
+  EXPECT_EQ(U(loaded.doc.root().find("models")->at(0), "weight_resident_bytes"), a_read)
+      << loaded.text;
+  EXPECT_GT(Node().swap_read_bytes - read0, 0U);
+  EXPECT_LE(Node().swap_read_bytes - read0, a_read + U(a_root, "restore_bytes"));
+
+  // A runs with a conversation: B's activation is a swap sending A out,
+  // its state written back, B's closure read.
+  const Answer b_if = Ask("what-if", R"({"model":"b"})");
+  const json::Value b_root = b_if.doc.root();
+  EXPECT_EQ(S(b_root, "path"), "swap") << b_if.text;
+  EXPECT_TRUE(B(b_root, "admitted")) << b_if.text;
+  ASSERT_TRUE(b_root.find("out").has_value());
+  ASSERT_EQ(b_root.find("out")->size(), 1U);
+  EXPECT_EQ(b_root.find("out")->at(0).string(), "a");
+  // Its conversation written back, or dropped where the spill write
+  // budget's value gate says recomputing it is cheaper.
+  EXPECT_TRUE(U(b_root, "written_back_bytes") > 0 || U(b_root, "dropped_conversations") > 0)
+      << b_if.text;
+  const std::uint64_t b_read = U(b_root, "read_bytes");
+  EXPECT_GT(b_read, 0U);
+  // A request's room is decided once its model runs.
+  EXPECT_FALSE(backend_->Diagnose("what-if", R"({"model":"b","tokens":64})", {}));
+  const std::uint64_t read1 = Node().swap_read_bytes;
+  CountingExchange b_turn;
+  ASSERT_TRUE(Turn("b", std::format(R"({{"role":"user","content":{}}})", Quoted("Count to five.")),
+                   b_turn));
+  EXPECT_GT(Node().swap_read_bytes - read1, 0U);
+  EXPECT_LE(Node().swap_read_bytes - read1, b_read + U(b_root, "restore_bytes"));
+
+  // The status follows: B runs whole, A went out with its state on disk.
+  const Answer status = Ask("status", "");
+  const json::Value node = *status.doc.root().find("node");
+  EXPECT_GT(U(node, "budget_bytes"), 0U) << status.text;
+  EXPECT_GT(U(*node.find("occupancy"), "total_bytes"), 0U);
+  const json::Value models = *status.doc.root().find("models");
+  ASSERT_EQ(models.size(), 2U);
+  EXPECT_EQ(S(models.at(0), "model"), "a");
+  EXPECT_FALSE(B(models.at(0), "running"));
+  EXPECT_FALSE(B(models.at(0), "active"));
+  // What the what-if said went to disk did (a copy stays resident until
+  // the room is needed: release is not eviction, D-007).
+  EXPECT_EQ(U(models.at(0), "state_spilled_bytes"), U(b_root, "written_back_bytes"))
+      << status.text << b_if.text;
+  EXPECT_EQ(B(models.at(0), "written_back"), U(b_root, "written_back_bytes") > 0);
+  EXPECT_EQ(S(models.at(1), "model"), "b");
+  EXPECT_TRUE(B(models.at(1), "running"));
+  EXPECT_EQ(U(models.at(1), "weight_resident_bytes"), U(models.at(1), "weight_bytes"));
+  EXPECT_EQ(U(models.at(1), "weight_resident_bytes"), b_read) << b_if.text;
+  const Answer request = Ask("what-if", R"({"model":"b","tokens":64})");
+  EXPECT_GT(U(request.doc.root(), "state_bytes"), 0U) << request.text;
+  EXPECT_TRUE(B(request.doc.root(), "admitted")) << request.text;
+
+  // The order's selection for 64 MiB, then the reclaim itself: the same
+  // victims, explained in the log.
+  constexpr std::uint64_t kNeed = std::uint64_t{64} << 20U;
+  const rt::ReclaimWhatIf plan = rt::ServerTestAccess::Plan(*server_, kNeed);
+  const std::uint64_t freed = server_->Reclaim(kNeed, true, "a diagnostics test");
+  EXPECT_GE(freed, kNeed);
+  ASSERT_FALSE(server_->reclaim_log().records().empty());
+  const llmp::memory::ReclaimRecord& took = server_->reclaim_log().records().back();
+  EXPECT_EQ(took.why, "a diagnostics test");
+  EXPECT_EQ(took.first, plan.empty_backing);
+  ASSERT_EQ(plan.selection.rounds, 1U);
+  EXPECT_TRUE(plan.selection.sufficient);
+  ASSERT_EQ(took.explanation.victims.size(), plan.selection.victims.size());
+  for (std::size_t i = 0; i < plan.selection.victims.size(); ++i) {
+    const auto& want = plan.selection.victims[i];
+    const auto& got = took.explanation.victims[i];
+    EXPECT_EQ(got.kind, want.kind) << i;
+    EXPECT_EQ(got.owner, want.owner) << i;
+    EXPECT_EQ(got.count, want.count) << i;
+    EXPECT_EQ(got.bytes, want.bytes) << i;
+  }
+  const Answer log = Ask("evictions", "");
+  EXPECT_TRUE(log.text.contains("a diagnostics test")) << log.text;
+
+  // M_state, set and restored: the cap follows.
+  const Answer zero = Ask("memory", R"({"retained_state_gib":0})");
+  EXPECT_TRUE(B(zero.doc.root(), "overridden")) << zero.text;
+  EXPECT_EQ(U(zero.doc.root(), "cap_bytes"), 0U);
+  const Answer back = Ask("memory", R"({"retained_state_gib":null})");
+  EXPECT_FALSE(B(back.doc.root(), "overridden")) << back.text;
+  EXPECT_EQ(U(back.doc.root(), "retained_state_gib"), config_.memory.retained_state_gib.value);
+  EXPECT_FALSE(backend_->Diagnose("memory", R"({"retained_state_gib":-1})", {}));
+  EXPECT_FALSE(backend_->Diagnose("memory", R"({"other":1})", {}));
+
+  // Names and numbers only: no prompt or output text.
+  for (const std::string& said : {status.text, a_if.text, b_if.text, log.text}) {
+    for (const std::string_view text : {"colors", "five"}) EXPECT_FALSE(said.contains(text));
+    if (!a_turn.text.empty()) EXPECT_FALSE(said.contains(a_turn.text));
+  }
 }
 
 }  // namespace
