@@ -28,6 +28,42 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-136: Mistral Small 4's greedy output follows its verify's width on raw text: a near-tie regime, not a verify defect  (2026-12-18, status: wontfix)
+
+**Environment:** `spark-b`, GB10, main `3525d19ec`, `spark-native` narrowed to
+sm_121; `mistral4-mxfp4_moe` (`017caadc…`), C1 literal completions of S3's
+8,000-character raw-text prompt, greedy, `ignore_eos` (M6 F56).
+
+**Observed:** with history drafts on (the default since M3.9), identical
+requests in one server gave different tokens and log-probabilities (F52: 0.42
+nats on one token, an end-of-sequence log-probability 0.69 nats or more below
+plain); with `history_rows` 0 every repeat was bit-identical.
+
+**Cause:** three things compose. (1) A repeat drafts from the cross-request
+history pool its predecessors filled, and the verify width comes from measured
+costs (RE-107), so identical requests run different waves. (2) From five rows
+a verify takes Q8_1-activation products for the Q8_0 weights where decode
+keeps F32 (`Q8VectorPriority`), so its rows differ from decode's (mean |dNLL|
+about 0.05-0.09 on prose); Mistral 4 claims no exact verify. (3) On S3's prompt
+the model is at an end-of-sequence-against-continuing near tie at most
+positions (llama.cpp's own top-1 is end-of-sequence at 1,149 of 1,591 prompt
+positions), so any arithmetic change moves greedy tokens. Against llama.cpp
+v0.6.0's one-row truth every llmp arm stays within the reference's own 8-,
+16- and 512-row spread on prose (mean |dNLL| 0.09-0.10 against 0.09-0.15).
+On S3's prompt the arms bracket the reference (0.65-0.89 against 0.83-0.87:
+verify 5 rows 3% above its worst, decode and 4 rows far below); verify 16
+rows changes 320 argmaxes against its 161-170, all end-of-sequence near ties
+at 0.5-1 nat, while scoring the actual text better than the truth (mean NLL
+3.10 against 3.51). Nothing is fixed in the kernels.
+
+**Lesson:** a run-to-run difference with history drafts on is a composition
+change until shown otherwise; compare at a fixed composition (`history_rows`
+0) or against a truth within its own spread, never against plain decode, and
+read the prompt's own entropy first: a raw-text prompt to an instruct model
+can be a near tie at every position. Report and gate:
+[F56](experiments/m6-f56-mistral4-verify/README.md),
+`Mistral4VerifyQualityGpu`.
+
 ## RE-135: DeepSeek V4's bit-for-bit fixtures ran DSpark's hybrid history drafts, and a failed publication screen kept its 100 GiB server  (2026-12-18, status: fixed)
 
 **Environment:** `spark-b`, GB10, main at `653ddc5ae`, `spark-native` narrowed

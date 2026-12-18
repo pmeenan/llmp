@@ -36,7 +36,9 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -106,10 +108,18 @@ constexpr std::string_view kDefaultCorpus =
 struct Options {
   std::string artifact_path;
   std::uint32_t tokens = 256;
+  bool tokens_given = false;
   std::vector<std::uint32_t> widths{2, 4, 8, 16};
   std::uint32_t iters = 20;
   std::uint32_t context = 4096;
   bool exact = false;
+  // Teacher-forced IDs from a file (whitespace-separated) instead of the
+  // built-in corpus; --tokens then defaults to all of them.
+  std::string ids_path;
+  // Per-row scores as JSON lines (decode and each width: the next ID's
+  // log-probability, the argmax and its log-probability) from row dump_from.
+  std::string dump_path;
+  std::uint32_t dump_from = 0;
 };
 
 void PrintUsage() {
@@ -119,7 +129,10 @@ void PrintUsage() {
             << "  --widths <csv>      verify row widths >= 2 (default: 2,4,8,16)\n"
             << "  --iters <N>         timed iterations per width (default: 20)\n"
             << "  --context <N>       context length cap (default: 4096)\n"
-            << "  --exact             use row-invariant exact verify plans (D-092)\n";
+            << "  --exact             use row-invariant exact verify plans (D-092)\n"
+            << "  --ids <path>        teacher-forced token IDs (whitespace-separated)\n"
+            << "  --dump <path>       per-row scores as JSON lines\n"
+            << "  --dump-from <N>     first row dumped (default: 0)\n";
 }
 
 bool ParseU32(std::string_view s, std::uint32_t& out) {
@@ -166,6 +179,7 @@ bool ParseArgs(int argc, char** argv, Options& opts) {
     } else if (arg == "--tokens") {
       auto v = need_value(arg);
       if (!v || !ParseU32(*v, opts.tokens) || opts.tokens < 2U) return false;
+      opts.tokens_given = true;
     } else if (arg == "--widths") {
       auto v = need_value(arg);
       if (!v || !ParseWidths(*v, opts.widths)) return false;
@@ -177,6 +191,17 @@ bool ParseArgs(int argc, char** argv, Options& opts) {
       if (!v || !ParseU32(*v, opts.context) || opts.context < 16U) return false;
     } else if (arg == "--exact") {
       opts.exact = true;
+    } else if (arg == "--ids") {
+      auto v = need_value(arg);
+      if (!v) return false;
+      opts.ids_path = std::string(*v);
+    } else if (arg == "--dump") {
+      auto v = need_value(arg);
+      if (!v) return false;
+      opts.dump_path = std::string(*v);
+    } else if (arg == "--dump-from") {
+      auto v = need_value(arg);
+      if (!v || !ParseU32(*v, opts.dump_from)) return false;
     } else {
       std::cerr << "unknown argument: " << arg << "\n";
       return false;
@@ -255,6 +280,41 @@ double LogSumExp(std::span<const float> v) {
     if (std::isfinite(x)) s += std::exp(static_cast<double>(x) - m);
   }
   return m + std::log(s);
+}
+
+// One row's scores for --dump: the next ID's log-probability, the argmax
+// and its log-probability, and the runner-up's.
+struct RowScore {
+  double target_lp = NAN;
+  std::int64_t argmax = -1;
+  double argmax_lp = NAN;
+  double second_lp = NAN;
+};
+
+RowScore ScoreRow(std::span<const float> logits, std::optional<std::int32_t> target) {
+  RowScore r;
+  const double lse = LogSumExp(logits);
+  std::size_t best = 0;
+  for (std::size_t j = 1; j < logits.size(); ++j)
+    if (logits[j] > logits[best]) best = j;
+  double second = -INFINITY;
+  for (std::size_t j = 0; j < logits.size(); ++j)
+    if (j != best) second = std::max(second, static_cast<double>(logits[j]));
+  r.argmax = static_cast<std::int64_t>(best);
+  r.argmax_lp = static_cast<double>(logits[best]) - lse;
+  r.second_lp = second - lse;
+  if (target && *target >= 0 && std::cmp_less(*target, logits.size()))
+    r.target_lp = static_cast<double>(logits[static_cast<std::size_t>(*target)]) - lse;
+  return r;
+}
+
+// A row no step scored (past a width's last whole step) prints nulls.
+std::string ScoreJson(const RowScore& r) {
+  const auto number = [](double v) {
+    return std::isfinite(v) ? std::format("{:.6f}", v) : std::string("null");
+  };
+  return std::format(R"({{"lp":{},"argmax":{},"argmax_lp":{},"second_lp":{}}})",
+                     number(r.target_lp), r.argmax, number(r.argmax_lp), number(r.second_lp));
 }
 
 struct WidthResult {
@@ -399,6 +459,24 @@ int main(int argc, char** argv) {
     PrintUsage();
     return 2;
   }
+  std::vector<std::int32_t> given_ids;
+  if (!opts.ids_path.empty()) {
+    std::ifstream in(opts.ids_path);
+    std::int64_t id = 0;
+    while (in >> id) {
+      if (id < 0 || id > std::numeric_limits<std::int32_t>::max()) {
+        std::cerr << "--ids holds an ID out of range: " << id << "\n";
+        return 2;
+      }
+      given_ids.push_back(static_cast<std::int32_t>(id));
+    }
+    if (given_ids.size() < 2U || !in.eof()) {
+      std::cerr << "--ids must hold at least two whitespace-separated IDs\n";
+      return 2;
+    }
+    if (!opts.tokens_given || opts.tokens > given_ids.size())
+      opts.tokens = static_cast<std::uint32_t>(given_ids.size());
+  }
 
   std::error_code path_ec;
   fs::path artifact_dir = fs::weakly_canonical(opts.artifact_path, path_ec);
@@ -482,8 +560,13 @@ int main(int argc, char** argv) {
         std::min<std::uint32_t>(parts->config.max_verify_rows, wanted_max_verify);
     const std::uint32_t vocab =
         parts->choice_vocabulary > 0U ? parts->choice_vocabulary : parts->logit_width;
-    const std::vector<std::int32_t> ids = BuildTokenSequence(
-        *parts->target_artifact, vocab, opts.tokens + std::max<std::uint32_t>(1U, effective_max_verify));
+    std::vector<std::int32_t> ids =
+        given_ids.empty()
+            ? BuildTokenSequence(*parts->target_artifact, vocab,
+                                 opts.tokens + std::max<std::uint32_t>(1U, effective_max_verify))
+            : given_ids;
+    // Rows past --tokens are only ever read by the timing pass.
+    ids.resize(opts.tokens + std::max<std::uint32_t>(1U, effective_max_verify), ids.back());
 
     auto created =
         en::ModelRunner::Create(node, std::move(parts->config), std::move(parts->source), 0, 0);
@@ -544,7 +627,17 @@ int main(int argc, char** argv) {
           (vocab > 0U && vocab < row_vocab) ? static_cast<std::size_t>(vocab) : row_vocab;
 
       // 2. Multi-row verify equivalence for each requested width.
+      const bool dumping = !opts.dump_path.empty();
+      std::vector<std::vector<RowScore>> dumped(dumping ? opts.widths.size() + 1U : 0U);
+      if (dumping) {
+        dumped[0].resize(opts.tokens);
+        for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos)
+          dumped[0][pos] = ScoreRow(
+              std::span<const float>(baseline[pos]).subspan(0, compare_vocab),
+              pos + 1U < opts.tokens ? std::optional<std::int32_t>{ids[pos + 1U]} : std::nullopt);
+      }
       for (const std::uint32_t w : opts.widths) {
+        if (dumping) dumped[1U + results.size()].resize(opts.tokens);
         WidthResult res{};
         res.width = w;
         if (w > effective_max_verify) {
@@ -610,6 +703,10 @@ int main(int argc, char** argv) {
               return std::unexpected(
                   std::format("width {} pos {}: {}", w, pos, acc_ok.error()));
             }
+            if (dumping && pos >= opts.dump_from)
+              dumped[1U + results.size()][pos] = ScoreRow(
+                  std::span<const float>(multi_logits).subspan(r * row_vocab, compare_vocab),
+                  target_tok);
             ++compared;
           }
           p += step_rows;
@@ -624,6 +721,19 @@ int main(int argc, char** argv) {
                           : 0.0;
         res.hard_argmax_mismatches = hard_mismatches;
         results.push_back(std::move(res));
+      }
+
+      if (dumping) {
+        std::ofstream out(opts.dump_path);
+        for (std::uint32_t pos = opts.dump_from; pos < opts.tokens; ++pos) {
+          std::string line = std::format(R"({{"pos":{},"next":{},"decode":{})", pos,
+                                         pos + 1U < opts.tokens ? ids[pos + 1U] : -1,
+                                         ScoreJson(dumped[0][pos]));
+          for (std::size_t i = 0; i < opts.widths.size(); ++i)
+            line += std::format(R"(,"w{}":{})", opts.widths[i], ScoreJson(dumped[1U + i][pos]));
+          out << line << "}\n";
+        }
+        if (!out) return std::unexpected("--dump: the file could not be written");
       }
 
       // 3. Steady-state timing pass at fixed `past` to measure plain_ms, c0, c1.

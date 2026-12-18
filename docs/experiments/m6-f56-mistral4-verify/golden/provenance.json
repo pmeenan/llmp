@@ -1,0 +1,50 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf",
+     "sha256": "a46511af19832459a6a967c5a259d5b824c808017d33683d281fa0144c690009",
+     "size": 7875616
+    },
+    {
+     "path": "MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00002-of-00003.gguf",
+     "sha256": "89ab81ea411fff16829a2b79632225f844ca4b4386d5c5d25f1bc7d8d418a484",
+     "size": 48912374208
+    },
+    {
+     "path": "MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00003-of-00003.gguf",
+     "sha256": "492313b6d897651cf917968d2e3b5ee66793a20cb35144752ffe7ca560679743",
+     "size": 22892579360
+    }
+   ],
+   "repo": "unsloth/Mistral-Small-4-119B-2603-GGUF",
+   "revision": "bd93c721735aa32c035c0f19e738cb3371fd56ff"
+  }
+ ],
+ "command": "tools/reference/mistral4_verify_golden.sh pack WORK OUT (after: arm, tokenize, score)",
+ "date": "2026-12-18T14:25:02Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mistral4_verify_golden.sh",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "metadata_arm": "shard 1: mistral4.rope.scaling.yarn_log_multiplier f32 0, mistral4.rope.scaling.attn_factor f32 0.6733086 (docs/experiments/m35-f8-mistral-small-4, gguf_meta.py)",
+  "passage": {
+   "sha256": "c79a716f5cb5b5e93ac77e9d86e566492eb3aa66991fb3816ad246d72c508d0f",
+   "source": "m3-reference-corpus.txt (sha256 55381941...), first 6,000 bytes"
+  },
+  "scorer": {
+   "sha256": "8b4ced954bc4bc6a39b280b378596d8a0937c40ccf76e2ade9b298decde5ee48",
+   "source": "tools/reference/ubatch_scores.cc"
+  },
+  "shard1_rewritten_sha256": "d32f6388fce2505ba4d7201830675c1c26b24085cfe983d9ef818b599f0a82ca"
+ },
+ "outputs": {
+  "verify_quality.json": {
+   "bytes": 34359,
+   "sha256": "7379280241ce1f52c09d57408ca92e4134e46448a74932fcdfd53a6113c25f89"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 (b11429, d8123504)"
+}

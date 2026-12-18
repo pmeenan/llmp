@@ -2498,6 +2498,15 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   into `k_b` (each head's K block transposed) and `v_b`, recorded as the `mla.kv_b_split` fold, so
   the artifacts carry `k_b`/`v_b` and the spec has `split_kv_b` true (slice KVB, [report](experiments/m35-kvb/README.md);
   decode 1.02-1.03x at C1/C2/C4). Artifact IDs are unchanged (D-138); the content digest changed.
+- **History-copy verify (M6 F56, [report](experiments/m6-f56-mistral4-verify/README.md)):**
+  drafterless `history_rows` is on by default (15, M3.9's generic qualification). On MXFP4_MOE a
+  verify of 5 or more rows computes the Q8_0 products over Q8_1 activations where decode keeps F32,
+  so its rows are not decode's bits (no exact verify is claimed); decode and verify at 4, 5, 8 and
+  16 rows score within llama.cpp v0.6.0's own 8/16/512-row spread against its one-row truth
+  (corpus: mean |dNLL| 0.09-0.10 against 0.09-0.15). On raw text such as S3's prompt the model sits
+  at an end-of-sequence near tie at most positions, so greedy output follows the verify's width and
+  repeats of a request (which draft from the previous one's continuation) differ; llama.cpp's own
+  geometries differ as much there. Test `Mistral4VerifyQualityGpu` (label `models`).
 - **Evidence ([F8](experiments/m35-f8-mistral-small-4/README.md) sections 3-4,
   [F8-EXL3-SPEED](experiments/m35-f8-exl3-speed/README.md)):** teacher-forced scores pass bounds
   from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm, five geometries,

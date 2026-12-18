@@ -1073,6 +1073,104 @@ TEST_P(KvSharedVerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatches
   Parity(kX3Experiment, "bounds.json", GetParam().key, artifact->string());
 }
 
+// ------------------------------------------------------------ Mistral Small 4 (M6 F56)
+
+// Mistral Small 4 MXFP4_MOE's verify at 8 and 16 rows a step and its one-row
+// decodes, each held on quality against llama.cpp's truth (one row a decode,
+// F8's Mistral-arithmetic arm) over the golden's 1,024 corpus IDs: mean
+// |dNLL| of the next ID and hard argmax changes (the truth's margin above the
+// near tie) within the largest of the reference's own 8-, 16- and 512-row
+// geometries against that truth (docs/experiments/m6-f56-mistral4-verify).
+// From five rows a verify's Q8_0 products quantize their activations to Q8_1
+// where decode keeps F32 (decode/implementations.cc Q8VectorPriority), so its
+// rows are not decode's bits, and on text where the model sits at a near tie
+// (S3's raw-text prompt: end-of-sequence against continuing) greedy tokens
+// follow the verify's width. That is the reference's own sensitivity, not a
+// defect; this test holds the quality of both arithmetics.
+TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) {
+  constexpr std::string_view kStore = "mistral4-mxfp4_moe";
+  LLMP_SKIP_UNLESS_PUBLISHED(kStore);
+  auto doc = golden::LoadJson("m6-f56-mistral4-verify", "verify_quality.json");
+  ASSERT_TRUE(doc) << doc.error();
+  const json::Value root = doc->root();
+  const auto settings = Member(root, "settings");
+  const auto ids_value = Member(root, "ids");
+  const auto truth = Member(root, "truth");
+  const auto reference = Member(root, "reference");
+  ASSERT_TRUE(settings && ids_value && truth && reference);
+  const double near_tie = Number(*settings, "near_tie");
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 0; i < ids_value->size(); ++i)
+    ids.push_back(static_cast<std::int32_t>(ids_value->at(i).int64().value_or(-1)));
+  const auto count = static_cast<std::uint32_t>(ids.size());
+  ASSERT_EQ(count, static_cast<std::uint32_t>(Number(*settings, "rows")));
+  const auto lp = Member(*truth, "lp");
+  const auto argmax = Member(*truth, "argmax");
+  const auto margin = Member(*truth, "margin");
+  ASSERT_TRUE(lp && argmax && margin);
+  ASSERT_EQ(lp->size(), count - 1);
+  double bound_mean = 0, bound_hard = 0;
+  for (std::size_t k = 0; k < reference->size(); ++k) {
+    bound_mean = std::max(bound_mean, Number(reference->member(k), "mean_abs_dnll"));
+    bound_hard = std::max(bound_hard, Number(reference->member(k), "hard"));
+  }
+  ASSERT_GT(bound_mean, 0.0);
+
+  struct Score {
+    double dnll = 0;
+    std::uint32_t rows = 0, hard = 0;
+  };
+  // Row `pos`'s logits against the truth's row predicting ids[pos + 1].
+  const auto add = [&](Score& s, std::span<const float> logits, std::uint32_t pos) {
+    double top = -INFINITY;
+    std::size_t best = 0;
+    for (std::size_t j = 0; j < logits.size(); ++j) {
+      if (logits[j] > top) {
+        top = logits[j];
+        best = j;
+      }
+    }
+    double sum = 0;
+    for (const float x : logits) sum += std::exp(static_cast<double>(x) - top);
+    const double next = static_cast<double>(logits[static_cast<std::size_t>(ids[pos + 1])]) - top -
+                        std::log(sum);
+    s.dnll += std::fabs(next - lp->at(pos).float64().value_or(NAN));
+    ++s.rows;
+    if (std::cmp_not_equal(best, argmax->at(pos).int64().value_or(-1)) &&
+        margin->at(pos).float64().value_or(0) > near_tie)
+      ++s.hard;
+  };
+  const auto check = [&](std::string_view arm, const Score& s) {
+    const double mean = s.dnll / std::max(1U, s.rows);
+    std::printf("mistral4 %.*s: %u rows, mean |dNLL| %.4f (bound %.4f), hard %u (bound %.0f)\n",
+                static_cast<int>(arm.size()), arm.data(), s.rows, mean, bound_mean, s.hard,
+                bound_hard);
+    EXPECT_GE(s.rows, count - 16) << arm;
+    EXPECT_LE(mean, bound_mean) << arm << ": mean |dNLL| against the truth";
+    EXPECT_LE(s.hard, bound_hard) << arm << ": hard argmax changes against the truth";
+  };
+  Score decode;
+  for (const std::uint32_t rows : {8U, 16U}) {
+    const std::vector<Wave> script = Stream(ids, count, rows);
+    const auto got = RunScript({.store = std::string(kStore), .rows = rows}, script, Scratch());
+    ASSERT_EQ(got.size(), script.size());
+    Score verify;
+    for (std::size_t w = 0; w < script.size(); ++w) {
+      if (script[w].kind != Kind::kMulti) continue;
+      const std::size_t vocab = got[w].size() / rows;
+      ASSERT_GE(vocab, 1U);
+      for (std::uint32_t i = 0; i < rows; ++i) {
+        const std::uint32_t pos = script[w].past + i;
+        if (pos + 1 >= count) continue;
+        add(verify, std::span<const float>(got[w]).subspan(i * vocab, vocab), pos);
+        if (rows == 8U) add(decode, got.at(w + 1 + i), pos);
+      }
+    }
+    check(rows == 8U ? "verify 8 rows" : "verify 16 rows", verify);
+  }
+  check("decode", decode);
+}
+
 INSTANTIATE_TEST_SUITE_P(Gemma4E4b, KvSharedVerifyEquivalenceGpu,
                          testing::Values(KvSharedCase{.key = "e4b-k4"},
                                          KvSharedCase{.key = "e4b-k8"}),
