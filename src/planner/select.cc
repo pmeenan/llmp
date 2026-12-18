@@ -643,7 +643,7 @@ std::vector<std::size_t> SelectionView::Candidates(
     bool state_span, bool automatic_fusion,
     std::span<const execution::OperandBinding> bindings) const {
   // Hypothetical descriptors have no authenticated current graph/root.
-  return ForOperands(key, sources, outputs, params, state_span, {}, bindings, automatic_fusion);
+  return ForOperands(key, sources, outputs, params, state_span, {}, {}, bindings, automatic_fusion);
 }
 
 bool SelectionView::HasCandidate(ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
@@ -654,8 +654,8 @@ bool SelectionView::HasCandidate(ir::OpKey key, std::span<const ir::TensorDesc* 
   bool found = false;
   // Hypothetical descriptors have no authenticated current graph/root. The
   // existence-only path avoids constructing a ranked candidate vector.
-  (void)ForOperands(key, sources, outputs, params, state_span, {}, bindings, automatic_fusion, {},
-                    &found);
+  (void)ForOperands(key, sources, outputs, params, state_span, {}, {}, bindings, automatic_fusion,
+                    {}, &found);
   return found;
 }
 
@@ -664,8 +664,8 @@ bool SelectionView::HasRowInvariantCandidate(
     std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
     std::span<const execution::OperandBinding> bindings) const {
   bool found = false;
-  (void)ForOperands(key, sources, outputs, params, false, {}, bindings, true, {}, &found, nullptr,
-                    nullptr, nullptr, true);
+  (void)ForOperands(key, sources, outputs, params, false, {}, {}, bindings, true, {}, &found,
+                    nullptr, nullptr, nullptr, true);
   return found;
 }
 
@@ -674,8 +674,8 @@ std::optional<std::size_t> SelectionView::NextCandidate(
     std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
     std::optional<std::size_t> after, bool state_span, bool automatic_fusion,
     std::span<const execution::OperandBinding> bindings) const {
-  (void)ForOperands(key, sources, outputs, params, state_span, {}, bindings, automatic_fusion, {},
-                    nullptr, &after);
+  (void)ForOperands(key, sources, outputs, params, state_span, {}, {}, bindings, automatic_fusion,
+                    {}, nullptr, &after);
   return after;
 }
 
@@ -683,9 +683,10 @@ std::vector<std::size_t> SelectionView::ForOperands(
     ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
     std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
     bool state_span, std::span<const std::uint64_t> alignments,
-    std::span<const execution::OperandBinding> bindings, bool automatic_fusion,
-    const QueryInspector& inspect, bool* has_candidate, std::optional<std::size_t>* next_after,
-    const std::size_t* check_implementation, bool* is_candidate, bool require_row_invariant) const {
+    std::span<const std::uint8_t> root_groups, std::span<const execution::OperandBinding> bindings,
+    bool automatic_fusion, const QueryInspector& inspect, bool* has_candidate,
+    std::optional<std::size_t>* next_after, const std::size_t* check_implementation,
+    bool* is_candidate, bool require_row_invariant) const {
   const auto clear_cursor = [&] {
     if (next_after != nullptr) next_after->reset();
   };
@@ -695,7 +696,7 @@ std::vector<std::size_t> SelectionView::ForOperands(
     clear_cursor();
     return {};
   }
-  if (std::ranges::any_of(alignments, [](auto alignment) { return alignment >= (1ULL << 63); })) {
+  if (std::ranges::any_of(alignments, [](auto alignment) { return alignment >= (1ULL << 55); })) {
     clear_cursor();
     return {};
   }
@@ -723,6 +724,7 @@ std::vector<std::size_t> SelectionView::ForOperands(
             execution::OperandMemory{.nb = sources[i]->nb,
                                      .view_offset = sources[i]->view_offset,
                                      .root_alignment = i < alignments.size() ? alignments[i] : 0,
+                                     .root_group = i < root_groups.size() ? root_groups[i] : 0U,
                                      .is_view = sources[i]->is_view()},
     };
   }
@@ -997,12 +999,23 @@ std::vector<std::size_t> SelectionView::CandidatesForNode(
   std::array<const ir::TensorDesc*, ir::kMaxSources> sources{};
   std::array<const ir::TensorDesc*, ir::kMaxOutputs> outputs{};
   std::array<std::uint64_t, ir::kMaxSources + ir::kMaxOutputs> alignments{};
+  std::array<std::uint8_t, ir::kMaxSources> root_groups{};
   std::array<execution::OperandBinding, ir::kMaxSources> bindings{};
+  static_assert(ir::kMaxSources < 255);
   for (std::size_t i = 0; i < node.nsrc; ++i) {
     const ir::TensorId s = node.source(i);
     sources[i] = s.valid() ? &graph.tensor(s) : nullptr;
     alignments[i] = s.valid() ? Alignment(graph, graph.root(s)) : 0;
     bindings[i] = BindingOf(graph, s);
+    if (!s.valid()) continue;
+    root_groups[i] = static_cast<std::uint8_t>(i + 1);
+    for (std::size_t j = 0; j < i; ++j) {
+      const ir::TensorId earlier = node.source(j);
+      if (earlier.valid() && graph.root(earlier) == graph.root(s)) {
+        root_groups[i] = root_groups[j];
+        break;
+      }
+    }
   }
   for (std::size_t i = 0; i < node.nout; ++i) {
     const ir::TensorId o = node.out[i];
@@ -1025,12 +1038,13 @@ std::vector<std::size_t> SelectionView::CandidatesForNode(
   const auto srcs = std::span(sources).first(node.nsrc);
   const auto outs = std::span(outputs).first(node.nout);
   const auto aligned = std::span(alignments).first(node.nsrc + node.nout);
+  const auto groups = std::span<const std::uint8_t>(root_groups).first(node.nsrc);
   const auto bound = std::span<const execution::OperandBinding>(bindings).first(node.nsrc);
   if (next_after != nullptr) {
     auto after = cursor_start;
     for (;;) {
-      (void)ForOperands(key, srcs, outs, node.params, state_span, aligned, bound, automatic_fusion,
-                        {}, nullptr, &after);
+      (void)ForOperands(key, srcs, outs, node.params, state_span, aligned, groups, bound,
+                        automatic_fusion, {}, nullptr, &after);
       if (!after) {
         *next_after = {};
         return {};
@@ -1050,8 +1064,8 @@ std::vector<std::size_t> SelectionView::CandidatesForNode(
     }
   }
   if (check_implementation != nullptr) {
-    (void)ForOperands(key, srcs, outs, node.params, state_span, aligned, bound, automatic_fusion,
-                      {}, nullptr, nullptr, check_implementation, is_candidate);
+    (void)ForOperands(key, srcs, outs, node.params, state_span, aligned, groups, bound,
+                      automatic_fusion, {}, nullptr, nullptr, check_implementation, is_candidate);
     if (grouped && is_candidate != nullptr && *is_candidate) {
       const auto& capability = registry_.at(*check_implementation).capability;
       *is_candidate =
@@ -1061,7 +1075,7 @@ std::vector<std::size_t> SelectionView::CandidatesForNode(
     }
     return {};
   }
-  auto candidates = ForOperands(key, srcs, outs, node.params, state_span, aligned, bound,
+  auto candidates = ForOperands(key, srcs, outs, node.params, state_span, aligned, groups, bound,
                                 automatic_fusion, inspect);
   if (grouped) {
     std::erase_if(candidates, [&](std::size_t index) {

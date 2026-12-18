@@ -56,6 +56,7 @@
 #include "kernels/common/lower.h"
 #include "kernels/common/selected_operation.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/fattn_mla_decode.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
@@ -7417,6 +7418,67 @@ TEST(GgmlLowerTest, OwnerAttentionRejectsPermutedQueryOutsideMla) {
     const auto owner_count =
         std::ranges::count(plan->applied, "owner_attention", &pl::Applied::pattern);
     EXPECT_EQ(owner_count, tc.expect_fused ? 1 : 0);
+  }
+}
+
+// The absorbed-MLA owner decode reads V as K's prefix (one buffer). A one-KV-head
+// D512/512 layer with its own V cache of K's layout (Gemma 4 E2B's global layers)
+// matched every other fact it checked, so selection chose it and the lowering's
+// node check refused the step at Start. The owners' K and V roots now decide.
+TEST(GgmlLowerTest, OwnerMlaDecodeRequiresVToShareKsStorage) {
+  const ex::Registry registry = PlanningRegistry();
+  constexpr std::uint32_t kOwners = 2;
+  constexpr std::uint64_t kD = 512, kHeads = 8, kCells = 256;
+  for (const bool shared : {true, false}) {
+    SCOPED_TRACE(shared ? "V is K's buffer" : "V has its own cache");
+    pl::StepShape shape;
+    shape.phase = pl::Phase::kDecode;
+    for (std::uint32_t o = 0; o < kOwners; ++o)
+      shape.segments.push_back({.slot = static_cast<std::uint8_t>(o), .rows = 1, .outputs = 1});
+    ir::Builder b;
+    b.SetJoined();
+    const auto q_base =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kD, kOwners, kHeads, 1})));
+    const auto joined = b.Permute(q_base, {0, 2, 1, 3});
+    std::array<ir::TensorId, kOwners> outputs{}, masks{};
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      b.SetOwner(o);
+      const auto qpos = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({1})));
+      const auto cells = b.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({kCells})));
+      masks[o] = b.MaskBuild(qpos, cells, 32, {.exact_rows = false});
+    }
+    for (std::uint8_t o = 0; o < kOwners; ++o) {
+      b.SetOwner(o);
+      const auto cache_fmt = ir::Dense(llmp::format::Encoding::kF16, ir::ShapeOf({kD, 1, kCells}));
+      const auto k_state = b.State(cache_fmt, {.tensor = 0, .segment = o});
+      const auto v_state = shared ? k_state : b.State(cache_fmt, {.tensor = 1, .segment = o});
+      const auto qview = b.View(joined, ir::ShapeOf({kD, kHeads, 1, 1}), b.tensor(joined).nb,
+                                o * b.tensor(joined).nb[2]);
+      const auto key = b.View(k_state, ir::ShapeOf({kD, 1, kCells}), b.tensor(k_state).nb, 0);
+      const auto val = b.View(v_state, ir::ShapeOf({kD, 1, kCells}), b.tensor(v_state).nb, 0);
+      const auto attn = b.Attention(b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+                                    b.Permute(val, {0, 2, 1, 3}), masks[o], {},
+                                    {.scale = 1.0F, .accumulate = ir::Accumulate::kF32});
+      outputs[o] = b.Reshape(attn, ir::ShapeOf({kD * kHeads, 1}));
+    }
+    b.SetJoined();
+    b.Output(b.Concat(outputs[0], outputs[1], 1));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    pl::Policy policy{};
+    pl::Canonicalize(policy);
+    const pl::PlanOptions opts{
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .activation_alignment = 256,
+    };
+    const auto plan = pl::Plan(std::move(*graph), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto mla = std::ranges::count_if(plan->steps, [&](const pl::Selected& s) {
+      return registry.at(s.implementation).name == kg::kFlashAttnOwnersMlaName;
+    });
+    EXPECT_EQ(mla, shared ? 1 : 0);
   }
 }
 

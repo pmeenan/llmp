@@ -258,9 +258,14 @@ inline constexpr std::uint8_t kOutputOperand = 128;
 struct OperandMemory {
   std::array<std::uint64_t, 4> nb{};
   std::uint64_t view_offset = 0;
-  // Real allocations cannot require an alignment at or above 2^63. Packing
-  // the alias fact here keeps this frequently copied inventory at 48 bytes.
-  std::uint64_t root_alignment : 63 = 0;
+  // Real allocations cannot require an alignment at or above 2^55. Packing
+  // the alias facts here keeps this frequently copied inventory at 48 bytes.
+  std::uint64_t root_alignment : 55 = 0;
+  // Which sources share storage: 1 + the index of the first source whose
+  // storage root is this operand's (its own where no earlier one shares it),
+  // where the asker selects over a graph's node; 0 where it does not know
+  // (descriptors alone), and that node's own selection decides.
+  std::uint64_t root_group : 8 = 0;
   std::uint64_t is_view : 1 = 0;
 };
 

@@ -67,8 +67,7 @@ namespace au = llmp::test_support::audio;
 namespace chat = llmp::chat;
 namespace json = llmp::base::json;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 64ULL << 30U;
 constexpr std::string_view kRepo = "unsloth/gemma-4-E4B-it-GGUF";
 constexpr std::string_view kInstruction = "Transcribe this audio.";
@@ -251,9 +250,12 @@ class AudioQualityGpu : public ::testing::Test {
     entry.encoders = {g_encoder};
     entry.overrides["context"] = std::int64_t{4096};
     config_.models = {entry};
+    // The ordinary (automatic) startup payment, under which the server
+    // lowers the cap to its dynamic budget when the host has less free;
+    // a prepaid startup takes the cap as given and refuses one above that
+    // budget, which a busy host made this suite fail at Start (RE-126).
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
     options_.diagnostic_audio_wrap_clip = wrap_clip;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

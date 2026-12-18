@@ -268,6 +268,7 @@ class SelectionView {
       ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
       std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
       bool state_span, std::span<const std::uint64_t> alignments,
+      std::span<const std::uint8_t> root_groups,
       std::span<const execution::OperandBinding> bindings, bool automatic_fusion = false,
       const QueryInspector& inspect = {}, bool* has_candidate = nullptr,
       std::optional<std::size_t>* next_after = nullptr,

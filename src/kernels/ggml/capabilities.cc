@@ -2488,16 +2488,18 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
         query->ne[1] > max_f16_rows || query->ne[2] < 1 || query->ne[2] > 65535ULL ||
         !key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
         key->memory->nb[1] != value->memory->nb[1] ||
-        key->memory->view_offset != value->memory->view_offset) {
+        key->memory->view_offset != value->memory->view_offset ||
+        key->memory->root_group != value->memory->root_group) {
       return false;
     }
   }
-  // At 576 and NoPE 512, V reads K's tile: the same cells at the same stride and offset, as views.
+  // At 576 and NoPE 512, V reads K's tile: the same storage root, cells, stride and offset, as views.
   const bool v_is_k_view = wide || nope512;
   if (v_is_k_view &&
       (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
        key->memory->nb[1] != value->memory->nb[1] ||
        key->memory->view_offset != value->memory->view_offset ||
+       key->memory->root_group != value->memory->root_group ||
        (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2])))
     return false;
   // Upstream selects 576/320 kernels only over cells padded to 256 (fattn.cu's gqa_opt_applies
@@ -2768,7 +2770,10 @@ bool AcceptsOwnerAttentionMla(const ex::CapabilityQuery& q) {
         v->ne[3] != 1 || k->ne[1] != v->ne[1] || k->ne[1] == 0 || std::cmp_greater(k->ne[1], cells))
       return false;
     // On real IR nodes (not synthetic OwnerNodesImplemented queries), V must
-    // be K's prefix view with identical cell stride and offset.
+    // be K's prefix view: the same storage root, cell stride and offset. A
+    // separate V cache of K's width and layout (Gemma 4 E2B's one-head D512
+    // global layers) is another implementation's, not this kernel's.
+    if (k->memory && v->memory && k->memory->root_group != v->memory->root_group) return false;
     if (k->memory && v->memory && (k->memory->is_view || v->memory->is_view)) {
       if (!k->memory->is_view || !v->memory->is_view || k->memory->nb[1] != v->memory->nb[1] ||
           k->memory->nb[1] % 16 != 0 || k->memory->view_offset != v->memory->view_offset)
@@ -7909,7 +7914,8 @@ bool AcceptsMlaFp8Attention(const ex::CapabilityQuery& q) {
       key->memory->view_offset % cell_bytes != 0 ||
       (key->memory->root_alignment != 0 && key->memory->root_alignment % 16 != 0) ||
       key->memory->nb[1] != value->memory->nb[1] ||
-      key->memory->view_offset != value->memory->view_offset || key->memory->nb[1] != cell_bytes)
+      key->memory->view_offset != value->memory->view_offset ||
+      key->memory->root_group != value->memory->root_group || key->memory->nb[1] != cell_bytes)
     return false;
   return query->ne[0] == head && key->ne[0] == head && value->ne[0] == width &&
          value->ne[1] == key->ne[1] && query->ne[2] > 0 && query->ne[2] <= 65535 &&

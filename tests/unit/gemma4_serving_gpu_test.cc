@@ -38,6 +38,8 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "engine/paged_node.h"
+#include "engine/slot_lifecycle.h"
+#include "execution/step_shape.h"
 #include "plain_token_serving_checks.h"
 #include "runtime/serving.h"
 #include "tokenizer_fixtures.h"
@@ -105,14 +107,18 @@ std::expected<std::vector<TruthRow>, std::string> LikelihoodTruth(std::string_vi
 
 class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
  protected:
-  // The approved 8K/C4 envelope (context 8,192, four slots, the profile's
-  // prefill chunk) instead of the 4K fixture with twelve slots.
+  // The approved 8K/C4 envelope (context 8,192, four slots, the served
+  // prompt chunk) instead of the 4K fixture with twelve slots.
   virtual bool Envelope() const { return false; }
   // The served context and slots, and the prompt chunk set (0: the served
-  // rule's own): the fixtures above unless a derived one names others.
+  // rule's own): the fixtures above unless a derived one names others. The
+  // envelope's is the rule's own 4,096 rows for both profiles (the engine's
+  // default since M3.7), set so that a long prompt's live doubling
+  // (MaybeAdmitDoubledPrefillChunk, never past a set chunk) cannot change
+  // the chunks between the runs a check compares.
   virtual std::uint32_t Context() const { return Envelope() ? 8192 : 4096; }
   virtual std::uint32_t Slots() const { return Envelope() ? 4 : 12; }
-  virtual std::uint32_t Chunk() const { return Envelope() ? (GetParam() == 26 ? 1024 : 256) : 16; }
+  virtual std::uint32_t Chunk() const { return Envelope() ? 4096 : 16; }
   // The artifact's v1-ids.json name (defaults to the 26B/31B parameter).
   virtual const char* ArtifactName() const { return TargetName(GetParam()); }
   // The profile's assistant, as the model's `drafter`.
@@ -429,18 +435,25 @@ class Gemma4EnvelopeServingGpu : public Gemma4ServingGpu {
     // insufficient: exact selected-shape workspace admission pays its padding.
     auto* engine = dynamic_cast<rt::Llm*>(model);
     ASSERT_NE(engine, nullptr);
+    // The first joined decode's reads: each owner's end (its prompt and the
+    // decode row) in its read class (the step's alignment and the slots' read
+    // buckets, execution::ReadCellsFor), the widest one's for every owner
+    // under a common read.
     const bool common_read = engine->batching_caps().common_read;
+    const auto& slots = engine->runner().slots();
     std::uint64_t widest = 0;
-    for (std::size_t owner = 0; owner < tokens.size(); ++owner) {
-      widest = std::max<std::uint64_t>(widest, ((tokens[owner].size() + 1 + 255) / 256) * 256);
-    }
+    for (const auto& owner : tokens) widest = std::max<std::uint64_t>(widest, owner.size() + 1);
     bool joined_decode = false;
     engine->runner().plans().ForEach([&](const auto& plan) {
       const auto& shape = plan.key.shape;
       if (shape.phase != llmp::planner::Phase::kDecode || shape.segments.size() != 4) return;
+      const auto read = [&](std::uint64_t end) {
+        return llmp::execution::ReadCellsFor(end, shape.read_align, slots.read_buckets(),
+                                             slots.context(0));
+      };
       bool matching = true;
       for (std::size_t owner = 0; owner < tokens.size(); ++owner) {
-        const auto cells = common_read ? widest : (((tokens[owner].size() + 1 + 255) / 256) * 256);
+        const auto cells = read(common_read ? widest : tokens[owner].size() + 1);
         matching &=
             shape.segments[owner].slot == owner && shape.segments[owner].read_cells == cells;
       }
@@ -1938,12 +1951,29 @@ TEST_P(Gemma4ServingGpu, CapacityRefusalPreservesCompletedPrefixAndPeerProgress)
         model->Reclaim(c.kind, c.id);
       }
     }
-    const auto available = server->node().FreeBytes();
-    if (!available || *available <= (16U << 20U))
-      return std::unexpected("test capacity unavailable");
-    const auto pressure = *available - (16U << 20U);
-    if (!server->node().ChargeHost(pressure, false))
-      return std::unexpected("test pressure refused");
+    // Host charges first fill the plan floor the fixed memory already
+    // holds (PagedNode::SetHostFloor) and only then the budget: a charge of
+    // the free bytes leaves the floor's unused part free (about 130 MiB on
+    // GB10, room for the growth). Charge until at most 16 MiB stay free.
+    constexpr std::uint64_t kLeft = 16U << 20U;
+    std::uint64_t pressure = 0;
+    for (int round = 0; round < 4; ++round) {
+      const auto available = server->node().FreeBytes();
+      if (!available) {
+        server->node().UnchargeHost(pressure);
+        return std::unexpected(available.error());
+      }
+      if (*available <= kLeft) break;
+      if (!server->node().ChargeHost(*available - kLeft, false)) {
+        server->node().UnchargeHost(pressure);
+        return std::unexpected("test pressure refused");
+      }
+      pressure += *available - kLeft;
+    }
+    if (const auto left = server->node().FreeBytes(); !left || *left > kLeft) {
+      server->node().UnchargeHost(pressure);
+      return std::unexpected("test pressure left more than 16 MiB free");
+    }
     const auto pressured = model->RunGenerationWave(work, true);
     server->node().UnchargeHost(pressure);
     if (!pressured) return pressured;

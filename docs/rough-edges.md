@@ -28,6 +28,76 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-126: Gemma 4 and audio serving tests built on numbers that move: a live prompt chunk, read buckets, a host floor's slack, a fixed diagnostic cap  (2026-12-17, status: fixed)
+
+**Environment:** `spark` and `spark-b`, GB10, main at `64cb98cb1`, `spark-native`
+narrowed to sm_121 (fix batch 5, F43/F44).
+
+- *A live prompt chunk and read classes.* `Gemma4EnvelopeServingGpu.FourOwnersInterleaved…`
+  asserted M3.7's 4,096-row chunk (`31d308719`) while its fixture still set
+  the pre-M3.7 1,024 / 256, so it stopped at that assertion from 2026-12-01
+  and hid two more stale expectations. Served unset, the chunk is live: a
+  prompt of at least max(1.25 x chunk, 5,120) rows doubles it when 8 GiB are
+  free (`Llm::MaybeAdmitDoubledPrefillChunk`, never past a set chunk), so the
+  first run's 6,300-row owner moved it to 8,192 and the compared run chunked
+  4,600 rows once instead of twice. And its joined decode's reads were
+  expected at 256-cell multiples; Gemma 4's recipe has read buckets
+  (`default_wave_read_buckets = 4`, `execution::ReadCellsFor`: 7,168 cells for
+  6,301). The envelope fixtures set the served 4,096 explicitly and the check
+  takes the read class from `ReadCellsFor`.
+- *The host floor's slack.* `Gemma4ServingGpu.CapacityRefusalPreservesCompletedPrefixAndPeerProgress`
+  charged `FreeBytes() - 16 MiB` of host memory and expected the next scalar
+  decode, which needs 105 MiB (26B-A4B) or 210 MiB (31B) of new state, to be
+  refused. Host charges first fill the plan floor the fixed memory already
+  holds (`PagedNode::SetHostFloor`, the guard's `plan_floor_bytes`, 216 MB) and
+  only then the budget, so with about 100 MiB of plans held the charge left
+  140 MiB (26B-A4B) and 246 MiB (31B) free, enough for the growth: no refusal,
+  and the state grew. Nothing in the product was wrong. The test now charges until
+  `FreeBytes()` reads at most 16 MiB and fails if it cannot.
+- *A fixed cap above a busy host's budget.* `AudioQualityGpu` prepaid its
+  startup (`diagnostic_startup_host_bytes`) beside a fixed 64 GiB
+  `diagnostic_budget_cap_bytes`. A prepaid start takes the cap as given and
+  refuses one above the ordinary dynamic budget ("diagnostic budget cap
+  exceeds the ordinary dynamic budget", `CheckDiagnosticBudgetCap`), which is
+  right: a diagnostic cap only lowers the budget, and the dynamic budget follows free memory (D-102).
+  On a host busy with other jobs it fell below 64 GiB and the suite failed at
+  Start; a rerun passed. The suite now takes the automatic startup payment,
+  under which the server lowers the cap to its dynamic budget (`Server::Start`),
+  so a real shortage refuses on the footprint instead. About 25 other GPU
+  suites prepay their startup beside a fixed cap (16 GiB and up); a smaller
+  cap makes the same failure rarer, not impossible.
+
+**Lesson:** build a test's pressure from what the node reports after
+charging, not from one reading before, and never give a test a fixed budget
+the host may not have.
+
+## RE-125: The absorbed-MLA owner decode was selected for a one-head D512 layer whose V is its own cache  (2026-12-17, status: fixed)
+
+**Environment:** `spark`, GB10, main at `64cb98cb1`, `gemma4-e2b-q8_0` at
+context 16,384 with six slots (`Gemma4PerLayerWideServingGpu.JoinsOwnersBeyondEightKAndFourSlots/Gemma4E2B`).
+
+**Observed:** Start failed at calibration's first measured step: "owner MLA
+decode requires 16-byte-aligned F16 or split-precision FP8 absorbed K/V prefix
+views". E4B passed. The lowering's node check (`FlashAttnOwnersMlaFromNode`)
+requires V to be K's prefix in one buffer (`vo->data == ko->data`); E2B's
+global layers have one KV head of D512 with K and V in separate caches of the
+same layout (offset 0, stride 1,024 bytes), and selection's predicate
+(`AcceptsOwnerAttentionMla`) compared only the views' stride and offset, so it
+accepted them. E4B has two KV heads, which the predicate refuses. The
+26B-A4B and 31B global layers tie V to K's product (`kv_tie`), still two caches
+of several heads.
+
+**Fix:** `OperandMemory::root_group` (bits taken from `root_alignment`, still
+48 bytes) carries which sources share a storage root when selection asks
+about a real graph node (`SelectionView::CandidatesForNode`); the MLA
+predicate requires K's and V's to match. Descriptor-only queries leave it 0
+and the node's own selection decides. `GgmlLowerTest.OwnerMlaDecodeRequiresVToShareKsStorage`
+plans both forms. The single-owner `AcceptsMlaAttention` (F16 output and
+the 576/NoPE-512 tile) and `AcceptsMlaFp8Attention` check the same root
+(Gemini review), and the owner predicate checks it for non-view operands too.
+
+**Lesson:** a predicate that stands in for a kernel's own node check must
+check the same facts; "same layout" is not "same buffer".
 ## RE-124: `ImageGenerationGpu` came back from two weeks of skipping with three drifts behind its lost input  (2026-12-17, status: fixed)
 
 Environment: `spark-b`, GB10, main at `64cb98cb1`, `spark-native` narrowed to
