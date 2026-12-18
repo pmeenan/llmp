@@ -12,6 +12,10 @@
 # D-083), for every GoogleTest executable (llmp_gtest links it).
 add_library(llmp_test_expected INTERFACE)
 target_include_directories(llmp_test_expected INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+# The source tree's test data, for a test binary run outside CTest without
+# LLMP_TEST_DATA (v1_frozen.h TestDataDir(), tokenizer_fixtures.h DataDir()).
+target_compile_definitions(llmp_test_expected
+                           INTERFACE LLMP_TEST_SOURCE_DATA="${PROJECT_SOURCE_DIR}/tests/unit/data")
 
 # Frozen digests and the published v1 store's ID map for the v1 equivalence
 # proofs (v1_frozen.h).

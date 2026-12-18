@@ -98,9 +98,26 @@ ex::OperandFormat Dense(std::uint8_t operand, Encoding encoding) {
   return {.operand = operand, .encoding = encoding, .layout = Layout::kDense, .params = {}};
 }
 
+// The device the selection cases plan for: this host's GPU (its queried
+// compute capability), 0 without one. The cases hold wherever the build
+// carries images for it; a narrowed build (D-143) carries only its own
+// architectures, so the test skips a device the build cannot serve rather
+// than planning for one it names (M6 F64).
+std::uint32_t PlanningArch() {
+  static const std::uint32_t arch = [] {
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaGetDeviceProperties(&prop, device) != cudaSuccess)
+      return 0U;
+    return static_cast<std::uint32_t>((prop.major * 10) + prop.minor);
+  }();
+  return arch;
+}
+
 ex::CapabilityQuery Product(std::span<const ex::OperandFormat> operands, std::uint64_t rows,
                             std::uint64_t k = 896, std::uint64_t n = 896,
-                            std::uint32_t arch = 121) {
+                            std::uint32_t arch = PlanningArch()) {
   ex::CapabilityQuery q;
   q.op = ir::Primitive(ir::Op::kMatMul);
   q.operands = operands;
@@ -147,6 +164,13 @@ ex::CapabilityQuery Tuned(ex::CapabilityQuery q, std::span<const ex::TunedShape>
 }
 
 TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
+  const std::uint32_t arch = PlanningArch();
+  if (arch == 0U) GTEST_SKIP() << "no CUDA device to plan for";
+  if ((ex::FeaturesForArch(arch) & ex::kF16Mma) == 0U)
+    GTEST_SKIP() << "the device (sm_" << arch << ") has no kF16Mma; EXL3 plans nothing for it";
+  if (!exl3::CompiledForDevice(arch))
+    GTEST_SKIP() << "this build carries no EXL3 images for the device (sm_" << arch
+                 << "); a narrowed build (-DLLMP_CUDA_ARCHITECTURES, D-143) plans nothing for it";
   const auto registry = ex::Registry::Create(exl3::Implementations());
   ASSERT_TRUE(registry.has_value());
   const ex::Registry& r = *registry;
@@ -184,7 +208,9 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
       {{.implementation = "exl3.linear.reconstruct_fused", .rank = 0}}};
   ex::CapabilityQuery measured = Tuned(Product(k4, 1024), tuned);
   measured.measured = fused_first;
-  EXPECT_EQ(Names(r, measured).front(), "exl3.linear.reconstruct_fused");
+  const Strings measured_names = Names(r, measured);
+  ASSERT_FALSE(measured_names.empty());
+  EXPECT_EQ(measured_names.front(), "exl3.linear.reconstruct_fused");
   measured.rows = 16;
   EXPECT_EQ(Names(r, measured), Strings{"exl3.linear.gemm"});
   for (const int bits : {2, 3}) {

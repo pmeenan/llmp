@@ -117,6 +117,20 @@ inline std::map<std::string, std::string> ReadStringMap(const std::string& path,
   return out;
 }
 
+// The test data directory (tests/unit/data): LLMP_TEST_DATA, which CTest
+// sets; else the working directory's data/ (a unit test's build directory
+// holds a copy); else the source tree's, compiled in (a binary run outside
+// CTest on a host with the source tree, M6 F65).
+inline std::string TestDataDir() {
+  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
+  if (data != nullptr) return data;
+#ifdef LLMP_TEST_SOURCE_DATA
+  std::error_code error;
+  if (!std::filesystem::exists("data/v1_frozen", error)) return LLMP_TEST_SOURCE_DATA;
+#endif
+  return "data";
+}
+
 class FrozenDigests {
  public:
   explicit FrozenDigests(std::string family) : family_(std::move(family)) {
@@ -126,13 +140,8 @@ class FrozenDigests {
       return;
     }
     const char* dir = std::getenv("LLMP_TEST_V1_FROZEN_DIR");  // NOLINT(concurrency-mt-unsafe)
-    std::string path;
-    if (dir != nullptr) {
-      path = std::string(dir) + "/" + family_ + ".json";
-    } else {
-      const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
-      path = std::string(data != nullptr ? data : "") + "/v1_frozen/" + family_ + ".json";
-    }
+    std::string path = dir != nullptr ? std::string(dir) + "/" + family_ + ".json"
+                                      : TestDataDir() + "/v1_frozen/" + family_ + ".json";
     digests_ = ReadStringMap(path, "digests");
     loaded_ = !digests_.empty();
     path_ = std::move(path);
@@ -191,13 +200,22 @@ inline std::string V1Store() {
   return base.empty() ? "" : base + "/artifacts";
 }
 // The published v1 IDs, pinned in-tree: tests/unit/data/v1_frozen/v1-ids.json
-// (a copy of the store's), read from LLMP_TEST_DATA (else ctest's working
-// directory's data/). A models test that needs an artifact the store does not
-// hold skips (LLMP_SKIP_UNLESS_PUBLISHED below); one that is there and wrong
-// fails.
-inline std::string V1IdsPath() {
-  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
-  return std::string(data != nullptr ? data : "data") + "/v1_frozen/v1-ids.json";
+// (a copy of the store's), read from the test data directory (TestDataDir()).
+// A models test that needs an artifact the store does not hold skips
+// (LLMP_SKIP_UNLESS_PUBLISHED below); one that is there and wrong fails.
+inline std::string V1IdsPath() { return TestDataDir() + "/v1_frozen/v1-ids.json"; }
+
+// The pinned map (V1IdsPath()): its "names" (v0 artifact ID to name) and
+// "artifacts" (v0 artifact ID to v1 ID) objects; both empty when the file is
+// not there (a binary run outside CTest without LLMP_TEST_DATA).
+struct V1IdMap {
+  std::map<std::string, std::string> names;
+  std::map<std::string, std::string> ids;
+  bool loaded() const { return !names.empty() && !ids.empty(); }
+};
+inline V1IdMap ReadV1IdMap() {
+  const auto path = V1IdsPath();
+  return {.names = ReadStringMap(path, "names"), .ids = ReadStringMap(path, "artifacts")};
 }
 
 // The v1 ID the pinned map names `name` (its "names" map: "gemma2",
@@ -209,17 +227,17 @@ inline std::string V1IdsPath() {
 // "muse-glimmer-30b-q4_k_m", "glm-4.7-flash-q8_0", and the Qwen-Image composition "qwen-image"
 // with its "qwen-image-text-encoder", "qwen-image-transformer" and "qwen-image-vae"), nullopt for
 // a name it does not have.
-inline std::optional<std::string> V1IdNamed(std::string_view name) {
-  const auto path = V1IdsPath();
-  const auto names = ReadStringMap(path, "names");
-  const auto ids = ReadStringMap(path, "artifacts");
-  for (const auto& [key, named] : names) {
+inline std::optional<std::string> V1IdNamed(std::string_view name, const V1IdMap& map) {
+  for (const auto& [key, named] : map.names) {
     if (named != name) continue;
-    const auto found = ids.find(key);
-    if (found == ids.end()) return std::nullopt;
+    const auto found = map.ids.find(key);
+    if (found == map.ids.end()) return std::nullopt;
     return found->second;
   }
   return std::nullopt;
+}
+inline std::optional<std::string> V1IdNamed(std::string_view name) {
+  return V1IdNamed(name, ReadV1IdMap());
 }
 
 // What a models test prints when a model it needs is not on this host (owner,
@@ -227,15 +245,40 @@ inline std::optional<std::string> V1IdNamed(std::string_view name) {
 // argument is a name of the pinned map or a 64-digit v1 ID. Empty when nothing
 // is absent. Only a store entry that does not exist is absent: an entry that
 // is there and does not open, or has another ID, is the test's to fail, and so
-// is a name the pinned map lacks. tools/models-split reads the `model absent:`
-// prefix; keep it at the start of each line.
+// is a name the pinned map lacks (a failure here, so a typo never reads as a
+// skip or a pass; M6 F65). Without the pinned map (a binary run outside CTest,
+// no LLMP_TEST_DATA) a name cannot be resolved, and the test skips saying so.
+// tools/models-split reads the `model absent:` prefix; keep it at the start of
+// each line.
 inline std::string AbsentPublished(std::span<const std::string> needed,
                                    const std::string& store = V1Store()) {
   std::string out;
+  std::optional<V1IdMap> map;
   for (const auto& what : needed) {
     const bool is_id = what.size() == 64 && what.find_first_not_of("0123456789abcdef") == what.npos;
-    const auto id = is_id ? std::optional<std::string>(what) : V1IdNamed(what);
-    if (!id || store.empty()) continue;
+    std::optional<std::string> id;
+    if (is_id) {
+      id = what;
+    } else {
+      if (!map) map = ReadV1IdMap();
+      if (!map->loaded())
+        return "test data absent: the pinned v1 ID map " + V1IdsPath() +
+               " is not there, so the published artifact named " + what +
+               " cannot be resolved. Run the test under CTest, or set LLMP_TEST_DATA to "
+               "tests/unit/data (or the build tree's tests/unit/data)\n";
+      id = V1IdNamed(what, *map);
+      if (!id) {
+        ADD_FAILURE() << "the pinned v1 ID map " << V1IdsPath() << " names no artifact '" << what
+                      << "' (a misspelt name, or an entry the map lacks)";
+        out += "unknown artifact name: " + what + "\n";
+        continue;
+      }
+    }
+    if (store.empty()) {
+      out += "model absent: no published v1 store to look in (set LLMP_TEST_V1_STORE, or HOME for "
+             "the standing models directory)\n";
+      continue;
+    }
     std::error_code error;
     const auto status = std::filesystem::symlink_status(std::filesystem::path(store) / *id, error);
     if (status.type() != std::filesystem::file_type::not_found) continue;

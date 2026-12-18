@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <print>
@@ -34,9 +35,17 @@ namespace llmp::test_support {
   base::Fatal("a test fixture is missing or malformed");
 }
 
+// LLMP_TEST_DATA, which CTest sets; outside CTest the source tree's
+// tests/unit/data (LLMP_TEST_SOURCE_DATA, every GoogleTest binary's) when
+// this host has it, else "" as before.
 inline std::string DataDir() {
   const char* dir = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
-  return dir != nullptr ? dir : "";
+  if (dir != nullptr) return dir;
+#ifdef LLMP_TEST_SOURCE_DATA
+  std::error_code error;
+  if (std::filesystem::exists(LLMP_TEST_SOURCE_DATA, error)) return LLMP_TEST_SOURCE_DATA;
+#endif
+  return "";
 }
 
 inline std::string ModelsDir() {

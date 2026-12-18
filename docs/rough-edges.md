@@ -28,6 +28,36 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-142: The published-model skip passed names it could not resolve, and a GB10-planning test aborted on a narrowed sm_86 build  (2026-12-18, status: fixed)
+
+**Environment:** tests on `main` `48fcc2628`; workstation RTX 3080 Ti with a
+`native` build narrowed by `-DLLMP_CUDA_ARCHITECTURES=86` (D-143), and models
+tests run on the Sparks outside CTest.
+
+**Observed:** `AbsentPublished` (`tests/support/v1_frozen.h`) skipped a name
+the pinned map (`tests/unit/data/v1_frozen/v1-ids.json`) lacked, so a typo or
+a map entry without its `artifacts` line (the three Mistral Small 4 EXL3 names
+have none; F66 adds them) read as "present" and the test went on to fail somewhere else, or
+passed by checking nothing. Run outside CTest, with no `LLMP_TEST_DATA`, the
+map's relative path `data/...` resolved against the working directory, so
+every name was "unknown" and the test errored later instead of skipping (F56's
+`Mistral4VerifyQualityGpu`). `Exl3TrellisSelectionTest.CandidatesFollowRowsRatesShapesAndDevices`
+planned every query for arch 121; a narrowed sm_86 build has no images for
+it, so `Candidates()` was correctly empty, the expectations failed, and
+`.front()` on the empty list aborted the binary.
+
+**Fix:** an unknown name is a test failure; without the map the test skips
+saying how to run it; the test data directory falls back to the source tree's
+`tests/unit/data`, compiled into every GoogleTest binary (`llmp_test_expected`), so a binary run
+outside CTest on a host with the source finds the map and goldens alike. The
+selection test plans for the queried device's compute capability and skips
+when the build carries no images for it; no `front()` without a size check.
+
+**Lesson:** a skip helper that cannot resolve its input must fail or say so,
+never continue; a test that plans for a device must ask the build what it can
+serve rather than name an architecture (D-143 narrowed builds carry only
+their own). Items: M6 F64, F65.
+
 ## RE-141: llama.cpp b13043 scores DeepSeek V4 differently by batch geometry: 8-row batches 5.5% PPL below every larger one  (2026-12-18, status: open)
 
 **Environment:** `spark-b`, GB10; llama.cpp b13043
