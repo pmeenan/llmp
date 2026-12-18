@@ -2829,6 +2829,37 @@ class Server {
   // Every model whose record is active (co-resident placements, M6 P4), the
   // least recently activated first; the resident one among them.
   std::span<Served* const> active_models() const { return active_; }
+  // Concurrent cohorts (M6 P4b, D-144): the models whose cohorts run as
+  // lanes beside one another (runtime/service_backend.h), each on its own
+  // workspace with its own request on its stream. A model in a lane runs
+  // (Runs) for the reclaim order (its weights, plans' floor and parked state
+  // are not taken), for the weight-file reserve and for every activation: a
+  // co-resident activation keeps its request open, and one that does not fit
+  // beside the other lanes is refused rather than sending them out. On the
+  // driver between completed units. Without concurrent cohorts
+  // (interleaved_lanes off) BeginLane records nothing: InLane is false and
+  // Runs is the resident model alone, as in P4a.
+  void BeginLane(Served& m);
+  void EndLane(Served& m);
+  bool InLane(const Served& m) const { return std::ranges::find(lanes_, &m) != lanes_.end(); }
+  bool Runs(const Served& m) const { return &m == current_ || InLane(m); }
+  // Whether `m`'s lane runs its next unit without an activation (RunLane):
+  // it is the resident model, or an active one in a lane whose request on its
+  // stream is open (its closure leased, so resident).
+  bool LaneReady(Served& m) const;
+  // Makes `m` (LaneReady) the model that runs, at a completed unit and
+  // without an activation: nothing of either model moves or is checked
+  // again. The previous one's pipelined work is drained first, so the
+  // lanes' units run in order (interleaved), and its request stays open.
+  Status RunLane(Served& m);
+  // Opens the request on the resident model `m`'s stream (its closure
+  // leased) once its lane's swap unit made it resident while other lanes run,
+  // so it stays LaneReady when the next lane's unit runs: a lane's request
+  // otherwise begins only at its first device unit (SelectRequestBranches).
+  Status OpenLane(Served& m);
+  // Whether concurrent cohorts may run (ServingOptions::interleaved_lanes):
+  // each LLM beside another has a workspace of its own then.
+  bool interleaved_lanes() const { return own_workspaces_; }
 
   // Model lifecycle (M5-10): compact installed-model index cache, shallow
   // startup scan, background registration state, and idle detail drop.
@@ -3227,6 +3258,10 @@ class Server {
   // through SetResident, AddResident and Deactivate.
   std::vector<Served*> active_;
   Served* current_ = nullptr;
+  // The models whose cohorts run as lanes (BeginLane), in no order.
+  std::vector<Served*> lanes_;
+  // Each LLM beside another maps a workspace of its own (Start; lanes may run).
+  bool own_workspaces_ = false;
   // Extra closure protection during a switch/rollback, also honored by
   // preliminary zero-state release and policy-managed acquisitions.
   std::vector<catalog::ExtentId> activation_protect_;

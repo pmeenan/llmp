@@ -974,10 +974,24 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       not time-slices; every active model's idle state is in the reclaim
       order; `llmp-progress` `loading` only for the model being loaded
       ([runtime-serving.md](runtime-serving.md#registration-and-the-swap)).
-      Open (P4b): concurrent cohorts across the active models (per-model
-      workspaces mapped in serving, units interleaved or overlapped, the
-      measurement of overlap on GB10), GB10 concurrent-serving `models`
-      tests and the C1/C2 concurrent vs time-sliced timing.
+      *P4b1 (2026-12-17):* concurrent cohorts as a measurement arm
+      (`ServingOptions::interleaved_lanes`, off by default): per-model
+      workspaces mapped in serving (each LLM's own, counted in the startup
+      check), a request for another active model running as a lane of its
+      own, the lanes' units interleaved (`RunLane`, no activation), every
+      running lane protected from the reclaim order; each completion
+      reports `execution.concurrent` / `time_sliced`; a co-resident switch
+      skip (after-load checks and prewarm, places still checked) measured
+      as an off-by-default arm (not qualified; its cold cell showed the full
+      switch's prewarm costing ~0.54 s on a switch back after reclaim, a
+      switching-policy follow-up); GB10 concurrent-serving `models` tests. Interleaving failed its
+      throughput gate against time-slicing (C1/C2 on GB10, lost decode
+      pipelining at each lane change), so the default keeps time-slicing
+      ([concurrent-cohorts](experiments/concurrent-cohorts/README.md)).
+      Open (P4b2): overlap on separate streams (lanes' steps in flight
+      together over their own workspaces) and the policy that runs lanes
+      only where they measure `>= 1.05x` time-slicing, else time-slices,
+      with fake-backend tests of the mode choice and its GB10 measurement.
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

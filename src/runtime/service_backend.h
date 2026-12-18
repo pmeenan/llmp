@@ -209,6 +209,15 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     bool model_paused = false;  // prompt or generation paused for another model
     bool native_touched = false;
     bool retired = false;
+    // Its execution report (M6 P4b; the response's `llmp` "execution"): it
+    // took part in a device unit and another model's lane ran one while it
+    // was a member (concurrent, or an earlier turn of it was), or it was
+    // set aside for another model's turn (time-sliced).
+    bool concurrent = false;  // an earlier turn's (ChatResume)
+    bool ran_unit = false;
+    bool beside_other = false;
+    bool time_sliced = false;
+    bool Concurrent() const { return concurrent || (ran_unit && beside_other); }
     // State capacity (cohort_capacity.h): admission order, whether it
     // waits, the refusal it fails with if it cannot fit alone, and after a
     // preemption mid-generation, the tokens its state is rebuilt from (the
@@ -271,6 +280,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       std::span<api::CooperativeBackend::Work* const> work) override;
 
   api::CooperativeBackend::Retirement Retire(api::CooperativeBackend::Work& work) override;
+
+  // Whether a request for `model` may join the running cohorts as a lane
+  // of its own (M6 P4b): its model is an active LLM, and so is every running
+  // lane's (an activation that would send one out never runs beside them).
+  bool Concurrent(std::string_view model) const override;
 
   std::vector<api::ModelInfo> Models() const override;
   std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const override;
@@ -360,6 +374,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
  private:
   Status AdvancePrefillWave();
+  // NextUnit and Advance for one lane (lane_), its members `work`.
+  std::expected<api::CooperativeBackend::Unit, std::string> LaneUnit(
+      std::span<api::CooperativeBackend::Work* const> work);
+  std::expected<void, std::string> AdvanceLane(
+      std::span<api::CooperativeBackend::Work* const> work);
 
   // Image waves' measured costs by output size (GenerateImagesBatch).
   ImageWavePolicy wave_policy_;
@@ -517,8 +536,35 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // between units, responses and activations, without a fixed count cap.
   std::list<SwapParts> pending_swaps_;
   std::string failure_;  // a node failure: the service stops
-  std::array<ChatWork*, Llm::kMaxBranches> cohort_{};
-  Llm* cohort_model_ = nullptr;
+  // Concurrent cohorts (M6 P4b, D-144): one lane per model with members,
+  // each its model's cohort, batched apart from every other model's. A
+  // second lane forms only for a model already active beside the running
+  // ones (Concurrent); the lanes' units interleave, one model's completed
+  // unit then another's (NextUnit's rotation), each lane holding its own
+  // request on its model's stream and its own workspace between them.
+  struct Lane {
+    Llm* model = nullptr;
+    std::array<ChatWork*, Llm::kMaxBranches> cohort{};
+    bool native_touched = false;
+    // The queue's head found no memory for a request slot: it waits until a
+    // member retires (Start, Retire).
+    MemoryWait memory_wait{};
+  };
+  // The lane of `model`, or null; LaneFor makes one (Server::BeginLane),
+  // and DropEmptyLane drops one with no member left (Server::EndLane).
+  Lane* FindLane(const Llm& model);
+  Lane* LaneFor(Llm& model);
+  void DropEmptyLane(Lane& lane);
+  // `work` split by lane: each lane's members, in `work`'s order.
+  std::expected<void, std::string> SplitLanes(std::span<api::CooperativeBackend::Work* const> work);
+  std::list<Lane> lanes_;  // stable addresses: lane_ and the members' lanes point into it
+  // The lane the current call works on: NextUnit's choice for Advance, or
+  // Start's and Retire's member's.
+  Lane* lane_ = nullptr;
+  // Each lane's members in this unit's `work` (SplitLanes), by lane.
+  std::vector<std::pair<Lane*, std::vector<api::CooperativeBackend::Work*>>> split_;
+  // The lane whose unit ran last (the rotation's place).
+  const Lane* last_lane_ = nullptr;
   ChatWork* selected_prompt_ = nullptr;
   std::array<ChatWork*, Llm::kMaxBranches> selected_prefill_{};
   std::size_t selected_prefill_count_ = 0;
@@ -526,10 +572,6 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::vector<ChatWork*> selected_output_;
   std::uint64_t admissions_ = 0;
   bool selected_swap_ = false;
-  bool cohort_native_touched_ = false;
-  // The queue's head found no memory for a request slot: it waits until a
-  // member retires (Start, Retire).
-  MemoryWait memory_wait_;
   // Fits members' videos off the driver (slice P5b); made with the first.
   std::unique_ptr<MediaWorker> media_worker_;
   // This unit only waits for a member's media fit (nothing else can run).

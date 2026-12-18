@@ -1192,6 +1192,31 @@ void Server::TrimIfOwed() {
   }
 }
 
+namespace {
+// A cooperative cohort's models (M6 P4b), as CohortPolicy::Look compares a
+// request's: its own, and while it runs, every model the backend runs as a
+// concurrent lane beside it (CooperativeBackend::Concurrent), whose
+// requests join it rather than wait for its turn to end.
+struct Lanes {
+  std::string_view model;
+  const CooperativeBackend* concurrent;  // null: this model alone
+  friend bool operator==(std::string_view key, const Lanes& lanes) {
+    return key == lanes.model || (lanes.concurrent != nullptr && lanes.concurrent->Concurrent(key));
+  }
+};
+// The models of a cohort's set-aside continuations (several when its lanes
+// paused together): a fresh request for any of them waits for its model's
+// held slots, so none is a substitute.
+template <typename Pending>
+struct SuspendedModels {
+  const std::deque<Pending>* suspended;
+  friend bool operator==(std::string_view key, const SuspendedModels& models) {
+    return std::ranges::any_of(*models.suspended,
+                               [&](const Pending& p) { return p.request.model == key; });
+  }
+};
+}  // namespace
+
 std::expected<void, std::string> Server::ServeCooperative(
     Pending first, CooperativeBackend& cooperative, int wake_fd,
     const std::function<bool()>& on_wake, std::optional<scheduler::RequestClass> substitute_for) {
@@ -1233,10 +1258,14 @@ std::expected<void, std::string> Server::ServeCooperative(
     return most;
   };
   std::string fatal;
-  // The queue as this cohort sees it (CohortPolicy::Look), under mutex_.
-  const auto look = [&](std::string_view model) {
+  // The queue as this cohort sees it (CohortPolicy::Look), under mutex_,
+  // as `models` compare: the cohort's own, and as a primary's, every model
+  // running beside it as a lane. A substitute runs alone: the lanes paused
+  // for it hold their models' slots (their continuations), which no fresh
+  // request of theirs may take.
+  const auto look_as = [&](const auto& models) {
     return Policy::Look(
-        queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
+        queue_, models, [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
           if (!server_detail::DescribeRoute(head.route).cooperative) {
             return false;
@@ -1246,6 +1275,10 @@ std::expected<void, std::string> Server::ServeCooperative(
                                        .resume = head.resume.get()});
         },
         class_of);
+  };
+  const auto look = [&](std::string_view model) {
+    return look_as(
+        Lanes{.model = model, .concurrent = substitute_for ? nullptr : &cooperative});
   };
   // False means deferred with no effects. The caller still owns the frame
   // and either restores it to the FIFO or uses the serial path alone.
@@ -1595,7 +1628,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       fatal = "invalid cooperative backend unit";
       continue;
     }
-    Progress(next->phase, next->expected_seconds, first_model);
+    Progress(next->phase, next->expected_seconds, next->model.empty() ? first_model : next->model);
     auto advanced = cooperative.Advance(wave);
     // This is an actual unit's return, including failure. Exchange polling
     // and output from its members never renew a hung unit's allowance.
@@ -1619,8 +1652,9 @@ std::expected<void, std::string> Server::ServeCooperative(
       // The other model's request may have left while native retirement
       // waited. A fresh same-model request must wait for the originals'
       // held slots, rather than falling back to a serial clear of one; the
-      // substitute is the first request for another model, wherever it waits.
-      const auto seen = look(suspended.front().request.model);
+      // substitute is the first request for a model none of them is, wherever
+      // it waits.
+      const auto seen = look_as(SuspendedModels<Pending>{.suspended = &suspended});
       const auto end = policy.Decide(
           {.point = Policy::Point::kEnd, .queue = seen, .stopped = stopping_ || !fatal.empty()});
       if (!end) fatal = end.error();

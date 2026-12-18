@@ -633,6 +633,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(metrics_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # M6 P4b: concurrent cohorts on real weights: two Qwen2.5 0.5B artifacts'
+  # lanes interleaved through the node backend, each output its model's alone.
+  add_executable(concurrent_serving_gpu_test concurrent_serving_gpu_test.cc)
+  target_link_libraries(concurrent_serving_gpu_test PRIVATE llmp_runtime_serving
+                                                            llmp_test_v1_frozen)
+  llmp_gpu_gtest(concurrent_serving_gpu_test MODELS
+                   TIMING "ConcurrentServingGpu.TimingConcurrentAgainstTimeSliced"
+                          "ConcurrentServingGpu.TimingCoResidentSwitchSkip"
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # M6 R4: retention entries end to end on Llama 3.2 1B (a prompt that
   # fills whole state extents publishes, claims and is found next turn).
   add_executable(retention_serving_gpu_test retention_serving_gpu_test.cc)

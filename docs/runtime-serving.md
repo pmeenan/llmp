@@ -993,9 +993,18 @@ the node's one mode (resident, or pageable: committed only when a
 closure naming it pages in), never a victim of an acquisition, grown
 (`GrowWorkspace(owner, ...)`) and released (`ReleaseModelWorkspace`:
 requests holding it ended, its extents evicted or its backing retired
-on the backing lane, then forgotten) apart from every other. Serving
-still maps only the shared workspace; concurrent cohorts across resident
-models (M6) map one per model. The guard covers memory
+on the backing lane, then forgotten) apart from every other. Serving maps
+one per LLM when concurrent cohorts may run (M6 P4b1: the
+`ServingOptions::interleaved_lanes` measurement arm, more than one LLM, and
+neither the whole-model nor the single-resident control): each LLM's
+activations and pool are its own, part of its residency, and the shared
+workspace holds only the other models' needs. The startup check counts
+every LLM's workspace beside the largest weights (`Server::workspace_`),
+so the node's one mode follows the sum: resident, every workspace backed
+for the node's life; or pageable, a model's own backed when its closure
+pages in and, like the shared one, evicted by the time-sliced swap that
+sends its model out (`SpareWorkspace`: every workspace extent the incoming
+closure does not name). The guard covers memory
 outside the catalog (the driver and cuBLAS; [long-context](experiments/long-context/README.md#memory-and-the-guards-margin)).
 A model's plans and graphs are host and driver memory outside the
 catalog's extents, but counted (D-090 and D-055 as amended 2026-10-02):
@@ -1459,9 +1468,52 @@ drops that state and the request recomputes on resume); an active model's
 weights are idle weights to the order whenever it is not the running one,
 so its next activation pages in whatever the order took (the catalog, not
 the record, says what is resident). `/metrics` reports each active model as
-resident. Execution itself still runs one cohort at a time: concurrent
-cohorts across the active models (per-model workspaces, units interleaved
-or overlapped) are slice P4b.
+resident.
+
+**Concurrent cohorts** (M6 P4b1; a measurement arm, off by default, see
+below). Requests for different active models run as lanes, one per model (`NodeBackend::Lane`: its members, its
+memory wait, whether its native work began), all in the route's one
+cooperative loop. A request whose model is active beside the running
+lanes' models joins as a lane of its own instead of waiting for the
+running cohort to end (`CooperativeBackend::Concurrent`; the cohort
+policy's key compares equal for it); one whose model is not active waits
+as before and its swap time-slices. Each unit is one lane's: the lanes
+take turns after the one that ran last (a lane waiting only for its
+client or a media fit is passed over), so their units interleave on the
+GPU. A lane runs without an activation once its model's request is open
+(`Server::LaneReady`): `RunLane` drains the previous lane's pipelined
+step (so the units run in order) and makes the lane's model the running
+one, nothing moved or checked. A lane whose model is not ready takes a
+swap unit, which with other lanes running also opens its request
+(`OpenLane`), so the next lane's turn does not send it out again. Every
+running lane's model is protected as the running model is: none of its
+weights, state or parked requests are reclaim candidates, the guard's
+floor holds each lane's plan floor, `ActivateFiles` never closes its
+files, a co-resident switch keeps its request open, and an activation
+that does not fit beside the running lanes is refused (503) rather than
+sending them out. Each running lane's model keeps its own plan floor
+(`memory::ProtectFloor` per owner). Lanes paused together for another
+model's request keep their slots: the substitute is the first request for a
+model none of them is, it runs alone (no lanes beside a substitute), and
+every paused model's continuations go back ahead of its fresh requests
+(`CohortPolicy::Restore`). Lanes run only under `ServingOptions::interleaved_lanes`,
+an internal measurement arm, off by default: interleaving failed its
+throughput gate against time-slicing on GB10 (wall 0.85x at C1, 0.97x at
+C2, two Qwen2.5 0.5B artifacts; each lane change drains the other lane's
+pipelined decode step, and the same work with more switches can at best
+tie run-to-completion's wall time), so by rule 11 the default keeps P4a's
+time-slicing, every model on the shared workspace. Each chat completion's
+`llmp` object (the cooperative and serial paths, streamed finish chunks
+including a tool-call finish, and literal completions) reports
+`"execution":{"concurrent":B,"time_sliced":B}` (concurrent: it took part
+in a device unit while another model's lane ran one; time_sliced: it, or
+an earlier turn of it, was paused for a switch). A co-resident switch still runs P4a's full
+checks and prewarm: skipping them for a model whose whole closure stayed
+resident (`ServingOptions::coresident_switch_skip`, its places still
+checked) did not qualify on GB10 and is an off-by-default measurement arm. Overlapping the lanes
+on separate streams, and the policy that runs lanes only where that
+measures `>= 1.05x` time-slicing, are slice P4b2; the measurements are in
+[concurrent-cohorts](experiments/concurrent-cohorts/README.md).
 
 **Per-model residency records** (M6 P1; `ModelResidency` in
 `runtime/serving.h`). The server keeps what it holds of each configured

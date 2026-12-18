@@ -776,14 +776,14 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
   }
   if (route_ == StreamRoute::kChatCompletions) {
     if (stop == StreamStop::kToolUse) {
-      // The tool finish shares the chunk envelope, but no tool delta.
-      Event(
-          {},
-          std::format(
-              R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
-              R"("choices":[{{"index":0,"delta":{{}},"logprobs":null,"finish_reason":"tool_calls"}}]}})",
-              Quote(identity.id), identity.created, Quote(identity.model)),
-          sink);
+      // The tool finish shares the chunk envelope, but no tool delta; the
+      // `llmp` object rides it as it rides every other finish chunk.
+      std::string finish = std::format(
+          R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
+          R"("choices":[{{"index":0,"delta":{{}},"logprobs":null,"finish_reason":"tool_calls"}}]}})",
+          Quote(identity.id), identity.created, Quote(identity.model));
+      AppendLlmp(finish, usage.llmp);
+      Event({}, finish, sink);
     } else {
       std::string finish = ChunkJson(
           identity.id, identity.created, identity.model, Delta::kFinish, {},

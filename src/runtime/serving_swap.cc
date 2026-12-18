@@ -296,7 +296,7 @@ Status Server::ActivateFiles(const Served& m) {
       static_cast<std::size_t>(own > taken + 1 ? own - taken : 1));
   std::vector<const Served*> closable;
   for (const Served* other : active_)
-    if (other != &m && other != current_ && node_.open_weight_files(index(other)) != 0)
+    if (other != &m && !Runs(*other) && node_.open_weight_files(index(other)) != 0)
       closable.push_back(other);
   const auto close_next = [&]() {
     if (closable.empty()) return false;
@@ -867,6 +867,8 @@ struct Server::Activation {
   // request on its stream ended and its weights' use recorded. Once. The
   // caller yields only at a completed unit: its request is released even
   // when the incoming closure is cached and no weight victim is needed.
+  // A model in a lane (M6 P4b) keeps its request: its cohort goes on beside
+  // the incoming one, which only a co-resident placement brings in.
   Status EndOutgoing() {
     if (outgoing_ended) return {};
     Served& out = *outgoing_model;
@@ -876,7 +878,7 @@ struct Server::Activation {
         return drained;
       }
     }
-    if (server.node_.InRequest(out.paged().stream())) {
+    if (!server.InLane(out) && server.node_.InRequest(out.paged().stream())) {
       if (auto ended = server.node_.EndRequest(out.paged().stream()); !ended) return ended;
     }
     if (auto used = server.RecordWeightUse(out); !used) return used;
@@ -1205,8 +1207,20 @@ struct Server::Activation {
       server.AddResident(m);
     else
       server.SetResident(&m);
-    if (auto r = m.AfterLoad(); !r) {
-      return UnloadInvalidIncoming(std::format("{} after its load: {}", m.name(), r.error()));
+    // A switch to a model that stayed active with its whole closure resident
+    // (M6 P4b): nothing of it was loaded since its last activation checked
+    // it, so its checks after a load and its prewarm are not repeated. Its
+    // places are still checked (cached on the scheduler's placement changes,
+    // so nearly free when nothing moved): an idle active model's state can
+    // change places while another runs (the reclaim order, R3e's shared
+    // blocks), and a moved place under a kept graph must never run.
+    const bool warm = server.options_.coresident_switch_skip && co_resident &&
+                      incoming_was_active && !restoring &&
+                      preexisting.size() == m.everything().extents.size();
+    if (!warm) {
+      if (auto r = m.AfterLoad(); !r) {
+        return UnloadInvalidIncoming(std::format("{} after its load: {}", m.name(), r.error()));
+      }
     }
     // Its places still pinned where it registered them (D-090).
     std::size_t unpinned = 0;
@@ -1232,6 +1246,7 @@ struct Server::Activation {
     }
     // Synchronous prewarm runs before Commit() so swap readiness timestamps
     // and elapsed totals include it, and any hard capture fault aborts activation.
+    if (warm) return {};
     if (auto r = m.Prewarm(); !r) {
       return UnloadInvalidIncoming(std::format("{}'s prewarm: {}", m.name(), r.error()));
     }
@@ -1366,6 +1381,12 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     return ended;
   } else if (activation.PrepareCoResident()) {
     if (auto loaded = activation.LoadFirst(); !loaded) return loaded;
+  } else if (std::ranges::any_of(lanes_, [&](const Served* lane) { return lane != &m; })) {
+    // Concurrent cohorts (M6 P4b): the other lanes' members hold their
+    // state and requests mid-way, so no swap sends their models out. The
+    // activation is refused before anything moved (the co-resident try took
+    // nothing): its requests fail for room, to retry.
+    return Error(std::format("{} does not fit beside the models whose cohorts run", m.name()));
   } else {
     if (auto prepared = activation.PrepareOutgoing(); !prepared) return prepared;
     if (auto swapped = activation.SwapResident(); !swapped) return swapped;

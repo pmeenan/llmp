@@ -482,6 +482,7 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
       Quoted(id), created, Quoted(request.options.model), Quoted(text),
       request.logprobs ? arrays(result.logprobs) : "null", FinishName(finish), prompt_scores,
       UsageJson(usage));
+  AppendLlmp(body, usage.llmp);
   if (body.size() > max_bytes) {
     return std::unexpected(Error{.status = 413,
                                  .type = "invalid_request_error",

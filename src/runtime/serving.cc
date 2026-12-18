@@ -1011,6 +1011,41 @@ Status Server::Start(bool snapshot) {
   if (allowance && measured_startup_available <= allowance)
     return Error("startup host allowance exhausts physical headroom");
   const auto startup_available = measured_startup_available - allowance;
+  // Concurrency when it fits (M6 P4b, D-144): with concurrent cohorts
+  // (ServingOptions::interleaved_lanes, a measurement arm until overlap wins,
+  // P4b2) and activations that may keep several models active together
+  // (co-resident placements), every LLM
+  // draws on a workspace of its own, at its own disjoint virtual
+  // reservation (PagedNode::MapModelWorkspace), so two models' cohorts can
+  // be live at once without sharing scratch; only the other models (an
+  // image's) draw on the shared one. Each is part of its model's residency:
+  // cataloged under its owner, paged in with its closure and sent out with
+  // the model (a resident one counts in the fixed memory, as the shared one
+  // does). The swap's controls keep the shared workspace they measure.
+  const bool own_workspaces =
+      options_.interleaved_lanes && !options_.whole_model_control &&
+      !options_.single_resident_control &&
+      std::ranges::count_if(models_, [](const auto& m) { return m->llm(); }) > 1;
+  own_workspaces_ = own_workspaces;
+  if (own_workspaces) {
+    activations = 0;
+    pool = 0;
+    for (const auto& m : models_) {
+      if (m->llm()) continue;
+      activations = std::max(activations, m->activations_needed());
+      pool = std::max(pool, m->pool_needed());
+    }
+  }
+  // Every workspace's whole, in its extents: the shared one beside each
+  // model's own.
+  std::uint64_t all_workspaces = ActiveFootprint(0, activations, pool);
+  for (const auto& m : models_) {
+    if (own_workspaces && m->llm() &&
+        __builtin_add_overflow(all_workspaces,
+                               ActiveFootprint(0, m->activations_needed(), m->pool_needed()),
+                               &all_workspaces))
+      return Error("the models' workspaces overflow");
+  }
   const MemoryGuard startup_guard{.largest = largest,
                                   .host_inputs = host_inputs,
                                   .plans = plans,
@@ -1025,16 +1060,19 @@ Status Server::Start(bool snapshot) {
   // reclaims the page cache for the weights, the workspace ran the image's
   // denoiser products up to 5% slower on a node whose page cache was full;
   // mapped resident at the start it did not (docs/runtime-serving.md).
-  const std::uint64_t resident_largest = ActiveFootprint(largest_weights, activations, pool);
+  const std::uint64_t resident_largest = largest_weights + all_workspaces;
   const std::uint64_t resident_need = GuardReserve(startup_guard) + resident_largest;
   const bool fits =
       startup_available == 0 || resident_need + (std::uint64_t{1} << 30U) <= startup_available;
   const bool pageable =
       options_.pageable_workspace.value_or(policy_.pageable_workspace ? true : !fits);
   Log(std::format(
-      "workspace: {} ({:.2f} GiB of activations and {:.2f} GiB of pool); {}",
+      "workspace: {} ({:.2f} GiB of activations and {:.2f} GiB of pool shared{}); {}",
       pageable ? "paged with the active model" : "resident for the node's life",
       static_cast<double>(activations) / (1ULL << 30U), static_cast<double>(pool) / (1ULL << 30U),
+      own_workspaces ? std::format(", each LLM's own beside it: {:.2f} GiB in all",
+                                   static_cast<double>(all_workspaces) / (1ULL << 30U))
+                     : std::string(),
       options_.pageable_workspace
           ? "forced by the serving options"
           : std::format("the whole of it beside the largest weights needs {:.2f} GiB of the "
@@ -1071,10 +1109,19 @@ Status Server::Start(bool snapshot) {
   if (auto r = node_.MapWorkspace(activations, pool, startup_available, pageable); !r) {
     return r;
   }
+  for (std::size_t i = 0; own_workspaces && i < models_.size(); ++i) {
+    const Served& m = *models_[i];
+    if (!m.llm()) continue;
+    if (auto r = node_.MapModelWorkspace(static_cast<int>(i), m.activations_needed(),
+                                         m.pool_needed(), startup_available, pageable);
+        !r) {
+      return Error(std::format("model {}'s workspace: {}", m.name(), r.error()));
+    }
+  }
   // The budget's largest term: with a resident workspace (now in the fixed
   // memory) the largest weights alone.
   if (!pageable) largest = largest_weights;
-  workspace_ = activations + pool;
+  workspace_ = own_workspaces ? all_workspaces : activations + pool;  // off: P4a's sum
   snapshot_enabled_ = snapshot;
   // The turn checkpoints' staging, set apart once so a budget full of
   // reclaimable plans, graphs and idle state never starves a capture or a
@@ -1978,6 +2025,44 @@ void Server::AddResident(Served& m) {
   current_ = &m;
 }
 
+void Server::BeginLane(Served& m) {
+  // Off (time-slicing, P4a), the backend's one cohort is no lane: nothing
+  // here changes what runs, what the reclaim order may take or what a
+  // request's admission measures.
+  if (!own_workspaces_) return;
+  if (std::ranges::find(lanes_, &m) == lanes_.end()) lanes_.push_back(&m);
+}
+
+void Server::EndLane(Served& m) { std::erase(lanes_, &m); }
+
+bool Server::LaneReady(Served& m) const {
+  return &m == current_ || (m.residency().active && InLane(m) && m.has_paged() &&
+                            node_.InRequest(m.paged().stream()));
+}
+
+Status Server::RunLane(Served& m) {
+  if (&m == current_) return {};
+  if (!LaneReady(m)) return Error(std::format("{}'s lane is not ready to run", m.name()));
+  // Interleaved: the previous lane's pipelined step completes before this
+  // lane's unit is queued, so their units run in order.
+  if (current_ != nullptr && current_->llm()) {
+    if (auto drained = static_cast<Llm&>(*current_).DrainPipelined(/*discard_if_ran=*/false);
+        !drained)
+      return drained;
+  }
+  current_ = &m;
+  last_activity_ = Clock::now();
+  return {};
+}
+
+Status Server::OpenLane(Served& m) {
+  if (&m != current_ || !InLane(m) || !m.has_paged())
+    return Error(std::format("{}'s lane is not the resident model's", m.name()));
+  const auto stream = m.paged().stream();
+  if (node_.InRequest(stream)) return {};
+  return node_.BeginRequest(stream, m.request_closure(), std::format("{}'s lane", m.name()));
+}
+
 void Server::Deactivate(Served& m) {
   m.residency_.active = false;
   std::erase(active_, &m);
@@ -2052,7 +2137,7 @@ Status Server::RecordWeightUse(Served& m) {
 }
 
 Status Server::SelectRequestBranches(Llm& model, std::span<Llm::Branch* const> active) {
-  if (!started_ || torn_down_ || resident() != &model || active.empty() ||
+  if (!started_ || torn_down_ || !Runs(model) || active.empty() ||
       std::ranges::none_of(models_, [&](const auto& owned) { return owned.get() == &model; })) {
     return Error("a cooperative request needs its resident model and active branches");
   }
@@ -2068,8 +2153,8 @@ Status Server::SelectRequestBranches(Llm& model, std::span<Llm::Branch* const> a
 }
 
 Status Server::EndRequestBranches(Llm& model) {
-  if (!started_ || torn_down_ || resident() != &model) {
-    return Error("a retiring request cohort does not own the resident model");
+  if (!started_ || torn_down_ || !Runs(model)) {
+    return Error("a retiring request cohort does not own a running model");
   }
   if (auto drained = model.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
   const auto stream = model.paged().stream();
@@ -2082,7 +2167,7 @@ Status Server::EndRequestBranches(Llm& model) {
 }
 
 Server::ReferenceRetirement Server::RetireRequestBranches(Llm& model, bool last_owner) {
-  if (!started_ || torn_down_ || resident() != &model || !model.generation_cohort_usable()) {
+  if (!started_ || torn_down_ || !Runs(model) || !model.generation_cohort_usable()) {
     return {.result = Error("the native cohort cannot prove reference retirement"),
             .references_retired = false};
   }

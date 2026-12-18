@@ -304,6 +304,31 @@ TEST(StreamEncoder, OpenAiToolIndexesExcludeTextAndArgumentsStreamAsStrings) {
   output.ValidateJson();
 }
 
+// The `llmp` object (a chat's execution report, M6 P4b) rides every Chat
+// Completions finish chunk, the tool-call finish included.
+TEST(StreamEncoder, OpenAiToolCallFinishCarriesTheLlmpObject) {
+  api::StreamEncoder encoder;
+  Capture output;
+  ASSERT_TRUE(encoder.Start(kIdentity, {}, output.sink));
+  ASSERT_TRUE(encoder.ToolStart(kIdentity, "call", "tool", output.sink));
+  ASSERT_TRUE(encoder.ToolInput(kIdentity, "{}", output.sink));
+  ASSERT_TRUE(encoder.ToolEnd(output.sink));
+  api::Usage usage = kUsage;
+  usage.llmp = R"("execution":{"concurrent":false,"time_sliced":true})";
+  ASSERT_TRUE(encoder.End(kIdentity, api::StreamStop::kToolUse, usage, false, output.sink));
+  ASSERT_GE(output.events.size(), 2U);
+  const auto finish = json::Parse(output.Data(output.events.size() - 2));
+  ASSERT_TRUE(finish) << output.Data(output.events.size() - 2);
+  EXPECT_EQ(finish->root().find("choices")->at(0).find("finish_reason")->string(), "tool_calls");
+  const auto llmp = finish->root().find("llmp");
+  ASSERT_TRUE(llmp.has_value()) << output.Data(output.events.size() - 2);
+  const auto execution = llmp->find("execution");
+  ASSERT_TRUE(execution.has_value());
+  EXPECT_FALSE(execution->find("concurrent")->boolean());
+  EXPECT_TRUE(execution->find("time_sliced")->boolean());
+  output.ValidateJson();
+}
+
 TEST(StreamEncoder, RejectsBrokenToolTransitionsAndInvalidUtf8WithoutEmitting) {
   api::StreamEncoder encoder(api::StreamRoute::kMessages);
   Capture output;

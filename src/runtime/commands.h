@@ -157,6 +157,24 @@ struct ServingOptions {
   // before co-resident placements, so a placement that fits beside the
   // active models is measured against sending them out.
   bool single_resident_control = false;
+  // Interleaved concurrent cohorts (M6 P4b1), internal for measurements and
+  // tests only, not a product mode: each LLM beside another maps a
+  // workspace of its own, and a request for another active model runs as a
+  // lane of its own, the lanes' units interleaved on the GPU. Off, a request
+  // for another active model waits for its model's turn (P4a's switch
+  // between co-resident cohorts). Off by default: interleaving measured
+  // slower than that time-slicing on GB10 (each lane change drains the
+  // other lane's pipelined step; docs/experiments/concurrent-cohorts), and
+  // rule 11 runs a feature only where it wins; overlap on separate streams
+  // and the policy that picks it where it wins are slice P4b2.
+  bool interleaved_lanes = false;
+  // A co-resident switch to a model whose whole closure stayed resident
+  // skips its after-load checks and prewarm (M6 P4b; its places are still
+  // checked). Internal, a measurement arm only, off by default: it missed
+  // its rule-11 bounds against P4a's full switch on GB10 (the switch cell
+  // and the warm end-to-end cell unresolved at n = 4;
+  // docs/experiments/concurrent-cohorts).
+  bool coresident_switch_skip = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.
