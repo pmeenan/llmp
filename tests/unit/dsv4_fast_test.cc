@@ -1334,6 +1334,9 @@ TEST_F(Dsv4FastTest, Q51RoutedVecQVariant8And9BitExact) {
                           std::vector<float>(values.begin(), values.begin() + k * used * tokens));
       auto* q8 = Place(kg::QuantizeQ8(c(), input));
       Launched(kg::RunQuantizeQ8(launch(), q8), "Q5_1 routed P=4 quantize");
+      // The quantize ran on the provider's nonblocking stream; the variants
+      // below run on the legacy stream, which does not wait for it (RE-121).
+      ASSERT_TRUE(Finish());
 
       auto* out_p4 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, shape.n, used, tokens));
       auto* out_p1 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, shape.n, used, tokens));

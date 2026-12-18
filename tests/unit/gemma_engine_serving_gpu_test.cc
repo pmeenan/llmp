@@ -3388,9 +3388,14 @@ TEST_P(GemmaEngineServingGpu, TheWorkspaceFollowsTheActiveModelThroughRefusalAnd
 }
 
 TEST_P(GemmaEngineGemma3Gpu, UnprovenPreparationStopsServerBeforeOwnerDestruction) {
-  // This test is launched alone. Parent SetUp only creates paths/configuration;
-  // CUDA/node threads are first created inside the isolated child. No fork of
-  // an active provider and no production fault hook are involved.
+  // Parent SetUp only creates paths/configuration; CUDA/node threads are
+  // first created inside the child. An earlier case of the same process may
+  // have initialized CUDA, which a forked child cannot use (Start() fails):
+  // the child re-executes the binary for this case alone instead (RE-123).
+  // The re-executed child runs this line too, so it runs the statement
+  // rather than forking again. No fork of an active provider and no
+  // production fault hook are involved.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(
       ([&] {
         if (!llmp::platform::InstallCrashPolicy("prepared-owner-control")) std::_Exit(61);

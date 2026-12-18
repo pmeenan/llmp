@@ -28,6 +28,24 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-123: A fast-style death test cannot start CUDA when an earlier case in the same process already did  (2026-12-17, status: fixed)
+
+- **Environment:** `spark-b`, GoogleTest's default `death_test_style` ("fast": fork, no exec), `gemma_engine_serving_gpu_test` run as one process (the binary directly, not `llmp_gpu_gtest`'s suite runner).
+- **Observed (M6 F39):** `Gemma3/GemmaEngineGemma3Gpu.UnprovenPreparationStopsServerBeforeOwnerDestruction` exited 62 (`Start()` failed in the child) in a whole-binary run, and passed when run alone. Earlier cases had initialized CUDA in the parent; a forked child cannot use a CUDA context it inherited. The suite runner (`tests/support/gtest_main.cc`, `LLMP_TEST_SUITE_RUN`) already sets "threadsafe", so CTest runs never showed it.
+- **Fix / impact:** a death test whose child starts CUDA sets `GTEST_FLAG_SET(death_test_style, "threadsafe")` in its own body (the re-executed child runs that line too, so it runs the statement instead of forking again), as `device_memory_test` and `ggml_kernels_test` do. Only suite runs set it globally.
+
+## RE-122: Hang-recovery tests judged a healthy wait by a 500 ms no-progress window, so a loaded run cancelled it  (2026-12-17, status: fixed)
+
+- **Environment:** `cuda_paged_node_test` in the parallel shared set (`-j 8`), GB10.
+- **Observed (M6 F41):** `CudaPagedNodeTest.AHungLeaseIsCancelledAndTheRequestOpensLater` failed with "the lease again: nothing moved for 1 s: its request is cancelled (a hang)": after the held reads were let go, the retried lease's reads took longer than the test's 500 ms `NodeSettings::quiet` to publish a completion on a loaded host. It passed 10 of 10 alone. The product rule is the same (no progress for `quiet`), but the runtime's `quiet` is 10 minutes (`runtime/serving.cc`), so a healthy wait does not misfire under load; the test's short window did.
+- **Fix:** the hang tests' `RecordingPatience` applies the short window (the node's own `QuietPatience`) only while the test holds its induced hang (held reads, a shut stream gate), which nothing can move; any other wait is judged over 60 s of no progress, so a regression that stalls fails instead of hanging. All four hang tests use it.
+
+## RE-121: A GPU test launched on the legacy stream without waiting for its inputs from the provider's nonblocking stream  (2026-12-17, status: fixed)
+
+- **Environment:** `dsv4_fast_test`, GB10, provider streams created `CU_STREAM_NON_BLOCKING` (`cuda_device_execution.cc`).
+- **Observed (M6 F40):** `Dsv4FastTest.Q51RoutedVecQVariant8And9BitExact` failed intermittently (1 of 7 alone, more often in `-j 8`): variant 8 or 9 differed from variant 4/3, the default, and `MmvqMoe`, though the kernels are deterministic. The test quantized Q8 activations with `kg::RunQuantizeQ8(launch(), q8)` on the fixture's nonblocking stream and then called `kg::LaunchVecQ(..., nullptr)` on the legacy stream, which does not wait for nonblocking streams: the first variant launched could read Q8 blocks not yet written. Every other `LaunchVecQ(..., nullptr)` in the file calls `Finish()` first. An audit of the GPU tests' legacy-stream launches found the same gap once more, in `ggml_ext_ops_test`'s `VecQVariant13WideRowsBitExactAcrossTokens` (token 0's reference). F30's audit (legacy `cudaMemset` before nonblocking work) covered the reverse direction only.
+- **Fix:** `ASSERT_TRUE(Finish())` between the quantize and the legacy-stream launches. Not a kernel defect: with the wait, compute-sanitizer racecheck, initcheck and memcheck report nothing, and the case passed 50 of 50 alone and 713 of 713 beside a `-j 8` run of its suites (spark jobs `m6-fb4-stest1`, `-stest2`, `-stest4`). Mixing a provider stream and the legacy stream in a test needs a wait in both directions.
+
 ## RE-118: GGML's `integrated` device fact is always false, and `__CUDA_ARCH__ == 1210` cannot express a capability  (2026-12-17, status: worked-around)
 
 **Environment:** llmp's GGML device table (`kernels/ggml/ggml_support.cu`),

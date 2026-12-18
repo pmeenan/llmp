@@ -1111,43 +1111,45 @@ TEST(CudaPagedNodeTest, AStalledReadKeepsItsLandingPastTeardown) {
 
 // ------------------------------------------------- D-102's hang recovery
 
-// The node's settings for a hang test: two streams, and the node's own
-// patience over `quiet`; held reads cancellable (as reads still queued) or
-// not (as a drive's).
-ts::NodeSettings HangSettings(std::chrono::milliseconds quiet,
-                              const std::atomic<bool>* hold = nullptr, bool cancellable = true) {
+// The node's settings for a hang test: two streams; held reads cancellable
+// (as reads still queued) or not (as a drive's). Its waits are judged by
+// the test's RecordingPatience (below).
+ts::NodeSettings HangSettings(const std::atomic<bool>* hold = nullptr, bool cancellable = true) {
   ts::NodeSettings settings{
       .compute_streams = 2, .slots = 4, .inline_lanes = false, .coalesce = false};
-  settings.quiet = quiet;
   settings.hold_reads = hold;
   settings.hold_cancellable = cancellable;
   return settings;
 }
 
-// The runtime ladder's shape, with short times, recorded: a wait whose node
-// made no progress for `quiet` is cancelled (rung 1); one whose
-// cancellation has not drained `quiet` after it with nothing moving is
-// where the ladder would restart the process (rung 3): recorded, and the
-// wait goes on (the test then frees it).
+// The runtime ladder's shape (the node's own QuietPatience), with short
+// times, recorded: a wait whose node made no progress for `quiet` is
+// cancelled (rung 1); one whose cancellation has not drained `quiet` after
+// it with nothing moving is where the ladder would restart the process
+// (rung 3): recorded, and the wait goes on (the test then frees it).
+// `quiet` applies only while the test holds its hang (`hung`: held reads,
+// a shut gate), which nothing can move. Otherwise a wait is judged over
+// kStalled, so a healthy wait in a loaded run (the shared set's) is never
+// cancelled for how fast unrelated work went, and a regression that stalls
+// fails instead of hanging (RE-122).
 class RecordingPatience final : public llmp::engine::Patience {
  public:
-  explicit RecordingPatience(std::chrono::milliseconds quiet) : quiet_(quiet) {}
+  static constexpr std::chrono::seconds kStalled{60};
+  RecordingPatience(std::chrono::milliseconds quiet, const std::atomic<bool>& hung)
+      : held_(quiet), hung_(&hung) {}
   void Begin() override { ++begun; }
   void End() override { ++ended; }
   llmp::engine::WaitVerdict Check(const llmp::engine::WaitState& wait,
-                                  std::uint64_t /*progress*/) override {
-    const auto now = std::chrono::steady_clock::now();
-    if (!wait.cancelled) {
-      if (now - wait.progressed < quiet_) {
-        return llmp::engine::WaitVerdict::kWait;
-      }
+                                  std::uint64_t progress) override {
+    auto& rule = hung_->load() ? held_ : flowing_;
+    const llmp::engine::WaitVerdict verdict = rule.Check(wait, progress);
+    if (verdict == llmp::engine::WaitVerdict::kCancel) {
       ++cancels;
-      return llmp::engine::WaitVerdict::kCancel;
-    }
-    if (now - std::max(wait.progressed, *wait.cancelled) >= quiet_) {
+    } else if (verdict == llmp::engine::WaitVerdict::kGiveUp) {
       gave_up.store(true);
+      return llmp::engine::WaitVerdict::kWait;
     }
-    return llmp::engine::WaitVerdict::kWait;
+    return verdict;
   }
   std::atomic<int> begun{0};
   std::atomic<int> ended{0};
@@ -1155,7 +1157,9 @@ class RecordingPatience final : public llmp::engine::Patience {
   std::atomic<bool> gave_up{false};
 
  private:
-  std::chrono::milliseconds quiet_;
+  llmp::engine::QuietPatience held_;
+  llmp::engine::QuietPatience flowing_{kStalled};
+  const std::atomic<bool>* hung_;
 };
 
 // Rung 1 on the real device: a page-in whose reads hang (held by the
@@ -1167,7 +1171,9 @@ class RecordingPatience final : public llmp::engine::Patience {
 // cut short.
 TEST(CudaPagedNodeTest, AHungPageInIsCancelledAndTheNodeGoesOn) {
   std::atomic<bool> hold{false};
-  ts::PagedNode node(HangSettings(std::chrono::milliseconds(500), &hold));
+  RecordingPatience patience(std::chrono::milliseconds(500), hold);
+  ts::PagedNode node(HangSettings(&hold));
+  node.SetPatience(&patience);
   Model first(node, 0);
   Model second(node, 1);
   const std::array<ts::PagedModel*, 2> teardown = {&first, &second};
@@ -1196,6 +1202,7 @@ TEST(CudaPagedNodeTest, AHungPageInIsCancelledAndTheNodeGoesOn) {
   EXPECT_TRUE(node.TakeHangCancelled());
   EXPECT_FALSE(node.TakeHangCancelled());  // taken
   EXPECT_EQ(node.hang_cancels(), 1U);
+  EXPECT_EQ(patience.cancels.load(), 1);
   EXPECT_GT(node.counting().held.load(), 0U);
   EXPECT_GE(seconds, 0.5);
   EXPECT_LT(seconds, 30.0);
@@ -1222,8 +1229,8 @@ TEST(CudaPagedNodeTest, AHungPageInIsCancelledAndTheNodeGoesOn) {
 // lets it go, it completes and the node goes on.
 TEST(CudaPagedNodeTest, AStuckReadOutlivesItsCancelledWait) {
   std::atomic<bool> hold{false};
-  ts::PagedNode node(HangSettings(std::chrono::minutes(10), &hold, false));
-  RecordingPatience patience(std::chrono::milliseconds(300));
+  RecordingPatience patience(std::chrono::milliseconds(300), hold);
+  ts::PagedNode node(HangSettings(&hold, false));
   node.SetPatience(&patience);
   Model first(node, 0);
   Model second(node, 1);
@@ -1289,7 +1296,9 @@ TEST(CudaPagedNodeTest, AStuckReadOutlivesItsCancelledWait) {
 // request opens once reads flow.
 TEST(CudaPagedNodeTest, AHungLeaseIsCancelledAndTheRequestOpensLater) {
   std::atomic<bool> hold{true};
-  ts::PagedNode node(HangSettings(std::chrono::milliseconds(500), &hold));
+  RecordingPatience patience(std::chrono::milliseconds(500), hold);
+  ts::PagedNode node(HangSettings(&hold));
+  node.SetPatience(&patience);
   Model first(node, 0);
   Model second(node, 1);
   const std::array<ts::PagedModel*, 2> teardown = {&first, &second};
@@ -1311,6 +1320,7 @@ TEST(CudaPagedNodeTest, AHungLeaseIsCancelledAndTheRequestOpensLater) {
   hold.store(false);
   ran = node.BeginRequest(0, first.closure(), "the lease again");
   ASSERT_TRUE(ran.has_value()) << ran.error();
+  EXPECT_EQ(patience.cancels.load(), 1);  // the hung lease's alone
   ran = first.ReadBack();
   ASSERT_TRUE(ran.has_value()) << ran.error();
   EXPECT_TRUE(first.Intact());
@@ -1327,8 +1337,9 @@ TEST(CudaPagedNodeTest, AHungLeaseIsCancelledAndTheRequestOpensLater) {
 // patience aborts). Opened then, the stream completes, the wait drains and
 // fails flagged as a hang's, and the node goes on.
 TEST(CudaPagedNodeTest, AHungStreamCannotBeCancelledSoItsPatienceGivesUp) {
-  ts::PagedNode node(HangSettings(std::chrono::minutes(10)));
-  RecordingPatience patience(std::chrono::milliseconds(300));
+  std::atomic<bool> gate_shut{false};  // while a job waits on the gate
+  RecordingPatience patience(std::chrono::milliseconds(300), gate_shut);
+  ts::PagedNode node(HangSettings());
   node.SetPatience(&patience);
   Model first(node, 0);
   Model second(node, 1);
@@ -1371,8 +1382,10 @@ TEST(CudaPagedNodeTest, AHungStreamCannotBeCancelledSoItsPatienceGivesUp) {
     }
     return sc::JobResult::kQueued;
   };
+  gate_shut.store(true);
   ran = node.Job(first.closure(), gated, "a hung job", 0);
   opener.join();
+  gate_shut.store(false);
   ASSERT_FALSE(ran.has_value());
   EXPECT_NE(ran.error().find("a hang"), std::string::npos) << ran.error();
   EXPECT_FALSE(timed_out.load());
@@ -1395,8 +1408,10 @@ TEST(CudaPagedNodeTest, AHungStreamCannotBeCancelledSoItsPatienceGivesUp) {
     }
     std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(flag)).store(1);
   });
+  gate_shut.store(true);
   std::ignore = node.Job(first.closure(), gated, "a hung step", 0);
   opener2.join();
+  gate_shut.store(false);
   EXPECT_TRUE(patience.gave_up.load());
   EXPECT_EQ(patience.cancels.load(), 2);
   EXPECT_TRUE(node.TakeHangCancelled());

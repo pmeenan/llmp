@@ -16941,6 +16941,9 @@ TEST_F(GgmlExtOpsTest, VecQVariant13WideRowsBitExactAcrossTokens) {
   ggml_tensor* x_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kMaxTokens), x);
   ggml_tensor* q8 = Place(kg::QuantizeQ8(c(), x_t));
   Launched(kg::RunQuantizeQ8(launch(), q8), "quantize q8 for vecq variant 13");
+  // The quantize ran on the provider's nonblocking stream; the launches
+  // below run on the legacy stream, which does not wait for it (RE-121).
+  Finish();
 
   const int q8_blocks_per_tok = kK / 32;  // QK8_1 == 32
   const int w_blocks_per_row = kK / 32;   // QK8_0 == 32
