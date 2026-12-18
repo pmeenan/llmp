@@ -1093,6 +1093,17 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       (yielding immediately on any incoming request; client-agnostic — no
       client execution-graph inference, active-turn eviction, or cross-Spark
       speculative prefill).
+      *W1 (2026-12-18, measured; it does not pay):* over memory (DeepSeek V4
+      ↔ Nemotron Bolt on `spark-b`, both orientations, 12 tool gaps of 10 s)
+      the gap is wholly idle, but B's switch and turn leave 0.005–0.35 GiB of
+      the 111 GiB budget free against the 7.4–7.7 GiB A's return reads back,
+      so a spare-headroom warm-back could take at most 1.0003–1.0254x off
+      A's time to first token, below rule 11's 1.05x; nothing is built
+      ([experiment](experiments/m6-w1-warm/README.md)). Warming all of A's
+      bytes would win 1.26–2.12x only by evicting B's cache on a guess of
+      the next model (D-007 forbids it; a policy question for the owner).
+      Open: the D-041 job surface, an explicit warm request with progress,
+      status and cancel, capacity-constrained.
 - [ ] **Diagnostics:** status, the admission what-if query, Perfetto trace
       export and eviction explanations; management controls for priorities,
       residency policies and trace capture; Prometheus `/metrics` with

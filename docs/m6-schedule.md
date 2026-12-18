@@ -111,7 +111,8 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | M3 | Named-client A→B→A + context-compacted release | B2, R5 | — | queued |
 | D1 | Diagnostics: status, what-if, eviction explanations, management controls | R6, S1 | — | review (builder done: `/llmp/v1/node/` status, what-if, evictions, priority, memory via a bounded driver mailbox; what-if from `SizeSwapRoom` and the reclaim order's own gather/selection, taking nothing; explanations recorded from each selection (`RunReclaim` observer) into a 64-record ring; D-150; runtime-serving.md "Node diagnostics") |
 | D2 | Perfetto trace export | — | — | landed |
-| W1 | Warm jobs (measure first) | P2 | — | queued |
+| W1 | Warm jobs (measure first) | P2 | — | done (measured, does not pay: `m6-w1-time-2` on `spark-b`, DeepSeek V4 ↔ Bolt both ways, 12 idle 10 s tool gaps; free room 0.005–0.35 GiB against 7.4–7.7 GiB to come back, gain bound ≤ 1.025x < 1.05x; nothing built; `tools/warm_gap_bench.py`, [README](experiments/m6-w1-warm/README.md); the D-041 explicit warm-job surface stays open) |
+| W2 | Explicit warm jobs (D-041): a capacity-constrained warm request with progress, status, cancellation and retry; warms only into free room (never evicts useful cache, D-007), never an implicit download; management API (D-064) | W1 | API, CORE | queued |
 | G1 | Discrete-GPU A→B→A (secondary, not an exit criterion) | P2, R5 | — | queued |
 | F1 | Failures found on main (owner, 2026-12-15: pre-existing failures are fixed too): absent model-test artifacts and group lists, Gemma FailedPartialLoad, old-CTest guard, stale tools/tests | — | — | landed (fix batch 1) |
 | F2 | Shared-set failures: cuBLAS route drift (F16 strided-batched threshold), exact-extent provisional bind, stale kernel-name tests, archive-lock isolation | — | kernels | done; batch 2 (MMF to 16 cols, measured fold crossover) |
