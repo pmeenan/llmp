@@ -995,6 +995,11 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.
+      *S2 (2026-12-18):* each request's breakdown (queue, paging with bytes
+      read and written, first-token compute, compute, pauses and the
+      remainder) in its log line, the trace capture and
+      `llmp_request_part_seconds` ([runtime-serving.md](runtime-serving.md#request-breakdown)),
+      for S3's B-while-A measurement and D-055's acceptance runs.
 - [ ] **Request control** (D-042): interactive and background classes,
       maximum queue waits, cancellation and bounded progress events.
       *B3 (2026-12-17, D-149):* `llmp-request-class`, a model's

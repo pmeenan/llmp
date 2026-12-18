@@ -1880,9 +1880,12 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
     }
     return Error(std::format("{}: cleared instead", spilled.error()));
   }
+  const double spill_seconds = Seconds(Clock::now() - started);
   ++spill_stats_.spills;
   spill_stats_.spilled_bytes += bytes;
-  spill_stats_.spill_seconds += Seconds(Clock::now() - started);
+  spill_stats_.spill_seconds += spill_seconds;
+  branch.paged_.spilled_bytes += bytes;
+  branch.paged_.spill_seconds += spill_seconds;
   if (spill_writes_.wrote) {
     spill_writes_.wrote(bytes);
   }
@@ -1912,9 +1915,12 @@ Status Llm::RestoreSpilled(Branch& branch, bool& refused) {
   }
   // Live again: its file may change from here on (D-105).
   Unkeep(branch);
+  const double restore_seconds = Seconds(Clock::now() - started);
   ++spill_stats_.restores;
   spill_stats_.restored_bytes += bytes;
-  spill_stats_.restore_seconds += Seconds(Clock::now() - started);
+  spill_stats_.restore_seconds += restore_seconds;
+  branch.paged_.restored_bytes += bytes;
+  branch.paged_.restore_seconds += restore_seconds;
   if (base::trace::Enabled()) {
     base::trace::RecordSpan(base::trace::Track::kState, "restore", name(), base::trace::Ns(started),
                             base::trace::Now(), {{.key = "bytes", .value = bytes}});

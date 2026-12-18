@@ -1171,6 +1171,10 @@ class Server::Stream final : public Exchange {
   bool Continue() override;
   // Its TTFT or ITL (/metrics), from when it was queued (Pending::emitted).
   void Generated() override;
+  // Its breakdown (M6 S2), carried in `pending` across yields.
+  void Paged(const Paging& paging) override { pending_.breakdown.Paged(paging); }
+  void Computed(double seconds) override { pending_.breakdown.Computed(seconds); }
+  void Preempted(double seconds) override { pending_.breakdown.Preempted(seconds); }
   bool Paused() const override;
   bool timed_out() const override { return timed_out_; }
   bool Yielding() const override;

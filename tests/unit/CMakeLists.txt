@@ -232,7 +232,7 @@ llmp_gtest(hang_ladder_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The `/metrics` snapshot (D-044): its Prometheus 0.0.4 text, bounded
 # labels, counters across a swap and a yield, and the driver's handoff.
-add_executable(metrics_test metrics_test.cc)
+add_executable(metrics_test metrics_test.cc request_breakdown_test.cc)
 target_link_libraries(metrics_test PRIVATE llmp_runtime)
 llmp_gtest(metrics_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 

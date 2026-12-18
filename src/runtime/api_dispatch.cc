@@ -37,6 +37,34 @@ using server_detail::kWakeTag;
 using server_detail::Readable;
 using server_detail::Refusal;
 using server_detail::Seconds;
+
+namespace {
+// A request's breakdown (M6 S2) as two spans over its life on the request
+// track: its times in microseconds, then its paging's bytes. Counts only
+// (D-014); a negative remainder (a part counted twice: a defect) shows as 0
+// here and signed in the log.
+void TraceBreakdown(std::string_view model, std::uint64_t queued, std::uint64_t ended,
+                    const RequestBreakdown::Report& parts) {
+  namespace trace = base::trace;
+  const auto us = [](double seconds) {
+    return seconds > 0 ? static_cast<std::uint64_t>(seconds * 1e6) : std::uint64_t{0};
+  };
+  trace::RecordSpan(trace::Track::kRequest, "breakdown", model, queued, ended,
+                    {{.key = "queue_us", .value = us(parts.queue)},
+                     {.key = "paging_us", .value = us(parts.paging)},
+                     {.key = "first_token_us", .value = us(parts.first_token)},
+                     {.key = "compute_us", .value = us(parts.compute)},
+                     {.key = "paused_us", .value = us(parts.paused)},
+                     {.key = "other_us", .value = us(parts.other)},
+                     {.key = "pauses", .value = parts.pauses},
+                     {.key = "swaps", .value = parts.swaps}});
+  trace::RecordSpan(trace::Track::kRequest, "paged", model, queued, ended,
+                    {{.key = "restore_us", .value = us(parts.restore)},
+                     {.key = "read_bytes", .value = parts.read_bytes},
+                     {.key = "written_bytes", .value = parts.written_bytes},
+                     {.key = "ttft_us", .value = us(parts.time_to_first_token.value_or(0))}});
+}
+}  // namespace
 // ---------------------------------------------------------------- driver
 
 void Server::AdjustSpeechInflight(int delta) {
@@ -956,6 +984,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
+  pending.breakdown.TakenUp(pending.channel->queued_at, Clock::now());  // M6 S2
   Stream stream(*this, pending, wake_fd, on_wake, started);
   std::expected<Completion, Error> result;
   if (pending.literal) {
@@ -1003,6 +1032,7 @@ bool Server::YieldDueLocked(const Channel& channel, Clock::time_point now) const
 
 void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> yielded) {
   stream.Carry(pending, true);
+  pending.breakdown.SetAside(Clock::now());
   pending.resume = std::move(yielded);
   std::optional<std::string> recovered;
   std::string line;
@@ -1151,6 +1181,19 @@ void Server::FinishResponse(Pending& pending, Stream& stream,
   }
   Recovered(recovered);
   const Usage& u = stream.usage();
+  // Where its time went (M6 S2): logged when a switch, paging or a pause
+  // touched it; traced and counted always.
+  const Clock::time_point ended = Clock::now();
+  const RequestBreakdown::Report parts = pending.breakdown.Finish(channel.queued_at, ended);
+  if (options_.metrics != nullptr && status == 200) {
+    if (metrics::ModelSeries* series = options_.metrics->Find(channel.model)) {
+      using P = metrics::RequestPart;
+      series->request_part(P::kQueue).Observe(parts.queue);
+      series->request_part(P::kPaging).Observe(parts.paging);
+      series->request_part(P::kFirstToken).Observe(parts.first_token);
+      series->request_part(P::kPaused).Observe(parts.paused);
+    }
+  }
   std::string_view why;
   if (stalled) {
     why = " (the backend made no progress)";
@@ -1159,25 +1202,27 @@ void Server::FinishResponse(Pending& pending, Stream& stream,
   }
   Log(std::format(
       "request {}: {} {}{}, {} prompt tokens ({} cached), {} generated, {:.3f} s "
-      "({:.3f} s queued){}",
+      "({:.3f} s queued){}{}",
       channel.id, pending.request.model, status, why, u.prompt_tokens, u.cached_tokens,
-      u.completion_tokens, Seconds(Clock::now() - started), Seconds(started - channel.queued_at),
+      u.completion_tokens, Seconds(ended - started), Seconds(started - channel.queued_at),
       stream.pauses() == 0
           ? std::string()
-          : std::format(", paused {} times for its client to read", stream.pauses())));
+          : std::format(", paused {} times for its client to read", stream.pauses()),
+      parts.involved() ? "; " + Describe(parts) : std::string()));
   if (base::trace::Enabled()) {  // queued, then served (D-147); counts only (D-014)
     namespace trace = base::trace;
     const std::uint64_t queued = trace::Ns(channel.queued_at);
     const std::uint64_t began = trace::Ns(started);
-    const std::uint64_t ended = trace::Now();
+    const std::uint64_t end = trace::Ns(ended);
     const std::string_view model = pending.request.model;
-    trace::RecordSpan(trace::Track::kRequest, "request", model, queued, ended,
+    trace::RecordSpan(trace::Track::kRequest, "request", model, queued, end,
                       {{.key = "status", .value = static_cast<std::uint64_t>(status)},
                        {.key = "prompt_tokens", .value = u.prompt_tokens},
                        {.key = "cached_tokens", .value = u.cached_tokens},
                        {.key = "completion_tokens", .value = u.completion_tokens}});
     trace::RecordSpan(trace::Track::kRequest, "queued", model, queued, began);
-    trace::RecordSpan(trace::Track::kRequest, "served", model, began, ended);
+    trace::RecordSpan(trace::Track::kRequest, "served", model, began, end);
+    TraceBreakdown(model, queued, end, parts);
   }
   // A large request's many small allocations, freed with it, go back to
   // the system once it is gone (TrimIfOwed).
@@ -1300,8 +1345,11 @@ std::expected<void, std::string> Server::ServeCooperative(
       return true;
     }
     Progress(Phase::kStarting, 0);
+    // Taken up here unless Start defers it (M6 S2: its queue wait or pause ends).
+    const Clock::time_point taken = Clock::now();
     auto created = cooperative.Start(frame->request, frame->exchange);
     if (!created) {
+      frame->pending.breakdown.TakenUp(frame->pending.channel->queued_at, taken);
       FinishResponse(frame->pending, frame->exchange, std::unexpected(created.error()),
                      frame->started);
       return true;
@@ -1312,6 +1360,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       std::erase(running_, frame->pending.channel);
       return false;
     }
+    frame->pending.breakdown.TakenUp(frame->pending.channel->queued_at, taken);
     frame->work = std::move(*created);
     active.push_back(std::move(frame));
     return true;
@@ -1351,6 +1400,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       if (retired.result && retired.result->yielded != nullptr) {
         if (frame->model_paused) {
           ++frame->pending.switch_pauses;
+          frame->pending.breakdown.SetAside(Clock::now());
           frame->exchange.Carry(frame->pending, true);
           frame->pending.resume = std::move(retired.result->yielded);
           {

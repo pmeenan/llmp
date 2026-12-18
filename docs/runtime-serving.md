@@ -3780,7 +3780,53 @@ live values (about 0.2 µs a registered alias on GB10, measured).
   state, each write once when it retired whole: the entry spill store's
   and the conversations' write-backs, D-055 as amended 2026-12-17),
   `llmp_memory_budget_bytes` and `llmp_memory_charged_bytes{part}` (`fixed`,
-  `workspace`, `plan_floor`, `request`, `token`).
+  `workspace`, `plan_floor`, `request`, `token`), and per model
+  `llmp_request_part_seconds{part}` ([request breakdown](#request-breakdown):
+  each completed request's `queue`, `paging`, `first_token` and `paused`
+  seconds, on the TTFT buckets).
+
+## Request breakdown
+
+Where each chat or literal request's time went (M6 S2;
+`runtime/request_breakdown.h`), for B-while-A under each switching policy
+(slice S3) and D-055's acceptance runs: its wall time, from arrival to its
+response's end, in parts each measured on its own from timestamps the driver
+takes at unit boundaries (no device synchronization, no lock: D-007), plus
+the remainder they leave, reported as its own part, so the parts always add
+up to the wall time.
+
+| Part | What it is | Where it is measured |
+| --- | --- | --- |
+| `queue` | arrival to first taken up | the route: a cooperative `Start` that took it (not one that deferred it), or the serial path's |
+| `paging` (`restore` within it) | paging it waited for while admitted: each swap unit for its model (the unit's wall time; `SwapParts`' restore phase and its bytes read and spilled), and its own conversation state spilled or restored inside any unit (`Llm::Branch::paged`, from `Llm::Spill` and `Llm::RestoreSpilled`) | the node backend after each unit (`NodeBackend::AccountUnit`, `Exchange::Paged`); the serial path's swap around its `ActivateFor` |
+| `first_token` | the device units it took part in (prefill chunks, waves, decode or verify steps), less its own paging in them, through the unit that committed its first token | `Exchange::Computed` after each such unit |
+| `compute` | those units after the first token's | as above |
+| `paused` | set aside: from a yield (for its client, or for another model's turn) to being taken up again, and from a preemption within its cohort (its state spilled or cleared for its peers) to its restart | the route (`RequestBreakdown::SetAside`, `TakenUp`); `Exchange::Preempted` |
+| `other` | the wall time less every part above: other members' and other lanes' units, output-only units, host work between units, rendering and admission; the serial path's units, which report no compute | derived |
+
+With it come its pauses and swaps (counts), bytes read (weights and state)
+and bytes written (state spilled), and its time to first token. A unit's
+time counts for every member it served: a member's parts are its own
+timeline, never shared out. Its idle state sent out while it is not admitted
+is another request's: a swap's write-back is in that swap's paging (its
+members'), and a reclaim inside another request's unit is in that unit's
+time, its bytes in the node's spill counters only.
+
+- **Log:** a request a swap, paging or a pause touched ends its log line with
+  its breakdown: `; queue 0.012 s, paging 1.840 s (1 swaps, restore 0.000 s,
+  read 941.3 MiB, wrote 0.0 MiB), first-token compute 0.031 s, compute
+  0.410 s, paused 0 times 0.000 s, other 0.006 s` (the remainder signed: a
+  negative one would be a part counted twice).
+- **Trace capture:** every request's `breakdown` span on the `requests`
+  row (`queue_us`, `paging_us`, `first_token_us`, `compute_us`, `paused_us`,
+  `other_us`, `pauses`, `swaps`) and `paged` span (`restore_us`,
+  `read_bytes`, `written_bytes`, `ttft_us`), both from arrival to its end.
+- **Metrics:** `llmp_request_part_seconds{model_name,part}` observes each
+  completed (200) request's `queue`, `paging`, `first_token` and `paused`
+  seconds (above); the node's swap and spill counters carry the bytes.
+- The client's response body is unchanged (its `llmp` object's `execution`
+  says only whether it ran concurrently or time-sliced). Counts, bytes and
+  times only (D-014).
 
 ## Trace capture
 
@@ -3844,7 +3890,8 @@ curl -s -X DELETE -H 'Content-Type: application/json' \
   weights, idle state, token history). `state spill/restore`: a
   conversation's state spilled on its own (idle, or set aside for another
   conversation) or restored, with its bytes. `requests`: each chat request
-  from its arrival, `queued` then `served`, with its status and token counts.
+  from its arrival, `queued` then `served`, with its status and token counts,
+  and its [breakdown](#request-breakdown) (`breakdown` and `paged`).
   Where a track's events overlap (page-ins in flight, concurrent requests)
   they take extra rows, `(2)` on.
 - **Privacy (D-014):** names, aliases, the code's reasons and integers only;

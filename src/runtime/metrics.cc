@@ -208,6 +208,22 @@ std::string_view MemoryPartName(MemoryPart part) {
   base::Fatal("a memory part has a name");
 }
 
+std::string_view RequestPartName(RequestPart part) {
+  switch (part) {
+    case RequestPart::kQueue:
+      return "queue";
+    case RequestPart::kPaging:
+      return "paging";
+    case RequestPart::kFirstToken:
+      return "first_token";
+    case RequestPart::kPaused:
+      return "paused";
+    case RequestPart::kCount:
+      break;
+  }
+  base::Fatal("a request part has a name");
+}
+
 std::string Render(const Snapshot& snapshot) {
   std::vector<std::string> labels;
   labels.reserve(snapshot.models.size());
@@ -266,6 +282,17 @@ std::string Render(const Snapshot& snapshot) {
   Header(out, "llmp_request_yields_total", "counter",
          "Requests that yielded their place and were queued again, their state kept.");
   CountSample(out, "llmp_request_yields_total", "", node.request_yields);
+  Header(out, "llmp_request_part_seconds", "histogram",
+         "Seconds of each completed request spent queued, paging, computing to its first token "
+         "or paused.");
+  for (std::size_t i = 0; i < snapshot.models.size(); ++i) {
+    for (std::size_t p = 0; p < kRequestParts; ++p) {
+      HistogramSamples(
+          out, "llmp_request_part_seconds",
+          labels[i] + "," + Label("part", RequestPartName(static_cast<RequestPart>(p))),
+          snapshot.models[i].request_parts[p]);
+    }
+  }
   Header(out, "llmp_swaps_total", "counter", "Model swaps completed.");
   CountSample(out, "llmp_swaps_total", "", node.swaps);
   Header(out, "llmp_swap_seconds", "histogram",

@@ -218,6 +218,12 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     bool beside_other = false;
     bool time_sliced = false;
     bool Concurrent() const { return concurrent || (ran_unit && beside_other); }
+    // Its breakdown's accounting (M6 S2; Exchange::Paged, Computed,
+    // Preempted): its branch's paging before the unit under way, whether it
+    // takes part in that unit, and when a preemption set it aside.
+    Llm::Branch::Paged paged_before;
+    bool in_unit = false;
+    std::optional<Clock::time_point> preempted_at;
     // State capacity (cohort_capacity.h): admission order, whether it
     // waits, the refusal it fails with if it cannot fit alone, and after a
     // preemption mid-generation, the tokens its state is rebuilt from (the
@@ -385,6 +391,16 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   std::uint64_t SwapBytes(Llm& model) const;
 
+  // Reports a completed unit of `seconds` to its lane's members' exchanges
+  // (M6 S2): a swap unit as paging (swap_paging_'s bytes), a device unit as
+  // compute for the members that took part, and any member's own state
+  // spilled or restored during it as paging (not compute).
+  void AccountUnit(std::span<api::CooperativeBackend::Work* const> members, bool swap,
+                   double seconds);
+  // The serial path's: the ActivateFor begun at `began` as the request's
+  // paging, if it swapped.
+  void ReportSwap(api::Exchange& exchange, Clock::time_point began) const;
+
   Status CheckCohort(std::span<api::CooperativeBackend::Work* const> work) const;
 
   Status SelectCohort();
@@ -535,6 +551,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // only while that activation owns unfinished work. Completed ones drain
   // between units, responses and activations, without a fixed count cap.
   std::list<SwapParts> pending_swaps_;
+  // The last ActivateFor's paging (M6 S2): a swap's restore time and bytes;
+  // all zero when it found the model resident or failed.
+  api::Paging swap_paging_;
   std::string failure_;  // a node failure: the service stops
   // Concurrent cohorts (M6 P4b, D-144): one lane per model with members,
   // each its model's cohort, batched apart from every other model's. A

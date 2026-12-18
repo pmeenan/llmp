@@ -428,7 +428,19 @@ std::expected<void, std::string> NodeBackend::Advance(
   if (lane_ == nullptr || at == split_.end())
     return std::unexpected("advancing chat without its declared lane");
   last_lane_ = lane_;
+  const auto began = Clock::now();  // the unit's wall time (M6 S2): no device wait
+  const bool swap = selected_swap_;
   const bool device = !selected_swap_ && (selected_prompt_ != nullptr || !selected_decode_.empty());
+  for (auto* base : at->second) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    frame.paged_before = frame.branch.paged();
+    frame.in_unit = false;
+  }
+  if (device) {
+    for (ChatWork* frame : std::span(selected_prefill_).first(selected_prefill_count_))
+      frame->in_unit = true;
+    for (ChatWork* frame : selected_decode_) frame->in_unit = true;
+  }
   // Another lane ran last: its model hands over at this completed unit,
   // without an activation when this lane's request is open (Server::RunLane).
   if (device && server_.resident() != lane_->model) {
@@ -438,6 +450,8 @@ std::expected<void, std::string> NodeBackend::Advance(
     }
   }
   auto advanced = AdvanceLane(at->second);
+  if (advanced)
+    AccountUnit(at->second, swap, std::chrono::duration<double>(Clock::now() - began).count());
   // The execution report (M6 P4b) from what ran: a member of this lane took
   // part in a device unit, and every other lane's members saw another
   // model's unit run while they were members.
@@ -448,6 +462,34 @@ std::expected<void, std::string> NodeBackend::Advance(
                        : static_cast<ChatWork&>(*base).beside_other) = true;
   }
   return advanced;
+}
+
+void NodeBackend::AccountUnit(std::span<api::CooperativeBackend::Work* const> members, bool swap,
+                              double seconds) {
+  for (auto* base : members) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    const Llm::Branch::Paged& was = frame.paged_before;
+    const Llm::Branch::Paged& now = frame.branch.paged();
+    api::Paging own{.seconds = (now.spill_seconds - was.spill_seconds) +
+                               (now.restore_seconds - was.restore_seconds),
+                    .restore_seconds = now.restore_seconds - was.restore_seconds,
+                    .read_bytes = now.restored_bytes - was.restored_bytes,
+                    .written_bytes = now.spilled_bytes - was.spilled_bytes};
+    // Set aside by a preemption: its wait is a pause (Rebalance reports it),
+    // so only its own state's paging counts.
+    const bool waits = frame.preempted_at.has_value();
+    if (swap && swap_paging_.swap && !waits && !frame.cancelled && !frame.error) {
+      // It waited for the whole swap unit: the swap's bytes, and its own.
+      frame.exchange.Paged({.seconds = seconds,
+                            .restore_seconds = swap_paging_.restore_seconds + own.restore_seconds,
+                            .read_bytes = swap_paging_.read_bytes + own.read_bytes,
+                            .written_bytes = swap_paging_.written_bytes + own.written_bytes,
+                            .swap = swap_paging_.swap});
+      continue;
+    }
+    if (own.seconds > 0 || own.read_bytes != 0 || own.written_bytes != 0) frame.exchange.Paged(own);
+    if (frame.in_unit && !waits) frame.exchange.Computed(std::max(0.0, seconds - own.seconds));
+  }
 }
 
 std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::LaneUnit(
@@ -984,6 +1026,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
   for (ChatWork* frame : selected_decode_) {
     if (!frame->exchange.Next(Phase::kDecode, 0)) {
       frame->Cancel();
+      frame->in_unit = false;  // gone before the unit: none of it is its compute
       continue;
     }
     frame->native_touched = true;
@@ -1120,6 +1163,11 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       lane_->cohort[frame.slot] != &frame || !frame.terminal()) {
     return {.result = std::unexpected(Failure(500, "retiring an invalid chat owner")),
             .references_retired = false};
+  }
+  if (frame.preempted_at) {  // retired while preempted: its pause ends here (M6 S2)
+    frame.exchange.Preempted(
+        std::chrono::duration<double>(Clock::now() - *frame.preempted_at).count());
+    frame.preempted_at.reset();
   }
   if (frame.media_job != nullptr) {
     // Its fit on the media worker writes the frame's storage until it
@@ -1320,6 +1368,7 @@ Status NodeBackend::AdvancePrefillWave() {
   for (auto* frame : selected_decode_) {
     if (!frame->exchange.Next(Phase::kDecode, 0)) {
       frame->Cancel();
+      frame->in_unit = false;  // gone before the unit: none of it is its compute
       continue;
     }
     frame->native_touched = true;
@@ -1703,7 +1752,13 @@ void NodeBackend::Preempt(ChatWork& frame) {
   // prefix of what it rebuilds) spills too: its restart restores that
   // prefix and prefills only the rest (ReusePrompt's live prefix). Only a
   // state that cannot be spilled is cleared, and then rebuilt by prefill.
+  // Waiting to begin again, it is paused (M6 S2) from here, once its state
+  // is spilled or cleared, until Rebalance restarts it.
+  const auto pause = [&frame] {
+    if (frame.wait == CapacityWait::kPreempted) frame.preempted_at = Clock::now();
+  };
   if (frame.model.SpillSetAside(frame.branch)) {
+    pause();
     Say(log_, std::format("{}'s request in slot {} set aside for its peers: its state spilled "
                           "at {} tokens, restored when they finish",
                           frame.model.name(), frame.slot, held));
@@ -1713,6 +1768,7 @@ void NodeBackend::Preempt(ChatWork& frame) {
     frame.error = Failure(500, "the request could not release its state: " + cleared.error());
     return;
   }
+  pause();
   Say(log_, std::format("{}'s request in slot {} released its state at {} tokens for its "
                         "peers; it is rebuilt when they finish",
                         frame.model.name(), frame.slot, held));
@@ -1726,6 +1782,11 @@ void NodeBackend::Rebalance() {
     return;
   }
   ChatWork& frame = *lane_->cohort[*restart];
+  if (frame.preempted_at) {  // its pause ends (M6 S2)
+    frame.exchange.Preempted(
+        std::chrono::duration<double>(Clock::now() - *frame.preempted_at).count());
+    frame.preempted_at.reset();
+  }
   if (frame.stage != ChatWork::Stage::kPrompt || frame.prompt_session != nullptr) {
     // Only output left to deliver (or nothing): never begun again, which
     // would generate a reply already sent. It is runnable as it is.

@@ -133,6 +133,7 @@ void Server::Stream::Generated() {
     }
   }
   pending_.emitted = now;
+  pending_.breakdown.Emitted(now);
   // On the serial path a committed unit is a completed one: the snapshot
   // follows it (a cooperative backend's units publish in ServeCooperative).
   if (!cooperative_) server_.PublishMetrics();

@@ -80,6 +80,18 @@ class Histogram {
   std::uint64_t count_ = 0;
 };
 
+// Parts of a completed request's time (M6 S2, request_breakdown.h), each
+// llmp_request_part_seconds{part=...}.
+enum class RequestPart : std::uint8_t {
+  kQueue,       // arrival to first taken up
+  kPaging,      // swaps and its own state's spills and restores, while admitted
+  kFirstToken,  // device units it took part in, through its first token
+  kPaused,      // set aside: queued again after a yield, or preempted in its cohort
+  kCount,
+};
+inline constexpr std::size_t kRequestParts = static_cast<std::size_t>(RequestPart::kCount);
+std::string_view RequestPartName(RequestPart part);
+
 // One registered LLM alias's series. Counters only ever grow; the source
 // named beside each is where its count arises (docs/runtime-serving.md#metrics).
 struct ModelSeries {
@@ -109,6 +121,14 @@ struct ModelSeries {
   // vllm:time_to_first_token_seconds, vllm:inter_token_latency_seconds.
   Histogram time_to_first_token{kTimeToFirstTokenBuckets};
   Histogram inter_token_latency{kInterTokenLatencyBuckets};
+  // llmp_request_part_seconds{part}: each completed (200) request's parts,
+  // on vLLM's time-to-first-token buckets (they are parts of it).
+  std::array<Histogram, kRequestParts> request_parts{
+      Histogram{kTimeToFirstTokenBuckets}, Histogram{kTimeToFirstTokenBuckets},
+      Histogram{kTimeToFirstTokenBuckets}, Histogram{kTimeToFirstTokenBuckets}};
+  Histogram& request_part(RequestPart part) {
+    return request_parts[static_cast<std::size_t>(part)];
+  }
 
   // llmp_model_resident (gauge, 0 or 1).
   bool resident = false;

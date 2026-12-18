@@ -138,6 +138,7 @@
 #include "runtime/intake_limits.h"
 #include "runtime/metrics.h"
 #include "runtime/model_index_cache.h"
+#include "runtime/request_breakdown.h"
 #include "runtime/watchdog.h"
 #include "scheduler/switching_policy.h"
 #include "tls/context.h"
@@ -208,6 +209,14 @@ class Exchange {
   // first token and inter-token latency, as vLLM's engine observes them
   // (D-044; GenerateOptions::on_unit). On the driver, once per unit.
   virtual void Generated() {}
+  // Where its time went (M6 S2, request_breakdown.h), on the driver after
+  // the unit: paging it waited for while admitted (a swap unit for its
+  // model, its own state spilled or restored), a device unit it took part
+  // in (its seconds less any such paging), and a preemption within its
+  // cohort that ended after `seconds`.
+  virtual void Paged(const Paging& paging) { (void)paging; }
+  virtual void Computed(double seconds) { (void)seconds; }
+  virtual void Preempted(double seconds) { (void)seconds; }
   // Whether the client has more of a stream's output unread than the
   // server buffers (backpressure, D-102): a cooperative backend leaves the
   // request out of its next units until it is not; on the serial path the
@@ -850,6 +859,8 @@ class Server {
     // When a unit last committed its tokens (Stream::Generated; /metrics'
     // TTFT and ITL).
     std::optional<Clock::time_point> emitted;
+    // Where its time went so far (M6 S2), across its yields.
+    RequestBreakdown breakdown;
   };
   struct PendingRelease {
     std::uint64_t connection = 0;

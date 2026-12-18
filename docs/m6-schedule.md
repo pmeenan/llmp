@@ -98,11 +98,11 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | P4 | Concurrent cohorts across resident models; all-resident control | P1, P3 | CORE | split: P4a (co-resident placements, per-model `loading`) done; P4b1 (per-model workspaces and interleaved lanes as an off-by-default arm: interleave lost to time-slicing at C1/C2; co-resident switch skips checks) done; P4b2 (overlap on streams, policy: lanes only where >= 1.05x time-slicing, its measurement) next |
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
 | S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | landed |
-| S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | queued |
+| S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | done (request_breakdown.h: parts measured at unit boundaries plus a signed remainder; log line, trace `breakdown`/`paged` spans, `llmp_request_part_seconds`; runtime-serving.md "Request breakdown") |
 | S3 | B-while-A measurement under each policy | S2, P2 | — | queued |
 | M0a | Acceptance harness skeleton: frozen transcript, hashes, caps, seed, reference arms | — | TOOLS | landed |
 | M0b | Budget/displacement measurement (`F`,`J`,`R`,`E`,`S`, `B_all`/`B_half`) | P2, R5 | — | queued |
-| M0c | Spill write budget pin | — | — | queued |
+| M0c | Spill write budget pin | — | — | done (pinned by R5a/R5b1: device-agnostic policy in retention-policy.md "Bounds and defaults", D-055 as amended 2026-12-17; `[memory] spill_write_gib_per_day` wired) |
 | M0d | EXL3 matched switching controls (folded into M0b: needs llmp arms) | M0b | — | queued |
 | M0e | Cross-schedule + nondeterminism bounds | — | — | landed (D-055 amended: quality, not exact match; floor RE-107 pending F20) |
 | M0p | D-079 pre-registration (committed apart) | M0a–M0e | — | queued |

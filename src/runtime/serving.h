@@ -727,6 +727,16 @@ class Llm : public Served {
     // Whether its state is spilled (Llm::SpillIdle): resident again only
     // once its next prompt's first unit restores it.
     bool spilled() const;
+    // Its own state's spills and restores so far (Llm::Spill,
+    // Llm::RestoreSpilled): a request's paging (M6 S2) is what they grew by
+    // across a unit.
+    struct Paged {
+      std::uint64_t spilled_bytes = 0;
+      double spill_seconds = 0;
+      std::uint64_t restored_bytes = 0;
+      double restore_seconds = 0;
+    };
+    const Paged& paged() const { return paged_; }
     void Forget();
     Status Prefill(std::span<const std::int32_t> tokens, std::vector<float>& last,
                    const PrefillGoOn& go_on = {}, PrefillRun* run = nullptr);
@@ -880,6 +890,7 @@ class Llm : public Served {
     // history, a turn checkpoint, a shared-prefix checkpoint, a peer's live
     // pages, or nothing.
     std::string_view last_reuse_ = "nothing";
+    Paged paged_;
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
     ScoreRows score_rows_;

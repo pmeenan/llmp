@@ -151,6 +151,9 @@ class TranscriptExchange final : public api::Exchange {
   }
   bool Continue() override { return inner_.Continue(); }
   void Generated() override { inner_.Generated(); }
+  void Paged(const api::Paging& paging) override { inner_.Paged(paging); }
+  void Computed(double seconds) override { inner_.Computed(seconds); }
+  void Preempted(double seconds) override { inner_.Preempted(seconds); }
   bool Paused() const override { return inner_.Paused(); }
   bool timed_out() const override { return inner_.timed_out(); }
   std::string text;
@@ -313,9 +316,11 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
       return so_far(0);
     }
+    const auto swap_began = Clock::now();
     if (auto refused = ActivateFor(*m, m->name()); refused) {
       return std::unexpected(std::move(*refused));
     }
+    ReportSwap(exchange, swap_began);
     // A swap is one program (about 10 s on a Spark), watched as one unit
     // at its bytes; whatever ended the request meanwhile (the client gone,
     // the backend stalled, the deadline, the runtime stopping) ends it
@@ -562,9 +567,11 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   if (server_.resident() != model && !exchange.Next(Phase::kSwap, swap_bytes)) {
     return api::Completion{};
   }
+  const auto swap_began = Clock::now();
   if (auto refused = ActivateFor(*model, "the literal completion model"); refused) {
     return std::unexpected(std::move(*refused));
   }
+  ReportSwap(exchange, swap_began);
   if (!exchange.Continue()) {
     return api::Completion{};
   }
@@ -2308,6 +2315,13 @@ void NodeBackend::CollectSwaps() {
   }
 }
 
+void NodeBackend::ReportSwap(api::Exchange& exchange, Clock::time_point began) const {
+  if (!swap_paging_.swap) return;  // its model was resident: nothing paged
+  api::Paging paging = swap_paging_;
+  paging.seconds = std::chrono::duration<double>(Clock::now() - began).count();
+  exchange.Paged(paging);
+}
+
 void NodeBackend::AfterResponse() { CollectSwaps(); }
 
 void NodeBackend::Maintain() {
@@ -2383,6 +2397,7 @@ void NodeBackend::Fail(std::string what) {
 }
 
 std::optional<api::Error> NodeBackend::ActivateFor(Served& m, std::string_view what) {
+  swap_paging_ = {};
   if (server_.resident() == &m) {
     return std::nullopt;  // no swap: preserve the preceding activation's measurement
   }
@@ -2395,6 +2410,10 @@ std::optional<api::Error> NodeBackend::ActivateFor(Served& m, std::string_view w
     ++swaps_;
     swap_seconds_.Observe(parts.total);
     swap_read_bytes_ += parts.read_bytes;
+    swap_paging_ = {.restore_seconds = parts.restore,
+                    .read_bytes = parts.read_bytes,
+                    .written_bytes = parts.spilled_bytes,
+                    .swap = true};
   }
   if (parts.requested != Clock::time_point{}) pending_swaps_.push_back(std::move(parts));
   if (activated) {

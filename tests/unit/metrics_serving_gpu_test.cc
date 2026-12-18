@@ -10,7 +10,9 @@
 // tokens, the reuse its usage reports, the tokens it generated), the other
 // model's counts stay where they were, residency follows the swaps and
 // each activation is one swap observed. The rendered text names aliases
-// only, never the prompts or the answers (D-014).
+// only, never the prompts or the answers (D-014). Under the time-slicing
+// control, each turn's breakdown (M6 S2) reports its swap as paging and
+// its units as compute, within its wall time.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -18,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +72,24 @@ class CountingExchange final : public api::Exchange {
   // Units that committed its tokens (the route's TTFT and ITL).
   std::uint32_t generated_units = 0;
   void Generated() override { ++generated_units; }
+  // Its breakdown's parts (M6 S2): paging it waited for, its compute.
+  api::Paging paged;
+  std::uint32_t swaps = 0;
+  double computed = 0;
+  std::uint32_t computed_units = 0;
+  void Paged(const api::Paging& paging) override {
+    paged.seconds += paging.seconds;
+    paged.restore_seconds += paging.restore_seconds;
+    paged.read_bytes += paging.read_bytes;
+    paged.written_bytes += paging.written_bytes;
+    if (paging.swap) ++swaps;
+  }
+  void Computed(double seconds) override {
+    EXPECT_GE(seconds, 0.0);
+    computed += seconds;
+    ++computed_units;
+  }
+  void Preempted(double /*seconds*/) override { ADD_FAILURE() << "a lone turn is never preempted"; }
 };
 
 std::string Quoted(std::string_view text) {
@@ -79,7 +100,8 @@ std::string Quoted(std::string_view text) {
 
 class MetricsServingGpu : public ::testing::Test {
  protected:
-  void SetUp() override {
+  void SetUp() override { SetUpServer(); }
+  void SetUpServer() {
     const auto a = llmp::test_support::V1IdNamed("qwen2-fp16");
     const auto b = llmp::test_support::V1IdNamed("qwen2-exl3-4.0");
     if (!a || !b) GTEST_SKIP() << "no published v1 qwen2-fp16 and qwen2-exl3-4.0 artifacts";
@@ -283,6 +305,69 @@ TEST_F(MetricsServingGpu, CountsMoveByWhatEachTurnServedAcrossASwitch) {
   for (const std::string_view said : {"colors", "five", "three more"})
     EXPECT_FALSE(text.contains(said)) << said;
   if (!a_turn.text.empty()) EXPECT_FALSE(text.contains(a_turn.text));
+}
+
+// A request's breakdown (M6 S2) through a real A -> B -> A switch, every
+// activation a swap (the time-slicing control: B's activation sends A out,
+// A's sends B out): each turn's swap is its paging, with the bytes the
+// swap read, and the units it took part in its compute; together they fit
+// inside the turn's wall time, which they mostly fill (the remainder is
+// host work: rendering, admission, retirement).
+class BreakdownServingGpu : public MetricsServingGpu {
+ protected:
+  void SetUp() override {
+    options_.single_resident_control = true;
+    SetUpServer();
+  }
+};
+
+TEST_F(BreakdownServingGpu, EachTurnsSwapIsItsPagingAndItsUnitsItsCompute) {
+  const std::string first =
+      std::format(R"({{"role":"user","content":{}}})", Quoted("Name three colors."));
+  struct Turned {
+    CountingExchange exchange;
+    double wall = 0;
+  };
+  const auto turn = [&](std::string_view alias, const std::string& messages, Turned& into) {
+    const auto began = std::chrono::steady_clock::now();
+    const auto done = Turn(alias, messages, into.exchange);
+    into.wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    ASSERT_TRUE(done) << done.error().message;
+  };
+  Turned a;
+  turn("a", first, a);
+  Turned b;
+  turn("b", std::format(R"({{"role":"user","content":{}}})", Quoted("Count to five.")), b);
+  ASSERT_FALSE(server_->Find("a")->residency().active) << "the control sends A out for B";
+  Turned again;
+  turn("a",
+       std::format(R"({},{{"role":"assistant","content":{}}},{{"role":"user","content":{}}})",
+                   first, Quoted(a.exchange.text), Quoted("And three more.")),
+       again);
+  ASSERT_FALSE(server_->Find("b")->residency().active);
+
+  for (const auto& [name, t] :
+       {std::pair{"A", &a}, std::pair{"B", &b}, std::pair{"A again", &again}}) {
+    const CountingExchange& x = t->exchange;
+    std::printf(
+        "%s: wall %.3f s, paging %.3f s (%u swaps, restore %.3f s, read %llu B, wrote %llu B), "
+        "compute %.3f s in %u units\n",
+        name, t->wall, x.paged.seconds, x.swaps, x.paged.restore_seconds,
+        static_cast<unsigned long long>(x.paged.read_bytes),
+        static_cast<unsigned long long>(x.paged.written_bytes), x.computed, x.computed_units);
+    EXPECT_EQ(x.swaps, 1U) << name;
+    EXPECT_GT(x.paged.seconds, 0.0) << name;
+    EXPECT_GE(x.paged.seconds, x.paged.restore_seconds) << name;
+    EXPECT_GT(x.computed, 0.0) << name;
+    EXPECT_GE(x.computed_units, 1U) << name;
+    const double remainder = t->wall - x.paged.seconds - x.computed;
+    EXPECT_GE(remainder, 0.0) << name << ": no part counted twice";
+    EXPECT_LE(remainder, t->wall / 2) << name << ": the parts are most of the turn";
+  }
+  // The first loads read their weights; A's return reads what B's
+  // activation took of it (possibly nothing, when the budget held both).
+  EXPECT_GT(a.exchange.paged.read_bytes, 0U);
+  EXPECT_GT(b.exchange.paged.read_bytes, 0U);
 }
 
 }  // namespace

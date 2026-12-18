@@ -256,6 +256,8 @@ TEST(Metrics, RendersPrometheusTextWithVllmNames) {
   qwen.time_to_first_token.Observe(0.05);
   qwen.inter_token_latency.Observe(0.02);
   qwen.inter_token_latency.Observe(0.03);
+  qwen.request_part(m::RequestPart::kPaging).Observe(1.5);  // a request's breakdown (M6 S2)
+  qwen.request_part(m::RequestPart::kQueue).Observe(0.0);
   metrics.node().swaps += 1;
   metrics.node().swap_seconds.Observe(7.5);
   metrics.node().budget_bytes = 1000;
@@ -283,6 +285,7 @@ TEST(Metrics, RendersPrometheusTextWithVllmNames) {
       {"llmp_build_info", "gauge"},
       {"llmp_model_resident", "gauge"},
       {"llmp_swap_seconds", "histogram"},
+      {"llmp_request_part_seconds", "histogram"},
       {"llmp_memory_charged_bytes", "gauge"},
   };
   for (const auto& [name, type] : types) {
@@ -317,6 +320,15 @@ TEST(Metrics, RendersPrometheusTextWithVllmNames) {
   EXPECT_EQ(Value(families, "llmp_memory_budget_bytes", {}), 1000);
   EXPECT_EQ(Value(families, "llmp_memory_charged_bytes", {{"part", "workspace"}}), 64);
   EXPECT_EQ(Value(families, "llmp_memory_charged_bytes", {{"part", "token"}}), 0);
+  // Each request part its own series of one family, every part written.
+  const auto part = [](std::string name) {
+    return std::map<std::string, std::string>{{"model_name", "qwen"}, {"part", std::move(name)}};
+  };
+  EXPECT_EQ(Value(families, "llmp_request_part_seconds_count", part("paging")), 1);
+  EXPECT_EQ(Value(families, "llmp_request_part_seconds_sum", part("paging")), 1.5);
+  EXPECT_EQ(Value(families, "llmp_request_part_seconds_count", part("queue")), 1);
+  EXPECT_EQ(Value(families, "llmp_request_part_seconds_count", part("first_token")), 0);
+  EXPECT_EQ(Value(families, "llmp_request_part_seconds_count", part("paused")), 0);
 }
 
 TEST(Metrics, EscapesLabelValues) {
@@ -349,7 +361,8 @@ TEST(Metrics, LabelsAreBoundedAndCarryNoRequestText) {
   // Every label is one of a fixed few, every value an alias, the version,
   // a memory part's name or a bucket bound.
   const std::set<std::string> aliases = {"alpha", "beta"};
-  const std::set<std::string> parts = {"fixed", "workspace", "plan_floor", "request", "token"};
+  const std::set<std::string> parts = {"fixed", "workspace", "plan_floor",  "request", "token",
+                                       "queue", "paging",    "first_token", "paused"};
   for (const Family& family : families) {
     for (const Sample& sample : family.samples) {
       for (const auto& [key, value] : sample.labels) {

@@ -57,6 +57,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "base/trace.h"
 #include "catalog/catalog.h"
 #include "chat/document_intake.h"
 #include "chat/image_decode.h"
@@ -4058,6 +4059,7 @@ class FakeCooperative final : public api::CooperativeBackend {
     return Unit{.phase = llmp::runtime::Phase::kDecode, .expected_seconds = 0};
   }
   std::expected<void, std::string> Advance(std::span<Work* const> work) override {
+    const auto began = std::chrono::steady_clock::now();
     const unsigned now = rejections.load();
     const unsigned since_last = now - previous_rejections_;
     previous_rejections_ = now;
@@ -4082,6 +4084,16 @@ class FakeCooperative final : public api::CooperativeBackend {
     if (fail_unit.load()) {
       return std::unexpected("injected native completion failure");
     }
+    // A breakdown (M6 S2), as the node's backend reports one: a unit of a
+    // model other than the last unit's is its swap (paging), any other the
+    // compute of the members it ticks, each of whose first ticks commits
+    // a token.
+    const bool account = account_units.load();
+    const std::string& model = static_cast<Job&>(*work.front()).request.options.model;
+    const bool swap_unit = account && model != last_unit_model_;
+    if (account) last_unit_model_ = model;
+    const double unit_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     for (Work* item : work) {
       auto& job = static_cast<Job&>(*item);
       if ((job.request.options.model != "alpha" &&
@@ -4095,6 +4107,14 @@ class FakeCooperative final : public api::CooperativeBackend {
       if (job.exchange.Paused()) {
         ++paused_skips;  // left out of this unit, as the node's backend leaves it
         continue;
+      }
+      if (swap_unit) {
+        job.exchange.Paged({.seconds = unit_seconds, .read_bytes = 1U << 20U, .swap = true});
+        continue;  // a swap unit ticks no one
+      }
+      if (account) {
+        job.exchange.Generated();
+        job.exchange.Computed(unit_seconds);
       }
       const bool pour = job.request.literal == nullptr &&
                         job.request.options.messages.back().content.text().value() == "pour";
@@ -4162,9 +4182,11 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<bool> retirement_entered{false}, early_destruction{false};
   std::atomic<bool> later_after_serial{false};
   const std::atomic<unsigned>* serial_calls = nullptr;
+  std::atomic<bool> account_units{false};  // reports a breakdown's parts (M6 S2)
 
  private:
   unsigned previous_rejections_ = 0;  // driver-owned
+  std::string last_unit_model_;       // driver-owned
 };
 
 // A client socket's reads, with a timeout: false at the end or on none.
@@ -6602,6 +6624,80 @@ TEST_F(ServerTest, ALiteralAndChatCohortResumeAfterAModelSwitch) {
   (void)::close(chat);
   EXPECT_EQ(backend_.literal_calls.load(), 0U);
   EXPECT_EQ(cooperative_->cancelled.load(), 0U);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// A request's breakdown (M6 S2): the request set aside for another model's
+// turn and the one that ran meanwhile each trace their parts (queue,
+// paging, first-token compute, compute, pauses) and the remainder, which
+// add up to the request's wall time, the remainder never negative.
+TEST_F(ServerTest, EachRequestsBreakdownAddsUpToItsWallTime) {
+  namespace trace = llmp::base::trace;
+  api::ServerOptions options;
+  options.switching.quantum = std::chrono::milliseconds(50);
+  StartCooperative(options);
+  cooperative_->second_model.store(true);
+  cooperative_->account_units.store(true);
+  ASSERT_TRUE(trace::Process().Start(std::size_t{1} << 14U));
+  const int original = Connect(Post(Chat("long", R"(,"max_tokens":30)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  std::string pending;
+  EXPECT_THAT(ReadResponse(original, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":30)")));
+  (void)::close(original);
+  // The driver traces a request after its response: one more request it
+  // answers proves both traced.
+  EXPECT_THAT(Exchange(Post(Chat("after", R"(,"max_tokens":1)"))), StartsWith("HTTP/1.1 200 "));
+  const auto capture = trace::Process().Stop();
+  ASSERT_TRUE(capture.has_value());
+  EXPECT_GE(cooperative_->yielded.load(), 1U);
+
+  const auto arg = [](const trace::Event& event, std::string_view key) {
+    for (const trace::Arg& a : event.args)
+      if (a.key == key) return a.value;
+    ADD_FAILURE() << "no " << key;
+    return std::uint64_t{0};
+  };
+  std::map<std::string, const trace::Event*> breakdown;
+  std::map<std::string, const trace::Event*> paged;
+  for (const trace::Event& event : capture->events) {
+    if (event.track != trace::Track::kRequest) continue;
+    const std::string model(event.model_text());
+    if (event.name == "breakdown" && !breakdown.contains(model)) breakdown[model] = &event;
+    if (event.name == "paged" && !paged.contains(model)) paged[model] = &event;
+  }
+  ASSERT_TRUE(breakdown.contains("alpha") && breakdown.contains("tiny"));
+  ASSERT_TRUE(paged.contains("alpha") && paged.contains("tiny"));
+  for (const auto& [model, event] : breakdown) {
+    std::uint64_t sum = 0;
+    for (const std::string_view part :
+         {"queue_us", "paging_us", "first_token_us", "compute_us", "paused_us", "other_us"})
+      sum += arg(*event, part);
+    const std::uint64_t wall = event->duration_ns / 1000;
+    // Each part truncated to a microsecond; a negative remainder (a part
+    // counted twice) would trace as 0 and the parts pass the wall.
+    EXPECT_LE(sum, wall + 1) << model;
+    EXPECT_GE(sum + 8, wall) << model;
+    EXPECT_LE(arg(*event, "other_us"), wall / 2) << model << ": the parts cover most of it";
+    EXPECT_GT(arg(*event, "first_token_us"), 0U) << model;
+    EXPECT_EQ(arg(*paged.at(model), "read_bytes"), arg(*event, "swaps") << 20U) << model;
+    EXPECT_GT(arg(*paged.at(model), "ttft_us"), 0U) << model;
+  }
+  // The original ran first (its model swapped in), was set aside for the
+  // substitute and swapped in again to finish.
+  const trace::Event& a = *breakdown.at("alpha");
+  EXPECT_GE(arg(a, "swaps"), 2U);
+  EXPECT_GE(arg(a, "pauses"), 1U);
+  EXPECT_GT(arg(a, "paused_us"), 0U);
+  EXPECT_GT(arg(a, "compute_us"), 0U);
+  // The substitute waited in the queue for the original's turn, then for
+  // its own model's swap.
+  const trace::Event& t = *breakdown.at("tiny");
+  EXPECT_EQ(arg(t, "swaps"), 1U);
+  EXPECT_EQ(arg(t, "pauses"), 0U);
+  EXPECT_GT(arg(t, "queue_us"), 0U);
+  EXPECT_GT(arg(t, "paging_us"), 0U);
   EXPECT_FALSE(cooperative_->early_destruction.load());
 }
 
