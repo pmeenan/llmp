@@ -1000,6 +1000,26 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       remainder) in its log line, the trace capture and
       `llmp_request_part_seconds` ([runtime-serving.md](runtime-serving.md#request-breakdown)),
       for S3's B-while-A measurement and D-055's acceptance runs.
+      *S3 (2026-12-18):* B-while-A measured under each policy on GB10
+      (`tools/switching_bench.py`, 3 alternating blocks, DeepSeek V4 Flash with
+      Nemotron Bolt over memory, Bolt with Gemma 2 co-resident, C1/C2,
+      [switching-policies](experiments/switching-policies/README.md)):
+      every policy does what it is for. Run-to-completion wins A, wall and
+      bytes (37.16 against 39.13 s, 8.4 against 16.0 GiB over memory at C1)
+      and loses B's TTFT (33.28 against 29.09 s); the default equals
+      time-slicing within a class (0.2%) and serves an interactive B over a
+      background A after the minimum run (3.93 s over memory, 2.96 s
+      co-resident); the per-alias quantum and the starvation bound hold to
+      the expected second. Over memory a pause costs A a 4.6–5.0 s round
+      trip (16 GiB), so it pays only when A has more than that left at the
+      quantum (C2: B gains 17.1 s; C1: 4.2 s for A's 4.9 s). Weighing the
+      two in every pause would be a switch-cost-aware policy change beyond
+      D-069, which weighs remaining work against both switch costs only in
+      its deadline guard; the catalog knows the switch cost, but A's
+      remainder is generally unknown (`max_tokens` is a loose bound outside
+      `ignore_eos`). A suggestion for the owner, not made in S3; nothing
+      argues for moving the 30 s quantum or 5 s minimum run. The defaults
+      stand on this evidence, for the owner to keep (D-069).
 - [ ] **Request control** (D-042): interactive and background classes,
       maximum queue waits, cancellation and bounded progress events.
       *B3 (2026-12-17, D-149):* `llmp-request-class`, a model's

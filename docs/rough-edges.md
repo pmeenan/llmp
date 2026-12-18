@@ -28,6 +28,12 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-127: A trace capture stopped as a response ends can miss that request's breakdown spans  (2026-12-18, status: worked-around)
+
+- **Environment:** `spark-b`, GB10, `llmp-runtime` at `e542f9345`, the management trace API (D-147) and S2's request breakdown, driven by `tools/switching_bench.py`.
+- **Observed (M6 S3):** a cell's client joined its streams on `[DONE]` and at once sent `POST /llmp/v1/trace/stop`; the capture held three of four requests' `breakdown`/`paged` spans. The runtime's log had all four: the driver records a request's spans just after its response's end goes out (`api_dispatch.cc`, after the log line), so a client that stops the capture the moment it reads the last `[DONE]` races it. The capture reported no drops.
+- **Workaround / impact:** the harness waits `--settle` (1 s) after the last response before stopping, and refuses a cell whose spans do not count one pair per request. Any tool that reads breakdowns from a capture (D-055's acceptance runs) needs the same wait or the count check.
+
 ## RE-126: Gemma 4 and audio serving tests built on numbers that move: a live prompt chunk, read buckets, a host floor's slack, a fixed diagnostic cap  (2026-12-17, status: fixed)
 
 **Environment:** `spark` and `spark-b`, GB10, main at `64cb98cb1`, `spark-native`

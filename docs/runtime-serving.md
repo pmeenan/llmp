@@ -3093,8 +3093,11 @@ refuses or cancels. The bound wins under every policy and setting: a
 cohort with a member at its pause cap pauses there, and the configuration
 refuses a `minimum_run_seconds` (`[client]`'s or a model's) above
 `starvation_bound_seconds`. The 30-second quantum, the 5-second minimum run and
-priority-aware as the default are policy settings until M6's B-while-A
-measurement (slice S3) compares the three. Known deadlines and the
+priority-aware as the default are policy settings; M6's B-while-A
+measurement (slice S3, [switching-policies](experiments/switching-policies/README.md))
+found each policy doing what it is for and the defaults standing, with an
+over-memory pause costing the paused cohort a 4.6–5.0 s round trip (it pays
+only when more than that is left of the running work). Known deadlines and the
 catalog's switch-cost estimate (D-069's other inputs) do not yet weigh a
 pause here (its deadline guard runs in the admission model only). With every request interactive, the default behaves as M3's
 time-slicing did.

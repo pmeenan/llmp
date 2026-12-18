@@ -99,7 +99,7 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | P5 | Swap pipelining + load order (explore, keep what pays) | P2 | CORE, PN | queued |
 | S1 | Switching policies (priority-aware, run-to-completion, time-slicing), keys, per-alias overrides | — | CFG, scheduler | landed |
 | S2 | Per-request switch breakdown (queue, paging, first-token compute, pauses, bytes) | S1, P1 | API, CORE | done (request_breakdown.h: parts measured at unit boundaries plus a signed remainder; log line, trace `breakdown`/`paged` spans, `llmp_request_part_seconds`; runtime-serving.md "Request breakdown") |
-| S3 | B-while-A measurement under each policy | S2, P2 | — | queued |
+| S3 | B-while-A measurement under each policy | S2, P2 | — | done (`tools/switching_bench.py`, `m6-s3-time-2` on `spark-b`, 3 alternating blocks, over memory DeepSeek+Bolt and co-resident Bolt+Gemma 2, C1/C2: every policy as the plan says; default = time-slicing within a class, interactive B over background A in 3.9 s; over-memory pause round trip 4.6–5.0 s, 16 GiB; defaults stand, owner to keep; [README](experiments/switching-policies/README.md)) |
 | M0a | Acceptance harness skeleton: frozen transcript, hashes, caps, seed, reference arms | — | TOOLS | landed |
 | M0b | Budget/displacement measurement (`F`,`J`,`R`,`E`,`S`, `B_all`/`B_half`) | P2, R5 | — | queued |
 | M0c | Spill write budget pin | — | — | done (pinned by R5a/R5b1: device-agnostic policy in retention-policy.md "Bounds and defaults", D-055 as amended 2026-12-17; `[memory] spill_write_gib_per_day` wired) |
