@@ -1938,12 +1938,13 @@ void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,
       if (backing != backings.end()) blocks.snapshots.push_back(*backing);
     }
   }
-  retention->set_retained_cap(server_.RetainedCap());
+  const RetentionClock::time_point now = RetentionClock::now();
+  retention->set_retained_cap(server_.RetainedCap(), now);
   auto retired = retention->Retire(
       id,
       Continuation{.publication = {.tokens = history, .restore = std::move(restore), .state = 0},
                    .input_end = input_end},
-      source, std::move(blocks), RetentionClock::now());
+      source, std::move(blocks), now);
   if (!retired) {
     Say(log_, std::format("{}: an entry not published: {}", frame.model.name(), retired.error()));
   }

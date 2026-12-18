@@ -526,6 +526,86 @@ aside is cleared within its request and recomputed. So
 budget, when it retired whole (a checkpoint's once its file is complete;
 one that fails keeps its charge, since it may have written some).
 
+**As built: victim order, the sweep and M_state (M6 R6).** One victim
+order ranks every entry, both classes (`RetentionIndex::Victims`): entries
+past their idle cap first, then superseded continuations past their
+two-turn grace window (however recently refreshed: their lineage goes on
+through a newer tip), then the least recently refreshed, ids breaking
+ties; the count caps (`N_prefix`, `N_cont` and each scope's share) evict
+in it within their class. Three things take entries in it:
+
+- *`M_state`* (`Server::RetainedCap`): the dynamic ceiling
+  `max(0, B − F − J − max_m(R_m + E_m))`, `E_m` a model's active footprint
+  (its weights alone with a resident workspace, which is fixed memory),
+  `R_m` its largest supported request's state (one request through its
+  whole context, `Llm::StateBytesThrough`; a layout that cannot be
+  measured reserves everything, so no entry is retained), `J` inside `F`
+  here (the spill zone and the turn checkpoints' staging are reserved for
+  the node's life), within the soft cap `[memory] retained_state_gib`
+  (default 16 GiB; 0 retains no resident state: every publication with
+  state blocks is refused, while an entry whose state is shorter than one
+  extent claims no blocks and is still published, metadata only). The distinct claimed bytes
+  (`ServingRetentionStats::retained_bytes`, the catalog's own count) never
+  pass it: a publication past it, and every sweep after the budget lowers
+  it (a shared mode's shrink), end the shortest run of the victim order
+  whose ending makes room, less each entry of it that frees nothing (every
+  block it claims kept by an entry outside the run, or by the
+  publication): a block a superseded entry and its successor both claim
+  frees only with both. Only a publication larger than the whole cap is
+  refused (`refused`); what the cap ended counts as `capped`, and its
+  later misses report `evicted` (`expired` for one past its idle cap, as
+  the count caps end it). Ending an entry drops its claim, never the
+  state a branch still uses (D-007).
+- *The reclaim order* (`memory/reclaim.h`, kind `retained entry`): an
+  entry is a candidate for what ending it frees, the blocks its source
+  model's usable idle branches let go (`LiveState`'s detached extents,
+  only those `CollectDetached` collects) that its claim
+  alone holds, resident and not protected by the reclaim, no lease,
+  registration or alias place among them, so admitted and suspended state
+  never is (D-050). Taken, it ends and those
+  blocks are evicted (`Llm::CollectDetached`), credited by the measured
+  occupancy drop, and marks memory pressure like an idle conversation's
+  drop (R5b). Its cost is its tokens' recompute at the model's
+  measured rate, so at equal recency it goes after idle weights, spilled
+  idle state, graphs and plans; its stamp is its publication's or last
+  refreshing hit's. The take keeps the victim order: an entry past its
+  idle cap or a superseded one past its grace is stale
+  (`ReclaimCandidate::stale`: no chance of reuse, so before any candidate
+  with one, never passed over for a smaller entry), and the order's rank
+  breaks ties (`EntryReclaimCandidate`). An
+  entry whose blocks its branch still maps is no candidate: it goes with
+  that branch's idle-state candidate, whose spill drops its claim and
+  keeps it (restorable with the branch), and whose drop ends it
+  (`evicted`, or `write budget` when the write budget refused the spill).
+  Until R3e2 decouples branch regions from slots every published entry's
+  blocks are its branch's, so pressure reaches entries through their
+  branches; R5b2 makes the take spill (below).
+- *The sweep* (`Server::SweepRetention`): entries past their idle caps
+  end (`expired`, before the branches they rest on, which would end them
+  `evicted`), idle conversations past `retention_hours` are released, an
+  entry resting on a gone snapshot ends, dead parked records drop and the
+  entries are trimmed to `M_state` as the budget now sets it, and the
+  blocks ended entries alone held that branches had let go are evicted
+  (`CollectDetached` on the active models). A conversation past its
+  retention is released whole first; the other idle branches' turn
+  checkpoints past their retention are deleted, but not inside a reclaim
+  (files free no memory, and the kept record their expiry rewrites could
+  not fund its tokens there). The sweep never runs within itself (a kept
+  record's rewrite funds its tokens through a reclaim). It runs with
+  the driver's maintenance (between units and while idle, at most every
+  250 ms, within the pinned 60 s; the spill store's expiry and spilled
+  state past `S_spill`, least recently used first, follow in the same
+  pass), and at once when a reclaim that may take state starts (admission
+  pressure: what is past its retention goes before anything the order
+  prices; under a native token admission it is credited, as a token
+  history's take is, with the drop of the rounded prospective target,
+  `TokenFundingCredit`); a close ends its entries at once. It never touches a branch a
+  request holds or a continuation keeps (D-050), and its file and catalog
+  calls are short, never under the scheduler's or catalog's lock across a
+  wait (D-007). Each entry's end counts by reason
+  (`ServingRetentionStats::ended`: expired, released, evicted, write
+  budget, …), beside the index's misses by reason; D1 reports them.
+
 **What R5b's second part must do.** Move retained entries' state onto
 the store block by block with the storage lane's I/O (`background` for
 writes not relieving pressure), calling `WorthSpilling` before a spill,
@@ -542,9 +622,12 @@ re-eviction writes nothing; move D-105's per-slot conversations onto the
 same records; count the store's used slots in the spill budget
 (`S_spill`'s accounting, `Server::SpilledBytes`) beside the slots' files;
 register the entries the store adopts at startup in the `RetentionIndex`
-(today they are kept on disk but no lookup finds them); expose R6's per-entry reclaim query (`Demote(entry,
-allow_spill)`, `SweepExpired`, which maintenance already runs on the
-store); and run GB10 `models` tests of spill, restore and partial-prefix
+(today they are kept on disk but no lookup finds them); make R6's
+reclaim-order take of an entry (`ServingRetention::Victims`, `End`, the
+`kRetainedEntry` take in `serving_memory.cc`) spill it when
+`WorthSpilling` and the bucket admit it, priced as a spill and restore,
+else drop it with its reason (write budget, spill full), and the cap's
+victims the same; and run GB10 `models` tests of spill, restore and partial-prefix
 restore against recompute within its measured variance.
 
 ## Bounds and defaults
@@ -559,7 +642,7 @@ write budget is device-agnostic (owner, 2026-12-15; D-055 as amended
 | Parameter | Meaning | Rule / Pinned Value | Pinned |
 | --- | --- | --- | --- |
 | `T_cont`, `T_prefix` | Maximum idle age per class | 7 days each (owner decision, 2026-10-20; 24 hours before); configurable: M3's runtime has `[memory] retention_hours`, 1 to 8,760, for its conversations and their turn checkpoints, default 168 | M0 / M3.5 |
-| `M_state` | Resident retained-state cap | Dynamic ceiling `max(0, B − F − J − max_m(R_m + E_m))` (hard invariant so idle state never stops the node from holding its largest supported request), default soft cap `min(ceiling, 16 GiB)` — holds up to ~170 full 8K `96 MiB` fixture states (or ~22–36 large-model 451–712 MiB states) on GB10 without starving weights (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
+| `M_state` | Resident retained-state cap | Dynamic ceiling `max(0, B − F − J − max_m(R_m + E_m))` (hard invariant so idle state never stops the node from holding its largest supported request), default soft cap `min(ceiling, 16 GiB)`, `[memory] retained_state_gib` (0 to 1,048,576; M6 R6) — holds up to ~170 full 8K `96 MiB` fixture states (or ~22–36 large-model 451–712 MiB states) on GB10 without starving weights (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | `S_spill` | Spill capacity | `min(spill_budget_gib, max(0, fs_free − 16 GiB))` — default `[memory] spill_budget_gib = 128 GiB` with a `16 GiB` fixed filesystem reserve, held back from installs (D-054); least recently used deleted past it. Holds up to `1,365` full 8K `96 MiB` fixture states or ~184–290 large-model states (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
 | Spill write budget | Bytes newly written to spill | Writes only under pressure, never a block twice; a value gate (recompute > `1/fill` × (spill + restore) at measured rates, the margin at most 1,024) and a token bucket of burst `S_spill` refilled at 2% of the spill filesystem's capacity a day; `[memory] spill_write_gib_per_day` overrides the refill, 0 disables every spill write (the entry store's, the slots' write-backs, checkpoints, a paused request's write-back: dropped and prefilled again); past it, state is dropped instead of spilled (`write budget`); the level survives a restart; `llmp_spill_write_bytes_total` counts writes retired whole, each once (judgement defaults; the M6 acceptance reports the writes) | M6 R5a (owner, 2026-12-15) |
 | `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | `N_prefix = 256` (node-wide), `N_cont = 1,024` total (`256` per caller scope). Worst-case index metadata (`<= 300 KiB/entry` at 64K context; `< 64 MiB` total at 8K context, plus `~841–1,053 B/artifact` model-index cache) stays well inside `F` (`m5-w4-d055-bench3`, `spark-b`) | M5 exit (`26918d1f`) |
@@ -702,8 +785,10 @@ it `kLiveState` (`R(G)`) again (`AccountedClass`), and the bytes move
 without being counted twice. `ClaimClosure` resolves a claim to the closure
 an adopting request leases, and `BytesFreedByDropping` is victim selection's
 credit: only the claim's extents that no other claim, lease or registration
-holds. Until victim selection can drop entries (R6), claimed bytes stay in
-the budget floor (`Scheduler::SetBudget`) like held ones. The catalog's
+holds. Claimed bytes stay in the scheduler's budget floor
+(`Scheduler::SetBudget`) like held ones; since R6 they are bounded by
+`M_state`, which follows the budget, so a lower budget's next sweep ends
+entries until their claims fit it, lowering the floor. The catalog's
 invariant pass audits the claim counts, the `retained` bucket, that claimed
 extents are resident live state, and that their contents are still the
 recorded generation. Tests cover the catalog-level parts of D-050's M6 rows
@@ -782,13 +867,9 @@ lookup and at maintenance, an entry one of whose checkpoints its branch no
 longer holds (expired, trimmed for the spill budget, replaced), or whose
 branch advanced past its live endpoint (snapshot-only state is rewritten
 in place), ends (`ServingRetention::Verify`), so no lookup reports reuse
-at a snapshot that is gone. Claims are not reclaimable until victim order (R6), so
-the distinct bytes they hold are bounded by `M_state`'s default soft cap,
-`min(16 GiB, B − F − largest active footprint)` (`Server::RetainedCap`; R6
-adds each model's `R_m`): a publication past it is refused, never
-over-committed (`refused` counts only publications the ledger would have
-made). Maintenance sweeps idle caps with the existing 60 s pass;
-teardown drops every claim before state is torn down. Reuse itself still
+at a snapshot that is gone. The distinct bytes claims hold are bounded by
+`M_state` (R6, below); teardown drops every claim before state is torn
+down. Reuse itself still
 runs the existing paths (live history, turn checkpoints, peer pages,
 shared-prefix checkpoints; since R3e1 a peer's pages, and a shared-prefix
 leader's restored state, are forked over blocks: `SlotLifecycle::Fork`,

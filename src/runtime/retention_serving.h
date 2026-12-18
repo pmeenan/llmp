@@ -25,9 +25,12 @@
 // A request that yields its place stays tracked while it waits (Park), so
 // its one admission's lookup is counted once, a close or compaction signal
 // still covers it, and its resumption retires the same record.
-// Claims are not reclaimable until R6, so the distinct bytes they hold are
-// bounded by `retained_cap` (M_state): a publication that would pass it is
-// refused (no entry), never over-committed.
+// The distinct bytes the claims hold are bounded by `retained_cap`
+// (M_state, M6 R6): past it the victim order (RetentionIndex::Victims)
+// chooses which entries end (`evicted`), each only if it frees room; only
+// a publication larger than the whole cap is refused (no entry), never
+// over-committed. The node's reclaim order takes entries one at a time
+// (Victims, End); until R5b2 an entry it takes is dropped, never spilled.
 //
 // Vendor-free and not thread-safe: it lives in D-048's single writer (the
 // driver thread), beside the catalog it never touches directly.
@@ -35,6 +38,7 @@
 #ifndef LLMP_RUNTIME_RETENTION_SERVING_H_
 #define LLMP_RUNTIME_RETENTION_SERVING_H_
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +52,7 @@
 #include <string_view>
 #include <vector>
 
+#include "memory/reclaim.h"
 #include "runtime/retention_index.h"
 #include "runtime/retention_release.h"
 
@@ -92,10 +97,48 @@ enum class SourceChange : std::uint8_t { kLost, kRefused, kSpilled };
 struct ServingRetentionStats {
   RetentionStats index;
   std::uint64_t published = 0;       // continuation entries published
-  std::uint64_t refused = 0;         // publications the ledger allowed and the M_state cap refused
+  std::uint64_t refused = 0;         // publications larger than the whole M_state cap
   std::uint64_t continued = 0;       // admissions whose hit continued through an entry's input end
   std::uint64_t retained_bytes = 0;  // distinct bytes the entries' claims hold
+  std::uint64_t capped = 0;          // entries the M_state cap's victim order ended
+  // Every entry that ended, by why (the fallback report: expired,
+  // released, evicted, write budget, ...).
+  std::array<std::uint64_t, kMissReasons> ended{};
 };
+
+// An entry the node's reclaim order may take (ServingRetention::Victims):
+// its source branch, its claim, its length, its last use's stamp
+// (memory/reclaim.h), and whether nothing will reuse it (past its idle cap,
+// or a superseded continuation past its grace: the victim order's first).
+struct EntryVictim {
+  EntryId id = 0;
+  EntrySource source;
+  StateHandle claim = 0;
+  std::size_t tokens = 0;
+  memory::ReclaimStamp stamp;
+  bool stale = false;
+};
+
+// M_state (retention-policy.md "Bounds and defaults"): the dynamic ceiling
+// max(0, budget − fixed − reserve), `reserve` max_m(R_m + E_m) and J inside
+// `fixed`, within the soft cap of `soft_gib` GiB ([memory]
+// retained_state_gib). Saturating: a reserve past the budget leaves none.
+std::uint64_t RetainedStateCap(std::uint64_t budget, std::uint64_t fixed, std::uint64_t reserve,
+                               std::uint64_t soft_gib);
+// One model's R_m + E_m: its active footprint beside its largest supported
+// request's state (none for a model that holds no conversation state).
+// Unmeasured state (nullopt) reserves everything, never an estimate of none.
+std::uint64_t RetainedReserve(std::uint64_t footprint, std::optional<std::uint64_t> state);
+
+// The node's reclaim-order candidate for `victim` (memory/reclaim.h, kind
+// kRetainedEntry), `rank` its place in the victim order (Victims), `bytes`
+// what ending it frees: restored by recomputing its tokens at
+// `recompute_ms_per_token`. It keeps the victim order through the reclaim
+// order: a stale victim goes first (memory::ReclaimCandidate::stale), the
+// rest by their stamps, and the rank breaks ties.
+memory::ReclaimCandidate EntryReclaimCandidate(const EntryVictim& victim, std::size_t rank,
+                                               std::uint32_t owner, std::uint64_t bytes,
+                                               double recompute_ms_per_token, bool running);
 
 class ServingRetention {
  public:
@@ -145,16 +188,17 @@ class ServingRetention {
     return ledger_.HashAffinity(session_id, agent_id);
   }
 
-  // M_state follows the budget (Server::RetainedCap).
-  void set_retained_cap(std::uint64_t cap) { retained_cap_ = cap; }
-  // Whether `extents` fit the cap beside the distinct extents claimed now.
-  bool Fits(std::span<const std::uint64_t> extents) const;
+  // M_state follows the budget (Server::RetainedCap): a lower cap ends
+  // entries in victim order until the claims fit it.
+  void set_retained_cap(std::uint64_t cap, RetentionClock::time_point now);
+  std::uint64_t retained_cap() const { return retained_cap_; }
 
   // The request retires: `continuation` (its processed tokens and where its
   // input ended) is published from `source` with `blocks` as its state, if
-  // the ledger publishes it and the cap admits the blocks; otherwise
-  // `blocks`' claim is dropped. A final request's release applies either
-  // way. Ends the request's record.
+  // the ledger publishes it, the cap making room for the blocks in victim
+  // order (refused only past the whole cap); otherwise `blocks`' claim is
+  // dropped. A final request's release applies either way. Ends the
+  // request's record.
   std::expected<Retirement, std::string> Retire(RequestId id,
                                                 std::optional<Continuation> continuation,
                                                 EntrySource source, PublishedBlocks blocks,
@@ -191,6 +235,12 @@ class ServingRetention {
   // records drop.
   void Sweep(RetentionClock::time_point now);
 
+  // The claimed entries in victim order (RetentionIndex::Victims), for the
+  // node's reclaim order, which takes one with End.
+  std::vector<EntryVictim> Victims(RetentionClock::time_point now) const;
+  // Ends one entry (its claim dropped) for `reason`; false if it is gone.
+  bool End(EntryId id, MissReason reason);
+
   std::optional<EntrySource> SourceOf(EntryId entry) const;
   const RetentionIndex& index() const { return index_; }
   ServingRetentionStats Stats() const;
@@ -201,6 +251,7 @@ class ServingRetention {
     StateHandle claim = 0;  // 0 once dropped
     std::vector<std::uint64_t> extents;
     std::vector<SnapshotBacking> snapshots;
+    memory::ReclaimStamp stamp;  // its publication or last refresh
   };
   struct ParkedRecord {
     Parked parked;
@@ -218,6 +269,12 @@ class ServingRetention {
   void Unclaim(Source& source);
   void Ended(std::span<const EndedEntry> ended);
   void DropDeadParked();
+  // Ends the shortest run of the victim order after which the claims and
+  // `distinct` (sorted, unique) fit the cap, but for each entry of it that
+  // frees nothing (every block it claims is kept by an entry outside the
+  // run or named by `distinct`). False (nothing ended) when `distinct`
+  // alone does not fit.
+  bool MakeRoom(std::span<const std::uint64_t> distinct, RetentionClock::time_point now);
 
   RetentionIndex index_;
   ReleaseLedger ledger_;
@@ -230,6 +287,8 @@ class ServingRetention {
   std::uint64_t published_ = 0;
   std::uint64_t refused_ = 0;
   std::uint64_t continued_ = 0;
+  std::uint64_t capped_ = 0;
+  std::array<std::uint64_t, kMissReasons> ended_{};
 };
 
 }  // namespace llmp::runtime

@@ -554,10 +554,30 @@ RetentionStats RetentionIndex::Stats() const {
   };
 }
 
+// The victim order's key (smaller goes first): expired entries, then
+// superseded continuations past their grace, then the least recently
+// refreshed; ids break ties.
+RetentionIndex::VictimRank RetentionIndex::VictimKey(const RetainedEntry& entry,
+                                                     RetentionClock::time_point now) const {
+  return std::tuple(!Expired(entry, now), !PastGrace(entry), entry.last_refresh, entry.id);
+}
+
+std::vector<EntryId> RetentionIndex::Victims(RetentionClock::time_point now) const {
+  std::vector<const RetainedEntry*> order;
+  order.reserve(entries_.size());
+  for (const auto& [id, entry] : entries_) order.push_back(&entry);
+  std::ranges::sort(order, [&](const RetainedEntry* a, const RetainedEntry* b) {
+    return VictimKey(*a, now) < VictimKey(*b, now);
+  });
+  std::vector<EntryId> out;
+  out.reserve(order.size());
+  for (const RetainedEntry* entry : order) out.push_back(entry->id);
+  return out;
+}
+
 // Makes room for one more entry of `entry_class` under the count caps
-// (continuations: the scope's share first, then the total): expired entries
-// go first, then superseded ones past their grace, then the least recently
-// refreshed.
+// (continuations: the scope's share first, then the total), in victim
+// order within the class.
 std::vector<EndedEntry> RetentionIndex::MakeRoom(EntryClass entry_class, std::string_view scope,
                                                  RetentionClock::time_point now) {
   std::vector<EndedEntry> ended;
@@ -574,12 +594,9 @@ std::vector<EndedEntry> RetentionIndex::MakeRoom(EntryClass entry_class, std::st
       }
     }
     const RetainedEntry* victim = nullptr;
-    const auto key = [&](const RetainedEntry& e) {
-      return std::tuple(!Expired(e, now), !PastGrace(e), e.last_refresh, e.id);
-    };
     for (const auto& [id, entry] : entries_) {
       if (entry.entry_class != entry_class || (within_scope && entry.scope != scope)) continue;
-      if (victim == nullptr || key(entry) < key(*victim)) victim = &entry;
+      if (victim == nullptr || VictimKey(entry, now) < VictimKey(*victim, now)) victim = &entry;
     }
     if (victim == nullptr) break;  // unreachable: a cap is positive
     ended.push_back(

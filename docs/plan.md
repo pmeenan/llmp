@@ -941,6 +941,13 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       mutable snapshot and uniquely claimed blocks atomically so no dead KV
       remains past the deepest surviving snapshot
       ([FlashStates](flashstates-assessment.md)).
+      *R6 (2026-12-18):* the victim-order baseline across both classes,
+      `M_state`'s full ceiling with `[memory] retained_state_gib`, the cap
+      ending entries in victim order, the retention sweep at maintenance
+      and on admission pressure, and entries in the node's reclaim order
+      for blocks only they hold
+      ([as built](retention-policy.md#victims-spill-and-exhaustion)); the
+      entry spill on those takes is R5b2's.
 - [x] **Partial eviction** of a quiescent model, reloading only missing
       dependencies (D-008). *(M6 P2, 2026-12-16: the default; the whole-model
       control stays as a measurement arm; against it, faster or at parity

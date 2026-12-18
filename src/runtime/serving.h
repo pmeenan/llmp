@@ -1657,6 +1657,15 @@ class Llm : public Served {
   // with drafter stages (an entry claims each stage at its own count:
   // R3e2).
   std::expected<PublishedBlocks, std::string> PublishBlocks(Branch& branch);
+  // Blocks its usable idle branches let go that other holders (entries'
+  // claims, forks' places) keep (LiveState's detached extents), sorted: what
+  // a retained entry alone frees by ending, CollectDetached collecting them
+  // (the reclaim order's kRetainedEntry, R6).
+  std::vector<catalog::ExtentId> DetachedState() const;
+  // Every detached block whose last holder ended evicted (its backing
+  // released), across the usable idle branches: after the reclaim order
+  // ends an entry.
+  Status CollectDetached();
   // Where the branch's state can resume (docs/retention-policy.md,
   // "Restore boundaries"): any position for per-position, non-replayable
   // state alone; else its current endpoint and its turn checkpoints'
@@ -3109,12 +3118,26 @@ class Server {
   ServingRetention* retention_entries() {
     return retention_entries_ ? &*retention_entries_ : nullptr;
   }
-  // M_state, the most distinct bytes entries' claims may hold.
+  // M_state, the most distinct bytes entries' claims may hold
+  // (retention-policy.md "Bounds and defaults"): the dynamic ceiling
+  // B - F - J - max_m(R_m + E_m), never below 0 (J, the spill zone and the
+  // checkpoints' staging, is inside F here), within `[memory]
+  // retained_state_gib` (default 16 GiB).
   std::uint64_t RetainedCap() const;
   // Ends the entries whose snapshot restore points' turn checkpoints or
   // live endpoints their branches no longer hold (ServingRetention::Verify):
   // before every lookup and at maintenance.
   void VerifyRetentionEntries();
+  // The retention sweep (M6 R6), as of `later` past now (tests advance the
+  // idle clocks with it): idle conversations past `[memory] retention_hours`
+  // released (never a branch a request holds, `spare`, or one a
+  // continuation holds: D-050), entries past their idle caps or resting on
+  // gone snapshots ended, dead parked records dropped, and the entries
+  // trimmed to M_state as the budget now sets it, in victim order. Run by
+  // Maintain at its interval and at once by a reclaim that may take state
+  // (admission pressure). What it freed, by the catalog's occupancy.
+  std::uint64_t SweepRetention(std::chrono::nanoseconds later = {},
+                               const Llm::Branch* spare = nullptr);
   std::uint64_t dynamic_budget() const { return dynamic_budget_; }
   std::uint64_t fixed_bytes() const { return fixed_; }
   const MemoryPolicy& memory_policy() const { return policy_; }
@@ -3377,8 +3400,10 @@ class Server {
   std::uint64_t startup_token_capacity_ = 0;
   bool torn_down_ = false;
   std::uint64_t budget_ = 0;
-  // The budget's largest active footprint at Start (RetainedCap).
-  std::uint64_t largest_footprint_ = 0;
+  // max_m(R_m + E_m) at Start (RetainedCap): each model's largest phase
+  // envelope (its active footprint) beside its retained-state allowance
+  // (one request's state through its context).
+  std::uint64_t retained_reserve_ = 0;
   std::uint64_t dynamic_budget_ = 0;  // ordinary guard-derived B before an internal cap
   std::uint64_t fixed_ = 0;
   std::uint64_t configured_budget_ = 0;
@@ -3415,6 +3440,7 @@ class Server {
   SwapParts* displacing_ = nullptr;
   // The reclaim order's state (Reclaim, Maintain).
   bool reclaiming_ = false;
+  bool sweeping_ = false;             // SweepRetention under way (never re-entered)
   std::uint64_t reclaims_short_ = 0;  // reclaims that took nothing: too little to take
   // Reclaims that took part of what they needed: a victim gave back less
   // than it counted and the rest could not be covered (memory::RunReclaim).

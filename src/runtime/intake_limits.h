@@ -251,6 +251,16 @@ std::vector<TokenReclaimGroup> GroupTokenReclaim(
 // decrease in the rounded prospective target; retain other catalog release.
 std::uint64_t TokenReclaimCredit(std::uint64_t catalog_drop, std::uint64_t token_drop,
                                  std::uint64_t target_drop);
+// What a step that released memory (`catalog_drop`, the catalog's measured
+// occupancy drop, the token charge's included) gave a native token
+// admission of `incoming` bytes: TokenReclaimCredit with the token charge's
+// own drop (`charged_*`) and the drop of the rounded prospective target
+// (`used_*` + `incoming`, in `quantum`s), which is what the admission meets.
+// Without one (`incoming` 0) the catalog drop.
+std::uint64_t TokenFundingCredit(std::uint64_t catalog_drop, std::uint64_t charged_before,
+                                 std::uint64_t charged_after, std::uint64_t used_before,
+                                 std::uint64_t used_after, std::uint64_t incoming,
+                                 std::uint64_t quantum);
 
 void ReleaseTokenStorage(std::vector<std::int32_t>& tokens, MemoryCharge& charge);
 

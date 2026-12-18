@@ -27,8 +27,9 @@
 // planning took (and its graphs' captures), a graph's its capture and
 // instantiation, idle conversation state the seconds its spill (only what
 // changed since its last spill) and its restore take at the node's
-// measured rates, idle weights their page-in at the measured rate. A
-// kind's cost a GiB is its candidates' seconds over their GiB.
+// measured rates, idle weights their page-in at the measured rate, a
+// retained entry its recompute at the model's measured rate. A kind's cost
+// a GiB is its candidates' seconds over their GiB.
 //
 // Vendor-free and host-only: the CPU tests hold the order.
 
@@ -70,8 +71,11 @@ enum class ReclaimKind : std::uint8_t {
   kPlan,          // a planned shape with its graphs: planned again at its next use
   kIdleState,     // an idle conversation's resident state: spilled, restored at its next turn
   kTokenHistory,  // idle host tokens and state: discarded, recomputed at next turn
+  // A retained entry's blocks no branch maps (D-055, M6 R6): dropped (until
+  // R5b2 spills them), recomputed when a request would have reused them.
+  kRetainedEntry,
 };
-inline constexpr std::size_t kReclaimKinds = 5;
+inline constexpr std::size_t kReclaimKinds = 6;
 
 std::string_view ToString(ReclaimKind kind);
 
@@ -84,6 +88,11 @@ struct ReclaimCandidate {
   double inflation = 0;        // ReclaimInflation() at its last use
   double restore_seconds = 0;  // what bringing it back costs, measured
   bool running = false;        // its model is the one running
+  // Nothing will reuse it (a retained entry past its idle cap, or a
+  // superseded one past its grace, D-055): no chance of reuse, so it goes
+  // before every candidate with any, and SelectReclaim never passes it over
+  // for a smaller one of its kind. Ties among such break by `last_use`.
+  bool stale = false;
   // Staleness: reclaims taken since its last use, and seconds idle since.
   std::uint64_t reclaims_since = 0;
   double idle_seconds = 0;

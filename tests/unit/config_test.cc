@@ -400,6 +400,9 @@ TEST(NodeConfigTest, MemoryModeAndPressureDefaults) {
   EXPECT_FALSE(defaults.memory.pressure_log_interval_seconds.set);
   // Unset: the spill filesystem's 2% a day (memory/spill_budget.h).
   EXPECT_FALSE(defaults.memory.spill_write_gib_per_day.set);
+  // M_state's default soft cap (retention-policy.md "Bounds and defaults").
+  EXPECT_EQ(defaults.memory.retained_state_gib.value, 16U);
+  EXPECT_FALSE(defaults.memory.retained_state_gib.set);
 }
 
 TEST(NodeConfigTest, MemoryModeAndPressureExplicitValidValues) {
@@ -415,6 +418,7 @@ pressure_first_backoff_ms = 2000
 pressure_max_backoff_ms = 120000
 pressure_log_interval_seconds = 30
 spill_write_gib_per_day = 0
+retained_state_gib = 0
 )");
   EXPECT_EQ(config.memory.mode.value, llmp::config::MemoryMode::kShared);
   EXPECT_TRUE(config.memory.mode.set);
@@ -438,6 +442,9 @@ spill_write_gib_per_day = 0
   // 0 is a setting (spill writes disabled), not the default.
   EXPECT_EQ(config.memory.spill_write_gib_per_day.value, 0U);
   EXPECT_TRUE(config.memory.spill_write_gib_per_day.set);
+  // 0: no retained entry holds resident state.
+  EXPECT_EQ(config.memory.retained_state_gib.value, 0U);
+  EXPECT_TRUE(config.memory.retained_state_gib.set);
 }
 
 TEST(NodeConfigTest, MemoryModeAndPressureRefusals) {
@@ -456,6 +463,8 @@ TEST(NodeConfigTest, MemoryModeAndPressureRefusals) {
 
   EXPECT_THAT(Failures("schema_version = 2\n[memory]\nspill_write_gib_per_day = -1\n"),
               ElementsAre(HasSubstr("memory.spill_write_gib_per_day must be from 0 to 1048576")));
+  EXPECT_THAT(Failures("schema_version = 2\n[memory]\nretained_state_gib = 1048577\n"),
+              ElementsAre(HasSubstr("memory.retained_state_gib must be from 0 to 1048576")));
 
   // idle_release_seconds: no cap of its own (D-102), only what the clock
   // represents (0..2^31 - 1).

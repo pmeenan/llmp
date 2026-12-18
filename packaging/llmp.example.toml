@@ -277,6 +277,12 @@ schema_version = 2
 # day. 0 disables the entry spill store's writes: idle state is dropped
 # instead (the conversations' write-backs follow once they move onto it).
 # spill_write_gib_per_day = 20
+# The most resident state retained conversation entries hold, in GiB
+# (M_state's soft cap, 0 to 1048576; D-055). It is always within what the
+# budget leaves beside the fixed memory and the largest model's footprint
+# with one request through its whole context; past it the least recently
+# refreshed entries end first. 0: no entry holds resident state.
+# retained_state_gib = 16
 # Physical-memory mode: "dedicated" or "shared"; unset, the device's
 # default: "dedicated" on a unified-memory device (the DGX Spark's GB10),
 # "shared" on a discrete GPU.

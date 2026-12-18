@@ -94,6 +94,8 @@ std::string_view ToString(ReclaimKind kind) {
       return "idle token history";
     case ReclaimKind::kIdleState:
       return "idle conversation state";
+    case ReclaimKind::kRetainedEntry:
+      return "retained entry";
   }
   return "unknown";
 }
@@ -126,11 +128,11 @@ std::array<double, kReclaimKinds> KindCosts(std::span<const ReclaimCandidate> ca
 
 double ReclaimPriority(const ReclaimCandidate& candidate,
                        const std::array<double, kReclaimKinds>& cost) {
+  // A stale candidate's priority is nothing: no reuse, and no inflation
+  // from its last use, which no later use will follow.
+  if (candidate.stale) return 0;
   const auto k = static_cast<std::size_t>(candidate.kind);
-  const double reuse =
-      std::exp2(-((static_cast<double>(candidate.reclaims_since) / kReuseHalfLifeReclaims) +
-                  (candidate.idle_seconds / kReuseHalfLifeSeconds)));
-  return candidate.inflation + ((k < kReclaimKinds ? cost[k] : 0.0) * reuse);
+  return candidate.inflation + ((k < kReclaimKinds ? cost[k] : 0.0) * ReuseChance(candidate));
 }
 
 std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidates) {
@@ -158,6 +160,7 @@ std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidat
 }
 
 double ReuseChance(const ReclaimCandidate& candidate) {
+  if (candidate.stale) return 0;
   return std::exp2(-((static_cast<double>(candidate.reclaims_since) / kReuseHalfLifeReclaims) +
                      (candidate.idle_seconds / kReuseHalfLifeSeconds)));
 }
@@ -232,7 +235,7 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
     // restore (within a kind, least recent use stands).
     const std::uint64_t left = needed - plan.bytes;
     const std::uint64_t cur_bytes = effective_bytes(candidates[order[p]]);
-    if (skip_large && cur_bytes > left) {
+    if (skip_large && cur_bytes > left && !candidates[order[p]].stale) {
       bool later_fits = false;
       for (std::size_t q = p + 1; q < order.size() && !later_fits; ++q) {
         const ReclaimCandidate& later = candidates[order[q]];
@@ -245,7 +248,7 @@ ReclaimPlan SelectFrom(std::span<const ReclaimCandidate> candidates,
         continue;
       }
     }
-    if (cur_bytes / 8 > left) {
+    if (cur_bytes / 8 > left && !candidates[order[p]].stale) {
       for (std::size_t q = p + 1; q < order.size(); ++q) {
         const ReclaimCandidate& alt = candidates[order[q]];
         if (!taken[q] && alt.kind != candidates[order[p]].kind) {

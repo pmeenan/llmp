@@ -875,6 +875,9 @@ Status Server::Start(bool snapshot) {
   bool has_image = false;
   std::uint64_t host_inputs = 0;
   std::uint64_t plans = 0;
+  // Each model's active footprint and weights (E_m, RetainedCap).
+  std::vector<std::uint64_t> footprints;
+  std::vector<std::uint64_t> weight_bytes;
   for (const auto& m : models_) {
     // Every graph's instantiation beside the host's memory and its stalls
     // (RE-057): a start beside a filled page cache, or into fragmented or
@@ -954,6 +957,8 @@ Status Server::Start(bool snapshot) {
     const std::uint64_t model_weights = m->weights().size() * kExtent;
     largest = std::max(largest, footprint);
     largest_weights = std::max<std::uint64_t>(largest_weights, model_weights);
+    footprints.push_back(footprint);
+    weight_bytes.push_back(model_weights);
     if (__builtin_add_overflow(total_weights, model_weights, &total_weights)) {
       total_weights = std::numeric_limits<std::uint64_t>::max();
     }
@@ -1146,7 +1151,24 @@ Status Server::Start(bool snapshot) {
   // (a model's weights and its workspace), so a full swap is the only way in.
   fixed_ = node_.catalog().OccupancyOf(node_.domain()).Total().value();
   budget_ = fixed_ + largest;
-  largest_footprint_ = largest;
+  // M_state's reserve (RetainedCap): max_m(R_m + E_m), E_m a model's
+  // active footprint (its weights alone with a resident workspace, which
+  // is fixed memory) and R_m its largest supported request's state, one
+  // request through its whole context. A layout that cannot be measured
+  // reserves everything: no entry is retained, never an estimate of none.
+  retained_reserve_ = 0;
+  for (std::size_t i = 0; i < models_.size(); ++i) {
+    std::optional<std::uint64_t> state = 0;
+    if (models_[i]->llm()) {
+      const auto& l = static_cast<const Llm&>(*models_[i]);
+      const auto through = l.StateBytesThrough(l.context());
+      if (!through)
+        Log(std::format("model {}: retained entries off: {}", l.name(), through.error()));
+      state = through ? std::optional(*through) : std::nullopt;
+    }
+    retained_reserve_ = std::max(
+        retained_reserve_, RetainedReserve(pageable ? footprints[i] : weight_bytes[i], state));
+  }
   // A chunk's host-built inputs are the node's memory too, though allocated
   // per chunk and outside the catalog: counted here beside the margin, not
   // in the budget the catalog enforces. One model runs chunks at a time, so
@@ -2253,13 +2275,81 @@ Server::ReferenceRetirement Server::RetireRequestBranches(Llm& model, bool last_
 }
 
 std::uint64_t Server::RetainedCap() const {
-  // M_state's default soft cap (retention-policy.md "Bounds and defaults"):
-  // min(ceiling, 16 GiB), the ceiling what the budget holds beside the fixed
-  // memory and the largest active footprint. R6 pins the full rule (each
-  // model's retained-state allowance too) with victim order.
-  constexpr std::uint64_t kSoftCap = std::uint64_t{16} << 30U;
-  const std::uint64_t beside = fixed_ + largest_footprint_;
-  return std::min(kSoftCap, budget_ > beside ? budget_ - beside : 0);
+  // The hard ceiling keeps idle entries from ever stopping the node holding
+  // its largest supported request; the budget it reads follows a shared
+  // mode's shrink, and the next sweep trims the entries to it.
+  return RetainedStateCap(budget_, fixed_, retained_reserve_,
+                          config_.memory.retained_state_gib.value);
+}
+
+std::uint64_t Server::SweepRetention(std::chrono::nanoseconds later, const Llm::Branch* spare) {
+  // Never within itself: a kept record's rewrite funds its tokens through
+  // a reclaim, which would sweep again.
+  if (!started_ || torn_down_ || sweeping_) return 0;
+  sweeping_ = true;
+  struct SweepGuard {
+    explicit SweepGuard(bool& a) : active(a) {}
+    SweepGuard(const SweepGuard&) = delete;
+    SweepGuard& operator=(const SweepGuard&) = delete;
+    SweepGuard(SweepGuard&&) = delete;
+    SweepGuard& operator=(SweepGuard&&) = delete;
+    bool& active;
+    ~SweepGuard() { active = false; }
+  } guard{sweeping_};
+  const auto now = Clock::now() + later;
+  const RetentionClock::time_point at = RetentionClock::now() + later;
+  const std::optional<std::uint64_t> before = CatalogOccupancy(node_);
+  // Entries past their idle caps first, so they end `expired`, not
+  // `evicted` by their branches' expiry below.
+  if (retention_entries_) retention_entries_->Sweep(at);
+  // Idle conversations past their retention, resident or spilled.
+  std::size_t expired = 0;
+  std::uint64_t expired_bytes = 0;
+  for (const auto& m : models_) {
+    if (!m->llm()) {
+      continue;
+    }
+    auto& l = static_cast<Llm&>(*m);
+    for (std::size_t i = 0; i < l.branches(); ++i) {
+      auto b = l.branch(i);
+      if (!b || *b == spare) continue;
+      // Released whole first (its checkpoints and kept record with it),
+      // never a branch a request holds or a continuation keeps (D-050).
+      if (l.BranchIdle(**b) && !(*b)->HeldByContinuation() && !(*b)->history().empty() &&
+          now - l.LastUsed(**b) >= retention_) {
+        const std::uint64_t bytes = l.StateBytes(**b);
+        if (auto released = (*b)->ReleaseIdleState(); released) {
+          ++expired;
+          expired_bytes += bytes;
+          continue;
+        }
+      }
+      // Turn checkpoints are files (ExpireTurnCheckpoints skips the same
+      // branches): none inside a reclaim, which they free no memory for,
+      // and where the kept record their expiry rewrites could not fund its
+      // tokens (the nested reclaim refuses) and would be dropped.
+      if (!reclaiming_) (void)l.ExpireTurnCheckpoints(**b, now);
+    }
+    (void)l.ExpireSharedPrefixCheckpoints(now);
+  }
+  if (expired != 0) {
+    Log(std::format("deleted {} idle conversations ({:.1f} MiB) past their retention of {} h",
+                    expired, static_cast<double>(expired_bytes) / (1U << 20U),
+                    config_.memory.retention_hours));
+  }
+  VerifyRetentionEntries();  // nothing without retention entries
+  if (retention_entries_) retention_entries_->set_retained_cap(RetainedCap(), at);
+  // The entries ended above dropped their claims: blocks their branches
+  // had let go that nothing holds now are evicted, not left until each
+  // branch next prepares or clears.
+  for (Served* active : active_) {
+    if (!active->llm()) continue;
+    if (const Status collected = static_cast<Llm&>(*active).CollectDetached(); !collected) {
+      Log(std::format("retention sweep: {}", collected.error()));
+    }
+  }
+  const std::optional<std::uint64_t> after = CatalogOccupancy(node_);
+  return before && after && *after < *before ? *before - *after : 0;
 }
 
 void Server::VerifyRetentionEntries() {
@@ -2339,40 +2429,7 @@ void Server::Maintain() {
     return;
   }
   next_maintenance_ = now + kMaintenanceInterval;
-  // Idle conversations past their retention, resident or spilled.
-  std::size_t expired = 0;
-  std::uint64_t expired_bytes = 0;
-  for (const auto& m : models_) {
-    if (!m->llm()) {
-      continue;
-    }
-    auto& l = static_cast<Llm&>(*m);
-    for (std::size_t i = 0; i < l.branches(); ++i) {
-      auto b = l.branch(i);
-      if (b) {
-        (void)l.ExpireTurnCheckpoints(**b, now);
-      }
-      if (!b || !l.BranchIdle(**b) || (*b)->HeldByContinuation() || (*b)->history().empty() ||
-          now - l.LastUsed(**b) < retention_) {
-        continue;
-      }
-      const std::uint64_t bytes = l.StateBytes(**b);
-      if (auto released = (*b)->ReleaseIdleState(); released) {
-        ++expired;
-        expired_bytes += bytes;
-      }
-    }
-    (void)l.ExpireSharedPrefixCheckpoints(now);
-  }
-  VerifyRetentionEntries();  // nothing without retention entries
-  if (retention_entries_) {
-    retention_entries_->Sweep(RetentionClock::now());
-  }
-  if (expired != 0) {
-    Log(std::format("deleted {} idle conversations ({:.1f} MiB) past their retention of {} h",
-                    expired, static_cast<double>(expired_bytes) / (1U << 20U),
-                    config_.memory.retention_hours));
-  }
+  (void)SweepRetention();
   // As far as it can: what a request holds stays, the rest still goes.
   (void)DeleteSpilledPast(0);
   // Written only between turns (and at teardown): a record's write held the

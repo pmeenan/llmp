@@ -213,6 +213,12 @@ composition = "62497918…"  # a pipeline (D-089)
                              #   free space less 16 GiB; 0 disables spill writes (state
                              #   dropped instead, a paused request's too: it
                              #   prefills again): 0 to 1,048,576
+# retained_state_gib = 16    # M_state's soft cap: the most resident state retained
+                             #   entries' claims hold (D-055), always within the budget
+                             #   less the fixed memory and the largest model's footprint
+                             #   beside one request through its whole context; past it
+                             #   entries end in victim order: 0 to 1,048,576 (0: no
+                             #   resident state; metadata-only entries still kept)
 ```
 
 A model names exactly one artifact or composition; every other key is a
@@ -1143,7 +1149,14 @@ residence)
 has the order select again for the rest without it, and if the rest cannot be covered the reclaim ends short,
 keeping what it took (its caller waits or refuses as for nothing). An
 idle conversation that could only be dropped while a continuation holds
-it is never a candidate. The order ranks a GiB, so a reclaim takes the
+it is never a candidate. A retained entry (M6 R6) is a candidate only for
+the blocks its branch let go that its claim alone holds (no other claim,
+lease, registration or alias place): ended, those blocks are evicted, and
+it is priced at its tokens' recompute until R5b2 spills entries (an
+entry whose blocks its branch still maps goes with that branch's idle
+state: its spill drops the claim and keeps the entry). A reclaim that may
+take state first runs the retention sweep: what is past its retention
+goes before anything the order prices. The order ranks a GiB, so a reclaim takes the
 same order over each smaller set of the kinds too and keeps whichever covers the need at
 the least total expected cost to restore: 55 MiB comes from a few stale
 graphs, not a 704 MiB idle conversation (D-104). Cache charges (a plan, a graph's capture) displace other plans
@@ -1759,6 +1772,17 @@ checkpoint its restore points rest on (or, for snapshot-only state, once
 its branch advances past its endpoint). A yielded turn keeps its one
 admission for its resumption; an output-only resumption publishes nothing.
 The reuse below is unchanged.
+*Victim order, sweep and `M_state` (M6 R6):* the distinct bytes entries'
+claims hold stay within `M_state` (`Server::RetainedCap`, `[memory]
+retained_state_gib` within its dynamic ceiling): past it, at a publication
+or when the budget lowers the cap, entries end in the victim order
+(expired, superseded past their grace, least recently refreshed; miss
+reason `evicted`), dropping claims, never state (D-007). The retention
+sweep (`Server::SweepRetention`) runs with the driver's maintenance and at
+once when a reclaim that may take state starts (admission pressure); an
+entry whose blocks no branch maps any more is a candidate of the reclaim
+order below (`retained entry`) ([retention-policy.md](retention-policy.md),
+"As built: victim order, the sweep and M_state").
 
 An LLM holds one default conversation branch: the tokens its state has seen. A turn's
 tokens (the conversation rendered by the model's chat template) extend it

@@ -8702,7 +8702,12 @@ swap write-back, and ends its entries (`kEvicted`) before its state is
 cleared, released or rewound, so a claim never pins what the reclaim order
 would free or what a branch rewrites. Unreclaimable claims are bounded by
 `M_state`'s default soft cap (min(16 GiB, B − F − largest active
-footprint)); a publication past it is refused. Each turn's record carries
+footprint)); a publication past it is refused (*since M6 R6, 2026-12-18:*
+the full ceiling `max(0, B − F − J − max_m(R_m + E_m))` within `[memory]
+retained_state_gib`, default 16 GiB; past it entries end in the victim
+order and only a publication larger than the whole cap is refused;
+retention-policy.md "As built: victim order, the sweep and M_state").
+Each turn's record carries
 B2's retain mode, compaction signal and affinity, its admission returns
 the lineage handle and closes end the lineage's entries (D-148); a yield
 keeps the record parked for its resumption. Shared-prefix entries and

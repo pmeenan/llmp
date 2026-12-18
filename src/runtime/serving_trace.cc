@@ -108,6 +108,7 @@ void TraceReclaim(std::uint64_t began_ns, std::string_view why, std::uint64_t ne
   event.Add("idle_weight_bytes", bytes(K::kIdleWeights));
   event.Add("idle_state_bytes", bytes(K::kIdleState));
   event.Add("token_history_bytes", bytes(K::kTokenHistory));
+  event.Add("retained_entry_bytes", bytes(K::kRetainedEntry));
   trace::Process().Record(event);
 }
 

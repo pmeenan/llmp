@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // ServingRetention (M6 R4): admission's lookup names the hit's source
-// branch; retirement publishes with the branch's claim, or drops it; the
-// M_state cap refuses a publication instead of over-committing (counted
-// only where the ledger would publish); a source's lost state ends its
+// branch; retirement publishes with the branch's claim, or drops it; past
+// the M_state cap the victim order ends entries that free room (R6), and
+// only a publication larger than the whole cap is refused (counted only
+// where the ledger would publish); a source's lost state ends its
 // entries and a spill drops only their claims; an entry's snapshot restore
 // points end with the checkpoints they rest on; a yielded request's record
 // waits parked, admitted once; every ended entry's claim is dropped exactly
@@ -17,10 +18,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <vector>
+
+#include "memory/reclaim.h"
 
 namespace {
 
@@ -120,23 +124,276 @@ TEST_F(ServingRetentionTest, AWithheldOrRefusedPublicationDropsItsClaim) {
   EXPECT_FALSE(withheld.entry.has_value());
   EXPECT_EQ(dropped, std::vector<rt::StateHandle>{5});
 
-  // A cap of two extents: a third distinct extent is refused, not over-committed.
+  // A cap of two extents: a publication larger than the whole cap is
+  // refused, never over-committed, and ends nothing.
   Make(2 * kExtent);
   auto a = Admit(Seq(1, 10), kT0);
   ASSERT_TRUE(Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10, 11}, kT0).entry);
-  EXPECT_TRUE(retention->Fits(std::vector<std::uint64_t>{10, 11}));
-  EXPECT_FALSE(retention->Fits(std::vector<std::uint64_t>{12}));
-  EXPECT_TRUE(retention->Fits(std::vector<std::uint64_t>{11, 10, 11}));
-  EXPECT_FALSE(retention->Fits(std::vector<std::uint64_t>{12, 12}));
   auto b = Admit(Seq(100, 10), kT0);
-  const auto refused = Retire(b.id, Seq(100, 10), Seq(100, 12), branch1, 2, {12}, kT0);
+  const auto refused = Retire(b.id, Seq(100, 10), Seq(100, 12), branch1, 2, {12, 13, 14}, kT0);
   EXPECT_FALSE(refused.entry.has_value());
   EXPECT_EQ(dropped, std::vector<rt::StateHandle>{2});
   EXPECT_EQ(retention->Stats().refused, 1U);
+  EXPECT_EQ(retention->Stats().capped, 0U);
   EXPECT_EQ(retention->Stats().retained_bytes, 2 * kExtent);
   // An entry without blocks (state shorter than an extent) always fits.
   auto c = Admit(Seq(200, 10), kT0);
   EXPECT_TRUE(Retire(c.id, Seq(200, 10), Seq(200, 12), branch1, 0, {}, kT0).entry.has_value());
+}
+
+TEST_F(ServingRetentionTest, PastTheCapTheVictimOrderChoosesWhatEnds) {
+  // M_state of three extents (M6 R6): a publication past it ends entries in
+  // victim order (superseded past their grace, then least recently
+  // refreshed) until it fits, none that frees nothing the new one does not
+  // claim too.
+  Make(3 * kExtent);
+  auto a = Admit(Seq(1, 10), kT0);
+  const auto ea = Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry;
+  auto b = Admit(Seq(100, 10), kT0 + hours(1));
+  const auto eb = Retire(b.id, Seq(100, 10), Seq(100, 12), branch1, 2, {20}, kT0 + hours(1)).entry;
+  auto c = Admit(Seq(300, 10), kT0 + hours(2));
+  const auto ec = Retire(c.id, Seq(300, 10), Seq(300, 12), branch0, 3, {30}, kT0 + hours(2)).entry;
+  ASSERT_TRUE(ea && eb && ec);
+  // Refreshing the oldest makes the second the least recently refreshed.
+  auto again = Seq(1, 12);
+  again.push_back(9);
+  const auto hit = Admit(again, kT0 + hours(3));
+  ASSERT_TRUE(hit.lookup.hit.has_value());
+  retention->Drop(hit.id);
+
+  // Two new extents (one shared with the oldest, 10): one victim is enough.
+  auto d = Admit(Seq(400, 10), kT0 + hours(4));
+  const auto ed =
+      Retire(d.id, Seq(400, 10), Seq(400, 12), branch1, 4, {10, 40}, kT0 + hours(4)).entry;
+  ASSERT_TRUE(ed.has_value());
+  EXPECT_EQ(retention->index().Get(*eb), nullptr);  // least recently refreshed
+  EXPECT_NE(retention->index().Get(*ea), nullptr);
+  EXPECT_NE(retention->index().Get(*ec), nullptr);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{2});
+  EXPECT_EQ(retention->Stats().capped, 1U);
+  EXPECT_EQ(retention->Stats().refused, 0U);
+  EXPECT_EQ(retention->Stats().retained_bytes, 3 * kExtent);
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(rt::MissReason::kEvicted)], 1U);
+  // Its later lookup reports why it missed.
+  auto lost = Seq(100, 12);
+  lost.push_back(9);
+  const auto miss = Admit(lost, kT0 + hours(5));
+  EXPECT_FALSE(miss.lookup.hit.has_value());
+  EXPECT_EQ(miss.lookup.reason, rt::MissReason::kEvicted);
+  retention->Drop(miss.id);
+
+  // A lower cap ends the least recently refreshed (ec, extent 30).
+  retention->set_retained_cap(2 * kExtent, kT0 + hours(5));
+  EXPECT_EQ(retention->index().Get(*ec), nullptr);
+  EXPECT_NE(retention->index().Get(*ea), nullptr);
+  EXPECT_NE(retention->index().Get(*ed), nullptr);
+  EXPECT_EQ(retention->Stats().retained_bytes, 2 * kExtent);
+  // Then the oldest left (ea) frees nothing alone while the newest also
+  // claims its extent 10: the order runs on to the newest, and both end.
+  retention->set_retained_cap(kExtent, kT0 + hours(5));
+  EXPECT_EQ(retention->index().Get(*ea), nullptr);
+  EXPECT_EQ(retention->index().Get(*ed), nullptr);
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+  EXPECT_EQ(retention->Stats().capped, 4U);
+  std::ranges::sort(dropped);
+  EXPECT_EQ(dropped, (std::vector<rt::StateHandle>{1, 2, 3, 4}));
+}
+
+TEST_F(ServingRetentionTest, BlocksOnlySeveralEntriesClaimTogetherEndWithAllOfThem) {
+  // A continuation and its successor claim the same sealed block, which
+  // neither frees alone; a third entry's block is held by no victim the
+  // cap needs. A cap of one extent ends the pair (the shortest run of the
+  // victim order that frees enough), never the third.
+  Make(2 * kExtent);
+  auto a = Admit(Seq(1, 10), kT0);
+  const auto ea = Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry;
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  auto b = Admit(next, kT0 + hours(1));
+  ASSERT_TRUE(b.lookup.hit.has_value());
+  const auto eb = Retire(b.id, next, Seq(1, 16), branch0, 2, {10}, kT0 + hours(1)).entry;
+  auto c = Admit(Seq(100, 10), kT0 + hours(2));
+  const auto ec = Retire(c.id, Seq(100, 10), Seq(100, 12), branch1, 3, {20}, kT0 + hours(2)).entry;
+  ASSERT_TRUE(ea && eb && ec);
+  retention->set_retained_cap(kExtent, kT0 + hours(3));
+  EXPECT_EQ(retention->index().Get(*ea), nullptr);
+  EXPECT_EQ(retention->index().Get(*eb), nullptr);
+  EXPECT_NE(retention->index().Get(*ec), nullptr);
+  EXPECT_EQ(retention->Stats().retained_bytes, kExtent);
+  EXPECT_EQ(retention->Stats().capped, 2U);
+  std::ranges::sort(dropped);
+  EXPECT_EQ(dropped, (std::vector<rt::StateHandle>{1, 2}));
+}
+
+TEST_F(ServingRetentionTest, AnEntryPastItsIdleCapThatTheCapEndsEndsExpired) {
+  // An entry past its idle cap is the first victim; the cap ending it ends
+  // it as `expired` (as the count caps do: RetentionIndex::MakeRoom), so
+  // the fallback report and its later miss say why, not `evicted`.
+  rt::RetentionBounds bounds;
+  bounds.continuation_idle = hours(10);
+  Make(kExtent, bounds);
+  auto old = Admit(Seq(100, 10), kT0 - hours(11));
+  const auto eo =
+      Retire(old.id, Seq(100, 10), Seq(100, 12), branch1, 1, {20}, kT0 - hours(11)).entry;
+  ASSERT_TRUE(eo.has_value());
+  auto fresh = Admit(Seq(1, 10), kT0);
+  ASSERT_TRUE(Retire(fresh.id, Seq(1, 10), Seq(1, 12), branch0, 2, {10}, kT0).entry);
+  EXPECT_EQ(retention->index().Get(*eo), nullptr);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  constexpr auto kExpired = static_cast<std::size_t>(rt::MissReason::kExpired);
+  constexpr auto kEvicted = static_cast<std::size_t>(rt::MissReason::kEvicted);
+  EXPECT_EQ(retention->Stats().ended[kExpired], 1U);
+  EXPECT_EQ(retention->Stats().ended[kEvicted], 0U);
+  auto lost = Seq(100, 12);
+  lost.push_back(9);
+  const auto miss = Admit(lost, kT0 + hours(1));
+  EXPECT_FALSE(miss.lookup.hit.has_value());
+  EXPECT_EQ(miss.lookup.reason, rt::MissReason::kExpired);
+}
+
+TEST_F(ServingRetentionTest, ExpiredAndPastGraceEntriesAreTheFirstVictims) {
+  rt::RetentionBounds bounds;
+  bounds.continuation_idle = hours(10);
+  Make(std::uint64_t{1} << 30U, bounds);
+  // A lineage: its first entry superseded by two continuation turns.
+  auto first = Admit(Seq(1, 10), kT0);
+  const auto e1 = Retire(first.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry;
+  auto turn = Seq(1, 12);
+  turn.push_back(50);
+  auto second = Admit(turn, kT0 + hours(1));
+  const auto e2 = Retire(second.id, turn, Seq(1, 16), branch0, 2, {10, 11}, kT0 + hours(1)).entry;
+  auto turn3 = Seq(1, 16);
+  turn3.push_back(60);
+  auto third = Admit(turn3, kT0 + hours(2));
+  const auto e3 =
+      Retire(third.id, turn3, Seq(1, 20), branch0, 3, {10, 11, 12}, kT0 + hours(2)).entry;
+  // An unrelated, older entry that will be past its idle cap.
+  auto other = Admit(Seq(100, 10), kT0 - hours(9));
+  const auto eo =
+      Retire(other.id, Seq(100, 10), Seq(100, 12), branch1, 4, {20}, kT0 - hours(9)).entry;
+  ASSERT_TRUE(e1 && e2 && e3 && eo);
+  auto turn4 = Seq(1, 20);
+  turn4.push_back(70);
+  auto fourth = Admit(turn4, kT0 + hours(3));
+  const auto e4 =
+      Retire(fourth.id, turn4, Seq(1, 24), branch0, 5, {10, 11, 12, 13}, kT0 + hours(3)).entry;
+  ASSERT_TRUE(e4.has_value());
+  const rt::RetentionClock::time_point now = kT0 + hours(4);
+  ASSERT_TRUE(rt::PastGrace(*retention->index().Get(*e1)));
+  const auto victims = retention->Victims(now);
+  ASSERT_EQ(victims.size(), 5U);
+  EXPECT_EQ(victims[0].id, *eo);  // past its idle cap
+  EXPECT_EQ(victims[1].id, *e1);  // superseded, past its grace
+  EXPECT_TRUE(victims[0].stale);
+  EXPECT_TRUE(victims[1].stale);
+  EXPECT_FALSE(victims[2].stale);
+  EXPECT_EQ(victims[1].tokens, 12U);
+  EXPECT_EQ(victims[1].source, branch0);
+  EXPECT_EQ(victims.back().id, *e4);  // the active tip, refreshed last
+  // Ending one for the reclaim order drops its claim once and records why.
+  EXPECT_TRUE(retention->End(*e1, rt::MissReason::kEvicted));
+  EXPECT_FALSE(retention->End(*e1, rt::MissReason::kEvicted));
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(rt::MissReason::kEvicted)], 1U);
+  // An entry whose claim a spill dropped holds nothing to take.
+  retention->Changed(branch1, rt::SourceChange::kSpilled);
+  EXPECT_EQ(retention->Victims(now).size(), 3U);
+}
+
+// The node's reclaim order keeps the victim order among entries (M6 R6):
+// candidates made from the real victims' stamps (EntryReclaimCandidate, as
+// the server gathers them) come out of ReclaimOrder in the index's rank,
+// expired and superseded-past-grace first however recently stamped, and
+// SelectReclaim takes those two first even where a smaller, later entry
+// would cover what is left.
+TEST_F(ServingRetentionTest, TheReclaimOrderKeepsTheVictimOrderOfEntries) {
+  rt::RetentionBounds bounds;
+  bounds.continuation_idle = hours(10);
+  Make(std::uint64_t{1} << 30U, bounds);
+  auto first = Admit(Seq(1, 10), kT0);
+  const auto e1 = Retire(first.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry;
+  auto turn = Seq(1, 12);
+  turn.push_back(50);
+  auto second = Admit(turn, kT0 + hours(1));
+  const auto e2 = Retire(second.id, turn, Seq(1, 16), branch0, 2, {10, 11}, kT0 + hours(1)).entry;
+  auto turn3 = Seq(1, 16);
+  turn3.push_back(60);
+  auto third = Admit(turn3, kT0 + hours(2));
+  const auto e3 =
+      Retire(third.id, turn3, Seq(1, 20), branch0, 3, {10, 11, 12}, kT0 + hours(2)).entry;
+  // Past its idle cap by the index's clock, though stamped after e1..e3.
+  auto other = Admit(Seq(100, 10), kT0 - hours(9));
+  const auto eo =
+      Retire(other.id, Seq(100, 10), Seq(100, 12), branch1, 4, {20}, kT0 - hours(9)).entry;
+  auto turn4 = Seq(1, 20);
+  turn4.push_back(70);
+  auto fourth = Admit(turn4, kT0 + hours(3));
+  const auto e4 =
+      Retire(fourth.id, turn4, Seq(1, 24), branch0, 5, {10, 11, 12, 13}, kT0 + hours(3)).entry;
+  ASSERT_TRUE(e1 && e2 && e3 && eo && e4);
+  const auto victims = retention->Victims(kT0 + hours(4));
+  ASSERT_EQ(victims.size(), 5U);
+  ASSERT_EQ(victims[0].id, *eo);
+  ASSERT_EQ(victims[1].id, *e1);
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  // Gathered in reverse, so only the order itself can rank them.
+  std::vector<llmp::memory::ReclaimCandidate> candidates;
+  for (std::size_t rank = victims.size(); rank-- > 0;) {
+    const rt::EntryId id = victims[rank].id;
+    const std::uint64_t bytes = id == *eo || id == *e1 ? kGiB : kGiB / 4;
+    candidates.push_back(rt::EntryReclaimCandidate(victims[rank], rank, 0, bytes, 1.0, false));
+  }
+  std::vector<rt::EntryId> ordered;
+  for (const std::size_t i : llmp::memory::ReclaimOrder(candidates)) {
+    ordered.push_back(candidates[i].id);
+  }
+  EXPECT_EQ(ordered, (std::vector<rt::EntryId>{*eo, *e1, *e2, *e3, *e4}));
+  // 1.5 GiB: the expired entry, then the past-grace one though a quarter-GiB
+  // entry later in the order would cover the half left.
+  const auto plan = llmp::memory::SelectReclaim(candidates, kGiB + kGiB / 2);
+  ASSERT_TRUE(plan.sufficient);
+  std::vector<rt::EntryId> taken;
+  for (const std::size_t i : plan.victims) taken.push_back(candidates[i].id);
+  EXPECT_EQ(taken, (std::vector<rt::EntryId>{*eo, *e1}));
+}
+
+// `retained_state_gib = 0` (or a ceiling of nothing): no entry holds
+// resident state, so every publication with blocks is refused (its claim
+// dropped), while one whose state is shorter than an extent (metadata
+// only, no blocks) is still published.
+TEST_F(ServingRetentionTest, AZeroCapRetainsNoStateButKeepsMetadataOnlyEntries) {
+  Make(0);
+  auto a = Admit(Seq(1, 10), kT0);
+  EXPECT_FALSE(Retire(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10}, kT0).entry.has_value());
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  EXPECT_EQ(retention->Stats().refused, 1U);
+  auto b = Admit(Seq(100, 10), kT0);
+  EXPECT_TRUE(Retire(b.id, Seq(100, 10), Seq(100, 12), branch1, 0, {}, kT0).entry.has_value());
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+  EXPECT_EQ(retention->Stats().capped, 0U);
+}
+
+// M_state's arithmetic (Server::RetainedCap): min(soft cap, max(0, B − F −
+// max_m(R_m + E_m))), saturating, and an unmeasured R_m reserving all.
+TEST(RetainedStateCap, TheSoftCapAndTheCeilingClampAndNeverWrap) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kMost = std::numeric_limits<std::uint64_t>::max();
+  // The soft cap binds below the ceiling; 0 GiB retains none.
+  EXPECT_EQ(rt::RetainedStateCap(100 * kGiB, 10 * kGiB, 40 * kGiB, 16), 16 * kGiB);
+  EXPECT_EQ(rt::RetainedStateCap(100 * kGiB, 10 * kGiB, 40 * kGiB, 0), 0U);
+  // The ceiling binds below the soft cap: B − F − (R_m + E_m).
+  EXPECT_EQ(rt::RetainedStateCap(60 * kGiB, 10 * kGiB, 45 * kGiB, 16), 5 * kGiB);
+  // A largest request that fills the budget leaves nothing, never a wrap.
+  EXPECT_EQ(rt::RetainedStateCap(60 * kGiB, 10 * kGiB, 50 * kGiB, 16), 0U);
+  EXPECT_EQ(rt::RetainedStateCap(60 * kGiB, 10 * kGiB, 70 * kGiB, 16), 0U);
+  EXPECT_EQ(rt::RetainedStateCap(60 * kGiB, 10 * kGiB, kMost, 16), 0U);
+  EXPECT_EQ(rt::RetainedStateCap(kMost, kMost, 1, 16), 0U);
+  EXPECT_EQ(rt::RetainedStateCap(kMost, 0, 0, std::uint64_t{1} << 40U), kMost);
+  // R_m + E_m: the footprint beside the state; unmeasured reserves all.
+  EXPECT_EQ(rt::RetainedReserve(30 * kGiB, 6 * kGiB), 36 * kGiB);
+  EXPECT_EQ(rt::RetainedReserve(30 * kGiB, 0), 30 * kGiB);
+  EXPECT_EQ(rt::RetainedReserve(30 * kGiB, std::nullopt), kMost);
+  EXPECT_EQ(rt::RetainedReserve(kMost - 1, 2), kMost);
 }
 
 TEST_F(ServingRetentionTest, ALostSourceEndsItsEntriesAndASpillDropsOnlyTheirClaims) {

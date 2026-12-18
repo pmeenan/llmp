@@ -153,6 +153,44 @@ void Llm::UnshareState() {
   }
 }
 
+std::vector<catalog::ExtentId> Llm::DetachedState() const {
+  std::vector<catalog::ExtentId> out;
+  if (!runner_) return out;
+  const en::SlotLifecycle& slots = runner_->slots();
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    const Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+    const std::uint32_t slot = Slot(branch);
+    // Only what CollectDetached collects: an entry credited with blocks a
+    // busy branch let go would end for nothing.
+    if (!slots.usable(slot) || !BranchIdle(branch)) continue;
+    for (std::size_t s = 0; s < slots.stages(); ++s) {
+      const auto detached = slots.live(slot, s).detached_extents();
+      out.insert(out.end(), detached.begin(), detached.end());
+    }
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+Status Llm::CollectDetached() {
+  if (!runner_ || node_ == nullptr) return {};
+  en::SlotLifecycle& slots = runner_->slots();
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    const Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+    const std::uint32_t slot = Slot(branch);
+    // Never a branch a request holds: its preparation is its own.
+    if (!slots.usable(slot) || !BranchIdle(branch)) continue;
+    for (std::size_t s = 0; s < slots.stages(); ++s) {
+      en::LiveState& live = slots.live(slot, s);
+      if (!live.has_detached()) continue;
+      if (auto collected = live.CollectDetached(*node_); !collected) {
+        return Error(std::format("{}'s detached state: {}", name_, collected.error()));
+      }
+    }
+  }
+  return {};
+}
+
 void Llm::SourceChanged(Branch& branch, SourceChange change) {
   // Without the hook (no retention, or torn down) nothing was published.
   if (!source_change_) return;

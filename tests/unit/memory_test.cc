@@ -412,6 +412,30 @@ TEST(ReclaimOrder, KindsGoByTheirMeasuredCostToRestoreAByte) {
   EXPECT_EQ(ReclaimOrder(cheap).front(), 0U);
 }
 
+// A retained entry's blocks (M6 R6) are restored by recompute until R5b2
+// spills them: at the GB10's measured 64 s a GiB they go after every
+// cheaper kind (weights, spilled idle state, graphs, plans) at equal
+// recency, and within their kind the least recently used first.
+TEST(ReclaimOrder, RetainedEntriesGoByTheirRecomputeCostBesideTheOtherKinds) {
+  auto candidates = Measured();
+  candidates.push_back({.kind = ReclaimKind::kRetainedEntry,
+                        .owner = 0,
+                        .id = 4,
+                        .bytes = kGiB,
+                        .last_use = 7,
+                        .restore_seconds = 64.0});
+  candidates.push_back({.kind = ReclaimKind::kRetainedEntry,
+                        .owner = 0,
+                        .id = 5,
+                        .bytes = kGiB / 2,
+                        .last_use = 2,
+                        .restore_seconds = 32.0});
+  EXPECT_EQ(llmp::memory::ToString(ReclaimKind::kRetainedEntry), "retained entry");
+  EXPECT_NEAR(KindCosts(candidates)[static_cast<std::size_t>(ReclaimKind::kRetainedEntry)], 64.0,
+              0.1);
+  EXPECT_THAT(ReclaimOrder(candidates), ElementsAre(3U, 2U, 1U, 0U, 5U, 4U));
+}
+
 TEST(ReclaimOrder, WithinAKindTheLeastRecentlyUsedGoesFirstNeverTheLargest) {
   std::vector<ReclaimCandidate> plans = {
       {.kind = ReclaimKind::kPlan,

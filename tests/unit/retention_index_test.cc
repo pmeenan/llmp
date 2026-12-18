@@ -322,6 +322,35 @@ TEST_F(RetentionIndexTest, GraceWindowCountsTurnsAlongTheBranch) {
   EXPECT_FALSE(rt::PastGrace(Entry(forked)));
 }
 
+// The victim order across both classes (M6 R6): past its idle cap first,
+// then a superseded continuation past its grace however recently
+// refreshed, then the least recently refreshed; it never ends anything.
+TEST_F(RetentionIndexTest, VictimsComeExpiredThenPastGraceThenLeastRecent) {
+  index = *rt::RetentionIndex::Create({.continuation_idle = hours(5), .prefix_idle = hours(1)});
+  auto la = Look(a, kT0);
+  const rt::EntryId prefix = Prefix(la, s, kT0);  // expires at 1 h
+  std::vector<std::int32_t> prompt = a;
+  std::vector<rt::EntryId> chain{Continue(la, prompt, kT0)};
+  for (int turn = 1; turn <= 3; ++turn) {
+    prompt = Cat(prompt, Seq(100'000 * (turn + 1), 40));
+    auto lookup = Look(prompt, kT0 + minutes(turn));
+    ASSERT_TRUE(Hit(lookup).continues);
+    chain.push_back(Continue(lookup, prompt, kT0 + minutes(turn)));
+  }
+  // A new conversation in another scope refreshes the shared prefix at 5 min.
+  const rt::EntryId eb = Continue(Look(b, kT0 + minutes(5), "k2"), b, kT0 + minutes(5));
+  // The past-grace ancestor refreshed last of all still goes before the rest.
+  auto refresh = Look(Cat(Entry(chain[0]).tokens, Seq(700'000, 5)), kT0 + minutes(30));
+  ASSERT_EQ(Hit(refresh).entry, chain[0]);
+  ASSERT_TRUE(rt::PastGrace(Entry(chain[0])));
+  EXPECT_EQ(index.Victims(kT0 + hours(2)),
+            (std::vector<rt::EntryId>{prefix, chain[0], chain[1], chain[2], chain[3], eb}));
+  // Within its idle cap the prefix ranks by its refresh time.
+  EXPECT_EQ(index.Victims(kT0 + minutes(40)),
+            (std::vector<rt::EntryId>{chain[0], chain[1], chain[2], chain[3], prefix, eb}));
+  EXPECT_EQ(index.Stats().entries[0] + index.Stats().entries[1], 6U);  // nothing ended
+}
+
 // Concurrent successors of one entry, then close of the handle both received.
 TEST_F(RetentionIndexTest, RacingSuccessorsBranchAndCloseReleasesBoth) {
   const rt::EntryId parent = Continue(Look(a, kT0), a, kT0);

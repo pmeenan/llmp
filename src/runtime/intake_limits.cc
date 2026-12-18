@@ -372,6 +372,22 @@ std::uint64_t TokenReclaimCredit(std::uint64_t catalog_drop, std::uint64_t token
   return catalog_drop - std::min(catalog_drop, token_drop) + target_drop;
 }
 
+std::uint64_t TokenFundingCredit(std::uint64_t catalog_drop, std::uint64_t charged_before,
+                                 std::uint64_t charged_after, std::uint64_t used_before,
+                                 std::uint64_t used_after, std::uint64_t incoming,
+                                 std::uint64_t quantum) {
+  if (incoming == 0 || quantum == 0) return catalog_drop;
+  const auto target = [&](std::uint64_t used) {
+    const std::uint64_t bytes = used > UINT64_MAX - incoming ? UINT64_MAX : used + incoming;
+    const std::uint64_t quanta = (bytes / quantum) + (bytes % quantum != 0 ? 1U : 0U);
+    return quanta > UINT64_MAX / quantum ? UINT64_MAX : quanta * quantum;
+  };
+  const std::uint64_t before = target(used_before);
+  const std::uint64_t after = target(used_after);
+  return TokenReclaimCredit(catalog_drop, charged_before - std::min(charged_before, charged_after),
+                            before - std::min(before, after));
+}
+
 void ReleaseTokenStorage(std::vector<std::int32_t>& tokens, MemoryCharge& charge) {
   std::vector<std::int32_t>().swap(tokens);
   charge.Reset();

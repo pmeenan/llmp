@@ -437,6 +437,11 @@ struct MemoryConfig {
   // spill filesystem's capacity a day. 0: spill writes are disabled (idle
   // state is dropped instead of spilled).
   Setting<std::uint64_t> spill_write_gib_per_day{0};
+  // M_state's soft cap, in GiB (D-055; retention-policy.md "Bounds and
+  // defaults"): the most resident state retained entries hold, within the
+  // dynamic ceiling the budget leaves beside the largest supported request.
+  // 0: no entry holds resident state (an entry with no state blocks is still kept).
+  Setting<std::uint64_t> retained_state_gib{16};
 
   // Unset (`set` false), the device chooses (runtime/memory_policy.h):
   // dedicated where its memory is the host's (the GB10's), shared on a

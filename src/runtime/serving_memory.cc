@@ -598,6 +598,69 @@ struct Server::Reclamation {
     return server.node_.Load(again, std::format("{}'s parked state back", owner.name()), log);
   }
 
+  // Retained entries (M6 R6) whose ending frees memory: each credited with
+  // the blocks its source model's branches let go (detached) that its
+  // claim alone holds (no other claim, lease, registration or place), so
+  // admitted state is never one (D-050). An entry whose blocks its branch
+  // still maps rides on that branch's kIdleState candidate instead: its
+  // spill drops the entry's claim and keeps the entry, restorable with the
+  // branch. Restored by recompute at the model's measured rate (until R5b2
+  // spills entries); a superseded one past its grace carries the oldest
+  // stamp, so it goes first of its kind.
+  void AddEntryCandidates(std::vector<memory::ReclaimCandidate>& candidates) {
+    ServingRetention* retention = server.retention_entries();
+    if (retention == nullptr) return;
+    std::map<const void*, std::pair<std::uint32_t, std::vector<catalog::ExtentId>>> detached;
+    for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
+      Served* m = server.models_[i].get();
+      if (!m->residency().active || !m->llm()) continue;
+      const auto& l = static_cast<const Llm&>(*m);
+      if (auto blocks = l.DetachedState(); !blocks.empty()) {
+        detached.emplace(static_cast<const void*>(&l), std::pair(i, std::move(blocks)));
+      }
+    }
+    if (detached.empty()) return;
+    const std::vector<EntryVictim> victims = retention->Victims(RetentionClock::now());
+    const auto listed = server.node_.Call(
+        [&]() -> Status {
+          const catalog::Catalog& catalog = server.node_.catalog();
+          for (std::size_t rank = 0; rank < victims.size(); ++rank) {
+            const EntryVictim& v = victims[rank];
+            const auto at = detached.find(v.source.model);
+            if (at == detached.end()) continue;
+            const auto closure = catalog.ClaimClosure(catalog::ClaimFromHandle(v.claim));
+            if (!closure) continue;
+            std::uint64_t bytes = 0;
+            for (const auto& [extent, generation] : closure->extents) {
+              (void)generation;
+              if (!std::ranges::binary_search(at->second.second, extent) ||
+                  protected_ids.contains(extent)) {
+                continue;
+              }
+              // Only resident blocks free memory by their eviction.
+              const auto view = catalog.Describe(extent);
+              if (view && view->state == catalog::ExtentState::kResident && view->claims == 1 &&
+                  view->leases == 0 && view->registrations == 0 && view->places == 0) {
+                bytes += view->descriptor.size.value();
+              }
+            }
+            if (bytes == 0) continue;
+            const std::uint32_t owner = at->second.first;
+            const auto& l = static_cast<const Llm&>(*server.models_[owner]);
+            candidates.push_back(EntryReclaimCandidate(v, rank, owner, bytes,
+                                                       l.settings().recompute_ms_per_token.value,
+                                                       server.models_[owner].get() == running));
+          }
+          return {};
+        },
+        "gathering retained entries' reclaim candidates");
+    if (!listed) {
+      server.Log(std::format("listing retained entries: {}", listed.error()));
+      std::erase_if(candidates,
+                    [](const auto& c) { return c.kind == memory::ReclaimKind::kRetainedEntry; });
+    }
+  }
+
   void Gather(std::vector<memory::ReclaimCandidate>& candidates, double& below) {
     const SwapPhaseTimer timer(diagnostic ? &server.swap_host_phases_.gather_seconds : nullptr);
     histories.clear();
@@ -736,6 +799,7 @@ struct Server::Reclamation {
                              candidates);
       if (active != running && active != server.current_) AddParkedCandidate(i, candidates);
     }
+    if (states) AddEntryCandidates(candidates);
     cost = memory::KindCosts(candidates);
     if (below_kind) {
       // What the charge would cost to restore a GiB: its kind's measured
@@ -812,6 +876,22 @@ struct Server::Reclamation {
           got = TokenReclaimCredit(got, actual_tokens, target_drop);
         }
       }
+    } else if (c.kind == memory::ReclaimKind::kRetainedEntry) {
+      // Ended (its claim dropped, never a lease: D-007), then the blocks no
+      // holder keeps any more evicted; credited with what that freed.
+      ServingRetention* retention = server.retention_entries();
+      Served& owner = *server.models_[c.owner];
+      if (retention == nullptr || !owner.residency().active || !owner.llm()) return 0;
+      got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
+        if (!retention->End(c.id, MissReason::kEvicted)) return std::nullopt;
+        if (const Status collected = static_cast<Llm&>(owner).CollectDetached(); !collected) {
+          server.Log(std::format("an ended entry's blocks: {}", collected.error()));
+          return 0;
+        }
+        return c.bytes;
+      });
+      // Persistable state dropped for room: pressure (D-055 as amended, R5b).
+      if (got != 0) server.NotePersistableReclaim();
     } else if (c.kind == memory::ReclaimKind::kIdleState && c.id == kParkedModel) {
       got = TakeParked(*server.models_[c.owner]);
     } else if (c.kind == memory::ReclaimKind::kIdleState) {
@@ -1013,14 +1093,16 @@ struct Server::Reclamation {
           "reclaimed {:.1f} MiB of {:.1f} MiB needed for {}: {} graphs ({:.1f} MiB), {} plans "
           "({:.1f} MiB), {} idle weights ({:.1f} MiB), {} idle conversations {} ({:.1f} MiB); "
           "measured s a GiB: graphs {:.2f}, "
-          "plans {:.2f}, idle state {:.2f}; {} history groups discarded ({:.1f} MiB capacity)",
+          "plans {:.2f}, idle state {:.2f}; {} history groups discarded ({:.1f} MiB capacity); "
+          "{} retained entries ended ({:.1f} MiB)",
           mib(freed), mib(needed), why, count[KindIndex(K::kGraph)],
           mib(freed_by[KindIndex(K::kGraph)]), count[KindIndex(K::kPlan)],
           mib(freed_by[KindIndex(K::kPlan)]), count[KindIndex(K::kIdleWeights)],
           mib(freed_by[KindIndex(K::kIdleWeights)]), count[KindIndex(K::kIdleState)],
           dropped != 0 ? "dropped" : "spilled", mib(freed_by[KindIndex(K::kIdleState)]),
           cost[KindIndex(K::kGraph)], cost[KindIndex(K::kPlan)], cost[KindIndex(K::kIdleState)],
-          count[KindIndex(K::kTokenHistory)], mib(freed_by[KindIndex(K::kTokenHistory)])));
+          count[KindIndex(K::kTokenHistory)], mib(freed_by[KindIndex(K::kTokenHistory)]),
+          count[KindIndex(K::kRetainedEntry)], mib(freed_by[KindIndex(K::kRetainedEntry)])));
     }
     return freed;
   }
@@ -1064,6 +1146,18 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .history_groups = {},
                       .weight_views = {}};
   reclaim.ReleaseEmptyBacking(protect);
+  // Admission pressure runs the retention sweep at once (M6 R6): what is
+  // past its retention or released goes before anything the order prices.
+  // Not inside a swap (`pending`): its closures are being settled.
+  // A token admission meets the rounded prospective target, not the
+  // charge: the sweep is credited as a token history's take is.
+  if (states && pending == nullptr && reclaim.kept < needed) {
+    const std::uint64_t used_before = token_memory_.used();
+    const std::uint64_t charged_before = node_.token_charged();
+    const std::uint64_t swept = SweepRetention({}, spare);
+    reclaim.kept += TokenFundingCredit(swept, charged_before, node_.token_charged(), used_before,
+                                       token_memory_.used(), token_incoming, kExtent);
+  }
   if (reclaim.kept >= needed) {
     if (traced != 0) {
       TraceReclaim(traced, why, needed, reclaim.kept, reclaim.count, reclaim.freed_by);

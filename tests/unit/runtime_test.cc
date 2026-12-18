@@ -1388,6 +1388,25 @@ TEST(TokenStorage, AdmissionCreditsTheProspectiveBoundaryAndOtherCatalogRelease)
   EXPECT_EQ(TokenReclaimCredit(0, 0, extent), extent);
 }
 
+// The retention sweep a token admission's reclaim runs first (M6 R6) is
+// credited against what the admission meets: the rounded prospective
+// target, not the token charge's own drop, in either rounding direction.
+TEST(TokenStorage, ASweepUnderATokenAdmissionCreditsTheProspectiveTarget) {
+  using namespace llmp::runtime;
+  constexpr std::uint64_t e = 2U << 20U;
+  // The charge stays (used 1.6E -> 1.2E: 2E either way) while the target
+  // drops an extent (used + 0.6E: 3E -> 2E): the sweep made room the
+  // catalog's occupancy does not show.
+  EXPECT_EQ(TokenFundingCredit(0, 2 * e, 2 * e, 16 * e / 10, 12 * e / 10, 6 * e / 10, e), e);
+  // The charge drops an extent (used 1.1E -> 0.95E: 2E -> 1E) while the
+  // target does not (used + 0.5E: 2E either way): that drop makes the
+  // admission no room, and other memory freed with it still counts.
+  EXPECT_EQ(TokenFundingCredit(e, 2 * e, e, 11 * e / 10, 95 * e / 100, e / 2, e), 0U);
+  EXPECT_EQ(TokenFundingCredit(5 * e, 2 * e, e, 11 * e / 10, 95 * e / 100, e / 2, e), 4 * e);
+  // Without an admission, the measured drop.
+  EXPECT_EQ(TokenFundingCredit(3 * e, 2 * e, e, 11 * e / 10, 95 * e / 100, 0, e), 3 * e);
+}
+
 TEST(ServiceDiagnostics, CompletePaymentIsRequiredBeforeOptionsChange) {
   using llmp::runtime::ApplyServiceDiagnostics;
   llmp::runtime::ServingOptions options;

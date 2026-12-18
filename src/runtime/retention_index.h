@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -275,6 +276,12 @@ class RetentionIndex {
   std::vector<EndedEntry> InvalidateArtifact(std::string_view artifact_id);
   // Maintenance: ends every entry past its idle cap.
   std::vector<EndedEntry> Sweep(RetentionClock::time_point now);
+  // Every entry, both classes, in the victim order (D-055 "Victims, spill
+  // and exhaustion"; M6 R6): entries past their idle cap first, then
+  // superseded continuations past their two-turn grace window, then the
+  // least recently refreshed. The count caps evict in this order within a
+  // class; serving's M_state cap and the reclaim order across classes.
+  std::vector<EntryId> Victims(RetentionClock::time_point now) const;
 
   // Past its class's idle cap: ended for lookup whether or not swept.
   bool Expired(const RetainedEntry& entry, RetentionClock::time_point now) const;
@@ -297,6 +304,8 @@ class RetentionIndex {
 
   explicit RetentionIndex(const RetentionBounds& bounds) : bounds_(bounds) {}
 
+  using VictimRank = std::tuple<bool, bool, RetentionClock::time_point, EntryId>;
+  VictimRank VictimKey(const RetainedEntry& entry, RetentionClock::time_point now) const;
   RetainedEntry* ContinuedTip(const RetentionTicket& ticket, RetentionClock::time_point now);
   MissReason ExplainShortfall(const RetentionQuery& query, std::size_t reuse, std::size_t lost,
                               MissReason lost_reason) const;

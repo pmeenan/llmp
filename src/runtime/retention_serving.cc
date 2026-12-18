@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
@@ -55,20 +56,70 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
       if (it->second.claim == 0) out.lookup.hit->state = 0;
     }
     if (out.lookup.hit->continues) ++continued_;
+    // A hit its class's rules refreshed is a use for the reclaim order too.
+    const RetainedEntry* entry = index_.Get(out.lookup.hit->entry);
+    if (it != sources_.end() && entry != nullptr && entry->last_refresh == now) {
+      it->second.stamp = memory::StampUse();
+    }
   }
   return out;
 }
 
-bool ServingRetention::Fits(std::span<const std::uint64_t> extents) const {
-  // Distinct extents not claimed yet (a claim's closure lists each once;
-  // sorted here so a long context's thousands of extents stay O(n log n)).
-  std::vector<std::uint64_t> distinct(extents.begin(), extents.end());
-  std::ranges::sort(distinct);
-  distinct.erase(std::ranges::unique(distinct).begin(), distinct.end());
-  const auto added = static_cast<std::uint64_t>(std::ranges::count_if(
-      distinct, [&](std::uint64_t extent) { return !claimed_.contains(extent); }));
-  const std::uint64_t held = claimed_.size() * extent_bytes_;
-  return held <= retained_cap_ && added <= (retained_cap_ - held) / extent_bytes_;
+bool ServingRetention::MakeRoom(std::span<const std::uint64_t> distinct,
+                                RetentionClock::time_point now) {
+  const std::uint64_t limit = retained_cap_ / extent_bytes_;  // extents the cap holds
+  if (distinct.size() > limit) return false;
+  // An extent `distinct` names stays counted whoever claims it: ending a
+  // claim on it frees no room.
+  const auto named = [&](std::uint64_t extent) {
+    return std::ranges::binary_search(distinct, extent);
+  };
+  const auto holders = [&](std::uint64_t extent) -> std::uint32_t {
+    const auto it = claimed_.find(extent);
+    return it == claimed_.end() ? 0 : it->second;
+  };
+  std::uint64_t need =
+      claimed_.size() +
+      static_cast<std::uint64_t>(std::ranges::count_if(
+          distinct, [&](std::uint64_t extent) { return !claimed_.contains(extent); }));
+  if (need <= limit) return true;
+  // The shortest run of the victim order whose ending frees enough (blocks
+  // several entries claim, a superseded entry and its successor, free once
+  // all of them end), less each entry of it whose every block an entry
+  // outside it, or `distinct`, keeps: none is ended for nothing.
+  std::vector<EntryId> run;
+  std::map<std::uint64_t, std::uint32_t> taken;
+  for (const EntryId id : index_.Victims(now)) {
+    if (need <= limit) break;
+    const auto it = sources_.find(id);
+    if (it == sources_.end() || it->second.extents.empty()) continue;
+    run.push_back(id);
+    for (const std::uint64_t extent : it->second.extents) {
+      if (++taken[extent] == holders(extent) && !named(extent)) --need;
+    }
+  }
+  std::vector<EntryId> ending;
+  for (const EntryId id : run) {
+    if (std::ranges::any_of(sources_.find(id)->second.extents, [&](std::uint64_t extent) {
+          return !named(extent) && taken[extent] == holders(extent);
+        })) {
+      ending.push_back(id);
+    }
+  }
+  for (const EntryId id : ending) {
+    // One past its idle cap ends `expired`, as the count caps end it.
+    const RetainedEntry* entry = index_.Get(id);
+    const MissReason reason = entry != nullptr && index_.Expired(*entry, now)
+                                  ? MissReason::kExpired
+                                  : MissReason::kEvicted;
+    if (End(id, reason)) ++capped_;
+  }
+  return need <= limit;  // `distinct` alone fits: true once every victim went
+}
+
+void ServingRetention::set_retained_cap(std::uint64_t cap, RetentionClock::time_point now) {
+  retained_cap_ = cap;
+  (void)MakeRoom({}, now);  // nothing new: always room once every claim went
 }
 
 std::expected<Retirement, std::string> ServingRetention::Retire(
@@ -78,11 +129,18 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
     if (blocks.claim != 0) drop_(blocks.claim);
     blocks.claim = 0;
   };
-  // Only a publication the ledger would make counts as refused by the cap
-  // (a final, non-retaining or released request publishes nothing anyway).
-  if (continuation && ledger_.Publishes(id) && !Fits(blocks.extents)) {
-    ++refused_;
-    continuation.reset();
+  // Only a publication the ledger would make has room made for it, or
+  // counts as refused (a final, non-retaining or released request
+  // publishes nothing anyway). Distinct extents: a claim's closure lists
+  // each once; sorted so a long context's thousands stay O(n log n).
+  if (continuation && ledger_.Publishes(id)) {
+    std::vector<std::uint64_t> distinct(blocks.extents.begin(), blocks.extents.end());
+    std::ranges::sort(distinct);
+    distinct.erase(std::ranges::unique(distinct).begin(), distinct.end());
+    if (!MakeRoom(distinct, now)) {
+      ++refused_;
+      continuation.reset();
+    }
   }
   if (continuation) continuation->publication.state = blocks.claim;
   auto retired = ledger_.Retire(index_, id, continuation, now);
@@ -100,7 +158,8 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
   sources_.emplace(*retired->entry, Source{.branch = source,
                                            .claim = blocks.claim,
                                            .extents = std::move(blocks.extents),
-                                           .snapshots = std::move(blocks.snapshots)});
+                                           .snapshots = std::move(blocks.snapshots),
+                                           .stamp = memory::StampUse()});
   return retired;
 }
 
@@ -139,6 +198,7 @@ void ServingRetention::Unclaim(Source& source) {
 
 void ServingRetention::Ended(std::span<const EndedEntry> ended) {
   for (const EndedEntry& entry : ended) {
+    ++ended_[static_cast<std::size_t>(entry.reason)];
     const auto it = sources_.find(entry.id);
     if (it == sources_.end()) continue;
     Unclaim(it->second);
@@ -194,6 +254,59 @@ void ServingRetention::Sweep(RetentionClock::time_point now) {
   Ended(index_.Sweep(now));
 }
 
+std::vector<EntryVictim> ServingRetention::Victims(RetentionClock::time_point now) const {
+  std::vector<EntryVictim> out;
+  for (const EntryId id : index_.Victims(now)) {
+    const auto it = sources_.find(id);
+    const RetainedEntry* entry = index_.Get(id);
+    if (it == sources_.end() || it->second.claim == 0 || entry == nullptr) continue;
+    out.push_back({.id = id,
+                   .source = it->second.branch,
+                   .claim = it->second.claim,
+                   .tokens = entry->length(),
+                   .stamp = it->second.stamp,
+                   .stale = PastGrace(*entry) || index_.Expired(*entry, now)});
+  }
+  return out;
+}
+
+std::uint64_t RetainedStateCap(std::uint64_t budget, std::uint64_t fixed, std::uint64_t reserve,
+                               std::uint64_t soft_gib) {
+  constexpr std::uint64_t kMost = std::numeric_limits<std::uint64_t>::max();
+  const std::uint64_t soft = soft_gib > (kMost >> 30U) ? kMost : soft_gib << 30U;
+  const std::uint64_t beside = fixed > kMost - reserve ? kMost : fixed + reserve;
+  return std::min(soft, budget > beside ? budget - beside : 0);
+}
+
+std::uint64_t RetainedReserve(std::uint64_t footprint, std::optional<std::uint64_t> state) {
+  constexpr std::uint64_t kMost = std::numeric_limits<std::uint64_t>::max();
+  if (!state) return kMost;
+  return footprint > kMost - *state ? kMost : footprint + *state;
+}
+
+memory::ReclaimCandidate EntryReclaimCandidate(const EntryVictim& victim, std::size_t rank,
+                                               std::uint32_t owner, std::uint64_t bytes,
+                                               double recompute_ms_per_token, bool running) {
+  memory::ReclaimCandidate out{
+      .kind = memory::ReclaimKind::kRetainedEntry,
+      .owner = owner,
+      .id = victim.id,
+      .bytes = bytes,
+      .last_use = rank,
+      .restore_seconds = static_cast<double>(victim.tokens) * recompute_ms_per_token / 1000.0,
+      .running = running,
+      .stale = victim.stale};
+  memory::SetUse(out, victim.stamp);
+  return out;
+}
+
+bool ServingRetention::End(EntryId id, MissReason reason) {
+  const std::optional<EndedEntry> ended = index_.End(id, reason);
+  if (!ended) return false;
+  Ended(std::span(&*ended, 1));
+  return true;
+}
+
 std::optional<EntrySource> ServingRetention::SourceOf(EntryId entry) const {
   const auto it = sources_.find(entry);
   if (it == sources_.end()) return std::nullopt;
@@ -205,7 +318,9 @@ ServingRetentionStats ServingRetention::Stats() const {
           .published = published_,
           .refused = refused_,
           .continued = continued_,
-          .retained_bytes = claimed_.size() * extent_bytes_};
+          .retained_bytes = claimed_.size() * extent_bytes_,
+          .capped = capped_,
+          .ended = ended_};
 }
 
 }  // namespace llmp::runtime

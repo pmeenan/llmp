@@ -476,6 +476,116 @@ TEST_F(DenseDecoderRetentionGpu, AFinalTurnReleasesTheTipItContinued) {
   EXPECT_EQ(CatalogClaimedBytes(), 0U);
 }
 
+// M6 R6 on real state: the M_state cap ends an entry by dropping its claim,
+// never the branch's state (release is not eviction, D-007); a spill of the
+// idle branch keeps the entry (its claim dropped) and the next turn restores
+// the state exactly, its output what the resident state gave (a restore's
+// invariant at the same composition); then the maintenance sweep, its idle
+// clocks advanced past seven days, ends the entries as expired, keeps a
+// branch a suspended request holds (D-050) and releases it once idle, and
+// the next turn recomputes from nothing.
+TEST_F(DenseDecoderRetentionGpu, TheCapTheSpillAndTheSweepEndEntriesWithoutLosingAnswers) {
+  rt::ServingRetention* entries = server->retention_entries();
+  ASSERT_NE(entries, nullptr);
+  ASSERT_GT(server->RetainedCap(), 0U) << "M_state leaves no room on this node";
+  ASSERT_LE(server->RetainedCap(), std::uint64_t{16} << 30U) << "the default soft cap";
+  constexpr auto kEvicted = static_cast<std::size_t>(rt::MissReason::kEvicted);
+  constexpr auto kExpired = static_cast<std::size_t>(rt::MissReason::kExpired);
+  const std::string first = LongMessage();
+  const auto second = [&](const std::string& answer) {
+    return Chat(first + "," + Message("assistant", answer) + "," + Message("user", "And last?"));
+  };
+
+  // The reference: the second turn on the first's resident state.
+  Capture a;
+  auto done_a = Run(Chat(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_GT(Stats().retained_bytes, 0U);
+  Capture b_resident;
+  auto done_b = Run(second(a.content), b_resident);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 2048U) << "the second turn reused the first's state";
+
+  // M_state lowered to nothing (a shared budget's shrink): the entries end
+  // in victim order, their claims dropped, the branch's state untouched.
+  const std::uint64_t resident = llm->ResidentStateBytes(llm->default_branch());
+  ASSERT_GT(resident, 0U);
+  const auto before_cap = Stats();
+  entries->set_retained_cap(0, rt::RetentionClock::now());
+  const auto capped = Stats();
+  Print("capped to nothing", capped);
+  EXPECT_EQ(capped.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  EXPECT_EQ(capped.index.entries[kContinuation], 0U);
+  EXPECT_EQ(capped.capped, before_cap.capped + before_cap.index.entries[kContinuation]);
+  EXPECT_EQ(capped.ended[kEvicted], before_cap.ended[kEvicted] + capped.capped - before_cap.capped);
+  EXPECT_EQ(llm->ResidentStateBytes(llm->default_branch()), resident) << "release is not eviction";
+  entries->set_retained_cap(server->RetainedCap(), rt::RetentionClock::now());
+
+  // The same first turn again, after an unrelated one cleared the slot:
+  // recomputed at the same composition, it answers as before.
+  Capture hello;
+  ASSERT_TRUE(Run(Chat(Message("user", "Say hello.")), hello));
+  Capture a_again;
+  auto done_a_again = Run(Chat(first), a_again);
+  ASSERT_TRUE(done_a_again) << done_a_again.error().message;
+  ASSERT_EQ(a_again.content, a.content) << "a fixed composition reproduces its answer";
+  const auto published = Stats();
+  ASSERT_GT(published.retained_bytes, 0U);
+
+  // Spilled (as the reclaim order's take spills an idle conversation): the
+  // entry's claim drops, the entry stays; the next turn's admission finds
+  // it, restores the branch and continues as the resident state did.
+  const auto spilled = llm->SpillIdle(llm->default_branch());
+  ASSERT_TRUE(spilled) << spilled.error();
+  ASSERT_TRUE(llm->default_branch().spilled());
+  const auto after_spill = Stats();
+  EXPECT_EQ(after_spill.retained_bytes, 0U) << "a spill drops the entries' claims";
+  EXPECT_EQ(after_spill.index.entries[kContinuation], published.index.entries[kContinuation]);
+  Capture b_restored;
+  auto done_b_restored = Run(second(a.content), b_restored);
+  ASSERT_TRUE(done_b_restored) << done_b_restored.error().message;
+  const auto after_restore = Stats();
+  Print("restored turn", after_restore);
+  EXPECT_EQ(after_restore.continued, after_spill.continued + 1) << "the spilled entry was found";
+  EXPECT_EQ(done_b_restored->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b_restored.content, b_resident.content) << "restored state continues as resident";
+
+  // The sweep, eight days on: every entry expires (not `evicted`: entries
+  // are swept before the branches they rest on), the idle state goes, and
+  // the next turn misses with the reason `expired` and recomputes.
+  const auto before_sweep = Stats();
+  ASSERT_GT(before_sweep.index.entries[kContinuation], 0U);
+  // A suspended request's branch (a continuation holds it through a
+  // switch) is admitted state (D-050): the sweep ends the entries, never
+  // its state; once nothing holds it, the next sweep releases it.
+  const std::uint64_t held_bytes = llm->ResidentStateBytes(llm->default_branch());
+  ASSERT_GT(held_bytes, 0U);
+  llm->default_branch().HoldContinuation();
+  (void)server->SweepRetention(std::chrono::hours(24 * 8));
+  EXPECT_FALSE(llm->default_branch().history().empty()) << "a held branch was released";
+  EXPECT_EQ(llm->ResidentStateBytes(llm->default_branch()), held_bytes);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U);
+  llm->default_branch().ReleaseContinuation();
+  (void)server->SweepRetention(std::chrono::hours(24 * 8));
+  const auto swept = Stats();
+  Print("swept", swept);
+  EXPECT_EQ(swept.index.entries[kContinuation], 0U);
+  EXPECT_EQ(swept.ended[kExpired],
+            before_sweep.ended[kExpired] + before_sweep.index.entries[kContinuation]);
+  EXPECT_EQ(swept.ended[kEvicted], before_sweep.ended[kEvicted]);
+  EXPECT_EQ(swept.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  EXPECT_TRUE(llm->default_branch().history().empty()) << "the idle conversation expired";
+  Capture b_recomputed;
+  auto done_b_recomputed = Run(second(a.content), b_recomputed);
+  ASSERT_TRUE(done_b_recomputed) << done_b_recomputed.error().message;
+  const auto after_recompute = Stats();
+  EXPECT_EQ(done_b_recomputed->cached_tokens, 0U) << "nothing was left to reuse";
+  EXPECT_EQ(after_recompute.index.misses[kExpired], swept.index.misses[kExpired] + 1);
+  EXPECT_FALSE(b_recomputed.content.empty());
+}
+
 // Claude Code's session affinity reaches the record (the entry carries its
 // hash), and a compaction signal from that session releases its
 // continuation before the signalled turn's lookup, so the turn continues

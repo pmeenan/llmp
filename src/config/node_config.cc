@@ -209,7 +209,7 @@ struct MemoryIntegerSpec {
   std::int64_t most;
 };
 constexpr std::int64_t kMemoryTimeMost = 0x7FFF'FFFFLL;
-constexpr std::array<MemoryIntegerSpec, 8> kMemoryIntegers = {{
+constexpr std::array<MemoryIntegerSpec, 9> kMemoryIntegers = {{
     {"budget_gib", 0, 1048576},
     {"idle_release_seconds", 0, kMemoryTimeMost},
     {"pressure_low_mib", 64, 1048576},
@@ -218,6 +218,7 @@ constexpr std::array<MemoryIntegerSpec, 8> kMemoryIntegers = {{
     {"pressure_max_backoff_ms", 100, kMemoryTimeMost},
     {"pressure_log_interval_seconds", 1, kMemoryTimeMost},
     {"spill_write_gib_per_day", 0, 1048576},
+    {"retained_state_gib", 0, 1048576},
 }};
 
 const MemoryIntegerSpec* FindMemoryInteger(std::string_view key) {
@@ -327,6 +328,7 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"memory", "spill_write_gib_per_day"},
        .kind = Kind::kMemoryInteger,
        .member = false},
+      {.path = {"memory", "retained_state_gib"}, .kind = Kind::kMemoryInteger, .member = false},
       {.path = {"memory", "mode"}, .kind = Kind::kMemoryMode, .member = false},
       {.path = {"memory", "budget_gib"}, .kind = Kind::kMemoryInteger, .member = false},
       {.path = {"memory", "idle_release_seconds"}, .kind = Kind::kMemoryInteger, .member = false},
@@ -1734,6 +1736,9 @@ class Validator {
     };
     if (const auto v = get_mem_int("spill_write_gib_per_day")) {
       config.memory.spill_write_gib_per_day = {*v, true};
+    }
+    if (const auto v = get_mem_int("retained_state_gib")) {
+      config.memory.retained_state_gib = {*v, true};
     }
     if (const auto v = get_mem_int("budget_gib")) {
       config.memory.budget_gib = {*v, true};
