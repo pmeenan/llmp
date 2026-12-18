@@ -66,9 +66,14 @@ constexpr std::uint64_t kCap = 48 * kGiB, kConstruction = 4 * kGiB;
 // composition directory, all retained artifact/catalog descriptors, prompt,
 // source noise and the actual diagnostic reports. No reference weight copy.
 constexpr std::uint64_t kStartup = kGiB;
-constexpr std::uint64_t kSelectedWeights = 30528241664ULL;
+// The page union of the three stages' selected chunks. The VAE artifact keeps
+// its encoder for edits (since a2693222b): its encoder tensors sit in the
+// global group between decoder tensors, so the decoder spans one more 2 MiB
+// chunk than a decoder-only artifact (104 of group 0's, not 103).
+constexpr std::uint64_t kSelectedWeights = 30530338816ULL;
 // The published v1 composition and components (tests/support/
-// image_family.h), their indexes' exact bytes and digests.
+// image_family.h), their indexes' exact bytes and digests. The VAE's index
+// is the encoder-keeping import (re-imported 2026-12-16 after RE-113).
 const std::string kComposition = llmp::test_support::QwenImageComposition();
 const std::array<std::string, 3> kIds{llmp::test_support::QwenImageText(),
                                       llmp::test_support::QwenImageTransformer(),
@@ -76,8 +81,8 @@ const std::array<std::string, 3> kIds{llmp::test_support::QwenImageText(),
 constexpr std::array<std::string_view, 3> kIndexHashes{
     "f1511280a986f305b66d3ea39f8e20108a65829d23c4f9f6a04e34cb5fa701c4",
     "878296a2d6f718f6698c6210d467e9f55e520632c77db02dc40442103112544b",
-    "7c84ef9445a334645d83276c4774b43853ab82e303c1f7e6976fb25c5f30cf96"};
-constexpr std::array<std::uint64_t, 3> kIndexBytes{610850, 543251, 68162};
+    "e37c183b6e70d0368cd6cdb529065360011b7894f932fbd8cb366ccd15f9afef"};
+constexpr std::array<std::uint64_t, 3> kIndexBytes{610850, 543251, 104875};
 constexpr std::string_view kPrompt =
     "A red ceramic teapot on a plain wooden table, soft daylight, no text.";
 constexpr std::string_view kRectangularPrompt =
@@ -1506,6 +1511,10 @@ struct ServerGrowthLifetime {
     // an ordinary start maps it resident): forced paged here; the quality
     // run keeps the ordinary choice.
     if (!quality) options.pageable_workspace = true;
+    // The swap test time-slices every activation (the swap's own tests'
+    // control, M6 P4a); the ordinary Server keeps a placement that fits
+    // co-resident, as in production.
+    options.single_resident_control = !ordinary;
     // The existing Server parser/settings phase is separate from the held
     // image construction owner. Both live charges are included in node admission.
     options.diagnostic_startup_host_bytes = ordinary ? 0 : kStartup;
@@ -1612,23 +1621,39 @@ struct ServerGrowthLifetime {
         node.activations().extents.front() != activation_extent ||
         node.pool().extents.front() != pool_extent)
       return Error("growth changed another retained model's workspace addresses or IDs");
-    // Prepared while Gemma is resident: the pageable workspace's growth is
-    // cataloged, not paged in beside the resident model; the image's own
-    // activation brings it in, the outgoing model's weights making room.
+    // Prepared while Gemma is resident. Time-sliced (the swap test's
+    // single-resident control), the image went out with Gemma's activation:
+    // the pageable workspace's growth is cataloged, not paged in beside the
+    // resident model; the image's own activation brings it in, the outgoing
+    // model's weights making room. Co-resident (the ordinary Server, M6 P4a:
+    // both fit the budget), the image stayed active beside Gemma, so its
+    // growth comes in at preparation (StagedExecution::ReplaceGeometry), a
+    // growth without room refused while the previous geometry still stands.
     const auto grown_tail = [&](llmp::catalog::ExtentState want) -> Status {
       return node.Call(
           [&]() -> Status {
             for (const auto& [mapped, from] : {std::pair{&node.activations(), initial_activation},
                                                std::pair{&node.pool(), initial_pool}})
               for (std::size_t i = from / en::kPagedExtent; i < mapped->extents.size(); ++i)
-                if (node.catalog().Describe(mapped->extents[i])->state != want)
-                  return Error("the grown workspace is not where the active model puts it");
+                if (const auto state = node.catalog().Describe(mapped->extents[i])->state;
+                    state != want)
+                  return Error(std::format(
+                      "the grown workspace is not where the active model puts it: {} extent "
+                      "{} of {} is in state {}, not {}",
+                      mapped == &node.activations() ? "activation" : "pool", i,
+                      mapped->extents.size(), static_cast<int>(state), static_cast<int>(want)));
             return {};
           },
           "checking the grown workspace's residency");
     };
     if (!node.workspace_pageable()) return Error("the Server's workspace is not pageable");
-    if (auto r = grown_tail(llmp::catalog::ExtentState::kNonresident); !r) return r;
+    if (image->residency().active != ordinary)
+      return Error(ordinary ? "the image did not stay co-resident beside Gemma"
+                            : "the single-resident control left the image active");
+    if (auto r = grown_tail(ordinary ? llmp::catalog::ExtentState::kResident
+                                     : llmp::catalog::ExtentState::kNonresident);
+        !r)
+      return r;
     if (auto r = Image(1); !r) return r;
     if (auto r = grown_tail(llmp::catalog::ExtentState::kResident); !r) return r;
     if (auto r = Image(2); !r) return r;  // existing second-use capture policy

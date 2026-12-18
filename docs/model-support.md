@@ -1445,13 +1445,17 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   0.99419). G1's F32 products instead of TF32 moved it to `a050b87a…`
   (37.12 dB PSNR, SSIM 0.98872;
   [G1](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
-  With GGML v0.9.0 the current pin is `80774112…`, re-qualified at
+  With GGML v0.9.0 the pin was `80774112…`, re-qualified at
   39.46 dB PSNR, SSIM 0.99408 against the same retained diffusers reference
   under unchanged floors 32 dB / 0.98 (diffusers' own BF16 run is 38.77 dB,
   0.99222 from its FP32-DiT control). Two separate ordinary-server exports
   are byte-identical; the original v1 composition frozen test also passes
-  (frozen in `tests/unit/data/v1_frozen/qwen_image.json`;
-  [requalification](experiments/m35-d3a-ggml-v090/image-requalification-20261109.md)).
+  ([requalification](experiments/m35-d3a-ggml-v090/image-requalification-20261109.md)).
+  The current pin is `5b50e57c…`, set 2026-12-17 (M6 F42, RE-124) with the
+  same comparator and floors against the restored reference: 38.91 dB,
+  0.99452 against the diffusers BF16 output, and 42.80 dB, 0.99674 against
+  its FP32-DiT control. The frozen test and the ordinary-server export agree
+  (`tests/unit/data/v1_frozen/qwen_image.json`).
   Speed headline: full generation 0.64× diffusers' time, weights
   resident. Other sizes, step counts, prompts and seeds: not verified; the
   products' pinned algorithms are the GB10's at this prompt's shapes.

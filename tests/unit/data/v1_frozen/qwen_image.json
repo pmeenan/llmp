@@ -1,7 +1,7 @@
 {
  "digests": {
-  "pixels.1024x1024.40": "c516212fa22d3e43c9baf791133ac47cc6e96c68d8b2e1ac17f8629dd3e1c511"
+  "pixels.1024x1024.40": "5b50e57c92c1d6c7d54d416b36664fb5c93f6c657fecf6e774375e4f8d7bdf11"
  },
  "family": "qwen_image",
- "provenance": "Re-pinned 2026-11-30 on spark (GB10, M3.5 IC6 closeout HEAD 5d16d311 + IC6-C fixes) after M3.5 shared kernel updates (GGML b12318, llmp.mul_mat.bf16_vec). ImageGenerationGpu (11/11) and ImageGenerationServing batched-vs-solo (44.29-50.69 dB PSNR, floor 39.46 dB) pass."
+ "provenance": "Re-pinned 2026-12-17 on spark-b (GB10, M6 F42: main 64cb98cb1, spark-native narrowed to sm_121) after the suite had skipped since 2026-12-01 (ref1 lost, RE-113; restored by F23). The previous pin c516212f still reproduces at 77836a794 (the commit that recorded it) on today's stack and store; 7a172a2f2 (2026-12-07) gives d7031e15 (39.48 dB / 0.99491; 42.57 dB / 0.99624 vs FP32-DiT), so code changes in 77836a794..64cb98cb1 moved the bits in at least two steps (RE-124); the frozen test and the ordinary Server export agree on 5b50e57c. Quality against the restored diffusers reference ref1 (reference.json 5074ca49, image.png 9de442f1) with docs/experiments/m35-component-numerics/compare_image.py, floors unchanged (32 dB / 0.98): 38.91 dB PSNR, luma SSIM 0.99452 against diffusers BF16, and 42.80 dB / 0.99674 against its FP32-DiT control, closer to that truth than diffusers' own BF16 image (38.77 dB / 0.99222). Jobs m6-f42-img2 (export), m6-f42-bisectrun1/2 (probes), m6-f42-img4 (suite)."
 }

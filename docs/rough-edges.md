@@ -28,6 +28,42 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-124: `ImageGenerationGpu` came back from two weeks of skipping with three drifts behind its lost input  (2026-12-17, status: fixed)
+
+Environment: `spark-b`, GB10, main at `64cb98cb1`, `spark-native` narrowed to
+sm_121. With ref1 restored (F23), 6 of 7 cases failed; the last pass was
+2026-11-30. None of the three causes is a numerical regression:
+
+- **Re-import under a stable ID.** RE-113's cleanup took the store, and the
+  Qwen-Image VAE was re-imported on 2026-12-16 with the importer current since
+  `a2693222b` (2026-11-22), which keeps the VAE encoder for edits. Same artifact
+  ID, new `index.json` (68,162 → 104,875 bytes), and the encoder tensors sit in
+  the global group between decoder tensors, so the decoder spans 104 chunks of
+  that group instead of 103. The test's pinned index identity ("differs: 0", a
+  size mismatch) and its selected-weight page union (+2,097,152 B) failed.
+- **Co-resident placement (`85e9a98af`, P4a).** The geometry-growth check
+  expected a growth prepared while Gemma runs to stay NONRESIDENT until the
+  image's own activation. P4a keeps the image active beside Gemma when both fit,
+  so `StagedExecution::ReplaceGeometry` pages the growth in at once, by design.
+  The swap test now runs the single-resident control; the ordinary Server
+  test expects the co-resident outcome.
+- **Pixels moved in at least two steps.** Built beside main on today's stack
+  and store, `77836a794` (the commit that pinned `c516212f`) still reproduces
+  `c516212f` through both the frozen test and the ordinary-Server export, so
+  code moved the bits. At `7a172a2f2` (2026-12-07, before the GGML b13046
+  refresh): `d7031e15`. On main: `5b50e57c`. Against ref1 (floors
+  32 dB / 0.98): `7a172a2f2` gets 39.48 dB / 0.99491 against diffusers' BF16
+  output and 42.57 dB / 0.99624 against its FP32-DiT control. Main gets
+  38.91 / 0.99452 and 42.80 / 0.99674. Diffusers' own BF16 output gets
+  38.77 / 0.99222 against that control. The moves happened somewhere in
+  `77836a794..7a172a2f2` and again in `7a172a2f2..64cb98cb1`; neither range was
+  bisected further, since quality holds. Re-pinned to `5b50e57c`.
+
+What to take from it: a store re-import under a stable ID changes whatever a
+test pins about the artifact's bytes (index identities, page unions). A skipped
+suite checks nothing, so after restoring an input, run the whole suite before
+calling the restore complete (as in RE-116).
+
 ## RE-123: A fast-style death test cannot start CUDA when an earlier case in the same process already did  (2026-12-17, status: fixed)
 
 - **Environment:** `spark-b`, GoogleTest's default `death_test_style` ("fast": fork, no exec), `gemma_engine_serving_gpu_test` run as one process (the binary directly, not `llmp_gpu_gtest`'s suite runner).
