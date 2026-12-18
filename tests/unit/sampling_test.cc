@@ -1282,15 +1282,33 @@ TEST(HistoryDrafts, ConsensusExcludesMatchesOutsideWindow) {
   EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, 4, 4, 4).empty());
 }
 
-TEST(HistoryDrafts, OverlappingMatchesRespectAvailableContinuationAndBudget) {
+TEST(HistoryDrafts, OverlappingMatchesContinueWithTheirPeriodWithinTheBudget) {
+  // The most recent match overlaps the suffix, one token before the end: the
+  // run goes on with period 1 (an overlapping copy), up to the budget.
   const std::vector<std::int32_t> history = {5, 5, 5, 5, 5, 5};
   const auto many = ex::ProposeHistoryCopyDrafts(history, 7, 4096, 4, 4);
   const auto one = ex::ProposeHistoryCopyDrafts(history, 1, 4096, 4, 4);
-  ASSERT_EQ(many.size(), 1U);  // Most recent match overlaps suffix, leaving only one token.
+  ASSERT_EQ(many.size(), 7U);
+  for (const auto& proposal : many) EXPECT_EQ(proposal.token, 5);
   ASSERT_EQ(one.size(), 1U);
-  EXPECT_EQ(many[0].token, 5);
-  EXPECT_EQ(one[0].token, many[0].token);
+  EXPECT_EQ(one[0].token, 5);
   EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 0, 4096, 4, 4).empty());
+  // Period 2 (", NULL, NULL", M6 F49): every earlier match agrees on it.
+  const std::vector<std::int32_t> pairs = {9, 3, 4, 3, 4, 3, 4, 3, 4};
+  const auto five = ex::ProposeHistoryCopyDrafts(pairs, 5, 4096, 4, 4);
+  ASSERT_EQ(five.size(), 5U);
+  for (std::size_t k = 0; k < five.size(); ++k) EXPECT_EQ(five[k].token, k % 2 == 0 ? 3 : 4);
+  // A period an older match breaks is cut where it breaks: the older run of
+  // (3 4) continued (3 8).
+  const std::vector<std::int32_t> broken = {3, 4, 3, 4, 3, 8, 1, 3, 4, 3, 4, 3, 4};
+  const auto cut = ex::ProposeHistoryCopyDrafts(broken, 5, 4096, 4, 4);
+  ASSERT_EQ(cut.size(), 1U);
+  EXPECT_EQ(cut[0].token, 3);
+  ex::HistoryIndex index;
+  index.Sync(broken);
+  const auto indexed = index.Propose(broken, 5);
+  ASSERT_EQ(indexed.size(), 1U);
+  EXPECT_EQ(indexed[0].token, 3);
 }
 
 TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
@@ -1453,6 +1471,39 @@ TEST(HistoryIndex, AgreementIsAmongTheEightMostRecentOccurrences) {
   ASSERT_EQ(recent.size(), 2U);
   EXPECT_EQ(recent[0].token, 8);
   EXPECT_EQ(recent[1].token, 9);
+}
+
+// M6 F49: a run of short period drafts a whole verify's width from the
+// request's own history, as the scan does; a chained query (drafted tokens
+// the index does not hold) shows no period of the history and stops at its
+// end.
+TEST(HistoryIndex, ShortPeriodRunDraftsTheWholeWidth) {
+  std::vector<std::int32_t> history = {50};
+  for (int k = 0; k < 10; ++k) history.insert(history.end(), {60, 61});
+  ex::HistoryIndex index;
+  index.Sync(history);
+  const auto own = index.ProposeMatch(history, 7);
+  EXPECT_FALSE(own.ambiguous);
+  ASSERT_EQ(own.proposals.size(), 7U);
+  for (std::size_t k = 0; k < own.proposals.size(); ++k) {
+    EXPECT_EQ(own.proposals[k].token, k % 2 == 0 ? 60 : 61);
+  }
+  const auto scan = ex::ProposeHistoryCopyDrafts(history, 7, 4096);
+  ASSERT_EQ(scan.size(), 7U);
+  for (std::size_t k = 0; k < scan.size(); ++k) EXPECT_EQ(scan[k].token, own.proposals[k].token);
+
+  const std::span<const std::int32_t> tail = std::span<const std::int32_t>(history).last(8);
+  const auto chained =
+      index.ProposeMatch(history, 7, ex::HistoryQueryOptions{.query_suffix = tail});
+  ASSERT_EQ(chained.proposals.size(), 2U);
+  EXPECT_EQ(chained.proposals[0].token, 60);
+  EXPECT_EQ(chained.proposals[1].token, 61);
+
+  // Replayed: a period-2 run verifies a whole width a step, not two tokens.
+  std::vector<std::int32_t> transcript = {50, 60, 61, 60, 61, 60, 61};
+  for (int k = 0; k < 200; ++k) transcript.insert(transcript.end(), {60, 61});
+  const auto replay = ex::EvaluateHistoryCopyTranscript(transcript, 7, 7);
+  EXPECT_GT(replay.mean_tokens_per_step, 7.5);
 }
 
 TEST(HistoryIndex, ReachesTheWholeContext) {

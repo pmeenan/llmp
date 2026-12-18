@@ -1025,21 +1025,56 @@ TEST(VerifyBucketCostsTest, ReplacesColdFirstWaveSpike) {
   using llmp::execution::VerifyBucketCosts;
 
   VerifyBucketCosts buckets;
-  // Cold first-wave spike (100 ms) followed by warm steady wave (30 ms):
-  // 30 * 2.5 = 75 < 100 -> replaces ema_ms cleanly instead of EMA-poisoning.
+  // Cold first-wave spike (100 ms) followed by a warm steady wave (30 ms):
+  // the bucket settles on the faster of its first two samples.
   buckets.Observe(4U, 0U, 3U, 100.0);
   EXPECT_TRUE(buckets.IsObserved(4U, 0U, 2U));
+  EXPECT_FALSE(buckets.IsSettled(4U, 0U, 2U));
   EXPECT_EQ(buckets.Count(4U, 0U, 2U), 1U);
   EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 100.0, 1e-6);
 
   buckets.Observe(4U, 0U, 3U, 30.0);
-  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 1U);
+  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 2U);
+  EXPECT_TRUE(buckets.IsSettled(4U, 0U, 2U));
   EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 30.0, 1e-6);
 
-  // Subsequent warm sample updates normally via EMA and increments count.
-  buckets.Observe(4U, 0U, 3U, 30.0);
-  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 2U);
-  EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 30.0, 1e-6);
+  // Settled, later samples follow the EMA.
+  buckets.Observe(4U, 0U, 3U, 34.0);
+  EXPECT_EQ(buckets.Count(4U, 0U, 2U), 3U);
+  EXPECT_NEAR(buckets.EstimateMs(4U, 0U, 2U), 31.0, 1e-6);
+}
+
+// M6 F50: a slow first sample (here 2x, under the old 2.5x replacement rule)
+// must neither stand as the bucket's settled cost nor price it out of
+// exploration: the probe weighs it by what the other buckets predict.
+TEST(VerifyBucketCostsTest, SlowFirstSampleStaysUnsettledAndProbesByItsNeighbours) {
+  using llmp::execution::VerifyBucketCosts;
+
+  VerifyBucketCosts buckets;
+  for (int i = 0; i < 2; ++i) {
+    buckets.Observe(1U, 0U, 0U, 26.0);
+    buckets.Observe(1U, 0U, 3U, 37.0);
+  }
+  buckets.Observe(1U, 0U, 7U, 110.0);  // cold: steady waves take about 54 ms
+  EXPECT_FALSE(buckets.IsSettled(1U, 0U, 3U));
+  EXPECT_NEAR(buckets.EstimateMs(1U, 0U, 3U), 110.0, 1e-6);
+  // Extrapolated from buckets 0 and 2: 37 + (37 - 26) / 3 * 4 rows.
+  EXPECT_NEAR(buckets.ProbeEstimateMs(1U, 0U, 3U), 37.0 + (11.0 / 3.0 * 4.0), 1e-6);
+  // An unobserved bucket's probe estimate is its ordinary estimate.
+  EXPECT_NEAR(buckets.ProbeEstimateMs(1U, 0U, 1U), buckets.EstimateMs(1U, 0U, 1U), 1e-9);
+
+  buckets.Observe(1U, 0U, 7U, 54.0);
+  EXPECT_TRUE(buckets.IsSettled(1U, 0U, 3U));
+  EXPECT_NEAR(buckets.EstimateMs(1U, 0U, 3U), 54.0, 1e-6);
+
+  // A persisted cost seeds a bucket as one sample: the next service confirms it.
+  VerifyBucketCosts seeded;
+  seeded.SeedCosts(buckets.ExportCosts());
+  EXPECT_TRUE(seeded.IsObserved(1U, 0U, 3U));
+  EXPECT_FALSE(seeded.IsSettled(1U, 0U, 3U));
+  seeded.Observe(1U, 0U, 7U, 50.0);
+  EXPECT_TRUE(seeded.IsSettled(1U, 0U, 3U));
+  EXPECT_NEAR(seeded.EstimateMs(1U, 0U, 3U), 50.0, 1e-6);
 }
 
 TEST(VerifyWidthSelectorTest, MultiSlotC4PlainProbeAndObserveStepReEnablesWiderProbe) {

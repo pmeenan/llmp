@@ -966,15 +966,15 @@ void VerifyBucketCosts::Observe(std::uint32_t wave_width, std::size_t context_ba
   const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
   const std::size_t k = BucketIndex(drafts);
   BucketStat& stat = cells_[WaveIndex(c)][context_band].buckets[k];
-  // Replace a cold first-wave warmup spike if the second sample is > 2.5x faster.
-  if (stat.count == 1U && step_ms * 2.5 < stat.ema_ms) {
-    stat.ema_ms = step_ms;
-    return;
-  }
-  // Reject extreme preemption/graph-capture outliers once warm.
-  if (stat.count >= 2U && step_ms > 4.0 * stat.ema_ms) return;
+  // Reject extreme preemption/graph-capture outliers once settled.
+  if (stat.count >= kSettledCount && step_ms > 4.0 * stat.ema_ms) return;
   if (stat.count == 0U) {
     stat.ema_ms = step_ms;
+  } else if (stat.count < kSettledCount) {
+    // Until it settles a bucket keeps its fastest sample: noise only slows a
+    // wave, and a cold first one (a first replay, a neighbour's work) would
+    // otherwise price the bucket out before a second sample could correct it.
+    stat.ema_ms = std::min(stat.ema_ms, step_ms);
   } else {
     stat.ema_ms = stat.ema_ms + (kEmaAlpha * (step_ms - stat.ema_ms));
   }
@@ -1094,6 +1094,29 @@ bool VerifyBucketCosts::IsObserved(std::uint32_t wave_width, std::size_t context
   if (context_band >= kContextBands || bucket >= kBuckets) return false;
   const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
   return cells_[WaveIndex(c)][context_band].buckets[bucket].count > 0U;
+}
+
+bool VerifyBucketCosts::IsSettled(std::uint32_t wave_width, std::size_t context_band,
+                                  std::size_t bucket) const noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) return false;
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  return cells_[WaveIndex(c)][context_band].buckets[bucket].count >= kSettledCount;
+}
+
+double VerifyBucketCosts::ProbeEstimateMs(std::uint32_t wave_width, std::size_t context_band,
+                                          std::size_t bucket) const noexcept {
+  if (context_band >= kContextBands || bucket >= kBuckets) {
+    return EstimateMs(wave_width, context_band, bucket);
+  }
+  const std::uint32_t c = std::clamp(wave_width, 1U, kMaxWaveWidth);
+  Cell cell = cells_[WaveIndex(c)][context_band];
+  cell.buckets[bucket] = BucketStat{};
+  for (const BucketStat& s : cell.buckets) {
+    if (s.count > 0U) return EstimateFromCell(cell, c, bucket);
+  }
+  // Nothing else in this cell: the usual fallbacks (the bucket's own sample
+  // included, as before it settles nothing better is known).
+  return EstimateMs(wave_width, context_band, bucket);
 }
 
 bool VerifyBucketCosts::HasAnyObserved(std::uint32_t wave_width,

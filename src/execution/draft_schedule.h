@@ -299,7 +299,15 @@ class VerifyWidthSelector {
 // providing monotone cost estimation with linear interpolation for bracketed
 // unobserved buckets, slope or wave-scaled bandwidth-prior extrapolation for
 // wider/narrower unobserved buckets, and exponential probe backoff for
-// 1-step exploration of unobserved wider buckets.
+// 1-step exploration of unsettled wider buckets.
+//
+// A bucket settles at its second sample. Timing noise is one-sided (a cold
+// first replay, a neighbour's kernels, a clock ramp only slow a wave), so a
+// bucket's first two samples keep the faster, and an unsettled bucket is
+// explored again as if unobserved: one slow first sample must not price a
+// wider bucket out for the rest of a service (M6 F50: Nemotron Bolt's C1
+// decode ran at 8 rows instead of 16 in a third of its starts). A persisted
+// cost seeds a bucket as one sample, so the next service confirms it once.
 class VerifyBucketCosts {
  public:
   static constexpr std::uint32_t kMaxWaveWidth = VerifyWidthSelector::kMaxWaveWidth;
@@ -310,7 +318,9 @@ class VerifyBucketCosts {
   static constexpr double kEmaAlpha = 0.25;
   static constexpr double kPriorSlopePerRow = 0.025;
   static constexpr double kMonotoneFloor = 0.98;
-  static constexpr std::uint32_t kSeededCount = 2;
+  // A persisted cost counts as one sample; a bucket settles at its second.
+  static constexpr std::uint32_t kSeededCount = 1;
+  static constexpr std::uint32_t kSettledCount = 2;
 
   struct PersistedCell {
     std::uint32_t wave_width = 0;    // 1..kMaxWaveWidth
@@ -336,6 +346,13 @@ class VerifyBucketCosts {
 
   bool IsObserved(std::uint32_t wave_width, std::size_t context_band,
                   std::size_t bucket) const noexcept;
+  // Observed at least kSettledCount times (a persisted seed counts once).
+  bool IsSettled(std::uint32_t wave_width, std::size_t context_band,
+                 std::size_t bucket) const noexcept;
+  // The bucket's cost as the other buckets predict it, its own samples set
+  // aside: what an exploration probe of an unsettled bucket is weighed by.
+  double ProbeEstimateMs(std::uint32_t wave_width, std::size_t context_band,
+                         std::size_t bucket) const noexcept;
   bool HasAnyObserved(std::uint32_t wave_width, std::size_t context_band) const noexcept;
   std::uint32_t Count(std::uint32_t wave_width, std::size_t context_band,
                       std::size_t bucket) const noexcept;

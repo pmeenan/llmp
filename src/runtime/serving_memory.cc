@@ -1198,6 +1198,9 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
   // Round after round while each makes progress (RoomProgress): the bytes
   // still short shrink every round, so this ends.
   RoomProgress progress;
+  // The last sizing's numbers, for the refusal (counts and bytes only).
+  catalog::Occupancy seen{};
+  std::uint64_t short_by = 0;
   for (;;) {
     std::uint64_t need = 0;
     std::uint64_t credit = 0;
@@ -1206,6 +1209,7 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
         [&]() -> Status {
           const auto& catalog = node_.catalog();
           const auto occupancy = catalog.OccupancyOf(node_.domain());
+          seen = occupancy;
           std::uint64_t after = occupancy.Total().value();
           evicting = occupancy.evicting.value();
           for (const auto& [extent, generation] : m.everything().extents) {
@@ -1255,6 +1259,7 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
         "sizing actual missing incoming and selected swap extents");
     if (!sized) return sized;
     if (credit >= need) return {};
+    short_by = need - credit;
     // An earlier activation's backing still being released (its lazy-
     // handoff tail, D-033) counts as occupancy until each release lands:
     // wait for it while it moves, before evicting any cache for room it is
@@ -1286,8 +1291,15 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
     if (freed == 0 && (pending == nullptr || pending->selected.size() == selected_before)) break;
   }
   const Served* const outgoing = resident();
-  return Error(std::format("{} to {}: the incoming closure cannot fit without held extents",
-                           outgoing != nullptr ? outgoing->name() : "a swap", m.name()));
+  const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
+  return Error(std::format(
+      "{} to {}: the incoming closure cannot fit without held extents ({:.1f} MiB short of a "
+      "{:.1f} MiB budget; occupancy held {:.1f}, retained {:.1f}, idle {:.1f}, pinned {:.1f}, "
+      "loading {:.1f}, evicting {:.1f} MiB)",
+      outgoing != nullptr ? outgoing->name() : "a swap", m.name(), mib(short_by),
+      mib(node_.budget().value()), mib(seen.held.value()), mib(seen.retained.value()),
+      mib(seen.idle.value()), mib(seen.pinned.value()), mib(seen.loading.value()),
+      mib(seen.evicting.value())));
 }
 
 bool Server::AnyResidentState() {

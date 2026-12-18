@@ -20,12 +20,23 @@ struct DraftProposal {
   float confidence = 1.0F;
 };
 
+// The offset into a match's continuation that proposes its k-th token, when
+// `available` tokens follow the match before the history ends: k itself
+// while the history holds it, and past the end the continuation repeats
+// with period `available`. The history's own suffix recurs `available`
+// tokens back, so a run of that period goes on as an overlapping copy
+// (LZ77's), rather than proposing only `available` tokens: a run of short
+// period (", NULL, NULL", "0, 0, 0") drafts a whole verify's width (M6 F49).
+std::size_t PeriodicContinuation(std::size_t available, std::size_t k);
+
 // Suffix-matches the current request history against earlier positions within
 // `window` tokens, trying n-grams from max_ngram down to min_ngram, and proposes
 // up to `max_drafts` tokens from the most recent match of the longest matching
-// n-gram, limited to the common continuation prefix of every earlier match of
-// that same n-gram within the window. A zero common prefix returns no proposals
-// without trying shorter n-grams; a unique match keeps its original continuation.
+// n-gram (its continuation periodic past the history's end,
+// PeriodicContinuation), limited to the common continuation prefix of every
+// earlier match of that same n-gram within the window. A zero common prefix
+// returns no proposals without trying shorter n-grams; a unique match keeps its
+// original continuation.
 // A direct scan (O(window) per n): the reference HistoryIndex is tested
 // against, and the rule for experiments that vary the n-gram bounds.
 std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
@@ -69,7 +80,8 @@ struct HistoryMatch {
 // ProposeHistoryCopyDrafts' rule over a whole context, as hash chains of
 // every n-gram (n = 4..8) ending at each position, newest first: the
 // longest suffix n-gram with an earlier occurrence proposes the most recent
-// occurrence's continuation, cut to the common prefix of the `recent` most
+// occurrence's continuation (periodic past the history's end, unless a
+// `query_suffix` is queried), cut to the common prefix of the `recent` most
 // recent occurrences' (8 by default; HDraft-a,
 // docs/experiments/m35-hdraft/); an ambiguous longest n-gram proposes
 // nothing. In the n = 8 chain, each matching candidate's actual backward

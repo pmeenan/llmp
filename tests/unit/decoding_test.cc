@@ -5747,6 +5747,54 @@ TEST_F(DenseVerifyDecodingTest, VerifyBucketCostsSelfCapsOnSteepFp8Cliff) {
   }
 }
 
+// M6 F50: one slow first 8-row sample (a cold replay or a neighbour's work)
+// must not lock a fully accepting history stream at 4 rows for the rest of a
+// service. The unsettled bucket is probed again, weighed by what its
+// neighbours predict, and wins once its steady cost is measured.
+TEST_F(DenseVerifyDecodingTest, VerifyBucketCostsReprobeSlowFirstSample) {
+  auto policy = Policy();
+  policy.history_propose_match = [](std::uint32_t, std::span<const std::int32_t>,
+                                    std::span<const std::int32_t> drafted, std::size_t want,
+                                    std::size_t, std::size_t) -> en::HistoryProposal {
+    if (!drafted.empty()) return {};
+    return {.tokens = std::vector<std::int32_t>(want, 77),
+            .match_len = 16U,
+            .source = llmp::execution::ProposalSource::kHistoryCopy};
+  };
+  policy.judge = [](std::uint32_t, std::uint32_t, std::span<const std::int32_t> verified,
+                    std::span<const std::byte>) -> std::expected<en::Verdict, std::string> {
+    en::Verdict v;
+    v.keep = static_cast<std::uint32_t>(verified.size());
+    for (std::size_t r = 1; r < verified.size(); ++r) v.tokens.push_back(verified[r]);
+    v.tokens.push_back(88);
+    return v;
+  };
+
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {},
+                 .history_depth = 15,
+                 .adaptive_history = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 1> prompts{32};
+  Prefill(prompts, &o);
+
+  for (int i = 0; i < 2; ++i) {
+    o.ObserveVerifyOnlyCost(1U, 32U, 0U, 26.0);
+    o.ObserveVerifyOnlyCost(1U, 32U, 3U, 37.0);
+  }
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 110.0);  // cold first 8-row wave
+  const auto probe = Unit(o, {0});
+  ASSERT_FALSE(probe.outcomes[0].refusal);
+  EXPECT_EQ(probe.outcomes[0].proposed.size(), 7U);
+
+  o.ObserveVerifyOnlyCost(1U, 32U, 7U, 54.0);  // its steady cost
+  for (int step = 0; step < 3; ++step) {
+    const auto r = Unit(o, {0});
+    ASSERT_FALSE(r.outcomes[0].refusal);
+    EXPECT_EQ(r.outcomes[0].proposed.size(), 7U) << step;
+  }
+}
+
 class DenseVerifyDecodingTest4 : public DecodingTest4 {
  protected:
   std::uint32_t MaxVerifyRows() const override { return 16; }
@@ -6029,7 +6077,15 @@ TEST_F(DenseVerifyDecodingTest4, DrafterlessC4MoECalibratesPlainBaselineAndDrops
   }
   EXPECT_TRUE(o.verify_buckets().IsObserved(4U, 0U, 0U));
 
-  // Steps 3..8: both b=0 (10 ms) and b=3 (25 ms) are calibrated -> weak matches
+  // Step 3: b=3 has one sample (the cold step 1), so it is confirmed once
+  // before it counts as settled (a slow first sample must not price a bucket
+  // out, M6 F50).
+  EXPECT_FALSE(o.verify_buckets().IsSettled(4U, 0U, 2U));
+  const auto r3 = run_wave();
+  EXPECT_EQ(r3.outcomes[0].verified_rows, 4U);
+  EXPECT_TRUE(o.verify_buckets().IsSettled(4U, 0U, 2U));
+
+  // Steps 4..9: both b=0 (10 ms) and b=3 (25 ms) are calibrated -> weak matches
   // stay on plain (1 row) instead of paying 2.5x MoE verify cost for ~1.45 kept.
   for (int iter = 0; iter < 6; ++iter) {
     const auto r = run_wave();
@@ -6083,10 +6139,11 @@ TEST_F(DenseVerifyDecodingTest4, HistoryPrefersPlainRoutesWeakMoEC4WavesToPlainD
   // Before bucket[0] is observed, HistoryPrefersPlain is false so baseline calibration runs.
   EXPECT_FALSE(o.HistoryPrefersPlain(work));
   o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
+  o.ObserveVerifyOnlyCost(4U, 32U, 3U, 25.0);
   EXPECT_FALSE(o.HistoryPrefersPlain(work));
 
-  // Once bucket[0] is observed from RunPlain (10 ms vs 25 ms for 4-row MoE verify),
-  // weak ragged matches (only 2 of 4 slots proposing) prefer plain decode.
+  // Once bucket[0] is observed from RunPlain (10 ms vs 25 ms for 4-row MoE verify,
+  // settled), weak ragged matches (only 2 of 4 slots proposing) prefer plain decode.
   o.ObserveVerifyOnlyCost(4U, 32U, 0U, 10.0);
   EXPECT_TRUE(o.HistoryPrefersPlain(work));
 

@@ -58,6 +58,80 @@ so a drop now reports as a drop and not as a digest mismatch.
 worth writing back under the value gate. When a policy changes whether state
 is kept, grep every suite that compares state across a swap
 (`SaveSnapshot`, `SnapshotDigest`), not only the suites in the changed area.
+
+## RE-133: History drafts proposed one period of a short-period run, not a verify's width  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, main at `e542f9345`, `spark-native` narrowed
+to sm_121; DeepSeek V4 Flash 0731 UD-Q2_K_XL (`a7d4b845…`) alone, C1 literal
+completions of 2,700 tokens, history drafts only (`history_rows` 7; M6 fix
+batch 7, F49).
+
+**Observed:** S3 saw DeepSeek take 34.6, 50.3 or 70.7 s of compute for the
+same 2,700 tokens with a fresh prompt per cell, and blamed nothing in the
+over-memory pair. It is no paging: DeepSeek alone, with nothing paged, took
+33.6–34.9 s on prompts whose greedy text repeats the pangram, 49.7 s on one
+that degenerates into `0, 0, 0, …` and 76.9–78.2 s on two that degenerate
+into `NULL, NULL, …` (1,343–1,359 waves against 341–354; plain decode takes
+about 124 s). The most repetitive text decoded slowest: `HistoryIndex`
+proposes the most recent match's continuation, and for a run of period p the
+most recent match ends p tokens before the history does, so it proposed p
+tokens (2 for `, NULL`) where 7 were wanted.
+
+**Fix:** a continuation that reaches the end of the history goes on as the
+period its match shows (`execution::PeriodicContinuation`, an overlapping
+copy as LZ77's): the suffix recurs p tokens back, so the next tokens repeat
+the last p. Agreement among the newest 8 matches still cuts it where an
+older run broke. Only the request's own history: a chained query (drafted
+tokens the index does not hold) and cross-history rings show no such period.
+The scan reference (`ProposeHistoryCopyDrafts`) follows the same rule. After
+the fix the same prompts took 30.0–34.6 s, the text unchanged. Tests:
+`HistoryDrafts.OverlappingMatchesContinueWithTheirPeriodWithinTheBudget`
+(which pinned the old one-period cut), `HistoryIndex.ShortPeriodRunDraftsTheWholeWidth`.
+
+**Impact:** every history-speculating model on degenerate or tabular output
+(repeated tokens, `0, 0`, separators, table rows of one period) decoded at
+1.5–2.5x its repetitive-text time. Not paging: S3's over-memory pair pages
+A in partially (D-008) and that stays as measured.
+
+## RE-132: One slow first sample priced a wider history verify out for the rest of a service  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, main at `e542f9345`, `spark-native` narrowed
+to sm_121; Nemotron 3.5 Bolt (`34b5d1ed…`) C1 literal completions, history
+drafts only (M6 fix batch 7, F50).
+
+**Observed:** S3's switching run saw Bolt decode its 7,000 tokens in either
+31–34 s or 39–41 s of compute, by server start, whatever the policy. The slow
+starts ran 798–802 width-1 draft-verify waves for 6,210 drafted tokens
+(7.8 a wave), the fast ones 449–451 for 6,561 (14.6): the slow ones verified
+8 rows (7 drafts) where the fast ones verified 16. Reproduced with 8 fresh
+starts of a 2,000-token request: 3 of 8 ran 400–500 waves instead of 130–210.
+A per-wave trace of `execution::VerifyBucketCosts` showed each slow start's
+first 8-row (or 16-row) verify timed at about twice its steady cost
+(99–155 ms against 54–75 ms beside other jobs), a cold first sample the
+steady-wave check (`steady_mark`, no plan or graph built in the wave) does
+not catch. That one sample stood as the bucket's cost: the existing rule
+replaced a first sample only when the second was 2.5x faster, a bucket's
+second sample comes only when it is chosen, an observed bucket was never
+explored again, and the next wider bucket's estimate was extrapolated from
+the slow one. So the stream stayed at the narrower verify for the rest of
+its band, in that service; a persisted cost was seeded as settled, so a
+slow one would have carried across restarts too.
+
+**Fix:** a bucket settles at its second sample; until then it keeps the
+faster of its samples (timing noise only slows a wave), the drafterless
+exploration (`DecodingOrchestrator`'s two loops) probes an unsettled bucket
+again as if unobserved, weighed by what the other buckets predict
+(`ProbeEstimateMs`), and a persisted cost seeds a bucket as one sample, so a
+new service confirms it once. With the fix the same 8 starts all ran 130–148
+waves. Tests: `VerifyBucketCostsTest.SlowFirstSampleStaysUnsettledAndProbesByItsNeighbours`,
+`DenseVerifyDecodingTest.VerifyBucketCostsReprobeSlowFirstSample`.
+
+**Impact:** every drafterless history-speculating model (Bolt, DeepSeek V4,
+Gemma, Llama, Qwen 2): a third of starts lost up to a fifth of their C1 decode
+rate on repetitive text. An unsettled bucket costs one confirming wave a
+service. `VerifyWidthSelector` (drafter models) keeps the old 2.5x
+first-sample rule; its periodic probes re-measure, so it was left as is.
+
 ## RE-130: Under `-fno-exceptions` a failed `std::expected::value()` aborts with no message, and GPU test fixtures call it on every fence  (2026-12-18, status: worked-around)
 
 **Environment:** `spark`, GB10, a loaded `ctest -j 8` of `GgmlExtOpsTest`,

@@ -14,6 +14,10 @@
 
 namespace llmp::execution {
 
+std::size_t PeriodicContinuation(std::size_t available, std::size_t k) {
+  return available == 0 ? k : k % available;
+}
+
 std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
                                                     std::size_t max_drafts, std::size_t window,
                                                     std::size_t max_ngram, std::size_t min_ngram) {
@@ -36,12 +40,12 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
           history.subspan(static_cast<std::size_t>(j - static_cast<std::ptrdiff_t>(n) + 1), n);
       if (std::equal(suffix.begin(), suffix.end(), candidate.begin())) {
         const auto match_end = static_cast<std::size_t>(j);
-        const std::size_t available = total - (match_end + 1);
-        std::size_t count = std::min(max_drafts, available);
-        if (count == 0) {
-          continue;
-        }
-        // Older matches end earlier, so each has at least this many continuation tokens.
+        // A continuation that reaches the end of the history goes on as the
+        // period the match shows (PeriodicContinuation).
+        const auto next = [&](std::size_t end, std::size_t k) {
+          return history[end + 1 + PeriodicContinuation(total - (end + 1), k)];
+        };
+        std::size_t count = max_drafts;
         // Keep the most recent continuation only where every same-length match agrees.
         for (std::ptrdiff_t older = j - 1; older >= j_min; --older) {
           const auto earlier = history.subspan(
@@ -49,10 +53,9 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
           if (!std::equal(suffix.begin(), suffix.end(), earlier.begin())) {
             continue;
           }
-          const std::size_t continuation = static_cast<std::size_t>(older) + 1;
+          const auto older_end = static_cast<std::size_t>(older);
           std::size_t common = 0;
-          while (common < count &&
-                 history[match_end + 1 + common] == history[continuation + common]) {
+          while (common < count && next(match_end, common) == next(older_end, common)) {
             ++common;
           }
           count = common;
@@ -64,7 +67,7 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
         proposals.reserve(count);
         for (std::size_t k = 0; k < count; ++k) {
           proposals.push_back(DraftProposal{
-              .token = history[match_end + 1 + k],
+              .token = next(match_end, k),
               .source = ProposalSource::kHistoryCopy,
               .confidence = 1.0F,
           });
@@ -205,6 +208,15 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
 
   const std::size_t stop = history.size();
   const std::int32_t* q_last = query.data() + q_len - 1;
+  // The history's own suffix recurs `stop - (end + 1)` tokens back at a
+  // match ending at `end`, so its continuation goes on past the history's
+  // end as that period (PeriodicContinuation). A separate query (a chained
+  // suffix with drafted tokens) shows no period of the history: its
+  // continuation ends with the history.
+  const bool periodic = opts.query_suffix.empty();
+  const auto next = [&](std::size_t end, std::size_t k) {
+    return history[end + 1 + (periodic ? PeriodicContinuation(stop - (end + 1), k) : k)];
+  };
 
   for (std::size_t n = std::min(kMaxNgram, valid_suffix_len); n >= min_n; --n) {
     std::uint32_t link = head_[n - kMinNgram][HashGram(q_last, n) & mask_];
@@ -225,10 +237,9 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
       if (end + 1 >= stop || end + 1 < n) continue;
       if (!std::equal(q_last - (n - 1), q_last + 1, history.data() + end - (n - 1))) continue;
 
-      const std::size_t max_avail = std::min(max_drafts, stop - (end + 1));
+      const std::size_t max_avail = periodic ? max_drafts : std::min(max_drafts, stop - (end + 1));
       std::size_t avail = 0;
-      while (avail < max_avail &&
-             !IsBoundaryToken(history[end + 1 + avail], opts.excluded_tokens)) {
+      while (avail < max_avail && !IsBoundaryToken(next(end, avail), opts.excluded_tokens)) {
         ++avail;
       }
       if (avail == 0) continue;
@@ -252,7 +263,7 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
         if (count > 0) {
           const std::size_t limit = std::min(count, avail);
           std::size_t common = 0;
-          while (common < limit && history[end + 1 + common] == history[*first + 1 + common]) {
+          while (common < limit && next(end, common) == next(*first, common)) {
             ++common;
           }
           count = common;
@@ -290,7 +301,7 @@ HistoryMatch HistoryIndex::ProposeMatch(std::span<const std::int32_t> history,
       proposals.reserve(count);
       for (std::size_t k = 0; k < count; ++k) {
         proposals.push_back(DraftProposal{
-            .token = history[*first + 1 + k],
+            .token = next(*first, k),
             .source = ProposalSource::kHistoryCopy,
             .confidence = 1.0F,
         });
