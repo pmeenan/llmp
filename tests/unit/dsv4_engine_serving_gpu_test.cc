@@ -39,10 +39,12 @@
 // Every server here takes the ordinary defaults (no LLMP_DIAGNOSTIC_*
 // tuple): the automatic startup payment against the node's measured
 // headroom; one (the logit-row case) takes the speed gate's diagnostic
-// tuple instead, `auto` under a 112 GiB cap, as the service applies it. A
-// server without a drafter pins history_rows to 0 (plain waves counted one
-// token each), except the case that starts its derived default. Every test
-// needs roughly 116 GiB of headroom on a quiet host. A missing artifact fails with its reason.
+// tuple instead, `auto` under a 112 GiB cap, as the service applies it.
+// Every server pins history_rows to 0 (no history-copy drafts: plain waves
+// count one token each, and DSpark's compositions do not learn from an
+// earlier request), except the case that starts its derived default.
+// Every test needs roughly 116 GiB of headroom on a quiet host (`--gpu`).
+// A missing artifact skips with its reason.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -231,8 +233,12 @@ class Dsv4EngineBase : public testing::Test {
     entry.overrides["max_slots"] = std::int64_t{shape.slots};
     // Without a drafter these controls count exactly one token a wave;
     // history-copy speculation (a qualified verify's default) is measured by
-    // its own experiment, as in the other serving fixtures.
-    if (!shape.drafter && !shape.history) entry.overrides["history_rows"] = std::int64_t{0};
+    // its own experiment, as in the other serving fixtures. Beside DSpark the
+    // default is hybrid: a repeated request drafts from the earlier one's
+    // history (the process-wide pool), a different composition whose verify
+    // widths change the committed state's bits (RE-114, RE-135), so the
+    // bit-for-bit comparisons here pin it off too.
+    if (!shape.history) entry.overrides["history_rows"] = std::int64_t{0};
     // Diagnostic: an alias's fp4_activation_encoding for an A/B of the
     // MXFP4 layers' activation arms (G6a); unset, the default.
     if (const char* fp4 =

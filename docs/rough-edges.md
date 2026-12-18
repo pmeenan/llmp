@@ -28,6 +28,48 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-135: DeepSeek V4's bit-for-bit fixtures ran DSpark's hybrid history drafts, and a failed publication screen kept its 100 GiB server  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, main at `653ddc5ae`, `spark-native` narrowed
+to sm_121; DeepSeek V4 Flash UD-Q2_K_XL (`a7d4b845`) with DSpark (`ece99a8e`)
+and the community IQ2_XXS target; labels `models`, `models-large` (jobs
+`m6-fb9-gpu1`, `m6-fb9-gpu2`, `--gpu`).
+
+**Observed and causes:**
+
+- *History drafts beside a drafter, again (RE-105, RE-114).* Since F24 lets
+  DeepSeek start on its derived `history_rows`, the DSpark serving fixtures
+  ran hybrid (`history_rows=15 (fallback)` beside DSpark) and the publication
+  screen's plain arm drafted from history ("incomplete plain generation",
+  drafted ≠ 0). A repeated request drafts from the earlier one's history:
+  the kept-restart repeat drafted 9 vs 8 and the joined device-token arm 23
+  vs 21 with equal tokens. The state hash covers committed state, and it
+  moved legitimately: DeepSeek's verify is not row-invariant (`exact_verify`
+  off), so other verify widths change committed bits (6 of 8 first-turn rows
+  differed; the continuation from the repeat differed in every row, tokens
+  equal). With `history_rows = 0` drafts, rows, state and continuation are
+  equal, so the fixtures pin it (rule 11: exact only at a fixed composition).
+- *A failed screen kept its server.* `native_target::Run` released (leaked)
+  its owner on any failure, so the next case found 20 GiB of the node and
+  refused at start. A failed run now cancels its restore, tears its server
+  down and frees it; only an unproven teardown keeps the owner.
+- *Stale frozen digests behind the failures.* With the cause fixed, all
+  three DeepSeek frozen files differ from their 2026-11-30 record from
+  `heads.0` (the prompt's head, before any decode): M3.7..M6 numerics, not
+  bisected. They need a decode-path quality re-gate before a re-record (F59).
+- *Budget-edge four-slot case (F61).* Beside other work (a functional job)
+  the automatic budget was 109.4 GiB and slot 3's state did not fit; under
+  `--gpu` it passes at 113.4 GiB and under a 109.375 GiB cap with 0.6 GB to
+  spare. Plans and graphs (0.74 + 1.23 GiB) exceed the start's 1.07 GiB
+  step-plans allowance, and the acquisition inside a prefill batch cannot
+  reclaim them. The merge check then failed it under `--gpu` at the same
+  109.37 GiB budget (`m6-fb9-merge-test`): intermittent, open as F63.
+
+**Lesson:** every bit-for-bit fixture of a speculating model pins the
+history-draft default too, drafter or not; a test that keeps a failed owner
+to stay safe must still release what a proven teardown frees, or one failure
+becomes three.
+
 ## RE-134: A swap test's idle conversation was dropped by the spill write budget's value gate, so a digest of "retained" state changed  (2026-12-18, status: fixed)
 
 **Environment:** `spark-b`, GB10, `spark-native` narrowed to sm_121; main at

@@ -170,6 +170,12 @@ pl::Segment Seg(std::uint32_t rows, std::uint32_t past, std::uint32_t outputs,
           .greedy = greedy};
 }
 
+// The n-gram side input's media token: the checkpoint's image_token_id
+// (GGUF qwen4exp.ple.image_token_id), which an import records since
+// d334f38e0 so a media row hashes as the model's image pad token
+// (components/ple.cc); the unit fixtures' synthetic values omit it.
+constexpr std::int64_t kMediaToken = 248056;
+
 TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
   const auto& p = fm::Qwen38Flash();
   std::optional<std::vector<std::vector<std::string>>> kinds;
@@ -201,7 +207,7 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
       // The published target (SelfArt's re-import) is the fixture's native
       // spec plus what a current import records beside it: its checkpoint's
       // sampling defaults (generation_config.json), the PLE residual's input
-      // width and the n-gram side input's declared width.
+      // width, and the n-gram side input's declared width and media token.
       auto published_fixture = fixture.model;
       auto& stage = published_fixture.stages.front();
       stage.sampling = {.temperature = 1.0, .top_p = 0.95, .top_k = 20};
@@ -219,6 +225,7 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
       ASSERT_EQ(ple, 1U);
       ASSERT_EQ(stage.side.size(), 1U);
       add(stage.side.front().source.params, "declared_width", 2560);
+      add(stage.side.front().source.params, "media_token", kMediaToken);
       EXPECT_EQ(sp::ToJson(t->spec), sp::ToJson(published_fixture));
       ASSERT_EQ(tensors.size(), fixture.source.tensors.size());
       for (const sp::SourceTensor& s : tensors) {
@@ -251,6 +258,10 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
       const auto sampling = GgufSamplingDefaults(t->opened.artifact);
       ASSERT_TRUE(sampling.has_value()) << sampling.error();
       fixture->stages.front().sampling = *sampling;
+      ASSERT_EQ(fixture->stages.front().side.size(), 1U);
+      auto& media = fixture->stages.front().side.front().source.params;
+      media.push_back({.name = "media_token", .value = kMediaToken});
+      std::ranges::sort(media, {}, &sp::Param::name);
       EXPECT_EQ(sp::ToJson(t->spec), sp::ToJson(*fixture));
     }
     // The M3 runner's state, and every target step kind builds.

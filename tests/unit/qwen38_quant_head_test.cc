@@ -6,7 +6,11 @@
 // data), authenticated here by their pinned SHA-256. The fixture is the
 // standing models directory's references/qwen-q4-head/operand-fixture-v2
 // (LLMP_TEST_MODELS, else $HOME/.local/share/llmp, as v1_frozen.h's
-// StandingModelsDir), or LLMP_Q4_HEAD_FIXTURE; a models run without it fails.
+// StandingModelsDir), or LLMP_Q4_HEAD_FIXTURE. It was lost with the Sparks'
+// references (RE-113) and has no recipe yet (F23): while nothing is at its
+// path the test skips as a lost reference input, which tools/models-split
+// reports as an unexpected skip; a directory there that does not
+// authenticate still fails.
 // v2 was v1 (docs/experiments/qwen38-quantized-draft-head/) with its two
 // expected head files re-recorded from these kernels after GB10's upstream
 // scalar VecQ schedule for Q4_1 (4533033c) moved them by at most 1.9e-6 with
@@ -50,6 +54,7 @@
 #include "kernels/ggml/vecq.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+#include "v1_frozen.h"
 
 namespace {
 namespace kg = llmp::kernels::ggml;
@@ -109,6 +114,8 @@ class Qwen38QuantHeadTest : public ::testing::Test {
 
   void SetUp() override {
     fixture = FixtureDir();
+    if (const auto lost = llmp::test_support::LostReferenceInput(fixture.string()); !lost.empty())
+      GTEST_SKIP() << lost;
     ASSERT_TRUE(std::filesystem::is_directory(fixture))
         << "no selected-head operand fixture at " << fixture << " (LLMP_Q4_HEAD_FIXTURE)";
     for (const Operand& operand : kFixture) {

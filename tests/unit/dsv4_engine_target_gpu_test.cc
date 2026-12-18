@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <span>
 #include <string>
@@ -300,6 +301,12 @@ std::expected<std::unique_ptr<Owner>, std::string> Run(const fs::path& store, st
   entry.overrides["context"] = std::int64_t{kContext};
   entry.overrides["prefill_chunk"] = std::int64_t{kChunk};
   entry.overrides["max_slots"] = std::int64_t{1};
+  // A fixed composition (RE-114, RE-135): no history-copy drafts (a
+  // qualified verify's derived default since F24, hybrid beside DSpark),
+  // so the plain arm decodes one token a wave; the DSpark arm's waves are
+  // forced speculative, as its frozen draft counts need every turn to draft.
+  entry.overrides["history_rows"] = std::int64_t{0};
+  if (!drafter.empty()) entry.overrides["wave_form"] = std::string("speculative");
   life->config.models.push_back(std::move(entry));
   life->options.diagnostic_auto_startup = true;
   // DSpark's weights and state need the node's full 112 GiB (the speed gate's cap).
@@ -359,9 +366,13 @@ std::expected<std::unique_ptr<Owner>, std::string> Run(const fs::path& store, st
       if (generation.tokens.size() != 8 || generation.logits.size() != 8 ||
           (drafter.empty() ? generation.drafted != 0 : generation.drafted == 0) ||
           generation.stopped || generation.cancelled)
-        return std::unexpected(drafter.empty()
-                                   ? "native target returned incomplete plain generation"
-                                   : "native target did not speculate with its drafter");
+        return std::unexpected(std::format(
+            "native target turn {}: {} ({} tokens, {} rows, {} drafted, stopped {}, cancelled {})",
+            turn,
+            drafter.empty() ? "an incomplete or speculative plain generation"
+                            : "an incomplete generation or no drafts from its drafter",
+            generation.tokens.size(), generation.logits.size(), generation.drafted,
+            generation.stopped, generation.cancelled));
       life->result.history[turn] = (*branch)->history();
       auto state = ReadState(*life, *model);
       if (!state) return std::unexpected(state.error());
@@ -405,9 +416,30 @@ std::expected<std::unique_ptr<Owner>, std::string> Run(const fs::path& store, st
     return life->server->EndRequestBranches(*model);
   }();
   if (!completed) {
+    // A failed run releases what it holds when its server tears down
+    // proven, so the next case starts on a free node; only an unproven
+    // teardown keeps the owner (never destroyed with work in flight).
     const auto error = completed.error();
-    std::ignore = life.release();
-    return std::unexpected(error + "; complete failed owner retained");
+    if (life->restoration) {
+      if (!life->restoration->done()) life->restoration->Cancel();
+      if (!life->restoration->done()) {
+        std::ignore = life.release();
+        return std::unexpected(error + "; failed owner retained with its restore unfinished");
+      }
+      // A done session always finishes; its status repeats the run's own
+      // error (already in `error`), so it is not a reason to keep the owner.
+      std::ignore = life->restoration->Finish();
+      life->restoration.reset();
+    }
+    if (auto retired = life->server->TearDown(); !retired) {
+      std::ignore = life.release();
+      return std::unexpected(
+          error + "; failed owner retained after an unproven teardown: " + retired.error());
+    }
+    life->observations.reset();  // its catalog charge, before the node goes
+    life->server.reset();
+    fs::remove_all(life->scratch, ec);
+    return std::unexpected(error);
   }
   if (auto retired = life->server->TearDown(); !retired) {
     const auto error = retired.error();

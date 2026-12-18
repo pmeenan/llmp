@@ -1443,7 +1443,8 @@ if(LLMP_CUDA)
   add_executable(qwen38_quant_head_test qwen38_quant_head_test.cc)
   target_include_directories(qwen38_quant_head_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(qwen38_quant_head_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
+  target_link_libraries(qwen38_quant_head_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
+                                                       llmp_test_v1_frozen)
   llmp_gpu_gtest(qwen38_quant_head_test MODELS)
 
   # The fast plan's ds4 prefill stage mechanisms (docs/experiments/
