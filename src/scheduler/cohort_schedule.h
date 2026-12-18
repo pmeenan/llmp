@@ -90,6 +90,38 @@ enum class CohortGate : std::uint8_t {
 // work and the model is not `resident`.
 CohortGate GateCohortUnit(std::span<const GatedMember> members, bool resident);
 
+// ------------------------------------------------------ concurrent lanes
+
+// One lane's next unit (M6 P4b, P4c: each co-resident model's cohort its own
+// lane), as the lane choice below sees it.
+struct LaneUnit {
+  bool waits = false;    // only a media fit or its readers: no work now
+  bool media = false;    // of those, it waits on a media fit
+  bool swap = false;     // its model's activation (runs alone)
+  bool prefill = false;  // a prompt chunk: compute-bound, runs alone
+};
+// The lanes whose units the next unit runs, in lane order: several
+// overlapped (each lane's step in flight beside the others'), or one.
+struct LaneChoice {
+  std::vector<std::size_t> lanes;
+  bool overlapped = false;
+  // After an overlapped unit, the lane whose turn comes next: the first
+  // left out with work (a prefill) in rotation order. None: the rotation
+  // resumes after the overlapped lanes.
+  std::optional<std::size_t> next;
+};
+// The rotation starts at `start` (the lane after the one that ran last): its
+// first lane with work runs, as lanes exist only with ServingOptions::
+// overlapped_lanes on. A lane whose unit is a swap runs alone first (an
+// activation, once as its lane forms); otherwise, when the rotation's lane
+// decodes (a decode step or output), every lane with work that decodes runs
+// in one overlapped unit when there are two or more. A prefill runs alone,
+// in its turn: compute-bound, it gained nothing beside another lane and
+// delayed both models' first tokens (M6 P4c, GB10); a prefill left out of an
+// overlapped unit runs next (LaneChoice::next). With no lane with work,
+// the first that waits on a media fit runs, else the rotation's first.
+LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start);
+
 // ------------------------------------------------ compatible group batching
 
 // One candidate request competing for admission into a batched execution cohort

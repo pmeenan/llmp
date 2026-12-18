@@ -55,13 +55,27 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   }
   auto& model = static_cast<Llm&>(*server_.Find(request.options.model));
-  if (cohort_model_ != nullptr && cohort_model_ != &model) {
+  // A model without a lane forms one beside the running lanes only as a
+  // concurrent cohort (M6 P4b); otherwise it waits for their turn to end.
+  if (FindLane(model) == nullptr && !lanes_.empty() && !Concurrent(model.name())) {
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   }
+  lane_ = LaneFor(model);
+  // A lane that gets no member here goes again.
+  struct Unclaimed {
+    Unclaimed(NodeBackend& b, Lane& l) : backend(b), lane(l) {}
+    Unclaimed(const Unclaimed&) = delete;
+    Unclaimed& operator=(const Unclaimed&) = delete;
+    Unclaimed(Unclaimed&&) = delete;
+    Unclaimed& operator=(Unclaimed&&) = delete;
+    ~Unclaimed() { backend.DropEmptyLane(lane); }
+    NodeBackend& backend;
+    Lane& lane;
+  } unclaimed(*this, *lane_);
   const auto claimed =
-      std::ranges::count_if(cohort_, [](const ChatWork* frame) { return frame != nullptr; });
+      std::ranges::count_if(lane_->cohort, [](const ChatWork* frame) { return frame != nullptr; });
   if (static_cast<std::size_t>(claimed) >= model.generation_wave_capacity() ||
-      std::ranges::find(cohort_, nullptr) == cohort_.end()) {
+      std::ranges::find(lane_->cohort, nullptr) == lane_->cohort.end()) {
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   }
   // Members waiting for state capacity come first (FIFO): a new prompt
@@ -71,7 +85,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   }
   // A request already found no memory for a slot waits for a peer to
   // retire before it is looked at again (below).
-  if (memory_wait_.Blocked(static_cast<std::size_t>(claimed))) {
+  if (lane_->memory_wait.Blocked(static_cast<std::size_t>(claimed))) {
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   }
   // A request that yielded its place continues from its generation so far
@@ -144,12 +158,12 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // empty branch (independent of Clear() timestamps), then the least
   // recently used idle branch, so a new conversation does not discard
   // an idle one's state while an empty branch is free.
-  std::size_t slot = cohort_.size();
+  std::size_t slot = lane_->cohort.size();
   std::size_t best = 0;
   bool best_empty = false;
   Clock::time_point best_used;
-  for (std::size_t i = 0; i < model.branches() && i < cohort_.size(); ++i) {
-    if (cohort_[i] != nullptr) {
+  for (std::size_t i = 0; i < model.branches() && i < lane_->cohort.size(); ++i) {
+    if (lane_->cohort[i] != nullptr) {
       continue;
     }
     auto branch = model.branch(i);
@@ -165,7 +179,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     const std::size_t reusable = literal != nullptr ? 0 : model.ReusablePrefix(**branch, wanted);
     const bool empty = !(*branch)->HasRetainedState();
     const Clock::time_point used = model.LastUsed(**branch);
-    const bool better = slot == cohort_.size() || reusable > best ||
+    const bool better = slot == lane_->cohort.size() || reusable > best ||
                         (reusable == best &&
                          ((empty && !best_empty) || (!empty && !best_empty && used < best_used)));
     if (better) {
@@ -175,7 +189,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       best_used = used;
     }
   }
-  if (slot == cohort_.size()) {
+  if (slot == lane_->cohort.size()) {
     return defer();
   }
   auto branch = model.branch(slot);
@@ -189,11 +203,13 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // plans and graphs dropped). Otherwise it waits first in the queue until
   // a peer retires. A lone request always starts: the capacity policy
   // governs it as before.
-  if (claimed != 0 && server_.resident() == &model) {
+  // Measured only once its model runs (its lane ready): a request for a
+  // model still to be swapped in joins its peers as P4a's did.
+  if (claimed != 0 && server_.LaneReady(model)) {
     // An estimate that failed is no estimate of nothing: the request is
     // refused, not admitted for room the budget may lack.
     auto needed = PromptStateToCome(model, **branch, rendered->tokens().size());
-    for (const ChatWork* peer : cohort_) {
+    for (const ChatWork* peer : lane_->cohort) {
       if (needed && peer != nullptr && !peer->terminal() &&
           (peer->stage == ChatWork::Stage::kPrompt || peer->stage == ChatWork::Stage::kMedia)) {
         auto more = PromptStateToCome(model, peer->branch, peer->rendered.tokens().size());
@@ -205,7 +221,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
           500, "the request's state could not be measured for a request slot: " + needed.error()));
     }
     if (*needed != 0 && !server_.RoomFor(*needed, "a request slot", *branch)) {
-      memory_wait_.NoRoom();
+      lane_->memory_wait.NoRoom();
       Say(log_, std::format("{}'s request waits for memory for a request slot: {:.1f} MiB of "
                             "prompt state to come for {} tokens beside {} active requests",
                             model.name(), static_cast<double>(*needed) / (1U << 20U),
@@ -233,6 +249,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     frame->resume = !resume->generation.tokens.empty();
     frame->continued = true;
     frame->switch_restore = resume->held_branch != nullptr;
+    frame->concurrent = resume->concurrent;
     frame->time_sliced = resume->time_sliced;
     frame->resume_tokens = resume->history;
     frame->generation = resume->generation;
@@ -298,17 +315,351 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     frame->Cancel();  // retired normally; no native unit has run
   }
   frame->admitted = ++admissions_;
-  cohort_model_ = &model;
-  cohort_[slot] = frame.get();
+  lane_->model = &model;
+  lane_->cohort[slot] = frame.get();
   return std::unique_ptr<api::CooperativeBackend::Work>(std::move(frame));
 }
 
-std::string ExecutionReport(std::string_view media_fit, bool time_sliced) {
-  return std::format(R"({}{}"execution":{{"time_sliced":{}}})", media_fit,
-                     media_fit.empty() ? "" : ",", time_sliced);
+std::string ExecutionReport(std::string_view media_fit, bool concurrent, bool time_sliced) {
+  // "concurrent" only when it ran beside another lane (the off-by-default
+  // overlapped lanes arm, M6 P4c): the default response stays as P4b2 left it.
+  return std::format(R"({}{}"execution":{{{}"time_sliced":{}}})", media_fit,
+                     media_fit.empty() ? "" : ",", concurrent ? R"("concurrent":true,)" : "",
+                     time_sliced);
 }
 
+NodeBackend::Lane* NodeBackend::FindLane(const Llm& model) {
+  const auto at = std::ranges::find(lanes_, &model, &Lane::model);
+  return at == lanes_.end() ? nullptr : &*at;
+}
+
+void NodeBackend::DropEmptyLane(Lane& lane) {
+  if (std::ranges::any_of(lane.cohort, [](const ChatWork* frame) { return frame != nullptr; }))
+    return;
+  server_.EndLane(*lane.model);
+  if (lane_ == &lane) lane_ = nullptr;
+  if (last_lane_ == &lane) last_lane_ = nullptr;
+  std::erase_if(split_, [&](const auto& entry) { return entry.first == &lane; });
+  std::erase(overlap_, &lane);
+  if (overlap_next_ == &lane) overlap_next_ = nullptr;
+  lanes_.remove_if([&](const Lane& other) { return &other == &lane; });
+}
+
+NodeBackend::Lane* NodeBackend::LaneFor(Llm& model) {
+  if (Lane* lane = FindLane(model); lane != nullptr) return lane;
+  lanes_.push_back(Lane{.model = &model});
+  server_.BeginLane(model);
+  return &lanes_.back();
+}
+
+bool NodeBackend::Concurrent(std::string_view model) const {
+  if (!server_.overlapped_lanes()) return false;
+  const auto& models = server_.models();
+  const auto found =
+      std::ranges::find_if(models, [&](const auto& m) { return m->name() == model; });
+  if (found == models.end() || !(*found)->llm() || !(*found)->residency().active) return false;
+  return std::ranges::all_of(lanes_,
+                             [](const Lane& lane) { return lane.model->residency().active; });
+}
+
+std::expected<void, std::string> NodeBackend::SplitLanes(
+    std::span<api::CooperativeBackend::Work* const> work) {
+  for (auto& [lane, members] : split_) members.clear();
+  for (auto* base : work) {
+    if (base == nullptr) return std::unexpected("the chat cohort has a null owner");
+    const auto& frame = static_cast<const ChatWork&>(*base);
+    if (&frame.owner != this) return std::unexpected("the chat cohort has a foreign owner");
+    Lane* lane = FindLane(frame.model);
+    if (lane == nullptr) return std::unexpected("a chat owner has no lane");
+    auto at = std::ranges::find(split_, lane, &decltype(split_)::value_type::first);
+    if (at == split_.end()) {
+      split_.emplace_back(lane, std::vector<api::CooperativeBackend::Work*>{});
+      at = std::prev(split_.end());
+    }
+    at->second.push_back(base);
+  }
+  // Only lanes with members in this unit, in lanes_' order (the rotation's).
+  std::erase_if(split_, [](const auto& entry) { return entry.second.empty(); });
+  std::ranges::sort(split_, [this](const auto& a, const auto& b) {
+    const auto index = [this](const Lane* lane) {
+      return std::ranges::distance(
+          lanes_.begin(), std::ranges::find_if(lanes_, [&](const Lane& l) { return &l == lane; }));
+    };
+    return index(a.first) < index(b.first);
+  });
+  if (split_.empty())
+    return std::unexpected("the chat cohort has no active model or exceeds its bound");
+  return {};
+}
+
+NodeBackend::Selection NodeBackend::TakeSelection() {
+  Selection taken{.prompt = std::exchange(selected_prompt_, nullptr),
+                  .prefill = std::exchange(selected_prefill_, {}),
+                  .prefill_count = std::exchange(selected_prefill_count_, 0),
+                  .decode = std::exchange(selected_decode_, {}),
+                  .output = std::exchange(selected_output_, {}),
+                  .swap = std::exchange(selected_swap_, false),
+                  .media_wait = std::exchange(selected_media_wait_, false)};
+  return taken;
+}
+
+void NodeBackend::PutSelection(Selection&& selection) {
+  selected_prompt_ = selection.prompt;
+  selected_prefill_ = selection.prefill;
+  selected_prefill_count_ = selection.prefill_count;
+  selected_decode_ = std::move(selection.decode);
+  selected_output_ = std::move(selection.output);
+  selected_swap_ = selection.swap;
+  selected_media_wait_ = selection.media_wait;
+  selection = {};
+}
+
+// Concurrent cohorts (M6 P4b): every lane's members come in `work`. With
+// two or more lanes whose units decode now (a decode step or output, not a
+// prefill, a swap, a media wait or a pause) and the rotation's lane among
+// them, their units overlap (M6 P4c: AdvanceOverlapped, scheduler::
+// ChooseLanes). Otherwise one lane's unit runs: the lanes take turns, each completed unit
+// handing the next to the lane after the one that ran last that has work
+// (a lane whose members all wait for their readers, or only for a media
+// fit, goes on only when no other lane has work).
 std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
+    std::span<api::CooperativeBackend::Work* const> work) {
+  for (Lane* held : std::exchange(overlap_, {})) held->selected = {};
+  overlap_next_ = nullptr;
+  if (auto split = SplitLanes(work); !split) return std::unexpected(split.error());
+  if (split_.size() == 1) {
+    lane_ = split_.front().first;
+    return LaneUnit(split_.front().second);
+  }
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < split_.size(); ++i)
+    if (split_[i].first == last_lane_) start = i + 1;
+  // Each lane's unit, its selection held in the lane.
+  std::vector<api::CooperativeBackend::Unit> units;
+  units.reserve(split_.size());
+  for (auto& [lane, members] : split_) {
+    lane_ = lane;
+    auto unit = LaneUnit(members);
+    if (!unit) {
+      for (auto& [held, unused] : split_) held->selected = {};
+      return unit;
+    }
+    lane->selected = TakeSelection();
+    units.push_back(*unit);
+  }
+  // The lanes whose units run (scheduler::ChooseLanes): overlapped, or one
+  // in turn.
+  std::vector<scheduler::LaneUnit> kinds;
+  for (std::size_t i = 0; i < split_.size(); ++i) {
+    const Selection& selected = split_[i].first->selected;
+    kinds.push_back({.waits = selected.media_wait || units[i].phase == Phase::kPaused,
+                     .media = selected.media_wait,
+                     .swap = selected.swap,
+                     .prefill = units[i].phase == Phase::kPrefill});
+  }
+  const scheduler::LaneChoice choice = scheduler::ChooseLanes(kinds, start);
+  for (std::size_t i = 0; i < split_.size(); ++i)
+    if (std::ranges::find(choice.lanes, i) == choice.lanes.end()) split_[i].first->selected = {};
+  if (choice.overlapped) {
+    // A decode unit (only decoding lanes overlap), its expected time their
+    // sum's (a bound: overlapped, they take no longer).
+    api::CooperativeBackend::Unit combined{
+        .phase = Phase::kDecode, .expected_seconds = 0, .advances_request = false};
+    for (const std::size_t i : choice.lanes) {
+      overlap_.push_back(split_[i].first);
+      split_[i].first->expected_seconds = units[i].expected_seconds;
+      combined.expected_seconds += units[i].expected_seconds;
+      combined.advances_request = combined.advances_request || units[i].advances_request;
+    }
+    // The slowest step outermost: the others' units run, and go on, while
+    // it is in flight.
+    std::ranges::stable_sort(overlap_, std::ranges::greater{}, &Lane::expected_seconds);
+    lane_ = overlap_.front();
+    overlap_next_ = choice.next ? split_[*choice.next].first : nullptr;
+    return combined;
+  }
+  const std::size_t i = choice.lanes.front();
+  lane_ = split_[i].first;
+  PutSelection(std::move(lane_->selected));
+  return units[i];
+}
+
+std::expected<void, std::string> NodeBackend::Advance(
+    std::span<api::CooperativeBackend::Work* const> work) {
+  server_.TouchActivity();
+  if (auto split = SplitLanes(work); !split) return split;
+  if (!overlap_.empty()) {
+    for (Lane* lane : overlap_) {
+      if (std::ranges::find(split_, lane, &decltype(split_)::value_type::first) == split_.end())
+        return std::unexpected("advancing overlapped lanes without their members");
+    }
+    // Each lane's host times hold the others' work while they overlap: no
+    // calibration sample comes from them (Llm::HoldSamples).
+    for (Lane* lane : overlap_) lane->model->HoldSamples(true);
+    auto advanced = AdvanceOverlapped(0);
+    for (Lane* lane : overlap_) lane->model->HoldSamples(false);
+    // A lane left out (a prefill's) has its turn next (LaneChoice::next):
+    // the rotation resumes at it. Otherwise it goes on after the last of
+    // them in lane order.
+    const auto next = std::ranges::find(split_, std::exchange(overlap_next_, nullptr),
+                                        &decltype(split_)::value_type::first);
+    if (next != split_.end()) {
+      last_lane_ = next == split_.begin() ? split_.back().first : std::prev(next)->first;
+    } else {
+      for (const auto& entry : split_)
+        if (std::ranges::find(overlap_, entry.first) != overlap_.end()) last_lane_ = entry.first;
+    }
+    for (Lane* held : std::exchange(overlap_, {})) held->selected = {};
+    return advanced;
+  }
+  const auto at = std::ranges::find(split_, lane_, &decltype(split_)::value_type::first);
+  if (lane_ == nullptr || at == split_.end())
+    return std::unexpected("advancing chat without its declared lane");
+  return AdvanceOne(*lane_);
+}
+
+std::expected<void, std::string> NodeBackend::AdvanceOverlapped(std::size_t i) {
+  Lane& lane = *overlap_[i];
+  PutSelection(std::move(lane.selected));
+  if (i + 1 == overlap_.size()) return AdvanceOne(lane);
+  std::optional<std::expected<void, std::string>> rest;
+  std::expected<void, std::string> own;
+  {
+    // Once this lane's step is queued (on the driver, inside the node's step
+    // and before its wait), the next lanes' units begin beside it. Their
+    // selections and the running model are this lane's again after them.
+    bool beside_outer = false;
+    const engine::PagedNode::ScopedStepOverlap beside(
+        server_.node(), [this, i, &lane, &rest, &beside_outer] {
+          Selection held = TakeSelection();
+          const engine::PagedNode& node = server_.node();
+          // A nested unit counts, and its members and this lane's report that
+          // they ran concurrently, only when it queued a step while this lane's
+          // was still on the device (PagedNode::concurrent_steps).
+          const auto nested = [&] {
+            const std::uint64_t before = node.concurrent_steps();
+            rest = AdvanceOverlapped(i + 1);
+            if (node.concurrent_steps() == before) return;
+            ++overlapped_units_;
+            MarkBeside(i + 1, overlap_.size());
+            beside_outer = true;
+          };
+          nested();
+          // This lane's step still in flight: the lanes beside it go on with
+          // their next device units, not held to its pace.
+          while (*rest && !server_.node().OverlappedStepDone() && ReselectBeside(i + 1)) nested();
+          lane_ = &lane;
+          PutSelection(std::move(held));
+          if (auto back = server_.RunLane(*lane.model); !back && *rest)
+            rest = std::unexpected(back.error());
+        });
+    own = AdvanceOne(lane);
+    // This lane's members in its unit ran beside the nested ones.
+    if (beside_outer) MarkBeside(i, i + 1);
+  }
+  // A lane that failed launches nothing more against the node; a unit its
+  // hook already ran is settled (it ran to its end inside the hook).
+  if (!own) return own;
+  if (!rest) rest = AdvanceOverlapped(i + 1);  // this lane queued no step
+  return *rest;
+}
+
+void NodeBackend::MarkBeside(std::size_t from, std::size_t to) {
+  for (std::size_t k = from; k < to; ++k) {
+    const auto at = std::ranges::find(split_, overlap_[k], &decltype(split_)::value_type::first);
+    if (at == split_.end()) continue;
+    for (auto* base : at->second) {
+      auto& frame = static_cast<ChatWork&>(*base);
+      if (frame.in_unit) frame.ran_beside = true;
+    }
+  }
+}
+
+bool NodeBackend::ReselectBeside(std::size_t i) {
+  const auto drop = [this, i](std::size_t end) {
+    for (std::size_t k = i; k < end; ++k) overlap_[k]->selected = {};
+    (void)TakeSelection();
+    return false;
+  };
+  for (std::size_t k = i; k < overlap_.size(); ++k) {
+    Lane& lane = *overlap_[k];
+    const auto at = std::ranges::find(split_, &lane, &decltype(split_)::value_type::first);
+    if (at == split_.end()) return drop(k);
+    lane_ = &lane;
+    const auto unit = LaneUnit(at->second);
+    // Decode steps only, as ChooseLanes overlaps them (a prefill runs alone).
+    const bool device = unit && unit->phase == Phase::kDecode && !selected_swap_ &&
+                        !selected_media_wait_ && selected_prompt_ == nullptr &&
+                        !selected_decode_.empty();
+    if (!device) return drop(k);
+    lane.selected = TakeSelection();
+  }
+  return true;
+}
+
+std::expected<void, std::string> NodeBackend::AdvanceOne(Lane& lane) {
+  lane_ = &lane;
+  const auto at = std::ranges::find(split_, lane_, &decltype(split_)::value_type::first);
+  if (at == split_.end()) return std::unexpected("advancing chat without its declared lane");
+  last_lane_ = lane_;
+  const auto began = Clock::now();  // the unit's wall time (M6 S2): no device wait
+  const bool swap = selected_swap_;
+  const bool device = !selected_swap_ && (selected_prompt_ != nullptr || !selected_decode_.empty());
+  for (auto* base : at->second) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    frame.paged_before = frame.branch.paged();
+    frame.in_unit = false;
+  }
+  if (device) {
+    for (ChatWork* frame : std::span(selected_prefill_).first(selected_prefill_count_))
+      frame->in_unit = true;
+    for (ChatWork* frame : selected_decode_) frame->in_unit = true;
+  }
+  // Another lane ran last: its model hands over at this completed unit,
+  // without an activation when this lane's request is open (Server::RunLane).
+  if (device && server_.resident() != lane_->model) {
+    if (auto ran = server_.RunLane(*lane_->model); !ran) {
+      Fail(std::format("switching to {}'s lane: {}", lane_->model->name(), ran.error()));
+      return ran;
+    }
+  }
+  // `at` stays valid: a lane run beside this one (AdvanceOverlapped) only
+  // reads split_.
+  auto advanced = AdvanceLane(at->second);
+  if (advanced)
+    AccountUnit(at->second, swap, std::chrono::duration<double>(Clock::now() - began).count());
+  return advanced;
+}
+
+void NodeBackend::AccountUnit(std::span<api::CooperativeBackend::Work* const> members, bool swap,
+                              double seconds) {
+  for (auto* base : members) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    const Llm::Branch::Paged& was = frame.paged_before;
+    const Llm::Branch::Paged& now = frame.branch.paged();
+    api::Paging own{.seconds = (now.spill_seconds - was.spill_seconds) +
+                               (now.restore_seconds - was.restore_seconds),
+                    .restore_seconds = now.restore_seconds - was.restore_seconds,
+                    .read_bytes = now.restored_bytes - was.restored_bytes,
+                    .written_bytes = now.spilled_bytes - was.spilled_bytes};
+    // Set aside by a preemption: its wait is a pause (Rebalance reports it),
+    // so only its own state's paging counts.
+    const bool waits = frame.preempted_at.has_value();
+    if (swap && swap_paging_.swap && !waits && !frame.cancelled && !frame.error) {
+      // It waited for the whole swap unit: the swap's bytes, and its own.
+      frame.exchange.Paged({.seconds = seconds,
+                            .restore_seconds = swap_paging_.restore_seconds + own.restore_seconds,
+                            .read_bytes = swap_paging_.read_bytes + own.read_bytes,
+                            .written_bytes = swap_paging_.written_bytes + own.written_bytes,
+                            .swap = swap_paging_.swap});
+      continue;
+    }
+    if (own.seconds > 0 || own.read_bytes != 0 || own.written_bytes != 0) frame.exchange.Paged(own);
+    if (frame.in_unit && !waits) frame.exchange.Computed(std::max(0.0, seconds - own.seconds));
+  }
+}
+
+std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::LaneUnit(
     std::span<api::CooperativeBackend::Work* const> work) {
   if (auto valid = CheckCohort(work); !valid) {
     return std::unexpected(valid.error());
@@ -326,7 +677,8 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   // delivered never makes the cohort swap. Selection performs no callbacks;
   // Advance owns emission and any resulting pause/error.
   std::array<scheduler::GatedMember, Llm::kMaxBranches> gated{};
-  const bool resident = server_.resident() == cohort_model_;
+  // Its model runs, or its lane runs without an activation (Server::RunLane).
+  const bool resident = server_.LaneReady(*lane_->model);
   for (std::size_t i = 0; i < work.size(); ++i) {
     const auto& frame = static_cast<const ChatWork&>(*work[i]);
     const bool generated = frame.generation_session && frame.generation_session->done();
@@ -359,7 +711,8 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       return api::CooperativeBackend::Unit{
           .phase = Phase::kSwap,
           .expected_seconds =
-              static_cast<double>(SwapBytes(*cohort_model_)) / kSwapFloorBytesPerSecond};
+              static_cast<double>(SwapBytes(*lane_->model)) / kSwapFloorBytesPerSecond,
+          .model = lane_->model->name()};
     case scheduler::CohortGate::kPaused:
       // A member whose video the media worker still fits: this unit waits
       // for it (briefly, in Advance), so a member that only waits for its
@@ -439,7 +792,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       scheduler::NextCohortUnit(members, starvation_bound_seconds_);
   ChatWork* prompt = choice.prompt ? frames[*choice.prompt] : nullptr;
   if (selected_decode_.size() > 1 &&
-      (choice.decode || (prompt != nullptr && cohort_model_->supports_causal_waves()))) {
+      (choice.decode || (prompt != nullptr && lane_->model->supports_causal_waves()))) {
     std::vector<scheduler::BatchCandidate> candidates;
     candidates.reserve(selected_decode_.size());
     std::uint64_t max_single_bytes = 1;
@@ -472,9 +825,9 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
                 : server_.node().FreeBytes().value_or(raw_budget) + total_resident_bytes;
     const std::uint64_t mem_budget =
         std::max(std::min(raw_budget, free_headroom), max_single_bytes);
-    const auto group = scheduler::SelectCompatibleCohortGroup(
-        candidates, cohort_model_->generation_wave_capacity(), mem_budget,
-        starvation_bound_seconds_);
+    const auto group =
+        scheduler::SelectCompatibleCohortGroup(candidates, lane_->model->generation_wave_capacity(),
+                                               mem_budget, starvation_bound_seconds_);
     if (!group.selected_indices.empty()) {
       std::vector<ChatWork*> filtered;
       filtered.reserve(group.selected_indices.size());
@@ -506,7 +859,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     return api::CooperativeBackend::Unit{
         .phase = Phase::kDecode, .expected_seconds = 0, .advances_request = false};
   }
-  if (prompt == nullptr || !cohort_model_->supports_causal_waves()) selected_decode_.clear();
+  if (prompt == nullptr || !lane_->model->supports_causal_waves()) selected_decode_.clear();
   if (prompt == nullptr && selected_decode_.empty() &&
       std::ranges::any_of(work, [](const auto* base) {
         const auto& frame = static_cast<const ChatWork&>(*base);
@@ -588,7 +941,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       raw_budget = memory_->capacity();
     }
     const std::size_t max_join =
-        std::min(prefill_candidates.size(), cohort_model_->prefill_wave_capacity());
+        std::min(prefill_candidates.size(), lane_->model->prefill_wave_capacity());
     std::uint64_t join_want_mem = 0;
     for (std::size_t i = 0; i < max_join; ++i) {
       join_want_mem += prefill_candidates[i].memory_bytes;
@@ -601,14 +954,14 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     const std::uint64_t free_headroom = server_.node().FreeBytes().value_or(raw_budget);
     const std::uint64_t mem_budget = std::max(std::min(raw_budget, free_headroom), max_prefill_mem);
     const auto p_group = scheduler::SelectCompatibleCohortGroup(
-        prefill_candidates, cohort_model_->prefill_wave_capacity(), mem_budget,
+        prefill_candidates, lane_->model->prefill_wave_capacity(), mem_budget,
         starvation_bound_seconds_);
     if (!p_group.selected_indices.empty()) {
       selected_prefill_count_ = 0;
       expected = 0;
       for (const std::size_t idx : p_group.selected_indices) {
         if (idx >= joinable_peers.size()) continue;
-        if (selected_prefill_count_ >= cohort_model_->prefill_wave_capacity()) break;
+        if (selected_prefill_count_ >= lane_->model->prefill_wave_capacity()) break;
         selected_prefill_[selected_prefill_count_++] = joinable_peers[idx];
         expected +=
             ExpectedSeconds(Phase::kPrefill, joinable_rows[idx], joinable_peers[idx]->floors);
@@ -629,8 +982,8 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     expected +=
         static_cast<double>(prompt->branch.state_snapshot_bytes()) / kSwapFloorBytesPerSecond;
   }
-  const auto room = cohort_model_->generation_wave_capacity() > selected_prefill_count_
-                        ? cohort_model_->generation_wave_capacity() - selected_prefill_count_
+  const auto room = lane_->model->generation_wave_capacity() > selected_prefill_count_
+                        ? lane_->model->generation_wave_capacity() - selected_prefill_count_
                         : 0;
   if (selected_decode_.size() > room) selected_decode_.resize(room);
   for (const auto* frame : selected_decode_)
@@ -640,57 +993,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
                                        .advances_request = unit->advances_request()};
 }
 
-std::expected<void, std::string> NodeBackend::Advance(
-    std::span<api::CooperativeBackend::Work* const> work) {
-  server_.TouchActivity();
-  const auto began = Clock::now();  // the unit's wall time (M6 S2): no device wait
-  const bool swap = selected_swap_;
-  const bool device = !selected_swap_ && (selected_prompt_ != nullptr || !selected_decode_.empty());
-  for (auto* base : work) {
-    auto& frame = static_cast<ChatWork&>(*base);
-    frame.paged_before = frame.branch.paged();
-    frame.in_unit = false;
-  }
-  if (device) {
-    for (ChatWork* frame : std::span(selected_prefill_).first(selected_prefill_count_))
-      frame->in_unit = true;
-    for (ChatWork* frame : selected_decode_) frame->in_unit = true;
-  }
-  auto advanced = AdvanceUnit(work);
-  if (advanced)
-    AccountUnit(work, swap, std::chrono::duration<double>(Clock::now() - began).count());
-  return advanced;
-}
-
-void NodeBackend::AccountUnit(std::span<api::CooperativeBackend::Work* const> members, bool swap,
-                              double seconds) {
-  for (auto* base : members) {
-    auto& frame = static_cast<ChatWork&>(*base);
-    const Llm::Branch::Paged& was = frame.paged_before;
-    const Llm::Branch::Paged& now = frame.branch.paged();
-    api::Paging own{.seconds = (now.spill_seconds - was.spill_seconds) +
-                               (now.restore_seconds - was.restore_seconds),
-                    .restore_seconds = now.restore_seconds - was.restore_seconds,
-                    .read_bytes = now.restored_bytes - was.restored_bytes,
-                    .written_bytes = now.spilled_bytes - was.spilled_bytes};
-    // Set aside by a preemption: its wait is a pause (Rebalance reports it),
-    // so only its own state's paging counts.
-    const bool waits = frame.preempted_at.has_value();
-    if (swap && swap_paging_.swap && !waits && !frame.cancelled && !frame.error) {
-      // It waited for the whole swap unit: the swap's bytes, and its own.
-      frame.exchange.Paged({.seconds = seconds,
-                            .restore_seconds = swap_paging_.restore_seconds + own.restore_seconds,
-                            .read_bytes = swap_paging_.read_bytes + own.read_bytes,
-                            .written_bytes = swap_paging_.written_bytes + own.written_bytes,
-                            .swap = swap_paging_.swap});
-      continue;
-    }
-    if (own.seconds > 0 || own.read_bytes != 0 || own.written_bytes != 0) frame.exchange.Paged(own);
-    if (frame.in_unit && !waits) frame.exchange.Computed(std::max(0.0, seconds - own.seconds));
-  }
-}
-
-std::expected<void, std::string> NodeBackend::AdvanceUnit(
+std::expected<void, std::string> NodeBackend::AdvanceLane(
     std::span<api::CooperativeBackend::Work* const> work) {
   const auto traced = TraceUnit();
   if (auto valid = CheckCohort(work); !valid) {
@@ -706,7 +1009,7 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
     constexpr std::chrono::milliseconds kMediaWait{50};
     if (media_worker_ != nullptr) {
       media_worker_->WaitAny(kMediaWait, [this] {
-        return std::ranges::any_of(cohort_, [](const ChatWork* f) {
+        return std::ranges::any_of(lane_->cohort, [](const ChatWork* f) {
           return f != nullptr && f->media_job != nullptr && f->media_job->done();
         });
       });
@@ -728,7 +1031,7 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
     if (!needed) {
       return {};
     }
-    if (auto refused = ActivateFor(*cohort_model_, "the cooperative chat model"); refused) {
+    if (auto refused = ActivateFor(*lane_->model, "the cooperative chat model"); refused) {
       if (!server_.NodeHealthy()) {
         return std::unexpected(refused->message);  // the service stops (ActivateFor failed it)
       }
@@ -741,9 +1044,19 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
       }
       return {};
     }
+    // With other lanes running, its request opens now: the next lane's unit
+    // must not find this one swapped out again (Server::OpenLane).
+    if (lanes_.size() > 1) {
+      if (auto opened = server_.OpenLane(*lane_->model); !opened) {
+        for (auto* base : work)
+          static_cast<ChatWork&>(*base).error =
+              Failure(503, std::format("{}'s lane: {}", lane_->model->name(), opened.error()));
+        return {};
+      }
+    }
     // Resident: the cohort's native work begins, whose references its
     // retirement fences.
-    cohort_native_touched_ = true;
+    lane_->native_touched = true;
     for (auto* base : work) {
       static_cast<ChatWork&>(*base).native_touched = true;
     }
@@ -772,11 +1085,11 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
   }
   // Selection may itself change native ownership before it reports an
   // error. Retirement therefore needs the fence even after refusal here.
-  cohort_native_touched_ = true;
+  lane_->native_touched = true;
   // A vision LLM's members' images, encoded before any of their prompt
   // units (one invocation an image, beneath the cohort's lease). A failed encoding fails its
   // members alone; this unit then runs nothing (the next is chosen without them).
-  if (std::ranges::any_of(cohort_, [](const ChatWork* f) {
+  if (std::ranges::any_of(lane_->cohort, [](const ChatWork* f) {
         return f != nullptr && f->media_pending && !f->terminal();
       })) {
     if (auto encoded = EncodePendingMedia(); !encoded) {
@@ -833,7 +1146,7 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
     const double measured_unit_seconds =
         ages ? std::chrono::duration<double>(Clock::now() - unit_start).count() : 0.0;
     const double unit_seconds = std::max(measured_unit_seconds, calibrated_unit_seconds);
-    for (ChatWork* other : cohort_) {
+    for (ChatWork* other : lane_->cohort) {
       if (other == nullptr || other == &frame) {
         continue;
       }
@@ -928,7 +1241,7 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
       drain_all_deferred();
     }
   }
-  const bool cohort_blocks_pipeline = std::ranges::any_of(cohort_, [](const ChatWork* other) {
+  const bool cohort_blocks_pipeline = std::ranges::any_of(lane_->cohort, [](const ChatWork* other) {
     if (other == nullptr || other->terminal()) return false;
     return other->stage == ChatWork::Stage::kPrompt || other->stage == ChatWork::Stage::kMedia ||
            other->exchange.Paused() || other->wait != CapacityWait::kNone;
@@ -944,7 +1257,7 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
                                                   cohort_blocks_pipeline);
   }
   const auto wave_start = Clock::now();
-  auto advanced = cohort_model_->RunGenerationWave(sessions, true);
+  auto advanced = lane_->model->RunGenerationWave(sessions, true);
   overlap.reset();
   for (ChatWork* frame : stepped) {
     frame->output.SetDeferDrain(false);
@@ -979,14 +1292,14 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
   const double measured_wave_seconds =
       std::chrono::duration<double>(Clock::now() - wave_start).count();
   const double calibrated_wave_seconds =
-      static_cast<double>(cohort_model_->drafted() ? 4 : 1) *
-      (cohort_model_->settings().recompute_ms_per_token.value / 1000.0);
+      static_cast<double>(lane_->model->drafted() ? 4 : 1) *
+      (lane_->model->settings().recompute_ms_per_token.value / 1000.0);
   const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
   for (ChatWork* frame : stepped) {
     frame->waited = 0;
     frame->waited_seconds = 0.0;
   }
-  for (ChatWork* other : cohort_) {
+  for (ChatWork* other : lane_->cohort) {
     if (other != nullptr && std::ranges::find(stepped, other) == stepped.end()) {
       if (other->stage == ChatWork::Stage::kPrompt ||
           other->stage == ChatWork::Stage::kGeneration) {
@@ -1012,8 +1325,9 @@ std::expected<void, std::string> NodeBackend::AdvanceUnit(
 api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend::Work& work) {
   server_.TouchActivity();
   auto& frame = static_cast<ChatWork&>(work);
-  if (&frame.owner != this || frame.retired || frame.slot >= cohort_.size() ||
-      cohort_[frame.slot] != &frame || !frame.terminal()) {
+  lane_ = &frame.owner == this ? FindLane(frame.model) : nullptr;
+  if (lane_ == nullptr || frame.retired || frame.slot >= lane_->cohort.size() ||
+      lane_->cohort[frame.slot] != &frame || !frame.terminal()) {
     return {.result = std::unexpected(Failure(500, "retiring an invalid chat owner")),
             .references_retired = false};
   }
@@ -1065,8 +1379,8 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
     }
   }
   const auto peers =
-      std::ranges::count_if(cohort_, [](const ChatWork* peer) { return peer != nullptr; });
-  if (cohort_native_touched_ && hang_reset_ != nullptr) {
+      std::ranges::count_if(lane_->cohort, [](const ChatWork* peer) { return peer != nullptr; });
+  if (lane_->native_touched && lane_->hang_reset) {
     // After a hang's cancellation (rung 2) the cohort may be faulted: a
     // fence of the model's stream, not the cohort's retirement, proves
     // that nothing queued still borrows this owner's frame. A fence that
@@ -1084,7 +1398,7 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       }
       return {.result = std::unexpected(HungFailure()), .references_retired = false};
     }
-  } else if (cohort_native_touched_) {
+  } else if (lane_->native_touched) {
     // The explicit fence hook, not a session status or StateUsable flag,
     // proves that native copies/jobs no longer borrow this owner's frame.
     const auto retired = server_.RetireRequestBranches(frame.model, peers == 1);
@@ -1132,6 +1446,7 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
     if (!kept) {
       frame.error = kept.error();
     } else {
+      (*kept)->concurrent = frame.Concurrent();
       (*kept)->time_sliced = frame.time_sliced || frame.model_paused;
       yielded = std::move(*kept);
     }
@@ -1165,22 +1480,23 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       .stopped = frame.rendered.max_tokens == 0 || frame.generation.stopped,
       .literal = std::move(literal_result),
       .yielded = std::move(yielded),
-      .media_fit = ExecutionReport(frame.rendered.media_fit, frame.time_sliced),
+      .media_fit = ExecutionReport(frame.rendered.media_fit, frame.Concurrent(), frame.time_sliced),
       .remember_fits = frame.rendered.remember_fits};
-  cohort_[frame.slot] = nullptr;
+  lane_->cohort[frame.slot] = nullptr;
   frame.retired = true;
-  memory_wait_.MemberRetired();  // its state is idle now, and reclaimable
+  lane_->memory_wait.MemberRetired();  // its state is idle now, and reclaimable
   frame.generation_session.reset();
   frame.prompt_session.reset();
   if (peers == 1) {
-    cohort_model_ = nullptr;
-    cohort_native_touched_ = false;
+    Llm& model = *lane_->model;
+    const bool reset = lane_->hang_reset;
+    DropEmptyLane(*lane_);
     selected_prompt_ = nullptr;
     selected_prefill_count_ = 0;
     selected_decode_.clear();
-    if (Llm* hung = std::exchange(hang_reset_, nullptr); hung != nullptr) {
+    if (reset) {
       // The last member of a cohort whose work hung: the model is reset.
-      (void)RecoverFromHang(*hung, std::format("the {} cohort's unit", hung->name()));
+      (void)RecoverFromHang(model, std::format("the {} cohort's unit", model.name()));
     }
   } else {
     // Its state is no longer leased once the cohort is next selected:
@@ -1228,11 +1544,11 @@ Status NodeBackend::AdvancePrefillWave() {
   }
   selected_decode_.clear();
   const auto wave_start = Clock::now();
-  auto advanced = gcount ? cohort_model_->RunCausalWave(std::span(sessions).first(count),
-                                                        std::span(callbacks).first(count),
-                                                        std::span(generations).first(gcount), true)
-                         : cohort_model_->RunPromptWave(std::span(sessions).first(count),
-                                                        std::span(callbacks).first(count), true);
+  auto advanced = gcount ? lane_->model->RunCausalWave(std::span(sessions).first(count),
+                                                       std::span(callbacks).first(count),
+                                                       std::span(generations).first(gcount), true)
+                         : lane_->model->RunPromptWave(std::span(sessions).first(count),
+                                                       std::span(callbacks).first(count), true);
   if (!advanced) {
     if (server_.node().TakeHangCancelled()) return HangCohort("a prompt wave");
     Fail("the native chat prompt wave failed: " + advanced.error());
@@ -1255,7 +1571,7 @@ Status NodeBackend::AdvancePrefillWave() {
       calibrated_wave_seconds =
           std::max(calibrated_wave_seconds,
                    static_cast<double>(sessions[i]->run().end - before[i]) *
-                       (cohort_model_->settings().recompute_ms_per_token.value / 1000.0));
+                       (lane_->model->settings().recompute_ms_per_token.value / 1000.0));
     }
   }
   for (std::size_t i = 0; i < gcount; ++i) {
@@ -1266,13 +1582,13 @@ Status NodeBackend::AdvancePrefillWave() {
       ages = true;
       calibrated_wave_seconds =
           std::max(calibrated_wave_seconds,
-                   static_cast<double>(cohort_model_->drafted() ? 4 : 1) *
-                       (cohort_model_->settings().recompute_ms_per_token.value / 1000.0));
+                   static_cast<double>(lane_->model->drafted() ? 4 : 1) *
+                       (lane_->model->settings().recompute_ms_per_token.value / 1000.0));
     }
   }
   const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
   if (ages) {
-    for (ChatWork* other : cohort_) {
+    for (ChatWork* other : lane_->cohort) {
       if (!other || processed[other->slot]) continue;
       if (other->stage == ChatWork::Stage::kGeneration) {
         ++other->waited;
@@ -1312,6 +1628,10 @@ Status NodeBackend::AdvancePrefillWave() {
 }
 
 std::uint64_t NodeBackend::SwapBytes(Llm& model) const {
+  // Conservative for every model but the resident one: an active model's
+  // weights the reclaim order took while another ran are read again by its
+  // switch, and the catalog (what is still resident) is the scheduler
+  // thread's, not this host-only admission's to walk.
   if (server_.resident() == &model) {
     return 0;
   }
@@ -1335,7 +1655,7 @@ std::uint64_t NodeBackend::SwapBytes(Llm& model) const {
 }
 
 Status NodeBackend::CheckCohort(std::span<api::CooperativeBackend::Work* const> work) const {
-  if (cohort_model_ == nullptr || work.empty() || work.size() > cohort_.size()) {
+  if (lane_ == nullptr || work.empty() || work.size() > lane_->cohort.size()) {
     return std::unexpected("the chat cohort has no active model or exceeds its bound");
   }
   std::array<bool, Llm::kMaxBranches> seen{};
@@ -1345,14 +1665,16 @@ Status NodeBackend::CheckCohort(std::span<api::CooperativeBackend::Work* const> 
     }
     // Only Start on this backend constructs the caller-owned descriptors.
     const auto& frame = static_cast<const ChatWork&>(*base);
-    if (&frame.owner != this || &frame.model != cohort_model_ || frame.slot >= cohort_.size() ||
-        cohort_[frame.slot] != &frame || frame.retired || frame.terminal() || seen[frame.slot]) {
+    if (&frame.owner != this || &frame.model != lane_->model ||
+        frame.slot >= lane_->cohort.size() || lane_->cohort[frame.slot] != &frame ||
+        frame.retired || frame.terminal() || seen[frame.slot]) {
       return std::unexpected("the chat cohort contains an inactive, foreign or duplicate owner");
     }
     seen[frame.slot] = true;
   }
   if (std::ranges::count(seen, true) !=
-      std::ranges::count_if(cohort_, [](const ChatWork* frame) { return frame != nullptr; })) {
+      std::ranges::count_if(lane_->cohort,
+                            [](const ChatWork* frame) { return frame != nullptr; })) {
     return std::unexpected("the chat unit omitted a claimed owner");
   }
   return {};
@@ -1361,12 +1683,12 @@ Status NodeBackend::CheckCohort(std::span<api::CooperativeBackend::Work* const> 
 Status NodeBackend::SelectCohort() {
   std::array<Llm::Branch*, Llm::kMaxBranches> branches{};
   std::size_t count = 0;
-  for (ChatWork* frame : cohort_) {
+  for (ChatWork* frame : lane_->cohort) {
     if (frame != nullptr) {
       branches[count++] = &frame->branch;
     }
   }
-  return server_.SelectRequestBranches(*cohort_model_, std::span(branches).first(count));
+  return server_.SelectRequestBranches(*lane_->model, std::span(branches).first(count));
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::WorkPrompt(
@@ -1479,8 +1801,8 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
 
 Cohort NodeBackend::Snapshot() const {
   Cohort cohort{};
-  for (std::size_t i = 0; i < cohort_.size(); ++i) {
-    if (const ChatWork* frame = cohort_[i]; frame != nullptr) {
+  for (std::size_t i = 0; i < lane_->cohort.size(); ++i) {
+    if (const ChatWork* frame = lane_->cohort[i]; frame != nullptr) {
       cohort[i] = {.present = true,
                    .terminal = frame->terminal(),
                    .admitted = frame->admitted,
@@ -1491,9 +1813,9 @@ Cohort NodeBackend::Snapshot() const {
 }
 
 void NodeBackend::Apply(const Cohort& cohort) {
-  for (std::size_t i = 0; i < cohort_.size(); ++i) {
-    if (cohort_[i] != nullptr) {
-      cohort_[i]->wait = cohort[i].wait;
+  for (std::size_t i = 0; i < lane_->cohort.size(); ++i) {
+    if (lane_->cohort[i] != nullptr) {
+      lane_->cohort[i]->wait = cohort[i].wait;
     }
   }
 }
@@ -1522,7 +1844,7 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
     return;  // the refused members run again
   }
   for (const std::size_t slot : decision.refuse) {
-    ChatWork& frame = *cohort_[slot];
+    ChatWork& frame = *lane_->cohort[slot];
     frame.error = Failure(500, frame.refusal);
   }
   // Positions and slots only (D-014).
@@ -1544,7 +1866,7 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
     }
   }
   if (decision.preempt) {
-    Preempt(*cohort_[*decision.preempt]);
+    Preempt(*lane_->cohort[*decision.preempt]);
   }
 }
 
@@ -1626,7 +1948,7 @@ void NodeBackend::Rebalance() {
   if (!restart) {
     return;
   }
-  ChatWork& frame = *cohort_[*restart];
+  ChatWork& frame = *lane_->cohort[*restart];
   if (frame.preempted_at) {  // its pause ends (M6 S2)
     frame.exchange.Preempted(
         std::chrono::duration<double>(Clock::now() - *frame.preempted_at).count());
@@ -1652,9 +1974,9 @@ void NodeBackend::Rebalance() {
 }
 
 std::expected<void, std::string> NodeBackend::HangCohort(std::string_view what) {
-  hang_reset_ = cohort_model_;
+  lane_->hang_reset = true;
   std::size_t members = 0;
-  for (ChatWork* frame : cohort_) {
+  for (ChatWork* frame : lane_->cohort) {
     if (frame != nullptr && !frame->retired) {
       frame->error = HungFailure();
       ++members;
@@ -1666,7 +1988,7 @@ std::expected<void, std::string> NodeBackend::HangCohort(std::string_view what) 
   Say(log_, std::format("hang recovery, rung 2 (reset the model in place): {} failed after its "
                         "hung work was cancelled; its {} requests fail, and {} is reset once "
                         "they retire and the cancellation drained",
-                        what, members, cohort_model_ != nullptr ? cohort_model_->name() : ""));
+                        what, members, lane_->model != nullptr ? lane_->model->name() : ""));
   return {};
 }
 
@@ -1723,7 +2045,7 @@ bool NodeBackend::AwaitingMedia(const api::CooperativeBackend::Work& work) {
 }
 
 void NodeBackend::CollectFittedMedia() {
-  for (ChatWork* frame : cohort_) {
+  for (ChatWork* frame : lane_->cohort) {
     if (frame == nullptr || frame->stage != ChatWork::Stage::kMedia || frame->media_job == nullptr)
       continue;
     if (!frame->media_job->done()) {
@@ -1766,10 +2088,10 @@ std::optional<api::Error> NodeBackend::BeginWork(ChatWork& frame) {
 }
 
 Status NodeBackend::EncodePendingMedia() {
-  auto* vision = dynamic_cast<VisionLlm*>(cohort_model_);
+  auto* vision = dynamic_cast<VisionLlm*>(lane_->model);
   std::vector<ChatWork*> members;
   std::vector<const VisionImage*> images;
-  for (ChatWork* frame : cohort_) {
+  for (ChatWork* frame : lane_->cohort) {
     if (frame == nullptr || !frame->media_pending || frame->terminal()) continue;
     members.push_back(frame);
     for (const auto& image : frame->media_images) images.push_back(&image);
@@ -1783,7 +2105,7 @@ Status NodeBackend::EncodePendingMedia() {
     }
     return std::unexpected(std::move(what));
   };
-  if (vision == nullptr || server_.resident() != cohort_model_)
+  if (vision == nullptr || !server_.LaneReady(*lane_->model))
     return fail("the vision model is not resident");
   // Under the cohort's lease (its peers' state and the LLM's weights kept
   // leased beside the encoder's stages; VisionLlm::Encode). A refusal for
@@ -1803,7 +2125,7 @@ Status NodeBackend::EncodePendingMedia() {
     // retired), the images encode under their own leases, and the next
     // selection leases the cohort again (SelectCohort), paging back what
     // the encoder's room took.
-    auto retired = server_.RetireRequestBranches(*cohort_model_, true);
+    auto retired = server_.RetireRequestBranches(*lane_->model, true);
     if (!retired.result) return fail(retired.result.error());
     encoded = vision->Encode(images, go_on);
   }

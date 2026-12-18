@@ -115,10 +115,10 @@ void TraceReclaim(std::uint64_t began_ns, std::string_view why, std::uint64_t ne
 namespace service_detail {
 
 trace::Scope NodeBackend::TracedUnit() const {
-  if (cohort_model_ == nullptr) {
+  if (lane_ == nullptr) {
     return {};
   }
-  const std::string_view model = cohort_model_->name();
+  const std::string_view model = lane_->model->name();
   if (selected_media_wait_) {
     return {trace::Track::kUnit, "media wait", model};
   }
@@ -154,7 +154,7 @@ trace::Scope NodeBackend::TracedUnit() const {
   }
   if (!selected_decode_.empty()) {
     return {trace::Track::kUnit,
-            cohort_model_->drafted() ? "verify" : "decode",
+            lane_->model->drafted() ? "verify" : "decode",
             model,
             {{"members", selected_decode_.size()}}};
   }

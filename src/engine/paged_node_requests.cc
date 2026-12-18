@@ -935,6 +935,19 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
   return {};
 }
 
+std::expected<providers::FenceState, providers::Failure> PagedNode::QueryStep(
+    providers::FenceId fence) {
+  if (settings_.hold_steps != nullptr && settings_.hold_steps->load(std::memory_order_acquire))
+    return providers::FenceState::kPending;
+  return execution_->Query(fence);
+}
+
+bool PagedNode::OverlappedStepDone() {
+  if (overlap_fences_.empty()) return true;
+  const auto state = QueryStep(overlap_fences_.back());
+  return !state || *state == providers::FenceState::kComplete;
+}
+
 Status PagedNode::ProveDirectStep(std::uint32_t stream, OpenRequest& open) {
   const providers::StreamId id = streams_[stream];
   const auto fence = execution_->Record(id);
@@ -1036,6 +1049,14 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   // whatever ends the request meanwhile (RequestChannel::external).
   open.channel.external->fetch_add(1, std::memory_order_acq_rel);
   ++direct_steps_;
+  // A step beside another's in flight (inside its hook) moves the overlap
+  // mark: the host-timed samples of both windows held other work. A
+  // host-only hook (the streaming drain, the grammar bitmask) runs none.
+  if (!overlap_fences_.empty()) {
+    ++overlapped_steps_;
+    // The outer step still on the device: real simultaneous device work.
+    if (!OverlappedStepDone()) ++concurrent_steps_;
+  }
   // The wait begins before the launch: a launch that blocks on a full
   // stream (RE-029) is the driver's wait too, which the runtime's hang
   // ladder watches from its other thread (it can only reach rung 3).
@@ -1069,7 +1090,21 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   if (fence && threaded()) {
     if (step_overlap_) {
       auto overlap = std::exchange(step_overlap_, {});
+      // Its job's own part is done (queued): the hook may run other
+      // requests' jobs, acquisitions and reclaims, as between jobs, while this
+      // request (its lease, its step's wait) stays as it is.
+      const bool active = std::exchange(job_active_, false);
+      open.overlapped = true;
+      overlap_fences_.push_back(*fence);
+      // A hang the nested units' waits cancelled is theirs to take (each
+      // asks after its own work); this step's own flag is kept for its
+      // caller, so one lane's hang is never another's.
+      const bool hung = std::exchange(hang_cancelled_, false);
       overlap();
+      hang_cancelled_ = hung;
+      overlap_fences_.pop_back();
+      open.overlapped = false;
+      job_active_ = active;
     }
     if (meanwhile) meanwhile();
   }
@@ -1088,7 +1123,7 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   } else {
     std::uint32_t refusals = 0;
     while (true) {
-      const auto state = execution_->Query(*fence);
+      const auto state = QueryStep(*fence);
       if (state && *state == providers::FenceState::kComplete) {
         seen = true;
         break;
@@ -1267,6 +1302,14 @@ std::expected<PagedNode::PendingJob, std::string> PagedNode::SubmitDirectJob(
   const auto called = std::chrono::steady_clock::now();
   open.channel.external->fetch_add(1, std::memory_order_acq_rel);
   ++direct_steps_;
+  // A step beside another's in flight (inside its hook) moves the overlap
+  // mark: the host-timed samples of both windows held other work. A
+  // host-only hook (the streaming drain, the grammar bitmask) runs none.
+  if (!overlap_fences_.empty()) {
+    ++overlapped_steps_;
+    // The outer step still on the device: real simultaneous device work.
+    if (!OverlappedStepDone()) ++concurrent_steps_;
+  }
   const providers::StreamId id = streams_[stream];
   sc::JobResult result = sc::JobResult::kNotStarted;
   {
@@ -1325,7 +1368,15 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
   if (has_fence && threaded()) {
     if (step_overlap_) {
       auto overlap = std::exchange(step_overlap_, {});
+      const bool active = std::exchange(job_active_, false);  // as DirectStep's
+      if (open_ptr != nullptr) open_ptr->overlapped = true;
+      overlap_fences_.push_back(fence);
+      const bool hung = std::exchange(hang_cancelled_, false);  // as DirectStep's
       overlap();
+      hang_cancelled_ = hung;
+      overlap_fences_.pop_back();
+      if (open_ptr != nullptr) open_ptr->overlapped = false;
+      job_active_ = active;
     }
     if (meanwhile) meanwhile();
   }
@@ -1338,7 +1389,7 @@ Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
     Waiter wait(*this, what);
     std::uint32_t refusals = 0;
     while (true) {
-      const auto state = execution_->Query(fence);
+      const auto state = QueryStep(fence);
       if (state && *state == providers::FenceState::kComplete) {
         seen = true;
         break;
@@ -1432,6 +1483,11 @@ Status PagedNode::EndRequest(std::uint32_t stream) {
     return Error(std::format("no request is open on stream {}", stream));
   }
   OpenRequest& open = *found->second;
+  if (open.overlapped) {
+    // Its step is in flight under the step hook: the step's wait, after the
+    // hook, still reads the request (ScopedStepOverlap).
+    return Error(std::format("{}: its step is in flight; the request cannot end", open.what));
+  }
   if (open.unproven || open.cancelled) {
     // Its task ends (or has) without the driver's end: cancelled, so the
     // wait cannot be for a signal; a lease under unproven work stays held.

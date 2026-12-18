@@ -267,7 +267,8 @@ struct Completion {
   std::shared_ptr<Yielded> yielded = nullptr;
   // The `llmp` response object's members (P3a-3c: a vision request's
   // images as fitted; M6 P4b: a cooperative chat's "execution", whether it
-  // was time-sliced; Usage::llmp). Empty: none.
+  // ran concurrently beside another model's cohort or was time-sliced;
+  // Usage::llmp). Empty: none.
   std::string media_fit{};
   // Set when the request's latest turn sent images: remembers their fits
   // under their conversation's key once the route knows the reply it
@@ -331,6 +332,9 @@ class CooperativeBackend {
     // False for restore/reuse/checkpoint-only readiness: a resumed cohort must
     // perform useful work before another model turn. Swap is always excluded.
     bool advances_request = true;
+    // The model whose lane the unit is (Concurrent): a kSwap loads it. Empty:
+    // the cohort's first model. Borrowed until the next call.
+    std::string_view model{};
   };
   struct Retirement {
     std::expected<Completion, Error> result;
@@ -346,10 +350,21 @@ class CooperativeBackend {
   CooperativeBackend& operator=(CooperativeBackend&&) = delete;
   virtual ~CooperativeBackend() = default;
   // Fast host-only eligibility, called with the queue lock held. No waits
-  // or callbacks. The driver batches only one model and at most
-  // kMaxActiveRequests works; Start defers past the model's own slots.
+  // or callbacks. The driver batches one model, or with Concurrent several
+  // (each its own lane), and at most kMaxActiveRequests works; Start defers
+  // past the model's own slots.
   // This descriptor is borrowed only for this call.
   virtual bool Supports(const Request& request) const = 0;
+  // Concurrent cohorts (M6 P4b): whether a request for `model`, a model
+  // other than the running cohort's, may join the driver's work as a lane
+  // of its own (batched apart, its units interleaved with the running
+  // cohorts') rather than wait for that cohort's turn to end. Host-only, under
+  // the queue lock, as Supports. The works then span models: NextUnit and
+  // Advance take every lane's.
+  virtual bool Concurrent(std::string_view model) const {
+    (void)model;
+    return false;
+  }
   // Validation and admission/session creation only; native work belongs to
   // Advance, but for one exception: admission by memory may give memory
   // back through the node's reclaim order (spilling idle conversations

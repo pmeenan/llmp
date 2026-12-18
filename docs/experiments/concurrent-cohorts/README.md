@@ -3,11 +3,15 @@
 
 # Concurrent cohorts against time-slicing (M6 P4b)
 
-Status (M6 P4b2, 2026-12-18): neither interleaving two active models' lanes
-(P4b1) nor overlapping them on separate streams (P4b2) beat time-slicing in
-any cell on GB10; the lanes arm and its API were removed, co-resident
-models time-slice, and the co-resident switch skip stays off by default.
-The arms below are described as they ran; the code for them is gone.
+Status (M6 P4c, 2026-12-18): cross-model overlap (decoding lanes' steps in
+flight together, [below](#overlapped-lanes-against-time-slicing-m6-p4c))
+beat time-slicing on wall at C1/C2/C4 on three GB10 pairs (1.026-1.071x,
+separated ranges) and not on two Llama 3.2 1B artifacts; on the reviewed
+final tree Command R7B + Phi-3.5 still qualifies at every C and the other
+pairs at one C each (a slow first overlapped block, below); it stays an
+off-by-default arm until a measured policy, cross-lane prefill order and
+its workspace memory are settled. P4b1's interleaving and P4b2's
+drain-less arm lost to time-slicing; the switch skip stays off by default.
 
 ## What is measured
 
@@ -205,6 +209,184 @@ only cost memory), and the switch skip stays as its own arm (below).
 Correctness under overlap (forks over shared state blocks, a lane that no
 longer fits, a lane cancelled mid-cohort) is moot with the lanes gone; the
 cancel and fork paths are the time-sliced ones the serving suites cover.
+
+## Overlapped lanes against time-slicing (M6 P4c)
+
+What changed from P4b2's arm: the lanes' units really run together. P4b2
+relied on a pipelined decode step left in flight at a lane change, and none
+was (F48: history speculation keeps serving decode off the pipelined path,
+[RE-129](../../rough-edges.md)). P4c does not depend on it. When two or more
+lanes decode (`scheduler::ChooseLanes`), `NodeBackend::Advance` runs the lane
+with the longest expected unit first, with a step hook
+(`PagedNode::ScopedStepOverlap`). Once that unit's first device step is
+queued on its model's stream, and before the driver waits for it, the hook
+runs the next lane's unit: its step is queued on the other model's stream,
+over that model's workspace, while the first is in flight. While the first
+step's fence is still pending (`PagedNode::OverlappedStepDone`, a query
+without a wait), the hook keeps selecting and running the other lanes'
+next decode units, so a fast model is not held to a slow one's step rate.
+Speculative verify units overlap like plain ones. A prefill unit runs alone
+in its rotation turn, and a prefill left out of an overlapped unit runs
+next (`scheduler::LaneChoice::next`), so a lane waiting to prefill is not
+starved. (As first built, the rotation went on after the last overlapped
+lane in lane order, which with three lanes, a prefill between two decoding
+ones, came back to the first decoding lane and overlapped them again for as
+long as both decoded; found in review.) While lanes overlap, their
+models' host-timed samples are dropped (calibration, prefill telemetry, and
+the speed policy's steady waves), since those host times include the other
+model's work. `PagedNode::concurrent_steps` counts the steps queued while
+another lane's step was still on the device (its fence pending), and
+`NodeBackend::overlapped_units` counts the units that queued one; a nested
+unit that only drained output, or began after the outer step had finished,
+counts in neither (the runs below counted every hook entry; the final
+tree's confirmation run counts this way). A completion reports
+`"concurrent":true` only when its own unit ran so, and each lane's hang
+recovery is its own (a nested lane's cancelled wait is never the outer
+lane's; `ConcurrentServingGpu.BothLanesHungInOneOverlappedUnitAreEachRecovered`
+stalls both lanes' steps in one overlapped unit through the test-only
+`ServingOptions::diagnostic_hold_steps`, which reads a step's fence as
+pending while it is set).
+
+**Method.** `OverlapTiming.TimingOverlappedAgainstTimeSliced` (label
+`timing`, one exclusive `--gpu` job per Spark, every pair's arms in it).
+Pairs, each model with 4 request slots and a 4,096-token context:
+
+- `spark-b`: Qwen2.5 0.5B FP16 + EXL3 4.0 (`qwen2-fp16` + `qwen2-exl3-4.0`),
+  Llama 3.2 1B Q8_0 + Q4_K_M (`llama32-1b-q8_0` + `llama32-1b-q4_k_m`),
+  Command R7B + Phi-3.5 mini Q8_0 (`commandr7b-q8_0` + `phi35-q8_0`).
+- `spark`: Llama 3.2 1B Q4_K_M beside the Gemma 4 26B-A4B NVFP4 MoE
+  (`llama32-1b-q4_k_m` + `gemma-4-26b-a4b-nvfp4`): small dense GGUF beside
+  a large NVFP4 MoE.
+
+Per pair, one discarded warm-up block (the first server a process starts
+runs slow in either arm, P4b1 and P4b2), then 8 blocks ABBA (overlapped,
+sliced, sliced, overlapped, ...), n = 4 per arm. Each block starts a server
+in its arm, makes both models active and warms their plans (two solo
+requests each), then for C = 1, 2, 4 starts C requests of each model
+together (A's first; ~580 prompt tokens each, distinct per request, greedy,
+the default configuration with history speculation on, asked to count to
+400 so each decodes to its 128-token bound). Per cell: the wall time of all
+the work, the mean time to first output (prefill), the decode rate (tokens
+after each request's first, summed, over the span from the first output to
+the last completion), each model's mean completion, and the overlapped units
+and pipelined steps that ran.
+
+**Bounds (written before the run, D-079, rule 11).** Per pair and C, the
+ratios time-sliced / overlapped (wall; above 1 overlap is faster) and
+overlapped / time-sliced (decode rate) on the paired blocks,
+`tools/parity_gate.py --equiv-bound 0.01`:
+
+- Overlap qualifies in a cell only if its wall ratio is classified `faster`
+  with a geometric mean `>= 1.05x`, or `faster` with every overlapped block
+  quicker than every time-sliced one (non-overlapping ranges, n = 4), and its
+  decode-rate ratio is `faster` or `parity` (no decode regression hidden in
+  the wall). The prefill phase (time to first output) is reported: the later
+  model's requests no longer wait for the earlier cohort's end, so it is
+  expected to fall without that being a throughput gain.
+- An overlapped cell whose `overlapped_units` is 0 measured nothing: its
+  verdict is void, not a loss.
+- Where cells qualify, the policy overlaps there, bounded by the measured
+  crossover (what separates the cells that win from those that do not), and
+  time-slices elsewhere. Where none does, overlap does not win anywhere
+  measured: the lanes are removed again and time-slicing stays the one
+  behaviour between co-resident models.
+
+**Runs** (2026-12-18, GB10, the bounds above unchanged across them). Two
+earlier versions of the driver ran first, and each showed a loss the final
+one fixes:
+
+1. Lockstep (one unit of each lane per driver step, prefills overlapped;
+   `spark`, the Llama + Gemma pair). Wall: 1.085x unresolved at C1 (one
+   outlying block), 1.036x and 1.053x `faster` at C2 and C4. But the 1B
+   model ran at the 26B model's step rate (its C4 requests finished at
+   2.50 s against 0.49 s time-sliced), and TTFT was `slower` at C2 and C4
+   (0.856x, 0.894x).
+2. The fast lane goes on while the slow lane's step is in flight
+   (prefills still overlapped; same pair). Wall `faster` at every C with
+   separated ranges (1.067x [1.058, 1.076], 1.057x [1.033, 1.082], 1.065x
+   [1.055, 1.074]), but TTFT `slower` at C1 (0.879x [0.855, 0.904]): two
+   compute-bound prefills side by side each finish later.
+3. Final: only decoding lanes overlap; a prefill runs alone in its turn.
+
+Final version, time-sliced / overlapped (wall, TTFT) and overlapped /
+time-sliced (decode rate), n = 4 paired blocks per cell unless noted,
+`tools/parity_gate.py --equiv-bound 0.01`; "separated" means every
+overlapped block was quicker than every time-sliced one:
+
+| Pair | C | n | Wall | Separated | Decode rate | TTFT |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B FP16 + EXL3 4.0 (spark-b) | C1 | 4 | 1.027x [1.007, 1.047] faster | yes | 1.308x [1.278, 1.338] faster | 1.063x [1.043, 1.083] faster |
+| Qwen2.5 0.5B FP16 + EXL3 4.0 (spark-b) | C2 | 4 | 1.029x [1.008, 1.050] faster | yes | 1.063x [1.043, 1.084] faster | 1.495x [1.461, 1.530] faster |
+| Qwen2.5 0.5B FP16 + EXL3 4.0 (spark-b) | C4 | 4 | 1.037x [1.035, 1.038] faster | yes | 1.055x [1.051, 1.058] faster | 1.379x [1.365, 1.393] faster |
+| Command R7B + Phi-3.5 mini Q8_0 (spark-b) | C1 | 4 | 1.071x [1.067, 1.075] faster | yes | 1.294x [1.288, 1.300] faster | 1.513x [1.502, 1.525] faster |
+| Command R7B + Phi-3.5 mini Q8_0 (spark-b) | C2 | 4 | 1.038x [1.034, 1.043] faster | yes | 1.114x [1.110, 1.119] faster | 1.808x [1.799, 1.818] faster |
+| Command R7B + Phi-3.5 mini Q8_0 (spark-b) | C4 | 4 | 1.026x [1.022, 1.030] faster | yes | 1.058x [1.054, 1.062] faster | 1.930x [1.921, 1.940] faster |
+| Llama 3.2 1B Q8_0 + Q4_K_M (spark-b) | C1 | 12 | 0.991x [0.947, 1.037] unresolved | no | 1.130x [1.070, 1.194] faster | 1.715x [1.643, 1.790] faster |
+| Llama 3.2 1B Q8_0 + Q4_K_M (spark-b) | C2 | 12 | 1.005x [0.951, 1.061] unresolved | no | 1.128x [1.053, 1.208] faster | 1.468x [1.449, 1.488] faster |
+| Llama 3.2 1B Q8_0 + Q4_K_M (spark-b) | C4 | 12 | 1.034x [1.015, 1.054] faster | no | 1.227x [1.205, 1.249] faster | 1.344x [1.293, 1.397] faster |
+| Llama 3.2 1B Q4_K_M + Gemma 4 26B-A4B NVFP4 (spark) | C1 | 4 | 1.048x [1.032, 1.065] faster | yes | 1.291x [1.274, 1.309] faster | 0.872x [0.844, 0.902] slower |
+| Llama 3.2 1B Q4_K_M + Gemma 4 26B-A4B NVFP4 (spark) | C2 | 4 | 1.039x [1.023, 1.056] faster | yes | 1.248x [1.228, 1.269] faster | 0.930x [0.898, 0.962] slower |
+| Llama 3.2 1B Q4_K_M + Gemma 4 26B-A4B NVFP4 (spark) | C4 | 4 | 1.040x [1.022, 1.058] faster | yes | 1.264x [1.250, 1.277] faster | 0.928x [0.884, 0.974] slower |
+
+**Verdict against the bounds.** Overlap qualifies at C1, C2 and C4 on three
+pairs: Qwen2.5 FP16 + EXL3, Command R7B + Phi-3.5, and Llama 1B + Gemma 26B.
+In every one of those cells the wall is `faster` with separated ranges and
+the decode rate is `faster`. It does not qualify on the two Llama 3.2 1B
+artifacts, re-run at n = 12 because n = 4 was noisy: C1 and C2 are
+unresolved, and C4 is `faster` but its ranges are not separated. TTFT is
+faster in every cell of the first three pairs above. On the Gemma pair it is
+`slower` (0.87-0.93x): the lane rotation can put the 26B model's long prefill
+ahead of the 1B model's short one, while the time-sliced arm runs the 1B
+cohort first. Neither the crossover nor that ordering is resolved, so
+`ServingOptions::overlapped_lanes` stays off by default and co-resident
+models still time-slice. Before overlap becomes the default, three things
+remain open: a measured policy that overlaps where it qualifies, shortest
+prefill first across lanes, and the memory the per-model workspaces cost.
+
+Every overlapped cell ran overlapped units (11 to 48 a block) and no
+pipelined steps (history speculation, RE-129), so the gain is the
+cross-model overlap itself. Mean completion over all requests rises with
+overlap: time-slicing finishes the earlier model's cohort first and then
+the other's, overlap finishes both near the end. For example, Command R7B +
+Phi-3.5 at C4: 4.02 s against 3.56 s; Qwen2.5 FP16 + EXL3 at C4: 1.31 s
+against 1.01 s. That is the throughput-first rule (rule 11: finish all the
+work soonest), which the wall measures; per-request latency is not gated.
+
+**Final tree (after review; same test, bounds and pairs, one exclusive job
+per Spark, `m6-p4c-r2-time`, 2026-12-18, n = 4 per arm).** Review changed
+the driver (a failed lane no longer starts the next, a prefill left out runs
+next, per-lane hang recovery, probes not charged under overlap) and the
+counters (`concurrent_steps` equal to `overlapped_units` in every block):
+
+| Pair | C | Wall | Separated | Decode rate | TTFT |
+| --- | --- | --- | --- | --- | --- |
+| Qwen2.5 FP16 + EXL3 | C1 | 1.030x [1.008, 1.052] faster | yes | 1.310x faster | 1.063x faster |
+| Qwen2.5 FP16 + EXL3 | C2 | 0.993x [0.916, 1.076] unresolved | no | 1.024x unresolved | 1.450x faster |
+| Qwen2.5 FP16 + EXL3 | C4 | 1.019x [0.975, 1.065] unresolved | no | 1.036x parity | 1.357x faster |
+| Command R7B + Phi-3.5 | C1 | 1.058x [1.049, 1.067] faster | yes | 1.276x faster | 1.498x faster |
+| Command R7B + Phi-3.5 | C2 | 1.019x [1.016, 1.023] faster | yes | 1.095x faster | 1.748x faster |
+| Command R7B + Phi-3.5 | C4 | 1.026x [1.011, 1.041] faster | yes | 1.061x faster | 1.900x faster |
+| Llama 1B Q8_0 + Q4_K_M | C1 | 1.067x [1.023, 1.112] faster | no | 1.227x faster | 1.789x faster |
+| Llama 1B Q8_0 + Q4_K_M | C2 | 0.955x [0.702, 1.299] unresolved | no | 1.062x unresolved | 1.434x faster |
+| Llama 1B Q8_0 + Q4_K_M | C4 | 1.011x [0.913, 1.120] unresolved | no | 1.217x faster | 1.296x faster |
+| Llama 1B Q4_K_M + Gemma 26B NVFP4 | C1 | 1.048x [0.975, 1.127] parity | no | 1.309x faster | 0.897x slower |
+| Llama 1B Q4_K_M + Gemma 26B NVFP4 | C2 | 1.038x [1.013, 1.064] faster | yes | 1.262x faster | 0.917x slower |
+| Llama 1B Q4_K_M + Gemma 26B NVFP4 | C4 | 1.012x [0.962, 1.066] unresolved | no | 1.229x faster | 0.923x slower |
+
+Command R7B + Phi-3.5 still qualifies at every C. The cells that no longer
+resolve each have one slow overlapped block, and it is always block 1, the
+first measured block after the single warm-up (which ABBA gives the
+overlapped arm): Qwen C2 0.801 s against 0.718-0.731 s, C4 1.390 against
+1.290-1.307; Llama C2 0.943 against 0.643-0.672; Gemma C1 0.947 against
+0.867-0.875, C4 2.805 (109 overlapped units, against 35-37) against
+2.533-2.576. In the other three overlapped blocks of each of those cells
+every block is quicker than every time-sliced one. By the bounds as written
+the verdict on the final tree is narrower than above (qualified: Command R7B
++ Phi-3.5 at C1/C2/C4, and one C on each other pair: Qwen C1 and Gemma C2
+separated, the Llama pair's C1 at 1.067x), and the arm stays off by default
+either way. A warm-up block per arm (or ABBA starting with the
+control) before the next run of this test would separate the driver's
+behaviour from the process's first blocks.
 
 ## The co-resident switch skip against P4a's full switch
 

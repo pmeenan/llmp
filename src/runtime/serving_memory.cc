@@ -363,6 +363,10 @@ struct Server::Reclamation {
   bool states;
   std::string_view why;
   const Served* running;
+  // The model about to run, or one whose cohort runs as a lane (M6 P4b).
+  bool Running(const Served* m) const {
+    return m == running || (m != nullptr && server.InLane(*m));
+  }
   std::optional<memory::ReclaimKind> below_kind;
   bool partial;
   const Llm::Branch* spare;
@@ -539,7 +543,7 @@ struct Server::Reclamation {
 
   // Takes a kParkedModel candidate: what its write-back freed.
   std::uint64_t TakeParked(Served& owner) {
-    if (!owner.residency().active || &owner == running || &owner == server.current_ || !owner.llm())
+    if (!owner.residency().active || Running(&owner) || &owner == server.current_ || !owner.llm())
       return 0;
     auto& l = static_cast<Llm&>(owner);
     // The spill budget's room first, less what the write budget will drop
@@ -661,7 +665,7 @@ struct Server::Reclamation {
             const auto& l = static_cast<const Llm&>(*server.models_[owner]);
             candidates.push_back(EntryReclaimCandidate(v, rank, owner, bytes,
                                                        l.settings().recompute_ms_per_token.value,
-                                                       server.models_[owner].get() == running));
+                                                       Running(server.models_[owner].get())));
           }
           return {};
         },
@@ -680,7 +684,7 @@ struct Server::Reclamation {
     weight_views.clear();
     for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
       const std::size_t first_candidate = candidates.size();
-      server.models_[i]->ReclaimCandidates(i, server.models_[i].get() == running, candidates);
+      server.models_[i]->ReclaimCandidates(i, Running(server.models_[i].get()), candidates);
       if (pending != nullptr && server.models_[i].get() == running) {
         // Room for an activation: its incoming model's plans and graphs are
         // used now (its prewarm and first output run them), however long it
@@ -715,8 +719,8 @@ struct Server::Reclamation {
       std::vector<std::vector<catalog::ExtentId>> weights;
       weights.reserve(server.models_.size());
       for (const auto& model : server.models_) {
-        weights.push_back(model.get() == running ? std::vector<catalog::ExtentId>{}
-                                                 : model->weights());
+        weights.push_back(Running(model.get()) ? std::vector<catalog::ExtentId>{}
+                                               : model->weights());
       }
       const auto listed = server.node_.Call(
           [&]() -> Status {
@@ -775,7 +779,7 @@ struct Server::Reclamation {
         const auto& h = histories[i];
         seconds += static_cast<double>(h.branch->history().size()) *
                    h.model->settings().recompute_ms_per_token.value / 1000.0;
-        group_running = group_running || h.model == running;
+        group_running = group_running || Running(h.model);
       }
       candidates.push_back({.kind = memory::ReclaimKind::kTokenHistory,
                             .owner = oldest.owner,
@@ -788,15 +792,24 @@ struct Server::Reclamation {
       memory::SetUse(candidates.back(), oldest.model->LastStamp(*oldest.branch));
       first = group.end;
     }
-    // The running model's next step finds what its last ones used.
-    memory::ProtectFloor(candidates, running != nullptr ? running->plan_floor_bytes() : 0);
+    // The running model's next step finds what its last ones used. With
+    // concurrent cohorts (M6 P4b) every lane's model runs: each keeps its
+    // own floor of its own plans.
+    if (server.lanes_.empty()) {
+      memory::ProtectFloor(candidates, running != nullptr ? running->plan_floor_bytes() : 0);
+    } else {
+      for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
+        const Served* model = server.models_[i].get();
+        if (Running(model)) memory::ProtectFloor(candidates, model->plan_floor_bytes(), i);
+      }
+    }
     // Every active model's idle conversations (co-resident placements keep
     // theirs resident until the order takes them), owned by its index.
     for (std::uint32_t i = 0; states && i < server.models_.size(); ++i) {
       Served* active = server.models_[i].get();
       if (!active->residency().active || !active->llm()) continue;
       AddIdleStateCandidates(
-          static_cast<Llm&>(*active), i, active == running, spare,
+          static_cast<Llm&>(*active), i, Running(active), spare,
           {.spill_rate = spill_rate,
            .restore_rate = restore_rate,
            .spill_budget = server.spill_budget_,
@@ -811,7 +824,7 @@ struct Server::Reclamation {
              return server.SpillRoomSeconds(sizes.file, {.spilling = &branch});
            }},
           candidates);
-      if (active != running && active != server.current_) AddParkedCandidate(i, candidates);
+      if (!Running(active) && active != server.current_) AddParkedCandidate(i, candidates);
     }
     if (states) AddEntryCandidates(candidates);
     cost = memory::KindCosts(candidates);

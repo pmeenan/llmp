@@ -9,6 +9,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <new>
 #include <optional>
@@ -38,33 +39,45 @@ using step_inputs::WriteComputed;
 using step_inputs::WriteRows;
 using support::Error;
 
-thread_local const ModelRunner* g_draft_logits_runner = nullptr;
-thread_local std::array<std::vector<float>, 16> g_draft_logits_by_slot{};
-thread_local std::array<bool, 16> g_draft_logits_ready{};
+// Each runner's draft head rows read back, by slot. Per runner, not one
+// for the thread: another model's speculative wave may run on this thread
+// from a step hook inside this runner's wave (M6 P4c's overlapped lanes),
+// enabling and ending its own. A list: an entry stays where it is while
+// another's is added (the readback below holds it across a step).
+struct DraftReadback {
+  const ModelRunner* runner = nullptr;
+  std::array<std::vector<float>, 16> by_slot{};
+  std::array<bool, 16> ready{};
+};
+thread_local std::list<DraftReadback> g_draft_readbacks;
+
+DraftReadback* FindDraftReadback(const ModelRunner& runner) {
+  const auto found = std::ranges::find(g_draft_readbacks, &runner, &DraftReadback::runner);
+  return found == g_draft_readbacks.end() ? nullptr : &*found;
+}
 }  // namespace
 
 void SetDraftLogitsReadback(ModelRunner* runner, bool enabled) {
-  g_draft_logits_runner = enabled ? runner : nullptr;
+  if (runner == nullptr) return;
   if (!enabled) {
-    for (std::size_t i = 0; i < g_draft_logits_ready.size(); ++i) {
-      g_draft_logits_ready[i] = false;
-      g_draft_logits_by_slot[i].clear();
-    }
+    std::erase_if(g_draft_readbacks, [&](const DraftReadback& r) { return r.runner == runner; });
+  } else if (FindDraftReadback(*runner) == nullptr) {
+    g_draft_readbacks.push_back({.runner = runner});
   }
 }
 
 bool DraftLogitsReadbackEnabled(const ModelRunner& runner) {
-  return g_draft_logits_runner == &runner;
+  return FindDraftReadback(runner) != nullptr;
 }
 
 bool TakeDraftLogitsReadback(const ModelRunner& runner, std::uint32_t slot,
                              std::vector<float>& out) {
-  if (g_draft_logits_runner != &runner || slot >= g_draft_logits_ready.size() ||
-      !g_draft_logits_ready[slot]) {
+  DraftReadback* readback = FindDraftReadback(runner);
+  if (readback == nullptr || slot >= readback->ready.size() || !readback->ready[slot]) {
     return false;
   }
-  g_draft_logits_ready[slot] = false;
-  out = std::move(g_draft_logits_by_slot[slot]);
+  readback->ready[slot] = false;
+  out = std::move(readback->by_slot[slot]);
   return !out.empty();
 }
 
@@ -3094,12 +3107,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   }
   if (request.readback != nullptr && request.readback->want && request.readback->take)
     ReadBack(frame);
-  if (g_draft_logits_runner == &runner_ && shape.phase == pl::Phase::kDraft &&
-      !program.retained().empty() && frame.output_base != nullptr) {
+  if (DraftReadback* readback = FindDraftReadback(runner_);
+      readback != nullptr && shape.phase == pl::Phase::kDraft && !program.retained().empty() &&
+      frame.output_base != nullptr) {
     const auto retained = program.retained();
     for (std::size_t s = 0; s < shape.segments.size(); ++s) {
       const pl::Segment& segment = shape.segments[s];
-      if (!segment.greedy || segment.outputs == 0 || segment.slot >= g_draft_logits_ready.size()) {
+      if (!segment.greedy || segment.outputs == 0 || segment.slot >= readback->ready.size()) {
         continue;
       }
       const auto kept = std::ranges::find_if(retained, [&](const kn::OutputSlot& slot) {
@@ -3140,10 +3154,10 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
         continue;
       }
       const auto count = static_cast<std::size_t>(bytes / sizeof(float));
-      g_draft_logits_by_slot[segment.slot].resize(count);
-      std::memcpy(g_draft_logits_by_slot[segment.slot].data(), frame.output_base,
+      readback->by_slot[segment.slot].resize(count);
+      std::memcpy(readback->by_slot[segment.slot].data(), frame.output_base,
                   static_cast<std::size_t>(bytes));
-      g_draft_logits_ready[segment.slot] = true;
+      readback->ready[segment.slot] = true;
     }
   }
   if (const auto& sink = runner_.config_.plan_report_sink; sink) {

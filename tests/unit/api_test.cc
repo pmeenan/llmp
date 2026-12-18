@@ -997,14 +997,15 @@ TEST(LiteralJson, CarriesTheLlmpObject) {
   auto request = api::ParseCompletionRequest(R"({"model":"m","prompt":[1,2],"max_tokens":1})");
   ASSERT_TRUE(request.has_value());
   api::Usage usage{.prompt_tokens = 2, .completion_tokens = 1};
-  usage.llmp = R"("execution":{"time_sliced":true})";
+  usage.llmp = R"("execution":{"concurrent":true,"time_sliced":false})";
   auto body = api::LiteralCompletionJson("cmpl-1", 5, *request, "x", {}, api::Finish::kLength,
                                          usage, kResponse);
   ASSERT_TRUE(body.has_value());
   auto doc = json::Parse(*body);
   ASSERT_TRUE(doc.has_value()) << *body;
   EXPECT_EQ(In(doc->root(), {"object"}).string(), "text_completion");
-  EXPECT_TRUE(In(doc->root(), {"llmp", "execution", "time_sliced"}).boolean()) << *body;
+  EXPECT_TRUE(In(doc->root(), {"llmp", "execution", "concurrent"}).boolean()) << *body;
+  EXPECT_FALSE(In(doc->root(), {"llmp", "execution", "time_sliced"}).boolean()) << *body;
 }
 
 TEST(LiteralJson, PureScoringDoesNotRequireEchoOrLegacyLogprobs) {
@@ -4030,9 +4031,22 @@ class FakeCooperative final : public api::CooperativeBackend {
     if (request.options.model == "tiny") {
       ++tiny_started;
     }
+    {
+      const std::scoped_lock lock(start_log_mutex);
+      start_log.push_back(request.options.model + (request.resume != nullptr ? "+" : ""));
+    }
     return std::unique_ptr<Work>(std::move(work));
   }
+  // Concurrent cohorts (M6 P4b): "tiny" joins the running work as a lane.
+  bool Concurrent(std::string_view model) const override {
+    return concurrent_tiny.load() && model == "tiny";
+  }
   std::expected<Unit, std::string> NextUnit(std::span<Work* const> work) override {
+    if (std::ranges::any_of(work, [&](Work* item) {
+          return static_cast<Job&>(*item).request.options.model !=
+                 static_cast<Job&>(*work.front()).request.options.model;
+        }))
+      ++mixed_units;
     unsigned expected_first = 0;
     first_wave_size.compare_exchange_strong(expected_first, static_cast<unsigned>(work.size()));
     if (work.size() > peak.load()) {
@@ -4160,6 +4174,15 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<unsigned> tiny_retired_ticks{0}, tiny_ticks_at_first_resume{0};
   std::atomic<bool> tiny_switchable{true};
   std::atomic<bool> second_model{false}, pause_substitute{false}, swap_tiny{false};
+  std::atomic<bool> concurrent_tiny{false};
+  std::atomic<unsigned> mixed_units{0};  // units whose work spans both models
+  // Every started work's model, in order ("+": a continuation's).
+  std::mutex start_log_mutex;
+  std::vector<std::string> start_log;
+  std::vector<std::string> StartLog() {
+    const std::scoped_lock lock(start_log_mutex);
+    return start_log;
+  }
   std::atomic<bool> literal_enabled{true}, disable_literal_after_yield{false};
   std::atomic<bool> substitute_entered{false}, release_substitute{false};
   // The model's request slots (Start defers past them).
@@ -7415,6 +7438,95 @@ TEST_F(ServerTest, LoadingProgressIsOnlyForTheModelBeingLoaded) {
   EXPECT_THAT(o, Not(HasSubstr(R"("state":"loading")")));
   (void)::close(original);
   (void)::close(loading);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// Concurrent cohorts (M6 P4b): a request for a model the backend runs as
+// a lane beside the running cohort (CooperativeBackend::Concurrent) joins
+// the running work: no turn ends for it, nothing yields for a switch, and
+// both models' requests finish in the same driver loop.
+TEST_F(ServerTest, ARequestForAConcurrentModelJoinsTheRunningCohort) {
+  api::ServerOptions options;
+  options.switching.quantum = std::chrono::milliseconds(50);
+  options.keepalive = std::chrono::milliseconds(20);
+  StartCooperative(options);
+  cooperative_->second_model.store(true);
+  cooperative_->concurrent_tiny.store(true);
+  cooperative_->pause_units.store(true);
+  const int original = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(original, Post(Chat("long", R"(,"max_tokens":40)"))));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->polls.load() != 0; }));
+  const int joining = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      joining, Post(Chat("joining", R"(,"stream":true,"max_tokens":20)", "tiny"))));
+  std::string received;
+  ReadUntil(joining, received, ": keepalive");
+  ASSERT_THAT(received, HasSubstr(": keepalive"));
+  // Past the running cohort's quantum, it still joins rather than waits.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  cooperative_->release.store(true);
+  ReadUntil(joining, received, "data: [DONE]\n\n");
+  EXPECT_EQ(ContentBytes(received), 20U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(original, pending), HasSubstr(R"("completion_tokens":40)"));
+  EXPECT_GT(cooperative_->mixed_units.load(), 0U);
+  EXPECT_EQ(cooperative_->tiny_switch_attempts.load(), 0U);
+  EXPECT_EQ(cooperative_->yielded.load(), 0U);
+  EXPECT_EQ(cooperative_->resumed.load(), 0U);
+  (void)::close(original);
+  (void)::close(joining);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+// Concurrent cohorts paused together (M6 P4b): two lanes (alpha, tiny)
+// yield for a third model's request, and a fresh tiny request that queued
+// while tiny's slots were held is no substitute: it runs only after tiny's
+// own continuation took its slot back.
+TEST_F(ServerTest, LanesPausedTogetherKeepTheirSlotsFromAFreshRequestOfEither) {
+  api::ServerOptions options;
+  options.switching.quantum = std::chrono::milliseconds(50);
+  options.keepalive = std::chrono::milliseconds(20);
+  StartCooperative(options);
+  cooperative_->second_model.store(true);
+  cooperative_->concurrent_tiny.store(true);
+  cooperative_->pause_units.store(true);
+  const int original = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(original, Post(Chat("long", R"(,"max_tokens":80)"))));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->polls.load() != 0; }));
+  const int held = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      held, Post(Chat("held", R"(,"stream":true,"max_tokens":60)", "tiny"))));
+  std::string held_received;
+  ReadUntil(held, held_received, ": keepalive");
+  ASSERT_THAT(held_received, HasSubstr(": keepalive"));
+  cooperative_->release.store(true);
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->mixed_units.load() != 0; }));
+  // Both lanes' slots are taken: a fresh tiny request waits at the head.
+  cooperative_->capacity.store(2);
+  const int fresh = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(
+      fresh, Post(Chat("fresh", R"(,"stream":true,"max_tokens":4)", "tiny"))));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->capacity_deferrals.load() != 0; }));
+  // Another model's request (served serially): both lanes pause for it.
+  const int other = Open();
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(other, Post(Chat("other", "", "plain"))));
+  std::string pending;
+  EXPECT_THAT(ReadResponse(other, pending), StartsWith("HTTP/1.1 200 "));
+  EXPECT_THAT(ReadResponse(original, pending), HasSubstr(R"("completion_tokens":80)"));
+  ReadUntil(held, held_received, "data: [DONE]\n\n");
+  EXPECT_EQ(ContentBytes(held_received), 60U);
+  std::string fresh_received;
+  ReadUntil(fresh, fresh_received, "data: [DONE]\n\n");
+  EXPECT_EQ(ContentBytes(fresh_received), 4U);
+  EXPECT_GE(cooperative_->yielded.load(), 2U);
+  const auto log = cooperative_->StartLog();
+  const auto resumed = std::ranges::find(log, "tiny+");
+  ASSERT_NE(resumed, log.end()) << "tiny's continuation never resumed";
+  // tiny's starts: the held request, its continuation, then the fresh one.
+  EXPECT_EQ(std::ranges::count(log.begin(), resumed, std::string("tiny")), 1)
+      << "a fresh tiny request took tiny's held slot before its continuation";
+  EXPECT_EQ(std::ranges::count(resumed, log.end(), std::string("tiny")), 1);
+  for (const int fd : {original, held, fresh, other}) (void)::close(fd);
   EXPECT_FALSE(cooperative_->early_destruction.load());
 }
 

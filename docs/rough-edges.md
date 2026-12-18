@@ -28,6 +28,37 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-143: Running another model's unit inside a step hook: the node refused the nested job, host timings absorbed it, and lockstep or overlapped prefills lost  (2026-12-18, status: worked-around)
+
+**Environment:** workstation `cpu` build and `spark`/`spark-b` GB10,
+`spark-native` narrowed to sm_121; M6 P4c, base `353323d1e`.
+
+**Observed:** (1) `PagedNode::ScopedStepOverlap`'s callback ran while
+`job_active_` was still set, so a nested `Job` on another stream failed
+with "a device job cannot recursively dispatch another job". (2) The outer
+step's host wall time (calibration `DecodeStep`/`PrefillChunk`, the speed
+policy's steady-wave costs, prefill telemetry) included every unit the hook
+ran. (3) Two first versions of the overlapped driver lost on GB10. Running
+one unit per lane per driver step held a 1B model to a 26B MoE's step rate
+(its C4 requests finished at 2.50 s against 0.49 s). Overlapping two
+compute-bound prefills made TTFT 0.86-0.88x.
+
+**Fix / workaround:** the hook runs with `job_active_` cleared and its
+request marked `overlapped` (`EndRequest` refuses it). Overlapped lanes hold
+their models' samples (`Llm::HoldSamples`), and the steady marks include
+`PagedNode::overlapped_steps`, which every step queued inside another
+step's hook moves (so both the outer and the nested lanes' waves read as
+unsteady). A host-only hook (the default path's streaming drain and
+grammar bitmask hooks) moves nothing: counting every hook that fired
+made every streamed decode wave unsteady with the arm off, starving the
+speed policy's wave costs (found in review). The slowest lane runs outermost and the
+others repeat while its fence is pending (`OverlappedStepDone`). Only
+decoding lanes overlap; a prefill runs alone.
+
+**Impact:** any future work run from a step hook must use the same path.
+The measurements are in
+[concurrent-cohorts](experiments/concurrent-cohorts/README.md#overlapped-lanes-against-time-slicing-m6-p4c).
+
 ## RE-142: The published-model skip passed names it could not resolve, and a GB10-planning test aborted on a narrowed sm_86 build  (2026-12-18, status: fixed)
 
 **Environment:** tests on `main` `48fcc2628`; workstation RTX 3080 Ti with a

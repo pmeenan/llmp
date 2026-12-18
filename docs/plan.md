@@ -1012,6 +1012,28 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       execution: the item stays open for P4c (cross-model overlap, the
       driver issuing units without waiting on each, after F48 finds why no
       decode step pipelined), which builds on the per-model workspaces.
+      *P4c (2026-12-18):* cross-model overlap built and measured, an
+      off-by-default arm (`ServingOptions::overlapped_lanes`). The lanes
+      are back. Decoding lanes' steps are in flight together on their own
+      streams over per-model workspaces, issued from a step hook. The
+      slowest lane runs outermost, and the others repeat while its fence is
+      pending. Prefills run alone. Overlapped models' host-timed samples are
+      held. GB10 ABBA, n = 4 (n = 12 for the 1B pair): wall `faster` with
+      separated ranges at C1/C2/C4 on Qwen2.5 FP16 + EXL3 (1.027-1.037x),
+      Command R7B + Phi-3.5 (1.026-1.071x) and Llama 1B + Gemma 26B NVFP4
+      (1.039-1.048x), decode rate faster everywhere. It did not qualify on
+      Llama 3.2 1B Q8_0 + Q4_K_M: 0.991x and 1.005x unresolved, 1.034x at
+      C4 without separation. TTFT was faster except on the Gemma pair
+      (0.87-0.93x, cross-lane prefill order), and mean completion over all
+      requests rises (the work finishes sooner, the first model's requests
+      later). On the reviewed final tree Command R7B + Phi-3.5 still
+      qualified at every C, the other pairs at one C each; each cell that
+      no longer resolved had one slow overlapped block, the first after the
+      single warm-up (a warm-up per arm is due before the next run). The
+      item stays open until three things are settled: a measured
+      default policy that overlaps where it qualifies, shortest prefill first
+      across lanes, and the per-model workspace memory, with the shared set
+      run with overlap on ([concurrent-cohorts](experiments/concurrent-cohorts/README.md#overlapped-lanes-against-time-slicing-m6-p4c), RE-143).
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

@@ -180,7 +180,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::Chat
   api::RememberFits remember = rendered->remember_fits;
   auto done = SerialChat(l, request, exchange, std::move(*rendered), nullptr);
   if (done) {
-    done->media_fit = ExecutionReport(fit, /*time_sliced=*/false);
+    done->media_fit = ExecutionReport(fit, /*concurrent=*/false, /*time_sliced=*/false);
     done->remember_fits = std::move(remember);
   }
   return done;
@@ -197,8 +197,9 @@ std::expected<api::Completion, api::Error> NodeBackend::Resume(const api::ChatRe
   const auto& resume = static_cast<const ChatResume&>(from);
   auto done = SerialChat(static_cast<Llm&>(*m), request, exchange, resume.rendered, &resume);
   if (done) {
-    // A continuation's report so far.
-    done->media_fit = ExecutionReport(resume.rendered.media_fit, resume.time_sliced);
+    // A continuation's report so far: a serial resumption runs alone.
+    done->media_fit =
+        ExecutionReport(resume.rendered.media_fit, resume.concurrent, resume.time_sliced);
     done->remember_fits = resume.rendered.remember_fits;
   }
   return done;
@@ -2493,8 +2494,8 @@ double NodeBackend::KvCacheUsage(const Llm& model) const {
   const std::uint64_t capacity = std::uint64_t{model.slots()} * model.usable_context();
   if (capacity == 0) return 0.0;
   std::uint64_t held = 0;
-  if (cohort_model_ == &model) {
-    for (const ChatWork* frame : cohort_) {
+  if (const auto lane = std::ranges::find(lanes_, &model, &Lane::model); lane != lanes_.end()) {
+    for (const ChatWork* frame : lane->cohort) {
       if (frame != nullptr) held += model.StatePositions(frame->branch);
     }
   }
@@ -2628,11 +2629,7 @@ std::expected<std::string, api::Error> NodeBackend::Diagnose(
 
 std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(
     std::string_view reason) {
-  for (const ChatWork* w : cohort_) {
-    if (w != nullptr) {
-      return std::unexpected("busy");
-    }
-  }
+  if (!lanes_.empty()) return std::unexpected("busy");
   Llm::SharedCrossHistoryPool().ClearAll();
   return server_.ReleaseWorkingSet(reason);
 }

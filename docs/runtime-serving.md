@@ -1530,13 +1530,20 @@ Llama 3.2 1B Q8_0 + Q4_K_M): the one driver thread waits on each unit, no
 decode step was left in flight at a lane change, and small-batch decode is
 bound by the one memory system both models share, so the same work spread
 over both models only moves the first model's completion out. The lanes and their API were
-removed (P4b2). No unit overlapped in those runs, so true cross-model
-overlap (a driver that issues units without waiting on each, over the
-per-model workspaces) is still open as P4c, with a measured policy if it
-wins. Each chat completion's `llmp` object (the cooperative and
+removed (P4b2). No unit overlapped in those runs. True cross-model
+overlap (P4c) is back as an internal, off-by-default arm
+(`ServingOptions::overlapped_lanes`). Each model gets a lane over its own
+workspace. When two or more lanes decode, the slowest lane's step is queued
+first, and from its step hook the others' decode units run and repeat while
+its fence is pending. Prefills run alone. It beat time-slicing on wall on
+three of four GB10 pairs and is not yet the default (the measured policy,
+the cross-lane prefill order and its workspace memory are open; the
+measurements are in [concurrent-cohorts](experiments/concurrent-cohorts/README.md)). Each chat completion's `llmp` object (the cooperative and
 serial paths, streamed finish chunks including a tool-call finish, and
 literal completions) reports `"execution":{"time_sliced":B}`: whether it,
-or an earlier turn of it, was paused for a model switch. A co-resident
+or an earlier turn of it, was paused for a model switch (the overlapped
+lanes arm adds `"concurrent":true` to a completion that ran beside another
+model's lane; the default never does). A co-resident
 switch runs P4a's full after-load checks and prewarm: skipping them for a
 model whose whole closure stayed resident (`ServingOptions::coresident_switch_skip`,
 its places still checked) is an off-by-default measurement arm that has not

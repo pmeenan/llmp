@@ -636,13 +636,14 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(metrics_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
-  # M6 P4b: two co-resident Qwen2.5 0.5B artifacts on real weights: a request
-  # for the other active model time-slices, each output its model's alone.
+  # M6 P4b, P4c: concurrent cohorts on real weights: two co-resident models'
+  # lanes overlapped through the node backend, each output its model's alone.
   add_executable(concurrent_serving_gpu_test concurrent_serving_gpu_test.cc)
   target_link_libraries(concurrent_serving_gpu_test PRIVATE llmp_runtime_serving
                                                             llmp_test_v1_frozen)
   llmp_gpu_gtest(concurrent_serving_gpu_test MODELS
-                   TIMING "ConcurrentServingGpu.TimingCoResidentSwitchSkip"
+                   TIMING "*/OverlapTiming.TimingOverlappedAgainstTimeSliced/*"
+                          "ConcurrentServingGpu.TimingCoResidentSwitchSkip"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # M6 F48: the pipelined decode step through the serving cohort on Llama 3.2

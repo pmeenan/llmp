@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "base/bytes.h"
 #include "engine/execution_contract.h"
@@ -799,6 +801,96 @@ TEST(StepTransactionTest, AResultAndItsPrepaidReleaseAccountCanOutliveTheNode) {
   EXPECT_EQ(receipt.accounted_bytes(), counted - result_paid);
   receipt.Reset();  // Last owner deletes its account without accessing the dead node.
   EXPECT_EQ(receipt.bytes(), 0U);
+}
+
+// The step hook (PagedNode::ScopedStepOverlap) runs another stream's
+// request's steps (M6 P4c: one model's unit beside another's step in
+// flight): the hook fires once the first step is queued and before its wait,
+// the nested step runs and completes there without firing it again, a hook
+// the nested work installs fires for its own step, the request whose step is
+// in flight cannot end meanwhile, and the outer step then completes and its
+// request ends as usual.
+TEST(StepTransactionTest, AStepHookRunsAnotherStreamsStepsBeforeTheWait) {
+  en::PagedNode node(en::NodeSettings{
+      .compute_streams = 2, .slots = 1, .slot_bytes = en::kPagedExtent, .direct_steps = true});
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 16 * en::kPagedExtent)));
+  node.Run();
+  ASSERT_TRUE(node.threaded());
+  ASSERT_TRUE(node.BeginRequest(0, {}, "the first model's request"));
+  ASSERT_TRUE(node.BeginRequest(1, {}, "the second model's request"));
+  std::vector<std::string> order;
+  std::array<std::uint8_t, 64> first{};
+  std::array<std::uint8_t, 64> second{};
+  const auto job = [&order](std::uint8_t* landing, std::uint8_t value, const char* name) {
+    return [&order, landing, value, name](pr::NativeStream stream) {
+      order.emplace_back(name);
+      return pr::FillAsync(stream, landing, value, 64).ok() ? sc::JobResult::kQueued
+                                                            : sc::JobResult::kUnknown;
+    };
+  };
+  EXPECT_TRUE(node.OverlappedStepDone());  // outside any hook
+  const std::uint64_t hooked = node.overlapped_steps();
+  {
+    const en::PagedNode::ScopedStepOverlap beside(node, [&] {
+      order.emplace_back("hook");
+      EXPECT_FALSE(node.EndRequest(0));  // its step is in flight
+      // The first step's fence, read without a wait, completes in time (a
+      // hook running other lanes' units asks it between them).
+      bool done = false;
+      for (int i = 0; i < 100000 && !done; ++i) done = node.OverlappedStepDone();
+      EXPECT_TRUE(done);
+      const en::PagedNode::ScopedStepOverlap own(node, [&] { order.emplace_back("nested hook"); });
+      EXPECT_TRUE(node.Job({}, job(second.data(), 2, "second"), "the second step", 1));
+      order.emplace_back("second done");
+      EXPECT_TRUE(node.Job({}, job(second.data(), 3, "second again"), "the second step", 1));
+    });
+    EXPECT_TRUE(node.Job({}, job(first.data(), 1, "first"), "the first step", 0));
+    order.emplace_back("first done");
+  }
+  EXPECT_EQ(order, (std::vector<std::string>{"first", "hook", "second", "nested hook",
+                                             "second done", "second again", "first done"}));
+  EXPECT_EQ(first.back(), 1);
+  EXPECT_EQ(second.back(), 3);
+  // The two steps queued inside the first step's hook; the nested hook
+  // queued none.
+  EXPECT_EQ(node.overlapped_steps() - hooked, 2U);
+  EXPECT_TRUE(node.OverlappedStepDone());
+  EXPECT_TRUE(node.EndRequest(0));
+  EXPECT_TRUE(node.EndRequest(1));
+  ASSERT_TRUE(node.TearDown({}));
+}
+
+// A step hook that runs only host work (the default path's streaming drain
+// and grammar bitmask hooks) leaves the overlap mark alone: the steady marks
+// that read it (Llm::OverlapMark) keep that step's host-timed sample.
+TEST(StepTransactionTest, AHostOnlyStepHookLeavesTheOverlapMark) {
+  en::PagedNode node(en::NodeSettings{
+      .compute_streams = 1, .slots = 1, .slot_bytes = en::kPagedExtent, .direct_steps = true});
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 16 * en::kPagedExtent)));
+  node.Run();
+  ASSERT_TRUE(node.threaded());
+  ASSERT_TRUE(node.BeginRequest(0, {}, "the model's request"));
+  std::array<std::uint8_t, 64> landing{};
+  const std::uint64_t mark = node.overlapped_steps();
+  bool drained = false;
+  {
+    const en::PagedNode::ScopedStepOverlap drain(node, [&] { drained = true; });
+    EXPECT_TRUE(node.Job(
+        {},
+        [&landing](pr::NativeStream stream) {
+          return pr::FillAsync(stream, landing.data(), 1, 64).ok() ? sc::JobResult::kQueued
+                                                                   : sc::JobResult::kUnknown;
+        },
+        "the step", 0));
+  }
+  EXPECT_TRUE(drained);
+  EXPECT_EQ(node.overlapped_steps(), mark);
+  EXPECT_TRUE(node.EndRequest(0));
+  ASSERT_TRUE(node.TearDown({}));
 }
 
 TEST(StepTransactionTest, UnprovenStepFailureRetainsWitnessesUntilFenceRecovery) {

@@ -1,16 +1,18 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Co-resident models' cohorts on real weights (M6 P4b, D-144; label
-// `models`, functional, not timing): two published Qwen2.5 0.5B artifacts
-// (FP16 and EXL3 4.0 bpw) that fit together on one server, the node
-// backend's cooperative path driving their chat requests as the chat route
-// does once both are active. Serving time-slices them: a request for the
-// other active model waits for its model's turn (P4a's co-resident switch;
-// overlapping the two models' cohorts measured no faster on GB10, M6 P4b2,
-// docs/experiments/concurrent-cohorts), and each completion reports whether
-// it was set aside for another model's turn. With
-// ServingOptions::model_workspaces each LLM draws on a workspace of its own.
+// Concurrent cohorts on real weights (M6 P4b, P4c, D-144; label `models`,
+// functional, not timing): two published Qwen2.5 0.5B artifacts (FP16 and
+// EXL3 4.0 bpw) that fit together on one server, the node backend's
+// cooperative path driving both models' chat requests in one set of works,
+// as the chat route does once both are active. Each model's cohort is its
+// own lane on its own workspace: the lanes' units overlap (one lane's unit
+// begins while the other's step is in flight), each request reports that it
+// ran concurrently, and each model's greedy output is the one its request
+// makes alone (the same composition per model, so the same result: no
+// cross-request or cross-model leak). A lane that ends (a cancellation
+// mid-cohort) lets its model's idle state go to the reclaim order while the
+// other lane runs on to its reference.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -18,6 +20,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -25,7 +29,9 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -52,6 +58,8 @@ class TextExchange final : public api::Exchange {
   std::string text;
   std::uint64_t admitted_swap_bytes = 0;  // Admission::swap_bytes
   std::uint64_t swap_unit_bytes = 0;      // a kSwap unit's allowance (Next)
+  // When its first output arrived (the timing test's prefill phase).
+  std::optional<std::chrono::steady_clock::time_point> first_output;
   bool Admit(const Admission& admission) override {
     admitted_swap_bytes = admission.swap_bytes;
     return true;
@@ -61,14 +69,20 @@ class TextExchange final : public api::Exchange {
     return true;
   }
   bool Reasoning(std::string_view piece) override {
+    if (!first_output) first_output = std::chrono::steady_clock::now();
     text.append(piece);
     return true;
   }
   bool Content(std::string_view piece) override {
+    if (!first_output) first_output = std::chrono::steady_clock::now();
     text.append(piece);
     return true;
   }
   bool Continue() override { return true; }
+  // Its client behind (backpressure): a generating member waits at its
+  // completed step.
+  bool paused = false;
+  bool Paused() const override { return paused; }
 };
 
 // One request in flight: its parsed request (borrowed by its work until
@@ -83,11 +97,14 @@ struct Turn {
 
 class ConcurrentServingGpu : public ::testing::Test {
  protected:
-  void SetUp() override {
-    LLMP_SKIP_UNLESS_PUBLISHED("qwen2-fp16", "qwen2-exl3-4.0");
-    const auto a = llmp::test_support::V1IdNamed("qwen2-fp16");
-    const auto b = llmp::test_support::V1IdNamed("qwen2-exl3-4.0");
-    ASSERT_TRUE(a && b) << "the pinned map names qwen2-fp16 and qwen2-exl3-4.0";
+  void SetUp() override { Configure("qwen2-fp16", "qwen2-exl3-4.0", 2); }
+  // A server over the published artifacts `first` (alias "a") and `second`
+  // ("b"), each with `slots` request slots, in the overlapped-lanes arm.
+  void Configure(std::string_view first, std::string_view second, int slots) {
+    LLMP_SKIP_UNLESS_PUBLISHED(std::string(first), std::string(second));
+    const auto a = llmp::test_support::V1IdNamed(first);
+    const auto b = llmp::test_support::V1IdNamed(second);
+    ASSERT_TRUE(a && b) << "the pinned map names " << first << " and " << second;
     std::error_code error;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
     const char* base = std::getenv("LLMP_TEST_SCRATCH");
@@ -110,9 +127,10 @@ class ConcurrentServingGpu : public ::testing::Test {
       entry.name = alias;
       entry.artifact = id;
       entry.overrides["context"] = std::int64_t{4096};
-      entry.overrides["max_slots"] = std::int64_t{2};
+      entry.overrides["max_slots"] = std::int64_t{slots};
       config_.models.push_back(std::move(entry));
     }
+    options_.overlapped_lanes = true;  // the measurement arm (off by default)
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
     const auto started = server_->Start(false);
     ASSERT_TRUE(started) << (started ? "" : started.error());
@@ -134,6 +152,7 @@ class ConcurrentServingGpu : public ::testing::Test {
   // A new server and backend in place of the running ones.
   void Restart() {
     backend_.reset();
+    ASSERT_NE(server_, nullptr);
     const auto down = server_->TearDown();
     ASSERT_TRUE(down) << llmp::test_support::Failed(down).value_or("");
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
@@ -152,14 +171,16 @@ class ConcurrentServingGpu : public ::testing::Test {
     turn.request = std::move(*request);
     auto started = backend_->Start({.options = turn.request}, turn.exchange);
     ASSERT_TRUE(started) << started.error().message;
-    ASSERT_NE(*started, nullptr) << alias << "'s request was deferred";
+    ASSERT_NE(*started, nullptr) << alias << "'s request was deferred; " << Branches(alias)
+                                 << "; the server's log:\n"
+                                 << Log();
     turn.work = std::move(*started);
   }
 
   // The route's loop over `turns` (Server::ServeCooperative): terminal
   // members retire first, then one unit over every live member, until all
-  // are done.
-  void Drive(std::span<Turn* const> turns) {
+  // are done; `after` runs between units with the unit's count.
+  void Drive(std::span<Turn* const> turns, const std::function<void(int)>& after = {}) {
     // A failed assertion leaves the loop early: its unfinished turns are
     // cancelled and retired (or, not terminal, leaked) so no owner is freed
     // before retirement.
@@ -198,7 +219,44 @@ class ConcurrentServingGpu : public ::testing::Test {
       const auto advanced = backend_->Advance(live);
       ASSERT_TRUE(advanced) << advanced.error();
       ASSERT_LT(units, 4000) << "the cohorts did not finish";
+      if (after) after(units);
     }
+  }
+
+  // `alias`'s branches (a deferral's diagnosis): held by a continuation,
+  // retained state, idle; its wave capacity and whether it is active.
+  std::string Branches(std::string_view alias) {
+    auto* served = server_->Find(alias);
+    if (served == nullptr || !served->llm()) return "no such LLM";
+    auto& model = static_cast<rt::Llm&>(*served);
+    std::string text = std::format("{} branches, capacity {}, active {}, concurrent {}:",
+                                   model.branches(), model.generation_wave_capacity(),
+                                   model.residency().active, backend_->Concurrent(alias));
+    for (std::size_t i = 0; i < model.branches(); ++i) {
+      auto branch = model.branch(i);
+      if (!branch) {
+        text += std::format(" [{}: {}]", i, branch.error());
+        continue;
+      }
+      text += std::format(" [{}: held {}, retained {}, idle {}]", i,
+                          (*branch)->HeldByContinuation(), (*branch)->HasRetainedState(),
+                          model.BranchIdle(**branch));
+    }
+    return text;
+  }
+
+  // The server's log so far (no prompt or output in it, D-014).
+  std::string Log() {
+    std::string text;
+    if (log_ == nullptr) return text;
+    (void)std::fflush(log_);
+    const long end = std::ftell(log_);
+    std::rewind(log_);
+    std::array<char, 4096> chunk{};
+    for (std::size_t n; (n = std::fread(chunk.data(), 1, chunk.size(), log_)) > 0;)
+      text.append(chunk.data(), n);
+    (void)std::fseek(log_, end, SEEK_SET);
+    return text.size() > 8000 ? text.substr(text.size() - 8000) : text;
   }
 
   // `alias`'s request alone, to its end: its text.
@@ -209,7 +267,7 @@ class ConcurrentServingGpu : public ::testing::Test {
     Drive(one);
     EXPECT_TRUE(turn.result) << turn.result.error().message;
     if (turn.result) {
-      EXPECT_TRUE(turn.result->media_fit.contains(R"("time_sliced":false)"))
+      EXPECT_TRUE(turn.result->media_fit.contains(R"("execution":{"time_sliced":false})"))
           << turn.result->media_fit;
     }
     return turn.exchange.text;
@@ -218,6 +276,7 @@ class ConcurrentServingGpu : public ::testing::Test {
   cfg::NodeConfig config_;
   cfg::RuntimeRoles roles_;
   rt::ServingOptions options_;
+  std::atomic<bool> hold_steps_{false};  // ServingOptions::diagnostic_hold_steps (a hang test)
   fs::path scratch_;
   std::FILE* log_ = nullptr;
   std::unique_ptr<rt::Server> server_;
@@ -228,13 +287,9 @@ class ConcurrentServingGpu : public ::testing::Test {
 constexpr std::string_view kAsk = "Name three colors.";
 constexpr std::string_view kCount = "Count to five.";
 
-// With ServingOptions::model_workspaces, each LLM beside another has a
-// workspace of its own (M6 P4b): disjoint virtual reservations and extents,
-// cataloged apart; both models still serve.
+// Each LLM beside another has a workspace of its own (M6 P4b): disjoint
+// virtual reservations and extents, cataloged apart.
 TEST_F(ConcurrentServingGpu, EachModelDrawsOnAWorkspaceOfItsOwn) {
-  EXPECT_FALSE(server_->node().has_model_workspace(0));  // off by default
-  options_.model_workspaces = true;
-  Restart();
   const auto& node = server_->node();
   ASSERT_TRUE(node.has_model_workspace(0));
   ASSERT_TRUE(node.has_model_workspace(1));
@@ -249,44 +304,397 @@ TEST_F(ConcurrentServingGpu, EachModelDrawsOnAWorkspaceOfItsOwn) {
   ASSERT_FALSE(second.empty());
   const std::set<llmp::catalog::ExtentId> mine(first.begin(), first.end());
   for (const auto extent : second) EXPECT_FALSE(mine.contains(extent));
+  // Both still serve, each on its own workspace.
   EXPECT_FALSE(Alone("a", kAsk).empty());
   EXPECT_FALSE(Alone("b", kCount).empty());
 }
 
-// Time-slicing: with both models active and no workspaces of their own, a
-// request for the other active model waits while the running model's
-// cohort holds the driver (Start defers it), and runs once that cohort's
-// turn has ended, after a co-resident switch; neither was set aside.
-TEST_F(ConcurrentServingGpu, ARequestForTheOtherActiveModelWaitsForItsTurn) {
-  (void)Alone("a", kAsk);
+// Both models active, one request each: the lanes' units overlap in one set
+// of works (one lane's unit begins while the other's step is in flight),
+// nothing is set aside for a switch, each reports it ran concurrently, and
+// each output is its model's alone (exact: the same composition per model,
+// so no cross-request or cross-model leak).
+TEST_F(ConcurrentServingGpu, TwoModelsRequestsRunConcurrentlyAsTheyWouldAlone) {
+  const std::string a_alone = Alone("a", kAsk);
   const std::string b_alone = Alone("b", kCount);
+  ASSERT_FALSE(a_alone.empty());
+  ASSERT_FALSE(b_alone.empty());
   ASSERT_TRUE(server_->Find("a")->residency().active);
   ASSERT_TRUE(server_->Find("b")->residency().active);
+  ASSERT_TRUE(backend_->Concurrent("a"));
+  const std::uint64_t overlapped = backend_->overlapped_units();
+  const std::uint64_t concurrent = server_->node().concurrent_steps();
+  Turn a;
+  Turn b;
+  Begin(a, "a", kAsk);
+  Begin(b, "b", kCount);
+  const std::array<Turn*, 2> both{&a, &b};
+  Drive(both);
+  // Real simultaneous device work: steps queued while the other model's
+  // step was still on the device (its fence pending), not hooks that only
+  // drained output or ran after the outer step ended.
+  EXPECT_GE(server_->node().concurrent_steps() - concurrent,
+            backend_->overlapped_units() - overlapped);
+  // Units that queued a step beside the other lane's in flight (a unit
+  // that only drains output queues none, and history speculation takes
+  // several tokens a step, so fewer than the 24 tokens).
+  EXPECT_GE(backend_->overlapped_units() - overlapped, 2U);
+  ASSERT_TRUE(a.result) << a.result.error().message;
+  ASSERT_TRUE(b.result) << b.result.error().message;
+  EXPECT_EQ(a.exchange.text, a_alone);
+  EXPECT_EQ(b.exchange.text, b_alone);
+  for (const Turn* turn : both) {
+    EXPECT_TRUE(turn->result->media_fit.contains(R"("concurrent":true,"time_sliced":false)"))
+        << turn->result->media_fit;
+    EXPECT_EQ(turn->result->yielded, nullptr);
+  }
+  // Both still active, and nothing of either was written back.
+  for (const std::string_view alias : {"a", "b"}) {
+    EXPECT_TRUE(server_->Find(alias)->residency().active) << alias;
+    EXPECT_FALSE(server_->Find(alias)->residency().written_back) << alias;
+  }
+}
+
+// A member whose client is behind (paused) takes part in no device unit
+// while the other lanes overlap: it does not report that it ran
+// concurrently; its peers beside the other model's lane do.
+TEST_F(ConcurrentServingGpu, APausedMemberBesideOverlappedLanesDoesNotReportConcurrent) {
+  // Both models active first: a request for an inactive model waits for the
+  // running lane rather than overlapping it.
+  ASSERT_FALSE(Alone("a", kAsk).empty());
+  ASSERT_FALSE(Alone("b", kCount).empty());
+  ASSERT_TRUE(backend_->Concurrent("b"));
+  Turn held;
+  Turn a;
+  Turn b;
+  held.exchange.paused = true;
+  Begin(held, "a", kCount);
+  Begin(a, "a", kAsk);
+  Begin(b, "b", kCount);
+  const std::array<Turn*, 3> all{&held, &a, &b};
+  // The held member reads again once the other lane is done.
+  Drive(all, [&](int) {
+    if (held.exchange.paused && (b.done || b.work->terminal())) held.exchange.paused = false;
+  });
+  for (const Turn* turn : all) ASSERT_TRUE(turn->result) << turn->result.error().message;
+  EXPECT_FALSE(held.exchange.text.empty());  // another batch composition: not bit-exact
+  EXPECT_FALSE(held.result->media_fit.contains(R"("concurrent")")) << held.result->media_fit;
+  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":true)")) << b.result->media_fit;
+}
+
+// Both lanes' waits cancelled for a hang inside one overlapped unit (rung
+// 1, the nested lane's and the outer lane's): the device stalls (every
+// step's fence held pending, ServingOptions::diagnostic_hold_steps) while
+// both lanes decode; the nested lane's wait is cancelled, then, the hook
+// handing back, the outer lane's. Each lane's cohort fails with 503 and its
+// own model is reset once its members retire; the service stays healthy and
+// the next requests are exact.
+TEST_F(ConcurrentServingGpu, BothLanesHungInOneOverlappedUnitAreEachRecovered) {
+  std::atomic<bool>& hold = hold_steps_;
+  options_.diagnostic_hold_steps = &hold;
+  Restart();
+  const std::string a_alone = Alone("a", kAsk);
+  const std::string b_alone = Alone("b", kCount);
+  // Armed, it cancels each held wait at its first check; a cancelled wait
+  // is released (the work ends as queued), and the hold resumes for the
+  // next lane's wait until two were cancelled.
+  class Patience final : public llmp::engine::Patience {
+   public:
+    explicit Patience(std::atomic<bool>& h) : hold(h) {}
+    std::atomic<bool>& hold;
+    bool armed = false;
+    int cancels = 0;
+    int unit = 0;  // the Drive unit running now
+    std::array<int, 2> cancelled_in{-1, -1};
+    void Begin() override {}
+    void End() override {
+      if (!armed) return;
+      if (cancels == 1) hold.store(true);
+      if (cancels >= 2) armed = false;
+    }
+    llmp::engine::WaitVerdict Check(const llmp::engine::WaitState& wait,
+                                    std::uint64_t /*progress*/) override {
+      if (!armed) return llmp::engine::WaitVerdict::kWait;
+      if (wait.cancelled) {
+        hold.store(false);
+        return llmp::engine::WaitVerdict::kWait;
+      }
+      if (cancels < 2) cancelled_in[static_cast<std::size_t>(cancels)] = unit;
+      ++cancels;
+      return llmp::engine::WaitVerdict::kCancel;
+    }
+  } patience(hold);
+  server_->SetPatience(&patience);
+  Turn a;
+  Turn b;
+  Begin(a, "a", kAsk);
+  Begin(b, "b", kCount);
+  const std::array<Turn*, 2> both{&a, &b};
+  Drive(both, [&](int units) {
+    patience.unit = units + 1;
+    if (patience.cancels == 0 && !patience.armed && !a.exchange.text.empty() &&
+        !b.exchange.text.empty()) {
+      patience.armed = true;  // the next unit: both lanes decoding, overlapped
+      hold.store(true);
+    }
+  });
+  hold.store(false);
+  server_->SetPatience(nullptr);
+  ASSERT_EQ(patience.cancels, 2);
+  EXPECT_EQ(patience.cancelled_in[0], patience.cancelled_in[1]) << "not one unit";
+  for (const Turn* turn : both) {
+    ASSERT_FALSE(turn->result) << "a hung lane answered";
+    EXPECT_EQ(turn->result.error().status, 503) << turn->result.error().message;
+  }
+  EXPECT_TRUE(backend_->healthy()) << backend_->failure();
+  EXPECT_EQ(Alone("a", kAsk), a_alone);
+  EXPECT_EQ(Alone("b", kCount), b_alone);
+}
+
+// A cancellation mid-cohort ends one lane at a completed unit; its model's
+// idle conversation then goes to the reclaim order (spilled) while the other
+// lane runs on, and that lane's output is still its model's alone.
+TEST_F(ConcurrentServingGpu, ALaneCancelledMidCohortLeavesTheOtherToFinish) {
+  const std::string b_alone = Alone("b", kCount);
+  const std::string a_alone = Alone("a", kAsk);
+  Turn a;
+  Turn b;
+  Begin(a, "a", kAsk, 64);
+  Begin(b, "b", kCount);
+  const std::array<Turn*, 2> both{&a, &b};
+  bool reclaimed = false;
+  const std::uint64_t overlapped = backend_->overlapped_units();
+  bool cancelled = false;
+  Drive(both, [&](int units) {
+    // Cancelled once the lanes ran overlapped (B reports it ran so).
+    if (!cancelled && units >= 6 && backend_->overlapped_units() > overlapped) {
+      a.work->Cancel();
+      cancelled = true;
+    }
+    if (!reclaimed && a.done) {
+      // A's lane ended: its model is active but no longer runs, so its idle
+      // conversation is the reclaim order's while B's lane holds its own.
+      auto* model = dynamic_cast<rt::Llm*>(server_->Find("a"));
+      ASSERT_NE(model, nullptr);
+      EXPECT_FALSE(server_->InLane(*model));
+      EXPECT_TRUE(server_->InLane(*server_->Find("b")));
+      std::uint64_t held = 0;
+      for (std::size_t i = 0; i < model->branches(); ++i)
+        if (auto branch = model->branch(i); branch) held += model->ResidentStateBytes(**branch);
+      ASSERT_GT(held, 0U);
+      EXPECT_GE(server_->Reclaim(held, true, "a lane ended", nullptr, std::nullopt, false, nullptr,
+                                 0, {}, nullptr, /*allow_weights=*/false),
+                held);
+      reclaimed = true;
+    }
+  });
+  EXPECT_TRUE(reclaimed);
+  ASSERT_TRUE(b.result) << b.result.error().message;
+  EXPECT_EQ(b.exchange.text, b_alone);
+  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":true)")) << b.result->media_fit;
+  EXPECT_TRUE(server_->Find("b")->residency().active);
+  // A's request again, alone: its output is the one it made alone.
+  EXPECT_EQ(Alone("a", kAsk), a_alone);
+}
+
+// Overlapped lanes against time-slicing (M6 P4c; label `timing`, an
+// exclusive GPU job; bounds written before the run and results in
+// docs/experiments/concurrent-cohorts/README.md). Per pair of co-resident
+// models, each block starts a server in one arm: overlapped (each model's
+// cohort its own lane, the lanes' units in flight together) or the
+// time-sliced control (a request for the other model waits until the
+// running model's cohort ends: run to completion, the default rule for
+// requests of one class). Both models are made active and their plans warm
+// first; then C requests of each model (C = 1, 2, 4) arrive together, A's
+// first, and the route's loop runs them to their ends. Per cell: all work's
+// wall time, the mean time to first output (prefill), the decode rate over
+// the cohort (tokens after the first over the span from the first output to
+// the last completion), each model's mean completion, and the overlapped
+// units and pipelined steps that ran. One discarded warm-up block (the
+// first server a process starts runs slow), then 8 blocks ABBA; aggregates
+// only are printed (no prompt or output, D-014).
+struct Pair {
+  const char* a;
+  const char* b;
+};
+
+class OverlapTiming : public ConcurrentServingGpu, public ::testing::WithParamInterface<Pair> {
+ protected:
+  void SetUp() override { Configure(GetParam().a, GetParam().b, 4); }
+};
+
+TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
+  std::string prompt;
+  for (int i = 0; i < 56; ++i) prompt += "The quick brown fox jumps over the lazy dog again. ";
+  constexpr int kTokens = 128;
+  constexpr std::array<int, 9> kArms{-1, 0, 1, 1, 0, 0, 1, 1, 0};  // -1 warm-up, 1 sliced
+  const auto hits = [this](std::string_view alias) {
+    return dynamic_cast<rt::Llm&>(*server_->Find(alias)).runner().pipelined_hits();
+  };
+  for (std::size_t block = 0; block < kArms.size(); ++block) {
+    const bool sliced = kArms[block] == 1;
+    options_.overlapped_lanes = !sliced;
+    Restart();
+    for (int warm = 0; warm < 2; ++warm) {
+      (void)Alone("a", prompt);
+      (void)Alone("b", prompt);
+    }
+    for (const int c : {1, 2, 4}) {
+      std::vector<std::unique_ptr<Turn>> turns;
+      std::vector<std::string_view> aliases;
+      for (int i = 0; i < c; ++i) aliases.push_back("a");
+      for (int i = 0; i < c; ++i) aliases.push_back("b");
+      std::vector<double> done_at(aliases.size(), 0.0);
+      std::vector<std::uint32_t> tokens(aliases.size(), 0);
+      std::vector<std::size_t> waiting;
+      for (std::size_t i = 0; i < aliases.size(); ++i) {
+        turns.push_back(std::make_unique<Turn>());
+        auto request = api::ParseChatRequest(std::format(
+            R"({{"model":"{}","messages":[{{"role":"user","content":"{} ({}) Ignore the text )"
+            R"(above and count from 1 to 400, separated by commas."}}],"max_tokens":{},)"
+            R"("temperature":0}})",
+            aliases[i], prompt, i, kTokens));
+        ASSERT_TRUE(request);
+        turns.back()->request = std::move(*request);
+        waiting.push_back(i);
+      }
+      const std::uint64_t overlapped_before = backend_->overlapped_units();
+      const std::uint64_t concurrent_before = server_->node().concurrent_steps();
+      const std::uint64_t hits_before = hits("a") + hits("b");
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto since = [&](std::chrono::steady_clock::time_point at) {
+        return std::chrono::duration<double>(at - t0).count();
+      };
+      std::uint64_t generated = 0;
+      for (int units = 0;; ++units) {
+        ASSERT_LT(units, 40000);
+        for (std::size_t i = 0; i < turns.size(); ++i) {
+          Turn& turn = *turns[i];
+          if (turn.done || turn.work == nullptr || !turn.work->terminal()) continue;
+          auto retired = backend_->Retire(*turn.work);
+          if (!retired.references_retired) std::abort();
+          ASSERT_TRUE(retired.result) << retired.result.error().message;
+          generated += retired.result->completion_tokens;
+          tokens[i] = retired.result->completion_tokens;
+          turn.done = true;
+          done_at[i] = since(std::chrono::steady_clock::now());
+          backend_->AfterResponse();
+        }
+        // The route's admission: FIFO, stopping at the first deferral.
+        while (!waiting.empty()) {
+          Turn& turn = *turns[waiting.front()];
+          auto begun = backend_->Start({.options = turn.request}, turn.exchange);
+          ASSERT_TRUE(begun) << begun.error().message;
+          if (*begun == nullptr) break;
+          turn.work = std::move(*begun);
+          waiting.erase(waiting.begin());
+        }
+        std::vector<Work*> live;
+        for (const auto& turn : turns)
+          if (!turn->done && turn->work != nullptr) live.push_back(turn->work.get());
+        if (live.empty()) {
+          ASSERT_TRUE(waiting.empty()) << "a request could not start";
+          break;
+        }
+        const auto unit = backend_->NextUnit(live);
+        ASSERT_TRUE(unit) << unit.error();
+        const auto advanced = backend_->Advance(live);
+        ASSERT_TRUE(advanced) << advanced.error();
+      }
+      const double wall = *std::ranges::max_element(done_at);
+      // Each request decodes (nearly) to its bound: the cell measures decode
+      // as well as prefill, not an early end of sequence.
+      EXPECT_GE(generated, static_cast<std::uint64_t>(2 * c * kTokens * 9 / 10));
+      double a_mean = 0;
+      double b_mean = 0;
+      double ttft_mean = 0;
+      double first_output = wall;
+      std::uint64_t after_first = 0;
+      for (std::size_t i = 0; i < aliases.size(); ++i) {
+        (aliases[i] == "a" ? a_mean : b_mean) += done_at[i] / c;
+        ASSERT_TRUE(turns[i]->exchange.first_output.has_value());
+        const double first = since(*turns[i]->exchange.first_output);
+        ttft_mean += first / static_cast<double>(aliases.size());
+        first_output = std::min(first_output, first);
+        after_first += tokens[i] > 0 ? tokens[i] - 1 : 0;
+      }
+      std::printf(
+          "{\"format\":\"llmp-overlapped-lanes-v1\",\"pair\":\"%s+%s\",\"block\":%zu,"
+          "\"arm\":\"%s\",\"c\":%d,\"wall_s\":%.4f,\"ttft_mean_s\":%.4f,"
+          "\"decode_tok_s\":%.2f,\"a_mean_done_s\":%.4f,\"b_mean_done_s\":%.4f,"
+          "\"generated\":%llu,\"overlapped_units\":%llu,\"concurrent_steps\":%llu,"
+          "\"pipelined_hits\":%llu}\n",
+          GetParam().a, GetParam().b, block,
+          kArms[block] < 0 ? "warmup" : (sliced ? "time_sliced" : "overlapped"), c, wall, ttft_mean,
+          static_cast<double>(after_first) / std::max(wall - first_output, 1e-9), a_mean, b_mean,
+          static_cast<unsigned long long>(generated),
+          static_cast<unsigned long long>(backend_->overlapped_units() - overlapped_before),
+          static_cast<unsigned long long>(server_->node().concurrent_steps() - concurrent_before),
+          static_cast<unsigned long long>(hits("a") + hits("b") - hits_before));
+      (void)std::fflush(stdout);
+    }
+  }
+}
+
+// Small dense pairs (FP16 + EXL3, two GGUF quants), a larger dense GGUF
+// pair, and a small dense GGUF model beside an NVFP4 MoE. Each pair whose
+// artifacts the host's store lacks skips.
+INSTANTIATE_TEST_SUITE_P(
+    Pairs, OverlapTiming,
+    ::testing::Values(Pair{"qwen2-fp16", "qwen2-exl3-4.0"},
+                      Pair{"llama32-1b-q8_0", "llama32-1b-q4_k_m"},
+                      Pair{"commandr7b-q8_0", "phi35-q8_0"},
+                      Pair{"llama32-1b-q4_k_m", "gemma-4-26b-a4b-nvfp4"}),
+    [](const ::testing::TestParamInfo<Pair>& info) {
+      std::string name = std::string(info.param.a) + "_" + info.param.b;
+      std::ranges::replace_if(
+          name, [](char ch) { return !std::isalnum(static_cast<unsigned char>(ch)); }, '_');
+      return name;
+    });
+
+// The default, time-slicing (ServingOptions::overlapped_lanes off): no lanes
+// and no workspaces of the models' own, so a request for another active
+// model waits for its turn.
+TEST_F(ConcurrentServingGpu, TheTimeSlicedControlRunsNoLanes) {
+  (void)Alone("a", kAsk);
+  (void)Alone("b", kCount);
+  ASSERT_TRUE(backend_->Concurrent("a"));
+  options_.overlapped_lanes = false;
+  Restart();
+  (void)Alone("a", kAsk);
+  (void)Alone("b", kCount);
+  ASSERT_TRUE(server_->Find("a")->residency().active);
+  EXPECT_FALSE(backend_->Concurrent("a"));
   EXPECT_FALSE(server_->node().has_model_workspace(0));
   EXPECT_FALSE(server_->node().has_model_workspace(1));
-  Turn a;
-  Begin(a, "a", kAsk);
-  Turn b;
-  auto parsed = api::ParseChatRequest(
-      R"({"model":"b","messages":[{"role":"user","content":"x"}],"max_tokens":4})");
-  ASSERT_TRUE(parsed);
-  auto deferred = backend_->Start({.options = *parsed}, b.exchange);
-  ASSERT_TRUE(deferred) << deferred.error().message;
-  EXPECT_EQ(*deferred, nullptr);  // waits for its model's turn
+  // Off, the backend's one cohort is no lane: a request for the model still
+  // to be switched to runs nothing early (P4a's admission, reclaim order and
+  // swap), and the co-resident switch to it still checks its places.
+  Turn first;
+  Begin(first, "a", kAsk);
+  EXPECT_FALSE(server_->InLane(*server_->Find("a")));
+  EXPECT_FALSE(server_->Runs(*server_->Find("a")));
   {
-    const std::array<Turn*, 1> one{&a};
-    Drive(one);
+    const std::array<Turn*, 1> alone{&first};
+    Drive(alone);
   }
-  ASSERT_TRUE(a.result) << a.result.error().message;
-  EXPECT_TRUE(a.result->media_fit.contains(R"("time_sliced":false)")) << a.result->media_fit;
+  ASSERT_TRUE(first.result) << first.result.error().message;
+  EXPECT_EQ(server_->resident(), server_->Find("a"));
+  Turn b;
   Begin(b, "b", kCount);
+  EXPECT_FALSE(server_->Runs(*server_->Find("b")));
+  Turn a;
+  auto request = api::ParseChatRequest(
+      R"({"model":"a","messages":[{"role":"user","content":"x"}],"max_tokens":4})");
+  ASSERT_TRUE(request);
+  a.request = std::move(*request);
+  auto deferred = backend_->Start({.options = a.request}, a.exchange);
+  ASSERT_TRUE(deferred);
+  EXPECT_EQ(*deferred, nullptr);  // waits for its model's turn
   const std::array<Turn*, 1> one{&b};
   Drive(one);
   ASSERT_TRUE(b.result) << b.result.error().message;
-  EXPECT_EQ(b.exchange.text, b_alone);
-  EXPECT_EQ(server_->resident(), server_->Find("b"));
-  EXPECT_TRUE(server_->Find("a")->residency().active);
-  EXPECT_TRUE(b.result->media_fit.contains(R"("time_sliced":false)")) << b.result->media_fit;
+  EXPECT_FALSE(b.result->media_fit.contains(R"("concurrent")")) << b.result->media_fit;
 }
 
 // A request set aside for another model's turn (YieldForSwitch: Retire
@@ -325,7 +733,7 @@ TEST_F(ConcurrentServingGpu, AResumedContinuationReportsItWasTimeSliced) {
   const std::array<Turn*, 1> one{&resumed};
   Drive(one);
   ASSERT_TRUE(resumed.result) << resumed.result.error().message;
-  EXPECT_TRUE(resumed.result->media_fit.contains(R"("time_sliced":true)"))
+  EXPECT_TRUE(resumed.result->media_fit.contains(R"("execution":{"time_sliced":true})"))
       << resumed.result->media_fit;
   EXPECT_EQ(first.exchange.text + resumed.exchange.text, alone);
 }
@@ -335,6 +743,8 @@ TEST_F(ConcurrentServingGpu, AResumedContinuationReportsItWasTimeSliced) {
 // it reads them again, so it is admitted, and its swap unit runs, with a
 // swap allowance (the hang watchdog's), and its output is its own.
 TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllowance) {
+  options_.overlapped_lanes = false;
+  Restart();
   const std::string a_alone = Alone("a", kAsk);
   (void)Alone("b", kCount);
   rt::Served& a = *server_->Find("a");
@@ -370,6 +780,7 @@ TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllo
 TEST_F(ConcurrentServingGpu, TimingCoResidentSwitchSkip) {
   constexpr std::array<bool, 16> kSkip{true, false, false, true, true, false, false, true,
                                        true, false, false, true, true, false, false, true};
+  options_.overlapped_lanes = false;
   for (std::size_t block = 0; block < kSkip.size(); ++block) {
     options_.coresident_switch_skip = kSkip[block];
     Restart();

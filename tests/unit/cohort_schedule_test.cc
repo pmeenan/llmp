@@ -512,5 +512,75 @@ TEST(CohortBatchScheduler, FinishingPromptAndAgedPeerOverBudgetNeverBothSelected
   EXPECT_TRUE(selection.aged_preemption);
 }
 
+// The lanes' choice (M6 P4b, P4c): overlapped, every decoding lane runs in
+// one unit when the rotation's lane decodes (a swap alone first, a prefill
+// alone in its turn); otherwise one lane, from the rotation's place; with
+// none to run, a media wait before a pause.
+TEST(ChooseLanes, OverlapsDecodingLanesAndRunsAnActivationOrPrefillAlone) {
+  const LaneUnit work{};
+  const LaneUnit paused{.waits = true};
+  const LaneUnit media{.waits = true, .media = true};
+  const LaneUnit swap{.swap = true};
+  const LaneUnit prefill{.prefill = true};
+  struct Case {
+    std::vector<LaneUnit> lanes;
+    std::size_t start;
+    std::vector<std::size_t> expected;
+    bool overlapped;
+  };
+  const std::vector<Case> cases = {
+      {{work, work}, 0, {0, 1}, true},
+      {{work, work, work}, 2, {0, 1, 2}, true},
+      {{work, paused, work}, 1, {0, 2}, true},
+      {{work, paused}, 1, {0}, false},      // one lane with work runs alone
+      {{work, swap, work}, 0, {1}, false},  // the activation first, alone
+      {{swap, work}, 1, {0}, false},
+      {{paused, media, paused}, 2, {1}, false},  // a media wait before a pause
+      {{paused, paused}, 1, {1}, false},
+      {{prefill, work}, 0, {0}, false},  // the rotation's prefill: alone
+      {{prefill, work}, 1, {1}, false},  // one decoding lane: alone
+      {{prefill, work, work}, 0, {0}, false},
+      {{prefill, work, work}, 1, {1, 2}, true},  // the decoders, the prefill after
+      {{work, prefill, work}, 2, {0, 2}, true},
+      {{prefill, prefill}, 1, {1}, false},
+  };
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const LaneChoice choice = ChooseLanes(cases[i].lanes, cases[i].start);
+    EXPECT_EQ(choice.lanes, cases[i].expected) << "case " << i;
+    EXPECT_EQ(choice.overlapped, cases[i].overlapped) << "case " << i;
+  }
+  EXPECT_TRUE(ChooseLanes({}, 0).lanes.empty());
+}
+
+// A prefill left out of an overlapped unit runs next, wherever it sits in
+// lane order: with decoding lanes on both sides of it, resuming after the
+// last overlapped lane would come back to the first decoding lane and
+// overlap them again, unit after unit, for as long as both decode.
+TEST(ChooseLanes, APrefillLeftOutOfAnOverlapRunsNext) {
+  const LaneUnit work{};
+  const LaneUnit prefill{.prefill = true};
+  const LaneUnit paused{.waits = true};
+  const std::vector<LaneUnit> lanes = {work, prefill, work};
+  const LaneChoice overlapped = ChooseLanes(lanes, 0);
+  ASSERT_TRUE(overlapped.overlapped);
+  EXPECT_EQ(overlapped.lanes, (std::vector<std::size_t>{0, 2}));
+  ASSERT_TRUE(overlapped.next.has_value());
+  EXPECT_EQ(*overlapped.next, 1U);
+  // The rotation resumes there: the prefill runs alone.
+  const LaneChoice after = ChooseLanes(lanes, *overlapped.next);
+  EXPECT_FALSE(after.overlapped);
+  EXPECT_EQ(after.lanes, (std::vector<std::size_t>{1}));
+  // The first left out in rotation order, from the rotation's place.
+  const std::vector<LaneUnit> four = {prefill, work, work, prefill};
+  const LaneChoice wrapped = ChooseLanes(four, 1);
+  ASSERT_TRUE(wrapped.overlapped);
+  ASSERT_TRUE(wrapped.next.has_value());
+  EXPECT_EQ(*wrapped.next, 3U);
+  // Nothing left out with work (a pause is no turn): no lane is owed next.
+  const std::vector<LaneUnit> held = {work, paused, work};
+  EXPECT_FALSE(ChooseLanes(held, 0).next.has_value());
+  EXPECT_FALSE(ChooseLanes(lanes, 1).next.has_value());  // the prefill runs now
+}
+
 }  // namespace
 }  // namespace llmp::scheduler

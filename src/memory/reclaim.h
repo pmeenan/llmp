@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -200,8 +201,11 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
 // finds them, so no reclaim (a capacity refusal's, a swap's, pressure from
 // outside) has it plan and capture them again at once. What a step under
 // way uses never is a candidate (engine/plan_account.h, PlanStep). A floor of 0
-// keeps nothing.
-void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor_bytes);
+// keeps nothing. With `owner`, only that running model's plans count toward
+// (and are kept by) its floor, so each of several running models (M6 P4b's
+// lanes) keeps its own floor however the others' plans' ages compare.
+void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor_bytes,
+                  std::optional<std::uint32_t> owner = std::nullopt);
 
 }  // namespace llmp::memory
 

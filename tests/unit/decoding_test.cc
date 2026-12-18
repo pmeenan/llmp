@@ -3063,6 +3063,28 @@ TEST(ChainedGreedyDraftTest, DraftWaveMaxChunksJoinedChainedSubWaves) {
   }
 }
 
+// The draft head rows' readback belongs to its runner (M6 P4c): another
+// model's speculative wave, run on the same thread from a step hook inside
+// this runner's wave, enables and ends its own readback without ending or
+// clobbering this one's.
+TEST(ChainedGreedyDraftTest, DraftLogitsReadbackIsEachRunnersOwn) {
+  ChainedHarness first;
+  first.Init(1, /*joined_inputs=*/true);
+  ChainedHarness second;
+  second.Init(1, /*joined_inputs=*/true);
+  en::SetDraftLogitsReadback(first.runner.get(), true);
+  en::SetDraftLogitsReadback(second.runner.get(), true);
+  EXPECT_TRUE(en::DraftLogitsReadbackEnabled(*first.runner));
+  EXPECT_TRUE(en::DraftLogitsReadbackEnabled(*second.runner));
+  en::SetDraftLogitsReadback(second.runner.get(), false);
+  EXPECT_TRUE(en::DraftLogitsReadbackEnabled(*first.runner));
+  EXPECT_FALSE(en::DraftLogitsReadbackEnabled(*second.runner));
+  std::vector<float> rows;
+  EXPECT_FALSE(en::TakeDraftLogitsReadback(*second.runner, 0, rows));
+  en::SetDraftLogitsReadback(first.runner.get(), false);
+  EXPECT_FALSE(en::DraftLogitsReadbackEnabled(*first.runner));
+}
+
 TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
   // 1. Sampled work (!sample.empty() or !greedy) and DraftLogitsReadbackEnabled.
   {

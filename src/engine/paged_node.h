@@ -328,6 +328,10 @@ struct NodeSettings {
   // cancels it (otherwise, as a drive's, it does not).
   const std::atomic<bool>* hold_reads = nullptr;
   bool hold_cancellable = false;
+  // A test hook only: while set, a direct step's fence reads as pending
+  // (its wait polls the patience, an overlap hook keeps going), as if the
+  // device had stalled; the work itself runs and ends as queued.
+  const std::atomic<bool>* hold_steps = nullptr;
 };
 
 // What the storage lane hands io_uring (BP-P1): requests, and the pieces
@@ -1175,7 +1179,31 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // One-shot host callback invoked on the driver thread immediately after the
   // next DirectStep queues its GPU work and records its fence (while the GPU
   // executes). Used to overlap host bookkeeping (such as streaming token
-  // detokenization/JSON drain) with GPU step execution.
+  // detokenization/JSON drain) with GPU step execution, and (M6 P4c) to run
+  // another model's unit beside the step: unlike a job's `meanwhile`, the
+  // callback may call the node as between jobs (the step's job is queued, so
+  // no job is active while it runs): run jobs of requests on other streams
+  // (their own DirectSteps do not fire it again: it is taken before it
+  // runs), acquire and reclaim. The request whose step is in flight keeps
+  // its lease and cannot end meanwhile (EndRequest refuses it), so the
+  // step's wait finds it as it left it.
+  // Inside a step hook: whether the step that fired it has finished on
+  // the device (its fence, queried without waiting), so that a hook running
+  // other lanes' units beside it knows when to hand back (M6 P4c). True
+  // outside any hook, and when the fence cannot be read (the step's own wait
+  // then reports it).
+  bool OverlappedStepDone();
+  // A step's fence state (NodeSettings::hold_steps: pending while held).
+  std::expected<providers::FenceState, providers::Failure> QueryStep(providers::FenceId fence);
+  // Direct steps queued inside another step's hook, beside it in flight
+  // (a host-only hook, such as the streaming drain's, queues none): a
+  // host-timed sample whose window it moved in, the outer step's or the
+  // nested one's, timed other work too.
+  std::uint64_t overlapped_steps() const { return overlapped_steps_; }
+  // Of those, the ones queued while the outer step was still in flight on
+  // the device (its fence pending): simultaneous device work, not a hook
+  // that ran after the outer step had already finished.
+  std::uint64_t concurrent_steps() const { return concurrent_steps_; }
   class ScopedStepOverlap {
    public:
     ScopedStepOverlap(PagedNode& node, std::function<void()> callback) : node_(node) {
@@ -1350,6 +1378,9 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     // whose operation the device lane quarantined, faulting the scheduler),
     // which nothing short of a restart does (FenceStream refuses it).
     std::uint32_t direct_unproven = 0;
+    // A direct step of this request is in flight while the step hook
+    // (ScopedStepOverlap) runs other work on the driver: it cannot end.
+    bool overlapped = false;
     bool supplemental_unproven = false;
     bool other_unproven = false;
     // The fences of those direct steps, recorded but never seen complete:
@@ -1565,6 +1596,9 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::uint64_t direct_steps_ = 0;
   bool job_active_ = false;  // no acquisition/reclaimer callback from a job's meanwhile hook
   std::function<void()> step_overlap_;
+  std::vector<providers::FenceId> overlap_fences_;  // the steps whose hooks run, innermost last
+  std::uint64_t overlapped_steps_ = 0;
+  std::uint64_t concurrent_steps_ = 0;
   // By compute stream: the marks before and after its job.
   std::vector<std::pair<providers::TimingMark, providers::TimingMark>> events_;
 };

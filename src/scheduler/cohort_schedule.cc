@@ -48,6 +48,50 @@ ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members,
   return {.decode = false, .prompt = aged && !finishing ? aged : shortest};
 }
 
+LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start) {
+  LaneChoice choice;
+  if (lanes.empty()) return choice;
+  std::optional<std::size_t> rotation;
+  std::optional<std::size_t> swap;
+  std::size_t working = 0;
+  for (std::size_t k = 0; k < lanes.size(); ++k) {
+    const std::size_t i = (start + k) % lanes.size();
+    if (lanes[i].waits) continue;
+    if (!rotation) rotation = i;
+    if (lanes[i].swap && !swap) swap = i;
+    ++working;
+  }
+  if (swap) {
+    choice.lanes.push_back(*swap);  // an activation runs alone, first
+    return choice;
+  }
+  if (working >= 2 && !lanes[*rotation].prefill) {
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+      if (!lanes[i].waits && !lanes[i].prefill) choice.lanes.push_back(i);
+    if (choice.lanes.size() >= 2) {
+      choice.overlapped = true;
+      // A prefill left out runs next (the first in rotation order), not
+      // after every decoding lane, which would overlap them again first.
+      for (std::size_t k = 0; k < lanes.size() && !choice.next; ++k) {
+        const std::size_t i = (start + k) % lanes.size();
+        if (!lanes[i].waits && lanes[i].prefill) choice.next = i;
+      }
+      return choice;
+    }
+    choice.lanes.clear();
+  }
+  if (!rotation) {
+    // Every lane waits: a media wait goes before a pause (it ends on its own).
+    for (std::size_t k = 0; k < lanes.size() && !rotation; ++k) {
+      const std::size_t i = (start + k) % lanes.size();
+      if (lanes[i].media) rotation = i;
+    }
+    if (!rotation) rotation = start % lanes.size();
+  }
+  choice.lanes.push_back(*rotation);
+  return choice;
+}
+
 CohortGate GateCohortUnit(std::span<const GatedMember> members, bool resident) {
   bool device = false;
   for (const GatedMember& m : members) {

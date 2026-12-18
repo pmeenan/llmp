@@ -382,6 +382,7 @@ std::expected<void, std::string> WriteCalibration(const fs::path& state, const C
 }
 
 void CalibrationSamples::PrefillChunk(std::uint32_t at, std::uint32_t rows, double seconds) {
+  if (held_) return;
   if (at < kShortContext && rows >= kLeastChunkRows && seconds > 0) {
     Keep(prefill_rates_, rows / seconds);
     fresh_ = true;
@@ -389,6 +390,7 @@ void CalibrationSamples::PrefillChunk(std::uint32_t at, std::uint32_t rows, doub
 }
 
 void CalibrationSamples::Prefill(std::uint32_t end, double seconds) {
+  if (held_) return;
   if (end >= kLeastWholePrefill && seconds > 0) {
     Keep(recompute_, seconds * 1000.0 / end);
     fresh_ = true;
@@ -396,6 +398,7 @@ void CalibrationSamples::Prefill(std::uint32_t end, double seconds) {
 }
 
 void CalibrationSamples::DecodeStep(std::uint32_t at, double tokens, double seconds) {
+  if (held_) return;
   if (at < kShortContext && tokens > 0 && seconds > 0) {
     Keep(decode_rates_, tokens / seconds);
     fresh_ = true;
@@ -404,6 +407,7 @@ void CalibrationSamples::DecodeStep(std::uint32_t at, double tokens, double seco
 
 void CalibrationSamples::Wave(std::uint32_t width, bool speculative, double seconds,
                               std::uint32_t at, std::optional<std::uint64_t> context) {
+  if (held_) return;
   if (at < kShortContext && width >= 1 && width - 1 < verify_waves_.size()) {
     const std::size_t w = width - 1;
     std::vector<double>& samples = (speculative ? verify_waves_ : plain_waves_)[w];
@@ -523,6 +527,7 @@ std::optional<double> CalibrationSamples::SettleWave(std::uint32_t width, double
 }
 
 void CalibrationSamples::ProbeCharge(std::uint32_t width, double charge) {
+  if (held_) return;
   if (width >= 1 && width - 1 < charges_.size() && std::isfinite(charge) && charge >= 0 &&
       charges_[width - 1] != charge) {
     charges_[width - 1] = charge;
@@ -539,6 +544,7 @@ void CalibrationSamples::WaveKept(std::uint32_t width, double kept) {
 }
 
 void CalibrationSamples::PlainWave(std::uint32_t width, double seconds) {
+  if (held_) return;
   if (width >= 1 && width - 1 < plain_ms_.size() && std::isfinite(seconds) && seconds > 0 &&
       plain_ms_[width - 1] != seconds * 1000) {
     plain_ms_[width - 1] = seconds * 1000;
@@ -547,6 +553,7 @@ void CalibrationSamples::PlainWave(std::uint32_t width, double seconds) {
 }
 
 void CalibrationSamples::DraftStep(std::uint32_t depth, double seconds) {
+  if (held_) return;
   if (depth == 2 || depth == 3) {
     Keep(depth == 2 ? depth2_ : depth3_, seconds);
     fresh_ = true;

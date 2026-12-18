@@ -4,6 +4,7 @@
 #ifndef LLMP_SCHEDULER_COHORT_POLICY_H_
 #define LLMP_SCHEDULER_COHORT_POLICY_H_
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -166,7 +167,9 @@ class CohortPolicy {
   // Return original owners first. A yielded substitute rotates behind other
   // models, carrying its fresh queued arrivals with it: they must never take
   // a slot held by a continuation. This prevents an A/B pair starving C while
-  // preserving admission order within every model. Key returns model identity.
+  // preserving admission order within every model. The continuations may be
+  // several models' (concurrent lanes paused together): every one of their
+  // models' fresh arrivals goes behind them. Key returns model identity.
   template <typename Request, typename Key>
   void Restore(std::deque<Request>& queue, std::deque<Request>& suspended, Key key) const {
     if (suspended.empty()) {
@@ -183,7 +186,8 @@ class CohortPolicy {
     for (auto remaining = queue.size(); remaining != 0; --remaining) {
       auto request = std::move(queue.front());
       queue.pop_front();
-      if (key(request) == key(suspended.front())) {
+      if (std::ranges::any_of(suspended,
+                              [&](const Request& held) { return key(held) == key(request); })) {
         later.push_back(std::move(request));
       } else {
         queue.push_back(std::move(request));

@@ -439,6 +439,27 @@ TEST(Calibration, ProbeChargesRoundTripAndAreRecordedWhenTheyMove) {
   EXPECT_EQ(added->probe_charges[3], 3.0);
 }
 
+// Held (another model's units ran beside the step, M6 P4c), a probe's charge
+// and the timed samples are dropped: nothing is recorded from them.
+TEST(Calibration, HeldSamplesRecordNoProbeChargeOrTimedSample) {
+  const Calibration measured = Measured();
+  CalibrationSamples samples;
+  samples.Hold(true);
+  samples.ProbeCharge(4, 3.0);
+  samples.PlainWave(2, 0.5);
+  for (int i = 0; i < 16; ++i) {
+    samples.DecodeStep(100, 1.0, 0.5);
+    samples.PrefillChunk(0, 4096, 9.0);
+    samples.Prefill(4096, 9.0);
+  }
+  EXPECT_FALSE(samples.Take(measured).has_value());
+  samples.Hold(false);
+  samples.ProbeCharge(4, 3.0);
+  const auto moved = samples.Take(measured);
+  ASSERT_TRUE(moved.has_value());
+  EXPECT_EQ(moved->probe_charges[3], 3.0);
+}
+
 // A service's starting average and plain wave time round-trip through the
 // record, resolve into the settings the next service starts with, and are
 // recorded when they move more than 5% (they follow the workload and the

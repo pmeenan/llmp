@@ -155,6 +155,9 @@ class CalibrationSamples {
   // The floors are the measured speeds over this margin (for depth).
   static constexpr double kFloorMargin = 3.0;
 
+  // Held: timed samples are dropped, while their host times hold other
+  // work than theirs (another model's units run beside a step, M6 P4c).
+  void Hold(bool held) { held_ = held; }
   // A prefill chunk of `rows` from position `at` in `seconds`.
   void PrefillChunk(std::uint32_t at, std::uint32_t rows, double seconds);
   // A whole prefill from position 0 to `end` in `seconds`: what dropping
@@ -254,6 +257,7 @@ class CalibrationSamples {
   std::vector<double> depth2_;
   std::vector<double> depth3_;
   bool fresh_ = false;  // a sample since the last Take
+  bool held_ = false;   // Hold
 };
 
 // Any speculative model's bounded first-use wave-cost measurement (widths 1

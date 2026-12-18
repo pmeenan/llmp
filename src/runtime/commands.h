@@ -157,13 +157,14 @@ struct ServingOptions {
   // before co-resident placements, so a placement that fits beside the
   // active models is measured against sending them out.
   bool single_resident_control = false;
-  // Each LLM beside another maps a workspace of its own (M6 P4b, D-144;
-  // PagedNode::MapModelWorkspace), internal for tests only, not a product
-  // mode: the base for models whose work runs at once. Off by default:
-  // serving time-slices co-resident models (overlapping two models' decode
-  // steps measured no faster on GB10, docs/experiments/concurrent-cohorts),
-  // and a workspace each costs memory that one shared workspace does not.
-  bool model_workspaces = false;
+  // Overlapped concurrent cohorts (M6 P4b, P4c), internal for measurements
+  // and tests only, not a product mode: each LLM beside another maps a
+  // workspace of its own, and a request for another active model runs as a
+  // lane of its own; the lanes' units run together, each lane's step in
+  // flight on its model's stream beside the others' (NodeBackend::
+  // AdvanceOverlapped). Off, a request for another active model waits for
+  // its model's turn (P4a's switch between co-resident cohorts).
+  bool overlapped_lanes = false;
   // A co-resident switch to a model whose whole closure stayed resident
   // skips its after-load checks and prewarm (M6 P4b; its places are still
   // checked). Internal, a measurement arm only, off by default: it missed
@@ -218,6 +219,10 @@ struct ServingOptions {
   // is set the node's storage reads hang, so a hang test reaches rung 1 at a
   // chosen read (a vision LLM's encoder page-in). Never set by the service.
   const std::atomic<bool>* diagnostic_hold_reads = nullptr;
+  // A test hook only (NodeSettings::hold_steps): while the flag is set a
+  // step's fence reads as pending, so a hang test reaches rung 1 in a
+  // chosen unit's step waits. Never set by the service.
+  const std::atomic<bool>* diagnostic_hold_steps = nullptr;
   // The drafter calibration screen's per-verify records
   // (Llm::set_draft_calibration_log; docs/experiments/m35-dspark-confidence-budget):
   // a directory, in which each model with a drafter appends

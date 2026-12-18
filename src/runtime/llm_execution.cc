@@ -2570,7 +2570,7 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
             runner_->graphs() ? g.eager : 0U};
   };
   const auto plain_steady_before =
@@ -2858,7 +2858,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
             runner_->graphs() ? g.eager : 0U};
   };
   const auto verify_steady_before =
@@ -3204,16 +3204,21 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     }
     // Each form's wave time at this width: its cost's calibration
     // (calibration.h). Only steady waves count, matched between the forms:
-    // none that planned or captured a graph (a shape's first waves), at
+    // none that planned or captured a graph (a shape's first waves) or ran
+    // another model's units beside a step (OverlapMark, M6 P4c), at
     // short context, and not a turn's first speculative wave after plain
     // ones (WaveCostExploration::Timeable).
     const auto steady = [this] {
       const en::GraphStats& g = runner_->graph_stats();
-      return std::array<std::uint64_t, 4>{g.captured + g.refused, g.recordings,
+      return std::array<std::uint64_t, 4>{g.captured + g.refused, g.recordings + OverlapMark(),
                                           runner_->plans().size(),
                                           runner_->graphs() ? g.eager : 0U};
     };
     const auto before = steady();
+    // Whether another model's step ran beside this wave (M6 P4c): its host
+    // time then holds that work, so no cost is charged from it, not even a
+    // known shape's probe (which the steady mark alone does not gate).
+    const std::uint64_t overlap_before = OverlapMark();
     // The plans this wave uses (Shaped): those used from here on.
     const std::uint64_t plan_mark = wave_mode_ ? en::NextPlanUse() : 0;
     const auto started = std::chrono::steady_clock::now();
@@ -3338,7 +3343,7 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
       // measured (a long context is not the probe's cost), and one that
       // planned or captured a graph only at a shape known to have its
       // graphs (otherwise warm-up, AdaptiveWaveMode::ProbeReady).
-      if (probe && (steady_wave || probe_known) &&
+      if (probe && (steady_wave || probe_known) && OverlapMark() == overlap_before &&
           width <= execution::AdaptiveWaveMode::kMaxWidth &&
           at < CalibrationSamples::kShortContext &&
           std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); })) {
@@ -4004,7 +4009,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     const auto plain_steady_mark = [this]() -> std::array<std::uint64_t, 4> {
       if (!runner_) return {};
       const en::GraphStats& g = runner_->graph_stats();
-      return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+      return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
               runner_->graphs() ? g.eager : 0U};
     };
     const auto plain_steady_before =
@@ -4371,7 +4376,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   const auto steady_mark = [this]() -> std::array<std::uint64_t, 4> {
     if (!runner_) return {};
     const en::GraphStats& g = runner_->graph_stats();
-    return {g.captured + g.refused, g.recordings, runner_->plans().size(),
+    return {g.captured + g.refused, g.recordings + OverlapMark(), runner_->plans().size(),
             runner_->graphs() ? g.eager : 0U};
   };
   const auto verify_steady_before =
@@ -4793,7 +4798,7 @@ void Llm::PersistRuntimeTuning() {
 }
 
 void Llm::ObservePrefillTelemetry(std::uint32_t tokens, double elapsed_seconds, bool full_prompt) {
-  if (tokens == 0 || elapsed_seconds <= 0.0) return;
+  if (tokens == 0 || elapsed_seconds <= 0.0 || samples_held_) return;
   if (tuning_tracker_.ObservePrefill(tokens, elapsed_seconds) &&
       settings_.recompute_ms_per_token.source != SettingSource::kOverride) {
     settings_.recompute_ms_per_token = {tuning_tracker_.record().recompute_ms_per_token,
