@@ -601,7 +601,8 @@ Status SlotLifecycle::RefreshClosures(SlotMask protect) {
   return held;
 }
 
-Status SlotLifecycle::KeepFor(const Slot& slot, catalog::Closure& keep) {
+Status SlotLifecycle::KeepFor(const Slot& slot, catalog::Closure& keep,
+                              std::span<const PendingMove> pending) {
   std::vector<ExtentId> ids;
   for (const auto& [id, generation] : execution_.extents) {
     (void)generation;
@@ -610,6 +611,10 @@ Status SlotLifecycle::KeepFor(const Slot& slot, catalog::Closure& keep) {
   for (const Stage& stage : slot.stages) {
     const auto live = stage.live->extents();
     ids.insert(ids.end(), live.begin(), live.end());
+  }
+  for (const PendingMove& move : pending) {
+    const auto old = move.from->extents();
+    ids.insert(ids.end(), old.begin(), old.end());
   }
   return node_.Call(
       [&]() -> Status {
@@ -1249,10 +1254,21 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   // from its count on otherwise: a block shareable at n is one no write
   // from n changes) moves off to another region (R3e2), its shared blocks
   // left where they are for their other holders, never copied by them.
-  // Once a stage moved, the state the slot had is gone (a whole restore
-  // keeps none of it; another keeps the restore's count): a refusal after
-  // that loses it, never one to retry.
-  bool moved = false;
+  // The old region stays whole until the restore's growth is granted
+  // (R3e2b): any refusal before then moves the slot back, its state as it
+  // was (a capacity refusal one to retry); only a move that cannot be
+  // undone loses it (quarantined, recomputed).
+  std::vector<PendingMove> pending;
+  bool rebound = false;
+  bool over_budget = false;
+  // The moves undone (false: not possible, the state lost).
+  const auto undo = [&]() { return pending.empty() || UndoMoves(slot, pending, rebound); };
+  // The state lost: quarantined, what its runner derived from it forgotten.
+  const auto lose = [&]() {
+    Quarantine(slot);
+    if (options_.invalidate) options_.invalidate(index);
+    if (options_.content_changed) options_.content_changed(index);
+  };
   {
     std::vector<std::size_t> reach;
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
@@ -1265,52 +1281,63 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
       }
     }
     if (!reach.empty()) {
-      if (auto ready = MoveForRestore(slot, reach, positions, footprint, full_footprint, moved);
+      if (auto ready = MoveForRestore(slot, reach, positions, footprint, full_footprint, pending,
+                                      rebound, over_budget);
           !ready) {
-        // Anything moved, the old state is gone (quarantined there): its
-        // runner forgets what it derived from it.
-        if (moved) {
-          slot.state_refused = false;
-          if (options_.invalidate) options_.invalidate(index);
-          if (options_.content_changed) options_.content_changed(index);
-        }
+        const bool kept = undo();
+        slot.state_refused = kept && over_budget && Usable(slot);
+        if (!kept) lose();
         return ready;
       }
     }
   }
   // Retain needs this destination unleased; every selected peer stays held.
   if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
-    if (moved) {
-      Quarantine(slot);
-      slot.state_refused = false;
-      if (options_.invalidate) options_.invalidate(index);
-      if (options_.content_changed) options_.content_changed(index);
-    }
+    if (!undo()) lose();
     return others;
   }
   slot.state_refused = false;
   // Every stage grown to the footprint first, so a clean refusal leaves the
-  // state as it was (with fresh zero pages), and what its runner derived
-  // from it with it; only then the newer tail dropped, which replaces it.
-  Status prepared;
-  bool over_budget = false;
-  for (std::size_t s = 0; s < slot.stages.size() && prepared; ++s) {
-    catalog::Closure keep;
-    if (auto described = KeepFor(slot, keep); !described) {
-      prepared = described;
-      Quarantine(slot);
-      break;
+  // state as it was (with fresh zero pages; a moved stage back in its old
+  // region), and what its runner derived from it with it; only then the
+  // newer tail dropped (and a moved stage's old region), which replaces it.
+  bool described = true;
+  const auto grow = [&]() -> Status {
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      catalog::Closure keep;
+      if (auto kept = KeepFor(slot, keep, pending); !kept) {
+        described = false;
+        return kept;
+      }
+      if (auto used = slot.stages[s].live->Use(node_, OfStage(footprint, s), &keep, &over_budget);
+          !used) {
+        return std::unexpected(used.error());
+      }
     }
-    if (auto used = slot.stages[s].live->Use(node_, OfStage(footprint, s), &keep, &over_budget);
-        !used) {
-      prepared = std::unexpected(used.error());
-      slot.state_refused = !moved && over_budget && Usable(slot);
-      if (!slot.state_refused) Quarantine(slot);
-    }
+    return {};
+  };
+  Status prepared = grow();
+  // A whole restore keeps nothing of the old state, which it replaces: a
+  // growth refused for room beside it makes the move final (the old
+  // region's remainder released) and asks once more, as a restore that
+  // never kept it would; refused again, the state is lost (recomputed).
+  bool final_move = false;
+  if (!prepared && described && over_budget && full_footprint && !pending.empty()) {
+    CommitMoves(slot, pending);
+    ++release_stats_.committed_to_fit;
+    final_move = true;
+    over_budget = false;
+    prepared = grow();
+  }
+  if (!prepared) {
+    const bool kept = undo();
+    slot.state_refused = kept && described && !final_move && over_budget && Usable(slot);
+    if (!slot.state_refused) Quarantine(slot);
   }
   if (!slot.state_refused && options_.invalidate) options_.invalidate(index);
   if (!slot.state_refused && options_.content_changed) options_.content_changed(index);
   if (prepared) {
+    CommitMoves(slot, pending);
     InvalidateReserved(slot);
     for (Stage& stage : slot.stages) stage.track.Lost();
     for (std::size_t s = 0; s < slot.stages.size() && prepared; ++s) {
@@ -1507,11 +1534,13 @@ void SlotLifecycle::Retire(std::unique_ptr<LiveState> holder) {
   unusable_.push_back(std::move(holder));
 }
 
-std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::size_t stage) {
+std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::size_t stage,
+                                                              LiveState::SpillPlace* name_later) {
   LiveState& live = *slot.stages[stage].live;
   if (Borrowed(slot) || live.preparing() || live.owed() || live.verify_rows() != 0) {
     return Refuse("a borrowed, preparing or verifying stage cannot move");
   }
+  if (refuse_moves_) return Refuse("moves refused (a diagnostic)");
   const LiveState::SpillPlace place =
       options_.spill_place
           ? options_.spill_place(slot.index, static_cast<std::uint32_t>(stage))
@@ -1583,8 +1612,13 @@ std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::s
   }
   // A named place (D-105) follows the slot: the old region keeps its file
   // open, unnamed, the name's file as it was if the replacement fails.
+  // Named later (a restore's move, R3e2b): the new file stays under its
+  // temporary name until the caller commits the move (NameSpill) or undoes
+  // it (ForgetSpillName), the name's file the old region's until then.
+  if (name_later != nullptr) *name_later = place;
   if (place.dir >= 0) {
-    if (auto replaced = free->ReplaceSpill(node_, place); !replaced) {
+    if (auto replaced = free->ReplaceSpill(node_, place, /*rename=*/name_later == nullptr);
+        !replaced) {
       // A holder whose sources changed in part (quarantined) is released,
       // never used again (a discard would make it look free).
       if (free->quarantined()) {
@@ -1600,7 +1634,12 @@ std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::s
       return std::unexpected(replaced.error());
     }
   }
-  if (auto swapped = live.SwapRegions(*free); !swapped) return std::unexpected(swapped.error());
+  if (auto swapped = live.SwapRegions(*free); !swapped) {
+    // A file left under its temporary name (no pending move names it) is
+    // removed: the holder a free region again.
+    if (name_later != nullptr && place.dir >= 0) free->ForgetSpillName(place);
+    return std::unexpected(swapped.error());
+  }
   slot.stages[stage].track.Lost();
   InvalidateReserved(slot);
   places_clean_.reset();
@@ -1700,21 +1739,24 @@ Status SlotLifecycle::ReleaseSharers(Slot& slot) {
 
 Status SlotLifecycle::MoveForRestore(Slot& slot, std::span<const std::size_t> stages,
                                      std::uint32_t positions, std::span<const Range> footprint,
-                                     bool whole, bool& changed) {
+                                     bool whole, std::vector<PendingMove>& pending, bool& rebound,
+                                     bool& over_budget) {
   // The adoption leases and copies on its own (no request open on its
   // stream); the held request opens again once it is done.
   const bool held = node_.InRequest(stream_);
   if (held) {
     if (auto ended = node_.EndRequest(stream_); !ended) return ended;
   }
-  // Whether any stage moved: a refusal before the first move leaves the
-  // state as it was (refused, not lost).
-  changed = false;
   Status moved = [&]() -> Status {
     for (const std::size_t s : stages) {
-      auto holder = MoveOff(slot, s);
+      LiveState::SpillPlace place;
+      // The file's standing (what a spill would write) goes back with the
+      // old region if the move is undone; the new region's file has none.
+      SpillTrack track = slot.stages[s].track;
+      auto holder = MoveOff(slot, s, &place);
       if (!holder) return std::unexpected(holder.error());
-      changed = true;
+      pending.push_back(
+          {.stage = s, .from = *holder, .place = std::move(place), .track = std::move(track)});
       LiveState& old = **holder;
       LiveState& live = *slot.stages[s].live;
       const model::StateLayoutDerived& layout = options_.stages[s].layout;
@@ -1774,7 +1816,7 @@ Status SlotLifecycle::MoveForRestore(Slot& slot, std::span<const std::size_t> st
                                                 .copies = copies,
                                                 .entry = {},
                                                 .stream = stream_,
-                                                .over_budget = nullptr,
+                                                .over_budget = &over_budget,
                                                 .count = count});
               !adopted) {
             return adopted;
@@ -1782,28 +1824,79 @@ Status SlotLifecycle::MoveForRestore(Slot& slot, std::span<const std::size_t> st
         }
         return {};
       };
-      Status forked = whole ? Status{} : fork_itself();
-      // What its other holders keep stays, detached, in the old region;
-      // the rest is released, the fork failed or not: no region holder
-      // keeps a state no slot uses (it would stay resident, reclaimed by
-      // nothing, until teardown).
-      if (!old.extents().empty() || !old.kept_extents().empty()) {
-        if (auto discarded = old.DiscardGrowingState(node_); !discarded && forked) {
-          forked = discarded;
-        }
+      // The old region stays whole (the caller commits or undoes the move).
+      if (!whole) {
+        if (auto forked = fork_itself(); !forked) return forked;
       }
-      if (!forked) return forked;
     }
     return {};
   }();
-  if (!moved && changed) Quarantine(slot);
   // Its plans follow it to the new addresses (rebound, or dropped), once
-  // for all its stages.
-  if (changed && options_.region_moved) options_.region_moved(slot.index);
+  // for all its stages; a failure leaves them where they were for the
+  // caller's undo.
+  if (moved && !pending.empty() && options_.region_moved) {
+    options_.region_moved(slot.index);
+    rebound = true;
+  }
   auto refreshed = RefreshClosures();
   Reopen(held && refreshed.has_value(), "a cohort's request after a slot moved off shared state");
-  if (!refreshed) return refreshed;
-  return moved;
+  if (!moved) return moved;
+  return refreshed;
+}
+
+bool SlotLifecycle::UndoMoves(Slot& slot, std::vector<PendingMove>& pending, bool rebound) {
+  // Still inside the restore's preparation: nothing ran on the runner
+  // since it settled for the move (region_moving), so its plans go back
+  // with the slot as they came.
+  const bool held = node_.InRequest(stream_);
+  bool undone = !held || node_.EndRequest(stream_).has_value();
+  // In reverse: each stage's old region back, the new one's state
+  // discarded (its mapped blocks unmapped, its own extents released) and
+  // its file's temporary name removed: a free region again.
+  bool swapped = false;
+  while (undone && !pending.empty()) {
+    PendingMove& move = pending.back();
+    if (!slot.stages[move.stage].live->SwapRegions(*move.from)) {
+      undone = false;
+      break;
+    }
+    swapped = true;
+    slot.stages[move.stage].track = std::move(move.track);
+    if (move.place.dir >= 0) move.from->ForgetSpillName(move.place);
+    // Best effort: a state left in it is released by the next collection
+    // (CollectRetired).
+    if (!move.from->extents().empty() || !move.from->kept_extents().empty()) {
+      std::ignore = move.from->DiscardGrowingState(node_);
+    }
+    pending.pop_back();
+  }
+  // What could not go back stays moved, its old region's state released:
+  // the slot's state is lost then (the caller quarantines it).
+  const bool lost = !pending.empty();
+  if (lost) CommitMoves(slot, pending);
+  InvalidateReserved(slot);
+  places_clean_.reset();
+  if ((rebound ? swapped : lost) && options_.region_moved) options_.region_moved(slot.index);
+  auto refreshed = RefreshClosures();
+  Reopen(held && refreshed.has_value(), "a cohort's request after a slot's move was undone");
+  return !lost;
+}
+
+void SlotLifecycle::CommitMoves(Slot& slot, std::vector<PendingMove>& pending) {
+  for (PendingMove& move : pending) {
+    // The new file takes the slot's name (D-105), whose old file the old
+    // region keeps open, unnamed; a failed rename leaves the new one
+    // unnamed (the conversation kept across no restart).
+    if (move.place.dir >= 0) std::ignore = slot.stages[move.stage].live->NameSpill(move.place);
+    // The old region's state released, its blocks other holders keep left
+    // to them: no region holder keeps a state no slot uses. Best effort: a
+    // failure is released by the next collection (CollectRetired).
+    LiveState& old = *move.from;
+    if (!old.extents().empty() || !old.kept_extents().empty()) {
+      std::ignore = old.DiscardGrowingState(node_);
+    }
+  }
+  pending.clear();
 }
 
 void SlotLifecycle::Reopen(bool held, std::string_view what) {

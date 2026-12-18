@@ -417,8 +417,18 @@ class LiveState {
   // holds the name's previous file keeps it open, unnamed). A failure
   // leaves the name's file as it was; the state stays as it was too,
   // unless some of its sources changed (then quarantined), or registered
-  // with its new file unnamed when only the rename failed.
-  Status ReplaceSpill(PagedNode& node, const SpillPlace& place);
+  // with its new file unnamed when only the rename failed. Without
+  // `rename` the new file stays under its temporary name (a restore's move
+  // not yet final, R3e2b): NameSpill renames it over the name, or
+  // ForgetSpillName removes that name, leaving it unnamed.
+  Status ReplaceSpill(PagedNode& node, const SpillPlace& place, bool rename = true);
+  // The spill file ReplaceSpill left under its temporary name renamed over
+  // `place`'s name (whoever holds the name's previous file keeps it open,
+  // unnamed). A failure removes the temporary name: the file unnamed.
+  Status NameSpill(const SpillPlace& place);
+  // That temporary name removed: the file unnamed (its holder a free
+  // region again, R3e2b's undone move).
+  void ForgetSpillName(const SpillPlace& place);
   // A region holder no slot needs released while the node runs: nothing
   // used, kept, detached or mapped, and no graph naming it (the caller's
   // proof); each region's reservation and catalog extents released

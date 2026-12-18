@@ -915,7 +915,11 @@ LiveState::Status LiveState::SwapRegions(LiveState& other) {
   return {};
 }
 
-LiveState::Status LiveState::ReplaceSpill(PagedNode& node, const SpillPlace& place) {
+namespace {
+std::string MovingName(const LiveState::SpillPlace& place) { return place.name + ".moving"; }
+}  // namespace
+
+LiveState::Status LiveState::ReplaceSpill(PagedNode& node, const SpillPlace& place, bool rename) {
   if (spill_fd_ < 0) return Error("replacing a spill file never registered");
   if (place.dir < 0) return Error("only a named spill file is replaced");
   if (preparing() || !extents().empty() || !kept_extents().empty() || !detached_extents().empty()) {
@@ -926,7 +930,7 @@ LiveState::Status LiveState::ReplaceSpill(PagedNode& node, const SpillPlace& pla
   // region it leaves keeps it, kept across a restart, D-105) is as it was,
   // and stays so whatever fails. Renamed, it is unnamed and still open
   // there (its write-back places keep working).
-  const std::string temporary = place.name + ".moving";
+  const std::string temporary = MovingName(place);
   if (auto removed = platform::RemovePrivate(place.dir, temporary.c_str()); !removed) {
     return Error(std::format("the spill file {}: {}", temporary,
                              std::generic_category().message(removed.error())));
@@ -965,16 +969,26 @@ LiveState::Status LiveState::ReplaceSpill(PagedNode& node, const SpillPlace& pla
     return registered;
   }
   (void)::close(previous);
+  if (!rename) return {};
+  // Registered, but unnamed if the rename fails: still a free region, the
+  // name's file as it was.
+  return NameSpill(place);
+}
+
+LiveState::Status LiveState::NameSpill(const SpillPlace& place) {
+  const std::string temporary = MovingName(place);
   if (auto renamed = platform::RenamePrivate(place.dir, temporary.c_str(), place.name.c_str());
       !renamed) {
-    // Registered, but unnamed: still a free region, the name's file as it
-    // was.
-    (void)platform::RemovePrivate(place.dir, temporary.c_str());
-    spill_identity_.reset();
+    ForgetSpillName(place);
     return Error(std::format("naming the spill file {}: {}", place.name,
                              std::generic_category().message(renamed.error())));
   }
   return {};
+}
+
+void LiveState::ForgetSpillName(const SpillPlace& place) {
+  (void)platform::RemovePrivate(place.dir, MovingName(place).c_str());
+  spill_identity_.reset();
 }
 
 LiveState::Status LiveState::ReleaseRegions(PagedNode& node) {

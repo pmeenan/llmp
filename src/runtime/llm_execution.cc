@@ -223,7 +223,7 @@ Status Llm::Setup() {
     if (also) also(slot);
   };
   // A fork's blocks about to become its own (D-146): its entries' claims on
-  // them are the source's backing, so they drop first (R3e2b rebinds them).
+  // them are the source's backing, so they drop first (R5b2b rebinds them).
   slots.before_unshare = [this, also = std::move(slots.before_unshare)](std::uint32_t slot) {
     if (slot < branch_count_) {
       SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kLost);

@@ -43,6 +43,7 @@
 #include "engine/paged_node.h"
 #include "grammar/compiler.h"
 #include "grammar/tokenizer_adapter.h"
+#include "model/state_contract.h"
 #include "plain_token_serving_checks.h"
 #include "runtime/grammar_constraint.h"
 #include "runtime/serving.h"
@@ -81,8 +82,9 @@ constexpr std::array<Profile, 13> kProfiles{{
     {"Qwen2_EXL3_4_5_C1", "qwen2-exl3-4.5", 151936, 1, false, 151665},
     {"Qwen2_EXL3_4_5_C2", "qwen2-exl3-4.5", 151936, 2, true, 151665},
     {"Qwen2_EXL3_4_5_C4", "qwen2-exl3-4.5", 151936, 4, true, 151665},
-    // F9a: LongRoPE with a fused QKV and gate-up (Phi-3.5), and a parallel centred-LayerNorm block with
-    // NoPE global layers (Command-R 7B); one slot, so no joined decode (no spread is recorded).
+    // F9a: LongRoPE with a fused QKV and gate-up (Phi-3.5), and a parallel centred-LayerNorm block
+    // with NoPE global layers (Command-R 7B); one slot, so no joined decode (no spread is
+    // recorded).
     {"Phi35_Q8_0", "phi35-q8_0", 32064, 1, false, 0},
     {"CommandR7B_Q8_0", "commandr7b-q8_0", 256000, 1, false, 0},
 }};
@@ -1003,6 +1005,78 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
     ASSERT_TRUE(ran) << (ran ? "" : ran.error());
   }
 
+  // R3e2b: a rewind of the forked source below its fork point (a restore
+  // that keeps what is shareable at its count), refused for room once it
+  // moved off the fork's blocks (the budget filled with pinned staging, so
+  // its self-fork's copies find none), moves back: its region and bytes as
+  // they were, a refusal to retry, the fork's mapping untouched; its live
+  // history then continues below exactly as the fork does.
+  if (Blocks() != 0) {
+    auto& lifecycle = Engine().runner().slots();
+    auto& node = life->server->node();
+    std::array<rt::Llm::Branch*, 2> both{&Branch(0), &Branch(1)};
+    auto selected = life->server->SelectRequestBranches(*model, both);
+    ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+    const auto source = StateImage(0);
+    ASSERT_TRUE(source) << (source ? "" : source.error());
+    const auto fork_image = StateImage(1);
+    ASSERT_TRUE(fork_image) << (fork_image ? "" : fork_image.error());
+    // The checkpoint's footprint at `rewind`: the whole extents its used
+    // ranges touch, in (stage, offset) order.
+    const auto rewind = static_cast<std::uint32_t>(Peer() - 1);
+    constexpr std::uint64_t kExtent = en::kPagedExtent;
+    std::vector<en::LiveState::Range> footprint;
+    for (std::size_t s = 0; s < lifecycle.stages(); ++s) {
+      const auto& layout = lifecycle.layout(s);
+      auto used = llmp::model::UsedThrough(layout, std::min(rewind, layout.context));
+      ASSERT_TRUE(used) << (used ? "" : used.error());
+      std::vector<std::uint64_t> extents;
+      for (const auto& r : *used) {
+        if (r.bytes == 0) continue;
+        for (std::uint64_t e = r.offset / kExtent; e <= (r.offset + r.bytes - 1) / kExtent; ++e) {
+          extents.push_back(e);
+        }
+      }
+      std::ranges::sort(extents);
+      const auto [first, last] = std::ranges::unique(extents);
+      extents.erase(first, last);
+      for (const std::uint64_t e : extents) {
+        footprint.push_back({.region = s,
+                             .offset = e * kExtent,
+                             .bytes = std::min(kExtent, layout.bytes - (e * kExtent))});
+      }
+    }
+    const std::uint64_t base = lifecycle.live(0, 0).base(0);
+    std::uint64_t occupied = 0;
+    auto measured = node.Call(
+        [&]() -> en::Status {
+          occupied = node.catalog().OccupancyOf(node.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy");
+    ASSERT_TRUE(measured) << (measured ? "" : measured.error());
+    const std::uint64_t budget = node.budget().value();
+    ASSERT_GT(budget, occupied);
+    std::vector<llmp::catalog::ExtentId> staging;
+    auto pad = node.Pinned(budget - occupied, 0, staging);
+    ASSERT_TRUE(pad) << (pad ? "" : pad.error());
+    auto prepared = lifecycle.PrepareRestore(0, rewind, footprint, lifecycle.kept_layout_id());
+    ASSERT_TRUE(node.FreePinned(*pad));
+    ASSERT_FALSE(prepared) << "no room for the self-fork's copies beside the old state";
+    EXPECT_TRUE(lifecycle.state_refused(0)) << "a refusal to retry";
+    EXPECT_TRUE(lifecycle.usable(0)) << "not lost";
+    EXPECT_EQ(lifecycle.live(0, 0).base(0), base) << "back in its old region";
+    EXPECT_TRUE(lifecycle.live(1, 0).aliased()) << "the fork still maps the blocks";
+    const auto again = StateImage(0);
+    ASSERT_TRUE(again) << (again ? "" : again.error());
+    EXPECT_TRUE(*again == *source) << "the source's state as it was";
+    const auto fork_again = StateImage(1);
+    ASSERT_TRUE(fork_again) << (fork_again ? "" : fork_again.error());
+    EXPECT_TRUE(*fork_again == *fork_image) << "the fork's state untouched";
+    auto ended = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ended) << (ended ? "" : ended.error());
+  }
+
   std::vector<float> head_own;
   {
     auto ran = Prompt(0, forked, head_own, reused);
@@ -1280,7 +1354,7 @@ TEST(DenseGrammarServingGpu, JsonSchemaMultiTokenConstrainedGeneration) {
   }
   if (chosen_id.empty()) {
     GTEST_SKIP() << llmp::test_support::AbsentPublishedOf("qwen2-fp16", "gemma4-e2b-q8_0",
-                                                         "gemma4-12b-q8_0", "llama32-1b-q8_0");
+                                                          "gemma4-12b-q8_0", "llama32-1b-q8_0");
   }
 
   const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)

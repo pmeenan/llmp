@@ -269,8 +269,15 @@ class SlotLifecycle {
   struct ReleaseStats {
     std::uint64_t moved = 0;
     std::uint64_t copied = 0;
+    // Whole restores refused for room beside their old state whose moves
+    // were made final to grow once more (R3e2b).
+    std::uint64_t committed_to_fit = 0;
   };
   const ReleaseStats& release_stats() const { return release_stats_; }
+  // A diagnostic for timing a move against R3e1's copy (R3e2b's A/B arm;
+  // never set in serving): every move refused, so a cleared source's
+  // sharers copy its blocks instead.
+  void set_refuse_moves(bool on) { refuse_moves_ = on; }
 
   std::uint32_t positions(std::uint32_t slot) const;
   bool spilled(std::uint32_t slot) const;
@@ -375,7 +382,9 @@ class SlotLifecycle {
   // footprint checked; refused until a verify's owed restore or commit is
   // settled, which would otherwise run over the checkpoint's bytes; the
   // state made exactly the footprint, its peers protected; a clean capacity
-  // refusal leaves it as it was, invalidating nothing), Copy each page in
+  // refusal leaves it as it was, invalidating nothing, a stage that moved
+  // off shared state back in its old region, R3e2b; a whole one refused
+  // beside its old state releases that and grows once more), Copy each page in
   // (CopyState to the device), then Complete (refused until every page the
   // checkpoint holds was copied in, in order).
   Status PrepareRestore(std::uint32_t index, std::uint32_t positions,
@@ -564,8 +573,12 @@ class SlotLifecycle {
   std::vector<LiveState*> AllStates();
   static std::vector<LiveState*> StatesOf(Slot& slot);
   // The execution closure and every extent of `slot`'s stages, protected
-  // while one stage grows beside another's fresh extents.
-  Status KeepFor(const Slot& slot, catalog::Closure& keep);
+  // while one stage grows beside another's fresh extents; with a restore's
+  // `pending` moves, their old regions too (kept whole until the move is
+  // final, never a victim of the growth).
+  struct PendingMove;
+  Status KeepFor(const Slot& slot, catalog::Closure& keep,
+                 std::span<const PendingMove> pending = {});
   static void Quarantine(Slot& slot);
   static void InvalidateReserved(Slot& slot);
   static Status ResetSlot(Slot& slot);
@@ -590,7 +603,10 @@ class SlotLifecycle {
   // (region_moving), and returns the holder, which now keeps the old
   // region. The caller rebinds the slot's plans once all its stages moved
   // (region_moved).
-  std::expected<LiveState*, std::string> MoveOff(Slot& slot, std::size_t stage);
+  // `name_later`: a restore's move (R3e2b), its named spill file left
+  // under its temporary name for CommitMoves or UndoMoves; the place given.
+  std::expected<LiveState*, std::string> MoveOff(Slot& slot, std::size_t stage,
+                                                 LiveState::SpillPlace* name_later = nullptr);
   // A region holder no slot will use: its regions released (no
   // reservation, catalog extent or host charge left), or kept for teardown
   // where that cleanup is not proven.
@@ -604,15 +620,37 @@ class SlotLifecycle {
   // on write, so its offsets grow again. Ends the held request if it
   // copies; a failed copy quarantines that sharer.
   Status ReleaseSharers(Slot& slot);
-  // A restore that reaches shared state in `stages`: each moves off, its
-  // new region forked from the old one at the restore's count over
-  // `footprint` (shareable blocks mapped, the rest copied) unless the
-  // restore writes it `whole`; the old one is then discarded, its held
-  // blocks left to their holders. Ends and reopens the held request.
-  // `moved`: whether any stage moved (its old state then gone from the
-  // slot, whatever fails after).
+  // A restore's move not yet final (R3e2b): the stage's old region, kept
+  // whole by its holder `from` until the restore's growth is granted, and
+  // the slot's spill place (a named file still under its temporary name).
+  struct PendingMove {
+    std::size_t stage = 0;
+    LiveState* from = nullptr;
+    LiveState::SpillPlace place;
+    // The stage's spill record before the move, restored by an undo.
+    SpillTrack track;
+  };
+  // A restore that reaches shared state in `stages`: each moves off (into
+  // `pending`), its new region forked from the old one at the restore's
+  // count over `footprint` (shareable blocks mapped, the rest copied)
+  // unless the restore writes it `whole`; the old one stays whole for
+  // CommitMoves or UndoMoves. Ends and reopens the held request. `rebound`:
+  // the slot's plans now bind the new addresses (all stages moved);
+  // `over_budget`: a refused fork was a clean capacity refusal.
   Status MoveForRestore(Slot& slot, std::span<const std::size_t> stages, std::uint32_t positions,
-                        std::span<const Range> footprint, bool whole, bool& moved);
+                        std::span<const Range> footprint, bool whole,
+                        std::vector<PendingMove>& pending, bool& rebound, bool& over_budget);
+  // A restore's moves made final: each new file named, each old region's
+  // state released (its blocks other holders keep left to them).
+  void CommitMoves(Slot& slot, std::vector<PendingMove>& pending);
+  // A restore's moves undone, in reverse: each stage back in its old
+  // region, the new one's state discarded and its file's temporary name
+  // removed (a free region again), the plans rebound back if `rebound`.
+  // False when some stage could not go back (its request not ended, its
+  // regions not swapped: neither seen): those moves are committed and the
+  // slot's state is lost (the caller quarantines it). Ends and reopens the
+  // held request.
+  bool UndoMoves(Slot& slot, std::vector<PendingMove>& pending, bool rebound);
   // Retired regions whose holders all let go become free (their blocks
   // collected, their kept zero backing released).
   void CollectRetired(std::size_t stage);
@@ -642,6 +680,7 @@ class SlotLifecycle {
   // teardown, never used.
   std::vector<std::unique_ptr<LiveState>> unusable_;
   ReleaseStats release_stats_;
+  bool refuse_moves_ = false;
   std::vector<catalog::ExtentId> shared_;
   std::vector<const PagedWeights*> weights_;
   catalog::Closure everything_, fence_, execution_;

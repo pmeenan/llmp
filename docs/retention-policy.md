@@ -883,7 +883,7 @@ adoption (positions, drafters): branch regions are decoupled from slots
 since R3e2a (a source that clears or restores below its fork point moves
 to another region, so a fork's entry keeps its mapping; a clear's forks
 copy the blocks only where that move is refused); forks from
-entries arrive with R3e2b, with Adopt and Guard wired into requests, as do
+entries arrive with R5b2b, with Adopt and Guard wired into requests, as do
 shared-prefix entries (`PublishPrefix`) over blocks. The wire contract
 (header, close route, compaction signal) is B2's; a queued request is
 tracked only from admission (a close does not yet cover a turn still in

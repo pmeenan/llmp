@@ -162,9 +162,14 @@ class SlotLifecycleTest : public ::testing::Test {
   // whether the runner refuses such moves (region_moving).
   std::vector<std::uint32_t> moved_;
   bool refuse_move_ = false;
+  // When not negative: that many region_moving calls pass, the next ones
+  // are refused.
+  int refuse_moving_after_ = -1;
   // Run before each move (region_moving), as the runner's settling would
   // be.
   std::function<void(std::uint32_t)> on_moving_;
+  // Run once a moved slot's plans are rebound (region_moved).
+  std::function<void(std::uint32_t)> on_moved_;
   // Where slots other than 2 spill (spill_place), when set.
   std::filesystem::path spill_override_;
   void* host_ = nullptr;
@@ -201,11 +206,17 @@ class SlotLifecycleTest : public ::testing::Test {
       if (on_unshare_) on_unshare_(slot);
     };
     options.region_moving = [this](std::uint32_t slot) -> en::Status {
-      if (refuse_move_) return std::unexpected("the test refuses to move the slot's plans");
+      if (refuse_move_ || refuse_moving_after_ == 0) {
+        return std::unexpected("the test refuses to move the slot's plans");
+      }
+      if (refuse_moving_after_ > 0) --refuse_moving_after_;
       if (on_moving_) on_moving_(slot);
       return {};
     };
-    options.region_moved = [this](std::uint32_t slot) { moved_.push_back(slot); };
+    options.region_moved = [this](std::uint32_t slot) {
+      moved_.push_back(slot);
+      if (on_moved_) on_moved_(slot);
+    };
     // Slot 2's state lives in named files kept from "the process before"
     // (D-105): marked bytes at known places.
     kept_ = std::filesystem::path(scratch) / std::format("slot-lifecycle-{}", ::getpid());
@@ -2406,97 +2417,335 @@ TEST_F(ForkSlotTest, ARestoreWhoseMoveIsRefusedKeepsTheSourcesState) {
   if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
 }
 
-// A restore whose fork of itself fails once it moved loses the source's
-// state (quarantined: it recomputes), but never leaves that state in the
-// old region, where nothing would reclaim it: the old region keeps only
-// the blocks the fork maps, and is released once the fork lets go.
-TEST_F(ForkSlotTest, ARestoreWhoseSelfForkFailsLeavesNoStateInTheOldRegion) {
-  constexpr std::uint32_t kP = 5000;
-  Select({0});
-  ASSERT_TRUE(slots().ReserveStateThrough(0, kP));
-  ASSERT_TRUE(slots().SetPositions(0, kP));
-  Fill(0, Used(0), 0xA1);
-  const auto footprint = Used(0);
-  ASSERT_TRUE(slots().RecordWrite(0, kP));
-  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
-  ASSERT_TRUE(slots().SetPositions(0, kN));
-  Fill(0, Used(0), 0xB2);
-  Select({0, 1});
-  Hold();
-  const std::array<std::uint32_t, 2> settled = {kN, kN};
-  {
-    auto forked = slots().Fork(1, 0, settled);
+// R3e2b: a restore's move is final only once its growth is granted. Until
+// then the old region stays whole, and a failure moves the slot back: its
+// state as it was (same region, same bytes, usable), the new region free
+// again, the fork's blocks untouched. The source (slot 0; slot 2, whose
+// state lives in named files, for NamedRestoreMoveTest) at kN, forked by
+// slot 1, both stages shared; Restore() rewinds it to kP below the fork
+// point, Restore(true) replaces it whole at kN.
+class RestoreMoveTest : public ForkSlotTest {
+ protected:
+  static constexpr std::uint32_t kP = 5000;  // KV extent 0 wholly below it, extent 1 not
+  std::uint32_t src_ = 0;
+  // Whether the source spills and restores before it is forked, so its
+  // files hold it (kept whole, nothing for a spill to write).
+  bool spill_first_ = false;
+  bool kept_whole_ = false;
+  std::uint64_t spill_write_ = 0;
+  std::vector<Range> footprint_, pages_;
+  std::vector<std::uint8_t> saved_, source_, fork_;
+  std::array<std::uint64_t, 2> base_{};
+  void SetUp() override {
+    ForkSlotTest::SetUp();
+    if (HasFatalFailure()) return;
+    Select({src_});
+    if (src_ == 2) {
+      auto dir = llmp::platform::OpenPrivateDirectory(-1, kept_.c_str());
+      ASSERT_TRUE(dir.has_value());
+      kept_dir_ = *dir;
+      ASSERT_TRUE(slots().Clear(src_));
+    }
+    ASSERT_TRUE(slots().ReserveStateThrough(src_, kP));
+    ASSERT_TRUE(slots().SetPositions(src_, kP));
+    Fill(src_, Used(src_), 0xA1);
+    footprint_ = Used(src_);
+    // The checkpoint at kP: its pages' bytes, for a restore to write back.
+    auto pages = slots().CheckpointRanges(src_, kP);
+    ASSERT_TRUE(pages) << pages.error();
+    pages_ = *pages;
+    std::uint64_t page_bytes = 0;
+    for (const auto& p : pages_) page_bytes += p.bytes;
+    ASSERT_LE(page_bytes, 8 * kExtent);
+    ASSERT_TRUE(slots().CopyState(src_, host_, pages_, true));
+    saved_.assign(static_cast<const std::uint8_t*>(host_),
+                  static_cast<const std::uint8_t*>(host_) + page_bytes);
+    ASSERT_TRUE(slots().RecordWrite(src_, kP));
+    ASSERT_TRUE(slots().ReserveStateThrough(src_, kN));
+    ASSERT_TRUE(slots().SetPositions(src_, kN));
+    Fill(src_, Used(src_), 0xB2);
+    if (spill_first_) {
+      ASSERT_TRUE(slots().Spill(src_));
+      ASSERT_TRUE(slots().Restore(src_));
+      ASSERT_TRUE(slots().kept_whole(src_));
+      ASSERT_EQ(slots().spill_write_bytes(src_), 0U);
+    }
+    Select({1, src_});
+    Hold();
+    const std::array<std::uint32_t, 2> settled = {kN, kN};
+    auto forked = slots().Fork(1, src_, settled);
     ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+    source_ = Read(src_);
+    fork_ = Read(1);
+    base_ = {slots().live(src_, 0).base(0), slots().live(src_, 1).base(0)};
+    kept_whole_ = slots().kept_whole(src_);
+    spill_write_ = slots().spill_write_bytes(src_);
+    moved_.clear();
+    invalidated_.clear();
   }
-  const auto fork = Read(1);
-  // A request open on the stream as the slot moves: its self-fork (Adopt)
-  // is refused.
+  en::Status Restore(bool whole = false) {
+    return slots().PrepareRestore(src_, whole ? kN : kP, whole ? Used(src_) : footprint_,
+                                  slots().kept_layout_id(), whole);
+  }
+  // The source as it was before the restore, its fork's blocks untouched,
+  // no region holder keeping a state no slot uses.
+  void ExpectAsItWas() {
+    EXPECT_TRUE(slots().usable(src_)) << "not lost";
+    EXPECT_FALSE(slots().restoring(src_));
+    EXPECT_EQ(slots().live(src_, 0).base(0), base_[0]) << "back in its old region";
+    EXPECT_EQ(slots().live(src_, 1).base(0), base_[1]);
+    EXPECT_EQ(Differs(Read(src_), source_), "") << "the source's bytes";
+    EXPECT_EQ(Differs(Read(1), fork_), "") << "the fork's bytes";
+    EXPECT_EQ(Mapped(1, 0), 2U) << "the fork's blocks stay mapped";
+    EXPECT_EQ(slots().retired_regions(0), 0U) << "the new region free again";
+    EXPECT_EQ(slots().retired_regions(1), 0U);
+    EXPECT_TRUE(invalidated_.empty()) << "what its runner derived still holds";
+    EXPECT_EQ(slots().kept_whole(src_), kept_whole_) << "its files' standing kept";
+    EXPECT_EQ(slots().spill_write_bytes(src_), spill_write_) << "a spill writes no more";
+    EXPECT_EQ(Residency(), "");
+  }
+  // The rewind (prepared) completed from the checkpoint's saved pages: they
+  // hold what it saved, the fork unchanged.
+  void CompleteRewind() {
+    std::size_t at = 0;
+    for (const Range& r : pages_) {
+      std::memcpy(host_, saved_.data() + at, r.bytes);
+      const std::array one = {r};
+      auto copied = slots().CopyState(src_, host_, one, false);
+      ASSERT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+      at += r.bytes;
+    }
+    auto completed = slots().CompleteRestore(src_, kP);
+    ASSERT_TRUE(completed) << llmp::test_support::Failed(completed).value_or("");
+    EXPECT_EQ(slots().positions(src_), kP);
+    ASSERT_TRUE(slots().CopyState(src_, host_, pages_, true));
+    EXPECT_EQ(
+        Differs(std::vector<std::uint8_t>(static_cast<const std::uint8_t*>(host_),
+                                          static_cast<const std::uint8_t*>(host_) + saved_.size()),
+                saved_),
+        "")
+        << "the checkpoint's pages";
+    EXPECT_EQ(Differs(Read(1), fork_), "") << "the fork unchanged";
+    EXPECT_EQ(Residency(), "");
+  }
+  void TearDown() override {
+    if (node_.InRequest(0)) EXPECT_TRUE(node_.EndRequest(0));
+    ForkSlotTest::TearDown();
+  }
+};
+
+// The self-fork refused once the first stage moved (a request open on the
+// stream as the slot moves, which Adopt refuses): moved back, not a
+// capacity refusal (the caller recomputes), its plans never rebound.
+TEST_F(RestoreMoveTest, ASelfForkRefusedMovesTheSourceBack) {
   on_moving_ = [this](std::uint32_t) {
     if (!node_.InRequest(0)) {
       ASSERT_TRUE(node_.BeginRequest(0, slots().execution(), "the test's request"));
     }
   };
-  invalidated_.clear();
-  auto prepared = slots().PrepareRestore(0, kP, footprint, slots().kept_layout_id());
+  auto prepared = Restore();
   on_moving_ = {};
   ASSERT_FALSE(prepared) << "the self-fork was refused";
-  EXPECT_FALSE(slots().usable(0)) << "moved, then failed: lost";
-  EXPECT_FALSE(slots().state_refused(0)) << "never one to retry";
-  EXPECT_NE(std::ranges::find(invalidated_, "0"), invalidated_.end()) << "its runner forgets it";
-  EXPECT_EQ(slots().retired_regions(0), 1U) << "the fork's blocks, kept for it";
-  EXPECT_EQ(Differs(Read(1), fork), "");
-  EXPECT_EQ(Residency(), "");
-  // The source recovers by a clear; once the fork lets go nothing shares,
-  // and no region holder is left.
-  Hold();
-  ASSERT_TRUE(slots().Clear(0));
-  ASSERT_TRUE(slots().Clear(1));
-  EXPECT_EQ(slots().region_holders(0), 0U);
-  EXPECT_EQ(slots().region_holders(1), 0U);
-  EXPECT_TRUE(slots().detached_state().empty());
-  EXPECT_EQ(Residency(), "");
-  if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
+  EXPECT_FALSE(slots().state_refused(0)) << "no capacity refusal";
+  EXPECT_TRUE(moved_.empty()) << "its plans never left the old addresses";
+  ExpectAsItWas();
 }
 
-// A whole restore moves off without a fork of itself (it keeps nothing of
-// the old state): once moved, a growth refused for room loses the state
-// (quarantined, its runner's derived state invalidated), never a refusal
-// to retry on a state whose backing is gone.
-TEST_F(ForkSlotTest, AWholeRestoreRefusedAfterItMovedLosesTheState) {
-  Source();
-  Select({0, 1});
-  Hold();
-  const std::array<std::uint32_t, 2> settled = {kN, kN};
-  {
-    auto forked = slots().Fork(1, 0, settled);
-    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
-  }
-  const auto fork = Read(1);
-  const auto footprint = Used(0);
-  const std::uint64_t base = slots().live(0, 0).base(0);
+// The second stage's move refused after the first moved: the first moved
+// back.
+TEST_F(RestoreMoveTest, ALaterStagesRefusedMoveMovesTheFirstBack) {
+  refuse_moving_after_ = 1;
+  auto prepared = Restore();
+  refuse_moving_after_ = -1;
+  ASSERT_FALSE(prepared) << "stage 1's move was refused";
+  EXPECT_FALSE(slots().state_refused(0));
+  EXPECT_TRUE(moved_.empty());
+  ExpectAsItWas();
+}
+
+// A rewind whose self-fork is refused for room (its copies need extents
+// the old state still holds): moved back with its state, a refusal to
+// retry. Once room is made the retry moves for good and rewinds.
+TEST_F(RestoreMoveTest, ARewindRefusedForRoomMovesBackAndRetries) {
   void* pad = Leave(0);
-  moved_.clear();
-  invalidated_.clear();
-  auto prepared = slots().PrepareRestore(0, kN, footprint, slots().kept_layout_id(),
-                                         /*full_footprint=*/true);
-  EXPECT_FALSE(prepared) << "no room for the whole footprint beside the fork's blocks";
-  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{0})) << "it moved first";
-  EXPECT_NE(slots().live(0, 0).base(0), base);
-  EXPECT_FALSE(slots().state_refused(0)) << "moved, then refused: not retryable";
-  EXPECT_FALSE(slots().usable(0)) << "lost";
-  EXPECT_NE(std::ranges::find(invalidated_, "0"), invalidated_.end()) << "its runner forgets it";
+  auto prepared = Restore();
   if (pad != nullptr) ASSERT_TRUE(node_.FreePinned(pad));
-  EXPECT_EQ(Differs(Read(1), fork), "") << "the fork keeps its blocks";
+  ASSERT_FALSE(prepared) << "no room for the self-fork's copies";
+  EXPECT_TRUE(slots().state_refused(0)) << "a refusal to retry";
+  EXPECT_TRUE(moved_.empty()) << "refused before its plans were rebound";
+  ExpectAsItWas();
+  prepared = Restore();
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{0})) << "rebound once";
+  EXPECT_NE(slots().live(0, 0).base(0), base_[0]) << "moved";
+  EXPECT_EQ(slots().retired_regions(0), 1U) << "the old region keeps the fork's blocks";
+  CompleteRewind();
+}
+
+// A rewind whose moves and self-forks succeed (its plans rebound to the
+// new addresses), then whose growth is refused for room: its footprint
+// names one drafter extent the old state never used, and the budget fills
+// once the plans moved. The old region, protected while the move is
+// pending, is no victim of the growth (no reclaimer set: the node picks
+// its own). Moved back with its state, its plans rebound back to the old
+// addresses, a refusal to retry; the retry then rewinds.
+TEST_F(RestoreMoveTest, AGrowthRefusedAfterThePlansMovedRebindsThemBack) {
+  auto footprint = footprint_;
+  ASSERT_FALSE(footprint.empty());
+  ASSERT_EQ(footprint.back().region, 1U);
+  const std::uint64_t unused = footprint.back().offset + (2 * kExtent);
+  const std::uint64_t drafter_bytes = slots().layout(1).bytes;
+  ASSERT_LT(unused, drafter_bytes);
+  for (const Range& r : Used(src_)) {
+    ASSERT_FALSE(r.region == 1 && r.offset + r.bytes > unused) << "the old state never used it";
+  }
+  footprint.push_back(
+      {.region = 1, .offset = unused, .bytes = std::min(kExtent, drafter_bytes - unused)});
+  void* pad = nullptr;
+  on_moved_ = [&](std::uint32_t) {
+    if (pad == nullptr) pad = Leave(0);
+  };
+  auto prepared = slots().PrepareRestore(src_, kP, footprint, slots().kept_layout_id());
+  on_moved_ = {};
+  if (pad != nullptr) ASSERT_TRUE(node_.FreePinned(pad));
+  ASSERT_FALSE(prepared) << "no room for the extent the old state never used";
+  EXPECT_TRUE(slots().state_refused(src_)) << "a refusal to retry";
+  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{src_, src_})) << "rebound, then rebound back";
+  ExpectAsItWas();
+  moved_.clear();
+  prepared = Restore();
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{src_})) << "rebound once";
+  EXPECT_NE(slots().live(src_, 0).base(0), base_[0]) << "moved";
+  CompleteRewind();
+}
+
+// A whole restore (it keeps nothing of the old state, no self-fork) whose
+// growth is refused for room only beside the old state: the move is made
+// final (the old region's own remainder released) and the growth granted,
+// as a restore that never kept the old state would be.
+TEST_F(RestoreMoveTest, AWholeRestoreRefusedBesideItsOldStateMovesForGood) {
+  const auto footprint = Used(0);
+  std::size_t extents = 0;
+  for (const Range& r : footprint) extents += (r.bytes + kExtent - 1) / kExtent;
+  // Room for the footprint once the old region's own remainder is
+  // released, not beside it.
+  void* pad = Leave(extents - 2);
+  const auto retries = slots().release_stats().committed_to_fit;
+  auto prepared = Restore(/*whole=*/true);
+  if (pad != nullptr) ASSERT_TRUE(node_.FreePinned(pad));
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  EXPECT_EQ(slots().release_stats().committed_to_fit, retries + 1)
+      << "refused beside the old region (never its victim), then granted";
+  EXPECT_FALSE(slots().state_refused(0));
+  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{0})) << "rebound once, never back";
+  EXPECT_NE(slots().live(0, 0).base(0), base_[0]) << "moved";
+  EXPECT_EQ(slots().retired_regions(0), 1U) << "the old region keeps the fork's blocks";
+  std::vector<std::uint8_t> snapshot(source_.size());
+  for (std::size_t i = 0; i < snapshot.size(); ++i) {
+    snapshot[i] = static_cast<std::uint8_t>(0x30 + (i / kExtent));
+  }
+  std::size_t at = 0;
+  for (const Range& r : footprint) {
+    std::memcpy(host_, snapshot.data() + at, r.bytes);
+    const std::array one = {r};
+    auto copied = slots().CopyState(0, host_, one, false);
+    ASSERT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+    at += r.bytes;
+  }
+  auto completed = slots().CompleteRestore(0, kN);
+  ASSERT_TRUE(completed) << llmp::test_support::Failed(completed).value_or("");
+  EXPECT_EQ(Differs(Read(0), snapshot), "");
+  EXPECT_EQ(Differs(Read(1), fork_), "") << "the fork unchanged";
   EXPECT_EQ(Residency(), "");
-  // A clear recovers it; once the fork lets go no region holder is left.
+}
+
+// A whole restore refused for room even once its move is final: the state
+// is lost (quarantined, its runner's derived state invalidated, never a
+// refusal to retry: nothing of it is left to keep), and the old region
+// keeps only the fork's blocks, released once the fork lets go.
+TEST_F(RestoreMoveTest, AWholeRestoreRefusedForRoomEvenAfterItsMoveLosesTheState) {
+  void* pad = Leave(0);
+  const auto retries = slots().release_stats().committed_to_fit;
+  auto prepared = Restore(/*whole=*/true);
+  if (pad != nullptr) ASSERT_TRUE(node_.FreePinned(pad));
+  ASSERT_FALSE(prepared);
+  EXPECT_EQ(slots().release_stats().committed_to_fit, retries + 1) << "the move made final";
+  EXPECT_FALSE(slots().usable(0)) << "lost";
+  EXPECT_FALSE(slots().state_refused(0)) << "never one to retry";
+  EXPECT_NE(std::ranges::find(invalidated_, "0"), invalidated_.end()) << "its runner forgets it";
+  EXPECT_EQ(moved_, (std::vector<std::uint32_t>{0})) << "its plans stay rebound";
+  EXPECT_NE(slots().live(0, 0).base(0), base_[0]);
+  EXPECT_EQ(slots().retired_regions(0), 1U) << "the fork's blocks, kept for it";
+  EXPECT_EQ(Differs(Read(1), fork_), "");
+  EXPECT_EQ(Residency(), "");
   Hold();
   ASSERT_TRUE(slots().Clear(0));
   EXPECT_TRUE(slots().usable(0));
   ASSERT_TRUE(slots().Clear(1));
-  EXPECT_EQ(slots().region_holders(0), 0U);
-  EXPECT_EQ(slots().region_holders(1), 0U);
+  EXPECT_EQ(slots().retired_regions(0), 0U);
+  EXPECT_EQ(slots().retired_regions(1), 0U);
+  EXPECT_TRUE(slots().detached_state().empty());
   EXPECT_EQ(Residency(), "");
-  if (node_.InRequest(0)) ASSERT_TRUE(node_.EndRequest(0));
+}
+
+// The source with named spill files (D-105: slot 2's).
+class NamedRestoreMoveTest : public RestoreMoveTest {
+ protected:
+  NamedRestoreMoveTest() {
+    src_ = 2;
+    spill_first_ = true;
+  }
+  std::optional<std::uint64_t> NamedInode(std::size_t s) const {
+    struct stat st{};
+    if (::fstatat(kept_dir_, std::format("stage-{}", s).c_str(), &st, 0) != 0) return {};
+    return static_cast<std::uint64_t>(st.st_ino);
+  }
+  bool Moving(std::size_t s) const {
+    struct stat st{};
+    return ::fstatat(kept_dir_, std::format("stage-{}.moving", s).c_str(), &st, 0) == 0;
+  }
+};
+
+// A rewind refused for room once it moved keeps its files under their
+// names (the new region's file had only a temporary name until then, now
+// gone) and their standing (spilled and restored before the fork: still
+// kept whole, nothing for a spill to write); the retry's committed move
+// names the new files.
+TEST_F(NamedRestoreMoveTest, ARefusedRewindKeepsItsNamedSpillFiles) {
+  ASSERT_TRUE(kept_whole_) << "the fork leaves the source's files current";
+  std::array<std::optional<llmp::platform::FileIdentity>, 2> before;
+  for (std::size_t s = 0; s < 2; ++s) {
+    before[s] = slots().live(2, s).spill_identity();
+    ASSERT_TRUE(before[s].has_value()) << "stage " << s << " named";
+  }
+  void* pad = Leave(0);
+  auto prepared = Restore();
+  if (pad != nullptr) ASSERT_TRUE(node_.FreePinned(pad));
+  ASSERT_FALSE(prepared) << "refused for room";
+  EXPECT_TRUE(slots().state_refused(2));
+  for (std::size_t s = 0; s < 2; ++s) {
+    const auto now = slots().live(2, s).spill_identity();
+    ASSERT_TRUE(now.has_value());
+    EXPECT_EQ(*now, *before[s]) << "stage " << s << ": the slot keeps its file";
+    EXPECT_EQ(NamedInode(s), before[s]->inode) << "stage " << s << ": the name's file as it was";
+    EXPECT_FALSE(Moving(s)) << "stage " << s << ": no temporary name left";
+  }
+  ExpectAsItWas();
+  // Room made: the retry moves for good, each new file under its name.
+  prepared = Restore();
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  for (std::size_t s = 0; s < 2; ++s) {
+    const auto now = slots().live(2, s).spill_identity();
+    ASSERT_TRUE(now.has_value()) << "still named";
+    EXPECT_NE(now->inode, before[s]->inode) << "a fresh file";
+    EXPECT_EQ(NamedInode(s), now->inode) << "stage " << s << ": under the slot's name";
+    EXPECT_FALSE(Moving(s));
+  }
+  CompleteRewind();
+  ASSERT_TRUE(slots().Clear(1));
+  ASSERT_TRUE(slots().Clear(2));
+  EXPECT_EQ(Residency(), "");
 }
 
 // A named spill file's replacement that fails leaves the name's file as

@@ -1481,11 +1481,146 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
     EXPECT_TRUE(fork_out.logits == own_out.logits) << "the forked turn's logits";
     EXPECT_EQ(Engine().runner().coverage().violations, 0U);
   }
+
+  // R3e2b: a forked source's clear and its next prompts on the MoE, with
+  // the source moving off the blocks its fork maps (R3e2a) and, in
+  // interleaved blocks of rounds (ABBA: move, copy, copy, move), with the
+  // move refused so the fork copies them first (R3e1's path, a diagnostic
+  // switch). Each round: owner 1 forks owner 0's peer pages; owner 0
+  // clears (timed), runs a 16-token prompt (timed: its plans rebound or
+  // planned again after a move) and its 5,000-token peer again (timed: the
+  // rest of its shapes). Printed per arm, not judged here.
+  void TimeClearOfAForkedSource() {
+    const auto started = Start();
+    ASSERT_TRUE(started) << (started ? "" : started.error());
+    const auto tokens = [](std::uint32_t owner, std::size_t count) {
+      std::vector<std::int32_t> out;
+      out.reserve(count);
+      for (std::size_t p = 0; p < count; ++p)
+        out.push_back(static_cast<std::int32_t>(100 + ((p * 7919U + 13U + owner * 17U) % 150000U)));
+      return out;
+    };
+    const auto ok = [](const rt::Status& r) { return r ? std::string() : r.error(); };
+    const char* env = std::getenv("LLMP_FORK_ROUNDS");  // NOLINT(concurrency-mt-unsafe)
+    const int rounds = env != nullptr ? std::max(1, std::atoi(env)) : 1;
+    const auto peer = tokens(0, kPeer);
+    auto forked = peer;
+    const auto suffix = tokens(3, 37);
+    forked.insert(forked.end(), suffix.begin(), suffix.end());
+    const auto probe = tokens(6, 16);
+    auto& slots = Engine().runner().slots();
+    const auto& runner = Engine().runner();
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    rt::Status r = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(r) << ok(r);
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(peer, 0, head, reused)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    struct Arm {
+      const char* name = "";
+      std::vector<double> clear, next, peer;
+      std::uint64_t lowered = 0, captured = 0, moved = 0, copied = 0;
+      double lowered_s = 0, rebind_s = 0, capture_s = 0;
+    };
+    std::array<Arm, 2> arms{};
+    arms[0].name = "move";
+    arms[1].name = "copy";
+    const auto since = [](auto t0) {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+          .count();
+    };
+    // One unrecorded round first (each arm's shapes planned once), then
+    // ABBA blocks of `rounds` rounds.
+    const std::array<int, 5> order = {-1, 0, 1, 1, 0};
+    for (const int block : order) {
+      Arm* arm = block < 0 ? nullptr : &arms[static_cast<std::size_t>(block)];
+      slots.set_refuse_moves(block == 1);
+      for (int round = 0; round < (arm != nullptr ? rounds : 1); ++round) {
+        ASSERT_TRUE(r = Alone(1)) << ok(r);
+        ASSERT_TRUE(r = Branch(1).Clear()) << ok(r);
+        std::vector<float> head_fork;
+        ASSERT_TRUE(r = Branch(1).PreparePrompt(forked, 0, head_fork, reused)) << ok(r);
+        ASSERT_EQ(reused, kPeer) << "the peer's pages forked\n" << Log();
+        ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+        const auto released = slots.release_stats();
+        const auto share = runner.share_stats();
+        const auto graphs = runner.graph_stats();
+        ASSERT_TRUE(r = Alone(0)) << ok(r);
+        auto t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+        const double clear_ms = since(t0);
+        ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+        ASSERT_TRUE(r = Alone(0)) << ok(r);
+        t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(r = Branch(0).PreparePrompt(probe, 0, head, reused)) << ok(r);
+        const double next_ms = since(t0);
+        ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+        ASSERT_TRUE(r = Alone(0)) << ok(r);
+        ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+        t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(r = Branch(0).PreparePrompt(peer, 0, head, reused)) << ok(r);
+        const double peer_ms = since(t0);
+        ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+        if (arm == nullptr) continue;
+        arm->clear.push_back(clear_ms);
+        arm->next.push_back(next_ms);
+        arm->peer.push_back(peer_ms);
+        arm->moved += slots.release_stats().moved - released.moved;
+        arm->copied += slots.release_stats().copied - released.copied;
+        arm->lowered += runner.share_stats().lowered - share.lowered;
+        arm->lowered_s += runner.share_stats().lowered_seconds - share.lowered_seconds;
+        arm->rebind_s += runner.share_stats().rebind_seconds - share.rebind_seconds;
+        arm->captured += runner.graph_stats().captured - graphs.captured;
+        arm->capture_s += (runner.graph_stats().capture_seconds - graphs.capture_seconds) +
+                          (runner.graph_stats().instantiate_seconds - graphs.instantiate_seconds);
+      }
+    }
+    slots.set_refuse_moves(false);
+    const auto median = [](std::vector<double> ms) {
+      std::ranges::sort(ms);
+      return ms[ms.size() / 2];
+    };
+    const auto every = [](const std::vector<double>& ms) {
+      std::string out;
+      for (const double m : ms) out += std::format(" {:.2f}", m);
+      return out;
+    };
+    const char* format = mtp ? "nvfp4+mtp" : native ? "nvfp4" : "gguf";
+    for (const Arm& arm : arms) {
+      std::printf(
+          "r3e2b %s %s: clear median %.3f ms, next 16-token prompt median %.3f ms, sum %.3f ms, "
+          "next %zu-token peer median %.1f ms (%zu rounds; moved %llu, copied %llu; lowered %llu "
+          "programs %.1f ms, rebound %.3f ms, captured %llu graphs %.1f ms); rounds ms: clear%s; "
+          "next%s; peer%s\n",
+          format, arm.name, median(arm.clear), median(arm.next),
+          median(arm.clear) + median(arm.next), kPeer, median(arm.peer), arm.clear.size(),
+          static_cast<unsigned long long>(arm.moved), static_cast<unsigned long long>(arm.copied),
+          static_cast<unsigned long long>(arm.lowered), arm.lowered_s * 1e3, arm.rebind_s * 1e3,
+          static_cast<unsigned long long>(arm.captured), arm.capture_s * 1e3,
+          every(arm.clear).c_str(), every(arm.next).c_str(), every(arm.peer).c_str());
+    }
+    EXPECT_EQ(arms[0].moved, arms[0].clear.size()) << "every clear of the move arm moved";
+    EXPECT_EQ(arms[0].copied, 0U);
+    EXPECT_EQ(arms[1].moved, 0U);
+    EXPECT_EQ(arms[1].copied, arms[1].clear.size()) << "every clear of the copy arm copied";
+    EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+  }
 };
 TEST_F(Qwen38ForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }
+TEST_F(Qwen38ForkGpu, TimesTheClearOfAForkedSource) { TimeClearOfAForkedSource(); }
 
 class Qwen38MtpForkGpu : public Qwen38ForkGpu {
  protected:
   Qwen38MtpForkGpu() { mtp = true; }
 };
 TEST_F(Qwen38MtpForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }
+TEST_F(Qwen38MtpForkGpu, TimesTheClearOfAForkedSource) { TimeClearOfAForkedSource(); }
+
+// The native (NVFP4) target without its drafter.
+class Qwen38NativeForkGpu : public Qwen38ForkGpu {
+ protected:
+  Qwen38NativeForkGpu() { native = true; }
+};
+TEST_F(Qwen38NativeForkGpu, TimesTheClearOfAForkedSource) { TimeClearOfAForkedSource(); }

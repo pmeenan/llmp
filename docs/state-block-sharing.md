@@ -373,7 +373,7 @@ stream it names (R3e wires it into requests).
   (R3a's poison note). The owner cannot rehome a block others hold, since
   its catalog identity is the region's extent at that offset; since R3e2a
   it moves to another region instead (below). A continuation's private
-  part stays a copied checkpoint until R3e2b, and `Publish` claims
+  part stays a copied checkpoint until R5b2b, and `Publish` claims
   shareable blocks only.
 - Slot recycling: `Clear`/`DiscardGrowingState` and `Retain` unmap the
   branch's places (`kUnalias`, then `RemovePlace`) and leave an own block
@@ -466,7 +466,7 @@ first makes every branch's mapped blocks its own
 evict a block mapped elsewhere); a branch whose copy fails is released.
 A slot's mapped blocks becoming its own first drops its branch's
 published entry (`SlotLifecycleOptions::before_unshare`): that entry's
-claims name the source's backing, which the copy no longer is (R3e2b
+claims name the source's backing, which the copy no longer is (R5b2b
 rebinds them instead; since R3e2a only a swap's copy and a cleared
 source's refused move, whose fallback is this copy, reach this). The copy-on-write guard runs in `RecordWrite`
 for a slot whose state shares (`LiveState::may_share`), and only for a
@@ -526,13 +526,11 @@ first. Where it runs: `Clear` and `ClearIdle`, a fork's destination, and
 `PrepareRestore`
 (a whole snapshot, or one reaching below a stage's share bound: the slot
 moves off and self-forks the footprint's shareable extents through
-`Adopt`, copying the rest, then discards the old region's remainder; it
-has no copy fallback: a move refused before any stage moved refuses the
-restore with the state as it was, and any failure once one moved, a
-growth refused for room included, loses the state (quarantined, its
-runner's derived state invalidated, recomputed; never a refusal to retry,
-since the backing it named is gone) but still discards the old region's
-remainder, so a region holder never keeps a state no slot uses). A clear
+`Adopt`, copying the rest; it has no copy fallback. As first built, the
+old region's remainder was discarded at once, so any failure once a
+stage moved, a growth refused for room included, lost the state; since
+R3e2b the old region stays whole until the restore's growth is granted
+and a failure moves the slot back (below). A clear
 always moves (`SlotLifecycle::MoveOffHeld`); R3e1's copy
 (`ReleaseSharers`: the sharers copy the detached blocks on write) runs
 only where a move is refused (the runner mid-batch, a borrowed or
@@ -540,9 +538,7 @@ verifying stage, no region to be had), so a source's next growth is
 never refused while forks live (`release_stats` counts both). Rule 11's
 reasoning (owner's decision, 2026-12-18): the move measured faster in
 every cell timed (below: clear plus the next prompt about 0.6x R3e1's on
-dense EXL3; Qwen3.8's kept and fork cases move too, untimed: a routed
-model's plans are not shared programs, so those binding the moved slot
-are planned again on their next use); the copy costs a
+dense EXL3, and on the MoE as R3e2b measured it below); the copy costs a
 block of memory per sharer (N sharers, N copies) and drops each fork's
 published entry (`before_unshare`), which a move keeps; and the measured
 choice this slice first built (each side measured once, then the
@@ -557,12 +553,12 @@ reservation; no fixed count, D-102). A
 published fork whose source clears and moves keeps its entry and its
 mapping (`ForkSlotTest`). Catalog accounting is unchanged: a moved block keeps its
 identity in the retired region and counts once; holders' extents join
-`CheckResidency`'s owner set and `managed_extents`. Not yet (R3e2b):
-entries outliving their source (a cleared source still ends its own
-entries), forks from entries, an in-request owner rewind into shared
-blocks (still refused by the guard), DeepSeek's compressed contract; a
-swap still copies mapped blocks (`Unshare`) until R5b2's block-granular
-spill lets claimed blocks leave residence.
+`CheckResidency`'s owner set and `managed_extents`. Not yet: entries
+outliving their source (a cleared source still ends its own entries) and
+forks from entries (R5b2b); an in-request owner rewind into shared blocks
+(still refused by the guard) and DeepSeek's compressed contract
+(R3e3, queued); a swap still copies mapped blocks (`Unshare`) until R5b2's
+block-granular spill lets claimed blocks leave residence.
 Measured on GB10 (`DenseForkGpu`, one exclusive job on `spark-b`, ABBA
 against R3e1, 21 rounds an arm, 2026-12-17; bounds written before the
 run): Qwen2.5 0.5B EXL3 4.0 at a 9,000-token peer clears a forked source
@@ -597,6 +593,62 @@ planned again after round 0's first, nothing captured), so clear plus
 that step is about 16.5 and 16.8 ms against R3e1's 26 and 29 ms (0.6x).
 The shared fork reads 7.17 ms either run; FP16 moves nothing (clear 1.28
 and 1.26 ms, next 7.46 ms either run).
+
+As built (R3e2b, 2026-12-18). *The MoE, timed.* Qwen3.8 35B-A3B
+(`Qwen38*ForkGpu.TimesTheClearOfAForkedSource`, every staged format; one
+exclusive job on `spark`, bounds written before the run: the move at most
+1.00x the copy on clear plus the next prompt, per format), a source forked
+at a 5,000-token peer cleared, then a 16-token prompt and the peer's
+5,000-token re-prefill, against R3e1's copy (the never-in-product
+diagnostic `SlotLifecycle::set_refuse_moves`), ABBA blocks of 5 rounds
+in-process after a warm round (10 rounds an arm), medians in ms:
+
+| Format | Clear move / copy | Next prompt move / copy | Sum move / copy | Ratio |
+| --- | --- | --- | --- | --- |
+| GGUF | 17.3 / 35.2 | 101.1 / 100.9 | 118.4 / 136.1 | 0.87x |
+| ModelOpt NVFP4 | 17.8 / 43.3 | 98.8 / 99.6 | 116.5 / 142.9 | 0.82x |
+| NVFP4 + MTP drafter | 29.6 / 50.1 | 110.7 / 111.3 | 140.3 / 161.4 | 0.87x |
+
+Every move-arm clear moved and every copy-arm clear copied; the peer's
+re-prefill is the same on both arms (GGUF 2,825 / 2,820, NVFP4 1,454 /
+1,452, MTP 1,476 / 1,475). Nothing was planned again after a move: the
+moved slot's programs rebound (31, 44 and 78 ms over the 10 rounds), and
+the drafter captured 20 graphs again (6.3 ms in all). Qwen3.8's experts
+are resident, so its programs are shared ones; a routed program (experts
+on demand, `lowered_.routing`) is still planned again after its slot
+moves, untimed, so no rebind of routed plans was built.
+*A refused restore moves back.* `PrepareRestore`'s moves
+(`MoveForRestore`) stay pending (`PendingMove`: the stage, its old
+holder, a named place's temporary name) until the restore's growth is
+granted; the old region is kept whole (no discard) until then, and the
+growth protects it (`KeepFor` with the pending moves: never its victim),
+so a restore's peak is the old state plus the new footprint's own extents.
+Granted, `CommitMoves` names the new spill files (`NameSpill`, the
+`.moving` name over the slot's) and discards the old holder's remainder.
+Any failure before then (a stage's move refused, the self-fork refused,
+the peers' closures, the growth) undoes them (`UndoMoves`): each stage
+swapped back in reverse, its temporary file removed
+(`ForgetSpillName`), its spill record (`SpillTrack`, what a spill would
+write) back as it was, the holder's growth discarded, the plans rebound
+back if they had moved; the state is as it was, and a refusal for room
+(the self-fork's `Adopt` or the growth over budget) is one to retry
+(`state_refused`), any other failure one the caller recomputes from.
+The undo cannot be refused by the runner (it is still settled from the
+move, so `region_moving` is not asked again); a stage that cannot swap
+back loses the state (quarantined, invalidated). A whole restore keeps
+nothing of the old state, so a growth refused for room beside it commits
+the moves (the old remainder released) and grows once more, as a restore
+that never kept it would; refused again, the state is lost and
+recomputed, as before (`release_stats().committed_to_fit` counts these).
+Tests: `RestoreMoveTest` (a refused self-fork, a later stage's refused
+move, a rewind refused for room and retried, a
+growth refused after the plans moved, which rebinds them back, a
+whole restore that fits once its old state goes, one that never fits)
+and `NamedRestoreMoveTest` (a spilled and restored source's named
+files kept under their names and still current, the retry naming the
+new ones); on GB10, `DenseForkGpu` rewinds a forked
+source with the budget filled and finds its region, state and fork as
+they were.
 
 ### Operations
 
@@ -781,4 +833,6 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3d | `LiveState`: adopt in the fork order above (zeroed private extents, no read of absent backing), publish, copy-on-write guard (in-place writes only to an extent the writer's lease holds alone: no other lease, no `ExtentView::claims`, `ExtentView::registrations` or `ExtentView::places`; `Clear`/trim invalidation and spill leave claimed blocks to their claims, since the catalog refuses both with `kHeld`), `SpillTrack` for shared blocks; tests of a failed or cancelled adoption's unwind, two independently computed histories with matching tokens (never mixed), a restored hybrid snapshot | LLM | R3a–R3c |
 | R3e1 | Serving: slot-level forks (`SlotLifecycle::Fork`, each stage at its own settled count), peer pages and the shared-prefix leader's state forked instead of copied through the host, the guard in `RecordWrite`, sharers copied on write before a source clears or restores and before a swap; models tests (Qwen2.5 FP16/EXL3 exact against copy, Qwen3.8 hybrid); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |
 | R3e2a | Branch regions decoupled from slots (a pool of region holders per stage, the owner moving off blocks others hold on clear, idle clear, a fork's destination and a restore below the share bound, instead of its sharers copying; a moved slot's plans rebound, the copy only where a move is refused, free regions released) | LLM | R3e1 |
-| R3e2b | Entries outliving their source with an entry-owned private part (tail and snapshot, writable apart from Branch checkpoints), forks from entries at any restore point through `Adopt` with the entry's claim (shared-prefix checkpoints as entries over blocks), per-stage claims for drafter models, lineage kept or re-bound across restore (R5b2's interface), in-request owner rewinds moving off; DeepSeek compressed models test | LLM, CORE | R3e2a |
+| R3e2b | A MoE (Qwen3.8, every staged format) fork's clear and next prompt timed under the move against R3e1's copy (the move 0.82 to 0.87x; plans rebound, nothing planned again); a restore's moves pending until its growth is granted, any refusal moving the slot back (its state kept, a refusal for room one to retry), a whole restore committing its move to fit | LLM | R3e2a |
+| R5b2b | Entries outliving their source with an entry-owned private part (tail and snapshot, writable apart from Branch checkpoints), forks from entries at any restore point through `Adopt` with the entry's claim (shared-prefix checkpoints as entries over blocks), per-stage claims for drafter models, lineage kept or re-bound across restore (R5b2's interface); in-request owner rewinds moving off and DeepSeek's compressed contract are R3e3's | LLM, CORE | R3e2b, R5b2 |
+| R3e3 | In-request owner rewinds into shared blocks moving off (the guard's refusal lifted); DeepSeek's compressed contract (its models test) | LLM | R3e2b |
