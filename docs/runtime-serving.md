@@ -994,9 +994,10 @@ closure naming it pages in), never a victim of an acquisition, grown
 (`GrowWorkspace(owner, ...)`) and released (`ReleaseModelWorkspace`:
 requests holding it ended, its extents evicted or its backing retired
 on the backing lane, then forgotten) apart from every other. Serving maps
-one per LLM when concurrent cohorts may run (M6 P4b1: the
-`ServingOptions::interleaved_lanes` measurement arm, more than one LLM, and
-neither the whole-model nor the single-resident control): each LLM's
+one per LLM only under `ServingOptions::model_workspaces` (M6 P4b, internal,
+for tests: more than one LLM, and neither the whole-model nor the
+single-resident control; off by default, since time-slicing gains nothing
+from it and each workspace costs memory one shared workspace does not): each LLM's
 activations and pool are its own, part of its residency, and the shared
 workspace holds only the other models' needs. The startup check counts
 every LLM's workspace beside the largest weights (`Server::workspace_`),
@@ -1490,49 +1491,33 @@ so its next activation pages in whatever the order took (the catalog, not
 the record, says what is resident). `/metrics` reports each active model as
 resident.
 
-**Concurrent cohorts** (M6 P4b1; a measurement arm, off by default, see
-below). Requests for different active models run as lanes, one per model (`NodeBackend::Lane`: its members, its
-memory wait, whether its native work began), all in the route's one
-cooperative loop. A request whose model is active beside the running
-lanes' models joins as a lane of its own instead of waiting for the
-running cohort to end (`CooperativeBackend::Concurrent`; the cohort
-policy's key compares equal for it); one whose model is not active waits
-as before and its swap time-slices. Each unit is one lane's: the lanes
-take turns after the one that ran last (a lane waiting only for its
-client or a media fit is passed over), so their units interleave on the
-GPU. A lane runs without an activation once its model's request is open
-(`Server::LaneReady`): `RunLane` drains the previous lane's pipelined
-step (so the units run in order) and makes the lane's model the running
-one, nothing moved or checked. A lane whose model is not ready takes a
-swap unit, which with other lanes running also opens its request
-(`OpenLane`), so the next lane's turn does not send it out again. Every
-running lane's model is protected as the running model is: none of its
-weights, state or parked requests are reclaim candidates, the guard's
-floor holds each lane's plan floor, `ActivateFiles` never closes its
-files, a co-resident switch keeps its request open, and an activation
-that does not fit beside the running lanes is refused (503) rather than
-sending them out. Each running lane's model keeps its own plan floor
-(`memory::ProtectFloor` per owner). Lanes paused together for another
-model's request keep their slots: the substitute is the first request for a
-model none of them is, it runs alone (no lanes beside a substitute), and
-every paused model's continuations go back ahead of its fresh requests
-(`CohortPolicy::Restore`). Lanes run only under `ServingOptions::interleaved_lanes`,
-an internal measurement arm, off by default: interleaving failed its
-throughput gate against time-slicing on GB10 (wall 0.85x at C1, 0.97x at
-C2, two Qwen2.5 0.5B artifacts; each lane change drains the other lane's
-pipelined decode step, and the same work with more switches can at best
-tie run-to-completion's wall time), so by rule 11 the default keeps P4a's
-time-slicing, every model on the shared workspace. Each chat completion's
-`llmp` object (the cooperative and serial paths, streamed finish chunks
-including a tool-call finish, and literal completions) reports
-`"execution":{"concurrent":B,"time_sliced":B}` (concurrent: it took part
-in a device unit while another model's lane ran one; time_sliced: it, or
-an earlier turn of it, was paused for a switch). A co-resident switch still runs P4a's full
-checks and prewarm: skipping them for a model whose whole closure stayed
-resident (`ServingOptions::coresident_switch_skip`, its places still
-checked) did not qualify on GB10 and is an off-by-default measurement arm. Overlapping the lanes
-on separate streams, and the policy that runs lanes only where that
-measures `>= 1.05x` time-slicing, are slice P4b2; the measurements are in
+**Co-resident models time-slice** (M6 P4b). Requests for different active
+models never share device units: one whose model is active beside the
+running cohort's waits for that cohort to end (the cohort policy's rule for
+requests of one class) and then runs after a co-resident switch, which reads
+nothing. Running the two models' requests together did not win on GB10, so
+there is no concurrent mode: interleaving their units as lanes (P4b1) lost
+to time-slicing (wall 0.85x at C1, 0.97x at C2, two Qwen2.5 0.5B
+artifacts), and leaving each lane's pipelined decode step in flight on its
+own stream over its own workspace (P4b2) measured no faster at C1, C2 or C4
+on three pairs (Qwen2.5 0.5B FP16 + EXL3 4.0; Command R7B + Phi-3.5 mini;
+Llama 3.2 1B Q8_0 + Q4_K_M): the one driver thread waits on each unit, no
+decode step was left in flight at a lane change, and small-batch decode is
+bound by the one memory system both models share, so the same work spread
+over both models only moves the first model's completion out. The lanes and their API were
+removed (P4b2). No unit overlapped in those runs, so true cross-model
+overlap (a driver that issues units without waiting on each, over the
+per-model workspaces) is still open as P4c, with a measured policy if it
+wins. Each chat completion's `llmp` object (the cooperative and
+serial paths, streamed finish chunks including a tool-call finish, and
+literal completions) reports `"execution":{"time_sliced":B}`: whether it,
+or an earlier turn of it, was paused for a model switch. A co-resident
+switch runs P4a's full after-load checks and prewarm: skipping them for a
+model whose whole closure stayed resident (`ServingOptions::coresident_switch_skip`,
+its places still checked) is an off-by-default measurement arm that has not
+qualified (its warm end-to-end cell unresolved; its cold cell, a switch
+back after the reclaim order took the incoming model's plans, 3.4x faster
+without the synchronous prewarm); the measurements are in
 [concurrent-cohorts](experiments/concurrent-cohorts/README.md).
 
 **Per-model residency records** (M6 P1; `ModelResidency` in

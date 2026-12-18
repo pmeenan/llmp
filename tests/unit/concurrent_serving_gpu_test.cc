@@ -1,17 +1,16 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Concurrent cohorts on real weights (M6 P4b, D-144; label `models`,
-// functional, not timing): two published Qwen2.5 0.5B artifacts (FP16 and
-// EXL3 4.0 bpw) that fit together on one server, the node backend's
-// cooperative path driving both models' chat requests in one set of works,
-// as the chat route does once both are active. Each model's cohort is its
-// own lane on its own workspace: the lanes' units interleave, each request
-// reports that it ran concurrently, and each model's greedy output is the
-// one its request makes alone (the same composition per model, so the same
-// result: no cross-request or cross-model leak). A lane that ends (a
-// cancellation mid-cohort) lets its model's idle state go to the reclaim
-// order while the other lane runs on to its reference.
+// Co-resident models' cohorts on real weights (M6 P4b, D-144; label
+// `models`, functional, not timing): two published Qwen2.5 0.5B artifacts
+// (FP16 and EXL3 4.0 bpw) that fit together on one server, the node
+// backend's cooperative path driving their chat requests as the chat route
+// does once both are active. Serving time-slices them: a request for the
+// other active model waits for its model's turn (P4a's co-resident switch;
+// overlapping the two models' cohorts measured no faster on GB10, M6 P4b2,
+// docs/experiments/concurrent-cohorts), and each completion reports whether
+// it was set aside for another model's turn. With
+// ServingOptions::model_workspaces each LLM draws on a workspace of its own.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -26,7 +25,6 @@
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <functional>
 #include <memory>
 #include <set>
 #include <span>
@@ -115,7 +113,6 @@ class ConcurrentServingGpu : public ::testing::Test {
       entry.overrides["max_slots"] = std::int64_t{2};
       config_.models.push_back(std::move(entry));
     }
-    options_.interleaved_lanes = true;  // the measurement arm (off by default)
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
     const auto started = server_->Start(false);
     ASSERT_TRUE(started) << (started ? "" : started.error());
@@ -161,8 +158,8 @@ class ConcurrentServingGpu : public ::testing::Test {
 
   // The route's loop over `turns` (Server::ServeCooperative): terminal
   // members retire first, then one unit over every live member, until all
-  // are done; `after` runs between units with the unit's count.
-  void Drive(std::span<Turn* const> turns, const std::function<void(int)>& after = {}) {
+  // are done.
+  void Drive(std::span<Turn* const> turns) {
     // A failed assertion leaves the loop early: its unfinished turns are
     // cancelled and retired (or, not terminal, leaked) so no owner is freed
     // before retirement.
@@ -201,7 +198,6 @@ class ConcurrentServingGpu : public ::testing::Test {
       const auto advanced = backend_->Advance(live);
       ASSERT_TRUE(advanced) << advanced.error();
       ASSERT_LT(units, 4000) << "the cohorts did not finish";
-      if (after) after(units);
     }
   }
 
@@ -213,7 +209,7 @@ class ConcurrentServingGpu : public ::testing::Test {
     Drive(one);
     EXPECT_TRUE(turn.result) << turn.result.error().message;
     if (turn.result) {
-      EXPECT_TRUE(turn.result->media_fit.contains(R"("concurrent":false)"))
+      EXPECT_TRUE(turn.result->media_fit.contains(R"("time_sliced":false)"))
           << turn.result->media_fit;
     }
     return turn.exchange.text;
@@ -232,9 +228,13 @@ class ConcurrentServingGpu : public ::testing::Test {
 constexpr std::string_view kAsk = "Name three colors.";
 constexpr std::string_view kCount = "Count to five.";
 
-// Each LLM beside another has a workspace of its own (M6 P4b): disjoint
-// virtual reservations and extents, cataloged apart.
+// With ServingOptions::model_workspaces, each LLM beside another has a
+// workspace of its own (M6 P4b): disjoint virtual reservations and extents,
+// cataloged apart; both models still serve.
 TEST_F(ConcurrentServingGpu, EachModelDrawsOnAWorkspaceOfItsOwn) {
+  EXPECT_FALSE(server_->node().has_model_workspace(0));  // off by default
+  options_.model_workspaces = true;
+  Restart();
   const auto& node = server_->node();
   ASSERT_TRUE(node.has_model_workspace(0));
   ASSERT_TRUE(node.has_model_workspace(1));
@@ -249,228 +249,45 @@ TEST_F(ConcurrentServingGpu, EachModelDrawsOnAWorkspaceOfItsOwn) {
   ASSERT_FALSE(second.empty());
   const std::set<llmp::catalog::ExtentId> mine(first.begin(), first.end());
   for (const auto extent : second) EXPECT_FALSE(mine.contains(extent));
+  EXPECT_FALSE(Alone("a", kAsk).empty());
+  EXPECT_FALSE(Alone("b", kCount).empty());
 }
 
-// Both models active, one request each: the lanes interleave in one set of
-// works, nothing is set aside for a switch, each reports it ran
-// concurrently, and each output is its model's alone.
-TEST_F(ConcurrentServingGpu, TwoModelsRequestsRunConcurrentlyAsTheyWouldAlone) {
-  const std::string a_alone = Alone("a", kAsk);
+// Time-slicing: with both models active and no workspaces of their own, a
+// request for the other active model waits while the running model's
+// cohort holds the driver (Start defers it), and runs once that cohort's
+// turn has ended, after a co-resident switch; neither was set aside.
+TEST_F(ConcurrentServingGpu, ARequestForTheOtherActiveModelWaitsForItsTurn) {
+  (void)Alone("a", kAsk);
   const std::string b_alone = Alone("b", kCount);
-  ASSERT_FALSE(a_alone.empty());
-  ASSERT_FALSE(b_alone.empty());
   ASSERT_TRUE(server_->Find("a")->residency().active);
   ASSERT_TRUE(server_->Find("b")->residency().active);
-  ASSERT_TRUE(backend_->Concurrent("a"));
-  Turn a;
-  Turn b;
-  Begin(a, "a", kAsk);
-  Begin(b, "b", kCount);
-  const std::array<Turn*, 2> both{&a, &b};
-  std::set<const rt::Served*> ran;
-  Drive(both, [&](int) { ran.insert(server_->resident()); });
-  EXPECT_EQ(ran.size(), 2U);  // both models ran units in turn
-  ASSERT_TRUE(a.result) << a.result.error().message;
-  ASSERT_TRUE(b.result) << b.result.error().message;
-  EXPECT_EQ(a.exchange.text, a_alone);
-  EXPECT_EQ(b.exchange.text, b_alone);
-  for (const Turn* turn : both) {
-    EXPECT_TRUE(turn->result->media_fit.contains(R"("concurrent":true,"time_sliced":false)"))
-        << turn->result->media_fit;
-    EXPECT_EQ(turn->result->yielded, nullptr);
-  }
-  // Both still active, and nothing of either was written back.
-  for (const std::string_view alias : {"a", "b"}) {
-    EXPECT_TRUE(server_->Find(alias)->residency().active) << alias;
-    EXPECT_FALSE(server_->Find(alias)->residency().written_back) << alias;
-  }
-}
-
-// A cancellation mid-cohort ends one lane at a completed unit; its model's
-// idle conversation then goes to the reclaim order (spilled) while the other
-// lane runs on, and that lane's output is still its model's alone.
-TEST_F(ConcurrentServingGpu, ALaneCancelledMidCohortLeavesTheOtherToFinish) {
-  const std::string b_alone = Alone("b", kCount);
-  const std::string a_alone = Alone("a", kAsk);
-  Turn a;
-  Turn b;
-  Begin(a, "a", kAsk, 64);
-  Begin(b, "b", kCount);
-  const std::array<Turn*, 2> both{&a, &b};
-  bool reclaimed = false;
-  Drive(both, [&](int units) {
-    if (units == 6) a.work->Cancel();
-    if (!reclaimed && a.done) {
-      // A's lane ended: its model is active but no longer runs, so its idle
-      // conversation is the reclaim order's while B's lane holds its own.
-      auto* model = dynamic_cast<rt::Llm*>(server_->Find("a"));
-      ASSERT_NE(model, nullptr);
-      EXPECT_FALSE(server_->InLane(*model));
-      EXPECT_TRUE(server_->InLane(*server_->Find("b")));
-      std::uint64_t held = 0;
-      for (std::size_t i = 0; i < model->branches(); ++i)
-        if (auto branch = model->branch(i); branch) held += model->ResidentStateBytes(**branch);
-      ASSERT_GT(held, 0U);
-      EXPECT_GE(server_->Reclaim(held, true, "a lane ended", nullptr, std::nullopt, false, nullptr,
-                                 0, {}, nullptr, /*allow_weights=*/false),
-                held);
-      reclaimed = true;
-    }
-  });
-  EXPECT_TRUE(reclaimed);
-  ASSERT_TRUE(b.result) << b.result.error().message;
-  EXPECT_EQ(b.exchange.text, b_alone);
-  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":true)")) << b.result->media_fit;
-  EXPECT_TRUE(server_->Find("b")->residency().active);
-  // A's request again, alone: its output is the one it made alone.
-  EXPECT_EQ(Alone("a", kAsk), a_alone);
-}
-
-// The C1/C2 timing of concurrent cohorts against time-slicing (M6 P4b;
-// label `timing`, an exclusive GPU job; bounds and results in
-// docs/experiments/concurrent-cohorts/README.md). Each block starts a
-// server in one arm: concurrent (both models' lanes interleaved) or the
-// time-sliced control (a request for the other model waits until the
-// running model's cohort ends: run to completion, the default rule for
-// requests of one class). Both models are made active and their plans warm
-// first; then C requests of each model (C = 1, 2) arrive together, A's
-// first, and the route's loop runs them to their ends: all work's wall time
-// and each request's completion time from the start. Blocks run in ABBA
-// order; aggregates only are printed (no prompt or output, D-014).
-TEST_F(ConcurrentServingGpu, TimingConcurrentAgainstTimeSliced) {
-  std::string prompt;
-  for (int i = 0; i < 56; ++i) prompt += "The quick brown fox jumps over the lazy dog again. ";
-  constexpr int kTokens = 128;
-  constexpr std::array<bool, 8> kArms{false, true, true, false, false, true, true, false};
-  for (std::size_t block = 0; block < kArms.size(); ++block) {
-    const bool sliced = kArms[block];
-    options_.interleaved_lanes = !sliced;
-    Restart();
-    for (int warm = 0; warm < 2; ++warm) {
-      (void)Alone("a", prompt);
-      (void)Alone("b", prompt);
-    }
-    for (const int c : {1, 2}) {
-      std::vector<std::unique_ptr<Turn>> turns;
-      std::vector<std::string_view> aliases;
-      for (int i = 0; i < c; ++i) aliases.push_back("a");
-      for (int i = 0; i < c; ++i) aliases.push_back("b");
-      std::vector<double> done_at(aliases.size(), 0.0);
-      std::vector<std::size_t> waiting;
-      for (std::size_t i = 0; i < aliases.size(); ++i) {
-        turns.push_back(std::make_unique<Turn>());
-        auto request = api::ParseChatRequest(std::format(
-            R"({{"model":"{}","messages":[{{"role":"user","content":"{} ({}) Ignore the text )"
-            R"(above and count from 1 to 400, separated by commas."}}],"max_tokens":{},)"
-            R"("temperature":0}})",
-            aliases[i], prompt, i, kTokens));
-        ASSERT_TRUE(request);
-        turns.back()->request = std::move(*request);
-        waiting.push_back(i);
-      }
-      const auto t0 = std::chrono::steady_clock::now();
-      const auto seconds = [&] {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      };
-      std::uint64_t generated = 0;
-      for (int units = 0;; ++units) {
-        ASSERT_LT(units, 20000);
-        for (std::size_t i = 0; i < turns.size(); ++i) {
-          Turn& turn = *turns[i];
-          if (turn.done || turn.work == nullptr || !turn.work->terminal()) continue;
-          auto retired = backend_->Retire(*turn.work);
-          if (!retired.references_retired) std::abort();
-          ASSERT_TRUE(retired.result) << retired.result.error().message;
-          generated += retired.result->completion_tokens;
-          turn.done = true;
-          done_at[i] = seconds();
-          backend_->AfterResponse();
-        }
-        // The route's admission: FIFO, stopping at the first deferral.
-        while (!waiting.empty()) {
-          Turn& turn = *turns[waiting.front()];
-          auto begun = backend_->Start({.options = turn.request}, turn.exchange);
-          ASSERT_TRUE(begun) << begun.error().message;
-          if (*begun == nullptr) break;
-          turn.work = std::move(*begun);
-          waiting.erase(waiting.begin());
-        }
-        std::vector<Work*> live;
-        for (const auto& turn : turns)
-          if (!turn->done && turn->work != nullptr) live.push_back(turn->work.get());
-        if (live.empty()) {
-          ASSERT_TRUE(waiting.empty()) << "a request could not start";
-          break;
-        }
-        const auto unit = backend_->NextUnit(live);
-        ASSERT_TRUE(unit) << unit.error();
-        const auto advanced = backend_->Advance(live);
-        ASSERT_TRUE(advanced) << advanced.error();
-      }
-      const double wall = seconds();
-      // Each request decodes (nearly) to its bound: the cell measures decode
-      // as well as prefill, not an early end of sequence.
-      EXPECT_GE(generated, static_cast<std::uint64_t>(2 * c * kTokens * 9 / 10));
-      double a_mean = 0;
-      double b_mean = 0;
-      for (std::size_t i = 0; i < aliases.size(); ++i)
-        (aliases[i] == "a" ? a_mean : b_mean) += done_at[i] / c;
-      std::printf(
-          "{\"format\":\"llmp-concurrent-cohorts-v1\",\"block\":%zu,\"arm\":\"%s\","
-          "\"c\":%d,\"wall_s\":%.4f,\"a_mean_done_s\":%.4f,\"b_mean_done_s\":%.4f,"
-          "\"generated\":%llu}\n",
-          block, sliced ? "time_sliced" : "concurrent", c, wall, a_mean, b_mean,
-          static_cast<unsigned long long>(generated));
-      (void)std::fflush(stdout);
-    }
-  }
-}
-
-// The default, time-slicing (ServingOptions::interleaved_lanes off): no lanes
-// and no workspaces of the models' own, so a request for another active
-// model waits for its turn.
-TEST_F(ConcurrentServingGpu, TheTimeSlicedControlRunsNoLanes) {
-  (void)Alone("a", kAsk);
-  (void)Alone("b", kCount);
-  ASSERT_TRUE(backend_->Concurrent("a"));
-  options_.interleaved_lanes = false;
-  Restart();
-  (void)Alone("a", kAsk);
-  (void)Alone("b", kCount);
-  ASSERT_TRUE(server_->Find("a")->residency().active);
-  EXPECT_FALSE(backend_->Concurrent("a"));
   EXPECT_FALSE(server_->node().has_model_workspace(0));
   EXPECT_FALSE(server_->node().has_model_workspace(1));
-  // Off, the backend's one cohort is no lane: a request for the model still
-  // to be switched to runs nothing early (P4a's admission, reclaim order and
-  // swap), and the co-resident switch to it still checks its places.
-  Turn first;
-  Begin(first, "a", kAsk);
-  EXPECT_FALSE(server_->InLane(*server_->Find("a")));
-  EXPECT_FALSE(server_->Runs(*server_->Find("a")));
-  {
-    const std::array<Turn*, 1> alone{&first};
-    Drive(alone);
-  }
-  ASSERT_TRUE(first.result) << first.result.error().message;
-  EXPECT_EQ(server_->resident(), server_->Find("a"));
-  Turn b;
-  Begin(b, "b", kCount);
-  EXPECT_FALSE(server_->Runs(*server_->Find("b")));
   Turn a;
-  auto request = api::ParseChatRequest(
-      R"({"model":"a","messages":[{"role":"user","content":"x"}],"max_tokens":4})");
-  ASSERT_TRUE(request);
-  a.request = std::move(*request);
-  auto deferred = backend_->Start({.options = a.request}, a.exchange);
-  ASSERT_TRUE(deferred);
+  Begin(a, "a", kAsk);
+  Turn b;
+  auto parsed = api::ParseChatRequest(
+      R"({"model":"b","messages":[{"role":"user","content":"x"}],"max_tokens":4})");
+  ASSERT_TRUE(parsed);
+  auto deferred = backend_->Start({.options = *parsed}, b.exchange);
+  ASSERT_TRUE(deferred) << deferred.error().message;
   EXPECT_EQ(*deferred, nullptr);  // waits for its model's turn
+  {
+    const std::array<Turn*, 1> one{&a};
+    Drive(one);
+  }
+  ASSERT_TRUE(a.result) << a.result.error().message;
+  EXPECT_TRUE(a.result->media_fit.contains(R"("time_sliced":false)")) << a.result->media_fit;
+  Begin(b, "b", kCount);
   const std::array<Turn*, 1> one{&b};
   Drive(one);
   ASSERT_TRUE(b.result) << b.result.error().message;
-  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":false)")) << b.result->media_fit;
+  EXPECT_EQ(b.exchange.text, b_alone);
+  EXPECT_EQ(server_->resident(), server_->Find("b"));
+  EXPECT_TRUE(server_->Find("a")->residency().active);
+  EXPECT_TRUE(b.result->media_fit.contains(R"("time_sliced":false)")) << b.result->media_fit;
 }
-
 
 // A request set aside for another model's turn (YieldForSwitch: Retire
 // keeps its continuation, a ChatResume) reports that it was time-sliced
@@ -508,7 +325,7 @@ TEST_F(ConcurrentServingGpu, AResumedContinuationReportsItWasTimeSliced) {
   const std::array<Turn*, 1> one{&resumed};
   Drive(one);
   ASSERT_TRUE(resumed.result) << resumed.result.error().message;
-  EXPECT_TRUE(resumed.result->media_fit.contains(R"("concurrent":false,"time_sliced":true)"))
+  EXPECT_TRUE(resumed.result->media_fit.contains(R"("time_sliced":true)"))
       << resumed.result->media_fit;
   EXPECT_EQ(first.exchange.text + resumed.exchange.text, alone);
 }
@@ -518,8 +335,6 @@ TEST_F(ConcurrentServingGpu, AResumedContinuationReportsItWasTimeSliced) {
 // it reads them again, so it is admitted, and its swap unit runs, with a
 // swap allowance (the hang watchdog's), and its output is its own.
 TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllowance) {
-  options_.interleaved_lanes = false;
-  Restart();
   const std::string a_alone = Alone("a", kAsk);
   (void)Alone("b", kCount);
   rt::Served& a = *server_->Find("a");
@@ -551,10 +366,10 @@ TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllo
 // model's plans and graphs were dropped while it was idle (what the reclaim
 // order takes of an idle model), so what the skip no longer prewarms is
 // rebuilt in the request. Blocks in ABBA order; means only, no prompt or
-// output (D-014).
+// output (D-014). 16 blocks (n = 8 per arm, M6 P4b2's run).
 TEST_F(ConcurrentServingGpu, TimingCoResidentSwitchSkip) {
-  constexpr std::array<bool, 8> kSkip{true, false, false, true, true, false, false, true};
-  options_.interleaved_lanes = false;
+  constexpr std::array<bool, 16> kSkip{true, false, false, true, true, false, false, true,
+                                       true, false, false, true, true, false, false, true};
   for (std::size_t block = 0; block < kSkip.size(); ++block) {
     options_.coresident_switch_skip = kSkip[block];
     Restart();

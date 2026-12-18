@@ -749,35 +749,6 @@ TEST(ReclaimOrder, TheRunningModelsInUseFloorIsNeverTaken) {
   EXPECT_EQ(SelectReclaim(c, kGiB).bytes, 100U + 100U + 1000U);
 }
 
-// Several running models (M6 P4b's lanes), one model's plans all newer than
-// the other's: a floor per owner keeps each model's own newest plans, where
-// one summed floor would spend itself on the newer model's alone.
-TEST(ReclaimOrder, EachRunningModelKeepsItsOwnFloor) {
-  const auto plan = [](std::uint32_t owner, std::uint64_t id, std::uint64_t used) {
-    return ReclaimCandidate{.kind = ReclaimKind::kPlan,
-                            .owner = owner,
-                            .id = id,
-                            .bytes = 100,
-                            .last_use = used,
-                            .restore_seconds = 0.01,
-                            .running = true};
-  };
-  const std::vector<ReclaimCandidate> all = {plan(0, 1, 10), plan(0, 2, 11), plan(1, 3, 1),
-                                             plan(1, 4, 2)};
-  const auto kept = [](const std::vector<ReclaimCandidate>& left) {
-    std::set<std::uint64_t> ids{1, 2, 3, 4};
-    for (const auto& c : left) ids.erase(c.id);
-    return ids;
-  };
-  std::vector<ReclaimCandidate> c = all;
-  ProtectFloor(c, 200);  // the two floors summed: model 1 keeps nothing
-  EXPECT_EQ(kept(c), (std::set<std::uint64_t>{1, 2}));
-  c = all;
-  ProtectFloor(c, 100, 0U);
-  ProtectFloor(c, 100, 1U);
-  EXPECT_EQ(kept(c), (std::set<std::uint64_t>{2, 4}));
-}
-
 // Active resident model plans and graphs up to working_set_plan_bytes are
 // protected from self-cannibalization, and unleased idle weights from another
 // model are reclaimed first when KindCosts ranks weight restore cheaper per GiB.

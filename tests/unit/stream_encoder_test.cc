@@ -314,7 +314,7 @@ TEST(StreamEncoder, OpenAiToolCallFinishCarriesTheLlmpObject) {
   ASSERT_TRUE(encoder.ToolInput(kIdentity, "{}", output.sink));
   ASSERT_TRUE(encoder.ToolEnd(output.sink));
   api::Usage usage = kUsage;
-  usage.llmp = R"("execution":{"concurrent":false,"time_sliced":true})";
+  usage.llmp = R"("execution":{"time_sliced":true})";
   ASSERT_TRUE(encoder.End(kIdentity, api::StreamStop::kToolUse, usage, false, output.sink));
   ASSERT_GE(output.events.size(), 2U);
   const auto finish = json::Parse(output.Data(output.events.size() - 2));
@@ -324,7 +324,6 @@ TEST(StreamEncoder, OpenAiToolCallFinishCarriesTheLlmpObject) {
   ASSERT_TRUE(llmp.has_value()) << output.Data(output.events.size() - 2);
   const auto execution = llmp->find("execution");
   ASSERT_TRUE(execution.has_value());
-  EXPECT_FALSE(execution->find("concurrent")->boolean());
   EXPECT_TRUE(execution->find("time_sliced")->boolean());
   output.ValidateJson();
 }

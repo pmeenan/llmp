@@ -327,15 +327,14 @@ struct ChatResume final : api::Yielded {
   MemoryCharge token_charge;
   Llm::Branch* held_branch = nullptr;
   std::shared_ptr<api::LiteralOutput> literal;
-  // Its execution report so far (M6 P4b): it ran beside another model's
-  // cohort, or was set aside for another model's turn.
-  bool concurrent = false;
+  // Its execution report so far (M6 P4b): it was set aside for another
+  // model's turn.
   bool time_sliced = false;
 };
 
 // A chat completion's `llmp` members (api::Completion::media_fit): its
 // media fits, if any, then its execution report (M6 P4b).
-std::string ExecutionReport(std::string_view media_fit, bool concurrent, bool time_sliced);
+std::string ExecutionReport(std::string_view media_fit, bool time_sliced);
 
 std::expected<std::shared_ptr<ChatResume>, api::Error> KeepContinuation(
     const ChatPrompt& prompt, const Generation& generation, const GenerateOptions& options,

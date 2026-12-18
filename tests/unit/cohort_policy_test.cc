@@ -643,22 +643,6 @@ TEST(CohortPolicyTest, YieldedSubstituteRotatesBehindOtherModelsAheadOfItsFreshA
   EXPECT_TRUE(b.empty());
 }
 
-// Continuations of several models (lanes paused together, M6 P4b): every
-// one of their models' fresh arrivals goes behind them, not only the first's.
-TEST(CohortPolicyTest, ContinuationsOfSeveralModelsPrecedeEachModelsFreshArrivals) {
-  CohortPolicy substitute(kTurns, kStart, Role::kSubstitute);
-  std::deque<Request> queue;
-  queue.push_back(Owned("C", 5));
-  queue.push_back(Owned("B", 6));
-  queue.push_back(Owned("A", 7));
-  std::deque<Request> suspended;
-  suspended.push_back(Owned("A", 1));
-  suspended.push_back(Owned("B", 2));
-  substitute.Restore(queue, suspended, kModel);
-  EXPECT_EQ(Owners(queue), (std::vector<int>{5, 1, 2, 6, 7}));
-  EXPECT_TRUE(suspended.empty());
-}
-
 TEST(CohortPolicyTest, RepeatedModelTurnsKeepAllContinuationsAndReachEveryWaitingCohort) {
   // A remains the primary; B/C/D are indefinitely long substitute cohorts.
   // Each yielded substitute must rotate, rather than an A/B pair blocking C:

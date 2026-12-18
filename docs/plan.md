@@ -988,10 +988,23 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       throughput gate against time-slicing (C1/C2 on GB10, lost decode
       pipelining at each lane change), so the default keeps time-slicing
       ([concurrent-cohorts](experiments/concurrent-cohorts/README.md)).
-      Open (P4b2): overlap on separate streams (lanes' steps in flight
-      together over their own workspaces) and the policy that runs lanes
-      only where they measure `>= 1.05x` time-slicing, else time-slices,
-      with fake-backend tests of the mode choice and its GB10 measurement.
+      *P4b2 (2026-12-18):* overlap measured and removed: leaving each
+      lane's pipelined decode step in flight on its own stream over its
+      own workspace measured no faster than time-slicing at C1/C2/C4 on GB10
+      over three pairs (no cell `faster`, none near 1.05x; no decode step
+      was left in flight at a lane change, the one driver waiting on each
+      unit, and small-batch decode shares one memory system), so the lanes, their API and `execution.concurrent` were
+      removed and co-resident models time-slice; per-model workspaces stay
+      an internal option (`ServingOptions::model_workspaces`), the switch
+      skip an off-by-default arm (its warm cell unresolved at n = 8; the
+      cold cell, a switch back after reclaim, 3.4x faster without the
+      synchronous prewarm, is a switching-policy follow-up)
+      ([concurrent-cohorts](experiments/concurrent-cohorts/README.md)).
+      No unit actually overlapped (`pipelined_hits` 0 in every cell), so
+      the verdict covers interleaving without the drain, not concurrent
+      execution: the item stays open for P4c (cross-model overlap, the
+      driver issuing units without waiting on each, after F48 finds why no
+      decode step pipelined), which builds on the per-model workspaces.
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

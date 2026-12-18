@@ -13,7 +13,6 @@
 #include <functional>
 #include <limits>
 #include <map>
-#include <optional>
 #include <set>
 #include <span>
 #include <string_view>
@@ -411,15 +410,13 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
   return run;
 }
 
-void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor_bytes,
-                  std::optional<std::uint32_t> owner) {
+void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor_bytes) {
   if (floor_bytes == 0) {
     return;
   }
   std::vector<std::size_t> plans;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
-    if (candidates[i].running && candidates[i].kind == ReclaimKind::kPlan &&
-        (!owner || candidates[i].owner == *owner)) {
+    if (candidates[i].running && candidates[i].kind == ReclaimKind::kPlan) {
       plans.push_back(i);
     }
   }
