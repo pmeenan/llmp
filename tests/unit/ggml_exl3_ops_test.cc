@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "ggml.h"
 #include "kernels/ggml/launch.h"
@@ -61,6 +62,8 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -87,8 +90,8 @@ float FromHalf(std::uint16_t bits) { return static_cast<float>(std::bit_cast<_Fl
 class GgmlExl3OpsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
   }
   void TearDown() override {
     Finish();
@@ -99,10 +102,10 @@ class GgmlExl3OpsTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -173,7 +176,7 @@ void Launched(const std::expected<void, llmp::kernels::ggml::KernelFailure>& res
 }
 
 TEST_F(GgmlExl3OpsTest, ConvertRoundsToNearestEvenAndWidensExactly) {
-  auto arena = TensorArena::Create(24).value();
+  auto arena = Checked(TensorArena::Create(24));
   ggml_context* c = arena.context();
   const std::int64_t rows = 7;
   const std::int64_t width = 896;
@@ -264,7 +267,7 @@ TEST_F(GgmlExl3OpsTest, ConvertRoundsToNearestEvenAndWidensExactly) {
 }
 
 TEST_F(GgmlExl3OpsTest, EmbeddingWidensTheBf16TableExactly) {
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   ggml_context* c = arena.context();
   const std::int64_t width = 896;
   const std::int64_t vocab = 300;
@@ -363,7 +366,7 @@ TEST_F(GgmlExl3OpsTest, CommonHeadAttentionMatchesCpuWithGqaMasksAndOddKvTails) 
           for (const int rows : {1, 9, 35}) {
             SCOPED_TRACE(testing::Message() << "D=" << head << " V=" << value_head << " GQA="
                                             << group << " rows=" << rows << " cells=" << cells);
-            auto arena = TensorArena::Create(24).value();
+            auto arena = Checked(TensorArena::Create(24));
             auto* c = arena.context();
             constexpr int kvheads = 2;
             const int mask_cells = (cells + 7) / 8 * 8;
@@ -475,7 +478,7 @@ TEST_F(GgmlExl3OpsTest, LegacyD64VectorRefusesOtherCommonHeadsBeforeEnqueue) {
   namespace kg = llmp::kernels::ggml;
   for (const int head : {128, 192}) {
     SCOPED_TRACE(head);
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     auto* c = arena.context();
     auto* q = Place(ggml_new_tensor_3d(c, GGML_TYPE_F32, head, 1, 4),
                     std::vector<float>(static_cast<std::size_t>(head * 4), .125F));
@@ -534,7 +537,7 @@ TEST_F(GgmlExl3OpsTest, VectorAttentionMatchesTheRecordAndAnFp64Reference) {
   std::normal_distribution<float> normal(0.0f, 1.0f);
   for (const AttentionCase& a : cases) {
     SCOPED_TRACE(testing::Message() << a.rows << " rows at " << a.past);
-    auto arena = TensorArena::Create(32).value();
+    auto arena = Checked(TensorArena::Create(32));
     ggml_context* c = arena.context();
     std::vector<float> q(static_cast<std::size_t>(a.rows) * kHeads * kHead);
     for (float& x : q) {
@@ -646,7 +649,7 @@ TEST_F(GgmlExl3OpsTest, VectorAttentionMatchesTheRecordAndAnFp64Reference) {
 // without the mask pre-pass.
 TEST_F(GgmlExl3OpsTest, OperationsReadAndWriteOnlyTheirTensors) {
   enum class Where : std::uint8_t { kMalloc, kEnd, kStart };
-  auto memory = std::move(llmp::providers::cuda::OpenDeviceMemory(0).value());
+  auto memory = Checked(llmp::providers::cuda::OpenDeviceMemory(0));
   std::size_t device_class = 0;
   for (std::size_t i = 0; i < memory->Classes().size(); ++i) {
     if (memory->Classes()[i].kind == llmp::providers::BackingKind::kDevice) {
@@ -666,8 +669,8 @@ TEST_F(GgmlExl3OpsTest, OperationsReadAndWriteOnlyTheirTensors) {
       return Allocate(bytes);
     }
     const std::uint64_t size = (bytes + granule - 1) / granule * granule;
-    const auto reservation = memory->Reserve(Bytes(size + granule)).value();
-    const auto backing = memory->Create(device_class, Bytes(size)).value();
+    const auto reservation = Checked(memory->Reserve(Bytes(size + granule)));
+    const auto backing = Checked(memory->Create(device_class, Bytes(size)));
     const std::uint64_t offset = where == Where::kStart ? granule : 0;
     EXPECT_TRUE(memory->Map(reservation, Bytes(offset), backing).has_value());
     EXPECT_TRUE(memory
@@ -675,7 +678,7 @@ TEST_F(GgmlExl3OpsTest, OperationsReadAndWriteOnlyTheirTensors) {
                                 llmp::providers::Access::kReadWrite)
                     .has_value());
     mapped.push_back({reservation, backing, offset, size});
-    const std::uint64_t base = memory->RangeOf(reservation).value().base + offset;
+    const std::uint64_t base = Checked(memory->RangeOf(reservation)).base + offset;
     return where == Where::kEnd ? base + size - bytes : base;
   };
   // Completion without a fault (a fault is an error, not a crash here).
@@ -738,7 +741,7 @@ TEST_F(GgmlExl3OpsTest, OperationsReadAndWriteOnlyTheirTensors) {
     SCOPED_TRACE(what);
     std::vector<std::vector<std::byte>> first;
     for (const Where where : {Where::kMalloc, Where::kEnd, Where::kStart}) {
-      auto arena = TensorArena::Create(64).value();
+      auto arena = Checked(TensorArena::Create(64));
       std::size_t placed = 0;
       const Place place = [&](ggml_tensor* tensor) {
         const std::size_t size = ggml_nbytes(tensor);
@@ -930,7 +933,7 @@ TEST_F(GgmlExl3OpsTest, OperationsReadAndWriteOnlyTheirTensors) {
 }
 
 TEST_F(GgmlExl3OpsTest, AttentionChecksRefuseWhatTheLauncherWouldNotTake) {
-  auto arena = TensorArena::Create(64).value();
+  auto arena = Checked(TensorArena::Create(64));
   ggml_context* c = arena.context();
   const auto make = [&](int rows, int padded, ggml_type kv, ggml_type mask_type, float softcap,
                         bool prec) {

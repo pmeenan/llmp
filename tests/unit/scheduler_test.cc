@@ -43,6 +43,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
@@ -57,6 +58,8 @@
 #include "scheduler/lane.h"
 #include "scheduler/services.h"
 #include "scheduler/tasks.h"
+
+using llmp::test_support::Checked;
 
 #ifdef __SANITIZE_THREAD__
 #define LLMP_TEST_TSAN 1
@@ -297,38 +300,34 @@ class SchedulerTest : public ::testing::Test {
  protected:
   void SetUp() override {
     const Bytes total(kSize * (kSources + kScratch));
-    reservation_ = memory_.Reserve(total).value();
-    backing_ = memory_.Create(1, total).value();
+    reservation_ = Checked(memory_.Reserve(total));
+    backing_ = Checked(memory_.Create(1, total));
     ASSERT_TRUE(memory_.Map(reservation_, Bytes(0), backing_).has_value());
     ASSERT_TRUE(
         memory_.SetAccess(reservation_, Bytes(0), total, llmp::providers::Access::kReadWrite)
             .has_value());
-    base_ = memory_.RangeOf(reservation_).value().base;
+    base_ = Checked(memory_.RangeOf(reservation_)).base;
     file_ = FileContents();
     fd_ = storage_.AddFile(file_);
     domain_ = catalog_.AddDomain("node");
     for (std::size_t i = 0; i < kSources; ++i) {
-      sources_.at(i) =
-          catalog_
-              .AddExtent(
-                  {.domain = domain_,
-                   .memory_class = llmp::catalog::MemoryClass::kWeights,
-                   .recovery = llmp::catalog::Recovery::kFromArtifact,
-                   .size = Bytes(kSize),
-                   .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})
-              .value();
+      sources_.at(i) = Checked(catalog_.AddExtent(
+          {.domain = domain_,
+           .memory_class = llmp::catalog::MemoryClass::kWeights,
+           .recovery = llmp::catalog::Recovery::kFromArtifact,
+           .size = Bytes(kSize),
+           .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}}));
     }
     for (std::size_t i = 0; i < kScratch; ++i) {
-      scratch_.at(i) = catalog_
-                           .AddExtent({.domain = domain_,
-                                       .memory_class = llmp::catalog::MemoryClass::kScratch,
-                                       .recovery = llmp::catalog::Recovery::kDiscardable,
-                                       .size = Bytes(kSize),
-                                       .content = {}},
-                                      true)
-                           .value();
+      scratch_.at(i) =
+          Checked(catalog_.AddExtent({.domain = domain_,
+                                      .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                      .recovery = llmp::catalog::Recovery::kDiscardable,
+                                      .size = Bytes(kSize),
+                                      .content = {}},
+                                     true));
     }
-    stream_ = execution_.CreateStream().value();
+    stream_ = Checked(execution_.CreateStream());
   }
 
   // The lanes and the scheduler, with a test's queue sizes and, if asked,
@@ -456,11 +455,11 @@ class SchedulerTest : public ::testing::Test {
   static bool Poisoned(std::uint64_t address) {
     return *At(address) == kPoison && *At(address + kSize - 1) == kPoison;
   }
-  ExtentView View(ExtentId extent) const { return catalog_.Describe(extent).value(); }
+  ExtentView View(ExtentId extent) const { return Checked(catalog_.Describe(extent)); }
   Occupancy Occupied() const { return catalog_.OccupancyOf(domain_); }
   Closure Of(std::initializer_list<ExtentId> extents) const {
-    return catalog_.ClosureOfExtents(std::span<const ExtentId>(extents.begin(), extents.size()))
-        .value();
+    return Checked(
+        catalog_.ClosureOfExtents(std::span<const ExtentId>(extents.begin(), extents.size())));
   }
   static DeviceWork CopyWork(std::uint64_t from, std::uint64_t to) {
     DeviceWork work;
@@ -581,8 +580,8 @@ TEST_F(SchedulerTest, TheInvariantPassAgreesWithTheCatalogAndNamesWhatDisagrees)
   SchedulerInvariantTestAccess::Pin(*scheduler_, sources_[1], 1);
   EXPECT_TRUE(scheduler_->CheckInvariants());
   SchedulerInvariantTestAccess::Unpin(*scheduler_, sources_[1]);
-  const Closure closure = catalog_.ClosureOfExtents(std::span(scratch_.data(), 2)).value();
-  const auto lease = catalog_.AcquireLease(closure).value();
+  const Closure closure = Checked(catalog_.ClosureOfExtents(std::span(scratch_.data(), 2)));
+  const auto lease = Checked(catalog_.AcquireLease(closure));
   const std::vector<ExtentId> held = {scratch_[0], scratch_[1]};
   SchedulerInvariantTestAccess::Hold(*scheduler_, lease, held);
   EXPECT_TRUE(scheduler_->CheckInvariants());
@@ -1536,7 +1535,7 @@ class StressProgram final : public TaskProgram {
     switch (phase_) {
       case Phase::kLoad: {
         const std::array<ExtentId, 1> load{source_};
-        const auto ready = context.Materialize(context.catalog().ClosureOfExtents(load).value());
+        const auto ready = context.Materialize(Checked(context.catalog().ClosureOfExtents(load)));
         if (!ready) {
           return ready.error() == WorkError::kBusy ? Step::Yield()
                                                    : Step::Finish(TaskOutcome::kFailed);
@@ -1549,7 +1548,7 @@ class StressProgram final : public TaskProgram {
         work.copies.at(0) = {.destination = to, .source = from_, .size = Bytes(kSize)};
         work.count = 1;
         const auto copy =
-            context.SubmitDevice(context.catalog().ClosureOfExtents(use).value(), work);
+            context.SubmitDevice(Checked(context.catalog().ClosureOfExtents(use)), work);
         if (!copy) {
           // Evicted since it was ready, or no mailbox: try again.
           return copy.error() == WorkError::kBusy || copy.error() == WorkError::kNotResident
@@ -1564,7 +1563,7 @@ class StressProgram final : public TaskProgram {
         Tally& tally = tally_;
         const std::span<const std::byte> expected = expected_;
         const auto verify = context.SubmitCpu(
-            context.catalog().ClosureOfExtents(check).value(), [&tally, expected, to] {
+            Checked(context.catalog().ClosureOfExtents(check)), [&tally, expected, to] {
               const bool same = std::memcmp(At(to), expected.data(), kSize) == 0;
               if (!same) {
                 tally.mismatches.fetch_add(1);

@@ -28,6 +28,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "memory/commitment.h"
 #include "memory/materialize.h"
@@ -43,6 +44,8 @@
 #include "scheduler/completions.h"
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -444,10 +447,10 @@ TEST(D050CapacityLossInjection, FakeDeviceMemoryDynamicShrinkPreservesLiveMappin
   EXPECT_EQ(memory.capacity(), 8_MiB);
   EXPECT_EQ(memory.initial_capacity(), 8_MiB);
 
-  const ReservationId res = memory.Reserve(8_MiB).value();
-  const std::uint64_t base = memory.RangeOf(res).value().base;
-  const BackingId b0 = memory.Create(1, 2_MiB).value();
-  const BackingId b1 = memory.Create(1, 2_MiB).value();
+  const ReservationId res = Checked(memory.Reserve(8_MiB));
+  const std::uint64_t base = Checked(memory.RangeOf(res)).base;
+  const BackingId b0 = Checked(memory.Create(1, 2_MiB));
+  const BackingId b1 = Checked(memory.Create(1, 2_MiB));
   ASSERT_TRUE(memory.Map(res, 0_MiB, b0).has_value());
   ASSERT_TRUE(memory.Map(res, 2_MiB, b1).has_value());
   ASSERT_TRUE(memory.SetAccess(res, 0_MiB, 4_MiB, Access::kReadWrite).has_value());
@@ -477,7 +480,7 @@ TEST(D050CapacityLossInjection, FakeDeviceMemoryDynamicShrinkPreservesLiveMappin
   ASSERT_TRUE(memory.Unmap(res, 0_MiB, 2_MiB).has_value());
   ASSERT_TRUE(memory.Release(b0).has_value());
   EXPECT_EQ(memory.in_use(), 0_B);
-  const BackingId b2 = memory.Create(0, 2_MiB).value();
+  const BackingId b2 = Checked(memory.Create(0, 2_MiB));
   EXPECT_EQ(memory.in_use(), 2_MiB);
 
   // InjectCapacityLoss saturates at 0 without underflow.
@@ -488,7 +491,7 @@ TEST(D050CapacityLossInjection, FakeDeviceMemoryDynamicShrinkPreservesLiveMappin
   // RestoreCapacity returns to initial 8 MiB ceiling.
   memory.RestoreCapacity();
   EXPECT_EQ(memory.capacity(), 8_MiB);
-  const BackingId b3 = memory.Create(0, 6_MiB).value();
+  const BackingId b3 = Checked(memory.Create(0, 6_MiB));
   EXPECT_EQ(memory.in_use(), 8_MiB);
 
   ASSERT_TRUE(memory.Release(b3).has_value());
@@ -508,23 +511,21 @@ class CapacityLossWorkloadTest : public ::testing::Test {
   static constexpr std::size_t kHostClass = 1;
 
   void SetUp() override {
-    zone_ = memory_.Reserve(Bytes(kSize * kSlots)).value();
-    zone_backing_ = memory_.Create(kHostClass, Bytes(kSize * kSlots)).value();
+    zone_ = Checked(memory_.Reserve(Bytes(kSize * kSlots)));
+    zone_backing_ = Checked(memory_.Create(kHostClass, Bytes(kSize * kSlots)));
     ASSERT_TRUE(memory_.Map(zone_, Bytes(0), zone_backing_).has_value());
     ASSERT_TRUE(
         memory_.SetAccess(zone_, Bytes(0), Bytes(kSize * kSlots), Access::kReadWrite).has_value());
     domain_ = catalog_.AddDomain("node");
-    workspace_ = catalog_
-                     .AddExtent({.domain = domain_,
-                                 .memory_class = MemoryClass::kScratch,
-                                 .recovery = Recovery::kDiscardable,
-                                 .size = Bytes(kSize),
-                                 .content = {}},
-                                /*resident=*/true)
-                     .value();
+    workspace_ = Checked(catalog_.AddExtent({.domain = domain_,
+                                             .memory_class = MemoryClass::kScratch,
+                                             .recovery = Recovery::kDiscardable,
+                                             .size = Bytes(kSize),
+                                             .content = {}},
+                                            /*resident=*/true));
     for (std::size_t m = 0; m < 2; ++m) {
-      places_.at(m) = memory_.Reserve(Bytes(kSize * kPerModel)).value();
-      bases_.at(m) = memory_.RangeOf(places_.at(m)).value().base;
+      places_.at(m) = Checked(memory_.Reserve(Bytes(kSize * kPerModel)));
+      bases_.at(m) = Checked(memory_.RangeOf(places_.at(m))).base;
       files_.at(m).resize(kSize * kPerModel);
       for (std::size_t i = 0; i < files_.at(m).size(); ++i) {
         files_.at(m)[i] = static_cast<std::byte>((i * 97) + (m * 53) + 3);
@@ -533,19 +534,16 @@ class CapacityLossWorkloadTest : public ::testing::Test {
       std::array<std::uint8_t, 32> artifact{};
       artifact[0] = static_cast<std::uint8_t>(m + 1);
       for (std::size_t i = 0; i < kPerModel; ++i) {
-        weights_.at(m).push_back(
-            catalog_
-                .AddExtent({.domain = domain_,
-                            .memory_class = MemoryClass::kWeights,
-                            .recovery = Recovery::kFromArtifact,
-                            .size = Bytes(kSize),
-                            .content = {.artifact = artifact,
-                                        .group = 0,
-                                        .chunk = static_cast<std::uint32_t>(i)}})
-                .value());
+        weights_.at(m).push_back(Checked(catalog_.AddExtent(
+            {.domain = domain_,
+             .memory_class = MemoryClass::kWeights,
+             .recovery = Recovery::kFromArtifact,
+             .size = Bytes(kSize),
+             .content = {
+                 .artifact = artifact, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})));
       }
     }
-    stream_ = execution_.CreateStream().value();
+    stream_ = Checked(execution_.CreateStream());
   }
 
   void Build(std::uint64_t budget_extents) {
@@ -567,7 +565,7 @@ class CapacityLossWorkloadTest : public ::testing::Test {
         sc::DeviceSettings{.queue = {.capacity = 16, .reserved = 4, .batch = 16}, .handoff = 16},
         &memory_);
     sc::LandingZone landing{.slots = {}, .slot_bytes = Bytes(kSize), .stream = 0};
-    const std::uint64_t zone_base = memory_.RangeOf(zone_).value().base;
+    const std::uint64_t zone_base = Checked(memory_.RangeOf(zone_)).base;
     for (std::size_t i = 0; i < kSlots; ++i) {
       landing.slots.push_back(zone_base + (i * kSize));
     }
@@ -645,7 +643,7 @@ class CapacityLossWorkloadTest : public ::testing::Test {
   Closure ModelClosure(std::size_t m) const {
     std::vector<ExtentId> extents = weights_.at(m);
     extents.push_back(workspace_);
-    return catalog_.ClosureOfExtents(extents).value();
+    return Checked(catalog_.ClosureOfExtents(extents));
   }
 
   bool Loaded(std::size_t m) const {
@@ -655,7 +653,7 @@ class CapacityLossWorkloadTest : public ::testing::Test {
   std::size_t ResidentCount(std::size_t m) const {
     std::size_t count = 0;
     for (const ExtentId id : weights_.at(m)) {
-      if (catalog_.Describe(id).value().state == ExtentState::kResident) {
+      if (Checked(catalog_.Describe(id)).state == ExtentState::kResident) {
         ++count;
       }
     }
@@ -693,8 +691,8 @@ TEST_F(CapacityLossWorkloadTest, MidFlightCapacityLossFaultsCleanlyWithoutLeaksA
   Build(8);
 
   // Admit Grant A and acquire Model 0.
-  const GrantId grant_a =
-      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}).value();
+  const GrantId grant_a = Checked(
+      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}));
   ts::Done load0;
   ts::AcquireReport report0;
   ASSERT_TRUE(
@@ -706,8 +704,8 @@ TEST_F(CapacityLossWorkloadTest, MidFlightCapacityLossFaultsCleanlyWithoutLeaksA
 
   // Admit Grant B for Model 1, then inject mid-flight capacity loss on the
   // second Create call of Model 1's page-in!
-  const GrantId grant_b =
-      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}).value();
+  const GrantId grant_b = Checked(
+      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}));
   std::atomic<int> creates{0};
   memory_.Hook(Operation::kCreate, [&] {
     if (creates.fetch_add(1) == 1) {
@@ -731,13 +729,13 @@ TEST_F(CapacityLossWorkloadTest, MidFlightCapacityLossFaultsCleanlyWithoutLeaksA
   // 2. No leases leaked, no extent stuck in kLoading or kQuarantined.
   for (std::size_t m = 0; m < 2; ++m) {
     for (const ExtentId id : weights_.at(m)) {
-      const auto view = catalog_.Describe(id).value();
+      const auto view = Checked(catalog_.Describe(id));
       EXPECT_EQ(view.leases, 0U);
       EXPECT_NE(view.state, ExtentState::kLoading);
       EXPECT_NE(view.state, ExtentState::kQuarantined);
     }
   }
-  EXPECT_EQ(catalog_.Describe(workspace_).value().leases, 0U);
+  EXPECT_EQ(Checked(catalog_.Describe(workspace_)).leases, 0U);
   EXPECT_TRUE(catalog_.CheckInvariants().has_value());
   EXPECT_TRUE(ledger_.CheckInvariants().has_value());
   EXPECT_EQ(memory_.UndeterminedBytes(), 0_B);
@@ -752,8 +750,8 @@ TEST_F(CapacityLossWorkloadTest, MidFlightCapacityLossFaultsCleanlyWithoutLeaksA
 
   // Recovery: restore physical capacity, re-admit Grant B, acquire Model 1.
   memory_.RestoreCapacity();
-  const GrantId grant_b2 =
-      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}).value();
+  const GrantId grant_b2 = Checked(
+      ledger_.Grant(domain_, Envelope{.retained = Bytes(kSize), .phase = Bytes(3 * kSize)}));
   ts::Done load1_ok;
   ts::AcquireReport report1_ok;
   ASSERT_TRUE(

@@ -17,6 +17,7 @@
 #include <random>
 #include <vector>
 
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "kernels/device/mxfp8_cutlass.h"
@@ -28,6 +29,8 @@
 #include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -371,7 +374,7 @@ TEST(Exl3Mxfp8GpuTest, DenseMxfp8ParityAndSpeed) {
   auto fence = (*exec)->Record(*stream_id);
   ASSERT_TRUE(fence) << fence.error().detail;
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-  while ((*exec)->Query(*fence).value() == llmp::providers::FenceState::kPending) {
+  while (Checked((*exec)->Query(*fence)) == llmp::providers::FenceState::kPending) {
   }
   ASSERT_TRUE((*exec)->Release(*fence));
   launch->reset();

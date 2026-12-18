@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "ggml.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/products.h"
@@ -58,6 +59,8 @@
 #include "kernels/ggml/validate_ext.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "tests/support/pdl_slow_copy.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -80,14 +83,14 @@ constexpr std::uint64_t kSpinCycles = 4'000'000;
 class GgmlPdlOrderTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(512)));
   }
 
   void TearDown() override {
@@ -98,10 +101,10 @@ class GgmlPdlOrderTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -517,7 +520,7 @@ TEST_F(GgmlPdlOrderTest, I16EarlyPrepareWaitsForProducedInputsAndWeights) {
                                 .x_stride = x_stride,
                                 .y = static_cast<float*>(out->data) + guard,
                                 .y_stride = y_stride};
-      const auto payload_bytes = de::i16::WorkspaceBytes(product).value();
+      const auto payload_bytes = Checked(de::i16::WorkspaceBytes(product));
       auto* payload = Place<std::uint8_t>(ggml_new_tensor_1d(
           c(), GGML_TYPE_I8, static_cast<std::int64_t>(payload_bytes + 2 * guard)));
       auto* out2 = Place<float>(ggml_new_tensor_1d(

@@ -46,12 +46,15 @@
 
 #include "base/bytes.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "paged_node.h"
 #include "paged_programs.h"
 #include "providers/fake/fake_storage.h"
 #include "providers/storage.h"
 #include "scheduler/commands.h"
 #include "scheduler/scheduler.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -158,18 +161,17 @@ class Model final : public ts::PagedModel {
     const ssize_t written = ::pwrite(fd_, aligned, file_.size(), 0);
     std::free(aligned);  // NOLINT(cppcoreguidelines-no-malloc)
     ASSERT_EQ(written, static_cast<ssize_t>(file_.size()));
-    place_ = node_.memory().Reserve(Bytes(file_.size())).value();
-    base_ = node_.memory().RangeOf(place_).value().base;
+    place_ = Checked(node_.memory().Reserve(Bytes(file_.size())));
+    base_ = Checked(node_.memory().RangeOf(place_)).base;
     std::array<std::uint8_t, 32> artifact{};
     artifact[0] = static_cast<std::uint8_t>(index_ + 1);
     for (std::uint32_t i = 0; i < extents; ++i) {
-      weights_.push_back(node_.catalog()
-                             .AddExtent({.domain = node_.domain(),
-                                         .memory_class = llmp::catalog::MemoryClass::kWeights,
-                                         .recovery = llmp::catalog::Recovery::kFromArtifact,
-                                         .size = Bytes(kExtent),
-                                         .content = {.artifact = artifact, .group = 0, .chunk = i}})
-                             .value());
+      weights_.push_back(Checked(
+          node_.catalog().AddExtent({.domain = node_.domain(),
+                                     .memory_class = llmp::catalog::MemoryClass::kWeights,
+                                     .recovery = llmp::catalog::Recovery::kFromArtifact,
+                                     .size = Bytes(kExtent),
+                                     .content = {.artifact = artifact, .group = 0, .chunk = i}})));
     }
     auto staging = node_.Pinned(file_.size(), static_cast<int>(index_), staging_);
     ASSERT_TRUE(staging.has_value());
@@ -199,8 +201,8 @@ class Model final : public ts::PagedModel {
     all.insert(all.end(), node_.activations().extents.begin(), node_.activations().extents.end());
     all.insert(all.end(), node_.pool().extents.begin(), node_.pool().extents.end());
     all.insert(all.end(), staging_.begin(), staging_.end());
-    closure_ = node_.catalog().ClosureOfExtents(all).value();
-    fence_ = node_.catalog().ClosureOfExtents(fence_weights_ ? weights_ : staging_).value();
+    closure_ = Checked(node_.catalog().ClosureOfExtents(all));
+    fence_ = Checked(node_.catalog().ClosureOfExtents(fence_weights_ ? weights_ : staging_));
   }
 
   // Every weight extent through the workspace to the staging, on this
@@ -235,7 +237,7 @@ class Model final : public ts::PagedModel {
   std::size_t Resident() const {
     std::size_t resident = 0;
     for (const ExtentId extent : weights_) {
-      resident += node_.catalog().Describe(extent).value().state == ExtentState::kResident ? 1 : 0;
+      resident += Checked(node_.catalog().Describe(extent)).state == ExtentState::kResident ? 1 : 0;
     }
     return resident;
   }
@@ -488,7 +490,7 @@ TEST(CudaPagedNodeTest, PartialSwapReleasesIncompatibleDonorBeforeHostFirstLoad)
   llmp::catalog::Closure strict;
   ASSERT_TRUE(node.Call(
       [&]() -> ts::Status {
-        strict = node.catalog().ClosureOfExtents(victims).value();
+        strict = Checked(node.catalog().ClosureOfExtents(victims));
         return {};
       },
       "snapshotting selected policy victim generations"));
@@ -698,7 +700,7 @@ TEST_P(CudaPagedNodeRequest, ARequestLeasesOnceAndItsStepsRunUnderIt) {
         [&]() -> ts::Status {
           resident = model.Resident();
           for (const ExtentId extent : model.weights()) {
-            each = std::min(each, node.catalog().Describe(extent).value().leases);
+            each = std::min(each, Checked(node.catalog().Describe(extent)).leases);
           }
           return {};
         },
@@ -1469,7 +1471,7 @@ TEST(CudaPagedNodeTest, PageableWorkspacePagesAtItsPlacesAndIsNeverAVictim) {
     ExtentState state = ExtentState::kNonresident;
     EXPECT_TRUE(node.Call(
         [&]() -> ts::Status {
-          state = node.catalog().Describe(extent).value().state;
+          state = Checked(node.catalog().Describe(extent)).state;
           return {};
         },
         "reading an extent's state"));
@@ -1619,7 +1621,7 @@ TEST(CudaPagedNodeTest, APageableWorkspaceEvictionWaitsForTheJobInFlight) {
   ExtentState state = ExtentState::kResident;
   ASSERT_TRUE(node.Call(
       [&]() -> ts::Status {
-        state = node.catalog().Describe(scratch).value().state;
+        state = Checked(node.catalog().Describe(scratch)).state;
         return {};
       },
       "reading the evicted extent"));

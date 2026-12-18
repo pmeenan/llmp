@@ -46,6 +46,7 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "base/xxh3.h"
+#include "checked.h"
 #include "compiler_inventory.h"
 #include "components/defs.h"
 #include "components/step.h"
@@ -81,6 +82,8 @@
 #include "spec/mappings/dense.h"
 #include "spec/stored.h"
 #include "v1_frozen.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 namespace fs = std::filesystem;
@@ -3570,10 +3573,10 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     raw_ctx->reset();
   }
 
-  const auto native = (*execution)->Submission(*stream).value();
-  const auto fence = (*execution)->Record(*stream).value();
+  const auto native = Checked((*execution)->Submission(*stream));
+  const auto fence = Checked((*execution)->Record(*stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  EXPECT_EQ((*execution)->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_EQ(Checked((*execution)->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE((*execution)->Release(fence));
   launch->reset();
   EXPECT_TRUE((*execution)->DestroyStream(*stream));

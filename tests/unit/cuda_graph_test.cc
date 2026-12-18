@@ -52,6 +52,7 @@
 
 #include "base/bytes.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -72,6 +73,8 @@
 #include "providers/device_runtime.h"
 #include "scheduler/commands.h"
 #include "scheduler/scheduler.h"
+
+using llmp::test_support::Checked;
 
 // GGML's error hook (ggml_support.cu), to leave an error pending.
 void ggml_cuda_error(const char* stmt, const char* func, const char* file, int line,
@@ -334,16 +337,15 @@ class GraphModel final : public ts::PagedModel {
     ASSERT_GE(spill_, 0);
 
     auto& memory = node_.memory();
-    place_ = memory.Reserve(Bytes(kWeightBytes)).value();
-    base_ = memory.RangeOf(place_).value().base;
+    place_ = Checked(memory.Reserve(Bytes(kWeightBytes)));
+    base_ = Checked(memory.RangeOf(place_)).base;
     for (std::uint32_t i = 0; i < kWeightBytes / kExtent; ++i) {
-      weights_.push_back(node_.catalog()
-                             .AddExtent({.domain = node_.domain(),
-                                         .memory_class = MemoryClass::kWeights,
-                                         .recovery = Recovery::kFromArtifact,
-                                         .size = Bytes(kExtent),
-                                         .content = {.artifact = {7}, .group = 0, .chunk = i}})
-                             .value());
+      weights_.push_back(Checked(
+          node_.catalog().AddExtent({.domain = node_.domain(),
+                                     .memory_class = MemoryClass::kWeights,
+                                     .recovery = Recovery::kFromArtifact,
+                                     .size = Bytes(kExtent),
+                                     .content = {.artifact = {7}, .group = 0, .chunk = i}})));
     }
     ASSERT_TRUE(node_
                     .MapResident(cache_, "the cache", kOut * kCells * sizeof(ggml_fp16_t),
@@ -372,8 +374,8 @@ class GraphModel final : public ts::PagedModel {
       all.insert(all.end(), mapped->extents.begin(), mapped->extents.end());
     }
     all.insert(all.end(), staging_.begin(), staging_.end());
-    closure_ = node_.catalog().ClosureOfExtents(all).value();
-    fence_ = node_.catalog().ClosureOfExtents(staging_).value();
+    closure_ = Checked(node_.catalog().ClosureOfExtents(all));
+    fence_ = Checked(node_.catalog().ClosureOfExtents(staging_));
   }
 
   // The launch context, the graph, its plan, bound; after Run.
@@ -725,16 +727,15 @@ class OtherModel final : public ts::PagedModel {
     }
     fd_ = DirectFile(file);
     ASSERT_GE(fd_, 0);
-    place_ = node_.memory().Reserve(Bytes(file.size())).value();
-    base_ = node_.memory().RangeOf(place_).value().base;
+    place_ = Checked(node_.memory().Reserve(Bytes(file.size())));
+    base_ = Checked(node_.memory().RangeOf(place_)).base;
     for (std::uint32_t i = 0; i < 3; ++i) {
-      weights_.push_back(node_.catalog()
-                             .AddExtent({.domain = node_.domain(),
-                                         .memory_class = MemoryClass::kWeights,
-                                         .recovery = Recovery::kFromArtifact,
-                                         .size = Bytes(kExtent),
-                                         .content = {.artifact = {8}, .group = 0, .chunk = i}})
-                             .value());
+      weights_.push_back(Checked(
+          node_.catalog().AddExtent({.domain = node_.domain(),
+                                     .memory_class = MemoryClass::kWeights,
+                                     .recovery = Recovery::kFromArtifact,
+                                     .size = Bytes(kExtent),
+                                     .content = {.artifact = {8}, .group = 0, .chunk = i}})));
     }
     auto staging = node_.Pinned(4096, 1, staging_);
     ASSERT_TRUE(staging.has_value());
@@ -747,8 +748,8 @@ class OtherModel final : public ts::PagedModel {
                                              i * kExtent, node_.device_class(), false))
               .has_value());
     }
-    closure_ = node_.catalog().ClosureOfExtents(weights_).value();
-    fence_ = node_.catalog().ClosureOfExtents(staging_).value();
+    closure_ = Checked(node_.catalog().ClosureOfExtents(weights_));
+    fence_ = Checked(node_.catalog().ClosureOfExtents(staging_));
   }
   const llmp::catalog::Closure& closure() const { return closure_; }
   std::vector<ExtentId> weights() const { return weights_; }

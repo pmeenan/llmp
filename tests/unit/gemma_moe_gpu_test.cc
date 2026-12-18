@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "checked.h"
 #include "ir/op.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/launch.h"
@@ -27,6 +28,8 @@
 #include "kernels/ggml/topk_moe.h"
 #include "kernels/ggml/topk_moe_fusion.h"
 #include "providers/cuda/cuda_device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 namespace ir = llmp::ir;
@@ -36,10 +39,10 @@ using llmp::base::Bytes;
 class GemmaMoeGpu : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution = std::move(pr::cuda::OpenDeviceExecution(0).value());
-    stream = execution->CreateStream().value();
+    execution = Checked(pr::cuda::OpenDeviceExecution(0));
+    stream = Checked(execution->CreateStream());
     launch = std::move(*kg::LaunchContext::Create(0, *execution, stream, {.size = Bytes(0)}));
-    arena = std::make_unique<kg::TensorArena>(kg::TensorArena::Create(2048).value());
+    arena = std::make_unique<kg::TensorArena>(Checked(kg::TensorArena::Create(2048)));
   }
   bool Finish() {
     if (retirement_failed) return false;

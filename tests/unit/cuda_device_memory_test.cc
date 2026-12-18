@@ -28,12 +28,15 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_memory.h"
 #include "providers/direct_reader.h"
 #include "providers/uring_storage.h"
 #include "tests/support/spin_copy.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -66,15 +69,15 @@ TEST(CudaDeviceMemory, HostBackingIsTheCpusAtTheSameAddress) {
   ASSERT_EQ(memory->Classes().size(), 2U);  // host-NUMA VMM, which doctor requires
   const Bytes granule = memory->Granularity();
   ASSERT_GT(granule.value(), 0U);
-  const auto reservation = memory->Reserve(Bytes(granule.value() * 4)).value();
+  const auto reservation = Checked(memory->Reserve(Bytes(granule.value() * 4)));
   const auto host =
-      memory->Create(ClassOf(*memory, BackingKind::kHost), Bytes(granule.value() * 2)).value();
+      Checked(memory->Create(ClassOf(*memory, BackingKind::kHost), Bytes(granule.value() * 2)));
   ASSERT_TRUE(memory->Map(reservation, granule, host).has_value());
   ASSERT_TRUE(
       memory->SetAccess(reservation, granule, Bytes(granule.value() * 2), Access::kReadWrite)
           .has_value());
   auto* data =
-      reinterpret_cast<std::uint8_t*>(memory->RangeOf(reservation).value().base +  // NOLINT
+      reinterpret_cast<std::uint8_t*>(Checked(memory->RangeOf(reservation)).base +  // NOLINT
                                       granule.value());
   std::memset(data, 0x5a, granule.value() * 2);
   EXPECT_EQ(data[(granule.value() * 2) - 1], 0x5a);
@@ -86,7 +89,7 @@ TEST(CudaDeviceMemory, HostBackingIsTheCpusAtTheSameAddress) {
                               Access::kRead)
                   .has_value());
   const auto* moved =
-      reinterpret_cast<const std::uint8_t*>(memory->RangeOf(reservation).value().base +  // NOLINT
+      reinterpret_cast<const std::uint8_t*>(Checked(memory->RangeOf(reservation)).base +  // NOLINT
                                             (granule.value() * 2));
   EXPECT_EQ(moved[0], 0x5a);
   ASSERT_TRUE(memory->Unmap(reservation, Bytes(granule.value() * 2), Bytes(granule.value() * 2))
@@ -101,9 +104,9 @@ TEST(CudaDeviceMemory, DeviceBackingMapsAndTheRulesHold) {
   const std::unique_ptr<VmmProvider> memory = Open();
   ASSERT_NE(memory, nullptr);
   const Bytes granule = memory->Granularity();
-  const auto reservation = memory->Reserve(Bytes(granule.value() * 2)).value();
-  const auto device = memory->Create(ClassOf(*memory, BackingKind::kDevice), granule).value();
-  const auto other = memory->Create(ClassOf(*memory, BackingKind::kDevice), granule).value();
+  const auto reservation = Checked(memory->Reserve(Bytes(granule.value() * 2)));
+  const auto device = Checked(memory->Create(ClassOf(*memory, BackingKind::kDevice), granule));
+  const auto other = Checked(memory->Create(ClassOf(*memory, BackingKind::kDevice), granule));
   ASSERT_TRUE(memory->Map(reservation, Bytes(0), device).has_value());
   EXPECT_EQ(FailedCode(memory->Map(reservation, Bytes(0), other)), ProviderError::kInvalid);
   ASSERT_TRUE(memory->Map(reservation, granule, other).has_value());
@@ -139,13 +142,13 @@ TEST(CudaDeviceMemory, DirectReadsLandInHostBacking) {
   }
   ASSERT_EQ(::pwrite(fd, staging, length, 0), static_cast<ssize_t>(length));
 
-  const auto reservation = memory->Reserve(Bytes(length)).value();
-  const auto host = memory->Create(ClassOf(*memory, BackingKind::kHost), Bytes(length)).value();
+  const auto reservation = Checked(memory->Reserve(Bytes(length)));
+  const auto host = Checked(memory->Create(ClassOf(*memory, BackingKind::kHost), Bytes(length)));
   ASSERT_TRUE(memory->Map(reservation, Bytes(0), host).has_value());
   ASSERT_TRUE(
       memory->SetAccess(reservation, Bytes(0), Bytes(length), Access::kReadWrite).has_value());
   auto* destination =
-      reinterpret_cast<std::byte*>(memory->RangeOf(reservation).value().base);  // NOLINT
+      reinterpret_cast<std::byte*>(Checked(memory->RangeOf(reservation)).base);  // NOLINT
 
   auto storage = llmp::providers::UringStorage::Create(4);
   ASSERT_TRUE(storage.has_value()) << storage.error().message();
@@ -177,31 +180,31 @@ TEST(CudaDeviceExecution, CopiesFollowTheirFences) {
   ASSERT_TRUE(opened.has_value()) << (opened ? "" : opened.error().detail);
   llmp::providers::DeviceExecution& execution = **opened;
   const Bytes granule = memory->Granularity();
-  const auto reservation = memory->Reserve(Bytes(granule.value() * 3)).value();
-  const auto source = memory->Create(ClassOf(*memory, BackingKind::kHost), granule).value();
-  const auto device = memory->Create(ClassOf(*memory, BackingKind::kDevice), granule).value();
-  const auto back = memory->Create(ClassOf(*memory, BackingKind::kHost), granule).value();
+  const auto reservation = Checked(memory->Reserve(Bytes(granule.value() * 3)));
+  const auto source = Checked(memory->Create(ClassOf(*memory, BackingKind::kHost), granule));
+  const auto device = Checked(memory->Create(ClassOf(*memory, BackingKind::kDevice), granule));
+  const auto back = Checked(memory->Create(ClassOf(*memory, BackingKind::kHost), granule));
   ASSERT_TRUE(memory->Map(reservation, Bytes(0), source).has_value());
   ASSERT_TRUE(memory->Map(reservation, granule, device).has_value());
   ASSERT_TRUE(memory->Map(reservation, Bytes(granule.value() * 2), back).has_value());
   ASSERT_TRUE(
       memory->SetAccess(reservation, Bytes(0), Bytes(granule.value() * 3), Access::kReadWrite)
           .has_value());
-  const std::uint64_t base = memory->RangeOf(reservation).value().base;
+  const std::uint64_t base = Checked(memory->RangeOf(reservation)).base;
   auto* host_in = reinterpret_cast<std::uint8_t*>(base);                           // NOLINT
   auto* host_out = reinterpret_cast<std::uint8_t*>(base + (granule.value() * 2));  // NOLINT
   std::memset(host_in, 0x3c, granule.value());
   std::memset(host_out, 0, granule.value());
 
-  const auto upload = execution.CreateStream().value();
-  const auto download = execution.CreateStream().value();
+  const auto upload = Checked(execution.CreateStream());
+  const auto download = Checked(execution.CreateStream());
   ASSERT_TRUE(execution.Copy(upload, base + granule.value(), base, granule).has_value());
-  const auto uploaded = execution.Record(upload).value();
+  const auto uploaded = Checked(execution.Record(upload));
   ASSERT_TRUE(execution.Wait(download, uploaded).has_value());
   ASSERT_TRUE(
       execution.Copy(download, base + (granule.value() * 2), base + granule.value(), granule)
           .has_value());
-  const auto downloaded = execution.Record(download).value();
+  const auto downloaded = Checked(execution.Record(download));
   // The completion lane queries while the submission lane goes on.
   std::expected<llmp::providers::FenceState, llmp::providers::Failure> state =
       llmp::providers::FenceState::kPending;
@@ -216,7 +219,7 @@ TEST(CudaDeviceExecution, CopiesFollowTheirFences) {
   ASSERT_TRUE(state.has_value()) << state.error().detail;
   ASSERT_EQ(*state, llmp::providers::FenceState::kComplete);
   EXPECT_EQ(host_out[granule.value() - 1], 0x3c);
-  EXPECT_EQ(execution.Query(uploaded).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_EQ(Checked(execution.Query(uploaded)), llmp::providers::FenceState::kComplete);
   ASSERT_TRUE(execution.Release(uploaded).has_value());
   ASSERT_TRUE(execution.Release(downloaded).has_value());
   ASSERT_TRUE(execution.DestroyStream(upload).has_value());
@@ -255,11 +258,11 @@ TEST(CudaDeviceMemory, SetPoisonOnRemapFillsDeviceAndHostMappings) {
   memory->SetPoisonOnRemap(true);
   EXPECT_TRUE(memory->poison_on_remap());
 
-  const auto reservation = memory->Reserve(Bytes(granule.value() * 4)).value();
-  const auto base = memory->RangeOf(reservation).value().base;
+  const auto reservation = Checked(memory->Reserve(Bytes(granule.value() * 4)));
+  const auto base = Checked(memory->RangeOf(reservation)).base;
 
   // 1. Host mapping
-  const auto host_backing = memory->Create(ClassOf(*memory, BackingKind::kHost), granule).value();
+  const auto host_backing = Checked(memory->Create(ClassOf(*memory, BackingKind::kHost), granule));
   ASSERT_TRUE(memory->Map(reservation, Bytes(0), host_backing).has_value());
   ASSERT_TRUE(memory->SetAccess(reservation, Bytes(0), granule, Access::kReadWrite).has_value());
   EXPECT_GT(memory->poisoned_remaps(), 0U);
@@ -280,7 +283,7 @@ TEST(CudaDeviceMemory, SetPoisonOnRemapFillsDeviceAndHostMappings) {
   EXPECT_EQ(host_ptr[granule.value() - 1], 0xa5);
 
   // 2. Device mapping
-  const auto dev_backing = memory->Create(ClassOf(*memory, BackingKind::kDevice), granule).value();
+  const auto dev_backing = Checked(memory->Create(ClassOf(*memory, BackingKind::kDevice), granule));
   ASSERT_TRUE(memory->Map(reservation, granule, dev_backing).has_value());
   ASSERT_TRUE(memory->SetAccess(reservation, granule, granule, Access::kReadWrite).has_value());
   EXPECT_GT(memory->poisoned_remaps(), before_poison + 1);
@@ -292,10 +295,10 @@ TEST(CudaDeviceMemory, SetPoisonOnRemapFillsDeviceAndHostMappings) {
   auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
   ASSERT_TRUE(opened.has_value()) << (opened ? "" : opened.error().detail);
   llmp::providers::DeviceExecution& execution = **opened;
-  const auto stream = execution.CreateStream().value();
+  const auto stream = Checked(execution.CreateStream());
   ASSERT_TRUE(execution.Copy(stream, base, base + granule.value(), granule).has_value());
-  const auto fence = execution.Record(stream).value();
-  while (execution.Query(fence).value() == llmp::providers::FenceState::kPending) {
+  const auto fence = Checked(execution.Record(stream));
+  while (Checked(execution.Query(fence)) == llmp::providers::FenceState::kPending) {
   }
   EXPECT_EQ(host_ptr[0], 0xa5);
   EXPECT_EQ(host_ptr[granule.value() - 1], 0xa5);
@@ -343,8 +346,8 @@ TEST(CudaDeviceMemory, AliasesShareBytesAndOutliveWorkInFlight) {
   llmp::providers::BackingId out_backing;
   ASSERT_TRUE(host_region(stage_at, stage_backing));
   ASSERT_TRUE(host_region(out_at, out_backing));
-  const std::uint64_t stage = memory->RangeOf(stage_at).value().base;
-  const std::uint64_t out = memory->RangeOf(out_at).value().base;
+  const std::uint64_t stage = Checked(memory->RangeOf(stage_at)).base;
+  const std::uint64_t out = Checked(memory->RangeOf(out_at)).base;
   auto* staged = reinterpret_cast<std::uint32_t*>(stage);  // NOLINT(performance-no-int-to-ptr)
   auto* read = reinterpret_cast<std::uint32_t*>(out);      // NOLINT(performance-no-int-to-ptr)
   const auto shared_word = [](std::size_t i) {
@@ -372,26 +375,26 @@ TEST(CudaDeviceMemory, AliasesShareBytesAndOutliveWorkInFlight) {
   };
 
   // The parent: a shared extent and a tail, written through its places.
-  const auto parent = memory->Reserve(two).value();
-  const auto shared = memory->Create(device, granule).value();
-  const auto parent_tail = memory->Create(device, granule).value();
+  const auto parent = Checked(memory->Reserve(two));
+  const auto shared = Checked(memory->Create(device, granule));
+  const auto parent_tail = Checked(memory->Create(device, granule));
   ASSERT_TRUE(memory->Map(parent, Bytes(0), shared).has_value());
   ASSERT_TRUE(memory->Map(parent, granule, parent_tail).has_value());
   ASSERT_TRUE(memory->SetAccess(parent, Bytes(0), two, Access::kReadWrite).has_value());
-  const std::uint64_t parent_base = memory->RangeOf(parent).value().base;
+  const std::uint64_t parent_base = Checked(memory->RangeOf(parent)).base;
   ASSERT_TRUE(copy(stage, parent_base));
   ASSERT_TRUE(copy(stage + granule.value(), parent_base + granule.value()));
 
   // The child: the shared extent aliased at the same offset, a private
   // copy of the tail.
-  const auto child = memory->Reserve(two).value();
+  const auto child = Checked(memory->Reserve(two));
   const std::array<llmp::providers::BackingId, 1> run{shared};
   ASSERT_TRUE(memory->MapAliases(child, Bytes(0), run, Access::kReadWrite).has_value());
   EXPECT_EQ(memory->Mappings(shared), 2U);
-  const auto child_tail = memory->Create(device, granule).value();
+  const auto child_tail = Checked(memory->Create(device, granule));
   ASSERT_TRUE(memory->Map(child, granule, child_tail).has_value());
   ASSERT_TRUE(memory->SetAccess(child, granule, granule, Access::kReadWrite).has_value());
-  const std::uint64_t child_base = memory->RangeOf(child).value().base;
+  const std::uint64_t child_base = Checked(memory->RangeOf(child)).base;
   ASSERT_NE(child_base, parent_base);
   ASSERT_TRUE(copy(parent_base + granule.value(), child_base + granule.value()));
   EXPECT_EQ(read_back(child_base, shared_word), 0U);  // written through A, read through B

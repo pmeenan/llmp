@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "components/graph_io.h"
 #include "components/step.h"
 #include "execution/registry.h"
@@ -59,6 +60,8 @@
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 #include "providers/device_runtime.h"
+
+using llmp::test_support::Checked;
 
 namespace llmp {
 namespace {
@@ -90,10 +93,10 @@ class Gpu {
   std::uint32_t arch() const { return arch_; }
   const std::string& device_class() const { return device_class_; }
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     ASSERT_EQ(state, FenceState::kComplete);
@@ -102,21 +105,20 @@ class Gpu {
 
  private:
   Gpu() {
-    execution_ = std::move(providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     EXPECT_EQ(cudaMalloc(&pool_, kPoolBytes), cudaSuccess);
     EXPECT_EQ(cudaMalloc(&cublas_memory_, kCublasBytes), cudaSuccess);
-    cublas_ = std::move(
-        kg::CublasHandle::Create(0, *execution_, stream_,
-                                 {.base = reinterpret_cast<std::uintptr_t>(cublas_memory_),
-                                  .size = base::Bytes(kCublasBytes)})
-            .value());
-    launch_ = std::move(kg::LaunchContext::Create(0, *execution_, stream_,
-                                                  {.base = reinterpret_cast<std::uintptr_t>(pool_),
-                                                   .size = base::Bytes(kPoolBytes)},
-                                                  cublas_.get())
-                            .value());
-    registry_ = std::make_unique<ex::Registry>(ex::Registry::Create(kg::Implementations()).value());
+    cublas_ =
+        Checked(kg::CublasHandle::Create(0, *execution_, stream_,
+                                         {.base = reinterpret_cast<std::uintptr_t>(cublas_memory_),
+                                          .size = base::Bytes(kCublasBytes)}));
+    launch_ = Checked(kg::LaunchContext::Create(
+        0, *execution_, stream_,
+        {.base = reinterpret_cast<std::uintptr_t>(pool_), .size = base::Bytes(kPoolBytes)},
+        cublas_.get()));
+    registry_ =
+        std::make_unique<ex::Registry>(Checked(ex::Registry::Create(kg::Implementations())));
     cudaDeviceProp prop{};
     EXPECT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
     arch_ = static_cast<std::uint32_t>((prop.major * 10) + prop.minor);

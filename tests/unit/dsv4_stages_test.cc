@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "families/dsv4.h"
 #include "ggml-impl.h"  // ggml_rope_yarn_corr_dims
@@ -69,6 +70,8 @@
 #include "kernels/ggml/weighted_reduce.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -214,8 +217,8 @@ int ComputeCapability() {
 class Dsv4StagesTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const Bytes cublas = kg::CublasHandle::UpstreamWorkspace(ComputeCapability());
     auto handle = kg::CublasHandle::Create(0, *execution_, stream_,
                                            {.base = Allocate(cublas.value()), .size = cublas});
@@ -226,7 +229,7 @@ class Dsv4StagesTest : public ::testing::Test {
         0, *execution_, stream_, {.base = workspace, .size = Bytes(kWorkspace)}, cublas_.get());
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(512)));
   }
 
   void TearDown() override {
@@ -240,10 +243,10 @@ class Dsv4StagesTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -1516,7 +1519,7 @@ TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
 
 TEST_F(Dsv4StagesTest, TheRegistryDeclaresAndBindsTheStageImplementations) {
   const std::vector<llmp::execution::Implementation> declared = kg::Implementations();
-  const auto registry = llmp::execution::Registry::Create(declared).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(declared));
 
   const std::array<std::tuple<std::string_view, llmp::ir::OpKey, std::size_t>, 12> expected = {{
       {kg::kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert), 1},

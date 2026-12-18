@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/fusion_ranks.h"
 #include "execution/registry.h"
 #include "execution/sampling.h"
@@ -80,6 +81,8 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -251,9 +254,9 @@ class GgmlOpsTest : public ::testing::Test {
   static constexpr std::uint64_t kStaging = 64ULL << 20;
 
   void SetUp() override {
-    memory_ = std::move(llmp::providers::cuda::OpenDeviceMemory(0).value());
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    memory_ = Checked(llmp::providers::cuda::OpenDeviceMemory(0));
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     staging_ = Vmm(BackingKind::kHost, Bytes(kStaging));
   }
 
@@ -279,12 +282,12 @@ class GgmlOpsTest : public ::testing::Test {
         kind_class = i;
       }
     }
-    const auto reservation = memory_->Reserve(rounded).value();
-    const auto backing = memory_->Create(kind_class, rounded).value();
+    const auto reservation = Checked(memory_->Reserve(rounded));
+    const auto backing = Checked(memory_->Create(kind_class, rounded));
     EXPECT_TRUE(memory_->Map(reservation, Bytes(0), backing).has_value());
     EXPECT_TRUE(memory_->SetAccess(reservation, Bytes(0), rounded, Access::kReadWrite).has_value());
     mapped_.push_back({reservation, backing, rounded});
-    return memory_->RangeOf(reservation).value().base;
+    return Checked(memory_->RangeOf(reservation)).base;
   }
 
   std::uint64_t Allocate(Memory memory, std::size_t size) {
@@ -305,10 +308,10 @@ class GgmlOpsTest : public ::testing::Test {
 
   // Everything queued so far has run; the staging region is free again.
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -371,7 +374,7 @@ class GgmlOpsTest : public ::testing::Test {
       std::forward<Run>(run)();
       launched = recording.Take();
     }
-    const void* native = execution_->Submission(stream_).value().handle;
+    const void* native = Checked(execution_->Submission(stream_)).handle;
     for (const Event& launch : launched) {
       EXPECT_EQ(launch.stream, native) << launch.name;
     }
@@ -531,7 +534,7 @@ TEST_F(GgmlOpsTest, NormMulWrapperPreservesStandaloneLaunchesAndOutputs) {
   ASSERT_TRUE(launch);
   for (const std::int64_t width : {1, 1024}) {
     SCOPED_TRACE(width);
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     auto* c = arena.context();
     constexpr std::int64_t rows = 3;
     const auto values = Values(41, static_cast<std::size_t>(width * rows));
@@ -574,7 +577,7 @@ TEST_F(GgmlOpsTest, F16ApeRowsWidenExactlyAcrossMemoryDomains) {
     }
   }
   for (const auto memory : {Memory::kCudaMalloc, Memory::kDeviceVmm, Memory::kHostVmm}) {
-    auto arena = TensorArena::Create(8).value();
+    auto arena = Checked(TensorArena::Create(8));
     auto launch = Launcher();
     auto* rows =
         Place(memory, ggml_new_tensor_2d(arena.context(), GGML_TYPE_F16, kWidth, 8), source);
@@ -587,7 +590,7 @@ TEST_F(GgmlOpsTest, F16ApeRowsWidenExactlyAcrossMemoryDomains) {
 
 // Overlapping source rows are valid views, but cannot use cudaMemcpy2D.
 TEST_F(GgmlOpsTest, ContCopiesOverlappingRowsWithoutFaultingTheContext) {
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   auto* c = arena.context();
   auto launch = Launcher();
   ASSERT_TRUE(launch);
@@ -609,7 +612,7 @@ TEST_F(GgmlOpsTest, MulMatVecFWritesAFourNotEightByteOutputStride) {
   constexpr std::int64_t kColumns = 3;
   const auto weights = Halves(61, static_cast<std::size_t>(kWidth * kRowsOut), 0.1f);
   const auto input = Values(62, static_cast<std::size_t>(kWidth * kColumns));
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   auto* c = arena.context();
   auto launch = Launcher();
   ASSERT_TRUE(launch);
@@ -638,7 +641,7 @@ TEST_F(GgmlOpsTest, MulMatVecFWritesAFourNotEightByteOutputStride) {
 
 TEST_F(GgmlOpsTest, GroupedStoresMatchPrimitiveFullBuffersAndChangedCapturedIndices) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(256).value();
+  auto arena = Checked(TensorArena::Create(256));
   auto* c = arena.context();
   auto launch = Launcher();
   ASSERT_TRUE(launch);
@@ -754,7 +757,7 @@ TEST_F(GgmlOpsTest, GroupedStoresMatchPrimitiveFullBuffersAndChangedCapturedIndi
 class GgmlOpsMemoryTest : public GgmlOpsTest {
  protected:
   Outputs Run(Memory memory) {
-    auto arena = TensorArena::Create(128).value();
+    auto arena = Checked(TensorArena::Create(128));
     ggml_context* c = arena.context();
     auto launch = Launcher();
     Outputs out;
@@ -1174,7 +1177,7 @@ class GgmlOpsPlanMatchTest : public GgmlOpsTest {
 TEST_F(GgmlOpsPlanMatchTest, PrefillAndDecodeOperationsLaunchAsRecorded) {
   auto launch = Launcher();
   for (const std::int64_t n : {1, 16, 17, 32, 512}) {
-    auto arena = TensorArena::Create(64).value();
+    auto arena = Checked(TensorArena::Create(64));
     ggml_context* c = arena.context();
     const std::string rows = std::to_string(n) + " rows";
 
@@ -1275,7 +1278,7 @@ TEST_F(GgmlOpsPlanMatchTest, PrefillAndDecodeOperationsLaunchAsRecorded) {
 // 4 unfused).
 TEST_F(GgmlOpsPlanMatchTest, DecodeProductsLaunchAsRecordedFusedAndNot) {
   auto launch = Launcher();
-  auto arena = TensorArena::Create(64).value();
+  auto arena = Checked(TensorArena::Create(64));
   ggml_context* c = arena.context();
   ggml_tensor* x = At(ggml_new_tensor_1d(c, GGML_TYPE_F32, kWidth));
   ggml_tensor* ffn_x = At(ggml_new_tensor_1d(c, GGML_TYPE_F32, kFfn));
@@ -1357,7 +1360,7 @@ TEST_F(GgmlOpsPlanMatchTest, DecodeProductsLaunchAsRecordedFusedAndNot) {
 TEST_F(GgmlOpsPlanMatchTest, DecodeStepStartRecordsAsTheSample) {
   llmp::test_support::Recording recording;
   auto launch = Launcher();
-  auto arena = TensorArena::Create(64).value();
+  auto arena = Checked(TensorArena::Create(64));
   ggml_context* c = arena.context();
   ggml_tensor* x = At(ggml_new_tensor_1d(c, GGML_TYPE_F32, kWidth));
   ggml_tensor* norm_weight = At(ggml_new_tensor_1d(c, GGML_TYPE_F32, kWidth));
@@ -1398,7 +1401,7 @@ TEST_F(GgmlOpsPlanMatchTest, DecodeStepStartRecordsAsTheSample) {
   EXPECT_TRUE(recording.Take().empty());
 
   // Everything on the context's stream: the uploads are the provider's copies.
-  const void* native = execution_->Submission(stream_).value().handle;
+  const void* native = Checked(execution_->Submission(stream_)).handle;
   std::string outside;
   for (const Event& upload : uploads) {
     EXPECT_EQ(upload.kind, EventKind::kCopy);
@@ -1432,7 +1435,7 @@ TEST_F(GgmlOpsPlanMatchTest, DecodeStepStartRecordsAsTheSample) {
 TEST_F(GgmlOpsTest, TheRegistryDeclaresBindsAndRunsEveryNewImplementation) {
   const std::vector<llmp::execution::Implementation> declared =
       llmp::kernels::ggml::Implementations();
-  const auto registry = llmp::execution::Registry::Create(declared).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(declared));
   const std::array<std::pair<const char*, llmp::ir::OpKey>, 10> expected = {{
       {"ggml.get_rows", llmp::ir::Primitive(llmp::ir::Op::kGetRows)},
       {"ggml.set_rows", llmp::ir::Primitive(llmp::ir::Op::kCacheStore)},
@@ -1451,8 +1454,8 @@ TEST_F(GgmlOpsTest, TheRegistryDeclaresBindsAndRunsEveryNewImplementation) {
     EXPECT_EQ(registry.at(index).operation, operation) << name;
     const std::vector<llmp::execution::Choice> choices = {
         {.operation = operation, .implementation = name}};
-    const auto plan = llmp::execution::Plan::Build(registry, choices).value();
-    const auto bound = llmp::execution::Resolve(registry, plan).value();
+    const auto plan = Checked(llmp::execution::Plan::Build(registry, choices));
+    const auto bound = Checked(llmp::execution::Resolve(registry, plan));
     const auto kernel = llmp::kernels::ggml::Kernel::Bind(bound.at(0));
     ASSERT_TRUE(kernel.has_value()) << name;
     EXPECT_EQ(kernel->name(), name);
@@ -1467,10 +1470,10 @@ TEST_F(GgmlOpsTest, TheRegistryDeclaresBindsAndRunsEveryNewImplementation) {
 
   // A bound kernel runs its operation over its nodes, as the operation
   // does, and refuses the wrong number of nodes before any launch.
-  const auto swiglu =
-      llmp::kernels::ggml::Kernel::Bind(declared[registry.Find("ggml.swiglu").value_or(0)]).value();
+  const auto swiglu = Checked(
+      llmp::kernels::ggml::Kernel::Bind(declared[registry.Find("ggml.swiglu").value_or(0)]));
   EXPECT_EQ(swiglu.arity(), 1U);
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   ggml_context* c = arena.context();
   ggml_tensor* gate =
       Place(Memory::kDeviceVmm, ggml_new_tensor_1d(c, GGML_TYPE_F32, kFfn), Values(21, kFfn, 6.0f));
@@ -1537,7 +1540,7 @@ TEST_F(GgmlOpsTest, GemmaGeGluMatchesTanhGeluAcrossRowsViewsAndMemoryDomains) {
                                      std::numeric_limits<float>::max(),
                                      -std::numeric_limits<float>::max()};
   for (const auto memory : {Memory::kCudaMalloc, Memory::kDeviceVmm, Memory::kHostVmm}) {
-    auto arena = TensorArena::Create(192).value();
+    auto arena = Checked(TensorArena::Create(192));
     auto* c = arena.context();
     auto launch = Launcher();
     for (const std::int64_t width : {2112, 704}) {
@@ -1596,7 +1599,7 @@ TEST_F(GgmlOpsTest, GemmaGeGluMatchesTanhGeluAcrossRowsViewsAndMemoryDomains) {
 
 TEST_F(GgmlOpsTest, GemmaGeluUnaryAndRegistryUseTheTanhPrimitive) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   auto* c = arena.context();
   auto launch = Launcher();
   std::vector<float> input = Values(87, 2112 * 4, 8);
@@ -1622,14 +1625,14 @@ TEST_F(GgmlOpsTest, GemmaGeluUnaryAndRegistryUseTheTanhPrimitive) {
   auto* up = Place(Memory::kDeviceVmm, ggml_new_tensor_2d(c, GGML_TYPE_F32, 2112, 4),
                    Values(88, input.size()));
   auto* glu = Place(Memory::kDeviceVmm, ggml_geglu_split(c, x, up));
-  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(kg::Implementations()));
   const auto ix = registry.Find("ggml.geglu");
   ASSERT_TRUE(ix);
   const std::array<llmp::execution::Choice, 1> choices{
       {{.operation = llmp::ir::Primitive(llmp::ir::Op::kGlu), .implementation = "ggml.geglu"}}};
-  const auto plan = llmp::execution::Plan::Build(registry, choices).value();
-  const auto bound = llmp::execution::Resolve(registry, plan).value();
-  auto kernel = kg::Kernel::Bind(bound.at(0)).value();
+  const auto plan = Checked(llmp::execution::Plan::Build(registry, choices));
+  const auto bound = Checked(llmp::execution::Resolve(registry, plan));
+  auto kernel = Checked(kg::Kernel::Bind(bound.at(0)));
   const std::array<ggml_tensor*, 1> nodes{glu};
   Launched(kernel.Run(*launch, nodes), "GeGLU registry");
   const auto by_registry = Download(glu);
@@ -1642,7 +1645,7 @@ TEST_F(GgmlOpsTest, GemmaGeluUnaryAndRegistryUseTheTanhPrimitive) {
 
 TEST_F(GgmlOpsTest, GemmaFloatingGeGluFusionMatchesItsPrimitiveFallbackAndRefusesBatchFusion) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(48).value();
+  auto arena = Checked(TensorArena::Create(48));
   auto* c = arena.context();
   auto launch = Launcher();
   for (const std::int64_t width : {2112, 704}) {
@@ -1672,7 +1675,7 @@ TEST_F(GgmlOpsTest, GemmaFloatingGeGluFusionMatchesItsPrimitiveFallbackAndRefuse
         EXPECT_EQ(cudaEventCreate(&start), cudaSuccess);
         EXPECT_EQ(cudaEventCreate(&end), cudaSuccess);
         auto stream =
-            reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+            reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
         for (int i = 0; i < 8; ++i) {
           if (fused) {
             Launched(kg::MulMatVecGeGlu(*launch, gate, up, glu), "fusion warmup");
@@ -1711,13 +1714,13 @@ TEST_F(GgmlOpsTest, GemmaFloatingGeGluFusionMatchesItsPrimitiveFallbackAndRefuse
       const auto got = Download(glu);
       std::vector<double> reference(want.begin(), want.end());
       ExpectClose(got, reference, 3e-6, "fused versus primitive GeGLU");
-      const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+      const auto registry = Checked(llmp::execution::Registry::Create(kg::Implementations()));
       const std::array<llmp::execution::Choice, 1> choices{
           {{.operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
             .implementation = "ggml.mul_mat_geglu.mmvf_fused"}}};
-      const auto plan = llmp::execution::Plan::Build(registry, choices).value();
-      const auto bound = llmp::execution::Resolve(registry, plan).value();
-      auto kernel = kg::Kernel::Bind(bound.at(0)).value();
+      const auto plan = Checked(llmp::execution::Plan::Build(registry, choices));
+      const auto bound = Checked(llmp::execution::Resolve(registry, plan));
+      auto kernel = Checked(kg::Kernel::Bind(bound.at(0)));
       const std::array<ggml_tensor*, 3> nodes{gate, up, glu};
       Launched(kernel.Run(*launch, nodes), "fused GeGLU registry");
       EXPECT_EQ(Bits(Download(glu)), Bits(got));
@@ -1734,7 +1737,7 @@ TEST_F(GgmlOpsTest, GemmaFloatingGeGluFusionMatchesItsPrimitiveFallbackAndRefuse
 
 TEST_F(GgmlOpsTest, GemmaAdversarialOddRowsAndUpOverwritePreserveEveryElement) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   auto* c = arena.context();
   auto launch = Launcher();
   constexpr std::int64_t width = 257;
@@ -1795,7 +1798,7 @@ TEST_F(GgmlOpsTest, GemmaAdversarialOddRowsAndUpOverwritePreserveEveryElement) {
 
 TEST_F(GgmlOpsTest, GemmaAdversarialRefusalsSubmitNoGpuWorkOrOutputWrites) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   auto* c = arena.context();
   auto launch = Launcher();
   auto* gate = Place(Memory::kDeviceVmm, ggml_new_tensor_2d(c, GGML_TYPE_F32, 257, 3));
@@ -1850,7 +1853,7 @@ TEST_F(GgmlOpsTest, GemmaAdversarialRefusalsSubmitNoGpuWorkOrOutputWrites) {
   });
   EXPECT_TRUE(precision_events.empty());
   EXPECT_FALSE(launch->faulted());
-  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(kg::Implementations()));
   const std::array<llmp::execution::Choice, 1> wrong{
       {{.operation = llmp::ir::Primitive(llmp::ir::Op::kAdd), .implementation = "ggml.geglu"}}};
   EXPECT_FALSE(llmp::execution::Plan::Build(registry, wrong));
@@ -1858,7 +1861,7 @@ TEST_F(GgmlOpsTest, GemmaAdversarialRefusalsSubmitNoGpuWorkOrOutputWrites) {
 
 TEST_F(GgmlOpsTest, GemmaAdversarialF32AndBf16FusionPreserveBroadcastChannels) {
   namespace kg = llmp::kernels::ggml;
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   auto* c = arena.context();
   auto launch = Launcher();
   constexpr std::int64_t k = 64;
@@ -2077,7 +2080,7 @@ TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
         cases[r].first, SamplingKey{.seed = 99, .stream = r, .position = 1000 + r});
     words.insert(words.end(), packed.begin(), packed.end());
   }
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   auto* c = arena.context();
   auto* full =
       Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kHeadWidth, rows), host);
@@ -2183,7 +2186,7 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
         cases[r].top);
     words.insert(words.end(), packed.begin(), packed.end());
   }
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   auto* c = arena.context();
   auto* full =
       Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kHeadWidth, rows), host);
@@ -2199,7 +2202,7 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
   // logsumexp's (2, 3, 8, 9), which only round apart.
   for (std::int64_t r = 0; r < rows; ++r) {
     SCOPED_TRACE(r);
-    auto part = TensorArena::Create(4).value();
+    auto part = Checked(TensorArena::Create(4));
     auto* pc = part.context();
     auto* xs =
         ggml_view_2d(pc, full, kVocab, 1, full->nb[1], static_cast<std::size_t>(r) * full->nb[1]);
@@ -2351,9 +2354,9 @@ TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
           .seed = 1234 + k, .stream = 0, .position = static_cast<std::uint64_t>(d)};
       const auto packed = llmp::execution::PackSampleRow(cs.params, key);
       words.insert(words.end(), packed.begin(), packed.end());
-      host_draws.push_back(llmp::execution::Sample(row, cs.params, key, scratch).value());
+      host_draws.push_back(Checked(llmp::execution::Sample(row, cs.params, key, scratch)));
     }
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     auto* c = arena.context();
     auto* x =
         Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, cs.vocab, cs.draws), host);
@@ -2374,7 +2377,7 @@ TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
       std::int64_t d = 0;
       for (std::size_t i = 0; d < cs.draws; ++i) {
         const std::int64_t rows = std::min(kChunks[i % kChunks.size()], cs.draws - d);
-        auto part = TensorArena::Create(4).value();
+        auto part = Checked(TensorArena::Create(4));
         auto* pc = part.context();
         auto* xs =
             ggml_view_2d(pc, x, cs.vocab, rows, x->nb[1], static_cast<std::size_t>(d) * x->nb[1]);
@@ -2476,7 +2479,7 @@ TEST_F(GgmlOpsTest, SampleRowsRepeatsAtGemmaShapes) {
                                        -1, top);
     words.insert(words.end(), packed.begin(), packed.end());
   }
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   auto* c = arena.context();
   auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kVocab, rows), host);
   auto* params = Place(
@@ -2493,7 +2496,7 @@ TEST_F(GgmlOpsTest, SampleRowsRepeatsAtGemmaShapes) {
       std::vector<std::int32_t> got;
       for (std::int64_t d = 0; d < rows; d += chunk) {
         const std::int64_t n = std::min(chunk, rows - d);
-        auto part = TensorArena::Create(4).value();
+        auto part = Checked(TensorArena::Create(4));
         auto* pc = part.context();
         auto* xs = ggml_view_2d(pc, x, kVocab, n, x->nb[1], static_cast<std::size_t>(d) * x->nb[1]);
         auto* ps = ggml_view_2d(pc, params, llmp::kernels::ggml::kSampleRowWords, n, params->nb[1],
@@ -2531,7 +2534,7 @@ TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
   ASSERT_TRUE(launch);
   std::vector<llmp::execution::SamplingCandidate> scratch;
   const auto stream = static_cast<cudaStream_t>(
-      const_cast<void*>(execution_->Submission(stream_).value().handle));  // NOLINT
+      const_cast<void*>(Checked(execution_->Submission(stream_)).handle));  // NOLINT
   const std::array<SamplingParams, 4> requests = {{{.temperature = 0.7F, .top_p = 0.95F},
                                                    {.temperature = 0.7F},
                                                    {.temperature = 0.7F, .top_k = 40},
@@ -2549,7 +2552,7 @@ TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
               request, {.seed = 5, .stream = static_cast<std::uint64_t>(r), .position = 9});
           words.insert(words.end(), packed.begin(), packed.end());
         }
-        auto arena = TensorArena::Create(16).value();
+        auto arena = Checked(TensorArena::Create(16));
         auto* c = arena.context();
         auto* x =
             Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, vocab, rows), host);
@@ -2613,7 +2616,7 @@ TEST_F(GgmlOpsTest, ArgmaxReportsItsTime) {
   auto launch = Launcher();
   ASSERT_TRUE(launch);
   const auto stream = static_cast<cudaStream_t>(
-      const_cast<void*>(execution_->Submission(stream_).value().handle));  // NOLINT
+      const_cast<void*>(Checked(execution_->Submission(stream_)).handle));  // NOLINT
   for (const std::int64_t vocab : {128'256, 201'088, 262'144}) {
     for (const std::int64_t rows : {1, 4}) {
       std::vector<float> host;
@@ -2622,7 +2625,7 @@ TEST_F(GgmlOpsTest, ArgmaxReportsItsTime) {
             Row(71 + static_cast<std::uint64_t>(r), static_cast<std::size_t>(vocab), false);
         host.insert(host.end(), row.begin(), row.end());
       }
-      auto arena = TensorArena::Create(16).value();
+      auto arena = Checked(TensorArena::Create(16));
       auto* c = arena.context();
       auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, vocab, rows), host);
       auto* out = Place(Memory::kCudaMalloc, llmp::kernels::ggml::Argmax(c, x));
@@ -2687,7 +2690,7 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
       {.base = reinterpret_cast<std::uintptr_t>(scratch_ws), .size = scratch_bytes}, cublas->get());
   ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
   auto launch = std::move(*launch_res);
-  auto arena = TensorArena::Create(128).value();
+  auto arena = Checked(TensorArena::Create(128));
   auto* c = arena.context();
 
   auto make_vec = [](std::size_t n, float scale, float offset) {
@@ -2944,7 +2947,7 @@ TEST_F(GgmlOpsTest, MulMatTransposedWMatchesReference) {
   for (const Case& tc : cases) {
     if (cc < tc.min_cc) continue;
     SCOPED_TRACE(tc.name);
-    auto case_arena = TensorArena::Create(16).value();
+    auto case_arena = Checked(TensorArena::Create(16));
     ggml_context* case_c = case_arena.context();
 
     const std::int64_t raw_cols = tc.kv_rank + tc.extra_cols;
@@ -3039,7 +3042,7 @@ TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
   auto launch = Launcher();
 
   const auto run_case = [&](ggml_type w_type, std::int64_t k, std::int64_t n, bool broadcast_bias) {
-    auto arena = TensorArena::Create(32).value();
+    auto arena = Checked(TensorArena::Create(32));
     auto* ctx = arena.context();
     const std::size_t w_elems = static_cast<std::size_t>(k * n);
     const std::vector<float> wf = Values(910 + static_cast<std::uint64_t>(k + n), w_elems, 0.1f);
@@ -3127,7 +3130,7 @@ TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
   run_case(GGML_TYPE_F16, 80, 64, true);
 
   {
-    auto neg_arena = TensorArena::Create(16).value();
+    auto neg_arena = Checked(TensorArena::Create(16));
     auto* ctx = neg_arena.context();
     auto* tw = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 64));
     auto* tx = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 4));
@@ -3150,7 +3153,7 @@ TEST_F(GgmlOpsTest, MulMatAddBf16VecMatchesFp64AndEnforcesBitExactC1ToC12) {
 
 TEST_F(GgmlOpsTest, Router288GemvBenchmark) {
   auto launch = Launcher();
-  auto* stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  auto* stream = reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
   constexpr std::int64_t kK = 4096;
   constexpr std::int64_t kN = 288;
   constexpr int kRing = 24;  // 24 * 2.25 MiB = 54 MiB > L2
@@ -3161,7 +3164,7 @@ TEST_F(GgmlOpsTest, Router288GemvBenchmark) {
   ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
 
   for (const std::int64_t rows : {1, 4}) {
-    auto arena = TensorArena::Create(256).value();
+    auto arena = Checked(TensorArena::Create(256));
     auto* ctx = arena.context();
     const std::vector<float> wf = Values(951, static_cast<std::size_t>(kK * kN), 0.1f);
     std::vector<ggml_bf16_t> wb(wf.size());
@@ -3213,14 +3216,14 @@ TEST_F(GgmlOpsTest, Router288GemvBenchmark) {
 
 TEST_F(GgmlOpsTest, F16Vec128K128ParityAndBenchmark) {
   auto launch = Launcher();
-  auto* stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  auto* stream = reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
   constexpr std::int64_t kK = 128;
 
   // 1. Bit-exact 0.0F parity across M = 1..8 vs M = 1 for both N = 8192 (KDA f_b/g_b)
   //    and non-multiple-of-8 N = 131, both unfused (MulMatVecFRows) and fused bias
   //    (RunMulMatF16VecBias), plus FP64 accuracy check.
   for (const std::int64_t kN : {std::int64_t{8192}, std::int64_t{131}}) {
-    auto arena = TensorArena::Create(256).value();
+    auto arena = Checked(TensorArena::Create(256));
     auto* ctx = arena.context();
     const std::vector<float> wf = Values(961, static_cast<std::size_t>(kK * kN), 0.25f);
     std::vector<ggml_fp16_t> wh(wf.size());
@@ -3298,7 +3301,7 @@ TEST_F(GgmlOpsTest, F16Vec128K128ParityAndBenchmark) {
   ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
   ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
   for (const std::int64_t rows : {1, 2, 4, 5, 8}) {
-    auto arena = TensorArena::Create(256).value();
+    auto arena = Checked(TensorArena::Create(256));
     auto* ctx = arena.context();
     const std::vector<float> wf = Values(971, static_cast<std::size_t>(kK * kN), 0.1f);
     std::vector<ggml_fp16_t> wh(wf.size());
@@ -3360,7 +3363,7 @@ TEST_F(GgmlOpsTest, ContPermutedU16ParityAndBenchmark) {
   }};
   for (const ShapeCase& tc : cases) {
     SCOPED_TRACE(tc.name);
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     const std::size_t total = static_cast<std::size_t>(tc.ne0 * tc.ne1 * tc.ne2 * tc.ne3);
     std::vector<std::uint16_t> host_src(total);
@@ -3401,7 +3404,7 @@ TEST_F(GgmlOpsTest, ContPermutedU16ParityAndBenchmark) {
   constexpr std::int64_t kNe1 = 64;
   constexpr std::int64_t kNe2 = 8192;
   const std::size_t bytes = static_cast<std::size_t>(kNe0 * kNe1 * kNe2) * sizeof(std::uint16_t);
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   ggml_context* ctx = arena.context();
   void* d_src = nullptr;
   void* d_dst = nullptr;
@@ -3491,7 +3494,7 @@ TEST_F(GgmlOpsTest, MulMatTransposedW512x128x64ColdBenchmark) {
   std::uint64_t seed = 512;
   for (const ParityCase& tc : pcases) {
     SCOPED_TRACE(tc.name);
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     const std::size_t w_elems = static_cast<std::size_t>(tc.m * tc.k * tc.heads);
     const std::vector<float> wf = Values(seed++, w_elems, 0.2f);
@@ -3570,7 +3573,7 @@ TEST_F(GgmlOpsTest, MulMatTransposedW512x128x64ColdBenchmark) {
   ASSERT_EQ(cudaEventCreate(&ev0), cudaSuccess);
   ASSERT_EQ(cudaEventCreate(&ev1), cudaSuccess);
   for (const BenchShape& bs : bshapes) {
-    auto arena = TensorArena::Create(128).value();
+    auto arena = Checked(TensorArena::Create(128));
     ggml_context* ctx = arena.context();
     const std::size_t w_elems = static_cast<std::size_t>(bs.m * bs.k * bs.heads);
     const std::size_t x_elems = static_cast<std::size_t>(bs.k * bs.heads);
@@ -3635,7 +3638,7 @@ TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
   // Part A: End-to-end BoundGraph executor test (low-BW RouteKernel window
   // followed by 2.45 MB F16 Float16Vec256 GEMV, rows == 1).
   {
-    auto arena = TensorArena::Create(32).value();
+    auto arena = Checked(TensorArena::Create(32));
     ggml_context* ctx = arena.context();
     constexpr std::int64_t kK = 5120;
     constexpr std::int64_t kN = 240;  // 5120 * 240 * 2 = 2,457,600 B (~2.34 MiB)
@@ -3716,7 +3719,7 @@ TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
   constexpr int kWindowOps = 3;
   constexpr int kReplays = 16;
 
-  auto arena = TensorArena::Create(128).value();
+  auto arena = Checked(TensorArena::Create(128));
   ggml_context* ctx = arena.context();
 
   const auto logits_h = Values(801, static_cast<std::size_t>(kExperts), 1.0F);
@@ -3907,7 +3910,7 @@ TEST_F(GgmlOpsTest, L2PrefetchVerifyBatchAndScaledCap) {
   constexpr std::int64_t kUsed = 8;
 
   for (const std::int64_t rows : {4, 6, 8, 16, 17}) {
-    auto arena = TensorArena::Create(32).value();
+    auto arena = Checked(TensorArena::Create(32));
     ggml_context* ctx = arena.context();
 
     const auto logits_h = Values(901ULL + static_cast<std::uint64_t>(rows),
@@ -4054,7 +4057,7 @@ TEST_F(GgmlOpsTest, L2PrefetchForksWithRowInvariantStepAndSelectedCall) {
   constexpr std::int64_t kExperts = 64;
   constexpr std::int64_t kUsed = 4;
 
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   ggml_context* ctx = arena.context();
   const auto logits_h = Values(911, static_cast<std::size_t>(kExperts * kTestRows), 1.0F);
   const auto bias_h = Values(912, static_cast<std::size_t>(kExperts), 0.1F);
@@ -4125,7 +4128,7 @@ TEST_F(GgmlOpsTest, L2PrefetchForksWithRowInvariantStepAndSelectedCall) {
       .implementation = fake_sel_ptr,
       .call = std::make_unique<MockSelectedCall>(nullptr, 0),
   });
-  MockSelectedLaunch mock_launch(execution_->Submission(stream_).value());
+  MockSelectedLaunch mock_launch(Checked(execution_->Submission(stream_)));
 
   auto bound = llmp::kernels::ggml::BoundGraph::Bind(*registry, plan, selected, &mock_launch);
   ASSERT_TRUE(bound.has_value()) << bound.error().detail;
@@ -4143,7 +4146,7 @@ TEST_F(GgmlOpsTest, L2PrefetchDeferredJoinAcrossIntermediateStepBitExact) {
   ASSERT_TRUE(launch);
   const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
 
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   ggml_context* ctx = arena.context();
   constexpr std::int64_t kK = 1024;
   constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB
@@ -4249,7 +4252,7 @@ TEST_F(GgmlOpsTest, L2PrefetchExtendedLookaheadAndJoinBeforeConsumerBitExact) {
   ASSERT_TRUE(launch);
   const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
 
-  auto arena = TensorArena::Create(64).value();
+  auto arena = Checked(TensorArena::Create(64));
   ggml_context* ctx = arena.context();
   constexpr std::int64_t kK = 1024;
   constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB
@@ -4351,7 +4354,7 @@ TEST_F(GgmlOpsTest, L2PrefetchRunLanesRangeLookaheadIntoUnopenedRegionBitExact) 
   ASSERT_TRUE(launch->ConfigureLanes(1, Bytes(0)).has_value());
   const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
 
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   ggml_context* ctx = arena.context();
   constexpr std::int64_t kK = 1024;
   constexpr std::int64_t kN = 256;  // 1024 * 256 * 2 = 512 KiB

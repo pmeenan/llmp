@@ -17,6 +17,7 @@
 #include <tuple>
 #include <vector>
 
+#include "checked.h"
 #include "components/step.h"
 #include "engine/component_source.h"
 #include "execution/registry.h"
@@ -49,6 +50,8 @@
 #include "providers/device_runtime.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 namespace ex = llmp::kernels::exl3;
@@ -255,7 +258,7 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
   for (const auto& impl : (*pinned)->Implementations())
     EXPECT_EQ(impl.name.find(".row_tiles"), std::string::npos) << impl.name;
   // Lowering works at a row count the tiles take.
-  auto arena = kg::TensorArena::Create(128).value();
+  auto arena = Checked(kg::TensorArena::Create(128));
   auto product = Make(arena.context(), 40, 384, 640, Encoding::kF32, 4);
   EXPECT_TRUE((*source)->Lower(*find("exl3.device.linear.gemm.row_tiles"), product.node,
                                product.inputs, product.output));
@@ -468,7 +471,7 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
   const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
   ASSERT_TRUE(source);
   const auto declarations = (*source)->Implementations();
-  auto arena = kg::TensorArena::Create(128).value();
+  auto arena = Checked(kg::TensorArena::Create(128));
   for (const int bits : {2, 3}) {
     for (const auto output : {Encoding::kF16, Encoding::kF32}) {
       auto product = Make(arena.context(), 2, 384, 640, output, bits);
@@ -569,12 +572,12 @@ TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
   for (auto& variant : gemv.blocks)
     for (auto& output : variant)
       for (auto& rows : output) rows.fill(48);
-  auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true).value();
+  auto source = Checked(ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true));
   const auto declarations = source->Implementations();
   const auto impl = [&](std::string_view name) -> const llmp::execution::Implementation& {
     return *std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
   };
-  auto arena = kg::TensorArena::Create(128).value();
+  auto arena = Checked(kg::TensorArena::Create(128));
   for (int bits = 1; bits <= 8; ++bits) {
     auto product = Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::k3Inst);
     ASSERT_EQ(product.inputs[0].parts.size(), 3U);
@@ -607,7 +610,7 @@ TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
   EXPECT_FALSE(
       ex::DefaultGemmPlan(fmt::Codebook::k3Inst, missing, 1, 384, 512, 4, ex::Output::kF16));
   EXPECT_TRUE(ex::DefaultGemmPlan(fmt::Codebook::kMcg, missing, 1, 384, 512, 4, ex::Output::kF16));
-  for (const auto& fact : ex::SelectedSource(ex::FrozenCache::k40G).value()->Tuning(121))
+  for (const auto& fact : Checked(ex::SelectedSource(ex::FrozenCache::k40G))->Tuning(121))
     EXPECT_EQ(fact.weight_codebook, fmt::Codebook::kMcg);
 }
 
@@ -633,7 +636,7 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
     ForeignLaunch() : SelectedLaunch(nullptr, {}) {}
     bool faulted() const override { return false; }
   } foreign_launch;
-  auto arena = kg::TensorArena::Create(512).value();
+  auto arena = Checked(kg::TensorArena::Create(512));
   for (int bits = 1; bits <= 8; ++bits) {
     SCOPED_TRACE(bits);
     auto product = Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::kMul1);
@@ -706,7 +709,7 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
         for (auto& rate : output) rate.fill(capacity.sms);
     const auto source = ex::SelectedSource(ex::FrozenCache::k40G, {}, capacity);
     ASSERT_TRUE(source) << (source ? "" : source.error());
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     auto product = Make(arena.context(), 257, 2048, 6144, Encoding::kF32, 6);
     const auto declarations = (*source)->Implementations();
     const auto gemm = std::ranges::find(declarations, "exl3.pinned.40g.linear.gemm",
@@ -839,7 +842,7 @@ TEST(Exl3SelectedTest, GemvCapacityCannotBorrowPackedPinsFromAnotherSmCount) {
                                        &llmp::execution::Implementation::name);
   ASSERT_NE(gemm, declarations.end());
   ASSERT_NE(multi, declarations.end());
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   const auto a = Make(arena.context(), 16, 896, 4864, Encoding::kF32);
   const auto b = Make(arena.context(), 16, 896, 4864, Encoding::kF32);
   EXPECT_FALSE((*source)->Lower(*gemm, a.node, a.inputs, a.output));
@@ -1272,7 +1275,7 @@ TEST(Exl3SelectedTest, F32InputCompanionsRetainNativePartsAndAccountForConversio
   EXPECT_FALSE(std::ranges::any_of(declarations, [](const auto& item) {
     return item.name.ends_with("multi_linear.mgemm.f32_input");
   }));
-  auto arena = kg::TensorArena::Create(16).value();
+  auto arena = Checked(kg::TensorArena::Create(16));
   auto product = Make(arena.context(), 1, 896, 896, Encoding::kF32);
   auto old_call = (*source)->Lower(*native, product.node, product.inputs, product.output);
   ASSERT_TRUE(old_call) << llmp::test_support::Failed(old_call)->detail;
@@ -1311,14 +1314,14 @@ TEST(Exl3SelectedTest, F32InputCompanionsRetainNativePartsAndAccountForConversio
 
 TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
   for (const auto codebook : {fmt::Codebook::kMcg, fmt::Codebook::k3Inst, fmt::Codebook::kMul1}) {
-    auto capacity = ex::QueryPackedCapacity(0).value();
+    auto capacity = Checked(ex::QueryPackedCapacity(0));
     auto source = ex::SelectedSource(ex::FrozenCache::k40G, {}, capacity, true);
     ASSERT_TRUE(source);
     const auto declarations = (*source)->Implementations();
     const auto implementation = std::ranges::find(declarations, "exl3.device.linear.gemm.f32_input",
                                                   &llmp::execution::Implementation::name);
     ASSERT_NE(implementation, declarations.end());
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     auto product = Make(arena.context(), 1, 896, 896, Encoding::kF32, 4, codebook);
     product.inputs[1].desc.format.encoding = Encoding::kF32;
     product.inputs[1].desc.nb = ir::NaturalStrides(product.inputs[1].desc.format);
@@ -1342,8 +1345,8 @@ TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
       kg::TensorOf(part.tensor)->data =
           reinterpret_cast<void*>(allocate(ggml_nbytes(kg::TensorOf(part.tensor))));
     const auto scratch = allocate(needed);
-    auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-    const auto stream = execution->CreateStream().value();
+    auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    const auto stream = Checked(execution->CreateStream());
     auto launch = (*source)->Launch(
         0, *execution, stream,
         {.base = allocate((*source)->persistent_bytes()), .bytes = (*source)->persistent_bytes()});
@@ -1354,7 +1357,7 @@ TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
     // queued by the first eager run or before the first replay, never recorded.
     EXPECT_TRUE((*call)->capturable(**launch));
     {
-      const auto first = execution->Submission(stream).value();
+      const auto first = Checked(execution->Submission(stream));
       const auto ran = (*bound)->Run(first);
       ASSERT_TRUE(ran) << ran.error().detail;
     }
@@ -1373,10 +1376,10 @@ TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
     kg::TensorOf(product.inputs[1].tensor)->nb[0] -= 4;
     // Bind performs no operand work; retire the source's borrowed submission
     // and live context before releasing its actual buffers and provider stream.
-    const auto native = execution->Submission(stream).value();
-    const auto fence = execution->Record(stream).value();
+    const auto native = Checked(execution->Submission(stream));
+    const auto fence = Checked(execution->Record(stream));
     ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-    EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+    EXPECT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
     EXPECT_TRUE(execution->Release(fence));
     bound->reset();
     launch->reset();
@@ -1392,8 +1395,8 @@ TEST(Exl3SelectedTest, BiasCandidatesRequireTheSamePackedGeometryAsLowering) {
   const auto bias =
       std::ranges::find(declarations, "exl3.pinned.40g.bias_add", &execution::Implementation::name);
   ASSERT_NE(bias, declarations.end());
-  auto registry = execution::Registry::Create(declarations).value();
-  auto arena = kg::TensorArena::Create(4).value();
+  auto registry = Checked(execution::Registry::Create(declarations));
+  auto arena = Checked(kg::TensorArena::Create(4));
   const auto dense = [&](std::uint64_t rows) {
     kg::SelectedOperand value;
     value.desc.format = ir::Dense(Encoding::kF16, ir::ShapeOf({64, rows}));
@@ -1696,7 +1699,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, std::nullopt, std::nullopt, true));
 
   namespace execution = llmp::execution;
-  auto arena = kg::TensorArena::Create(16).value();
+  auto arena = Checked(kg::TensorArena::Create(16));
   auto product = Make(arena.context(), 1, 896, 896, Encoding::kF16, 4);
   const auto operand = [](std::uint8_t index, const kg::SelectedOperand& value) {
     const auto& f = value.desc.format;
@@ -1749,7 +1752,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                                     std::pair{1024, "exl3.device.linear.reconstruct_fused"},
                                     std::pair{4096, "exl3.device.linear.reconstruct_fused"}}) {
     SCOPED_TRACE(rows);
-    auto local = kg::TensorArena::Create(16).value();
+    auto local = Checked(kg::TensorArena::Create(16));
     auto at = Make(local.context(), rows, 896, 896, Encoding::kF16, 4);
     std::array at_operands{operand(0, at.inputs[0]), operand(1, at.inputs[1]),
                            operand(execution::kOutputOperand, at.output)};
@@ -1894,8 +1897,8 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
   ASSERT_NE(implementation, declarations.end()) << test.implementation;
   auto call = source->Lower(*implementation, test.node, test.inputs, test.outputs);
   ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
   const auto persistent = source->persistent_bytes();
   const auto locks = buffers.Take(persistent, 0xFF);
   auto launch = source->Launch(0, *execution, stream, {.base = locks, .bytes = persistent});
@@ -1904,7 +1907,7 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
   const auto scratch = needed == 0 ? 0 : buffers.Take(needed);
   auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
   ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
-  const auto native = execution->Submission(stream).value();
+  const auto native = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
   const auto download = [&](std::uint64_t address, std::uint64_t bytes) {
     std::vector<std::uint8_t> host(bytes);
@@ -2023,9 +2026,9 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
   }
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
-  EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   bound->reset();
   launch->reset();
@@ -2080,7 +2083,7 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
                      "GEMV F32 companion"}}) {
       SCOPED_TRACE(label);
       DeviceBuffers buffers;
-      auto arena = kg::TensorArena::Create(32).value();
+      auto arena = Checked(kg::TensorArena::Create(32));
       auto test = linear(buffers, arena, name, rows, f32_input, output);
       CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
     }
@@ -2088,7 +2091,7 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
     {
       SCOPED_TRACE("multi-GEMM");
       DeviceBuffers buffers;
-      auto arena = kg::TensorArena::Create(32).value();
+      auto arena = Checked(kg::TensorArena::Create(32));
       constexpr int kRows = 2;
       auto first = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
       auto second = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
@@ -2118,7 +2121,7 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
     {
       SCOPED_TRACE("sibling3-GEMM");
       DeviceBuffers buffers;
-      auto arena = kg::TensorArena::Create(48).value();
+      auto arena = Checked(kg::TensorArena::Create(48));
       constexpr int kRows = 4;
       constexpr int kN0 = 896, kN1 = 128, kN2 = 128;
       auto q = Make(arena.context(), kRows, kK, kN0, Encoding::kF32, 4);
@@ -2154,7 +2157,7 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
     {
       SCOPED_TRACE("bias add");
       DeviceBuffers buffers;
-      auto arena = kg::TensorArena::Create(8).value();
+      auto arena = Checked(kg::TensorArena::Create(8));
       constexpr int kRows = 5, kWidth = 128;
       const auto dense = [&](std::uint64_t rows) {
         kg::SelectedOperand value;
@@ -2203,9 +2206,9 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
   const auto source = *created;
   const auto declarations = source->Implementations();
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
 
   DeviceBuffers buffers;
@@ -2285,7 +2288,7 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
   constexpr int kK = 896, kN = 896;
   // 1. Multi-GEMM case
   {
-    auto arena = kg::TensorArena::Create(64).value();
+    auto arena = Checked(kg::TensorArena::Create(64));
     constexpr int kRows = 2;
     auto a1 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
     auto a2 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
@@ -2320,7 +2323,7 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
 
   // 2. Sibling3-GEMM case
   {
-    auto arena = kg::TensorArena::Create(96).value();
+    auto arena = Checked(kg::TensorArena::Create(96));
     constexpr int kRows = 4;
     constexpr int kN0 = 896, kN1 = 128, kN2 = 128;
     auto qa = Make(arena.context(), kRows, kK, kN0, Encoding::kF32, 4);
@@ -2362,9 +2365,9 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
                     in_b, out_ops_b);
   }
 
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
-  EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch->reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -2536,7 +2539,7 @@ TEST(Exl3SelectedTest, MoeFusedPromptScratchSkipsAboveMaxExperts) {
   constexpr int kWidth = 512;
   constexpr int kHidden = 256;
   auto lower_for = [&](int experts) {
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     auto make_trellis = [&](int k, int n) {
       kg::SelectedOperand op;
       op.desc.format = {.encoding = Encoding::kExl3Trellis,
@@ -2611,7 +2614,7 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
                                                 &llmp::execution::Implementation::name);
   ASSERT_NE(implementation, declarations.end());
 
-  auto arena = kg::TensorArena::Create(16).value();
+  auto arena = Checked(kg::TensorArena::Create(16));
   // 1.5-bpw (bits=1, half_bit=true) Mul1 decode at a GEMV-eligible wide matrix
   // (n >= 4096): previously failed Bind because GemvCoresident omitted half_bit
   // and queried unavailable integer 1-bpw Mul1.
@@ -2642,15 +2645,15 @@ TEST(Exl3SelectedTest, HalfBitMul1GemvBindsAndRuns) {
   }
   const auto needed = (*call)->scratch_bytes();
   const auto scratch = allocate(needed);
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
   auto launch = (*source)->Launch(
       0, *execution, stream,
       {.base = allocate((*source)->persistent_bytes()), .bytes = (*source)->persistent_bytes()});
   ASSERT_TRUE(launch);
   auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
   ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
-  const auto submission = execution->Submission(stream).value();
+  const auto submission = Checked(execution->Submission(stream));
   const auto ran = (*bound)->Run(submission);
   ASSERT_TRUE(ran) << ran.error().detail;
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -2831,7 +2834,7 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
   constexpr int kHidden = 256;
   constexpr float kLimit = 10.0F;
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   auto make_trellis = [&](int k, int n) {
     kg::SelectedOperand op;
     op.desc.format = {.encoding = Encoding::kExl3Trellis,
@@ -2948,9 +2951,9 @@ TEST(Exl3SelectedTest, HeavyMoeSwiGluClampValidationAndExecution) {
     kg::TensorOf(inputs[5].tensor)->data = rw_dev;
   }
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream));
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
   auto launch = (*source)->Launch(
@@ -3027,7 +3030,7 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
   constexpr int kHidden = 256;
   constexpr float kLimit = 10.0F;
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   auto make_trellis = [&](int k, int n) {
     kg::SelectedOperand op;
     op.desc.format = {.encoding = Encoding::kExl3Trellis,
@@ -3143,9 +3146,9 @@ TEST(Exl3SelectedTest, MoeFusedIsCapturableWithoutHeavyAndReplaysAt36Tokens) {
     kg::TensorOf(inputs[5].tensor)->data = rw_dev;
   }
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
@@ -3242,7 +3245,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
   namespace pl = llmp::planner;
   auto declarations = (*source)->Implementations();
   for (auto& impl : kg::Implementations()) declarations.push_back(std::move(impl));
-  const auto registry = llmp::execution::Registry::Create(std::move(declarations)).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(std::move(declarations)));
   const pl::DeviceFacts device{.device_class = std::format("sm_{}", arch), .arch = arch};
 
   auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
@@ -3270,9 +3273,9 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
     return (na == 0.0 || nb == 0.0) ? 0.0 : dot / (std::sqrt(na) * std::sqrt(nb));
   };
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
@@ -3310,7 +3313,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
           Encoding::kF32, ir::ShapeOf({static_cast<unsigned>(kK), static_cast<unsigned>(m)})));
       const auto y = b.MatMul(w, x);
       b.Output(y);
-      return std::move(b).Finish().value();
+      return Checked(std::move(b).Finish());
     };
 
     // m = 64 (< 128) must fall back to F16 even with candidate_numerics.
@@ -3352,7 +3355,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
     EXPECT_EQ(mxfp8_node.Params<ir::ProductParams>().arithmetic, ir::ProductArithmetic::kMxfp8F32);
 
     // Lower, bind, and execute both F16 baseline and MXFP8 candidate on GPU.
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     kg::SelectedOperand w_op;
     w_op.desc.format = {
         .encoding = Encoding::kExl3Trellis,
@@ -3481,7 +3484,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
       const auto d = b.MatMulId(wd, act, ids);
       const auto y = b.ExpertReduce(d, rw, ids, {});
       b.Output(y);
-      return std::move(b).Finish().value();
+      return Checked(std::move(b).Finish());
     };
 
     const auto f16_plan = pl::Plan(build_moe(), registry, device, pl::Policy{});
@@ -3513,7 +3516,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseAndMoeFusedEndToEndParity) {
     EXPECT_EQ(fp8_node.Params<ir::MoeExpertsParams>().glu.arithmetic,
               ir::ProductArithmetic::kMxfp8F32);
 
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     const auto make_trellis = [&](int k_dim, int n_dim) {
       kg::SelectedOperand op;
       op.desc.format = {
@@ -3643,7 +3646,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
   namespace pl = llmp::planner;
   auto declarations = (*source)->Implementations();
   for (auto& impl : kg::Implementations()) declarations.push_back(std::move(impl));
-  const auto registry = llmp::execution::Registry::Create(std::move(declarations)).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(std::move(declarations)));
   const pl::DeviceFacts device{.device_class = std::format("sm_{}", arch), .arch = arch};
 
   auto free_dev = [](void* p) { EXPECT_EQ(cudaFree(p), cudaSuccess); };
@@ -3657,9 +3660,9 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
     return p;
   };
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
@@ -3685,7 +3688,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
         b.Weight(wf, ir::WeightRef{.component = 1, .role = static_cast<std::uint16_t>(i)});
     b.Output(b.MatMul(w, x));
   }
-  auto graph = std::move(b).Finish().value();
+  auto graph = Checked(std::move(b).Finish());
 
   pl::Policy with_mxfp8;
   with_mxfp8.numerical_candidates.push_back(ir::NumericalChange::kMxfp8ProductInput);
@@ -3721,7 +3724,7 @@ TEST(Exl3SelectedTest, Mxfp8DenseSiblingSharingParity) {
     return rng * 0x2545F4914F6CDD1DULL;
   };
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   std::array<kg::SelectedOperand, 3> w_ops{};
   void* w1_trellis_dev = nullptr;
   for (std::size_t i = 0; i < kNs.size(); ++i) {
@@ -3956,7 +3959,7 @@ TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
   }
   auto source = ex::DeviceSelectedSource(0);
   ASSERT_TRUE(source) << source.error();
-  const auto registry = llmp::execution::Registry::Create((*source)->Implementations()).value();
+  const auto registry = Checked(llmp::execution::Registry::Create((*source)->Implementations()));
 
   constexpr int kWidth = 256;
   constexpr int kHidden = 128;
@@ -4042,9 +4045,9 @@ TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
     allocations.emplace_back(p, free_dev);
     return p;
   };
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(submission.handle);
   const std::uint64_t persist_bytes = (*source)->persistent_bytes();
   void* persist_dev = alloc(persist_bytes);
@@ -4062,7 +4065,7 @@ TEST(Exl3SelectedTest, MoeFusedAccumulateOutCapabilityAndParity) {
     return rng * 2685821657736338717ULL;
   };
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   const auto make_trellis = [&](int k_dim, int n_dim) {
     kg::SelectedOperand op;
     op.desc.format = {
@@ -4224,9 +4227,9 @@ TEST(Exl3SelectedTest, Mxfp8PrequantizedDirectProducerParity) {
     GTEST_SKIP() << "device lacks HW FP8 / block-scaled MMA for MXFP8";
   }
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream_id = execution->CreateStream().value();
-  const auto submission = execution->Submission(stream_id).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream_id = Checked(execution->CreateStream());
+  const auto submission = Checked(execution->Submission(stream_id));
   auto* const cuda_stream = static_cast<cudaStream_t>(submission.handle);
 
   auto source = ex::DeviceSelectedSource(0);
@@ -4289,7 +4292,7 @@ TEST(Exl3SelectedTest, Mxfp8PrequantizedDirectProducerParity) {
   constexpr int kM = 128;
   constexpr int kK = 512;
   constexpr int kN = 256;
-  auto arena = kg::TensorArena::Create(128).value();
+  auto arena = Checked(kg::TensorArena::Create(128));
 
   const auto make_weight = [&]() {
     kg::SelectedOperand w_op;
@@ -4588,8 +4591,8 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
   const auto source = *created;
   const auto declarations = source->Implementations();
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
   DeviceBuffers buffers;
   const auto persistent = source->persistent_bytes();
   const auto locks = buffers.Take(persistent, 0xFF);
@@ -4628,7 +4631,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
   // 1. Kind::kGemv (m = 1, 896 x 896 @ 4-bit = 401,408 B).
   {
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     auto p = Make(arena.context(), 1, 896, 896, Encoding::kF32, 4);
     assign_parts(p);
     const auto impl = find_impl("exl3.device.linear.gemv");
@@ -4649,7 +4652,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
   // 2. Kind::kGemm: 12 MiB dense linear (4096 x 6144 @ 4-bit, <= 64 MiB) uses full max_weight_bytes
   // without a hardcoded 4 MiB cap, and clamps cleanly when max_weight_bytes is smaller.
   {
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     auto p = Make(arena.context(), 4, 4096, 6144, Encoding::kF32, 4);
     assign_parts(p);
     const auto impl = find_impl("exl3.device.linear.gemm");
@@ -4674,7 +4677,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
   // 3. Kind::kGemm huge vocab lm_head (4096 x 65536 @ 4-bit = 128 MiB > 64 MiB) is skipped.
   {
-    auto arena = kg::TensorArena::Create(32).value();
+    auto arena = Checked(kg::TensorArena::Create(32));
     auto p = Make(arena.context(), 1, 4096, 65536, Encoding::kF32, 4);
     assign_parts(p);
     const auto impl = find_impl("exl3.device.linear.gemm");
@@ -4691,7 +4694,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
   // 4. Kind::kMulti (2 x 896 x 896 @ 4-bit).
   {
-    auto arena = kg::TensorArena::Create(64).value();
+    auto arena = Checked(kg::TensorArena::Create(64));
     auto a1 = Make(arena.context(), 2, 896, 896, Encoding::kF32, 4);
     auto a2 = Make(arena.context(), 2, 896, 896, Encoding::kF32, 4);
     assign_parts(a1);
@@ -4728,7 +4731,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
   // 5. Kind::kSibling (3 x 896 x {896, 128, 128} @ 4-bit).
   {
-    auto arena = kg::TensorArena::Create(96).value();
+    auto arena = Checked(kg::TensorArena::Create(96));
     auto q = Make(arena.context(), 4, 896, 896, Encoding::kF32, 4);
     auto k = Make(arena.context(), 4, 896, 128, Encoding::kF32, 4);
     auto v = Make(arena.context(), 4, 896, 128, Encoding::kF32, 4);
@@ -4761,7 +4764,7 @@ TEST(Exl3SelectedTest, PrefetchSpansCoversDenseKindsAndSkipsHugeLmHeadAndMoeCoop
 
   // 6. Kind::kCoop (exl3.device.moe.coop) returns 0 spans.
   {
-    auto arena = kg::TensorArena::Create(64).value();
+    auto arena = Checked(kg::TensorArena::Create(64));
     constexpr int kWidth = 256, kHidden = 256, kExperts = 4, kTopK = 2, kTokens = 1;
     const auto make_trellis = [&](int k_dim, int n_dim) {
       kg::SelectedOperand op;

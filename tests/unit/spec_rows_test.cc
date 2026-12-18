@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "ggml.h"
 #include "kernels/ggml/implementations.h"
@@ -55,6 +56,8 @@
 #include "kernels/paging/paging.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -102,14 +105,14 @@ void Launched(const std::expected<void, KernelFailure>& result, const std::strin
 class SpecRowsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(4096).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(4096)));
   }
 
   void TearDown() override {
@@ -122,10 +125,10 @@ class SpecRowsTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -145,7 +148,7 @@ class SpecRowsTest : public ::testing::Test {
       ASSERT_EQ(cudaFree(device_.back()), cudaSuccess);
       device_.pop_back();
     }
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(4096).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(4096)));
   }
 
   std::uint64_t Allocate(std::size_t bytes) {

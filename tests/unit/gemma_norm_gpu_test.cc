@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
@@ -24,6 +25,8 @@
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/tensors.h"
 #include "providers/cuda/cuda_device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 namespace kg = llmp::kernels::ggml;
@@ -113,7 +116,7 @@ class GemmaNormGpu : public ::testing::Test {
   void Operand(bool rope, std::size_t width, bool reversed = false, std::size_t heads = 4,
                std::size_t tokens = 6, float freq_base = 10000.0f, float freq_scale = 1.0f,
                int original_context = 262144) {
-    arenas.push_back(std::make_unique<kg::TensorArena>(kg::TensorArena::Create(16).value()));
+    arenas.push_back(std::make_unique<kg::TensorArena>(Checked(kg::TensorArena::Create(16))));
     auto* c = arenas.back()->context();
     const auto dimension = static_cast<std::int64_t>(width);
     const auto head_count = static_cast<std::int64_t>(heads);

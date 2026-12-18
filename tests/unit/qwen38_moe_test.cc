@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "ggml.h"
 #include "kernels/ggml/capabilities.h"
@@ -59,6 +60,8 @@
 #include "legacy_stream.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -211,13 +214,13 @@ std::vector<float> Normal(std::int64_t seed, std::size_t n, float scale) {
 class Qwen38MoeTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = Allocate(kWorkspace), .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
     auto registry = llmp::execution::Registry::Create(kg::Implementations());
     ASSERT_TRUE(registry.has_value());
     registry_ = std::make_unique<llmp::execution::Registry>(std::move(*registry));
@@ -264,10 +267,10 @@ class Qwen38MoeTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }

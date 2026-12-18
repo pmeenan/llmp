@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "expected_error.h"
 #include "ggml.h"
@@ -49,6 +50,8 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+
+using llmp::test_support::Checked;
 
 // GGML's launcher, called directly to provoke a launch error, and its
 // error hook (ggml_support.cu), to leave an error pending.
@@ -150,9 +153,9 @@ std::vector<std::uint32_t> Bits(const std::vector<float>& values) {
 class GgmlKernelsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    memory_ = std::move(llmp::providers::cuda::OpenDeviceMemory(0).value());
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    memory_ = Checked(llmp::providers::cuda::OpenDeviceMemory(0));
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     staging_ = Vmm(BackingKind::kHost, Bytes(16ULL << 20));
   }
 
@@ -178,12 +181,12 @@ class GgmlKernelsTest : public ::testing::Test {
         kind_class = i;
       }
     }
-    const auto reservation = memory_->Reserve(rounded).value();
-    const auto backing = memory_->Create(kind_class, rounded).value();
+    const auto reservation = Checked(memory_->Reserve(rounded));
+    const auto backing = Checked(memory_->Create(kind_class, rounded));
     EXPECT_TRUE(memory_->Map(reservation, Bytes(0), backing).has_value());
     EXPECT_TRUE(memory_->SetAccess(reservation, Bytes(0), rounded, Access::kReadWrite).has_value());
     mapped_.push_back({reservation, backing, rounded});
-    return memory_->RangeOf(reservation).value().base;
+    return Checked(memory_->RangeOf(reservation)).base;
   }
 
   std::uint64_t Allocate(Memory memory, std::size_t size) {
@@ -204,10 +207,10 @@ class GgmlKernelsTest : public ::testing::Test {
 
   // Everything queued so far has run.
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -297,7 +300,7 @@ class GgmlMemoryTest : public GgmlKernelsTest {
     Upload(weight_at, weight.data(), weight.size() * sizeof(float));
     Upload(matrix_at, matrix.data(), matrix.size() * sizeof(ggml_fp16_t));
 
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* context = arena.context();
     ggml_tensor* x = ggml_new_tensor_2d(context, GGML_TYPE_F32, kWidth, kRows);
     ggml_tensor* w = ggml_new_tensor_1d(context, GGML_TYPE_F32, kWidth);
@@ -435,7 +438,7 @@ TEST_F(GgmlKernelsTest, LaunchesUseTheProvidersContextAndStreamOrder) {
   EXPECT_TRUE(launch->UsesStream(*execution_, stream_));
   FaultingExecution other_provider(*execution_);
   EXPECT_FALSE(launch->UsesStream(other_provider, stream_));
-  const auto other_stream = execution_->CreateStream().value();
+  const auto other_stream = Checked(execution_->CreateStream());
   EXPECT_FALSE(launch->UsesStream(*execution_, other_stream));
   ASSERT_TRUE(execution_->DestroyStream(other_stream).has_value());
   CUcontext current = nullptr;
@@ -450,7 +453,7 @@ TEST_F(GgmlKernelsTest, LaunchesUseTheProvidersContextAndStreamOrder) {
   const std::uint64_t rows = Allocate(Memory::kDeviceVmm, kWidth * sizeof(float));
   const std::uint64_t out = Allocate(Memory::kDeviceVmm, kWidth * sizeof(float));
   std::vector<float> ones(kWidth, 3.0f);
-  auto arena = TensorArena::Create(4).value();
+  auto arena = Checked(TensorArena::Create(4));
   ggml_tensor* x = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, kWidth);
   TensorArena::Bind(x, rows);
   ggml_tensor* norm = ggml_rms_norm(arena.context(), x, 0.0f);
@@ -508,7 +511,7 @@ class GgmlStaleMemoryDeathTest : public GgmlKernelsTest {
     const Mapped input = mapped_.back();
     const std::uint64_t out = Allocate(Memory::kDeviceVmm, kWidth * sizeof(float));
     auto launch = Launcher();
-    auto arena = TensorArena::Create(4).value();
+    auto arena = Checked(TensorArena::Create(4));
     ggml_tensor* x = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, kWidth);
     TensorArena::Bind(x, rows);
     ggml_tensor* norm = ggml_rms_norm(arena.context(), x, kEps);
@@ -565,7 +568,7 @@ TEST_F(GgmlKernelsTest, WhatDoesNotFitIsRefusedAndALaunchErrorIsAFault) {
   constexpr std::int64_t kChannels = 70000;
   const std::uint64_t rows = Allocate(Memory::kDeviceVmm, kChannels * sizeof(float));
   const std::uint64_t normed = Allocate(Memory::kDeviceVmm, kChannels * sizeof(float));
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   ggml_tensor* x = ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, 1, 1, kChannels);
   TensorArena::Bind(x, rows);
   ggml_tensor* norm = ggml_rms_norm(arena.context(), x, kEps);
@@ -597,7 +600,7 @@ TEST_F(GgmlKernelsTest, WhatDoesNotFitIsRefusedAndALaunchErrorIsAFault) {
 
   // Operands GGML's launchers would abort on, or index past: none is
   // launched. Nothing here reaches the device, so one address serves all.
-  auto shapes = TensorArena::Create(32).value();
+  auto shapes = Checked(TensorArena::Create(32));
   ggml_context* context = shapes.context();
   ggml_tensor* empty = ggml_new_tensor_1d(context, GGML_TYPE_F32, 0);
   ggml_tensor* strided = ggml_new_tensor_1d(context, GGML_TYPE_F32, 2 * (kWidth + 1));
@@ -757,7 +760,7 @@ class GgmlPlanTest : public GgmlKernelsTest {
     Upload(intermediate_at, poison.data(), bytes);
     Upload(output_at, poison.data(), bytes);
 
-    auto arena = TensorArena::Create(4).value();
+    auto arena = Checked(TensorArena::Create(4));
     ggml_context* context = arena.context();
     ggml_tensor* x = ggml_new_tensor_2d(context, GGML_TYPE_F32, shape.width, shape.rows);
     ggml_tensor* w = ggml_new_tensor_1d(context, GGML_TYPE_F32, shape.width);
@@ -801,12 +804,12 @@ const char* const kUnfused = "ggml.rms_norm_mul.unfused";
 llmp::execution::Plan NormPlan(const llmp::execution::Registry& registry, const char* name) {
   const std::vector<llmp::execution::Choice> choices = {
       {.operation = llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMul), .implementation = name}};
-  return llmp::execution::Plan::Build(registry, choices).value();
+  return Checked(llmp::execution::Plan::Build(registry, choices));
 }
 
 TEST_F(GgmlPlanTest, EachSelectionIsExactAcrossMemoryAndCloseToTheReference) {
   const auto registry =
-      llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations()).value();
+      Checked(llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations()));
   std::size_t candidates = 0;
   for (std::size_t i = 0; i < registry.size(); ++i) {
     candidates +=
@@ -860,7 +863,7 @@ TEST_F(GgmlPlanTest, EachSelectionIsExactAcrossMemoryAndCloseToTheReference) {
 TEST_F(GgmlPlanTest, AStaleOrForeignImplementationSelectsNoKernel) {
   using llmp::execution::PlanError;
   const auto registry =
-      llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations()).value();
+      Checked(llmp::execution::Registry::Create(llmp::kernels::ggml::Implementations()));
 
   // A plan made in a build whose fused implementation had another GGML
   // tree (BP-S2): stale here, and never run as the unfused one.
@@ -868,7 +871,7 @@ TEST_F(GgmlPlanTest, AStaleOrForeignImplementationSelectsNoKernel) {
   for (auto& implementation : older) {
     implementation.revision = "0000";
   }
-  const auto old_registry = llmp::execution::Registry::Create(older).value();
+  const auto old_registry = Checked(llmp::execution::Registry::Create(older));
   const auto stale = llmp::execution::Resolve(registry, NormPlan(old_registry, kFused));
   ASSERT_FALSE(stale.has_value());
   EXPECT_EQ(stale.error().error, PlanError::kStale);
@@ -884,7 +887,7 @@ TEST_F(GgmlPlanTest, AStaleOrForeignImplementationSelectsNoKernel) {
                          .revision = "1",
                          .build = "1",
                          .variant = "1"});
-  const auto module_registry = llmp::execution::Registry::Create(with_module).value();
+  const auto module_registry = Checked(llmp::execution::Registry::Create(with_module));
   const auto unsupported =
       llmp::execution::Resolve(registry, NormPlan(module_registry, "module.rms_norm_mul.other"));
   ASSERT_FALSE(unsupported.has_value());
@@ -894,11 +897,11 @@ TEST_F(GgmlPlanTest, AStaleOrForeignImplementationSelectsNoKernel) {
 
   // A bound kernel refuses operands it cannot take, before any launch: the
   // unfused norm needs memory of its own.
-  const auto unfused = llmp::execution::Resolve(registry, NormPlan(registry, kUnfused)).value();
-  const auto kernel = llmp::kernels::ggml::RmsNormMulKernel::Bind(unfused.at(0)).value();
+  const auto unfused = Checked(llmp::execution::Resolve(registry, NormPlan(registry, kUnfused)));
+  const auto kernel = Checked(llmp::kernels::ggml::RmsNormMulKernel::Bind(unfused.at(0)));
   EXPECT_EQ(kernel.name(), kUnfused);
   const std::uint64_t rows = Allocate(Memory::kDeviceVmm, 3 * kWidth * sizeof(float));
-  auto arena = TensorArena::Create(4).value();
+  auto arena = Checked(TensorArena::Create(4));
   ggml_tensor* x = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, kWidth);
   ggml_tensor* w = ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, kWidth);
   TensorArena::Bind(x, rows);

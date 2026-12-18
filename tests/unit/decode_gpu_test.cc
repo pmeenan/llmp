@@ -55,6 +55,7 @@
 #include <utility>
 #include <vector>
 
+#include "checked.h"
 #include "execution/registry.h"
 #include "expected_error.h"
 #include "format/encoding.h"
@@ -82,6 +83,8 @@
 #include "kernels/reference/exec.h"
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -212,7 +215,7 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     f.params.group = 64;
     f.params.ring_signs = true;
   }
-  const format::PartList extents = format::PartsOf(f).value();
+  const format::PartList extents = Checked(format::PartsOf(f));
   for (const format::PartExtent& e : extents.parts()) {
     w.roles.push_back(e.role);
     std::vector<std::byte> bytes(e.bytes);
@@ -2395,7 +2398,7 @@ TEST_F(DecodeGpuTest, I16SeparatePreparationRetainsRawFallbackBlocks) {
                           .x_stride = k,
                           .y = y.as<float>() + 1,
                           .y_stride = outputs};
-  const auto bytes = decode::i16::WorkspaceBytes(product).value();
+  const auto bytes = Checked(decode::i16::WorkspaceBytes(product));
   const Buffer original(static_cast<std::size_t>(bytes + 16));
   const Buffer separate(static_cast<std::size_t>(bytes + 16));
   original.Fill(0xa5);
@@ -2457,7 +2460,7 @@ TEST_F(DecodeGpuTest, I16SchedulesReturnDotOneBits) {
                                     .x_stride = k,
                                     .y = y.as<float>(),
                                     .y_stride = outputs};
-      const auto bytes = decode::i16::WorkspaceBytes(product).value();
+      const auto bytes = Checked(decode::i16::WorkspaceBytes(product));
       const Buffer payload(static_cast<std::size_t>(bytes));
       // A cudaMemcpy from pageable memory may return before its DMA lands, and
       // the non-blocking stream below does not wait for the legacy stream.
@@ -2676,6 +2679,120 @@ TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
             ASSERT_LE(std::abs(got[j] - d.sum),
                       Bound(d, Tolerance(DecoderId::kFp8ScaledSplit, false, k)))
                 << "row " << r << " output " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
+// The FP8 vector and vector-GLU products across output counts that put a
+// thin last wave on any device (F29): on sm_80..89 Fp8Sm86VectorKernel's
+// wave-balanced form, whose blocks each take every grid-th tile, runs on
+// some of these and the plain form on the rest. Either way every output is
+// written exactly once with the one-row product's bits, and nothing past the
+// outputs is touched.
+TEST_F(DecodeGpuTest, Fp8VectorWaveSweepCoversEveryOutputWithTheOneRowBits) {
+  int device = 0;
+  int sms = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), cudaSuccess);
+  ASSERT_GT(sms, 0);
+  constexpr std::uint64_t kK = 512;
+  constexpr std::uint64_t kMaxM = 16;
+  // 16 outputs per SM per step: the four-row kernel's tile, a multiple of
+  // the others'.
+  const std::uint64_t step = 16 * static_cast<std::uint64_t>(sms);
+  const std::uint64_t n = step * kMaxM;
+  constexpr float kSentinel = -12345.0F;
+  for (const bool per_tensor : {false, true}) {
+    const auto br = per_tensor ? static_cast<std::uint32_t>(n) : 128U;
+    const auto bc = per_tensor ? static_cast<std::uint32_t>(kK) : 128U;
+    const auto wg =
+        Upload(MakeWeight(DecoderId::kFp8ScaledSplit, kK, n, 1, rng_, false, 1, br, bc));
+    const auto wu =
+        Upload(MakeWeight(DecoderId::kFp8ScaledSplit, kK, n, 1, rng_, false, 1, br, bc));
+    const Inputs x = MakeInputs(4, kK, rng_);
+    // Whole tiles, and five outputs short of them: in every instance's last
+    // tile one warp is partial, and in a four-warp tile the next starts
+    // past the outputs.
+    for (std::uint64_t i = 0; i < 2 * kMaxM; ++i) {
+      const std::uint64_t outputs = (step * ((i / 2) + 1)) - ((i % 2) * 5);
+      const std::uint64_t y_stride = outputs + 3;
+      for (const bool glu : {false, true}) {
+        SCOPED_TRACE(std::format("{} N {} {}", per_tensor ? "per_tensor" : "block128", outputs,
+                                 glu ? "glu" : "vector"));
+        const auto run = [&](const Inputs& in, const Buffer& y) {
+          if (glu) {
+            return decode::RunVectorGlu({.gate = wg->weight(),
+                                         .up = wu->weight(),
+                                         .outputs = outputs,
+                                         .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                         .x = in.device->as<float>(),
+                                         .rows = in.rows,
+                                         .x_stride = in.stride,
+                                         .y = y.as<float>(),
+                                         .y_stride = y_stride},
+                                        nullptr);
+          }
+          return decode::RunVector({.weight = wg->weight(),
+                                    .outputs = outputs,
+                                    .x = in.device->as<float>(),
+                                    .rows = in.rows,
+                                    .x_stride = in.stride,
+                                    .y = y.as<float>(),
+                                    .y_stride = y_stride},
+                                   nullptr);
+        };
+        std::vector<std::vector<float>> alone(4);
+        for (std::uint64_t r = 0; r < 4; ++r) {
+          Inputs one;
+          one.rows = 1;
+          one.stride = x.stride;
+          one.host.assign(x.row(r), x.row(r) + x.stride);
+          one.device = std::make_unique<Buffer>(one.host);
+          const Buffer y(std::vector<float>(y_stride, kSentinel));
+          ASSERT_TRUE(run(one, y).has_value());
+          alone[r] = y.Get<float>();
+          for (std::uint64_t j = 0; j < outputs; ++j) {
+            ASSERT_TRUE(std::isfinite(alone[r][j]) && alone[r][j] != kSentinel)
+                << "row " << r << " output " << j;
+          }
+          for (std::uint64_t j = outputs; j < y_stride; ++j) {
+            ASSERT_EQ(alone[r][j], kSentinel) << "row " << r << " past " << j;
+          }
+          for (std::uint64_t j = 0; j < outputs; j += 211) {
+            const Dot dg = DotOf(wg->row(0, j), x.row(r), kK);
+            const double bound = Bound(dg, Tolerance(DecoderId::kFp8ScaledSplit, false, kK));
+            if (!glu) {
+              ASSERT_LE(std::abs(alone[r][j] - dg.sum), bound) << "row " << r << " output " << j;
+              continue;
+            }
+            const Dot du = DotOf(wu->row(0, j), x.row(r), kK);
+            const double want = (dg.sum / (1.0 + std::exp(-dg.sum))) * du.sum;
+            const double glu_bound = (bound * (std::abs(du.sum) + 1.0)) +
+                                     (Bound(du, Tolerance(DecoderId::kFp8ScaledSplit, false, kK)) *
+                                      (std::abs(dg.sum) + 1.0)) +
+                                     (1e-4 * std::abs(want)) + 1e-5;
+            ASSERT_LE(std::abs(alone[r][j] - want), glu_bound) << "row " << r << " output " << j;
+          }
+        }
+        for (const std::uint64_t rows : {std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4}}) {
+          SCOPED_TRACE(std::format("rows {}", rows));
+          Inputs some;
+          some.rows = rows;
+          some.stride = x.stride;
+          some.host.assign(x.row(0), x.row(0) + (rows * x.stride));
+          some.device = std::make_unique<Buffer>(some.host);
+          const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+          ASSERT_TRUE(run(some, y).has_value());
+          const std::vector<float> together = y.Get<float>();
+          for (std::uint64_t r = 0; r < rows; ++r) {
+            for (std::uint64_t j = 0; j < y_stride; ++j) {
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]),
+                        std::bit_cast<std::uint32_t>(alone[r][j]))
+                  << "row " << r << " output " << j;
+            }
           }
         }
       }
@@ -4099,7 +4216,7 @@ TEST_F(DecodeGpuTest, Exl3RingRowsUnrotatedAndRotated) {
                    .ring_signs = c.ring_signs},
         .layout = Layout::kSplit,
         .shape = format::ShapeOf(std::array<std::uint64_t, 2>{c.k, 16}).value()};
-    const auto extents = format::PartsOf(host.format).value();
+    const auto extents = Checked(format::PartsOf(host.format));
     const std::uint64_t words_per_group =
         1ULL + ((static_cast<std::uint64_t>(c.group) * c.k_bits) / 16ULL);
     for (const format::PartExtent& e : extents.parts()) {
@@ -4644,7 +4761,7 @@ TEST_F(DecodeGpuTest, MatricesOfOneWeightAndGroupedEdges) {
 
     std::vector<decode::Operand> operands;
     const auto other = Upload(MakeWeight(id, k + decode::DecoderKMultiple(id), kN, 1, rng_));
-    operands.push_back(decode::OperandOf(other->weight()).value());
+    operands.push_back(Checked(decode::OperandOf(other->weight())));
     for (std::uint64_t m = 0; m < kMatrices; ++m) {
       const auto op = decode::OperandOf(w->weight(m));
       ASSERT_TRUE(op.has_value()) << op.error();
@@ -4837,7 +4954,7 @@ HostWeight PackedOneBit(DecoderId id, std::uint64_t k, std::uint64_t n) {
               .layout = Layout::kGgmlBlocks,
               .shape = ir::ShapeOf({k, n})};
   h.roles = {PartRole::kData};
-  h.bytes.emplace_back(format::PartsOf(h.format).value()[0].bytes);
+  h.bytes.emplace_back(Checked(format::PartsOf(h.format))[0].bytes);
   return h;
 }
 void ExactPackedGather(const HostWeight& h) {
@@ -4949,7 +5066,7 @@ TEST_F(DecodeGpuTest, OneBitRangeSafeF32ProductsAndAdmission) {
         if (!decode::DecoderHasMma(id)) {
           EXPECT_FALSE(RunProduct(decode::Template::kMatrix, *w, x, y, kOutputs));
           const Buffer experts(
-              std::vector<decode::Operand>{decode::OperandOf(w->weight()).value()});
+              std::vector<decode::Operand>{Checked(decode::OperandOf(w->weight()))});
           const Worklist work = WorklistOf({Iota(static_cast<std::int32_t>(rows))}, {0});
           ASSERT_TRUE(decode::RunGrouped({.format = w->format,
                                           .experts = experts.as<decode::Operand>(),
@@ -4991,7 +5108,7 @@ TEST_F(DecodeGpuTest, OneBitRangeSafeF32ProductsAndAdmission) {
 }
 
 TEST_F(DecodeGpuTest, OneBitCapabilitiesExcludeUnimplementedMmaAndExpansion) {
-  const auto registry = execution::Registry::Create(decode::Implementations()).value();
+  const auto registry = Checked(execution::Registry::Create(decode::Implementations()));
   for (const auto id : {DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
     const std::array operands = {
         execution::OperandFormat{
@@ -5172,7 +5289,7 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
           },
           2 * (kN / 2), 3);
     }
-    const decode::Operand op = decode::OperandOf(w->weight()).value();
+    const decode::Operand op = Checked(decode::OperandOf(w->weight()));
     const Buffer table(std::vector<decode::Operand>{op, op});
     const Worklist work = WorklistOf({Iota(37), {0, 1, 2}}, {0, 37});
     check(
@@ -5271,9 +5388,9 @@ TEST_F(DecodeGpuTest, SelectedGroupedAdaptersRunActOrderExperts) {
   const std::uint64_t outputs = kTokens * kUsedSlots * kN;
   constexpr float kFill = -77.0f;
   const ir::WeightRef ref{.stage = 0, .component = 2, .role = 8, .expert_array = true};
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
   const auto check = [&](const Buffer& y, std::string_view what) {
     SCOPED_TRACE(what);
     const auto got = y.Get<float>();
@@ -5296,14 +5413,14 @@ TEST_F(DecodeGpuTest, SelectedGroupedAdaptersRunActOrderExperts) {
   };
   for (const bool resident : {false, true}) {
     SCOPED_TRACE(resident ? "resident" : "routed");
-    auto source = resident ? decode::DecodeResidentSelectedSource().value()
-                           : decode::GroupedSelectedSource().value();
+    auto source = resident ? Checked(decode::DecodeResidentSelectedSource())
+                           : Checked(decode::GroupedSelectedSource());
     const auto impls = source->Implementations();
     const auto at = std::ranges::find(impls, "llmp.decode.grouped.affine.permuted_split",
                                       &execution::Implementation::name);
     ASSERT_NE(at, impls.end());
-    auto launch = source->Launch(0, *execution, stream, {}).value();
-    auto arena = kg::TensorArena::Create(16).value();
+    auto launch = Checked(source->Launch(0, *execution, stream, {}));
+    auto arena = Checked(kg::TensorArena::Create(16));
     std::array<kg::SelectedOperand, 3> inputs{};
     auto& weight = inputs[0];
     weight.desc.format = w->format;
@@ -5387,11 +5504,11 @@ TEST_F(DecodeGpuTest, SelectedGroupedAdaptersRunActOrderExperts) {
 
 TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryDecoder) {
   namespace kg = llmp::kernels::ggml;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   const auto implementations = source->Implementations();
   constexpr std::uint64_t rows = 3, batch2 = 4, batch3 = 2;
   for (const auto decoder : kDecoders) {
@@ -5401,7 +5518,7 @@ TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryD
     const auto weight = Upload(MakeWeight(decoder, k, kN, 2, rng_));
     const auto x = MakeInputs(rows * batch2 * batch3, k, rng_);
     Buffer y(kN * rows * batch2 * batch3 * sizeof(float));
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     std::array inputs{SelectedWeight(arena, *weight),
                       SelectedActivation(arena, ir::ShapeOf({k, rows, batch2, batch3}),
                                          Encoding::kF32, GGML_TYPE_F32, x.device->as<void>())};
@@ -5450,9 +5567,9 @@ TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryD
       }
     }
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5466,12 +5583,12 @@ TEST_F(DecodeGpuTest, SelectedPrimitiveInterleavedRowsLowerExecuteAndReplay) {
   namespace co = llmp::components;
   namespace pl = llmp::planner;
   namespace kn = llmp::kernels;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   constexpr std::uint64_t k = 256, groups = 3, activation_bytes = 1U << 20;
   const ir::WeightRef ref_weight{.stage = 0, .component = 7, .role = 0};
   const pl::DeviceFacts device{
@@ -5490,7 +5607,7 @@ TEST_F(DecodeGpuTest, SelectedPrimitiveInterleavedRowsLowerExecuteAndReplay) {
       });
       for (const auto& impl : source->Implementations())
         if (impl.name == name) implementations.push_back(impl);
-      auto registry = execution::Registry::Create(std::move(implementations)).value();
+      auto registry = Checked(execution::Registry::Create(std::move(implementations)));
       ir::Builder builder;
       builder.SetOwner(0);
       const auto w = builder.Weight(weight->format, ref_weight);
@@ -5538,8 +5655,8 @@ TEST_F(DecodeGpuTest, SelectedPrimitiveInterleavedRowsLowerExecuteAndReplay) {
           registry, {}, {.selected_source = source.get()}));
       auto bound = selected.call->Bind(*selected.implementation, *launch, {});
       ASSERT_TRUE(bound) << Failed(bound)->detail;
-      auto foreign_source = decode::ProductsSelectedSource().value();
-      auto foreign_launch = foreign_source->Launch(0, *execution, stream, {}).value();
+      auto foreign_source = Checked(decode::ProductsSelectedSource());
+      auto foreign_launch = Checked(foreign_source->Launch(0, *execution, stream, {}));
       EXPECT_FALSE(selected.call->Bind(*selected.implementation, *foreign_launch, {}));
       auto stale = *selected.implementation;
       stale.variant += " altered";
@@ -5586,9 +5703,9 @@ TEST_F(DecodeGpuTest, SelectedPrimitiveInterleavedRowsLowerExecuteAndReplay) {
       EXPECT_EQ(cudaGraphDestroy(captured_graph), cudaSuccess);
     }
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5597,10 +5714,10 @@ TEST_F(DecodeGpuTest, SelectedPrimitiveInterleavedRowsLowerExecuteAndReplay) {
 TEST_F(DecodeGpuTest, SelectedInterleavedRowsRefuseShortStaleAndAliasedBindings) {
   namespace kg = llmp::kernels::ggml;
   namespace kn = llmp::kernels;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   const auto implementations = source->Implementations();
   const auto at = std::ranges::find(implementations, "llmp.decode.vector.bf16.dense",
                                     &execution::Implementation::name);
@@ -5608,7 +5725,7 @@ TEST_F(DecodeGpuTest, SelectedInterleavedRowsRefuseShortStaleAndAliasedBindings)
   constexpr std::uint64_t k = 256, rows = 3, groups = 2;
   const auto weight = Upload(MakeWeight(DecoderId::kBf16Dense, k, kN, groups, rng_));
   Buffer x(k * rows * groups * sizeof(float)), y(kN * rows * groups * sizeof(float));
-  auto arena = kg::TensorArena::Create(16).value();
+  auto arena = Checked(kg::TensorArena::Create(16));
   auto input = SelectedActivation(arena, ir::ShapeOf({k, rows, groups}), Encoding::kF32,
                                   GGML_TYPE_F32, x.as<void>());
   input.desc.nb = {4, k * groups * 4, k * 4, k * groups * rows * 4};
@@ -5657,9 +5774,9 @@ TEST_F(DecodeGpuTest, SelectedInterleavedRowsRefuseShortStaleAndAliasedBindings)
   auto alias = source->Lower(*at, node, alias_inputs, alias_outputs);
   ASSERT_TRUE(alias) << Failed(alias)->detail;
   EXPECT_FALSE((*alias)->Bind(*at, *launch, {}));  // exact descriptor identity is still an alias
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(launch->stream().handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5667,11 +5784,11 @@ TEST_F(DecodeGpuTest, SelectedInterleavedRowsRefuseShortStaleAndAliasedBindings)
 
 TEST_F(DecodeGpuTest, SelectedResidentRowsExecuteBatchedTablesForEveryDecoder) {
   namespace kg = llmp::kernels::ggml;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::RowsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::RowsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   const auto implementations = source->Implementations();
   const std::vector<std::int32_t> ids{-1, 0, 135, 5, 5, 0, 136, -1, 7, 2};
   Buffer id_buffer(ids);
@@ -5680,7 +5797,7 @@ TEST_F(DecodeGpuTest, SelectedResidentRowsExecuteBatchedTablesForEveryDecoder) {
     const auto k = KFor(decoder);
     const auto weight = Upload(MakeWeight(decoder, k, kN, 2, rng_));
     Buffer y(k * ids.size() * sizeof(float));
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     std::array inputs{SelectedWeight(arena, *weight),
                       SelectedActivation(arena, ir::ShapeOf({5, 2}), Encoding::kI32, GGML_TYPE_I32,
                                          id_buffer.as<void>())};
@@ -5709,9 +5826,9 @@ TEST_F(DecodeGpuTest, SelectedResidentRowsExecuteBatchedTablesForEveryDecoder) {
                                       ? 0.0f
                                       : weight->row(i / 5, static_cast<std::uint64_t>(ids[i]))[j]);
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5719,11 +5836,11 @@ TEST_F(DecodeGpuTest, SelectedResidentRowsExecuteBatchedTablesForEveryDecoder) {
 
 TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders) {
   namespace kg = llmp::kernels::ggml;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   constexpr std::uint64_t k = 256, rows = 3, batches = 4;
   const auto x = MakeInputs(rows * batches, k, rng_);
   Buffer y(kN * rows * batches * sizeof(float));
@@ -5736,7 +5853,7 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
     SCOPED_TRACE(impl.name);
     const auto gate = Upload(MakeWeight(declaration->gate, k, kN, 2, rng_));
     const auto up = Upload(MakeWeight(declaration->up, k, kN, 2, rng_));
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     const auto gate_operand = SelectedWeight(arena, *gate);
     const auto up_operand = SelectedWeight(arena, *up);
     auto input = SelectedActivation(arena, ir::ShapeOf({k, rows, batches}), Encoding::kF32,
@@ -5817,9 +5934,9 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
       EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
     }
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5832,11 +5949,11 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
 // whose gate and up hold different layouts is refused.
 TEST_F(DecodeGpuTest, SelectedNvfp4IntegerScaleAtomsCheckWorkspaceAndGluLayout) {
   namespace kg = llmp::kernels::ggml;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::ProductsSelectedSource(Encoding::kNvfp4).value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::ProductsSelectedSource(Encoding::kNvfp4));
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   constexpr std::uint64_t k = 256, n = 256, rows = 3;
   const auto x = MakeInputs(rows, k, rng_);
   std::size_t seen = 0;
@@ -5852,7 +5969,7 @@ TEST_F(DecodeGpuTest, SelectedNvfp4IntegerScaleAtomsCheckWorkspaceAndGluLayout) 
     const bool glu = declaration->tmpl == decode::Template::kVectorGlu;
     const auto gate = Upload(MakeWeight(declaration->gate, k, n, 1, rng_));
     const auto up = Upload(MakeWeight(declaration->up, k, n, 1, rng_));
-    auto arena = kg::TensorArena::Create(16).value();
+    auto arena = Checked(kg::TensorArena::Create(16));
     const auto gate_operand = SelectedWeight(arena, *gate);
     const auto up_operand = SelectedWeight(arena, *up);
     Buffer y(n * rows * sizeof(float));
@@ -5914,9 +6031,9 @@ TEST_F(DecodeGpuTest, SelectedNvfp4IntegerScaleAtomsCheckWorkspaceAndGluLayout) 
       EXPECT_FALSE((*mixed_call)->Bind(impl, *launch, {.base = base, .bytes = bytes}));
   }
   EXPECT_EQ(seen, 4U);  // product and GLU, int8 and FP4 input
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -5929,11 +6046,11 @@ TEST_F(DecodeGpuTest, SelectedNvfp4IntegerScaleAtomsCheckWorkspaceAndGluLayout) 
 // binding refused it, "selected product operand ranges overlap").
 TEST_F(DecodeGpuTest, SelectedGluBindsOneSharedInputOrder) {
   namespace kg = llmp::kernels::ggml;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   constexpr std::uint64_t k = 256 + 32, rows = 3;
   const auto x = MakeInputs(rows, k, rng_);
   std::size_t ran = 0;
@@ -5962,7 +6079,7 @@ TEST_F(DecodeGpuTest, SelectedGluBindsOneSharedInputOrder) {
         for (const auto& g : gate->parts)
           if (g.role == PartRole::kInputOrder) part = g;
     const auto run = [&](const DeviceWeight& up_weight) {
-      auto arena = kg::TensorArena::Create(16).value();
+      auto arena = Checked(kg::TensorArena::Create(16));
       auto input = SelectedActivation(arena, ir::ShapeOf({k, rows}), Encoding::kF32, GGML_TYPE_F32,
                                       x.device->as<void>());
       input.desc.nb = {4, x.stride * 4, x.stride * rows * 4, x.stride * rows * 4};
@@ -6009,9 +6126,9 @@ TEST_F(DecodeGpuTest, SelectedGluBindsOneSharedInputOrder) {
     ++ran;
   }
   EXPECT_GE(ran, 1U);
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -6022,12 +6139,12 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesOptionalAndStackedRowInterleavedScal
   namespace co = llmp::components;
   namespace pl = llmp::planner;
   namespace kn = llmp::kernels;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::DecodeResidentSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
-  auto registry = execution::Registry::Create(source->Implementations()).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::DecodeResidentSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
+  auto registry = Checked(execution::Registry::Create(source->Implementations()));
   constexpr std::uint64_t k = 256, rows = 3, activation_bytes = 1U << 20;
   const ir::WeightRef ref_weight{.stage = 0, .component = 7, .role = 0};
   const pl::DeviceFacts device{
@@ -6116,9 +6233,9 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesOptionalAndStackedRowInterleavedScal
       }
     }
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -6129,12 +6246,12 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesWholeWeightRegroupedProducts) {
   namespace co = llmp::components;
   namespace pl = llmp::planner;
   namespace kn = llmp::kernels;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::DecodeResidentSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
-  auto registry = execution::Registry::Create(source->Implementations()).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::DecodeResidentSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
+  auto registry = Checked(execution::Registry::Create(source->Implementations()));
   constexpr std::uint64_t n = 128, groups = 2, rows = 3, activation_bytes = 1U << 20;
   const ir::WeightRef ref_weight{.stage = 0, .component = 7, .role = 0};
   const pl::DeviceFacts device{
@@ -6264,9 +6381,9 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesWholeWeightRegroupedProducts) {
     }
   }
 
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -6277,15 +6394,15 @@ TEST_F(DecodeGpuTest, CombinedRegistryExecutesBatchedNativeFallbacks) {
   namespace co = llmp::components;
   namespace pl = llmp::planner;
   namespace kn = llmp::kernels;
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::DecodeResidentSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::DecodeResidentSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   auto implementations = kg::Implementations();
   auto decoders = source->Implementations();
   implementations.insert(implementations.end(), decoders.begin(), decoders.end());
-  auto registry = execution::Registry::Create(std::move(implementations)).value();
+  auto registry = Checked(execution::Registry::Create(std::move(implementations)));
   const pl::DeviceFacts device{
       .device_class = "sm_121", .arch = arch_, .features = execution::kBf16Mma};
   constexpr std::uint64_t rows = 3, batches = 2, activation_bytes = 1U << 20;
@@ -6376,9 +6493,9 @@ TEST_F(DecodeGpuTest, CombinedRegistryExecutesBatchedNativeFallbacks) {
       }
     }
   }
-  const auto fence = execution->Record(stream).value();
+  const auto fence = Checked(execution->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(execution->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
@@ -9908,11 +10025,11 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   Buffer d_out_clean(kTokens * kUsed * kW * sizeof(float));
   Buffer d_out_after_clobber(kTokens * kUsed * kW * sizeof(float));
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::DecodeResidentSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::DecodeResidentSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   const auto impls = source->Implementations();
   const auto glu_it = std::ranges::find(impls, "llmp.decode.grouped_glu.affine.split",
                                         &execution::Implementation::name);
@@ -9921,7 +10038,7 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   ASSERT_NE(glu_it, impls.end());
   ASSERT_NE(down_it, impls.end());
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   auto make_w = [&](const auto& uw, std::uint16_t role) {
     kg::SelectedOperand op{};
     op.desc.format = uw.format;
@@ -9956,15 +10073,15 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
   glu_node.params = ir::ToBytes(glu_p);
   const std::array glu_in{make_w(*gate, 8), make_w(*up, 9), op_x, op_ids};
   const std::array glu_out{op_glu};
-  auto glu_call = source->Lower(*glu_it, glu_node, glu_in, glu_out).value();
+  auto glu_call = Checked(source->Lower(*glu_it, glu_node, glu_in, glu_out));
 
   ir::Node down_node;
   down_node.key = ir::Primitive(ir::Op::kMatMulId);
   down_node.nsrc = 3;
   down_node.nout = 1;
   const std::array down_in{make_w(*down, 10), op_glu, op_ids};
-  auto down_call1 = source->Lower(*down_it, down_node, down_in, std::array{op_out1}).value();
-  auto down_call2 = source->Lower(*down_it, down_node, down_in, std::array{op_out2}).value();
+  auto down_call1 = Checked(source->Lower(*down_it, down_node, down_in, std::array{op_out1}));
+  auto down_call2 = Checked(source->Lower(*down_it, down_node, down_in, std::array{op_out2}));
 
   const std::uint64_t scratch = std::max(glu_call->scratch_bytes(), down_call1->scratch_bytes());
   Buffer workspace(scratch + 256);
@@ -9972,9 +10089,9 @@ TEST_F(DecodeGpuTest, ResidentRouteScratchCacheInvalidatesOnInterveningStep) {
       (reinterpret_cast<std::uintptr_t>(workspace.as<void>()) + 255U) & ~std::uintptr_t{255U};
   const llmp::kernels::SelectedWorkspace ws{.base = base, .bytes = scratch};
 
-  auto bound_glu = glu_call->Bind(*glu_it, *launch, ws).value();
-  auto bound_down1 = down_call1->Bind(*down_it, *launch, ws).value();
-  auto bound_down2 = down_call2->Bind(*down_it, *launch, ws).value();
+  auto bound_glu = Checked(glu_call->Bind(*glu_it, *launch, ws));
+  auto bound_down1 = Checked(down_call1->Bind(*down_it, *launch, ws));
+  auto bound_down2 = Checked(down_call2->Bind(*down_it, *launch, ws));
 
   // 1) Adjacent gate_up -> down (uses cached route).
   ASSERT_TRUE(bound_glu->Run(native).has_value());
@@ -10143,11 +10260,11 @@ TEST_F(DecodeGpuTest, GroupedResidentFusedDownMatchesStandaloneFallback) {
   Buffer d_out_desc_only(kTokens * kUsed * kW * sizeof(float));
   Buffer d_out_standalone(kTokens * kUsed * kW * sizeof(float));
 
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  const auto native = execution->Submission(stream).value();
-  auto source = decode::DecodeResidentSelectedSource().value();
-  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto execution = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(execution->CreateStream());
+  const auto native = Checked(execution->Submission(stream));
+  auto source = Checked(decode::DecodeResidentSelectedSource());
+  auto launch = Checked(source->Launch(0, *execution, stream, {}));
   const auto impls = source->Implementations();
   const auto glu_it = std::ranges::find(impls, "llmp.decode.grouped_glu.affine.split.rows",
                                         &execution::Implementation::name);
@@ -10156,7 +10273,7 @@ TEST_F(DecodeGpuTest, GroupedResidentFusedDownMatchesStandaloneFallback) {
   ASSERT_NE(glu_it, impls.end());
   ASSERT_NE(down_it, impls.end());
 
-  auto arena = kg::TensorArena::Create(32).value();
+  auto arena = Checked(kg::TensorArena::Create(32));
   auto make_w = [&](const auto& uw, std::uint16_t role) {
     kg::SelectedOperand op{};
     op.desc.format = uw.format;
@@ -10192,16 +10309,16 @@ TEST_F(DecodeGpuTest, GroupedResidentFusedDownMatchesStandaloneFallback) {
                                    .hidden = static_cast<std::uint32_t>(kF)};
   glu_node.params = ir::ToBytes(glu_p);
   const std::array glu_in{make_w(*gate, 8), make_w(*up, 9), op_x, op_ids};
-  auto glu_call = source->Lower(*glu_it, glu_node, glu_in, std::array{op_glu}).value();
+  auto glu_call = Checked(source->Lower(*glu_it, glu_node, glu_in, std::array{op_glu}));
 
   ir::Node down_node;
   down_node.key = ir::Primitive(ir::Op::kMatMulId);
   down_node.nsrc = 3;
   down_node.nout = 1;
   const std::array down_in{make_w(*down, 10), op_glu, op_ids};
-  auto down_fused = source->Lower(*down_it, down_node, down_in, std::array{op_out_fused}).value();
-  auto down_desc = source->Lower(*down_it, down_node, down_in, std::array{op_out_desc}).value();
-  auto down_solo = source->Lower(*down_it, down_node, down_in, std::array{op_out_solo}).value();
+  auto down_fused = Checked(source->Lower(*down_it, down_node, down_in, std::array{op_out_fused}));
+  auto down_desc = Checked(source->Lower(*down_it, down_node, down_in, std::array{op_out_desc}));
+  auto down_solo = Checked(source->Lower(*down_it, down_node, down_in, std::array{op_out_solo}));
 
   const std::uint64_t scratch = std::max(glu_call->scratch_bytes(), down_fused->scratch_bytes());
   Buffer workspace(scratch + 256);
@@ -10212,10 +10329,10 @@ TEST_F(DecodeGpuTest, GroupedResidentFusedDownMatchesStandaloneFallback) {
   // First down pairs with glu (uses fused RouteKernel descriptors);
   // second down is unpaired (uses RouteDescriptorsOnly fallback);
   // third down runs after InvalidateScratchCache (uses full RouteKernel fallback).
-  auto bound_glu = glu_call->Bind(*glu_it, *launch, ws).value();
-  auto bound_down_fused = down_fused->Bind(*down_it, *launch, ws).value();
-  auto bound_down_desc = down_desc->Bind(*down_it, *launch, ws).value();
-  auto bound_down_solo = down_solo->Bind(*down_it, *launch, ws).value();
+  auto bound_glu = Checked(glu_call->Bind(*glu_it, *launch, ws));
+  auto bound_down_fused = Checked(down_fused->Bind(*down_it, *launch, ws));
+  auto bound_down_desc = Checked(down_desc->Bind(*down_it, *launch, ws));
+  auto bound_down_solo = Checked(down_solo->Bind(*down_it, *launch, ws));
 
   const auto expect_ok = [](const auto& res, const char* label) {
     ASSERT_TRUE(res.has_value()) << label << ": " << res.error().detail;
@@ -13114,14 +13231,14 @@ TEST_F(DecodeGpuTest, Fp8W8A8AdaCrossoverMatchesAcrossInputStorage) {
   }
   const auto weight = Upload(w_host);
 
-  auto exec = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = exec->CreateStream().value();
-  const auto native = exec->Submission(stream).value();
+  auto exec = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(exec->CreateStream());
+  const auto native = Checked(exec->Submission(stream));
   cublasHandle_t blas = nullptr;
   ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
   ASSERT_EQ(cublasSetStream(blas, static_cast<cudaStream_t>(native.handle)), CUBLAS_STATUS_SUCCESS);
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->LaunchWithBlas(0, *exec, stream, {}, blas).value();
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->LaunchWithBlas(0, *exec, stream, {}, blas));
   auto reg = execution::Registry::Create(source->Implementations());
   ASSERT_TRUE(reg.has_value());
   const std::array<std::string_view, 1> fp8_opts{execution::kDeclaredFp8Inputs};
@@ -13181,7 +13298,7 @@ TEST_F(DecodeGpuTest, Fp8W8A8AdaCrossoverMatchesAcrossInputStorage) {
       }
 
       Buffer y(rows * kNOut * sizeof(float));
-      auto arena = kg::TensorArena::Create(16).value();
+      auto arena = Checked(kg::TensorArena::Create(16));
       std::array inputs{
           SelectedWeight(arena, *weight),
           SelectedActivation(arena, ir::ShapeOf({kK, rows}), x_enc, x_gt,
@@ -13216,9 +13333,9 @@ TEST_F(DecodeGpuTest, Fp8W8A8AdaCrossoverMatchesAcrossInputStorage) {
     }
   }
 
-  const auto fence = exec->Record(stream).value();
+  const auto fence = Checked(exec->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(exec->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(exec->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(exec->Release(fence));
   launch.reset();
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
@@ -13267,14 +13384,14 @@ TEST_F(DecodeGpuTest, Fp8VectorDecodePreservesFiniteRange) {
   };
 
   namespace kg = llmp::kernels::ggml;
-  auto exec = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = exec->CreateStream().value();
-  const auto native = exec->Submission(stream).value();
+  auto exec = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(exec->CreateStream());
+  const auto native = Checked(exec->Submission(stream));
   cublasHandle_t blas = nullptr;
   ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
   ASSERT_EQ(cublasSetStream(blas, static_cast<cudaStream_t>(native.handle)), CUBLAS_STATUS_SUCCESS);
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->LaunchWithBlas(0, *exec, stream, {}, blas).value();
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->LaunchWithBlas(0, *exec, stream, {}, blas));
   auto reg = execution::Registry::Create(source->Implementations());
   ASSERT_TRUE(reg.has_value());
 
@@ -13412,7 +13529,7 @@ TEST_F(DecodeGpuTest, Fp8VectorDecodePreservesFiniteRange) {
             const auto& chosen = reg->at(cands.front());
 
             Buffer y(rows * kNOut * sizeof(float));
-            auto arena = kg::TensorArena::Create(16).value();
+            auto arena = Checked(kg::TensorArena::Create(16));
             std::array inputs{SelectedWeight(arena, *w_big),
                               SelectedActivation(arena, ir::ShapeOf({kK, rows}), Encoding::kF32,
                                                  GGML_TYPE_F32, x_dev.as<void>())};
@@ -13481,7 +13598,7 @@ TEST_F(DecodeGpuTest, Fp8VectorDecodePreservesFiniteRange) {
             const auto& chosen = reg->at(cands.front());
 
             Buffer y(rows * kNOut * sizeof(float));
-            auto arena = kg::TensorArena::Create(16).value();
+            auto arena = Checked(kg::TensorArena::Create(16));
             std::array inputs{SelectedWeight(arena, *w_big), SelectedWeight(arena, *w_one),
                               SelectedActivation(arena, ir::ShapeOf({kK, rows}), Encoding::kF32,
                                                  GGML_TYPE_F32, x_dev.as<void>())};
@@ -13519,9 +13636,9 @@ TEST_F(DecodeGpuTest, Fp8VectorDecodePreservesFiniteRange) {
     }
   }
 
-  const auto fence = exec->Record(stream).value();
+  const auto fence = Checked(exec->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(exec->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(exec->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(exec->Release(fence));
   launch.reset();
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
@@ -13758,8 +13875,8 @@ TEST_F(DecodeGpuTest, Nvfp4AllKernelsPreserveFiniteRangeAndScaleOrder) {
         std::vector<decode::Operand> g_ops(kExperts);
         std::vector<decode::Operand> u_ops(kExperts);
         for (std::uint64_t e = 0; e < kExperts; ++e) {
-          g_ops[e] = decode::OperandOf(wg_dev->weight(e)).value();
-          u_ops[e] = decode::OperandOf(wu_dev->weight(e)).value();
+          g_ops[e] = Checked(decode::OperandOf(wg_dev->weight(e)));
+          u_ops[e] = Checked(decode::OperandOf(wu_dev->weight(e)));
         }
         const Buffer g_ops_dev(g_ops);
         const Buffer u_ops_dev(u_ops);
@@ -13907,8 +14024,8 @@ TEST_F(DecodeGpuTest, Nvfp4AllKernelsPreserveFiniteRangeAndScaleOrder) {
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         expect_all(y_mat.Get<float>(), kPipeRows, kNOut, kTwo127, "case2_matrix");
 
-        const auto w_op = decode::OperandOf(w_dev->weight()).value();
-        const auto u_op = decode::OperandOf(up_dev->weight()).value();
+        const auto w_op = Checked(decode::OperandOf(w_dev->weight()));
+        const auto u_op = Checked(decode::OperandOf(up_dev->weight()));
         const Buffer int8_scratch((kPipeRows * kK) + 256U +
                                   (kPipeRows * (kK / 64U) * sizeof(float)));
         for (const bool bf16_in : {false, true}) {
@@ -13961,8 +14078,8 @@ TEST_F(DecodeGpuTest, Nvfp4AllKernelsPreserveFiniteRangeAndScaleOrder) {
       make_x(kPipeRows, kTwo127, 0.0F, xf, xb);
       const Buffer xf_dev(xf);
       const Buffer xb_dev(xb);
-      const auto w_op = decode::OperandOf(w_dev->weight()).value();
-      const auto u_op = decode::OperandOf(up_dev->weight()).value();
+      const auto w_op = Checked(decode::OperandOf(w_dev->weight()));
+      const auto u_op = Checked(decode::OperandOf(up_dev->weight()));
       const Buffer int8_scratch((kPipeRows * kK) + 256U + (kPipeRows * (kK / 64U) * sizeof(float)));
 
       for (const bool bf16_in : {false, true}) {
@@ -14098,11 +14215,11 @@ TEST_F(DecodeGpuTest, Nvfp4SmallRowPreservesF32InputRangeOver65536) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kNOut = 256;
 
-  auto exec = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = exec->CreateStream().value();
-  const auto native = exec->Submission(stream).value();
-  auto source = decode::ProductsSelectedSource().value();
-  auto launch = source->Launch(0, *exec, stream, {}).value();
+  auto exec = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+  const auto stream = Checked(exec->CreateStream());
+  const auto native = Checked(exec->Submission(stream));
+  auto source = Checked(decode::ProductsSelectedSource());
+  auto launch = Checked(source->Launch(0, *exec, stream, {}));
   auto reg = execution::Registry::Create(source->Implementations());
   ASSERT_TRUE(reg.has_value());
 
@@ -14170,7 +14287,7 @@ TEST_F(DecodeGpuTest, Nvfp4SmallRowPreservesF32InputRangeOver65536) {
       }
 
       Buffer y_sel(kSmallRows * kNOut * sizeof(float));
-      auto arena = kg::TensorArena::Create(16).value();
+      auto arena = Checked(kg::TensorArena::Create(16));
       const std::array inputs{
           SelectedWeight(arena, *w_dev),
           SelectedActivation(arena, ir::ShapeOf({kK, kSmallRows}), Encoding::kF32, GGML_TYPE_F32,
@@ -14380,9 +14497,9 @@ TEST_F(DecodeGpuTest, Nvfp4SmallRowPreservesF32InputRangeOver65536) {
     run_full_f32_case(0x00U, 0x02U, 0x38U, 1.0F, kFltMax, 1.0F, 1.0F, "flt_max_x_zero_w_lane");
   }
 
-  const auto fence = exec->Record(stream).value();
+  const auto fence = Checked(exec->Record(stream));
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  ASSERT_EQ(exec->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  ASSERT_EQ(Checked(exec->Query(fence)), llmp::providers::FenceState::kComplete);
   EXPECT_TRUE(exec->Release(fence));
   launch.reset();
   EXPECT_TRUE(exec->DestroyStream(stream));
@@ -14578,8 +14695,8 @@ TEST_F(DecodeGpuTest, Nvfp4W4A8AndInt8PipeHandleZeroBlockWithExtremeActivation) 
     }
     const Buffer xf_dev(xf);
     const Buffer xb_dev(xb);
-    const auto w_op = decode::OperandOf(w64->weight()).value();
-    const auto u_op = decode::OperandOf(u64->weight()).value();
+    const auto w_op = Checked(decode::OperandOf(w64->weight()));
+    const auto u_op = Checked(decode::OperandOf(u64->weight()));
     const Buffer int8_scratch((kPipeRows * kK) + 256U + (kPipeRows * (kK / 64U) * sizeof(float)));
 
     for (const bool bf16_in : {false, true}) {

@@ -30,6 +30,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "memory/materialize.h"
 #include "paged_programs.h"
 #include "providers/device_execution.h"
@@ -42,6 +43,8 @@
 #include "scheduler/completions.h"
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -64,8 +67,8 @@ std::byte* At(std::uint64_t address) {
 class AcquireTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    zone_ = memory_.Reserve(Bytes(kSize * kSlots)).value();
-    const auto zone_backing = memory_.Create(kHostClass, Bytes(kSize * kSlots)).value();
+    zone_ = Checked(memory_.Reserve(Bytes(kSize * kSlots)));
+    const auto zone_backing = Checked(memory_.Create(kHostClass, Bytes(kSize * kSlots)));
     ASSERT_TRUE(memory_.Map(zone_, Bytes(0), zone_backing).has_value());
     ASSERT_TRUE(
         memory_
@@ -73,17 +76,15 @@ class AcquireTest : public ::testing::Test {
             .has_value());
     domain_ = catalog_.AddDomain("node");
     // The workspace both closures share: resident scratch, mapped by hand.
-    workspace_ = catalog_
-                     .AddExtent({.domain = domain_,
-                                 .memory_class = llmp::catalog::MemoryClass::kScratch,
-                                 .recovery = llmp::catalog::Recovery::kDiscardable,
-                                 .size = Bytes(kSize),
-                                 .content = {}},
-                                true)
-                     .value();
+    workspace_ = Checked(catalog_.AddExtent({.domain = domain_,
+                                             .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                             .recovery = llmp::catalog::Recovery::kDiscardable,
+                                             .size = Bytes(kSize),
+                                             .content = {}},
+                                            true));
     for (std::size_t m = 0; m < 2; ++m) {
-      places_.at(m) = memory_.Reserve(Bytes(kSize * kPerModel)).value();
-      bases_.at(m) = memory_.RangeOf(places_.at(m)).value().base;
+      places_.at(m) = Checked(memory_.Reserve(Bytes(kSize * kPerModel)));
+      bases_.at(m) = Checked(memory_.RangeOf(places_.at(m))).base;
       files_.at(m).resize(kSize * kPerModel);
       for (std::size_t i = 0; i < files_.at(m).size(); ++i) {
         files_.at(m)[i] = static_cast<std::byte>((i * 131) + (m * 71) + 1);
@@ -92,19 +93,16 @@ class AcquireTest : public ::testing::Test {
       std::array<std::uint8_t, 32> artifact{};
       artifact[0] = static_cast<std::uint8_t>(m + 1);
       for (std::size_t i = 0; i < kPerModel; ++i) {
-        weights_.at(m).push_back(
-            catalog_
-                .AddExtent({.domain = domain_,
-                            .memory_class = llmp::catalog::MemoryClass::kWeights,
-                            .recovery = llmp::catalog::Recovery::kFromArtifact,
-                            .size = Bytes(kSize),
-                            .content = {.artifact = artifact,
-                                        .group = 0,
-                                        .chunk = static_cast<std::uint32_t>(i)}})
-                .value());
+        weights_.at(m).push_back(Checked(catalog_.AddExtent(
+            {.domain = domain_,
+             .memory_class = llmp::catalog::MemoryClass::kWeights,
+             .recovery = llmp::catalog::Recovery::kFromArtifact,
+             .size = Bytes(kSize),
+             .content = {
+                 .artifact = artifact, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})));
       }
     }
-    stream_ = execution_.CreateStream().value();
+    stream_ = Checked(execution_.CreateStream());
   }
 
   // The scheduler with budget B (in extents), and every weight's source.
@@ -127,7 +125,7 @@ class AcquireTest : public ::testing::Test {
                            .handoff = 16},
         &memory_);
     sc::LandingZone landing{.slots = {}, .slot_bytes = Bytes(kSize), .stream = 0};
-    const std::uint64_t zone_base = memory_.RangeOf(zone_).value().base;
+    const std::uint64_t zone_base = Checked(memory_.RangeOf(zone_)).base;
     for (std::size_t i = 0; i < kSlots; ++i) {
       landing.slots.push_back(zone_base + (i * kSize));
     }
@@ -200,12 +198,12 @@ class AcquireTest : public ::testing::Test {
   Closure ModelClosure(std::size_t m) const {
     std::vector<ExtentId> extents = weights_.at(m);
     extents.push_back(workspace_);
-    return catalog_.ClosureOfExtents(extents).value();
+    return Checked(catalog_.ClosureOfExtents(extents));
   }
   std::size_t Resident(std::size_t m) const {
     std::size_t resident = 0;
     for (const ExtentId extent : weights_.at(m)) {
-      resident += catalog_.Describe(extent).value().state == ExtentState::kResident ? 1 : 0;
+      resident += Checked(catalog_.Describe(extent)).state == ExtentState::kResident ? 1 : 0;
     }
     return resident;
   }
@@ -420,14 +418,13 @@ TEST_F(AcquireTest, ScopedDrainNeverRestartsMissingPagesOrCertifiesUnknownComple
   EXPECT_TRUE(storage_.submitted().empty());
   // A quarantined catalog load has no loads_ entry, but no no-access proof.
   // This isolated fake extent carries no provider work or mapped backing.
-  const auto unknown = catalog_
-                           .AddExtent({.domain = domain_,
-                                       .memory_class = llmp::catalog::MemoryClass::kLiveState,
-                                       .recovery = llmp::catalog::Recovery::kPreserve,
-                                       .size = Bytes(kSize),
-                                       .content = {}})
-                           .value();
-  const auto ticket = catalog_.BeginLoad(unknown, budget_).value();
+  const auto unknown =
+      Checked(catalog_.AddExtent({.domain = domain_,
+                                  .memory_class = llmp::catalog::MemoryClass::kLiveState,
+                                  .recovery = llmp::catalog::Recovery::kPreserve,
+                                  .size = Bytes(kSize),
+                                  .content = {}}));
+  const auto ticket = Checked(catalog_.BeginLoad(unknown, budget_));
   ASSERT_TRUE(catalog_.FailLoad(ticket, false));
   const std::array scoped = {unknown};
   ASSERT_EQ(scheduler_->loads(), 0U);
@@ -455,7 +452,7 @@ TEST_F(AcquireTest, EachAcquisitionEvictsOnlyTheOtherModelsWeights) {
           << "round " << round << " model " << m;
       EXPECT_EQ(Resident(m), kPerModel);
       EXPECT_TRUE(Loaded(m));
-      EXPECT_EQ(catalog_.Describe(workspace_).value().state, ExtentState::kResident);
+      EXPECT_EQ(Checked(catalog_.Describe(workspace_)).state, ExtentState::kResident);
       EXPECT_LE(Occupied(), budget_.value());
       const std::set<ExtentId> other = Of(1 - m);
       for (const ExtentId extent : report.evicted) {
@@ -481,7 +478,7 @@ TEST_F(AcquireTest, EachAcquisitionEvictsOnlyTheOtherModelsWeights) {
 TEST_F(AcquireTest, TheProtectedWorkspaceIsNeverAVictim) {
   Build(1 + kPerModel + 1);
   const auto weights_only = [&](std::size_t m) {
-    return catalog_.ClosureOfExtents(weights_.at(m)).value();
+    return Checked(catalog_.ClosureOfExtents(weights_.at(m)));
   };
   {
     ts::Done done;
@@ -500,7 +497,7 @@ TEST_F(AcquireTest, TheProtectedWorkspaceIsNeverAVictim) {
   ASSERT_TRUE(Run(std::make_unique<ts::AcquireProgram>(done, weights_only(1), domain_, report,
                                                        std::vector{workspace_}),
                   done));
-  EXPECT_EQ(catalog_.Describe(workspace_).value().state, ExtentState::kResident);
+  EXPECT_EQ(Checked(catalog_.Describe(workspace_)).state, ExtentState::kResident);
   EXPECT_EQ(report.evicted.size(), 2U);
   const std::set<ExtentId> first = Of(0);
   for (const ExtentId extent : report.evicted) {
@@ -520,7 +517,7 @@ TEST_F(AcquireTest, AClosureThatCannotFitIsRefusedAndEvictsNothing) {
     ts::AcquireReport report;
     std::vector<ExtentId> two = {weights_[1][0], weights_[1][1]};
     ASSERT_TRUE(Run(std::make_unique<ts::AcquireProgram>(
-                        done, catalog_.ClosureOfExtents(two).value(), domain_, report),
+                        done, Checked(catalog_.ClosureOfExtents(two)), domain_, report),
                     done));
   }
   ts::Done done;

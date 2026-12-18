@@ -73,6 +73,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "checked.h"
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
@@ -80,6 +81,8 @@
 #include "kernels/decode/products.h"
 #include "kernels/reference/decode.h"
 #include "v1_frozen.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -244,7 +247,7 @@ std::vector<std::byte> ReadPlaced(const fs::path& root, const ar::Artifact& a,
 
 std::vector<std::byte> ReadResource(const fs::path& root, const ar::Artifact& a,
                                     std::uint32_t resource) {
-  return ReadPlaced(root, a, a.ResourcePlacement(resource).value());
+  return ReadPlaced(root, a, Checked(a.ResourcePlacement(resource)));
 }
 
 // A tensor on the host and the device: its format, parts and their views.
@@ -574,7 +577,7 @@ TEST_F(Qwen38DecodeProofTest, NgramTableRowsDecodeExactly) {
   ASSERT_EQ(whole->layout, Layout::kRowInterleaved);
   ASSERT_EQ(whole->shape.ne[0], 160U);
   const std::uint64_t rows = whole->shape.ne[1];
-  const std::uint64_t row_bytes = format::RowBytes(*whole, PartRole::kData).value();
+  const std::uint64_t row_bytes = Checked(format::RowBytes(*whole, PartRole::kData));
   ASSERT_EQ(row_bytes, 90U);
   // The rows the proof reads, as one table of 3,072 rows.
   Memory memory;
@@ -582,7 +585,7 @@ TEST_F(Qwen38DecodeProofTest, NgramTableRowsDecodeExactly) {
   t.name = "per_layer_token_embd";
   t.format = *whole;
   t.format.shape.ne[1] = 3072;
-  const ar::Placement placed = a.ResourcePlacement(table).value();
+  const ar::Placement placed = Checked(a.ResourcePlacement(table));
   std::vector<std::byte> bytes;
   for (const std::uint64_t first : {std::uint64_t{0}, std::uint64_t{160000000}, rows - 1024}) {
     const std::vector<std::byte> range = ReadRange(
@@ -689,16 +692,16 @@ ExpertSet LoadExperts(const fs::path& root, const ar::Artifact& a) {
     auto gu = std::make_unique<Tensor>();
     gu->name = std::format("{}ffn_gate_up_exps[{}]", blk, e);
     gu->format = gu_format;
-    gu->Add(PartRole::kCodes, ReadPlaced(root, a, a.SlicePlacement(gu_codes, e).value()));
-    gu->Add(PartRole::kBlockScales, ReadPlaced(root, a, a.SlicePlacement(gu_scales, e).value()));
+    gu->Add(PartRole::kCodes, ReadPlaced(root, a, Checked(a.SlicePlacement(gu_codes, e))));
+    gu->Add(PartRole::kBlockScales, ReadPlaced(root, a, Checked(a.SlicePlacement(gu_scales, e))));
     gu->Add(PartRole::kTensorScale, AsBytes(std::array{gate_s.at(e), up_s.at(e)}));
     gu->Upload();
     set.gate_up.push_back(std::move(gu));
     auto d = std::make_unique<Tensor>();
     d->name = std::format("{}ffn_down_exps[{}]", blk, e);
     d->format = d_format;
-    d->Add(PartRole::kCodes, ReadPlaced(root, a, a.SlicePlacement(d_codes, e).value()));
-    d->Add(PartRole::kBlockScales, ReadPlaced(root, a, a.SlicePlacement(d_scales, e).value()));
+    d->Add(PartRole::kCodes, ReadPlaced(root, a, Checked(a.SlicePlacement(d_codes, e))));
+    d->Add(PartRole::kBlockScales, ReadPlaced(root, a, Checked(a.SlicePlacement(d_scales, e))));
     d->Add(PartRole::kTensorScale, AsBytes(std::array{down_s.at(e)}));
     d->Upload();
     set.down.push_back(std::move(d));

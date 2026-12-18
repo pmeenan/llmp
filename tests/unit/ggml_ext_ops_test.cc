@@ -242,9 +242,9 @@ class GgmlExtOpsTest : public ::testing::Test {
     ASSERT_TRUE(stream.has_value()) << stream.error().detail;
     stream_ = *stream;
     stream_made_ = true;
-    const std::uint64_t workspace = Allocate(kWorkspace);
+    workspace_ = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
-                                        {.base = workspace, .size = Bytes(kWorkspace)});
+                                        {.base = workspace_, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
     auto arena = TensorArena::Create(512);
@@ -368,9 +368,19 @@ class GgmlExtOpsTest : public ::testing::Test {
     return kg::BlockScaledMmaRuns(static_cast<std::uint32_t>(ComputeCapability() / 10));
   }
 
+  // Fills the first `bytes` of the launch workspace (GGML's scratch pool)
+  // with `byte`, after the work queued so far.
+  void FillWorkspace(std::uint8_t byte, std::uint64_t bytes) {
+    Finish();
+    ASSERT_LE(bytes, kWorkspace);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(workspace_), byte, bytes), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);  // the legacy stream (RE-089)
+  }
+
   std::unique_ptr<DeviceExecution> execution_;
   StreamId stream_;
   bool stream_made_ = false;
+  std::uint64_t workspace_ = 0;
   std::vector<void*> device_;
   std::unique_ptr<LaunchContext> launch_;
   std::unique_ptr<TensorArena> arena_;
@@ -1944,6 +1954,64 @@ TEST_F(GgmlExtOpsTest, FusedMulMatQAddMatchesSeparateMmqAndAdd) {
             max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
           }
           EXPECT_LE(max_abs, 1e-4F) << what;
+        }
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+// GGML's MMQ quantizes the activations into a scratch buffer with a tile's
+// worth of padding that nothing writes (mmq.cu: "A tile of size J can read in
+// at most J - 1 extra columns"; upstream leaves it uninitialized too), and its
+// tile loads read into it: the y-tile loop rounds its loads up to the block's
+// threads, and a last column tile reaches past the last column. compute-
+// sanitizer initcheck reports those reads (F55, RE-131). What they load lands
+// in shared-memory slots no dot product reads, or in columns past the last,
+// whose sums the write-back (and the stream-k fixup) drops; a column's sums
+// take only that column's values and scales. So the output never depends on
+// what the padding holds: with the scratch filled with NaN (0xFF) or huge
+// (0x7F) bytes, MMQ and MMQ + add give the bits they give over zeros, on the
+// shapes initcheck flagged (J 16 with the load round-up, J 80, the 128-row
+// fallback tile past 160 columns) and their neighbours.
+TEST_F(GgmlExtOpsTest, MmqOutputDoesNotDependOnItsActivationPadding) {
+  constexpr std::int64_t kK = 512;
+  constexpr std::uint64_t kPoisoned = 16ULL << 20;  // past every case's scratch
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) {
+    for (const std::int64_t out : {256, 192}) {  // aligned and the fallback tile
+      const Quantized w_q = Quantize(type, kK, out, 61);
+      for (const std::int64_t cols : {16, 64, 160}) {
+        const std::string what = std::string(ggml_type_name(type)) + " N=" + std::to_string(out) +
+                                 " M=" + std::to_string(cols);
+        FreshArena();
+        ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kK, out), w_q.bytes);
+        ggml_tensor* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, cols),
+                               Normal(62, static_cast<std::size_t>(kK * cols)));
+        ggml_tensor* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, out, cols),
+                                 Normal(63, static_cast<std::size_t>(out * cols)));
+        ggml_tensor* prod = Place(ggml_mul_mat(c(), w, x));
+        ggml_tensor* add = Place(ggml_add(c(), prod, res));
+        ASSERT_TRUE(kg::CheckMulMatQAdd(prod, add).has_value()) << what;
+        std::vector<float> over_zeros;
+        std::vector<float> added_over_zeros;
+        for (const std::uint8_t fill :
+             {std::uint8_t{0x00}, std::uint8_t{0xFF}, std::uint8_t{0x7F}}) {
+          const std::string with = what + std::format(" scratch 0x{:02X}", fill);
+          FillWorkspace(fill, kPoisoned);
+          Launched(kg::MulMatQ(launch(), prod), with + " mmq");
+          const auto product = Download(prod);
+          FillWorkspace(fill, kPoisoned);
+          Launched(kg::MulMatQAdd(launch(), prod, add), with + " mmq + add");
+          const auto added = Download(add);
+          if (fill == 0x00) {
+            ASSERT_TRUE(std::ranges::all_of(product, [](float v) { return std::isfinite(v); }))
+                << with;
+            over_zeros = product;
+            added_over_zeros = added;
+          } else {
+            ExpectSameBytes(product, over_zeros, with + " mmq");
+            ExpectSameBytes(added, added_over_zeros, with + " mmq + add");
+          }
         }
       }
     }

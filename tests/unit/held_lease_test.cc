@@ -34,6 +34,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "engine/supplemental_run.h"
 #include "expected_error.h"
 #include "paged_programs.h"
@@ -48,6 +49,8 @@
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
 #include "scheduler/tasks.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -214,25 +217,23 @@ class HoldingProgram final : public sc::TaskProgram {
 class HeldLeaseTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    zone_ = memory_.Reserve(Bytes(kSize * kSlots)).value();
-    const auto zone_backing = memory_.Create(kHostClass, Bytes(kSize * kSlots)).value();
+    zone_ = Checked(memory_.Reserve(Bytes(kSize * kSlots)));
+    const auto zone_backing = Checked(memory_.Create(kHostClass, Bytes(kSize * kSlots)));
     ASSERT_TRUE(memory_.Map(zone_, Bytes(0), zone_backing).has_value());
     ASSERT_TRUE(
         memory_
             .SetAccess(zone_, Bytes(0), Bytes(kSize * kSlots), llmp::providers::Access::kReadWrite)
             .has_value());
     domain_ = catalog_.AddDomain("node");
-    workspace_ = catalog_
-                     .AddExtent({.domain = domain_,
-                                 .memory_class = llmp::catalog::MemoryClass::kScratch,
-                                 .recovery = llmp::catalog::Recovery::kDiscardable,
-                                 .size = Bytes(kSize),
-                                 .content = {}},
-                                true)
-                     .value();
+    workspace_ = Checked(catalog_.AddExtent({.domain = domain_,
+                                             .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                             .recovery = llmp::catalog::Recovery::kDiscardable,
+                                             .size = Bytes(kSize),
+                                             .content = {}},
+                                            true));
     for (std::size_t m = 0; m < 2; ++m) {
-      places_.at(m) = memory_.Reserve(Bytes(kSize * kPerModel)).value();
-      bases_.at(m) = memory_.RangeOf(places_.at(m)).value().base;
+      places_.at(m) = Checked(memory_.Reserve(Bytes(kSize * kPerModel)));
+      bases_.at(m) = Checked(memory_.RangeOf(places_.at(m))).base;
       std::vector<std::byte> file(kSize * kPerModel);
       for (std::size_t i = 0; i < file.size(); ++i) {
         file[i] = static_cast<std::byte>((i * 131) + (m * 71) + 1);
@@ -241,19 +242,16 @@ class HeldLeaseTest : public ::testing::Test {
       std::array<std::uint8_t, 32> artifact{};
       artifact[0] = static_cast<std::uint8_t>(m + 1);
       for (std::size_t i = 0; i < kPerModel; ++i) {
-        weights_.at(m).push_back(
-            catalog_
-                .AddExtent({.domain = domain_,
-                            .memory_class = llmp::catalog::MemoryClass::kWeights,
-                            .recovery = llmp::catalog::Recovery::kFromArtifact,
-                            .size = Bytes(kSize),
-                            .content = {.artifact = artifact,
-                                        .group = 0,
-                                        .chunk = static_cast<std::uint32_t>(i)}})
-                .value());
+        weights_.at(m).push_back(Checked(catalog_.AddExtent(
+            {.domain = domain_,
+             .memory_class = llmp::catalog::MemoryClass::kWeights,
+             .recovery = llmp::catalog::Recovery::kFromArtifact,
+             .size = Bytes(kSize),
+             .content = {
+                 .artifact = artifact, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})));
       }
     }
-    stream_ = execution_.CreateStream().value();
+    stream_ = Checked(execution_.CreateStream());
     baseline_ = memory_.backings();
   }
 
@@ -275,7 +273,7 @@ class HeldLeaseTest : public ::testing::Test {
         sc::DeviceSettings{.queue = {.capacity = 16, .reserved = 4, .batch = 16}, .handoff = 16},
         &memory_);
     sc::LandingZone landing{.slots = {}, .slot_bytes = Bytes(kSize), .stream = 0};
-    const std::uint64_t zone_base = memory_.RangeOf(zone_).value().base;
+    const std::uint64_t zone_base = Checked(memory_.RangeOf(zone_)).base;
     for (std::size_t i = 0; i < kSlots; ++i) {
       landing.slots.push_back(zone_base + (i * kSize));
     }
@@ -405,9 +403,9 @@ class HeldLeaseTest : public ::testing::Test {
   Closure ModelClosure(std::size_t m) const {
     std::vector<ExtentId> extents = weights_.at(m);
     extents.push_back(workspace_);
-    return catalog_.ClosureOfExtents(extents).value();
+    return Checked(catalog_.ClosureOfExtents(extents));
   }
-  ExtentView View(ExtentId extent) const { return catalog_.Describe(extent).value(); }
+  ExtentView View(ExtentId extent) const { return Checked(catalog_.Describe(extent)); }
   std::size_t Resident(std::size_t m) const {
     std::size_t resident = 0;
     for (const ExtentId extent : weights_.at(m)) {

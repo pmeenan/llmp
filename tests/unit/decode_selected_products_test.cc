@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/tensor_format.h"
 #include "ir/builder.h"
@@ -37,6 +38,8 @@
 #include "planner/plan.h"
 #include "planner/policy.h"
 #include "providers/fake/fake_device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -1403,7 +1406,7 @@ kg::SelectedOperand RawWeight(ggml_context* c, const fmt::TensorFormat& format,
   kg::SelectedOperand weight;
   weight.desc.format = format;
   weight.desc.nb = ir::NaturalStrides(format);
-  const auto extents = fmt::PartsOf(format).value();
+  const auto extents = Checked(fmt::PartsOf(format));
   for (const auto& extent : extents.parts()) {
     auto* t = ggml_new_tensor_1d(c, GGML_TYPE_I8, static_cast<std::int64_t>(extent.readable));
     kg::TensorArena::Bind(t, base);
@@ -1565,12 +1568,12 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     const bool native = index >= count;
     SCOPED_TRACE(de::DecoderName(decoder));
     SCOPED_TRACE(native ? "native descriptor" : "raw parts");
-    auto arena = kg::TensorArena::Create(24).value();
+    auto arena = Checked(kg::TensorArena::Create(24));
     auto* c = arena.context();
     auto format = DecoderFormat(decoder);
     format.shape = ir::ShapeOf({256});
     format.stacked = 1;
-    const auto extents = fmt::PartsOf(format).value();
+    const auto extents = Checked(fmt::PartsOf(format));
     if (native && (extents.size() != 1 || extents[0].role != Role::kData ||
                    !fmt::Info(format.encoding).ggml.has_value()))
       continue;
@@ -1581,7 +1584,7 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
       kg::SelectedOperand w;
       w.desc.format = format;
       w.desc.nb = ir::NaturalStrides(format);
-      const auto type = kg::GgmlTypeOf(fmt::Info(format.encoding).name).value();
+      const auto type = Checked(kg::GgmlTypeOf(fmt::Info(format.encoding).name));
       w.tensor = kg::Ref(ggml_new_tensor_1d(c, type, 256));
       kg::TensorArena::Bind(kg::TensorOf(w.tensor), base);
       return w;
@@ -2020,7 +2023,7 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsMismatchedRowRanges) {
 }
 
 TEST(DecodeSelectedProductsGpuTest, I16ExplicitArithmeticPaysTwoLaunchesAndBindsCheckedWorkspace) {
-  const auto source = de::ProductsSelectedSource().value();
+  const auto source = Checked(de::ProductsSelectedSource());
   const auto implementations = source->Implementations();
   const auto at = std::ranges::find(implementations, "llmp.decode.vector_i16.q8_0.ggml_blocks",
                                     &ex::Implementation::name);
@@ -2031,7 +2034,7 @@ TEST(DecodeSelectedProductsGpuTest, I16ExplicitArithmeticPaysTwoLaunchesAndBinds
   auto launch = source->Launch(0, execution, *stream, {});
   ASSERT_TRUE(launch) << launch.error().detail;
   for (const auto rows : {1U, 2U, 8U, 16U, 17U}) {
-    auto arena = kg::TensorArena::Create(12).value();
+    auto arena = Checked(kg::TensorArena::Create(12));
     const fmt::TensorFormat f{.encoding = fmt::Encoding::kQ8_0,
                               .layout = fmt::Layout::kGgmlBlocks,
                               .shape = ir::ShapeOf({160, 11})};
@@ -2082,8 +2085,8 @@ TEST(DecodeSelectedProductsGpuTest, I16ExplicitArithmeticPaysTwoLaunchesAndBinds
   EXPECT_TRUE(execution.DestroyStream(*stream));
 }
 TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPaidStorage) {
-  const auto prep_source = de::I16PrepareSelectedSource().value();
-  const auto dot_source = de::ProductsSelectedSource().value();
+  const auto prep_source = Checked(de::I16PrepareSelectedSource());
+  const auto dot_source = Checked(de::ProductsSelectedSource());
   for (const bool prepare : {true, false}) {
     const auto source = prepare ? prep_source : dot_source;
     const auto implementations = source->Implementations();
@@ -2092,10 +2095,10 @@ TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPai
     const auto at = std::ranges::find(implementations, name, &ex::Implementation::name);
     ASSERT_NE(at, implementations.end());
     llmp::providers::fake::FakeDeviceExecution execution;
-    const auto stream = execution.CreateStream().value();
+    const auto stream = Checked(execution.CreateStream());
     auto launch = source->Launch(0, execution, stream, {});
     ASSERT_TRUE(launch) << launch.error().detail;
-    auto arena = kg::TensorArena::Create(12).value();
+    auto arena = Checked(kg::TensorArena::Create(12));
     auto x = Activation(arena.context(), ir::ShapeOf({160, 2}), fmt::Encoding::kF32, GGML_TYPE_F32,
                         0x200000);
     auto p = Activation(arena.context(), ir::ShapeOf({360, 2}), fmt::Encoding::kU8, GGML_TYPE_I8,
@@ -2136,7 +2139,7 @@ TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPai
     kg::TensorOf(p.tensor)->nb[1] += 8;
     EXPECT_FALSE((*bound)->Run((*launch)->stream()));
     EXPECT_FALSE((*call)->Bind(*at, **launch, {}));
-    const auto fence = execution.Record(stream).value();
+    const auto fence = Checked(execution.Record(stream));
     execution.Drain();
     EXPECT_TRUE(execution.Query(fence));
     EXPECT_TRUE(execution.Release(fence));

@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "expected_error.h"
 #include "kernels/exl3/implementations.h"
@@ -70,6 +71,8 @@
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
 #include "providers/device_runtime.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -173,9 +176,9 @@ class Exl3LinearTest : public ::testing::Test {
  protected:
   void SetUp() override {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    memory_ = std::move(llmp::providers::cuda::OpenDeviceMemory(0).value());
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    memory_ = Checked(llmp::providers::cuda::OpenDeviceMemory(0));
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     for (std::size_t i = 0; i < memory_->Classes().size(); ++i) {
       if (memory_->Classes()[i].kind == BackingKind::kDevice) {
         device_class_ = i;
@@ -215,24 +218,24 @@ class Exl3LinearTest : public ::testing::Test {
     }
     const std::uint64_t mapped = (bytes + granule_ - 1) / granule_ * granule_;
     const bool guarded = placement == Placement::kFlushEnd || placement == Placement::kFlushStart;
-    const auto reservation = memory_->Reserve(Bytes(mapped + (guarded ? granule_ : 0))).value();
-    const auto backing = memory_->Create(device_class_, Bytes(mapped)).value();
+    const auto reservation = Checked(memory_->Reserve(Bytes(mapped + (guarded ? granule_ : 0))));
+    const auto backing = Checked(memory_->Create(device_class_, Bytes(mapped)));
     const std::uint64_t offset = placement == Placement::kFlushStart ? granule_ : 0;
     EXPECT_TRUE(memory_->Map(reservation, Bytes(offset), backing).has_value());
     EXPECT_TRUE(memory_->SetAccess(reservation, Bytes(offset), Bytes(mapped), Access::kReadWrite)
                     .has_value());
     mapped_.push_back({reservation, backing, offset, mapped});
-    const std::uint64_t base = memory_->RangeOf(reservation).value().base + offset;
+    const std::uint64_t base = Checked(memory_->RangeOf(reservation)).base + offset;
     return placement == Placement::kFlushEnd ? base + mapped - bytes : base;
   }
 
   void Finish() { Finish(stream_); }
 
   void Finish(StreamId stream) {
-    const auto fence = execution_->Record(stream).value();
+    const auto fence = Checked(execution_->Record(stream));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -706,7 +709,7 @@ TEST_F(Exl3LinearTest, TheRegistryBindsEachPathToItsOwnCalls) {
   // A GEMV implementation refuses a GEMM plan, before anything is queued.
   auto launch = Context(Placement::kCudaMalloc);
   ASSERT_NE(launch, nullptr);
-  const exl3::Kernel gemv = exl3::Kernel::Bind(declared[1]).value();
+  const exl3::Kernel gemv = Checked(exl3::Kernel::Bind(declared[1]));
   ASSERT_EQ(gemv.name(), "exl3.linear.gemv");
   const exl3::LinearOperands o{.weights = Linear(Placement::kCudaMalloc, 1),
                                .x = Allocate(Placement::kCudaMalloc, Bytes16(1, kK)),
@@ -903,7 +906,7 @@ TEST_F(Exl3LinearTest, TwoContextsAtTheCoresidentLimitBothComplete) {
   // for the two streams' launches to meet on the device.
   constexpr int kGateN = 4864;
   constexpr int kRows = 16;
-  const StreamId other = execution_->CreateStream().value();
+  const StreamId other = Checked(execution_->CreateStream());
   const exl3::Weights w = Linear(Placement::kCudaMalloc, 1, kK, kGateN);
   const exl3::Weights second = Linear(Placement::kCudaMalloc, 2, kK, kGateN);
   const auto written = exl3::MultiGemmTables(w, second);
@@ -941,11 +944,11 @@ TEST_F(Exl3LinearTest, TwoContextsAtTheCoresidentLimitBothComplete) {
   }
   exl3::LaunchContext& first = *lanes[0].launch;
   const int gemm_limit =
-      first.GemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16).value();
+      Checked(first.GemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16));
   const int multi_limit =
-      first.MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16).value();
+      Checked(first.MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16));
   const int gemv_limit =
-      first.GemvCoresident(llmp::format::Codebook::kMcg, kBits, Output::kF16, 8, 1).value();
+      Checked(first.GemvCoresident(llmp::format::Codebook::kMcg, kBits, Output::kF16, 8, 1));
   // 896 × 4,864 at tile shape 2 has 1,064 split-K slices and the GEMV's
   // wide configuration 76 column groups: each grid is the most the device
   // holds at once, or the most the problem takes.
@@ -1172,7 +1175,7 @@ TEST_F(Exl3LinearTest, SiblingGemmMatchesSeparateGemmsForTwoAndThreeSiblings) {
                                .output = output,
                                .m = rows};
       const int gemm_limit =
-          launch->GemmCoresident(llmp::format::Codebook::kMcg, kBits, 1, output).value();
+          Checked(launch->GemmCoresident(llmp::format::Codebook::kMcg, kBits, 1, output));
       ASSERT_TRUE(launch->Gemm(one, {.shape = 1, .blocks = std::min(gemm_limit, 16)}).has_value());
     }
     ASSERT_TRUE(launch->SiblingGemm(sib, *plan).has_value());
@@ -1318,7 +1321,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlK8SingleAndSiblingMatchReference) {
             Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
         const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(kRefM, k));
         const int limit =
-            launch->GemmCoresident(llmp::format::Codebook::kMcg, bits, 1, output).value();
+            Checked(launch->GemmCoresident(llmp::format::Codebook::kMcg, bits, 1, output));
         const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
         ASSERT_TRUE(launch->Gemm({w, x9, a_had, y9, output, kRefM}, plan).has_value());
         Finish(stream_);
@@ -1356,7 +1359,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlK8SingleAndSiblingMatchReference) {
         const std::uint64_t tables = Upload(
             Placement::kCudaMalloc, std::vector<std::uint64_t>(written.begin(), written.end()));
         const int limit =
-            launch->MultiGemmCoresident(llmp::format::Codebook::kMcg, bits, 1, output).value();
+            Checked(launch->MultiGemmCoresident(llmp::format::Codebook::kMcg, bits, 1, output));
         const exl3::MultiGemmPlan mplan{
             .shape = 1, .blocks = std::min(limit / 2, 16), .concurrency = 2};
         exl3::MultiLinearOperands mo9{};
@@ -1622,7 +1625,7 @@ TEST_F(Exl3LinearTest, MoeCoopFusedGuKsplitMatchesReference) {
 
       // Independent reference via per-expert LaunchContext::Gemm + host SiLU.
       const int limit =
-          launch->GemmCoresident(llmp::format::Codebook::kMcg, bits, 1, Output::kF32).value();
+          Checked(launch->GemmCoresident(llmp::format::Codebook::kMcg, bits, 1, Output::kF32));
       const exl3::GemmPlan gplan{.shape = 1, .blocks = std::min(limit, 16)};
       const std::uint64_t ref_ahad = Allocate(Placement::kCudaMalloc, Bytes16(1, kHi));
       const std::uint64_t ref_g =
@@ -1752,7 +1755,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlK5AndK6Mul1MatchReference) {
         const std::uint64_t y9 =
             Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(kRefM * n) * elem_bytes);
         const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(kRefM, k));
-        const int limit = launch->GemmCoresident(kCb, bits, 1, output).value();
+        const int limit = Checked(launch->GemmCoresident(kCb, bits, 1, output));
         const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
         ASSERT_TRUE(launch->Gemm({w, x9, a_had, y9, output, kRefM}, plan).has_value());
         Finish(stream_);
@@ -1785,7 +1788,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlK5AndK6Mul1MatchReference) {
       sib9.tables = Allocate(Placement::kCudaMalloc, exl3::kSiblingTablesBytes);
       sib9.output = output;
       sib9.m = 16;
-      const int limit = launch->GemmCoresident(kCb, bits, 1, output).value();
+      const int limit = Checked(launch->GemmCoresident(kCb, bits, 1, output));
       const exl3::GemmPlan gplan{.shape = 1, .blocks = std::min(limit, 16)};
       std::array<std::vector<std::byte>, 3> ref_sibs;
       for (std::size_t i = 0; i < 3; ++i) {
@@ -1959,7 +1962,7 @@ TEST_F(Exl3LinearTest, MoeCoopAndFusedHalfBitSwiGluClampMatchReference) {
   pack_strided(d_w, kI, kHi, t_base[2], t_pitch[2], suh_base[2], suh_pitch[2], svh_base[2],
                svh_pitch[2]);
 
-  const int g_limit = launch->GemmCoresident(kCb, kHalfBits, 1, Output::kF32, kHalfBit).value();
+  const int g_limit = Checked(launch->GemmCoresident(kCb, kHalfBits, 1, Output::kF32, kHalfBit));
   const exl3::GemmPlan gplan{.shape = 1, .blocks = std::min(g_limit, 16)};
   const std::uint64_t ref_ahad = Allocate(Placement::kCudaMalloc, Bytes16(1, kHi));
   const std::uint64_t ref_g =
@@ -2239,7 +2242,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlL2StreamedLargeKAndM32MatchReference) {
   constexpr auto kCb = llmp::format::Codebook::kMul1;
 
   for (const int bits : {5, 6}) {
-    const int limit = launch->GemmCoresident(kCb, bits, 1, Output::kF32).value();
+    const int limit = Checked(launch->GemmCoresident(kCb, bits, 1, Output::kF32));
     const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
     for (const int k : {4096, 8192, 16384}) {
       const auto w = Linear(Placement::kCudaMalloc,
@@ -2299,7 +2302,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlK5FoldAndRowInvarianceMatchReference) {
 
   for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::kMul1,
                         llmp::format::Codebook::k3Inst}) {
-    const int limit = launch->GemmCoresident(cb, kFiveBits, 1, Output::kF32).value();
+    const int limit = Checked(launch->GemmCoresident(cb, kFiveBits, 1, Output::kF32));
     const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
 
     // 1) ksplit == 1 (total_groups == 6 * sms, multiple of 2*sms and 3*sms): bit-identical row 0
@@ -2422,7 +2425,7 @@ TEST_F(Exl3LinearTest, Gemv128PdlF32InputBitExact) {
   for (const int bits : {5, 6, 8}) {
     for (const Output output : {Output::kF16, Output::kF32}) {
       const std::uint64_t elem_bytes = output == Output::kF32 ? 4ULL : 2ULL;
-      const int limit = launch->GemmCoresident(kCb, bits, 1, output).value();
+      const int limit = Checked(launch->GemmCoresident(kCb, bits, 1, output));
       const exl3::GemmPlan plan{.shape = 1, .blocks = std::min(limit, 16)};
       for (const std::pair<int, int> shape :
            std::array<std::pair<int, int>, 2>{{{2048, 512}, {4096, 2048}}}) {
@@ -2545,7 +2548,7 @@ TEST_F(Exl3LinearTest, MoeCoop25BpwMul1SwiGluClamp288ExpertsUpTo32TokensMatchRef
     }
   }
 
-  const int g_limit = launch->GemmCoresident(kCb, kHalfBits, 1, Output::kF32, kHalfBit).value();
+  const int g_limit = Checked(launch->GemmCoresident(kCb, kHalfBits, 1, Output::kF32, kHalfBit));
   const exl3::GemmPlan gplan{.shape = 1, .blocks = std::min(g_limit, 16)};
   const std::uint64_t ref_ahad = Allocate(Placement::kCudaMalloc, Bytes16(1, kHi));
   const std::uint64_t ref_g =

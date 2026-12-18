@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "component_catalog_cases.h"
 #include "components/component.h"
 #include "components/spatial.h"
@@ -67,6 +68,7 @@ namespace llmp::components::test_gpu {
 
 using base::Bytes;
 using format::Encoding;
+using llmp::test_support::Checked;
 using providers::DeviceExecution;
 using providers::FenceState;
 using providers::StreamId;
@@ -238,10 +240,10 @@ class CatalogGpuEnvironment {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -251,20 +253,18 @@ class CatalogGpuEnvironment {
 
  private:
   CatalogGpuEnvironment() {
-    execution_ = std::move(providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     EXPECT_EQ(cudaMalloc(&pool_ptr_, kPoolBytes), cudaSuccess);
     EXPECT_EQ(cudaMalloc(&cublas_ptr_, kCublasBytes), cudaSuccess);
     const auto pool_base = reinterpret_cast<std::uintptr_t>(pool_ptr_);
     const auto cublas_base = reinterpret_cast<std::uintptr_t>(cublas_ptr_);
-    cublas_ = std::move(kg::CublasHandle::Create(0, *execution_, stream_,
-                                                 {.base = cublas_base, .size = Bytes(kCublasBytes)})
-                            .value());
-    launch_ = std::move(kg::LaunchContext::Create(0, *execution_, stream_,
-                                                  {.base = pool_base, .size = Bytes(kPoolBytes)},
-                                                  cublas_.get())
-                            .value());
-    registry_ = std::make_unique<ex::Registry>(ex::Registry::Create(kg::Implementations()).value());
+    cublas_ = Checked(kg::CublasHandle::Create(0, *execution_, stream_,
+                                               {.base = cublas_base, .size = Bytes(kCublasBytes)}));
+    launch_ = Checked(kg::LaunchContext::Create(
+        0, *execution_, stream_, {.base = pool_base, .size = Bytes(kPoolBytes)}, cublas_.get()));
+    registry_ =
+        std::make_unique<ex::Registry>(Checked(ex::Registry::Create(kg::Implementations())));
   }
 
   ~CatalogGpuEnvironment() {
@@ -287,12 +287,12 @@ class CatalogGpuEnvironment {
 
   void MakeDecoders() {
     if (decoder_registry_) return;
-    decoder_source_ = kernels::decode::DecodeResidentSelectedSource().value();
+    decoder_source_ = Checked(kernels::decode::DecodeResidentSelectedSource());
     auto all = kg::Implementations();
     const auto native = decoder_source_->Implementations();
     all.insert(all.end(), native.begin(), native.end());
-    decoder_registry_ = std::make_unique<ex::Registry>(ex::Registry::Create(all).value());
-    decoder_launch_ = std::move(decoder_source_->Launch(0, *execution_, stream_, {}).value());
+    decoder_registry_ = std::make_unique<ex::Registry>(Checked(ex::Registry::Create(all)));
+    decoder_launch_ = Checked(decoder_source_->Launch(0, *execution_, stream_, {}));
   }
 
   std::unique_ptr<DeviceExecution> execution_;

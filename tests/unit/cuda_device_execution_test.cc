@@ -11,8 +11,11 @@
 
 #include <memory>
 
+#include "checked.h"
 #include "expected_error.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -96,12 +99,12 @@ class CudaExecutionFailureTest : public ::testing::Test {
         llmp::providers::cuda::OpenDeviceExecution(0, {.events_ahead = 0, .events_kept = 0});
     ASSERT_TRUE(opened.has_value());
     execution_ = std::move(*opened);
-    stream_ = execution_->CreateStream().value();
+    stream_ = Checked(execution_->CreateStream());
   }
 
   FenceId CompleteFence() {
-    const FenceId fence = execution_->Record(stream_).value();
-    EXPECT_EQ(execution_->Query(fence).value(), FenceState::kComplete);
+    const FenceId fence = Checked(execution_->Record(stream_));
+    EXPECT_EQ(Checked(execution_->Query(fence)), FenceState::kComplete);
     return fence;
   }
 
@@ -118,11 +121,11 @@ TEST(CudaExecutionPoolTest, FencesReuseEventsMadeAhead) {
     auto opened =
         llmp::providers::cuda::OpenDeviceExecution(0, {.events_ahead = 4, .events_kept = 4});
     ASSERT_TRUE(opened.has_value());
-    const StreamId stream = (*opened)->CreateStream().value();
+    const StreamId stream = Checked((*opened)->CreateStream());
     EXPECT_EQ(driver.event_creates, 4);
     for (int i = 0; i < 20; ++i) {
-      const FenceId fence = (*opened)->Record(stream).value();
-      EXPECT_EQ((*opened)->Query(fence).value(), FenceState::kComplete);
+      const FenceId fence = Checked((*opened)->Record(stream));
+      EXPECT_EQ(Checked((*opened)->Query(fence)), FenceState::kComplete);
       EXPECT_TRUE((*opened)->Release(fence).has_value());
     }
     EXPECT_EQ(driver.event_creates, 4);
@@ -164,7 +167,7 @@ TEST_F(CudaExecutionFailureTest, ASubmissionHandleIsTheStreamAndCountsAsQueuedWo
   driver.current = CUDA_ERROR_INVALID_CONTEXT;
   EXPECT_EQ(FailedCode(execution_->Submission(stream_)), ProviderError::kFailed);
   driver.current = CUDA_SUCCESS;
-  EXPECT_EQ(execution_->Submission(stream_).value().handle,
+  EXPECT_EQ(Checked(execution_->Submission(stream_)).handle,
             reinterpret_cast<void*>(2));  // NOLINT(performance-no-int-to-ptr)
   EXPECT_EQ(FailedCode(execution_->DestroyStream(stream_)), ProviderError::kInvalid);
   EXPECT_TRUE(execution_->Release(CompleteFence()).has_value());

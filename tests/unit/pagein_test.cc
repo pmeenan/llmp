@@ -43,6 +43,7 @@
 #include "base/trace.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
@@ -58,6 +59,8 @@
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
 #include "scheduler/tasks.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -227,18 +230,18 @@ class PageInTest : public ::testing::TestWithParam<bool> {
   void SetUp() override {
     // The zone: host backing the CPU and the device reach, room for the
     // largest zone a test builds.
-    zone_ = memory_.Reserve(Bytes(kSize * kMostSlots)).value();
-    zone_backing_ = memory_.Create(kHostClass, Bytes(kSize * kMostSlots)).value();
+    zone_ = Checked(memory_.Reserve(Bytes(kSize * kMostSlots)));
+    zone_backing_ = Checked(memory_.Create(kHostClass, Bytes(kSize * kMostSlots)));
     ASSERT_TRUE(memory_.Map(zone_, Bytes(0), zone_backing_).has_value());
     ASSERT_TRUE(memory_.SetAccess(zone_, Bytes(0), Bytes(kSize * kMostSlots), Access::kReadWrite)
                     .has_value());
     // Two places for the weights, the second for relocation: address
     // space only, until a load maps backing.
-    weights_ = memory_.Reserve(Bytes(kSize * kExtents)).value();
-    moved_ = memory_.Reserve(Bytes(kSize * kExtents)).value();
-    zone_base_ = memory_.RangeOf(zone_).value().base;
-    weights_base_ = memory_.RangeOf(weights_).value().base;
-    moved_base_ = memory_.RangeOf(moved_).value().base;
+    weights_ = Checked(memory_.Reserve(Bytes(kSize * kExtents)));
+    moved_ = Checked(memory_.Reserve(Bytes(kSize * kExtents)));
+    zone_base_ = Checked(memory_.RangeOf(zone_)).base;
+    weights_base_ = Checked(memory_.RangeOf(weights_)).base;
+    moved_base_ = Checked(memory_.RangeOf(moved_)).base;
     file_.resize(kSize * kExtents);
     for (std::size_t i = 0; i < file_.size(); ++i) {
       file_[i] = static_cast<std::byte>((i * 131) + (i >> 16) + 1);
@@ -247,17 +250,14 @@ class PageInTest : public ::testing::TestWithParam<bool> {
     spill_ = storage_.AddFile(std::vector<std::byte>(kSize * kExtents));
     domain_ = catalog_.AddDomain("node");
     for (std::size_t i = 0; i < kExtents; ++i) {
-      extents_.push_back(
-          catalog_
-              .AddExtent(
-                  {.domain = domain_,
-                   .memory_class = llmp::catalog::MemoryClass::kWeights,
-                   .recovery = llmp::catalog::Recovery::kFromArtifact,
-                   .size = Bytes(kSize),
-                   .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})
-              .value());
+      extents_.push_back(Checked(catalog_.AddExtent(
+          {.domain = domain_,
+           .memory_class = llmp::catalog::MemoryClass::kWeights,
+           .recovery = llmp::catalog::Recovery::kFromArtifact,
+           .size = Bytes(kSize),
+           .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})));
     }
-    stream_ = execution_.CreateStream().value();
+    stream_ = Checked(execution_.CreateStream());
     baseline_ = memory_.backings();
   }
 
@@ -289,10 +289,11 @@ class PageInTest : public ::testing::TestWithParam<bool> {
           &memory_, *board_, QueueSettings{.capacity = 16, .reserved = 4, .batch = 16});
     }
     if (copy) {
-      copy_stream_ = execution_.CreateStream().value();
+      copy_stream_ = Checked(execution_.CreateStream());
       copy_streams_.push_back(copy_stream_);
       if (spill_stream) {
-        spill_copy_stream_ = execution_.CreateStream(llmp::providers::StreamPriority::kLow).value();
+        spill_copy_stream_ =
+            Checked(execution_.CreateStream(llmp::providers::StreamPriority::kLow));
         copy_streams_.push_back(spill_copy_stream_);
       }
       copy_lane_ = std::make_unique<DeviceService>(
@@ -480,15 +481,14 @@ class PageInTest : public ::testing::TestWithParam<bool> {
         .write_back = true};
   }
   ExtentId AddState(std::size_t i, bool landed = true) {
-    const ExtentId state = catalog_
-                               .AddExtent({.domain = domain_,
-                                           .memory_class = llmp::catalog::MemoryClass::kLiveState,
-                                           .recovery = llmp::catalog::Recovery::kPreserve,
-                                           .size = Bytes(kSize),
-                                           .content = {}},
-                                          true)
-                               .value();
-    const auto backing = memory_.Create(landed ? kDeviceClass : kHostClass, Bytes(kSize)).value();
+    const ExtentId state =
+        Checked(catalog_.AddExtent({.domain = domain_,
+                                    .memory_class = llmp::catalog::MemoryClass::kLiveState,
+                                    .recovery = llmp::catalog::Recovery::kPreserve,
+                                    .size = Bytes(kSize),
+                                    .content = {}},
+                                   true));
+    const auto backing = Checked(memory_.Create(landed ? kDeviceClass : kHostClass, Bytes(kSize)));
     EXPECT_TRUE(memory_.Map(moved_, Bytes(i * kSize), backing).has_value());
     EXPECT_TRUE(
         memory_.SetAccess(moved_, Bytes(i * kSize), Bytes(kSize), Access::kReadWrite).has_value());
@@ -514,16 +514,16 @@ class PageInTest : public ::testing::TestWithParam<bool> {
     return std::make_unique<EvictProgram>(report, std::move(extents));
   }
 
-  ExtentView View(ExtentId extent) const { return catalog_.Describe(extent).value(); }
+  ExtentView View(ExtentId extent) const { return Checked(catalog_.Describe(extent)); }
   Occupancy Occupied() const { return catalog_.OccupancyOf(domain_); }
   Closure Of(std::initializer_list<std::size_t> which) const {
     std::vector<ExtentId> extents;
     for (const std::size_t i : which) {
       extents.push_back(extents_.at(i));
     }
-    return catalog_.ClosureOfExtents(extents).value();
+    return Checked(catalog_.ClosureOfExtents(extents));
   }
-  Closure All() const { return catalog_.ClosureOfExtents(extents_).value(); }
+  Closure All() const { return Checked(catalog_.ClosureOfExtents(extents_)); }
   static std::unique_ptr<TaskProgram> Load(LoadProgram::Report& report, Closure closure,
                                            std::optional<JobResult> job = std::nullopt) {
     return std::make_unique<LoadProgram>(report, std::move(closure), job);
@@ -643,13 +643,12 @@ TEST_P(PageInTest, AFreshSourceOnlyMapsItsBacking) {
   PageSource weight = Source(0, weights_);
   weight.fresh = true;
   EXPECT_FALSE(scheduler_->SetSource(extents_[0], weight).has_value());
-  const ExtentId scratch = catalog_
-                               .AddExtent({.domain = domain_,
-                                           .memory_class = llmp::catalog::MemoryClass::kScratch,
-                                           .recovery = llmp::catalog::Recovery::kDiscardable,
-                                           .size = Bytes(kSize),
-                                           .content = {}})
-                               .value();
+  const ExtentId scratch =
+      Checked(catalog_.AddExtent({.domain = domain_,
+                                  .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                  .recovery = llmp::catalog::Recovery::kDiscardable,
+                                  .size = Bytes(kSize),
+                                  .content = {}}));
   PageSource fresh = Source(0, moved_);
   fresh.fresh = true;
   for (int bad = 0; bad < 4; ++bad) {
@@ -669,7 +668,7 @@ TEST_P(PageInTest, AFreshSourceOnlyMapsItsBacking) {
   EXPECT_TRUE(scheduler_->SetSource(scratch, longer).has_value());
   ASSERT_TRUE(scheduler_->SetSource(scratch, fresh).has_value());
   const std::array<ExtentId, 1> only = {scratch};
-  const Closure before = catalog_.ClosureOfExtents(only).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(only));
   LoadProgram::Report report;
   ASSERT_TRUE(scheduler_->Start(1, Load(report, before)).has_value());
   Settle();
@@ -1176,7 +1175,7 @@ TEST_P(PageInTest, ATraceCaptureRecordsEachPageInAndWriteBack) {
   } stopped;
   Build();
   const ExtentId state = AddState(0);
-  const Closure restore = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure restore = Checked(catalog_.ClosureOfExtents(std::vector{state}));
   ASSERT_TRUE(trace::Process().Start(4 * kExtents));
   LoadProgram::Report report;
   ASSERT_TRUE(scheduler_->Start(1, Load(report, All())).has_value());
@@ -1634,8 +1633,8 @@ TEST_P(PageInTest, AnUnknownFirstCopyHoldsItsLeaseUntilItsFence) {
 // table the embedding lookup reads, D-081): no slot, no copy.
 TEST_P(PageInTest, DirectSourcesReadIntoTheirOwnHostBacking) {
   Build();
-  const ReservationId host = memory_.Reserve(Bytes(kSize)).value();
-  const std::uint64_t address = memory_.RangeOf(host).value().base;
+  const ReservationId host = Checked(memory_.Reserve(Bytes(kSize)));
+  const std::uint64_t address = Checked(memory_.RangeOf(host)).base;
   ASSERT_TRUE(
       scheduler_
           ->SetSource(
@@ -1696,7 +1695,7 @@ TEST_P(PageInTest, SourcesAreChecked) {
 TEST_P(PageInTest, WriteBackPreservesStateAcrossEvictionAndRestore) {
   Build();
   const ExtentId state = AddState(0);
-  const Closure before = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{state}));
   const std::uint64_t contents = View(state).content_generation;
   const std::uint64_t generation = View(state).backing_generation;
   const std::size_t with_state = memory_.backings();
@@ -1762,7 +1761,7 @@ TEST_P(PageInTest, BatchedSpillCopiesOnLowPrioritySpillStream) {
   const ExtentId s0 = AddState(0);
   const ExtentId s1 = AddState(1);
   const ExtentId s2 = AddState(2);
-  const Closure before = catalog_.ClosureOfExtents(std::vector{s0, s1, s2}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{s0, s1, s2}));
 
   EvictProgram::Report e0;
   EvictProgram::Report e1;
@@ -1797,7 +1796,7 @@ TEST_P(PageInTest, BatchedSpillCopiesOnLowPrioritySpillStream) {
 TEST_P(PageInTest, AnUnchangedWriteBackWritesNothingAndStillRestores) {
   Build();
   const ExtentId state = AddState(0);
-  const Closure before = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{state}));
   const llmp::scheduler::EvictOptions unchanged{.unchanged = true};
   // Never saved: written, word or not.
   EXPECT_EQ(View(state).saved_generation, 0U);
@@ -1850,7 +1849,7 @@ TEST_P(PageInTest, AnUnchangedWriteBackWritesNothingAndStillRestores) {
 TEST_P(PageInTest, ADirectWriteBackNeedsNoSlot) {
   Build();
   const ExtentId state = AddState(1, false);
-  const Closure before = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{state}));
   EvictProgram::Report evicted;
   ASSERT_TRUE(scheduler_->Start(1, Evicting(evicted, {state})).has_value());
   Settle();
@@ -1927,7 +1926,7 @@ TEST_P(PageInTest, AFailedSpillLeavesTheStateResidentAndTheShortfallExplicit) {
 TEST_P(PageInTest, InvalidatedStateIsNeverWrittenBackOrRestored) {
   Build();
   const ExtentId state = AddState(0);
-  const Closure before = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{state}));
   ASSERT_TRUE(catalog_.InvalidateContents(state).has_value());
   EvictProgram::Report evicted;
   ASSERT_TRUE(scheduler_->Start(1, Evicting(evicted, {state})).has_value());
@@ -1942,7 +1941,7 @@ TEST_P(PageInTest, InvalidatedStateIsNeverWrittenBackOrRestored) {
   EXPECT_EQ(stale.error, WorkError::kStale);
   LoadProgram::Report nothing;
   ASSERT_TRUE(
-      scheduler_->Start(3, Load(nothing, catalog_.ClosureOfExtents(std::vector{state}).value()))
+      scheduler_->Start(3, Load(nothing, Checked(catalog_.ClosureOfExtents(std::vector{state}))))
           .has_value());
   Settle();
   EXPECT_EQ(nothing.error, WorkError::kUnavailable);
@@ -2011,7 +2010,7 @@ TEST_P(PageInTest, ALiveRegistrationOutlivesACancelledPhase) {
   ASSERT_TRUE(scheduler_->Start(1, Load(loaded, Of({0}))).has_value());
   Settle();
   ASSERT_EQ(loaded.outcome, TaskOutcome::kSucceeded);
-  const auto registration = catalog_.AddRegistration(extents_[0]).value();
+  const auto registration = Checked(catalog_.AddRegistration(extents_[0]));
   LoadProgram::Report job;
   ASSERT_TRUE(scheduler_->Start(2, Load(job, Of({0}), JobResult::kQueued)).has_value());
   Settle(false);  // the job is queued; its fence has not completed
@@ -2078,7 +2077,7 @@ TEST_P(PageInTest, APreservedPlaceCannotBeRenamed) {
   PageSource moved_file = StatePlace(0);
   moved_file.read.offset = 2 * kSize;
   ASSERT_TRUE(scheduler_->SetSource(state, moved_file).has_value());
-  const Closure before = catalog_.ClosureOfExtents(std::vector{state}).value();
+  const Closure before = Checked(catalog_.ClosureOfExtents(std::vector{state}));
 
   EvictProgram::Report evicted;
   ASSERT_TRUE(scheduler_->Start(1, Evicting(evicted, {state})).has_value());
@@ -2150,7 +2149,7 @@ TEST_P(VmmLaneTest, CopiesRunWhileVmmWorkWaits) {
   Settle();
   ASSERT_EQ(resident.outcome, TaskOutcome::kSucceeded);
   // Extent 0's backing, mapped by hand: its load maps nothing.
-  const auto backing = memory_.Create(kDeviceClass, Bytes(kSize)).value();
+  const auto backing = Checked(memory_.Create(kDeviceClass, Bytes(kSize)));
   ASSERT_TRUE(memory_.Map(weights_, Bytes(0), backing).has_value());
   ASSERT_TRUE(memory_.SetAccess(weights_, Bytes(0), Bytes(kSize), Access::kReadWrite).has_value());
   PageSource premapped = Source(0, weights_);
@@ -2407,7 +2406,7 @@ TEST(VmmLaneTest, UnknownOwnedRegionGrowthKeepsItsTransitionAndPoisonsReservatio
   using llmp::scheduler::RegionResult;
   using llmp::scheduler::RegionWork;
   FakeDeviceMemory memory{Bytes(kSize), Bytes(2 * kSize)};
-  auto reservation = memory.Reserve(Bytes(2 * kSize)).value();
+  auto reservation = Checked(memory.Reserve(Bytes(2 * kSize)));
   llmp::base::WakeFlag wake;
   CompletionBoard board{4, wake};
   BackingService lane(&memory, board, QueueSettings{.capacity = 4, .reserved = 1, .batch = 4});
@@ -2512,7 +2511,7 @@ TEST_P(PageInTest, CancelledRegionTasksRetainCompletedReserveAndGrowthEffects) {
 TEST(VmmLaneTest, LazilyKeptBackingIsUnmappedByWhatTakesItsPlaceOrItself) {
   using llmp::scheduler::BackingWork;
   FakeDeviceMemory memory{Bytes(kSize), Bytes(kSize * 8)};
-  const auto place = memory.Reserve(Bytes(kSize * 2)).value();
+  const auto place = Checked(memory.Reserve(Bytes(kSize * 2)));
   llmp::base::WakeFlag wake;
   CompletionBoard board{16, wake};
   BackingService lane(&memory, board, QueueSettings{.capacity = 8, .reserved = 1, .batch = 8});
@@ -2590,8 +2589,8 @@ TEST(VmmLaneTest, ALazilyKeptBackingThatCannotBeUnmappedIsSetAsideNotTaken) {
   using llmp::scheduler::BackingWork;
   using llmp::scheduler::Outcome;
   FakeDeviceMemory memory{Bytes(kSize), Bytes(kSize * 8)};
-  const auto out = memory.Reserve(Bytes(kSize * 2)).value();
-  const auto in = memory.Reserve(Bytes(kSize * 2)).value();
+  const auto out = Checked(memory.Reserve(Bytes(kSize * 2)));
+  const auto in = Checked(memory.Reserve(Bytes(kSize * 2)));
   llmp::base::WakeFlag wake;
   CompletionBoard board{16, wake};
   BackingService lane(&memory, board, QueueSettings{.capacity = 8, .reserved = 1, .batch = 8});
@@ -2651,7 +2650,7 @@ TEST(VmmLaneTest, ALazilyKeptBackingThatCannotBeUnmappedIsSetAsideNotTaken) {
   // Unknown: that one is dropped, still existing, and its reservation is
   // undetermined (so is every other kept there); the map at `in` takes one
   // kept elsewhere.
-  const auto other = memory.Reserve(Bytes(kSize * 2)).value();
+  const auto other = Checked(memory.Reserve(Bytes(kSize * 2)));
   ASSERT_EQ(run(Kind::kMap, out, 0, false, false), Seen::kSucceeded);
   ASSERT_EQ(run(Kind::kMap, other, 0, false, false), Seen::kSucceeded);
   ASSERT_EQ(run(Kind::kUnmap, out, 0, true, false), Seen::kSucceeded);
@@ -2668,7 +2667,7 @@ TEST(VmmLaneTest, ALazilyKeptBackingThatCannotBeUnmappedIsSetAsideNotTaken) {
   EXPECT_EQ(run(Kind::kRelease, out, 0, false, false), Seen::kNotStarted);
   // One parked lazily, then an unknown outcome beside it leaves its
   // reservation undetermined: a lazy park there is unproven.
-  const auto broken = memory.Reserve(Bytes(kSize * 2)).value();
+  const auto broken = Checked(memory.Reserve(Bytes(kSize * 2)));
   ASSERT_EQ(run(Kind::kMap, broken, 0, false, false), Seen::kSucceeded);
   ASSERT_EQ(run(Kind::kUnmap, broken, 0, true, false), Seen::kSucceeded);
   memory.FailNext(llmp::providers::fake::Operation::kSetAccess, ProviderError::kUnknown);
@@ -2794,7 +2793,7 @@ TEST(VmmLaneTest, TheHandleReserveFillsWhileIdleAndIsTakenBeforeCreating) {
   using llmp::scheduler::BackingWork;
   using llmp::scheduler::ReserveSettings;
   FakeDeviceMemory memory{Bytes(kSize), Bytes(kSize * 8)};
-  const auto place = memory.Reserve(Bytes(kSize * 4)).value();
+  const auto place = Checked(memory.Reserve(Bytes(kSize * 4)));
   llmp::base::WakeFlag wake;
   CompletionBoard board{16, wake};
   BackingService lane(&memory, board, QueueSettings{.capacity = 8, .reserved = 1, .batch = 8},
@@ -2882,7 +2881,7 @@ TEST(VmmLaneTest, AFailedRefillWaitsForACommandAndAnUnknownOneShortensTheReserve
   using llmp::scheduler::BackingWork;
   using llmp::scheduler::ReserveSettings;
   FakeDeviceMemory memory{Bytes(kSize), Bytes(kSize * 8)};
-  const auto place = memory.Reserve(Bytes(kSize * 4)).value();
+  const auto place = Checked(memory.Reserve(Bytes(kSize * 4)));
   llmp::base::WakeFlag wake;
   CompletionBoard board{16, wake};
   BackingService lane(&memory, board, QueueSettings{.capacity = 8, .reserved = 1, .batch = 8},
@@ -2957,7 +2956,7 @@ TEST(VmmLaneTest, AFailedRefillWaitsForACommandAndAnUnknownOneShortensTheReserve
 // takes every command and returns once closed, however long its window.
 TEST(DeviceLanePollTest, APollingSubmissionLaneTakesEveryCommandAndStopsOnClose) {
   FakeDeviceExecution execution;
-  const StreamId stream = execution.CreateStream().value();
+  const StreamId stream = Checked(execution.CreateStream());
   llmp::base::WakeFlag wake;
   CompletionBoard board{8, wake};
   DeviceService lane(execution, std::span<const StreamId>(&stream, 1), board,
@@ -3077,7 +3076,7 @@ TEST(StorageLanePollDeathTest, AnUnboundedPollWindowIsRefused) {
 TEST(DeviceLanePollDeathTest, AnUnboundedPollWindowIsRefused) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   FakeDeviceExecution execution;
-  const StreamId stream = execution.CreateStream().value();
+  const StreamId stream = Checked(execution.CreateStream());
   llmp::base::WakeFlag wake;
   CompletionBoard board{4, wake};
   const auto build = [&](std::chrono::microseconds window) {
@@ -3113,13 +3112,12 @@ TEST(PageInZoneTest, ALandedSourceNeedsAZone) {
   llmp::base::WakeFlag wake;
   CompletionBoard board{4, wake};
   const auto domain = catalog.AddDomain("node");
-  const ExtentId extent = catalog
-                              .AddExtent({.domain = domain,
-                                          .memory_class = llmp::catalog::MemoryClass::kWeights,
-                                          .recovery = llmp::catalog::Recovery::kFromArtifact,
-                                          .size = Bytes(kSize),
-                                          .content = {}})
-                              .value();
+  const ExtentId extent =
+      Checked(catalog.AddExtent({.domain = domain,
+                                 .memory_class = llmp::catalog::MemoryClass::kWeights,
+                                 .recovery = llmp::catalog::Recovery::kFromArtifact,
+                                 .size = Bytes(kSize),
+                                 .content = {}}));
   Scheduler scheduler(catalog, board, wake, Lanes{}, SchedulerSettings{});
   const PageSource landed{
       .read = ReadSpec{.fd = 3, .offset = 0, .memory = nullptr, .length = kSize},
@@ -3135,7 +3133,7 @@ TEST(PageInZoneTest, ALandedSourceNeedsAZone) {
 TEST(PageInZoneDeathTest, TheLandingStreamMustBeADeviceLaneStream) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   FakeDeviceExecution execution;
-  const StreamId stream = execution.CreateStream().value();
+  const StreamId stream = Checked(execution.CreateStream());
   llmp::catalog::Catalog catalog;
   llmp::base::WakeFlag wake;
   CompletionBoard board{4, wake};
@@ -3563,21 +3561,19 @@ TEST_P(PageInTest, AHandoffNeverMovesAChargeBetweenDomains) {
   const auto other = catalog_.AddDomain("other");
   std::vector<ExtentId> there(2);
   for (std::size_t i = 0; i < there.size(); ++i) {
-    there.at(i) =
-        catalog_
-            .AddExtent(
-                {.domain = other,
-                 .memory_class = llmp::catalog::MemoryClass::kWeights,
-                 .recovery = llmp::catalog::Recovery::kFromArtifact,
-                 .size = Bytes(kSize),
-                 .content = {.artifact = {}, .group = 1, .chunk = static_cast<std::uint32_t>(i)}})
-            .value();
+    there.at(i) = Checked(catalog_.AddExtent(
+        {.domain = other,
+         .memory_class = llmp::catalog::MemoryClass::kWeights,
+         .recovery = llmp::catalog::Recovery::kFromArtifact,
+         .size = Bytes(kSize),
+         .content = {.artifact = {}, .group = 1, .chunk = static_cast<std::uint32_t>(i)}}));
     ASSERT_TRUE(scheduler_->SetSource(there.at(i), Source(i + 1, moved_)).has_value());
   }
   LoadProgram::Report full;
   ASSERT_TRUE(
       scheduler_
-          ->Start(2, Load(full, catalog_.ClosureOfExtents(std::vector<ExtentId>{there[0]}).value()))
+          ->Start(2,
+                  Load(full, Checked(catalog_.ClosureOfExtents(std::vector<ExtentId>{there[0]}))))
           .has_value());
   Settle();
   ASSERT_EQ(full.outcome, TaskOutcome::kSucceeded);
@@ -3587,7 +3583,7 @@ TEST_P(PageInTest, AHandoffNeverMovesAChargeBetweenDomains) {
       scheduler_
           ->Start(3, std::make_unique<HandoffProgram>(
                          report, std::vector<ExtentId>{extents_[0]},
-                         catalog_.ClosureOfExtents(std::vector<ExtentId>{there[1]}).value()))
+                         Checked(catalog_.ClosureOfExtents(std::vector<ExtentId>{there[1]}))))
           .has_value());
   Bytes most;
   for (int i = 0; i < 1000 && Round(); ++i) {
@@ -3875,7 +3871,7 @@ TEST_P(PageInTest, HandedOffStateIsWrittenBackAndRestoredWhole) {
   ASSERT_TRUE(scheduler_
                   ->Start(1, std::make_unique<HandoffProgram>(
                                  report, std::vector<ExtentId>{state},
-                                 catalog_.ClosureOfExtents(std::vector<ExtentId>{state}).value()))
+                                 Checked(catalog_.ClosureOfExtents(std::vector<ExtentId>{state}))))
                   .has_value());
   Settle();
   EXPECT_EQ(report.outcome, TaskOutcome::kSucceeded);
@@ -4012,13 +4008,12 @@ TEST_P(PageInTest, AfterASwapEveryPinnedExtentIsBackAtItsAddress) {
   EXPECT_TRUE(scheduler_->SetSource(a[0], captured[0]).has_value());
 
   // Pins count, and need a source: an extent without one pins nothing.
-  const ExtentId orphan = catalog_
-                              .AddExtent({.domain = domain_,
-                                          .memory_class = llmp::catalog::MemoryClass::kWeights,
-                                          .recovery = llmp::catalog::Recovery::kFromArtifact,
-                                          .size = Bytes(kSize),
-                                          .content = {.artifact = {}, .group = 9, .chunk = 0}})
-                              .value();
+  const ExtentId orphan =
+      Checked(catalog_.AddExtent({.domain = domain_,
+                                  .memory_class = llmp::catalog::MemoryClass::kWeights,
+                                  .recovery = llmp::catalog::Recovery::kFromArtifact,
+                                  .size = Bytes(kSize),
+                                  .content = {.artifact = {}, .group = 9, .chunk = 0}}));
   EXPECT_EQ(Failed(scheduler_->PinPlaces(std::vector<ExtentId>{a[1], orphan})),
             WorkError::kUnavailable);
   ASSERT_TRUE(scheduler_->PinPlaces(std::vector<ExtentId>{a[0]}).has_value());

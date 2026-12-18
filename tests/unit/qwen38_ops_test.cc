@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "expected_error.h"
 #include "format/layout.h"
 #include "ggml.h"
@@ -61,6 +62,8 @@
 #include "kernels/ggml/validate_ext.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -134,14 +137,14 @@ std::vector<std::uint8_t> E4m3Codes(std::uint64_t seed, std::size_t count) {
 class Qwen38OpsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(256).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(256)));
   }
 
   void TearDown() override {
@@ -154,10 +157,10 @@ class Qwen38OpsTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -294,7 +297,7 @@ TEST_F(Qwen38OpsTest, ImportedMxfp8AtomsMatchSplitVectorsBitForBit) {
 // and warps. Covers tuned and untuned column counts over the same weights.
 TEST_F(Qwen38OpsTest, SmallMxfp8ProductsMatchLoneColumnsBitForBit) {
   constexpr std::int64_t kColumns = 8;
-  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto registry = Checked(llmp::execution::Registry::Create(kg::Implementations()));
   for (const auto [k, rows] : std::array<std::array<std::int64_t, 2>, 6>{
            {{2560, 48}, {2560, 512}, {2560, 640}, {32, 5}, {640, 193}, {6144, 769}}}) {
     const auto kStride = k + 12;
@@ -324,7 +327,7 @@ TEST_F(Qwen38OpsTest, SmallMxfp8ProductsMatchLoneColumnsBitForBit) {
       auto* y = Place(kg::Mxfp8MulMatVec(c(), wc, ws, x));
       for (const auto* name : {"llmp.mxfp8.mul_mat_vec.r1_w4", "llmp.mxfp8.mul_mat_vec.r2_w4",
                                "llmp.mxfp8.mul_mat_vec.r4_w4"}) {
-        const auto kernel = kg::Kernel::Bind(registry.at(*registry.Find(name))).value();
+        const auto kernel = Checked(kg::Kernel::Bind(registry.at(*registry.Find(name))));
         const std::array nodes{y};
         ASSERT_TRUE(kernel.Run(launch(), nodes).has_value());
         const auto bits = Download<std::uint32_t>(y);

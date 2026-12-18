@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "components/step.h"
 #include "execution/registry.h"
 #include "expected_error.h"
@@ -63,6 +64,8 @@
 #include "spec/mapping.h"
 #include "spec/mappings/qwen38.h"
 #include "state_layouts.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -150,8 +153,8 @@ float FromBf16(std::uint16_t b) { return std::bit_cast<float>(std::uint32_t{b} <
 class Qwen38FusedTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     int major = 0;
     int minor = 0;
     ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
@@ -166,7 +169,7 @@ class Qwen38FusedTest : public ::testing::Test {
                                         cublas_.get());
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
     auto registry = llmp::execution::Registry::Create(kg::Implementations());
     ASSERT_TRUE(registry.has_value());
     registry_ = std::make_unique<llmp::execution::Registry>(std::move(*registry));
@@ -183,10 +186,10 @@ class Qwen38FusedTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -2896,7 +2899,7 @@ TEST_F(Qwen38FusedTest, PleMixFusedDecodeGridMatchesUnfusedBitForBit) {
       {.width = 4096, .hc = 2, .owners = 1, .n_per_owner = 2, .conv = 4, .dil = 1},
   }};
   for (std::size_t ci = 0; ci < cases.size(); ++ci) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
     const auto& tc = cases[ci];
     const std::int64_t rows = tc.owners * tc.n_per_owner;
     const std::int64_t hw = tc.width * tc.hc;

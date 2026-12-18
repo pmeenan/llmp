@@ -6,8 +6,6 @@
 // standalone TU (no generic KernelsOf<> instantiations) and guarded to
 // pre-Blackwell / pre-Ada device architectures so sm_121a is untouched.
 
-#include "kernels/decode/sm86_kernels.h"
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -16,13 +14,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 #include "execution/registry.h"
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/operand.h"
+#include "kernels/decode/sm86_kernels.h"
 
 namespace llmp::kernels::decode {
 namespace {
@@ -2925,24 +2926,12 @@ __device__ __forceinline__ void StoreFp8Sm86Rows(const Args& a, std::uint32_t n0
 // fmaf in k order per lane, WarpSum, then the row scale. One-row 4-warp GEMVs
 // ask for 10 blocks (48 registers), which large-N decode needs to stay at 40
 // resident warps (measured: 49 registers cost 6-8% on sm_86).
-template <bool kPerTensor, int Cols, int Outs, int Warps, int Regions>
-__global__ void __launch_bounds__(Warps * 32,
-                                  (Cols >= 4 && Outs * Regions >= 4)
-                                      ? 4
-                                      : ((Cols == 1 && Regions == 1 && Warps == 4) ? 10 : 6))
-    Fp8Sm86VectorKernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
-  static_assert(Warps == 2 || Warps == 4);
-  static_assert(Outs == 1 || Outs == 2 || Outs == 4);
-  static_assert(Regions == 1 || Regions == 2);
-
-  const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t lane = tid & 31U;
-  const std::uint32_t warp = tid >> 5U;
-  const std::uint32_t n0 =
-      ((blockIdx.x * static_cast<std::uint32_t>(Warps)) + warp) * static_cast<std::uint32_t>(Outs);
-  if (n0 >= a.outputs) return;
-
+// One tile of Fp8Sm86VectorKernel: warp `n0 / Outs`'s Outs outputs (n0 <
+// a.outputs).
+template <bool kPerTensor, int Cols, int Outs, int Regions>
+__device__ __forceinline__ void Fp8Sm86VectorRows(const Args& a, const std::uint32_t n0,
+                                                  const std::uint32_t lane) {
   const std::uint32_t segs = a.w.k / kSegment;
   const std::uint32_t per_projection = a.w.rows_per_scale;
   const std::uint32_t grid_cols = a.w.k >> 7U;
@@ -3068,15 +3057,146 @@ __global__ void __launch_bounds__(Warps * 32,
     }
   }
   StoreFp8Sm86Rows<Cols, Outs, Regions>(a, n0, lane, acc);
+}
+#endif
+
+// kLoop: the wave-balanced form (WaveBalancedGrid), whose grid can hold
+// fewer blocks than tiles; each block takes every gridDim.x-th tile of Warps
+// * Outs outputs. A grid of one block per tile launches the plain form.
+template <bool kPerTensor, int Cols, int Outs, int Warps, int Regions, bool kLoop>
+__global__ void __launch_bounds__(Warps * 32,
+                                  (Cols >= 4 && Outs * Regions >= 4)
+                                      ? 4
+                                      : ((Cols == 1 && Regions == 1 && Warps == 4) ? 10 : 6))
+    Fp8Sm86VectorKernel(const Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+  static_assert(Warps == 2 || Warps == 4);
+  static_assert(Outs == 1 || Outs == 2 || Outs == 4);
+  static_assert(Regions == 1 || Regions == 2);
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+  if constexpr (kLoop) {
+    for (std::uint32_t tile = blockIdx.x;; tile += gridDim.x) {
+      const std::uint32_t n0 =
+          ((tile * static_cast<std::uint32_t>(Warps)) + warp) * static_cast<std::uint32_t>(Outs);
+      if (n0 >= a.outputs) return;
+      Fp8Sm86VectorRows<kPerTensor, Cols, Outs, Regions>(a, n0, lane);
+    }
+  } else {
+    const std::uint32_t n0 = ((blockIdx.x * static_cast<std::uint32_t>(Warps)) + warp) *
+                             static_cast<std::uint32_t>(Outs);
+    if (n0 >= a.outputs) return;
+    Fp8Sm86VectorRows<kPerTensor, Cols, Outs, Regions>(a, n0, lane);
+  }
 #else
   (void)a;
 #endif
 }
 
+// Wave-balanced grids for the bandwidth-bound vector GEMVs (F29). A full
+// wave of these kernels streams weights at the device's bandwidth, but a thin
+// last wave runs latency-bound: on the RTX 3080 Ti (80 SMs, five resident
+// blocks of the four-row kernel) a last wave of one block per SM cost half a
+// full wave of five (K 5120 x N 7680, six blocks per SM: 71 us, against
+// 48 us for N 6400's five). The balanced form launches ceil(tiles / waves)
+// blocks in the plain grid's number of waves, each block taking every
+// grid-th tile, so every wave is as full as any other (N 7680: two waves of
+// three blocks per SM, 57 us). Which tiles a block takes changes no output's
+// arithmetic. It pays when the plain grid's last wave is thin in warps and
+// its idle slots are a large share of the whole grid. Measured crossovers on
+// an RTX 3080 Ti (sm_86) and an RTX 4080 SUPER (sm_89), against which every
+// engaged cell measured at least as fast as the plain grid and all others
+// within noise:
+//  - last wave <= 12 resident warps per SM. Above that the hardware's
+//    scheduling of the last wave measured as fast as balancing it (3080 Ti:
+//    one-row 16 warps 1.02-1.04x, one-row 24 warps 1.00x);
+//  - idle block slots >= 1/5 of the plain grid's. Below that the gain is
+//    diluted across many full waves (four rows, 0.13 idle: 1.03x; 0.10:
+//    0.99x);
+//  - the one-row GLU (four weight rows per warp against one activation
+//    row) gains less: on the 4080 SUPER balancing it lost 0.6-2.6% at 8-12
+//    last-wave warps and broke even at 4 warps with 0.21 of the slots idle
+//    (3080 Ti: 1.01-1.05x there), so it balances only at <= 4 warps with
+//    >= 1/4 of the slots idle (1.08-1.23x on both).
+// Residencies are the occupancy calculator's, queried once per device and
+// kernel.
+struct WaveBalance {
+  std::uint64_t thin_warps_per_sm;  // last wave at most this many warps per SM
+  std::uint64_t idle_share;         // idle slots at least 1/idle_share
+};
+inline constexpr WaveBalance kWaveBalance{.thin_warps_per_sm = 12, .idle_share = 5};
+inline constexpr WaveBalance kWaveBalanceOneRowGlu{.thin_warps_per_sm = 4, .idle_share = 4};
+
+// Resident blocks per SM of `kKernel` launched with `kThreads` threads (0
+// when unknown), cached per device for every device the runtime reports.
+template <auto kKernel, int kThreads>
+int ResidentBlocks() {
+  static const int devices = [] {
+    int n = 0;
+    return (cudaGetDeviceCount(&n) == cudaSuccess && n > 0) ? n : 0;
+  }();
+  // 0 not yet queried, -1 unknown.
+  static const std::unique_ptr<std::atomic<int>[]> resident(
+      devices > 0 ? new std::atomic<int>[static_cast<std::size_t>(devices)]() : nullptr);
+  int device = 0;
+  if (resident == nullptr || cudaGetDevice(&device) != cudaSuccess || device < 0 ||
+      device >= devices) {
+    return 0;
+  }
+  std::atomic<int>& slot = resident[static_cast<std::size_t>(device)];
+  int blocks = slot.load(std::memory_order_relaxed);
+  if (blocks == 0) {
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kKernel, kThreads, 0) !=
+            cudaSuccess ||
+        blocks <= 0) {
+      (void)cudaGetLastError();
+      blocks = -1;
+    }
+    slot.store(blocks, std::memory_order_relaxed);
+  }
+  return std::max(blocks, 0);
+}
+
+// The balanced form's grid for `tiles` (kPlain's grid is one block per
+// tile), or `tiles` when the plain grid stays.
+template <auto kPlain, auto kBalanced, int kThreads, WaveBalance kRule>
+std::uint32_t WaveBalancedGrid(std::uint32_t tiles) {
+  const auto sms = static_cast<std::uint64_t>(std::max(QueryDeviceSms(), 0));
+  const auto plain = static_cast<std::uint64_t>(ResidentBlocks<kPlain, kThreads>()) * sms;
+  if (plain == 0 || tiles <= plain) return tiles;
+  const std::uint64_t waves = (tiles + plain - 1U) / plain;
+  const std::uint64_t slots = waves * plain;
+  const std::uint64_t last = tiles - (slots - plain);
+  constexpr auto kWarps = static_cast<std::uint64_t>(kThreads / 32);
+  if (last * kWarps > kRule.thin_warps_per_sm * sms || (slots - tiles) * kRule.idle_share < slots) {
+    return tiles;
+  }
+  // The balanced form may hold fewer registers' worth of blocks; it runs
+  // only in the plain grid's number of waves.
+  const std::uint64_t grid = (tiles + waves - 1U) / waves;
+  const auto balanced = static_cast<std::uint64_t>(ResidentBlocks<kBalanced, kThreads>()) * sms;
+  return grid <= balanced ? static_cast<std::uint32_t>(grid) : tiles;
+}
+
 template <bool kPerTensor, int Cols, int Outs, int Warps, int Regions>
 Status LaunchFp8Sm86VecInst(const Args& a, cudaStream_t s) {
-  const dim3 grid(Blocks(a.outputs, static_cast<std::uint32_t>(Warps * Outs)));
-  Fp8Sm86VectorKernel<kPerTensor, Cols, Outs, Warps, Regions><<<grid, Warps * 32, 0, s>>>(a);
+  const std::uint32_t tiles = Blocks(a.outputs, static_cast<std::uint32_t>(Warps * Outs));
+  // The plain kernel's residency decides the waves; the balanced form
+  // launches only when it shrinks the grid.
+  const std::uint32_t grid =
+      WaveBalancedGrid<Fp8Sm86VectorKernel<kPerTensor, Cols, Outs, Warps, Regions, false>,
+                       Fp8Sm86VectorKernel<kPerTensor, Cols, Outs, Warps, Regions, true>,
+                       Warps * 32,
+                       (Cols == 1 && Regions == 2) ? kWaveBalanceOneRowGlu : kWaveBalance>(tiles);
+  if (grid < tiles) {
+    Fp8Sm86VectorKernel<kPerTensor, Cols, Outs, Warps, Regions, true>
+        <<<grid, Warps * 32, 0, s>>>(a);
+  } else {
+    Fp8Sm86VectorKernel<kPerTensor, Cols, Outs, Warps, Regions, false>
+        <<<tiles, Warps * 32, 0, s>>>(a);
+  }
   return Launched(Regions == 2 ? "llmp.decode.vector_glu"
                                : (Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs"));
 }

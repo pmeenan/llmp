@@ -31,11 +31,14 @@
 #include <vector>
 
 #include "base/bounded_queue.h"
+#include "checked.h"
 #include "providers/device_execution.h"
 #include "providers/fake/fake_device_execution.h"
 #include "scheduler/commands.h"
 #include "scheduler/completions.h"
 #include "scheduler/services.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -63,7 +66,7 @@ double Ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(
 
 class DeviceWakeTest : public ::testing::Test {
  protected:
-  void SetUp() override { stream_ = execution_.CreateStream().value(); }
+  void SetUp() override { stream_ = Checked(execution_.CreateStream()); }
 
   void TearDown() override {
     if (lane_ != nullptr) {
@@ -375,7 +378,7 @@ TEST(DeviceWakeShutdown, ClosingWakesSleepingLanes) {
     llmp::providers::fake::FakeDeviceExecution execution;
     WakeFlag wake;
     CompletionBoard board(8, wake);
-    const StreamId stream = execution.CreateStream().value();
+    const StreamId stream = Checked(execution.CreateStream());
     DeviceService lane(execution, std::span<const StreamId>(&stream, 1), board, DeviceSettings{});
     std::jthread submission([&] { lane.RunSubmission(); });
     std::jthread completion([&] { lane.RunCompletion(); });

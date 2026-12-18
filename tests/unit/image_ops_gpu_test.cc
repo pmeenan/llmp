@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "ggml.h"
 #include "ir/builder.h"
 #include "ir/graph.h"
@@ -45,6 +46,8 @@
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 #include "providers/device_runtime.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -77,8 +80,8 @@ struct Shape {
 class ImageOpsGpu : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     int major = 0, minor = 0;
     EXPECT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
     EXPECT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
@@ -94,7 +97,7 @@ class ImageOpsGpu : public ::testing::Test {
         cublas_.get());
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<kg::TensorArena>(kg::TensorArena::Create(2048).value());
+    arena_ = std::make_unique<kg::TensorArena>(Checked(kg::TensorArena::Create(2048)));
   }
   void TearDown() override {
     Finish();
@@ -104,10 +107,10 @@ class ImageOpsGpu : public ::testing::Test {
     for (void* pointer : device_) EXPECT_EQ(cudaFree(pointer), cudaSuccess);
   }
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     auto state = llmp::providers::FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == llmp::providers::FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == llmp::providers::FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     ASSERT_EQ(state, llmp::providers::FenceState::kComplete);
@@ -750,9 +753,9 @@ TEST_F(ImageOpsGpu, SplitModulationsOverImagesSplitEachImage) {
       ASSERT_TRUE(exec->BindValues(ta, a));
       ASSERT_TRUE(exec->BindValues(tb, bv));
       ASSERT_TRUE(exec->Run());
-      EXPECT_LE(WorstRelative(exec->Values(joined[0]).value(), want_gated, 1.0), 1e-5);
-      EXPECT_LE(WorstRelative(exec->Values(joined[1]).value(), want_joined, 1.0), 1e-4);
-      EXPECT_LE(WorstRelative(exec->Values(mod).value(), want_mod, 1.0), 1e-4);
+      EXPECT_LE(WorstRelative(Checked(exec->Values(joined[0])), want_gated, 1.0), 1e-5);
+      EXPECT_LE(WorstRelative(Checked(exec->Values(joined[1])), want_joined, 1.0), 1e-4);
+      EXPECT_LE(WorstRelative(Checked(exec->Values(mod)), want_mod, 1.0), 1e-4);
     }
     ggml_context* c = arena_->context();
     const auto rows3 = [&](ggml_type t, const std::vector<float>& values) {

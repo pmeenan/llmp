@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "ggml.h"
 #include "ir/builder.h"
@@ -46,6 +47,8 @@
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 #include "providers/device_runtime.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -149,8 +152,8 @@ class KdaGpuTest : public ::testing::Test {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
       GTEST_SKIP() << "no CUDA device";
     }
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     int major = 0;
     int minor = 0;
     ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
@@ -165,7 +168,7 @@ class KdaGpuTest : public ::testing::Test {
                                         cublas_.get());
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
   }
 
   void TearDown() override {
@@ -184,10 +187,10 @@ class KdaGpuTest : public ::testing::Test {
   void RunStrongDecayPrefill(bool bound_time);
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -431,7 +434,7 @@ TEST_F(KdaGpuTest, StepMatchesFp64Reference) {
     for (std::size_t b : batches) {
       for (std::size_t t : token_counts) {
         if (sh.h == 64 && b > 1 && t > 17) continue;  // keep CPU FP64 ref fast
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
         auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, b, seed++);
         const auto ref =
             ReferenceKda(sh.d, sh.h, sh.qk_h, t, b, b, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
@@ -463,7 +466,7 @@ TEST_F(KdaGpuTest, ChunkMatchesFp64Reference) {
       for (std::size_t t : token_counts) {
         if (sh.h == 64 && b > 1 && t > 64) continue;  // keep CPU FP64 ref fast
         if (sh.h == 64 && t == 512 && b > 1) continue;
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
         auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, b, seed++);
         const auto ref =
             ReferenceKda(sh.d, sh.h, sh.qk_h, t, b, b, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
@@ -484,7 +487,7 @@ TEST_F(KdaGpuTest, ChunkHandlesExtremeDecayFallback) {
   }
   // Per-token g in [-8, -3] makes 16-token span exceed -35, triggering the exact FP32 fallback.
   for (std::size_t d : {std::size_t{64}, std::size_t{128}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     auto cd = BuildCase(d, 8, 8, 64, 1, static_cast<std::uint32_t>(900 + d), -8.0f, -3.0f);
     const auto ref = ReferenceKda(d, 8, 8, 64, 1, 1, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
     auto res = kg::RunKdaChunk(*launch_, cd.node);
@@ -495,7 +498,7 @@ TEST_F(KdaGpuTest, ChunkHandlesExtremeDecayFallback) {
   for (const auto& [lo, hi, tag] :
        std::vector<std::tuple<float, float, std::string>>{{-0.5f, 0.5f, "mixed"},
                                                           {0.05f, 0.25f, "positive"}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     auto cd = BuildCase(128, 8, 8, 48, 1, 950, lo, hi);
     const auto ref = ReferenceKda(128, 8, 8, 48, 1, 1, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
     auto res = kg::RunKdaChunk(*launch_, cd.node);
@@ -510,7 +513,7 @@ TEST_F(KdaGpuTest, BroadcastAndStridedViewsMatchFp64Reference) {
 
   // (a) Dim-1 and dim-3 broadcast: seqs=4, qk_seqs=2 (rq3=2 -> bq=b/2), heads=16, qk_heads=4.
   for (std::size_t t : {std::size_t{8}, std::size_t{40}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     auto cd = BuildCase(128, 16, 4, t, 4, static_cast<std::uint32_t>(1200 + t), -1.0f, -0.05f, 2);
     const auto ref = ReferenceKda(128, 16, 4, t, 4, 2, cd.q, cd.k, cd.v, cd.g, cd.beta, cd.s);
     ASSERT_TRUE(kg::RunKdaStep(*launch_, cd.node).has_value());
@@ -526,7 +529,7 @@ TEST_F(KdaGpuTest, BroadcastAndStridedViewsMatchFp64Reference) {
   constexpr std::size_t kH = 8;
   constexpr std::size_t kT = 48;
   constexpr std::size_t kCh = 3 * kH * kD;
-  arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+  arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
   auto cd = BuildCase(kD, kH, kH, kT, 1, 1300);
   std::vector<float> qkv(kCh * kT, 0.0f);
   for (std::size_t t = 0; t < kT; ++t) {
@@ -639,7 +642,7 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
   std::cout << "\n=== KDA Microbench (H=64, D=128, pure GPU event timing) ===\n";
   for (std::size_t t : {std::size_t{1}, std::size_t{8}, std::size_t{16}, std::size_t{32},
                         std::size_t{64}, std::size_t{512}, std::size_t{8192}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     auto cd = BuildCase(kD, kH, kH, t, 1, static_cast<std::uint32_t>(777 + t));
 
     // State read + write bytes + Q/K/V/G/O bytes
@@ -711,7 +714,7 @@ TEST_F(KdaGpuTest, MicrobenchH64D128) {
   std::cout << "\n=== KDA Cold-HBM Microbench (H=64, D=128, 16x4MB rotated state) ===\n";
   constexpr std::size_t kRing = 16;
   for (std::size_t t : {std::size_t{1}, std::size_t{8}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(512)));
     std::vector<ggml_tensor*> ring_nodes;
     std::vector<ggml_tensor*> ring_fused;
     ring_nodes.reserve(kRing);
@@ -791,7 +794,7 @@ TEST_F(KdaGpuTest, FusedStepAndChunkRespectWriteAndStateOnly) {
 
         // 1. write_state=true, state_only=false: updates state in-place and writes attn output.
         {
-          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
           auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
           const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
                                         cd.beta, cd.s);
@@ -809,7 +812,7 @@ TEST_F(KdaGpuTest, FusedStepAndChunkRespectWriteAndStateOnly) {
 
         // 2. write_state=false (kVerify): writes attn output, leaves state bit-identical.
         {
-          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
           auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
           const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
                                         cd.beta, cd.s);
@@ -827,7 +830,7 @@ TEST_F(KdaGpuTest, FusedStepAndChunkRespectWriteAndStateOnly) {
 
         // 3. write_state=true, state_only=true (Commit): updates state, leaves dst untouched.
         {
-          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
           auto cd = BuildCase(sh.d, sh.h, sh.qk_h, t, 1, seed++);
           const auto ref = ReferenceKda(sh.d, sh.h, sh.qk_h, t, 1, 1, cd.q, cd.k, cd.v, cd.g,
                                         cd.beta, cd.s);
@@ -870,7 +873,7 @@ TEST_F(KdaGpuTest, ChunkNormGateMatchesFp64Reference) {
             if (extreme && (dst_type != GGML_TYPE_F32 || z_type != GGML_TYPE_F32 || !write_state)) {
               continue;  // cover extreme-decay FP32 fallback without repeating all combos
             }
-            arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+            arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
             auto cd = BuildCase(kD, kH, 4, kT, 1, seed++, extreme ? -8.0f : -1.5f,
                                 extreme ? -3.0f : -0.02f);
             const auto ref =
@@ -976,7 +979,7 @@ TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
 
     // 1. Standalone llmp.kda.chunk.
     {
-      arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+      arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
       ggml_context* ctx = arena_->context();
       const auto sd = static_cast<std::int64_t>(d);
       const auto sh = static_cast<std::int64_t>(heads);
@@ -1005,7 +1008,7 @@ TEST_F(KdaGpuTest, MidpointShiftedChunkMatchesFp64Reference) {
       for (float& x : z) x = norm(nrng);
       for (const ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {
         for (const bool write_state : {true, false}) {
-          arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+          arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
           ggml_context* ctx = arena_->context();
           const auto sd = static_cast<std::int64_t>(d);
           const auto sh = static_cast<std::int64_t>(heads);
@@ -1141,7 +1144,7 @@ void KdaGpuTest::RunStrongDecayPrefill(bool bound_time) {
   constexpr std::size_t kD = 128;
   constexpr std::size_t kH = 64;
   constexpr std::size_t kT = 4096;
-  arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+  arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
 
   std::mt19937 rng(7001U);
   std::normal_distribution<float> norm(0.0f, 1.0f);
@@ -1346,7 +1349,7 @@ TEST_F(KdaGpuTest, GdnConvAndHistoryAcceptF16Qkv) {
   constexpr float kEps = 1e-6f;
   constexpr float kScale = 1.0f / 11.3137085f;
   for (const std::int64_t t : {std::int64_t{1}, std::int64_t{6}, std::int64_t{37}}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
     std::vector<float> x_raw(static_cast<std::size_t>(kCh * t));
     std::vector<float> x_q(static_cast<std::size_t>(kCh * t));
@@ -1417,7 +1420,7 @@ TEST_F(KdaGpuTest, GdnConvAndHistoryAcceptF16Qkv) {
     constexpr std::int64_t kOwners = 3;
     constexpr std::int64_t kN = 4;
     constexpr std::int64_t kTotal = kOwners * kN;
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
     std::vector<float> x_raw(static_cast<std::size_t>(kCh * kTotal));
     std::vector<float> x_q(static_cast<std::size_t>(kCh * kTotal));
@@ -1571,7 +1574,7 @@ TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
         for (const bool grouped : {false, true}) {
           if (k_heads == kHeads && grouped) continue;
           for (const bool write : {true, false}) {
-            arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+            arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
             ggml_context* ctx = arena_->context();
             const std::int64_t total = static_cast<std::int64_t>(owners) * n;
             const std::int64_t ch = ((2 * k_heads) + kHeads) * kD;
@@ -1654,7 +1657,7 @@ TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
       for (const bool write : {true, false}) {
         constexpr std::size_t kOwners = 2;
         constexpr std::int64_t kKHeads = 4;
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
         ggml_context* ctx = arena_->context();
         const std::int64_t total = static_cast<std::int64_t>(kOwners) * n;
         const std::int64_t ch = ((2 * kKHeads) + kHeads) * kD;
@@ -1774,7 +1777,7 @@ TEST_F(KdaGpuTest, KdaOwnersStepAndCommitStepMatchFp64Reference) {
        .misalign16 = true},
   };
   for (const CommitCase& cc : commit_cases) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(256).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(256)));
     ggml_context* ctx = arena_->context();
     const std::int64_t ch = ((2 * cc.k_heads) + kHeads) * kD;
     const std::int64_t total_slots = cc.first_owner + static_cast<std::int64_t>(cc.owners);
@@ -2020,7 +2023,7 @@ TEST_F(KdaGpuTest, OwnersStepAndCommitMicrobenchH64D128) {
       "\n=== KDA Owners Cold-HBM Microbench (H=64, D=128, 16x(C*4MB) rotated states) ===\n");
   for (const std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
     for (const std::int64_t n : {std::int64_t{1}, std::int64_t{4}}) {
-      arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+      arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
       ggml_context* ctx = arena_->context();
       const std::int64_t total = static_cast<std::int64_t>(owners) * n;
       ggml_tensor* t_conv = Leaf(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, total),
@@ -2051,7 +2054,7 @@ TEST_F(KdaGpuTest, OwnersStepAndCommitMicrobenchH64D128) {
 
     constexpr std::int64_t kMaxRows = 8;
     for (const std::int32_t keep : {1, 4, 8}) {
-      arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+      arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
       ggml_context* ctx = arena_->context();
       ggml_tensor* t_pos = LeafI32(
           ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<std::int64_t>(owners) * kMaxRows),
@@ -2108,7 +2111,7 @@ TEST_F(KdaGpuTest, DecayGateMatchesFp64ReferenceAcrossVec4AndScalar) {
        {Case{128, 64, 64, false, false, -1.0f, -5.0f}, Case{128, 64, 1, false, false, -1.0f, -5.0f},
         Case{6, 4, 3, false, false, -1.0f, -5.0f}, Case{12, 8, 5, true, true, 0.5f, 1.0f}}) {
     SCOPED_TRACE(std::to_string(tc.d) + "x" + std::to_string(tc.h) + "x" + std::to_string(tc.t));
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(32).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(32)));
     ggml_context* ctx = arena_->context();
     std::mt19937 rng(seed++);
     std::normal_distribution<float> dist(0.0f, 1.0f);
@@ -2170,7 +2173,7 @@ TEST_F(KdaGpuTest, GdnNormGateF16OutMatchesF32ConvertedBits) {
 
   for (const ggml_type z_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
     for (const std::int32_t gate : {0, 1}) {
-      arena_ = std::make_unique<TensorArena>(TensorArena::Create(32).value());
+      arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(32)));
       ggml_context* ctx = arena_->context();
       ggml_tensor* to = Leaf(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kD, kH, kT), ov);
       ggml_tensor* tw = Leaf(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kD), wv);
@@ -2217,7 +2220,7 @@ TEST_F(KdaGpuTest, GdnConvPrefill8KBenchmark) {
   cudaStream_t cu_stream = static_cast<cudaStream_t>(launch_->native_stream().handle);
 
   for (const ggml_type x_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
     ggml_tensor* raw_x = ggml_new_tensor_2d(ctx, x_type, kC, kT);
     ggml_tensor* tx = x_type == GGML_TYPE_F16 ? LeafF16(raw_x, xv) : Leaf(raw_x, xv);
@@ -2277,7 +2280,7 @@ TEST_F(KdaGpuTest, DecayChunkAndNormGateParityAndBench8K) {
       for (const bool a_d1 : {true, false}) {
         constexpr std::int64_t kH = 4;
         constexpr std::int64_t kT = 64;
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(64).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(64)));
         ggml_context* ctx = arena_->context();
 
         const auto qv = rand_vec(static_cast<std::size_t>(d * kH * kT), 0.3f);
@@ -2361,7 +2364,7 @@ TEST_F(KdaGpuTest, DecayChunkAndNormGateParityAndBench8K) {
     constexpr std::int64_t kD = 128;
     constexpr std::int64_t kH = 64;
     constexpr std::int64_t kT = 8192;
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
 
     const auto qv = rand_vec(static_cast<std::size_t>(kD * kH * kT), 0.1f);
@@ -2453,7 +2456,7 @@ TEST_F(KdaGpuTest, ConvDecayChunkAndNormGateParityAndBench8K) {
       constexpr std::int64_t kC = 3 * kH * kD;
       constexpr std::int64_t kQk = 2 * kH * kD;
       constexpr std::int64_t kT = 64;
-      arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+      arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
       ggml_context* ctx = arena_->context();
 
       const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.5f);
@@ -2551,7 +2554,7 @@ TEST_F(KdaGpuTest, ConvDecayChunkAndNormGateParityAndBench8K) {
     constexpr std::int64_t kC = 3 * kH * kD;
     constexpr std::int64_t kQk = 2 * kH * kD;
     constexpr std::int64_t kT = 8192;
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
 
     const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.3f);
@@ -2649,7 +2652,7 @@ TEST_F(KdaGpuTest, OwnersStepFusedDecayAndBetaSigmoidParityAndBench) {
   for (const int owners : {1, 2, 4}) {
     for (const bool dt_d1 : {true, false}) {
       for (const bool a_d1 : {true, false}) {
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
         ggml_context* ctx = arena_->context();
 
         const auto cv = rand_vec(static_cast<std::size_t>(kC * owners), 0.4f);
@@ -2733,7 +2736,7 @@ TEST_F(KdaGpuTest, OwnersStepFusedDecayAndBetaSigmoidParityAndBench) {
     constexpr std::int64_t kBH = 64;
     constexpr std::int64_t kBC = 3 * kBH * kD;
     constexpr int kCopies = 16;
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
 
     const auto cv = rand_vec(static_cast<std::size_t>(kBC), 0.3f);
@@ -2827,7 +2830,7 @@ TEST_F(KdaGpuTest, ConvDecayChunkNormGateMxfp8AndF16ParityBench8K) {
         constexpr std::int64_t kH = 4;
         constexpr std::int64_t kC = 3 * kH * kD;
         constexpr std::int64_t kQk = 2 * kH * kD;
-        arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+        arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
         ggml_context* ctx = arena_->context();
 
         const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.35f, 101U);
@@ -2927,7 +2930,7 @@ TEST_F(KdaGpuTest, ConvDecayChunkNormGateMxfp8AndF16ParityBench8K) {
     constexpr std::int64_t kC = 3 * kH * kD;
     constexpr std::int64_t kQk = 2 * kH * kD;
     constexpr std::int64_t kT = 8192;
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
     ggml_context* ctx = arena_->context();
 
     const auto xv = rand_vec(static_cast<std::size_t>(kC * kT), 0.3f, 11U);

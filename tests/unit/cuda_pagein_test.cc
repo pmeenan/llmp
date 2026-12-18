@@ -43,6 +43,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
@@ -53,6 +54,8 @@
 #include "scheduler/completions.h"
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -145,7 +148,7 @@ class LoadAndCheck final : public TaskProgram {
       return Step::Finish(TaskOutcome::kFailed);
     }
     if (!loaded_) {
-      const auto ready = context.Materialize(catalog_.ClosureOfExtents(extents_).value());
+      const auto ready = context.Materialize(Checked(catalog_.ClosureOfExtents(extents_)));
       if (!ready) {
         return Step::Finish(TaskOutcome::kFailed);
       }
@@ -174,7 +177,7 @@ class LoadAndCheck final : public TaskProgram {
                          .size = Bytes(LengthOf(chunks_.empty() ? next_ : chunks_.at(next_)))};
     work.count = 1;
     const std::array<ExtentId, 2> both = {extents_.at(next_), result_};
-    if (!context.SubmitDevice(catalog_.ClosureOfExtents(both).value(), work)) {
+    if (!context.SubmitDevice(Checked(catalog_.ClosureOfExtents(both)), work)) {
       return Step::Finish(TaskOutcome::kFailed);
     }
     ++next_;
@@ -207,7 +210,7 @@ class EvictAll final : public TaskProgram {
     }
     while (next_ < extents_.size()) {
       const ExtentId extent = extents_[next_++];
-      if (context.catalog().Describe(extent).value().state != ExtentState::kResident) {
+      if (Checked(context.catalog().Describe(extent)).state != ExtentState::kResident) {
         continue;
       }
       const auto evicted = context.Evict(extent);
@@ -294,47 +297,43 @@ class CudaPageIn : public ::testing::TestWithParam<bool> {
     ASSERT_EQ(written, static_cast<ssize_t>(file_.size()));
 
     // The zone and the check's result: host VMM, persistent.
-    host_ = memory_->Reserve(Bytes(kExtent * (kSlots + 1))).value();
+    host_ = Checked(memory_->Reserve(Bytes(kExtent * (kSlots + 1))));
     host_backing_ =
-        memory_->Create(ClassOf(BackingKind::kHost), Bytes(kExtent * (kSlots + 1))).value();
+        Checked(memory_->Create(ClassOf(BackingKind::kHost), Bytes(kExtent * (kSlots + 1))));
     ASSERT_TRUE(memory_->Map(host_, Bytes(0), host_backing_).has_value());
     ASSERT_TRUE(
         memory_->SetAccess(host_, Bytes(0), Bytes(kExtent * (kSlots + 1)), Access::kReadWrite)
             .has_value());
-    host_base_ = memory_->RangeOf(host_).value().base;
+    host_base_ = Checked(memory_->RangeOf(host_)).base;
     // Two places for the weights: address space until a load maps backing.
     for (ReservationId& place : places_) {
-      place = memory_->Reserve(Bytes(kExtent * kExtents)).value();
+      place = Checked(memory_->Reserve(Bytes(kExtent * kExtents)));
     }
     baseline_ = memory_->backings();
 
     domain_ = catalog_.AddDomain("gb10");
     for (std::size_t i = 0; i < kExtents; ++i) {
-      extents_.push_back(
-          catalog_
-              .AddExtent(
-                  {.domain = domain_,
-                   .memory_class = llmp::catalog::MemoryClass::kWeights,
-                   .recovery = llmp::catalog::Recovery::kFromArtifact,
-                   .size = Bytes(kExtent),
-                   .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})
-              .value());
+      extents_.push_back(Checked(catalog_.AddExtent(
+          {.domain = domain_,
+           .memory_class = llmp::catalog::MemoryClass::kWeights,
+           .recovery = llmp::catalog::Recovery::kFromArtifact,
+           .size = Bytes(kExtent),
+           .content = {.artifact = {}, .group = 0, .chunk = static_cast<std::uint32_t>(i)}})));
     }
     // The zone and result, pinned: the catalog counts them (a declared pool).
     for (std::size_t i = 0; i <= kSlots; ++i) {
-      const ExtentId pinned = catalog_
-                                  .AddExtent({.domain = domain_,
-                                              .memory_class = llmp::catalog::MemoryClass::kStaging,
-                                              .recovery = llmp::catalog::Recovery::kPinned,
-                                              .size = Bytes(kExtent),
-                                              .content = {}},
-                                             true)
-                                  .value();
+      const ExtentId pinned =
+          Checked(catalog_.AddExtent({.domain = domain_,
+                                      .memory_class = llmp::catalog::MemoryClass::kStaging,
+                                      .recovery = llmp::catalog::Recovery::kPinned,
+                                      .size = Bytes(kExtent),
+                                      .content = {}},
+                                     true));
       if (i == kSlots) {
         result_ = pinned;
       }
     }
-    stream_ = execution_->CreateStream().value();
+    stream_ = Checked(execution_->CreateStream());
     WrapProviders();  // what the lanes call: the providers, or a test's decorators over them
 
     storage_lane_ = std::make_unique<StorageService>(
@@ -427,7 +426,7 @@ class CudaPageIn : public ::testing::TestWithParam<bool> {
     addresses_.clear();
     for (std::size_t i = 0; i < kExtents; ++i) {
       const std::uint64_t address =
-          memory_->RangeOf(places_.at(which)).value().base + (i * kExtent);
+          Checked(memory_->RangeOf(places_.at(which))).base + (i * kExtent);
       addresses_.push_back(address);
       ASSERT_TRUE(
           scheduler_
@@ -538,7 +537,7 @@ TEST_P(CudaPageIn, LandedLoadsReachDeviceVmmAndReloadIdentically) {
   ASSERT_EQ(Evict(2), static_cast<int>(TaskOutcome::kSucceeded));
   EXPECT_EQ(memory_->backings(), baseline_);  // released, not pooled (D-033)
   for (const ExtentId extent : extents_) {
-    EXPECT_EQ(catalog_.Describe(extent).value().state, ExtentState::kNonresident);
+    EXPECT_EQ(Checked(catalog_.Describe(extent)).state, ExtentState::kNonresident);
   }
   Signals again;
   ASSERT_EQ(Load(3, true, again), static_cast<int>(TaskOutcome::kSucceeded));
@@ -596,7 +595,7 @@ TEST_P(CudaPageIn, CancellingWithLoadsInFlightDrainsThem) {
       return false;
     }
     for (const ExtentId extent : extents_) {
-      const auto state = catalog_.Describe(extent).value().state;
+      const auto state = Checked(catalog_.Describe(extent)).state;
       settled += state == ExtentState::kResident || state == ExtentState::kNonresident ? 1 : 0;
       resident += state == ExtentState::kResident ? 1 : 0;
     }
@@ -650,7 +649,7 @@ TEST_P(CudaPageIn, CancellingDuringACopyWaitsForItsFence) {
       return false;
     }
     for (const ExtentId extent : extents_) {
-      const auto state = catalog_.Describe(extent).value().state;
+      const auto state = Checked(catalog_.Describe(extent)).state;
       settled += state == ExtentState::kResident || state == ExtentState::kNonresident ? 1 : 0;
       resident += state == ExtentState::kResident ? 1 : 0;
     }
@@ -668,7 +667,7 @@ TEST_P(CudaPageIn, CancellingDuringACopyWaitsForItsFence) {
   std::vector<std::uint64_t> places;
   std::vector<std::size_t> chunks;
   for (std::size_t i = 0; i < kExtents; ++i) {
-    if (catalog_.Describe(extents_[i]).value().state == ExtentState::kResident) {
+    if (Checked(catalog_.Describe(extents_[i])).state == ExtentState::kResident) {
       published.push_back(extents_[i]);
       places.push_back(addresses_[i]);
       chunks.push_back(i);
@@ -714,7 +713,7 @@ TEST_P(CudaPageIn, BackingThatCannotBeMadeOrMappedUnwindsCleanly) {
     EXPECT_EQ(signals.outcome.load(), static_cast<int>(TaskOutcome::kFailed));
     bool clean = false;
     Owner(request + 2, [&] {
-      const auto view = catalog_.Describe(extents_[0]).value();
+      const auto view = Checked(catalog_.Describe(extents_[0]));
       clean = view.state == ExtentState::kNonresident && !scheduler_->fault().has_value() &&
               scheduler_->slots_busy() == 0 && catalog_.OccupancyOf(domain_).loading == Bytes() &&
               catalog_.OccupancyOf(domain_).quarantined == Bytes();
@@ -960,7 +959,7 @@ TEST_P(CudaPermutations, AFenceOfUnknownOutcomeQuarantinesAndStopsAdmission) {
   // The stop reports the fault.
   EXPECT_TRUE(result_status_.has_value() && !result_status_->has_value());
   EXPECT_EQ(scheduler_->fault(), Fault::kUnproven);
-  EXPECT_EQ(catalog_.Describe(extents_[0]).value().state, ExtentState::kQuarantined);
+  EXPECT_EQ(Checked(catalog_.Describe(extents_[0])).state, ExtentState::kQuarantined);
   EXPECT_EQ(catalog_.OccupancyOf(domain_).quarantined, Bytes(kExtent));
   EXPECT_EQ(scheduler_->slots_quarantined(), 1U);
   EXPECT_EQ(memory_->backings(), baseline_ + 1);  // still charged, never reused
@@ -1109,8 +1108,8 @@ class CudaWriteBack : public CudaPageIn {
                                                 : std::filesystem::path(::testing::TempDir());
     spill_ = ::open(directory.c_str(), O_TMPFILE | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
     ASSERT_GE(spill_, 0);
-    states_place_ = memory_->Reserve(Bytes(kExtent * kStates)).value();
-    const std::uint64_t base = memory_->RangeOf(states_place_).value().base;
+    states_place_ = Checked(memory_->Reserve(Bytes(kExtent * kStates)));
+    const std::uint64_t base = Checked(memory_->RangeOf(states_place_)).base;
     patterns_.resize(kExtent * kStates);
     for (std::uint64_t i = 0; i < patterns_.size(); ++i) {
       patterns_[i] = static_cast<std::byte>((i * 37) + (i >> 20) + 5);
@@ -1119,7 +1118,7 @@ class CudaWriteBack : public CudaPageIn {
     // one extent at a time, before any lane runs.
     const std::uint64_t result = host_base_ + (kSlots * kExtent);
     for (std::size_t i = 0; i < kStates; ++i) {
-      const auto backing = memory_->Create(ClassOf(BackingKind::kDevice), Bytes(kExtent)).value();
+      const auto backing = Checked(memory_->Create(ClassOf(BackingKind::kDevice), Bytes(kExtent)));
       ASSERT_TRUE(memory_->Map(states_place_, Bytes(i * kExtent), backing).has_value());
       ASSERT_TRUE(
           memory_->SetAccess(states_place_, Bytes(i * kExtent), Bytes(kExtent), Access::kReadWrite)
@@ -1146,14 +1145,13 @@ class CudaWriteBack : public CudaPageIn {
         return false;
       }();
       ASSERT_TRUE(fence);
-      const ExtentId state = catalog_
-                                 .AddExtent({.domain = domain_,
-                                             .memory_class = llmp::catalog::MemoryClass::kLiveState,
-                                             .recovery = llmp::catalog::Recovery::kPreserve,
-                                             .size = Bytes(kExtent),
-                                             .content = {}},
-                                            true)
-                                 .value();
+      const ExtentId state =
+          Checked(catalog_.AddExtent({.domain = domain_,
+                                      .memory_class = llmp::catalog::MemoryClass::kLiveState,
+                                      .recovery = llmp::catalog::Recovery::kPreserve,
+                                      .size = Bytes(kExtent),
+                                      .content = {}},
+                                     true));
       states_.push_back(state);
       addresses_of_states_.push_back(base + (i * kExtent));
       std::optional<BackingPlace> managed;
@@ -1231,7 +1229,7 @@ TEST_P(CudaWriteBack, LiveStateIsWrittenBackThroughTheZoneAndRestoredExactly) {
   std::size_t preserved = 0;
   Owner(3, [&] {
     for (const ExtentId state : states_) {
-      const auto view = catalog_.Describe(state).value();
+      const auto view = Checked(catalog_.Describe(state));
       preserved += view.state == ExtentState::kNonresident && view.preserved ? 1 : 0;
     }
     return true;
@@ -1255,7 +1253,7 @@ TEST_P(CudaWriteBack, LiveStateIsWrittenBackThroughTheZoneAndRestoredExactly) {
   std::size_t live = 0;
   Owner(5, [&] {
     for (const ExtentId state : states_) {
-      const auto view = catalog_.Describe(state).value();
+      const auto view = Checked(catalog_.Describe(state));
       live += view.state == ExtentState::kResident && !view.preserved ? 1 : 0;
     }
     return true;

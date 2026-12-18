@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -55,6 +56,8 @@
 #include "kernels/ggml/tensors.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 struct ggml_backend_cuda_context;
 void ggml_cuda_op_swiglu(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
@@ -110,14 +113,14 @@ class Fp4GemmTest : public ::testing::Test {
  protected:
   void SetUp() override {
     if (Arch() != 121) return;
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
   }
   void TearDown() override {
     if (execution_) {
@@ -128,10 +131,10 @@ class Fp4GemmTest : public ::testing::Test {
     for (void* pointer : device_) EXPECT_EQ(cudaFree(pointer), cudaSuccess);
   }
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     ASSERT_EQ(state, FenceState::kComplete);

@@ -28,6 +28,34 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-137: Capping a kernel's residency with a shared-memory carveout is not honoured as the occupancy calculator predicts, and costs L1  (2026-12-18, status: worked-around)
+
+**Environment:** workstation RTX 3080 Ti (sm_86, 80 SMs), CUDA 13.2, driver
+595.112.07; `Fp8Sm86VectorKernel` (M6 F29, base `3525d19ec`).
+
+**Observed.** To fix a thin last wave (K 5120 x N 10240, four rows: 640
+blocks at five per SM is 1.6 waves) the first attempt capped residency at
+four blocks per SM with dynamic shared memory plus
+`cudaFuncAttributePreferredSharedMemoryCarveout`, sized so
+`cudaOccupancyMaxActiveBlocksPerMultiprocessor` reported four. Timings
+showed the cap did not take: an 8 KB carveout ran as if uncapped, and
+exact-fit requests at 16 KB failed to reach the predicted residency, while
+the occupancy API agreed with the request every time. Where the cap did
+take, the carveout took L1 from the kernel: a 64 KB carveout made two-row K
+17408 x N 10240 331 us against 221 us. Folding a grid-stride loop into the
+one kernel also moved its register count (one-row per-tensor 96 to 106),
+costing about 1% on every shape where balancing did not engage.
+
+**Fix.** A second, grid-stride instantiation (`kLoop`) launched with
+`ceil(tiles / waves)` blocks only where its measured crossover says it wins;
+the plain instantiation keeps main's code and registers. No carveout.
+
+**Lesson:** do not steer residency with shared-memory carveouts on sm_86;
+the occupancy calculator reports the request, not what the scheduler does,
+and the carveout's L1 cost outweighs the wave fix. Balance the grid
+instead, and keep the unbalanced kernel a separate instantiation so its
+registers do not move.
+
 ## RE-136: Mistral Small 4's greedy output follows its verify's width on raw text: a near-tie regime, not a verify defect  (2026-12-18, status: wontfix)
 
 **Environment:** `spark-b`, GB10, main `3525d19ec`, `spark-native` narrowed to
@@ -209,6 +237,42 @@ Gemma, Llama, Qwen 2): a third of starts lost up to a fifth of their C1 decode
 rate on repetitive text. An unsettled bucket costs one confirming wave a
 service. `VerifyWidthSelector` (drafter models) keeps the old 2.5x
 first-sample rule; its periodic probes re-measure, so it was left as is.
+
+## RE-131: compute-sanitizer initcheck flags GGML's MMQ reading its activation padding; the reads cannot reach a result  (2026-12-18, status: wontfix)
+
+**Environment:** `spark`, GB10, CUDA 13.0 compute-sanitizer, `ggml_ext_ops_test`
+(M6 F55, base `3525d19ec`).
+
+**Observed.** `initcheck` reports 4-byte "Uninitialized __global__ memory
+read" in GGML's `mul_mat_q` (Q4_K J 16, Q8_0 J 80, Q8_0 and Q4_K 128-row
+fallback tiles) under `FusedMulMatQAddMatchesSeparateMmqAndAdd` and
+`BlackwellQ4KQ80Int8MmaMatchesReferenceAndTailShapes`; memcheck, racecheck
+and synccheck are clean, the other MMQ, fused GLU, prequantized, grouped and
+compact MMA cases report nothing. Logging the launch's buffers placed every
+flagged address in the first scratch block, the quantized activations
+(`block_q8_1_mmq`), past their last written byte: in the padding `mmq.cu`
+adds for "a tile of size J can read in at most J - 1 extra columns", rounded
+up to the bytes the block's threads load at once. Nothing writes it, in
+upstream llama.cpp either (pool memory, no `cudaMemsetAsync`; upstream
+zeroes only a quantized *weight* tensor's row padding, as this suite's
+`Place` does). Two reads land there: the y-tile loop loads `J *
+MMQ_TILE_Y_K` ints in steps of the block's threads, so its last step runs
+past the tile (J 16: 768 loads for 576 slots) into shared-memory slots no
+`vec_dot` reads; and a last column tile reaches past the last column (160
+columns in 128-column tiles).
+
+**Why it cannot change a result.** A tile's output column `j` sums only
+column `j`'s quants and scales (int8 MMA, then that column's `d`/`ds`), so
+garbage, even NaN, stays in the columns past the last; `write_back` keeps `j
+< j_sup`, the stream-k fixup skips the same columns, and our fused Q8 write
+zeroes inactive columns. `MmqOutputDoesNotDependOnItsActivationPadding` fills
+the scratch with `0xFF` (NaN scales) and `0x7F` bytes and checks MMQ and MMQ
++ add give the bits they give over zeros, for Q4_K, Q6_K, Q8_0 and Q2_K at
+N 256 and 192 and 16, 64 and 160 columns.
+
+**Lesson:** run `initcheck` on GGML's MMQ with the buffers' addresses beside
+it; reads in its activation padding are by design. Zeroing the padding would
+add a memset to every MMQ launch for no change in output.
 
 ## RE-130: Under `-fno-exceptions` a failed `std::expected::value()` aborts with no message, and GPU test fixtures call it on every fence  (2026-12-18, status: worked-around)
 

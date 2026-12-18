@@ -34,6 +34,7 @@
 #include "base/bytes.h"
 #include "base/wake.h"
 #include "catalog/catalog.h"
+#include "checked.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
@@ -45,6 +46,8 @@
 #include "scheduler/lane.h"
 #include "scheduler/scheduler.h"
 #include "scheduler/services.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -228,36 +231,33 @@ class CudaLanes : public ::testing::Test {
     ASSERT_EQ(written, static_cast<ssize_t>(kSize));
 
     // Host source, device copy, host result: one reservation.
-    reservation_ = memory_->Reserve(Bytes(kSize * 3)).value();
+    reservation_ = Checked(memory_->Reserve(Bytes(kSize * 3)));
     for (std::size_t i = 0; i < 3; ++i) {
       const BackingKind kind = i == 1 ? BackingKind::kDevice : BackingKind::kHost;
-      backings_.at(i) = memory_->Create(ClassOf(kind), Bytes(kSize)).value();
+      backings_.at(i) = Checked(memory_->Create(ClassOf(kind), Bytes(kSize)));
       ASSERT_TRUE(memory_->Map(reservation_, Bytes(kSize * i), backings_.at(i)).has_value());
     }
     ASSERT_TRUE(memory_->SetAccess(reservation_, Bytes(0), Bytes(kSize * 3), Access::kReadWrite)
                     .has_value());
-    base_ = memory_->RangeOf(reservation_).value().base;
+    base_ = Checked(memory_->RangeOf(reservation_)).base;
     std::memset(At(base_ + (2 * kSize)), 0, kSize);
 
     domain_ = catalog_.AddDomain("gb10");
-    source_ = catalog_
-                  .AddExtent({.domain = domain_,
-                              .memory_class = llmp::catalog::MemoryClass::kWeights,
-                              .recovery = llmp::catalog::Recovery::kFromArtifact,
-                              .size = Bytes(kSize),
-                              .content = {}})
-                  .value();
+    source_ = Checked(catalog_.AddExtent({.domain = domain_,
+                                          .memory_class = llmp::catalog::MemoryClass::kWeights,
+                                          .recovery = llmp::catalog::Recovery::kFromArtifact,
+                                          .size = Bytes(kSize),
+                                          .content = {}}));
     for (std::size_t i = 0; i < 2; ++i) {
-      scratch_.at(i) = catalog_
-                           .AddExtent({.domain = domain_,
-                                       .memory_class = llmp::catalog::MemoryClass::kScratch,
-                                       .recovery = llmp::catalog::Recovery::kDiscardable,
-                                       .size = Bytes(kSize),
-                                       .content = {}},
-                                      true)
-                           .value();
+      scratch_.at(i) =
+          Checked(catalog_.AddExtent({.domain = domain_,
+                                      .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                      .recovery = llmp::catalog::Recovery::kDiscardable,
+                                      .size = Bytes(kSize),
+                                      .content = {}},
+                                     true));
     }
-    stream_ = execution_->CreateStream().value();
+    stream_ = Checked(execution_->CreateStream());
 
     storage_lane_ = std::make_unique<StorageService>(
         *storage_,
@@ -328,8 +328,8 @@ class CudaLanes : public ::testing::Test {
     return 0;
   }
   Closure Of(std::initializer_list<ExtentId> extents) const {
-    return catalog_.ClosureOfExtents(std::span<const ExtentId>(extents.begin(), extents.size()))
-        .value();
+    return Checked(
+        catalog_.ClosureOfExtents(std::span<const ExtentId>(extents.begin(), extents.size())));
   }
   std::unique_ptr<TaskProgram> Trip(Signals& signals) const {
     DeviceWork work;
@@ -380,7 +380,7 @@ TEST_F(CudaLanes, AReadFeedsDeviceWorkAndEverythingRetires) {
   ASSERT_TRUE(result_.has_value());
   EXPECT_TRUE(result_.value_or(std::unexpected(Fault::kUnproven)).has_value());
   EXPECT_EQ(signals.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
-  const auto source = catalog_.Describe(source_).value();
+  const auto source = Checked(catalog_.Describe(source_));
   EXPECT_EQ(source.state, ExtentState::kResident);
   EXPECT_EQ(source.leases, 0U);
   const auto occupied = catalog_.OccupancyOf(domain_);
@@ -450,7 +450,7 @@ TEST_F(CudaLanes, CancellingInFlightDrainsBeforeRetiring) {
   EXPECT_EQ(occupied.loading, Bytes());
   EXPECT_EQ(occupied.quarantined, Bytes());
   for (const ExtentId extent : {source_, scratch_[0], scratch_[1]}) {
-    EXPECT_EQ(catalog_.Describe(extent).value().leases, 0U);
+    EXPECT_EQ(Checked(catalog_.Describe(extent)).leases, 0U);
   }
   EXPECT_EQ(scheduler_->operations(), 0U);
   // The copy ran to completion although its task was cancelled.

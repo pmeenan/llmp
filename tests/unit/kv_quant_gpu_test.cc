@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "components/graph_io.h"
 #include "execution/registry.h"
 #include "expected_error.h"
@@ -81,6 +82,8 @@
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 // Upstream's own quantizing store (set-rows.cu), for comparison only.
 struct ggml_backend_cuda_context;
@@ -213,14 +216,14 @@ void Launched(const std::expected<void, KernelFailure>& result, const std::strin
 class KvQuantTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(512)));
   }
 
   void TearDown() override {
@@ -233,10 +236,10 @@ class KvQuantTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -1050,7 +1053,7 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       if (!sink_values.empty())
         ASSERT_TRUE(executor->BindValues(sinks_id, sink_values).has_value());
       ASSERT_TRUE(executor->Run().has_value());
-      const auto want = executor->Values(out_id).value();
+      const auto want = Checked(executor->Values(out_id));
 
       // The device.
       auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, ac.rows, ac.heads), queries);
@@ -1149,7 +1152,7 @@ TEST_F(KvQuantTest, BlockDecodeEqualsTheReferenceDecodeExactly) {
       const ref::PartView part{.bytes = read};
       ASSERT_TRUE(executor->Bind(in, std::span(&part, 1)).has_value());
       ASSERT_TRUE(executor->Run().has_value());
-      const auto want = executor->Values(out).value();
+      const auto want = Checked(executor->Values(out));
 
       // The device: [D, KV heads, cells] of the cache from cell `first`.
       auto* root = Place(ggml_new_tensor_2d(c(), type, width, total), cache);
@@ -1331,7 +1334,7 @@ TEST_F(KvQuantTest, ChecksRefuseWhatTheKernelsWouldNotTake) {
 TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
   namespace ex = llmp::execution;
   const std::vector<ex::Implementation> declared = kg::Implementations();
-  const auto registry = ex::Registry::Create(declared).value();
+  const auto registry = Checked(ex::Registry::Create(declared));
   for (const std::string_view name :
        {kg::kFlashAttnVecQ8Name, kg::kFlashAttnVecQ4Name, kg::kSetRowsQuantName,
         kg::kSetRowsQuantGroupName, kg::kRopeSetRowsQuantName}) {

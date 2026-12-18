@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/format_coverage.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
@@ -66,6 +67,8 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -164,9 +167,9 @@ double Worst(const std::vector<float>& got, const std::vector<double>& want) {
 class GgmlCublasTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    memory_ = std::move(llmp::providers::cuda::OpenDeviceMemory(0).value());
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    memory_ = Checked(llmp::providers::cuda::OpenDeviceMemory(0));
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     staging_ = Vmm(BackingKind::kHost, Bytes(64ULL << 20));
   }
 
@@ -192,12 +195,12 @@ class GgmlCublasTest : public ::testing::Test {
         kind_class = i;
       }
     }
-    const auto reservation = memory_->Reserve(rounded).value();
-    const auto backing = memory_->Create(kind_class, rounded).value();
+    const auto reservation = Checked(memory_->Reserve(rounded));
+    const auto backing = Checked(memory_->Create(kind_class, rounded));
     EXPECT_TRUE(memory_->Map(reservation, Bytes(0), backing).has_value());
     EXPECT_TRUE(memory_->SetAccess(reservation, Bytes(0), rounded, Access::kReadWrite).has_value());
     mapped_.push_back({reservation, backing, rounded});
-    return memory_->RangeOf(reservation).value().base;
+    return Checked(memory_->RangeOf(reservation)).base;
   }
 
   std::uint64_t Allocate(Memory memory, std::size_t size) {
@@ -239,10 +242,10 @@ class GgmlCublasTest : public ::testing::Test {
 
   // Everything queued on `stream` so far has run.
   void Finish(StreamId stream) {
-    const auto fence = execution_->Record(stream).value();
+    const auto fence = Checked(execution_->Record(stream));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -285,8 +288,8 @@ class GgmlCublasTest : public ::testing::Test {
                                 bool strided_x, bool bench, std::int64_t head_stride_mult = 1) {
     SCOPED_TRACE(label);
     const cudaStream_t stream =
-        reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
-    auto arena = TensorArena::Create(32).value();
+        reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
+    auto arena = Checked(TensorArena::Create(32));
     ggml_context* ctx = arena.context();
 
     const std::int64_t lda = m + extra_m;
@@ -498,7 +501,7 @@ TEST_F(GgmlCublasTest, AHandleMustFitItsContextAndWorkspace) {
   ASSERT_NE(handle, nullptr);
   // A handle for another stream, or a scratch workspace inside the
   // handle's, is refused.
-  const StreamId other = execution_->CreateStream().value();
+  const StreamId other = Checked(execution_->CreateStream());
   const auto elsewhere = LaunchContext::Create(
       0, *execution_, other, {.base = base, .size = Bytes(1 << 20)}, handle.get());
   ASSERT_FALSE(elsewhere.has_value());
@@ -516,7 +519,7 @@ TEST_F(GgmlCublasTest, AHandleMustFitItsContextAndWorkspace) {
 TEST_F(GgmlCublasTest, OperandsMayNotOverlapAWorkspace) {
   auto handle = Handle();
   auto launch = Launcher(handle.get());
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   ggml_context* context = arena.context();
   const std::uint64_t memory = Vmm(BackingKind::kDevice, Bytes(8ULL << 20));
   ggml_tensor* w = ggml_new_tensor_2d(context, GGML_TYPE_F16, kWidth, 1024);
@@ -569,7 +572,7 @@ constexpr std::int64_t kWideHeads = 3;  // KV heads in the wider cache
 class GgmlCublasMemoryTest : public GgmlCublasTest {
  protected:
   Products Run(Memory memory) {
-    auto arena = TensorArena::Create(64).value();
+    auto arena = Checked(TensorArena::Create(64));
     ggml_context* context = arena.context();
 
     // A projection: F16 weights, F32 rows.
@@ -932,7 +935,7 @@ TEST_F(GgmlCublasMemoryTest, HostAndDeviceVmmMatchCudaMallocBitForBit) {
 // README.md, "FP16 executed plan and workspace") is gone since F11: F16
 // products accumulate and write F32 on the GB10 (mul_mat_cublas.cu F32Output).
 TEST_F(GgmlCublasTest, TheOutputHeadDrawsTheRecordedPoolPeaks) {
-  auto arena = TensorArena::Create(8).value();
+  auto arena = Checked(TensorArena::Create(8));
   ggml_tensor* head = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F16, kWidth, kVocab);
   TensorArena::Bind(head, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(head))));
   // Zeros would do; the values only have to be finite.
@@ -974,7 +977,7 @@ TEST_F(GgmlCublasTest, TheOutputHeadDrawsTheRecordedPoolPeaks) {
 }
 
 TEST_F(GgmlCublasTest, WhatThePathCannotRunIsRefusedBeforeLaunch) {
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   ggml_context* context = arena.context();
   const std::uint64_t memory = Vmm(BackingKind::kDevice, Bytes(64ULL << 20));
   ggml_tensor* w = ggml_new_tensor_2d(context, GGML_TYPE_F16, kWidth, 1024);
@@ -1204,7 +1207,7 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
 
     for (const std::int64_t rows : {1, 16, 64, 128}) {
       SCOPED_TRACE(rows);
-      auto arena = TensorArena::Create(16).value();
+      auto arena = Checked(TensorArena::Create(16));
       ggml_context* context = arena.context();
 
       ggml_tensor* w = ggml_new_tensor_2d(context, type, k, n);
@@ -1249,7 +1252,7 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
       const std::int64_t rows = 32;
       const std::int64_t batch = 2;
       SCOPED_TRACE(std::format("batched {}", ggml_type_name(type)));
-      auto arena = TensorArena::Create(16).value();
+      auto arena = Checked(TensorArena::Create(16));
       ggml_context* context = arena.context();
 
       ggml_tensor* w = ggml_new_tensor_3d(context, type, k, n, 1);
@@ -1452,7 +1455,7 @@ TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) 
         std::pair{Encoding::kTQ1_0, GGML_TYPE_TQ1_0}, std::pair{Encoding::kTQ2_0, GGML_TYPE_TQ2_0},
         std::pair{Encoding::kQ8_1, GGML_TYPE_Q8_1}, std::pair{Encoding::kQ8_K, GGML_TYPE_Q8_K}}) {
     const std::int64_t rows = (enc == Encoding::kQ1_0) ? 32 : 64;
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     const std::int64_t k = 256, n = 128;
     ggml_tensor* w = ggml_new_tensor_2d(ctx, type, k, n);
@@ -1717,7 +1720,7 @@ TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {
 
   const std::int64_t k = 4096;
   const cudaStream_t stream =
-      reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+      reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
 
   cudaEvent_t start{}, end{};
   EXPECT_EQ(cudaEventCreate(&start), cudaSuccess);
@@ -1747,7 +1750,7 @@ TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {
 
   for (const auto& cfg : configs) {
     const std::int64_t n = cfg.n;
-    auto arena = TensorArena::Create(64).value();
+    auto arena = Checked(TensorArena::Create(64));
     ggml_context* ctx = arena.context();
 
     ggml_tensor* w_tensor = ggml_new_tensor_2d(ctx, cfg.type, k, n);
@@ -1880,7 +1883,7 @@ TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {
 // product never takes F16 compute, and MMVF/MMF's check refuses it.
 TEST_F(GgmlCublasTest, Tf32ProductsRunTf32OnlyWhereAsked) {
   constexpr std::int64_t kInner = 2560, kOut = 48, kColumns = 512;
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   ggml_context* context = arena.context();
   std::vector<float> wv(static_cast<std::size_t>(kInner * kOut));
   std::vector<float> xv(static_cast<std::size_t>(kInner * kColumns));
@@ -1972,7 +1975,7 @@ TEST_F(GgmlCublasTest, Tf32ProductsRunTf32OnlyWhereAsked) {
 // aligned views must not dispatch to MMVF (which loads float2 and faults on
 // 4-byte alignment); they must fall back cleanly to cublasSgemm.
 TEST_F(GgmlCublasTest, SmallF32GemmWithFourByteAlignedViewsFallsBackToCublas) {
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   ggml_context* context = arena.context();
   constexpr std::int64_t kInner = 64;
   constexpr std::int64_t kOut = 16;
@@ -2060,7 +2063,7 @@ TEST_F(GgmlCublasTest, SmallMF32GemmKernelMatchesReferenceAndChecksAlignment) {
   auto handle = Handle();
   for (const Case& tc : cases) {
     SCOPED_TRACE(testing::Message() << "m=" << tc.m << " n=" << tc.n << " k=" << tc.k);
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* context = arena.context();
     std::vector<float> wv(static_cast<std::size_t>(tc.k * tc.m));
     std::vector<float> xv(static_cast<std::size_t>(tc.k * tc.n));
@@ -2121,7 +2124,7 @@ TEST_F(GgmlCublasTest, SmallMF32GemmKernelMatchesReferenceAndChecksAlignment) {
   // 8-byte aligned (not 16-byte aligned) views with m <= 32, n > 32, k >= 128
   // must skip SmallMF32GemmKernel (float4 loads) and fall back to cublasSgemm.
   {
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* context = arena.context();
     constexpr std::int64_t kInner = 128;
     constexpr std::int64_t kOut = 16;
@@ -2231,7 +2234,7 @@ TEST_F(GgmlCublasTest, BatchedF16InputsRouteAndRunThroughCublas) {
   constexpr std::int64_t batch = 64;
   for (const std::int64_t n : {1, 4, 16}) {
     SCOPED_TRACE("batched_f16_cublas_n=" + std::to_string(n));
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, m, batch);
     ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, batch, n);
@@ -2338,7 +2341,7 @@ TEST_F(GgmlCublasTest, Wave8CWvbAndRouterBenchmark) {
   auto launch = Launcher(handle.get(), Bytes(256ULL << 20));
   ASSERT_NE(launch, nullptr);
   const cudaStream_t stream =
-      reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+      reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(handle->native());
   const auto ws = handle->workspace();
   void* ws_ptr = reinterpret_cast<void*>(ws.base);
@@ -2368,7 +2371,7 @@ TEST_F(GgmlCublasTest, Wave8CWvbAndRouterBenchmark) {
     constexpr std::int64_t m = 256;
     constexpr std::int64_t n = 8192;
     constexpr std::int64_t batch = 64;
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     // Merged kv_b: [512, 512 * 64] F16; w_vb is second half of each head's 512 rows.
     ggml_tensor* kvb = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, (256 + m) * batch);
@@ -2489,7 +2492,7 @@ TEST_F(GgmlCublasTest, Wave8CWvbAndRouterBenchmark) {
     constexpr std::int64_t k = 4096;
     constexpr std::int64_t m = 288;
     constexpr std::int64_t n = 8192;
-    auto arena = TensorArena::Create(16).value();
+    auto arena = Checked(TensorArena::Create(16));
     ggml_context* ctx = arena.context();
     ggml_tensor* w_f16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, m);
     ggml_tensor* w_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
@@ -2624,7 +2627,7 @@ TEST_F(GgmlCublasTest, Tf32HalfWeightRouterParityAndRouting) {
     for (const std::int64_t n : {8, 16, 17, 64}) {
       SCOPED_TRACE(std::string(w_type == GGML_TYPE_F16 ? "F16" : "BF16") +
                    "_n=" + std::to_string(n));
-      auto arena = TensorArena::Create(16).value();
+      auto arena = Checked(TensorArena::Create(16));
       ggml_context* ctx = arena.context();
       ggml_tensor* w = ggml_new_tensor_2d(ctx, w_type, k, m);
       ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
@@ -2702,7 +2705,7 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedF16ToF16MatchesF32Output) {
   constexpr std::int64_t kN = 64;
   constexpr std::int64_t kBatchHeads = 64;
 
-  auto arena = TensorArena::Create(16).value();
+  auto arena = Checked(TensorArena::Create(16));
   ggml_context* ctx = arena.context();
   ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
   ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kN, kBatchHeads);
@@ -2771,7 +2774,7 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedWvbBenchmarkAndParity) {
   constexpr std::int64_t kN = 8192;
   constexpr std::int64_t kBatchHeads = 64;
 
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   ggml_context* ctx = arena.context();
   ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
   ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kBatchHeads, kN);
@@ -2840,7 +2843,7 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedWvbBenchmarkAndParity) {
   const float beta = 0.0f;
 
   cublasHandle_t cublas_h = handle->native();
-  auto* cu_stream = reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  auto* cu_stream = reinterpret_cast<cudaStream_t>(Checked(execution_->Submission(stream_)).handle);
   ASSERT_EQ(cublasSetStream(cublas_h, cu_stream), CUBLAS_STATUS_SUCCESS);
 
   // Build cublasLt strided-batched F16xF16->F32 heuristic for both packed and strided C.
@@ -3073,7 +3076,7 @@ TEST_F(GgmlCublasMemoryTest, StridedBatchedTransposedOutputPlanAndLaunch) {
   constexpr std::int64_t kN = 96;
   constexpr std::int64_t kBatchHeads = 16;
 
-  auto arena = TensorArena::Create(32).value();
+  auto arena = Checked(TensorArena::Create(32));
   ggml_context* ctx = arena.context();
   ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kM, kBatchHeads);
   ggml_tensor* x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kK, kBatchHeads, kN);

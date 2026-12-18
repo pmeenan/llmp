@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -63,6 +64,8 @@
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
 #include "v1_frozen.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -455,8 +458,8 @@ class Exl3TrellisTest : public ::testing::Test {
     cudaDeviceProp prop{};
     ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
     arch_ = static_cast<std::uint32_t>((prop.major * 10) + prop.minor);
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     locks_ = std::make_unique<Buffer>(exl3::kLockBytes);
     auto launch = exl3::LaunchContext::Create(0, *execution_, stream_, locks_->address());
     ASSERT_TRUE(launch.has_value()) << launch.error().detail;
@@ -971,7 +974,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kFixtures
 
 std::vector<std::byte> ReadResource(const fs::path& root, const ar::Artifact& a,
                                     std::uint32_t resource) {
-  const ar::Placement p = a.ResourcePlacement(resource).value();
+  const ar::Placement p = Checked(a.ResourcePlacement(resource));
   const ar::Group& g = a.groups()[p.group];
   const ar::Shard& shard = a.shards()[g.shard];
   std::ifstream in(root / shard.path, std::ios::binary);

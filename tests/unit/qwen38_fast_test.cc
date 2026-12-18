@@ -41,6 +41,7 @@
 
 #include "base/bytes.h"
 #include "base/json.h"
+#include "checked.h"
 #include "components/step.h"
 #include "engine/execution_contract.h"
 #include "execution/registry.h"
@@ -75,6 +76,8 @@
 #include "spec/mapping.h"
 #include "spec/mappings/qwen38.h"
 #include "state_layouts.h"
+
+using llmp::test_support::Checked;
 
 namespace {
 
@@ -226,8 +229,8 @@ void ExpectQuantized(const std::vector<std::uint8_t>& blob, const std::vector<do
 class Qwen38FastTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     int major = 0;
     int minor = 0;
     ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
@@ -242,7 +245,7 @@ class Qwen38FastTest : public ::testing::Test {
                                         cublas_.get());
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
     auto registry = llmp::execution::Registry::Create(kg::Implementations());
     ASSERT_TRUE(registry.has_value());
     registry_ = std::make_unique<llmp::execution::Registry>(std::move(*registry));
@@ -259,10 +262,10 @@ class Qwen38FastTest : public ::testing::Test {
   }
 
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -1804,7 +1807,7 @@ TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
           const auto state_halves = [&](const ggml_tensor* t) {
             return half ? Download<std::uint16_t>(t) : std::vector<std::uint16_t>();
           };
-          arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+          arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(1024)));
           const std::int64_t total = owners * n;
           auto rows_f = Normal(seed++, static_cast<std::size_t>(ch * total));
           const auto rows_b = ToBf16(rows_f);
@@ -1957,7 +1960,7 @@ TEST_F(Qwen38FastTest, GdnOwnersStepNormGateMatchesUnfusedBitForBit) {
           for (const bool grouped : {false, true}) {
             SCOPED_TRACE(std::format("state={} out={} z_bf16={} gate={} grouped={}", state_kind,
                                      ggml_type_name(out_type), z_bf16, gate_mode, grouped));
-            arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+            arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(512)));
             const auto conv_h = Normal(seed++, static_cast<std::size_t>(ch * owners));
             auto g_h = Normal(seed++, static_cast<std::size_t>(hv * owners), 0.5f);
             for (float& v : g_h) v = -std::abs(v);
@@ -2600,7 +2603,7 @@ TEST_F(Qwen38FastTest, WideBf16KeepsEachColumnRecipeThroughChangedInputReplay) {
   // Direct common-kernel controls; no model/source qualification. Include
   // every dispatch boundary, partial output blocks, all supported widths,
   // both destination encodings and a nonzero packed input view offset.
-  arena_ = std::make_unique<TensorArena>(TensorArena::Create(4096).value());
+  arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(4096)));
   const auto submission = execution_->Submission(stream_);
   ASSERT_TRUE(submission);
   const auto native_stream = reinterpret_cast<cudaStream_t>(submission->handle);

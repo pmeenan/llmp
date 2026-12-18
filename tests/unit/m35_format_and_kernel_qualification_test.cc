@@ -85,6 +85,7 @@
 #endif
 #include "base/json.h"
 #include "base/sha256.h"
+#include "checked.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -101,6 +102,8 @@
 #include "spec/mapping.h"
 #include "spec/spec.h"
 #include "support/golden.h"
+
+using llmp::test_support::Checked;
 
 namespace llmp {
 namespace {
@@ -122,7 +125,7 @@ ex::Registry QualificationRegistry() {
   for (const auto& impl : kernels::decode::Implementations()) impls.push_back(impl);
   for (const auto& impl : kernels::exl3::Implementations()) impls.push_back(impl);
 #endif
-  return ex::Registry::Create(std::move(impls)).value();
+  return Checked(ex::Registry::Create(std::move(impls)));
 }
 
 // Candidate checks that need the CUDA kernel modules are counted when this build lacks them, and
@@ -1313,7 +1316,7 @@ void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFor
       }
     }
 
-    ex::Registry registry = ex::Registry::Create(kg::PlanningImplementations()).value();
+    ex::Registry registry = Checked(ex::Registry::Create(kg::PlanningImplementations()));
     pl::DeviceFacts facts{.device_class = "sm_121", .arch = 121};
     auto plan = pl::Plan(step_graph.graph.Clone(), registry, facts, pl::Policy{},
                          {.staged = staged,
@@ -3554,7 +3557,7 @@ TEST(M35FormatQualificationTest,
       .rung = ex::Rung::kNative,
       .row_invariant = true,
   };
-  const auto reg =
+  const auto reg = Checked(
       ex::Registry::Create({ex::Implementation{.name = "test.attn.custom",
                                                .operation = ir::Primitive(ir::Op::kAttention),
                                                .source = "test",
@@ -3568,8 +3571,7 @@ TEST(M35FormatQualificationTest,
                                                .revision = "1",
                                                .build = "test",
                                                .variant = "custom",
-                                               .capability = custom_store_cap}})
-          .value();
+                                               .capability = custom_store_cap}}));
   const auto rows = ex::FormatCoverage(reg, 121, 0);
   for (const auto& r : rows) {
     if (r.role != ex::CoverageRole::kState) continue;

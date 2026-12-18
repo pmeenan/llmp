@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "checked.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -59,6 +60,8 @@
 #include "kernels/ggml/tensors.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/device_execution.h"
+
+using llmp::test_support::Checked;
 
 // Upstream's GLUs (unary.cu), as the lowering runs them.
 struct ggml_backend_cuda_context;
@@ -103,14 +106,14 @@ class Fp8GluTest : public ::testing::Test {
  protected:
   void SetUp() override {
     if (Arch() != 121) return;
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    execution_ = Checked(llmp::providers::cuda::OpenDeviceExecution(0));
+    stream_ = Checked(execution_->CreateStream());
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(128).value());
+    arena_ = std::make_unique<TensorArena>(Checked(TensorArena::Create(128)));
   }
   void TearDown() override {
     if (execution_) {
@@ -121,10 +124,10 @@ class Fp8GluTest : public ::testing::Test {
     for (void* pointer : device_) EXPECT_EQ(cudaFree(pointer), cudaSuccess);
   }
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = Checked(execution_->Record(stream_));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+    while ((state = Checked(execution_->Query(fence))) == FenceState::kPending &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     ASSERT_EQ(state, FenceState::kComplete);
@@ -326,7 +329,7 @@ TEST_F(Fp8GluTest, FusedGemmsAreTheSeparateOperations) {
                                     .shape = ir::ShapeOf({cs.k, cs.n})};
     w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
     w.format.params.fp8_inputs = true;
-    for (const auto& e : format::PartsOf(w.format).value().parts()) {
+    for (const auto& e : Checked(format::PartsOf(w.format)).parts()) {
       std::vector<std::uint8_t> bytes(e.bytes);
       if (e.role == format::PartRole::kBlockScales) {
         for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
@@ -487,7 +490,7 @@ TEST_F(Fp8GluTest, ProductAddInTheEpilogueIsTheProductThenTheAddAtTheFusedBand) 
                                     .shape = ir::ShapeOf({cs.k, cs.n})};
     w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
     w.format.params.fp8_inputs = true;
-    for (const auto& e : format::PartsOf(w.format).value().parts()) {
+    for (const auto& e : Checked(format::PartsOf(w.format)).parts()) {
       std::vector<std::uint8_t> bytes(e.bytes);
       if (e.role == format::PartRole::kBlockScales) {
         for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
@@ -565,7 +568,7 @@ TEST_F(Fp8GluTest, TilesAndSwizzlesGiveTheSameBits) {
                                     .shape = ir::ShapeOf({cs.k, cs.n})};
     w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
     w.format.params.fp8_inputs = true;
-    for (const auto& e : format::PartsOf(w.format).value().parts()) {
+    for (const auto& e : Checked(format::PartsOf(w.format)).parts()) {
       std::vector<std::uint8_t> bytes(e.bytes);
       if (e.role == format::PartRole::kBlockScales) {
         for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
@@ -668,7 +671,7 @@ TEST_F(Fp8GluTest, PreparedRowsAreEachProductsOwnQuantization) {
                                       .shape = ir::ShapeOf({cs.k, n})};
       w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
       w.format.params.fp8_inputs = true;
-      for (const auto& e : format::PartsOf(w.format).value().parts()) {
+      for (const auto& e : Checked(format::PartsOf(w.format)).parts()) {
         std::vector<std::uint8_t> b(e.bytes);
         if (e.role == format::PartRole::kBlockScales) {
           for (std::size_t j = 0; j + 3 < b.size(); j += 4) {
@@ -831,7 +834,7 @@ TEST_F(Fp8GluTest, Bf16QuantizeAndGluQuantizeMatchF32OfBf16Values) {
                                   .shape = ir::ShapeOf({kK, kN})};
   w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
   w.format.params.fp8_inputs = true;
-  for (const auto& e : format::PartsOf(w.format).value().parts()) {
+  for (const auto& e : Checked(format::PartsOf(w.format)).parts()) {
     std::vector<std::uint8_t> b(e.bytes);
     if (e.role == format::PartRole::kBlockScales) {
       for (std::size_t j = 0; j + 3 < b.size(); j += 4) {
@@ -1193,7 +1196,7 @@ TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16UniformAccuracy) {
     }
     const float w_scale = 0.0175F;
     std::vector<float> w_scales{w_scale};
-    const auto parts_spec = format::PartsOf(wf).value();
+    const auto parts_spec = Checked(format::PartsOf(wf));
     std::vector<decode::DevicePart> parts;
     for (const auto& e : parts_spec.parts()) {
       if (e.role == format::PartRole::kBlockScales) {

@@ -380,6 +380,9 @@ llmp_gtest(storage_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # The providers' shared rules, on the deterministic fakes.
+add_executable(checked_test checked_test.cc)
+llmp_gtest(checked_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(device_memory_test device_memory_test.cc)
 target_link_libraries(device_memory_test PRIVATE llmp_fake_providers)
 llmp_gtest(device_memory_test TEST_PREFIX unit. PROPERTIES LABELS unit)
