@@ -396,6 +396,9 @@ struct Server::Reclamation {
   };
   std::vector<HistoryVictim> histories;
   std::vector<TokenReclaimGroup> history_groups;
+  // A retained-entry candidate's whole group (R5b2b): it and the entries
+  // whose freeable blocks all lie in its claim, ended together.
+  std::map<std::uint64_t, std::vector<EntryId>> entry_groups;
   struct WeightView {
     std::uint32_t owner = 0;
     std::uint64_t generation = 0;
@@ -614,10 +617,19 @@ struct Server::Reclamation {
     return server.node_.Load(again, std::format("{}'s parked state back", owner.name()), log);
   }
 
-  // Retained entries (M6 R6) whose ending frees memory: each credited with
-  // the blocks its source model's branches let go (detached) that its
-  // claim alone holds (no other claim, lease, registration or place), so
-  // admitted state is never one (D-050). An entry whose blocks its branch
+  // Retained entries (M6 R6) whose ending frees memory: the blocks their
+  // source model's branches let go (detached) that their claims alone hold
+  // (no other claim, lease, registration or place: freeable), so admitted
+  // state is never one (D-050). An entry whose freeable blocks all lie in
+  // another's claim (an earlier turn of its conversation: the same blocks,
+  // R5b2b) frees nothing alone: it goes with that one, one candidate per
+  // entry no other contains, credited once with the freeable blocks only
+  // its members claim, taking it ends them all, its stamp the newest
+  // member's and stale only if every member is. Entries that only share a
+  // prefix's blocks (new conversations forked from one entry) stay apart:
+  // each frees its own blocks, the shared ones going with the last of
+  // them, so a fresh conversation never keeps an old one's alive or ends
+  // with it. An entry whose blocks its branch
   // still maps rides on that branch's kIdleState candidate instead: its
   // spill drops the entry's claim and keeps the entry, restorable with the
   // branch. Restored by recompute at the model's measured rate (until R5b2
@@ -640,30 +652,86 @@ struct Server::Reclamation {
     const auto listed = server.node_.Call(
         [&]() -> Status {
           const catalog::Catalog& catalog = server.node_.catalog();
+          // Each victim's detached, unprotected extents, and who claims each.
+          std::vector<std::vector<catalog::ExtentId>> held(victims.size());
+          std::map<catalog::ExtentId, std::vector<std::size_t>> claimers;
           for (std::size_t rank = 0; rank < victims.size(); ++rank) {
             const EntryVictim& v = victims[rank];
             const auto at = detached.find(v.source.model);
             if (at == detached.end()) continue;
             const auto closure = catalog.ClaimClosure(catalog::ClaimFromHandle(v.claim));
             if (!closure) continue;
-            std::uint64_t bytes = 0;
             for (const auto& [extent, generation] : closure->extents) {
               (void)generation;
               if (!std::ranges::binary_search(at->second.second, extent) ||
                   protected_ids.contains(extent)) {
                 continue;
               }
-              // Only resident blocks free memory by their eviction.
-              const auto view = catalog.Describe(extent);
-              if (view && view->state == catalog::ExtentState::kResident && view->claims == 1 &&
-                  view->leases == 0 && view->registrations == 0 && view->places == 0) {
-                bytes += view->descriptor.size.value();
+              held[rank].push_back(extent);
+              claimers[extent].push_back(rank);
+            }
+          }
+          // Only resident blocks free memory by their eviction, and only
+          // those no holder but these victims' claims keeps.
+          std::map<catalog::ExtentId, std::uint64_t> freeable;
+          for (const auto& [extent, ranks] : claimers) {
+            const auto view = catalog.Describe(extent);
+            if (view && view->state == catalog::ExtentState::kResident &&
+                view->claims == ranks.size() && view->leases == 0 && view->registrations == 0 &&
+                view->places == 0) {
+              freeable.emplace(extent, view->descriptor.size.value());
+            }
+          }
+          for (auto& h : held) {
+            std::erase_if(h, [&](catalog::ExtentId e) { return !freeable.contains(e); });
+            std::ranges::sort(h);
+          }
+          // Who contains each victim (claims all its freeable blocks):
+          // only claimers of its least-claimed block can. Of two equal
+          // sets the later victim (the newer) contains the earlier.
+          std::vector<std::vector<std::size_t>> members(victims.size());
+          std::vector<bool> head(victims.size(), false);
+          for (std::size_t r = 0; r < victims.size(); ++r) {
+            if (held[r].empty()) continue;
+            const auto narrow = std::ranges::min(
+                held[r], {}, [&](catalog::ExtentId e) { return claimers.at(e).size(); });
+            head[r] = true;
+            for (const std::size_t s : claimers.at(narrow)) {
+              if (s == r || !std::ranges::includes(held[s], held[r])) continue;
+              if (held[s].size() == held[r].size() && s < r) continue;
+              members[s].push_back(r);  // s contains r
+              head[r] = false;
+            }
+          }
+          for (std::size_t t = 0; t < victims.size(); ++t) {
+            if (!head[t]) continue;
+            std::vector<std::size_t> group = members[t];
+            group.push_back(t);
+            std::ranges::sort(group);
+            std::uint64_t bytes = 0;
+            for (const catalog::ExtentId extent : held[t]) {
+              if (std::ranges::all_of(claimers.at(extent), [&](std::size_t r) {
+                    return std::ranges::binary_search(group, r);
+                  })) {
+                bytes += freeable.at(extent);
               }
             }
             if (bytes == 0) continue;
-            const std::uint32_t owner = at->second.first;
+            // The containing entry names the candidate and its recompute
+            // (its tokens restore every member); the newest member gives
+            // its stamp; stale only if every member is.
+            EntryVictim lead = victims[t];
+            lead.stamp = victims[group.back()].stamp;
+            lead.stale =
+                std::ranges::all_of(group, [&](std::size_t r) { return victims[r].stale; });
+            if (group.size() > 1) {
+              std::vector<EntryId> ids;
+              for (const std::size_t r : group) ids.push_back(victims[r].id);
+              entry_groups[lead.id] = std::move(ids);
+            }
+            const std::uint32_t owner = detached.at(lead.source.model).first;
             const auto& l = static_cast<const Llm&>(*server.models_[owner]);
-            candidates.push_back(EntryReclaimCandidate(v, rank, owner, bytes,
+            candidates.push_back(EntryReclaimCandidate(lead, group.back(), owner, bytes,
                                                        l.settings().recompute_ms_per_token.value,
                                                        Running(server.models_[owner].get())));
           }
@@ -681,6 +749,7 @@ struct Server::Reclamation {
     const SwapPhaseTimer timer(diagnostic ? &server.swap_host_phases_.gather_seconds : nullptr);
     histories.clear();
     history_groups.clear();
+    entry_groups.clear();
     weight_views.clear();
     for (std::uint32_t i = 0; i < server.models_.size(); ++i) {
       const std::size_t first_candidate = candidates.size();
@@ -911,7 +980,17 @@ struct Server::Reclamation {
       Served& owner = *server.models_[c.owner];
       if (retention == nullptr || !owner.residency().active || !owner.llm()) return 0;
       got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
-        if (!retention->End(c.id, MissReason::kEvicted)) return std::nullopt;
+        // The candidate's whole group: its blocks free only with all.
+        bool ended = false;
+        const auto group = entry_groups.find(c.id);
+        if (group == entry_groups.end()) {
+          ended = retention->End(c.id, MissReason::kEvicted);
+        } else {
+          for (const EntryId id : group->second) {
+            ended = retention->End(id, MissReason::kEvicted) || ended;
+          }
+        }
+        if (!ended) return std::nullopt;
         if (const Status collected = static_cast<Llm&>(owner).CollectDetached(); !collected) {
           server.Log(std::format("an ended entry's blocks: {}", collected.error()));
           return 0;
@@ -1196,6 +1275,7 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .protected_ids = {},
                       .histories = {},
                       .history_groups = {},
+                      .entry_groups = {},
                       .weight_views = {}};
   reclaim.ReleaseEmptyBacking(protect);
   // Admission pressure runs the retention sweep at once (M6 R6): what is
@@ -1245,6 +1325,7 @@ ReclaimWhatIf Server::PlanReclaim(std::uint64_t needed, bool states, const Serve
                       .protected_ids = {},
                       .histories = {},
                       .history_groups = {},
+                      .entry_groups = {},
                       .weight_views = {}};
   // ReleaseEmptyBacking's, listed and not evicted.
   reclaim.protected_ids.insert(activation_protect_.begin(), activation_protect_.end());

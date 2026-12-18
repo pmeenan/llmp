@@ -372,9 +372,9 @@ stream it names (R3e wires it into requests).
   backing at the branch's own place, never re-grants access on an alias
   (R3a's poison note). The owner cannot rehome a block others hold, since
   its catalog identity is the region's extent at that offset; since R3e2a
-  it moves to another region instead (below). A continuation's private
-  part stays a copied checkpoint until R5b2b, and `Publish` claims
-  shareable blocks only.
+  it moves to another region instead (below). Since R5b2b a
+  per-position continuation's `Publish` also claims its private part in
+  place (below).
 - Slot recycling: `Clear`/`DiscardGrowingState` and `Retain` unmap the
   branch's places (`kUnalias`, then `RemovePlace`) and leave an own block
   others hold (a claim or place) to them, **detached**: out of the state,
@@ -466,9 +466,11 @@ first makes every branch's mapped blocks its own
 evict a block mapped elsewhere); a branch whose copy fails is released.
 A slot's mapped blocks becoming its own first drops its branch's
 published entry (`SlotLifecycleOptions::before_unshare`): that entry's
-claims name the source's backing, which the copy no longer is (R5b2b
-rebinds them instead; since R3e2a only a swap's copy and a cleared
-source's refused move, whose fallback is this copy, reach this). The copy-on-write guard runs in `RecordWrite`
+claims name the source's backing, which the copy no longer is (since
+R3e2a only a swap's copy and a cleared source's refused move, whose
+fallback is this copy, reach this; since R5b2b that fallback first ends
+every entry claiming the blocks, `release_claims`, and an entry that
+claims its whole state outlives its branch's loss instead of ending). The copy-on-write guard runs in `RecordWrite`
 for a slot whose state shares (`LiveState::may_share`), and only for a
 stage whose write starts below the highest count it shared at
 (`LiveState::share_bound`, Publish's and Adopt's count; a block
@@ -553,12 +555,12 @@ reservation; no fixed count, D-102). A
 published fork whose source clears and moves keeps its entry and its
 mapping (`ForkSlotTest`). Catalog accounting is unchanged: a moved block keeps its
 identity in the retired region and counts once; holders' extents join
-`CheckResidency`'s owner set and `managed_extents`. Not yet: entries
-outliving their source (a cleared source still ends its own entries) and
-forks from entries (R5b2b); an in-request owner rewind into shared blocks
-(still refused by the guard) and DeepSeek's compressed contract
-(R3e3, queued); a swap still copies mapped blocks (`Unshare`) until R5b2's
-block-granular spill lets claimed blocks leave residence.
+`CheckResidency`'s owner set and `managed_extents`. Entries outliving
+their source and forks from entries are R5b2b's (below); not yet: an
+in-request owner rewind into shared blocks (still refused by the guard)
+and DeepSeek's compressed contract (R3e3, queued); a swap still copies
+mapped blocks (`Unshare`) until R5b2's block-granular spill lets claimed
+blocks leave residence.
 Measured on GB10 (`DenseForkGpu`, one exclusive job on `spark-b`, ABBA
 against R3e1, 21 rounds an arm, 2026-12-17; bounds written before the
 run): Qwen2.5 0.5B EXL3 4.0 at a 9,000-token peer clears a forked source
@@ -649,6 +651,99 @@ files kept under their names and still current, the retry naming the
 new ones); on GB10, `DenseForkGpu` rewinds a forked
 source with the budget filled and finds its region, state and fork as
 they were.
+
+**As built (R5b2b, 2026-12-18): entries outlive their source and are
+forked from.** *The private part, claimed in place.* For a stage whose
+every item holds non-replayable cells per position
+(`SlotLifecycle::PerPositionOnly`: full-attention KV, MLA latents), a
+retiring branch's `Llm::PublishBlocks` claims every used extent at its
+positions (`UsedThrough`): the whole blocks `ShareableExtents` gives and
+the extents past the last of them, the entry's **private part** (its
+tail rows), with no copy (`PublishedBlocks::own`). Those rows below the
+entry's count are written by nothing later: the branch appends from its
+positions on (above `share_bound`, the guard's one compare), and a rewind
+below them moves it off (R3e2a/b); bytes past the count in a private
+extent are not the entry's, and a fork copies only its rows below it
+(`ForkCopies`), so two entries claiming one tail extent at different
+counts each read their own rows. The claim counts in `M_state` like any
+other (`retained_bytes`, the catalog's distinct extents): the entry's
+private part is counted, once, beside its branch's live use of the same
+extent. A model with drafter stages, or a stage with any snapshot item
+(rings, recurrent, compressed), publishes as before (whole blocks only,
+none with drafters): a snapshot contract has no validated restore from an
+entry, so its entries are never adopted and still end with their branch's
+state. *Outliving.* The branch's loss (`SourceChange::kLost`: a clear, a
+release, a restore's rewind, a fork over it) no longer ends such an
+entry: it leaves the branch (`ServingRetention`'s `attached` cleared; the
+lookup then names no source) with its claim, and the branch's clear or
+restore moves off the claimed extents (R3e2), which stay in the retired
+region until the retention policy ends the entry (R6's victim order,
+`M_state` cap, sweep, or the reclaim order's `kRetainedEntry` take, which
+now credits a retired region's blocks its claim alone holds, or those
+only it and the entries it contains claim (an earlier turn's entry whose
+blocks all lie in its claim, ended with it; entries that only share a
+prefix stay apart):
+`Llm::DetachedState` includes `SlotLifecycle::retired_extents`, and
+`Llm::CollectDetached` runs `CollectRetiredState`). The branch's later
+spill or refused write-back concerns only entries still resting on it; a
+drop of its idle state (`ReleaseIdleState`), a fault's recovery, and a
+copy on write that takes the branch off blocks it
+mapped (`before_unshare`), end even an own entry (`SourceChange::kEnded`). A
+clear whose move is refused first ends every entry claiming the blocks it
+must take back (`SlotLifecycleOptions::release_claims`,
+`ServingRetention::EndClaiming`), so its next growth is never refused; a
+swap or eviction of the model ends the entries that outlived their
+branches (`ServingRetention::Departs`; R5b2c spills them instead) and
+evicts the blocks only they held (`Llm::CollectDetached`: a retired
+region's blocks are in no state list the write-back takes).
+*Forks from entries.* `SlotLifecycle::ForkEntry(slot, claim, m)` takes
+the claim, not a source slot: it finds each claimed extent's region and
+index (`LiveState::Locate`, over the slots' states and the retired
+holders), maps the extents shareable at `m` (the claim's blocks, wherever
+they live: `Adoption::blocks`), grows the rest of the footprint at `m`
+zeroed and copies `ForkCopies(m)` from the region holding the private
+part, whose extents may be detached there (`Adopt` allows that with an
+entry, and checks in its one transaction that every block it maps is the
+claim's, and every extent it reads that the claim holds is at its sealed
+generation, a detached one only if claimed: a gone or changed entry is a
+miss). Any `m` up to the entry's count is exact for per-position
+state; `ForkEntry` takes that sealed count and refuses an `m` past it
+(the private extent's later rows are a later turn's). A fork whose
+private copies rest in more than one region (a shorter fork of an
+already-forked entry whose tensors' cells differ in size) is refused and
+recomputes: R5b3. Serving offers a hit whose claim holds its whole state to the
+request's prompt (`Llm::OfferEntry`, the prefix's XXH3-128 checked again
+at use); `ReusePrompt` forks from it (`ForkEntryFor`, reuse `retained
+entry`) only when it reuses more of the prompt than every other source
+would (the live history, a turn checkpoint, a shared-prefix checkpoint,
+a peer's pages; a tie goes to them), before trying them; a miss after
+the fork's clear falls through to the shared-prefix and peer paths. *Lineage across a
+restore.* An entry is named by its claim, so its blocks keep their
+lineage and generation across its branch's moves and restores (a
+restore's self-fork maps the same extents); nothing re-binds yet: R5b2c is
+to restore a spilled entry's blocks into a region and claim them again
+(`Bind` re-binding the lineage), the fork reading them through the same
+`ForkEntry`.
+Tests: `EntryForkTest` (fake backend: an entry outliving its cleared
+source and forked exactly at its count and at a shorter prefix, its
+retired region collected once it ends; a fork from a live source's entry
+reading none of the source's later rows; a gone entry a miss and a count
+past it refused; a refused move ending the claims so the source grows; a
+rewound source leaving its entry whole); `ServingRetentionTest
+.AnEntryOwningItsStateOutlivesItsBranch`; on GB10, `EntryForkGpu`
+(Llama 3.2 1B, Qwen2.5 FP16 and EXL3 4.0, GLM-4.7-Flash where staged: a
+new conversation after its branch cleared forks from the entry and
+continues exactly as the source did, no leak into an unrelated turn;
+on Qwen3.8 35B-A3B GGUF, a hybrid MoE, nothing outlives the branch's
+clear, though R4 publishes none of its turns here: a snapshot contract
+needs a snapshot at the input's end, which its turn checkpoints, taken
+at the stable boundary, are not). TTFT of the next turn as a new
+conversation on GB10 (`--gpu`, 10 runs an arm, ABBA, narrowed sm_121
+build): forked from the entry against recomputed, Llama 3.2 1B Q4_K_M
+(3,348 tokens reused) 24.90 ms [22.75, 36.17] against 134.85 ms
+[133.88, 145.14] (5.4x); Qwen2.5 0.5B FP16 (5,542) 26.81 ms [26.18,
+70.39] against 183.04 ms [182.03, 211.27] (6.8x); EXL3 4.0 (5,542)
+24.55 ms [22.78, 59.92] against 128.85 ms [127.38, 183.18] (5.2x).
 
 ### Operations
 
@@ -834,5 +929,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3e1 | Serving: slot-level forks (`SlotLifecycle::Fork`, each stage at its own settled count), peer pages and the shared-prefix leader's state forked instead of copied through the host, the guard in `RecordWrite`, sharers copied on write before a source clears or restores and before a swap; models tests (Qwen2.5 FP16/EXL3 exact against copy, Qwen3.8 hybrid); fork latency and memory against copy | LLM, CORE | R3d, R4's entries |
 | R3e2a | Branch regions decoupled from slots (a pool of region holders per stage, the owner moving off blocks others hold on clear, idle clear, a fork's destination and a restore below the share bound, instead of its sharers copying; a moved slot's plans rebound, the copy only where a move is refused, free regions released) | LLM | R3e1 |
 | R3e2b | A MoE (Qwen3.8, every staged format) fork's clear and next prompt timed under the move against R3e1's copy (the move 0.82 to 0.87x; plans rebound, nothing planned again); a restore's moves pending until its growth is granted, any refusal moving the slot back (its state kept, a refusal for room one to retry), a whole restore committing its move to fit | LLM | R3e2a |
-| R5b2b | Entries outliving their source with an entry-owned private part (tail and snapshot, writable apart from Branch checkpoints), forks from entries at any restore point through `Adopt` with the entry's claim (shared-prefix checkpoints as entries over blocks), per-stage claims for drafter models, lineage kept or re-bound across restore (R5b2's interface); in-request owner rewinds moving off and DeepSeek's compressed contract are R3e3's | LLM, CORE | R3e2b, R5b2 |
+| R5b2b | Entries outliving their source with an entry-owned private part (per-position state: the tail claimed in place), forks from entries at any restore point through `Adopt` with the entry's claim, lineage kept across restore (claims name the state; R5b2c's interface); snapshot contracts (rings, recurrent, compressed) are not adopted from entries; per-stage claims for drafter models and shared-prefix checkpoints as entries over blocks follow; in-request owner rewinds moving off and DeepSeek's compressed contract are R3e3's | LLM, CORE | R3e2b, R5b2 |
 | R3e3 | In-request owner rewinds into shared blocks moving off (the guard's refusal lifted); DeepSeek's compressed contract (its models test) | LLM | R3e2b |

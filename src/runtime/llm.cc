@@ -2011,6 +2011,9 @@ Status Llm::DropUnwritten(Branch& branch) {
 
 Status Llm::DropState(Branch& branch) {
   CheckIdleGeneration(branch);
+  // A drop, not a move on: its entries end, own ones too (R5b2b), before
+  // the history's release would only detach them.
+  SourceChanged(branch, SourceChange::kEnded);
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
@@ -2233,6 +2236,11 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                         const PromptSession* prompt) {
   reused = 0;
   branch.last_reuse_ = "nothing";
+  // An entry its admission offered is this prompt's alone (R5b2b): its
+  // session took it from the branch when it began, and this consumes it
+  // (a capacity refusal puts it back for the retry, below).
+  const std::optional<Branch::EntryOffer> offer =
+      prompt != nullptr ? std::exchange(prompt->entry_offer_, std::nullopt) : std::nullopt;
   const auto now = Clock::now();
   const bool branch_expired =
       !branch.HeldByContinuation() && now - branch.history_used_.at >= retention_;
@@ -2269,6 +2277,101 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         boundaries.push_back(checkpoint.boundary);
       }
       match = MatchingTurnBoundary(boundaries, common, tokens.size(), now, retention_);
+    }
+  }
+
+  // The idle peer whose whole history is the longest prefix of the prompt
+  // (a fork's source, below), and how much of the prompt it holds.
+  const auto longest_peer = [&]() -> std::pair<std::optional<std::uint32_t>, std::size_t> {
+    std::optional<std::uint32_t> best_slot{};
+    std::size_t best_len = 0;
+    if (fresh || turnless_ || tokens.size() <= 1 || branch_count_ <= 1) return {best_slot, 0};
+    const std::uint32_t my_slot = Slot(branch);
+    for (std::uint32_t s = 0; s < branch_count_; ++s) {
+      if (s == my_slot) continue;
+      const Branch& candidate = s == 0 ? default_branch_ : *extra_branches_[s - 1];
+      const bool peer_expired =
+          !candidate.HeldByContinuation() && now - candidate.history_used_.at >= retention_;
+      if (BranchIdle(candidate) && !candidate.needs_clear_ && StateUsableFor(candidate) &&
+          !SpilledFor(candidate) && !peer_expired && !candidate.history_.empty() &&
+          candidate.history_.size() < tokens.size() && candidate.history_.size() > best_len &&
+          CursorFor(candidate) == candidate.history_.size() &&
+          CommonPrefix(candidate.history_, tokens) == candidate.history_.size() &&
+          (prompt == nullptr || prompt->MediaSafePrefix(static_cast<std::uint32_t>(
+                                    candidate.history_.size())) == candidate.history_.size())) {
+        best_slot = s;
+        best_len = candidate.history_.size();
+      }
+    }
+    return {best_slot, best_len};
+  };
+
+  // A fork from a retained entry (R5b2b): the lookup's longest match
+  // across both entry classes, which may have outlived its branch. Its
+  // blocks are mapped and its private part copied device to device. It is
+  // taken only where it reuses more of the prompt than every other path
+  // would (the live history, a turn checkpoint, a shared-prefix checkpoint
+  // or a peer's pages; a tie goes to them); a miss (the entry gone
+  // meanwhile) falls through to the paths below, the branch cleared.
+  if (offer && !fresh && !turnless_ && offer->reuse < tokens.size() &&
+      offer->prefix == base::Xxh3_128(std::as_bytes(tokens.first(offer->reuse))) &&
+      (prompt == nullptr ||
+       prompt->MediaSafePrefix(static_cast<std::uint32_t>(offer->reuse)) == offer->reuse)) {
+    std::size_t other = live ? common : 0;
+    if (match) other = std::max(other, branch.turn_checkpoints_[*match].boundary.position);
+    if (!shared_prefix_checkpoints_.empty() && tokens.size() > 1) {
+      if (const auto hit = prefix_index_.FindLongest(PrefixDomainFor(), tokens, now, retention_)) {
+        const auto it = std::ranges::find_if(
+            shared_prefix_checkpoints_,
+            [&](const SharedPrefixCheckpoint& c) { return c.handle == hit->handle; });
+        if (it != shared_prefix_checkpoints_.end()) {
+          const std::size_t position = it->key.token_count;
+          if (position < tokens.size() &&
+              (prompt == nullptr ||
+               prompt->MediaSafePrefix(static_cast<std::uint32_t>(position)) == position) &&
+              it->layout == KeptLayout() && it->tokens.size() == position &&
+              CommonPrefix(it->tokens, tokens) == position) {
+            other = std::max(other, position);
+          }
+        }
+      }
+    }
+    other = std::max(other, longest_peer().second);
+    if (offer->reuse > other) {
+      const auto position = static_cast<std::uint32_t>(offer->reuse);
+      if (auto r = Clear(branch, prompt, conversation); !r) {
+        return r;
+      }
+      if (ReserveTokens(branch, branch.history_, branch.history_charge_, position) &&
+          SettleFor(branch)) {
+        auto forked = ForkEntryFor(branch, *offer);
+        if (!forked) {
+          // Refused for room: the retry forks from the entry again.
+          prompt->entry_offer_ = offer;
+          return Error(forked.error());
+        }
+        if (*forked) {
+          PublishCrossHistory(branch);
+          DropHistoryIndex(branch);
+          branch.history_.assign(tokens.begin(), tokens.begin() + position);
+          branch.cross_published_len_ = 0;
+          branch.conv_id_ = NextCrossHistoryConvId();
+          // As a peer's fork: the draft schedule stays the branch's, and no
+          // tap rows (the fork is shorter than the prompt, whose last row
+          // the turn prefills and taps).
+          branch.turn_checkpoints_.clear();
+          reused = position;
+          branch.last_reuse_ = "retained entry";
+          ++entry_forks_;
+          branch.needs_clear_ = false;
+          branch.history_used_ = now;
+          return {};
+        }
+      }
+      // Cleared for the fork: neither the live history nor a turn
+      // checkpoint is the branch's any more.
+      live = false;
+      match.reset();
     }
   }
 
@@ -2579,23 +2682,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   // rewrites and copies the rest device to device, so the forked turn
   // skips re-prefilling the shared prefix.
   if (!fresh && !turnless_ && tokens.size() > 1 && branch_count_ > 1) {
-    const std::uint32_t my_slot = Slot(branch);
-    std::optional<std::uint32_t> best_slot{};
-    std::size_t best_len = 0;
-    for (std::uint32_t s = 0; s < branch_count_; ++s) {
-      if (s == my_slot) continue;
-      const Branch& candidate = s == 0 ? default_branch_ : *extra_branches_[s - 1];
-      const bool peer_expired =
-          !candidate.HeldByContinuation() && now - candidate.history_used_.at >= retention_;
-      if (BranchIdle(candidate) && !candidate.needs_clear_ && StateUsableFor(candidate) &&
-          !SpilledFor(candidate) && !peer_expired && !candidate.history_.empty() &&
-          candidate.history_.size() < tokens.size() && candidate.history_.size() > best_len &&
-          CursorFor(candidate) == candidate.history_.size() &&
-          CommonPrefix(candidate.history_, tokens) == candidate.history_.size()) {
-        best_slot = s;
-        best_len = candidate.history_.size();
-      }
-    }
+    const auto [best_slot, best_len] = longest_peer();
     if (best_slot.has_value()) {
       Branch& peer = *best_slot == 0 ? default_branch_ : *extra_branches_[*best_slot - 1];
       const auto position = static_cast<std::uint32_t>(best_len);

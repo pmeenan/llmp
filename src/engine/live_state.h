@@ -313,6 +313,13 @@ class LiveState {
     // other blocks: refused, never mixed). None: `from`'s current
     // contents, an idle peer's.
     catalog::ClaimId entry{};
+    // With `entry` (R5b2b): the entry's block at each extent of `shared`,
+    // in order, wherever it lives (its branch may have moved on, its
+    // blocks left to the claim in a region `from` never mapped). Empty:
+    // `from`'s own or mapped extent there. With `entry`, `copies` may also
+    // read `from`'s detached extents (left to the claim), and every extent
+    // they read must be the entry's, at the contents it sealed.
+    std::span<const catalog::ExtentId> blocks{};
     std::uint32_t stream = 0;
     // If given, whether a refusal was the private extents' growth refused
     // for capacity (Use's `over_budget`): a miss the caller may retry once
@@ -417,6 +424,10 @@ class LiveState {
   // recycling rule). Teardown evicts them with the rest.
   std::vector<catalog::ExtentId> detached_extents() const;
   Status CollectDetached(PagedNode& node);
+  // Where own extent `id` lies here (region, extent; used, kept or
+  // detached, never a block mapped from another): how a retained entry's
+  // claim finds its blocks after their branch moved on (R5b2b).
+  std::optional<std::pair<std::size_t, std::size_t>> Locate(catalog::ExtentId id) const;
   // The catalog's thread, over every branch of one model: each alias
   // place the catalog counts on their extents is one of theirs, and each
   // they record is live (a leaked place is invisible to

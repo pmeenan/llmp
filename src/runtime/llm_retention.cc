@@ -7,11 +7,15 @@
 // that keeps entries' claims off state the branch is about to lose.
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
+#include <span>
 #include <vector>
 
+#include "base/xxh3.h"
 #include "catalog/catalog.h"
 #include "engine/live_state.h"
+#include "engine/slot_lifecycle.h"
 #include "model/state_contract.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
@@ -40,9 +44,33 @@ std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
   if (layout.extent == 0) return out;
   auto shareable = model::ShareableExtents(layout, positions);
   if (!shareable) return Error(std::format("{}'s shareable state: {}", name_, shareable.error()));
-  if (shareable->empty()) return out;
+  // Per-position state (R5b2b): the claim also takes the entry's private
+  // part in place, the extents past its last whole block, whose rows below
+  // `positions` no later write of the branch reaches (an append writes
+  // from the positions on; a rewind below them moves the branch off, R3e2),
+  // so the entry holds its whole state and outlives the branch's. Bytes
+  // past its count in those extents are not the entry's (a fork copies its
+  // rows below them only).
+  std::vector<std::uint64_t> claimed = *shareable;
+  if (en::SlotLifecycle::PerPositionOnly(layout)) {
+    auto used = model::UsedThrough(layout, positions);
+    if (!used) return Error(std::format("{}'s used state: {}", name_, used.error()));
+    for (const model::StateRange& r : *used) {
+      for (std::uint64_t e = r.offset / layout.extent; e * layout.extent < r.offset + r.bytes;
+           ++e) {
+        claimed.push_back(e);
+      }
+    }
+    std::ranges::sort(claimed);
+    claimed.erase(std::ranges::unique(claimed).begin(), claimed.end());
+    out.own = true;
+  }
+  if (claimed.empty()) {
+    out.own = false;
+    return out;
+  }
   std::vector<en::LiveState::Range> blocks;
-  for (const std::uint64_t e : *shareable) {
+  for (const std::uint64_t e : claimed) {
     if (!blocks.empty() && blocks.back().offset + blocks.back().bytes == e * layout.extent) {
       blocks.back().bytes += layout.extent;
     } else {
@@ -50,7 +78,10 @@ std::expected<PublishedBlocks, std::string> Llm::PublishBlocks(Branch& branch) {
     }
   }
   auto claim = slots.live(slot, 0).Publish(*node_, blocks, positions);
-  if (!claim) return Error(std::format("{}'s published state: {}", name_, claim.error()));
+  if (!claim) {
+    out.own = false;
+    return Error(std::format("{}'s published state: {}", name_, claim.error()));
+  }
   out.claim = catalog::ClaimHandle(*claim);
   auto described = node_->Call(
       [&]() -> Status {
@@ -153,10 +184,53 @@ void Llm::UnshareState() {
   }
 }
 
+void Llm::EndClaimsOn(std::span<const catalog::ExtentId> blocks) {
+  if (!claims_end_ || blocks.empty()) return;
+  std::vector<std::uint64_t> keys;
+  keys.reserve(blocks.size());
+  for (const catalog::ExtentId id : blocks) keys.push_back(ExtentKey(id));
+  claims_end_(keys);
+}
+
+void Llm::OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
+                     std::size_t reuse, std::size_t sealed) {
+  branch.entry_offer_.reset();
+  if (claim == 0 || reuse == 0 || reuse >= prompt.size() || reuse > sealed) return;
+  branch.entry_offer_ =
+      Branch::EntryOffer{.claim = claim,
+                         .reuse = reuse,
+                         .sealed = sealed,
+                         .prefix = base::Xxh3_128(std::as_bytes(prompt.first(reuse)))};
+}
+
+std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
+                                                   const Branch::EntryOffer& offer) {
+  if (!runner_ || node_ == nullptr || offer.reuse == 0) return false;
+  en::SlotLifecycle& slots = runner_->slots();
+  const auto position = static_cast<std::uint32_t>(offer.reuse);
+  SourceChanged(branch, SourceChange::kLost);
+  if (auto forked = slots.ForkEntry(Slot(branch), catalog::ClaimFromHandle(offer.claim), position,
+                                    static_cast<std::uint32_t>(offer.sealed));
+      !forked) {
+    if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(forked.error());
+    Say(
+        std::format("{}: a retained entry's state of {} tokens was not forked ({}): the prompt is "
+                    "prefilled from its start",
+                    name_, position, forked.error()));
+    return false;
+  }
+  ResetDrafters(Slot(branch));
+  DropHistoryIndex(branch);
+  return true;
+}
+
 std::vector<catalog::ExtentId> Llm::DetachedState() const {
   std::vector<catalog::ExtentId> out;
   if (!runner_) return out;
   const en::SlotLifecycle& slots = runner_->slots();
+  // Retired regions' blocks (R3e2): an entry that outlived its branch
+  // (R5b2b) holds them alone once no fork maps them.
+  out = slots.retired_extents();
   for (std::size_t i = 0; i < branch_count_; ++i) {
     const Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
     const std::uint32_t slot = Slot(branch);
@@ -175,6 +249,7 @@ std::vector<catalog::ExtentId> Llm::DetachedState() const {
 Status Llm::CollectDetached() {
   if (!runner_ || node_ == nullptr) return {};
   en::SlotLifecycle& slots = runner_->slots();
+  slots.CollectRetiredState();
   for (std::size_t i = 0; i < branch_count_; ++i) {
     const Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
     const std::uint32_t slot = Slot(branch);

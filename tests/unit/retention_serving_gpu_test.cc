@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +24,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -34,11 +37,24 @@
 #include "base/json.h"
 #include "catalog/catalog.h"
 #include "engine/paged_node.h"
+#include "engine/slot_lifecycle.h"
 #include "expected_error.h"
+#include "memory/reclaim.h"
+#include "runtime/node_diagnostics.h"
 #include "runtime/retention_serving.h"
 #include "runtime/service_backend.h"
 #include "runtime/serving.h"
 #include "v1_frozen.h"
+
+namespace llmp::runtime {
+// The reclaim order's selection for a need, as Reclaim would make it (M6
+// D1's what-if), none of it taken.
+struct ServerTestAccess {
+  static ReclaimWhatIf Plan(Server& s, std::uint64_t needed) {
+    return s.PlanReclaim(needed, true, nullptr, {}, /*swap=*/false);
+  }
+};
+}  // namespace llmp::runtime
 
 namespace {
 
@@ -85,20 +101,25 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   std::shared_ptr<rt::RequestMemory> memory;
   rt::Llm* llm = nullptr;
 
+  // The artifacts the test may run on, the first staged one taken.
+  virtual std::vector<std::string> Names() const {
+    return {"llama32-1b-q4_k_m", "llama32-1b-q8_0"};
+  }
+
   void SetUp() override {
     // Either Llama 3.2 1B artifact (one state layout); skipped when the
     // store holds neither (models are not pinned on every host).
     const fs::path store = llmp::test_support::V1Store();
     std::optional<std::string> id;
     std::error_code error;
-    for (const char* name : {"llama32-1b-q4_k_m", "llama32-1b-q8_0"}) {
+    for (const std::string& name : Names()) {
       if (auto named = llmp::test_support::V1IdNamed(name);
           named && fs::is_directory(store / *named, error)) {
         id = std::move(named);
         break;
       }
     }
-    if (!id) GTEST_SKIP() << "no staged Llama 3.2 1B v1 artifact in " << store;
+    if (!id) GTEST_SKIP() << "no staged " << Names().front() << " v1 artifact in " << store;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
     const char* base = std::getenv("LLMP_TEST_SCRATCH");
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
@@ -150,10 +171,11 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   // A user message of about 3K tokens (Llama's tokenizer splits numbers
   // into groups of up to three digits): past the first 2,048 positions of
   // every K and V tensor, so its turn claims sealed blocks.
-  static std::string LongMessage() {
+  // `set` picks another sequence of as many 4-digit numbers.
+  static std::string LongMessage(std::uint32_t set = 0) {
     std::string numbers = "Remember these numbers:";
     for (std::uint32_t i = 0; i < 1100; ++i) {
-      numbers += std::format(" {}", 1000 + ((i * 7919U) % 9000U));
+      numbers += std::format(" {}", 1000 + (((i * 7919U) + (set * 104729U)) % 9000U));
     }
     return Message("user", numbers + "\nWhich number came first?");
   }
@@ -284,18 +306,18 @@ TEST_F(DenseDecoderRetentionGpu, AContinuationEntryClaimsSealedBlocksAndIsFoundN
     EXPECT_EQ(after_b.retained_bytes, after_a.retained_bytes) << "shared blocks are counted once";
   }
 
-  // An unrelated conversation on the one slot clears or spills the branch:
-  // every claim its entries held is dropped first.
+  // An unrelated conversation on the one slot clears the branch: its
+  // entries claim their whole state (Llama's is per position, R5b2b), so
+  // they outlive it in the region the branch moved off.
   Capture c;
   auto done_c = Run(Chat(Message("user", "Say hello.")), c);
   ASSERT_TRUE(done_c) << done_c.error().message;
   const auto after_c = Stats();
   Print("unrelated turn", after_c);
-  EXPECT_EQ(after_c.retained_bytes, 0U) << "no claim outlives its branch's state";
-  EXPECT_EQ(CatalogClaimedBytes(), 0U) << "the catalog holds no claim either";
-  EXPECT_TRUE(llm->runner().slots().detached_state().empty());
+  EXPECT_GT(after_c.retained_bytes, after_b.retained_bytes) << "the earlier entries outlive it";
+  EXPECT_EQ(CatalogClaimedBytes(), after_c.retained_bytes) << "the catalog counts each once";
   EXPECT_EQ(after_c.continued, 1U) << "the unrelated turn continued nothing";
-  EXPECT_EQ(after_c.index.entries[kContinuation], 1U) << "only its own entry is left";
+  EXPECT_EQ(after_c.index.entries[kContinuation], 3U) << "both earlier entries and its own";
 }
 
 // An output-only resumption (its generation finished before it yielded,
@@ -526,6 +548,9 @@ TEST_F(DenseDecoderRetentionGpu, TheCapTheSpillAndTheSweepEndEntriesWithoutLosin
   // recomputed at the same composition, it answers as before.
   Capture hello;
   ASSERT_TRUE(Run(Chat(Message("user", "Say hello.")), hello));
+  // The unrelated turn's own entry claims its whole state (R5b2b): it
+  // outlives the branch the next turn clears, its claim no spill's.
+  const std::uint64_t outlived = Stats().retained_bytes;
   Capture a_again;
   auto done_a_again = Run(Chat(first), a_again);
   ASSERT_TRUE(done_a_again) << done_a_again.error().message;
@@ -540,7 +565,7 @@ TEST_F(DenseDecoderRetentionGpu, TheCapTheSpillAndTheSweepEndEntriesWithoutLosin
   ASSERT_TRUE(spilled) << spilled.error();
   ASSERT_TRUE(llm->default_branch().spilled());
   const auto after_spill = Stats();
-  EXPECT_EQ(after_spill.retained_bytes, 0U) << "a spill drops the entries' claims";
+  EXPECT_EQ(after_spill.retained_bytes, outlived) << "a spill drops its entries' claims";
   EXPECT_EQ(after_spill.index.entries[kContinuation], published.index.entries[kContinuation]);
   Capture b_restored;
   auto done_b_restored = Run(second(a.content), b_restored);
@@ -623,5 +648,357 @@ TEST_F(DenseDecoderRetentionGpu, ACompactionSignalReleasesItsSessionsContinuatio
   EXPECT_TRUE(c.continuation.has_value()) << "the signalled turn itself may retain";
   EXPECT_EQ(after_c.published, after_a.published + 1);
 }
+
+}  // namespace
+
+namespace {
+
+// R5b2b: entries outlive their branch's state and new conversations fork
+// from them, on each dense artifact and a MoE with per-position MLA state
+// (GLM-4.7-Flash); a hybrid MoE (Qwen3.8, recurrent snapshots) is never
+// adopted from an entry: whatever it publishes ends with its branch's
+// state (R4 publishes none of these turns: a snapshot contract needs a
+// snapshot at the input's end, and its turn checkpoints are at the stable
+// boundary).
+class EntryForkGpu : public DenseDecoderRetentionGpu,
+                     public ::testing::WithParamInterface<const char*> {
+ protected:
+  std::vector<std::string> Names() const override { return {GetParam()}; }
+  // Whether entries claim their whole state (one stage, per-position
+  // state: SlotLifecycle::PerPositionOnly); otherwise none outlives its
+  // branch (a snapshot contract has no validated restore from an entry).
+  bool Own() const {
+    const auto& slots = llm->runner().slots();
+    return slots.stages() == 1 && llmp::engine::SlotLifecycle::PerPositionOnly(slots.layout(0));
+  }
+  // A chat request; a thinking model answers without thinking, so its
+  // answer is the history the next turn renders (no stripped reasoning).
+  api::ChatRequest Ask(std::string_view messages) const {
+    auto request = Chat(messages);
+    if (std::string_view(GetParam()).starts_with("qwen38")) request.enable_thinking = false;
+    return request;
+  }
+  api::ChatRequest Next(const std::string& first, const std::string& answer,
+                        std::uint32_t max_tokens = 4) {
+    auto request = Ask(first + "," + Message("assistant", answer) + "," +
+                       Message("user", "And which came last?"));
+    request.max_tokens = max_tokens;
+    // Publishes nothing: the first turn's entry stays the longest match.
+    request.retain = rt::RetainMode::kNoRetain;
+    return request;
+  }
+  api::ChatRequest Unrelated() {
+    auto request = Ask(Message("user", "Say hello."));
+    request.retain = rt::RetainMode::kNoRetain;
+    return request;
+  }
+};
+
+TEST_P(EntryForkGpu, ANewConversationForksFromAnEntryThatOutlivedItsBranchExactly) {
+  ASSERT_GT(server->RetainedCap(), 0U) << "M_state leaves no room on this node";
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  const auto after_a = Stats();
+  if (!Own()) {
+    // A snapshot contract's entries rest on their branch: whatever its
+    // turns published (a restore point at an input's end, its turn
+    // checkpoint) ends when an unrelated conversation clears the branch.
+    Capture b;
+    auto request_b = Next(first, a.content);
+    request_b.retain = rt::RetainMode::kRetain;
+    auto done_b = Run(request_b, b);
+    ASSERT_TRUE(done_b) << done_b.error().message;
+    const auto after_b = Stats();
+    Print("snapshot contract, before the clear", after_b);
+    Capture c;
+    auto done_c = Run(Unrelated(), c);
+    ASSERT_TRUE(done_c) << done_c.error().message;
+    const auto after_c = Stats();
+    EXPECT_EQ(after_c.retained_bytes, 0U) << "no snapshot entry outlives its branch";
+    EXPECT_EQ(after_c.index.entries[kContinuation], 0U);
+    EXPECT_EQ(CatalogClaimedBytes(), 0U);
+    std::printf("%s: %llu entries published before the clear, none outlived it\n", GetParam(),
+                static_cast<unsigned long long>(after_b.published));
+    return;
+  }
+  EXPECT_EQ(after_a.published, 1U);
+  EXPECT_EQ(CatalogClaimedBytes(), after_a.retained_bytes);
+  // The reference: the conversation continues on its own branch.
+  Capture b;
+  const auto request_b = Next(first, a.content);
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U) << "the next turn reused the first's state";
+  // An unrelated conversation clears the one branch.
+  Capture c;
+  auto done_c = Run(Unrelated(), c);
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  const auto after_c = Stats();
+  EXPECT_EQ(after_c.retained_bytes, after_a.retained_bytes) << "the entry outlives its branch";
+  EXPECT_EQ(CatalogClaimedBytes(), after_c.retained_bytes) << "its claim holds its whole state";
+  EXPECT_EQ(after_c.index.entries[kContinuation], 1U);
+  // The same next turn again, now a new conversation on the cleared
+  // branch: it forks from the entry at the reference's reuse, so the same
+  // rows follow the same state (exact: the composition is fixed).
+  const std::uint64_t forks = llm->entry_forks();
+  Capture b2;
+  auto done_b2 = Run(request_b, b2);
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(llm->entry_forks(), forks + 1) << "a fork from the retained entry";
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content) << "the fork continues exactly as its source did";
+  // No leak: the unrelated conversation answers as it did before the fork.
+  Capture c2;
+  auto done_c2 = Run(Unrelated(), c2);
+  ASSERT_TRUE(done_c2) << done_c2.error().message;
+  EXPECT_EQ(done_c2->cached_tokens, done_c->cached_tokens);
+  EXPECT_EQ(c2.content, c.content);
+  EXPECT_EQ(CatalogClaimedBytes(), Stats().retained_bytes);
+  // An eviction's write-back (a swap's, a recovery's) takes the model's
+  // state out whole: the entry that outlived its branch ends, and the
+  // blocks only it held (a retired region's, in no state list the
+  // eviction writes back) are evicted with it, never left resident.
+  ASSERT_FALSE(llm->runner().slots().retired_extents().empty())
+      << "the entry's blocks rest in the region its branch moved off";
+  auto evicted = server->EvictPaged(*llm, /*weights=*/false);
+  ASSERT_TRUE(evicted) << evicted.error();
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U);
+  EXPECT_EQ(Stats().retained_bytes, 0U);
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty())
+      << "no block an ended entry held stays resident";
+}
+
+// An offered entry is forked only where it reuses the most of the prompt:
+// a longer shared-prefix checkpoint over the same tokens wins (reuse takes
+// the longest valid source, whichever kind).
+TEST_P(EntryForkGpu, ALongerSharedPrefixCheckpointWinsOverAnOfferedEntry) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  Capture a;
+  auto done_a = Run(Ask(LongMessage()), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  rt::Llm::Branch& branch = llm->default_branch();
+  const std::vector<std::int32_t> history(branch.history().begin(), branch.history().end());
+  rt::ServingRetention* entries = server->retention_entries();
+  ASSERT_NE(entries, nullptr);
+  const auto claims = entries->ClaimsOf(llm->SourceOf(branch));
+  ASSERT_EQ(claims.size(), 1U) << "the turn's entry rests on its branch";
+  // A prompt that follows the entry's tokens for `entry_reuse` of them and
+  // then diverges; a shared-prefix checkpoint holds a longer prefix of it.
+  const std::size_t entry_reuse = history.size() / 2;
+  std::vector<std::int32_t> prompt(history.begin(),
+                                   history.begin() + static_cast<std::ptrdiff_t>(entry_reuse));
+  for (std::size_t i = 0; prompt.size() < entry_reuse + 600; ++i) {
+    prompt.push_back(history[(i + 7) % entry_reuse]);
+  }
+  if (prompt[entry_reuse] == history[entry_reuse]) prompt[entry_reuse] = history[entry_reuse + 1];
+  ASSERT_NE(prompt[entry_reuse], history[entry_reuse]);
+  const auto shared = static_cast<std::uint32_t>(entry_reuse + 320);
+  // Shared-prefix checkpoints are written only under memory pressure
+  // (D-055 as amended): this test's is written unconditionally.
+  llm->set_spill_writes({});
+  std::vector<float> last;
+  std::uint32_t reused = 0;
+  const std::vector<std::int32_t> head(prompt.begin(), prompt.begin() + shared + 1);
+  ASSERT_TRUE(branch.PreparePrompt(head, 0, last, reused, {}, nullptr, false, false, shared));
+  ASSERT_TRUE(llm->HasSharedPrefixCheckpoint(std::span(prompt).first(shared)));
+  ASSERT_TRUE(llm->Clear());
+  EXPECT_EQ(Stats().index.entries[kContinuation], 1U) << "the entry outlived the clear";
+  const std::uint64_t forks = llm->entry_forks();
+  llm->OfferEntry(branch, claims.front(), prompt, entry_reuse, entry_reuse);
+  ASSERT_TRUE(branch.PreparePrompt(prompt, 0, last, reused));
+  EXPECT_EQ(reused, shared) << "the longer shared prefix, not the entry's " << entry_reuse;
+  EXPECT_EQ(llm->entry_forks(), forks);
+  ASSERT_TRUE(llm->Clear());
+  // With no checkpoint that long, the entry is forked.
+  const std::vector<std::int32_t> other(
+      prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(entry_reuse + 100));
+  llm->OfferEntry(branch, claims.front(), other, entry_reuse, entry_reuse);
+  ASSERT_TRUE(branch.PreparePrompt(other, 0, last, reused));
+  EXPECT_EQ(reused, entry_reuse);
+  EXPECT_EQ(llm->entry_forks(), forks + 1);
+}
+
+// A drop of the idle branch (the reclaim order's, the sweep's) ends even
+// the entries that own their state: their blocks free with the drop.
+TEST_P(EntryForkGpu, ADroppedIdleBranchEndsItsOwnEntries) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  Capture a;
+  auto done_a = Run(Ask(LongMessage()), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_EQ(Stats().index.entries[kContinuation], 1U);
+  ASSERT_GT(Stats().retained_bytes, 0U);
+  ASSERT_TRUE(llm->default_branch().ReleaseIdleState());
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U) << "the drop ended it";
+  EXPECT_EQ(Stats().retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+}
+
+// Two turns of one conversation claim the same blocks; once their branch
+// clears, neither alone frees anything, so the reclaim order takes them
+// as one candidate and frees the blocks.
+TEST_P(EntryForkGpu, EntriesSharingTheirBlocksAreReclaimedTogether) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  auto request_b = Next(first, a.content);
+  request_b.retain = rt::RetainMode::kRetain;
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  const auto before = Stats();
+  Print("two entries, their branch cleared", before);
+  ASSERT_EQ(before.index.entries[kContinuation], 2U);
+  ASSERT_GT(before.retained_bytes, 0U);
+  (void)server->Reclaim(std::numeric_limits<std::uint64_t>::max(), true, "a retention test",
+                        nullptr, std::nullopt, /*partial=*/true, nullptr, 0, {}, nullptr,
+                        /*allow_weights=*/false);
+  const auto after = Stats();
+  Print("reclaimed", after);
+  EXPECT_EQ(after.index.entries[kContinuation], 0U) << "both ended together";
+  EXPECT_EQ(after.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+}
+
+// New conversations forked from one entry share its blocks, but each holds
+// blocks of its own: the reclaim order takes each apart (a fresh one never
+// keeps an old one alive, nor ends with it), the shared blocks freed with
+// the last of them.
+TEST_P(EntryForkGpu, ConversationsForkedFromOneEntryAreReclaimedApart) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  Capture clear;
+  ASSERT_TRUE(Run(Unrelated(), clear));
+  for (const char* question : {"And which came last?", "And which came first?"}) {
+    auto request =
+        Ask(first + "," + Message("assistant", a.content) + "," + Message("user", question));
+    request.max_tokens = 4;
+    const std::uint64_t forks = llm->entry_forks();
+    Capture b;
+    auto done_b = Run(request, b);
+    ASSERT_TRUE(done_b) << done_b.error().message;
+    ASSERT_EQ(llm->entry_forks(), forks + 1) << "a new conversation forked from an entry";
+    ASSERT_TRUE(Run(Unrelated(), clear));
+  }
+  const auto before = Stats();
+  Print("three conversations sharing a prefix's blocks", before);
+  ASSERT_EQ(before.index.entries[kContinuation], 3U);
+  // One candidate each: none of them frees nothing alone.
+  const rt::ReclaimWhatIf plan =
+      rt::ServerTestAccess::Plan(*server, std::numeric_limits<std::uint64_t>::max());
+  std::uint64_t entry_candidates = 0;
+  for (const auto* rows : {&plan.selection.victims, &plan.selection.kept}) {
+    for (const auto& row : *rows) {
+      if (row.kind == llmp::memory::ReclaimKind::kRetainedEntry) entry_candidates += row.count;
+    }
+  }
+  EXPECT_EQ(entry_candidates, 3U) << "each conversation's entry is its own candidate";
+  (void)server->Reclaim(std::numeric_limits<std::uint64_t>::max(), true, "a retention test",
+                        nullptr, std::nullopt, /*partial=*/true, nullptr, 0, {}, nullptr,
+                        /*allow_weights=*/false);
+  const auto after = Stats();
+  Print("reclaimed", after);
+  EXPECT_EQ(after.index.entries[kContinuation], 0U);
+  EXPECT_EQ(after.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U) << "the shared blocks went with the last of them";
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty());
+}
+
+// An offer is its admission's alone: one left on the branch (a request
+// cancelled before its prompt began) never reaches another request.
+TEST_P(EntryForkGpu, AnOfferLeftOnTheBranchReachesNoOtherRequest) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  Capture c;
+  auto done_c = Run(Unrelated(), c);
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  rt::Llm::Branch& branch = llm->default_branch();
+  const std::vector<std::int32_t> history(branch.history().begin(), branch.history().end());
+  ASSERT_GT(history.size(), 2U);
+  llm->OfferEntry(branch, 1, history, history.size() - 1, history.size() - 1);
+  ASSERT_TRUE(branch.entry_offered());
+  const std::uint64_t forks = llm->entry_forks();
+  Capture again;
+  auto done_again = Run(Unrelated(), again);
+  ASSERT_TRUE(done_again) << done_again.error().message;
+  EXPECT_FALSE(branch.entry_offered());
+  EXPECT_EQ(llm->entry_forks(), forks);
+  EXPECT_EQ(again.content, c.content);
+}
+
+// The reuse win: the first token of the next turn as a new conversation,
+// forked from the retained entry against recomputed (the first turn
+// retaining nothing and no entry left: earlier runs' entries share the
+// chat template's preamble, which a fork would reuse), in ABBA rounds
+// (LLMP_ENTRY_FORK_ROUNDS, default 2).
+TEST_P(EntryForkGpu, TimesTheFirstTokenOfAForkFromAnEntryAgainstRecompute) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* env = std::getenv("LLMP_ENTRY_FORK_ROUNDS");
+  const int rounds = env != nullptr ? std::max(1, std::atoi(env)) : 2;
+  std::array<std::vector<double>, 2> ms;  // [0] fork, [1] recompute
+  std::uint32_t reused = 0;
+  std::uint32_t set = 0;
+  for (int round = 0; round < rounds; ++round) {
+    for (const std::size_t arm : {0U, 1U, 1U, 0U}) {
+      // A conversation of its own each run: an earlier run's entry (they
+      // outlive their branches) never matches a recompute run's prompt.
+      const std::string first = LongMessage(++set);
+      Capture clear;
+      ASSERT_TRUE(Run(Unrelated(), clear));
+      if (arm == 1) {
+        rt::ServingRetention* entries = server->retention_entries();
+        ASSERT_NE(entries, nullptr);
+        entries->Sweep(rt::RetentionClock::now() + std::chrono::hours(24 * 365));
+        ASSERT_EQ(entries->Stats().index.entries[kContinuation], 0U);
+      }
+      auto request_a = Ask(first);
+      if (arm == 1) request_a.retain = rt::RetainMode::kNoRetain;
+      Capture a;
+      auto done_a = Run(request_a, a);
+      ASSERT_TRUE(done_a) << done_a.error().message;
+      Capture again;
+      ASSERT_TRUE(Run(Unrelated(), again));
+      const std::uint64_t forks = llm->entry_forks();
+      Capture b;
+      const auto start = std::chrono::steady_clock::now();
+      auto done_b = Run(Next(first, a.content, 1), b);
+      const auto end = std::chrono::steady_clock::now();
+      ASSERT_TRUE(done_b) << done_b.error().message;
+      EXPECT_EQ(llm->entry_forks(), forks + (arm == 0 ? 1U : 0U));
+      if (arm == 0) {
+        reused = done_b->cached_tokens;
+      } else {
+        EXPECT_EQ(done_b->cached_tokens, 0U) << "the recompute arm reuses nothing";
+      }
+      ms[arm].push_back(std::chrono::duration<double, std::milli>(end - start).count());
+    }
+  }
+  for (auto& arm : ms) std::ranges::sort(arm);
+  const auto median = [](const std::vector<double>& v) { return v[v.size() / 2]; };
+  std::printf(
+      "%s: first token of the next turn, %zu runs an arm: fork from the entry (%u tokens "
+      "reused) median %.2f ms [%.2f, %.2f], recompute median %.2f ms [%.2f, %.2f]\n",
+      GetParam(), ms[0].size(), reused, median(ms[0]), ms[0].front(), ms[0].back(), median(ms[1]),
+      ms[1].front(), ms[1].back());
+  EXPECT_GT(reused, 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(Artifacts, EntryForkGpu,
+                         ::testing::Values("llama32-1b-q4_k_m", "qwen2-fp16", "qwen2-exl3-4.0",
+                                           "glm-4.7-flash-q8_0", "qwen38-gguf"),
+                         [](const auto& info) {
+                           std::string name = info.param;
+                           std::ranges::replace_if(
+                               name, [](char ch) { return std::isalnum(ch) == 0; }, '_');
+                           return name;
+                         });
 
 }  // namespace

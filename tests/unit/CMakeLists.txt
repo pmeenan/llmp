@@ -655,11 +655,16 @@ if(LLMP_CUDA)
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # M6 R4: retention entries end to end on Llama 3.2 1B (a prompt that
-  # fills whole state extents publishes, claims and is found next turn).
+  # fills whole state extents publishes, claims and is found next turn);
+  # R5b2b: forks from entries that outlived their branch, one process per
+  # model group (the dense canaries, GLM-4.7-Flash, Qwen3.8).
   add_executable(retention_serving_gpu_test retention_serving_gpu_test.cc)
   target_link_libraries(retention_serving_gpu_test PRIVATE llmp_runtime_serving
                                                            llmp_test_v1_frozen)
   llmp_gpu_gtest(retention_serving_gpu_test MODELS
+                   GROUPS "DenseDecoderEntryForkGpu=*/EntryForkGpu.*/llama*:*/EntryForkGpu.*/qwen2*"
+                          "EntryForkGpu.Glm47=*/EntryForkGpu.*/glm_4_7_flash_q8_0"
+                          "EntryForkGpu.Qwen38=*/EntryForkGpu.*/qwen38_gguf"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # A composite pipeline on the server (runtime/engine_pipeline.h): the

@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -457,6 +458,81 @@ TEST_F(ServingRetentionTest, ALostSourceEndsItsEntriesAndASpillDropsOnlyTheirCla
   retention->Changed(branch1, rt::SourceChange::kLost);
   EXPECT_EQ(retention->index().Get(*eb), nullptr);
   EXPECT_EQ(dropped.size(), 2U);
+}
+
+// R5b2b: an entry whose claim holds its whole state outlives its branch's
+// state: lost, it leaves the branch (no source, its claim kept, offered as
+// a fork); the branch's later spill or refusal no longer touches it; the
+// model's departure, or a refused move's release of its blocks, ends it.
+TEST_F(ServingRetentionTest, AnEntryOwningItsStateOutlivesItsBranch) {
+  const auto own = [&](rt::RequestId id, const std::vector<std::int32_t>& prompt,
+                       const std::vector<std::int32_t>& processed, rt::EntrySource source,
+                       rt::StateHandle claim, std::vector<std::uint64_t> extents) {
+    auto retired = retention->Retire(
+        id,
+        rt::Continuation{.publication = {.tokens = processed, .restore = {}, .state = 0},
+                         .input_end = prompt.size()},
+        source,
+        rt::PublishedBlocks{
+            .claim = claim, .extents = std::move(extents), .snapshots = {}, .own = true},
+        kT0);
+    EXPECT_TRUE(retired.has_value());
+    return retired ? retired->entry : std::nullopt;
+  };
+  auto a = Admit(Seq(1, 10), kT0);
+  const auto ea = own(a.id, Seq(1, 10), Seq(1, 12), branch0, 1, {10, 11});
+  auto b = Admit(Seq(100, 10), kT0);
+  const auto eb = own(b.id, Seq(100, 10), Seq(100, 12), branch0, 2, {20});
+  auto c = Admit(Seq(200, 10), kT0);
+  const auto ec = Retire(c.id, Seq(200, 10), Seq(200, 12), branch0, 3, {30}, kT0).entry;
+  ASSERT_TRUE(ea && eb && ec);
+  EXPECT_EQ(retention->Stats().retained_bytes, 4 * kExtent) << "private parts count in M_state";
+
+  // Lost: the owning entries stay claimed; the other ends.
+  retention->Changed(branch0, rt::SourceChange::kLost);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{3});
+  EXPECT_NE(retention->index().Get(*ea), nullptr);
+  EXPECT_NE(retention->index().Get(*eb), nullptr);
+  EXPECT_EQ(retention->index().Get(*ec), nullptr);
+  // A hit on one offers it as a fork, resting on no branch.
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  const auto hit = Admit(next, kT0);
+  ASSERT_TRUE(hit.lookup.hit.has_value());
+  EXPECT_EQ(hit.lookup.hit->state, 1U);
+  EXPECT_TRUE(hit.own);
+  EXPECT_EQ(hit.count, 12U);
+  EXPECT_FALSE(hit.source.has_value());
+  retention->Drop(hit.id);
+  // The branch's next conversation spills or is refused: not theirs.
+  retention->Changed(branch0, rt::SourceChange::kSpilled);
+  retention->Changed(branch0, rt::SourceChange::kRefused);
+  EXPECT_EQ(dropped.size(), 1U);
+  // A refused move hands back extent 20: the entry claiming it ends.
+  const std::array<std::uint64_t, 1> back = {20};
+  retention->EndClaiming(back);
+  EXPECT_EQ(dropped, (std::vector<rt::StateHandle>{3, 2}));
+  EXPECT_EQ(retention->index().Get(*eb), nullptr);
+  // The model's state leaves residence: the last one ends.
+  retention->Departs(&model_tag);
+  EXPECT_EQ(dropped, (std::vector<rt::StateHandle>{3, 2, 1}));
+  EXPECT_EQ(retention->index().Get(*ea), nullptr);
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(rt::MissReason::kEvicted)], 3U);
+}
+
+TEST_F(ServingRetentionTest, AnEndedSourceEndsEvenAnEntryOwningItsState) {
+  auto a = Admit(Seq(1, 10), kT0);
+  auto retired = retention->Retire(
+      a.id,
+      rt::Continuation{.publication = {.tokens = Seq(1, 12), .restore = {}, .state = 0},
+                       .input_end = 10},
+      branch0, rt::PublishedBlocks{.claim = 1, .extents = {10}, .snapshots = {}, .own = true}, kT0);
+  ASSERT_TRUE(retired.has_value() && retired->entry.has_value());
+  retention->Changed(branch0, rt::SourceChange::kEnded);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  EXPECT_EQ(retention->index().Get(*retired->entry), nullptr);
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
 }
 
 TEST_F(ServingRetentionTest, AStateDroppedForTheWriteBudgetEndsItsEntriesWithThatReason) {

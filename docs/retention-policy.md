@@ -555,7 +555,9 @@ in it within their class. Three things take entries in it:
   the node's life), within the soft cap `[memory] retained_state_gib`
   (default 16 GiB; 0 retains no resident state: every publication with
   state blocks is refused, while an entry whose state is shorter than one
-  extent claims no blocks and is still published, metadata only). The distinct claimed bytes
+  extent claims no blocks and is still published, metadata only, unless
+  it owns its state: R5b2b's entries claim their partial extent too, so
+  none is published). The distinct claimed bytes
   (`ServingRetentionStats::retained_bytes`, the catalog's own count) never
   pass it: a publication past it, and every sweep after the budget lowers
   it (a shared mode's shrink), end the shortest run of the victim order
@@ -573,7 +575,15 @@ in it within their class. Three things take entries in it:
   only those `CollectDetached` collects) that its claim
   alone holds, resident and not protected by the reclaim, no lease,
   registration or alias place among them, so admitted and suspended state
-  never is (D-050). Taken, it ends and those
+  never is (D-050). An entry whose such blocks all lie in another's claim
+  (an earlier turn of its conversation claims the same extents, R5b2b)
+  frees nothing alone, so it goes with that one: one candidate per entry
+  no other contains, credited once with the blocks only its members
+  claim, ended together, stamped as the newest of them and stale only if
+  all are. Entries that only share a prefix's blocks (new conversations
+  forked from one entry) stay separate candidates, each freeing its own
+  blocks, the shared ones with the last of them, so a fresh conversation
+  never keeps an old one alive or ends with it. Taken, it ends and those
   blocks are evicted (`Llm::CollectDetached`), credited by the measured
   occupancy drop, and marks memory pressure like an idle conversation's
   drop (R5b). Its cost is its tokens' recompute at the model's
@@ -588,9 +598,11 @@ in it within their class. Three things take entries in it:
   that branch's idle-state candidate, whose spill drops its claim and
   keeps it (restorable with the branch), and whose drop ends it
   (`evicted`, or `write budget` when the write budget refused the spill).
-  Until R3e2 decouples branch regions from slots every published entry's
-  blocks are its branch's, so pressure reaches entries through their
-  branches; R5b2 makes the take spill (below).
+  An entry that owns its state and outlived its branch (R5b2b, below) is
+  a candidate on its own: its blocks rest in the regions its branch moved
+  off (`SlotLifecycle::retired_extents`), and taking it evicts those its
+  claim alone held. Other entries reach pressure through their branches;
+  R5b2 makes the take spill (below).
 - *The sweep* (`Server::SweepRetention`): entries past their idle caps
   end (`expired`, before the branches they rest on, which would end them
   `evicted`), idle conversations past `retention_hours` are released, an
@@ -864,11 +876,15 @@ a cancelled turn publishes nothing in R4. The admission
 returns the request's lineage handle (`llmp-continuation`), and a close
 (`POST /llmp/v1/continuations/close`) ends the lineage's entries and drops
 their claims (D-148).
-Until R3e, R5 and R6, an entry's state is its source branch's: the branch
+An entry rests on its source branch while the branch keeps it (R5b2b
+lets one that owns its state outlive it, below): the branch
 tells the entries (`Llm::SourceChanged`) before its state is lost
 (cleared, released, rewound by any restore or adoption, or discarded by a
 fault's recovery in place: its entries end,
-`kEvicted`) or spilled (a branch's spill or a swap's write-back: their
+`kEvicted`; R5b2b's own entries leave the branch instead, except on a
+drop of the branch's idle state (`Llm::ReleaseIdleState`: the reclaim
+order's, the sweep's), a fault or a copy on write off mapped blocks,
+`SourceChange::kEnded`) or spilled (a branch's spill or a swap's write-back: their
 claims drop, the entries stay), and clears the shared marks Publish left
 (`LiveState::Guard`), so a claim never covers state its branch may
 rewrite, claimed blocks never block a spill or a swap, and a restore never
@@ -893,14 +909,58 @@ stream, which a cohort holds while any member runs, and a slot-level
 adoption (positions, drafters): branch regions are decoupled from slots
 since R3e2a (a source that clears or restores below its fork point moves
 to another region, so a fork's entry keeps its mapping; a clear's forks
-copy the blocks only where that move is refused); forks from
-entries arrive with R5b2b, with Adopt and Guard wired into requests, as do
-shared-prefix entries (`PublishPrefix`) over blocks. The wire contract
+copy the blocks only where that move is refused); a new conversation
+forks from an entry that owns its state since R5b2b (below); shared-prefix
+entries (`PublishPrefix`) over blocks follow. The wire contract
 (header, close route, compaction signal) is B2's; a queued request is
 tracked only from admission (a close does not yet cover a turn still in
 the queue); the serial (non-cohort) chat path is not tracked. Teardown
 leaves and reports a block a claim still holds instead of waiting for its
 eviction.
+
+**As built: entries outliving their branch (M6 R5b2b).** For state that
+is per-position and not replayable alone in one stage (a dense or MoE
+decoder's paged KV, `SlotLifecycle::PerPositionOnly`), `Llm::PublishBlocks`
+claims every extent the entry's positions use, not only its whole
+shareable blocks: the tail rows past the last whole block, the entry's
+private part, are claimed in place, sealed with the rest, so the entry's
+claim alone holds its whole state (`PublishedBlocks::own`). Those rows
+are never written again where they are: the branch appends at or past
+the entry's end, at or above the share bound the claim raised, and a
+rewind or clear below it moves the branch off (R3e2a), the old region
+retired with the claimed blocks in it. So an own entry outlives its
+branch: the branch's clear, release, rewind or fork-over (`kLost`)
+detaches it (it rests on no branch, a lookup's hit reports no source)
+instead of ending it, and the retention policy ends it as any entry (the
+victim order, `M_state`, the sweep, a close, the reclaim order above).
+It also ends when a refused move hands its blocks back to the branch
+(`SlotLifecycleOptions::release_claims`, `ServingRetention::EndClaiming`),
+when its model's state leaves residence (a swap or eviction's write-back:
+`ServingRetention::Departs`), when its branch's idle state is dropped
+(the reclaim order prices that drop with its entries ending), on a
+fault's recovery (nothing vouches for
+blocks beside a faulted step) and when its branch copies blocks it mapped
+to make them its own (a swap's write-back, a refused move's fallback):
+`kEnded`. `M_state` counts the
+private part: it is claimed bytes like any other. A conversation's
+admission whose hit is an own entry is offered it (`Llm::OfferEntry`,
+bound to the prompt prefix's hash and the entry's sealed count, which
+`ForkEntry` never passes; the prompt session begun next on the branch,
+the admitted request's own, takes it, and every admission clears what
+another left, so no other request reaches it; a fork refused for room
+keeps it for the retry); when it reuses more of the prompt
+than the branch's own history, a turn checkpoint, a shared-prefix
+checkpoint or a peer's pages would (a tie goes to them),
+`SlotLifecycle::ForkEntry` adopts
+it at the lookup's reuse, any prefix of the entry (per-position state is
+exact at every position): `LiveState::Adopt` with the entry's claim maps
+its whole blocks and copies the private rows from wherever they rest (a
+live slot or a retired region, `LiveState::Locate`), checking each copied
+extent the claim holds is at its sealed generation. An entry gone meanwhile
+is a miss that falls through to the other reuse paths. Snapshot contracts
+(recurrent or replayable state) and models with drafter stages still
+publish entries that rest on their branch and end with it; nothing
+re-binds a restored entry's lineage yet (R5b2c).
 
 ## M6 acceptance workload
 

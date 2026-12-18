@@ -111,9 +111,15 @@ struct SlotLifecycleOptions {
   // spill, and when a cleared source's move off them is refused, R3e2's
   // fallback). What its retention entries claimed of them is the other
   // region's backing, which would then outlive the mapping: the runtime
-  // drops those entries here.
+  // ends those entries here (R5b2b's own entries too).
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<void(std::uint32_t slot)> before_unshare = {};
+  // R5b2b: before a slot whose clear could not move off blocks retention
+  // claims keep (its move refused) takes them back: the runtime ends the
+  // entries claiming any of `blocks`, so the slot's next growth is never
+  // refused while they live (a mapping sharer copies its own, R3e1).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::function<void(std::span<const catalog::ExtentId> blocks)> release_claims = {};
   // R3e2: before a slot's state moves to another branch region (its
   // addresses change), between jobs: what binds them settled (no batch or
   // flight open, any pipelined step drained), or the move is refused
@@ -263,6 +269,11 @@ class SlotLifecycle {
   // R3e2's branch regions a stage has beyond its slots' (retired ones
   // holding blocks others keep, and free ones), and how many hold any.
   std::size_t region_holders(std::size_t stage) const;
+  // R5b2b: the blocks retired regions keep for their other holders (an
+  // entry's claim outliving its branch), which CollectRetiredState takes
+  // back once the last holder ended.
+  std::vector<catalog::ExtentId> retired_extents() const;
+  void CollectRetiredState();
   std::size_t retired_regions(std::size_t stage) const;
   // How clears left blocks others hold: moved off them, or (the move
   // refused) had their sharers copy them.
@@ -421,6 +432,26 @@ class SlotLifecycle {
   // private extents were refused for capacity); an unproven one
   // quarantines it.
   Status Fork(std::uint32_t index, std::uint32_t from, std::span<const std::uint32_t> settled);
+  // R5b2b: `index`'s state becomes a fork of retained entry `entry` (its
+  // retention claim) at `positions` (at most the entry's count), wherever
+  // the entry's state lives: its source branch's region, still in use or
+  // moved on (a retired holder keeping what the claim holds). The extents
+  // shareable at `positions` are mapped (the claim's blocks), the rest of
+  // the footprint copied from the entry's private part (its claimed
+  // extents past the last whole block: committed rows below its count,
+  // which no later write of its branch reaches) device to device; cells
+  // from `positions` on are zero. Only a single-stage layout whose state
+  // is per position (PerPositionOnly): any shorter prefix of it is exact;
+  // a snapshot contract has no validated restore from an entry and is
+  // refused. `sealed` is the entry's own count (the rows its claim
+  // sealed): a fork past it is refused, since its private extents may hold
+  // a later turn's rows there. Outcomes as Fork's (a gone entry is a miss).
+  Status ForkEntry(std::uint32_t index, catalog::ClaimId entry, std::uint32_t positions,
+                   std::uint32_t sealed);
+  // A layout whose every item holds non-replayable cells per position:
+  // its state at m is its first m cells, so any prefix of an entry is one
+  // (full-attention KV, retention-policy.md "Restore boundaries").
+  static bool PerPositionOnly(const model::StateLayoutDerived& layout);
   // Every block the slot maps from another region made private (copy on
   // write, recorded as written): before a swap's write-back, which the
   // catalog refuses for a block mapped elsewhere (until R5's block-granular

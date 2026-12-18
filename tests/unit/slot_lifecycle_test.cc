@@ -170,6 +170,8 @@ class SlotLifecycleTest : public ::testing::Test {
   std::function<void(std::uint32_t)> on_moving_;
   // Run once a moved slot's plans are rebound (region_moved).
   std::function<void(std::uint32_t)> on_moved_;
+  // The runtime's release_claims (it ends the entries claiming them).
+  std::function<void(std::span<const llmp::catalog::ExtentId>)> on_release_claims_;
   // Where slots other than 2 spill (spill_place), when set.
   std::filesystem::path spill_override_;
   void* host_ = nullptr;
@@ -204,6 +206,9 @@ class SlotLifecycleTest : public ::testing::Test {
     options.drop_plans = [this] { ++dropped_; };
     options.before_unshare = [this](std::uint32_t slot) {
       if (on_unshare_) on_unshare_(slot);
+    };
+    options.release_claims = [this](std::span<const llmp::catalog::ExtentId> blocks) {
+      if (on_release_claims_) on_release_claims_(blocks);
     };
     options.region_moving = [this](std::uint32_t slot) -> en::Status {
       if (refuse_move_ || refuse_moving_after_ == 0) {
@@ -3120,6 +3125,233 @@ TEST_F(ForkSlotTest, ARefusedForkLeavesTheDestinationEmpty) {
   EXPECT_EQ(slots().positions(1), 0U);
   EXPECT_TRUE(slots().live(1, 0).extents().empty());
   EXPECT_TRUE(slots().live(1, 1).extents().empty());
+}
+
+// R5b2b: a retained entry whose claim holds its whole per-position state
+// (its whole blocks and its private part, in place) outlives its source
+// and is forked from wherever it lives.
+class EntryForkTest : public ForkSlotTest {
+ protected:
+  // One stage of KV alone (512-byte cells: 4,096 positions an extent), so
+  // any prefix of an entry is exact.
+  std::vector<en::StageState> MakeStages() const override {
+    using C = md::StateTensorContract;
+    const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+        {0, {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512}}}}};
+    return {{.name = "target", .layout = md::ExtentLayout(layers, 16384, 64, kExtent).value()}};
+  }
+  static Range Rows(std::uint32_t from, std::uint32_t to) {
+    return {
+        .region = 0, .offset = std::uint64_t{from} * 512, .bytes = std::uint64_t{to - from} * 512};
+  }
+  // Slot 0 holds kN positions (0xA1), its continuation entry published as
+  // Llm::PublishBlocks publishes it: every used extent claimed in place
+  // (extents 0 and 1 whole below kN, extent 2 its private part).
+  llmp::catalog::ClaimId Entry() {
+    Select({0});
+    EXPECT_TRUE(slots().ReserveStateThrough(0, kN));
+    EXPECT_TRUE(slots().SetPositions(0, kN));
+    const std::array rows = {Rows(0, kN)};
+    Fill(0, rows, 0xA1);
+    EXPECT_TRUE(md::ShareableExtents(slots().layout(0), kN).value().size() == 2);
+    const std::array blocks = {Range{.region = 0, .offset = 0, .bytes = 3 * kExtent}};
+    auto claim = slots().live(0, 0).Publish(node_, blocks, kN);
+    EXPECT_TRUE(claim) << claim.error();
+    return claim.value_or(llmp::catalog::ClaimId{});
+  }
+  // The source's next turn appends 500 rows past the entry (0xB2): in
+  // place in the entry's private extent, above its count.
+  void Append() {
+    Select({0});
+    Hold();
+    ASSERT_TRUE(slots().ReserveStateThrough(0, kN + 500));
+    ASSERT_TRUE(slots().SetPositions(0, kN + 500));
+    const std::array rows = {Rows(kN, kN + 500)};
+    Fill(0, rows, 0xB2);
+    Drop();
+  }
+  // What a fork at `m` holds: the entry's rows below m, zeros through the
+  // extent's end.
+  static std::vector<std::uint8_t> Expected(std::uint32_t m) {
+    const std::uint64_t bytes = (std::uint64_t{m} * 512 + kExtent - 1) / kExtent * kExtent;
+    std::vector<std::uint8_t> out(bytes, 0);
+    std::fill_n(out.begin(), std::uint64_t{m} * 512, std::uint8_t{0xA1});
+    return out;
+  }
+  bool Live(llmp::catalog::ClaimId claim) {
+    bool live = false;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          live = node_.catalog().ClaimClosure(claim).has_value();
+          return {};
+        },
+        "the entry's claim"));
+    return live;
+  }
+  void End(llmp::catalog::ClaimId claim) {
+    ASSERT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          if (!node_.catalog().DropClaim(claim)) return std::unexpected("test drop");
+          return {};
+        },
+        "the entry ended"));
+  }
+};
+
+TEST_F(EntryForkTest, AnEntryOutlivesItsClearedSourceAndForksExactlyAtAnyPrefix) {
+  const auto claim = Entry();
+  Append();
+  Select({0});
+  Hold();
+  auto cleared = slots().Clear(0);
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  Drop();
+  EXPECT_TRUE(Live(claim)) << "the entry outlives its source's state";
+  EXPECT_TRUE(slots().live(0, 0).detached_extents().empty()) << "the source moved off";
+  EXPECT_EQ(slots().retired_extents().size(), 3U) << "the entry's three extents, retired";
+  // The source grows again at once (its new region).
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  // A fork at the entry's count maps its two whole blocks and copies its
+  // private rows (never the source's rows past them).
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kN);
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  EXPECT_EQ(Differs(Read(1), Expected(kN)), "");
+  EXPECT_EQ(Residency(), "");
+  // A shorter prefix: one block mapped, the rest of the footprint copied
+  // from the entry's second block (held by the retired region alone).
+  Select({1, 2});
+  Hold();
+  forked = slots().ForkEntry(2, claim, 5000, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(2), 5000U);
+  EXPECT_EQ(Mapped(2, 0), 1U);
+  EXPECT_EQ(Differs(Read(2), Expected(5000)), "");
+  EXPECT_EQ(Residency(), "");
+  // The entry ends; the forks let go; the retired region frees.
+  End(claim);
+  Select({1, 2});
+  Hold();
+  ASSERT_TRUE(slots().Clear(1));
+  ASSERT_TRUE(slots().Clear(2));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+TEST_F(EntryForkTest, AForkFromALiveSourcesEntryCopiesOnlyTheEntrysRows) {
+  const auto claim = Entry();
+  Append();
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  EXPECT_EQ(Differs(Read(1), Expected(kN)), "") << "no row of the source's next turn";
+  std::vector<std::uint8_t> source = Expected(kN + 500);
+  std::fill_n(source.begin() + std::uint64_t{kN} * 512, 500 * 512, std::uint8_t{0xB2});
+  EXPECT_EQ(Differs(Read(0), source), "") << "the source unchanged";
+  EXPECT_EQ(Residency(), "");
+  End(claim);
+}
+
+TEST_F(EntryForkTest, AGoneEntryIsAMissAndALongerForkIsRefused) {
+  const auto claim = Entry();
+  // The source's next turn writes rows past the entry's count in the same
+  // private extent: a fork one row past the sealed count would read one.
+  Append();
+  Select({0, 1});
+  Hold();
+  auto overrun = slots().ForkEntry(1, claim, kN + 1, kN);
+  EXPECT_FALSE(overrun) << "a row past the sealed count is a later turn's";
+  EXPECT_NE(llmp::test_support::Failed(overrun).value_or("").find("sealed"), std::string::npos);
+  Drop();
+  EXPECT_EQ(slots().positions(1), 0U);
+  Hold();
+  auto longer = slots().ForkEntry(1, claim, 13000, 13000);
+  EXPECT_FALSE(longer) << "the entry holds no block past its count";
+  Drop();
+  EXPECT_EQ(slots().positions(1), 0U);
+  EXPECT_TRUE(slots().usable(1));
+  End(claim);
+  Hold();
+  auto gone = slots().ForkEntry(1, claim, kN, kN);
+  EXPECT_FALSE(gone);
+  EXPECT_NE(llmp::test_support::Failed(gone).value_or("").find("gone"), std::string::npos);
+  Drop();
+  EXPECT_EQ(slots().positions(1), 0U);
+  EXPECT_TRUE(slots().usable(1));
+  EXPECT_FALSE(slots().state_refused(1));
+  EXPECT_TRUE(slots().live(1, 0).extents().empty());
+}
+
+// A clear whose move off the entry's blocks is refused: the runtime ends
+// the entries claiming them (release_claims), so the source grows again.
+TEST_F(EntryForkTest, ARefusedMoveEndsTheClaimsSoTheSourceGrows) {
+  const auto claim = Entry();
+  std::vector<llmp::catalog::ExtentId> released;
+  on_release_claims_ = [&](std::span<const llmp::catalog::ExtentId> blocks) {
+    released.assign(blocks.begin(), blocks.end());
+    End(claim);
+  };
+  refuse_move_ = true;
+  Select({0});
+  Hold();
+  auto cleared = slots().Clear(0);
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  Drop();
+  EXPECT_EQ(released.size(), 3U);
+  EXPECT_FALSE(Live(claim));
+  EXPECT_FALSE(slots().live(0, 0).has_detached()) << "taken back";
+  Select({0});
+  auto grown = slots().ReserveStateThrough(0, kN);
+  EXPECT_TRUE(grown) << llmp::test_support::Failed(grown).value_or("");
+  EXPECT_EQ(Residency(), "");
+}
+
+// A rewind of the source below its entry's count (a restore) moves it off
+// the entry's state, which a fork still finds whole.
+TEST_F(EntryForkTest, ARewoundSourceLeavesItsEntryWhole) {
+  const auto claim = Entry();
+  Append();
+  EXPECT_EQ(slots().live(0, 0).share_bound(), kN);
+  Select({0, 1});
+  Hold();
+  // The source's own restore at 3,000 positions (a checkpoint of 0xC3),
+  // below the entry's count.
+  // Its footprint at 3,000 positions: KV extent 0, whole.
+  const std::array footprint = {Range{.region = 0, .offset = 0, .bytes = kExtent}};
+  auto prepared = slots().PrepareRestore(0, 3000, footprint, slots().kept_layout_id());
+  ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+  // The checkpoint's one page: its footprint's extent, rows below 3,000
+  // its own (0xC3), the rest zero.
+  const std::array pages = {Range{.region = 0, .offset = 0, .bytes = kExtent}};
+  for (const Range& r : pages) {
+    std::memset(host_, 0, r.bytes);
+    std::memset(host_, 0xC3, 3000 * 512);
+    const std::array one = {r};
+    auto copied = slots().CopyState(0, host_, one, false);
+    ASSERT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+  }
+  auto completed = slots().CompleteRestore(0, 3000);
+  ASSERT_TRUE(completed) << llmp::test_support::Failed(completed).value_or("");
+  auto forked = slots().ForkEntry(1, claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Differs(Read(1), Expected(kN)), "") << "the entry's rows, not the restore's";
+  std::vector<std::uint8_t> restored(kExtent, 0);
+  std::fill_n(restored.begin(), 3000 * 512, std::uint8_t{0xC3});
+  EXPECT_EQ(Differs(Read(0), restored), "") << "the source's restored state";
+  EXPECT_EQ(Residency(), "");
+  End(claim);  // as the runtime's teardown drops every claim first
 }
 
 }  // namespace

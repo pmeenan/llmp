@@ -49,11 +49,13 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
   if (out.lookup.hit) {
     const auto it = sources_.find(out.lookup.hit->entry);
     if (it != sources_.end()) {
-      out.source = it->second.branch;
+      if (it->second.attached) out.source = it->second.branch;
       // A claim its branch's spill or write-back dropped names nothing
       // now: the hit's state is its branch's alone (the index keeps the
       // handle it was published with).
       if (it->second.claim == 0) out.lookup.hit->state = 0;
+      out.own = it->second.own && it->second.claim != 0;
+      if (const RetainedEntry* hit = index_.Get(out.lookup.hit->entry)) out.count = hit->length();
     }
     if (out.lookup.hit->continues) ++continued_;
     // A hit its class's rules refreshed is a use for the reclaim order too.
@@ -157,6 +159,7 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
   for (const std::uint64_t extent : blocks.extents) ++claimed_[extent];
   sources_.emplace(*retired->entry, Source{.branch = source,
                                            .claim = blocks.claim,
+                                           .own = blocks.own && blocks.claim != 0,
                                            .extents = std::move(blocks.extents),
                                            .snapshots = std::move(blocks.snapshots),
                                            .stamp = memory::StampUse()});
@@ -209,7 +212,11 @@ void ServingRetention::Ended(std::span<const EndedEntry> ended) {
 void ServingRetention::Changed(EntrySource source, SourceChange change) {
   std::vector<EndedEntry> lost;
   for (auto& [id, entry] : sources_) {
-    if (entry.branch != source) continue;
+    if (entry.branch != source || !entry.attached) continue;
+    if (change == SourceChange::kLost && entry.own && entry.claim != 0) {
+      entry.attached = false;  // its claim holds its state: it outlives the branch's
+      continue;
+    }
     Unclaim(entry);
     if (change != SourceChange::kSpilled) {
       const MissReason reason =
@@ -220,11 +227,35 @@ void ServingRetention::Changed(EntrySource source, SourceChange change) {
   Ended(lost);
 }
 
+void ServingRetention::Departs(const void* model) {
+  std::vector<EndedEntry> gone;
+  for (auto& [id, entry] : sources_) {
+    if (entry.branch.model != model || entry.attached) continue;
+    if (auto ended = index_.End(id, MissReason::kEvicted)) gone.push_back(*ended);
+  }
+  Ended(gone);
+}
+
+void ServingRetention::EndClaiming(std::span<const std::uint64_t> extents) {
+  std::vector<std::uint64_t> sorted(extents.begin(), extents.end());
+  std::ranges::sort(sorted);
+  std::vector<EndedEntry> gone;
+  for (auto& [id, entry] : sources_) {
+    if (std::ranges::none_of(entry.extents, [&](std::uint64_t e) {
+          return std::ranges::binary_search(sorted, e);
+        })) {
+      continue;
+    }
+    if (auto ended = index_.End(id, MissReason::kEvicted)) gone.push_back(*ended);
+  }
+  Ended(gone);
+}
+
 void ServingRetention::Verify(const Backings& held) {
   std::vector<EndedEntry> gone;
   std::map<EntrySource, std::vector<SnapshotBacking>, SourceOrder> current;
   for (auto& [id, entry] : sources_) {
-    if (entry.snapshots.empty()) continue;
+    if (entry.snapshots.empty() || !entry.attached) continue;
     auto [at, fresh] = current.try_emplace(entry.branch);
     if (fresh) {
       at->second = held(entry.branch);
@@ -309,14 +340,16 @@ bool ServingRetention::End(EntryId id, MissReason reason) {
 
 std::optional<EntrySource> ServingRetention::SourceOf(EntryId entry) const {
   const auto it = sources_.find(entry);
-  if (it == sources_.end()) return std::nullopt;
+  if (it == sources_.end() || !it->second.attached) return std::nullopt;
   return it->second.branch;
 }
 
 std::vector<StateHandle> ServingRetention::ClaimsOf(EntrySource source) const {
   std::vector<StateHandle> out;
   for (const auto& [id, s] : sources_) {
-    if (s.branch == source && s.claim != 0) out.push_back(s.claim);
+    // An entry that outlived its branch (R5b2b) is no branch's: its claim
+    // stays through the branch's spill, a holder like any other's.
+    if (s.branch == source && s.attached && s.claim != 0) out.push_back(s.claim);
   }
   return out;
 }

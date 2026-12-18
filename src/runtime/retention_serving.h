@@ -10,11 +10,14 @@
 // (engine::LiveState::Publish), and every entry the index or the ledger
 // ends has that claim dropped through the caller's callback.
 //
-// Until block-granular spill (R5), victim order (R6) and branch regions
-// decoupled from slots (R3e), an entry's state lives in its source branch:
-// - the branch's state is lost (cleared, released, rewound by a restore):
-//   its entries end (`kEvicted`), their claims dropped first, so a claim
-//   never outlives the state a branch can still be asked to rewrite;
+// An entry's state lives in its source branch until that branch loses it:
+// - the branch's state is lost (cleared, released, rewound by a restore,
+//   forked over): an entry whose claim holds its whole state (R5b2b: its
+//   whole blocks and its private part, per-position state only) outlives
+//   it, its blocks left to the claim in the region the branch moves off
+//   (R3e2), until the retention policy ends it; every other ends
+//   (`kEvicted`), its claim dropped first, so a claim never outlives the
+//   state a branch can still be asked to rewrite;
 // - the branch spills: its entries' claims drop (so the spill evicts the
 //   blocks), the entries stay, their state then the branch's spilled copy;
 // - an entry whose restore points rest on the branch's turn checkpoints
@@ -82,17 +85,30 @@ struct SnapshotBacking {
 // catalog's ClaimHandle; 0: none) and its extents' identities (opaque,
 // distinct per extent), each `extent_bytes` long; and what its snapshot
 // restore points rest on.
+// `own` (R5b2b): the claim holds the entry's whole state (its whole
+// blocks and its private part: the extents past its last whole block,
+// whose rows below its count no later write of its branch reaches), so the
+// entry outlives its branch's state (Changed's kLost).
 struct PublishedBlocks {
   StateHandle claim = 0;
   std::vector<std::uint64_t> extents;
   std::vector<SnapshotBacking> snapshots;
+  bool own = false;
 };
 
-// How a source branch's state changed: lost (cleared, released, rewound),
-// dropped because its write-back was refused (the spill write budget or
-// its value gate: the miss reason `write budget`), or spilled whole (its
-// history kept, restorable in place).
-enum class SourceChange : std::uint8_t { kLost, kRefused, kSpilled };
+// How a source branch's state changed: lost (cleared, released, rewound,
+// forked over), dropped because its write-back was refused (the spill write
+// budget or its value gate: the miss reason `write budget`), or spilled
+// whole (its history kept, restorable in place), or ended outright. Each
+// concerns only the entries still resting on the branch (attached): an
+// entry whose claim holds its whole state (PublishedBlocks::own) leaves
+// the branch on kLost instead of ending, its state the claim's (R5b2b);
+// kEnded ends it too: a drop of the branch's idle state (as R6 prices
+// it), a fault's recovery (nothing vouches for what the
+// faulted step left beside it) and a copy on write that takes the branch
+// off blocks it maps (a swap's write-back, a refused move's fallback),
+// where its claims would pin blocks the branch's own spill leaves behind.
+enum class SourceChange : std::uint8_t { kLost, kRefused, kSpilled, kEnded };
 
 struct ServingRetentionStats {
   RetentionStats index;
@@ -161,9 +177,14 @@ class ServingRetention {
     RequestId id = 0;
     RetentionLookup lookup;
     std::optional<std::string> handle;  // the lineage handle (B2 puts it on the wire)
-    // The hit's source branch, while it has one; the hit's `state` is 0
-    // once its claim dropped (a spill or write-back of that branch).
+    // The hit's source branch while the entry rests on it (none once it
+    // outlived the branch's state); the hit's `state` is 0 once its claim
+    // dropped (a spill or write-back of that branch). `own`: the claim
+    // holds the entry's whole state, so a request may fork from it
+    // (SlotLifecycle::ForkEntry), at most `count` positions (its state's).
     std::optional<EntrySource> source;
+    bool own = false;
+    std::size_t count = 0;
   };
   // A request is admitted: tracked (Enqueue, applying a compaction signal)
   // and looked up in one step. A queued request is not yet tracked (it
@@ -213,9 +234,23 @@ class ServingRetention {
   // ids are a no-op.
   void Drop(RequestId id) { ledger_.Drop(id); }
 
-  // `source`'s state changed: its entries' claims drop; lost state also
-  // ends the entries (kEvicted).
+  // `source`'s state changed, for the entries resting on it: spilled, their
+  // claims drop (the entries stay, restorable with the branch); refused,
+  // they end (kWriteBudget); lost, an entry whose claim holds its whole
+  // state leaves the branch (it no longer rests on it, its state the
+  // claim's: R5b2b), every other ends (kEvicted).
   void Changed(EntrySource source, SourceChange change);
+
+  // `model`'s state leaves residence whole (a swap's or eviction's
+  // write-back): the entries that outlived their branches end (kEvicted),
+  // their claims dropped, since their blocks go with it (until R5b2c
+  // spills them); the others follow their branches (Changed).
+  void Departs(const void* model);
+
+  // The entries claiming any of `extents` (PublishedBlocks' identities)
+  // end (kEvicted): their blocks must go back to the region that holds
+  // them (a clear whose move off them was refused).
+  void EndClaiming(std::span<const std::uint64_t> extents);
 
   // Ends (kEvicted) every entry one of whose snapshot backings its source
   // no longer holds; `held` lists a source's current turn checkpoints and
@@ -242,7 +277,7 @@ class ServingRetention {
   bool End(EntryId id, MissReason reason);
 
   std::optional<EntrySource> SourceOf(EntryId entry) const;
-  // The claims (never 0) of the entries published from `source`: what its
+  // The claims (never 0) of the entries resting on `source`: what its
   // spill drops first (Changed), so a spill's sizing does not count them as
   // other holders (Llm::SpillSizesOf).
   std::vector<StateHandle> ClaimsOf(EntrySource source) const;
@@ -253,6 +288,8 @@ class ServingRetention {
   struct Source {
     EntrySource branch;
     StateHandle claim = 0;  // 0 once dropped
+    bool own = false;       // PublishedBlocks::own
+    bool attached = true;   // still resting on `branch` (Changed)
     std::vector<std::uint64_t> extents;
     std::vector<SnapshotBacking> snapshots;
     memory::ReclaimStamp stamp;  // its publication or last refresh

@@ -135,6 +135,17 @@ bool LiveState::Maps(ExtentId block) const {
   });
 }
 
+std::optional<std::pair<std::size_t, std::size_t>> LiveState::Locate(ExtentId id) const {
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    const auto& extents = regions_[ri].mapped.extents;
+    const auto found = std::ranges::find(extents, id);
+    if (found != extents.end()) {
+      return std::pair{ri, static_cast<std::size_t>(found - extents.begin())};
+    }
+  }
+  return std::nullopt;
+}
+
 std::vector<ExtentId> LiveState::detached_extents() const {
   std::vector<ExtentId> all;
   for (const Region& r : regions_) {
@@ -409,6 +420,9 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     each(range, [&](std::size_t i) { fresh.emplace_back(range.region, i); });
   }
   std::ranges::sort(fresh);
+  // From an entry, a copy may read an extent its source branch left to
+  // the entry's claim (detached, still at its home place: R5b2b).
+  const bool entry_fork = adoption.entry.valid();
   std::vector<At> reads;
   for (const Range& range : adoption.copies) {
     if (range.region >= regions_.size() || !inside(regions_[range.region], range)) {
@@ -416,19 +430,32 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     }
     bool ok = true;
     each(range, [&](std::size_t i) {
+      const Region& f = from->regions_[range.region];
       ok = ok && std::ranges::binary_search(fresh, At{range.region, i}) &&
-           from->regions_[range.region].used[i] != 0;
+           (f.used[i] != 0 || (entry_fork && f.detached[i] != 0));
       reads.emplace_back(range.region, i);
     });
     if (!ok) return Error("a fork's copy reads or writes no initialized private extent");
   }
+  std::ranges::sort(reads);
+  const auto [read_dup, read_end] = std::ranges::unique(reads);
+  reads.erase(read_dup, read_end);
+  if (entry_fork && !adoption.blocks.empty() && adoption.blocks.size() != shared.size()) {
+    return Error("an entry's fork names one block per shared extent");
+  }
+  const bool named = entry_fork && !adoption.blocks.empty();
   for (const At& at : shared) {
-    if (from->regions_[at.first].used[at.second] == 0 || std::ranges::binary_search(fresh, at)) {
+    if ((!named && from->regions_[at.first].used[at.second] == 0) ||
+        std::ranges::binary_search(fresh, at)) {
       return Error("a fork's shared block is not its source's, or is also private");
     }
   }
   std::vector<ExtentId> blocks;
-  for (const auto& [ri, i] : shared) blocks.push_back(from->Holding(from->regions_[ri], i));
+  if (named) {
+    blocks.assign(adoption.blocks.begin(), adoption.blocks.end());
+  } else {
+    for (const auto& [ri, i] : shared) blocks.push_back(from->Holding(from->regions_[ri], i));
+  }
   std::vector<ExtentId> sources;
   for (const auto& [ri, i] : reads) sources.push_back(from->Holding(from->regions_[ri], i));
 
@@ -453,6 +480,24 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
           auto claimed = catalog.ClaimClosure(adoption.entry);
           if (!claimed) return Error("the adopted entry is gone (a miss)");
           entry = std::move(*claimed);
+        }
+        // A copy from an entry reads an extent the entry claims (its
+        // private part: committed rows below its count, which no later
+        // write of its branch reaches) only at the contents it sealed; a
+        // detached one only if the entry claims it. Any other is the
+        // source branch's live state, the caller's to vouch for.
+        if (entry) {
+          for (const auto& [ri, i] : reads) {
+            const ExtentId source = from->Holding(from->regions_[ri], i);
+            const auto found = std::ranges::lower_bound(entry->extents, source, {},
+                                                        [](const auto& e) { return e.first; });
+            const bool claimed = found != entry->extents.end() && found->first == source;
+            const auto view = catalog.Describe(source);
+            if ((!claimed && from->regions_[ri].used[i] == 0) ||
+                (claimed && (!view || view->content_generation != found->second))) {
+              return Error("a fork's copy reads state that is not the adopted entry's");
+            }
+          }
         }
         for (std::size_t k = 0; k < blocks.size(); ++k) {
           const auto view = catalog.Describe(blocks[k]);
@@ -500,9 +545,14 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
           }
           places[k] = *place;
         }
-        // The owner's guard checks these in the catalog from now on.
-        for (const auto& [ri, i] : shared) {
-          if (!from->regions_[ri].aliases[i].block.valid()) from->regions_[ri].shared[i] = 1;
+        // The owner's guard checks these in the catalog from now on (an
+        // entry's block held elsewhere is no extent of `from`'s).
+        for (std::size_t k = 0; k < shared.size(); ++k) {
+          const auto& [ri, i] = shared[k];
+          Region& f = from->regions_[ri];
+          if (!f.aliases[i].block.valid() && f.mapped.extents[i] == blocks[k] && f.used[i] != 0) {
+            f.shared[i] = 1;
+          }
         }
         if (!shared.empty()) {  // nothing mapped, nothing for a guard
           from->sharing_ = true;

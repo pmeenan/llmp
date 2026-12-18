@@ -1412,7 +1412,12 @@ Status Server::Start(bool snapshot) {
         retention_entries_->Changed(branch.model().SourceOf(branch), change);
         // A spill, a write-back or a drop for the write budget reclaimed
         // persistable state (ModelResidency::pressure).
-        if (change != SourceChange::kLost) NotePersistableReclaim();
+        if (change == SourceChange::kRefused || change == SourceChange::kSpilled) {
+          NotePersistableReclaim();
+        }
+      });
+      llm.set_claims_end([this](std::span<const std::uint64_t> extents) {
+        retention_entries_->EndClaiming(extents);
       });
       llm.set_entry_claims([this](const Llm::Branch& branch) {
         return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));

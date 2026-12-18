@@ -68,6 +68,7 @@
 
 #include "base/check.h"
 #include "base/sha256.h"
+#include "base/xxh3.h"
 #include "catalog/catalog.h"
 #include "chat/chat.h"
 #include "chat/tool_sampling.h"
@@ -720,6 +721,8 @@ class Llm : public Served {
     void HoldContinuation() { continuations_.fetch_add(1, std::memory_order_relaxed); }
     void ReleaseContinuation() { continuations_.fetch_sub(1, std::memory_order_relaxed); }
     bool HeldByContinuation() const { return continuations_.load(std::memory_order_relaxed) != 0; }
+    // R5b2b: whether an admission's entry offer waits for its prompt session.
+    bool entry_offered() const { return entry_offer_.has_value(); }
     Status Clear();
     // Clears an idle branch's retained state (its finished conversation's
     // reuse cache) while it is outside the selected cohort.
@@ -896,6 +899,18 @@ class Llm : public Served {
     // history, a turn checkpoint, a shared-prefix checkpoint, a peer's live
     // pages, or nothing.
     std::string_view last_reuse_ = "nothing";
+    // R5b2b: a retained entry the request's admission found (OfferEntry),
+    // taken off the branch by the next prompt begun on it (the admitted
+    // request's own, begun right after it, refused or not) and consumed by
+    // its session's ReusePrompt:
+    // a fork from it where nothing closer to the prompt is reused.
+    struct EntryOffer {
+      StateHandle claim = 0;
+      std::size_t reuse = 0;      // positions the fork takes (< the prompt)
+      std::size_t sealed = 0;     // the entry's own count (its claim's rows)
+      base::Xxh3Digest prefix{};  // of the prompt's first `reuse` tokens
+    };
+    std::optional<EntryOffer> entry_offer_;
     Paged paged_;
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
@@ -1563,6 +1578,11 @@ class Llm : public Served {
     std::vector<std::int32_t> tokens_;
     const std::uint32_t stable_boundary_;
     const std::uint32_t prefix_boundary_ = 0;
+    // The entry its admission offered (R5b2b), taken from the branch when
+    // the session began, so no other request's prompt can use it. Mutable:
+    // ReusePrompt sees the session const; a capacity refusal puts it back
+    // for the retry.
+    mutable std::optional<Branch::EntryOffer> entry_offer_;
     const bool fresh_;
     const bool resume_;
     const bool scoring_;
@@ -1693,6 +1713,20 @@ class Llm : public Served {
   // a retained entry alone frees by ending, CollectDetached collecting them
   // (the reclaim order's kRetainedEntry, R6).
   std::vector<catalog::ExtentId> DetachedState() const;
+  // R5b2b: the request on `branch` may fork from the retained entry whose
+  // whole state `claim` holds, at `reuse` positions of `prompt` (the
+  // lookup's reuse, below the prompt's length), if its ReusePrompt finds
+  // nothing closer (ForkEntryFor).
+  void OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
+                  std::size_t reuse, std::size_t sealed);
+  // Before a slot takes back blocks only retention claims keep (its move
+  // off them refused, SlotLifecycleOptions::release_claims): the hook ends
+  // the entries claiming them.
+  using ClaimsEndHook = std::function<void(std::span<const std::uint64_t> extents)>;
+  void set_claims_end(ClaimsEndHook hook) { claims_end_ = std::move(hook); }
+  void EndClaimsOn(std::span<const catalog::ExtentId> blocks);
+  // Prompts whose reuse was a fork from a retained entry (R5b2b).
+  std::uint64_t entry_forks() const { return entry_forks_; }
   // Every detached block whose last holder ended evicted (its backing
   // released), across the usable idle branches: after the reclaim order
   // ends an entry.
@@ -2253,6 +2287,11 @@ class Llm : public Served {
   // for a capacity refusal (StateRefusedFor, the state usable).
   std::expected<bool, std::string> ForkPeerFor(Branch& branch, const Branch& peer,
                                                std::uint32_t position);
+  // R5b2b: `branch` (cleared, its tokens reserved) takes the offered
+  // entry's state at its reuse (engine::SlotLifecycle::ForkEntry): blocks
+  // mapped, the private part copied device to device. False on a miss (the
+  // entry gone, or not usable as a fork), an error for a capacity refusal.
+  std::expected<bool, std::string> ForkEntryFor(Branch& branch, const Branch::EntryOffer& offer);
   Status RestoreSnapshotFor(Branch& branch, void* host,
                             std::span<const engine::LiveState::Range> ranges, std::uint32_t cursor,
                             std::string_view layout,
@@ -2456,6 +2495,8 @@ class Llm : public Served {
   Clock::duration retention_ = kTurnCheckpointRetention;
   SourceChangeHook source_change_;
   EntryClaimsHook entry_claims_;
+  ClaimsEndHook claims_end_;
+  std::uint64_t entry_forks_ = 0;
   bool turn_checkpoints_ = true;         // set_turn_checkpoints
   bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
   bool prefix_checkpoints_ = true;       // set_prefix_checkpoints

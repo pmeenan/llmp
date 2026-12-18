@@ -28,6 +28,29 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-144: A fake-backend slot restore wants whole-extent footprints and pages at the checkpoint's own positions  (2026-12-18, status: worked-around)
+
+Environment: workstation `cpu` preset, `tests/unit/slot_lifecycle_test.cc`
+(the fake paged node), M6 R5b2b.
+
+Observed: a test that restores a slot to a shorter checkpoint (rows below
+3,000 of a 9,000-position state) failed three different ways before it
+passed: `PrepareRestore` refused a footprint of row ranges ("restored
+footprint is not an ordered initialized extent set"); `CopyState` with
+ranges from `CheckpointRanges` taken at the live (longer) count refused
+"a state snapshot would touch an unused extent"; and pages covering only
+the checkpoint's rows left "restore has not completed every checkpoint
+page".
+
+Expected / works: the footprint is whole extents (one `{region, offset,
+kExtent}` range per extent the checkpoint's positions use), and the pages
+cover each of those extents whole, the checkpoint's rows holding its
+content and the rest zero, as the runtime's own turn checkpoints write
+them. Build restore fixtures from the state at the checkpoint's position,
+never from the live count.
+
+Impact: about an hour of fixture iteration; the runtime paths were right.
+
 ## RE-143: Running another model's unit inside a step hook: the node refused the nested job, host timings absorbed it, and lockstep or overlapped prefills lost  (2026-12-18, status: worked-around)
 
 **Environment:** workstation `cpu` build and `spark`/`spark-b` GB10,

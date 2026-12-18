@@ -185,6 +185,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
     bool resume, bool scoring, std::function<bool(std::int32_t, std::span<const float>)> on_row,
     std::uint32_t prefix_boundary, std::span<const std::int32_t> side, std::uint32_t side_first) {
   CheckBranch(branch);
+  // An admission's entry offer (R5b2b) is this prompt's or no one's: taken
+  // off the branch before anything can refuse the prompt.
+  std::optional<Branch::EntryOffer> offer = std::exchange(branch.entry_offer_, std::nullopt);
   if (tokens.empty() || tokens.size() > context_ || stable_boundary >= tokens.size()) {
     return Error("the prompt or its turn boundary is outside the context");
   }
@@ -214,6 +217,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
       new PromptSession(*this, branch, stable_boundary, fresh, resume, scoring, std::move(on_row),
                         valid_prefix_boundary));
   branch.prompt_session_ = session.get();
+  session->entry_offer_ = std::move(offer);
   if (!ReserveTokens(branch, session->tokens_, session->tokens_charge_, tokens.size())) {
     session->Cancel();
     std::ignore = session->Finish();

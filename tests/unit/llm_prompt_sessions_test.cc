@@ -1222,8 +1222,12 @@ TEST_F(LlmPromptSessions, RetentionHearsOfEveryLostStateBeforeItGoes) {
   Close();
   ASSERT_TRUE(branch.ReleaseIdleState());
   ASSERT_FALSE(heard.empty());
+  // A drop ends its entries outright (R5b2b: own ones too), before the
+  // history's release says the branch moved on.
+  EXPECT_EQ(heard.front(), std::make_pair(std::uint32_t{1}, rt::SourceChange::kEnded));
   EXPECT_TRUE(std::ranges::all_of(heard, [](const auto& h) {
-    return h == std::make_pair(std::uint32_t{1}, rt::SourceChange::kLost);
+    return h.first == 1U &&
+           (h.second == rt::SourceChange::kEnded || h.second == rt::SourceChange::kLost);
   }));
   llm_->set_source_change({});
 }

@@ -2155,6 +2155,9 @@ Status NodeBackend::EncodePendingMedia() {
 }
 
 void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume) {
+  // An offer is this admission's alone (R5b2b): none left on the branch
+  // by another request reaches this one's prompt.
+  frame.model.OfferEntry(frame.branch, 0, {}, 0, 0);
   ServingRetention* retention = server_.retention_entries();
   if (retention == nullptr) return;
   if (resume != nullptr) {
@@ -2193,6 +2196,13 @@ void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume) {
   }
   frame.retention = admitted->id;
   frame.retention_handle = std::move(admitted->handle);
+  // A hit whose claim holds the entry's whole state is offered to the
+  // prompt's reuse as a fork (R5b2b); anything closer it finds wins.
+  const auto& hit = admitted->lookup.hit;
+  if (hit && admitted->own && hit->state != 0) {
+    frame.model.OfferEntry(frame.branch, hit->state, frame.rendered.tokens(),
+                           std::min(hit->reuse, admitted->count), admitted->count);
+  }
 }
 
 void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,

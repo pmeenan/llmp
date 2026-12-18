@@ -223,13 +223,22 @@ Status Llm::Setup() {
     if (also) also(slot);
   };
   // A fork's blocks about to become its own (D-146): its entries' claims on
-  // them are the source's backing, so they drop first (R5b2b rebinds them).
+  // them are the source's backing, so they drop first, own entries' too
+  // (R5b2b: kEnded, so no claim pins its own region through the spill or
+  // the source's take-back that follows).
   slots.before_unshare = [this, also = std::move(slots.before_unshare)](std::uint32_t slot) {
     if (slot < branch_count_) {
-      SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kLost);
+      SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kEnded);
     }
     if (also) also(slot);
   };
+  // A clear whose move off blocks entries' claims keep was refused: those
+  // entries end, so the slot takes the blocks back (R5b2b).
+  slots.release_claims =
+      [this, also = std::move(slots.release_claims)](std::span<const catalog::ExtentId> blocks) {
+        EndClaimsOn(blocks);
+        if (also) also(blocks);
+      };
   const bool drafters =
       parts->mode.kind == en::DecodingMode::Kind::kSpeculative && !parts->mode.drafters.empty();
   // Speculation on names a drafter (the settings', D-103): a model whose
@@ -1356,12 +1365,14 @@ Status Llm::Prewarm() {
 Status Llm::RecoverInPlace() {
   if (auto built = Built(); !built) return built;
   // Each slot it discards loses its state there: the retention hook hears
-  // of it first (M6 R4), so its entries' claims drop and the discard frees
-  // their blocks instead of leaving them detached to a claim that then ends.
+  // of it first (M6 R4) as a fault, so its entries end, own ones too
+  // (R5b2b: nothing vouches for the blocks the faulted step wrote beside),
+  // their claims drop and the discard frees their blocks instead of leaving
+  // them detached to a claim that then ends.
   auto discarded = runner_->slots().RecoverInPlace([this](std::uint32_t slot) {
     UnkeepSlot(slot);
     if (slot < branch_count_) {
-      SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kLost);
+      SourceChanged(slot == 0 ? default_branch_ : *extra_branches_[slot - 1], SourceChange::kEnded);
     }
   });
   if (!discarded) return std::unexpected(discarded.error());
@@ -4863,7 +4874,11 @@ bool Llm::StateRefusedFor(const Branch& branch) const {
 }
 
 Status Llm::ReleaseIdleStateFor(Branch& branch) {
-  SourceChanged(branch, SourceChange::kLost);
+  // A drop (the reclaim order's, the sweep's, a failed spill's): its
+  // entries end with it, own ones too (R5b2b), so their blocks free with
+  // the state the drop is credited for instead of moving to a retired
+  // region under a claim no candidate of this reclaim would take.
+  SourceChanged(branch, SourceChange::kEnded);
   if (auto built = Built(); !built) return built;
   // Releasing state leaves the draft schedule alone, as a spill does. The
   // released conversation's history goes too (ReleaseIdleState), so no

@@ -1159,10 +1159,15 @@ keeping what it took (its caller waits or refuses as for nothing). An
 idle conversation that could only be dropped while a continuation holds
 it is never a candidate. A retained entry (M6 R6) is a candidate only for
 the blocks its branch let go that its claim alone holds (no other claim,
-lease, registration or alias place): ended, those blocks are evicted, and
+lease, registration or alias place; an entry whose such blocks all lie
+in another's claim, an earlier turn's, goes with it as one candidate,
+while entries that only share a prefix stay apart, R5b2b): ended, those
+blocks are evicted, and
 it is priced at its tokens' recompute until R5b2 spills entries (an
 entry whose blocks its branch still maps goes with that branch's idle
-state: its spill drops the claim and keeps the entry). A reclaim that may
+state: its spill drops the claim and keeps the entry; one that outlived
+its branch, R5b2b, is credited with the blocks its retired region keeps
+for its claim alone). A reclaim that may
 take state first runs the retention sweep: what is past its retention
 goes before anything the order prices. The order ranks a GiB, so a reclaim takes the
 same order over each smaller set of the kinds too and keeps whichever covers the need at
@@ -1950,6 +1955,17 @@ the private copies; those copies are device copies, never charged to the
 spill write budget, and the fork's entry they drop gives nothing back to
 it (owner, 2026-12-17). See [state block sharing](state-block-sharing.md)
 ("As built (R3e1)", "As built (R3e2a)").
+A new conversation whose admission's retention lookup found an entry
+that claims its whole state (per-position state, one stage: M6 R5b2b)
+forks from that entry at the lookup's reuse when nothing else (its own
+history, a turn checkpoint, a shared-prefix checkpoint or a peer's pages)
+reuses as much of the prompt (`retained entry` in the reuse log):
+the entry's whole blocks are mapped and its private part copied, from
+its branch's region or, once that branch cleared, rewound or forked over,
+the region it moved off, so a conversation's state outlives its slot. An
+entry gone meanwhile is a miss that falls through to the other paths
+([retention-policy.md](retention-policy.md), "As built: entries outliving
+their branch").
 This is computation reuse within one model's current branch, not session
 identity or the independent shared-prefix and branch cache planned under
 D-031. The native control and measurements are in
