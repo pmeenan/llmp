@@ -2221,6 +2221,21 @@ served workloads already ran each plan eagerly first, so their counts
 (about 100-117 eager, 37-45 captured, 1,232-1,248 replayed) and speed are
 unchanged ([report](experiments/m35-xm3c/README.md)).
 
+### The 1-step-ahead pipelined decode step in serving — 2026-12-18 (F48)
+
+The pipelined plain decode step (`33d7ea1a`) launches step t+1 behind step
+t, before step t is awaited. Its value on GB10, with history copies off
+and every unit plain, measured through the serving cohort on Llama 3.2 1B
+(ABBA n = 4): Q8_0 1.003x C1 and 1.005x C4 decode; Q4_K_M 1.013x C1 and
+1.014x C4. The replayed graph leaves little host time between steps, so
+the gain is largest where the step is shortest. In the default
+configuration it does not run at all: `Llm::RunPlain` refuses it on any
+model that speculates, and history copies make nearly every model
+speculate. Letting history-only plain waves pipeline anyway (a mismatch
+drains the pre-launched step) did not qualify. Cross-model overlap needs
+a unit split at `Queue`/`Settle`, not this step (RE-129,
+[report](experiments/pipelined-decode-serving/README.md)).
+
 ### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
 
 Routed Q4_K/Q5_K products at 2-8 rows read each expert once through `llmp.vecq.experts(_glu)`

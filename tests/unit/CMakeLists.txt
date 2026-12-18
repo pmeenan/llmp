@@ -643,6 +643,14 @@ if(LLMP_CUDA)
                           "ConcurrentServingGpu.TimingCoResidentSwitchSkip"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # M6 F48: the pipelined decode step through the serving cohort on Llama 3.2
+  # 1B (history copies off): claimed at C1 and C4, outputs as unpipelined.
+  add_executable(pipelined_serving_gpu_test pipelined_serving_gpu_test.cc)
+  target_link_libraries(pipelined_serving_gpu_test PRIVATE llmp_runtime_serving
+                                                           llmp_test_v1_frozen)
+  llmp_gpu_gtest(pipelined_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # M6 R4: retention entries end to end on Llama 3.2 1B (a prompt that
   # fills whole state extents publishes, claims and is found next turn).
   add_executable(retention_serving_gpu_test retention_serving_gpu_test.cc)

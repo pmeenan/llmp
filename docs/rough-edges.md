@@ -58,6 +58,36 @@ detail. About 30 other GPU test files share the pattern (`grep -l
 << r.error().detail`, never `.value()`; and keep a loaded run's full ctest
 log (`--output-on-failure`) until its failures are triaged.
 
+## RE-129: The pipelined decode step never runs on a model that speculates, and history copies make nearly every model speculate  (2026-12-18, status: wontfix)
+
+**Environment:** `spark-b` and `spark`, GB10, main `e542f9345`, `spark-native`
+narrowed to sm_121 (M6 F48).
+
+**Observed.** P4b2's co-resident cohorts reported `pipelined_hits` 0 in
+every cell, and it blamed the cooperative driver. A probe build counting
+every refusal point found two things. First, the serving cohort pipelines
+exactly as `Llm::Generate` does: with `history_rows` 0, Llama 3.2 1B and
+both Qwen2.5 0.5B artifacts claimed 126 of 127 steps at C1 and C4.
+Second, both paths claim nothing in the default configuration, because
+`Llm::RunPlain`'s `can_pipe` requires `!speculative_`
+(`src/runtime/llm_execution.cc:2535`). History-copy drafts are on by
+default wherever verify is qualified (`model_settings.cc:1556`). So
+every such model, and every drafter model, runs its plain waves
+unpipelined. P4b2's padded-head explanation was also wrong for Qwen2.5.
+
+**Cost.** Pipelined against unpipelined plain decode on Llama 3.2 1B
+(ABBA n = 4): 1.003-1.005x (Q8_0) and 1.013x (Q4_K_M) decode at C1 and
+C4. That is below the 1.05x bar for a speed-only change. Letting a
+history-only model's plain waves pipeline anyway did not qualify: a
+mismatch drains a pre-launched step, and on in-place state it would
+quarantine the slot.
+
+**Impact.** Expect `pipelined_hits` 0 on default-configured models. That
+is neither a driver fault nor a padded head. Overlap across models cannot
+rely on the pipelined step (P4c: split a unit at `Queue`/`Settle`). Speed
+qualifications through the chat route ran without it. Detail:
+[pipelined-decode-serving](experiments/pipelined-decode-serving/README.md).
+
 ## RE-128: On WSL2 a paused stream's socket takes more output about 100 ms into the pause, once  (2026-12-18, status: worked-around)
 
 **Environment:** `wsl` (WSL2 kernel `6.18.58.1-microsoft-standard-WSL2`,
