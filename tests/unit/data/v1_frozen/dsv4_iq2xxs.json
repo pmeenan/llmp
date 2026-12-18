@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "e09943acd6d8c854341c2d9123cc5ba68facea56d41a5b64b6d502c17a312a03",
-  "heads.1": "7c693253ded104b3d28deccce7cba9432b2641d638d3682fb186184f6e975c65",
+  "heads.0": "b38467a19d123a654e7111464fe651c8cd7f472e7db46dc2e1a63aee6248eb49",
+  "heads.1": "55876821b0403afd26a13c15c621752bc29f8a7d1b58da17c03faab844e08b42",
   "history.0": "28e299c73b382738c810c5eb1d256e2bf4f65f9c96195a548177b6305bf1f13e",
   "history.1": "22050d3b45304e7af0872de20a630bcfb5e50650be32b938fa5f9ff2e65dbbac",
-  "logits.0": "46a079bc068df7718d00f0769a8109fcdfec4909d60fc33bec9dc9dd8cefd6b5",
-  "logits.1": "ff125be6b83d486cd9fa2cdf5bb5e05a0f977570144c6e3c9273a2dd1fe11f66",
-  "state.0": "9346bc87861e5c912de3975325b0cd055e00bcd051b392314c3234547015b388:2567:35",
-  "state.1": "9346bc87861e5c912de3975325b0cd055e00bcd051b392314c3234547015b388:2567:35",
-  "state.2": "65029bcf7013d6e89b3bb76c9b133ef8734ac4c4cdbe49eac74415322753ea9e:2575:35",
+  "logits.0": "8b660c8bd8001cb7081e5256d206c93628e6e577c230897efc8f378c697db8db",
+  "logits.1": "5d8b7a5805533ba2a579ee41c808423120fb2ac2176eca7c0695f5aa7287a297",
+  "state.0": "3c33aa825546cad6010139f9b7583d3bca19a86431d82dce3388d3bdbf302585:2567:35",
+  "state.1": "3c33aa825546cad6010139f9b7583d3bca19a86431d82dce3388d3bdbf302585:2567:35",
+  "state.2": "56d3d8001be4b14b5b87ed80d540713717a767fe9cafe66555885e28d3e97741:2575:35",
   "tokens.0": "223,22,16,23,201,223,128822,201",
   "tokens.1": "3648,303,531,6617,18780,6561,320,4482"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
+ "provenance": "spark-b (GB10), M6 F62, 2026-12-18: re-recorded on main 1b1254b58 (spark-native narrowed to sm_121, job m6-f62-gpu5; identical on 653ddc5ae + fix batch 9). M3.7-M5 kernel and fusion work moved every key from heads.0 on, continually from 2026-12-02; the first move came after 4950c5ff0 (by 970863d8a). The screen pins history_rows = 0. Quality re-gated against llama.cpp b13043 (depth2k, 2,047 targets, its 512-row dump; pre-registered bounds mean |dNLL| 0.148, hard 54, |PPL change| 2.62%): pass; chunk 512 mean |dNLL| 0.1085, hard 13, PPL 11.633 vs 11.634; chunk 1 0.1092, 13, 11.553; the recording tree f1495463f at chunk 512 0.1146, 15, 11.573 (job m6-f62-gpu4) (docs/experiments/m6-f62-dsv4-pins)"
 }

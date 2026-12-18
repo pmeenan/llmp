@@ -1090,6 +1090,25 @@ and current upstream master has not been checked.
   and test fixtures. No runtime ID validation or new duplicate-routing
   semantics is claimed by the llmpalooza port.
 
+## DeepSeek V4 batch-geometry split in b13043 (RE-141)
+
+- **Status:** observed only; not reduced or reported upstream.
+- **Pin:** llama.cpp b13043 (`6606b17d`, `llmp-llamacpp-reference:20261207`),
+  `llamacpp_logits` through `tools/reference/logits.py`, on GB10.
+- **What:** teacher-forced over the standard corpus's first 2,048 IDs on
+  `unsloth/DeepSeek-V4-Flash-0731-GGUF` UD-Q2_K_XL, the 8-row batches
+  (`--n-batch 8 --n-ubatch 8`) score PPL 11.105. Batches of 64, 512 and
+  2,048 rows, and 512 rows with flash attention off, score 11.73 to 11.77,
+  with mean |ΔNLL| 0.244 to 0.248 against the 8-row dump, 122 to 128 changed
+  argmaxes, and up to 9.9 nats at one position (position 1, among others).
+  The large-batch geometries agree with each other within 0.09. Antirez's
+  IQ2_XXS GGUF splits the same way, but only by 1.3%. v0.6.0's spread on the
+  same IDs was 0.37%. llmpalooza's runtime, at 512-row or one-row chunks,
+  agrees with the 8-row cluster (mean 0.087 to 0.092).
+- **Proposed action:** none yet. Reduce it (which op's batched path differs,
+  for example the compressor or the indexer's top-k at ubatch 8 or more)
+  before treating either cluster as the truth for DeepSeek V4 gates.
+
 ## UE4M3 and E8M0 scale bytes decode differently by path
 
 - **Status:** documented; llmpalooza refuses such scales at import; no

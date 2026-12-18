@@ -28,6 +28,60 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-141: llama.cpp b13043 scores DeepSeek V4 differently by batch geometry: 8-row batches 5.5% PPL below every larger one  (2026-12-18, status: open)
+
+**Environment:** `spark-b`, GB10; llama.cpp b13043
+(`llmp-llamacpp-reference:20261207`, `llamacpp_logits`); DeepSeek V4 Flash
+UD-Q2_K_XL and the community IQ2_XXS GGUF; M6 F62, jobs `m6-f62-gpu1`, `-gpu4`.
+
+**Observed.** Teacher-forced over the corpus's first 2,048 IDs, llama.cpp's
+8-row batches score UD-Q2_K_XL at PPL 11.105. Its 64-, 512- and 2,048-row
+batches, and flash attention off, all score 11.73 to 11.77: 122 to 128 hard
+mismatches against the 8-row dump and up to 9.9 nats at a single position.
+The large-batch geometries agree with each other within 0.09 mean |ΔNLL|.
+IQ2_XXS splits the same way at 1.3%. v0.6.0's five geometries agreed within
+0.37%. llmp, at 512-row or one-row chunks and with DSpark attached or not,
+agrees with the 8-row cluster (mean 0.087 to 0.092).
+
+**Impact.** Bounds derived from the five-geometry spread are wide for
+DeepSeek V4 (mean 0.31, PPL 12%). Until the split is reduced, a DeepSeek gate
+against b13043 must decide on a control arm against the same truth, as F62
+did.
+
+**Status.** Open: not reduced (which batched op differs) or reported
+upstream ([upstream note](upstream/ggml.md#deepseek-v4-batch-geometry-split-in-b13043-re-141)).
+
+## RE-140: Bit-exact model pins left unchecked for three weeks of kernel work  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, `spark-native` narrowed to sm_121; DeepSeek
+V4 Flash UD-Q2_K_XL (`a7d4b845`), DSpark (`ece99a8e`), the community
+IQ2_XXS target; M6 F62, jobs `m6-f62-gpu1` to `-gpu7`.
+
+**Observed.** The `models-large` publication screens
+(`Dsv4EngineTargetGpu.Published*`) did not run from their 2026-11-30 record
+until M6, so their digests drifted unseen.
+- The recording tree reproduces them exactly on today's stack and today's
+  re-imported artifact.
+- `heads.0` then moved in 6 of the 12 windows between 13 sampled commits and
+  main (M3.7 through GLM-5.3). There was no single culprit to bisect to.
+- A full attribution would have cost tens of builds, of up to 20 minutes each,
+  on the one host holding the artifact.
+- Trees from 2026-12-11 to 12-14 cannot run the screen at all ("a verify of
+  16 rows writes layer 2 state compressed_kv's 8 cells twice").
+- Since 2026-12-14, the drafter-attached prefill also runs a different plan
+  (the drafter's taps read two layers' HC residual, so `hc_bf16_residual`
+  leaves it F32 there), so the DSpark pin needs its own arm in a re-gate.
+
+**Fix.** Re-gated (target alone and with DSpark attached) and re-recorded
+(F62, [experiments](experiments/m6-f62-dsv4-pins/README.md)).
+
+**Lesson:**
+- Run a model's frozen-pin screens at every kernel-wave checkpoint that
+  touches its components, `models-large` included. One wave's drift has a
+  cause; three weeks' drift leaves only a gate.
+- Gate every composition a pin records: a drafter's taps can change the
+  target's own plan.
+
 ## RE-137: Capping a kernel's residency with a shared-memory carveout is not honoured as the occupancy calculator predicts, and costs L1  (2026-12-18, status: worked-around)
 
 **Environment:** workstation RTX 3080 Ti (sm_86, 80 SMs), CUDA 13.2, driver

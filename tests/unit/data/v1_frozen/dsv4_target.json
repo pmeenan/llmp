@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "907da960c963701ef29ad80d87ab70c29aa81245d68fc364abc2f69a991e4199",
-  "heads.1": "44b99ebb2008cb2f1c35723b979f6d9580bacbc1a54313afe3dc8314b6cde065",
-  "history.0": "150e2732948e66b09cc1a20163bea7e8a7b86a145f564b2b7d28f81ee0660451",
-  "history.1": "22d0207b70d27b7a530c3b928ca58824b613d270b15f91404cc9b98477b66b60",
-  "logits.0": "e211de51d3f7f0f12e244547edba0969837998ef3a21a97061b39e9878fbf83f",
-  "logits.1": "f5321fdcc6159f38c3f00aac5f8c2e42f32d162344b83343196325f8ca555044",
-  "state.0": "e04e3501550fdb54626df30793178a89aa1413c25c850c1505f222e965adc179:2567:35",
-  "state.1": "e04e3501550fdb54626df30793178a89aa1413c25c850c1505f222e965adc179:2567:35",
-  "state.2": "697df596d5d67909b083592eaca141a24d1743d67eecea9c6fcac7bb3ee3730a:2575:35",
-  "tokens.0": "223,22,16,20,16,20,16,20",
+  "heads.0": "114c1236dc0903dec4988efeaa8021f8881ae1d75692815a99a5e1ce4e88259e",
+  "heads.1": "4952f5829429473d41369ebfbb997beb8526f83cf22271f5c5f9ab1aee230cf0",
+  "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
+  "history.1": "d3da9c380a09e28c0990a5134834ebe1e68f05fce55373846edf134b9b5dd1bd",
+  "logits.0": "e04029c6965d9db9eda93688f3becd57742e49bec9881f9fe9dda6d9cc89a2b7",
+  "logits.1": "68d3c93c0464eb4c9768342fabdc4cf0db2d2c37f02e6c84151fad958d321083",
+  "state.0": "147afe764b9d86e329e8d2acc88b43c5e70a46dd312905bcc8fc6b84478de942:2567:35",
+  "state.1": "147afe764b9d86e329e8d2acc88b43c5e70a46dd312905bcc8fc6b84478de942:2567:35",
+  "state.2": "f2731e04a2d75bd4a284641b1901eaa460844fc6e4f5e837ac82c89cc1db2cfe:2575:35",
+  "tokens.0": "223,22,16,23,16,20,16,20",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_target",
- "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
+ "provenance": "spark-b (GB10), M6 F62, 2026-12-18: re-recorded on main 1b1254b58 (spark-native narrowed to sm_121, job m6-f62-gpu5; identical on 653ddc5ae + fix batch 9). M3.7-M5 kernel and fusion work moved every key from heads.0 on, continually from 2026-12-02; the first move came after 66599fd47 (by 11f859628). The screen pins history_rows = 0. Quality re-gated against llama.cpp b13043 (depth2k, 2,047 targets, its 512-row dump; pre-registered bounds mean |dNLL| 0.31, hard 384, |PPL change| 11.98%): pass; target alone, chunk 512 mean |dNLL| 0.2382, hard 126, PPL 11.101 vs 11.770; chunk 1 0.2382, 109, 11.127; the recording tree f1495463f at chunk 512 0.2427, 124, 11.105 (job m6-f62-gpu4) (docs/experiments/m6-f62-dsv4-pins)"
 }

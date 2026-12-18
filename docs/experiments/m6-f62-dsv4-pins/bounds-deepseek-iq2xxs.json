@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "M6 F62 pin re-gate (G4's rule), deepseek-iq2xxs, depth2k, from llama.cpp 1.1.1-dev 6606b17dd38199a6320ea788536ab14007ebe60c (b13043, full-cuda arm64)'s own five-geometry spread before any native run (20 ordered pairs): worst hard mismatches 18, worst mean |dNLL| 0.11821, worst |PPL change| 1.3117%.",
+ "bounds": {
+  "expected_targets": 2047,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 54,
+  "max_abs_ppl_delta_pct": 2.6234,
+  "max_mean_abs_nll_diff": 0.148
+ }
+}

@@ -1,0 +1,20 @@
+{
+ "format": "llmp-m6-f62-prereg/1",
+ "name": "M6 F62: re-gate the DeepSeek V4 frozen pins (dsv4_target, dsv4_dspark, dsv4_iq2xxs) before re-recording them",
+ "written": "2026-12-18, after Dsv4EngineTargetGpu.Published* failed on main 653ddc5ae (fix batch 9's jobs m6-fb9-gpu1/2: heads.0 differs from the 2026-11-30 record) and before any reference or native run of this gate",
+ "question": "Is the DeepSeek V4 target's quality on main (653ddc5ae plus fix batch 9's test-only patch) within the independent truth's own spread, as the 2026-11-30 tree's was? Rule 11: gates measure quality, not agreement; a pin re-records only when quality holds.",
+ "truth": "llama.cpp at the current pinned reference (tools/reference/images/images.json `llamacpp`: llmp-llamacpp-reference:20261207, b13043) on the same GGUF, teacher-forced through tools/reference/logits.py's llamacpp driver; governing geometry: 512-row batches, flash attention on",
+ "families": {
+  "deepseek": "DeepSeek V4 Flash 0731 UD-Q2_K_XL (unsloth@fbbb5b93), the published target a7d4b845 (DSV4_V1); the DSpark pin rides on this target",
+  "deepseek-iq2xxs": "antirez's community IQ2_XXS GGUF (f71f23d5), the published deepseek-iq2xxs target"
+ },
+ "ids": "G4's depth2k phase: the first 2,048 IDs of the standard corpus (m3-reference-corpus.txt, 55381941...), the GGUF's tokenizer via the reference image's llama-tokenize, no BOS; 2,047 targets",
+ "bounds_rule": "G4's (D3b's, F16's) rule from the current reference's own spread over the 20 ordered pairs of its five geometries (512, 8, 64 and 2,048-row batches with flash attention on; 512 with it off), written to bounds-FAMILY.json by gate.sh before any native run and never edited: max_hard_mismatches = max(1, 3 x worst); max_mean_abs_nll_diff = worst x 1.25 rounded up to 3 decimals; max_abs_ppl_delta_pct = max(2.0, 2 x worst); near_tie 0.5",
+ "arms": {
+  "main": "the F62 tree (main 653ddc5ae plus fix batch 9's test-only patch; product code is main's), llmp-runtime built spark-native narrowed to sm_121, one slot, F16 K/V",
+  "nov30": "the tree that recorded the pins (f1495463f), built the same way: the control"
+ },
+ "chunks": "512 (the publication screen's prefill chunk: the moved heads.0 is a 512-row prefill head) and 1 (every scored row on the decode-row products, D3a-h's decode-path axis)",
+ "rule": "a family passes when the main arm passes the governing comparison at both chunks and its mean |dNLL| to the truth exceeds the nov30 arm's at the same chunk by no more than a quarter of the bound (D3a-h's excess rule). The nov30 arm is reported beside it; it does not gate. Pins re-record (tests/unit/data/v1_frozen/record_to_json.py, provenance naming the commit(s) that moved them and these numbers) only for families that pass; the DSpark pin moves with its target (G4's precedent: a drafter changes acceptance, never the target's tokens). A family that fails is a regression to bisect and fix, not a re-record.",
+ "bisect": "separately, the commit(s) that moved heads.0 are located on spark-b by the Gguf publication screen's recorded heads.0 (LLMP_TEST_V1_RECORD) between f1495463f (expected to reproduce the frozen 907da960...) and main"
+}

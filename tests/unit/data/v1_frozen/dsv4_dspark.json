@@ -1,21 +1,21 @@
 {
  "digests": {
-  "accepted.0": "2",
-  "accepted.1": "5",
-  "drafted.0": "15",
-  "drafted.1": "6",
-  "heads.0": "907da960c963701ef29ad80d87ab70c29aa81245d68fc364abc2f69a991e4199",
-  "heads.1": "36e6b451c84a89c974187f17de9e8949b3434d1decc0cdb313ce08cc3a86d28e",
-  "history.0": "150e2732948e66b09cc1a20163bea7e8a7b86a145f564b2b7d28f81ee0660451",
-  "history.1": "22d0207b70d27b7a530c3b928ca58824b613d270b15f91404cc9b98477b66b60",
-  "logits.0": "1e2d78011db1360231bbed365efa022b080ea0e3b8b86201a6133745d0296e44",
-  "logits.1": "41e2a86f80f417ff36e4ad983be0406105514ff1718b037634979adc24d3beaa",
-  "state.0": "d3845f9ab1453abb68bec1b309bbf0c56c0c349e35b933cf8fe111e12c1c51d4:2567:36",
-  "state.1": "d3845f9ab1453abb68bec1b309bbf0c56c0c349e35b933cf8fe111e12c1c51d4:2567:36",
-  "state.2": "49137ba74bd4c1b5b648959856e7617810742f6dc6cb9490b6d53f04d452b707:2575:36",
-  "tokens.0": "223,22,16,20,16,20,16,20",
+  "accepted.0": "1",
+  "accepted.1": "3",
+  "drafted.0": "6",
+  "drafted.1": "9",
+  "heads.0": "0a2cd452df19f5c41075ce675bb1614bd6e1ca63d743e3de7eaba57e71972274",
+  "heads.1": "a33759a3bc4ef1a0a1a47a63f7ec4f65e4d8e4231c43d8918f944bdf780a7dd4",
+  "history.0": "f171984340606b768c594e3bf20ba8753078c493d59e1c2e560d3c77aa0d663b",
+  "history.1": "d8c1ca2224bb6b2cc3d6c5189d42a5627c656235adcbaf2e9d68b63364966dde",
+  "logits.0": "bf99bf3eb8981b078ef4d78ef601e8a5a640ece3ded109c3c8143456f6ede011",
+  "logits.1": "7d1dbdb408957a611dc7380338e2caff57774b18da02e793d9221ae929522164",
+  "state.0": "675159590e6263a2cd1c0557726aa24b2fb10e6c4da25da3737a76ac4a1ea2ee:2567:36",
+  "state.1": "675159590e6263a2cd1c0557726aa24b2fb10e6c4da25da3737a76ac4a1ea2ee:2567:36",
+  "state.2": "78c74c51e8b8574a1e0980589eba940bd8e0bb7cf23ac391420a3ea5c22a760c:2575:36",
+  "tokens.0": "223,22,16,23,16,19,16,20",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_dspark",
- "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
+ "provenance": "spark-b (GB10), M6 F62, 2026-12-18: re-recorded on main 1b1254b58 (spark-native narrowed to sm_121, job m6-f62-gpu5; identical on 653ddc5ae + fix batch 9). M3.7-M5 kernel and fusion work moved every key from heads.0 on, continually from 2026-12-02; equal to the target pin through 16402b7ea, it now differs because the drafter taps keep two HC residuals in F32 (hc_bf16_residual, 18214ff88). The screen pins history_rows = 0 (speculative waves). Quality re-gated against llama.cpp b13043 (depth2k, 2,047 targets, its 512-row dump; pre-registered bounds mean |dNLL| 0.31, hard 384, |PPL change| 11.98%): pass; target with the DSpark drafter ece99a8e attached (arm added after review, job m6-f62-gpu7), chunk 512 mean |dNLL| 0.2388, hard 120, PPL 11.102 vs 11.770; target alone 0.2382, 126; the recording tree f1495463f, target alone, 0.2427, 124 (docs/experiments/m6-f62-dsv4-pins)"
 }

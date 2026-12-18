@@ -839,6 +839,17 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
   63.53 tok/s). The drafter's FP4 against Q8_1: the same C1 acceptance
   (0.651), C4 0.622 against 0.617 and +1.9% decode
   ([G2c](experiments/m35-g2-activation-precision/README.md#deepseek-v4-and-dspark-g2c)).
+- **Frozen pins (M6 F62, 2026-12-18):** M3.7–M5 kernel and fusion work moved
+  every DeepSeek pin, `heads.0` (the 2,560-token prefill head) included,
+  continually from 2026-12-02. Against llama.cpp b13043, over 2,047 targets at
+  chunks 512 and 1, main is within the pre-registered bounds and no farther
+  from the truth than the 2026-11-30 tree: mean |ΔNLL| 0.238 against 0.243,
+  and 0.087 against 0.092 to llama.cpp's 8-row geometry. b13043's large-batch
+  geometries sit 5.5% PPL above its 8-row one on this GGUF (RE-141). With
+  DSpark attached, the target's taps keep two HC residuals in F32 (82 of 84
+  BF16 carries), so that pin was gated as its own arm (chunk 512: mean 0.239,
+  hard 120, also within the bounds). All three pins were re-recorded
+  ([F62](experiments/m6-f62-dsv4-pins/README.md)).
 - **Prefill arithmetic:** the runtime serves the output-A/HCA prefill on
   every prefill chunk of 64 to 4,096 rows (both DeepSeek GGUFs), qualified
   against the 32K/128K oracle histories under the tie-aware greedy rule
@@ -1001,6 +1012,11 @@ and 4) passes the pre-registered bounds, and its frozen pin was re-recorded
 F11 (2026-11-13) moved it again (F16 cuBLAS products in F32): the same measure at 512-row
 chunks passes against llama.cpp v0.6.0, and the pin was re-recorded
 ([F11](experiments/m35-f11-llama33-70b/README.md#8-the-f32-f16-cublas-change-on-served-models)).
+M3.7–M5 kernel work moved it again (from 2026-12-04); M6 F62 (2026-12-18)
+re-gated it against llama.cpp b13043 (2,047 targets, chunks 512 and 1: PPL
+−0.01% and −0.69%, mean |ΔNLL| 0.108 and 0.109, no farther from the truth than
+the 2026-11-30 tree) and re-recorded the pin
+([F62](experiments/m6-f62-dsv4-pins/README.md)).
 
 In M3, its IQ2_XXS gate/up, Q2_K down and F16 compressor APE tables retain
 their original bytes and precision. Plain greedy runs
