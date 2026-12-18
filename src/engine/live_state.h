@@ -402,6 +402,31 @@ class LiveState {
   // it before a write in place.
   static std::expected<void, std::string> CheckAliases(const catalog::Catalog& catalog,
                                                        std::span<const LiveState* const> states);
+
+  // R3e2's branch regions (docs/state-block-sharing.md): this state's
+  // regions, spill file and sharing books exchanged with `other`'s, a
+  // region holder of the same layout, so a slot's state moves off blocks
+  // others hold instead of its sharers copying them. Everything else (the
+  // verify snapshot, the commit, the model's name) stays with its object:
+  // a slot keeps its state object and changes only its addresses. Both
+  // settled: no preparation, no verify awaiting Accept or owing anything.
+  Status SwapRegions(LiveState& other);
+  // An empty state's spill file replaced by a new one at the name `place`
+  // gives (D-105), so the slot that moves here keeps its kept name: made
+  // under a temporary name, renamed over the name once registered (whoever
+  // holds the name's previous file keeps it open, unnamed). A failure
+  // leaves the name's file as it was; the state stays as it was too,
+  // unless some of its sources changed (then quarantined), or registered
+  // with its new file unnamed when only the rename failed.
+  Status ReplaceSpill(PagedNode& node, const SpillPlace& place);
+  // A region holder no slot needs released while the node runs: nothing
+  // used, kept, detached or mapped, and no graph naming it (the caller's
+  // proof); each region's reservation and catalog extents released
+  // (PagedNode::ReleaseState) and its unnamed spill file closed. Refused
+  // with nothing released while any is in use; one the node refused once
+  // something was released quarantines the state, its rest released at
+  // teardown.
+  Status ReleaseRegions(PagedNode& node);
   // ------------------------------------------------------------- the guard
 
   bool quarantined() const { return quarantined_; }

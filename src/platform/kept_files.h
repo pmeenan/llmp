@@ -132,6 +132,10 @@ std::string PrivacyNote(int dir);
 // following a link).
 std::expected<void, int> RemovePrivate(int dir, const char* name);
 
+// Renames `from` beneath `dir` over `to` (atomic: on failure nothing
+// moved; a file at `to` is replaced, still open wherever it was opened).
+std::expected<void, int> RenamePrivate(int dir, const char* from, const char* to);
+
 struct DirectoryEntry {
   std::string name;
   bool regular = false;    // a regular file (not a link)

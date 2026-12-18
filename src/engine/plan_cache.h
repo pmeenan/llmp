@@ -319,24 +319,7 @@ class BasicPlanCache final : public PlanCacheBase {
       }
       ++reclaimed_graphs_;
     } else if (kind == memory::ReclaimKind::kPlan) {
-      bytes += e.host_bytes;
-      if constexpr (kHasSharedPlan) {
-        if (e.planned && e.planned->owns_shared_bytes && e.planned->shared_owner != nullptr) {
-          for (const auto& candidate : entries_) {
-            if (candidate.get() != &e && candidate->planned &&
-                candidate->planned->shared_owner == e.planned->shared_owner) {
-              SetSharedOwnership(*candidate->planned, true);
-              SetSharedOwnership(*e.planned, false);
-              candidate->host_bytes += e.planned->shared_bytes;
-              candidate->seconds = std::max(candidate->seconds, e.seconds);
-              bytes -= std::min(bytes, e.planned->shared_bytes);
-              break;
-            }
-          }
-        }
-      }
-      Unindex(e);
-      entries_.erase(at);
+      bytes += Erase(at);
       ++reclaimed_plans_;
     } else {
       return 0;
@@ -346,8 +329,70 @@ class BasicPlanCache final : public PlanCacheBase {
     }
     return bytes;
   }
+  // Every plan whose key `binds` names (bound to addresses that moved,
+  // R3e2's branch regions), whatever the reclaim order's pins: its graphs
+  // destroyed (they hold the old addresses; its next use runs it launch by
+  // launch, as a new plan's first), and the plan rebound in place where
+  // `rebind(entry)` could (its host bytes unchanged), else destroyed. Only
+  // between the owner's own jobs, with no run of them in flight. The plans
+  // destroyed.
+  template <typename B, typename R>
+  std::size_t RebindIf(B&& binds, R&& rebind) {
+    Settle();
+    std::uint64_t bytes = 0;
+    std::size_t dropped = 0;
+    for (std::size_t i = 0; i < entries_.size();) {
+      Entry& e = *entries_[i];
+      if (!binds(e.key)) {
+        ++i;
+        continue;
+      }
+      bytes += Charged(e);
+      for (std::size_t v = 0; v < Variants; ++v) {
+        const bool uncapturable = e.runs[v].uncapturable;  // the program's, not its addresses'
+        e.runs[v].DropGraph();
+        e.runs[v].uncapturable = uncapturable;
+        e.runs[v].eager_runs = 0;
+        e.charged[v] = false;
+      }
+      if (rebind(e)) {
+        ++i;
+        continue;
+      }
+      bytes += Erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+      ++dropped;
+    }
+    if (account_ != nullptr) {
+      account_->Uncharge(bytes);
+    }
+    return dropped;
+  }
 
  private:
+  // Erases one plan, its shared program's bytes passed to another entry
+  // over the same program if it owned them: the host bytes it held.
+  std::uint64_t Erase(typename std::vector<std::unique_ptr<Entry>>::iterator at) {
+    Entry& e = **at;
+    std::uint64_t bytes = e.host_bytes;
+    if constexpr (kHasSharedPlan) {
+      if (e.planned && e.planned->owns_shared_bytes && e.planned->shared_owner != nullptr) {
+        for (const auto& candidate : entries_) {
+          if (candidate.get() != &e && candidate->planned &&
+              candidate->planned->shared_owner == e.planned->shared_owner) {
+            SetSharedOwnership(*candidate->planned, true);
+            SetSharedOwnership(*e.planned, false);
+            candidate->host_bytes += e.planned->shared_bytes;
+            candidate->seconds = std::max(candidate->seconds, e.seconds);
+            bytes -= std::min(bytes, e.planned->shared_bytes);
+            break;
+          }
+        }
+      }
+    }
+    Unindex(e);
+    entries_.erase(at);
+    return bytes;
+  }
   static constexpr bool kHasSharedPlan = requires(Planned& p) {
     p.shared_owner;
     p.shared_bytes;

@@ -971,8 +971,14 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
   forked.insert(forked.end(), suffix.begin(), suffix.end());
   std::vector<float> head;
   std::uint32_t reused = 0;
-  ASSERT_TRUE(Branch(0).Clear());
-  ASSERT_TRUE(Branch(1).Clear());
+  {
+    auto cleared = Branch(0).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  }
+  {
+    auto cleared = Branch(1).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  }
   {
     auto ran = Prompt(0, peer, head, reused);
     ASSERT_TRUE(ran) << (ran ? "" : ran.error());
@@ -992,15 +998,6 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
   std::size_t mapped = 0;
   for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
   EXPECT_EQ(mapped, Blocks()) << "one extent of each K and V tensor, if whole below";
-  rt::Generation fork_out;
-  {
-    auto ran = Branch(1).Generate(head_fork, life->generate, fork_out);
-    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
-  }
-  {
-    auto ran = FinishSessions();
-    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
-  }
   {
     auto ran = life->server->EndRequestBranches(*model);
     ASSERT_TRUE(ran) << (ran ? "" : ran.error());
@@ -1025,13 +1022,83 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
     auto ran = life->server->EndRequestBranches(*model);
     ASSERT_TRUE(ran) << (ran ? "" : ran.error());
   }
+  // R3e2: the source clears while the fork maps its blocks: it moves to
+  // another region (its plans rebound) and runs another conversation
+  // there, which must not touch the blocks the fork still reads (the fork
+  // copies them, R3e1, only where the move is refused).
+  const auto& lifecycle_view = Engine().runner().slots();
+  const std::uint64_t source_base = lifecycle_view.live(0, 0).base(0);
+  const auto released = lifecycle_view.release_stats();
+  {
+    auto cleared = Branch(0).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  }
+  const auto other_tokens = Tokens(5, Peer());
+  std::vector<float> moved_head;
+  {
+    auto ran = Prompt(0, other_tokens, moved_head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  if (Blocks() != 0) {
+    const auto& now = lifecycle_view.release_stats();
+    EXPECT_EQ(now.moved, released.moved + 1) << "the source moved off";
+    EXPECT_EQ(now.copied, released.copied);
+    EXPECT_NE(lifecycle_view.live(0, 0).base(0), source_base) << "another region";
+    EXPECT_TRUE(lifecycle_view.live(1, 0).aliased()) << "the fork maps the blocks, uncopied";
+  }
+  rt::Generation fork_out;
+  {
+    std::array<rt::Llm::Branch*, 1> alone{&Branch(1)};
+    auto selected = life->server->SelectRequestBranches(*model, alone);
+    ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+    auto ran = Branch(1).Generate(head_fork, life->generate, fork_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = FinishSessions();
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  {
+    auto ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
   EXPECT_TRUE(head_fork == head_own) << "the forked head";
   EXPECT_EQ(fork_out.tokens, own_out.tokens);
   EXPECT_TRUE(fork_out.logits == own_out.logits) << "the forked turn's logits";
+  // The moved source's conversation ran on plans rebound to its new
+  // region: its head is what a slot that never moved computes for the same
+  // prompt (one owner, a fixed composition: bit-identical). The source is
+  // cleared first, so the prompt is computed, not forked from it.
+  for (const std::uint32_t owner : {0U, 1U}) {
+    std::array<rt::Llm::Branch*, 1> alone{&Branch(owner)};
+    auto selected = life->server->SelectRequestBranches(*model, alone);
+    ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+    auto cleared = Branch(owner).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+    auto ended = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ended) << (ended ? "" : ended.error());
+  }
+  {
+    std::vector<float> fresh_head;
+    auto ran = Prompt(1, other_tokens, fresh_head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    ran = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    EXPECT_EQ(reused, 0U) << "computed, not forked";
+    EXPECT_TRUE(fresh_head == moved_head) << "the moved source's head";
+  }
 
   // Latency and memory: owner 1 forks owner 0's settled state again and
   // again, sharing its blocks or (counts 0) copying all of it.
-  ASSERT_TRUE(Branch(0).Clear());
+  {
+    std::array<rt::Llm::Branch*, 1> owner{&Branch(0)};
+    auto selected = life->server->SelectRequestBranches(*model, owner);
+    ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+    auto cleared = Branch(0).Clear();
+    ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+  }
   {
     auto ran = Prompt(0, peer, head, reused);
     ASSERT_TRUE(ran) << (ran ? "" : ran.error());
@@ -1044,6 +1111,13 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
   std::array<rt::Llm::Branch*, 1> alone{&Branch(1)};
   const char* env = std::getenv("LLMP_FORK_ROUNDS");  // NOLINT(concurrency-mt-unsafe)
   const int rounds = env != nullptr ? std::max(1, std::atoi(env)) : 3;
+  // Every round's time, in round order (the whole distribution, not only
+  // its median).
+  const auto every = [](const std::vector<double>& ms) {
+    std::string out;
+    for (const double m : ms) out += std::format(" {:.2f}", m);
+    return out;
+  };
   for (const bool share : {true, false}) {
     std::vector<double> ms;
     std::uint64_t private_bytes = 0;
@@ -1071,10 +1145,102 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
       auto ended = life->server->EndRequestBranches(*model);
       ASSERT_TRUE(ended) << (ended ? "" : ended.error());
     }
+    const std::string rounds_ms = every(ms);
     std::ranges::sort(ms);
-    std::printf("fork %s %s: median %.3f ms (min %.3f, max %.3f, %d rounds), private %.1f MiB\n",
-                profile().name, share ? "shared" : "copied", ms[ms.size() / 2], ms.front(),
-                ms.back(), rounds, static_cast<double>(private_bytes) / (1 << 20));
+    std::printf(
+        "fork %s %s: median %.3f ms (min %.3f, max %.3f, %d rounds), private %.1f MiB; rounds "
+        "ms:%s\n",
+        profile().name, share ? "shared" : "copied", ms[ms.size() / 2], ms.front(), ms.back(),
+        rounds, static_cast<double>(private_bytes) / (1 << 20), rounds_ms.c_str());
+  }
+  // A source cleared while a fork maps its blocks (R3e2: the source moves
+  // to another region; R3e1: the fork copies them first), then the
+  // source's next step there (a 16-token prompt, its plans planned again
+  // after a move). Printed, not judged here.
+  {
+    std::vector<double> clear_ms;
+    std::vector<double> next_ms;
+    const auto probe = Tokens(6, 16);
+    std::array<rt::Llm::Branch*, 1> source{&Branch(0)};
+    const auto& runner = Engine().runner();
+    double lowered_s = 0;
+    double rebind_s = 0;
+    double capture_s = 0;
+    std::uint64_t lowered = 0;
+    std::uint64_t captured = 0;
+    const auto choices = lifecycle.release_stats();
+    for (int round = 0; round < rounds; ++round) {
+      {
+        auto selected = life->server->SelectRequestBranches(*model, alone);
+        ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+        auto emptied = Branch(1).Clear();
+        ASSERT_TRUE(emptied) << (emptied ? "" : emptied.error());
+        const std::array<std::uint32_t, 1> settled = {static_cast<std::uint32_t>(Peer())};
+        auto done = lifecycle.Fork(1, 0, settled);
+        ASSERT_TRUE(done) << (done ? "" : done.error());
+        auto ended = life->server->EndRequestBranches(*model);
+        ASSERT_TRUE(ended) << (ended ? "" : ended.error());
+      }
+      {
+        auto selected = life->server->SelectRequestBranches(*model, source);
+        ASSERT_TRUE(selected) << (selected ? "" : selected.error());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto emptied = Branch(0).Clear();
+        const auto t1 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(emptied) << (emptied ? "" : emptied.error());
+        clear_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        auto ended = life->server->EndRequestBranches(*model);
+        ASSERT_TRUE(ended) << (ended ? "" : ended.error());
+      }
+      {
+        const auto share = runner.share_stats();
+        const auto graphs = runner.graph_stats();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto ran = Prompt(0, probe, head, reused);
+        const auto t1 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+        next_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        lowered += runner.share_stats().lowered - share.lowered;
+        lowered_s += runner.share_stats().lowered_seconds - share.lowered_seconds;
+        rebind_s += runner.share_stats().rebind_seconds - share.rebind_seconds;
+        captured += runner.graph_stats().captured - graphs.captured;
+        capture_s += (runner.graph_stats().capture_seconds - graphs.capture_seconds) +
+                     (runner.graph_stats().instantiate_seconds - graphs.instantiate_seconds);
+        ran = life->server->EndRequestBranches(*model);
+        ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+      }
+      // The source's history again for the next round's fork.
+      {
+        auto cleared = Branch(0).Clear();
+        ASSERT_TRUE(cleared) << (cleared ? "" : cleared.error());
+      }
+      auto ran = Prompt(0, peer, head, reused);
+      ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+      ran = life->server->EndRequestBranches(*model);
+      ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+    }
+    const std::string clear_rounds = every(clear_ms);
+    const std::string next_rounds = every(next_ms);
+    std::ranges::sort(clear_ms);
+    std::ranges::sort(next_ms);
+    std::printf(
+        "clear of a forked source %s: median %.3f ms (min %.3f, max %.3f); its next 16-token "
+        "prompt median %.3f ms (min %.3f, max %.3f), %d rounds; rounds ms: clear%s; next%s\n",
+        profile().name, clear_ms[clear_ms.size() / 2], clear_ms.front(), clear_ms.back(),
+        next_ms[next_ms.size() / 2], next_ms.front(), next_ms.back(), rounds, clear_rounds.c_str(),
+        next_rounds.c_str());
+    std::printf(
+        "clear of a forked source %s: its next prompts lowered %llu programs (%.3f ms), rebound "
+        "%.3f ms, captured %llu graphs (%.3f ms), over %d rounds; moved %llu, copied %llu\n",
+        profile().name, static_cast<unsigned long long>(lowered), lowered_s * 1e3, rebind_s * 1e3,
+        static_cast<unsigned long long>(captured), capture_s * 1e3, rounds,
+        static_cast<unsigned long long>(lifecycle.release_stats().moved - choices.moved),
+        static_cast<unsigned long long>(lifecycle.release_stats().copied - choices.copied));
+    if (Blocks() != 0) {
+      EXPECT_EQ(lifecycle.release_stats().moved - choices.moved, static_cast<std::uint64_t>(rounds))
+          << "every clear moves";
+      EXPECT_EQ(lifecycle.release_stats().copied - choices.copied, 0U);
+    }
   }
   auto selected = life->server->SelectRequestBranches(*model, alone);
   ASSERT_TRUE(selected) << (selected ? "" : selected.error());

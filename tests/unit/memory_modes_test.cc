@@ -343,6 +343,69 @@ TEST(BackingServicePool, UnknownAliasOutcomesConcludeWithTheReservationUndetermi
   lane.Run();
 }
 
+// Scattered alias places in one command (R3e2's forks: one wait on the
+// lane): each source maps at its own place, in runs of adjacent ones; a
+// later run's known failure unmaps the earlier runs (all or nothing).
+TEST(BackingServicePool, ScatteredAliasPlacesMapAllOrNothing) {
+  pr::fake::FakeDeviceMemory memory(2_MiB, 32_MiB);
+  const auto home = memory.Reserve(Bytes(3 * kExtent)).value();
+  const auto branch = memory.Reserve(Bytes(4 * kExtent)).value();
+  std::vector<pr::BackingId> homes;
+  for (std::uint64_t i = 0; i < 3; ++i) {
+    homes.push_back(memory.Create(0, Bytes(kExtent)).value());
+    ASSERT_TRUE(memory.Map(home, Bytes(i * kExtent), homes.back()));
+  }
+  ASSERT_TRUE(memory.SetAccess(home, Bytes(0), Bytes(3 * kExtent), pr::Access::kReadWrite));
+  llmp::base::WakeFlag wake;
+  sc::CompletionBoard board(16, wake);
+  sc::BackingService lane(&memory, board, {}, Pool(4));
+  const auto run = [&](std::vector<Bytes> places) {
+    auto result = std::make_shared<sc::RegionResult>();
+    const auto operation = board.Open();
+    EXPECT_EQ(lane.Submit({.operation = operation,
+                           .work = sc::RegionWork{.kind = sc::RegionWork::Kind::kAlias,
+                                                  .size = Bytes(3 * kExtent),
+                                                  .extent_size = Bytes(kExtent),
+                                                  .offset = places.front(),
+                                                  .allocation_class = 0,
+                                                  .reservation = branch,
+                                                  .result = result,
+                                                  .sources = {{home, Bytes(0)},
+                                                              {home, Bytes(kExtent)},
+                                                              {home, Bytes(2 * kExtent)}},
+                                                  .places = std::move(places)}}),
+              llmp::base::PushResult::kAccepted);
+    EXPECT_TRUE(lane.Turn());
+    EXPECT_EQ(board.Harvest(4).size(), 1U);
+    EXPECT_TRUE(board.Close(operation));
+    return result->outcome;
+  };
+  // Places 0, 1 and 3: two runs.
+  EXPECT_EQ(run({Bytes(0), Bytes(kExtent), Bytes(3 * kExtent)}),
+            sc::RegionResult::Outcome::kComplete);
+  EXPECT_EQ(memory.MappedAt(branch, Bytes(0)).value(), homes[0]);
+  EXPECT_EQ(memory.MappedAt(branch, Bytes(kExtent)).value(), homes[1]);
+  EXPECT_FALSE(memory.MappedAt(branch, Bytes(2 * kExtent)));
+  EXPECT_EQ(memory.MappedAt(branch, Bytes(3 * kExtent)).value(), homes[2]);
+  ASSERT_TRUE(memory.Unmap(branch, Bytes(0), Bytes(2 * kExtent)));
+  // Place 3 still mapped: the second run (2 and 3) fails, the first (0)
+  // is unmapped again.
+  EXPECT_EQ(run({Bytes(0), Bytes(2 * kExtent), Bytes(3 * kExtent)}),
+            sc::RegionResult::Outcome::kRolledBack);
+  EXPECT_FALSE(memory.MappedAt(branch, Bytes(0)));
+  EXPECT_FALSE(memory.MappedAt(branch, Bytes(2 * kExtent)));
+  EXPECT_EQ(memory.MappedAt(branch, Bytes(3 * kExtent)).value(), homes[2]);
+  // Places out of order are refused, nothing mapped.
+  EXPECT_EQ(run({Bytes(kExtent), Bytes(0), Bytes(2 * kExtent)}),
+            sc::RegionResult::Outcome::kUntouched);
+  EXPECT_FALSE(memory.MappedAt(branch, Bytes(0)));
+  ASSERT_TRUE(memory.Unmap(branch, Bytes(3 * kExtent), Bytes(kExtent)));
+  for (std::uint64_t i = 0; i < 3; ++i)
+    ASSERT_TRUE(memory.Unmap(home, Bytes(i * kExtent), Bytes(kExtent)));
+  lane.Close();
+  lane.Run();
+}
+
 TEST(BackingServicePool, PreallocatedHandlesAreTakenAndKeptOneForOne) {
   pr::fake::FakeDeviceMemory memory(2_MiB, 32_MiB);
   const auto place = memory.Reserve(Bytes(4 * kExtent)).value();

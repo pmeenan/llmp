@@ -161,11 +161,14 @@ struct RegionResult {
 };
 // kAlias and kUnalias (D-146, docs/state-block-sharing.md): a branch's
 // places of shared state blocks, mapped and unmapped without creating or
-// releasing backing. kAlias maps, end to end from `offset`, the backing
-// mapped at each of `sources` (a block's home place, one extent each), by
+// releasing backing. kAlias maps, end to end from `offset` (or each at its
+// own offset in `places`, in runs of adjacent places: one command for
+// scattered blocks, so it waits on the lane once), the backing mapped at
+// each of `sources` (a block's home place, one extent each), by
 // MapAliases: all or nothing on a known failure (kRolledBack, nothing
-// mapped), kUnknown otherwise. A backing a lazy handoff kept at one of the
-// places first leaves it, still kept. kUnalias unmaps the `size` bytes'
+// mapped; a rollback that fails is kUnknown), kUnknown otherwise. A
+// backing a lazy handoff kept at one of the places first leaves it, still
+// kept. kUnalias unmaps the `size` bytes'
 // places one extent at a time: `mapped` counts those unmapped, a known
 // failure stops it (kRolledBack: the places from `mapped` on still map).
 // Either's kUnknown concludes with no further access (the call returned;
@@ -183,6 +186,8 @@ struct RegionWork {
   std::shared_ptr<RegionResult> result;
   // kAlias: each place's reservation and offset (NOLINT: designated initializers)
   std::vector<std::pair<providers::ReservationId, Bytes>> sources = {};  // NOLINT
+  // kAlias: each source's place, ascending (empty: end to end from `offset`).
+  std::vector<Bytes> places = {};  // NOLINT
 };
 
 // Device submission lane: a job that queues kernel work on one of the

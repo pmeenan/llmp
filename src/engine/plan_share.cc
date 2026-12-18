@@ -3,6 +3,7 @@
 
 #include "engine/plan_share.h"
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -46,6 +47,16 @@ std::expected<void, std::string> SlotProgram::TakeTensors() {
   const auto uses = program().tensors();
   tensors_.assign(uses.begin(), uses.end());
   return {};
+}
+
+bool SlotProgram::Retable(std::span<const std::uint64_t> table) {
+  if (table.size() != table_.size()) return false;
+  std::ranges::copy(table, table_.begin());
+  if (shared_->slots == slots_) {
+    shared_->slots.clear();
+    shared_->bound = nullptr;
+  }
+  return true;
 }
 
 void SlotProgram::ConstructionPaid() {

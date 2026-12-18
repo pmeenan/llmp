@@ -107,12 +107,23 @@ struct SlotLifecycleOptions {
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<Status(std::uint32_t slot, bool preserve_state)> before_content_change = {};
   // D-146: before a slot's blocks mapped from another become its own
-  // (copied on write, or dropped for a full restore). What its retention
-  // entries claimed of them is the other slot's backing, which would then
-  // outlive the mapping and keep that slot from growing over it: the
-  // runtime drops those entries here (R3e2 rebinds them instead).
+  // (copied on write: before a swap's write-back, until R5's block-granular
+  // spill, and when a cleared source's move off them is refused, R3e2's
+  // fallback). What its retention entries claimed of them is the other
+  // region's backing, which would then outlive the mapping: the runtime
+  // drops those entries here.
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<void(std::uint32_t slot)> before_unshare = {};
+  // R3e2: before a slot's state moves to another branch region (its
+  // addresses change), between jobs: what binds them settled (no batch or
+  // flight open, any pipelined step drained), or the move is refused
+  // (nothing moved; a clear's sharers then copy its blocks instead).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::function<Status(std::uint32_t slot)> region_moving = {};
+  // After its stages moved (once for all of them): every plan that binds
+  // its state rebound to the new addresses, or dropped where it cannot be.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::function<void(std::uint32_t slot)> region_moved = {};
 };
 
 class SlotLifecycle;
@@ -249,6 +260,17 @@ class SlotLifecycle {
   std::vector<catalog::ExtentId> kept_state() const;
   std::vector<catalog::ExtentId> detached_state() const;
   std::vector<catalog::ExtentId> unchanged_state() const;
+  // R3e2's branch regions a stage has beyond its slots' (retired ones
+  // holding blocks others keep, and free ones), and how many hold any.
+  std::size_t region_holders(std::size_t stage) const;
+  std::size_t retired_regions(std::size_t stage) const;
+  // How clears left blocks others hold: moved off them, or (the move
+  // refused) had their sharers copy them.
+  struct ReleaseStats {
+    std::uint64_t moved = 0;
+    std::uint64_t copied = 0;
+  };
+  const ReleaseStats& release_stats() const { return release_stats_; }
 
   std::uint32_t positions(std::uint32_t slot) const;
   bool spilled(std::uint32_t slot) const;
@@ -382,10 +404,11 @@ class SlotLifecycle {
   // private extents were refused for capacity); an unproven one
   // quarantines it.
   Status Fork(std::uint32_t index, std::uint32_t from, std::span<const std::uint32_t> settled);
-  // Every block the slot maps from another slot made private (copy on
+  // Every block the slot maps from another region made private (copy on
   // write, recorded as written): before a swap's write-back, which the
-  // catalog refuses for a block mapped elsewhere. The held request ends
-  // first. A failure quarantines the slot (its state is lost).
+  // catalog refuses for a block mapped elsewhere (until R5's block-granular
+  // spill). The held request ends first. A failure quarantines the slot
+  // (its state is lost).
   Status Unshare(std::uint32_t index);
   // At retirement, once the stream's fence proved its work ended: every
   // slot's blocks mapped from another slot unmapped, no copy (D-146), so
@@ -559,16 +582,43 @@ class SlotLifecycle {
               std::optional<std::size_t> ordered_reader);
   // No stage's verify awaits its Accept or owes a restore or commit.
   static bool Settled(const Slot& slot);
-  // D-146 until R3e2's branch regions: other slots that map `slot`'s own
-  // blocks (detached by a clear, or all of them before a restore
-  // overwrites them, `all`) copy them on write, so the slot's offsets can
-  // grow and be written again. Ends the held request if it must copy.
-  Status ReleaseSharers(Slot& slot, bool all);
-  // Every block `slot` maps from another made its own: copied on write,
-  // or with `drop` unmapped without a copy (a full restore overwrites
-  // them). Ends and reopens the held request; a failure quarantines the
-  // state.
-  Status UnshareSlot(std::uint32_t index, Slot& slot, bool drop);
+  // R3e2's branch regions (docs/state-block-sharing.md): a slot's stage
+  // moves off blocks others hold to another region instead of its sharers
+  // copying them. MoveOff swaps the stage's regions with a free holder's
+  // (collected from the retired ones, else a new region reserved,
+  // registered and pinned), once the runner settled what binds them
+  // (region_moving), and returns the holder, which now keeps the old
+  // region. The caller rebinds the slot's plans once all its stages moved
+  // (region_moved).
+  std::expected<LiveState*, std::string> MoveOff(Slot& slot, std::size_t stage);
+  // A region holder no slot will use: its regions released (no
+  // reservation, catalog extent or host charge left), or kept for teardown
+  // where that cleanup is not proven.
+  void Retire(std::unique_ptr<LiveState> holder);
+  // After a clear or discard: each stage left holding blocks others keep
+  // (detached, after collecting what its holders let go) moves off them;
+  // where a move is refused the slots mapping them copy them instead
+  // (ReleaseSharers), so the slot's next growth is never refused.
+  Status MoveOffHeld(Slot& slot);
+  // R3e1's release: the slots that map `slot`'s detached blocks copy them
+  // on write, so its offsets grow again. Ends the held request if it
+  // copies; a failed copy quarantines that sharer.
+  Status ReleaseSharers(Slot& slot);
+  // A restore that reaches shared state in `stages`: each moves off, its
+  // new region forked from the old one at the restore's count over
+  // `footprint` (shareable blocks mapped, the rest copied) unless the
+  // restore writes it `whole`; the old one is then discarded, its held
+  // blocks left to their holders. Ends and reopens the held request.
+  // `moved`: whether any stage moved (its old state then gone from the
+  // slot, whatever fails after).
+  Status MoveForRestore(Slot& slot, std::span<const std::size_t> stages, std::uint32_t positions,
+                        std::span<const Range> footprint, bool whole, bool& moved);
+  // Retired regions whose holders all let go become free (their blocks
+  // collected, their kept zero backing released).
+  void CollectRetired(std::size_t stage);
+  // Every block `slot` maps from another made its own (copied on write).
+  // Ends and reopens the held request; a failure quarantines the state.
+  Status UnshareSlot(std::uint32_t index, Slot& slot);
   void Reopen(bool held, std::string_view what);
   // CheckActive, or within a checkpoint restore (its copies in and its
   // completion).
@@ -586,6 +636,12 @@ class SlotLifecycle {
   std::shared_ptr<const void> shared_payment_;
   RequestCohort cohort_;
   std::vector<Slot> slots_;
+  // R3e2: per stage, the region holders no slot uses (retired or free).
+  std::vector<std::vector<std::unique_ptr<LiveState>>> pool_;
+  // Regions reserved after Run that failed to register: released at
+  // teardown, never used.
+  std::vector<std::unique_ptr<LiveState>> unusable_;
+  ReleaseStats release_stats_;
   std::vector<catalog::ExtentId> shared_;
   std::vector<const PagedWeights*> weights_;
   catalog::Closure everything_, fence_, execution_;

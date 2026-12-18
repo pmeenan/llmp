@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -123,10 +124,26 @@ void CarryAlias(providers::DeviceMemory* memory, CompletionBoard& board, Operati
   const std::uint64_t count = work.kind == RegionWork::Kind::kAlias
                                   ? work.sources.size()
                                   : work.size.value() / std::max<std::uint64_t>(extent, 1);
-  if (!range || extent == 0 || count == 0 || work.offset.value() % extent != 0 ||
-      (work.kind == RegionWork::Kind::kUnalias && work.size.value() != count * extent) ||
-      work.offset.value() > range->size.value() ||
-      count * extent > range->size.value() - work.offset.value()) {
+  const bool scattered = work.kind == RegionWork::Kind::kAlias && !work.places.empty();
+  // The place of the i-th extent.
+  const auto place_of = [&](std::uint64_t i) {
+    return scattered ? work.places[i].value() : work.offset.value() + (i * extent);
+  };
+  bool geometry = range && extent != 0 && count != 0;
+  if (geometry && scattered) {
+    geometry = work.places.size() == count;
+    for (std::uint64_t i = 0; geometry && i < count; ++i) {
+      const std::uint64_t at = work.places[i].value();
+      geometry = at % extent == 0 && at <= range->size.value() &&
+                 extent <= range->size.value() - at && (i == 0 || work.places[i - 1].value() < at);
+    }
+  } else if (geometry) {
+    geometry = work.offset.value() % extent == 0 &&
+               (work.kind != RegionWork::Kind::kUnalias || work.size.value() == count * extent) &&
+               work.offset.value() <= range->size.value() &&
+               count * extent <= range->size.value() - work.offset.value();
+  }
+  if (!geometry) {
     finish(range ? providers::Failure{.error = providers::ProviderError::kInvalid,
                                       .detail = "alias place geometry"}
                  : range.error(),
@@ -162,8 +179,7 @@ void CarryAlias(providers::DeviceMemory* memory, CompletionBoard& board, Operati
   // still kept (as a load's map does): refused, it stays there and the
   // run is refused with nothing mapped.
   for (std::uint64_t i = 0; stash != nullptr && i < count; ++i) {
-    const HandoffStash::Place place{.reservation = work.reservation,
-                                    .offset = Bytes(work.offset.value() + (i * extent))};
+    const HandoffStash::Place place{.reservation = work.reservation, .offset = Bytes(place_of(i))};
     const auto here = stash->TakeAt(place, work.allocation_class, Bytes(extent));
     if (!here) continue;
     if (auto unmapped = memory->Unmap(place.reservation, place.offset, Bytes(extent)); !unmapped) {
@@ -176,11 +192,35 @@ void CarryAlias(providers::DeviceMemory* memory, CompletionBoard& board, Operati
     stash->Put(work.allocation_class, Bytes(extent),
                {.backing = here->backing, .at = std::nullopt});
   }
-  if (auto mapped = memory->MapAliases(work.reservation, work.offset, backings,
-                                       providers::Access::kReadWrite);
-      !mapped) {
-    finish(mapped.error(), false);
-    return;
+  // Each run of adjacent places by one MapAliases; a later run's known
+  // failure unmaps the earlier ones (all or nothing), and an unmap that
+  // fails leaves the places undetermined.
+  for (std::uint64_t b = 0; b < count;) {
+    std::uint64_t e = b + 1;
+    while (e < count && place_of(e) == place_of(e - 1) + extent) ++e;
+    auto mapped = memory->MapAliases(
+        work.reservation, Bytes(place_of(b)),
+        std::span(backings).subspan(static_cast<std::size_t>(b), static_cast<std::size_t>(e - b)),
+        providers::Access::kReadWrite);
+    if (!mapped) {
+      if (unknown(mapped.error()) || b == 0) {
+        finish(mapped.error(), false);
+        return;
+      }
+      for (std::uint64_t i = b; i-- > 0;) {
+        if (auto unmapped = memory->Unmap(work.reservation, Bytes(place_of(i)), Bytes(extent));
+            !unmapped) {
+          finish(providers::Failure{.error = providers::ProviderError::kUndetermined,
+                                    .detail = std::format("rolling back alias places: {}",
+                                                          unmapped.error().detail)},
+                 true);
+          return;
+        }
+      }
+      finish(mapped.error(), true);
+      return;
+    }
+    b = e;
   }
   result.mapped = count;
   finish(std::nullopt, true);

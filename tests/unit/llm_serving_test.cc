@@ -833,12 +833,15 @@ TEST_F(LlmServingTest, AnIdlePeersForkMapsItsBlocksAndStaysExact) {
   for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
   EXPECT_EQ(mapped, 1U) << "positions 0 to 255";
 
-  // A new conversation on the peer: its sharer copies the block on write.
+  // A new conversation on the peer: it moves to another region (R3e2) and
+  // its sharer keeps mapping the block, uncopied.
+  const std::uint64_t peer_base = slots.live(0, 0).base(0);
   Open({&BranchAt(0)});
   ASSERT_TRUE(BranchAt(0).PreparePrompt(Prompt(512, 31), 0, head, reused, {}, nullptr,
                                         /*fresh=*/true));
   Close();
-  EXPECT_FALSE(slots.live(1, 0).aliased());
+  EXPECT_TRUE(slots.live(1, 0).aliased());
+  EXPECT_NE(slots.live(0, 0).base(0), peer_base);
 
   auto continued = forked_prompt;
   const auto more = Prompt(32, 41);

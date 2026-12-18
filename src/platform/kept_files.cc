@@ -349,6 +349,13 @@ std::expected<void, int> RemovePrivate(int dir, const char* name) {
   return {};
 }
 
+std::expected<void, int> RenamePrivate(int dir, const char* from, const char* to) {
+  if (::renameat(dir, from, dir, to) != 0) {
+    return std::unexpected(errno);
+  }
+  return {};
+}
+
 std::expected<std::vector<DirectoryEntry>, int> ListPrivateDirectory(int dir) {
   // A descriptor of its own for the stream: closedir closes it.
   const int copy = ::openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);

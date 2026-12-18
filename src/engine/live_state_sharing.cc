@@ -5,6 +5,8 @@
 // adoption in the fork order, publication, the copy-on-write guard, and
 // what a clear, trim or spill leaves to a block's other holders.
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -14,12 +16,14 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "engine/live_state.h"
 #include "engine/support.h"
 #include "platform/direct_io.h"
+#include "platform/kept_files.h"
 #include "providers/device_runtime.h"
 #include "scheduler/commands.h"
 
@@ -528,30 +532,33 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     return Error(std::move(why));
   };
 
-  // 2. The VMM lane maps each run of blocks at its offset.
-  std::vector<std::size_t> unrecorded;  // places of runs never mapped
+  // 2. The VMM lane maps every block of a region at its place in one
+  // command (scattered places in runs): one wait on the lane, which may be
+  // refilling its handle reserve between commands.
+  std::vector<std::size_t> unrecorded;  // places of blocks never mapped
   for (std::size_t b = 0; b < shared.size();) {
     std::size_t e = b + 1;
-    while (e < shared.size() && shared[e].first == shared[b].first &&
-           shared[e].second == shared[e - 1].second + 1) {
-      ++e;
-    }
+    while (e < shared.size() && shared[e].first == shared[b].first) ++e;
     Region& r = regions_[shared[b].first];
+    std::vector<Bytes> at;
+    at.reserve(e - b);
+    for (std::size_t k = b; k < e; ++k) at.push_back(Bytes(shared[k].second * kExtent));
     auto result = std::make_shared<sc::RegionResult>();
     auto mapped = node.Alias({.kind = sc::RegionWork::Kind::kAlias,
                               .size = Bytes((e - b) * kExtent),
                               .extent_size = Bytes(kExtent),
-                              .offset = Bytes(shared[b].second * kExtent),
+                              .offset = at.front(),
                               .allocation_class = alias_class,
                               .reservation = r.mapped.reservation,
                               .result = result,
                               .sources = std::vector<std::pair<providers::ReservationId, Bytes>>(
                                   homes.begin() + static_cast<std::ptrdiff_t>(b),
-                                  homes.begin() + static_cast<std::ptrdiff_t>(e))},
+                                  homes.begin() + static_cast<std::ptrdiff_t>(e)),
+                              .places = std::move(at)},
                              "mapping shared state blocks");
     if (!mapped && result->outcome != sc::RegionResult::Outcome::kUnknown) {
-      // Nothing of this run was mapped: its places, and the later runs',
-      // map nothing.
+      // Nothing of this region's blocks was mapped: their places, and the
+      // later regions', map nothing.
       for (std::size_t k = b; k < shared.size(); ++k) unrecorded.push_back(k);
       auto removed = node.Call(
           [&]() -> Status {
@@ -575,7 +582,7 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
       regions_[ri].used[i] = 1;
     }
     if (!mapped) {
-      // Unknown: these places stay, and the later runs' never map.
+      // Unknown: these places stay, and the later regions' never map.
       Quarantine();
       for (std::size_t k = e; k < shared.size(); ++k) unrecorded.push_back(k);
       (void)node.Call(
@@ -874,6 +881,123 @@ LiveState::Status LiveState::LeaveShared(PagedNode& node, std::vector<ExtentId>&
       }
     }
   }
+  return {};
+}
+
+LiveState::Status LiveState::SwapRegions(LiveState& other) {
+  if (&other == this) return Error("a region moves between two states");
+  for (const LiveState* state :
+       {static_cast<const LiveState*>(this), static_cast<const LiveState*>(&other)}) {
+    if (state->preparing() || state->owed() || state->verify_rows_ != 0) {
+      return Error("a region moves only between settled states");
+    }
+  }
+  if (regions_.size() != other.regions_.size()) return Error("a region moves to another layout");
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    if (regions_[ri].bytes != other.regions_[ri].bytes ||
+        regions_[ri].growing != other.regions_[ri].growing) {
+      return Error("a region moves to another layout");
+    }
+  }
+  InvalidatePlaces();
+  other.InvalidatePlaces();
+  // The region's own: its extents and books, its spill file, whether its
+  // contents are usable. The object's own stay (snapshot, commit, name).
+  std::swap(regions_, other.regions_);
+  std::swap(spill_fd_, other.spill_fd_);
+  std::swap(spill_identity_, other.spill_identity_);
+  std::swap(spill_note_, other.spill_note_);
+  std::swap(sharing_, other.sharing_);
+  std::swap(share_bound_, other.share_bound_);
+  std::swap(detached_, other.detached_);
+  std::swap(zeroed_, other.zeroed_);
+  std::swap(quarantined_, other.quarantined_);
+  return {};
+}
+
+LiveState::Status LiveState::ReplaceSpill(PagedNode& node, const SpillPlace& place) {
+  if (spill_fd_ < 0) return Error("replacing a spill file never registered");
+  if (place.dir < 0) return Error("only a named spill file is replaced");
+  if (preparing() || !extents().empty() || !kept_extents().empty() || !detached_extents().empty()) {
+    return Error("only an empty state's spill file is replaced");
+  }
+  // The new file is made under a temporary name and renamed over the
+  // name only once it is registered: until then the name's file (the
+  // region it leaves keeps it, kept across a restart, D-105) is as it was,
+  // and stays so whatever fails. Renamed, it is unnamed and still open
+  // there (its write-back places keep working).
+  const std::string temporary = place.name + ".moving";
+  if (auto removed = platform::RemovePrivate(place.dir, temporary.c_str()); !removed) {
+    return Error(std::format("the spill file {}: {}", temporary,
+                             std::generic_category().message(removed.error())));
+  }
+  const int previous = spill_fd_;
+  const auto identity = spill_identity_;
+  std::string note = std::move(spill_note_);
+  spill_fd_ = -1;
+  spill_identity_.reset();
+  spill_note_.clear();
+  // No directory: a name that cannot be given a file fails here, never
+  // falls back to an unnamed one.
+  const SpillPlace fresh{.directory = {}, .dir = place.dir, .name = temporary, .keep = false};
+  if (auto registered = RegisterSpill(node, fresh); !registered) {
+    (void)platform::RemovePrivate(place.dir, temporary.c_str());
+    // Refused before any source changed: as it was. Otherwise some name
+    // the new file: never used again (the caller releases it).
+    const bool untouched = std::ranges::all_of(regions_, [previous](const Region& r) {
+      return r.sources.size() == r.mapped.extents.size() &&
+             std::ranges::all_of(r.sources,
+                                 [previous](const auto& s) { return s.read.fd == previous; });
+    });
+    if (untouched) {
+      if (spill_fd_ >= 0) (void)::close(spill_fd_);
+      spill_fd_ = previous;
+      spill_identity_ = identity;
+      spill_note_ = std::move(note);
+    } else {
+      Quarantine();
+      if (spill_fd_ < 0) {
+        spill_fd_ = previous;
+      } else {
+        (void)::close(previous);
+      }
+    }
+    return registered;
+  }
+  (void)::close(previous);
+  if (auto renamed = platform::RenamePrivate(place.dir, temporary.c_str(), place.name.c_str());
+      !renamed) {
+    // Registered, but unnamed: still a free region, the name's file as it
+    // was.
+    (void)platform::RemovePrivate(place.dir, temporary.c_str());
+    spill_identity_.reset();
+    return Error(std::format("naming the spill file {}: {}", place.name,
+                             std::generic_category().message(renamed.error())));
+  }
+  return {};
+}
+
+LiveState::Status LiveState::ReleaseRegions(PagedNode& node) {
+  if (preparing() || owed() || verify_rows_ != 0 || quarantined_ || !extents().empty() ||
+      !kept_extents().empty() || has_detached() || aliased()) {
+    return Error("only an unused region holder is released");
+  }
+  InvalidatePlaces();
+  for (Region& r : regions_) {
+    if (auto released = node.ReleaseState(r.mapped); !released) {
+      // Refused before anything was forgotten: as it was. Otherwise it
+      // is no longer whole, never used again.
+      if (&r != &regions_.front() || r.mapped.extents.empty()) Quarantine();
+      return released;
+    }
+    r.sources.clear();
+  }
+  regions_.clear();
+  if (spill_fd_ >= 0) {
+    (void)::close(spill_fd_);  // unnamed: it goes with its last descriptor
+    spill_fd_ = -1;
+  }
+  spill_identity_.reset();
   return {};
 }
 

@@ -1550,10 +1550,10 @@ TEST_F(ModelRunnerTest, PrefillsWritesItsCellsAndReturnsItsFrontier) {
   EXPECT_EQ(runner_->slots().positions(0), 100U);
 }
 
-// D-146: an own block a clear left to a claim (detached) is still the
-// runner's to evict once the claim ended with no regrowth to take it back:
-// teardown names it with the state (managed_extents), so its backing is
-// released before the regions are.
+// D-146: an own block a clear left to a claim (detached; since R3e2a in a
+// retired region the slot moved off) is still the runner's to evict once the
+// claim ended with no regrowth to take it back: teardown names it with the
+// state (managed_extents), so its backing is released before the regions are.
 TEST_F(ModelRunnerTest, TeardownEvictsABlockAClearLeftToAnEndedClaim) {
   const auto tokens = Tokens(16, 7);
   auto ran = Run(Shape(pl::Phase::kPrefill, {Seg(0, 0, 16, 1)}), {tokens});
@@ -1563,7 +1563,10 @@ TEST_F(ModelRunnerTest, TeardownEvictsABlockAClearLeftToAnEndedClaim) {
   auto claim = live.Publish(node_, blocks);
   ASSERT_TRUE(claim) << claim.error();
   ASSERT_TRUE(runner_->slots().Clear(0));
-  const auto detached = live.detached_extents();
+  // The slot moved off the claimed block (R3e2a): a retired region keeps it.
+  EXPECT_TRUE(live.detached_extents().empty());
+  EXPECT_EQ(runner_->slots().retired_regions(0), 1U);
+  const auto detached = runner_->slots().detached_state();
   ASSERT_EQ(detached.size(), 1U);
   ASSERT_TRUE(node_.Call(
       [&]() -> en::Status {

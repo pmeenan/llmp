@@ -798,8 +798,11 @@ on a shared chat-template preamble alone counts; `continued` counts the
 admissions that reuse through an entry's recorded input end). Forks
 from an entry (`LiveState::Adopt`) need no request open on the model's
 stream, which a cohort holds while any member runs, and a slot-level
-adoption (positions, drafters): they arrive with R3e's branch regions
-decoupled from slots and Adopt and Guard wired into requests, as do
+adoption (positions, drafters): branch regions are decoupled from slots
+since R3e2a (a source that clears or restores below its fork point moves
+to another region, so a fork's entry keeps its mapping; a clear's forks
+copy the blocks only where that move is refused); forks from
+entries arrive with R3e2b, with Adopt and Guard wired into requests, as do
 shared-prefix entries (`PublishPrefix`) over blocks. The wire contract
 (header, close route, compaction signal) is B2's; a queued request is
 tracked only from admission (a close does not yet cover a turn still in

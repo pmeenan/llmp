@@ -63,6 +63,12 @@ class SlotProgram final : public kernels::StepProgram {
   // This assignment's tensor uses, read from the shared program (after an
   // Ensure for it).
   std::expected<void, std::string> TakeTensors();
+  // The same assignment at other addresses (a slot's state moved to
+  // another region, R3e2): `table`, the shared program's RebindTable for
+  // them, replaces this one's in place; the shared program, if bound for
+  // it, is rebound at its next Ensure. False, nothing changed, for a table
+  // of another length.
+  bool Retable(std::span<const std::uint64_t> table);
   const SharedProgram& shared() const { return *shared_; }
   std::span<const std::uint8_t> slots() const { return slots_; }
 

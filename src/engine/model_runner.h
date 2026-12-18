@@ -700,6 +700,17 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id);
   // Every plan and recording dropped, only between jobs.
   void DropPlans();
+  // R3e2: before `slot`'s state moves to another region, between jobs:
+  // refused while a batch or an unproven flight is open; any pipelined step
+  // drained.
+  Status PrepareMoveOf(std::uint32_t slot);
+  // After it moved: every plan that binds its state rebound to the new
+  // addresses where it is a shared plan (J1c), else dropped; their
+  // recordings, which hold the old addresses, dropped; every shared
+  // program bound for an assignment with it rebound at its next bind; the
+  // completed route and prepared commits binding it forgotten, as
+  // DropPlans forgets them.
+  void RebindPlansOf(std::uint32_t slot);
   const Plans& plans() const { return plans_; }
   const GraphStats& graph_stats() const { return graph_stats_; }
   const Coverage& coverage() const { return coverage_; }

@@ -111,6 +111,7 @@ Status SlotLifecycle::Setup() {
   kept_layout_id_ = model::KeptLayoutId(options_.spec, layouts);
   cohort_.set_slots(options_.slots);
   slots_.resize(options_.slots);
+  pool_.resize(options_.stages.size());
   for (std::uint32_t i = 0; i < options_.slots; ++i) {
     Slot& slot = slots_[i];
     slot.index = i;
@@ -181,6 +182,12 @@ std::vector<ExtentId> SlotLifecycle::reserved_extents() const {
   for (const Slot& slot : slots_) {
     for (const Stage& stage : slot.stages) {
       const auto reserved = stage.live->reserved_extents();
+      all.insert(all.end(), reserved.begin(), reserved.end());
+    }
+  }
+  for (const auto& holders : pool_) {
+    for (const auto& holder : holders) {
+      const auto reserved = holder->reserved_extents();
       all.insert(all.end(), reserved.begin(), reserved.end());
     }
   }
@@ -319,6 +326,10 @@ void SlotLifecycle::Release(providers::VmmProvider& memory, std::vector<std::str
       if (stage.live) stage.live->Release(memory, problems);
     }
   }
+  for (auto& holders : pool_) {
+    for (auto& holder : holders) holder->Release(memory, problems);
+  }
+  for (auto& holder : unusable_) holder->Release(memory, problems);
 }
 
 // ---------------------------------------------------------------------- views
@@ -379,6 +390,12 @@ std::vector<ExtentId> SlotLifecycle::kept_state() const {
       all.insert(all.end(), kept.begin(), kept.end());
     }
   }
+  for (const auto& holders : pool_) {
+    for (const auto& holder : holders) {
+      const auto kept = holder->kept_extents();
+      all.insert(all.end(), kept.begin(), kept.end());
+    }
+  }
   return all;
 }
 
@@ -390,7 +407,25 @@ std::vector<ExtentId> SlotLifecycle::detached_state() const {
       all.insert(all.end(), detached.begin(), detached.end());
     }
   }
+  // Retired regions' blocks, which their other holders keep: never
+  // victims, evicted with the rest at teardown.
+  for (const auto& holders : pool_) {
+    for (const auto& holder : holders) {
+      const auto detached = holder->detached_extents();
+      all.insert(all.end(), detached.begin(), detached.end());
+    }
+  }
   return all;
+}
+
+std::size_t SlotLifecycle::region_holders(std::size_t stage) const {
+  return stage < pool_.size() ? pool_[stage].size() : 0;
+}
+
+std::size_t SlotLifecycle::retired_regions(std::size_t stage) const {
+  if (stage >= pool_.size()) return 0;
+  return static_cast<std::size_t>(std::ranges::count_if(
+      pool_[stage], [](const auto& holder) { return holder->has_detached(); }));
 }
 
 std::vector<ExtentId> SlotLifecycle::unchanged_state() const {
@@ -718,11 +753,17 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
     auto discarded = slot.stages[s].live->DiscardGrowingState(node_, keep[s]);
     if (!discarded && cleared) cleared = discarded;
   }
-  // Blocks other slots map stay theirs, copied on write there, so this
-  // slot's next conversation grows over its offsets (best effort: a slot
-  // whose copy fails is quarantined, and growth refuses until it ends).
-  if (cleared) std::ignore = ReleaseSharers(slot, /*all=*/false);
+  // Blocks others hold stay where they are, in the old region (R3e2):
+  // this slot's next conversation grows in another, or (that cheaper, or
+  // the move refused) their sharers copy them. Best effort: a slot whose
+  // sharers' copies failed keeps them detached, and growth over them
+  // refuses until their holders end.
+  if (cleared) std::ignore = MoveOffHeld(slot);
   if (cleared) cleared = ResetSlot(slot);
+  // What this slot held of retired regions may have been the last holder.
+  for (std::size_t s = 0; s < pool_.size(); ++s) {
+    if (!pool_[s].empty()) CollectRetired(s);
+  }
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   return cleared;
 }
@@ -754,8 +795,11 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
     slot.stages[s].track.Lost();
     if (!discarded && cleared) cleared = discarded;
   }
-  if (cleared) std::ignore = ReleaseSharers(slot, /*all=*/false);  // as Clear's
+  if (cleared) std::ignore = MoveOffHeld(slot);  // as Clear's
   if (cleared) cleared = ResetSlot(slot);
+  for (std::size_t s = 0; s < pool_.size(); ++s) {
+    if (!pool_[s].empty()) CollectRetired(s);
+  }
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   return cleared;
 }
@@ -1200,30 +1244,48 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   if (options_.before_content_change) {
     if (auto ok = options_.before_content_change(index, false); !ok) return ok;
   }
-  // What other slots map of this one's blocks is theirs from here (copied
-  // on write there): the restore rewrites and trims every own extent.
-  if (auto released = ReleaseSharers(slot, /*all=*/true); !released) return released;
-  for (Stage& stage : slot.stages) {
-    if (auto unhinted = stage.live->Unhint(node_, stream_); !unhinted) return unhinted;
-  }
-  // And what this slot maps from another (a fork's blocks), which neither
-  // Retain nor a restore's Copy writes: a full restore overwrites them all
-  // (unmapped, no copy); one below a stage's share bound may write into
-  // them (copied on write first). Above every bound none is in reach.
+  // D-146: marks whose holders all ended cleared first. A stage that still
+  // shares below what the restore writes (every extent for a full one;
+  // from its count on otherwise: a block shareable at n is one no write
+  // from n changes) moves off to another region (R3e2), its shared blocks
+  // left where they are for their other holders, never copied by them.
+  // Once a stage moved, the state the slot had is gone (a whole restore
+  // keeps none of it; another keeps the restore's count): a refusal after
+  // that loses it, never one to retry.
+  bool moved = false;
   {
-    bool reach = false;
+    std::vector<std::size_t> reach;
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
-      const LiveState& live = *slot.stages[s].live;
-      reach = reach || (live.aliased() &&
-                        (full_footprint || std::min(positions, options_.stages[s].layout.context) <
-                                               live.share_bound()));
+      LiveState& live = *slot.stages[s].live;
+      if (auto unhinted = live.Unhint(node_, stream_); !unhinted) return unhinted;
+      if (live.may_share() &&
+          (full_footprint ||
+           std::min(positions, options_.stages[s].layout.context) < live.share_bound())) {
+        reach.push_back(s);
+      }
     }
-    if (reach) {
-      if (auto own = UnshareSlot(index, slot, /*drop=*/full_footprint); !own) return own;
+    if (!reach.empty()) {
+      if (auto ready = MoveForRestore(slot, reach, positions, footprint, full_footprint, moved);
+          !ready) {
+        // Anything moved, the old state is gone (quarantined there): its
+        // runner forgets what it derived from it.
+        if (moved) {
+          slot.state_refused = false;
+          if (options_.invalidate) options_.invalidate(index);
+          if (options_.content_changed) options_.content_changed(index);
+        }
+        return ready;
+      }
     }
   }
   // Retain needs this destination unleased; every selected peer stays held.
   if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
+    if (moved) {
+      Quarantine(slot);
+      slot.state_refused = false;
+      if (options_.invalidate) options_.invalidate(index);
+      if (options_.content_changed) options_.content_changed(index);
+    }
     return others;
   }
   slot.state_refused = false;
@@ -1242,7 +1304,7 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
     if (auto used = slot.stages[s].live->Use(node_, OfStage(footprint, s), &keep, &over_budget);
         !used) {
       prepared = std::unexpected(used.error());
-      slot.state_refused = over_budget && Usable(slot);
+      slot.state_refused = !moved && over_budget && Usable(slot);
       if (!slot.state_refused) Quarantine(slot);
     }
   }
@@ -1392,26 +1454,207 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
   return {};
 }
 
-Status SlotLifecycle::ReleaseSharers(Slot& slot, bool all) {
+void SlotLifecycle::CollectRetired(std::size_t stage) {
+  for (auto& holder : pool_[stage]) {
+    // A state no slot uses (a restore's self-fork whose discard of the old
+    // region failed): released again, its held blocks detached.
+    if (!holder->extents().empty()) std::ignore = holder->DiscardGrowingState(node_);
+    // Best effort: a block still held, or an operation in flight on one,
+    // stays for the next collection.
+    if (holder->has_detached()) std::ignore = holder->CollectDetached(node_);
+  }
+  // Free regions beyond one for each slot that may move off shared state
+  // (its state shares) are released (no fixed count, D-102): no graph
+  // names them, since a moved slot's plans were rebound or dropped.
+  std::size_t spare = static_cast<std::size_t>(std::ranges::count_if(
+      slots_, [stage](const Slot& slot) { return slot.stages[stage].live->may_share(); }));
+  auto& holders = pool_[stage];
+  for (std::size_t i = 0; i < holders.size();) {
+    LiveState& holder = *holders[i];
+    const bool free = !holder.has_detached() && holder.extents().empty() && !holder.quarantined();
+    if (!free || spare != 0) {
+      if (free) --spare;
+      ++i;
+      continue;
+    }
+    if (!holder.kept_extents().empty() && !holder.DiscardGrowingState(node_)) {
+      ++i;
+      continue;
+    }
+    if (auto released = holder.ReleaseRegions(node_); !released) {
+      // Refused as it was: kept. One no longer whole stays out of use,
+      // released at teardown.
+      if (!holder.quarantined()) {
+        ++i;
+        continue;
+      }
+      unusable_.push_back(std::move(holders[i]));
+    }
+    holders.erase(holders.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+}
+
+void SlotLifecycle::Retire(std::unique_ptr<LiveState> holder) {
+  // Whatever state it has discarded first (a quarantined one's too: it is
+  // released here, never used again), then its regions released, their
+  // catalog proof the node's (PagedNode::ReleaseState). Kept for teardown
+  // only where that is refused.
+  if (holder->quarantined() || !holder->extents().empty() || !holder->kept_extents().empty()) {
+    std::ignore = holder->DiscardGrowingState(node_);
+  }
+  if (holder->has_detached()) std::ignore = holder->CollectDetached(node_);
+  if (auto released = holder->ReleaseRegions(node_); released) return;
+  unusable_.push_back(std::move(holder));
+}
+
+std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::size_t stage) {
+  LiveState& live = *slot.stages[stage].live;
+  if (Borrowed(slot) || live.preparing() || live.owed() || live.verify_rows() != 0) {
+    return Refuse("a borrowed, preparing or verifying stage cannot move");
+  }
+  const LiveState::SpillPlace place =
+      options_.spill_place
+          ? options_.spill_place(slot.index, static_cast<std::uint32_t>(stage))
+          : LiveState::SpillPlace{
+                .directory = options_.spill_directory, .dir = -1, .name = {}, .keep = false};
+  // A free holder: none of its blocks held, nothing used, no zero backing
+  // kept (an adoption and a spill file's replacement start empty).
+  CollectRetired(stage);
+  LiveState* free = nullptr;
+  for (auto& holder : pool_[stage]) {
+    if (holder->has_detached() || !holder->extents().empty()) continue;
+    if (!holder->kept_extents().empty() || holder->quarantined()) {
+      if (!holder->DiscardGrowingState(node_)) continue;
+    }
+    free = holder.get();
+    break;
+  }
+  if (free == nullptr) {
+    // Another region: a virtual reservation (no memory until used), its
+    // own spill file, its places pinned as the slots' are at registration.
+    auto made = std::make_unique<LiveState>(options_.model);
+    if (auto added = made->AddGrowing(
+            node_,
+            std::format("{} {} state region {}", options_.model, options_.stages[stage].name,
+                        options_.slots + pool_[stage].size()),
+            options_.stages[stage].layout.bytes, owner_);
+        !added) {
+      // Its reservation, where the node kept one it could not take back,
+      // released again or kept for teardown.
+      Retire(std::move(made));
+      return std::unexpected(added.error());
+    }
+    LiveState::SpillPlace unnamed = place;
+    unnamed.dir = -1;
+    unnamed.name.clear();
+    unnamed.keep = false;
+    unnamed.expect.reset();
+    if (unnamed.directory.empty()) unnamed.directory = options_.spill_directory;
+    // A region that failed to register or pin is never used: released
+    // (its sources and pins forgotten with its extents), so repeated
+    // refusals accumulate nothing.
+    if (auto registered = made->RegisterSpill(node_, unnamed); !registered) {
+      Retire(std::move(made));
+      return std::unexpected(registered.error());
+    }
+    const std::vector<ExtentId> reserved = made->reserved_extents();
+    if (auto pinned = node_.WithScheduler(
+            [&]() -> Status {
+              if (auto p = node_.scheduler().PinPlaces(reserved); !p) {
+                return Refuse(std::format("pinning a state region's places: {}",
+                                          scheduler::ToString(p.error())));
+              }
+              return {};
+            },
+            "pinning a state region's places");
+        !pinned) {
+      Retire(std::move(made));
+      return std::unexpected(pinned.error());
+    }
+    pool_[stage].push_back(std::move(made));
+    free = pool_[stage].back().get();
+  }
+  // The runner first settles what binds the old addresses (no batch or
+  // flight open, any pipelined step drained); a refusal moves nothing.
+  if (options_.region_moving) {
+    if (auto ready = options_.region_moving(slot.index); !ready) {
+      return std::unexpected(ready.error());
+    }
+  }
+  // A named place (D-105) follows the slot: the old region keeps its file
+  // open, unnamed, the name's file as it was if the replacement fails.
+  if (place.dir >= 0) {
+    if (auto replaced = free->ReplaceSpill(node_, place); !replaced) {
+      // A holder whose sources changed in part (quarantined) is released,
+      // never used again (a discard would make it look free).
+      if (free->quarantined()) {
+        auto& holders = pool_[stage];
+        const auto at = std::ranges::find_if(
+            holders, [free](const std::unique_ptr<LiveState>& h) { return h.get() == free; });
+        if (at != holders.end()) {
+          std::unique_ptr<LiveState> retired = std::move(*at);
+          holders.erase(at);
+          Retire(std::move(retired));
+        }
+      }
+      return std::unexpected(replaced.error());
+    }
+  }
+  if (auto swapped = live.SwapRegions(*free); !swapped) return std::unexpected(swapped.error());
+  slot.stages[stage].track.Lost();
+  InvalidateReserved(slot);
+  places_clean_.reset();
+  return free;
+}
+
+Status SlotLifecycle::MoveOffHeld(Slot& slot) {
+  Status moved;
+  std::vector<std::size_t> held;
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    LiveState& live = *slot.stages[s].live;
+    if (!live.has_detached()) continue;
+    // Holders that already let go: taken back in place, nothing moves.
+    if (auto collected = live.CollectDetached(node_); !collected && moved) moved = collected;
+    if (live.has_detached()) held.push_back(s);
+  }
+  if (held.empty()) return moved;
+  // Always a move (R3e2, the owner's decision: it measured faster than
+  // the sharers' copy in every cell timed, and costs no memory per
+  // sharer); the copy only where a move is refused.
+  bool stayed = false;
+  bool any = false;
+  for (const std::size_t s : held) {
+    if (auto off = MoveOff(slot, s); !off) {
+      if (moved) moved = std::unexpected(off.error());
+      stayed = true;
+    } else {
+      any = true;
+    }
+  }
+  // Its plans follow it to the new addresses (rebound, or dropped), once
+  // for all its stages.
+  if (any && options_.region_moved) options_.region_moved(slot.index);
+  // A stage that could not move: the slots mapping its blocks copy them
+  // (R3e1), so its next growth is not refused while they live.
+  if (stayed) return ReleaseSharers(slot);
+  ++release_stats_.moved;
+  return moved;
+}
+
+Status SlotLifecycle::ReleaseSharers(Slot& slot) {
   bool copied = false;
   bool held = false;
   Status failed;
+  std::size_t copies = 0;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     LiveState& live = *slot.stages[s].live;
-    if (live.has_detached()) {
-      if (auto collected = live.CollectDetached(node_); !collected) {
-        if (failed) failed = collected;
-        break;
-      }
+    if (!live.has_detached()) continue;
+    if (auto collected = live.CollectDetached(node_); !collected) {
+      if (failed) failed = collected;
+      break;
     }
-    if (!live.has_detached() && !(all && live.may_share())) continue;
+    if (!live.has_detached()) continue;
     std::vector<ExtentId> blocks = live.detached_extents();
-    if (all) {
-      // Its own extents (a sharer maps only used ones), never the blocks
-      // it maps itself from a third slot.
-      const auto own = live.reserved_extents();
-      blocks.insert(blocks.end(), own.begin(), own.end());
-    }
     std::ranges::sort(blocks);
     for (Slot& other : slots_) {
       if (&other == &slot || other.spilled) continue;
@@ -1434,6 +1677,7 @@ Status SlotLifecycle::ReleaseSharers(Slot& slot, bool all) {
       if (options_.before_unshare) {
         options_.before_unshare(static_cast<std::uint32_t>(&other - slots_.data()));
       }
+      for (const ExtentId id : stage.live->extents()) copies += stage.live->Maps(id) ? 1 : 0;
       // Same addresses and bytes: its runner's derived state stays valid.
       // A failed copy loses that slot's state (quarantined), not the
       // others' copies: every sharer is still released.
@@ -1449,8 +1693,117 @@ Status SlotLifecycle::ReleaseSharers(Slot& slot, bool all) {
   if (!copied) return failed;
   auto refreshed = RefreshClosures();
   Reopen(held && refreshed.has_value(), "a cohort's request after its sharers' copies");
+  if (failed && refreshed && copies != 0) ++release_stats_.copied;
   if (!refreshed) return refreshed;
   return failed;
+}
+
+Status SlotLifecycle::MoveForRestore(Slot& slot, std::span<const std::size_t> stages,
+                                     std::uint32_t positions, std::span<const Range> footprint,
+                                     bool whole, bool& changed) {
+  // The adoption leases and copies on its own (no request open on its
+  // stream); the held request opens again once it is done.
+  const bool held = node_.InRequest(stream_);
+  if (held) {
+    if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+  }
+  // Whether any stage moved: a refusal before the first move leaves the
+  // state as it was (refused, not lost).
+  changed = false;
+  Status moved = [&]() -> Status {
+    for (const std::size_t s : stages) {
+      auto holder = MoveOff(slot, s);
+      if (!holder) return std::unexpected(holder.error());
+      changed = true;
+      LiveState& old = **holder;
+      LiveState& live = *slot.stages[s].live;
+      const model::StateLayoutDerived& layout = options_.stages[s].layout;
+      const auto fork_itself = [&]() -> Status {
+        // A fork of itself at the restore's count: what the restore keeps
+        // of the footprint, its blocks shareable there mapped from the old
+        // region, the rest copied (the restore then writes its pages).
+        std::vector<std::uint64_t> extents;
+        for (const Range& r : old.used_ranges()) {
+          for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes;
+               ++e) {
+            const bool in = std::ranges::any_of(OfStage(footprint, s), [&](const Range& f) {
+              return f.bytes != 0 && f.offset < (e + 1) * kPagedExtent &&
+                     e * kPagedExtent < f.offset + f.bytes;
+            });
+            if (in && (extents.empty() || extents.back() != e)) extents.push_back(e);
+          }
+        }
+        if (!extents.empty()) {
+          const std::uint32_t n = std::min(positions, layout.context);
+          std::vector<std::uint64_t> shared;
+          std::vector<Range> copies;
+          // A drafter's count is its cursor's, which the runtime resets
+          // after a restore: its stage shares nothing here, copied whole.
+          const std::uint32_t count = s == 0 && layout.extent == kPagedExtent ? n : 0;
+          if (count != 0) {
+            auto shareable = model::ShareableExtents(layout, count);
+            if (!shareable) return std::unexpected(shareable.error());
+            std::ranges::set_intersection(*shareable, extents, std::back_inserter(shared));
+          }
+          if (layout.extent == kPagedExtent) {
+            auto fork = model::ForkCopies(layout, n, extents, shared);
+            if (!fork) return std::unexpected(fork.error());
+            copies = AsRanges(*fork);
+          }
+          std::vector<Range> blocks;
+          std::vector<Range> used;
+          for (const std::uint64_t e : extents) {
+            const Range one{.region = 0,
+                            .offset = e * kPagedExtent,
+                            .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))};
+            auto& into = std::ranges::binary_search(shared, e) ? blocks : used;
+            if (!into.empty() && into.back().offset + into.back().bytes == one.offset) {
+              into.back().bytes += one.bytes;
+            } else {
+              into.push_back(one);
+            }
+          }
+          if (layout.extent != kPagedExtent) copies = used;  // no grain: every byte
+          for (Range& r : copies) r.region = 0;
+          for (Range& r : blocks) {
+            r.bytes = (r.bytes + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+          }
+          if (auto adopted = live.Adopt(node_, {.from = &old,
+                                                .shared = blocks,
+                                                .used = used,
+                                                .copies = copies,
+                                                .entry = {},
+                                                .stream = stream_,
+                                                .over_budget = nullptr,
+                                                .count = count});
+              !adopted) {
+            return adopted;
+          }
+        }
+        return {};
+      };
+      Status forked = whole ? Status{} : fork_itself();
+      // What its other holders keep stays, detached, in the old region;
+      // the rest is released, the fork failed or not: no region holder
+      // keeps a state no slot uses (it would stay resident, reclaimed by
+      // nothing, until teardown).
+      if (!old.extents().empty() || !old.kept_extents().empty()) {
+        if (auto discarded = old.DiscardGrowingState(node_); !discarded && forked) {
+          forked = discarded;
+        }
+      }
+      if (!forked) return forked;
+    }
+    return {};
+  }();
+  if (!moved && changed) Quarantine(slot);
+  // Its plans follow it to the new addresses (rebound, or dropped), once
+  // for all its stages.
+  if (changed && options_.region_moved) options_.region_moved(slot.index);
+  auto refreshed = RefreshClosures();
+  Reopen(held && refreshed.has_value(), "a cohort's request after a slot moved off shared state");
+  if (!refreshed) return refreshed;
+  return moved;
 }
 
 void SlotLifecycle::Reopen(bool held, std::string_view what) {
@@ -1474,10 +1827,10 @@ Status SlotLifecycle::Unshare(std::uint32_t index) {
   if (options_.before_content_change) {
     if (auto ok = options_.before_content_change(index, true); !ok) return ok;
   }
-  return UnshareSlot(index, slot, /*drop=*/false);
+  return UnshareSlot(index, slot);
 }
 
-Status SlotLifecycle::UnshareSlot(std::uint32_t index, Slot& slot, bool drop) {
+Status SlotLifecycle::UnshareSlot(std::uint32_t index, Slot& slot) {
   if (options_.before_unshare) options_.before_unshare(index);
   const bool held = node_.InRequest(stream_);
   if (held) {
@@ -1486,13 +1839,15 @@ Status SlotLifecycle::UnshareSlot(std::uint32_t index, Slot& slot, bool drop) {
   Status unshared;
   for (Stage& stage : slot.stages) {
     if (!stage.live->aliased()) continue;
-    unshared =
-        drop ? stage.live->DropMapped(node_) : stage.live->Unshare(node_, stream_, &stage.track);
+    unshared = stage.live->Unshare(node_, stream_, &stage.track);
     if (!unshared) break;
   }
-  if (!unshared) {
-    InvalidateReserved(slot);
-    if (drop) Quarantine(slot);  // an unmap's outcome unknown
+  if (!unshared) InvalidateReserved(slot);
+  // Retired regions' blocks only this slot mapped are no one's now: evicted
+  // here (a swap's eviction, R5b1, never writes or charges them: they are
+  // no branch's state), not left resident until the next clear.
+  for (std::size_t s = 0; s < pool_.size(); ++s) {
+    if (!pool_[s].empty()) CollectRetired(s);
   }
   auto refreshed = RefreshClosures();
   Reopen(held && refreshed.has_value(), "a cohort's request after a slot's copies");
@@ -1507,6 +1862,12 @@ Status SlotLifecycle::DropMappedAfterFence() {
       if (!stage.live || !stage.live->aliased()) continue;
       stage.track.Lost();
       if (auto r = stage.live->DropMapped(node_); !r && dropped) dropped = r;
+    }
+  }
+  for (auto& holders : pool_) {
+    for (auto& holder : holders) {
+      if (!holder->aliased()) continue;
+      if (auto r = holder->DropMapped(node_); !r && dropped) dropped = r;
     }
   }
   return dropped;
@@ -1558,7 +1919,7 @@ Status SlotLifecycle::Fork(std::uint32_t index, std::uint32_t from,
         if (auto discarded = live.DiscardGrowingState(node_); !discarded) return discarded;
       }
     }
-    if (auto released = ReleaseSharers(slot, /*all=*/false); !released) return released;
+    if (auto moved = MoveOffHeld(slot); !moved) return moved;
     if (auto reset = ResetSlot(slot); !reset) return reset;
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
       const model::StateLayoutDerived& layout = options_.stages[s].layout;
@@ -1892,6 +2253,18 @@ std::expected<void, std::string> SlotLifecycle::CheckResidency(
       }
     }
   }
+  // A region holder's (R3e2) are its own: no slot uses them.
+  constexpr std::size_t kHolder = std::numeric_limits<std::size_t>::max();
+  for (std::size_t stage = 0; stage < pool_.size(); ++stage) {
+    for (const auto& holder : pool_[stage]) {
+      if (auto audit = holder->CheckInvariants(); !audit) {
+        return std::unexpected(std::format("a stage {} region holder: {}", stage, audit.error()));
+      }
+      for (const catalog::ExtentId id : holder->reserved_extents()) {
+        owners.push_back({id, {kHolder, stage}});
+      }
+    }
+  }
   std::ranges::sort(owners);
   const auto twice = std::ranges::adjacent_find(
       owners, [](const auto& a, const auto& b) { return a.first == b.first; });
@@ -1910,12 +2283,16 @@ std::expected<void, std::string> SlotLifecycle::CheckResidency(
                       id.ToString(), at->second.first, at->second.second));
     }
   }
-  // Every alias place on these regions' blocks is a branch's here (D-146).
+  // Every alias place on these regions' blocks is a branch's here (D-146),
+  // retired regions' blocks included.
   std::vector<const LiveState*> states;
   for (const Slot& slot : slots_) {
     for (const Stage& stage : slot.stages) {
       if (stage.live != nullptr) states.push_back(stage.live.get());
     }
+  }
+  for (const auto& holders : pool_) {
+    for (const auto& holder : holders) states.push_back(holder.get());
   }
   return LiveState::CheckAliases(catalog, states);
 }

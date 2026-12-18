@@ -1898,12 +1898,15 @@ A turn whose prompt extends an idle resident peer branch's history (its
 that state (D-146, M6 R3e1): the extents wholly below each stage's settled
 count are mapped from the peer, copied only when either side writes into
 them, and the rest is copied device to device; a cut never falls inside a
-bidirectional media span (D-129). A swap's eviction makes every fork's
-state its own first, before the swap sizes its room and charges its
-write-backs, so both see the private copies; those copies are device
-copies, never charged to the spill write budget, and the fork's entry
-they drop gives nothing back to it (owner, 2026-12-17). See
-[state block sharing](state-block-sharing.md) ("As built (R3e1)").
+bidirectional media span (D-129). A peer that clears moves to a fresh
+state region and leaves the shared blocks to its forks (R3e2a; the forks
+copy them only where that move is refused), as one that restores below
+the fork point does. A swap's eviction still makes every fork's state its own first,
+before the swap sizes its room and charges its write-backs, so both see
+the private copies; those copies are device copies, never charged to the
+spill write budget, and the fork's entry they drop gives nothing back to
+it (owner, 2026-12-17). See [state block sharing](state-block-sharing.md)
+("As built (R3e1)", "As built (R3e2a)").
 This is computation reuse within one model's current branch, not session
 identity or the independent shared-prefix and branch cache planned under
 D-031. The native control and measurements are in

@@ -68,6 +68,16 @@ SlotLifecycleOptions ModelRunner::LifecycleOptions(ModelRunner* self,
   };
   // Logical replacement invalidates carried features; an ordinary spill
   // preserves them in runtime memory for the drafter's next step.
+  // A slot's state moved to another region (R3e2): its plans bind the old
+  // addresses.
+  options.region_moving = [self, also = std::move(options.region_moving)](std::uint32_t slot) {
+    if (auto ready = self->PrepareMoveOf(slot); !ready) return ready;
+    return also ? also(slot) : Status{};
+  };
+  options.region_moved = [self, also = std::move(options.region_moved)](std::uint32_t slot) {
+    self->RebindPlansOf(slot);
+    if (also) also(slot);
+  };
   options.content_changed = [self, also = std::move(options.content_changed)](std::uint32_t slot) {
     if (self->pipelined_) {
       (void)self->DrainPipelined(/*discard_if_ran=*/false);
@@ -2225,6 +2235,76 @@ void ModelRunner::DropPlans() {
   ForgetCompletedRouting();
   plans_.Clear();
   shared_.clear();
+}
+
+Status ModelRunner::PrepareMoveOf(std::uint32_t /*slot*/) {
+  if (batch_active_ || flights_unproven()) {
+    return Error("a slot's state cannot move while a batch or flight is open");
+  }
+  if (pipelined_ && !DrainPipelined(/*discard_if_ran=*/false)) {
+    return Error("a slot's state cannot move while a pipelined step runs");
+  }
+  if (flights_unproven()) return Error("a slot's state cannot move: a flight is unproven");
+  return {};
+}
+
+namespace {
+bool Binds(const pl::PlanKey& key, std::uint32_t slot) {
+  return std::ranges::any_of(key.shape.segments,
+                             [slot](const pl::Segment& s) { return s.slot == slot; });
+}
+}  // namespace
+
+void ModelRunner::RebindPlansOf(std::uint32_t slot) {
+  const auto binds = [slot](const pl::PlanKey& key) { return Binds(key, slot); };
+  // As DropPlans: a completed route names a routed program that may be
+  // planned again, and a prepared commit binding the slot (none is owed
+  // across a move) its plan, which may be dropped.
+  ForgetCompletedRouting();
+  for (PreparedCommit& prepared : prepared_commits_) {
+    if (prepared.plan != nullptr && binds(prepared.plan->key)) prepared = {};
+  }
+  for (PreparedCommit& prepared : prepared_batched_commits_) {
+    if (prepared.plan != nullptr && binds(prepared.plan->key)) prepared = {};
+  }
+  // A kept program bound for an assignment with the slot holds its old
+  // addresses: its next bind, for any assignment, rebinds it.
+  for (auto it = shared_.begin(); it != shared_.end();) {
+    auto shared = it->second.lock();
+    if (!shared) {
+      it = shared_.erase(it);
+      continue;
+    }
+    if (std::ranges::find(shared->slots, slot) != shared->slots.end()) {
+      shared->slots.clear();
+      shared->bound = nullptr;
+    }
+    ++it;
+  }
+  // A shared plan (J1c) takes the new addresses as another assignment's
+  // would: its table again, its tensor uses and coverage checked; the rest
+  // (routed, not rebindable, another residue) are planned again.
+  kn::StepLaunch* launch = programs_.launch();
+  (void)plans_.RebindIf(binds, [&](Plans::Entry& entry) {
+    SlotProgram* wrapper = entry.planned->shared_wrapper;
+    if (wrapper == nullptr || launch == nullptr) return false;
+    const pl::StepShape& shape = entry.key.shape;
+    const SharedProgram& shared = wrapper->shared();
+    if (Residues(shape) != shared.residues) return false;
+    auto table = shared.program->RebindTable(AddressesFor(shape, false));
+    if (!table) return false;
+    const std::uint64_t bytes = wrapper->wrapper_host_bytes();
+    if (!wrapper->Retable(*table) || !wrapper->Ensure(*launch) || !wrapper->TakeTensors() ||
+        wrapper->wrapper_host_bytes() != bytes) {
+      return false;
+    }
+    auto checked = programs_.BindPrepared(
+        *entry.planned,
+        [&](const kn::StepProgram& bound) -> Status { return CheckPorts(shape, bound); });
+    if (!checked) return false;
+    coverage_.tensors += checked->tensors;
+    return true;
+  });
 }
 
 void ModelRunner::set_share_plans(bool on) {

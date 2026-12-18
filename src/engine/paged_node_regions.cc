@@ -514,6 +514,58 @@ Status PagedNode::ReserveState(Mapped& mapped, std::string name, std::uint64_t b
   return {};
 }
 
+Status PagedNode::ReleaseState(Mapped& mapped) {
+  if (!scheduler_ || torn_down_ || threads_.empty())
+    return Error("a state region is released after Run (teardown releases it otherwise)");
+  if (job_active_ || supplemental_)
+    return Error("a state region cannot be released under an unretired operation");
+  if (!mapped.extents.empty()) {
+    const std::vector<ExtentId>& extents = mapped.extents;
+    std::vector<ExtentId> sorted = extents;
+    std::ranges::sort(sorted);
+    auto forgotten = RegionCatalog(
+        [&]() -> Status {
+          for (const ExtentId extent : extents) {
+            const auto view = catalog_.Describe(extent);
+            if (!view || view->state != catalog::ExtentState::kNonresident || view->leases != 0 ||
+                view->registrations != 0 || view->claims != 0 || view->places != 0)
+              return Error("a released state region is still in use");
+          }
+          // Its pins and sources go with it: no graph names an unused region.
+          if (auto places = scheduler_->ForgetPlaces(extents); !places)
+            return Error(
+                std::format("a released state region's places: {}", sc::ToString(places.error())));
+          for (const ExtentId extent : extents)
+            base::Check(catalog_.RemoveExtent(extent).has_value(), "a released state extent");
+          EraseSpans(
+              [&](const Span& span) { return std::ranges::binary_search(sorted, span.extent); });
+          return {};
+        },
+        "forgetting a state region's extents");
+    if (!forgotten) return forgotten;
+  }
+  // It names none of them from here, before its reservation is freed: a
+  // refused free leaves an empty reservation, freed at teardown.
+  mapped.extents.clear();
+  mapped.bytes = 0;
+  if (mapped.reservation.valid()) {
+    auto result = std::make_shared<sc::RegionResult>();
+    if (auto freed = Region({.kind = sc::RegionWork::Kind::kFree,
+                             .size = {},
+                             .extent_size = Bytes(kPagedExtent),
+                             .offset = {},
+                             .allocation_class = 0,
+                             .reservation = mapped.reservation,
+                             .result = result},
+                            "freeing a state region's reservation");
+        !freed)
+      return freed;
+  }
+  UnchargeHost(mapped.metadata_bytes);
+  mapped = {};
+  return {};
+}
+
 Status PagedNode::MapRegion(Mapped& mapped, std::string name, std::uint64_t bytes,
                             providers::BackingKind kind, MemoryClass memory_class,
                             catalog::Recovery recovery, int owner, bool resident,

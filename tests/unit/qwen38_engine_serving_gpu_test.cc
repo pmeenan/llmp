@@ -1391,9 +1391,11 @@ TEST_F(Qwen38NativePromptGpu, PromptDeviceTokenPreservesStateAndContinuation) {
 // and the fork copies the rest: the partial extents, and the recurrent
 // layers' mutable state, which stays private. With the MTP drafter its stage
 // forks at its own settled count (min(positions, its catch-up cursor)).
-// Owner 1 forks owner 0's prompt and continues it with a suffix; owner 0
-// then continues its own live state with the same suffix, one owner at a
-// time (a fixed composition): heads, tokens and logits are bit-identical.
+// Owner 1 forks owner 0's prompt with a suffix; owner 0 continues its own
+// live state with the same suffix, then clears and runs another prompt
+// (R3e2a: it moves off the blocks the fork maps), and only then does the
+// fork generate, one owner at a time (a fixed composition): heads, tokens
+// and logits are bit-identical.
 class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
  protected:
   static constexpr std::size_t kPeer = 5000;
@@ -1444,7 +1446,6 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
       if (stage == 0) EXPECT_GT(mapped, 0U) << "the target's attention extents below the count";
       std::printf("stage %zu: %zu extents mapped\n", stage, mapped);
     }
-    ASSERT_TRUE(r = Branch(1).Generate(head_fork, options, fork_out)) << ok(r);
     ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
 
     std::vector<float> head_own;
@@ -1453,6 +1454,27 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
     ASSERT_TRUE(r = Branch(0).PreparePrompt(forked, 0, head_own, reused)) << ok(r);
     EXPECT_EQ(reused, kPeer) << "its live history";
     ASSERT_TRUE(r = Branch(0).Generate(head_own, options, own_out)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+
+    // R3e2a: the source clears while the fork maps its blocks: each stage
+    // holding them moves to another region and runs another conversation
+    // there, never touching what the fork still reads.
+    const std::uint64_t source_base = slots.live(0, 0).base(0);
+    const auto released = slots.release_stats();
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+    std::vector<float> other_head;
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(tokens(5, 600), 0, other_head, reused)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    // Always a move (the fork copies only where one is refused).
+    const auto& now = slots.release_stats();
+    EXPECT_EQ(now.moved, released.moved + 1) << "the source moved off";
+    EXPECT_EQ(now.copied, released.copied);
+    EXPECT_NE(slots.live(0, 0).base(0), source_base) << "another region";
+    EXPECT_TRUE(slots.live(1, 0).aliased()) << "the fork maps the blocks, uncopied";
+
+    ASSERT_TRUE(r = Alone(1)) << ok(r);
+    ASSERT_TRUE(r = Branch(1).Generate(head_fork, options, fork_out)) << ok(r);
     ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
     EXPECT_TRUE(head_fork == head_own) << "the forked head";
     EXPECT_EQ(fork_out.tokens, own_out.tokens);

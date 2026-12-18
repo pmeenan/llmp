@@ -766,6 +766,13 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // reservation goes through the backing lane and the catalog through the
   // scheduler's thread, so never from inside a Call.
   Status ReserveState(Mapped& mapped, std::string name, std::uint64_t bytes, int owner);
+  // A state region ReserveState reserved after Run released once nothing
+  // uses it (every extent NONRESIDENT, with no lease, registration, claim
+  // or alias place, and no graph naming it): its places (sources and pins)
+  // forgotten, its extents removed from the catalog, its reservation freed
+  // through the backing lane. Refused, nothing forgotten, while one is in
+  // use. Never from inside a Call.
+  Status ReleaseState(Mapped& mapped);
   // Pinned host memory, cataloged as staging. After Run, added on the
   // scheduler's thread within the execution budget: what does not fit has
   // the reclaimer free it first (as ChargeHost does), and is refused only
