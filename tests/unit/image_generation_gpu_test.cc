@@ -1504,6 +1504,11 @@ struct ServerGrowthLifetime {
     gemma_entry.overrides["context"] = std::int64_t{512};
     gemma_entry.overrides["prefill_chunk"] = std::int64_t{32};
     gemma_entry.overrides["max_slots"] = std::int64_t{1};
+    // Its six-token conversation is worth writing back (the spill write
+    // budget's value gate, D-055 as amended 2026-12-17): the swap spills
+    // and restores it rather than dropping it to recompute, so the image's
+    // workspace growth is checked against retained state (F53).
+    gemma_entry.overrides["recompute_ms_per_token"] = 1000.0;
     if (!quality) config.models.push_back(std::move(gemma_entry));
     options.plain = true;
     options.diagnostic_budget_cap_bytes = kCap;
@@ -1612,6 +1617,7 @@ struct ServerGrowthLifetime {
     auto digest = server->SnapshotDigest();
     if (!digest) return Error(digest.error());
     state_digest = *digest;
+    const std::uint64_t written = server->spill_writes().written_bytes();
     if (auto r = Geometry(1024, 512); !r) return r;
     grown_activation = node.activations().bytes;
     grown_pool = node.pool().bytes;
@@ -1659,6 +1665,14 @@ struct ServerGrowthLifetime {
     if (auto r = Image(2); !r) return r;  // existing second-use capture policy
     if (pixels[1] != pixels[2]) return Error("grown geometry repetition changed own pixels");
     if (auto r = Activate(*llm); !r) return r;
+    // Retained, not dropped by the write budget (a drop is recomputed,
+    // leaving nothing retained to compare): time-sliced, written back when
+    // the image came in and restored now; co-resident, never moved.
+    if (llm->history().size() != tokens.size())
+      return Error(std::format("Gemma's conversation was dropped across the swap ({} of {} tokens)",
+                               llm->history().size(), tokens.size()));
+    if (!ordinary && server->spill_writes().written_bytes() <= written)
+      return Error("Gemma's state was not written back across the swap");
     if (auto r = server->SaveSnapshot(*llm); !r) return r;
     digest = server->SnapshotDigest();
     if (!digest || *digest != state_digest)

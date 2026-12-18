@@ -28,6 +28,36 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-134: A swap test's idle conversation was dropped by the spill write budget's value gate, so a digest of "retained" state changed  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, `spark-native` narrowed to sm_121; main at
+`e542f9345` (F53).
+
+**Observed:** `ImageGenerationGpu.ServerSwapsRetainStateAcrossImageGeometryGrowth`
+failed with "Gemma state changed across image growth and Server swap". On
+spark-b it passed at `e7fe5014e` and failed at `4ec3e6db1` (R5b1) and at
+`e542f9345`. At R5b1 the Server log says `swap gemma -> image: 1 idle
+conversations and 0 paused requests' state dropped, not written back (the
+spill write budget)`, and Gemma's history comes back empty (0 of 6 tokens),
+so the second snapshot captured a cleared slot. Nothing was corrupted.
+
+**Cause:** this is the design (D-055 as amended 2026-12-17). R5b1 sends a
+swap's write-back through the value gate (`ChargeWriteBacks`). Recomputing a
+six-token prefill costs less than writing and restoring the slot, so the gate
+drops the conversation, and its next turn recomputes it. R5b1 set
+`recompute_ms_per_token = 1000` in the Gemma serving tests that expect the
+state to survive. This test is in the `model:image` group, which neither
+R5b1's nor S2's checks ran, so it kept the old expectation.
+
+**Fix:** the test sets the same override, so the conversation is worth
+writing back. Before comparing digests, it checks that the history survived,
+and on the time-sliced control that the spill write budget counted a write,
+so a drop now reports as a drop and not as a digest mismatch.
+
+**Lesson:** a test that expects state to survive a swap must make that state
+worth writing back under the value gate. When a policy changes whether state
+is kept, grep every suite that compares state across a swap
+(`SaveSnapshot`, `SnapshotDigest`), not only the suites in the changed area.
 ## RE-130: Under `-fno-exceptions` a failed `std::expected::value()` aborts with no message, and GPU test fixtures call it on every fence  (2026-12-18, status: worked-around)
 
 **Environment:** `spark`, GB10, a loaded `ctest -j 8` of `GgmlExtOpsTest`,
