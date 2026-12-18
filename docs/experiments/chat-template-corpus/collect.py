@@ -36,7 +36,9 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import pathlib
+import urllib.error
 import urllib.request
 
 HF = "https://huggingface.co"
@@ -90,6 +92,27 @@ CORPUS = [
     ("granite-4.1-8b", "ibm-granite/granite-4.1-8b", "hf", None),
 ]
 
+# Each entry's pinned revision (8 hex digits; the Hugging Face API resolves a
+# short commit), the README's Corpus table. Without it a refetch would take
+# each repository's head, and a template that changed since would not be the
+# corpus the in-tree hashes and README describe (M6 F23).
+PINS = {
+    "deepseek-v4-0731-gguf": "fbbb5b93", "deepseek-v4-chat-v2-gguf": "f71f23d5",
+    "qwen3.8-flash-next-nvfp4": "925d7be6", "qwen3.8-flash-next-unsloth-gguf": "38bb39ee",
+    "qwen3.8-flash-next": "de4b8e4d", "qwen3.8-27b": "1d4bf0f2", "qwen3.8-27b-unsloth-gguf": "4ca72078",
+    "qwen3-8b": "b968826d", "qwen2.5-7b-instruct": "a09a3545", "qwen3-coder-30b-a3b": "b2cff646",
+    "gemma-4-26b-a4b-it": "4d7ae498", "gemma-4-31b-it": "842da379", "gemma-3-4b-it": "bf46152c",
+    "gemma-4-e4b-it": "ee0ef602", "gemma-4-26b-a4b-it-fp8": "ed35d7ab", "gemma-4-31b-it-nvfp4": "4135a98a",
+    "gemma-4-31b-it-unsloth-gguf": "c1ac76e9", "gemma-4-e4b-it-unsloth-gguf": "bfc15c38",
+    "gemma-4-e4b-it-lmstudio-gguf": "99210a71", "gemma-3-1b-it-gguf": "f9c28bcd",
+    "gemma-3n-e4b-it": "45e9fb1d", "gemma-3-270m-it": "23cf460f", "gpt-oss-120b": "b5c939de",
+    "kimi-linear-48b-a3b": "e1df551a", "kimi-k2-instruct": "fd1984e2", "nemotron-3-super-120b": "ff433f54",
+    "mistral-small-4-119b": "a11f36be", "mistral-small-3.2-24b": "3ed8d341", "llama-4-scout": "afd8e498",
+    "llama-3.3-70b": "99cd0d2c", "llama-3.2-3b": "006f5dcd", "glm-4.7-flash": "7dd20894",
+    "mimo-v2.6-flash": "5711b268", "phi-4-mini": "cfbefacb", "phi-4": "2db69c1c",
+    "deepseek-v3.1": "c0781d03", "smollm3-3b": "a07cc9a0", "granite-4.1-8b": "1504002f",
+}
+
 NOW = datetime.datetime(2026, 10, 2, 12, 34, 56)
 
 
@@ -99,8 +122,29 @@ def get(url: str, headers=None) -> bytes:
         return r.read()
 
 
-def repo_info(repo: str) -> dict:
-    return json.loads(get(f"{HF}/api/models/{repo}"))
+def repo_info(repo: str, pin: str) -> dict:
+    """The repository's metadata at its pinned revision. A gated or private
+    repository is read with HF_TOKEN when set; the token goes only to this
+    JSON call, never to a file download (those redirect to a CDN)."""
+    token = os.environ.get("HF_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return json.loads(get(f"{HF}/api/models/{repo}/revision/{pin}", headers))
+
+
+def local_info(path: pathlib.Path, pin: str) -> dict:
+    """A local entry's metadata when its repository is gone from the Hub
+    (Mia-AiLab/Qwen3.8-Flash-Next-NVFP4, a mirror, was removed by 2026-12-17):
+    the pinned revision, and the license the checkout's README front matter
+    declares, if any."""
+    license_ = None
+    readme = path.parent / "README.md"
+    if readme.exists():
+        for line in readme.read_text(encoding="utf-8").splitlines()[1:20]:
+            if line.startswith("license:"):
+                license_ = line.split(":", 1)[1].strip()
+            if line == "---":
+                break
+    return {"sha": pin, "cardData": {"license": license_}}
 
 
 class Reader:
@@ -183,7 +227,12 @@ def fetch(args) -> int:
         if args.only and name not in args.only:
             continue
         try:
-            info = repo_info(repo)
+            try:
+                info = repo_info(repo, PINS[name])
+            except urllib.error.HTTPError:
+                if kind != "local":
+                    raise
+                info = local_info(models / file, PINS[name])  # a repository since removed from the Hub
             rev = info["sha"]
             license_ = (info.get("cardData") or {}).get("license")
             bos = eos = None

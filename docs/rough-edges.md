@@ -204,10 +204,39 @@ Expected: `references/` is a standing store that no slice or milestone cleanup t
 
 Still lost: `qwen2-oracles/corpus256.i32le` (pinned `095ed5e2`, no recorded offset);
 `ComponentRunnerExl3Gpu.Corpus256Scores*` skip as `reference input lost` while it is absent.
-Also lost: `qwen-image-2.1/native/ref1` (`latents_init.bf16`, `reference.json`), whose
-recipe (`docs/experiments/qwen-image-native/README.md`) needs the
-`llmp-image-reference:20260922` container, absent on both Sparks, and the staged
-`Qwen/Qwen-Image-2.1` checkpoint (`ImageGenerationGpu` skips as `reference absent` while it is absent; M6 F23).
+Restored 2026-12-17 (M6 F23): `qwen-image-2.1/native/ref1`, regenerated on `spark` by the
+committed recipe (`docs/experiments/qwen-image-native/README.md`: the unmodified
+`image-reference/Dockerfile` rebuilt as `llmp-image-reference:20260922`, image ID
+`sha256:ee772c98…`, not the lost `700d6668…` (a rebuild's layers and timestamps differ);
+every pinned package in `requirements.txt` matches
+`pip freeze`; `Qwen/Qwen-Image-2.1@790c9263` staged for the run and removed after),
+then copied to `spark-b`. `reference.py` itself checks the image against the
+baseline: `pixels_match_baseline` true (RGB SHA-256 `7d00b052…`), 14 dropped
+tokens, CUDA peak 51.3 GB. `latents_init.bf16` is
+`eb7333893ca0409a100955e5305482bb9de8225ee3c21d33fd01fd6c16c042bd`, equal to the
+digest recorded in swap.md, m35-component-numerics and m3-final-swap; all 102
+files match `reference.json`'s hashes (`reference.json` itself,
+`5074ca49…`, carries run timings and so differs per run). The standing
+test inputs on both Sparks are 104 files in `ref1/`.
+With `ref1` back, `ImageGenerationGpu` runs again on `spark-b` (it skipped as `reference
+absent` before) and fails 6 of 7 cases at current main (`~/src/llmp-m6-mb`; the seventh,
+`ImportedQ4…`, skips: its Q4_K_M artifact is absent): four with `image source index identity
+differs`, one with `the grown workspace is not where the active model puts it`, and
+`PublishedCompositionMatchesFrozenPixels` with pixels `5b50e57c…` against the frozen
+`c516212f…` (pinned 2026-11-30, when the suite was 11/11). The noise equals its recorded
+digest, so these come from code since the pin, not from the restored input (open: M6 F42).
+Restored the same day, `chat-templates/` on both Sparks (38 templates, 696 of 722
+renderings, as the README records; `ChatCorpus` 4/4 pass): fetched on the workstation
+(the Sparks lack the tokenizer-reference venv: transformers 5.12.1, Jinja2 3.1.6,
+Python 3.12) with the four `local` entries' templates read from the archive's GGUF
+headers and `spark`'s `Qwen3.8-Flash-Next-NVFP4@925d7be6`. The recipe was broken:
+`collect.py fetch` took each repository's head, not its pinned revision, so six
+templates came back different from the corpus (`qwen3.8-flash-next`, `qwen3.8-27b`,
+`gemma-4-26b-a4b-it-fp8`, `mistral-small-4-119b`, `phi-4`, `smollm3-3b`), and the
+removed `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` repository failed its metadata call.
+`collect.py` now pins every entry's revision (`PINS`), falls back to the local
+checkout for a removed repository, and reads `HF_TOKEN` for the metadata call only.
+All 38 SHA-256 prefixes equal the README's table.
 Restored 2026-12-17 on both Sparks from their committed recipes, tensors byte-equal to
 the committed provenance: `m35-audio3-e4b-hf` (`vision_mtmd_golden.sh hf-encode`/`pack-hf`)
 and `m35-p4-audio-hft`, `-hft2`, `-hft3` (`audio_gemma4_golden.sh`). The recipe's
