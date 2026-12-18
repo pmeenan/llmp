@@ -55,8 +55,8 @@ namespace cfg = llmp::config;
 namespace en = llmp::engine;
 namespace rt = llmp::runtime;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 
 struct Profile {
@@ -301,7 +301,6 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     entry.overrides["history_rows"] = std::int64_t{0};
     life->config.models.push_back(std::move(entry));
     life->options.diagnostic_budget_cap_bytes = kExecutionCap;
-    life->options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     // Both arms run these prompts: SoloControls alone, Prompts joined.
     for (std::uint32_t owner = 0; owner < profile().slots; ++owner)
       life->prompts[owner] = Tokens(owner, 7 + owner);
@@ -1152,7 +1151,6 @@ TEST(DenseGrammarServingGpu, JsonSchemaMultiTokenConstrainedGeneration) {
 
   rt::ServingOptions options;
   options.diagnostic_budget_cap_bytes = kExecutionCap;
-  options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
   std::unique_ptr<std::FILE, decltype([](std::FILE* f) {
                     if (f != nullptr) (void)std::fclose(f);
                   })>

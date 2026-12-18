@@ -28,6 +28,59 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-130: Under `-fno-exceptions` a failed `std::expected::value()` aborts with no message, and GPU test fixtures call it on every fence  (2026-12-18, status: worked-around)
+
+**Environment:** `spark`, GB10, a loaded `ctest -j 8` of `GgmlExtOpsTest`,
+`Dsv4FastTest` and `CudaPagedNodeTest` (job `m6-fb4-stest2`, 2026-12-17).
+
+`GgmlExtOpsTest.FusedMulMatQAddMatchesSeparateMmqAndAdd` ended "Subprocess
+aborted" after 1.03 s, once; 774 later runs passed. Its output was in a log
+deleted at cleanup, so the cause is unknown. Not reproduced on `spark-b`
+(F45): 3,398 runs in 8 parallel loops beside 161 runs of the suite's
+MMQ/fused cases (`m6-fb6-f45-loop1`), then 3,552 in 3 loops beside the whole
+suite in 6 repeated shards, 186 shard runs (`m6-fb6-f45-run2`), all passed;
+compute-sanitizer memcheck,
+racecheck and synccheck report nothing (initcheck flags 4-byte reads of
+uninitialized global memory in the Q4_K `mul_mat_q` launch, not traced
+further; no fault, and the results match). Every abort in the path it drives
+prints first: `base::Check` writes its line, GGML's `ggml_abort` prints and
+the build records GGML's CUDA errors instead of aborting
+(`ggml_support.cu`), and GGML's scratch comes from the launch context's
+pool, never `cudaMalloc`. What does not print is libstdc++: with exceptions
+off, `value()` on an error is `__builtin_abort()`. The fixture's `Finish()`
+called `Record(stream_).value()` and `Query(fence).value()`, so a device
+fault surfacing at the fence, or an event the driver could not create,
+aborted silently. The fixture now asserts on each provider result with its
+detail. About 30 other GPU test files share the pattern (`grep -l
+'Record(stream_).value()' tests/unit`).
+
+**Lesson:** in a test, check a provider or CUDA result with `ASSERT_TRUE(r)
+<< r.error().detail`, never `.value()`; and keep a loaded run's full ctest
+log (`--output-on-failure`) until its failures are triaged.
+
+## RE-128: On WSL2 a paused stream's socket takes more output about 100 ms into the pause, once  (2026-12-18, status: worked-around)
+
+**Environment:** `wsl` (WSL2 kernel `6.18.58.1-microsoft-standard-WSL2`,
+`tcp_wmem` max 4 MiB, `tcp_rmem` max 32 MiB), `cpu` build of `e7fe5014e`.
+
+`ServerTest.KeepalivesDoNotGrowAPausedReadersOutput` opens a stream whose
+client set `SO_RCVBUF` to 4 KiB and never reads, waits for the backend's
+`kPaused` phase, sleeps 100 ms, then expects no advance and no output growth
+for 200 ms. It failed every run on `wsl` (and on HEAD): 16 advances at the
+pause, 24 after. A 10 ms timeline showed the cause: about 100 ms after the
+pause the server's pending output drops by about 46 KB at once (73,578 to
+27,242 bytes; consistent with TCP's first zero-window probe at its 200 ms
+minimum timeout), the cooperative unit resumes for exactly eight advances,
+and the stream then stays paused for good (20 of 20 runs; nothing moved in
+the next 2.8 s). The workstation's kernel takes far more before the first
+pause (219 advances) and nothing after it. Nothing in the product is wrong:
+how much a socket takes, and when, is the kernel's. The test now polls until
+500 ms (past that probe) pass with no advance and no drain, within its usual
+~10 s bound, and checks the stream is still paused before it measures (F31).
+
+**Lesson:** a test of backpressure waits for the backpressure itself, over a
+window past TCP's timers, never a fixed settle time after the first stall.
+
 ## RE-127: A trace capture stopped as a response ends can miss that request's breakdown spans  (2026-12-18, status: worked-around)
 
 - **Environment:** `spark-b`, GB10, `llmp-runtime` at `e542f9345`, the management trace API (D-147) and S2's request breakdown, driven by `tools/switching_bench.py`.
@@ -69,9 +122,19 @@ narrowed to sm_121 (fix batch 5, F43/F44).
   On a host busy with other jobs it fell below 64 GiB and the suite failed at
   Start; a rerun passed. The suite now takes the automatic startup payment,
   under which the server lowers the cap to its dynamic budget (`Server::Start`),
-  so a real shortage refuses on the footprint instead. About 25 other GPU
-  suites prepay their startup beside a fixed cap (16 GiB and up); a smaller
-  cap makes the same failure rarer, not impossible.
+  so a real shortage refuses on the footprint instead. The 17 other GPU
+  suites that prepaid beside a cap of 24 GiB or more, and
+  `benchmarks/encoder_bench`, now take the automatic payment too (fix batch 6,
+  F47). Kept on the prepayment: the cases that test it or hold prepared
+  images (`gemma_engine_serving`, `qwen38_engine_serving`,
+  `image_generation`), and six suites whose 8 or 12 GiB cap is a bound they
+  test against (`kokoro`, `whisper`, `qwen3_tts_base`, `_predictor`,
+  `_speech`, whose 8 GiB caught F34, and `vision_inkling`): the automatic
+  parser loan (about 9 GB) does not fit under them, and raising them would
+  loosen that bound. A host whose dynamic budget is under 8 to 12 GiB lacks
+  the memory those suites need, so their refusal there is a real shortage.
+  `vision_qwen`'s tower fixtures prepay only when `LLMP_TEST_TOWER_CAP_GIB`
+  sets a discrete arm's cap (8 GiB on the RTX 3080 Ti), for the same reason.
 
 **Lesson:** build a test's pressure from what the node reports after
 charging, not from one reading before, and never give a test a fixed budget

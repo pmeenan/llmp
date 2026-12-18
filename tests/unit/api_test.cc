@@ -7733,14 +7733,33 @@ TEST_F(ServerTest, KeepalivesDoNotGrowAPausedReadersOutput) {
   ASSERT_TRUE(llmp::runtime::http::WriteAll(
       slow, Post(Chat("pour", R"(,"stream":true,"max_tokens":2000)"))));
   ASSERT_TRUE(WaitFor([&] { return BackendHealth().phase == llmp::runtime::Phase::kPaused; }));
-  // Let the socket's final writes settle, then observe several keepalive
-  // intervals with no reader. Comments must not grow the pending buffer.
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  const std::size_t pending = server_->output_bytes();
+  // Generation stops for good only once the socket and the kernel's
+  // buffers behind it take no more. How much they take, and when, is the
+  // host's: on WSL2 the first zero-window probe (TCP's 200 ms minimum
+  // timeout after the window closed) drains another ~46 KB about 100 ms
+  // into the pause, and eight more advances run before it pauses for good
+  // (F31, RE-128). So wait, polling, until a window past that probe
+  // (500 ms, 500 keepalive intervals) sees no advance and no drain; the
+  // stream must still be paused then (not finished), and stay so while
+  // more intervals pass with no reader. Comments must not grow the
+  // pending buffer.
+  using Clock = std::chrono::steady_clock;
+  unsigned advances = cooperative_->advances.load();
+  std::size_t pending = server_->output_bytes();
+  Clock::time_point quiet_since = Clock::now();
+  ASSERT_TRUE(WaitFor([&] {
+    const unsigned now_advances = cooperative_->advances.load();
+    const std::size_t now_pending = server_->output_bytes();
+    if (now_advances != advances || now_pending < pending) quiet_since = Clock::now();
+    advances = now_advances;
+    pending = now_pending;
+    return Clock::now() - quiet_since >= std::chrono::milliseconds(500);
+  }));
+  ASSERT_EQ(BackendHealth().phase, llmp::runtime::Phase::kPaused);
   ASSERT_GT(pending, options.intake.stream_buffer);
-  const unsigned advances = cooperative_->advances.load();
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   EXPECT_EQ(cooperative_->advances.load(), advances);
+  EXPECT_EQ(BackendHealth().phase, llmp::runtime::Phase::kPaused);
   EXPECT_LE(server_->output_bytes(), pending);
   (void)::close(slow);
   ASSERT_TRUE(WaitFor([&] { return cooperative_->destroyed.load() == 1; }));

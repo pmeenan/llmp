@@ -57,8 +57,7 @@ namespace cfg = llmp::config;
 namespace rt = llmp::runtime;
 namespace golden = llmp::test_support::golden;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 constexpr std::string_view kExperiment = "m35-p6a-qwen3-tts";
 constexpr std::string_view kTalker =
@@ -226,7 +225,6 @@ class Qwen3TtsTalkerGpu : public ::testing::Test {
     entry.overrides["max_slots"] = std::int64_t{2};
     config_.models = {entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

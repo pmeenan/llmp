@@ -84,8 +84,7 @@ namespace gd = llmp::test_support::golden;
 namespace json = llmp::base::json;
 namespace chat = llmp::chat;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 40ULL << 30U;
 constexpr std::string_view kExperiment = "m35-p3a-vision";
 
@@ -313,7 +312,6 @@ class VisionServingGpu : public ::testing::Test {
     config_.models = {llm, away};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
     options_.diagnostic_hold_reads = &hold_;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

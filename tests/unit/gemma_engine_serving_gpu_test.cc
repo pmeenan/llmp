@@ -3317,6 +3317,124 @@ TEST_P(GemmaEngineServingGpu, PartialSwitchDisplacesOnlySelectedWeightsAndReturn
   EXPECT_TRUE(life->server->RetireRequestBranches(*model, true).references_retired);
 }
 
+// M6 P2 (F19): the room for a model's activation counts its own plans and
+// graphs as used now. A returns after sitting idle through many reclaims
+// while B served, so its plans' own stamps halve their chance of reuse
+// 64 times and would make them nearly free to take; B's weights were used
+// at B's last request. The room for A's return takes B's weights, not the
+// plans A's prewarm and first output are about to run again.
+TEST_P(GemmaEngineServingGpu, AReturningModelsAgedPlansStayWhileOtherWeightsCoverItsRoom) {
+  LLMP_SKIP_UNLESS_PUBLISHED("gemma2", "gemma3");
+  auto other = life->config.models.front();
+  other.name = "other";
+  other.artifact = GetParam() == 2 ? gemma3 : gemma2;
+  other.overrides["context"] = std::int64_t{4096};
+  life->config.models.push_back(other);
+  // The capacity as PartialSwitchDisplacesOnlySelectedWeightsAndReturnsExact
+  // sizes it: B fits only by displacing part of A, and A's return only by
+  // displacing part of B.
+  ASSERT_TRUE(Start());
+  const auto weight_bytes = [&](const rt::Served& served) {
+    std::uint64_t bytes = 0;
+    EXPECT_TRUE(life->server->node().Call(
+        [&]() -> rt::Status {
+          for (const auto extent : served.weights())
+            bytes += life->server->node().catalog().Describe(extent)->descriptor.size.value();
+          return {};
+        },
+        "summing a model's weight bytes"));
+    return bytes;
+  };
+  const std::uint64_t a_bytes = weight_bytes(*model);
+  const std::uint64_t b_bytes = weight_bytes(*life->server->Find("other"));
+  std::uint64_t occupancy = 0;
+  ASSERT_TRUE(life->server->node().Call(
+      [&]() -> rt::Status {
+        occupancy = life->server->node()
+                        .catalog()
+                        .OccupancyOf(life->server->node().domain())
+                        .Total()
+                        .value();
+        return {};
+      },
+      "measuring the outgoing model's occupancy"));
+  ASSERT_GT(a_bytes, 0U);
+  ASSERT_TRUE(Retire());
+  constexpr std::uint64_t kTwoMiB = std::uint64_t{2} << 20U;
+  // The fixed 32 MiB startup prepayment: the automatic parser loan (about
+  // 9 GB) would not fit under a cap this small.
+  life->options.diagnostic_startup_host_bytes = 32ULL << 20U;
+  life->options.diagnostic_budget_cap_bytes =
+      (occupancy + b_bytes - (a_bytes / 2)) / kTwoMiB * kTwoMiB;
+  const auto started = Start();
+  ASSERT_TRUE(started) << started.error();
+  auto* peer = dynamic_cast<rt::Llm*>(life->server->Find("other"));
+  ASSERT_NE(peer, nullptr);
+  // A runner report's unsigned field.
+  const auto field = [](const rt::Llm& l, std::string_view name) {
+    const std::string extra = l.extra();
+    const std::string key = std::format(R"("{}":)", name);
+    const auto at = extra.find(key);
+    EXPECT_NE(at, std::string::npos) << key;
+    std::uint64_t value = 0;
+    if (at != std::string::npos)
+      std::from_chars(extra.data() + at + key.size(), extra.data() + extra.size(), value);
+    return value;
+  };
+  const auto reclaimed = [&](const rt::Llm& l) {
+    return field(l, "reclaimed_plans") + field(l, "reclaimed_graphs");
+  };
+  const auto prefill = [&](rt::Llm& l, std::size_t tokens) {
+    std::vector<std::int32_t> prompt(tokens, 818);
+    prompt.front() = 2;
+    const std::array<rt::Llm::Branch*, 1> on{*l.branch(0)};
+    ASSERT_TRUE(life->server->SelectRequestBranches(l, on));
+    ASSERT_TRUE(on[0]->Clear());
+    std::vector<float> head;
+    ASSERT_TRUE(on[0]->Prefill(prompt, head));
+    // Its weights' use is recorded here, at the request's end.
+    EXPECT_TRUE(life->server->RetireRequestBranches(l, true).references_retired);
+  };
+  // A plans more shapes than its floor (the newest plans one step holds at
+  // once, kept whatever their age) keeps: those past it are what an aged
+  // stamp would expose. The floor keeps the plan that crosses it too, so A
+  // plans until two average plans lie past it.
+  const auto past_floor = [&] {
+    const std::uint64_t plans = field(*model, "plans");
+    const std::uint64_t host = field(*model, "plan_host_bytes");
+    const std::uint64_t kept = field(*model, "plan_floor");
+    return plans != 0 && host > kept && host - kept >= 2 * (host / plans);
+  };
+  for (const std::size_t tokens :
+       {6U, 40U, 96U, 200U, 450U, 900U, 1300U, 1700U, 2100U, 2500U, 2900U, 3300U, 3700U}) {
+    prefill(*model, tokens);
+    if (past_floor()) break;
+  }
+  ASSERT_TRUE(past_floor()) << model->extra();
+  const std::uint64_t a_plans = field(*model, "plans");
+
+  rt::SwapParts there;
+  ASSERT_TRUE(life->server->Activate(*peer, there));
+  ASSERT_TRUE(life->server->FinishSwap(there));
+  ASSERT_FALSE(model->residency().active);
+  prefill(*peer, 6);  // what B's requests need, made room for now
+  // A sits idle through many reclaims while B serves, and B's last request
+  // (which needs no more room) records its weights' use after them.
+  for (int i = 0; i < 64; ++i) llmp::memory::RaiseReclaimInflation(0.0);
+  const std::uint64_t reclaims = llmp::memory::ReclaimsTaken();
+  prefill(*peer, 6);
+  ASSERT_EQ(llmp::memory::ReclaimsTaken(), reclaims);
+  const std::uint64_t a_reclaimed = reclaimed(*model);
+  ASSERT_EQ(field(*model, "plans"), a_plans);
+
+  rt::SwapParts back;
+  ASSERT_TRUE(life->server->Activate(*model, back));
+  ASSERT_TRUE(life->server->FinishSwap(back));
+  EXPECT_GT(back.evicted_weight_bytes, 0U);  // the room was made, from B's weights
+  EXPECT_EQ(reclaimed(*model), a_reclaimed);
+  EXPECT_EQ(field(*model, "plans"), a_plans);
+}
+
 // The whole-model control (D-036, D-055): a switch takes every one of the
 // outgoing model's weights through the same swap transaction, records them
 // as displaced, and the return reloads them all, exactly.

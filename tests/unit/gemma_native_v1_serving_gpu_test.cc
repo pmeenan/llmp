@@ -43,12 +43,9 @@ namespace cfg = llmp::config;
 namespace en = llmp::engine;
 namespace rt = llmp::runtime;
 
-constexpr std::uint64_t kResultBytes = 32ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
-// Two runs (spilled and not) * two owners * (prefill + four generated rows +
-// continuation).
-static_assert(24ULL * 262208 * sizeof(float) + (2ULL << 20U) <= kResultBytes);
 
 struct Profile {
   const char* name;
@@ -153,10 +150,6 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     // (no prefill_chunk override).
     life->config.models.push_back(std::move(entry));
     life->options.diagnostic_budget_cap_bytes = kExecutionCap;
-    // The full rows and a conservative spill page-cache bound are paid
-    // before Start opens the artifact. There is no external parse.
-    // Normal runtime admission still pays compiler, device and pinned copies.
-    life->options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     life->generate.max_tokens = 4;
     life->generate.stop = false;
     life->generate.keep_logits = true;

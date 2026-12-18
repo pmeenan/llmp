@@ -235,35 +235,52 @@ class GgmlExtOpsTest : public ::testing::Test {
   void UnequalOwnerPaddingControl(std::int64_t heads, std::int64_t d, float q_scale, float k_scale,
                                   std::uint32_t softcap, const char* label, const char* tag);
   void SetUp() override {
-    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
-    stream_ = execution_->CreateStream().value();
+    auto execution = llmp::providers::cuda::OpenDeviceExecution(0);
+    ASSERT_TRUE(execution.has_value()) << execution.error().detail;
+    execution_ = std::move(*execution);
+    auto stream = execution_->CreateStream();
+    ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+    stream_ = *stream;
+    stream_made_ = true;
     const std::uint64_t workspace = Allocate(kWorkspace);
     auto launch = LaunchContext::Create(0, *execution_, stream_,
                                         {.base = workspace, .size = Bytes(kWorkspace)});
     ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
     launch_ = std::move(*launch);
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    auto arena = TensorArena::Create(512);
+    ASSERT_TRUE(arena.has_value()) << arena.error().detail;
+    arena_ = std::make_unique<TensorArena>(std::move(*arena));
   }
 
   void TearDown() override {
-    Finish();
-    launch_.reset();
-    ASSERT_TRUE(execution_->DestroyStream(stream_).has_value());
+    // SetUp may have failed before the device opened or its stream existed.
+    if (stream_made_) {
+      Finish();
+      launch_.reset();
+      EXPECT_TRUE(execution_->DestroyStream(stream_).has_value());
+    }
     for (void* pointer : device_) {
       EXPECT_EQ(cudaFree(pointer), cudaSuccess);
     }
   }
 
+  // A provider failure here (a device fault surfacing at the fence, an
+  // event the driver could not create) is reported with its detail: an
+  // unchecked .value() aborts silently under -fno-exceptions (RE-130).
   void Finish() {
-    const auto fence = execution_->Record(stream_).value();
+    const auto fence = execution_->Record(stream_);
+    ASSERT_TRUE(fence.has_value()) << "recording the stream's fence: " << fence.error().detail;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     FenceState state = FenceState::kPending;
-    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
-           std::chrono::steady_clock::now() < deadline) {
+    while (true) {
+      const auto queried = execution_->Query(*fence);
+      ASSERT_TRUE(queried.has_value()) << "querying the stream's fence: " << queried.error().detail;
+      state = *queried;
+      if (state != FenceState::kPending || std::chrono::steady_clock::now() >= deadline) break;
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     ASSERT_EQ(state, FenceState::kComplete);
-    ASSERT_TRUE(execution_->Release(fence).has_value());
+    ASSERT_TRUE(execution_->Release(*fence).has_value());
   }
 
   std::uint64_t Allocate(std::size_t bytes) {
@@ -279,7 +296,9 @@ class GgmlExtOpsTest : public ::testing::Test {
   // tensors' device memory stays bound until TearDown).
   void FreshArena() {
     Finish();
-    arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+    auto arena = TensorArena::Create(512);
+    ASSERT_TRUE(arena.has_value()) << arena.error().detail;
+    arena_ = std::make_unique<TensorArena>(std::move(*arena));
   }
 
   // Binds `tensor` to new device memory holding `data` if given (bytes).
@@ -351,6 +370,7 @@ class GgmlExtOpsTest : public ::testing::Test {
 
   std::unique_ptr<DeviceExecution> execution_;
   StreamId stream_;
+  bool stream_made_ = false;
   std::vector<void*> device_;
   std::unique_ptr<LaunchContext> launch_;
   std::unique_ptr<TensorArena> arena_;

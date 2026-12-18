@@ -50,8 +50,7 @@ namespace sp = llmp::spec;
 namespace gd = llmp::test_support::golden;
 namespace chat = llmp::chat;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kTowerCap = 32ULL << 30U;
 
 struct CloseFile {
@@ -187,7 +186,6 @@ struct TowerHarness {
     entry.composition = llmp::test::Publish(store, llmp::test::Render(comp)).filename().string();
     config.models = {entry};
     options.diagnostic_budget_cap_bytes = kTowerCap;
-    options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log.reset(std::tmpfile());
     server = std::make_unique<rt::Server>(config, roles, options, log.get());
     if (auto s = server->Start(true); !s) return std::unexpected(s.error());

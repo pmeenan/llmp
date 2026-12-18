@@ -149,8 +149,8 @@ int main(int argc, char** argv) {
   roles.spill = spill;
   roles.state = state;
   rt::ServingOptions options;
+  // At most this budget, and within the node's measured one (D-102).
   options.diagnostic_budget_cap_bytes = 32ULL << 30U;
-  options.diagnostic_startup_host_bytes = (64ULL << 20U) + (4ULL << 30U);
   if (tf32_attn) {
     llmp::planner::Policy p;
     p.numerical_candidates.push_back(llmp::ir::NumericalChange::kTf32Attention);

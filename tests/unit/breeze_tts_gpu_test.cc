@@ -38,8 +38,7 @@ namespace cfg = llmp::config;
 namespace rt = llmp::runtime;
 namespace golden = llmp::test_support::golden;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 24ULL << 30U;
 constexpr std::string_view kBreeze =
     "BreezeBlue/Breeze-TTS-2@3e28c5151381a722f1d8661b4118c298caa77aa4";
@@ -114,7 +113,6 @@ class BreezeTtsGpuTest : public ::testing::Test {
     entry.composition = last.substr(space + 1, 64);
     config_.models = {entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

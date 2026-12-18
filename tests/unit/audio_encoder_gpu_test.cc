@@ -58,8 +58,7 @@ namespace sp = llmp::spec;
 namespace au = llmp::test_support::audio;
 namespace chat = llmp::chat;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 constexpr std::string_view kMmproj = "mmproj-BF16.gguf";
 constexpr std::string_view kGgufRepo = "unsloth/gemma-4-E4B-it-GGUF";
@@ -156,7 +155,6 @@ class AudioEncoderGpu : public ::testing::Test {
     entry.composition = composed;
     config_.models = {entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
   }
@@ -455,7 +453,6 @@ TEST(Qwen3OmniAudioGpu, MatchesUpstreamPyTorchAudioTower) {
   roles.state = state;
   rt::ServingOptions opts;
   opts.diagnostic_budget_cap_bytes = kExecutionCap;
-  opts.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
   std::unique_ptr<std::FILE, CloseFile> log_file(std::tmpfile());
   auto server = std::make_unique<rt::Server>(config, roles, opts, log_file.get());
   auto started = server->Start(true);

@@ -69,9 +69,8 @@ namespace gd = llmp::test_support::golden;
 namespace chat = llmp::chat;
 namespace json = llmp::base::json;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
 // The model: ~10 GiB of weights resident and short prompts (a 4,096 context).
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 constexpr std::string_view kRepo = "unsloth/gemma-4-E4B-it-GGUF";
 constexpr std::string_view kInstruction =
@@ -236,7 +235,6 @@ class MediaMixedGpu : public ::testing::Test {
     entry.overrides["context"] = std::int64_t{4096};
     config_.models = {entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     if (log_ == nullptr) return "no log";
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

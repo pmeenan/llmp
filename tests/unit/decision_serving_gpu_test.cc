@@ -98,8 +98,7 @@ constexpr std::string_view kP1cClefQ8 =
 // for Clef-Flash and Clef alike,
 // written from the reference runs (p1-ref4-*), before the native ones.
 const std::vector<std::size_t> kGgufCompared{0, 1, 2, 3, 5};
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 64ULL << 30U;
 
 // An exchange that admits, or refuses, and cancels at a swap or once its
@@ -324,7 +323,6 @@ class DecisionServingGpu : public ::testing::Test {
       options_.diagnostic_prompts_alone = std::string_view(alone) == "1";
       std::printf("arm: prompts %s\n", *options_.diagnostic_prompts_alone ? "alone" : "joined");
     }
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_ = std::tmpfile();
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
     const auto started = server_->Start(true);

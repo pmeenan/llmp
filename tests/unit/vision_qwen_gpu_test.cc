@@ -99,16 +99,23 @@ namespace gd = llmp::test_support::golden;
 namespace json = llmp::base::json;
 namespace chat = llmp::chat;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 60ULL << 30U;
 // The tower fixtures' cap: the GB10's 60 GiB, or, for a run on a discrete
 // device's smaller memory (VEncFA's RTX 3080 Ti arm), LLMP_TEST_TOWER_CAP_GIB.
-std::uint64_t TowerExecutionCap() {
+std::uint64_t TowerCapGiB() {
   const char* gib = std::getenv("LLMP_TEST_TOWER_CAP_GIB");  // NOLINT(concurrency-mt-unsafe)
-  const auto value = gib == nullptr ? 0 : std::strtoull(gib, nullptr, 10);
+  return gib == nullptr ? 0 : std::strtoull(gib, nullptr, 10);
+}
+std::uint64_t TowerExecutionCap() {
+  const auto value = TowerCapGiB();
   return value == 0 ? kExecutionCap : value << 30U;
 }
+// A discrete arm's cap (8 GiB on the RTX 3080 Ti) is below the automatic
+// startup's parser loan (about 9 GB, RE-112), so that arm prepays a fixed
+// startup instead; the GB10 default takes the automatic payment, whose cap
+// follows the dynamic budget (RE-126).
+constexpr std::uint64_t kTowerStartupBytes = (64ULL << 20U) + (4ULL << 30U);
 constexpr std::string_view kTower = "m35-p3b1-tower";
 constexpr std::string_view kMrope = "m35-p3b1-mrope";
 constexpr std::uint32_t kWidth = 5120;  // the merger's rows (the text model's width)
@@ -381,7 +388,7 @@ class QwenTowerGpu : public ::testing::Test {
         llmp::test::Publish(store_, llmp::test::Render(composition)).filename().string();
     config_.models = {entry, control, half_pixel, column_merge};
     options_.diagnostic_budget_cap_bytes = TowerExecutionCap();
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
+    if (TowerCapGiB() != 0) options_.diagnostic_startup_host_bytes = kTowerStartupBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
   }
@@ -964,7 +971,6 @@ class QwenVisionLlmGpu : public ::testing::Test {
     llm.encoders = {*vision};
     config_.models = {llm};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());

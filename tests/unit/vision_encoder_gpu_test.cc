@@ -76,8 +76,7 @@ namespace sp = llmp::spec;
 namespace gd = llmp::test_support::golden;
 namespace json = llmp::base::json;
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 constexpr std::string_view kExperiment = "m35-p3a-vision";
 
@@ -230,7 +229,6 @@ class VisionEncoderGpu : public ::testing::Test {
     config_.models.push_back(llm);
     options_.diagnostic_injected_prompts = true;
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
   }
@@ -523,7 +521,6 @@ class VisionEncoderGpuGemma4 : public ::testing::TestWithParam<Gemma4Tower> {
     quick_entry.composition = quick_composed;
     config_.models = {entry, quick_entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
   }

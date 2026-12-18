@@ -67,8 +67,7 @@ class NoExchange final : public rt::api::Exchange {
   bool Continue() override { return true; }
 };
 
-constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
+// At most this budget, and within the node's measured one (D-102).
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
 constexpr std::uint64_t kVocab = 151936;  // Qwen2.5's head rows (dense_decoder_serving_gpu_test)
 constexpr std::uint64_t kWidth = 4;       // the typed table's channels
@@ -204,7 +203,6 @@ class PipelineServingGpu : public ::testing::Test {
     llm.artifact = qwen_;
     config_.models = {pipeline, llm};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
-    options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);
   }
