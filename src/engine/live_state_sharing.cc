@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -365,26 +366,47 @@ LiveState::Status LiveState::CollectDetached(PagedNode& node) {
 std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
                                                                 std::span<const Range> blocks,
                                                                 std::uint32_t count) {
-  if (auto finished = FinishPreparation(); !finished) return Error(finished.error());
-  if (auto usable = Usable(); !usable) return Error(usable.error());
-  if (owed() || verify_rows_ != 0) return Error("publishing state a verify still owes");
-  std::vector<At> at;
-  for (const Range& range : blocks) {
-    if (range.region >= regions_.size() || !regions_[range.region].growing ||
-        range.offset % kExtent != 0 || range.bytes % kExtent != 0 || range.bytes == 0 ||
-        range.offset > regions_[range.region].bytes ||
-        range.bytes > regions_[range.region].mapped.extents.size() * kExtent - range.offset) {
-      return Error("a published block is not whole extents of a growing region");
+  return PublishIn({{this, blocks}}, node, count);
+}
+
+std::expected<catalog::ClaimId, std::string> LiveState::Publish(
+    PagedNode& node, std::span<const Range> blocks, std::uint32_t count, LiveState& also,
+    std::span<const Range> also_blocks) {
+  if (&also == this) return Error("publishing one state twice");
+  return PublishIn({{this, blocks}, {&also, also_blocks}}, node, count);
+}
+
+std::expected<catalog::ClaimId, std::string> LiveState::PublishIn(
+    std::initializer_list<std::pair<LiveState*, std::span<const Range>>> parts, PagedNode& node,
+    std::uint32_t count) {
+  std::vector<std::pair<LiveState*, At>> at;
+  for (const auto& [state, blocks] : parts) {
+    if (auto finished = state->FinishPreparation(); !finished) return Error(finished.error());
+    if (auto usable = state->Usable(); !usable) return Error(usable.error());
+    if (state->owed() || state->verify_rows_ != 0) {
+      return Error("publishing state a verify still owes");
     }
-    for (std::uint64_t i = range.offset / kExtent; i < (range.offset + range.bytes) / kExtent;
-         ++i) {
-      if (regions_[range.region].used[i] == 0) return Error("a published block is not initialized");
-      at.emplace_back(range.region, i);
+    const auto& regions = state->regions_;
+    for (const Range& range : blocks) {
+      if (range.region >= regions.size() || !regions[range.region].growing ||
+          range.offset % kExtent != 0 || range.bytes % kExtent != 0 || range.bytes == 0 ||
+          range.offset > regions[range.region].bytes ||
+          range.bytes > regions[range.region].mapped.extents.size() * kExtent - range.offset) {
+        return Error("a published block is not whole extents of a growing region");
+      }
+      for (std::uint64_t i = range.offset / kExtent; i < (range.offset + range.bytes) / kExtent;
+           ++i) {
+        if (regions[range.region].used[i] == 0)
+          return Error("a published block is not initialized");
+        at.emplace_back(state, At{range.region, i});
+      }
     }
   }
   if (at.empty()) return Error("publishing no blocks");
   std::vector<ExtentId> ids;
-  for (const auto& [ri, i] : at) ids.push_back(Holding(regions_[ri], i));
+  for (const auto& [state, where] : at) {
+    ids.push_back(state->Holding(state->regions_[where.first], where.second));
+  }
   catalog::ClaimId claim;
   auto claimed = node.Call(
       [&]() -> Status {
@@ -397,12 +419,16 @@ std::expected<catalog::ClaimId, std::string> LiveState::Publish(PagedNode& node,
       },
       "publishing state blocks");
   if (!claimed) return Error(claimed.error());
-  for (const auto& [ri, i] : at) {
-    if (!regions_[ri].aliases[i].block.valid()) regions_[ri].shared[i] = 1;
+  for (const auto& [state, where] : at) {
+    Region& r = state->regions_[where.first];
+    if (!r.aliases[where.second].block.valid()) r.shared[where.second] = 1;
   }
-  sharing_ = true;
-  share_bound_ = std::max(share_bound_, count);
-  InvalidatePlaces();
+  for (const auto& [state, blocks] : parts) {
+    if (blocks.empty()) continue;
+    state->sharing_ = true;
+    state->share_bound_ = std::max(state->share_bound_, count);
+    state->InvalidatePlaces();
+  }
   return claim;
 }
 
@@ -431,6 +457,37 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
   }
   if (!extents().empty() || !kept_extents().empty() || !detached_extents().empty()) {
     return Error("a fork adopts into an empty branch");
+  }
+  // Each copy's source (R5b3): `from` unless named, every other laid out
+  // as `from` and as usable.
+  if (!adoption.sources.empty() && adoption.sources.size() != adoption.copies.size()) {
+    return Error("a fork names one source per copy, or none");
+  }
+  if (!adoption.sources.empty() && !adoption.entry.valid()) {
+    return Error("a fork names its copies' sources only from an entry");
+  }
+  const auto source_of = [&](std::size_t k) -> LiveState* {
+    return adoption.sources.empty() || adoption.sources[k] == nullptr ? from : adoption.sources[k];
+  };
+  for (LiveState* const other : adoption.sources) {
+    if (other == nullptr || other == from) continue;
+    if (other == this) return Error("a fork copies from another branch's state");
+    if (auto usable = other->Usable(); !usable) {
+      return Error(std::format("a fork's copy source: {}", usable.error()));
+    }
+    if (other->preparing() || other->owed() || other->verify_rows() != 0) {
+      return Error("a fork's copy source is preparing or owes a verify's restore");
+    }
+    if (other->regions_.size() != regions_.size()) {
+      return Error("a fork's copy source is not laid out as its branch");
+    }
+    for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+      const Region& o = other->regions_[ri];
+      if (!o.growing || o.bytes != regions_[ri].bytes ||
+          o.mapped.extents.size() != regions_[ri].mapped.extents.size()) {
+        return Error("a fork's copy source is not laid out as its branch");
+      }
+    }
   }
   // The fork's extents: shared (mapped), private (grown), and the source
   // extents its copies read.
@@ -468,17 +525,21 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
   // From an entry, a copy may read an extent its source branch left to
   // the entry's claim (detached, still at its home place: R5b2b).
   const bool entry_fork = adoption.entry.valid();
-  std::vector<At> reads;
-  for (const Range& range : adoption.copies) {
+  // (source, region, extent) of every extent a copy reads.
+  using Read = std::pair<LiveState*, At>;
+  std::vector<Read> reads;
+  for (std::size_t k = 0; k < adoption.copies.size(); ++k) {
+    const Range& range = adoption.copies[k];
     if (range.region >= regions_.size() || !inside(regions_[range.region], range)) {
       return Error("a fork's copy is outside its layout");
     }
+    LiveState* const source = source_of(k);
     bool ok = true;
     each(range, [&](std::size_t i) {
-      const Region& f = from->regions_[range.region];
+      const Region& f = source->regions_[range.region];
       ok = ok && std::ranges::binary_search(fresh, At{range.region, i}) &&
            (f.used[i] != 0 || (entry_fork && f.detached[i] != 0));
-      reads.emplace_back(range.region, i);
+      reads.emplace_back(source, At{range.region, i});
     });
     if (!ok) return Error("a fork's copy reads or writes no initialized private extent");
   }
@@ -502,7 +563,9 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     for (const auto& [ri, i] : shared) blocks.push_back(from->Holding(from->regions_[ri], i));
   }
   std::vector<ExtentId> sources;
-  for (const auto& [ri, i] : reads) sources.push_back(from->Holding(from->regions_[ri], i));
+  for (const auto& [source, at] : reads) {
+    sources.push_back(source->Holding(source->regions_[at.first], at.second));
+  }
 
   // 1. One catalog transaction: the lookup's generations, a lease on the
   // blocks and the copies' sources, and a place per block.
@@ -532,13 +595,16 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
         // detached one only if the entry claims it. Any other is the
         // source branch's live state, the caller's to vouch for.
         if (entry) {
-          for (const auto& [ri, i] : reads) {
-            const ExtentId source = from->Holding(from->regions_[ri], i);
+          for (std::size_t k = 0; k < reads.size(); ++k) {
+            const auto& [owner, at] = reads[k];
+            const ExtentId source = sources[k];
             const auto found = std::ranges::lower_bound(entry->extents, source, {},
                                                         [](const auto& e) { return e.first; });
             const bool claimed = found != entry->extents.end() && found->first == source;
             const auto view = catalog.Describe(source);
-            if ((!claimed && from->regions_[ri].used[i] == 0) ||
+            // Named sources read the claim's extents alone.
+            if ((!claimed &&
+                 (!adoption.sources.empty() || owner->regions_[at.first].used[at.second] == 0)) ||
                 (claimed && (!view || view->content_generation != found->second))) {
               return Error("a fork's copy reads state that is not the adopted entry's");
             }
@@ -606,6 +672,9 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
           share_bound_ = std::max(share_bound_, adoption.count);
         }
         from->InvalidatePlaces();
+        for (LiveState* const other : adoption.sources) {
+          if (other != nullptr) other->InvalidatePlaces();
+        }
         return {};
       },
       "adopting shared state blocks");
@@ -715,9 +784,10 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     if (!described) return unwind(described.error());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> moves;  // (from, to)
     std::vector<std::uint64_t> lengths;
-    for (const Range& range : adoption.copies) {
+    for (std::size_t k = 0; k < adoption.copies.size(); ++k) {
+      const Range& range = adoption.copies[k];
       if (range.bytes == 0) continue;
-      moves.emplace_back(from->base(range.region) + range.offset,
+      moves.emplace_back(source_of(k)->base(range.region) + range.offset,
                          base(range.region) + range.offset);
       lengths.push_back(range.bytes);
     }

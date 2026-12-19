@@ -1788,6 +1788,9 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
   }
   // After a preemption the rebuilt state continues the generation from its
   // anchor; nothing is chosen or streamed again.
+  // A fresh generation owes its turn's entry snapshot (R5b3), re-derived
+  // from the record each time it begins (after a preemption too).
+  frame.model.WantEntrySnapshot(frame.branch, frame.resume ? 0 : frame.retention.snapshot_room);
   auto generation = frame.resume
                         ? frame.branch.ResumeGeneration(frame.prompt_session->last(), frame.options,
                                                         frame.generation)
@@ -1848,6 +1851,9 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
         std::max<std::uint64_t>(frame->model.RefusedBytes(frame->branch), kExtentBytes);
     reclaimed = server_.RelieveRefusedState(needed) >= needed || reclaimed;
   }
+  // (Every model's unpublished entry snapshots, R5b3, are among what
+  // RelieveRefusedState drops before active work waits, is set aside or
+  // is refused.)
   CapacityDecision decision = OnCapacityRefused(cohort, slots, reclaimed);
   Apply(cohort);
   if (decision.reclaim) {
@@ -1880,7 +1886,18 @@ void NodeBackend::WaitForCapacity(std::span<ChatWork* const> refused) {
   }
 }
 
+void NodeBackend::PreemptForTest(api::CooperativeBackend::Work& work) {
+  auto& frame = static_cast<ChatWork&>(work);
+  frame.wait = CapacityWait::kPreempted;
+  Preempt(frame);
+  Rebalance();  // as once its peers finish: a lone member restarts
+}
+
 void NodeBackend::Preempt(ChatWork& frame) {
+  // Its entry snapshot (R5b3) is capacity to relieve: dropped with any
+  // capture owed. Begun again before its generation, the turn wants it
+  // again (BeginChatGeneration); past its input's end, it publishes none.
+  frame.model.DropEntrySnapshot(frame.branch);
   Status finished;
   if (frame.prompt_session != nullptr) {
     // Begun again, its prompt would reuse the rows this turn ran: the
@@ -2171,8 +2188,16 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   // An offer is this admission's alone (R5b2b): none left on the branch
   // by another request reaches this one's prompt.
   model.OfferEntry(branch, 0, {}, 0, 0);
+  model.WantEntrySnapshot(branch, 0);
+  record.snapshot_room = 0;
   ServingRetention* retention = server_.retention_entries();
   if (retention == nullptr) return;
+  // A snapshot contract's entry is its state at the input's end, taken
+  // after the first token (R5b3) for a turn that publishes, within the
+  // retained-state cap (one past it would be refused at publication).
+  const auto snapshot_room = [&](RequestId id) -> std::uint64_t {
+    return model.SnapshotEntries() && retention->Publishes(id) ? retention->retained_cap() : 0;
+  };
   if (resume != nullptr) {
     // A resumption continues its one admission (its lookup counted once,
     // its record covered by any close or compaction since): the record its
@@ -2180,6 +2205,7 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
     if (auto parked = retention->Unpark(resume)) {
       record.id = parked->id;
       record.handle = std::move(parked->handle);
+      record.snapshot_room = snapshot_room(parked->id);
     }
     return;
   }
@@ -2212,6 +2238,7 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
   }
   record.id = admitted->id;
   record.handle = std::move(admitted->handle);
+  record.snapshot_room = snapshot_room(admitted->id);
   // A hit whose claim holds the entry's whole state is offered to the
   // prompt's reuse as a fork (R5b2b); anything closer it finds wins.
   const auto& hit = admitted->lookup.hit;
@@ -2228,17 +2255,27 @@ void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::Cha
 void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPrompt& rendered,
                                   bool output_only, TurnRetention& record, bool publishes,
                                   const std::shared_ptr<api::Yielded>& yielded) {
-  if (!record.id) return;
+  if (!record.id) {
+    model.DropEntrySnapshot(branch);
+    return;
+  }
   const RequestId id = *std::exchange(record.id, std::nullopt);
   ServingRetention* retention = server_.retention_entries();
-  if (retention == nullptr) return;
+  if (retention == nullptr) {
+    model.DropEntrySnapshot(branch);
+    return;
+  }
   if (yielded != nullptr) {
+    // Its entry snapshot (R5b3) goes (the yield makes room for another
+    // model): a turn resumed past its input's end publishes none.
+    model.DropEntrySnapshot(branch);
     // Not retired: tracked while its continuation waits to resume.
     retention->Park({.id = id, .handle = std::exchange(record.handle, std::nullopt)}, yielded);
     return;
   }
   // A turn that did not complete publishes nothing and releases nothing.
   if (!publishes) {
+    model.DropEntrySnapshot(branch);
     retention->Drop(id);
     return;
   }
@@ -2254,15 +2291,31 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   const bool own = !output_only && !input.empty() && history.size() >= input_end &&
                    std::ranges::equal(input, std::span(history).first(input_end));
   RestorePoints restore = model.RestorePointsFor(branch);
+  // A snapshot contract's entry taken at the input's end (R5b3) holds its
+  // whole state there, its one restore point, resting on no branch.
+  // A one-token turn never stepped: its capture is taken here (the state
+  // still at its input's end), as its first decode step would have.
+  if (own) model.CaptureEntrySnapshot(branch);
+  std::optional<PublishedBlocks> snapshot =
+      own ? model.TakeEntrySnapshot(branch, std::span(input)) : std::nullopt;
+  if (!own) model.DropEntrySnapshot(branch);
+  if (snapshot) {
+    restore = RestorePoints{
+        .rule = RestorePoints::Rule::kSnapshots, .lowest_resume = 0, .snapshots = {input_end}};
+  }
   // A continuation resumes where its input ended: a state that can only
   // resume at snapshots and has none there publishes nothing. A completed
   // turn that publishes nothing (a final or non-retaining one, or one
   // closed meanwhile, too) still retires: a final turn releases the tip it
   // continued (D-148), and nothing is claimed for it.
   const EntrySource source = model.SourceOf(branch);
-  if (!own || branch.spilled() || restore.Resume(input_end) != input_end ||
+  if (!own || (branch.spilled() && !snapshot) || restore.Resume(input_end) != input_end ||
       !retention->Publishes(id)) {
-    if (auto retired = retention->Retire(id, std::nullopt, source, {}, RetentionClock::now());
+    // An unpublished snapshot's claim ends with it (Retire drops it).
+    PublishedBlocks unpublished;
+    if (snapshot) unpublished = std::move(*snapshot);
+    if (auto retired = retention->Retire(id, std::nullopt, source, std::move(unpublished),
+                                         RetentionClock::now());
         !retired) {
       Say(log_, std::format("{}: a turn not retired: {}", model.name(), retired.error()));
     }
@@ -2271,7 +2324,9 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   // The state's whole blocks are claimed in place (no copy); the rest of
   // the entry's state stays its branch's (R3e and R5 move it).
   PublishedBlocks blocks;
-  if (auto published = model.PublishBlocks(branch); published) {
+  if (snapshot) {
+    blocks = std::move(*snapshot);
+  } else if (auto published = model.PublishBlocks(branch); published) {
     blocks = std::move(*published);
   } else {
     Say(log_, std::format("{}: an entry's blocks: {}", model.name(), published.error()));
@@ -2279,7 +2334,7 @@ void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPro
   // Snapshot restore points rest on the branch's turn checkpoints, the
   // endpoint on its live state unless a checkpoint is there too; each ends
   // the entry when it goes (ServingRetention::Verify).
-  if (restore.rule == RestorePoints::Rule::kSnapshots) {
+  if (restore.rule == RestorePoints::Rule::kSnapshots && !blocks.own) {
     const std::vector<SnapshotBacking> backings = Llm::SnapshotBackings(branch);
     for (const std::size_t at : restore.snapshots) {
       auto backing = std::ranges::find_if(backings, [&](const SnapshotBacking& b) {

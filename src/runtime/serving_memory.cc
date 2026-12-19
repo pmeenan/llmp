@@ -1769,6 +1769,9 @@ std::uint64_t Server::RelieveRefusedState(std::uint64_t needed, std::string_view
   const auto past = [over](std::uint64_t made) { return made > over ? made - over : 0; };
   const std::uint64_t want = needed > UINT64_MAX - over ? UINT64_MAX : needed + over;
   std::uint64_t freed = Reclaim(want, true, why);
+  // Unpublished entry snapshots (R5b3) before any active work is refused,
+  // waits or borrows: what dropping them freed counts as made.
+  if (freed < want) freed += DropHeldEntrySnapshots();
   if (freed >= want || !policy_.shrink_budget || configured_budget_ == 0) return past(freed);
   // Shared mode, the budget shrunk by pressure from outside: the state a
   // request holds is its own (D-050), so its growth is lent the budget back
@@ -1784,6 +1787,17 @@ std::uint64_t Server::RelieveRefusedState(std::uint64_t needed, std::string_view
   // back what was lent (the floor holds the state only once it has grown).
   lent_at_ = Clock::now();
   return past(LiftRelief(want, freed, current, budget_, configured_budget_));
+}
+
+std::uint64_t Server::DropHeldEntrySnapshots() {
+  const std::optional<std::uint64_t> before = CatalogOccupancy(node_);
+  bool dropped = false;
+  for (const auto& m : models_) {
+    if (m->llm()) dropped = static_cast<Llm&>(*m).DropHeldEntrySnapshots() || dropped;
+  }
+  if (!dropped || !before) return 0;
+  const std::optional<std::uint64_t> after = CatalogOccupancy(node_);
+  return after && *after < *before ? *before - *after : 0;
 }
 
 std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {

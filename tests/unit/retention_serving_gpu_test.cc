@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -86,7 +87,11 @@ class Capture final : public api::Exchange {
   std::optional<std::size_t> leaves_after;
   std::size_t pieces = 0;
   bool gone = false;
-  bool Next(rt::Phase, std::uint64_t) override { return !gone; }
+  std::optional<rt::Phase> phase;  // the last phase the request entered
+  bool Next(rt::Phase entered, std::uint64_t) override {
+    phase = entered;
+    return !gone;
+  }
   bool Reasoning(std::string_view) override { return !gone; }
   bool Content(std::string_view text) override {
     if (gone || (leaves_after && pieces >= *leaves_after)) {
@@ -214,6 +219,15 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   std::expected<api::Completion, api::Error> Run(const api::ChatRequest& request, Capture& exchange,
                                                  const api::Yielded* resume = nullptr,
                                                  const api::Arrival* arrival = nullptr) {
+    return RunWith(request, exchange, {}, resume, arrival);
+  }
+  // As Run, `between` called before each unit with the unit's index.
+  using Between = std::function<void(rt::service_detail::NodeBackend&,
+                                     api::CooperativeBackend::Work&, std::size_t)>;
+  std::expected<api::Completion, api::Error> RunWith(const api::ChatRequest& request,
+                                                     Capture& exchange, const Between& between,
+                                                     const api::Yielded* resume = nullptr,
+                                                     const api::Arrival* arrival = nullptr) {
     rt::service_detail::NodeBackend backend(*server, config, memory, log);
     auto started = backend.Start(api::CooperativeBackend::Request{.options = request,
                                                                   .literal = nullptr,
@@ -227,7 +241,11 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
           .status = 503, .type = "server_error", .message = "deferred", .param = "", .code = ""});
     }
     auto work = std::move(*started);
-    while (!work->terminal()) {
+    for (std::size_t units = 0; !work->terminal(); ++units) {
+      if (between) {
+        between(backend, *work, units);
+        if (work->terminal()) break;
+      }
       const std::array<api::CooperativeBackend::Work*, 1> owners{work.get()};
       if (const auto unit = backend.NextUnit(owners); !unit) {
         ADD_FAILURE() << unit.error();
@@ -915,11 +933,10 @@ namespace {
 
 // R5b2b: entries outlive their branch's state and new conversations fork
 // from them, on each dense artifact and a MoE with per-position MLA state
-// (GLM-4.7-Flash); a hybrid MoE (Qwen3.8, recurrent snapshots) is never
-// adopted from an entry: whatever it publishes ends with its branch's
-// state (R4 publishes none of these turns: a snapshot contract needs a
-// snapshot at the input's end, and its turn checkpoints are at the stable
-// boundary).
+// (GLM-4.7-Flash); R5b3: a hybrid MoE (Qwen3.8, recurrent and convolution
+// state beside full attention: a snapshot contract) publishes its entry as
+// a snapshot at the input's end, which outlives its branch and is forked
+// from at exactly its count.
 class EntryForkGpu : public DenseDecoderRetentionGpu,
                      public ::testing::WithParamInterface<const char*> {
  protected:
@@ -961,6 +978,57 @@ TEST_P(EntryForkGpu, ANewConversationForksFromAnEntryThatOutlivedItsBranchExactl
   auto done_a = Run(Ask(first), a);
   ASSERT_TRUE(done_a) << done_a.error().message;
   const auto after_a = Stats();
+  if (!Own() && llm->SnapshotEntries()) {
+    // R5b3: the entry is the state's snapshot at the input's end, claimed
+    // (its whole blocks in place, the rest copied once), resting on no
+    // branch.
+    EXPECT_EQ(after_a.published, 1U);
+    EXPECT_EQ(llm->entry_snapshots(), 1U);
+    EXPECT_GT(after_a.retained_bytes, 0U);
+    EXPECT_EQ(CatalogClaimedBytes(), after_a.retained_bytes);
+    // An unrelated conversation clears the one branch; the entry stays.
+    Capture c;
+    auto done_c = Run(Unrelated(), c);
+    ASSERT_TRUE(done_c) << done_c.error().message;
+    const auto after_c = Stats();
+    EXPECT_EQ(after_c.retained_bytes, after_a.retained_bytes) << "the entry outlives its branch";
+    EXPECT_EQ(CatalogClaimedBytes(), after_c.retained_bytes);
+    EXPECT_EQ(after_c.index.entries[kContinuation], 1U);
+    // The next turn as a new conversation forks from it at its count (the
+    // first turn's input), and prefills the rest.
+    const std::uint64_t forks = llm->entry_forks();
+    const auto request_b = Next(first, a.content);
+    Capture b;
+    auto done_b = Run(request_b, b);
+    ASSERT_TRUE(done_b) << done_b.error().message;
+    EXPECT_EQ(llm->entry_forks(), forks + 1) << "a fork from the retained snapshot";
+    EXPECT_GT(done_b->cached_tokens, 0U);
+    // No leak: the unrelated conversation answers as it did.
+    Capture c2;
+    auto done_c2 = Run(Unrelated(), c2);
+    ASSERT_TRUE(done_c2) << done_c2.error().message;
+    EXPECT_EQ(c2.content, c.content);
+    // The truth it is judged by: the same turn recomputed with nothing
+    // retained (the model's state evicted whole first). Its greedy tokens
+    // are the fork's (a state that was not the snapshot's would not keep
+    // them).
+    ASSERT_FALSE(llm->runner().slots().retired_extents().empty())
+        << "the snapshot's private part rests in a region of its own";
+    auto evicted = server->EvictPaged(*llm, /*weights=*/false);
+    ASSERT_TRUE(evicted) << evicted.error();
+    EXPECT_EQ(Stats().index.entries[kContinuation], 0U);
+    EXPECT_EQ(Stats().retained_bytes, 0U);
+    EXPECT_TRUE(llm->runner().slots().retired_extents().empty())
+        << "no block an ended entry held stays resident";
+    Capture b_ref;
+    auto done_ref = Run(request_b, b_ref);
+    ASSERT_TRUE(done_ref) << done_ref.error().message;
+    EXPECT_EQ(done_ref->cached_tokens, 0U) << "recomputed";
+    EXPECT_EQ(b.content, b_ref.content) << "the fork continues as a recompute does";
+    std::printf("%s: snapshot entry of %u tokens forked; fork \"%s\", recompute \"%s\"\n",
+                GetParam(), done_b->cached_tokens, b.content.c_str(), b_ref.content.c_str());
+    return;
+  }
   if (!Own()) {
     // A snapshot contract's entries rest on their branch: whatever its
     // turns published (a restore point at an input's end, its turn
@@ -1033,8 +1101,236 @@ TEST_P(EntryForkGpu, ANewConversationForksFromAnEntryThatOutlivedItsBranchExactl
 // An offered entry is forked only where it reuses the most of the prompt:
 // a longer shared-prefix checkpoint over the same tokens wins (reuse takes
 // the longest valid source, whichever kind).
+// R5b3: a snapshot contract's turn snapshots its input's end before its
+// first token; cut short there (its client gone mid-decode), on the
+// cohort path and the serial one, it publishes nothing and its snapshot's
+// claim and region go with it.
+TEST_P(EntryForkGpu, ASnapshotOfATurnCutShortEndsWithIt) {
+  if (Own() || !llm->SnapshotEntries()) GTEST_SKIP() << "snapshot contracts only";
+  const auto before = Stats();
+  for (const bool serial : {false, true}) {
+    Capture left;
+    auto request = Ask(LongMessage(serial ? 2 : 1));
+    request.max_tokens = 32;
+    left.leaves_after = 1;
+    auto done = serial ? RunSerial(request, left) : Run(request, left);
+    ASSERT_TRUE(done) << done.error().message;
+    ASSERT_TRUE(left.gone) << "the client left mid-decode";
+    EXPECT_EQ(Stats().published, before.published) << "an incomplete turn published";
+    EXPECT_EQ(CatalogClaimedBytes(), 0U) << "no claim outlives its turn";
+  }
+  EXPECT_EQ(llm->entry_snapshots(), 2U) << "each turn snapshotted its input's end";
+  llm->runner().slots().CollectRetiredState();
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty()) << "its region collected";
+}
+
+// R5b3: a publishing turn's snapshot is taken after its first token, off
+// that token's path, and gives way to its turn: a preemption before it
+// (mid-prompt) takes it once the turn begins again; one after it drops it
+// at once and the turn publishes no snapshot entry; past the retained-
+// state cap none is taken; a client gone at its first token copies
+// nothing; a one-token turn takes it at retirement.
+TEST_P(EntryForkGpu, ASnapshotFollowsTheFirstTokenAndGivesWayToItsTurn) {
+  if (Own() || !llm->SnapshotEntries()) GTEST_SKIP() << "snapshot contracts only";
+  rt::ServingRetention* entries = server->retention_entries();
+  ASSERT_NE(entries, nullptr);
+  ASSERT_EQ(Stats().retained_bytes, 0U);
+  const auto ask = [&](std::uint32_t set) {
+    auto request = Ask(LongMessage(set));
+    request.max_tokens = 16;
+    return request;
+  };
+  // Preempted after its capture: the snapshot's claim goes at once.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    bool preempted = false;
+    std::uint64_t held = 0, after = 0;
+    Capture a;
+    auto done = RunWith(ask(3), a, [&](auto& backend, auto& work, std::size_t) {
+      if (preempted || llm->entry_snapshots() == snapshots || work.terminal()) return;
+      held = CatalogClaimedBytes();
+      backend.PreemptForTest(work);
+      after = CatalogClaimedBytes();
+      preempted = true;
+    });
+    ASSERT_TRUE(done) << done.error().message;
+    ASSERT_TRUE(preempted) << "the turn ran past its capture";
+    EXPECT_GT(held, after) << "the preemption dropped the snapshot's claim";
+    EXPECT_EQ(llm->entry_snapshots(), snapshots + 1) << "taken once, never again";
+    Capture c;
+    ASSERT_TRUE(Run(Unrelated(), c));
+    EXPECT_EQ(Stats().retained_bytes, 0U) << "no snapshot entry: only its branch's, now gone";
+    EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  }
+  // Preempted mid-prompt, before its first token: begun again, it takes
+  // its snapshot once and publishes it, resting on no branch.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    bool preempted = false;
+    Capture a;
+    auto done = RunWith(ask(4), a, [&](auto& backend, auto& work, std::size_t unit) {
+      if (preempted || unit != 1 || a.pieces != 0 || work.terminal()) return;
+      EXPECT_EQ(llm->entry_snapshots(), snapshots) << "nothing taken before the first token";
+      backend.PreemptForTest(work);
+      preempted = true;
+    });
+    ASSERT_TRUE(done) << done.error().message;
+    std::printf("preempted mid-prompt: %s\n", preempted ? "yes" : "no (one prompt unit)");
+    EXPECT_EQ(llm->entry_snapshots(), snapshots + 1);
+    EXPECT_EQ(Stats().published, published + 1);
+    Capture c;
+    ASSERT_TRUE(Run(Unrelated(), c));
+    EXPECT_GT(Stats().retained_bytes, 0U) << "the snapshot entry outlives its branch";
+  }
+  // A one-token turn never steps: its retirement takes the snapshot.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    Capture a;
+    auto request = Ask(LongMessage(5));
+    request.max_tokens = 1;
+    auto done = Run(request, a);
+    ASSERT_TRUE(done) << done.error().message;
+    EXPECT_EQ(llm->entry_snapshots(), snapshots + 1);
+    EXPECT_EQ(Stats().published, published + 1);
+  }
+  // A client gone at its first token: nothing copied, nothing published.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    Capture gone;
+    gone.leaves_after = 0;
+    auto done = Run(ask(6), gone);
+    ASSERT_TRUE(done) << done.error().message;
+    ASSERT_TRUE(gone.gone);
+    EXPECT_EQ(llm->entry_snapshots(), snapshots) << "no copy for a client that left";
+    EXPECT_EQ(Stats().published, published);
+  }
+  // Past the retained-state cap: no snapshot, the turn completes.
+  {
+    entries->set_retained_cap(2 * kExtent, rt::RetentionClock::now());
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    Capture a;
+    auto done = Run(ask(7), a);
+    ASSERT_TRUE(done) << done.error().message;
+    EXPECT_FALSE(a.content.empty());
+    EXPECT_EQ(llm->entry_snapshots(), snapshots) << "a snapshot past the cap is never taken";
+    Capture c;
+    ASSERT_TRUE(Run(Unrelated(), c));
+    EXPECT_EQ(Stats().retained_bytes, 0U);
+    EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  }
+  llm->runner().slots().CollectRetiredState();
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty());
+}
+
+// R5b3 (second review): memory pressure and a snapshot. A generation that
+// fits where generation and snapshot do not completes, its snapshot never
+// taken and no entry published; and a snapshot held when a refused
+// request asks the node for room (Server::RelieveRefusedState, every
+// refused path's) is dropped once the reclaim order falls short, the turn
+// completing with no entry.
+TEST_P(EntryForkGpu, ASnapshotGivesWayToMemoryPressure) {
+  if (Own() || !llm->SnapshotEntries()) GTEST_SKIP() << "snapshot contracts only";
+  rt::ServingRetention* entries = server->retention_entries();
+  ASSERT_NE(entries, nullptr);
+  auto& node = server->node();
+  const std::uint64_t budget = node.budget().value();
+  const std::uint64_t cap = entries->retained_cap();
+  const auto occupied = [&]() {
+    const auto o = rt::CatalogOccupancy(node);
+    EXPECT_TRUE(o.has_value());
+    return o.value_or(0);
+  };
+  const auto ask = [&](std::uint32_t set) {
+    auto request = Ask(LongMessage(set));
+    request.max_tokens = 16;
+    return request;
+  };
+  const auto clear_entries = [&]() {
+    entries->set_retained_cap(0, rt::RetentionClock::now());
+    entries->set_retained_cap(cap, rt::RetentionClock::now());
+    llm->runner().slots().CollectRetiredState();
+  };
+  // A publishing turn of this shape: what its snapshot's copies take (the
+  // occupancy across the unit that took it), its plans and graphs made.
+  std::uint64_t copies = 0;
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    std::uint64_t last = 0;
+    Capture a;
+    auto done = RunWith(ask(10), a, [&](auto&, auto&, std::size_t) {
+      const std::uint64_t now = occupied();
+      if (copies == 0 && llm->entry_snapshots() != snapshots && now > last) copies = now - last;
+      last = now;
+    });
+    ASSERT_TRUE(done) << done.error().message;
+    ASSERT_EQ(llm->entry_snapshots(), snapshots + 1);
+    ASSERT_GT(copies, kExtent) << "a snapshot copies its private part";
+    std::printf("a snapshot's copies: %.1f MiB\n", static_cast<double>(copies) / (1U << 20U));
+  }
+  clear_entries();
+  // The budget at the generation's start leaves it half the copies: the
+  // generation fits, the snapshot beside it does not.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    bool squeezed = false;
+    Capture a;
+    auto done = RunWith(ask(11), a, [&](auto&, auto&, std::size_t) {
+      if (squeezed || a.phase != rt::Phase::kDecode || llm->entry_snapshots() != snapshots) return;
+      const std::uint64_t room = (occupied() + (copies / 2) + kExtent - 1) / kExtent * kExtent;
+      ASSERT_TRUE(node.SetBudget(llmp::base::Bytes(room)));
+      squeezed = true;
+    });
+    ASSERT_TRUE(node.SetBudget(llmp::base::Bytes(budget)));
+    ASSERT_TRUE(squeezed) << "the generation began and took its snapshot in one unit";
+    ASSERT_TRUE(done) << done.error().message;
+    EXPECT_FALSE(a.content.empty());
+    EXPECT_EQ(llm->entry_snapshots(), snapshots) << "no room for the snapshot beside its turn";
+    EXPECT_EQ(Stats().published, published) << "no snapshot, no entry";
+  }
+  clear_entries();
+  // A snapshot held when a refused request asks for room the order cannot
+  // make: dropped, the turn completing with no entry.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    bool relieved = false;
+    std::uint64_t held = 0, after = 0;
+    Capture a;
+    auto done = RunWith(ask(12), a, [&](auto&, auto& work, std::size_t) {
+      if (relieved || llm->entry_snapshots() == snapshots || work.terminal()) return;
+      // A need the order's selection cannot cover (all of it or nothing).
+      std::uint64_t need = copies;
+      while (need < (std::uint64_t{64} << 30U) &&
+             rt::ServerTestAccess::Plan(*server, need).covered()) {
+        need *= 2;
+      }
+      held = occupied();
+      (void)server->RelieveRefusedState(need);
+      after = occupied();
+      relieved = true;
+    });
+    ASSERT_TRUE(relieved) << "the turn ran past its capture";
+    ASSERT_TRUE(done) << done.error().message;
+    EXPECT_FALSE(a.content.empty());
+    EXPECT_GE(held, after + (copies / 2)) << "the held snapshot's copies freed";
+    EXPECT_EQ(llm->entry_snapshots(), snapshots + 1) << "taken once, never again";
+    EXPECT_EQ(Stats().published, published) << "its snapshot dropped, no entry";
+  }
+  clear_entries();
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  EXPECT_EQ(Stats().retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  llm->runner().slots().CollectRetiredState();
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty());
+}
+
 TEST_P(EntryForkGpu, ALongerSharedPrefixCheckpointWinsOverAnOfferedEntry) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries fork at their count";
   Capture a;
   auto done_a = Run(Ask(LongMessage()), a);
   ASSERT_TRUE(done_a) << done_a.error().message;
@@ -1083,7 +1379,7 @@ TEST_P(EntryForkGpu, ALongerSharedPrefixCheckpointWinsOverAnOfferedEntry) {
 // A drop of the idle branch (the reclaim order's, the sweep's) ends even
 // the entries that own their state: their blocks free with the drop.
 TEST_P(EntryForkGpu, ADroppedIdleBranchEndsItsOwnEntries) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries rest on no branch";
   Capture a;
   auto done_a = Run(Ask(LongMessage()), a);
   ASSERT_TRUE(done_a) << done_a.error().message;
@@ -1099,7 +1395,7 @@ TEST_P(EntryForkGpu, ADroppedIdleBranchEndsItsOwnEntries) {
 // clears, neither alone frees anything, so the reclaim order takes them
 // as one candidate and frees the blocks.
 TEST_P(EntryForkGpu, EntriesSharingTheirBlocksAreReclaimedTogether) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries rest on no branch";
   const std::string first = LongMessage();
   Capture a;
   auto done_a = Run(Ask(first), a);
@@ -1130,7 +1426,7 @@ TEST_P(EntryForkGpu, EntriesSharingTheirBlocksAreReclaimedTogether) {
 // keeps an old one alive, nor ends with it), the shared blocks freed with
 // the last of them.
 TEST_P(EntryForkGpu, ConversationsForkedFromOneEntryAreReclaimedApart) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries rest on no branch";
   const std::string first = LongMessage();
   Capture a;
   auto done_a = Run(Ask(first), a);
@@ -1175,7 +1471,7 @@ TEST_P(EntryForkGpu, ConversationsForkedFromOneEntryAreReclaimedApart) {
 // An offer is its admission's alone: one left on the branch (a request
 // cancelled before its prompt began) never reaches another request.
 TEST_P(EntryForkGpu, AnOfferLeftOnTheBranchReachesNoOtherRequest) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries fork at their count";
   Capture c;
   auto done_c = Run(Unrelated(), c);
   ASSERT_TRUE(done_c) << done_c.error().message;
@@ -1199,7 +1495,7 @@ TEST_P(EntryForkGpu, AnOfferLeftOnTheBranchReachesNoOtherRequest) {
 // chat template's preamble, which a fork would reuse), in ABBA rounds
 // (LLMP_ENTRY_FORK_ROUNDS, default 2).
 TEST_P(EntryForkGpu, TimesTheFirstTokenOfAForkFromAnEntryAgainstRecompute) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not forked";
+  if (!Own()) GTEST_SKIP() << "per-position entries only; snapshot entries fork at their count";
   // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
   const char* env = std::getenv("LLMP_ENTRY_FORK_ROUNDS");
   const int rounds = env != nullptr ? std::max(1, std::atoi(env)) : 2;
@@ -1290,7 +1586,7 @@ class EntrySpillGpu : public EntryForkGpu {
 };
 
 TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   ASSERT_NE(server->entry_store(), nullptr) << "the service opens its entry store";
   ASSERT_TRUE(llm->has_entry_store());
   const std::string first = LongMessage();
@@ -1399,7 +1695,7 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
 // an unclaimed block's writer appends in place unseen by its content
 // generation, catalog.h).
 TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1456,7 +1752,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
 // positions of each K and V tensor (Qwen2.5 0.5B's 8,192 fill no block
 // here, so every block of its entries is private and written).
 TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1495,7 +1791,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
 // stays on the store). Before R5b2d it was asked for its whole
 // footprint: the first entry was deleted for bytes it never wrote.
 TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   if (!std::string_view(GetParam()).starts_with("llama")) {
     GTEST_SKIP() << "its entries fill no whole block here: every block is new";
   }
@@ -1547,7 +1843,7 @@ TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
 // deleted at startup, not adopted to hold S_spill until its restore
 // refuses it.
 TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -1575,7 +1871,7 @@ TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
 // device copy: the entry ends (integrity failure) and the prompt is
 // prefilled from its start.
 TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1618,7 +1914,7 @@ TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
 // nothing appends in place past them; those rows are zero in the slot, and
 // the entry still restores exactly.
 TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1689,7 +1985,7 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
 // the entries it spills first: with room for the write-back alone, the
 // entry that outlived its branch is dropped (`spill full`), not written.
 TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -1716,7 +2012,7 @@ TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
 // charge goes back (Server::RefundDeleted) and it is not counted written
 // (D-055), only the newer conversation's write-back and the entry's slots.
 TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   ASSERT_TRUE(server->TearDown());
   config.models.front().overrides["max_slots"] = std::int64_t{2};
   server = std::make_unique<rt::Server>(config, roles, options, log);
@@ -1780,7 +2076,7 @@ TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
 // R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)
 // the take drops the entry, its reason `write budget`; nothing is written.
 TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
   ASSERT_TRUE(server->TearDown());
   config.memory.spill_write_gib_per_day = {0, true};
   server = std::make_unique<rt::Server>(config, roles, options, log);

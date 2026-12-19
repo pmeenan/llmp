@@ -692,9 +692,8 @@ and its DSpark twin (32,768 cells, a 20,005-token peer; one exclusive job
 on `spark-b`, 2026-12-19) pass: the fork maps blocks, its head, four
 tokens' logits and every stage's settled state are bit-identical to the
 source's own continuation, and the source's clear moves off with the
-fork's mapping kept and the moved slot's head an unmoved slot's. DeepSeek's entries are still not adopted
-(snapshot contracts, R5b2b): a fork from an entry needs the rings'
-snapshot kept with it.
+fork's mapping kept and the moved slot's head an unmoved slot's. DeepSeek's entries are adopted since R5b3
+(snapshot entries, below): its rings' snapshot is kept with the entry.
 
 **As built (R5b2b, 2026-12-18): entries outlive their source and are
 forked from.** *The private part, claimed in place.* For a stage whose
@@ -716,7 +715,7 @@ extent. A model with drafter stages, or a stage with any snapshot item
 (rings, recurrent, compressed), publishes as before (whole blocks only,
 none with drafters): a snapshot contract has no validated restore from an
 entry, so its entries are never adopted and still end with their branch's
-state. *Outliving.* The branch's loss (`SourceChange::kLost`: a clear, a
+state (until R5b3's snapshot entries, below; drafter stages still). *Outliving.* The branch's loss (`SourceChange::kLost`: a clear, a
 release, a restore's rewind, a fork over it) no longer ends such an
 entry: it leaves the branch (`ServingRetention`'s `attached` cleared; the
 lookup then names no source) with its claim, and the branch's clear or
@@ -755,7 +754,7 @@ state; `ForkEntry` takes that sealed count and refuses an `m` past it
 (the private extent's later rows are a later turn's). A fork whose
 private copies rest in more than one region (a shorter fork of an
 already-forked entry whose tensors' cells differ in size) is refused and
-recomputes: R5b3. Serving offers a hit whose claim holds its whole state to the
+recomputes (until R5b3, below: each copy from where it lies). Serving offers a hit whose claim holds its whole state to the
 request's prompt (`Llm::OfferEntry`, the prefix's XXH3-128 checked again
 at use); `ReusePrompt` forks from it (`ForkEntryFor`, reuse `retained
 entry`) only when it reuses more of the prompt than every other source
@@ -801,6 +800,98 @@ build): forked from the entry against recomputed, Llama 3.2 1B Q4_K_M
 [133.88, 145.14] (5.4x); Qwen2.5 0.5B FP16 (5,542) 26.81 ms [26.18,
 70.39] against 183.04 ms [182.03, 211.27] (6.8x); EXL3 4.0 (5,542)
 24.55 ms [22.78, 59.92] against 128.85 ms [127.38, 183.18] (5.2x).
+
+**As built (R5b3, 2026-12-19): snapshot entries; nested forks across
+regions.** *Snapshot entries.* A snapshot contract (one stage of state
+blocks whose items are not all per-position cells: Qwen3.8's recurrent
+and convolution state beside its full attention, DeepSeek V4's raw
+window, compressor rings and blocks under construction beside its
+compressed caches; `Llm::SnapshotEntries`) publishes its entry as a
+snapshot at the input's end. Admission asks for one when the turn would
+publish (`TurnRetention::snapshot_room`: the retained-state cap the
+entry must fit, re-derived each time the turn's fresh generation begins,
+after a preemption or a yield before it too; `Llm::WantEntrySnapshot`).
+The snapshot stays off the first token's path: once that token is out,
+before the first decode step changes the state (`Llm::
+CaptureEntrySnapshot` at the head of a scalar step, a generation wave
+and a mixed wave; at retirement for a one-token turn that never steps),
+`Llm::SnapshotEntryFor` takes it, and `SlotLifecycle::
+SnapshotEntry` takes one claim over the extents shareable at that count,
+left in place and sealed (the branch's guard raised to it, as `Publish`
+does), and the rest of the footprint there (`ForkCopies`: the committed
+cells of tail extents and the mutable snapshot, the rest zero), copied
+device to device into a region holder of its own (`FreeHolder`, `Adopt`
+with no block mapped); `LiveState::Publish` over two states makes the one
+claim, and the holder's discard leaves its extents detached to it (a
+retired region, collected once the entry ends). The branch is unchanged
+and generates on. At retirement the snapshot of exactly the input
+(position and XXH3-128 checked) is the entry's state
+(`Llm::TakeEntrySnapshot`): `own`, its `count` the input's end, its one
+restore point; any other path drops it (a non-publishing turn, a new
+prompt on the branch, an idle branch's collection, a preemption, a yield,
+a request freed unretired, teardown). A client gone at the first token
+copies nothing; one past the cap is never taken (`SnapshotEntry`'s
+`max_bytes`, before any copy); and unpublished snapshots, every model's,
+are dropped when the reclaim order falls short, before active work waits,
+is set aside, borrows the budget back or is refused
+(`Server::RelieveRefusedState`, which every refused path asks:
+`Server::DropHeldEntrySnapshots`). Such an entry rests
+on no branch from its publication (`ServingRetention`'s `attached` false:
+the branch's spill, refusal or end never concerns it; a swap or eviction
+ends it, `Departs`), and a hit offers it at its count, where `ForkEntry`
+forks it (a snapshot contract only at exactly its count; a shorter one is
+refused: no state of it). The entry store does not take one yet
+(`EntryExtents` refuses: dropped under pressure; R5b2e's store format
+covers per-position state). *Nested forks across regions.* A fork from
+an entry resolves each copy's source from the extent it reads
+(`ForkEntry` splits copies at extents; `Adoption::sources`, every source
+leased in `Adopt`'s one transaction; named sources read only extents
+the entry claims, at the contents it sealed, so a live state of another
+history laid out alike is refused), so
+a shorter fork of an already-forked entry whose tensors' cells differ in
+size, its private part resting partly in the first branch's blocks and
+partly in the second's own copies, forks instead of recomputing.
+Tests: `SnapshotEntryTest` (fake backend: a KV-plus-recurrent layout's
+snapshot forks byte-exact at its count after its source appended and
+rewrote its recurrent state, and after the source cleared; a shorter
+fork refused; the region collected once the entry ends; a snapshot of
+a branch forked from another snapshot, both sources run on and cleared;
+a snapshot through its source's spill and restore);
+`NestedEntryForkTest` (two tensors of 512- and 1,024-byte cells: a fork at
+5,000 of an entry forked at 7,000 copies one tensor's tail from each
+region, byte-exact); `ServingRetentionTest
+.ASnapshotEntryRestsOnNoBranchAndOffersItsCount`; on GB10,
+`Qwen38ForkGpu.AnEntrySnapshotAtTheInputsEndForksExactly` and
+`Dsv4EngineTarget.AnEntrySnapshotOfItsCompressedStateForksExactly` (the
+fork's head, four tokens' logits and, for DeepSeek, every stage's
+settled state bit-identical to the source's own continuation after the
+source ran another conversation), and `EntryForkGpu` on Qwen3.8 (the
+next turn as a new conversation forks from the snapshot; its greedy
+tokens are a recompute's; no leak into an unrelated turn; eviction leaves
+nothing; `ASnapshotOfATurnCutShortEndsWithIt`: a turn whose client
+leaves after its first token, on the cohort and the serial path, leaves
+no claim; `ASnapshotFollowsTheFirstTokenAndGivesWayToItsTurn`: a
+preemption after the capture drops its claim at once and the turn
+publishes no snapshot entry, one mid-prompt takes it once when the turn
+begins again, a one-token turn takes it at retirement, a client gone at
+its first token copies nothing, and none is taken past the cap);
+`ForkStateTest.NamedCopySourcesReadOnlyTheEntrysClaim`. A snapshot no
+turn retires is dropped by the next prompt on its branch, the idle
+branch's collection, a serial turn's early return and the server's
+teardown (`Llm::DropEntrySnapshots`). Where its cost lands, on GB10
+(`Qwen38ForkGpu.TimesWhereAnEntrySnapshotsCostLands`,
+`Dsv4EngineTarget.TimesWhereAnEntrySnapshotsCostLands`: interleaved ABBA
+publishing and non-publishing turns, medians, n = 6 and 4 per arm): the
+first token is not delayed (Qwen3.8 GGUF at 5,000 tokens 2,822.7 against
+2,820.1 ms; DeepSeek V4 at 20,005 18,052.9 against 18,036.4 ms); the
+first inter-token interval takes it (47.1 against 30.1 ms, +17.1; 70.6
+against 47.6 ms, +23.0) and the whole turn grows by 26.8 and 47.3 ms; a
+short follow-up turn, itself publishing, shows the same interval cost
+(+15.6, +22.5 ms) and a first token 4.9 and 4.7 ms later. The snapshot
+call itself averages 12.1 ms (Qwen3.8) and 18.2 ms (DeepSeek). Its private part is
+whole 2 MiB extents per tensor tail (146 MiB a Qwen3.8 entry at 5,000
+tokens, 342 MiB a DeepSeek V4 one at 20,005); copying only the used
+cells, and pooling holder regions, are R5b4's.
 
 ### Operations
 
@@ -992,3 +1083,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R5b2e | Entry spill and restore I/O on the storage lane (`TaskContext::SubmitStorage`, `engine::FileTransfers`: pinned staging slots, transfers pipelined, the claim held until every write retires, unproven ranges quarantined to restart), `spill::Holding` for the plan's holds; the R5b2a residuals' fork half (a spilled source's blocks its last fork's spill leaves with no holder credited and released) | LLM, CORE | R5b2d |
 | R5b2f | Per-slot conversations onto the store (one durable format, the per-slot files retired, `SourceChange::kSpilled` onto store blocks); a block two resident holders share credited when both spill in one take | LLM, CORE | R5b2e |
 | R3e3 | In-request owner rewinds traced (no product path writes below the share bound; the guard's refusal stays the answer, the requirements for a future in-request move recorded); DeepSeek V4's compressed contract verified under peer forks and moves (its models test); its entries' adoption (snapshot contracts) follows | LLM | R3e2b |
+| R5b3 | Snapshot entries: a one-stage snapshot contract's (Qwen3.8 hybrid, DeepSeek V4's compressed ring) turn snapshots its state at the input's end (`SlotLifecycle::SnapshotEntry`: shared blocks claimed in place, `ForkCopies` copied once into a region holder, one claim over both), published `own` with its count and forked at exactly that count; nested forks across regions (`Adoption::sources`) | LLM, CORE | R5b2b, R3e3 |
+| R5b4 | Drafter stages (per-stage claims), shared-prefix checkpoints as entries over blocks (`PublishPrefix`), snapshot entries on the entry store (spill and restore of the holder's private part) | LLM, CORE | R5b3, R5b2e |

@@ -924,6 +924,24 @@ class Llm : public Served {
       std::uint64_t spilled = 0;
     };
     std::optional<EntryOffer> entry_offer_;
+    // R5b3: the request publishes an entry, so a snapshot contract's state
+    // is snapshotted at its input's end: the room (the retained-state cap
+    // the entry must fit; 0: none) its turn's next fresh generation takes
+    // off the branch (WantEntrySnapshot) ...
+    std::uint64_t entry_snapshot_room_ = 0;
+    // ... the capture that generation owes, once its first token is out
+    // and before its first decode step changes the state (or at its
+    // retirement, a turn that never steps) ...
+    std::uint64_t entry_snapshot_pending_ = 0;
+    // ... and the snapshot (SlotLifecycle::SnapshotEntry): its claim over
+    // the state at `position` (the prompt's first `position` tokens hash to
+    // `prefix`), until the request's retirement publishes it or drops it.
+    struct EntrySnapshot {
+      StateHandle claim = 0;
+      std::size_t position = 0;
+      base::Xxh3Digest prefix{};
+    };
+    std::optional<EntrySnapshot> entry_snapshot_;
     Paged paged_;
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
@@ -1734,6 +1752,45 @@ class Llm : public Served {
   // nothing closer (ForkEntryFor).
   void OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
                   std::size_t reuse, std::size_t sealed, std::uint64_t spilled = 0);
+  // R5b3: whether this model's entries are snapshots (one stage of state
+  // blocks whose contract is no per-position state alone: rings,
+  // recurrent, compressed), published at an input's end (SnapshotEntryFor)
+  // rather than claimed in place at retirement (PublishBlocks).
+  bool SnapshotEntries() const;
+  // The next fresh generation begun on `branch` (BeginGeneration, not a
+  // resumption) snapshots its state at its input's end, when
+  // SnapshotEntries, within `room` bytes (the retained-state cap; 0: no
+  // snapshot): off the first token's path, once that token is out and
+  // before the first decode step (CaptureEntrySnapshot).
+  void WantEntrySnapshot(Branch& branch, std::uint64_t room) { branch.entry_snapshot_room_ = room; }
+  // The snapshot of the state's positions (an input's end: every row
+  // prefilled, nothing generated in the state), within `room` bytes,
+  // replacing any earlier one; a refusal (room, a busy slot) only
+  // logged, the turn then publishes nothing.
+  void SnapshotEntryFor(Branch& branch, std::uint64_t room = UINT64_MAX);
+  // A capture its fresh generation owes (WantEntrySnapshot), taken now:
+  // before its first decode step, or at its retirement when it never
+  // stepped (one token). Nothing once the state moved past the input.
+  void CaptureEntrySnapshot(Branch& branch);
+  // At retirement: the snapshot at `input`'s end, as the entry's
+  // published state (its claim, extents, count; `own`), taken off the
+  // branch; none when it holds no snapshot of exactly `input`.
+  std::optional<PublishedBlocks> TakeEntrySnapshot(Branch& branch,
+                                                   std::span<const std::int32_t> input);
+  // Any snapshot not taken: its claim dropped, its region collected; and
+  // any capture wanted or owed, forgotten (a preemption, a yield, a turn
+  // that publishes nothing).
+  void DropEntrySnapshot(Branch& branch);
+  // Every branch's (the server's teardown: a turn parked or abandoned
+  // after its snapshot never retires, and no claim may outlive it).
+  void DropEntrySnapshots();
+  // Before active work is refused for capacity: every snapshot taken and
+  // not yet published dropped (an entry lost, recomputed later), their
+  // regions collected. Whether any was.
+  bool DropHeldEntrySnapshots();
+  std::uint64_t entry_snapshots() const { return entry_snapshots_; }
+  // Wall seconds the snapshots took (tests, telemetry).
+  double entry_snapshot_seconds() const { return entry_snapshot_seconds_; }
   // R5b2c (runtime/entry_spill.cc): the entry spill store retained entries
   // move onto under pressure, and its write budget (the server's; null:
   // entries are dropped, never spilled). `ended` ends the retention entries
@@ -2589,6 +2646,8 @@ class Llm : public Served {
   EntryClaimsHook entry_claims_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
+  std::uint64_t entry_snapshots_ = 0;  // R5b3: snapshots taken at an input's end
+  double entry_snapshot_seconds_ = 0;
   spill::SpillStore* entry_store_ = nullptr;
   memory::SpillWriteBudget* entry_writes_ = nullptr;
   StoreEndedHook store_ended_;
@@ -3561,8 +3620,15 @@ class Server {
   // workspace (VisionLlm::encoder_bytes) is relieved the same way, the
   // budget lent for a request's transient scratch, which the floor does
   // not hold (a later shrink may take it back once the request is done).
+  // Short after the order, before any lending, every model's entry
+  // snapshots taken and not yet published (R5b3) go: an entry lost is only
+  // recomputed later, so no active work waits or is refused while one is
+  // held (DropHeldEntrySnapshots).
   std::uint64_t RelieveRefusedState(std::uint64_t needed,
                                     std::string_view why = "conversation state refused");
+  // Every model's unpublished entry snapshots (Llm::DropHeldEntrySnapshots)
+  // dropped and their regions collected; the occupancy that freed.
+  std::uint64_t DropHeldEntrySnapshots();
   // Room for a request's work that is not state (a scoring batch's head
   // rows, Llm::RoomReclaim; docs/runtime-serving.md "The reclaim order").
   // First an earlier activation's release tail lands (as a swap's room

@@ -439,15 +439,30 @@ class SlotLifecycle {
   // shareable at `positions` are mapped (the claim's blocks), the rest of
   // the footprint copied from the entry's private part (its claimed
   // extents past the last whole block: committed rows below its count,
-  // which no later write of its branch reaches) device to device; cells
-  // from `positions` on are zero. Only a single-stage layout whose state
-  // is per position (PerPositionOnly): any shorter prefix of it is exact;
-  // a snapshot contract has no validated restore from an entry and is
-  // refused. `sealed` is the entry's own count (the rows its claim
+  // which no later write of its branch reaches) device to device, each
+  // copy from the region holding its extent (R5b3: a nested fork's private
+  // part may rest in several); cells from `positions` on are zero. One
+  // stage of state blocks: a per-position layout (PerPositionOnly) forks
+  // at any prefix; a snapshot contract only at `sealed` (its entry's
+  // SnapshotEntry). `sealed` is the entry's own count (the rows its claim
   // sealed): a fork past it is refused, since its private extents may hold
   // a later turn's rows there. Outcomes as Fork's (a gone entry is a miss).
   Status ForkEntry(std::uint32_t index, catalog::ClaimId entry, std::uint32_t positions,
                    std::uint32_t sealed);
+  // R5b3: a snapshot contract's entry (rings, recurrent, compressed
+  // state), published at `index`'s positions (an input's end): one claim
+  // over the extents shareable there, left in place and sealed (the
+  // slot's guard raised to its positions), and the rest of its footprint
+  // there, copied into a region of its own (ForkCopies: committed cells
+  // and the mutable snapshot, the rest zero), which the claim then holds
+  // alone (detached, a retired region collected once the entry ends).
+  // ForkEntry at exactly its count restores it; the slot is unchanged.
+  // One stage of state blocks, resident, usable and settled; the held
+  // request ends for the copies and opens again. Refused before any copy
+  // when the extents its claim would hold (shared and copied) pass
+  // `max_bytes` (the retained-state cap the entry must fit).
+  std::expected<catalog::ClaimId, std::string> SnapshotEntry(std::uint32_t index,
+                                                             std::uint64_t max_bytes = UINT64_MAX);
   // R5b2c: a retained entry's state as the entry store takes it, from
   // wherever its claim's extents live (as ForkEntry finds them): each
   // extent of its footprint at `sealed` (its own count; one stage of
@@ -698,6 +713,10 @@ class SlotLifecycle {
   // under its temporary name for CommitMoves or UndoMoves; the place given.
   std::expected<LiveState*, std::string> MoveOff(Slot& slot, std::size_t stage,
                                                  LiveState::SpillPlace* name_later = nullptr);
+  // A free region holder of `stage` (none of its blocks held, nothing
+  // used), made (spill file in `directory`, places pinned) when none is.
+  std::expected<LiveState*, std::string> FreeHolder(std::size_t stage,
+                                                    const std::filesystem::path& directory);
   // A region holder no slot will use: its regions released (no
   // reservation, catalog extent or host charge left), or kept for teardown
   // where that cleanup is not proven.

@@ -47,6 +47,8 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
     if (slot >= seen.size() || std::exchange(seen[slot], true))
       return Error("mixed causal dispatch repeats a branch");
   }
+  // R5b3: any entry snapshot owed, before any unit is prepared.
+  for (auto* session : generations) CaptureEntrySnapshot(session->branch_);
   struct PromptBoundary {
     std::span<PromptSession* const> sessions;
     explicit PromptBoundary(std::span<PromptSession* const> s) : sessions(s) {}

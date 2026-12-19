@@ -254,17 +254,23 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   Llm::Branch& branch = l.default_branch();
   const bool output_only = max_tokens == 0 || (resume != nullptr && resume->generation.stopped);
   struct Retained {
-    explicit Retained(NodeBackend& owner) : owner(owner) {}
+    Retained(NodeBackend& owner, Llm& model, Llm::Branch& branch)
+        : owner(owner), model(model), branch(branch) {}
     Retained(const Retained&) = delete;
     Retained& operator=(const Retained&) = delete;
     Retained(Retained&&) = delete;
     Retained& operator=(Retained&&) = delete;
     ~Retained() {
-      if (record.id) owner.DropRetention(*record.id);
+      if (!record.id) return;
+      owner.DropRetention(*record.id);
+      // Its snapshot at the input's end (R5b3) is no one's either.
+      model.DropEntrySnapshot(branch);
     }
     NodeBackend& owner;
+    Llm& model;
+    Llm::Branch& branch;
     TurnRetention record;
-  } retained(*this);
+  } retained(*this, l, branch);
   AdmitRetention(l, branch, request, rendered, /*literal=*/false, resume,
                  resume != nullptr ? nullptr : exchange.arrival(), retained.record);
   const auto retire = [&](bool publishes, const std::shared_ptr<api::Yielded>& yielded) {
@@ -440,6 +446,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
         !exchange.Next(Phase::kDecode, 0)) {
       return {};  // the state holds what ran; the exchange answers for why
     }
+    // A fresh generation owes the turn's entry snapshot (R5b3).
+    l.WantEntrySnapshot(branch, resume != nullptr ? 0 : retained.record.snapshot_room);
     auto generated = l.Generate(last, options, generation, resume != nullptr);
     // Any refusal by the request's tool or grammar constraint (no allowed
     // candidate, a token or forced span outside it) is this request's alone,

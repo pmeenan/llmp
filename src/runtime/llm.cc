@@ -1935,7 +1935,9 @@ bool Llm::CapacityRefused(const Branch& branch) const {
 }
 
 bool Llm::ReclaimFor(const Branch& branch) {
-  return capacity_reclaim_ && capacity_reclaim_(branch);
+  if (capacity_reclaim_ && capacity_reclaim_(branch)) return true;
+  // R5b3: unpublished entry snapshots go before the step is refused.
+  return DropHeldEntrySnapshots();
 }
 
 bool Llm::sampling(const Branch& branch) const {

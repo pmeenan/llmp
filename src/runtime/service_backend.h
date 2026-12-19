@@ -42,6 +42,11 @@ inline std::uint32_t ServingPrefixBoundary(std::uint32_t prefix_boundary) noexce
 struct TurnRetention {
   std::optional<RequestId> id;
   std::optional<std::string> handle;
+  // R5b3: the room its entry snapshot may take (the retained-state cap),
+  // when the turn publishes on a snapshot contract's model; 0: none. Each
+  // fresh generation the turn begins (again, after a preemption or a
+  // yield before it) wants its capture from this.
+  std::uint64_t snapshot_room = 0;
 };
 
 class NodeBackend final : public api::Backend, public api::CooperativeBackend {
@@ -127,7 +132,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       base::Check(retired, "a cooperative chat owner was freed before retirement");
       // Every path that neither retired nor parked its record (refused,
       // failed before retirement) leaves the ledger here (M6 R4).
-      if (retention.id) owner.DropRetention(*retention.id);
+      if (retention.id) {
+        owner.DropRetention(*retention.id);
+        // Its entry snapshot (R5b3) is no one's either.
+        model.DropEntrySnapshot(branch);
+      }
     }
     ChatWork(const ChatWork&) = delete;
     ChatWork& operator=(const ChatWork&) = delete;
@@ -409,6 +418,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   static bool AwaitingMedia(const api::CooperativeBackend::Work& work);
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual") override;
+  // Tests: `work` (a chat member) set aside as the capacity policy's
+  // preemption sets it (WaitForCapacity), then begun again as when its
+  // peers finish (Rebalance).
+  void PreemptForTest(api::CooperativeBackend::Work& work);
 
  private:
   struct Lane;

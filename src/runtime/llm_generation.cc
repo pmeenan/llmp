@@ -72,6 +72,10 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
                  !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
                  std::cmp_greater_equal(*chosen, logit_width_)))
     return Error("the prompt token does not satisfy the generation output contract");
+  // R5b3: an entry snapshot this turn wants is this generation's to owe,
+  // a fresh one's only (a resumption's state is past its input's end).
+  const std::uint64_t snapshot_room = std::exchange(branch.entry_snapshot_room_, 0);
+  branch.entry_snapshot_pending_ = 0;
   if (options.max_tokens == 0) {
     return Error("generation needs a positive token budget");
   }
@@ -100,6 +104,11 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
   if (auto began = session->Begin(last, resume, chosen); !began) {
     session->Close();
     return std::unexpected(began.error());
+  }
+  // Taken once the first token is out, before the first decode step
+  // changes the state (CaptureEntrySnapshot), off that token's path.
+  if (!resume && snapshot_room != 0 && SnapshotEntries()) {
+    branch.entry_snapshot_pending_ = snapshot_room;
   }
   return session;
 }
@@ -663,6 +672,7 @@ void Llm::GenerationSession::EndRefused() {
 }
 
 Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
+  model_.CaptureEntrySnapshot(branch_);  // R5b3: before the state moves on
   auto step = PrepareStep(defer_capacity);
   if (!step) {
     if (out_.cancelled && ran_) return {};
@@ -780,6 +790,8 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
     }
     selected[slot] = true;
   }
+  // R5b3: any entry snapshot owed, before any step is prepared.
+  for (GenerationSession* session : sessions) CaptureEntrySnapshot(session->branch_);
   std::vector<PreparedGeneration> prepared;
   prepared.reserve(sessions.size());
   const auto fail_cohort = [&](const std::string& error) {

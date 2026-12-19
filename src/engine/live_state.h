@@ -43,6 +43,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -320,6 +321,16 @@ class LiveState {
     // read `from`'s detached extents (left to the claim), and every extent
     // they read must be the entry's, at the contents it sealed.
     std::span<const catalog::ExtentId> blocks{};
+    // R5b3: per range of `copies`, the state it reads (laid out as `from`;
+    // null: `from`), or empty: `from` for all. A fork from an entry whose
+    // private part rests in several regions (a shorter fork of an
+    // already-forked entry, its tensors' cells of several sizes) reads
+    // each from where it lies; every source is leased in the one
+    // transaction. Named sources need `entry`, and every extent a copy
+    // reads must be the entry's, at the contents it sealed (a live state
+    // of another history laid out alike is refused); unnamed, `from`'s
+    // live rows are its caller's to vouch for.
+    std::span<LiveState* const> sources{};
     std::uint32_t stream = 0;
     // If given, whether a refusal was the private extents' growth refused
     // for capacity (Use's `over_budget`): a miss the caller may retry once
@@ -339,6 +350,14 @@ class LiveState {
   std::expected<catalog::ClaimId, std::string> Publish(PagedNode& node,
                                                        std::span<const Range> blocks,
                                                        std::uint32_t count = kUnboundedShare);
+  // R5b3: one claim over these extents and `also`'s `also_blocks` (both
+  // laid out alike): a snapshot entry's private part, copied here, beside
+  // the whole blocks it leaves in its source branch (sealed there, the
+  // source's guard raised to `count`).
+  std::expected<catalog::ClaimId, std::string> Publish(PagedNode& node,
+                                                       std::span<const Range> blocks,
+                                                       std::uint32_t count, LiveState& also,
+                                                       std::span<const Range> also_blocks);
   // The copy-on-write guard, before a job writes `writes`: an extent it
   // maps from another branch is first copied into private backing (its
   // place unmapped, its own extent grown and the block's bytes copied
@@ -617,6 +636,10 @@ class LiveState {
   };
   using At = std::pair<std::size_t, std::size_t>;  // (region, extent)
   catalog::ExtentId Holding(const Region& r, std::size_t i) const;
+  // Publish over one or more states' whole used extents: one claim.
+  static std::expected<catalog::ClaimId, std::string> PublishIn(
+      std::initializer_list<std::pair<LiveState*, std::span<const Range>>> parts, PagedNode& node,
+      std::uint32_t count);
   static void SizeTables(Region& r);
   // The aliases at `at` unmapped on the VMM lane, in runs, and their places
   // removed: gone from the books, used no more. An unknown outcome, or a

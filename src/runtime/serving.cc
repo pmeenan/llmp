@@ -2094,6 +2094,8 @@ Status Server::TearDown() {
       if (m->llm()) {
         static_cast<Llm&>(*m).set_source_change({});
         static_cast<Llm&>(*m).set_entry_claims({});
+        // A snapshot no turn retired (R5b3): its claim ends here too.
+        static_cast<Llm&>(*m).DropEntrySnapshots();
       }
     }
     if (retention_entries_) retention_entries_->ReleaseClaims();

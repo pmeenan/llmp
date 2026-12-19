@@ -1123,7 +1123,39 @@ extent the claim holds is at its sealed generation. An entry gone meanwhile
 is a miss that falls through to the other reuse paths. Snapshot contracts
 (recurrent or replayable state) and models with drafter stages still
 publish entries that rest on their branch and end with it; nothing
-re-binds a restored entry's lineage yet (R5b2c).
+re-binds a restored entry's lineage yet (R5b2c). (Snapshot contracts
+since R5b3, below; drafter stages still.)
+
+**As built: snapshot entries (M6 R5b3).** A one-stage snapshot contract
+(Qwen3.8's recurrent and convolution state beside full attention,
+DeepSeek V4's window, compressor rings and blocks under construction
+beside its compressed caches) resumes only at a recorded snapshot
+endpoint paired with its exact block chain (Restore boundaries, above).
+A turn that would publish (`ServingRetention::Publishes` at admission)
+now records that snapshot at its input's end, the continuation's restore
+point, within the `M_state` cap (one larger is never taken): off the
+first token's path, once that token is out and before the first decode
+step (at retirement for a one-token turn), the extents shareable there
+are claimed in place and the rest of the state
+(tail cells below the endpoint, the mutable snapshot) copied once into a
+region of its own, under one claim (`SlotLifecycle::SnapshotEntry`;
+state-block-sharing.md "As built (R5b3)"). The entry is published with
+that claim as its whole state (`PublishedBlocks::own`, `count` the
+input's end, its one restore point), rests on no branch from the start
+(the branch's spill, refusal or end never concerns it) and is forked at
+exactly its count when a new conversation's prompt extends it
+(`ForkEntry`; a shorter fork is no state of it, so the lookup's
+snapshot rule offers only that point). The copy is the entry's private
+part in `M_state`; it ends as any own entry (the victim order, `M_state`,
+the sweep, a close, a refused move handing its blocks back, its model
+leaving residence). A snapshot no turn publishes (a non-publishing or
+failed turn, a new prompt on the branch, an idle branch's collection, a
+preemption or a yield, which leave the turn no snapshot entry once its
+input's end has passed) drops, and one not yet published (any model's)
+is dropped when the reclaim order falls short, before active work waits
+for capacity, is set aside, borrows the budget back or is refused
+(`Server::RelieveRefusedState`). Under memory pressure it is dropped, not spilled: the entry store
+takes per-position state only (R5b2e's format).
 
 ## M6 acceptance workload
 

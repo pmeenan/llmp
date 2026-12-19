@@ -79,7 +79,10 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
       if (it->second.claim == 0) out.lookup.hit->state = 0;
       out.own = it->second.own && it->second.claim != 0;
       if (it->second.claim == 0) out.spilled = it->second.spilled;
-      if (const RetainedEntry* hit = index_.Get(out.lookup.hit->entry)) out.count = hit->length();
+      if (const RetainedEntry* hit = index_.Get(out.lookup.hit->entry)) {
+        out.count =
+            it->second.count != 0 ? std::min(it->second.count, hit->length()) : hit->length();
+      }
     }
     if (out.lookup.hit->continues) ++continued_;
     // A hit its class's rules refreshed is a use for the reclaim order too,
@@ -188,6 +191,10 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
   sources_.emplace(*retired->entry, Source{.branch = source,
                                            .claim = blocks.claim,
                                            .own = blocks.own && blocks.claim != 0,
+                                           .count = blocks.count,
+                                           // A snapshot (R5b3) holds its own
+                                           // state: it rests on no branch.
+                                           .attached = blocks.count == 0 || !blocks.own,
                                            .extents = std::move(blocks.extents),
                                            .snapshots = std::move(blocks.snapshots),
                                            .stamp = memory::StampUse()});

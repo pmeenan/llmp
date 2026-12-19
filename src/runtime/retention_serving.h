@@ -94,11 +94,17 @@ struct SnapshotBacking {
 // blocks and its private part: the extents past its last whole block,
 // whose rows below its count no later write of its branch reaches), so the
 // entry outlives its branch's state (Changed's kLost).
+// `count` (R5b3): the positions the claim's state holds when not the
+// entry's length (a snapshot at its input's end: its one restore point);
+// 0: its length. An own entry with a count rests on no branch from its
+// publication (its state is the claim's: the branch's changes, spill
+// included, never end it), as one that outlived its branch.
 struct PublishedBlocks {
   StateHandle claim = 0;
   std::vector<std::uint64_t> extents;
   std::vector<SnapshotBacking> snapshots;
   bool own = false;
+  std::size_t count = 0;
 };
 
 // How a source branch's state changed: lost (cleared, released, rewound,
@@ -346,6 +352,7 @@ class ServingRetention {
     EntrySource branch;
     StateHandle claim = 0;      // 0 once dropped
     bool own = false;           // PublishedBlocks::own
+    std::size_t count = 0;      // PublishedBlocks::count (0: the entry's length)
     std::uint64_t spilled = 0;  // its entry on the entry spill store (R5b2c); 0: none
     bool attached = true;   // still resting on `branch` (Changed)
     std::vector<std::uint64_t> extents;

@@ -2385,6 +2385,44 @@ TEST_F(ForkStateTest, TwoHistoriesWithMatchingTokensAreNeverMixed) {
   ExpectAudited();
 }
 
+// Copies named per source (R5b3) read only what the adopted entry claims:
+// a live branch of the same layout but another history is refused even
+// where its extents are in use; the entry's own source, named, forks; a
+// fork naming no sources keeps reading its source's live rows.
+TEST_F(ForkStateTest, NamedCopySourcesReadOnlyTheEntrysClaim) {
+  History(model_);
+  History(peer_);
+  const auto mine = Publish(model_, 0, 4);
+  const std::array shared = {Ext(0, 2)};
+  const std::array used = {Ext(2, 2)};
+  const std::array copies = {R{.region = 0, .offset = 2 * kExtent, .bytes = 4096},
+                             R{.region = 0, .offset = 3 * kExtent, .bytes = 100}};
+  const auto adopt = [&](std::span<en::LiveState* const> sources, llmp::catalog::ClaimId entry) {
+    return child_.live.Adopt(node_, {.from = &model_.live,
+                                     .shared = shared,
+                                     .used = used,
+                                     .copies = copies,
+                                     .entry = entry,
+                                     .sources = sources,
+                                     .stream = 0});
+  };
+  const std::array theirs = {&peer_.live, &peer_.live};
+  auto refused = adopt(theirs, mine);
+  ASSERT_FALSE(refused) << "another history's live rows are not the entry's";
+  EXPECT_TRUE(child_.live.extents().empty());
+  EXPECT_FALSE(adopt(theirs, {})) << "named sources only with an entry";
+  EXPECT_TRUE(child_.live.extents().empty());
+  ExpectAudited();
+  const std::array own = {&model_.live, &model_.live};
+  ASSERT_TRUE(adopt(own, mine));
+  EXPECT_EQ(std::to_integer<int>(ReadOf(child_)[2 * kExtent]), 3);
+  ASSERT_TRUE(child_.live.DiscardGrowingState(node_));
+  // Implicit: the source's live rows, its caller's to vouch for.
+  ASSERT_TRUE(Fork(child_, model_));
+  EXPECT_EQ(std::to_integer<int>(ReadOf(child_)[3 * kExtent]), 4);
+  ExpectAudited();
+}
+
 #if defined(LLMP_TEST_FAKE_DEVICE)
 // A failed adoption unwinds in reverse and leaves the branch empty (a
 // miss): a refused map maps nothing; a failed copy unmaps the places, once

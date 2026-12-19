@@ -78,6 +78,7 @@
 
 #include "base/json.h"
 #include "base/sha256.h"
+#include "catalog/catalog.h"
 #include "engine/component_source.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
@@ -399,6 +400,8 @@ class Dsv4EngineBase : public testing::Test {
   // A peer fork at a long prompt shares the compressed caches' completed
   // blocks and continues exactly; the source moves off them (R3e3).
   void ForkedPeerSharesItsCompressedBlocksExactly(Shape shape);
+  void EntrySnapshotForksExactly(Shape shape);
+  void TimeEntrySnapshotTurns(Shape shape);
 
   // The conversations kept across a restart continue exactly
   // (kept_restart_serving_checks.h): `shape`'s server, two owners.
@@ -1214,6 +1217,204 @@ void Dsv4EngineBase::ForkedPeerSharesItsCompressedBlocksExactly(Shape shape) {
   EXPECT_TRUE(Same(fresh_head, moved_head)) << "the moved source's head";
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
 }
+
+// R5b3: DeepSeek V4's entry is its state snapshotted at the input's end
+// (completed compressed blocks claimed in place; the raw window, the
+// compressor rings with their overlap carry, the block under construction
+// copied once). The source runs on and clears; another branch, offered the
+// entry, forks from it at its count and continues exactly as the source did.
+// R5b3: where an entry snapshot's cost lands (as Qwen38ForkGpu's
+// TimesWhereAnEntrySnapshotsCostLands): interleaved (ABBA) publishing and
+// non-publishing 20,005-token turns and short follow-ups; per arm the
+// medians of time to the first token, the first inter-token interval and
+// the whole turn.
+void Dsv4EngineBase::TimeEntrySnapshotTurns(Shape shape) {
+  shape.context = 32768;
+  const auto started = Start(shape, 2);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  HostFunding funding(life->server->node());
+  ASSERT_TRUE(funding.funded());
+  ASSERT_TRUE(Engine().SnapshotEntries());
+  using Clock = std::chrono::steady_clock;
+  struct Times {
+    std::vector<double> ttft, itl, whole;
+  };
+  std::array<std::array<Times, 2>, 2> times{};  // [publishing][follow-up]
+  const auto ms = [](Clock::duration d) {
+    return std::chrono::duration<double, std::milli>(d).count();
+  };
+  const auto alone = [&]() {
+    std::array<rt::Llm::Branch*, 1> one{&Branch(0)};
+    return life->server->SelectRequestBranches(*model, one);
+  };
+  const auto ok = [](const rt::Status& r) { return r ? std::string() : r.error(); };
+  const auto turn = [&](std::span<const std::int32_t> prompt, bool publish, Times& t,
+                        std::vector<std::int32_t>& history) {
+    rt::GenerateOptions options;
+    options.max_tokens = 16;
+    options.stop = false;
+    std::vector<Clock::time_point> at;
+    options.on_tokens = [&](std::span<const std::int32_t> fresh) {
+      for (std::size_t i = 0; i < fresh.size(); ++i) at.push_back(Clock::now());
+      return true;
+    };
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    rt::Generation out;
+    rt::Status r = alone();
+    ASSERT_TRUE(r) << ok(r);
+    const auto start = Clock::now();
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(prompt, 0, head, reused)) << ok(r);
+    Engine().WantEntrySnapshot(Branch(0), publish ? UINT64_MAX : 0);
+    ASSERT_TRUE(r = Branch(0).Generate(head, options, out)) << ok(r);
+    const auto end = Clock::now();
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    ASSERT_GE(at.size(), 2U);
+    t.ttft.push_back(ms(at[0] - start));
+    t.itl.push_back(ms(at[1] - at[0]));
+    t.whole.push_back(ms(end - start));
+    history.assign(prompt.begin(), prompt.end());
+    history.insert(history.end(), out.tokens.begin(), out.tokens.end() - 1);
+    Engine().DropEntrySnapshot(Branch(0));
+  };
+  const auto prompt = Tokens(0, 20005);
+  const std::uint64_t snapshots = Engine().entry_snapshots();
+  const double seconds = Engine().entry_snapshot_seconds();
+  std::size_t published = 0;
+  Dsv4ForkCheck check(*this);
+  for (const bool publish : {true, false, false, true, true, false, false, true}) {
+    ASSERT_TRUE(check.Clear(0));
+    std::vector<std::int32_t> history;
+    turn(prompt, publish, times[publish][0], history);
+    const auto more = Tokens(7, 24);
+    history.insert(history.end(), more.begin(), more.end());
+    std::vector<std::int32_t> next;
+    turn(history, publish, times[publish][1], next);
+    published += publish ? 2 : 0;
+  }
+  EXPECT_EQ(Engine().entry_snapshots(), snapshots + published) << "every publishing turn's";
+  const auto median = [](std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::ranges::sort(v);
+    return v[v.size() / 2];
+  };
+  for (const std::size_t follow : {0U, 1U}) {
+    const Times& a = times[1][follow];
+    const Times& b = times[0][follow];
+    std::printf(
+        "%s turn (n=%zu per arm): ttft %.2f vs %.2f ms, first itl %.2f vs %.2f ms, whole %.2f vs "
+        "%.2f ms (publishing vs not)\n",
+        follow != 0 ? "follow-up" : "20,005-token", a.ttft.size(), median(a.ttft), median(b.ttft),
+        median(a.itl), median(b.itl), median(a.whole), median(b.whole));
+  }
+  std::printf("snapshots: %.2f ms each on average\n",
+              (Engine().entry_snapshot_seconds() - seconds) * 1000.0 /
+                  static_cast<double>(std::max<std::size_t>(published, 1)));
+  Engine().runner().slots().CollectRetiredState();
+  EXPECT_TRUE(Engine().runner().slots().retired_extents().empty());
+}
+
+void Dsv4EngineBase::EntrySnapshotForksExactly(Shape shape) {
+  shape.context = 32768;
+  const auto started = Start(shape, 2);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  HostFunding funding(life->server->node());
+  ASSERT_TRUE(funding.funded());
+  ASSERT_TRUE(Engine().SnapshotEntries()) << "a snapshot contract";
+  Dsv4ForkCheck check(*this);
+  constexpr std::size_t kPeer = 20005;
+  const auto peer = Tokens(0, kPeer);
+  auto forked = peer;
+  const auto suffix = Tokens(3, 37);
+  forked.insert(forked.end(), suffix.begin(), suffix.end());
+  for (const std::uint32_t owner : {0U, 1U}) ASSERT_TRUE(check.Clear(owner));
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  {
+    const auto ran = check.Prompt(0, peer, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  // As a publishing turn's first decode step takes it (its first token
+  // out, the state still at the input's end).
+  const double seconds = Engine().entry_snapshot_seconds();
+  Engine().SnapshotEntryFor(Branch(0));
+  auto entry = Engine().TakeEntrySnapshot(Branch(0), peer);
+  ASSERT_TRUE(entry.has_value()) << "a snapshot of exactly the prompt\n" << Log();
+  std::printf("the snapshot at %zu tokens took %.2f ms\n", kPeer,
+              (Engine().entry_snapshot_seconds() - seconds) * 1000.0);
+  const auto& slots = Engine().runner().slots();
+  EXPECT_FALSE(slots.retired_extents().empty()) << "its private part, in a region of its own";
+  std::printf("the snapshot's private part: %zu extents (%zu MiB)\n",
+              slots.retired_extents().size(), slots.retired_extents().size() * 2);
+
+  // The source's own continuation (its live history), then another
+  // conversation on its branch.
+  std::vector<float> head_own;
+  {
+    const auto ran = check.Prompt(0, forked, head_own, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, kPeer) << "its live history";
+  rt::Generation own_out;
+  {
+    const auto ran = check.Generate(0, head_own, own_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto own_state = check.Hash(0);
+  ASSERT_TRUE(own_state) << own_state.error();
+  ASSERT_TRUE(check.Clear(0));
+  std::vector<float> other_head;
+  {
+    const auto ran = check.Prompt(0, Tokens(5, 600), other_head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+
+  const std::uint64_t forks = Engine().entry_forks();
+  Engine().OfferEntry(Branch(1), entry->claim, forked, kPeer, kPeer);
+  std::vector<float> head_fork;
+  {
+    const auto ran = check.Prompt(1, forked, head_fork, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, kPeer) << "the entry's count\n" << Log();
+  EXPECT_EQ(Engine().entry_forks(), forks + 1);
+  std::size_t mapped = 0;
+  for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
+  EXPECT_GT(mapped, 0U) << "the completed compressed extents are mapped";
+  rt::Generation fork_out;
+  {
+    const auto ran = check.Generate(1, head_fork, fork_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto fork_state = check.Hash(1);
+  ASSERT_TRUE(fork_state) << fork_state.error();
+  EXPECT_TRUE(Same(head_fork, head_own)) << "the forked head";
+  EXPECT_EQ(fork_out.tokens, own_out.tokens);
+  ASSERT_EQ(fork_out.logits.size(), own_out.logits.size());
+  for (std::size_t row = 0; row < fork_out.logits.size(); ++row)
+    EXPECT_TRUE(Same(fork_out.logits[row], own_out.logits[row])) << "row " << row;
+  EXPECT_EQ(*fork_state, *own_state) << "every stage's settled state";
+  EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+
+  auto& node = life->server->node();
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        if (!node.catalog().DropClaim(llmp::catalog::ClaimFromHandle(entry->claim))) {
+          return std::unexpected("the entry's claim");
+        }
+        return {};
+      },
+      "the test's entry ends"));
+  for (const std::uint32_t owner : {0U, 1U}) ASSERT_TRUE(check.Clear(owner));
+  Engine().runner().slots().CollectRetiredState();
+  EXPECT_TRUE(slots.retired_extents().empty());
+}
+
+TEST_F(Dsv4EngineTarget, AnEntrySnapshotOfItsCompressedStateForksExactly) {
+  EntrySnapshotForksExactly({});
+}
+
+TEST_F(Dsv4EngineTarget, TimesWhereAnEntrySnapshotsCostLands) { TimeEntrySnapshotTurns({}); }
 
 TEST_F(Dsv4EngineTarget, AForkedPeerSharesItsCompressedBlocksAndContinuesExactly) {
   ForkedPeerSharesItsCompressedBlocksExactly({});

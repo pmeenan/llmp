@@ -1702,18 +1702,8 @@ void SlotLifecycle::Retire(std::unique_ptr<LiveState> holder) {
   unusable_.push_back(std::move(holder));
 }
 
-std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::size_t stage,
-                                                              LiveState::SpillPlace* name_later) {
-  LiveState& live = *slot.stages[stage].live;
-  if (Borrowed(slot) || live.preparing() || live.owed() || live.verify_rows() != 0) {
-    return Refuse("a borrowed, preparing or verifying stage cannot move");
-  }
-  if (refuse_moves_) return Refuse("moves refused (a diagnostic)");
-  const LiveState::SpillPlace place =
-      options_.spill_place
-          ? options_.spill_place(slot.index, static_cast<std::uint32_t>(stage))
-          : LiveState::SpillPlace{
-                .directory = options_.spill_directory, .dir = -1, .name = {}, .keep = false};
+std::expected<LiveState*, std::string> SlotLifecycle::FreeHolder(
+    std::size_t stage, const std::filesystem::path& directory) {
   // A free holder: none of its blocks held, nothing used, no zero backing
   // kept (an adoption and a spill file's replacement start empty).
   CollectRetired(stage);
@@ -1741,12 +1731,11 @@ std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::s
       Retire(std::move(made));
       return std::unexpected(added.error());
     }
-    LiveState::SpillPlace unnamed = place;
-    unnamed.dir = -1;
-    unnamed.name.clear();
-    unnamed.keep = false;
-    unnamed.expect.reset();
-    if (unnamed.directory.empty()) unnamed.directory = options_.spill_directory;
+    const LiveState::SpillPlace unnamed{
+        .directory = directory.empty() ? options_.spill_directory : directory,
+        .dir = -1,
+        .name = {},
+        .keep = false};
     // A region that failed to register or pin is never used: released
     // (its sources and pins forgotten with its extents), so repeated
     // refusals accumulate nothing.
@@ -1771,6 +1760,24 @@ std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::s
     pool_[stage].push_back(std::move(made));
     free = pool_[stage].back().get();
   }
+  return free;
+}
+
+std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::size_t stage,
+                                                              LiveState::SpillPlace* name_later) {
+  LiveState& live = *slot.stages[stage].live;
+  if (Borrowed(slot) || live.preparing() || live.owed() || live.verify_rows() != 0) {
+    return Refuse("a borrowed, preparing or verifying stage cannot move");
+  }
+  if (refuse_moves_) return Refuse("moves refused (a diagnostic)");
+  const LiveState::SpillPlace place =
+      options_.spill_place
+          ? options_.spill_place(slot.index, static_cast<std::uint32_t>(stage))
+          : LiveState::SpillPlace{
+                .directory = options_.spill_directory, .dir = -1, .name = {}, .keep = false};
+  auto holder = FreeHolder(stage, place.directory);
+  if (!holder) return std::unexpected(holder.error());
+  LiveState* free = *holder;
   // The runner first settles what binds the old addresses (no batch or
   // flight open, any pipelined step drained); a refusal moves nothing.
   if (options_.region_moving) {
@@ -2469,12 +2476,16 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
   if (!found) return std::unexpected(found.error());
   Slot& slot = **found;
   if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
-  if (slot.stages.size() != 1 || !PerPositionOnly(options_.stages[0].layout) ||
-      options_.stages[0].layout.extent != kPagedExtent) {
-    return Refuse("a fork from an entry needs one stage of per-position state blocks");
+  if (slot.stages.size() != 1 || options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("a fork from an entry needs one stage of state blocks");
   }
   if (!entry.valid() || positions == 0) return Refuse("a fork from no entry, or of no positions");
   if (positions > sealed) return Refuse("a fork from an entry past its sealed count");
+  // A snapshot contract (rings, recurrent, compressed state: R5b3) holds
+  // its state at its own count alone: a shorter prefix is no state of it.
+  if (positions != sealed && !PerPositionOnly(options_.stages[0].layout)) {
+    return Refuse("a snapshot contract's entry forks only at its own count");
+  }
   if (Borrowed(slot) || verify_pending(index) || owed(index) || slot.restoring) {
     return Refuse("a fork's destination is borrowed, restoring or owes a verify");
   }
@@ -2558,10 +2569,12 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
       if (it == at.end()) return Refuse("the entry holds no block where the fork shares one");
       blocks.push_back(it->second.first);
     }
-    // The private part's extents all lie in one region (its branch's own
-    // extents past its last whole block); with none, any region of the
-    // entry's serves Adopt's layout checks.
-    LiveState* from = nullptr;
+    // Each copy reads the region holding its extent (R5b3): an entry's
+    // private part may rest in several (a shorter fork of an already
+    // forked entry whose tensors' cells differ in size: one tensor's tail
+    // extent a block its branch mapped from the first, another's its own),
+    // each resolved here and leased in Adopt's one transaction. Split at
+    // extents, so every piece has one source.
     std::vector<Range> privates;
     for (const std::uint64_t e : extents) {
       if (std::ranges::binary_search(shared, e)) continue;
@@ -2569,15 +2582,27 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
                           .offset = e * kPagedExtent,
                           .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))});
     }
+    std::vector<Range> pieces;
+    std::vector<LiveState*> sources;
     for (const Range& r : copies) {
-      for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes; ++e) {
+      for (std::uint64_t offset = r.offset; offset < r.offset + r.bytes;) {
+        const std::uint64_t e = offset / kPagedExtent;
+        const std::uint64_t end = std::min(r.offset + r.bytes, (e + 1) * kPagedExtent);
         const auto each = at.find(e);
-        if (each == at.end() || (from != nullptr && each->second.second != from)) {
-          return Refuse("an entry's private part is not one region's");
+        if (each == at.end()) return Refuse("the entry holds no extent a fork copies");
+        if (each->second.second == &live) return Refuse("the entry's state was not found");
+        if (!pieces.empty() && sources.back() == each->second.second &&
+            pieces.back().offset + pieces.back().bytes == offset) {
+          pieces.back().bytes += end - offset;
+        } else {
+          pieces.push_back({.region = 0, .offset = offset, .bytes = end - offset});
+          sources.push_back(each->second.second);
         }
-        from = each->second.second;
+        offset = end;
       }
     }
+    // Adopt's layout checks: any region of the entry's.
+    LiveState* from = sources.empty() ? nullptr : sources.front();
     if (from == nullptr && !at.empty()) from = at.begin()->second.second;
     if (from == nullptr || from == &live) return Refuse("the entry's state was not found");
     std::vector<Range> runs;
@@ -2592,9 +2617,10 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
     return live.Adopt(node_, {.from = from,
                               .shared = runs,
                               .used = privates,
-                              .copies = copies,
+                              .copies = pieces,
                               .entry = entry,
                               .blocks = blocks,
+                              .sources = sources,
                               .stream = stream_,
                               .over_budget = &over_budget,
                               .count = positions});
@@ -2616,6 +2642,145 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   Reopen(held, "a cohort's request after a fork from an entry");
   return forked;
+}
+
+std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(std::uint32_t index,
+                                                                          std::uint64_t max_bytes) {
+  auto found = Find(index);
+  if (!found) return std::unexpected(found.error());
+  Slot& slot = **found;
+  if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
+  if (slot.stages.size() != 1 || options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("an entry's snapshot needs one stage of state blocks");
+  }
+  if (slot.spilled || slot.restoring || !Usable(slot) || !Settled(slot) || slot.positions == 0 ||
+      Borrowed(slot) || verify_pending(index) || owed(index)) {
+    return Refuse("an entry's snapshot needs resident, usable, settled state");
+  }
+  const model::StateLayoutDerived& layout = options_.stages[0].layout;
+  const std::uint32_t positions = slot.positions;
+  if (positions > layout.context) return Refuse("an entry's snapshot passes the context");
+  // The footprint at `positions` (ForkEntry's), what is shareable there
+  // (left in place, claimed), and the rest's ranges a fork keeps: the
+  // committed cells and the mutable snapshot (ForkCopies), copied.
+  auto used = model::UsedThrough(layout, positions);
+  if (!used) return std::unexpected(used.error());
+  std::vector<std::uint64_t> extents;
+  for (const Range& r : AsRanges(*used)) {
+    for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes; ++e) {
+      if (extents.empty() || extents.back() != e) extents.push_back(e);
+    }
+  }
+  std::ranges::sort(extents);
+  extents.erase(std::ranges::unique(extents).begin(), extents.end());
+  if (extents.empty()) return Refuse("an entry's snapshot of no state");
+  if (extents.size() > max_bytes / kPagedExtent) {
+    return Refuse("an entry's snapshot passes the retained-state cap");
+  }
+  auto shareable = model::ShareableExtents(layout, positions);
+  if (!shareable) return std::unexpected(shareable.error());
+  std::vector<std::uint64_t> shared;
+  std::ranges::set_intersection(*shareable, extents, std::back_inserter(shared));
+  auto fork = model::ForkCopies(layout, positions, extents, shared);
+  if (!fork) return std::unexpected(fork.error());
+  std::vector<Range> copies = AsRanges(*fork);
+  for (Range& r : copies) r.region = 0;
+  const auto runs = [](std::span<const std::uint64_t> at) {
+    std::vector<Range> out;
+    for (const std::uint64_t e : at) {
+      const Range whole{.region = 0, .offset = e * kPagedExtent, .bytes = kPagedExtent};
+      if (!out.empty() && out.back().offset + out.back().bytes == whole.offset) {
+        out.back().bytes += whole.bytes;
+      } else {
+        out.push_back(whole);
+      }
+    }
+    return out;
+  };
+  std::vector<std::uint64_t> own;
+  std::ranges::set_difference(extents, shared, std::back_inserter(own));
+  const std::vector<Range> blocks = runs(shared);
+  const std::vector<Range> privates = runs(own);
+  // Adopt's fresh extents are the layout's bytes (the last may be short);
+  // the claim takes them whole.
+  std::vector<Range> fresh;
+  for (const std::uint64_t e : own) {
+    fresh.push_back({.region = 0,
+                     .offset = e * kPagedExtent,
+                     .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))});
+  }
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, true); !ok)
+      return std::unexpected(ok.error());
+  }
+  const bool held = node_.InRequest(stream_);
+  if (held) {
+    if (auto ended = node_.EndRequest(stream_); !ended) return std::unexpected(ended.error());
+  }
+  LiveState& source = *slot.stages[0].live;
+  std::expected<catalog::ClaimId, std::string> claim =
+      [&]() -> std::expected<catalog::ClaimId, std::string> {
+    auto made = FreeHolder(0, {});
+    if (!made) return std::unexpected(made.error());
+    LiveState& holder = **made;
+    // The private part, copied into a region of its own (no block
+    // mapped: the claim holds the shared ones where they are).
+    if (auto copied = holder.Adopt(node_, {.from = &source,
+                                           .shared = {},
+                                           .used = fresh,
+                                           .copies = copies,
+                                           .entry = {},
+                                           .stream = stream_,
+                                           .over_budget = nullptr,
+                                           .count = positions});
+        !copied) {
+      if (holder.quarantined()) {
+        auto& holders = pool_[0];
+        const auto at = std::ranges::find_if(
+            holders, [&](const std::unique_ptr<LiveState>& h) { return h.get() == &holder; });
+        if (at != holders.end()) {
+          std::unique_ptr<LiveState> retired = std::move(*at);
+          holders.erase(at);
+          Retire(std::move(retired));
+        }
+      }
+      return std::unexpected(copied.error());
+    }
+    auto published = privates.empty() && blocks.empty()
+                         ? std::expected<catalog::ClaimId, std::string>(
+                               std::unexpected("an entry's snapshot of no blocks"))
+                     : privates.empty()
+                         ? source.Publish(node_, blocks, positions)
+                         : holder.Publish(node_, privates, positions, source, blocks);
+    // The holder lets go of its extents: the claim keeps them, detached
+    // (a retired region, collected once the entry ends); nothing claimed,
+    // they are discarded.
+    auto discarded = holder.DiscardGrowingState(node_);
+    if (!published) return published;
+    if (!discarded) {
+      (void)node_.Call(
+          [&]() -> Status {
+            (void)node_.catalog().DropClaim(*published);
+            return {};
+          },
+          "dropping an unkept snapshot's claim");
+      CollectRetired(0);
+      return std::unexpected(discarded.error());
+    }
+    return published;
+  }();
+  if (auto refreshed = RefreshClosures(); !refreshed && claim) {
+    (void)node_.Call(
+        [&]() -> Status {
+          (void)node_.catalog().DropClaim(*claim);
+          return {};
+        },
+        "dropping an unkept snapshot's claim");
+    CollectRetired(0);
+    claim = std::unexpected(refreshed.error());
+  }
+  Reopen(held, "a cohort's request after an entry's snapshot");
+  return claim;
 }
 
 Status SlotLifecycle::Adopt(std::uint32_t index, std::uint32_t positions,

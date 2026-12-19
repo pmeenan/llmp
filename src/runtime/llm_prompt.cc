@@ -188,6 +188,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   // An admission's entry offer (R5b2b) is this prompt's or no one's: taken
   // off the branch before anything can refuse the prompt.
   std::optional<Branch::EntryOffer> offer = std::exchange(branch.entry_offer_, std::nullopt);
+  // A prompt that is not a resumption replaces whatever entry snapshot
+  // (R5b3) an earlier turn left unpublished.
+  if (!resume) DropEntrySnapshot(branch);
   if (tokens.empty() || tokens.size() > context_ || stable_boundary >= tokens.size()) {
     return Error("the prompt or its turn boundary is outside the context");
   }

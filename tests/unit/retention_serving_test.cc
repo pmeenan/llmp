@@ -522,6 +522,46 @@ TEST_F(ServingRetentionTest, AnEntryOwningItsStateOutlivesItsBranch) {
   EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(rt::MissReason::kEvicted)], 3U);
 }
 
+// R5b3: a snapshot contract's entry, its state snapshotted at the input's
+// end: it rests on no branch from its publication (the branch's spill,
+// end or refusal never ends it), and a hit offers its snapshot's count
+// (its one restore point), not its length.
+TEST_F(ServingRetentionTest, ASnapshotEntryRestsOnNoBranchAndOffersItsCount) {
+  auto a = Admit(Seq(1, 10), kT0);
+  auto retired = retention->Retire(
+      a.id,
+      rt::Continuation{.publication = {.tokens = Seq(1, 12),
+                                       .restore = {.rule = rt::RestorePoints::Rule::kSnapshots,
+                                                   .lowest_resume = 0,
+                                                   .snapshots = {10}},
+                                       .state = 0},
+                       .input_end = 10},
+      branch0,
+      rt::PublishedBlocks{
+          .claim = 7, .extents = {70, 71}, .snapshots = {}, .own = true, .count = 10},
+      kT0);
+  ASSERT_TRUE(retired && retired->entry);
+  for (const auto change : {rt::SourceChange::kSpilled, rt::SourceChange::kEnded,
+                            rt::SourceChange::kRefused, rt::SourceChange::kLost}) {
+    retention->Changed(branch0, change);
+  }
+  EXPECT_TRUE(dropped.empty()) << "none of its branch's changes is the entry's";
+  EXPECT_TRUE(retention->ClaimsOf(branch0).empty()) << "its claim stays through a spill";
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  const auto hit = Admit(next, kT0);
+  ASSERT_TRUE(hit.lookup.hit.has_value());
+  EXPECT_EQ(hit.lookup.hit->state, 7U);
+  EXPECT_EQ(hit.lookup.hit->reuse, 10U) << "its one restore point";
+  EXPECT_TRUE(hit.own);
+  EXPECT_EQ(hit.count, 10U) << "the snapshot's count, not the entry's length";
+  EXPECT_FALSE(hit.source.has_value());
+  retention->Drop(hit.id);
+  retention->Departs(&model_tag);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{7});
+  EXPECT_EQ(retention->Stats().retained_bytes, 0U);
+}
+
 TEST_F(ServingRetentionTest, AnEndedSourceEndsEvenAnEntryOwningItsState) {
   auto a = Admit(Seq(1, 10), kT0);
   auto retired = retention->Retire(

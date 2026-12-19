@@ -3511,4 +3511,420 @@ TEST_F(EntryForkTest, ARewoundSourceLeavesItsEntryWhole) {
   End(claim);  // as the runtime's teardown drops every claim first
 }
 
+// M6 R5b3: a snapshot contract (KV beside a recurrent state) publishes
+// its entry at an input's end (SlotLifecycle::SnapshotEntry): the whole
+// blocks there claimed in place, the rest (the KV tail and the recurrent
+// state) copied into a region of its own; a fork at exactly its count
+// restores that state whatever its source did next, a shorter one is
+// refused.
+class SnapshotEntryTest : public EntryForkTest {
+ protected:
+  std::vector<en::StageState> MakeStages() const override { return {ExtentStages().front()}; }
+  Range State() { return Item(1, 0, 1); }
+  Range Item(std::size_t item, std::uint64_t from, std::uint64_t to) {
+    const auto& it = slots().layout(0).items[item];
+    const std::uint64_t cell = it.bytes / it.cells;
+    return {.region = 0, .offset = it.offset + (from * cell), .bytes = (to - from) * cell};
+  }
+};
+
+TEST_F(SnapshotEntryTest, AnEntrySnapshotForksExactlyAtItsCountWhateverItsSourceDidNext) {
+  EXPECT_FALSE(en::SlotLifecycle::PerPositionOnly(slots().layout(0)));
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Rows(0, kN)};
+  const std::array fixed = {State()};
+  Fill(0, kv, 0xA1);
+  Fill(0, fixed, 0xA2);
+  const auto expected = Read(0);
+  Select({0});
+  Hold();
+  auto claim = slots().SnapshotEntry(0);
+  ASSERT_TRUE(claim) << claim.error();
+  Drop();
+  EXPECT_EQ(Differs(Read(0), expected), "") << "the source unchanged";
+  EXPECT_EQ(slots().live(0, 0).share_bound(), kN) << "its sealed blocks guarded";
+  EXPECT_EQ(slots().retired_extents().size(), 2U)
+      << "the KV tail extent and the recurrent state's, in a region of their own";
+  EXPECT_EQ(Residency(), "");
+  // The source's next step: rows past the count, its recurrent state
+  // rewritten in place.
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN + 500));
+  ASSERT_TRUE(slots().SetPositions(0, kN + 500));
+  const std::array next = {Rows(kN, kN + 500)};
+  Fill(0, next, 0xB2);
+  Fill(0, fixed, 0xB3);
+  Drop();
+  // A fork at the entry's count: its two whole blocks mapped, the rest the
+  // snapshot's (never the source's next step).
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(1), kN);
+  EXPECT_EQ(Mapped(1, 0), 2U);
+  EXPECT_EQ(Differs(Read(1), expected), "");
+  // A shorter prefix is no state of a snapshot contract.
+  Select({1, 2});
+  Hold();
+  auto shorter = slots().ForkEntry(2, *claim, 5000, kN);
+  EXPECT_FALSE(shorter);
+  EXPECT_NE(llmp::test_support::Failed(shorter).value_or("").find("own count"), std::string::npos);
+  Drop();
+  EXPECT_EQ(slots().positions(2), 0U);
+  EXPECT_TRUE(slots().usable(2));
+  EXPECT_EQ(Residency(), "");
+  // The source clears (moving off the sealed blocks): the entry still
+  // forks whole.
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  Select({1, 2});
+  Hold();
+  forked = slots().ForkEntry(2, *claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Differs(Read(2), expected), "");
+  EXPECT_EQ(Residency(), "");
+  End(*claim);
+  Select({1, 2});
+  Hold();
+  ASSERT_TRUE(slots().Clear(1));
+  ASSERT_TRUE(slots().Clear(2));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty()) << "the entry's region collected once it ended";
+  EXPECT_EQ(Residency(), "");
+}
+
+// A conversation's next turn as a new conversation: a branch forked from
+// one snapshot entry runs on and snapshots again; the second entry's
+// whole blocks are partly the first source's (mapped by the forked
+// branch), partly its own. Both sources then clear and run on; a fork at
+// the second entry's count holds exactly its state.
+TEST_F(SnapshotEntryTest, ASnapshotOfAForkedSnapshotForksExactlyAfterBothSourcesRanOn) {
+  constexpr std::uint32_t kM = 13000;  // KV extents 0-2 wholly below it
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Rows(0, kN)};
+  const std::array fixed = {State()};
+  Fill(0, kv, 0xA1);
+  Fill(0, fixed, 0xA2);
+  Select({0});
+  Hold();
+  auto first = slots().SnapshotEntry(0);
+  ASSERT_TRUE(first) << first.error();
+  Drop();
+  // Slot 1 forks it, runs on to kM (its recurrent state rewritten) and
+  // snapshots there.
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *first, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  Select({1});
+  Hold();
+  ASSERT_TRUE(slots().ReserveStateThrough(1, kM));
+  ASSERT_TRUE(slots().SetPositions(1, kM));
+  const std::array more = {Rows(kN, kM)};
+  Fill(1, more, 0xC1);
+  Fill(1, fixed, 0xC2);
+  Drop();
+  const auto expected = Read(1);
+  Select({1});
+  Hold();
+  auto second = slots().SnapshotEntry(1);
+  ASSERT_TRUE(second) << second.error();
+  Drop();
+  EXPECT_EQ(Differs(Read(1), expected), "") << "the source unchanged";
+  EXPECT_EQ(Residency(), "");
+  // Both sources run on, then clear.
+  for (const std::uint32_t s : {0U, 1U}) {
+    Select({s});
+    Hold();
+    const std::uint32_t at = slots().positions(s);
+    ASSERT_TRUE(slots().ReserveStateThrough(s, at + 700));
+    ASSERT_TRUE(slots().SetPositions(s, at + 700));
+    const std::array next = {Rows(at, at + 700)};
+    Fill(s, next, 0xD1);
+    Fill(s, fixed, 0xD2);
+    ASSERT_TRUE(slots().Clear(s));
+    Drop();
+  }
+  EXPECT_EQ(Residency(), "");
+  // The first entry ends: the second still forks whole.
+  End(*first);
+  slots().CollectRetiredState();
+  Select({1, 2});
+  Hold();
+  forked = slots().ForkEntry(2, *second, kM, kM);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(2), kM);
+  EXPECT_EQ(Mapped(2, 0), 3U);
+  EXPECT_EQ(Differs(Read(2), expected), "");
+  EXPECT_EQ(Residency(), "");
+  End(*second);
+  Select({2});
+  Hold();
+  ASSERT_TRUE(slots().Clear(2));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty()) << "every entry's region collected";
+  EXPECT_EQ(Residency(), "");
+}
+
+// A conversation edited after its answer: its own branch, run on past the
+// snapshot, forks the snapshot back (its live state discarded, the blocks
+// the entry claims left to it) and holds exactly the input's end.
+TEST_F(SnapshotEntryTest, ItsOwnSourceForksTheSnapshotBack) {
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Rows(0, kN)};
+  const std::array fixed = {State()};
+  Fill(0, kv, 0xA1);
+  Fill(0, fixed, 0xA2);
+  const auto expected = Read(0);
+  Select({0});
+  Hold();
+  auto claim = slots().SnapshotEntry(0);
+  ASSERT_TRUE(claim) << claim.error();
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN + 500));
+  ASSERT_TRUE(slots().SetPositions(0, kN + 500));
+  const std::array next = {Rows(kN, kN + 500)};
+  Fill(0, next, 0xB2);
+  Fill(0, fixed, 0xB3);
+  Drop();
+  Select({0});
+  Hold();
+  auto forked = slots().ForkEntry(0, *claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(0), kN);
+  EXPECT_EQ(Differs(Read(0), expected), "");
+  EXPECT_EQ(Residency(), "");
+  End(*claim);
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+// A snapshot rests on no branch: its source spills (the whole blocks it
+// claims left resident to it), restores and runs on, and both the source
+// and a fork at the entry's count hold exactly what they should.
+TEST_F(SnapshotEntryTest, ASnapshotOutlivesItsSourcesSpillAndRestore) {
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Rows(0, kN)};
+  const std::array fixed = {State()};
+  Fill(0, kv, 0xA1);
+  Fill(0, fixed, 0xA2);
+  const auto expected = Read(0);
+  Select({0});
+  Hold();
+  auto claim = slots().SnapshotEntry(0);
+  ASSERT_TRUE(claim) << claim.error();
+  Drop();
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Spill(0));
+  Drop();
+  EXPECT_TRUE(slots().spilled(0));
+  EXPECT_EQ(Residency(), "");
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Restore(0));
+  Drop();
+  EXPECT_EQ(Differs(Read(0), expected), "") << "the source restored whole";
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN + 500));
+  ASSERT_TRUE(slots().SetPositions(0, kN + 500));
+  const std::array next = {Rows(kN, kN + 500)};
+  Fill(0, next, 0xB2);
+  Fill(0, fixed, 0xB3);
+  Drop();
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Differs(Read(1), expected), "");
+  EXPECT_EQ(Residency(), "");
+  End(*claim);
+  for (const std::uint32_t s : {0U, 1U}) {
+    Select({s});
+    Hold();
+    ASSERT_TRUE(slots().Clear(s));
+    Drop();
+  }
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+// A snapshot refused for room publishes nothing and leaves its source as
+// it was: no claim, no region holding anything.
+TEST_F(SnapshotEntryTest, ASnapshotOfNoSettledStateIsRefusedAndLeavesNothing) {
+  Select({0});
+  Hold();
+  auto none = slots().SnapshotEntry(0);
+  EXPECT_FALSE(none) << "no positions";
+  Drop();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+  // One that would pass the retained-state cap is refused before a copy.
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array kv = {Rows(0, kN)};
+  const std::array fixed = {State()};
+  Fill(0, kv, 0xA1);
+  Fill(0, fixed, 0xA2);
+  const auto before = Read(0);
+  Select({0});
+  Hold();
+  auto capped = slots().SnapshotEntry(0, kExtent);
+  ASSERT_FALSE(capped);
+  EXPECT_NE(capped.error().find("retained-state cap"), std::string::npos) << capped.error();
+  Drop();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Differs(Read(0), before), "");
+  EXPECT_EQ(slots().live(0, 0).share_bound(), 0U) << "nothing sealed";
+  EXPECT_EQ(Residency(), "");
+}
+
+// M6 R5b3: a shorter fork of an already-forked entry whose tensors' cells
+// differ in size: the second entry's private part at the shorter count
+// rests in two regions (one tensor's tail extent the second branch's own
+// copy, the other's a block it mapped from the first), each copied from
+// where it lies (refused and recomputed before).
+class NestedEntryForkTest : public EntryForkTest {
+ protected:
+  std::vector<en::StageState> MakeStages() const override {
+    using C = md::StateTensorContract;
+    const std::vector<std::pair<std::uint32_t, md::StateContract>> layers = {
+        {0,
+         {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 512},
+                      C{.name = "wide", .kind = md::StateKind::kKv, .cell_bytes = 1024}}}}};
+    return {{.name = "target", .layout = md::ExtentLayout(layers, 16384, 64, kExtent).value()}};
+  }
+  Range Item(std::size_t item, std::uint64_t from, std::uint64_t to) {
+    const auto& it = slots().layout(0).items[item];
+    const std::uint64_t cell = it.bytes / it.cells;
+    return {.region = 0, .offset = it.offset + (from * cell), .bytes = (to - from) * cell};
+  }
+  // Every used extent of the slot, whole: its entry as PublishBlocks
+  // claims a per-position state.
+  llmp::catalog::ClaimId Publish(std::uint32_t slot, std::uint32_t count) {
+    std::vector<Range> whole;
+    for (const Range& r : slots().live(slot, 0).used_ranges()) {
+      const std::uint64_t begin = r.offset / kExtent * kExtent;
+      const std::uint64_t end = (r.offset + r.bytes + kExtent - 1) / kExtent * kExtent;
+      if (!whole.empty() && whole.back().offset + whole.back().bytes >= begin) {
+        whole.back().bytes =
+            std::max(whole.back().offset + whole.back().bytes, end) - whole.back().offset;
+      } else {
+        whole.push_back({.region = 0, .offset = begin, .bytes = end - begin});
+      }
+    }
+    auto claim = slots().live(slot, 0).Publish(node_, whole, count);
+    EXPECT_TRUE(claim) << claim.error();
+    return claim.value_or(llmp::catalog::ClaimId{});
+  }
+  // Whether a tensor's rows below `m` are `value` and the rest of its
+  // extent through `m` zero.
+  std::string Holds(std::uint32_t slot, std::size_t item, std::uint32_t m, std::uint8_t value) {
+    const Range rows = Item(item, 0, m);
+    const std::uint64_t end = (rows.offset + rows.bytes + kExtent - 1) / kExtent * kExtent;
+    const Range all{.region = 0, .offset = rows.offset, .bytes = end - rows.offset};
+    std::vector<std::uint8_t> want(all.bytes, 0);
+    std::fill_n(want.begin(), rows.bytes, value);
+    const bool opened = !node_.InRequest(0);
+    if (opened) Hold();
+    std::vector<std::uint8_t> got;
+    for (std::uint64_t at = 0; at < all.bytes; at += kExtent) {
+      const std::array one = {Range{
+          .region = 0, .offset = all.offset + at, .bytes = std::min(kExtent, all.bytes - at)}};
+      auto copied = slots().CopyState(slot, host_, one, true);
+      EXPECT_TRUE(copied) << llmp::test_support::Failed(copied).value_or("");
+      const auto* p = static_cast<const std::uint8_t*>(host_);
+      got.insert(got.end(), p, p + one[0].bytes);
+    }
+    if (opened && node_.InRequest(0)) EXPECT_TRUE(node_.EndRequest(0));
+    return Differs(got, want);
+  }
+};
+
+TEST_F(NestedEntryForkTest, AShorterForkOfAForkedEntryCopiesEachTensorFromWhereItLies) {
+  const auto& layout = slots().layout(0);
+  ASSERT_EQ(layout.items.size(), 2U);
+  // Extent grain: 4,096 positions of `kv`, 2,048 of `wide`.
+  ASSERT_EQ(md::ShareableExtents(layout, 7000).value().size(), 4U);  // kv 0; wide 0-2
+  ASSERT_EQ(md::ShareableExtents(layout, 5000).value().size(), 3U);  // kv 0; wide 0-1
+  // A: kN positions (kv 0xA1, wide 0xA4), its entry claiming all of it.
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  const std::array a = {Item(0, 0, kN), Item(1, 0, kN)};
+  Fill(0, std::span(a).first(1), 0xA1);
+  Fill(0, std::span(a).last(1), 0xA4);
+  const auto first = Publish(0, kN);
+  // B forks it at 7,000 (kv extent 1 and wide extent 3 copied, its own),
+  // appends to kN (0xB2) and publishes its own entry.
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, first, 7000, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Mapped(1, 0), 4U);
+  Select({1});
+  Hold();
+  ASSERT_TRUE(slots().ReserveStateThrough(1, kN));
+  ASSERT_TRUE(slots().SetPositions(1, kN));
+  const std::array b = {Item(0, 7000, kN), Item(1, 7000, kN)};
+  Fill(1, b, 0xB2);
+  Drop();
+  const auto second = Publish(1, kN);
+  // C forks B's entry at 5,000: kv's tail extent (1) is B's own copy,
+  // wide's (2) A's block B maps.
+  Select({1, 2});
+  Hold();
+  forked = slots().ForkEntry(2, second, 5000, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(slots().positions(2), 5000U);
+  EXPECT_EQ(Mapped(2, 0), 3U);
+  EXPECT_EQ(Holds(2, 0, 5000, 0xA1), "");
+  EXPECT_EQ(Holds(2, 1, 5000, 0xA4), "");
+  EXPECT_EQ(Residency(), "");
+  // Both entries end, every branch lets go: nothing is left.
+  End(second);
+  End(first);
+  Select({1, 2});
+  Hold();
+  ASSERT_TRUE(slots().Clear(2));
+  ASSERT_TRUE(slots().Clear(1));
+  Drop();
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
 }  // namespace

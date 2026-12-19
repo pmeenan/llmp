@@ -7,6 +7,7 @@
 // that keeps entries' claims off state the branch is about to lose.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <format>
 #include <span>
@@ -227,6 +228,123 @@ std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,
   return true;
 }
 
+bool Llm::SnapshotEntries() const {
+  if (!runner_ || node_ == nullptr) return false;
+  const en::SlotLifecycle& slots = runner_->slots();
+  return slots.stages() == 1 && slots.layout(0).extent == model::kStateExtent &&
+         !en::SlotLifecycle::PerPositionOnly(slots.layout(0));
+}
+
+void Llm::SnapshotEntryFor(Branch& branch, std::uint64_t room) {
+  DropEntrySnapshot(branch);
+  if (!SnapshotEntries() || room == 0) return;
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  // The state's positions: the history's first ones (a generation's
+  // tokens past them are not in the state yet).
+  const std::size_t positions = slots.positions(slot);
+  if (positions == 0 || positions > branch.history_.size() || !slots.usable(slot)) return;
+  const auto started = std::chrono::steady_clock::now();
+  auto claim = slots.SnapshotEntry(slot, room);
+  entry_snapshot_seconds_ +=
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  if (!claim) {
+    Say(std::format(
+        "{}: no entry snapshot at the input's end of {} tokens ({}): the turn publishes "
+        "no entry",
+        name_, positions, claim.error()));
+    return;
+  }
+  ++entry_snapshots_;
+  branch.entry_snapshot_ = Branch::EntrySnapshot{
+      .claim = catalog::ClaimHandle(*claim),
+      .position = positions,
+      .prefix = base::Xxh3_128(std::as_bytes(std::span(branch.history_).first(positions)))};
+}
+
+void Llm::CaptureEntrySnapshot(Branch& branch) {
+  const std::uint64_t room = std::exchange(branch.entry_snapshot_pending_, 0);
+  if (room != 0) SnapshotEntryFor(branch, room);
+}
+
+std::optional<PublishedBlocks> Llm::TakeEntrySnapshot(Branch& branch,
+                                                      std::span<const std::int32_t> input) {
+  if (!branch.entry_snapshot_ || node_ == nullptr) return std::nullopt;
+  const Branch::EntrySnapshot snapshot = *branch.entry_snapshot_;
+  if (snapshot.position != input.size() ||
+      snapshot.prefix != base::Xxh3_128(std::as_bytes(input))) {
+    DropEntrySnapshot(branch);
+    return std::nullopt;
+  }
+  branch.entry_snapshot_.reset();
+  PublishedBlocks out{.claim = snapshot.claim,
+                      .extents = {},
+                      .snapshots = {},
+                      .own = true,
+                      .count = snapshot.position};
+  const catalog::ClaimId claim = catalog::ClaimFromHandle(snapshot.claim);
+  auto described = node_->Call(
+      [&]() -> Status {
+        auto closure = node_->catalog().ClaimClosure(claim);
+        if (!closure) return Error("the snapshot's claim is gone");
+        for (const auto& [extent, generation] : closure->extents) {
+          out.extents.push_back(ExtentKey(extent));
+        }
+        return {};
+      },
+      "describing an entry's snapshot");
+  if (!described) {
+    Say(std::format("{}: an entry's snapshot: {}", name_, described.error()));
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(claim);
+          return {};
+        },
+        "dropping an entry's snapshot");
+    return std::nullopt;
+  }
+  return out;
+}
+
+void Llm::DropEntrySnapshot(Branch& branch) {
+  branch.entry_snapshot_room_ = 0;
+  branch.entry_snapshot_pending_ = 0;
+  const auto snapshot = std::exchange(branch.entry_snapshot_, std::nullopt);
+  if (!snapshot || node_ == nullptr) return;
+  std::ignore = node_->Call(
+      [&]() -> Status {
+        (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+        return {};
+      },
+      "dropping an entry's snapshot");
+  if (runner_) runner_->slots().CollectRetiredState();
+}
+
+void Llm::DropEntrySnapshots() {
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    DropEntrySnapshot(i == 0 ? default_branch_ : *extra_branches_[i - 1]);
+  }
+}
+
+bool Llm::DropHeldEntrySnapshots() {
+  bool dropped = false;
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+    const auto snapshot = std::exchange(branch.entry_snapshot_, std::nullopt);
+    if (!snapshot || node_ == nullptr) continue;
+    std::ignore = node_->Call(
+        [&]() -> Status {
+          (void)node_->catalog().DropClaim(catalog::ClaimFromHandle(snapshot->claim));
+          return {};
+        },
+        "dropping an entry's snapshot for capacity");
+    dropped = true;
+  }
+  if (dropped && runner_) runner_->slots().CollectRetiredState();
+  if (dropped) Say(std::format("{}: entry snapshots dropped for capacity", name_));
+  return dropped;
+}
+
 std::vector<catalog::ExtentId> Llm::DetachedState() const {
   std::vector<catalog::ExtentId> out;
   if (!runner_) return out;
@@ -252,6 +370,12 @@ std::vector<catalog::ExtentId> Llm::DetachedState() const {
 Status Llm::CollectDetached() {
   if (!runner_ || node_ == nullptr) return {};
   en::SlotLifecycle& slots = runner_->slots();
+  // An idle branch's snapshot was its ended request's, never published
+  // (R5b3): nothing names it any more.
+  for (std::size_t i = 0; i < branch_count_; ++i) {
+    Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];
+    if (branch.entry_snapshot_ && BranchIdle(branch)) DropEntrySnapshot(branch);
+  }
   slots.CollectRetiredState();
   for (std::size_t i = 0; i < branch_count_; ++i) {
     const Branch& branch = i == 0 ? default_branch_ : *extra_branches_[i - 1];

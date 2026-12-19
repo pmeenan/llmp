@@ -48,6 +48,7 @@
 #include "artifact/json.h"
 #include "base/bytes.h"
 #include "base/sha256.h"
+#include "catalog/catalog.h"
 #include "compiler_inventory.h"
 #include "engine/paged_weights.h"
 #include "execution/registry.h"
@@ -1482,6 +1483,121 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
     EXPECT_EQ(Engine().runner().coverage().violations, 0U);
   }
 
+  // R5b3: a hybrid's entry is its state snapshotted at the input's end
+  // (the prompt's last unit, Llm::SnapshotEntryFor): the full-attention
+  // blocks claimed in place, the rest (recurrent and convolution state,
+  // the attention tails) copied once. The peer runs on and its branch
+  // clears; another branch, offered the entry, forks from it at exactly its
+  // count and continues bit-identically as the peer did from there.
+  void CheckEntrySnapshotForksExactly() {
+    const auto started = Start();
+    ASSERT_TRUE(started) << (started ? "" : started.error());
+    const auto tokens = [](std::uint32_t owner, std::size_t count) {
+      std::vector<std::int32_t> out;
+      out.reserve(count);
+      for (std::size_t p = 0; p < count; ++p)
+        out.push_back(static_cast<std::int32_t>(100 + ((p * 7919U + 13U + owner * 17U) % 150000U)));
+      return out;
+    };
+    const auto ok = [](const rt::Status& r) { return r ? std::string() : r.error(); };
+    ASSERT_TRUE(Engine().SnapshotEntries()) << "a snapshot contract";
+    const auto peer = tokens(0, kPeer);
+    auto forked = peer;
+    const auto suffix = tokens(3, 37);
+    forked.insert(forked.end(), suffix.begin(), suffix.end());
+    rt::GenerateOptions options;
+    options.max_tokens = 4;
+    options.stop = false;
+    options.keep_logits = true;
+    std::uint32_t reused = 0;
+    rt::Status r = life->server->EndRequestBranches(*model);
+    ASSERT_TRUE(r) << ok(r);
+
+    // The peer's prompt, snapshotted at its end.
+    std::vector<float> head;
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+    const std::uint64_t snapshots = Engine().entry_snapshots();
+    const double snapshot_seconds = Engine().entry_snapshot_seconds();
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(peer, 0, head, reused)) << ok(r);
+    // As a publishing turn's first decode step takes it.
+    Engine().SnapshotEntryFor(Branch(0));
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    EXPECT_EQ(Engine().entry_snapshots(), snapshots + 1) << Log();
+    std::printf("the snapshot at %zu tokens took %.2f ms\n", kPeer,
+                (Engine().entry_snapshot_seconds() - snapshot_seconds) * 1000.0);
+    auto entry = Engine().TakeEntrySnapshot(Branch(0), peer);
+    ASSERT_TRUE(entry.has_value()) << "a snapshot of exactly the peer's prompt";
+    EXPECT_EQ(entry->count, kPeer);
+    EXPECT_TRUE(entry->own);
+    const auto& slots = Engine().runner().slots();
+    EXPECT_FALSE(slots.retired_extents().empty()) << "its private part, in a region of its own";
+    std::printf("the snapshot's private part: %zu extents (%zu MiB)\n",
+                slots.retired_extents().size(), slots.retired_extents().size() * 2);
+
+    // The peer runs on: its next prompt on its live history, generated
+    // (the reference), then another conversation on its branch.
+    std::vector<float> head_own;
+    rt::Generation own_out;
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(forked, 0, head_own, reused)) << ok(r);
+    EXPECT_EQ(reused, kPeer) << "its live history";
+    ASSERT_TRUE(r = Branch(0).Generate(head_own, options, own_out)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    ASSERT_TRUE(r = Alone(0)) << ok(r);
+    ASSERT_TRUE(r = Branch(0).Clear()) << ok(r);
+    std::vector<float> other_head;
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(tokens(5, 600), 0, other_head, reused)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+
+    // Another branch, offered the entry, forks from it.
+    const std::uint64_t forks = Engine().entry_forks();
+    std::vector<float> head_fork;
+    rt::Generation fork_out;
+    ASSERT_TRUE(r = Alone(1)) << ok(r);
+    ASSERT_TRUE(r = Branch(1).Clear()) << ok(r);
+    Engine().OfferEntry(Branch(1), entry->claim, forked, kPeer, kPeer);
+    ASSERT_TRUE(r = Branch(1).PreparePrompt(forked, 0, head_fork, reused)) << ok(r);
+    EXPECT_EQ(reused, kPeer) << "the entry's count\n" << Log();
+    EXPECT_EQ(Engine().entry_forks(), forks + 1);
+    std::size_t mapped = 0;
+    for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id);
+    EXPECT_GT(mapped, 0U) << "the attention extents below the count";
+    std::printf("snapshot entry: %zu extents mapped\n", mapped);
+    ASSERT_TRUE(r = Branch(1).Generate(head_fork, options, fork_out)) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    EXPECT_TRUE(head_fork == head_own) << "the forked head";
+    EXPECT_EQ(fork_out.tokens, own_out.tokens);
+    EXPECT_TRUE(fork_out.logits == own_out.logits) << "the forked turn's logits";
+    EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+
+    // The entry ends: once the fork's branch clears, its region frees.
+    auto& node = life->server->node();
+    ASSERT_TRUE(node.Call(
+        [&]() -> rt::Status {
+          if (!node.catalog().DropClaim(llmp::catalog::ClaimFromHandle(entry->claim))) {
+            return std::unexpected("the entry's claim");
+          }
+          return {};
+        },
+        "the test's entry ends"));
+    ASSERT_TRUE(r = Alone(1)) << ok(r);
+    ASSERT_TRUE(r = Branch(1).Clear()) << ok(r);
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    Engine().runner().slots().CollectRetiredState();
+    EXPECT_TRUE(slots.retired_extents().empty());
+
+    // A snapshot no turn retires (one parked or abandoned after its input)
+    // ends with the server: no claim outlives its teardown.
+    ASSERT_TRUE(r = Alone(1)) << ok(r);
+    ASSERT_TRUE(r = Branch(1).PreparePrompt(peer, 0, head, reused)) << ok(r);
+    Engine().SnapshotEntryFor(Branch(1));
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    EXPECT_EQ(Engine().entry_snapshots(), snapshots + 2);
+    EXPECT_FALSE(slots.retired_extents().empty());
+    ASSERT_TRUE(r = Retire()) << ok(r);
+  }
+
   // R3e2b: a forked source's clear and its next prompts on the MoE, with
   // the source moving off the blocks its fork maps (R3e2a) and, in
   // interleaved blocks of rounds (ABBA: move, copy, copy, move), with the
@@ -1610,6 +1726,96 @@ class Qwen38ForkGpu : public Qwen38GgufKeptGpu {
 };
 TEST_F(Qwen38ForkGpu, AForkedPeerContinuesExactlyAsItsSource) { CheckForkContinuesExactly(); }
 TEST_F(Qwen38ForkGpu, TimesTheClearOfAForkedSource) { TimeClearOfAForkedSource(); }
+TEST_F(Qwen38ForkGpu, AnEntrySnapshotAtTheInputsEndForksExactly) {
+  CheckEntrySnapshotForksExactly();
+}
+
+// R5b3: where an entry snapshot's cost lands. Interleaved (ABBA) turns,
+// publishing (a snapshot wanted: taken after the first token, before the
+// first decode step) and not: a 5,000-token first turn, then a short
+// follow-up on its live history; per arm the medians of time to the first
+// token, the first inter-token interval and the whole turn.
+TEST_F(Qwen38ForkGpu, TimesWhereAnEntrySnapshotsCostLands) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto ok = [](const rt::Status& r) { return r ? std::string() : r.error(); };
+  ASSERT_TRUE(Engine().SnapshotEntries());
+  using Clock = std::chrono::steady_clock;
+  struct Times {
+    std::vector<double> ttft, itl, whole;
+  };
+  std::array<std::array<Times, 2>, 2> times{};  // [publishing][follow-up]
+  const auto ms = [](Clock::duration d) {
+    return std::chrono::duration<double, std::milli>(d).count();
+  };
+  const auto turn = [&](std::span<const std::int32_t> prompt, bool publish, std::uint32_t generate,
+                        Times& t, std::vector<std::int32_t>& history) {
+    rt::GenerateOptions options;
+    options.max_tokens = generate;
+    options.stop = false;
+    std::vector<Clock::time_point> at;
+    options.on_tokens = [&](std::span<const std::int32_t> fresh) {
+      for (std::size_t i = 0; i < fresh.size(); ++i) at.push_back(Clock::now());
+      return true;
+    };
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    rt::Generation out;
+    rt::Status r = Alone(0);
+    ASSERT_TRUE(r) << ok(r);
+    const auto start = Clock::now();
+    ASSERT_TRUE(r = Branch(0).PreparePrompt(prompt, 0, head, reused)) << ok(r);
+    Engine().WantEntrySnapshot(Branch(0), publish ? UINT64_MAX : 0);
+    ASSERT_TRUE(r = Branch(0).Generate(head, options, out)) << ok(r);
+    const auto end = Clock::now();
+    ASSERT_TRUE(r = life->server->EndRequestBranches(*model)) << ok(r);
+    ASSERT_GE(at.size(), 2U);
+    t.ttft.push_back(ms(at[0] - start));
+    t.itl.push_back(ms(at[1] - at[0]));
+    t.whole.push_back(ms(end - start));
+    history.assign(prompt.begin(), prompt.end());
+    history.insert(history.end(), out.tokens.begin(), out.tokens.end() - 1);
+    Engine().DropEntrySnapshot(Branch(0));
+  };
+  std::vector<std::int32_t> prompt;
+  for (std::size_t p = 0; p < kPeer; ++p)
+    prompt.push_back(static_cast<std::int32_t>(100 + ((p * 7919U + 29U) % 150000U)));
+  const std::uint64_t snapshots = Engine().entry_snapshots();
+  const double seconds = Engine().entry_snapshot_seconds();
+  std::size_t published = 0;
+  for (const bool publish :
+       {true, false, false, true, true, false, false, true, true, false, false, true}) {
+    ASSERT_TRUE(Alone(0));
+    ASSERT_TRUE(Branch(0).Clear());
+    ASSERT_TRUE(life->server->EndRequestBranches(*model));
+    std::vector<std::int32_t> history;
+    turn(prompt, publish, 16, times[publish][0], history);
+    for (std::size_t p = 0; p < 24; ++p) history.push_back(static_cast<std::int32_t>(500 + p));
+    std::vector<std::int32_t> next;
+    turn(history, publish, 16, times[publish][1], next);
+    published += publish ? 2 : 0;
+  }
+  EXPECT_EQ(Engine().entry_snapshots(), snapshots + published) << "every publishing turn's";
+  const auto median = [](std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::ranges::sort(v);
+    return v[v.size() / 2];
+  };
+  for (const std::size_t follow : {0U, 1U}) {
+    const Times& a = times[1][follow];
+    const Times& b = times[0][follow];
+    std::printf(
+        "%s turn (n=%zu per arm): ttft %.2f vs %.2f ms, first itl %.2f vs %.2f ms, whole %.2f vs "
+        "%.2f ms (publishing vs not)\n",
+        follow != 0 ? "follow-up" : "5,000-token", a.ttft.size(), median(a.ttft), median(b.ttft),
+        median(a.itl), median(b.itl), median(a.whole), median(b.whole));
+  }
+  std::printf("snapshots: %.2f ms each on average\n",
+              (Engine().entry_snapshot_seconds() - seconds) * 1000.0 /
+                  static_cast<double>(std::max<std::size_t>(published, 1)));
+  Engine().runner().slots().CollectRetiredState();
+  EXPECT_TRUE(Engine().runner().slots().retired_extents().empty());
+}
 
 class Qwen38MtpForkGpu : public Qwen38ForkGpu {
  protected:
