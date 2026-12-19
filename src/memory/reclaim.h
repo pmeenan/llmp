@@ -195,12 +195,16 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
                       const ReclaimSelected& selected = {});
 
 // Takes the running model's in-use floor out of `candidates`: its most
-// recently used plans, newest first, until their own bytes (without their
-// graphs) reach `floor_bytes` (what one of its steps holds at once,
-// Served::plan_floor_bytes), with those plans' graphs. Its next step then
-// finds them, so no reclaim (a capacity refusal's, a swap's, pressure from
-// outside) has it plan and capture them again at once. What a step under
-// way uses never is a candidate (engine/plan_account.h, PlanStep). A floor of 0
+// recently used plans with their graphs, newest first, while their bytes
+// (a plan's own and its graphs', as the floor counts them) stay within
+// `floor_bytes` (its working set's plans and graphs,
+// Served::plan_floor_bytes, which the start sets apart outside the budget
+// as the node's host floor). Its next step then finds them, so no reclaim
+// (a capacity refusal's, a swap's, pressure from outside) has it plan and
+// capture them again at once; and nothing it keeps lies inside the budget,
+// so the conversation state room the start reported can always take back
+// what plans and graphs were charged there (F63). What a step under way
+// uses never is a candidate (engine/plan_account.h, PlanStep). A floor of 0
 // keeps nothing. With `owner`, only that running model's plans count toward
 // (and are kept by) its floor, so each of several running models (M6 P4b's
 // lanes) keeps its own floor however the others' plans' ages compare.

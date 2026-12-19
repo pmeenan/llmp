@@ -54,6 +54,7 @@ PromptBatch::Data::Data(HostPayment paid, ModelRunner& runner, PromptBatchInvent
       node(runner.node_),
       stream_index(runner.stream()) {
   registered.model = this;
+  hold.emplace();
   runner.batch_active_ = this;
 }
 void PromptBatch::Data::Destroy() {
@@ -116,6 +117,7 @@ Status PromptBatch::Data::Close() {
   pinned = nullptr;
   inventory = {};
   if (owner && owner->batch_active_ == this) owner->batch_active_ = nullptr;
+  hold.reset();
   retained_parent = {};
   owner.reset();
   closed = true;
@@ -185,6 +187,22 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
   }
   auto preview = PromptBatchInventory::Preview(runner, composer, pending);
   if (!preview) return std::unexpected(preview.error());
+  // The batch's state is admitted first, while the runner is between steps
+  // (F63): a growth past the budget has the reclaim order take back the
+  // plans and graphs charged inside it that no step holds. Its payments
+  // below may do the same once it owns the runner: its hold (Data::hold)
+  // spares what it looks up, and the runner's other plans stay candidates.
+  // StepTransaction::PrepareBatch checks the same reads again and finds them
+  // backed.
+  for (const auto& shape : preview->shapes())
+    for (const auto& segment : shape.segments)
+      if (auto grown = runner.slots_.ReserveStateThrough(
+              segment.slot, std::max(segment.past + segment.rows, segment.read_cells),
+              shape.read_align, shape.stage);
+          !grown)
+        return Refused(runner.slots_.state_refused(segment.slot) ? kn::ResourceError::kCapacity
+                                                                 : kn::ResourceError::kBounds,
+                       grown.error());
   const auto count = preview->shapes().size();
   std::uint64_t bytes = sizeof(Data) + kAllocationMetadata;
   if (!Add(bytes, count, sizeof(Data::Entry)) ||

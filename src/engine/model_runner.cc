@@ -2425,16 +2425,18 @@ ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
   return *entry;
 }
 
+// A batch that owns the runner holds every plan it looks up or installs
+// (PromptBatch::Data::hold, PlanStepStart), so the others stay candidates
+// for what it pays (F63); nothing it launches is offered or taken.
 void ModelRunner::ReclaimCandidates(std::uint32_t owner, bool running,
                                     std::vector<memory::ReclaimCandidate>& out) {
-  if (released_ || slots_.faulted() || batch_active_ || pipelined_.has_value()) return;
+  if (released_ || slots_.faulted() || pipelined_.has_value()) return;
   std::array<PlanCacheBase*, 1> caches{&plans_};
   CollectPlans(caches, owner, running, out);
 }
 
 std::uint64_t ModelRunner::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  if (released_ || slots_.faulted() || batch_active_ || flights_unproven() ||
-      pipelined_.has_value()) {
+  if (released_ || slots_.faulted() || flights_unproven() || pipelined_.has_value()) {
     return 0;
   }
   std::array<PlanCacheBase*, 1> caches{&plans_};

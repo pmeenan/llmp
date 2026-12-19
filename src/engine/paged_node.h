@@ -843,7 +843,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // at least `needed` bytes through the node's one reclaim order (the
   // runtime's), between completed jobs, sparing what the step under way
   // holds; all of it or nothing. What asks: a plan (a cache charge a step
-  // needs) or a graph's capture (an optional cache charge, which takes
+  // needs, or a host payment a request needs: PrepayHost) or a graph's
+  // capture (an optional cache charge, which takes
   // only what costs less to restore than a graph) displace only other
   // plans and graphs, never conversation state; pinned staging (a turn
   // checkpoint's, a snapshot's) may spill idle conversations too.
@@ -881,6 +882,10 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void UnchargeHost(std::uint64_t bytes);
   // Refusal-capable prepayment for exported owned host bytes. Release has no
   // node/catalog borrower and is safe after teardown and on other threads.
+  // What a request needs to run, so what does not fit has the reclaim order
+  // free it first as a plan's charge does (ReclaimFor::kPlan: plans, graphs,
+  // inactive weights, never conversation state), and is refused only when
+  // it still does not (F63).
   std::expected<HostPayment, std::string> PrepayHost(std::uint64_t bytes);
   // The chat route's request memory past the start's floor (runtime/
   // intake_limits.h, D-102), charged inside the budget as its own pinned
@@ -1531,6 +1536,8 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   Status ReleaseQuarantine(std::optional<std::uint32_t> stream);
   Status ReleaseQuarantinedPinned(void* pointer);
 
+  // ChargeHost, with what a refused charge asks the reclaim order for.
+  bool ChargeHostFor(std::uint64_t bytes, ReclaimFor what, bool required);
   // The host memory charged beside the catalog (ChargeHost).
   bool Recharge(std::uint64_t total, bool force, std::uint64_t* shortfall);
   // One pinned runtime extent `held`, of `charged` bytes, set to `bytes` in

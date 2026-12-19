@@ -1664,7 +1664,18 @@ Status PagedNode::Acquire(const catalog::Closure& closure, AcquireReport& report
       if (round >= memory::kReclaimRounds || reclaimed == 0) {
         if (over_budget != nullptr) *over_budget = true;
         refused_shortfall_ = plan.shortfall.value();
-        return Error(std::format("{}: the acquisition remains over budget", what));
+        // What else the budget holds besides the catalog's extents, for the
+        // refusal (bytes only, D-014): plans, graphs and host payments
+        // (PrepayHost, counted with them) past their floor, native token
+        // histories and request memory.
+        const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
+        return Error(std::format(
+            "{}: the acquisition remains over budget ({:.1f} MiB short; charged inside the "
+            "budget: {:.1f} MiB of plans, graphs and host payments past their {:.1f} MiB floor, "
+            "{:.1f} MiB of token histories, {:.1f} MiB of request memory)",
+            what, mib(refused_shortfall_), mib(host_charged_),
+            mib(host_floor_ == std::numeric_limits<std::uint64_t>::max() ? 0 : host_floor_),
+            mib(token_charged_), mib(request_charged_)));
       }
       reclaimed = AskReclaim(plan.shortfall.value(), ReclaimFor::kMaterialize, protect);
     }

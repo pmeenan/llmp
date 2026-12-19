@@ -1016,14 +1016,26 @@ outside the catalog (the driver and cuBLAS; [long-context](experiments/long-cont
 A model's plans and graphs are host and driver memory outside the
 catalog's extents, but counted (D-090 and D-055 as amended 2026-10-02):
 each runner charges what each plan and graph holds to the node as it
-keeps it (`engine/plan_account.h`). The guard sets apart only what one step of
-the largest model holds at once (`Served::plan_floor_bytes`: a chunk
-beside its draft block, or one wave); everything past that floor is a
-charge inside the budget, so plans and graphs grow into room the budget
-leaves free, with no fixed number, and are given back through the node's
-one reclaim order (below) when conversation state, a swap's incoming
-model or pressure from outside needs the room. A swap keeps both models'
-plans and graphs.
+keeps it (`engine/plan_account.h`). The guard sets apart only the
+largest model's working set of plans and graphs, as measured at setup
+(`Served::plan_floor_bytes`: each measured shape's plan and its expected
+graphs; "a step's plans" in the start's log line); everything past that
+floor is a charge inside the budget, so plans and graphs grow into room the
+budget leaves free, with no fixed number, and are given back through the
+node's one reclaim order (below) when conversation state, a swap's incoming
+model or pressure from outside needs the room. What the order never takes
+(the running model's in-use floor, below) counts a plan's graphs with it
+and stays within that floor, so everything charged inside the budget stays
+a candidate and the conversation state room the start reports holds (F63).
+A prompt wave's owned batch (`engine::PromptBatch`) admits its state
+before it owns the runner. Its host payments (descriptors, private plans,
+frames; `PagedNode::PrepayHost`) are what the request needs, so what does
+not fit asks the reclaim order as a plan's charge does, and while the batch
+owns the runner it holds, as a step does, every plan used since it began,
+the ones it looks up or installs among them (`engine::PlanHold`): the
+model's other plans and graphs stay candidates, and none the batch
+launches is taken. A swap keeps both models' plans and
+graphs.
 Conversation ceilings reserve virtual addresses; backing grows in 2 MiB
 extents with each padded cache prefix. The budget admits that growth from
 the remaining physical capacity, preserving the guard. Spill and restore
@@ -1147,8 +1159,8 @@ are copied and written, freeing nothing); its restore priced at what it
 reads back; and fitted to the spill budget by its whole file (every used
 extent whole). Within a kind
 the least recently used goes first, the running model's last; never its
-in-use floor (its most recently used plans up to its `plan_floor_bytes`,
-with their graphs) nor anything a step under way holds. A reclaim takes
+in-use floor (its most recently used plans with their graphs, within its
+`plan_floor_bytes`) nor anything a step under way holds. A reclaim takes
 all it was asked for or nothing (the caller then waits or refuses), and
 no more, with one exception: a victim that gives back less than it
 counted (held, or gone meanwhile; a spilled or dropped idle conversation
@@ -1397,8 +1409,8 @@ that target, and nothing more is trimmed between the mark and the target.
 While it persists, trims are spaced by a back-off that doubles from 1 s to
 60 s, and a trim that found too little left goes straight to 60 s and logs
 once a minute at most. No reclaim takes the running model's in-use floor
-(its most recently used plans up to its `plan_floor_bytes`, with their
-graphs; `memory::ProtectFloor`) or anything a step under way uses. So
+(its most recently used plans with their graphs, within its
+`plan_floor_bytes`; `memory::ProtectFloor`) or anything a step under way uses. So
 pressure that another process keeps up drops what lies past the floor at
 that growing back-off (once a minute at most once it settles), never four
 times a second. Each reclaim, deletion and pressure event is one log line

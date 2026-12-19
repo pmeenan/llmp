@@ -128,6 +128,10 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
 }
 
 bool PagedNode::ChargeHost(std::uint64_t bytes, bool required) {
+  return ChargeHostFor(bytes, required ? ReclaimFor::kPlan : ReclaimFor::kGraph, required);
+}
+
+bool PagedNode::ChargeHostFor(std::uint64_t bytes, ReclaimFor what, bool required) {
   CollectHostReleases();
   if (bytes > UINT64_MAX - host_total_ || host_total_ + bytes > UINT64_MAX - (kPagedExtent - 1))
     return false;
@@ -143,7 +147,6 @@ bool PagedNode::ChargeHost(std::uint64_t bytes, bool required) {
   // graphs only (a graph's only from what costs less to restore than a
   // graph). The charge moves in whole extents past the floor, so the ask is
   // rounded up by one and the room checked again after each reclaim.
-  const ReclaimFor what = required ? ReclaimFor::kPlan : ReclaimFor::kGraph;
   for (int attempt = 0; attempt < 3 && shortfall != 0; ++attempt) {
     const std::uint64_t ask =
         ((shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent) + kPagedExtent;
@@ -304,7 +307,7 @@ std::expected<HostPayment, std::string> PagedNode::PrepayHost(std::uint64_t byte
     constexpr auto kMetadata = sizeof(HostPayment::Releases) + kAllocationMetadataBytes;
     std::uint64_t charge = 0;
     if (__builtin_add_overflow(bytes, std::uint64_t{kMetadata}, &charge) ||
-        !ChargeHost(charge, false))
+        !ChargeHostFor(charge, ReclaimFor::kPlan, false))
       return Error("owned host result bytes do not fit");
     auto* counter = new (std::nothrow) HostPayment::Releases(kMetadata);
     if (!counter) {
@@ -312,7 +315,7 @@ std::expected<HostPayment, std::string> PagedNode::PrepayHost(std::uint64_t byte
       return Error("allocating paid host result release metadata failed");
     }
     host_releases_.reset(counter);
-  } else if (!ChargeHost(bytes, false)) {
+  } else if (!ChargeHostFor(bytes, ReclaimFor::kPlan, false)) {
     return Error("owned host result bytes do not fit");
   }
   return HostPayment(host_releases_.get(), bytes);

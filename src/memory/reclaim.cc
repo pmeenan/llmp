@@ -434,28 +434,27 @@ void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor
     return std::tuple(x.last_use, x.owner, x.id) > std::tuple(y.last_use, y.owner, y.id);
   };
   std::ranges::sort(plans, newest);
-  const auto graph_bytes = [&](const ReclaimCandidate& plan) -> std::uint64_t {
-    for (const ReclaimCandidate& c : candidates) {
-      if (c.running && c.kind == ReclaimKind::kGraph && c.owner == plan.owner && c.id == plan.id) {
-        return c.bytes;
-      }
-    }
-    return 0;
-  };
   std::vector<std::pair<std::uint32_t, std::uint64_t>> kept;
   std::set<std::pair<std::uint32_t, std::uint64_t>> held_groups;
   std::uint64_t held = 0;
   for (const std::size_t i : plans) {
-    if (held >= floor_bytes) {
+    const ReclaimCandidate& plan = candidates[i];
+    // A plan's bytes include its graphs' (as the floor's working set counts
+    // them); a shared program's once, with the first member kept.
+    std::uint64_t bytes = plan.bytes;
+    const bool group = plan.shared_group != 0 && plan.shared_bytes != 0 &&
+                       plan.shared_members != 0 &&
+                       !held_groups.contains({plan.owner, plan.shared_group});
+    if (group) {
+      bytes = plan.shared_bytes > UINT64_MAX - bytes ? UINT64_MAX : bytes + plan.shared_bytes;
+    }
+    // Never past the floor: what is charged inside the budget stays a
+    // candidate for the conversation state the start promised it to.
+    if (bytes > floor_bytes - held) {
       break;
     }
-    const ReclaimCandidate& plan = candidates[i];
-    std::uint64_t own = plan.bytes - std::min(graph_bytes(plan), plan.bytes);
-    if (plan.shared_group != 0 && plan.shared_bytes != 0 && plan.shared_members != 0 &&
-        held_groups.emplace(plan.owner, plan.shared_group).second) {
-      own = plan.shared_bytes > UINT64_MAX - own ? UINT64_MAX : own + plan.shared_bytes;
-    }
-    held = own > UINT64_MAX - held ? UINT64_MAX : held + own;
+    held += bytes;
+    if (group) held_groups.emplace(plan.owner, plan.shared_group);
     kept.emplace_back(plan.owner, plan.id);
   }
   std::erase_if(candidates, [&](const ReclaimCandidate& c) {

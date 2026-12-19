@@ -69,6 +69,7 @@
 #include "kernels/common/recording_launch.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/scratch_stack.h"
+#include "memory/reclaim.h"
 #include "model/batching.h"
 #include "model/state_contract.h"
 #include "plan_report.h"
@@ -5574,6 +5575,7 @@ class PrivateResourceBackend final : public kn::BackendOwner {
     paid_.Reset();
   }
   bool refuse_payment = false, refuse_factory = false;
+  std::uint64_t extra_bytes = 0;  // paid with the view's own bytes
   mutable std::uint64_t charged = 0, refunded = 0;
   mutable std::size_t factories = 0;
 
@@ -5595,7 +5597,7 @@ class PrivateResourceBackend final : public kn::BackendOwner {
   };
   std::expected<std::uint64_t, kn::ResourceFailure> ResourceBytes(
       kn::ResourceWorkspace) const override {
-    return sizeof(View) + 64;
+    return sizeof(View) + 64 + extra_bytes;
   }
   std::expected<kn::ResourceInstance*, kn::ResourceFailure> MakeResources(
       kn::ResourceOrigin origin, kn::ResourceWorkspace) const override {
@@ -5780,6 +5782,139 @@ TEST_F(PrivateBatchTest, OrdinaryFitKeepsItsCachedGraphAndPredictionAtOriginalAd
   }
   EXPECT_EQ(predictions, 3U);
   EXPECT_EQ(owned_->plans().size(), 1U);
+}
+
+// F63: while an owned batch holds the runner, the runner's other plans stay
+// reclaim candidates for what the batch pays (its hold, PlanHold), and none
+// it launches is offered or taken.
+TEST_F(PrivateBatchTest, AnOwnedBatchsRunnerOffersOnlyPlansTheBatchDoesNotHold) {
+  const std::array<std::int32_t, 2> warm{5, 6};
+  const std::array decode_work{en::SegmentWork{.tokens = std::span(warm).first(1), .bytes = {}}};
+  ASSERT_TRUE(owned_->RunStep(
+      {.shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}), .work = decode_work, .ahead = {}}));
+  const std::array prefill_work{en::SegmentWork{.tokens = warm, .bytes = {}}};
+  ASSERT_TRUE(owned_->RunStep(
+      {.shape = Shape(pl::Phase::kPrefill, {Seg(1, 0, 2, 1)}), .work = prefill_work, .ahead = {}}));
+  ASSERT_GE(owned_->plans().size(), 2U);
+  auto composer = en::WaveComposer::For(Caps(), owned_->slots());
+  ASSERT_TRUE(composer);
+  const std::array<std::int32_t, 2> history{5, 7};
+  const std::array pending{Decode(0, 1)};
+  const std::array work{
+      en::SegmentWork{.tokens = std::span(history).subspan(1), .bytes = {}, .history = history}};
+  const std::array<std::span<const std::int32_t>, 1> histories{history};
+  auto batch = en::PromptBatch::Prepare(*owned_, *composer, pending, work, histories);
+  ASSERT_TRUE(batch) << ts::Failed(batch).value_or(kn::ResourceFailure{}).what;
+  const auto builds = source_->built().size();
+  std::vector<llmp::memory::ReclaimCandidate> candidates;
+  owned_->ReclaimCandidates(0, true, candidates);
+  EXPECT_FALSE(candidates.empty());  // the prefill's plan, which the batch does not hold
+  std::uint64_t freed = 0;
+  for (const auto& c : candidates) freed += owned_->Reclaim(c.kind, c.id);
+  EXPECT_GT(freed, 0U);
+  EXPECT_EQ(owned_->plans().size(), 1U);  // the batch's decode plan stays
+  auto report = en::RunWave(*owned_, *composer, pending, work, true, {}, {}, *batch);
+  ASSERT_EQ(report.outcomes.size(), 1U);
+  ASSERT_FALSE(report.outcomes[0].refusal)
+      << report.outcomes[0].refusal.value_or(en::StepRefusal{}).what;
+  EXPECT_EQ(source_->built().size(), builds);  // nothing it launches was rebuilt
+  ASSERT_TRUE(batch->Close());
+  const auto rows = Rows(report.outcomes[0].outputs);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0].token, 7);
+  // Closed, it holds nothing: the decode plan is a candidate again.
+  candidates.clear();
+  owned_->ReclaimCandidates(0, true, candidates);
+  EXPECT_FALSE(candidates.empty());
+}
+
+// F63: a batch's own host payment (here its private view's, made once it
+// owns the runner) is what the request needs: what does not fit asks the
+// reclaim order as a plan's charge does, and the runner offers the plans the
+// batch does not hold. Its state is backed before; only the payment grows.
+TEST_F(PrivateBatchTest, AnOwnedBatchsPaymentTakesBackPlansItDoesNotHold) {
+  node_.SetHostFloor(0);  // every plan byte charged inside the budget
+  const std::array<std::int32_t, 1> first{4};
+  const std::array decode_work{en::SegmentWork{.tokens = first, .bytes = {}}};
+  ASSERT_TRUE(owned_->RunStep(
+      {.shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}), .work = decode_work, .ahead = {}}));
+  // A plan the batch never uses, holding 8 extents.
+  const std::array<std::int32_t, 2> other{5, 6};
+  const std::array prefill_work{en::SegmentWork{.tokens = other, .bytes = {}}};
+  source_->options().host_bytes = 8 * kExtent;
+  ASSERT_TRUE(owned_->RunStep(
+      {.shape = Shape(pl::Phase::kPrefill, {Seg(1, 0, 2, 1)}), .work = prefill_work, .ahead = {}}));
+  source_->options().host_bytes = ts::FakeSourceOptions{}.host_bytes;
+  const auto plans = owned_->plans().size();
+  auto composer = en::WaveComposer::For(Caps(), owned_->slots());
+  ASSERT_TRUE(composer);
+  std::array<std::int32_t, 18> history{};
+  history[0] = 4;
+  for (std::size_t i = 1; i < history.size(); ++i) history[i] = static_cast<std::int32_t>(i + 10);
+  auto item = Decode(0, 1, 17);
+  item.phase = pl::Phase::kScore;
+  const std::array pending{item};
+  const std::array work{
+      en::SegmentWork{.tokens = std::span(history).subspan(1), .bytes = {}, .history = history}};
+  const std::array<std::span<const std::int32_t>, 1> histories{history};
+  // What the batch takes of the budget, measured once (its state stays).
+  const auto before = node_.FreeBytes();
+  ASSERT_TRUE(before);
+  std::uint64_t takes = 0;
+  {
+    auto trial = en::PromptBatch::Prepare(*owned_, *composer, pending, work, histories);
+    ASSERT_TRUE(trial) << ts::Failed(trial).value_or(kn::ResourceFailure{}).what;
+    const auto open = node_.FreeBytes();
+    ASSERT_TRUE(open);
+    takes = *before - *open;
+    ASSERT_TRUE(trial->Close());
+  }
+  // Leave it that and one extent free, with no slack in the host charge's
+  // extents; then its view pays 4 extents more.
+  const auto free = node_.FreeBytes();
+  ASSERT_TRUE(free);
+  ASSERT_GE(*free, takes + kExtent);
+  const std::uint64_t slack = node_.host_charged() - node_.host_counted();
+  auto pad = node_.PrepayHost(slack + ((*free - takes - kExtent) / kExtent * kExtent));
+  ASSERT_TRUE(pad) << pad.error();
+  producer_->extra_bytes = 4 * kExtent;
+  std::uint64_t plan_asks = 0, other_asks = 0, freed = 0;
+  node_.SetReclaimer([&](std::uint64_t needed, en::PagedNode::ReclaimFor what,
+                         std::span<const llmp::catalog::ExtentId>) -> std::uint64_t {
+    if (what != en::PagedNode::ReclaimFor::kPlan) {
+      ++other_asks;  // a graph's class takes only what costs less than a graph: none here
+      return 0;
+    }
+    ++plan_asks;
+    const auto run = llmp::memory::RunReclaim(
+        needed, false,
+        [&](std::vector<llmp::memory::ReclaimCandidate>& candidates, double&) {
+          owned_->ReclaimCandidates(0, true, candidates);
+        },
+        [&](const llmp::memory::ReclaimCandidate& c) -> std::uint64_t {
+          const auto was = node_.FreeBytes();
+          (void)owned_->Reclaim(c.kind, c.id);
+          const auto now = node_.FreeBytes();
+          return was && now && *now > *was ? *now - *was : 0;
+        });
+    freed += run.freed;
+    return run.freed;
+  });
+  auto batch = en::PromptBatch::Prepare(*owned_, *composer, pending, work, histories);
+  node_.SetReclaimer({});
+  ASSERT_TRUE(batch) << ts::Failed(batch).value_or(kn::ResourceFailure{}).what;
+  EXPECT_EQ(other_asks, 0U);
+  EXPECT_GT(plan_asks, 0U);
+  EXPECT_GE(freed, 4 * kExtent);
+  EXPECT_LT(owned_->plans().size(), plans);  // the unused plan gave the room
+  auto report = en::RunWave(*owned_, *composer, pending, work, true, {}, {}, *batch);
+  ASSERT_EQ(report.outcomes.size(), 1U);
+  ASSERT_FALSE(report.outcomes[0].refusal)
+      << report.outcomes[0].refusal.value_or(en::StepRefusal{}).what;
+  ASSERT_TRUE(batch->Close());
+  EXPECT_EQ(Rows(report.outcomes[0].outputs).size(), 17U);
+  EXPECT_EQ(owned_->slots().positions(0), 18U);
+  pad->Reset();
 }
 
 class PrivateBatchUnprovenProbe final : public PrivateBatchTest {

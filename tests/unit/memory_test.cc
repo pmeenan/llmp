@@ -715,9 +715,12 @@ TEST(ReclaimOrder, AReclaimTakesOnlyWhatIsCheaperAndCountsAPlanWithItsGraphOnce)
   EXPECT_TRUE(SelectReclaim(c, 500, graph).sufficient);
 }
 
-// The running model's in-use floor: its most recently used plans up to its
-// plan_floor_bytes (their own bytes, not their graphs'), with their graphs,
-// are never candidates; its older ones and every other model's stay.
+// The running model's in-use floor: its most recently used plans with their
+// graphs, newest first, within its plan_floor_bytes (a plan's own bytes and
+// its graphs', as the floor's working set counts them), are never
+// candidates; its older ones and every other model's stay. Nothing it keeps
+// goes past the floor (F63: the start sets the floor apart outside the
+// budget, so what is charged inside it stays a candidate).
 TEST(ReclaimOrder, TheRunningModelsInUseFloorIsNeverTaken) {
   const auto plan = [](std::uint32_t owner, std::uint64_t id, std::uint64_t bytes,
                        std::uint64_t used, bool running) {
@@ -746,13 +749,21 @@ TEST(ReclaimOrder, TheRunningModelsInUseFloorIsNeverTaken) {
       plan(1, 4, 1100, 10, false),  // another model's: 100 of its own beside its graph
       graph(1, 4, 1000, 10, false),
   };
-  // A floor of 150: the newest (100), then the next (100 of its own) reaches it.
+  // A floor of 1200: the newest (100), then the next with its graph (1100)
+  // reach it; the oldest (100) would pass it.
   std::vector<ReclaimCandidate> c = all;
-  ProtectFloor(c, 150);
+  ProtectFloor(c, 1200);
   ASSERT_EQ(c.size(), 3U);
   EXPECT_EQ(c[0].id, 1U);
   EXPECT_EQ(c[1].id, 4U);
   EXPECT_EQ(c[2].id, 4U);
+  // A floor of 150 keeps only the newest: the next, 100 of its own beside
+  // its 1000-byte graph, would pass it (the graph is no free rider).
+  c = all;
+  ProtectFloor(c, 150);
+  ASSERT_EQ(c.size(), all.size() - 1);
+  EXPECT_TRUE(std::ranges::none_of(c, [](const ReclaimCandidate& x) { return x.id == 3; }));
+  EXPECT_EQ(std::ranges::count(c, 2U, &ReclaimCandidate::id), 2);
   // A floor its newest plan alone covers keeps only that one.
   c = all;
   ProtectFloor(c, 100);
@@ -771,7 +782,7 @@ TEST(ReclaimOrder, TheRunningModelsInUseFloorIsNeverTaken) {
   // So a reclaim asking for everything takes the rest, not the floor (the
   // other model's plan and graph counted once).
   c = all;
-  ProtectFloor(c, 150);
+  ProtectFloor(c, 1200);
   EXPECT_EQ(SelectReclaim(c, kGiB).bytes, 100U + 100U + 1000U);
 }
 
@@ -802,6 +813,54 @@ TEST(ReclaimOrder, EachRunningModelKeepsItsOwnFloor) {
   ProtectFloor(c, 100, 0U);
   ProtectFloor(c, 100, 1U);
   EXPECT_EQ(kept(c), (std::set<std::uint64_t>{2, 4}));
+}
+
+// F63, as DeepSeek V4's four-slot start measured it: 96 plans holding 701
+// MiB of their own and 91 graphs 1,175 MiB, against a 1,016 MiB working-set
+// floor (plans and graphs) the start set apart outside the budget. The 860
+// MiB charged past the floor, inside the budget, must stay candidates for
+// the conversation state room: counting only the plans' own bytes kept all
+// of it, graphs riding free, and a state growth found nothing to take.
+TEST(ReclaimOrder, TheFloorKeepsNothingChargedInsideTheBudget) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  constexpr std::uint64_t kFloor = 1065765962;  // the failing start's plan_floor_bytes
+  std::vector<ReclaimCandidate> c;
+  std::uint64_t total = 0;
+  for (std::uint64_t id = 1; id <= 96; ++id) {
+    const std::uint64_t own = 701 * kMiB / 96;
+    const std::uint64_t graph = id <= 91 ? 1175 * kMiB / 91 : 0;
+    c.push_back({.kind = ReclaimKind::kPlan,
+                 .owner = 0,
+                 .id = id,
+                 .bytes = own + graph,
+                 .last_use = id,
+                 .restore_seconds = 0.03,
+                 .running = true});
+    if (graph != 0)
+      c.push_back({.kind = ReclaimKind::kGraph,
+                   .owner = 0,
+                   .id = id,
+                   .bytes = graph,
+                   .last_use = id,
+                   .restore_seconds = 0.009,
+                   .running = true});
+    total += own + graph;
+  }
+  const auto before = c;
+  ProtectFloor(c, kFloor);
+  // What it kept, plans with their graphs, lies within the floor.
+  std::uint64_t kept = 0;
+  for (const auto& p : before) {
+    if (p.kind != ReclaimKind::kPlan) continue;
+    const bool left = std::ranges::any_of(
+        c, [&](const ReclaimCandidate& x) { return x.kind == p.kind && x.id == p.id; });
+    if (!left) kept += p.bytes;
+  }
+  EXPECT_GT(kept, 0U);
+  EXPECT_LE(kept, kFloor);
+  // Everything charged past the floor can be taken back for state.
+  const auto plan = SelectReclaim(c, total - kFloor);
+  EXPECT_TRUE(plan.sufficient);
 }
 
 // Active resident model plans and graphs up to working_set_plan_bytes are
@@ -1324,9 +1383,14 @@ TEST(ReclaimOrder, SharedPlanGroupWithPinnedOrFloorProtectedMemberNeverCreditsSh
          .shared_members = 2},
     };
     // Protecting id=3 counts kShared + kWrapper; protecting id=2 adds only kWrapper
-    // (not a second kShared), so id=1 is also needed to reach kShared + 2*kWrapper + 1.
-    ProtectFloor(c, kShared + (2 * kWrapper) + 1);
+    // (not a second kShared), so all three fit a floor of kShared + 3*kWrapper,
+    // and one byte less leaves the oldest, id=1, a candidate.
+    auto under = c;
+    ProtectFloor(c, kShared + (3 * kWrapper));
     EXPECT_TRUE(c.empty());
+    ProtectFloor(under, kShared + (3 * kWrapper) - 1);
+    ASSERT_EQ(under.size(), 1U);
+    EXPECT_EQ(under[0].id, 1U);
   }
 
   // 4) A zero-byte shared wrapper whose sibling is absent (pinned/protected/tried)

@@ -43,8 +43,25 @@ class PlanStep {
   PlanStep& operator=(PlanStep&&) = delete;
   ~PlanStep();
 };
-// The first use a reclaim must spare: the outermost step's start, or
-// kNoStep between steps.
+// A step that outlives one thread's scope (a prompt batch, from before
+// its first lookup to its close, which may run on another thread): while
+// it is held, a reclaim spares every plan used since it began (any
+// runner's, the batch's lookups and installs among them), as a PlanStep's
+// does; the plans not used since stay candidates.
+class PlanHold {
+ public:
+  PlanHold();
+  PlanHold(const PlanHold&) = delete;
+  PlanHold& operator=(const PlanHold&) = delete;
+  PlanHold(PlanHold&&) = delete;
+  PlanHold& operator=(PlanHold&&) = delete;
+  ~PlanHold();
+
+ private:
+  std::uint64_t start_;
+};
+// The first use a reclaim must spare: the outermost step's or hold's
+// start, or kNoStep between steps.
 inline constexpr std::uint64_t kNoStep = std::numeric_limits<std::uint64_t>::max();
 std::uint64_t PlanStepStart();
 

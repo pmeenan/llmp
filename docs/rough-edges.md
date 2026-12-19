@@ -28,6 +28,86 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-145: Plans and graphs held the conversation room the start reported: the in-use floor let graphs ride free, and a prompt batch could reclaim nothing once it owned the runner  (2026-12-18, status: fixed)
+
+**Environment:** `spark-b`, GB10, main at `653ddc5ae`, `spark-native`
+narrowed to sm_121; DeepSeek V4 Flash UD-Q2_K_XL with DSpark, four slots,
+65,536-token context (`Dsv4EngineDspark.FourSlotSpeculativeWavesFitTheStartupAllowance`,
+`models-large`, `--gpu`; failing job `m6-fb9-merge-test`). F61, F63.
+
+**Observed:** slot 3's 4,096-token prefill was refused "initializing
+conversation state: the acquisition remains over budget" at a 109.37 GiB
+budget whose start reported 2.20 GiB of conversation state room and 0.99
+GiB (1,065,765,962 bytes) for "a step's plans". The prewarm had left 96
+plans (701 MiB) and 91 graphs (1,175 MiB counted), and the one reclaim the
+refusal asked for took nothing. Intermittent: how far the prewarm spills
+past the floor depends on the free budget it finds.
+
+**Causes:**
+
+- *The in-use floor counted plans without their graphs.*
+  `memory::ProtectFloor` kept the running model's newest plans until their
+  own bytes reached `plan_floor_bytes`, their graphs on top. But that floor
+  is the working set of plans *and* their expected graphs, and it is what
+  the start sets apart outside the budget (the node's host floor). 701 MiB
+  of plans under a 1,016 MiB floor kept every plan and all 1,175 MiB of
+  graphs, so none of the 860 MiB charged past the floor, inside the budget,
+  was a candidate: 2.20 − 0.84 GiB left 1.36 GiB, three 4,096-token slots
+  (0.37 GiB each) took 1.12 GiB, and slot 3 was 0.13 GiB short.
+- *A prompt batch grew after it owned the runner.*
+  `PromptBatch::Prepare` set `batch_active_` before
+  `StepTransaction::PrepareBatch` reserved the batch's state, and
+  `ModelRunner::ReclaimCandidates` offered nothing while a batch owned the
+  runner, so the materialization's reclaim saw none of the running model's
+  plans or graphs, protected or not. The batch's own host payments
+  (descriptors, private views and plans, frames: `PagedNode::PrepayHost`)
+  had the same blind spot, and asked as a graph's capture does (only what
+  costs less than a graph). The review reproduced that second refusal on
+  spark-b with the first two fixes in, with the prewarm forced past the
+  floor (a 128 MiB reserve) under 108.9 and 109.1 GiB caps: 2 of 5 runs
+  refused "slot 2/3: deepseek's prefill: the chunk at 0: owned host result
+  bytes do not fit".
+
+**Fix:** `ProtectFloor` counts each plan with its graphs and keeps nothing
+past the floor, so everything charged inside the budget stays a candidate;
+`PromptBatch::Prepare` reserves the batch's state before it owns the runner
+(`PrepareBatch` then finds it backed); `PrepayHost` asks the reclaim order
+as a plan's charge does (`ReclaimFor::kPlan`: plans, graphs, inactive
+weights, never conversation state), still refusing what it then cannot
+fit; and an owned batch holds, as a step does, every plan used since it
+began, the ones it looks up or installs among them (`engine::PlanHold`,
+registered with the `PlanStep` starts from before its first lookup to its
+close), so `ModelRunner::ReclaimCandidates` and `Reclaim` offer and take
+the model's other plans and graphs while it owns the runner (`Reclaim`
+still takes nothing while a flight is unproven, and neither acts while a
+step is pipelined). The refusal names what the budget holds besides
+extents (plans, graphs and host payments past their floor, token
+histories, request memory).
+
+**Tests** (each refused or failed on the base): `memory_test`
+`ReclaimOrder.TheFloorKeepsNothingChargedInsideTheBudget` (the failing
+start's numbers); `engine_llm_test`
+`EngineLlmTest.APromptBatchsStateTakesBackPlansChargedInsideTheBudget`;
+`model_runner_test` `PrivateBatchTest.AnOwnedBatchsPaymentTakesBackPlansItDoesNotHold`
+(the batch's view payment is the growth; refused "private execution
+resource metadata cannot be paid" without the payment and hold fixes, and
+with the payment class alone) and
+`PrivateBatchTest.AnOwnedBatchsRunnerOffersOnlyPlansTheBatchDoesNotHold`
+(every candidate taken while the batch owns the runner; its plan stays and
+runs without a rebuild). GPU evidence: on spark-b under `--gpu`, with the prewarm forced past
+the floor (the review's diagnostic: 128 MiB reserve, 37 to 64 plans
+prewarmed) and the full fix, 10 of 10 four-slot runs passed under 108.9 and
+109.1 GiB caps (5 each; `m6-f63-r2-diag`), 26 plan-class and 9 state
+reclaims among them; on the clean tree `Dsv4EngineDspark.*` passed 8/8
+(`m6-f63-r2-dsv4`). Round 1's runs (5/5 at the automatic budget, 5/5 under
+109.0 and 109.375 GiB caps) needed no reclaim.
+
+**Lesson:** a protection rule must count the same bytes as the allowance it
+spends (here, plans with their graphs), or what it protects spills into the
+room promised to something else; and an ownership guard that disables
+reclaim (`batch_active_`) must not span an acquisition that depends on it:
+protect what the owner holds, not the whole cache.
+
 ## RE-144: A fake-backend slot restore wants whole-extent footprints and pages at the checkpoint's own positions  (2026-12-18, status: worked-around)
 
 Environment: workstation `cpu` preset, `tests/unit/slot_lifecycle_test.cc`

@@ -56,6 +56,10 @@ PlanStep::~PlanStep() {
   }
 }
 
+PlanHold::PlanHold() : start_(NextPlanUse()) { RegisterStep(start_); }
+
+PlanHold::~PlanHold() { UnregisterStep(start_); }
+
 std::uint64_t PlanStepStart() {
   std::scoped_lock lock(active_mutex);
   if (active_steps.empty()) return kNoStep;

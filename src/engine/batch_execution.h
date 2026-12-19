@@ -9,11 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "engine/batch_inventory.h"
 #include "engine/batch_resources.h"
 #include "engine/model_runner.h"
+#include "engine/plan_account.h"
 #include "engine/program_lifecycle.h"
 #include "engine/runner_memory.h"
 #include "engine/unproven_work.h"
@@ -87,6 +89,11 @@ struct PromptBatch::Data final : kernels::ResourceDependency,  // NOLINT(misc-mu
        published = false;
   // A batch step's end unproven (unproven_work.h): cleared by its fence.
   UnprovenMark unproven;
+  // Every plan used from before the batch's first lookup to its close (its
+  // lookups and installs among them) is spared by a reclaim; the runner's
+  // plans not used since stay candidates for what the batch pays while it
+  // owns the runner (F63).
+  std::optional<PlanHold> hold;
 
  protected:
   void Destroy() override;

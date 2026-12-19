@@ -3074,7 +3074,7 @@ class Server {
   // is then short of `needed`, which every caller re-checks).
   // `running`: the model about to run (the resident one by default),
   // whose in-use floor is never taken (memory::ProtectFloor: its most
-  // recently used plans up to its plan_floor_bytes, with their graphs) and
+  // recently used plans with their graphs, within its plan_floor_bytes) and
   // whose other plans and graphs go last within their kinds. All of it or
   // nothing: when the order cannot free `needed`, nothing is taken (the
   // caller waits or refuses), and no more than `needed` is taken

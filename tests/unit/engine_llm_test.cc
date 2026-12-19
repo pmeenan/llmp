@@ -23,6 +23,7 @@
 
 #include "engine/support.h"
 #include "llm_fixture.h"
+#include "memory/reclaim.h"
 #include "providers/device_runtime.h"
 #include "runtime/adaptive_draft_prior.h"
 #include "runtime/media_key.h"
@@ -489,6 +490,74 @@ TEST_F(EngineLlmTest, ScoringCapacityBackoffRetriesWholeUntouchedBatchAndPublish
   EXPECT_EQ(branch.history(), prompt);
   EXPECT_FALSE(branch.capacity_refused());
   Close();
+}
+
+// F63: plans and graphs charged inside the budget (past the node's host
+// floor) give way to the conversation state a prompt wave's owned complete
+// batch (PromptBatch) grows, as the start's state room promises. The batch
+// admits its state while the runner is between steps; once it owns the
+// runner none of its plans is a reclaim candidate, so a growth admitted
+// there was refused "over budget" with the plans holding the room. The
+// reclaimer is the plans-and-graphs part of the server's order
+// (Server::Reclaim: the runner's candidates, all or nothing, each credited
+// with the budget it actually gave back).
+TEST_F(EngineLlmTest, APromptBatchsStateTakesBackPlansChargedInsideTheBudget) {
+  private_score_ = true;  // prompt waves run as owned complete batches
+  plan_host_bytes_ = std::uint64_t{1} << 20U;
+  Start(false, false);
+  node_->SetHostFloor(0);  // every plan and graph byte charged inside the budget
+  std::vector<float> last;
+  auto& first = BranchAt(0);
+  Open({&first});
+  ASSERT_TRUE(first.Prefill(Prompt(kChunk + 5, 1), last));
+  Close();
+  const std::uint64_t charged = node_->host_charged();
+  ASSERT_GE(charged, kExtent);
+  std::vector<llmp::memory::ReclaimCandidate> listed;
+  llm_->ReclaimCandidates(0, true, listed);
+  ASSERT_FALSE(listed.empty());
+  // The budget: what the node holds now and half an extent more, so the
+  // second conversation's first state extent fits only once plans go.
+  const auto stats = node_->Stats();
+  ASSERT_TRUE(stats);
+  ASSERT_TRUE(node_->Call(
+      [&]() -> rt::Status {
+        (void)node_->ApplyBudget(Bytes(stats->catalog_occupancy_bytes + (kExtent / 2)));
+        return {};
+      },
+      "setting the test budget"));
+  std::uint64_t asked = 0, freed = 0;
+  std::size_t offered = 0;
+  node_->SetReclaimer([&](std::uint64_t needed, en::PagedNode::ReclaimFor what,
+                          std::span<const llmp::catalog::ExtentId>) -> std::uint64_t {
+    if (what != en::PagedNode::ReclaimFor::kMaterialize) return 0;
+    asked += needed;
+    const auto run = llmp::memory::RunReclaim(
+        needed, false,
+        [&](std::vector<llmp::memory::ReclaimCandidate>& candidates, double&) {
+          llm_->ReclaimCandidates(0, true, candidates);
+          offered += candidates.size();
+        },
+        [&](const llmp::memory::ReclaimCandidate& c) -> std::uint64_t {
+          const auto before = node_->FreeBytes();
+          (void)llm_->Reclaim(c.kind, c.id);
+          const auto after = node_->FreeBytes();
+          return before && after && *after > *before ? *after - *before : 0;
+        });
+    freed += run.freed;
+    return run.freed;
+  });
+  auto& second = BranchAt(1);
+  Open({&second});
+  const auto prefilled = second.Prefill(Prompt(kChunk, 2), last);
+  Close();
+  node_->SetReclaimer({});
+  ASSERT_TRUE(prefilled) << Why(prefilled);
+  EXPECT_GT(asked, 0U);
+  EXPECT_GT(offered, 0U);  // the runner's plans were candidates for the state
+  EXPECT_GT(freed, 0U);
+  EXPECT_EQ(second.history().size(), kChunk);
+  EXPECT_EQ(first.history().size(), kChunk + 5);
 }
 
 // D3a-j: a scoring request's batches, and so its rows, do not depend on what

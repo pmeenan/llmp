@@ -244,6 +244,7 @@ class LlmFixture : public ::testing::Test {
       ts::FakeSourceOptions o;
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
+      o.host_bytes = plan_host_bytes_;
       o.retained = retained_rows_;
       o.features = native_outputs_;
       o.sample = sample_;
@@ -661,6 +662,8 @@ class LlmFixture : public ::testing::Test {
 
   std::uint32_t compute_streams_ = 1;
   std::uint64_t cell_bytes_ = 256;
+  // Each plan's host bytes (FakeSourceOptions::host_bytes).
+  std::uint64_t plan_host_bytes_ = 4096;
   bool extent_layouts_ = false;  // StageStates' by_extent
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
   fs::path root_;
