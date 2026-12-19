@@ -2254,6 +2254,16 @@ the host gaps it hides (about 2%, wall `parity`). Per step host time
 common to both arms (graph exec destroys as the batch's composition
 changes, event polling) is the larger lever
 ([P4e](experiments/concurrent-cohorts/README.md#an-order-that-keeps-the-first-models-ttft-m6-p4e)).
+P4f batched `SetAccess` in `CarryRegion`'s grow path (one call per
+contiguous range instead of one per 2 MiB extent; GB10 ABBA n = 12,
+0 `slower` cells, Qwen2.5 C1/C2 time-sliced `1.010x`/`1.011x` `faster`),
+corrected P4e's nsys attribution (steady-state decode is 92.2-97.7% GPU
+busy; 96-97% of `cuEventQuery` runs while the GPU is busy; 85-95% of
+idle time is 8-10 `> 5 ms` stalls from `MoveOffHeld`/`RebindPlansOf` and
+plan lowering), and traced Gemma C1's 0.966x to pre-kernel host variance
+([P4f](experiments/concurrent-cohorts/README.md#batched-setaccess-nsys-gap-attribution-and-gemma-c1-m6-p4f)).
+Deferring `cudaGraphExecDestroy` into `active_meanwhile` regressed
+Qwen2.5 C2/C4 and was reverted (RE-159).
 
 ### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
 

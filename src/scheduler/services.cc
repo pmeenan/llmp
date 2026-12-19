@@ -346,11 +346,13 @@ void CarryRegion(providers::DeviceMemory* memory, CompletionBoard& board, Operat
           break;
         }
         ++result.mapped;
+      }
+      if (!failure && result.mapped > 0) {
         auto access =
-            memory->SetAccess(work.reservation, at, Bytes(extent), providers::Access::kReadWrite);
+            memory->SetAccess(work.reservation, work.offset, Bytes(result.mapped * extent),
+                              providers::Access::kReadWrite);
         if (!access) {
           failure = access.error();
-          break;
         }
       }
       if (failure) {

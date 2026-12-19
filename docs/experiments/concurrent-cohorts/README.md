@@ -686,6 +686,93 @@ crossover for overlap on two small models at C2 (where it gains under
 3%), so overlap runs only where it wins (rule 11), not a modelled cost
 (RE-151).
 
+## Batched `SetAccess`, nsys gap attribution, and Gemma C1 (M6 P4f)
+
+Fresh nsys traces on unmodified `dbc192985` (`m6-p4f-prof2` on `spark-b`,
+Llama 3.2 1B pair; `m6-p4f-prof-gemma2` on `spark`, Llama 1B + Gemma 26B
+pair) refined P4e's diagnosis:
+
+| Pair | C | Arm | Wall ms | Busy ms | `gaps > 5 ms` | `gaps 0.02-5 ms` | Steady busy % |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Llama 1B | 1 | overlapped / sliced | 323.1 / 327.7 | 180.6 / 181.2 | 129.8 / 132.2 | 5.0 / 5.6 | 93.4 / 92.7 |
+| Llama 1B | 2 | overlapped / sliced | 567.5 / 575.7 | 320.7 / 318.7 | 227.1 / 230.6 | 10.0 / 13.3 | 94.2 / 92.4 |
+| Llama 1B | 4 | overlapped / sliced | 1015.9 / 1110.2 | 577.3 / 592.0 | 414.0 / 468.4 | 18.7 / 26.3 | 95.9 / 92.2 |
+| Gemma | 1 | overlapped / sliced | 875.9 / 925.3 | 631.1 / 633.9 | 225.7 / 266.1 | 10.0 / 10.8 | 97.1 / 96.2 |
+| Gemma | 2 | overlapped / sliced | 1650.8 / 1701.8 | 1078.0 / 1097.0 | 537.6 / 568.9 | 21.8 / 22.8 | 96.8 / 96.8 |
+| Gemma | 4 | overlapped / sliced | 2722.7 / 2818.3 | 1931.2 / 1965.3 | 746.1 / 788.7 | 34.8 / 41.6 | 97.7 / 96.8 |
+
+- **Steady-state decode is 92.2-97.7% GPU busy** (not per-step
+  host-bound): `gaps 0.02-5 ms` are only 1.1-2.4% of wall.
+- **`cuEventQuery` (46-68 ms) is 96-97% while the GPU is busy**
+  (Llama C2: 44.0/46.1 ms time-sliced, 48.1/49.7 ms overlapped; only
+  1.6-2.1 ms overlaps GPU idle). It still fires 119K-172K
+  `cuEventQuery` + `cuCtxSetCurrent` calls/cell (`cuCtxSetCurrent`
+  4.5-6.8 ms).
+- **85-95% of GPU idle time is 8-10 `> 5 ms` stalls per cell:**
+  1. `SlotLifecycle::MoveOffHeld` / `RebindPlansOf` on prefix reuse:
+     `cuMemSetAccess` once per 2 MiB extent (128 calls / 8.9 ms Llama C2,
+     256 calls / 18.8 ms Llama C4; 15.3 s across all paths incl. weight
+     loads in the 16-block Gemma trace), `cudaGraphExecDestroy` (32 calls / 10.7 ms Llama C2,
+     62-72 calls / 18.8-21.6 ms Llama C4, 100% in GPU idle gaps),
+     `cuMemsetD8Async` (128-256 MiB), and `cudaMemcpyAsync` (43-86 MB).
+  2. Non-CUDA CPU stalls (plan lowering / re-building after
+     `MoveOffHeld` or shape transitions): 40.2 ms on Llama C2, 55-62 ms
+     (×2) on Gemma C1, and 90.7 ms non-RT host before `first_k` on
+     Gemma C4.
+- **Gemma C1 `a_ttft` (P4e re-run 0.966x) appears driven by pre-kernel
+  host variance (provisional pending P4g).** In `m6-p4f-prof-gemma2`,
+  `overlapped` median `a_ttft` was 38.40 ms vs `time_sliced` 39.45 ms;
+  GPU kernel busy time was identical (8.24-8.43 ms), while `first_k`
+  swung 18.9-23.9 ms in both arms. Across `m6-p4f-abba-s2` (`n = 12` per
+  arm), `base` C1 medians were 35.30 vs 35.40 ms, with +25 ms spikes
+  (59.1–59.8 ms vs 34.2–36.9 ms) seen in `base` overlapped and candidate
+  time-sliced before `b` is admitted; P4g will resolve whether any small
+  overlap cost remains.
+
+**What landed.** `CarryRegion`'s growing path (`src/scheduler/services.cc`)
+now maps all extents first and calls `memory->SetAccess` once over the
+contiguous range instead of once per 2 MiB extent (all-or-nothing rollback
+via `UndoCarry` on known refusals; uncertain outcomes retain resources and
+fail-stop as before). A second experiment deferring
+`cudaGraphExecDestroy` from `RebindPlansOf` into `DirectStep`'s
+`active_meanwhile` (keeping `retired_graph_bytes_` charged until drained)
+was **reverted** (RE-159): it gained `1.012x` on Llama 1B C4
+`time_sliced` (`1034.9 -> 1021.2 ms`, `a_ttft` `1.033x`), but regressed
+Qwen2.5 C2/C4 (`0.989x` wall / `0.989x` decode at C2 `time_sliced`,
+`+26-33 ms` / `0.985x` decode at C4).
+
+**Bounds (written before the run, D-079, D-142, rule 11).** ABBA
+(`base, setacc, setacc, base`, `n = 12` paired blocks per arm) via
+`tools/parity_gate.py --equiv-bound 0.01`, separately on `time_sliced`
+and `overlapped` for wall (`base / setacc`) and decode rate
+(`setacc / base`): no cell `slower` on any phase.
+
+**Results (`m6-p4f-iso` on `spark-b`, `m6-p4f-iso-s` on `spark`;
+`tools/parity_gate.py --equiv-bound 0.01`, `n = 12` paired blocks per
+arm, 0 `slower` cells across all 36):**
+
+| Pair | C | Arm | Wall ratio [95% CI] | Status | Decode ratio | Status |
+| --- | ---: | --- | --- | --- | ---: | --- |
+| Qwen2.5 FP16 + EXL3 | 1 | time-sliced | 1.0100x [1.0023, 1.0177] | faster | 1.0095x | faster |
+| Qwen2.5 FP16 + EXL3 | 2 | time-sliced | 1.0110x [1.0039, 1.0180] | faster | 1.0111x | faster |
+| Qwen2.5 FP16 + EXL3 | 4 | time-sliced | 1.0028x [0.9852, 1.0207] | unresolved | 1.0028x | unresolved |
+| Qwen2.5 FP16 + EXL3 | 1/2/4 | overlapped | 1.0041-1.0053x | parity | 1.0042-1.0053x | parity |
+| Llama 3.2 1B Q8 + Q4 | 1/2/4 | time-sliced | 1.0010-1.0049x | parity | 1.0005-1.0070x | parity |
+| Llama 3.2 1B Q8 + Q4 | 1/2/4 | overlapped | 0.9950-0.9971x | unresolved | 0.9947-0.9990x | parity (C2 unr.) |
+| Llama 1B + Gemma 26B | 1/2/4 | time-sliced | 1.0009-1.0056x | parity | 0.9997-1.0048x | parity |
+| Llama 1B + Gemma 26B | 1/2 | overlapped | 0.9969-0.9986x | parity | 0.9978-0.9992x | parity |
+| Llama 1B + Gemma 26B | 4 | overlapped | 0.9953x [0.9881, 1.0027] | unresolved | 0.9951x | parity |
+
+Overlapped vs time-sliced with `SetAccess`-only (`n = 12` paired blocks,
+default still off): Qwen2.5 wall `1.025x sep / 1.019x / 1.048x sep`
+(`a_ttft` C1 `0.990x` unresolved, C2 `1.037x` faster, C4 `1.240x` faster);
+Llama 1B wall `1.073x / 1.004x unr. / 1.065x sep` (`a_ttft` C1 `0.981x`
+unresolved, C2 `1.010x` parity, C4 `1.124x` faster); Gemma wall
+`1.053x / 1.034x / 1.044x` all `faster sep` (`a_ttft` C1-C4
+`0.980-1.004x` unresolved). Remainder moves to P4g (safe deferred
+`cudaGraphExecDestroy`, plan-lowering stalls, `cuEventQuery` churn,
+1%-resolving `a_ttft` metric, measured overlap crossover).
+
 ## The co-resident switch skip against P4a's full switch
 
 What the skip is: a time-sliced switch to a co-resident model whose whole

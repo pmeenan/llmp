@@ -260,7 +260,7 @@ TEST(BackingServicePool, UnknownRegionWorkRetainsUnconsumedTransfersAndPhysicalO
     result->pool_transfer = lane.BeginRegionTransfer(0, Bytes(kExtent), 3, true);
     retained = result->pool_transfer;
     ASSERT_TRUE(retained);
-    memory.FailNext(pr::fake::Operation::kSetAccess, ProviderError::kUnknown, true);
+    memory.FailNext(pr::fake::Operation::kMap, ProviderError::kUnknown, true);
     const auto operation = board.Open();
     ASSERT_EQ(lane.Submit({.operation = operation,
                            .work = sc::RegionWork{.kind = sc::RegionWork::Kind::kGrow,
@@ -278,7 +278,7 @@ TEST(BackingServicePool, UnknownRegionWorkRetainsUnconsumedTransfersAndPhysicalO
     EXPECT_FALSE(seen[0].terminal->no_further_access);
     EXPECT_EQ(result->outcome, sc::RegionResult::Outcome::kUnknown);
     EXPECT_EQ(result->backings.size(), 1U);
-    EXPECT_EQ(result->mapped, 1U);
+    EXPECT_EQ(result->mapped, 0U);
     EXPECT_EQ(retained->pending(), 2U);
     lane.Rebalance(Bytes(kExtent), 0);
     EXPECT_FALSE(lane.Turn());
@@ -293,6 +293,43 @@ TEST(BackingServicePool, UnknownRegionWorkRetainsUnconsumedTransfersAndPhysicalO
     // No provider retirement or catalog rollback is claimed while it lives.
   }
   retained->Settle();
+}
+
+TEST(BackingServicePool, MultiExtentGrowRollsBackKnownBatchedSetAccessFailure) {
+  pr::fake::FakeDeviceMemory memory(2_MiB, 32_MiB);
+  const auto place = memory.Reserve(Bytes(3 * kExtent)).value();
+  llmp::base::WakeFlag wake;
+  sc::CompletionBoard board(16, wake);
+  sc::BackingService lane(&memory, board, {}, Pool(4));
+  ASSERT_EQ(lane.Preallocate(4), 4U);
+  lane.ManageReserve(0);
+  auto result = std::make_shared<sc::RegionResult>();
+  result->backings.reserve(3);
+  result->pool_transfer = lane.BeginRegionTransfer(0, Bytes(kExtent), 3, true);
+  memory.FailNext(pr::fake::Operation::kSetAccess, ProviderError::kFailed, true);
+  const auto operation = board.Open();
+  ASSERT_EQ(lane.Submit({.operation = operation,
+                         .work = sc::RegionWork{.kind = sc::RegionWork::Kind::kGrow,
+                                                .size = Bytes(3 * kExtent),
+                                                .extent_size = Bytes(kExtent),
+                                                .offset = {},
+                                                .allocation_class = 0,
+                                                .reservation = place,
+                                                .result = result}}),
+            llmp::base::PushResult::kAccepted);
+  EXPECT_TRUE(lane.Turn());
+  const auto seen = board.Harvest(4);
+  ASSERT_EQ(seen.size(), 1U);
+  EXPECT_FALSE(seen[0].terminal);
+  EXPECT_EQ(result->outcome, sc::RegionResult::Outcome::kRolledBack);
+  EXPECT_TRUE(result->backings.empty());
+  EXPECT_EQ(result->mapped, 0U);
+  EXPECT_EQ(lane.ReserveAvailable(), 4U);
+  EXPECT_EQ(memory.released_backings(), 0U);
+  result->pool_transfer->Settle();
+  lane.Close();
+  lane.Run();
+  EXPECT_TRUE(lane.ReleaseReserve());
 }
 
 // A branch's alias places (D-146): an unknown map outcome concludes with no

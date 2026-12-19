@@ -28,6 +28,38 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-159: Deferring `cudaGraphExecDestroy` into `DirectStep`'s `active_meanwhile` sped up Llama 1B C4 but regressed Qwen2.5 C2/C4  (2026-12-19, status: open)
+
+**Environment:** `spark-b` GB10, `spark-native` narrowed to sm_121; M6 P4f,
+base `dbc192985`, `OverlapTiming.TimingOverlappedAgainstTimeSliced`.
+
+**What was tried:** `ModelRunner::RebindPlansOf` moved dead
+`Recorded`/`RoutedRecording` graphs into `retired_graphs_` (keeping
+`retired_graph_bytes_` charged in `programs_.account()` until drained)
+and destroyed them in `DirectStep`'s `active_meanwhile` (and before
+`ReclaimCandidates`, `DropPlans`, `Release`) so `cudaGraphExecDestroy`
+(32-72 calls, 10.7-21.6 ms/cell in GPU idle gaps) would overlap prefill.
+
+**Observed:** ABBA `n = 12` (`m6-p4f-abba-sb`, `m6-p4f-abba-s2`):
+Llama 1B C4 `time_sliced` gained (`1.012x [1.001, 1.024]`,
+`1034.9 -> 1021.2 ms`, `a_ttft` `1.033x`), Gemma stayed at parity
+(`1.000-1.005x`), but **Qwen2.5 FP16 + EXL3 regressed** in both arms
+(`C=2 time_sliced` wall `0.989x [0.981, 0.997]`, `a_ttft` `0.963x`,
+decode `0.989x`; `C=4` `+26-33 ms` wall, `+8-11 ms` `a_ttft`, decode
+`0.985x`). Reverting the deferral and keeping only batched `SetAccess`
+(`m6-p4f-iso`) removed the regression completely (`qwen2` C1/C2
+`time_sliced` `1.010x`/`1.011x` `faster`, `overlapped` `1.004-1.005x`).
+
+**Why (suspected, not yet isolated):** holding `retired_graph_bytes_`
+charged until `active_meanwhile` may tighten `ChargeGraph` or trigger
+extra reclamation, or calling `cudaGraphExecDestroy` inside
+`active_meanwhile` contends on the CUDA context lock against Qwen2.5's
+short steps.
+
+**Impact:** deferral reverted in P4f; left for P4g to isolate and
+re-attempt safely. Links:
+[concurrent-cohorts](experiments/concurrent-cohorts/README.md#batched-setaccess-nsys-gap-attribution-and-gemma-c1-m6-p4f).
+
 ## RE-158: PipelinedServingGpu compared a run with one that reused its retained conversations  (2026-12-19, status: fixed)
 
 **Environment:** `spark` GB10, `spark-native` narrowed to sm_121; main
