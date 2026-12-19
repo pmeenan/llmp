@@ -441,7 +441,8 @@ void Llm::DropPlans() {
   if (runner_) runner_->DropPlans();
 }
 
-Status Llm::Prewarm() {
+Status Llm::Prewarm(const std::function<bool()>& stop, bool* stopped) {
+  if (stopped != nullptr) *stopped = false;
   if (!runner_ || !composer_) {
     return {};
   }
@@ -625,13 +626,15 @@ Status Llm::Prewarm() {
       }
     }
     if (items.empty()) return {};
-    const auto report = runner_->PrewarmHotPlans(items);
+    const auto report = runner_->PrewarmHotPlans(items, stop);
     if (!report) return Error(report.error());
+    if (stopped != nullptr) *stopped = report->stopped;
     if (log_ && (report->planned != 0 || report->captured != 0 || report->skipped != 0)) {
-      log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s",
-                       name_, report->planned, report->captured, report->skipped,
-                       report->first_skip.empty() ? "" : ": " + report->first_skip,
-                       report->seconds));
+      log_(
+          std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s{}",
+                      name_, report->planned, report->captured, report->skipped,
+                      report->first_skip.empty() ? "" : ": " + report->first_skip, report->seconds,
+                      report->stopped ? " (stopped for work)" : ""));
     }
     return {};
   }
@@ -1351,13 +1354,14 @@ Status Llm::Prewarm() {
     }
   }
   if (items.empty()) return {};
-  const auto report = runner_->PrewarmHotPlans(items);
+  const auto report = runner_->PrewarmHotPlans(items, stop);
   if (!report) return Error(report.error());
+  if (stopped != nullptr) *stopped = report->stopped;
   if (log_ && (report->planned != 0 || report->captured != 0 || report->skipped != 0)) {
-    log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s",
+    log_(std::format("model {}: prewarmed {} hot plans and {} graphs ({} skipped{}) in {:.2f} s{}",
                      name_, report->planned, report->captured, report->skipped,
-                     report->first_skip.empty() ? "" : ": " + report->first_skip,
-                     report->seconds));
+                     report->first_skip.empty() ? "" : ": " + report->first_skip, report->seconds,
+                     report->stopped ? " (stopped for work)" : ""));
   }
   return {};
 }

@@ -665,6 +665,12 @@ class Backend {
   // units and while idle (at least every kMaintenanceMs): with cooperative
   // execution, it must preserve every active Work's resources.
   virtual void Maintain() {}
+  // On Run's thread while idle (nothing runs, dispatches or waits in the
+  // queue), after Maintain: work off every request's path, in steps,
+  // stopping before the next once `arrived` says there is something to
+  // serve (a request, a release, a close or a node query). M6 P5's
+  // deferred prewarm.
+  virtual void WhileIdle(const std::function<bool()>& arrived) { (void)arrived; }
   // Before the server publishes its `/metrics` snapshot (on Run's thread,
   // between completed units and while idle): the backend writes its own
   // values into `metrics`' live series (runtime/metrics.h). Host-only and

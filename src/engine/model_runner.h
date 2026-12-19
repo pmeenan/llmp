@@ -742,13 +742,18 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint32_t skipped = 0;
     double seconds = 0;
     std::string first_skip;
+    bool stopped = false;  // `stop` asked before every item was tried
   };
   // Post-bind startup prewarm: lowers and optionally pre-captures canonical
   // hot shapes within plan_floor_bytes_ / host floor headroom plus a bounded
   // slice of free node budget headroom (never triggering reclaims or starving
   // tight discrete GPUs). Returns an error and faults the runner if a hard
   // capture error leaves the launch context in an unknown state.
-  std::expected<PrewarmReport, std::string> PrewarmHotPlans(std::span<const PrewarmItem> items);
+  // `stop`, when given, is asked before each item: true ends the prewarm
+  // there (`stopped`), what it built kept; a later call resumes, every
+  // item already built found as such (M6 P5's deferred prewarm).
+  std::expected<PrewarmReport, std::string> PrewarmHotPlans(std::span<const PrewarmItem> items,
+                                                            const std::function<bool()>& stop = {});
   // After Setup: every greedy target step it measured keeps the head logits
   // its device choices came from, so a step's HeadRowReadback can read any
   // of its greedy owners' rows (into staging that holds one).

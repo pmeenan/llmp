@@ -4124,6 +4124,37 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansLowersAndCapturesBeforeFirstRun) {
   EXPECT_EQ(runner_->graph_stats().captured, 0U);
 }
 
+// A stop asked before each item (M6 P5's deferred prewarm): true ends the
+// prewarm there, what it built kept; the next call resumes, finding those.
+TEST_F(ComponentCommitTest, PrewarmHotPlansStopsBetweenItemsAndResumes) {
+  const pl::StepShape verify_shape = Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
+  const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
+  const std::array<en::ModelRunner::PrewarmItem, 2> items{{
+      {.shape = verify_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kFull},
+      {.shape = decode_shape, .capture = en::ModelRunner::PrewarmItem::Capture::kBody},
+  }};
+  const auto none = runner_->PrewarmHotPlans(items, [] { return true; });
+  ASSERT_TRUE(none) << none.error();
+  EXPECT_TRUE(none->stopped);
+  EXPECT_EQ(none->planned, 0U);
+  EXPECT_EQ(runner_->plans().graphs(), 0U);
+
+  int asked = 0;
+  const auto first = runner_->PrewarmHotPlans(items, [&] { return ++asked > 1; });
+  ASSERT_TRUE(first) << first.error();
+  EXPECT_TRUE(first->stopped);
+  EXPECT_EQ(asked, 2);
+  EXPECT_EQ(first->planned, 1U);
+  EXPECT_EQ(first->captured, 1U);
+
+  const auto rest = runner_->PrewarmHotPlans(items, [] { return false; });
+  ASSERT_TRUE(rest) << rest.error();
+  EXPECT_FALSE(rest->stopped);
+  EXPECT_EQ(rest->planned, 1U);  // the verify plan found as built
+  EXPECT_EQ(rest->captured, 1U);
+  EXPECT_EQ(runner_->plans().graphs(), 2U);
+}
+
 TEST_F(ComponentCommitTest, PrewarmHotPlansRespectsHostFloorHeadroom) {
   node_.SetHostFloor(0);
   const pl::StepShape verify_shape =

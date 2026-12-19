@@ -3982,6 +3982,23 @@ class FakeBackend final : public api::Backend {
 
   api::CooperativeBackend* cooperative_backend = nullptr;
 
+  // The driver's idle time (WhileIdle, M6 P5's deferred prewarm): while
+  // `idle_waits`, held until `arrived` says work came (bounded), counted.
+  std::atomic<bool> idle_waits{false};
+  std::atomic<int> idle_calls{0};
+  std::atomic<int> idle_arrivals{0};
+  void WhileIdle(const std::function<bool()>& arrived) override {
+    ++idle_calls;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (idle_waits.load() && std::chrono::steady_clock::now() < until) {
+      if (arrived()) {
+        ++idle_arrivals;
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
  private:
   std::thread::id driver_;  // the driver's
 };
@@ -5109,6 +5126,28 @@ TEST_F(ServerTest, ABodyWaitsForTheDriverToGrowTheRequestMemory) {
   backend_.grants.store(true);
   EXPECT_THAT(Exchange(Post(Chat(text))), StartsWith("HTTP/1.1 200 OK"));
   Stop();
+}
+
+// While idle the driver lends the backend its time (WhileIdle: M6 P5's
+// deferred prewarm), and work arriving ends it: the request is served.
+TEST_F(ServerTest, IdleWorkStopsForAnArrivingRequest) {
+  backend_.idle_waits.store(true);
+  ASSERT_TRUE(WaitFor([&] { return backend_.idle_calls.load() > 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("hello"))), StartsWith("HTTP/1.1 200 OK"));
+  EXPECT_GE(backend_.idle_arrivals.load(), 1);
+  backend_.idle_waits.store(false);
+}
+
+// A shutdown (the caller's wake) stops idle work too, not only arrivals: the
+// fake's idle work would otherwise hold the stop for its 10 s.
+TEST_F(ServerTest, IdleWorkStopsForTheCallersWake) {
+  backend_.idle_waits.store(true);
+  ASSERT_TRUE(WaitFor([&] { return backend_.idle_calls.load() > 0; }));
+  const auto started = std::chrono::steady_clock::now();
+  Stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(5));
+  EXPECT_GE(backend_.idle_arrivals.load(), 1);
+  backend_.idle_waits.store(false);
 }
 
 // The request memory grows while the driver is busy too: between a serial

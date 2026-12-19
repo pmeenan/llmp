@@ -173,6 +173,14 @@ struct ServingOptions {
   // reclaim order took the model's plans, 3.4x faster without the prewarm;
   // docs/experiments/concurrent-cohorts).
   bool coresident_switch_skip = false;
+  // A swap's prewarm (the incoming model's plans and graphs for its
+  // canonical shapes) taken off the request's path (M6 P5): the swap ends
+  // after its checks, the request's own units lower only what they use,
+  // and the prewarm runs once the node is idle, stopping at the first
+  // arrival (resumed at the next idle time while the model stays
+  // resident). A first load with no model resident still prewarms inside
+  // its activation. Off: every activation prewarms before its first unit.
+  bool deferred_prewarm = false;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.

@@ -1916,6 +1916,15 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     // retention, the spill budget, memory pressure from outside), and the
     // `/metrics` snapshot follows what the requests left.
     backend_.Maintain();
+    // Idle work stops for anything the poll below would wake for: a
+    // request, a node query, a close, a release, or the caller's wake (a
+    // shutdown is not held up by the work's remaining items).
+    backend_.WhileIdle([this, wake_fd] {
+      if (Readable(wake_fd)) return true;
+      const std::scoped_lock lock(mutex_);
+      return stopping_ || !queue_.empty() || !node_queries_.empty() || !pending_closes_.empty() ||
+             ReleaseWaitingLocked();
+    });
     PublishMetrics();
     std::array<pollfd, 2> fds{{{.fd = wake_fd, .events = POLLIN, .revents = 0},
                                {.fd = ready_.descriptor(), .events = POLLIN, .revents = 0}}};

@@ -379,6 +379,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // Between units and while idle: idle conversations past their retention
   // or the spill budget, and memory pressure from outside (Server::Maintain).
   void Maintain() override;
+  // While idle: the resident model's deferred prewarm (M6 P5;
+  // Server::RunDeferredPrewarm), stopping at the first arrival.
+  void WhileIdle(const std::function<bool()>& arrived) override;
   // Each served LLM's series (registered here once it is served), copied
   // from its counts, and the node's (docs/runtime-serving.md#metrics).
   void SampleMetrics(metrics::Metrics& metrics) override;

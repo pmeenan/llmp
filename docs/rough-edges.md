@@ -28,6 +28,41 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: open)
+
+**Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121; main `999a6d8fb` and M6 P5's tree
+(the room-making unchanged); defaults (partial eviction, retention on), context 16,384, 2 slots per model,
+D-105 kept state in one work directory across a run's servers. M6 P5's `tools/swap_ttft_bench.py`.
+
+**Observed:** a swap answered `503` in about 0.04 s: "x to y: the incoming closure cannot fit without held
+extents (N MiB short of a ~114,000 MiB budget; occupancy held 0.0, retained 0.0, idle 104,000-111,000, pinned
+3014.1 or 9639.7, loading 0.0, evicting 0.0 MiB)", N between 6.4 and 66.0. Nothing was held, and the
+incoming model's own and the swap's own outgoing extents excluded, the outgoing model's other weights, plans
+and graphs were still on offer. Occurrences (from the runs' JSON): `m6-p5-time-1` (`spark`, main) 1 of 6 servers (Qwen3.8 NVFP4
+`3d39c092…` back in after Gemma 4 31B NVFP4 `d3d1b825…`, 10.0 MiB); `m6-p5-time-2` (`spark-b`; DeepSeek V4
+Flash `a7d4b845…` and Nemotron 3.5 Bolt `34b5d1ed…`, both directions, 6.4-36.4 MiB) the one-server
+deferred-arm probe, 2 of 4 deferred-arm servers and 0 of 4 synchronous-arm servers; `m6-p5-ab-1` (`spark`)
+4 of 4 synchronous-arm servers with the Gemma model as A (the first warm-up swap of Qwen3.8 in, 66.0 MiB,
+deterministic there; the same sequence passed in all 3 of `m6-p5-time-1`'s servers on main and in 4 of 4
+deferred-arm servers) and 1 of 4 deferred-arm servers with Qwen3.8 as A (46.0 MiB; 0 of 4 synchronous). Each
+followed a turn on the outgoing model that built plans and graphs (a synchronous or a deferred prewarm, or the
+turn's own units).
+
+**Expected:** the swap displaces idle weights (or plans, graphs) until the closure fits; a refusal only
+when held or pinned bytes leave no room.
+
+**Impact:** requests fail after a swap on a node with plenty of reclaimable memory; it cut P5's deferred
+prewarm A/B to 2-3 pairs per cell on one shape and none on another, so the arm could not qualify. Not
+investigated in P5; a separate slice (P5b1) is fixing it. Suspects: `Server::MakeRoomForSwap`
+(`serving_memory.cc`) stops when a round's `Reclaim` returns 0 with no new pending selection. It reclaims with
+`states = false`, so idle conversations and retained entries are not offered there; the more plausible victims
+that free nothing are plans and graphs (charges held back by `host_floor_`, or a take that rounds to no whole
+`kPagedExtent`), ending the loop with the outgoing model's weights untried. Or `RoomProgress` sees no shrink
+when the swap's own sizing grows between rounds (a kept-state charge, a workspace prefix). Repro: `swap_ttft_bench.py run --shape q38-g4=… --shape g4-q38=…
+--arms sync,defer --blocks 2 --lengths 2000,8000` on `spark` (the sync g4-q38 server's first warm-up);
+log each round's need, credit, freed bytes and pending selections at the refusal. Follow-up: P5b in
+docs/m6-schedule.md.
+
 ## RE-154: GPU tests that time a race fail beside other processes' GPU work; GB10 device memory is outside the job's memory cgroup  (2026-12-19, status: fixed (two tests), open (two not reproduced))
 
 **Environment:** `spark`/`spark-b` GB10, driver 580.196.07, `spark-native` narrowed to sm_121; M6 fix batch 12

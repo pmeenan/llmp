@@ -1043,6 +1043,13 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       load-then-run full swap (DeepSeek's page-in is about 8 s of a
       9.7 s worst swap,
       [fast-swap](experiments/fast-swap/swap.md)); keep what pays.
+      *(M6 P5, 2026-12-19: measured by part on GB10,
+      [README](experiments/m6-p5-swap-pipelining/README.md): per-layer
+      overlap bounds 1.13-1.57x, a drafter-last bound up to 1.43x on a
+      return; the swap's synchronous prewarm is most of a return's setup
+      (up to 2.5 s); the deferred prewarm is an off-by-default arm, not yet
+      qualified (RE-155); overlap, drafter-last loading and the re-gate are
+      P5b in [m6-schedule.md](m6-schedule.md).)*
 - [ ] **Concurrency when it fits (lifting single-resident & shared-workspace
       limits, D-144):** replace the single-resident-model fields
       (`Server::resident_`, the cohort model, one swapped model and its parts,

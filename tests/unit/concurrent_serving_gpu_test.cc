@@ -802,6 +802,68 @@ TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllo
   EXPECT_EQ(back.exchange.text, a_alone);
 }
 
+// The deferred prewarm (M6 P5, ServingOptions::deferred_prewarm): a switch
+// back to a model whose plans and graphs the reclaim order took does not
+// prewarm inside its activation (the request lowers what it uses, its
+// output its own); the prewarm runs while the node is idle (the backend's
+// WhileIdle), stops before its next item once work arrives, keeps what it
+// built and resumes at the next idle time; once complete nothing is left
+// to run, and another model's activation drops one left pending.
+TEST_F(ConcurrentServingGpu, DeferredPrewarmRunsWhileIdleAndStopsForWork) {
+  options_.overlapped_lanes = false;
+  options_.deferred_prewarm = true;
+  Restart();
+  const std::string a_alone = Alone("a", kAsk);
+  const std::string b_alone = Alone("b", kCount);
+  EXPECT_TRUE(server_->prewarm_deferred());  // b's activation: a model was resident
+  backend_->WhileIdle([] { return false; });
+  EXPECT_FALSE(server_->prewarm_deferred());
+  rt::Served& a = *server_->Find("a");
+  a.DropPlans();
+  const std::uint64_t dropped = a.graphs().kept;
+  {
+    Turn back;
+    Begin(back, "a", kAsk);
+    const std::array<Turn*, 1> one{&back};
+    Drive(one);
+    ASSERT_TRUE(back.result) << back.result.error().message;
+    EXPECT_EQ(back.exchange.text, a_alone);
+  }
+  ASSERT_EQ(server_->resident(), &a);
+  EXPECT_TRUE(server_->prewarm_deferred());
+  // Work there already: nothing runs, it stays pending.
+  const std::uint64_t lazily = a.graphs().kept;
+  backend_->WhileIdle([] { return true; });
+  EXPECT_TRUE(server_->prewarm_deferred());
+  EXPECT_EQ(a.graphs().kept, lazily);
+  // Work arriving after its first item: stopped, still pending.
+  int asked = 0;
+  backend_->WhileIdle([&] { return ++asked > 2; });
+  EXPECT_EQ(asked, 3);
+  EXPECT_TRUE(server_->prewarm_deferred());
+  // An idle node: it completes, and its graphs are back.
+  backend_->WhileIdle([] { return false; });
+  EXPECT_FALSE(server_->prewarm_deferred());
+  EXPECT_GT(a.graphs().kept, dropped);
+  // A pending prewarm of a model another activation sent out is dropped.
+  server_->Find("b")->DropPlans();
+  EXPECT_EQ(Alone("b", kCount), b_alone);
+  ASSERT_EQ(server_->resident(), server_->Find("b"));
+  a.DropPlans();
+  {
+    Turn back;
+    Begin(back, "a", kAsk);
+    const std::array<Turn*, 1> one{&back};
+    Drive(one);
+    ASSERT_TRUE(back.result) << back.result.error().message;
+  }
+  EXPECT_TRUE(server_->prewarm_deferred());
+  EXPECT_EQ(Alone("b", kCount), b_alone);
+  EXPECT_TRUE(server_->prewarm_deferred());  // b's own, now
+  backend_->WhileIdle([] { return false; });
+  EXPECT_FALSE(server_->prewarm_deferred());
+}
+
 // The co-resident switch skip (M6 P4b) against P4a's full switch (label
 // `timing`, an exclusive GPU job; bounds written before the run and results
 // in docs/experiments/concurrent-cohorts/README.md). Each block starts a

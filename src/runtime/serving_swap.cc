@@ -376,6 +376,31 @@ Status Server::FenceModel(Served& m) {
   return node_.FenceStream(m.paged().stream());
 }
 
+void Server::RunDeferredPrewarm(const std::function<bool()>& stop) {
+  Served* const m = deferred_prewarm_;
+  // Another model became resident since (its own activation decided its
+  // prewarm), or this one went out: what it would have built is moot.
+  if (m == nullptr || resident() != m) {
+    deferred_prewarm_ = nullptr;
+    return;
+  }
+  if (stop()) return;
+  bool stopped = false;
+  if (auto r = m->Prewarm(stop, &stopped); !r) {
+    deferred_prewarm_ = nullptr;
+    // As a failed swap's prewarm would have refused it: a hard capture
+    // fault leaves the model unusable, so it recovers and loads whole at
+    // its next activation (its requests are not running: the node is idle).
+    Log(std::format("model {}: its deferred prewarm failed: {}", m->name(), r.error()));
+    if (auto recovered = RecoverModel(*m); !recovered) {
+      Log(std::format("model {}: recovering after its deferred prewarm failed: {}", m->name(),
+                      recovered.error()));
+    }
+    return;
+  }
+  if (!stopped) deferred_prewarm_ = nullptr;
+}
+
 Status Server::RecoverModel(Served& m) {
   if (!NodeHealthy()) {
     return Error("the node's scheduler faulted");
@@ -1474,6 +1499,14 @@ struct Server::Activation {
     // Synchronous prewarm runs before Commit() so swap readiness timestamps
     // and elapsed totals include it, and any hard capture fault aborts activation.
     if (warm) return {};
+    // Off the request's path (M6 P5): a swap's prewarm waits for the node's
+    // idle time (Server::RunDeferredPrewarm); the request's units lower
+    // only the plans they use. A first load with nothing resident keeps it.
+    if (server.options_.deferred_prewarm && outgoing_model != nullptr) {
+      server.deferred_prewarm_ = &m;
+      return {};
+    }
+    if (server.deferred_prewarm_ == &m) server.deferred_prewarm_ = nullptr;
     if (auto r = m.Prewarm(); !r) {
       return UnloadInvalidIncoming(std::format("{}'s prewarm: {}", m.name(), r.error()));
     }

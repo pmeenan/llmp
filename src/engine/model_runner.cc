@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/trace.h"
 #include "components/step.h"
 #include "engine/copy_sink.h"
 #include "engine/prefill_lookahead.h"
@@ -2546,8 +2547,18 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   }
   auto planned = std::make_unique<StepPlanned>();
   planned->program = std::move(*program);
-  return Install(shape, std::move(planned),
-                 support::Seconds(std::chrono::steady_clock::now() - started), {});
+  const auto lowered = std::chrono::steady_clock::now();
+  if (base::trace::Enabled()) {
+    // A lowering on a request's path (prewarm's included): what a swap's
+    // setup or a first unit spends planning (M6 P5's measurements).
+    base::trace::RecordSpan(base::trace::Track::kPlan, "lower", {}, base::trace::Ns(started),
+                            base::trace::Ns(lowered),
+                            {{"phase", static_cast<std::uint64_t>(shape.phase)},
+                             {"stage", shape.stage},
+                             {"segments", shape.segments.size()},
+                             {"rows", shape.rows()}});
+  }
+  return Install(shape, std::move(planned), support::Seconds(lowered - started), {});
 }
 
 std::expected<Copies, std::string> ModelRunner::OutputCopies(const kn::StepProgram& program) const {
@@ -2583,7 +2594,7 @@ Status ModelRunner::PrepareStep(const pl::StepShape& shape) {
 }
 
 std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPlans(
-    std::span<const PrewarmItem> items) {
+    std::span<const PrewarmItem> items, const std::function<bool()>& stop) {
   PrewarmReport report;
   if (!bound_ || released_ || closing_ || slots_.faulted() || batch_active_ || flights_unproven() ||
       pipelined_ || items.empty()) {
@@ -2636,6 +2647,10 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
   };
 
   for (const PrewarmItem& item : items) {
+    if (stop && stop()) {
+      report.stopped = true;
+      break;
+    }
     const pl::StepShape& shape = item.shape;
     if (shape.phase == pl::Phase::kCommit) {
       if (shape.stage >= commit_places_.size() || commit_places_[shape.stage].empty() ||

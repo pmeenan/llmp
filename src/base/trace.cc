@@ -75,6 +75,8 @@ std::string_view TrackName(Track track) {
       return "state spill/restore";
     case Track::kRequest:
       return "requests";
+    case Track::kPlan:
+      return "plans";
   }
   return "other";
 }
@@ -95,6 +97,8 @@ std::string_view Category(Track track) {
       return "state";
     case Track::kRequest:
       return "request";
+    case Track::kPlan:
+      return "plan";
   }
   return "other";
 }

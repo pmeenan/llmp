@@ -149,6 +149,13 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     if (*scoped != "off" && *scoped != "on")
       return Error("LLMP_DIAGNOSTIC_STEP_SCOPED is off or on (the default)");
   }
+  // M6 P5's matched arms: a swap's prewarm deferred to idle time (1) or
+  // inside the swap (0); absent, the default (ServingOptions).
+  if (const auto deferred = value("LLMP_DIAGNOSTIC_DEFERRED_PREWARM")) {
+    if (*deferred != "0" && *deferred != "1")
+      return Error("LLMP_DIAGNOSTIC_DEFERRED_PREWARM is 0 or 1");
+    options.deferred_prewarm = *deferred == "1";
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

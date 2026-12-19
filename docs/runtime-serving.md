@@ -1451,6 +1451,21 @@ evicts every resident weight of every other model through the same swap
 transaction (the same room, handoff, undo and accounting), as M3's
 whole-model swap did, so partial eviction's deltas are measured against it.
 
+The **deferred prewarm** (M6 P5; `ServingOptions::deferred_prewarm`,
+`LLMP_DIAGNOSTIC_DEFERRED_PREWARM=1`) is a measurement arm, off by default
+and not qualified. With it a swap with an outgoing model ends after its checks.
+A first load with nothing resident still prewarms in its swap. The canonical
+prewarm then runs while the node is idle: the dispatcher's idle loop calls
+`Backend::WhileIdle` (`Server::RunDeferredPrewarm`), and the prewarm stops
+between items (`ModelRunner::PrewarmHotPlans`' `stop`) as soon as a request, a
+node query or a close arrives. A stopped prewarm resumes at the next idle
+time, while the model stays resident. A model that goes out drops what it had
+pending. Its gain is a return whose plans the reclaim order took: the request's
+units lower only what they use. Its costs are the item in flight when work
+arrives (up to 0.22 s on DeepSeek V4) and the canonical shapes no longer warm
+for later requests. The measurements and the open re-gate are in
+[m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
+
 Each switch keeps a **displacement record** (`SwapParts::displaced`,
 `reloaded_extents`, `reloaded_bytes`): per model, the weight extents and
 bytes it actually displaced (completed or parked), including weights the
@@ -4007,6 +4022,9 @@ curl -s -X DELETE -H 'Content-Type: application/json' \
   conversation) or restored, with its bytes. `requests`: each chat request
   from its arrival, `queued` then `served`, with its status and token counts,
   and its [breakdown](#request-breakdown) (`breakdown` and `paged`).
+  `plans`: each step plan lowered (built, not found in the cache), on a
+  request's path or a prewarm's, with its phase, stage, segments and rows
+  (M6 P5: what a swap's setup or a first unit spends planning).
   Where a track's events overlap (page-ins in flight, concurrent requests)
   they take extra rows, `(2)` on.
 - **Privacy (D-014):** names, aliases, the code's reasons and integers only;

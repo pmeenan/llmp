@@ -462,7 +462,13 @@ class Served {
   virtual void DropPlans() {}
   // Post-bind startup prewarm: lowers and optionally pre-captures canonical
   // hot shapes within the model's plan floor so fresh starts run warm.
-  virtual Status Prewarm() { return {}; }
+  // `stop`, when given, ends it between items (`stopped` says so; a later
+  // call resumes where it stopped): the deferred prewarm (M6 P5).
+  virtual Status Prewarm(const std::function<bool()>& stop = {}, bool* stopped = nullptr) {
+    (void)stop;
+    if (stopped != nullptr) *stopped = false;
+    return {};
+  }
   // D-102's hang recovery, rung 2 (Server::RecoverModel): after its stream
   // was fenced and with no request open on it, the model made usable again
   // in place (an LLM's runner recovered, the conversations whose state it
@@ -1002,7 +1008,7 @@ class Llm : public Served {
   std::uint64_t weight_read_bytes() const override;
   Status CheckPlaces() override;
   void DropPlans() override;
-  Status Prewarm() override;
+  Status Prewarm(const std::function<bool()>& stop = {}, bool* stopped = nullptr) override;
   // D-102's rung 2: the lifecycle's recovery (its untouched spilled slots
   // kept, the rest discarded, their records removed first), the discarded
   // conversations forgotten, every plan dropped.
@@ -3216,6 +3222,14 @@ class Server {
   // target headroom, spaced by a growing back-off while it persists; and
   // each model's newly measured calibration recorded (RecordCalibrations).
   void Maintain();
+  // While the node is idle (the chat route's driver, nothing running or
+  // queued): the resident model's deferred prewarm, if its activation left
+  // one (ServingOptions::deferred_prewarm), stopping before the next item
+  // once `stop` says work arrived; what it built stays, the rest waits for
+  // the next idle time. A prewarm that fails recovers the model (it loads
+  // whole at its next activation), as a failed swap's would not serve it.
+  void RunDeferredPrewarm(const std::function<bool()>& stop);
+  bool prewarm_deferred() const { return deferred_prewarm_ != nullptr; }
   // Writes each model's calibration record when its uses measured a value
   // it did not have (calibration.h), in force from the next registration.
   // Also at teardown.
@@ -3674,6 +3688,9 @@ class Server {
   // through SetResident, AddResident and Deactivate.
   std::vector<Served*> active_;
   Served* current_ = nullptr;
+  // The model whose activation deferred its prewarm (RunDeferredPrewarm),
+  // until it completes or another model becomes resident.
+  Served* deferred_prewarm_ = nullptr;
   // The models whose cohorts run as lanes (BeginLane), in no order.
   std::vector<Served*> lanes_;
   // Each LLM beside another maps a workspace of its own (Start; lanes may run).
