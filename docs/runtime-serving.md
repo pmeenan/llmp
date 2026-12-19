@@ -2031,8 +2031,10 @@ that owns its state moves onto it under pressure, a hit restores it
 block by block (a partial prefix reads only its blocks), and entries
 kept across a restart are registered again at the start for a served
 artifact (retention-policy.md, "As built: entries on the entry store");
-the slots' conversations move onto it later (R5b2d), retiring the
-per-slot record. The service opens
+the slots' conversations move onto it later (R5b2e), retiring the
+per-slot record. An entry's spill is gated on the blocks it newly
+writes, and an entry whose layout is not the serving model's is deleted
+at startup (R5b2d). The service opens
 it once at its start; the serving commands never do. Every slot
 write-back and checkpoint is charged to the spill write budget
 (retention-policy.md, "The spill write budget in serving"): an idle

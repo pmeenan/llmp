@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -336,6 +337,70 @@ TEST(SpillStore, SharersWriteABlockOnceAndAreChargedOnce) {
     if (id != stale->entry) s.Drop(id);
   }
   EXPECT_EQ(s.used_bytes(), kSlot);
+}
+
+// R5b2d: a spill is gated on the bytes it newly writes. Hold names them
+// (its distinct shared blocks not on disk, plus its private ones) and
+// keeps the blocks it would claim: ending every other entry that uses
+// them (making room) frees and credits none of them, so the spill's new
+// bytes stay what was asked for; once it took its references, Unhold
+// leaves them to it, and an unclaimed held block is freed at Unhold.
+TEST(SpillStore, AHeldSpillIsSizedByItsNewBlocksAndKeepsTheOnesItClaims) {
+  const fs::path root = Scratch("hold");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  const BlockKey a{.lineage = 10, .generation = 1};
+  const BlockKey b{.lineage = 11, .generation = 1};
+  const BlockKey c{.lineage = 12, .generation = 1};
+  auto first = s.BeginSpill(Spec({a, b}, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(first.has_value());
+  WriteAll(s, budget, *first);
+  // Re-evicted with one more block: a, b on disk (a named twice is one),
+  // c and one private block new.
+  const std::vector<BlockKey> again = {a, b, a, c};
+  SpillStore::Held held = s.Hold(again, 1);
+  EXPECT_EQ(held.new_bytes, 2 * kSlot);
+  EXPECT_EQ(held.slots.size(), 2U);
+  // Making room ends the first entry: its private slot frees, its shared
+  // ones are held, freed by nothing and credited to no one.
+  const std::array<spill::EntryId, 1> order = {first->entry};
+  EXPECT_THAT(s.FreedInOrder(order), ElementsAre(kSlot));
+  EXPECT_TRUE(s.Drop(first->entry));
+  EXPECT_EQ(s.used_bytes(), 2 * kSlot);
+  auto next = s.BeginSpill(Spec(again, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next->written_bytes, held.new_bytes);
+  EXPECT_EQ(next->writes.size(), 2U);
+  s.Unhold(held.slots);
+  WriteAll(s, budget, *next, 7);
+  EXPECT_EQ(s.Find(next->entry)->state, EntryState::kSpilled);
+  EXPECT_TRUE(RestoreAll(s, next->entry));
+  EXPECT_EQ(s.used_bytes(), 4 * kSlot);
+  // A hold no spill followed: its blocks freed at Unhold if no entry uses
+  // them, kept if one does.
+  SpillStore::Held idle = s.Hold(std::vector<BlockKey>{a, c}, 0);
+  EXPECT_EQ(idle.new_bytes, 0U);
+  EXPECT_TRUE(s.Drop(next->entry));
+  EXPECT_EQ(s.used_bytes(), 2 * kSlot);  // a and c, held
+  s.Unhold(idle.slots);
+  EXPECT_EQ(s.used_bytes(), 0U);
+  // A held slot an integrity failure frees loses its hold.
+  auto third = s.BeginSpill(Spec({a}, 0), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(third.has_value());
+  WriteAll(s, budget, *third);
+  SpillStore::Held corrupt = s.Hold(std::vector<BlockKey>{a}, 0);
+  auto reads = s.BeginRestore(third->entry);
+  ASSERT_TRUE(reads.has_value());
+  ASSERT_EQ(reads->size(), 1U);
+  EXPECT_THAT(s.Corrupt(reads->front().slot), ElementsAre(third->entry));
+  s.EndRead(reads->front().slot);
+  EXPECT_EQ(s.used_bytes(), 0U);
+  EXPECT_EQ(s.Hold(std::vector<BlockKey>{a}, 0).new_bytes, kSlot);  // written again
+  s.Unhold(corrupt.slots);                                          // stale: ignored
+  EXPECT_EQ(s.used_bytes(), 0U);
 }
 
 TEST(SpillStore, ARestoredCleanBlockKeepsItsSlotSoEvictingItAgainWritesNothing) {

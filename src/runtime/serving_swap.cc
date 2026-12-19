@@ -189,6 +189,9 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
       // above; those the write budget refused were dropped).
       SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
       retention->Departs(&l);
+      // What their room-making deleted of its conversations is not
+      // written back: its charge goes back (D-055: never charged unwritten).
+      RefundDeleted(l, charged);
     }
     if (const Status collected = l.CollectDetached(); !collected) {
       Log(std::format("evicting {}: {}", m.name(), collected.error()));
@@ -1314,6 +1317,10 @@ struct Server::Activation {
       if (ServingRetention* retention = server.retention_entries()) {
         server.SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, view);
         retention->Departs(&l);
+        // Their room-making may delete its conversations charged above:
+        // those are not written back, their charges go back.
+        server.RefundDeleted(l, write_backs);
+        write_back_bytes = write_backs.charged;
       }
       if (const Status collected = l.CollectDetached(); !collected) {
         server.Log(std::format("swapping out {}: {}", l.name(), collected.error()));

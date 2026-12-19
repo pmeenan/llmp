@@ -42,6 +42,7 @@
 #include "engine/slot_lifecycle.h"
 #include "expected_error.h"
 #include "memory/reclaim.h"
+#include "memory/spill_budget.h"
 #include "runtime/entry_meta.h"
 #include "runtime/node_diagnostics.h"
 #include "runtime/retention_serving.h"
@@ -1326,7 +1327,12 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   // its claim dropped and its blocks evicted; it is still found.
   rt::spill::SpillStore& store = *server->entry_store();
   const std::uint64_t used_before = store.used_bytes();
+  // The driver's stall while the take spills it (R5b2d's measurement: the
+  // entry's I/O runs on the driver thread between jobs; not a gate).
+  const auto took = std::chrono::steady_clock::now();
   Pressure();
+  const double stall_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - took).count();
   const auto spilled = Stats();
   Print("spilled", spilled);
   EXPECT_EQ(spilled.spilled, 1U);
@@ -1337,9 +1343,13 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   EXPECT_TRUE(llm->runner().slots().retired_extents().empty()) << "its blocks were evicted";
   const std::uint64_t written = store.used_bytes() - used_before;
   EXPECT_GE(written, resident.retained_bytes) << "every block it claimed is on the store";
-  std::printf("%s: %llu MiB on the store for %llu MiB claimed\n", GetParam(),
-              static_cast<unsigned long long>(written >> 20U),
-              static_cast<unsigned long long>(resident.retained_bytes >> 20U));
+  std::printf(
+      "%s: %llu MiB on the store for %llu MiB claimed; the take stalled the driver "
+      "%.1f ms (%.0f ms a GiB written)\n",
+      GetParam(), static_cast<unsigned long long>(written >> 20U),
+      static_cast<unsigned long long>(resident.retained_bytes >> 20U), stall_ms,
+      written == 0 ? 0.0
+                   : stall_ms * static_cast<double>(1ULL << 30U) / static_cast<double>(written));
 
   // A partial prefix restores only that prefix's blocks, exactly as the
   // fork from the resident entry read them (first: it retains nothing, so
@@ -1476,6 +1486,89 @@ TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
     EXPECT_LT(written, resident.retained_bytes)
         << "the restored whole blocks are bound, not written";
   }
+}
+
+// R5b2d: a re-eviction whose blocks are mostly bound to their slots is
+// gated on its new blocks alone: S_spill is not asked for its whole
+// footprint, so with room for less than that it is still spilled, and
+// making room deletes nothing (the first entry, whose slots it shares,
+// stays on the store). Before R5b2d it was asked for its whole
+// footprint: the first entry was deleted for bytes it never wrote.
+TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  if (!std::string_view(GetParam()).starts_with("llama")) {
+    GTEST_SKIP() << "its entries fill no whole block here: every block is new";
+  }
+  const std::string first = LongMessage();
+  Capture a;
+  ASSERT_TRUE(Run(Ask(first), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  auto request_b = Next(first, a.content);
+  request_b.retain = rt::RetainMode::kRetain;  // its turn's entry claims the restored blocks
+  Capture b;
+  ASSERT_TRUE(Run(request_b, b));
+  Capture c2;
+  ASSERT_TRUE(Run(Unrelated(), c2));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 2U);
+  const std::uint64_t footprint = resident.retained_bytes;
+  ASSERT_GT(footprint, 32 * kExtent) << "its whole blocks are bound (32 of Llama's)";
+  // Room in S_spill for less than its whole footprint. (The bucket is not
+  // drained here: below its whole footprint the value gate's margin, which
+  // rises as the bucket empties, refuses an entry of this size anyway.)
+  const std::uint64_t room = footprint - 16 * kExtent;
+  server->SetSpillBudgetForTest(server->SpilledBytes() + room);
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  Pressure();
+  const auto after = Stats();
+  const std::uint64_t written = store.used_bytes() - used_before;
+  std::printf("%s: %llu MiB written for %llu MiB claimed\n", GetParam(),
+              static_cast<unsigned long long>(written >> 20U),
+              static_cast<unsigned long long>(footprint >> 20U));
+  EXPECT_EQ(after.on_store, 2U) << "spilled, and the first entry not deleted for room";
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kWriteBudget)], 0U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kSpillFull)], 0U);
+  EXPECT_LE(written, room);
+  // It restores exactly.
+  const auto request_b2 = Next(first, a.content, 2);
+  Capture ref;
+  const std::uint64_t restores = llm->entry_restores();
+  auto done = Run(request_b2, ref);
+  ASSERT_TRUE(done) << done.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+}
+
+// R5b2d: an entry kept across a restart whose layout is not what the
+// model serving its artifact keeps now (here its context changed) is
+// deleted at startup, not adopted to hold S_spill until its restore
+// refuses it.
+TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  Capture a;
+  ASSERT_TRUE(Run(Ask(LongMessage()), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  const std::string layout = llm->KeptLayout();
+  server->Persist(rt::Clock::now() + std::chrono::seconds(30), {});
+  const auto down = server->TearDown();
+  ASSERT_TRUE(down) << llmp::test_support::Failed(down).value_or("");
+  config.models.front().overrides["context"] = std::int64_t{4096};
+  server = std::make_unique<rt::Server>(config, roles, options, log);
+  const auto started = server->Start(false);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  llm = dynamic_cast<rt::Llm*>(server->Find("m"));
+  ASSERT_NE(llm, nullptr);
+  ASSERT_NE(llm->KeptLayout(), layout) << "the context is part of its layout";
+  EXPECT_EQ(Stats().adopted, 0U);
+  ASSERT_NE(server->entry_store(), nullptr);
+  EXPECT_TRUE(server->entry_store()->entries().empty()) << "deleted, not held in S_spill";
+  EXPECT_EQ(server->entry_store()->used_bytes(), 0U);
 }
 
 // R5b2c: a block whose bytes on the store changed is refused before any
@@ -1615,6 +1708,73 @@ TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
   EXPECT_EQ(after.spilled, 0U);
   EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kSpillFull)], 1U);
   EXPECT_EQ(store.used_bytes(), used) << "nothing written past S_spill";
+}
+
+// R5b2d: an eviction charges its conversations' write-backs before its
+// entries spill; the room an entry's spill makes may delete one of those
+// conversations (older than the entry), which is then never written: its
+// charge goes back (Server::RefundDeleted) and it is not counted written
+// (D-055), only the newer conversation's write-back and the entry's slots.
+TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_TRUE(server->TearDown());
+  config.models.front().overrides["max_slots"] = std::int64_t{2};
+  server = std::make_unique<rt::Server>(config, roles, options, log);
+  ASSERT_TRUE(server->Start(false));
+  llm = dynamic_cast<rt::Llm*>(server->Find("m"));
+  ASSERT_NE(llm, nullptr);
+  ASSERT_EQ(llm->branches(), 2U);
+  // The older conversation, on the lowest empty branch; held meanwhile, so
+  // the next two turns take the other: the entry the first publishes
+  // outlives its conversation, newer than the older one.
+  auto request_c = Ask(LongMessage(2));
+  request_c.retain = rt::RetainMode::kNoRetain;
+  Capture c;
+  ASSERT_TRUE(Run(request_c, c));
+  rt::Llm::Branch& older = **llm->branch(0);
+  rt::Llm::Branch& newer = **llm->branch(1);
+  ASSERT_FALSE(older.history().empty());
+  older.HoldContinuation();
+  Capture a;
+  auto done_a = Run(Ask(LongMessage()), a);
+  auto request_g = Ask(Message("user", "Say goodbye."));
+  request_g.retain = rt::RetainMode::kNoRetain;
+  Capture g;
+  auto done_g = Run(request_g, g);
+  older.ReleaseContinuation();
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_TRUE(done_g) << done_g.error().message;
+  ASSERT_EQ(server->retention_entries()->Outlived(llm).size(), 1U);
+  ASSERT_LT(llm->LastUsed(older), llm->LastUsed(newer));
+  const std::uint64_t footprint = Stats().retained_bytes;
+  const std::uint64_t older_held = llm->StateBytes(older);
+  const std::uint64_t older_writes = llm->SpillWriteBytes(older);
+  const std::uint64_t newer_writes = llm->SpillWriteBytes(newer);
+  ASSERT_GT(older_writes, 0U);
+  ASSERT_GT(newer_writes, 0U);
+  ASSERT_GT(footprint, 0U);
+  // Room on disk for the newer conversation and the entry, not the older
+  // conversation too: the entry's room-making deletes it, after the
+  // eviction charged it. A large bucket refilling at a byte a second: its
+  // level shows every charge and refund.
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used = store.used_bytes();
+  server->SetSpillBudgetForTest(used + llm->StateBytes(newer) + footprint + (older_held / 2));
+  constexpr std::uint64_t kBurst = std::uint64_t{1} << 40U;
+  server->spill_writes() = llmp::memory::SpillWriteBudget(
+      {.burst_bytes = kBurst, .refill_bytes_per_second = 1.0}, std::chrono::steady_clock::now());
+  auto evicted = server->EvictPaged(*llm, /*weights=*/false);
+  ASSERT_TRUE(evicted) << evicted.error();
+  const std::uint64_t stored = store.used_bytes() - used;
+  EXPECT_EQ(Stats().spilled, 1U) << "the entry was spilled";
+  EXPECT_TRUE(older.history().empty()) << "the older conversation was deleted for the entry";
+  EXPECT_FALSE(newer.history().empty());
+  EXPECT_LE(stored, footprint);
+  EXPECT_EQ(server->spill_writes().written_bytes(), newer_writes + stored)
+      << "the deleted conversation counted as written";
+  const std::uint64_t level = server->spill_writes().Available(std::chrono::steady_clock::now());
+  EXPECT_GE(level, kBurst - newer_writes - stored);
+  EXPECT_LT(level, kBurst - newer_writes - stored + (older_writes / 2)) << "never refunded";
 }
 
 // R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)

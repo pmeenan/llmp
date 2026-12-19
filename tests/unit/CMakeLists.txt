@@ -1282,6 +1282,15 @@ target_link_libraries(engine_llm_test PRIVATE llmp_runtime_llm llmp_engine_core
 llmp_gtest(engine_llm_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# The entry spill's refusal and corruption paths on the fake backend (M6
+# R5b2d): a real entry store under the scratch directory (direct I/O).
+add_executable(entry_spill_test entry_spill_test.cc)
+target_link_libraries(entry_spill_test PRIVATE llmp_runtime_llm llmp_runtime llmp_engine_core
+                                               llmp_fake_step_source llmp_fake_device_backend
+                                               llmp_memory llmp_platform)
+llmp_gtest(entry_spill_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 add_executable(llm_serving_test llm_serving_test.cc)
 target_link_libraries(llm_serving_test PRIVATE llmp_runtime_llm llmp_engine_core
                                                llmp_fake_step_source llmp_fake_device_backend

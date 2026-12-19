@@ -308,6 +308,21 @@ class SpillStore {
   // prove it unchanged.
   bool Bind(SlotRef ref, BlockKey key, const Digest& content);
 
+  // A spill about to be gated (R5b2d): the shared blocks it names that are
+  // on disk already (published or being written) held, so making room for
+  // its new blocks (deleting other entries) never frees one it would claim
+  // (FreedInOrder credits a held slot to no one); and what it would newly
+  // write: its distinct shared blocks not known here plus its private
+  // ones, in slots' bytes. Unhold after BeginSpill took its references (or
+  // the spill was refused). A slot an integrity failure or a failed write
+  // frees while held loses the hold (its next BeginSpill writes it again).
+  struct Held {
+    std::vector<SlotRef> slots;
+    std::uint64_t new_bytes = 0;
+  };
+  Held Hold(std::span<const BlockKey> shared, std::uint32_t private_blocks);
+  void Unhold(std::span<const SlotRef> slots);
+
   // At idle and at a graceful stop: keeps the budget's level (refunds
   // since the last charge included), then, with keep_across_restart, syncs
   // the slabs' data and writes the record of every spilled entry that has
@@ -354,6 +369,7 @@ class SpillStore {
     bool shared = false;
     std::uint64_t serial = 0;
     std::uint32_t reads = 0;
+    std::uint32_t holds = 0;  // Hold's: kept while users end, credited to no one
     Digest digest{};
     std::vector<EntryId> users;  // entries that need it (its references)
     std::vector<BlockKey> keys;  // shared: the keys it dedupes under
@@ -414,7 +430,7 @@ class SpillStore {
   std::size_t writing_ = 0;
   std::size_t reads_ = 0;
   std::uint64_t punch_failures_ = 0;
-  int budget_fd_ = -1;     // the kept write-budget level, in the spill role
+  int budget_fd_ = -1;  // the kept write-budget level, in the spill role
   std::optional<memory::SpillBudgetLevel> kept_budget_;
 };
 

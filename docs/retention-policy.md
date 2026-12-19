@@ -636,13 +636,14 @@ the reclaim order's `kRetainedEntry` take spills the group's lead and ends
 its other members (`evicted`: each is a prefix of the lead, served from it
 by a partial restore), and a model leaving residence spills the entries
 that outlived their branches before it ends the rest (`Server::SpillEntries`,
-`ServingRetention::Outlived`). Each is priced first: `WorthSpilling` with
-its tokens' recompute against writing and reading its footprint at the
+`ServingRetention::Outlived`). Each is priced first (M6 R5b2d: on the
+bytes it newly writes, below): `WorthSpilling` with its tokens' recompute
+against writing its new blocks and reading back every block at the
 measured rates, else dropped `write budget` (with disk spill off,
 `spill_budget_gib = 0`, `spill full`); a domain that no longer matches is
 dropped `incompatible identity`; only an entry whose claim holds its
 whole state is written. The spill
-(`Llm::SpillEntry`, `runtime/entry_spill.cc`) lists the claim's extents
+(`Llm::PrepareEntrySpill`, then `WriteEntrySpill`, `runtime/entry_spill.cc`) lists the claim's extents
 (`SlotLifecycle::EntryExtents`): blocks shareable at the entry's length
 with a lineage are its shared part, keyed (incarnation, lineage, content
 generation) so another entry claiming the same block unchanged writes it
@@ -684,23 +685,44 @@ the retention entry drops its store entry; the store's expiry
 (not a partial or no-retain one) refreshes its record too (`Touch`), so
 its idle age survives a restart unchanged.
 `S_spill` holds the slots' files and the store's slots together
-(`Server::SpilledBytes`): an entry's spill asks the write budget for its
-whole footprint, then makes room as a conversation's spill does
+(`Server::SpilledBytes`). An entry's spill is gated on the bytes it newly
+writes (M6 R5b2d): its prepare binds the blocks restored unchanged to
+their slots and holds the shared blocks already on the store
+(`SpillStore::Hold`, `Held::new_bytes`: its distinct shared blocks not on
+disk plus its private ones), so the value gate, the write budget and the
+room asked of `S_spill` count only those, and a re-eviction mostly bound
+to its slots is neither refused for nor deletes other spills for bytes it
+never writes; a held slot frees for no one while room is made (the
+entry that shares it ending credits nothing, `FreedInOrder`), and the
+holds end once `BeginSpill` took its references (or the spill was
+refused: `AbandonEntrySpill`). It asks the write budget first, then makes
+room as a conversation's spill does
 (`KeepWithinSpillBudget` with the caller's view, so a swap's or an
 eviction's write-backs to come count and the incoming model's spills are
 kept: retained files first, then the least recently used of spilled
 conversations and store entries, never one used after it; a store entry
 counts only the slots no remaining entry also uses,
-`SpillStore::FreeableBytes`), else it is dropped `spill full`; the budget's deletions end store
+`SpillStore::FreedInOrder`), else it is dropped `spill full`; the budget's deletions end store
 entries in that order (`spill full`, `Server::ForEachDeletableStoreEntry`),
-priced at their tokens' recompute (`SpillRoomSeconds`).
+priced at their tokens' recompute (`SpillRoomSeconds`). One that writes
+nothing new (every block already on the store, e.g. a block-aligned
+re-eviction bound to its slots) skips the value gate and asks no room,
+as a conversation's write-back of no new bytes does (`SpillWriteAdmits`):
+it is kept even with spill writes disabled. Room made by an entry's
+spill during a swap or an eviction may delete an idle conversation of
+the outgoing model whose write-back was already charged; that charge
+goes back (`Server::RefundDeleted` after `SpillEntries`), so it is
+neither spent nor counted written (`llmp_spill_write_bytes_total`).
 
 At startup the store keeps what `keep_across_restart` asks (else deletes
 it), and the server registers each kept entry whose description parses
 and matches its record and whose artifact the node serves
 (`Server::AdoptSpilledEntries`, `RetentionIndex::Adopt`, its idle age
-kept); one that does not is deleted, and a slot whose digest differs is
-refused at its restore as above. Spill files are 0600 in a 0700
+kept) and whose layout (its record's and its description's plan) is the
+one the model serving that artifact keeps now (M6 R5b2d: a changed plan,
+alias mode or context is deleted at startup, not held in `S_spill` until
+its restore refuses it); one that does not is deleted, and a slot whose
+digest differs is refused at its restore as above. Spill files are 0600 in a 0700
 directory; no token or state content is logged.
 
 Tests: `EntrySpillGpu` (GB10 `models`, Llama 3.2 1B Q4_K_M and Qwen2.5
@@ -714,12 +736,25 @@ an entry's description across a restart), `ServingRetention` (an entry
 on the store found, ended once, adopted under its domain and scope),
 `EntryMeta` (round trip and refusals).
 
-Not yet (R5b2d): D-105's per-slot conversations onto the same store (a
-shared block written once across a slot and an entry), the R5b2a
-residuals (shared blocks credited to no holder in spill sizing; blocks left
-resident after a source's last fork spilling), the entry I/O on the
-storage lane (it runs on the driver thread between jobs, as a turn
-checkpoint's does), and `SourceChange::kSpilled`. The `M_state` cap's
+Tests besides (M6 R5b2d): `EntrySpillTest` (fake backend, a real
+store: the spill sized by its new blocks; a layout or description that
+does not match refused and ended; a slot cut short or changed refused
+before use; a write that fails, first or after others, publishes nothing,
+keeps the charge of the writes that ran and refunds the rest; a
+block-aligned re-spill that writes nothing kept with writes disabled),
+`SpillStore` (`Hold`), `EntrySpillGpu` (a re-eviction gated on its new
+blocks alone; an entry of another layout deleted at startup; an entry's
+room-making during an eviction deleting an older charged conversation,
+its charge given back and not counted written).
+
+Not yet (R5b2e): D-105's per-slot conversations onto the same store (a
+shared block written once across a slot and an entry; with it
+`SourceChange::kSpilled` moving the entries resting on a spilled branch
+onto the store's blocks), the R5b2a residuals (shared blocks credited to
+no holder in spill sizing; blocks left resident after a source's last
+fork spilling), and the entry I/O on the storage lane (it runs on the
+driver thread between jobs, as a turn checkpoint's does: the lane takes
+only the scheduler's operations' reads today). The `M_state` cap's
 victims are still dropped (`evicted`): the cap trims resident state at
 publication, outside pressure, where the write budget writes nothing.
 

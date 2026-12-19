@@ -23,6 +23,7 @@
 #include <expected>
 #include <format>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
@@ -76,107 +77,149 @@ void KeepOnly(std::byte* bytes, const en::LiveState::Range& page,
 
 }  // namespace
 
-Llm::EntrySpillResult Llm::SpillEntry(StateHandle claim, std::span<const std::int32_t> tokens,
-                                      std::int64_t used_unix_ms, EntryMeta meta) {
-  EntrySpillResult out{.store = 0, .refused = MissReason::kEvicted, .written = 0};
+std::expected<void, int> Llm::EntryTransfer(int fd, std::uint64_t offset,
+                                            std::span<std::byte> bytes, bool write) {
+  return entry_transfer_ ? entry_transfer_(fd, offset, bytes, write)
+                         : platform::TransferDirectFile(fd, offset, bytes, write);
+}
+
+std::expected<Llm::EntrySpillPlan, std::string> Llm::PrepareEntrySpill(
+    StateHandle claim, std::span<const std::int32_t> tokens, std::int64_t used_unix_ms,
+    EntryMeta meta) {
   if (!has_entry_store() || node_ == nullptr || entry_writes_ == nullptr || claim == 0 ||
       tokens.empty()) {
-    return out;
+    return std::unexpected("no entry store");
   }
   spill::SpillStore& store = *entry_store_;
   en::SlotLifecycle& slots = runner_->slots();
   const auto count = static_cast<std::uint32_t>(tokens.size());
   auto extents = slots.EntryExtents(catalog::ClaimFromHandle(claim), count);
-  if (!extents) {
-    Say(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
-                    name_, tokens.size(), extents.error()));
-    return out;
-  }
+  if (!extents) return std::unexpected(extents.error());
   // The rows a fork at its length keeps of each block (the restore's
   // plan): a private block is written with only those.
   auto keep = slots.EntryRestorePlan(count);
-  if (!keep) {
-    Say(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
-                    name_, tokens.size(), keep.error()));
-    return out;
-  }
-  std::map<std::uint64_t, std::size_t> keep_of;  // extent index -> footprint index
-  for (std::size_t f = 0; f < keep->extents.size(); ++f) keep_of.emplace(keep->extents[f], f);
-  std::vector<std::byte> scratch;
+  if (!keep) return std::unexpected(keep.error());
+  EntrySpillPlan plan;
+  plan.keep = std::move(*keep);
   // The store's block order: the whole blocks (its shared lineage) in
   // offset order, then the rest (its private blocks).
-  std::vector<const en::SlotLifecycle::EntryExtent*> shared;
-  std::vector<const en::SlotLifecycle::EntryExtent*> privates;
-  for (const auto& x : *extents) (x.whole ? shared : privates).push_back(&x);
+  for (const auto& x : *extents) (x.whole ? plan.shared : plan.privates).push_back(x);
   const std::uint64_t incarnation = node_->catalog().incarnation();
-  en::CheckpointStaging staging(*node_);
-  Status opened = staging.Open();
-  bool stopped = !opened;
-  std::string why = opened ? std::string{} : opened.error();
-  spill::EntrySpec spec;
-  spec.artifact = meta.domain.artifact_id;
-  spec.layout = KeptLayout();
-  spec.tokens.assign(tokens.begin(), tokens.end());
-  spec.used_unix_ms = used_unix_ms;
+  plan.spec.artifact = meta.domain.artifact_id;
+  plan.spec.layout = KeptLayout();
+  plan.spec.tokens.assign(tokens.begin(), tokens.end());
+  plan.spec.used_unix_ms = used_unix_ms;
   meta.count = count;
   meta.blocks.clear();
-  for (const auto* x : shared) {
+  std::optional<en::CheckpointStaging> staging;
+  for (const auto& x : plan.shared) {
     const spill::BlockKey key{
-        .incarnation = incarnation, .lineage = x->lineage, .generation = x->generation};
-    spec.shared.push_back(key);
-    meta.blocks.push_back(x->index);
+        .incarnation = incarnation, .lineage = x.lineage, .generation = x.generation};
+    plan.spec.shared.push_back(key);
+    meta.blocks.push_back(x.index);
     // Restored from the store and unchanged since: its slot is this block
-    // (its key bound to it), so the spill below writes it no more. A
-    // changed content generation rules it out at once, but the same one
-    // does not prove it unchanged (its branch's writer appends over an
-    // unclaimed block in place unseen, catalog.h), so its bytes now are
-    // hashed against the slot's digest (a device copy, never a write).
-    if (const auto it = restored_blocks_.find(x->id); it != restored_blocks_.end()) {
-      bool bound = false;
-      if (!stopped && it->second.generation == x->generation &&
-          store.slot_bytes() <= staging.bytes() && x->bytes <= store.slot_bytes()) {
-        en::LiveState::CopyRetirement retirement = en::LiveState::CopyRetirement::kProven;
-        std::byte* bytes = staging.memory();
-        if (auto copied = slots.CopyEntryExtent(*x, bytes, &retirement); copied) {
-          std::memset(bytes + x->bytes, 0, store.slot_bytes() - x->bytes);
-          bound = store.Bind(
-              it->second.slot, key,
-              base::Xxh3_128(std::as_bytes(std::span<const std::byte>(bytes, store.slot_bytes()))));
-        } else if (retirement == en::LiveState::CopyRetirement::kUnproven) {
-          staging.Unknown();
-          why = copied.error();
-          stopped = true;  // the staging may still change: nothing more through it
-        }
+    // (its key bound to it), so the spill writes it no more. A changed
+    // content generation rules it out at once, but the same one does not
+    // prove it unchanged (its branch's writer appends over an unclaimed
+    // block in place unseen, catalog.h), so its bytes now are hashed
+    // against the slot's digest (a device copy, never a write).
+    const auto it = restored_blocks_.find(x.id);
+    if (it == restored_blocks_.end()) continue;
+    bool bound = false;
+    if (!plan.stopped && !staging) {
+      staging.emplace(*node_);
+      if (Status opened = staging->Open(); !opened) {
+        plan.why = opened.error();
+        plan.stopped = true;
       }
-      if (!bound) restored_blocks_.erase(it);
     }
+    if (!plan.stopped && it->second.generation == x.generation &&
+        store.slot_bytes() <= staging->bytes() && x.bytes <= store.slot_bytes()) {
+      en::LiveState::CopyRetirement retirement = en::LiveState::CopyRetirement::kProven;
+      std::byte* bytes = staging->memory();
+      if (auto copied = slots.CopyEntryExtent(x, bytes, &retirement); copied) {
+        std::memset(bytes + x.bytes, 0, store.slot_bytes() - x.bytes);
+        bound = store.Bind(
+            it->second.slot, key,
+            base::Xxh3_128(std::as_bytes(std::span<const std::byte>(bytes, store.slot_bytes()))));
+      } else if (retirement == en::LiveState::CopyRetirement::kUnproven) {
+        staging->Unknown();
+        plan.why = copied.error();
+        plan.stopped = true;  // the staging may still change: nothing more through it
+      }
+    }
+    // Checked and not this slot's any more: forgotten. Once the staging
+    // stopped, the rest are left unchecked (still known: a later spill
+    // hashes them again before binding).
+    if (!bound && !plan.stopped) restored_blocks_.erase(it);
   }
-  for (const auto* x : privates) meta.blocks.push_back(x->index);
-  spec.private_blocks = static_cast<std::uint32_t>(privates.size());
-  spec.meta = EncodeEntryMeta(meta);
-  const auto now = memory::SpillWriteBudget::Clock::now();
-  auto plan = store.BeginSpill(std::move(spec), *entry_writes_, now, serving_support::NowUnixMs());
-  if (!plan) {
-    out.refused = ReasonOf(plan.error());
+  for (const auto& x : plan.privates) meta.blocks.push_back(x.index);
+  plan.spec.private_blocks = static_cast<std::uint32_t>(plan.privates.size());
+  plan.spec.meta = EncodeEntryMeta(meta);
+  // What it newly writes (the gate's size), its known shared blocks held
+  // meanwhile so making room for those never frees one it claims.
+  plan.held = store.Hold(plan.spec.shared, plan.spec.private_blocks);
+  plan.read_bytes =
+      (std::uint64_t{plan.spec.shared.size()} + plan.spec.private_blocks) * store.slot_bytes();
+  return plan;
+}
+
+void Llm::AbandonEntrySpill(EntrySpillPlan& plan) {
+  if (entry_store_ != nullptr) entry_store_->Unhold(plan.held.slots);
+  plan.held.slots.clear();
+}
+
+Llm::EntrySpillResult Llm::WriteEntrySpill(EntrySpillPlan plan) {
+  EntrySpillResult out{.store = 0, .refused = MissReason::kEvicted, .written = 0};
+  if (!has_entry_store() || node_ == nullptr || entry_writes_ == nullptr) {
+    AbandonEntrySpill(plan);
     return out;
+  }
+  spill::SpillStore& store = *entry_store_;
+  en::SlotLifecycle& slots = runner_->slots();
+  const std::size_t tokens = plan.spec.tokens.size();
+  std::map<std::uint64_t, std::size_t> keep_of;  // extent index -> footprint index
+  for (std::size_t f = 0; f < plan.keep.extents.size(); ++f)
+    keep_of.emplace(plan.keep.extents[f], f);
+  std::vector<std::byte> scratch;
+  bool stopped = plan.stopped;
+  std::string why = std::move(plan.why);
+  const auto now = memory::SpillWriteBudget::Clock::now();
+  auto begun =
+      store.BeginSpill(std::move(plan.spec), *entry_writes_, now, serving_support::NowUnixMs());
+  // Its references taken (or refused): the holds have done their part.
+  AbandonEntrySpill(plan);
+  if (!begun) {
+    out.refused = ReasonOf(begun.error());
+    return out;
+  }
+  // Pinned staging only for a spill that writes (one whose every block is
+  // already on the store copies nothing); a failed open refunds them all.
+  std::optional<en::CheckpointStaging> staging;
+  if (!stopped && !begun->writes.empty()) {
+    staging.emplace(*node_);
+    if (Status opened = staging->Open(); !opened) {
+      why = opened.error();
+      stopped = true;
+    }
   }
   // Each new slot written in turn; the first failure stops the rest
   // (never started: their charges refunded).
   std::vector<spill::EntryId> failed;
-  for (const spill::Transfer& t : plan->writes) {
-    const auto& list = t.shared ? shared : privates;
-    if (stopped || t.index >= list.size() || t.bytes > staging.bytes() ||
-        list[t.index]->bytes > t.bytes) {
+  for (const spill::Transfer& t : begun->writes) {
+    const auto& list = t.shared ? plan.shared : plan.privates;
+    if (stopped || t.index >= list.size() || t.bytes > staging->bytes() ||
+        list[t.index].bytes > t.bytes) {
       if (!stopped && why.empty()) why = "a block is not one slot";
       stopped = true;
       std::ignore = store.FinishWrite(t.slot, spill::WriteOutcome::kNotStarted, *entry_writes_);
       continue;
     }
-    const auto& x = *list[t.index];
+    const auto& x = list[t.index];
     en::LiveState::CopyRetirement retirement = en::LiveState::CopyRetirement::kProven;
-    std::byte* bytes = staging.memory();
+    std::byte* bytes = staging->memory();
     if (auto copied = slots.CopyEntryExtent(x, bytes, &retirement); !copied) {
-      if (retirement == en::LiveState::CopyRetirement::kUnproven) staging.Unknown();
+      if (retirement == en::LiveState::CopyRetirement::kUnproven) staging->Unknown();
       why = copied.error();
       stopped = true;
       std::ignore = store.FinishWrite(t.slot, spill::WriteOutcome::kNotStarted, *entry_writes_);
@@ -192,14 +235,14 @@ Llm::EntrySpillResult Llm::SpillEntry(StateHandle claim, std::span<const std::in
         std::ignore = store.FinishWrite(t.slot, spill::WriteOutcome::kNotStarted, *entry_writes_);
         continue;
       }
-      if (!keep->whole[k->second]) {
-        KeepOnly(bytes, keep->footprint[k->second], keep->keeps[k->second], scratch);
+      if (!plan.keep.whole[k->second]) {
+        KeepOnly(bytes, plan.keep.footprint[k->second], plan.keep.keeps[k->second], scratch);
       }
     }
     if (x.bytes < t.bytes) std::memset(bytes + x.bytes, 0, t.bytes - x.bytes);
     const std::span<std::byte> slot(bytes, t.bytes);
     const base::Xxh3Digest digest = base::Xxh3_128(std::as_bytes(slot));
-    const auto wrote = platform::TransferDirectFile(t.fd, t.offset, slot, /*write=*/true);
+    const auto wrote = EntryTransfer(t.fd, t.offset, slot, /*write=*/true);
     if (!wrote) {
       why = std::format("writing a slot: {}", std::system_category().message(wrote.error()));
       stopped = true;
@@ -213,17 +256,17 @@ Llm::EntrySpillResult Llm::SpillEntry(StateHandle claim, std::span<const std::in
   // Another entry a failed slot ended (none waits on this one's writes
   // here, but a shared slot it was written for may be another's).
   for (const spill::EntryId id : failed) {
-    if (id != plan->entry && store_ended_) store_ended_(id, MissReason::kSpillFull);
+    if (id != begun->entry && store_ended_) store_ended_(id, MissReason::kSpillFull);
   }
-  const spill::SpilledEntry* spilled = store.Find(plan->entry);
+  const spill::SpilledEntry* spilled = store.Find(begun->entry);
   if (spilled == nullptr || spilled->state != spill::EntryState::kSpilled) {
-    std::ignore = store.Drop(plan->entry);
+    std::ignore = store.Drop(begun->entry);
     Say(std::format("{}: a retained entry of {} tokens was not spilled ({}): it is dropped", name_,
-                    tokens.size(), why.empty() ? "a slot's write did not complete" : why));
+                    tokens, why.empty() ? "a slot's write did not complete" : why));
     out.refused = MissReason::kSpillFull;
     return out;
   }
-  out.store = plan->entry;
+  out.store = begun->entry;
   out.refused = MissReason::kNone;
   return out;
 }
@@ -317,8 +360,7 @@ std::expected<bool, std::string> Llm::RestoreEntryFor(Branch& branch,
       why = "a slot is not one block";
       break;
     }
-    if (auto read = platform::TransferDirectFile(t.fd, t.offset, slot_bytes, /*write=*/false);
-        !read) {
+    if (auto read = EntryTransfer(t.fd, t.offset, slot_bytes, /*write=*/false); !read) {
       why = std::format("reading a slot: {}", std::system_category().message(read.error()));
       const auto ended = store.Corrupt(t.slot);
       corrupt.insert(corrupt.end(), ended.begin(), ended.end());

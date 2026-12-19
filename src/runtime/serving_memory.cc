@@ -252,51 +252,83 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
       const PrefixDomain domain{.artifact_id = e->artifact_id,
                                 .plan_id = owner.KeptLayout(),
                                 .conditioning = e->conditioning};
-      const auto footprint = owner.StateBytesThrough(static_cast<std::uint32_t>(e->length()));
-      const auto now = Clock::now();
-      const double recompute =
-          static_cast<double>(e->length()) * owner.settings().recompute_ms_per_token.value / 1000.0;
-      if (ComputePrefixDomainDigest(domain) != e->domain_digest || !footprint) {
+      const auto age = RetentionClock::now() - e->last_refresh;
+      // Its last use on the server's clock, read with `age`: making room
+      // deletes only spills used before it (not shifted by Prepare's time).
+      const auto used_at = Clock::now() - std::chrono::duration_cast<Clock::duration>(age);
+      const std::int64_t used_ms =
+          serving_support::NowUnixMs() -
+          std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+      if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
         reason = MissReason::kIncompatibleIdentity;
-      } else if (!spill_writes_.WorthSpilling(
-                     recompute, static_cast<double>(*footprint) / spill_rate,
-                     static_cast<double>(*footprint) / restore_rate, now)) {
-        reason = MissReason::kWriteBudget;
-      } else if (!spill_writes_.Covers(*footprint, now)) {
-        // Asked before making room: nothing is deleted for a write the
-        // budget refuses (its whole footprint, as a slot's spill asks).
-        reason = MissReason::kWriteBudget;
-      } else if (!KeepWithinSpillBudget(*footprint, view,
-                                        now - std::chrono::duration_cast<Clock::duration>(
-                                                  RetentionClock::now() - e->last_refresh))) {
-        // S_spill (the slots' files and the store together) cannot hold
-        // it without deleting a more recently used spill.
+      } else if (auto plan = owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
+                                                     EntryMeta{.entry_class = e->entry_class,
+                                                               .domain = domain,
+                                                               .restore = e->restore,
+                                                               .input_end = e->input_end,
+                                                               .scope = e->scope,
+                                                               .affinity = e->affinity,
+                                                               .count = 0,
+                                                               .blocks = {}});
+                 !plan) {
+        Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
+                        owner.name(), e->length(), plan.error()));
+      } else if (plan->stopped) {
+        // Its staging failed while its restored blocks were checked:
+        // nothing of it can be written, so no room is made (nothing else
+        // deleted) for it (`spill full`, as a write that cannot complete).
+        Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
+                        owner.name(), e->length(), plan->why));
+        owner.AbandonEntrySpill(*plan);
         reason = MissReason::kSpillFull;
       } else {
-        const auto age = RetentionClock::now() - e->last_refresh;
-        const std::int64_t used_ms =
-            serving_support::NowUnixMs() -
-            std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
-        EntryMeta meta{.entry_class = e->entry_class,
-                       .domain = domain,
-                       .restore = e->restore,
-                       .input_end = e->input_end,
-                       .scope = e->scope,
-                       .affinity = e->affinity,
-                       .count = 0,
-                       .blocks = {}};
-        const std::vector<std::int32_t> tokens = e->tokens;
-        const auto result = owner.SpillEntry(v.claim, tokens, used_ms, std::move(meta));
-        if (result.store != 0 && retention->Spilled(v.id, result.store)) {
-          ++spilled;
+        // Gated on what it newly writes (R5b2d): the blocks not already
+        // bound to a valid slot (a re-eviction mostly bound to its slots
+        // writes, and asks room for, only its new ones); its restore reads
+        // every block. Its known blocks are held meanwhile, so making room
+        // never frees (or credits) one it claims.
+        const std::uint64_t writes = plan->held.new_bytes;
+        const auto now = Clock::now();
+        const double recompute = static_cast<double>(e->length()) *
+                                 owner.settings().recompute_ms_per_token.value / 1000.0;
+        std::optional<MissReason> refused;
+        // A spill that writes nothing (every block already on the store)
+        // spends no write budget, as SpillWriteAdmits: kept even with
+        // writes disabled.
+        if (writes != 0 && !spill_writes_.WorthSpilling(
+                               recompute, static_cast<double>(writes) / spill_rate,
+                               static_cast<double>(plan->read_bytes) / restore_rate, now)) {
+          refused = MissReason::kWriteBudget;
+        } else if (!spill_writes_.Covers(writes, now)) {
+          // Asked before making room: nothing is deleted for a write the
+          // budget refuses.
+          refused = MissReason::kWriteBudget;
+        } else if (writes != 0 && !KeepWithinSpillBudget(writes, view, used_at)) {
+          // S_spill (the slots' files and the store together) cannot hold
+          // its new blocks without deleting a more recently used spill
+          // (one that writes nothing asks no room).
+          refused = MissReason::kSpillFull;
+        } else if (retention->index().Get(v.id) == nullptr) {
+          // Ended while room was made (a deletion's hooks): nothing to spill.
+          owner.AbandonEntrySpill(*plan);
           continue;
         }
-        if (result.store != 0 && entry_store_ != nullptr) {
-          std::ignore = entry_store_->Drop(result.store);
+        if (refused) {
+          owner.AbandonEntrySpill(*plan);
+          reason = *refused;
+        } else {
+          const auto result = owner.WriteEntrySpill(std::move(*plan));
+          if (result.store != 0 && retention->Spilled(v.id, result.store)) {
+            ++spilled;
+            continue;
+          }
+          if (result.store != 0 && entry_store_ != nullptr) {
+            std::ignore = entry_store_->Drop(result.store);
+          }
+          // Stored but no longer its to hand over (`Spilled` refused): evicted.
+          reason = result.store != 0 || result.refused == MissReason::kNone ? MissReason::kEvicted
+                                                                            : result.refused;
         }
-        // Stored but no longer its to hand over (`Spilled` refused): evicted.
-        reason = result.store != 0 || result.refused == MissReason::kNone ? MissReason::kEvicted
-                                                                          : result.refused;
       }
     }
     std::ignore = retention->End(v.id, reason);

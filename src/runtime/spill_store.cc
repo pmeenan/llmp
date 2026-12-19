@@ -360,6 +360,7 @@ std::expected<std::uint32_t, Refusal> SpillStore::Reserve() {
 void SpillStore::Unreserve(std::uint32_t slot) {
   Slot& s = slots_[slot];
   s.state = SlotState::kFree;
+  s.holds = 0;
   --used_;
   --writing_;
   free_allocated_.push_back(slot);  // nothing was written: its space stays
@@ -369,6 +370,7 @@ void SpillStore::Punch(std::uint32_t slot) {
   Slot& s = slots_[slot];
   s.state = SlotState::kFree;
   s.users.clear();
+  s.holds = 0;
   --used_;
   const Slab& slab = slabs_[slot / settings_.slab_slots];
   const std::uint64_t offset = std::uint64_t{slot % settings_.slab_slots} * settings_.slot_bytes;
@@ -389,6 +391,7 @@ void SpillStore::Free(std::uint32_t slot) {
     }
   }
   s.keys.clear();
+  s.holds = 0;  // its block is gone: a holder writes it again
   if (s.reads != 0) {
     s.state = SlotState::kDraining;  // punched once its reads retire
     return;
@@ -402,8 +405,8 @@ void SpillStore::Unuse(std::uint32_t slot, EntryId entry) {
     s.users.erase(found);
   }
   // A slot being written is freed when its write retires; a failing one by
-  // whoever is ending its users.
-  if (s.users.empty() && s.state == SlotState::kPublished) {
+  // whoever is ending its users; a held one once its holds end.
+  if (s.users.empty() && s.holds == 0 && s.state == SlotState::kPublished) {
     Free(slot);
   }
 }
@@ -629,7 +632,7 @@ SpillStore::Settled SpillStore::FinishWrite(SlotRef ref, WriteOutcome outcome,
         settled.spilled.push_back(id);
       }
     }
-    if (s->users.empty()) {
+    if (s->users.empty() && s->holds == 0) {
       Free(ref.slot);  // every entry that wanted it ended while it was written
     }
     return settled;
@@ -771,6 +774,39 @@ bool SpillStore::Bind(SlotRef ref, BlockKey key, const Digest& content) {
   return true;
 }
 
+SpillStore::Held SpillStore::Hold(std::span<const BlockKey> shared, std::uint32_t private_blocks) {
+  Held held;
+  std::set<BlockKey> fresh;
+  std::set<std::uint32_t> taken;
+  for (const BlockKey& key : shared) {
+    const auto found = keys_.find(key);
+    if (found == keys_.end()) {
+      fresh.insert(key);
+      continue;
+    }
+    if (!taken.insert(found->second).second) {
+      continue;  // a block named twice is held once
+    }
+    Slot& s = slots_[found->second];
+    ++s.holds;
+    held.slots.push_back({.slot = found->second, .serial = s.serial});
+  }
+  held.new_bytes = (fresh.size() + std::uint64_t{private_blocks}) * settings_.slot_bytes;
+  return held;
+}
+
+void SpillStore::Unhold(std::span<const SlotRef> slots) {
+  for (const SlotRef ref : slots) {
+    Slot* s = Current(ref);
+    if (s == nullptr || s->holds == 0) {
+      continue;  // freed meanwhile (an integrity failure, a failed write)
+    }
+    if (--s->holds == 0 && s->users.empty() && s->state == SlotState::kPublished) {
+      Free(ref.slot);
+    }
+  }
+}
+
 const SpilledEntry* SpillStore::Find(EntryId entry) const {
   const auto found = entries_.find(entry);
   return found == entries_.end() ? nullptr : &found->second.info;
@@ -898,7 +934,7 @@ std::vector<std::uint64_t> SpillStore::FreedInOrder(std::span<const EntryId> ord
         // Freed with the last of its users to end; never while another
         // entry, outside `order`, still uses it.
         std::size_t last = 0;
-        bool all = !slots_[slot].users.empty();
+        bool all = !slots_[slot].users.empty() && slots_[slot].holds == 0;
         for (const EntryId user : slots_[slot].users) {
           const auto found = at.find(user);
           if (found == at.end()) {

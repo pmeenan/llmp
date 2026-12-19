@@ -1510,6 +1510,16 @@ void Server::AdoptSpilledEntries() {
                  return m->llm() && static_cast<const Llm&>(*m).ArtifactId() == e->artifact;
                })) {
       why = "its artifact is not served here";
+    } else if (meta->domain.plan_id != e->layout ||
+               std::ranges::none_of(models_, [&](const auto& m) {
+                 if (!m->llm()) return false;
+                 const auto& l = static_cast<const Llm&>(*m);
+                 return l.ArtifactId() == e->artifact && l.KeptLayout() == e->layout;
+               })) {
+      // Its state's layout (the plan, alias mode, tensor extents) is not
+      // what the model serving its artifact keeps now: a restore would
+      // refuse it, so it is not held in S_spill until then (R5b2d).
+      why = "its layout is not the serving model's";
     } else {
       const auto age =
           std::chrono::milliseconds(std::max<std::int64_t>(0, now_ms - e->used_unix_ms));

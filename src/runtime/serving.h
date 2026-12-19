@@ -1738,7 +1738,7 @@ class Llm : public Served {
     store_ended_ = std::move(ended);
   }
   bool has_entry_store() const { return entry_store_ != nullptr && static_cast<bool>(runner_); }
-  // Spills the retained entry whose claim `claim` holds its whole state
+  // Spilling the retained entry whose claim `claim` holds its whole state
   // (`tokens`, its count) onto the entry store, block by block: each whole
   // block known there (written by an earlier spill, or restored from it
   // unchanged since) written no more, the rest charged to the write budget
@@ -1752,8 +1752,35 @@ class Llm : public Served {
     MissReason refused = MissReason::kNone;
     std::uint64_t written = 0;  // bytes newly written
   };
-  EntrySpillResult SpillEntry(StateHandle claim, std::span<const std::int32_t> tokens,
-                              std::int64_t used_unix_ms, EntryMeta meta);
+  // In two steps (R5b2d), so its owner gates the spill on the
+  // bytes it newly writes: Prepare lists the claim's blocks, binds those
+  // restored unchanged to their slots, and holds the shared blocks already
+  // on the store (SpillStore::Hold: making room never frees one it
+  // claims), sizing what it would write (`held.new_bytes`: blocks not
+  // already bound to a valid slot) and read back (`read_bytes`, every
+  // block); Write then spills it (its holds released), Abandon releases
+  // them unwritten. A plan does not outlive the driver turn it was made in.
+  struct EntrySpillPlan {
+    spill::EntrySpec spec;
+    std::vector<engine::SlotLifecycle::EntryExtent> shared;
+    std::vector<engine::SlotLifecycle::EntryExtent> privates;
+    engine::SlotLifecycle::EntryRestore keep;
+    spill::SpillStore::Held held;
+    std::uint64_t read_bytes = 0;
+    bool stopped = false;  // a staging copy's end unproven: nothing more written
+    std::string why;
+  };
+  std::expected<EntrySpillPlan, std::string> PrepareEntrySpill(StateHandle claim,
+                                                               std::span<const std::int32_t> tokens,
+                                                               std::int64_t used_unix_ms,
+                                                               EntryMeta meta);
+  EntrySpillResult WriteEntrySpill(EntrySpillPlan plan);
+  void AbandonEntrySpill(EntrySpillPlan& plan);
+  // The entry spill's file transfers (a test seam: a short read or a
+  // failed write injected; platform::TransferDirectFile when unset).
+  using EntryTransferHook = std::function<std::expected<void, int>(
+      int fd, std::uint64_t offset, std::span<std::byte> bytes, bool write)>;
+  void set_entry_transfer(EntryTransferHook hook) { entry_transfer_ = std::move(hook); }
   // Spilled entries restored into a branch (R5b2c), and of them partial
   // prefixes (fewer positions than the entry's count).
   std::uint64_t entry_restores() const { return entry_restores_; }
@@ -2550,6 +2577,9 @@ class Llm : public Served {
   spill::SpillStore* entry_store_ = nullptr;
   memory::SpillWriteBudget* entry_writes_ = nullptr;
   StoreEndedHook store_ended_;
+  EntryTransferHook entry_transfer_;
+  std::expected<void, int> EntryTransfer(int fd, std::uint64_t offset, std::span<std::byte> bytes,
+                                         bool write);
   std::uint64_t entry_restores_ = 0;
   std::uint64_t partial_entry_restores_ = 0;
   // Whole blocks restored from the store (R5b2c): each catalog extent's
@@ -3374,7 +3404,7 @@ class Server {
   void AdoptSpilledEntries();
   // R5b2c: retained entries whose claims hold their whole state, spilled
   // onto the entry store where the value gate and the write budget admit
-  // them (Llm::SpillEntry), their claims then dropped; the others ended
+  // them (Llm::PrepareEntrySpill, WriteEntrySpill), their claims then dropped; the others ended
   // for why (spill full, write budget). `view` is the caller's (a swap's
   // or an eviction's: its write-backs to come count in S_spill, the
   // incoming model's spills are not deleted for room). The entries spilled.
