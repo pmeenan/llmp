@@ -28,6 +28,66 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-147: Selected decode products compared the strides of one-element axes, so Mistral Small 4 EXL3 3.03 with EAGLE refused to start about one start in four  (2026-12-18, status: fixed)
+
+**Environment:** `main` `e2b89918b`, spark-b GB10 (`spark-native`, narrowed
+`sm_121`); `llmp-runtime chat` on Mistral Small 4 EXL3 3.03 bpw
+(`40f14dee…`) with the EAGLE drafter (`7e52b5cb…`).
+
+**Observed:** startup refused with `measuring a step: selected product
+activation dimensions or strides differ` in 3 of 11 starts (`m6-f66-next2`,
+`-dbg303b..d`); the same configuration started otherwise, and 2.03 and 4.03
+never refused. Instrumented: a one-row per-head product (K 64, N 256, 32
+heads; the vector or matrix template) whose input is a view with
+`ne = {64, 1, 32, 1}`: the IR descriptor carries the parent's row pitch on the
+one-element row axis (`nb[1] = 16384`), the backend tensor the packed one
+(`nb[1] = 512`); every live stride agreed. `Matches()`
+(`kernels/decode/selected_products.cc`) required all four strides equal, while
+`ProductRowsExtent` already treats a singleton axis as consuming no space.
+Which implementation serves the product is chosen by measurement, so the
+refusal appeared only when the selected template won; a refused lowering at
+that point ends startup rather than falling back.
+
+**Fix:** `SameLiveGeometry` (`kernels/decode/product_rows.h`) compares
+dimensions and the strides of axes longer than one; selected products, the
+I16, FP8 rows and RMS-norm FP8 prepares and the grouped products' router IDs
+use it (a one-token route's ID stride is `used`, as EXL3's already was). Tests
+`DecodeSelectedProducts.SingletonAxisStridesNeedNotMatchTheBackend`,
+`.PrepareSourcesIgnoreSingletonAxisStrides` and
+`DecodeSelectedGrouped.OneTokenRouterIdsIgnoreTheirSingletonPitch` fail on
+the old checks. 12 of 12 starts after the fix (`m6-f66-fix303`).
+
+**Lesson:** an equality check between two descriptions of one tensor must
+compare what addresses memory; a stride on a one-element axis is free, and
+two producers will disagree on it. A failure that comes and goes across
+starts of one configuration points at a measured choice. Item: M6 F66.
+
+## RE-146: GPU test harnesses bound EXL3 expert parts unlike serving, so every Mistral Small 4 EXL3 case refused with "the gate trellis overlaps the gate suh"  (2026-12-18, status: fixed)
+
+**Environment:** `main` `e2b89918b`, spark-b GB10 (`spark-native`, narrowed
+`sm_121`); `Mistral4VerifyQualityGpu` on the three archived Mistral Small 4
+EXL3 revisions (2.03, 3.03, 4.03 bpw).
+
+**Observed:** every EXL3 case failed at the first step with `binding a step:
+the gate trellis overlaps the gate suh` (`src/kernels/exl3/validate.cc`,
+`CheckMoeInputs`), while serving and `llmp_verify_equiv_check` ran the same
+artifacts. The test harnesses (`verify_equivalence_gpu_test.cc`,
+`component_runner_gemma4_gpu_test.cc`) differ from serving in two ways:
+they never set `RunnerConfig::split_expert_parts` (serving does,
+`runtime/component_build.cc`), so a split-part expert weight's parts (EXL3's
+trellis, `suh`, `svh`; NVFP4's codes and scales) resolved to the same slab
+address; and they keyed each weight's place by `WeightRef` alone, so a
+second part's place overwrote the first's. Fixing only the second left the
+error in place.
+
+**Fix:** both harnesses key places by `(WeightRef, PartRole)`, as serving's
+`ComponentHold::place` does, and set `split_expert_parts = true`. All three
+EXL3 revisions and NVFP4 now run the quality gate.
+
+**Lesson:** a harness that rebuilds serving's binding by hand must copy every
+`RunnerConfig` switch serving sets, or it tests a configuration nobody
+serves; a validator refusing in the test only is a harness finding first.
+Item: M6 F66.
 ## RE-145: Plans and graphs held the conversation room the start reported: the in-use floor let graphs ride free, and a prompt batch could reclaim nothing once it owned the runner  (2026-12-18, status: fixed)
 
 **Environment:** `spark-b`, GB10, main at `653ddc5ae`, `spark-native`

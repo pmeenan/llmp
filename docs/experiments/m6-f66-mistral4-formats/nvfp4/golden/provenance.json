@@ -1,0 +1,131 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "consolidated-00001-of-00013.safetensors",
+     "sha256": "75ea0955c40d5502c80776f670143c92aec8ad8001c659a9432e24ff9a3c8eea",
+     "size": 5781786100
+    },
+    {
+     "path": "consolidated-00002-of-00013.safetensors",
+     "sha256": "e6202ca0e47111c140bd1a64bc5b7442996685c701fab13728976511dd4ca60e",
+     "size": 5744553748
+    },
+    {
+     "path": "consolidated-00003-of-00013.safetensors",
+     "sha256": "ac52a967905d42ddf73e030d0aabaec92c307e7604feac86a356ee1ba41ab578",
+     "size": 5749272664
+    },
+    {
+     "path": "consolidated-00004-of-00013.safetensors",
+     "sha256": "ce7a571f059e911de8816b9a566aa9061660bbbe74474f0c4d807be85191fe06",
+     "size": 5739834568
+    },
+    {
+     "path": "consolidated-00005-of-00013.safetensors",
+     "sha256": "33e891ff5afab973ea62beda27b270583c870bb24e87cbe54e8b14589e4d5eec",
+     "size": 5744552812
+    },
+    {
+     "path": "consolidated-00006-of-00013.safetensors",
+     "sha256": "05b3b78aff7b5ead0308d22f250eba45eda970713651862d08241bbfd89419b8",
+     "size": 5749272624
+    },
+    {
+     "path": "consolidated-00007-of-00013.safetensors",
+     "sha256": "d127ea291869069d304a71624f683aa0cb738e25ab75ff9a63e4366d296433a8",
+     "size": 5739834752
+    },
+    {
+     "path": "consolidated-00008-of-00013.safetensors",
+     "sha256": "d4b7d69cc76325f5391d724485ba698e988e7764787e8a656f579fed62bf2aae",
+     "size": 5744552508
+    },
+    {
+     "path": "consolidated-00009-of-00013.safetensors",
+     "sha256": "ad51ab8eac12a725b160c709dc2342fc3c52231667eeb4c63159a71fa56e76a7",
+     "size": 5749272616
+    },
+    {
+     "path": "consolidated-00010-of-00013.safetensors",
+     "sha256": "3b471b37e77f8b4f397a81c23f626aa19212e3c305f881fea0032045dea51733",
+     "size": 5739834152
+    },
+    {
+     "path": "consolidated-00011-of-00013.safetensors",
+     "sha256": "3100bb5bb5f6c5ddeab837632b1035d200a7d9cd841e45ac2fe3b5789f72e25a",
+     "size": 5744550116
+    },
+    {
+     "path": "consolidated-00012-of-00013.safetensors",
+     "sha256": "7f8478328445f5dad3f758f157c754254b86383e614da8dd2f78baa4d9fd3804",
+     "size": 7579242060
+    },
+    {
+     "path": "consolidated-00013-of-00013.safetensors",
+     "sha256": "1501202f4457691aaec4a60875b019d01a9db3a9400211f6a35846cfdad4283a",
+     "size": 1469648
+    },
+    {
+     "path": "consolidated.safetensors.index.json",
+     "sha256": "237ec5663a58cd81e2e5fc65792f17f900cd69d37a11745aa0a136dca64f106a",
+     "size": 5090861
+    },
+    {
+     "path": "params.json",
+     "sha256": "45eabcec1cfb3c2dc1e90f93a2395008ec82f7dd458d12b0b8c9e0aadb6c503d",
+     "size": 2969
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "75fd59fef06dfa512cda2a8db466816f65dce0577d767088e1cac60335051da6",
+     "size": 701
+    },
+    {
+     "path": "tekken.json",
+     "sha256": "b1272b956bd6edd2d2c674c76896c7661308c9e723997b0afb55ecb429cb5dc7",
+     "size": 16275354
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "2ba5b3330fd84d5376fcca797cfb3b42eee6241ce23e3271e6fb2a115a8751bd",
+     "size": 17077420
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "98e7ddc8beb9776d8735be0e1d15ab8a903d279a0d0ccf917b494a81cde51ffb",
+     "size": 22000
+    }
+   ],
+   "repo": "mistralai/Mistral-Small-4-119B-2603-NVFP4",
+   "revision": "084d6258f872f17ebb2e0cd77bed0f1d5c1c1a73"
+  }
+ ],
+ "command": "tools/reference/mistral4_verify_vllm_golden.sh pack WORK OUT mistralai/Mistral-Small-4-119B-2603-NVFP4@084d6258f872f17ebb2e0cd77bed0f1d5c1c1a73 (after: prompts, score)",
+ "date": "2026-12-18T21:54:29Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mistral4_verify_vllm_golden.sh",
+ "host": "spark-56f5",
+ "image": "llmp-vllm-reference:20261207@sha256:90e2873aa5e293e2cb2e4b30fc11e919a997568e864262b49e44c2f827542dcf",
+ "inputs": {
+  "dumps_sha256": {
+   "vllm-c0.jsonl": "424f65410675adb193a94dfaaf938c40ae9f90b1f39d29c932949fbdcccb9676",
+   "vllm-c1.jsonl": "6b7716c12882098a9e7a6b8e8e9861d0ea5d43eae36959d4c84e3da6b6636c5b",
+   "vllm-c16.jsonl": "1b332c74e71f838afa32f7919880780b223cf08d7cb41e6232355e9832c6a95a",
+   "vllm-c8.jsonl": "05d22ea401e77f68900b4c3a0c2caa819560ed190154b2837a9d04024737d197"
+  },
+  "ids": "docs/experiments/m6-f56-mistral4-verify/golden/verify_quality.json ids",
+  "scorer": {
+   "sha256": "4ee0eff723db0599750465541831cc576b16ac13f83b61ff27e3493ffc02b663",
+   "source": "tools/reference/logits_vllm.py"
+  }
+ },
+ "outputs": {
+  "verify_quality.json": {
+   "bytes": 30754,
+   "sha256": "55bc28993d71c0edec91601d11dc221cf65eba71fcde2aa89a419f4a281e3986"
+  }
+ },
+ "source_pin": "vllm==0.35.0rc1.dev376+g899943466, torch==2.14.0+cu130"
+}

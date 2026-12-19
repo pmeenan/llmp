@@ -1,0 +1,121 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "3f10b2003c9a84e6c74c5329f2919a1b68cb9a824fbe94fa28df47619bfde7cc",
+     "size": 3143
+    },
+    {
+     "path": "generation_config.json",
+     "sha256": "28133232e34985995465918c59046b361186c9a707cfc4de90571fac028cb2f5",
+     "size": 132
+    },
+    {
+     "path": "model-00001-of-00008.safetensors",
+     "sha256": "70ff70f75d17795d6dadab5e0e741c0622b54d4ec3c9b5644acc3481052a1ec7",
+     "size": 7708802537
+    },
+    {
+     "path": "model-00002-of-00008.safetensors",
+     "sha256": "a285f29cb2f585eea204d50929d279df7a30ccdf9e32b392cf81efe82570a8e3",
+     "size": 8293823612
+    },
+    {
+     "path": "model-00003-of-00008.safetensors",
+     "sha256": "d0c7963fcafd08b8bd29be5f16c76256f3b4500791867bf7a2e37fca5217835a",
+     "size": 8293829896
+    },
+    {
+     "path": "model-00004-of-00008.safetensors",
+     "sha256": "ae0b38dbc9d8b20b768f223dd0c84a99bcb907b6513b957bd10f3457504e7305",
+     "size": 8293831467
+    },
+    {
+     "path": "model-00005-of-00008.safetensors",
+     "sha256": "e54e5bb92ca7c4c0c72e7ec754635187cae91fc2af904638826abec28eccb4b2",
+     "size": 8293831467
+    },
+    {
+     "path": "model-00006-of-00008.safetensors",
+     "sha256": "8be83f61823df57c13d85fd237e35c116274084fcc856e48f730c3092bc65eac",
+     "size": 8293831467
+    },
+    {
+     "path": "model-00007-of-00008.safetensors",
+     "sha256": "d0b5adafa5120b81847e6b28c945350087b78dea15d0ae12fefc83bd4db64577",
+     "size": 8293831467
+    },
+    {
+     "path": "model-00008-of-00008.safetensors",
+     "sha256": "5b89913e31676bdcb0a5073755bb7a929304a5da62d9876a19b73dcde3d838af",
+     "size": 4577438269
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "b996cf494b7b15079470fccad2edfc4b06e45993407b0361fe45fab790db66e9",
+     "size": 6099034
+    },
+    {
+     "path": "params.json",
+     "sha256": "d18e00ba8bd5722364cb629ea541c56b3b49ff0780f35a203b04c87291fbd535",
+     "size": 1510
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "75fd59fef06dfa512cda2a8db466816f65dce0577d767088e1cac60335051da6",
+     "size": 701
+    },
+    {
+     "path": "quantization_config.json",
+     "sha256": "4cfe1eb4b2074c48a3016fbb5b7baa32736a09f75767d1197b6fdf5668d0e057",
+     "size": 18384475
+    },
+    {
+     "path": "tekken.json",
+     "sha256": "b1272b956bd6edd2d2c674c76896c7661308c9e723997b0afb55ecb429cb5dc7",
+     "size": 16275354
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "2ba5b3330fd84d5376fcca797cfb3b42eee6241ce23e3271e6fb2a115a8751bd",
+     "size": 17077420
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "3652d4cf7e8bd9f8d4cd9fd8df4ae7f47647a9846dadc6e45b1c09d8a88fc7ec",
+     "size": 21140
+    }
+   ],
+   "repo": "turboderp/Mistral-Small-4-119B-2603-exl3",
+   "revision": "1aabb209e7961258acea420e9e62b45c5bb80351"
+  }
+ ],
+ "command": "tools/reference/mistral4_verify_exl3_golden.sh pack WORK OUT turboderp/Mistral-Small-4-119B-2603-exl3@1aabb209e7961258acea420e9e62b45c5bb80351 (after: prompts, score)",
+ "date": "2026-12-19T00:04:56Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mistral4_verify_exl3_golden.sh",
+ "host": "spark-56f5",
+ "image": "llmp-exl3-reference:20261207@sha256:75991bf57eed6df232a6f61ba1d350c3a2c9ebd0be8e13180af66f897ee2b5c5",
+ "inputs": {
+  "dumps_sha256": {
+   "exl3-c0.jsonl": "e20080d2471ac17b00477d17f26127ddb73658f09302989224a88b2edaedd58c",
+   "exl3-c1.jsonl": "eea4f929e960f74004167333b0cd00dfc2e28623fd3afacbc92be77737908f06",
+   "exl3-c16.jsonl": "43edf2df9ea474ab726384f5112ffd4345022f2e787e9d78e0655172f8be6275",
+   "exl3-c8.jsonl": "2cf5362e47600b399233e0855bd51c6865c70b51140065c409c75b7fcc95934c"
+  },
+  "ids": "docs/experiments/m6-f56-mistral4-verify/golden/verify_quality.json ids",
+  "scorer": {
+   "sha256": "6c0619809409b523f07b0237eaa07f3d681b62ec3a62be5dbce09017e9138be1",
+   "source": "tools/reference/logits_exl3.py"
+  }
+ },
+ "outputs": {
+  "verify_quality.json": {
+   "bytes": 33622,
+   "sha256": "77992feb42b9d28b1f132271dea5ca5acb2066dcb6924c16570b790d0b1d20db"
+  }
+ },
+ "source_pin": "exllamav3==1.7.1, torch==2.15.0a0+fd23299d96.nv26.11"
+}

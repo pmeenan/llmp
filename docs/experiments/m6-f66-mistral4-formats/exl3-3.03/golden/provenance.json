@@ -1,0 +1,116 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "5f7f15a7fda85385f9c889c7196f355d35f69fdb7ea3181239b3f7c40c935197",
+     "size": 3143
+    },
+    {
+     "path": "generation_config.json",
+     "sha256": "28133232e34985995465918c59046b361186c9a707cfc4de90571fac028cb2f5",
+     "size": 132
+    },
+    {
+     "path": "model-00001-of-00007.safetensors",
+     "sha256": "ea2b4b39ee99b98bbac28e270e30b050a42e182511aa2c6189ba302e90562cc4",
+     "size": 8571485345
+    },
+    {
+     "path": "model-00002-of-00007.safetensors",
+     "sha256": "3ed9a6e292cfde931d2afc005f91596536aa7be2742a1d572f0b86d3560f1c08",
+     "size": 7497743710
+    },
+    {
+     "path": "model-00003-of-00007.safetensors",
+     "sha256": "0d70a118eaee215f0e603677fd0c938575cc24d79d8b8238321a011c2e2f0c4d",
+     "size": 7497749994
+    },
+    {
+     "path": "model-00004-of-00007.safetensors",
+     "sha256": "bfc1dc063cf5f729e4c27235265784bae9dbe7977e74519c309739c9f2e15f46",
+     "size": 7497749994
+    },
+    {
+     "path": "model-00005-of-00007.safetensors",
+     "sha256": "8a263ab824fb540d9a1587c90c749abde0fa509e61240f5643e10e47c761098a",
+     "size": 7497749994
+    },
+    {
+     "path": "model-00006-of-00007.safetensors",
+     "sha256": "5ab90c66d25318680326a82df86a835f94965d1a59f089408c57d621dbeae11c",
+     "size": 8588657387
+    },
+    {
+     "path": "model-00007-of-00007.safetensors",
+     "sha256": "c37b6912795b68584e40486413f06b290061782c4bc3c2c11e3c30a336abfbc2",
+     "size": 168999441
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "7e0bc47168e9d0f4ae6640ee79f662852076eb569bcdb85a1ee770271d3bba6f",
+     "size": 6099034
+    },
+    {
+     "path": "params.json",
+     "sha256": "d18e00ba8bd5722364cb629ea541c56b3b49ff0780f35a203b04c87291fbd535",
+     "size": 1510
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "75fd59fef06dfa512cda2a8db466816f65dce0577d767088e1cac60335051da6",
+     "size": 701
+    },
+    {
+     "path": "quantization_config.json",
+     "sha256": "440358a1b947fe32a87d0dee5e0d5f0252da3bffc887443163445cf4e71fe596",
+     "size": 18384439
+    },
+    {
+     "path": "tekken.json",
+     "sha256": "b1272b956bd6edd2d2c674c76896c7661308c9e723997b0afb55ecb429cb5dc7",
+     "size": 16275354
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "2ba5b3330fd84d5376fcca797cfb3b42eee6241ce23e3271e6fb2a115a8751bd",
+     "size": 17077420
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "3652d4cf7e8bd9f8d4cd9fd8df4ae7f47647a9846dadc6e45b1c09d8a88fc7ec",
+     "size": 21140
+    }
+   ],
+   "repo": "turboderp/Mistral-Small-4-119B-2603-exl3",
+   "revision": "0c2fc726b6be9359236c75eed71eda97ddc2a156"
+  }
+ ],
+ "command": "tools/reference/mistral4_verify_exl3_golden.sh pack WORK OUT turboderp/Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156 (after: prompts, score)",
+ "date": "2026-12-18T18:01:50Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mistral4_verify_exl3_golden.sh",
+ "host": "spark-56f5",
+ "image": "llmp-exl3-reference:20261207@sha256:75991bf57eed6df232a6f61ba1d350c3a2c9ebd0be8e13180af66f897ee2b5c5",
+ "inputs": {
+  "dumps_sha256": {
+   "exl3-c0.jsonl": "6fbe87ab5f0fa3b0eff72b7f2abdb47560fb3b111dbd5662fcd2f9535f4c8bbb",
+   "exl3-c1.jsonl": "a3d81e7a7ddbca7d3dde923fb22f98e4787710898178906be4c1b25b745b8a02",
+   "exl3-c16.jsonl": "34dedf6321c13878c71e1903d2e388c255c48a992e4e1d3dc09ff47a888b0fd1",
+   "exl3-c8.jsonl": "f12d3ccd90ba1a372f97d467c70d4d76299b8b191c03241c2f547f3ece81909f"
+  },
+  "ids": "docs/experiments/m6-f56-mistral4-verify/golden/verify_quality.json ids",
+  "scorer": {
+   "sha256": "6c0619809409b523f07b0237eaa07f3d681b62ec3a62be5dbce09017e9138be1",
+   "source": "tools/reference/logits_exl3.py"
+  }
+ },
+ "outputs": {
+  "verify_quality.json": {
+   "bytes": 33483,
+   "sha256": "1b8f84c6822ae49e88461cba8edcdaa5483f19b55ea66e496a38ffc226a7a678"
+  }
+ },
+ "source_pin": "exllamav3==1.7.1, torch==2.15.0a0+fd23299d96.nv26.11"
+}

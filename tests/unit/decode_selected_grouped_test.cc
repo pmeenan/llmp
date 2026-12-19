@@ -43,7 +43,8 @@ struct Inputs {
   std::array<kg::SelectedOperand, 3> input{};
   std::array<kg::SelectedOperand, 1> output{};
   ir::Node node;
-  explicit Inputs(bool routed = false) : arena(std::move(*kg::TensorArena::Create(8))) {
+  explicit Inputs(bool routed = false, std::int64_t tokens = 3)
+      : arena(std::move(*kg::TensorArena::Create(8))) {
     auto* c = arena.context();
     auto& w = input[0];
     w.desc.format = {.encoding = fmt::Encoding::kNvfp4,
@@ -63,17 +64,18 @@ struct Inputs {
       kg::TensorArena::Bind(t, 0x100000ULL + at[i]);
     }
     w.tensor = w.parts[0].tensor;
-    input[1].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({32, routed ? 2U : 1U, 3}));
+    const auto t = static_cast<std::uint64_t>(tokens);
+    input[1].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({32, routed ? 2U : 1U, t}));
     input[1].desc.nb = ir::NaturalStrides(input[1].desc.format);
-    input[1].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 32, routed ? 2 : 1, 3));
+    input[1].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 32, routed ? 2 : 1, tokens));
     kg::TensorArena::Bind(kg::TensorOf(input[1].tensor), 0x200000);
-    input[2].desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({2, 3}));
+    input[2].desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({2, t}));
     input[2].desc.nb = ir::NaturalStrides(input[2].desc.format);
-    input[2].tensor = kg::Ref(ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 3));
+    input[2].tensor = kg::Ref(ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, tokens));
     kg::TensorArena::Bind(kg::TensorOf(input[2].tensor), 0x210000);
-    output[0].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({64, 2, 3}));
+    output[0].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({64, 2, t}));
     output[0].desc.nb = ir::NaturalStrides(output[0].desc.format);
-    output[0].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 64, 2, 3));
+    output[0].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 64, 2, tokens));
     kg::TensorArena::Bind(kg::TensorOf(output[0].tensor), 0x220000);
     node.key = ir::Primitive(ir::Op::kMatMulId);
     node.nsrc = 3;
@@ -159,6 +161,31 @@ TEST(DecodeSelectedGrouped, PitchedRouterIdsRetainExactSourceGeometry) {
     kg::TensorOf(ids.tensor)->nb[1] = 24;
     EXPECT_FALSE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors))));
     EXPECT_TRUE(std::ranges::equal(std::as_bytes(std::span(descriptors)), saved));
+  }
+}
+
+// One token (F66): the IDs' token axis is a singleton, so its pitch is free;
+// the descriptor may keep the argsort row pitch while the backend is packed
+// (or the reverse), and a pitch shorter than the slots no longer matters.
+TEST(DecodeSelectedGrouped, OneTokenRouterIdsIgnoreTheirSingletonPitch) {
+  auto source = de::GroupedSelectedSource();
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  const auto at = std::ranges::find(impls, "llmp.decode.grouped.nvfp4.split",
+                                    &llmp::execution::Implementation::name);
+  ASSERT_NE(at, impls.end());
+  for (const std::array<std::uint64_t, 4> desc :
+       {std::array<std::uint64_t, 4>{4, 16, 16, 16}, std::array<std::uint64_t, 4>{4, 4, 4, 4}}) {
+    Inputs d(false, 1);
+    auto& ids = d.input[2];
+    ids.desc.nb = desc;
+    auto call = (*source)->Lower(*at, d.node, d.input, d.output);
+    ASSERT_TRUE(call) << call.error().detail;
+    alignas(256) std::array<de::Operand, 4> descriptors{};
+    EXPECT_TRUE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors))));
+    // The backend is what staging re-checks: a changed binding still refuses.
+    kg::TensorOf(ids.tensor)->nb[1] = 64;
+    EXPECT_FALSE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors))));
   }
 }
 

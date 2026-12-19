@@ -18,6 +18,7 @@
 #include "kernels/decode/grouped_binding.h"
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_weight.h"
 #include "providers/device_runtime.h"
@@ -45,7 +46,10 @@ struct Geometry {
   std::size_t count = 0;
   bool native = false;
   TensorRef ids;
+  // The bound IDs tensor's strides (re-checked at staging) and the elements
+  // between tokens' IDs (`used` at one token: a singleton axis's stride is free).
   std::array<std::uint64_t, 4> ids_nb{};
+  std::uint64_t ids_stride = 0;
   TensorRef x;
   TensorRef y;
   std::uint64_t used = 0, tokens = 0, lanes = 0, ids_bytes = 0, x_bytes = 0, y_bytes = 0;
@@ -102,9 +106,10 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
       x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
       ids.desc.format.encoding != format::Encoding::kI32 ||
       ids.desc.format.layout != format::Layout::kDense || ids.desc.nb[0] != sizeof(std::int32_t) ||
-      ids.desc.nb[1] % sizeof(std::int32_t) != 0 ||
-      ids.desc.nb[1] / sizeof(std::int32_t) > static_cast<std::uint64_t>(INT32_MAX) ||
-      ids.desc.ne(0) > ids.desc.nb[1] / sizeof(std::int32_t) ||
+      (ids.desc.ne(1) > 1 &&
+       (ids.desc.nb[1] % sizeof(std::int32_t) != 0 ||
+        ids.desc.nb[1] / sizeof(std::int32_t) > static_cast<std::uint64_t>(INT32_MAX) ||
+        ids.desc.ne(0) > ids.desc.nb[1] / sizeof(std::int32_t))) ||
       ids.desc.view_offset % sizeof(std::int32_t) != 0 || ids.desc.ne(2) != 1 ||
       ids.desc.ne(3) != 1 || x.desc.ne(3) != 1 || !y_shape_ok ||
       x.desc.ne(2) != ids.desc.ne(1) || !x.parts.empty() || !ids.parts.empty() ||
@@ -141,10 +146,11 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
              .y_sole_consumer = y.sole_consumer};
   if (!g.ids) return Reject("missing grouped IDs descriptor");
   const auto ids_facts = g.ids.facts();
-  for (std::size_t d = 0; d != g.ids_nb.size(); ++d) {
-    if (ids_facts.nb[d] != ids.desc.nb[d]) return Reject("grouped IDs lowering changed its pitch");
-    g.ids_nb[d] = ids.desc.nb[d];
-  }
+  if (ids_facts.nb[0] != sizeof(std::int32_t) ||
+      !SameLiveGeometry(ids.desc.shape().ne, ids.desc.nb, ids_facts.ne, ids_facts.nb))
+    return Reject("grouped IDs lowering changed its pitch");
+  g.ids_nb = ids_facts.nb;
+  g.ids_stride = g.tokens > 1 ? g.ids_nb[1] / sizeof(std::int32_t) : g.used;
   if (__builtin_mul_overflow(g.tokens - 1, g.ids_nb[1], &g.ids_bytes) ||
       __builtin_add_overflow(g.ids_bytes, g.used * sizeof(std::int32_t), &g.ids_bytes))
     return Reject("grouped IDs source extent overflow");
@@ -990,7 +996,7 @@ class ResidentCall final : public SelectedCall {
         .input_order_pitch = t->input_order,
         .experts = static_cast<std::uint32_t>(experts),
         .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
-        .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
+        .ids_stride = g.ids_stride,
         .used = static_cast<std::uint32_t>(g.used),
         .tokens = static_cast<std::uint32_t>(g.tokens),
         .per_slot_input = g.lanes != 1,
@@ -1311,7 +1317,7 @@ class ResidentGluCall final : public SelectedCall {
         .input_order_pitch = t->input_order,
         .experts = static_cast<std::uint32_t>(experts),
         .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
-        .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
+        .ids_stride = g.ids_stride,
         .used = static_cast<std::uint32_t>(g.used),
         .tokens = static_cast<std::uint32_t>(g.tokens),
         .per_slot_input = false,
@@ -1659,7 +1665,7 @@ class ResidentCombineCall final : public SelectedCall {
         .input_order_pitch = t->input_order,
         .experts = static_cast<std::uint32_t>(experts),
         .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
-        .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
+        .ids_stride = g.ids_stride,
         .used = static_cast<std::uint32_t>(g.used),
         .tokens = static_cast<std::uint32_t>(g.tokens),
         .per_slot_input = g.lanes != 1,

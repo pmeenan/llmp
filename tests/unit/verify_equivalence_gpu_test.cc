@@ -73,6 +73,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -243,12 +244,6 @@ class KernelSource final : public en::PagedModel {
   llmp::catalog::Closure nothing_;
 };
 
-std::uint32_t ArrayIndex(const ar::Artifact& a, std::string_view name) {
-  const auto arrays = a.expert_arrays();
-  return static_cast<std::uint32_t>(std::ranges::find(arrays, name, &ar::ExpertArray::name) -
-                                    arrays.begin());
-}
-
 // The values serving plans the mapping's policy with: the gates the
 // model's approval holds (runtime/component_admission.cc ApprovedRule).
 std::vector<llmp::spec::SourceValue> ApprovedGates(const ar::Artifact& artifact) {
@@ -321,7 +316,12 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     const pl::StepShape shape = ShapeOf(r, w);
     if (std::ranges::find(shapes, shape) == shapes.end()) shapes.push_back(shape);
   }
-  std::map<llmp::ir::WeightRef, std::pair<bool, std::uint32_t>> place;  // (array, index)
+  // Each weight part's place (serving's ComponentHold::place): a split or
+  // trellis format's parts (codes, scales, sign vectors) are separate
+  // resources or expert arrays, bound by their roles.
+  std::map<std::pair<llmp::ir::WeightRef, llmp::format::PartRole>, std::pair<bool, std::uint32_t>>
+      place;                                              // (array, index)
+  std::map<llmp::ir::WeightRef, std::uint32_t> array_of;  // an expert weight's first array
   for (const pl::StepShape& shape : shapes) {
     auto step = co::BuildStep(spec, 0, shape,
                               {.tensors = ts->tensors,
@@ -331,13 +331,18 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     EXPECT_TRUE(step.has_value()) << step.error();
     if (!step) return out;
     for (const co::StepWeight& w : step->weights) {
-      const std::string& name = w.parts.front().first;
-      if (w.ref.expert_array) {
-        place[w.ref] = {true, ArrayIndex(*ta, name)};
-      } else {
-        const auto found = ta->FindResource(name);
-        EXPECT_TRUE(found.has_value()) << name;
-        if (found) place[w.ref] = {false, *found};
+      for (const auto& [name, role] : w.parts) {
+        if (w.ref.expert_array) {
+          const auto found = ta->FindExpertArray(name);
+          EXPECT_TRUE(found.has_value()) << name;
+          if (!found) continue;
+          place[{w.ref, role}] = {true, *found};
+          array_of.try_emplace(w.ref, *found);
+        } else {
+          const auto found = ta->FindResource(name);
+          EXPECT_TRUE(found.has_value()) << name;
+          if (found) place[{w.ref, role}] = {false, *found};
+        }
       }
     }
   }
@@ -352,10 +357,11 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
   const auto started = [&]() -> en::Status {
     if (auto x = node.Open(); !x) return x;
     const auto pitch = slabs->pitch;
-    const auto stride = [&place, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
-      const auto at = place.find(ref);
-      if (at == place.end() || !at->second.first || at->second.second >= pitch.size()) return 0;
-      return pitch[at->second.second];
+    // A layer's expert arrays share their slab's pitch (ExpertSlabsOf).
+    const auto stride = [&array_of, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
+      const auto at = array_of.find(ref);
+      if (at == array_of.end() || at->second >= pitch.size()) return 0;
+      return pitch[at->second];
     };
     if (auto x = source->kernels.Create({.lower = {.expert_stride = stride}}); !x) return x;
     const auto available = llmp::platform::AvailableMemoryBytes();
@@ -414,6 +420,10 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     config.weights.push_back(
         {.weights = std::move(target_weights), .places = slabs->places, .slabs = slabs->slabs});
     config.max_verify_rows = r.rows;
+    // As serving (runtime/component_build.cc): split-part expert arrays
+    // (EXL3's trellis parts, NVFP4's codes and scales) bind each part
+    // through its array's slab address and pitch.
+    config.split_expert_parts = true;
     config.setup_shapes = shapes;
     config.launch = [&](llmp::providers::AddressRange)
         -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
@@ -422,8 +432,8 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     };
     llmp::test_support::RunnerKernelConfig(config, source->kernels.backend(), "verify-equivalence");
     config.weight_address = [&place, tw](const llmp::ir::WeightRef& ref,
-                                         llmp::format::PartRole) -> std::uint64_t {
-      const auto at = place.find(ref);
+                                         llmp::format::PartRole role) -> std::uint64_t {
+      const auto at = place.find({ref, role});
       if (at == place.end()) return 0;
       const auto [array, index] = at->second;
       return array ? tw->array_address(index) : tw->resource_address(index);
@@ -1075,22 +1085,41 @@ TEST_P(KvSharedVerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatches
 
 // ------------------------------------------------------------ Mistral Small 4 (M6 F56)
 
-// Mistral Small 4 MXFP4_MOE's verify at 8 and 16 rows a step and its one-row
-// decodes, each held on quality against llama.cpp's truth (one row a decode,
-// F8's Mistral-arithmetic arm) over the golden's 1,024 corpus IDs: mean
-// |dNLL| of the next ID and hard argmax changes (the truth's margin above the
-// near tie) within the largest of the reference's own 8-, 16- and 512-row
-// geometries against that truth (docs/experiments/m6-f56-mistral4-verify).
-// From five rows a verify's Q8_0 products quantize their activations to Q8_1
-// where decode keeps F32 (decode/implementations.cc Q8VectorPriority), so its
-// rows are not decode's bits, and on text where the model sits at a near tie
-// (S3's raw-text prompt: end-of-sequence against continuing) greedy tokens
-// follow the verify's width. That is the reference's own sensitivity, not a
-// defect; this test holds the quality of both arithmetics.
-TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) {
-  constexpr std::string_view kStore = "mistral4-mxfp4_moe";
+// Mistral Small 4's verify at 8 and 16 rows a step and its one-row decodes,
+// each held on quality against its format's reference truth (M6 F56 for
+// MXFP4_MOE, F66 for the other formats): llama.cpp's one row a decode for the
+// GGUFs (F8's Mistral-arithmetic arm), ExLlamaV3's one token a cached forward
+// for EXL3, vLLM's one token a forward over its paged cache for NVFP4, over the
+// golden's 1,024 corpus IDs: mean |dNLL| of the next ID and
+// hard argmax changes (the truth's margin above the near tie) within the
+// largest of the reference's own multi-row geometries against that truth
+// (llama.cpp: 8, 16 and 512 rows; ExLlamaV3 and vLLM: 8 and 16 tokens a
+// forward and one uncached forward; docs/experiments/m6-f56-mistral4-verify,
+// m6-f66-mistral4-formats). On MXFP4_MOE from five rows a verify's Q8_0
+// products quantize their activations to Q8_1 where decode keeps F32
+// (decode/implementations.cc Q8VectorPriority), so its rows are not decode's
+// bits, and on text where the model sits at a near tie (S3's raw-text prompt:
+// end-of-sequence against continuing) greedy tokens follow the verify's width.
+// That is the reference's own sensitivity, not a defect; this test holds the
+// quality of both arithmetics, format by format. Those bounds measure
+// agreement with one engine's arithmetic, so an arm that misses them is
+// re-gated on quality against the text itself (rule 11; F66 README section 5,
+// pre-registered): its mean NLL within the reference geometries' own, and no
+// significant NLL excess over the truth. A case skips while its artifact is
+// not published on this host.
+struct Mistral4Case {
+  std::string_view name;        // the test's parameter name
+  std::string_view store;       // the pinned v1 map's name
+  std::string_view experiment;  // the golden's experiment (or experiment/arm)
+  friend void PrintTo(const Mistral4Case& c, std::ostream* os) { *os << c.name; }
+};
+
+class Mistral4VerifyQualityGpu : public testing::TestWithParam<Mistral4Case> {};
+
+TEST_P(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) {
+  const std::string kStore(GetParam().store);
   LLMP_SKIP_UNLESS_PUBLISHED(kStore);
-  auto doc = golden::LoadJson("m6-f56-mistral4-verify", "verify_quality.json");
+  auto doc = golden::LoadJson(GetParam().experiment, "verify_quality.json");
   ASSERT_TRUE(doc) << doc.error();
   const json::Value root = doc->root();
   const auto settings = Member(root, "settings");
@@ -1115,10 +1144,24 @@ TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) 
     bound_hard = std::max(bound_hard, Number(reference->member(k), "hard"));
   }
   ASSERT_GT(bound_mean, 0.0);
+  // The quality re-gate's spread (F66 README section 5, pre-registered): the
+  // mean NLL of the next IDs of the truth and of every recorded reference
+  // geometry, when the golden records them.
+  std::vector<double> spread;
+  if (const auto nll = truth->find("mean_nll")) spread.push_back(nll->float64().value_or(NAN));
+  for (std::size_t k = 0; k < reference->size() && !spread.empty(); ++k) {
+    if (const auto nll = reference->member(k).find("mean_nll")) {
+      spread.push_back(nll->float64().value_or(NAN));
+    } else {
+      spread.clear();
+    }
+  }
+  ASSERT_TRUE(std::ranges::none_of(spread, [](double x) { return std::isnan(x); }));
 
   struct Score {
-    double dnll = 0;
+    double dnll = 0, nll = 0;
     std::uint32_t rows = 0, hard = 0;
+    std::vector<double> excess;  // per target: NLL here less the truth's NLL
   };
   // Row `pos`'s logits against the truth's row predicting ids[pos + 1].
   const auto add = [&](Score& s, std::span<const float> logits, std::uint32_t pos) {
@@ -1132,9 +1175,12 @@ TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) 
     }
     double sum = 0;
     for (const float x : logits) sum += std::exp(static_cast<double>(x) - top);
-    const double next = static_cast<double>(logits[static_cast<std::size_t>(ids[pos + 1])]) - top -
-                        std::log(sum);
-    s.dnll += std::fabs(next - lp->at(pos).float64().value_or(NAN));
+    const double next =
+        static_cast<double>(logits[static_cast<std::size_t>(ids[pos + 1])]) - top - std::log(sum);
+    const double truth_lp = lp->at(pos).float64().value_or(NAN);
+    s.dnll += std::fabs(next - truth_lp);
+    s.nll -= next;
+    s.excess.push_back(truth_lp - next);
     ++s.rows;
     if (std::cmp_not_equal(best, argmax->at(pos).int64().value_or(-1)) &&
         margin->at(pos).float64().value_or(0) > near_tie)
@@ -1142,17 +1188,54 @@ TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) 
   };
   const auto check = [&](std::string_view arm, const Score& s) {
     const double mean = s.dnll / std::max(1U, s.rows);
-    std::printf("mistral4 %.*s: %u rows, mean |dNLL| %.4f (bound %.4f), hard %u (bound %.0f)\n",
-                static_cast<int>(arm.size()), arm.data(), s.rows, mean, bound_mean, s.hard,
-                bound_hard);
+    std::printf("%s %.*s: %u rows, mean |dNLL| %.4f (bound %.4f), hard %u (bound %.0f)\n",
+                kStore.c_str(), static_cast<int>(arm.size()), arm.data(), s.rows, mean, bound_mean,
+                s.hard, bound_hard);
     EXPECT_GE(s.rows, count - 16) << arm;
-    EXPECT_LE(mean, bound_mean) << arm << ": mean |dNLL| against the truth";
-    EXPECT_LE(s.hard, bound_hard) << arm << ": hard argmax changes against the truth";
+    if (mean <= bound_mean && s.hard <= bound_hard) return;
+    // A miss on agreement with the one-row truth is re-gated on quality
+    // against the text's actual next IDs (rule 11; F66 README section 5,
+    // pre-registered): (a) the mean NLL at most the largest of the
+    // reference's own geometries, and (b) a paired bootstrap of the excess
+    // NLL over the truth (10,000 resamples, mt19937_64 seeded 20261218, index
+    // modulo the targets; the 250th and 9,750th sorted means) whose 95%
+    // interval reaches 0 or below. The agreement bound is unchanged.
+    ASSERT_FALSE(spread.empty()) << arm << " misses the agreement bound (mean |dNLL| " << mean
+                                 << " against " << bound_mean << ", hard " << s.hard << " against "
+                                 << bound_hard
+                                 << ") and the golden records no per-geometry mean_nll to re-gate "
+                                    "it on quality";
+    ASSERT_FALSE(s.excess.empty()) << arm << " scored no rows to re-gate";
+    ASSERT_TRUE(std::isfinite(mean) && std::isfinite(s.nll))
+        << arm << " scored a non-finite NLL; the quality re-gate cannot rank it";
+    const double nll = s.nll / std::max(1U, s.rows);
+    const auto [low, high] = std::ranges::minmax(spread);
+    constexpr std::size_t kResamples = 10000;
+    std::mt19937_64 rng(20261218);
+    std::vector<double> means(kResamples);
+    const std::size_t n = s.excess.size();
+    for (double& m : means) {
+      double sum = 0;
+      for (std::size_t i = 0; i < n; ++i) sum += s.excess[rng() % n];
+      m = sum / static_cast<double>(n);
+    }
+    std::ranges::sort(means);
+    double excess_mean = 0;
+    for (const double e : s.excess) excess_mean += e;
+    excess_mean /= static_cast<double>(std::max<std::size_t>(1, n));
+    const double ci_low = means[kResamples / 40], ci_high = means[kResamples - kResamples / 40];
+    std::printf(
+        "%s %.*s: quality re-gate: mean NLL %.4f (reference geometries %.4f-%.4f), excess over "
+        "the truth %+.4f (95%% CI %+.4f, %+.4f), hard %u\n",
+        kStore.c_str(), static_cast<int>(arm.size()), arm.data(), nll, low, high, excess_mean,
+        ci_low, ci_high, s.hard);
+    EXPECT_LE(nll, high) << arm << ": mean NLL above every reference geometry's";
+    EXPECT_LE(ci_low, 0.0) << arm << ": NLL excess over the truth significant";
   };
   Score decode;
   for (const std::uint32_t rows : {8U, 16U}) {
     const std::vector<Wave> script = Stream(ids, count, rows);
-    const auto got = RunScript({.store = std::string(kStore), .rows = rows}, script, Scratch());
+    const auto got = RunScript({.store = kStore, .rows = rows}, script, Scratch());
     ASSERT_EQ(got.size(), script.size());
     Score verify;
     for (std::size_t w = 0; w < script.size(); ++w) {
@@ -1170,6 +1253,28 @@ TEST(Mistral4VerifyQualityGpu, DecodeAndVerifyRowsStayWithinTheReferenceSpread) 
   }
   check("decode", decode);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Mistral4, Mistral4VerifyQualityGpu,
+    testing::Values(Mistral4Case{.name = "mxfp4_moe",
+                                 .store = "mistral4-mxfp4_moe",
+                                 .experiment = "m6-f56-mistral4-verify"},
+                    Mistral4Case{.name = "ud_q4_k_xl",
+                                 .store = "mistral4-ud-q4_k_xl",
+                                 .experiment = "m6-f66-mistral4-formats/ud-q4_k_xl"},
+                    Mistral4Case{.name = "exl3_2_03",
+                                 .store = "mistral4-exl3-2.03",
+                                 .experiment = "m6-f66-mistral4-formats/exl3-2.03"},
+                    Mistral4Case{.name = "exl3_3_03",
+                                 .store = "mistral4-exl3-3.03",
+                                 .experiment = "m6-f66-mistral4-formats/exl3-3.03"},
+                    Mistral4Case{.name = "exl3_4_03",
+                                 .store = "mistral4-exl3-4.03",
+                                 .experiment = "m6-f66-mistral4-formats/exl3-4.03"},
+                    Mistral4Case{.name = "nvfp4",
+                                 .store = "mistral4-nvfp4",
+                                 .experiment = "m6-f66-mistral4-formats/nvfp4"}),
+    [](const testing::TestParamInfo<Mistral4Case>& info) { return std::string(info.param.name); });
 
 INSTANTIATE_TEST_SUITE_P(Gemma4E4b, KvSharedVerifyEquivalenceGpu,
                          testing::Values(KvSharedCase{.key = "e4b-k4"},

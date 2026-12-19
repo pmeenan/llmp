@@ -339,12 +339,6 @@ class KernelSource final : public en::PagedModel {
   llmp::catalog::Closure nothing_;
 };
 
-std::uint32_t ArrayIndex(const ar::Artifact& a, std::string_view name) {
-  const auto arrays = a.expert_arrays();
-  return static_cast<std::uint32_t>(std::ranges::find(arrays, name, &ar::ExpertArray::name) -
-                                    arrays.begin());
-}
-
 // The model runner over the component sources for the script; the drafts'
 // tokens the top tokens of the prompt's frontier and of the first pass, their
 // features the runner's (the tap the target's steps wrote, then the carry).
@@ -409,9 +403,13 @@ Component Lowered(const Case& c, const fs::path& target, const fs::path& assista
     const pl::StepShape shape = ShapeOf(planned, c.context);
     if (std::ranges::find(shapes, shape) == shapes.end()) shapes.push_back(shape);
   }
-  // Each weight's place, by what the steps bind: resources and expert
-  // arrays of the target, the assistant's resources.
-  std::map<llmp::ir::WeightRef, std::pair<bool, std::uint32_t>> place;  // (array, index)
+  // Each weight part's place, by what the steps bind: resources and expert
+  // arrays of the target, the assistant's resources; a split or trellis
+  // format's parts are separate tensors, bound by their roles (serving's
+  // ComponentHold::place).
+  std::map<std::pair<llmp::ir::WeightRef, llmp::format::PartRole>, std::pair<bool, std::uint32_t>>
+      place;                                              // (array, index)
+  std::map<llmp::ir::WeightRef, std::uint32_t> array_of;  // an expert weight's first array
   for (const pl::StepShape& shape : shapes) {
     const bool draft = shape.stage == 1;
     auto step = co::BuildStep(layout_spec, shape.stage, shape,
@@ -423,13 +421,18 @@ Component Lowered(const Case& c, const fs::path& target, const fs::path& assista
     if (!step) return out;
     for (const co::StepWeight& w : step->weights) {
       const ar::Artifact& a = w.ref.stage == 1 ? *aa : *ta;
-      const std::string& name = w.parts.front().first;
-      if (w.ref.expert_array) {
-        place[w.ref] = {true, ArrayIndex(a, name)};
-      } else {
-        const auto found = a.FindResource(name);
-        EXPECT_TRUE(found.has_value()) << name;
-        if (found) place[w.ref] = {false, *found};
+      for (const auto& [name, role] : w.parts) {
+        if (w.ref.expert_array) {
+          const auto found = a.FindExpertArray(name);
+          EXPECT_TRUE(found.has_value()) << name;
+          if (!found) continue;
+          place[{w.ref, role}] = {true, *found};
+          array_of.try_emplace(w.ref, *found);
+        } else {
+          const auto found = a.FindResource(name);
+          EXPECT_TRUE(found.has_value()) << name;
+          if (found) place[{w.ref, role}] = {false, *found};
+        }
       }
     }
   }
@@ -445,12 +448,10 @@ Component Lowered(const Case& c, const fs::path& target, const fs::path& assista
   const auto started = [&]() -> en::Status {
     if (auto x = node.Open(); !x) return x;
     const auto pitch = slabs->pitch;
-    const auto stride = [&place, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
-      const auto at = place.find(ref);
-      if (at == place.end() || !at->second.first || at->second.second >= pitch.size()) {
-        return 0;
-      }
-      return pitch[at->second.second];
+    const auto stride = [&array_of, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
+      const auto at = array_of.find(ref);
+      if (at == array_of.end() || at->second >= pitch.size()) return 0;
+      return pitch[at->second];
     };
     if (auto x = source->kernels.Create({.lower = {.expert_stride = stride}}); !x) return x;
     // Native construction has a separate finite fixture allowance. Retained
@@ -522,6 +523,10 @@ Component Lowered(const Case& c, const fs::path& target, const fs::path& assista
           {.weights = std::move(weights), .places = std::move(places), .slabs = {}});
     }
     if (c.verify) config.max_verify_rows = kVerifyRows;
+    // As serving (runtime/component_build.cc): split-part expert arrays
+    // (EXL3's trellis parts, NVFP4's codes and scales) bind each part
+    // through its array's slab address and pitch.
+    config.split_expert_parts = true;
     config.setup_shapes = shapes;
     config.launch = [&](llmp::providers::AddressRange)
         -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
@@ -530,8 +535,8 @@ Component Lowered(const Case& c, const fs::path& target, const fs::path& assista
     };
     llmp::test_support::RunnerKernelConfig(config, source->kernels.backend(), "lowered");
     config.weight_address = [&place, tw, aw](const llmp::ir::WeightRef& ref,
-                                             llmp::format::PartRole) -> std::uint64_t {
-      const auto at = place.find(ref);
+                                             llmp::format::PartRole role) -> std::uint64_t {
+      const auto at = place.find({ref, role});
       if (at == place.end()) return 0;
       const auto [array, index] = at->second;
       if (ref.stage == 1) return aw == nullptr ? 0 : aw->resource_address(index);

@@ -2523,6 +2523,16 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   at an end-of-sequence near tie at most positions, so greedy output follows the verify's width and
   repeats of a request (which draft from the previous one's continuation) differ; llama.cpp's own
   geometries differ as much there. Test `Mistral4VerifyQualityGpu` (label `models`).
+  **Other formats (M6 F66, [report](experiments/m6-f66-mistral4-formats/README.md)):** the test
+  runs each format against its own reference truth (llama.cpp's one row a decode for UD-Q4_K_XL,
+  ExLlamaV3's one token a forward for EXL3, vLLM's one row a step for NVFP4). EXL3 2.03 and 3.03
+  and NVFP4 pass decode and verify 8/16. UD-Q4_K_XL verify 16 (0.1170 mean |dNLL| against 0.1163)
+  and EXL3 4.03 decode (0.0664 against 0.0658) miss that agreement bound and pass the
+  pre-registered quality re-gate: mean NLL of the text within the reference's own geometries and no
+  significant excess over its one-row truth (Mistral4VerifyQualityGpu, report section 5).
+  EAGLE acceptance is 0.71-0.79 on all six formats (NVFP4 highest). EXL3 3.03 with the drafter
+  refused about one start in four until selected products stopped comparing a one-element axis's
+  stride (RE-147).
 - **Evidence ([F8](experiments/m35-f8-mistral-small-4/README.md) sections 3-4,
   [F8-EXL3-SPEED](experiments/m35-f8-exl3-speed/README.md)):** teacher-forced scores pass bounds
   from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm, five geometries,

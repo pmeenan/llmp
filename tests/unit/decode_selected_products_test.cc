@@ -27,6 +27,7 @@
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
+#include "kernels/decode/selected_fp8_rows.h"
 #include "kernels/decode/selected_i16.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
@@ -1517,6 +1518,100 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
     inputs[1].desc.nb[2] = inputs[1].desc.nb[1];
     std::ranges::copy(inputs[1].desc.nb, kg::TensorOf(inputs[1].tensor)->nb);
     EXPECT_FALSE((*source)->Lower(*vector, node, inputs, outputs));
+  }
+}
+// A one-row view of per-head activations (Mistral Small 4's MLA products at
+// one row, M6 F66): the descriptor keeps the parent's row pitch on the
+// singleton row axis, the backend the packed one. A singleton axis addresses
+// nothing, so the product lowers; a live axis's stride must still match.
+TEST(DecodeSelectedProducts, SingletonAxisStridesNeedNotMatchTheBackend) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto implementations = (*source)->Implementations();
+  for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
+    const auto decoder = static_cast<de::DecoderId>(index);
+    if (decoder == de::DecoderId::kExl3Ring) continue;  // rows-only decoder
+    SCOPED_TRACE(de::DecoderName(decoder));
+    auto arena = kg::TensorArena::Create(16);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    const auto format = DecoderFormat(decoder, 2);
+    std::array inputs{
+        RawWeight(c, format, 0x100000),
+        Activation(c, ir::ShapeOf({256, 1, 4, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x1000000)};
+    std::array outputs{
+        Activation(c, ir::ShapeOf({130, 1, 4, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x2000000)};
+    // Heads at a padded 1,040-byte pitch; the row axis has one row.
+    inputs[1].desc.nb = {4, 8320, 1040, 4160};
+    const std::array<std::size_t, 4> backend{4, 1040, 1040, 4160};
+    std::ranges::copy(backend, kg::TensorOf(inputs[1].tensor)->nb);
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    for (const auto tmpl :
+         {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
+      if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(decoder)) continue;
+      const auto name = de::ImplementationName({.tmpl = tmpl, .gate = decoder, .up = decoder});
+      const auto at = std::ranges::find(implementations, name, &ex::Implementation::name);
+      ASSERT_NE(at, implementations.end());
+      auto call = (*source)->Lower(*at, node, inputs, outputs);
+      ASSERT_TRUE(call) << call.error().detail;
+      // A live axis (the heads) whose strides differ is still refused.
+      auto wrong = inputs;
+      wrong[1].desc.nb[2] = 1024;
+      EXPECT_FALSE((*source)->Lower(*at, node, wrong, outputs));
+    }
+  }
+}
+// The I16, FP8 rows and RMS-norm FP8 prepares at one row (F66): the
+// descriptor may carry a parent's pitch on the singleton row and batch axes
+// while the backend is packed; at two rows the row axis is live and a
+// differing pitch is still refused.
+TEST(DecodeSelectedProducts, PrepareSourcesIgnoreSingletonAxisStrides) {
+  constexpr std::uint64_t kWidth = 256;
+  enum class Kind : std::uint8_t { kI16, kFp8Rows, kNormFp8 };
+  for (const auto kind : {Kind::kI16, Kind::kFp8Rows, Kind::kNormFp8}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    if (kind != Kind::kI16 && !de::fp8::Available()) continue;  // FP8 compiled out
+    const auto source = Checked(kind == Kind::kI16       ? de::I16PrepareSelectedSource()
+                                : kind == Kind::kFp8Rows ? de::Fp8RowsPrepareSelectedSource()
+                                                         : de::RmsNormFp8PrepareSelectedSource());
+    const auto implementations = source->Implementations();
+    ASSERT_FALSE(implementations.empty());
+    const auto& impl = implementations.front();
+    for (const std::uint64_t rows : {1U, 2U}) {
+      SCOPED_TRACE(rows);
+      for (const bool padded : {false, true}) {
+        SCOPED_TRACE(padded);
+        auto arena = Checked(kg::TensorArena::Create(8));
+        auto* c = arena.context();
+        auto x = Activation(c, ir::ShapeOf({kWidth, rows}), fmt::Encoding::kF32, GGML_TYPE_F32,
+                            0x200000);
+        const auto p_shape = kind == Kind::kI16 ? ir::ShapeOf({72 * (kWidth / 32), rows})
+                                                : ir::ShapeOf({ir::Fp8PreparedBytes(kWidth, rows)});
+        auto p = Activation(c, p_shape, fmt::Encoding::kU8, GGML_TYPE_I8, 0x400000);
+        auto w = Activation(c, ir::ShapeOf({kWidth}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x300000);
+        // A row of a padded parent: 4 KiB pitch rows, 3 rows a batch.
+        if (padded) x.desc.nb = {4, 4096, 3 * 4096, 3 * 4096};
+        std::vector<kg::SelectedOperand> inputs{x};
+        if (kind == Kind::kNormFp8) inputs.push_back(w);
+        std::array outputs{p};
+        ir::Node node;
+        node.key = ir::Fused(kind == Kind::kI16       ? ir::FusedKind::kPrepareI16
+                             : kind == Kind::kFp8Rows ? ir::FusedKind::kPrepareFp8Rows
+                                                      : ir::FusedKind::kRmsNormPrepareFp8);
+        node.nsrc = static_cast<std::uint8_t>(inputs.size());
+        node.nout = 1;
+        if (kind == Kind::kNormFp8) node.SetParams(ir::NormPrepareParams{.eps = 1e-6F});
+        auto call = source->Lower(impl, node, inputs, outputs);
+        if (!padded || rows == 1) {
+          EXPECT_TRUE(call) << call.error().detail;
+        } else {
+          EXPECT_FALSE(call);
+        }
+      }
+    }
   }
 }
 TEST(DecodeSelectedProducts, EverySameAndMixedGluPairLowersInBothOperandOrders) {

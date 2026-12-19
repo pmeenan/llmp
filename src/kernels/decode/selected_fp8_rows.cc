@@ -190,11 +190,9 @@ class Source final : public SelectedSource {
     g.x_nb = xf.nb;
     g.p_ne = pf.ne;
     g.p_nb = pf.nb;
-    for (std::size_t d = 0; d < 4; ++d)
-      if (xf.ne[d] <= 0 || pf.ne[d] <= 0 || static_cast<std::uint64_t>(xf.ne[d]) != x.desc.ne(d) ||
-          static_cast<std::uint64_t>(pf.ne[d]) != p.desc.ne(d) || xf.nb[d] != x.desc.nb[d] ||
-          pf.nb[d] != p.desc.nb[d])
-        return Reject("FP8 rows prepare physical descriptor differs");
+    if (!SameLiveGeometry(x.desc.shape().ne, x.desc.nb, xf.ne, xf.nb) ||
+        !SameLiveGeometry(p.desc.shape().ne, p.desc.nb, pf.ne, pf.nb))
+      return Reject("FP8 rows prepare physical descriptor differs");
     return std::make_unique<Call>(this, g, execution::IdentityOf(impl));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
@@ -439,10 +437,7 @@ class NormSource final : public SelectedSource {
                                std::array<std::int64_t, 4>& ne, std::array<std::uint64_t, 4>& nb) {
       ne = f.ne;
       nb = f.nb;
-      for (std::size_t i = 0; i < 4; ++i)
-        if (f.ne[i] <= 0 || static_cast<std::uint64_t>(f.ne[i]) != d.ne(i) || f.nb[i] != d.nb[i])
-          return false;
-      return true;
+      return SameLiveGeometry(d.shape().ne, d.nb, f.ne, f.nb);
     };
     if (!match_desc(g.x.facts(), x.desc, g.x_ne, g.x_nb) ||
         !match_desc(g.w.facts(), w.desc, g.w_ne, g.w_nb) ||

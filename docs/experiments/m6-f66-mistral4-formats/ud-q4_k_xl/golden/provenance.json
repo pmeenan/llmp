@@ -1,0 +1,50 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "UD-Q4_K_XL/Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
+     "sha256": "fd3cc46082e4e64eb623eea4611b02583d1de4c20a59411bf1820925d5117dfe",
+     "size": 7875616
+    },
+    {
+     "path": "UD-Q4_K_XL/Mistral-Small-4-119B-2603-UD-Q4_K_XL-00002-of-00003.gguf",
+     "sha256": "f51e11020a2f36c542f3bdfda4c7e127d8d2a865e85a982e0a9185fa60d7b8f7",
+     "size": 49697757344
+    },
+    {
+     "path": "UD-Q4_K_XL/Mistral-Small-4-119B-2603-UD-Q4_K_XL-00003-of-00003.gguf",
+     "sha256": "9dc960d67fb1ef23029d24878b4cf6c63b743ab26cf9137402549591bd770c50",
+     "size": 24456006464
+    }
+   ],
+   "repo": "unsloth/Mistral-Small-4-119B-2603-GGUF",
+   "revision": "bd93c721735aa32c035c0f19e738cb3371fd56ff"
+  }
+ ],
+ "command": "VARIANT=UD-Q4_K_XL tools/reference/mistral4_verify_golden.sh pack WORK OUT (after: arm, tokenize, score)",
+ "date": "2026-12-19T00:02:46Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mistral4_verify_golden.sh",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "metadata_arm": "shard 1: mistral4.rope.scaling.yarn_log_multiplier f32 0, mistral4.rope.scaling.attn_factor f32 0.6733086 (docs/experiments/m35-f8-mistral-small-4, gguf_meta.py)",
+  "passage": {
+   "sha256": "c79a716f5cb5b5e93ac77e9d86e566492eb3aa66991fb3816ad246d72c508d0f",
+   "source": "m3-reference-corpus.txt (sha256 55381941...), first 6,000 bytes"
+  },
+  "scorer": {
+   "sha256": "8b4ced954bc4bc6a39b280b378596d8a0937c40ccf76e2ade9b298decde5ee48",
+   "source": "tools/reference/ubatch_scores.cc"
+  },
+  "shard1_rewritten_sha256": "b1c81668220e4bf434a9586abbea06d2afd028822f04748e94b0e359d5af8d04"
+ },
+ "outputs": {
+  "verify_quality.json": {
+   "bytes": 34450,
+   "sha256": "a3890bbbdc71f19613f8275e04652a8baba475bb9d85036509def5e12fc21579"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 (b11429, d8123504)"
+}

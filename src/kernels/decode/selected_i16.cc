@@ -57,7 +57,7 @@ class Bound final : public BoundSelectedCall {
     auto status = i16::RunPrepare({.x = static_cast<const float*>(g.x.facts().data),
                                    .k = g.k,
                                    .rows = g.rows,
-                                   .stride = g.x_nb[1] / 4},
+                                   .stride = g.rows == 1 ? g.k : g.x_nb[1] / 4},
                                   g.prepared.facts().data, g.p_bytes, stream.handle);
     if (!status) {
       runtime_.failed = true;
@@ -148,11 +148,9 @@ class Source final : public SelectedSource {
     g.x_nb = xf.nb;
     g.p_ne = pf.ne;
     g.p_nb = pf.nb;
-    for (std::size_t d = 0; d < 4; ++d)
-      if (xf.ne[d] <= 0 || pf.ne[d] <= 0 || static_cast<std::uint64_t>(xf.ne[d]) != x.desc.ne(d) ||
-          static_cast<std::uint64_t>(pf.ne[d]) != p.desc.ne(d) || xf.nb[d] != x.desc.nb[d] ||
-          pf.nb[d] != p.desc.nb[d])
-        return Reject("I16 prepare physical descriptor differs");
+    if (!SameLiveGeometry(x.desc.shape().ne, x.desc.nb, xf.ne, xf.nb) ||
+        !SameLiveGeometry(p.desc.shape().ne, p.desc.nb, pf.ne, pf.nb))
+      return Reject("I16 prepare physical descriptor differs");
     return std::make_unique<Call>(this, g, execution::IdentityOf(impl));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(

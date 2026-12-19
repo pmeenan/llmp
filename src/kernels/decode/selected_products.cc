@@ -126,11 +126,7 @@ bool InputRows(const ir::TensorDesc& desc) {
   return ProductRowsExtent(desc.shape().ne, desc.nb).has_value();
 }
 bool Matches(const ir::TensorDesc& desc, const TensorFacts& facts) {
-  for (std::size_t d = 0; d < 4; ++d)
-    if (facts.ne[d] <= 0 || static_cast<std::uint64_t>(facts.ne[d]) != desc.ne(d) ||
-        facts.nb[d] != desc.nb[d])
-      return false;
-  return true;
+  return SameLiveGeometry(desc.shape().ne, desc.nb, facts.ne, facts.nb);
 }
 void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y) {
   g.x_type = x.type;

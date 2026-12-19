@@ -23,13 +23,23 @@
 #       WORK/scores.jsonl (ubatch_scores.cc, every target, ubatches 1,8,16,512)
 #   mistral4_verify_golden.sh pack WORK OUT
 #       OUT/verify_quality.json and provenance.json (mistral4_verify_golden.py)
+#
+# VARIANT names the GGUF (default MXFP4_MOE; M6 F66 adds UD-Q4_K_XL): GGUF_DIR
+# is that variant's staged directory, every mode takes the same VARIANT, and the
+# metadata arm is the same (F8 ran both GGUFs on it).
 set -euo pipefail
 umask 077
 mode="${1:?mode}" work="$(realpath "${2:?WORK}")"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 image="llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
-shard1=Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf
+variant="${VARIANT:-MXFP4_MOE}"
+case "$variant" in
+  MXFP4_MOE) shards=3 ;;
+  UD-Q4_K_XL) shards=3 ;;
+  *) echo "unknown VARIANT $variant" >&2; exit 2 ;;
+esac
+shard1="Mistral-Small-4-119B-2603-$variant-00001-of-0000$shards.gguf"
 
 # One tool inside the pinned image, compiled there against the release's llama.h.
 reference() {
@@ -54,7 +64,9 @@ case "$mode" in
     python3 -I -B "$repo/docs/experiments/m35-f8-mistral-small-4/gguf_meta.py" "$src/$shard1" \
       "$work/gguf/$shard1" mistral4.rope.scaling.yarn_log_multiplier=f32:0 \
       mistral4.rope.scaling.attn_factor=f32:0.6733086
-    for f in "$src"/*-0000[23]-of-00003.gguf; do ln -f "$f" "$work/gguf/"; done
+    for ((i = 2; i <= shards; ++i)); do
+      ln -f "$src/Mistral-Small-4-119B-2603-$variant-0000$i-of-0000$shards.gguf" "$work/gguf/"
+    done
     ;;
   tokenize)
     head -c 6000 "${3:?CORPUS}" > "$work/passage.txt"
@@ -72,7 +84,8 @@ print(" ".join(["1"] + ids[:1023]))' < "$work/passage_ids.txt" > "$work/ids.txt"
     ;;
   pack)
     python3 -I -B "$here/mistral4_verify_golden.py" --work "$work" --out "${3:?OUT}" \
-      --image "$image" --command "tools/reference/mistral4_verify_golden.sh pack WORK OUT (after: arm, tokenize, score)"
+      --variant "$variant" --shards "$shards" --image "$image" \
+      --command "VARIANT=$variant tools/reference/mistral4_verify_golden.sh pack WORK OUT (after: arm, tokenize, score)"
     ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
