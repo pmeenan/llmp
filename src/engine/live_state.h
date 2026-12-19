@@ -769,6 +769,27 @@ struct SpillTrack {
     }
     written.resize(kept);
   }
+  // Subtracts ranges written back elsewhere (a spilled source's orphaned
+  // blocks written by ReleaseOrphanedHomes) so a later spill does not write
+  // them again (D-055).
+  void ClearWritten(const LiveState::Range& done) {
+    if (done.bytes == 0 || written.empty()) return;
+    const std::uint64_t s = done.offset;
+    const std::uint64_t e = done.offset + done.bytes;
+    std::vector<LiveState::Range> next;
+    next.reserve(written.size() + 1);
+    for (const LiveState::Range& range : written) {
+      const std::uint64_t lo = range.offset;
+      const std::uint64_t hi = range.offset + range.bytes;
+      if (range.region != done.region || e <= lo || s >= hi) {
+        next.push_back(range);
+        continue;
+      }
+      if (lo < s) next.push_back({.region = range.region, .offset = lo, .bytes = s - lo});
+      if (e < hi) next.push_back({.region = range.region, .offset = e, .bytes = hi - e});
+    }
+    written = std::move(next);
+  }
 };
 
 }  // namespace llmp::engine

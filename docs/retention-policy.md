@@ -840,8 +840,10 @@ aside cohort member (recomputed within its request), one whose kept
 slot file makes its file's spill the smaller write (above), a fork
 mapping blocks of a source spilled to its file (left resident to it,
 `LeaveShared`: its file spill releases them, `ReleaseOrphanedHomes`, and
-charges their write-back; a drop would leave them resident with no
-holder), and every
+charges their write-back; an uncharged drop (`ClearIdle`/`Clear` with
+`may_write = false`) releases only saved-current orphaned blocks
+unwritten and leaves unsaved ones resident until a charged spill or
+`may_write = true` release), and every
 conversation a swap's or eviction's write-back moves (`EvictPaged`, the
 swap's write-back: charged per model before anything moves, so a refused
 swap keeps every state resident; moving its conversations onto the store
@@ -870,8 +872,11 @@ files may be released before it (the drop frees it anyway); once
 entry resting on the moved branch must be spilled too (its whole blocks
 already on the store), not ended, as the scope-bound continuation does
 not serve another scope; dropping a fork whose source spilled to its
-file (`ClearIdle`) leaves the source's blocks it alone kept resident with
-no holder (read from the code, not yet shown by a test); and no GPU test yet covers a conversation restored from its
+file (`ClearIdle`/`Clear`, `may_write = false`) now releases the
+source's saved-current blocks it alone kept unwritten while leaving
+unsaved ones resident until a charged spill or `may_write = true`
+release (F79, `ReleaseOrphanedHomes`), and moving such a fork onto the
+store still waits for R5b2f2's write-budget charge; and no GPU test yet covers a conversation restored from its
 file (a swap's write-back) and then moved, the store-write bound proven
 on the fake backend only (`EntrySpillTest`).
 

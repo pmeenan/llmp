@@ -352,10 +352,15 @@ class SlotLifecycle {
   Status SelectSlots(std::span<const std::uint32_t> slots);
   // Within its own request (several active slots: the held one): its
   // state zeroed for reuse, its peers protected, then discarded; positions
-  // and every pending restore, adoption and refusal reset.
+  // and every pending restore, adoption and refusal reset. Clean orphaned
+  // blocks mapped from a spilled source are released unwritten (best effort).
   Status Clear(std::uint32_t index);
-  // A slot not leased by the open request: its state discarded.
-  Status ClearIdle(std::uint32_t index);
+  // A slot not leased by the open request: its state discarded. Clean
+  // orphaned blocks mapped from a spilled source are released unwritten;
+  // unsaved ones are written back only when `may_write` is true (charged
+  // by the caller under D-055). Orphan release is best effort once the
+  // slot itself is discarded and reset.
+  Status ClearIdle(std::uint32_t index, bool may_write = false);
   // Out of every closure, then what changed since its spill files last
   // held it written back and its backing released. Refused while a
   // restore is pending, a verify awaits its Accept or it is borrowed. A
@@ -707,11 +712,17 @@ class SlotLifecycle {
 
   std::expected<Slot*, std::string> Find(std::uint32_t slot);
   std::expected<const Slot*, std::string> Find(std::uint32_t slot) const;
-  // Spill's (M6 R5b2e): the blocks slot `index` unmapped (by stage) whose
-  // home is a spilled slot's own extent that no holder keeps any more,
-  // written back to that slot's spill file and released.
+  // Spill's (M6 R5b2e) and Clear/ClearIdle's (F79): the blocks slot `index`
+  // unmapped (by stage) whose home is a spilled slot's own extent that no
+  // holder keeps any more. Clean (saved-current) blocks are released
+  // unwritten; unsaved ones are written back to their home's spill file only
+  // when `may_write` is true (and cleared from the home's SpillTrack, or
+  // marked Lost on failure).
   Status ReleaseOrphanedHomes(std::uint32_t index,
-                              std::span<const std::vector<catalog::ExtentId>> unmapped);
+                              std::span<const std::vector<catalog::ExtentId>> unmapped,
+                              bool may_write);
+  // Each aliased stage's mapped blocks (empty vector if no stage is aliased).
+  std::vector<std::vector<catalog::ExtentId>> CaptureMapped(const Slot& slot) const;
   // Of the blocks slot `index` maps (by stage), those whose home is a
   // spilled slot's own extent.
   std::vector<catalog::ExtentId> SpilledHomes(

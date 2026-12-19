@@ -3261,6 +3261,270 @@ TEST_F(ForkSlotTest, TheLastForksSpillReleasesTheSourcesSavedBlocksUnwritten) {
   EXPECT_EQ(Read(1), expected);
 }
 
+// M6 F79: dropping a fork after its source spilled leaves no holder on the
+// source's blocks it alone mapped. A non-last drop keeps them resident for
+// the remaining holder; the last drop writes back unsaved blocks to the
+// source's file and releases them, never leaving them resident holderless.
+TEST_F(ForkSlotTest, DroppingTheLastForkReleasesTheSpilledSourcesBlocks) {
+  Source();
+  const auto expected = Read(0);
+  const auto blocks_of = [&](std::uint32_t slot) {
+    return (slots().live(slot, 0).extents().size() + slots().live(slot, 1).extents().size()) *
+           kExtent;
+  };
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          total = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const auto written = [&]() {
+    const auto stats = node_.Stats();
+    EXPECT_TRUE(stats) << stats.error();
+    return stats ? stats->writeback_bytes : 0;
+  };
+  const std::uint64_t source_blocks = blocks_of(0);
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  Select({0, 1, 2});
+  Hold();
+  {
+    auto forked1 = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked1) << llmp::test_support::Failed(forked1).value_or("");
+    auto forked2 = slots().Fork(2, 0, settled);
+    ASSERT_TRUE(forked2) << llmp::test_support::Failed(forked2).value_or("");
+  }
+  Drop();
+  const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
+  ASSERT_GT(mapped, 0U);
+  ASSERT_EQ((Mapped(2, 0) + Mapped(2, 1)) * kExtent, mapped);
+  const std::uint64_t before_source = occupancy();
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(before_source - occupancy(), source_blocks - mapped) << "the forks' places keep them";
+  ASSERT_TRUE(slots().maps_spilled_home(1));
+  ASSERT_TRUE(slots().maps_spilled_home(2));
+
+  // Dropping the first fork releases only its own blocks; the second fork
+  // still holds the spilled source's mapped blocks.
+  const std::uint64_t fork1_own = blocks_of(1) - mapped;
+  std::uint64_t before_drop = occupancy();
+  std::uint64_t mark = written();
+  auto dropped1 = slots().ClearIdle(1, /*may_write=*/true);
+  ASSERT_TRUE(dropped1) << llmp::test_support::Failed(dropped1).value_or("");
+  EXPECT_EQ(before_drop - occupancy(), fork1_own) << "the second fork still holds the source's";
+  EXPECT_EQ(written() - mark, 0U);
+  EXPECT_FALSE(slots().maps_spilled_home(1));
+  EXPECT_TRUE(slots().maps_spilled_home(2));
+
+  // Dropping the last fork writes back the source's unsaved blocks to the
+  // source's file and releases both its own and the source's blocks.
+  const std::uint64_t fork2_blocks = blocks_of(2);
+  before_drop = occupancy();
+  mark = written();
+  auto dropped2 = slots().ClearIdle(2, /*may_write=*/true);
+  ASSERT_TRUE(dropped2) << llmp::test_support::Failed(dropped2).value_or("");
+  EXPECT_EQ(before_drop - occupancy(), fork2_blocks)
+      << "its own blocks, and the source's it unmapped, all released";
+  EXPECT_EQ(written() - mark, mapped)
+      << "only the source's unsaved blocks written back; the dropped fork's own are discarded";
+  EXPECT_FALSE(slots().maps_spilled_home(2));
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(Read(0), expected) << "the source's blocks came back intact from its file";
+  // The source's SpillTrack cleared the ranges ReleaseOrphanedHomes wrote,
+  // so re-spilling it unchanged writes nothing (D-055).
+  mark = written();
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(written() - mark, 0U);
+  EXPECT_EQ(slots().spill_write_bytes(0), 0U);
+}
+
+// M6 F79 (D-055: never write a block twice): dropping the last fork of a
+// spilled source whose file already holds those blocks releases them
+// unchanged, neither writing nor charging them, even with may_write false.
+TEST_F(ForkSlotTest, DroppingTheLastForkReleasesTheSourcesSavedBlocksUnwritten) {
+  Source();
+  const auto expected = Read(0);
+  const auto blocks_of = [&](std::uint32_t slot) {
+    return (slots().live(slot, 0).extents().size() + slots().live(slot, 1).extents().size()) *
+           kExtent;
+  };
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          total = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const auto written = [&]() {
+    const auto stats = node_.Stats();
+    EXPECT_TRUE(stats) << stats.error();
+    return stats ? stats->writeback_bytes : 0;
+  };
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_TRUE(slots().Restore(0));
+  ASSERT_EQ(slots().spill_write_bytes(0), 0U) << "its file holds all of it";
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
+  ASSERT_GT(mapped, 0U);
+  std::uint64_t mark = written();
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(written() - mark, 0U) << "the unchanged source writes nothing";
+  const std::uint64_t fork_blocks = blocks_of(1);
+  const std::uint64_t before_drop = occupancy();
+  mark = written();
+  auto dropped = slots().ClearIdle(1);
+  ASSERT_TRUE(dropped) << llmp::test_support::Failed(dropped).value_or("");
+  EXPECT_EQ(before_drop - occupancy(), fork_blocks)
+      << "its own blocks, and the source's saved blocks, all released";
+  EXPECT_EQ(written() - mark, 0U) << "the source's file already holds them";
+  EXPECT_FALSE(slots().maps_spilled_home(1));
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(Read(0), expected) << "the source's blocks came back from its file";
+}
+
+// M6 F79 (D-055 write budget): a default (may_write = false) ClearIdle does
+// not write unsaved spilled-source blocks off-budget; only the fork's own
+// blocks are released and the source restores intact.
+TEST_F(ForkSlotTest, DropWithoutWritePermissionLeavesDirtyOrphanedBlocksUnwritten) {
+  Source();
+  const auto expected = Read(0);
+  const auto blocks_of = [&](std::uint32_t slot) {
+    return (slots().live(slot, 0).extents().size() + slots().live(slot, 1).extents().size()) *
+           kExtent;
+  };
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          total = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const auto written = [&]() {
+    const auto stats = node_.Stats();
+    EXPECT_TRUE(stats) << stats.error();
+    return stats ? stats->writeback_bytes : 0;
+  };
+  Select({0, 1});
+  Hold();
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
+  ASSERT_GT(mapped, 0U);
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_TRUE(slots().maps_spilled_home(1));
+  const std::uint64_t fork_own = blocks_of(1) - mapped;
+  const std::uint64_t before_drop = occupancy();
+  const std::uint64_t mark = written();
+  auto dropped = slots().ClearIdle(1);
+  ASSERT_TRUE(dropped) << llmp::test_support::Failed(dropped).value_or("");
+  EXPECT_EQ(before_drop - occupancy(), fork_own)
+      << "only the fork's own blocks released; unsaved source blocks stay resident";
+  EXPECT_EQ(written() - mark, 0U) << "no off-budget write-back";
+  EXPECT_FALSE(slots().maps_spilled_home(1));
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(Read(0), expected) << "the source remains intact";
+}
+
+// M6 F79: active-slot Clear also releases clean orphaned blocks mapped from
+// a spilled source with zero writes, and leaves dirty ones unwritten.
+TEST_F(ForkSlotTest, ClearingAnActiveForkReleasesOnlyCleanOrphanedBlocks) {
+  Source();
+  const auto expected = Read(0);
+  const auto blocks_of = [&](std::uint32_t slot) {
+    return (slots().live(slot, 0).extents().size() + slots().live(slot, 1).extents().size()) *
+           kExtent;
+  };
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          total = node_.catalog().OccupancyOf(node_.domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const auto written = [&]() {
+    const auto stats = node_.Stats();
+    EXPECT_TRUE(stats) << stats.error();
+    return stats ? stats->writeback_bytes : 0;
+  };
+  const std::array<std::uint32_t, 2> settled = {kN, kN};
+
+  // Dirty (unsaved) source blocks: Clear releases only the fork's own.
+  Select({0, 1});
+  Hold();
+  {
+    auto forked = slots().Fork(1, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
+  ASSERT_GT(mapped, 0U);
+  ASSERT_TRUE(slots().Spill(0));
+  const std::uint64_t fork1_own = blocks_of(1) - mapped;
+  Select({1});
+  Hold();
+  std::uint64_t before_clear = occupancy();
+  std::uint64_t mark = written();
+  auto cleared1 = slots().Clear(1);
+  ASSERT_TRUE(cleared1) << llmp::test_support::Failed(cleared1).value_or("");
+  EXPECT_EQ(before_clear - occupancy(), fork1_own) << "unsaved source blocks stay resident";
+  EXPECT_EQ(written() - mark, 0U) << "no off-budget write-back on Clear";
+  Drop();
+  Select({0});
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(Read(0), expected);
+
+  // Clean (saved) source blocks: Clear releases both own and saved source blocks.
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_TRUE(slots().Restore(0));
+  Select({0, 2});
+  Hold();
+  {
+    auto forked = slots().Fork(2, 0, settled);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  }
+  Drop();
+  mark = written();
+  ASSERT_TRUE(slots().Spill(0));
+  ASSERT_EQ(written() - mark, 0U);
+  const std::uint64_t fork2_blocks = blocks_of(2);
+  Select({2});
+  Hold();
+  before_clear = occupancy();
+  mark = written();
+  auto cleared2 = slots().Clear(2);
+  ASSERT_TRUE(cleared2) << llmp::test_support::Failed(cleared2).value_or("");
+  EXPECT_EQ(before_clear - occupancy(), fork2_blocks)
+      << "its own blocks and the source's saved blocks released";
+  EXPECT_EQ(written() - mark, 0U);
+  Drop();
+  Select({0});
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(Read(0), expected);
+}
+
 TEST_F(ForkSlotTest, ARefusedForkLeavesTheDestinationEmpty) {
   Source();
   Select({0, 1});

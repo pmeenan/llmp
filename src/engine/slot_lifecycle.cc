@@ -882,6 +882,7 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
     return others;
   }
   InvalidateReserved(slot);
+  const auto unmapped = CaptureMapped(slot);
   Status cleared;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     if (options_.stages[s].layout.bytes == 0) continue;
@@ -895,6 +896,11 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   // refuses until their holders end.
   if (cleared) std::ignore = MoveOffHeld(slot);
   if (cleared) cleared = ResetSlot(slot);
+  // M6 F79: best effort once reset; clean orphaned blocks only (no
+  // uncharged write-back on an active slot's Clear).
+  if (cleared && !unmapped.empty()) {
+    std::ignore = ReleaseOrphanedHomes(index, unmapped, /*may_write=*/false);
+  }
   // What this slot held of retired regions may have been the last holder.
   for (std::size_t s = 0; s < pool_.size(); ++s) {
     if (!pool_[s].empty()) CollectRetired(s);
@@ -903,7 +909,7 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   return cleared;
 }
 
-Status SlotLifecycle::ClearIdle(std::uint32_t index) {
+Status SlotLifecycle::ClearIdle(std::uint32_t index, bool may_write) {
   auto found = Find(index);
   if (!found) return std::unexpected(found.error());
   Slot& slot = **found;
@@ -923,6 +929,7 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
   // the catalog refuses the discard if anything still holds or operates on
   // this state's extents (LiveState::DiscardGrowingState).
   InvalidateReserved(slot);
+  const auto unmapped = CaptureMapped(slot);
   Status cleared;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     if (options_.stages[s].layout.bytes == 0) continue;
@@ -932,6 +939,14 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
   }
   if (cleared) std::ignore = MoveOffHeld(slot);  // as Clear's
   if (cleared) cleared = ResetSlot(slot);
+  // M6 F79: best effort once the slot itself is discarded and reset — a
+  // failure on another slot's spill file must not mark this reset slot
+  // dirty or abort a swap/reclaim. Clean blocks are always released
+  // unwritten; dirty blocks are written back only when `may_write` is true
+  // (accounted for by the caller under D-055).
+  if (cleared && !unmapped.empty()) {
+    std::ignore = ReleaseOrphanedHomes(index, unmapped, may_write);
+  }
   for (std::size_t s = 0; s < pool_.size(); ++s) {
     if (!pool_[s].empty()) CollectRetired(s);
   }
@@ -1008,7 +1023,9 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   // (LeaveShared); unmapped now, one no other holder keeps is written back
   // to its home's spill file and released, never left resident with no
   // holder.
-  if (auto released = ReleaseOrphanedHomes(index, unmapped); !released) return released;
+  if (auto released = ReleaseOrphanedHomes(index, unmapped, /*may_write=*/true); !released) {
+    return released;
+  }
   std::vector<std::vector<ExtentId>> written(slot.stages.size());
   std::vector<std::vector<ExtentId>> unchanged(slot.stages.size());
   std::vector<std::vector<Range>> left(slot.stages.size());  // changed, not written back
@@ -1073,9 +1090,42 @@ std::vector<ExtentId> SlotLifecycle::SpilledHomes(
   return homes;
 }
 
+std::vector<std::vector<ExtentId>> SlotLifecycle::CaptureMapped(const Slot& slot) const {
+  std::vector<std::vector<ExtentId>> out;
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    if (options_.stages[s].layout.bytes == 0 || !slot.stages[s].live->aliased()) continue;
+    if (out.empty()) out.resize(slot.stages.size());
+    out[s] = slot.stages[s].live->mapped_blocks();
+  }
+  return out;
+}
+
 Status SlotLifecycle::ReleaseOrphanedHomes(std::uint32_t index,
-                                           std::span<const std::vector<ExtentId>> unmapped) {
-  const std::vector<ExtentId> homes = SpilledHomes(index, unmapped);
+                                           std::span<const std::vector<ExtentId>> unmapped,
+                                           bool may_write) {
+  struct Home {
+    ExtentId id;
+    Slot* owner;
+    std::size_t stage;
+    Range range;
+  };
+  std::vector<Home> homes;
+  for (std::size_t s = 0; s < unmapped.size(); ++s) {
+    for (const ExtentId id : unmapped[s]) {
+      for (Slot& other : slots_) {
+        if (other.index == index || !other.spilled || s >= other.stages.size()) continue;
+        if (const auto at = other.stages[s].live->Locate(id)) {
+          homes.push_back({.id = id,
+                           .owner = &other,
+                           .stage = s,
+                           .range = {.region = at->first,
+                                     .offset = at->second * kPagedExtent,
+                                     .bytes = kPagedExtent}});
+          break;
+        }
+      }
+    }
+  }
   if (homes.empty()) return {};
   // Only one nothing holds any more (no claim, place, lease or
   // registration) and still resident, released to the place its home's
@@ -1083,28 +1133,40 @@ Status SlotLifecycle::ReleaseOrphanedHomes(std::uint32_t index,
   // since the file saved it: a spilled branch writes nothing, and a fork
   // copies a shared block before it writes it, never in place) is released
   // unchanged, written by no one; one its home's spill left unsaved
-  // (changed since, LeaveShared) is written back first. Sized alike
-  // (SizeSpill).
+  // (changed since, LeaveShared) is written back only when `may_write` is
+  // true (caller accounted for it under D-055). Sized alike (SizeSpill).
   std::vector<ExtentId> clean;
-  std::vector<ExtentId> dirty;
+  std::vector<ExtentId> dirty_ids;
+  std::vector<Home> dirty;
   auto checked = node_.Call(
       [&]() -> Status {
         const auto& catalog = node_.catalog();
-        for (const ExtentId id : homes) {
-          const auto view = catalog.Describe(id);
+        for (const Home& home : homes) {
+          const auto view = catalog.Describe(home.id);
           if (!view || view->state != catalog::ExtentState::kResident || view->places != 0 ||
               view->claims != 0 || view->leases != 0 || view->registrations != 0) {
             continue;
           }
-          (SavedCurrent(*view) ? clean : dirty).push_back(id);
+          if (SavedCurrent(*view)) {
+            clean.push_back(home.id);
+          } else if (may_write) {
+            dirty_ids.push_back(home.id);
+            dirty.push_back(home);
+          }
         }
         return {};
       },
       "finding a spilled branch's blocks no holder keeps");
   if (!checked) return checked;
-  for (const auto& [extents, same] : {std::pair{&clean, true}, std::pair{&dirty, false}}) {
-    if (extents->empty()) continue;
-    if (auto evicted = node_.Evict(*extents, {.unchanged = same}); !evicted) return evicted;
+  if (!clean.empty()) {
+    if (auto evicted = node_.Evict(clean, {.unchanged = true}); !evicted) return evicted;
+  }
+  if (!dirty_ids.empty()) {
+    if (auto evicted = node_.Evict(dirty_ids, {.unchanged = false}); !evicted) {
+      for (const Home& home : dirty) home.owner->stages[home.stage].track.Lost();
+      return evicted;
+    }
+    for (const Home& home : dirty) home.owner->stages[home.stage].track.ClearWritten(home.range);
   }
   return {};
 }

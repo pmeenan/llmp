@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -3474,6 +3475,26 @@ TEST_F(ImportWriterTest, CreateImportDirectoryHandlesTrailingSlashesOnExistingDi
   const auto created = dir_ / "created-with-slash";
   EXPECT_TRUE(CreateImportDirectory(created.string() + "/", 0700));
   ExpectMode(created, 0700);
+}
+
+// M6 F78: when persisting publication directory ancestry fails, the error
+// carries the failing syscall, path and errno text.
+TEST_F(ImportWriterTest, CreateImportDirectoryReportsSyscallPathAndErrnoOnSyncFailure) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory read permission";
+  const auto parent = dir_ / "write-only-parent";
+  ASSERT_TRUE(std::filesystem::create_directory(parent));
+  ASSERT_EQ(::chmod(parent.c_str(), 0300), 0);
+  struct RestoreMode {
+    std::filesystem::path path;
+    ~RestoreMode() { (void)::chmod(path.c_str(), 0700); }
+  } restore{parent};
+
+  auto created = CreateImportDirectory(parent / "child", false);
+  ASSERT_FALSE(created);
+  EXPECT_EQ(created.error().rule, Rule::kIo);
+  const std::string text = created.error().ToString();
+  EXPECT_NE(text.find("cannot persist publication directory ancestry"), std::string::npos) << text;
+  EXPECT_NE(text.find("open " + parent.string() + ": errno "), std::string::npos) << text;
 }
 
 // StableID (D-138): the ID names the model/quant identity, the content

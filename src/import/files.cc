@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -34,8 +35,10 @@ namespace fs = std::filesystem;
 
 thread_local LinkPolicy g_link_policy = LinkPolicy::kFollowRegular;
 
-std::unexpected<Error> Fail(Rule rule, std::string_view reason, std::uint64_t file) {
-  return std::unexpected(Error{.rule = rule, .reason = reason, .file = file});
+std::unexpected<Error> Fail(Rule rule, std::string_view reason, std::uint64_t file,
+                            std::string detail = {}) {
+  return std::unexpected(Error{
+      .rule = rule, .reason = reason, .file = file, .detail = ErrorDetail(std::move(detail))});
 }
 
 }  // namespace
@@ -79,8 +82,18 @@ std::expected<void, Error> CreateImportDirectory(const fs::path& path, bool pare
   }
   const auto sync = [](const fs::path& directory) -> std::expected<void, Error> {
     artifact::FileDescriptor fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!fd.valid() || ::fsync(fd.get()) != 0)
-      return Fail(Rule::kIo, "cannot persist publication directory ancestry", kNoItem);
+    if (!fd.valid()) {
+      const int err = errno;
+      return Fail(Rule::kIo, "cannot persist publication directory ancestry", kNoItem,
+                  std::format("open {}: errno {} ({})", directory.string(), err,
+                              std::generic_category().message(err)));
+    }
+    if (::fsync(fd.get()) != 0) {
+      const int err = errno;
+      return Fail(Rule::kIo, "cannot persist publication directory ancestry", kNoItem,
+                  std::format("fsync {}: errno {} ({})", directory.string(), err,
+                              std::generic_category().message(err)));
+    }
     return {};
   };
   for (auto& next : std::views::reverse(missing)) {
