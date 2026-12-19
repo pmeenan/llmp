@@ -582,5 +582,65 @@ TEST(ChooseLanes, APrefillLeftOutOfAnOverlapRunsNext) {
   EXPECT_FALSE(ChooseLanes(lanes, 1).next.has_value());  // the prefill runs now
 }
 
+// Across lanes (M6 P4d): output already generated is delivered before
+// another lane's prefill, and the shortest prefill goes first wherever the
+// rotation stands, so a small model's first tokens do not wait behind a
+// large model's prompt (the P4c Gemma pair's time-to-first-token loss).
+TEST(ChooseLanes, OutputThenTheShortestPrefillGoFirstAcrossLanes) {
+  const LaneUnit output{.output = true};
+  const LaneUnit short_prefill{.prefill = true, .expected_seconds = 0.01};
+  const LaneUnit long_prefill{.prefill = true, .expected_seconds = 0.5};
+  // The rotation stands at the long prefill: the other lane's output first.
+  EXPECT_EQ(ChooseLanes(std::vector{output, long_prefill}, 1).lanes, (std::vector<std::size_t>{0}));
+  // Two prefills: the shorter, from either place.
+  EXPECT_EQ(ChooseLanes(std::vector{long_prefill, short_prefill}, 0).lanes,
+            (std::vector<std::size_t>{1}));
+  EXPECT_EQ(ChooseLanes(std::vector{short_prefill, long_prefill}, 1).lanes,
+            (std::vector<std::size_t>{0}));
+  // Left out of an overlapped unit, the shortest prefill is owed the next turn.
+  const LaneUnit work{};
+  const LaneChoice overlapped =
+      ChooseLanes(std::vector{work, long_prefill, work, short_prefill}, 0);
+  ASSERT_TRUE(overlapped.overlapped);
+  ASSERT_TRUE(overlapped.next.has_value());
+  EXPECT_EQ(*overlapped.next, 3U);
+}
+
+// A lane kept waiting past the starvation bound takes the rotation's place:
+// its prefill before a shorter one and before another lane's output, aged
+// prefills in rotation order (not shortest), its decode step in the
+// overlapped unit, and its prefill next after one.
+TEST(ChooseLanes, AnAgedLaneTakesItsTurn) {
+  const LaneUnit short_prefill{.prefill = true, .expected_seconds = 0.01};
+  const LaneUnit aged_prefill{.prefill = true, .expected_seconds = 0.5, .aged = true};
+  const LaneUnit aged_short_prefill{.prefill = true, .expected_seconds = 0.1, .aged = true};
+  const LaneUnit output{.output = true};
+  const LaneUnit work{};
+  const LaneUnit aged{.aged = true};
+  EXPECT_EQ(ChooseLanes(std::vector{short_prefill, aged_prefill}, 0).lanes,
+            (std::vector<std::size_t>{1}));
+  // Aged, its prompt goes before another lane's generated output.
+  EXPECT_EQ(ChooseLanes(std::vector{aged_prefill, output}, 0).lanes, (std::vector<std::size_t>{0}));
+  // Two aged prefills: rotation order, not the shorter; then the other.
+  const std::vector two_aged{aged_prefill, aged_short_prefill, short_prefill};
+  EXPECT_EQ(ChooseLanes(two_aged, 0).lanes, (std::vector<std::size_t>{0}));
+  EXPECT_EQ(ChooseLanes(two_aged, 1).lanes, (std::vector<std::size_t>{1}));
+  // Aged, a prefill runs alone before decoding lanes overlap.
+  const LaneChoice prompt = ChooseLanes(std::vector{work, work, aged_prefill}, 0);
+  EXPECT_FALSE(prompt.overlapped);
+  EXPECT_EQ(prompt.lanes, (std::vector<std::size_t>{2}));
+  // An aged decoding lane runs with the others.
+  const LaneChoice both = ChooseLanes(std::vector{work, aged}, 0);
+  EXPECT_TRUE(both.overlapped);
+  EXPECT_EQ(both.lanes, (std::vector<std::size_t>{0, 1}));
+  // After an overlapped unit, an aged prefill goes next before a shorter one.
+  const LaneChoice overlapped =
+      ChooseLanes(std::vector{aged, work, short_prefill, aged_prefill}, 0);
+  EXPECT_TRUE(overlapped.overlapped);
+  EXPECT_EQ(overlapped.lanes, (std::vector<std::size_t>{0, 1}));
+  ASSERT_TRUE(overlapped.next.has_value());
+  EXPECT_EQ(*overlapped.next, 3U);
+}
+
 }  // namespace
 }  // namespace llmp::scheduler

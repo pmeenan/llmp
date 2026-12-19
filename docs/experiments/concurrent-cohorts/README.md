@@ -388,6 +388,132 @@ either way. A warm-up block per arm (or ABBA starting with the
 control) before the next run of this test would separate the driver's
 behaviour from the process's first blocks.
 
+## Cross-lane order for overlapped lanes, and a default (M6 P4d)
+
+What changed from P4c's arm (2026-12-18):
+
+- **Cross-lane order** (`scheduler::ChooseLanes`). A lane that only
+  delivers output already generated goes before another lane's prefill,
+  and, across overlapping lanes, the shortest prefill goes first (its
+  expected time at its model's calibrated prefill floor; a lane kept
+  waiting past the starvation bound takes its turn before it). P4c's
+  Gemma pair lost TTFT because the rotation ran the 26B model's prompt
+  before the 1B model's first token was delivered and between its
+  prompts. Every decoding lane overlaps, as in P4c.
+- **A measured policy was built and dropped.** P4d first gated overlap by
+  a measured gain: each lane's cost a token alone at its width against
+  each overlapped unit's wall time, overlapping while the median gain was
+  at least 1.05 and running the lanes apart below it, with probes (a lane
+  run alone) to measure costs in the cohort. Six cost models (RE-151)
+  never tracked the walls (gains read 0.5x to 3.4x of the walls'); its
+  probes ran about as often as the lanes overlapped (42-87 probes against
+  24-170 overlapped units a cell), each probe a unit-by-unit interleave
+  that lost in P4b; decode gains fell against P4c's (Command R7B + Phi-3.5
+  1.28/1.10/1.06x to 1.05/1.01/1.01x; Gemma pair 1.23-1.31x to
+  1.02-1.05x), and on a re-run it overlapped the Llama 3.2 1B pair's C2 at
+  an estimated 1.36 where the wall measured 0.888x (slower). Its TTFT
+  gains came from the cross-lane order. The adversarial review's
+  decision: drop it, land the order, time that.
+
+**Method** (`OverlapTiming.TimingOverlappedAgainstTimeSliced`, P4c's
+pairs and cells): overlapped lanes (P4c's overlap with the order above)
+against time-slicing (lanes off). Each block restarts the server; per
+pair four discarded warm-up blocks, two per arm (with one, P4c's and
+P4d's first runs measured the overlapped arm's first block slow), then
+12 blocks ABBA, n = 6 per arm. Each cell reports wall, mean TTFT over all
+requests, each model's own mean TTFT, the decode rate, overlapped units
+and concurrent steps; each block each model's workspace bytes
+(activations and pool). One exclusive `--gpu` job per Spark: `spark-b`
+runs Llama 1B Q8_0 + Q4_K_M, Command R7B + Phi-3.5 and Qwen2.5 FP16 +
+EXL3, `spark` Llama 1B Q4_K_M + Gemma 26B NVFP4 (where each pair's
+artifacts are).
+
+**Bounds (written before the final run, 2026-12-18, D-079, D-142, rule
+11).** Per pair and C, paired blocks, `tools/parity_gate.py --equiv-bound
+0.01`, each phase on its own (no offsetting): wall, mean TTFT and each
+model's own mean TTFT as time-sliced / overlapped, decode rate as
+overlapped / time-sliced (above 1 overlap is faster).
+
+- Overlap can become the default only if no cell has a `slower` phase:
+  wall, decode rate, mean TTFT, or either model's own TTFT (a model whose
+  requests wait longer for their first token because the other model's
+  are served sooner is a loss, not offset by the mean). A cell
+  `unresolved` on any of these is re-run once (its pair's job again);
+  still unresolved, it does not pass.
+- Every cell (all overlap whenever two lanes decode) must show the
+  speed-only win of rule 11: wall `faster` with a geometric mean of at
+  least 1.05x, or `faster` with separated ranges (n = 6 per arm).
+- Memory: a co-resident pair maps both models' workspaces where
+  time-slicing maps the larger shared one; the extra bytes per pair (the
+  smaller model's workspace) are reported with the results.
+- The owner decides the default from the outcome; any cell that fails
+  keeps it off and is named with its cause.
+
+**Results** (GB10, `spark-native` narrowed to sm_121, base `c8a2627cb`;
+per pair and C, n = 6 paired blocks; ratio [95% CI] class, "sep" when
+the arms' ranges do not overlap; above 1 overlap is faster). TTFT A is
+the first model's (its requests arrive first), TTFT B the second's.
+
+| Pair | C | Wall | Mean TTFT | TTFT A | TTFT B | Decode rate |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B FP16 + EXL3 4.0 | 1 | 1.024 [1.016, 1.033] faster, sep | 1.457 faster, sep | **0.887 [0.859, 0.916] slower** | 1.607 faster, sep | 1.037 faster, sep |
+| | 2 | 1.032 [1.020, 1.044] faster, sep | 1.399 faster, sep | **0.475 [0.459, 0.492] slower** | 1.777 faster, sep | 1.040 faster, sep |
+| | 4 | 1.039 [1.030, 1.047] faster, sep | 1.457 faster, sep | **0.664 [0.644, 0.686] slower** | 1.769 faster, sep | 1.070 faster, sep |
+| Command R7B + Phi-3.5 Q8_0 | 1 | 1.061 [1.034, 1.090] faster, sep | 1.625 faster, sep | **0.984 [0.972, 0.995] slower** | 1.916 faster, sep | 1.079 faster, sep |
+| | 2 | 1.018 [1.016, 1.021] faster, sep | 1.597 faster, sep | **0.981 [0.970, 0.991] slower** | 1.813 faster, sep | 1.023 faster, sep |
+| | 4 | 1.014 [1.009, 1.020] faster, sep | 1.565 faster, sep | **0.991 [0.982, 0.999] slower** | 1.744 faster, sep | 1.017 faster, sep |
+| Llama 3.2 1B Q8_0 + Q4_K_M | 1 | 1.016 [0.949, 1.087] unresolved | 2.101 faster, sep | **0.899 [0.862, 0.936] slower** | 2.688 faster, sep | 1.033 unresolved |
+| | 2 | 0.964 [0.901, 1.031] unresolved | 1.549 faster, sep | **0.783 [0.761, 0.806] slower** | 1.868 faster, sep | 0.993 unresolved |
+| | 4 | 1.061 [1.037, 1.084] faster | 1.321 faster, sep | **0.656 [0.626, 0.688] slower** | 1.734 faster, sep | 1.198 faster, sep |
+| Llama 3.2 1B Q4_K_M + Gemma 4 26B A4B NVFP4 | 1 | 1.069 [1.056, 1.083] faster, sep | 1.342 faster, sep | **0.882 [0.844, 0.922] slower** | 1.418 faster, sep | 1.079 faster, sep |
+| | 2 | 1.032 [1.019, 1.046] faster | 1.225 faster, sep | **0.910 [0.855, 0.969] slower** | 1.258 faster, sep | 1.037 faster, sep |
+| | 4 | 1.031 [1.010, 1.053] faster | 1.212 faster, sep | **0.758 [0.688, 0.836] slower** | 1.325 faster, sep | 1.056 faster, sep |
+
+Overlapped units per cell (block means): 6-39, one concurrent step each;
+`pipelined_hits` 0 in both arms. Memory: overlap maps the smaller
+model's workspace beside the larger one's. The harness reports each
+model's raw requirement (activations plus pool), not the mapped footprint
+difference between the arms (the shared workspace is sized from maxima
+and regions round up to extents): the smaller model's raw requirement is
+296 MiB (Qwen2.5 EXL3), 652 MiB (Command R7B), 310 MiB (Llama 1B, both
+pairs).
+
+**The Llama 1B pair's re-run** (its job again): C1 wall 1.000 [0.930,
+1.076] and C2 0.989 [0.941, 1.040] still `unresolved` (decode 1.013 and
+1.020 unresolved), C4 1.068 [1.042, 1.095] faster with separated ranges
+(decode 1.198, separated); TTFT A 0.92/0.79/0.68x `slower` again.
+
+**Why the first model's TTFT is later.** Time-slicing runs the first
+model's cohort (its requests arrive first) through all its prompts before
+the second model runs; with lanes, the second model's prompts are
+admitted at once and, shortest first across lanes, run between the first
+model's (Qwen FP16 A against EXL3 B at C2: B's 0.5B EXL3 prompts are the
+shorter, so A's second prompt waits for them and for the overlapped
+decode units between, 0.115 s against 0.053 s). Mean TTFT gains 1.21-2.10x
+because B's requests no longer wait for A's whole cohort: the order trades
+A's first tokens for B's. It is the order the bounds now name as a loss
+(each model's own TTFT).
+
+**Why the Llama 1B pair's C2 does not win.** Its cells are 0.4-0.6 s,
+19 overlapped units of two tiny models' decode steps (512 tokens), and
+the decode rate is level (939 against 943 tokens/s, 0.993x unresolved):
+both models' steps are short and launch- and host-bound, so the second
+lane's step in flight beside the first adds little, while the overlapped
+arm's walls spread (0.556-0.666 s against 0.570-0.598 s). At C4 the
+batch makes each step long enough to hide the other's (decode 1.198x,
+separated). Not profiled per kernel in this slice (P4e).
+
+**Outcome (by the bounds above): the default stays off.** Every cell
+fails the first bound: the first model's own TTFT is `slower` in all 12
+(0.475-0.991x), and the Llama 1B pair's C1/C2 stayed `unresolved` on
+their re-run. The second bound also fails there and in the Gemma pair's C2/C4 (wall
+`faster` below 1.05x without separated ranges). Overlap's wall (1.014-
+1.069x faster with separated ranges on Qwen, Command R7B and Gemma C1)
+and decode wins stand; what P4e has to settle is the cross-lane order:
+an order that keeps the first model's TTFT level (its admitted prompts
+before another lane's) and still serves the second model's prompts
+sooner, then this run again.
+
 ## The co-resident switch skip against P4a's full switch
 
 What the skip is: a time-sliced switch to a co-resident model whose whole

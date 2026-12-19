@@ -28,6 +28,45 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-151: A modelled "cost alone" for overlapped lanes read the gain at 0.5x to 3.4x of the walls'; the policy built on it was dropped  (2026-12-18, status: wontfix)
+
+**Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121;
+M6 P4d, base `c8a2627cb`, `OverlapTiming.TimingOverlappedAgainstTimeSliced`.
+
+**What was tried:** a policy that overlapped two models' lanes only where
+each overlapped unit's wall beat what its lanes' tokens would take run
+alone (each lane's cost a token alone at its width), at a median of 1.05.
+
+**Observed:** no cost model tracked the walls. (1) Costs a unit: Command
+R7B + Phi-3.5 read 0.82-0.86 at C1 while its wall was 2.5% faster (a unit
+is no fixed amount of work: a verify wave commits several tokens, a
+pipelined unit runs several steps). (2) Costs a token, the median of
+every unit's: 1.4-3.5 (a generation's first and last units carry host
+work). (3) A ratio of sums over steady units: 3.1-3.4 at C1 for a real
+~1.07 (warm-up turns' units committed one token each, the cohort's ~15).
+(4) A least-squares fixed part a unit: fits of 49 ms + 0.1 ms a token.
+(5) Costs from the current exploration's probes: R7B C4 1.27 at parity.
+(6) Sustained probe units only: R7B C1 0.56 with the wall 4% faster, and
+the Llama 1B pair's C2 1.36 on a re-run whose wall was 0.888x (slower).
+The probes themselves (a lane run alone to measure it) ran about as often
+as the lanes overlapped, each one P4b's losing unit-by-unit interleave,
+and cut the decode gains P4c had measured. Also learned: a verdict for a
+lane set must be keyed by each lane's width (C1 1.04 against C4 1.12 for
+the same pair), and one warm-up block per arm left the first overlapped
+block slow (0.95 s against 0.56-0.61 s; the timing test runs two).
+
+**Why:** a unit's time alone depends on its content and form (tokens it
+commits, pipelining, host work, the switch into it), and the units
+available to measure it alone are never the units an overlap replaces.
+
+**What a future policy must measure instead:** the thing decided, at the
+same content: wall throughput of windows of overlapped units against
+windows of the same lanes time-sliced (an in-cohort A/B), or a
+per-shape crossover measured offline (where overlap loses, e.g. two small
+memory-bound models), never a modelled cost alone.
+
+**Impact:** seven timing runs (about three hours of GB10 time).
+
 ## RE-150: Two CTest runs at once in one build tree break each other's test discovery  (2026-12-18, status: worked-around)
 
 **Environment:** `spark`, `spark-native` tree, the SDK's CTest 4.4 (M6 fix

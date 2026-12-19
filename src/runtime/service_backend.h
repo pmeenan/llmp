@@ -643,6 +643,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     // The queue's head found no memory for a request slot: it waits until a
     // member retires (Start, Retire).
     MemoryWait memory_wait{};
+    // When its last unit ran (or it formed): a lane kept waiting past the
+    // starvation bound takes its turn (scheduler::LaneUnit::aged, M6 P4d).
+    Clock::time_point ran_at = Clock::now();
   };
   // The lane of `model`, or null; LaneFor makes one (Server::BeginLane),
   // and DropEmptyLane drops one with no member left (Server::EndLane).

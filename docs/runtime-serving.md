@@ -1558,10 +1558,17 @@ overlap (P4c) is back as an internal, off-by-default arm
 (`ServingOptions::overlapped_lanes`). Each model gets a lane over its own
 workspace. When two or more lanes decode, the slowest lane's step is queued
 first, and from its step hook the others' decode units run and repeat while
-its fence is pending. Prefills run alone. It beat time-slicing on wall on
-three of four GB10 pairs and is not yet the default (the measured policy,
-the cross-lane prefill order and its workspace memory are open; the
-measurements are in [concurrent-cohorts](experiments/concurrent-cohorts/README.md)). Each chat completion's `llmp` object (the cooperative and
+its fence is pending. Prefills run alone, the shortest first across lanes
+(an output-only lane before another lane's prefill, a lane waiting past
+the starvation bound first; P4d). It is not the default: on four GB10
+pairs walls were 1.014-1.069x faster except the Llama 3.2 1B pair's
+C1/C2 (unresolved), and mean TTFT 1.21-2.10x faster, but the first
+model's own TTFT was later in every cell (0.48-0.99x: the second model's
+prompts now run between its own), and overlap maps the smaller model's
+workspace beside the larger one's (raw activation-plus-pool requirements
+of 296-652 MiB on the pairs measured, not a measured mapped difference). A
+measured gain policy was tried and dropped (RE-151). The measurements
+are in [concurrent-cohorts](experiments/concurrent-cohorts/README.md#cross-lane-order-for-overlapped-lanes-and-a-default-m6-p4d). Each chat completion's `llmp` object (the cooperative and
 serial paths, streamed finish chunks including a tool-call finish, and
 literal completions) reports `"execution":{"time_sliced":B}`: whether it,
 or an earlier turn of it, was paused for a model switch (the overlapped

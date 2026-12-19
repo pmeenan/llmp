@@ -510,9 +510,14 @@ TEST_F(ConcurrentServingGpu, ALaneCancelledMidCohortLeavesTheOtherToFinish) {
 // wall time, the mean time to first output (prefill), the decode rate over
 // the cohort (tokens after the first over the span from the first output to
 // the last completion), each model's mean completion, and the overlapped
-// units and pipelined steps that ran. One discarded warm-up block (the
-// first server a process starts runs slow), then 8 blocks ABBA; aggregates
-// only are printed (no prompt or output, D-014).
+// units and pipelined steps that ran. Two discarded warm-up blocks per arm
+// (M6 P4d: the first servers a process starts run slow, and P4c's single
+// warm-up left the overlapped arm's first measured block slow), then 12
+// blocks ABBA, n = 6 per arm. Each cell also prints each model's mean
+// time to first output, and each block each model's
+// workspace (its activations and pool, beside the other's when
+// overlapped; the larger shared one when time-sliced). Aggregates only are
+// printed (no prompt or output, D-014).
 struct Pair {
   const char* a;
   const char* b;
@@ -527,14 +532,28 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
   std::string prompt;
   for (int i = 0; i < 56; ++i) prompt += "The quick brown fox jumps over the lazy dog again. ";
   constexpr int kTokens = 128;
-  constexpr std::array<int, 9> kArms{-1, 0, 1, 1, 0, 0, 1, 1, 0};  // -1 warm-up, 1 sliced
+  // -1 the overlapped arm's warm-ups, -2 the time-sliced one's; 1 sliced.
+  // Two warm-ups per arm: overlapped units hold their models' calibration
+  // samples (RE-143), so the overlapped arm's first measured block after
+  // only one still measured them (M6 P4d's first run: the Llama 3.2 1B
+  // pair's C2, 0.95 s against 0.56-0.61 s).
+  constexpr std::array<int, 16> kArms{-1, -2, -1, -2, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0};
   const auto hits = [this](std::string_view alias) {
     return dynamic_cast<rt::Llm&>(*server_->Find(alias)).runner().pipelined_hits();
   };
   for (std::size_t block = 0; block < kArms.size(); ++block) {
-    const bool sliced = kArms[block] == 1;
+    const bool sliced = kArms[block] == 1 || kArms[block] == -2;
     options_.overlapped_lanes = !sliced;
     Restart();
+    const auto workspace = [this](std::string_view alias) {
+      const auto& model = *server_->Find(alias);
+      return static_cast<unsigned long long>(model.activations_needed() + model.pool_needed());
+    };
+    std::printf(
+        "{\"format\":\"llmp-overlapped-lanes-workspace-v1\",\"pair\":\"%s+%s\","
+        "\"block\":%zu,\"own\":%s,\"a_bytes\":%llu,\"b_bytes\":%llu}\n",
+        GetParam().a, GetParam().b, block, server_->overlapped_lanes() ? "true" : "false",
+        workspace("a"), workspace("b"));
     for (int warm = 0; warm < 2; ++warm) {
       (void)Alone("a", prompt);
       (void)Alone("b", prompt);
@@ -607,6 +626,8 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
       EXPECT_GE(generated, static_cast<std::uint64_t>(2 * c * kTokens * 9 / 10));
       double a_mean = 0;
       double b_mean = 0;
+      double a_ttft = 0;
+      double b_ttft = 0;
       double ttft_mean = 0;
       double first_output = wall;
       std::uint64_t after_first = 0;
@@ -615,6 +636,7 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
         ASSERT_TRUE(turns[i]->exchange.first_output.has_value());
         const double first = since(*turns[i]->exchange.first_output);
         ttft_mean += first / static_cast<double>(aliases.size());
+        (aliases[i] == "a" ? a_ttft : b_ttft) += first / c;
         first_output = std::min(first_output, first);
         after_first += tokens[i] > 0 ? tokens[i] - 1 : 0;
       }
@@ -622,12 +644,15 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
           "{\"format\":\"llmp-overlapped-lanes-v1\",\"pair\":\"%s+%s\",\"block\":%zu,"
           "\"arm\":\"%s\",\"c\":%d,\"wall_s\":%.4f,\"ttft_mean_s\":%.4f,"
           "\"decode_tok_s\":%.2f,\"a_mean_done_s\":%.4f,\"b_mean_done_s\":%.4f,"
+          "\"a_ttft_s\":%.4f,\"b_ttft_s\":%.4f,"
           "\"generated\":%llu,\"overlapped_units\":%llu,\"concurrent_steps\":%llu,"
           "\"pipelined_hits\":%llu}\n",
           GetParam().a, GetParam().b, block,
-          kArms[block] < 0 ? "warmup" : (sliced ? "time_sliced" : "overlapped"), c, wall, ttft_mean,
+          kArms[block] < 0 ? (sliced ? "warmup_sliced" : "warmup_overlapped")
+                           : (sliced ? "time_sliced" : "overlapped"),
+          c, wall, ttft_mean,
           static_cast<double>(after_first) / std::max(wall - first_output, 1e-9), a_mean, b_mean,
-          static_cast<unsigned long long>(generated),
+          a_ttft, b_ttft, static_cast<unsigned long long>(generated),
           static_cast<unsigned long long>(backend_->overlapped_units() - overlapped_before),
           static_cast<unsigned long long>(server_->node().concurrent_steps() - concurrent_before),
           static_cast<unsigned long long>(hits("a") + hits("b") - hits_before));

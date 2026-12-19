@@ -99,27 +99,38 @@ struct LaneUnit {
   bool media = false;    // of those, it waits on a media fit
   bool swap = false;     // its model's activation (runs alone)
   bool prefill = false;  // a prompt chunk: compute-bound, runs alone
+  bool output = false;   // host-only: delivers output already generated
+  // Its expected time at its model's calibrated floors (a prefill's: its
+  // rows over the model's measured prefill speed, M6 P4d).
+  double expected_seconds = 0;
+  // It waited for its turn, while other lanes' units ran, past the
+  // starvation bound (D-102).
+  bool aged = false;
 };
 // The lanes whose units the next unit runs, in lane order: several
 // overlapped (each lane's step in flight beside the others'), or one.
 struct LaneChoice {
   std::vector<std::size_t> lanes;
   bool overlapped = false;
-  // After an overlapped unit, the lane whose turn comes next: the first
-  // left out with work (a prefill) in rotation order. None: the rotation
-  // resumes after the overlapped lanes.
+  // After an overlapped unit, the lane whose turn comes next: the prefill
+  // left out that goes first (below). None: the rotation resumes after the
+  // overlapped lanes.
   std::optional<std::size_t> next;
 };
 // The rotation starts at `start` (the lane after the one that ran last): its
-// first lane with work runs, as lanes exist only with ServingOptions::
-// overlapped_lanes on. A lane whose unit is a swap runs alone first (an
-// activation, once as its lane forms); otherwise, when the rotation's lane
-// decodes (a decode step or output), every lane with work that decodes runs
-// in one overlapped unit when there are two or more. A prefill runs alone,
-// in its turn: compute-bound, it gained nothing beside another lane and
-// delayed both models' first tokens (M6 P4c, GB10); a prefill left out of an
-// overlapped unit runs next (LaneChoice::next). With no lane with work,
-// the first that waits on a media fit runs, else the rotation's first.
+// first lane with work runs,
+// as lanes exist only with ServingOptions::overlapped_lanes on. A lane whose
+// unit is a swap runs alone first (an activation, once as its lane forms). A
+// lane that waited past the starvation bound takes the rotation's place (the
+// first such in rotation order). When the rotation's lane decodes (a decode step or output), every
+// lane with work that decodes runs in one overlapped unit when there are two or more. A prefill
+// runs alone: compute-bound, it gained nothing beside another lane and delayed both models' first
+// tokens (M6 P4c, GB10). Across lanes, the shortest prefill goes first (M6 P4d; aged ones before
+// it, in rotation order), the order NextCohortUnit keeps within a cohort, so a small model's first
+// tokens do not wait behind a large model's prompt; a prefill left out of an overlapped unit runs
+// next (LaneChoice::next). A lane that only delivers output (host-only) goes before another lane's
+// prefill unless that lane aged: its tokens are generated already. With no lane with work, the
+// first that waits on a media fit runs, else the rotation's first.
 LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start);
 
 // ------------------------------------------------ compatible group batching

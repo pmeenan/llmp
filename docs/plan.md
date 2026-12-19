@@ -1110,6 +1110,25 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       default policy that overlaps where it qualifies, shortest prefill first
       across lanes, and the per-model workspace memory, with the shared set
       run with overlap on ([concurrent-cohorts](experiments/concurrent-cohorts/README.md#overlapped-lanes-against-time-slicing-m6-p4c), RE-143).
+      *P4d (2026-12-18):* shortest prefill first across lanes (an
+      output-only lane before another's prefill, a lane past the
+      starvation bound first); a measured gain policy was built and
+      dropped (its cost-alone estimate never tracked the walls, its probes
+      cut P4c's decode gains; RE-151). GB10 ABBA, n = 6, two warm-ups per
+      arm, four pairs, overlap against time-slicing: wall 1.014-1.069x
+      faster with separated ranges on Qwen2.5, Command R7B + Phi-3.5 and
+      Gemma C1 (Gemma C2/C4 1.03x without separation; the Llama 1B Q8_0 +
+      Q4_K_M pair's C1/C2 unresolved, C2 0.964x, C4 1.061x); mean TTFT
+      1.21-2.10x faster and the Gemma pair's TTFT loss gone, but the first
+      model's own TTFT is later in every cell (0.48-0.99x), so by the
+      bounds written before the run the default stays off. Extra memory
+      when overlapping: the smaller model's workspace (raw
+      activation-plus-pool requirements of 296-652 MiB, not a measured
+      mapped difference). Open (P4e): a cross-lane order that keeps the
+      first model's TTFT level, the 1B pair's C2 per kernel, lane aging by
+      wall time since a lane's last advance against the cohort's
+      calibrated unit-time starvation accounting, then the bounds again
+      ([concurrent-cohorts](experiments/concurrent-cohorts/README.md#cross-lane-order-for-overlapped-lanes-and-a-default-m6-p4d)).
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

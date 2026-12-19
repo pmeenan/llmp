@@ -449,13 +449,22 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   }
   // The lanes whose units run (scheduler::ChooseLanes): overlapped, or one
   // in turn.
+  // Across lanes (M6 P4d): a lane that only delivers output goes before
+  // another lane's prefill, the shortest prefill first, and a lane kept
+  // waiting past the starvation bound takes its turn (ChooseLanes).
   std::vector<scheduler::LaneUnit> kinds;
+  const auto now = Clock::now();
+  const auto starvation = std::chrono::duration<double>(starvation_bound_seconds_);
   for (std::size_t i = 0; i < split_.size(); ++i) {
     const Selection& selected = split_[i].first->selected;
     kinds.push_back({.waits = selected.media_wait || units[i].phase == Phase::kPaused,
                      .media = selected.media_wait,
                      .swap = selected.swap,
-                     .prefill = units[i].phase == Phase::kPrefill});
+                     .prefill = units[i].phase == Phase::kPrefill,
+                     .output = !selected.swap && selected.prompt == nullptr &&
+                               selected.decode.empty() && !selected.output.empty(),
+                     .expected_seconds = units[i].expected_seconds,
+                     .aged = now - split_[i].first->ran_at >= starvation});
   }
   const scheduler::LaneChoice choice = scheduler::ChooseLanes(kinds, start);
   for (std::size_t i = 0; i < split_.size(); ++i)
@@ -626,8 +635,9 @@ std::expected<void, std::string> NodeBackend::AdvanceOne(Lane& lane) {
   // `at` stays valid: a lane run beside this one (AdvanceOverlapped) only
   // reads split_.
   auto advanced = AdvanceLane(at->second);
-  if (advanced)
-    AccountUnit(at->second, swap, std::chrono::duration<double>(Clock::now() - began).count());
+  const auto ended = Clock::now();
+  lane.ran_at = ended;  // its turn (scheduler::LaneUnit::aged)
+  if (advanced) AccountUnit(at->second, swap, std::chrono::duration<double>(ended - began).count());
   return advanced;
 }
 
