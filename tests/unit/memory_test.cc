@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <span>
@@ -861,6 +862,105 @@ TEST(ReclaimOrder, TheFloorKeepsNothingChargedInsideTheBudget) {
   // Everything charged past the floor can be taken back for state.
   const auto plan = SelectReclaim(c, total - kFloor);
   EXPECT_TRUE(plan.sufficient);
+}
+
+// F67: plans a step under way holds (a PlanStep's, a PlanHold's) are kept
+// whatever the floor, so they count against it first: the floor protects
+// no more than its bytes in total, held plans (with their graphs) and the
+// newest others together. A held plan is never a victim, whoever's it is,
+// and a shared program a held wrapper keeps is counted once.
+TEST(ReclaimOrder, HeldPlansCountAgainstTheFloorAndAreNeverTaken) {
+  const auto plan = [](std::uint32_t owner, std::uint64_t id, std::uint64_t bytes,
+                       std::uint64_t used, bool running, bool held) {
+    return ReclaimCandidate{.kind = ReclaimKind::kPlan,
+                            .owner = owner,
+                            .id = id,
+                            .bytes = bytes,
+                            .last_use = used,
+                            .restore_seconds = 0.05,
+                            .running = running,
+                            .held = held};
+  };
+  const std::vector<ReclaimCandidate> all = {
+      plan(0, 1, 100, 1, true, false),  plan(0, 2, 100, 5, true, false),
+      plan(0, 3, 100, 9, true, false),  plan(0, 9, 1000, 0, true, true),    // held, graphs in it
+      plan(1, 4, 100, 2, false, false), plan(1, 8, 5000, 30, false, true),  // another's held
+  };
+  const auto left = [](const std::vector<ReclaimCandidate>& c) {
+    std::set<std::uint64_t> ids;
+    for (const auto& x : c)
+      if (!x.held) ids.insert(x.id);
+    return ids;
+  };
+  // A floor of 1150: the held 1000 first, whatever its last use, then the
+  // newest (100); the next would pass it. Another model's held plan counts
+  // against no floor of model 0's.
+  std::vector<ReclaimCandidate> c = all;
+  ProtectFloor(c, 1150);
+  EXPECT_EQ(left(c), (std::set<std::uint64_t>{1, 2, 4}));
+  c = all;
+  ProtectFloor(c, 1150, 0U);
+  EXPECT_EQ(left(c), (std::set<std::uint64_t>{1, 2, 4}));
+  // A floor the held plan alone fills (or passes) keeps nothing more.
+  for (const std::uint64_t floor : {500ULL, 1000ULL, 1099ULL}) {
+    c = all;
+    ProtectFloor(c, floor);
+    EXPECT_EQ(left(c), (std::set<std::uint64_t>{1, 2, 3, 4})) << floor;
+  }
+  // Held plans are never selected, nor ranked, whoever's and whatever is
+  // needed; their bytes are no kind's cost.
+  c = all;
+  const auto order = ReclaimOrder(c);
+  EXPECT_TRUE(std::ranges::none_of(order, [&](std::size_t i) { return c[i].held; }));
+  EXPECT_EQ(order.size(), 4U);
+  const auto selected = SelectReclaim(c, kGiB);
+  EXPECT_FALSE(selected.sufficient);
+  EXPECT_EQ(selected.bytes, 400U);
+  EXPECT_TRUE(std::ranges::none_of(selected.victims, [&](std::size_t i) { return c[i].held; }));
+  std::vector<ReclaimCandidate> unheld;
+  std::ranges::copy_if(all, std::back_inserter(unheld),
+                       [](const ReclaimCandidate& x) { return !x.held; });
+  EXPECT_EQ(KindCosts(c), KindCosts(unheld));
+  // RunReclaim offers its selection callback no held plan and takes none.
+  std::vector<std::uint64_t> taken;
+  const auto run = RunReclaim(
+      kGiB, true, [&](std::vector<ReclaimCandidate>& out, double&) { out = all; },
+      [&](const ReclaimCandidate& v) {
+        taken.push_back(v.id);
+        return v.bytes;
+      },
+      {},
+      [](std::span<const ReclaimCandidate> offered, const auto&) {
+        EXPECT_TRUE(std::ranges::none_of(offered, &ReclaimCandidate::held));
+      });
+  EXPECT_EQ(run.freed, 400U);
+  EXPECT_TRUE(std::ranges::none_of(taken, [](std::uint64_t id) { return id == 8 || id == 9; }));
+  // A shared program a held wrapper keeps counts once, with the held
+  // wrapper: its idle sibling's own bytes are all the floor adds for it,
+  // and the sibling alone never frees the shared bytes.
+  const auto member = [](std::uint64_t id, std::uint64_t used, bool held) {
+    return ReclaimCandidate{.kind = ReclaimKind::kPlan,
+                            .owner = 0,
+                            .id = id,
+                            .bytes = 24,
+                            .last_use = used,
+                            .restore_seconds = 0.01,
+                            .running = true,
+                            .held = held,
+                            .shared_group = 1,
+                            .shared_bytes = 1000,
+                            .shared_members = 2};
+  };
+  const std::vector<ReclaimCandidate> group = {member(1, 1, false), member(2, 9, true),
+                                               plan(0, 3, 100, 0, true, false)};
+  c = group;
+  ProtectFloor(c, 1024 + 24);  // the held wrapper and its program, then the sibling
+  EXPECT_EQ(left(c), (std::set<std::uint64_t>{3}));
+  c = group;
+  ProtectFloor(c, 1024 + 23);  // the sibling would pass it
+  EXPECT_EQ(left(c), (std::set<std::uint64_t>{1, 3}));
+  c = group;
+  EXPECT_EQ(SelectReclaim(c, kGiB).bytes, 124U);
 }
 
 // Active resident model plans and graphs up to working_set_plan_bytes are

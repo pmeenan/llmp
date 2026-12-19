@@ -35,7 +35,7 @@ std::map<SharedGroupKey, std::uint32_t> CountSharedPlanGroups(
     std::span<const ReclaimCandidate> candidates) {
   std::map<SharedGroupKey, std::uint32_t> counts;
   for (const ReclaimCandidate& c : candidates) {
-    if (c.kind == ReclaimKind::kPlan && c.shared_group != 0 && c.shared_bytes != 0 &&
+    if (c.kind == ReclaimKind::kPlan && !c.held && c.shared_group != 0 && c.shared_bytes != 0 &&
         c.shared_members != 0) {
       ++counts[{c.owner, c.shared_group}];
     }
@@ -108,7 +108,7 @@ std::array<double, kReclaimKinds> KindCosts(std::span<const ReclaimCandidate> ca
   std::set<SharedGroupKey> group_counted;
   for (const ReclaimCandidate& c : candidates) {
     const auto k = static_cast<std::size_t>(c.kind);
-    if (k >= kReclaimKinds) {
+    if (k >= kReclaimKinds || c.held) {
       continue;
     }
     const bool eligible_shared = SharedGroupEligible(c, group_counts);
@@ -144,7 +144,7 @@ std::vector<std::size_t> ReclaimOrder(std::span<const ReclaimCandidate> candidat
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const ReclaimCandidate& c = candidates[i];
     const bool has_bytes = c.bytes != 0 || SharedGroupEligible(c, group_counts);
-    if (has_bytes && static_cast<std::size_t>(c.kind) < kReclaimKinds) {
+    if (has_bytes && !c.held && static_cast<std::size_t>(c.kind) < kReclaimKinds) {
       order.push_back(i);
     }
   }
@@ -309,7 +309,7 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
   const std::vector<std::size_t> order = ReclaimOrder(candidates);
   std::map<std::pair<std::uint32_t, std::uint64_t>, const ReclaimCandidate*> graph_by_handle;
   for (const ReclaimCandidate& c : candidates) {
-    if (c.kind == ReclaimKind::kGraph) graph_by_handle.try_emplace({c.owner, c.id}, &c);
+    if (c.kind == ReclaimKind::kGraph && !c.held) graph_by_handle.try_emplace({c.owner, c.id}, &c);
   }
   unsigned present = 0;
   for (const std::size_t i : order) {
@@ -355,8 +355,10 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
     std::vector<ReclaimCandidate> candidates;
     double below = std::numeric_limits<double>::infinity();
     gather(candidates, below);
+    // What a step holds was offered for its model's floor (ProtectFloor)
+    // only: it is no victim.
     std::erase_if(candidates, [&](const ReclaimCandidate& c) {
-      return tried.contains(std::tuple(c.kind, c.owner, c.id));
+      return c.held || tried.contains(std::tuple(c.kind, c.owner, c.id));
     });
     const ReclaimPlan plan = SelectReclaim(candidates, needed - run.freed, below);
     if (selected) selected(candidates, plan);
@@ -428,15 +430,18 @@ void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor
       plans.push_back(i);
     }
   }
-  const auto newest = [&](std::size_t a, std::size_t b) {
+  // What a step under way holds first (F67): it stays whatever the floor,
+  // so it counts against the floor before any other plan; then the newest.
+  const auto first = [&](std::size_t a, std::size_t b) {
     const ReclaimCandidate& x = candidates[a];
     const ReclaimCandidate& y = candidates[b];
-    return std::tuple(x.last_use, x.owner, x.id) > std::tuple(y.last_use, y.owner, y.id);
+    return std::tuple(x.held, x.last_use, x.owner, x.id) >
+           std::tuple(y.held, y.last_use, y.owner, y.id);
   };
-  std::ranges::sort(plans, newest);
+  std::ranges::sort(plans, first);
   std::vector<std::pair<std::uint32_t, std::uint64_t>> kept;
   std::set<std::pair<std::uint32_t, std::uint64_t>> held_groups;
-  std::uint64_t held = 0;
+  std::uint64_t counted = 0;
   for (const std::size_t i : plans) {
     const ReclaimCandidate& plan = candidates[i];
     // A plan's bytes include its graphs' (as the floor's working set counts
@@ -449,16 +454,19 @@ void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor
       bytes = plan.shared_bytes > UINT64_MAX - bytes ? UINT64_MAX : bytes + plan.shared_bytes;
     }
     // Never past the floor: what is charged inside the budget stays a
-    // candidate for the conversation state the start promised it to.
-    if (bytes > floor_bytes - held) {
+    // candidate for the conversation state the start promised it to. A
+    // held plan is kept regardless, and what it holds leaves that much
+    // less of the floor to the others.
+    if (!plan.held && (counted > floor_bytes || bytes > floor_bytes - counted)) {
       break;
     }
-    held += bytes;
+    counted = bytes > UINT64_MAX - counted ? UINT64_MAX : counted + bytes;
     if (group) held_groups.emplace(plan.owner, plan.shared_group);
-    kept.emplace_back(plan.owner, plan.id);
+    if (!plan.held) kept.emplace_back(plan.owner, plan.id);
   }
   std::erase_if(candidates, [&](const ReclaimCandidate& c) {
-    return c.running && (c.kind == ReclaimKind::kPlan || c.kind == ReclaimKind::kGraph) &&
+    return c.running && !c.held &&
+           (c.kind == ReclaimKind::kPlan || c.kind == ReclaimKind::kGraph) &&
            std::ranges::find(kept, std::pair(c.owner, c.id)) != kept.end();
   });
 }

@@ -89,6 +89,11 @@ struct ReclaimCandidate {
   double inflation = 0;        // ReclaimInflation() at its last use
   double restore_seconds = 0;  // what bringing it back costs, measured
   bool running = false;        // its model is the one running
+  // A plan (with its graphs) a step under way holds (engine::PlanStep,
+  // engine::PlanHold): never a victim (the order never ranks it, its bytes
+  // are no kind's cost, RunReclaim drops it after the gather), offered only
+  // so its model's in-use floor counts it (ProtectFloor, F67).
+  bool held = false;
   // Nothing will reuse it (a retained entry past its idle cap, or a
   // superseded one past its grace, D-055): no chance of reuse, so it goes
   // before every candidate with any, and SelectReclaim never passes it over
@@ -204,7 +209,9 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
 // capture them again at once; and nothing it keeps lies inside the budget,
 // so the conversation state room the start reported can always take back
 // what plans and graphs were charged there (F63). What a step under way
-// uses never is a candidate (engine/plan_account.h, PlanStep). A floor of 0
+// uses never is a victim (engine/plan_account.h, PlanStep, PlanHold): its
+// plans come `held`, and count against the floor first, so the floor
+// keeps no more than its bytes in total, held and kept together (F67). A floor of 0
 // keeps nothing. With `owner`, only that running model's plans count toward
 // (and are kept by) its floor, so each of several running models (M6 P4b's
 // lanes) keeps its own floor however the others' plans' ages compare.

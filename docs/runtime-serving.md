@@ -1025,8 +1025,9 @@ budget leaves free, with no fixed number, and are given back through the
 node's one reclaim order (below) when conversation state, a swap's incoming
 model or pressure from outside needs the room. What the order never takes
 (the running model's in-use floor, below) counts a plan's graphs with it
-and stays within that floor, so everything charged inside the budget stays
-a candidate and the conversation state room the start reports holds (F63).
+and stays within that floor, the plans a step under way holds counted first
+(F67), so everything charged inside the budget stays a candidate and the
+conversation state room the start reports holds (F63).
 A prompt wave's owned batch (`engine::PromptBatch`) admits its state
 before it owns the runner. Its host payments (descriptors, private plans,
 frames; `PagedNode::PrepayHost`) are what the request needs, so what does
@@ -1034,7 +1035,8 @@ not fit asks the reclaim order as a plan's charge does, and while the batch
 owns the runner it holds, as a step does, every plan used since it began,
 the ones it looks up or installs among them (`engine::PlanHold`): the
 model's other plans and graphs stay candidates, and none the batch
-launches is taken. A swap keeps both models' plans and
+launches is taken. Its close releases the hold whether or not the rest of
+the close succeeds, once the batch's work has ended (F67). A swap keeps both models' plans and
 graphs.
 Conversation ceilings reserve virtual addresses; backing grows in 2 MiB
 extents with each padded cache prefix. The budget admits that growth from
@@ -1160,7 +1162,8 @@ reads back; and fitted to the spill budget by its whole file (every used
 extent whole). Within a kind
 the least recently used goes first, the running model's last; never its
 in-use floor (its most recently used plans with their graphs, within its
-`plan_floor_bytes`) nor anything a step under way holds. A reclaim takes
+`plan_floor_bytes`, less what a step under way holds of its plans) nor
+anything a step under way holds. A reclaim takes
 all it was asked for or nothing (the caller then waits or refuses), and
 no more, with one exception: a victim that gives back less than it
 counted (held, or gone meanwhile; a spilled or dropped idle conversation

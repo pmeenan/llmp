@@ -1152,15 +1152,23 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
   int sms = 0;
   int major = 0;
   int minor = 0;
-  if (cudaGetDevice(&current) != cudaSuccess || current != device ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+  cudaError_t error = cudaSuccess;
+  if ((error = cudaGetDevice(&current)) != cudaSuccess || current != device ||
+      (error = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device)) !=
+          cudaSuccess ||
+      (error = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device)) !=
+          cudaSuccess ||
+      (error = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device)) !=
+          cudaSuccess ||
       sms < 1 ||
       (execution::FeaturesForArch(static_cast<std::uint32_t>((major * 10) + minor)) &
        execution::kF16Mma) == 0U) {
     (void)cudaGetLastError();
-    return std::unexpected("packed EXL3 occupancy requires a current compiled CUDA device");
+    return std::unexpected(std::format(
+        "packed EXL3 occupancy requires a current compiled CUDA device ({})",
+        error != cudaSuccess
+            ? std::string(cudaGetErrorName(error))
+            : std::format("sm_{}{}, device {} of {}, {} SMs", major, minor, current, device, sms)));
   }
   PackedCapacity result{.arch = static_cast<std::uint32_t>((major * 10) + minor), .sms = sms};
   constexpr auto rates = kCompiledVariants;

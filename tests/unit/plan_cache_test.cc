@@ -529,8 +529,9 @@ TEST(PlanCacheTest, PlansAreCandidatesOnceNoStepHoldsThem) {
   EXPECT_TRUE(candidates[0].running);
   EXPECT_LT(candidates[0].last_use, candidates[1].last_use);
   {
-    // A step that found plan 1 holds it: it is no candidate, and a reclaim
-    // of it (from a charge inside the step) is refused.
+    // A step that found plan 1 holds it: it is no victim (offered `held`,
+    // only for its model's floor, F67), and a reclaim of it (from a charge
+    // inside the step) is refused.
     const en::PlanStep step;
     EXPECT_NE(en::PlanStepStart(), en::kNoStep);
     {
@@ -539,13 +540,19 @@ TEST(PlanCacheTest, PlansAreCandidatesOnceNoStepHoldsThem) {
     }
     candidates.clear();
     cache.Collect(7, true, candidates);
-    ASSERT_EQ(candidates.size(), 1U);
-    EXPECT_EQ(candidates[0].bytes, 300U);
+    ASSERT_EQ(candidates.size(), 2U);
+    EXPECT_EQ(std::ranges::count_if(candidates, &ReclaimCandidate::held), 1);
+    const auto pinned = std::ranges::find_if(candidates, &ReclaimCandidate::held);
+    EXPECT_EQ(pinned->bytes, 100U);
+    EXPECT_TRUE(pinned->running);
+    const auto other = std::ranges::find_if_not(candidates, &ReclaimCandidate::held);
+    EXPECT_EQ(other->bytes, 300U);
     Cache::Entry* held = cache.Find(1);
     ASSERT_NE(held, nullptr);
+    EXPECT_EQ(pinned->id, held->serial);
     EXPECT_EQ(cache.Reclaim(ReclaimKind::kPlan, held->serial), 0U);
     // The other goes; the held entry has not moved.
-    EXPECT_EQ(cache.Reclaim(ReclaimKind::kPlan, candidates[0].id), 300U);
+    EXPECT_EQ(cache.Reclaim(ReclaimKind::kPlan, other->id), 300U);
     EXPECT_EQ(cache.Find(1), held);
     EXPECT_EQ(cache.reclaimed_plans(), 1U);
   }
@@ -589,11 +596,14 @@ TEST(PlanCacheTest, PlanStepProtectsPlansAcrossThreads) {
   // From a second thread, PlanStepStart() sees the worker's active step.
   EXPECT_NE(en::PlanStepStart(), en::kNoStep);
 
-  // Collect from the second thread excludes plan 1 (held by worker's step).
+  // Collect from the second thread offers plan 1 (held by worker's step)
+  // only `held`, never as a victim.
   std::vector<ReclaimCandidate> candidates;
   cache.Collect(7, true, candidates);
-  ASSERT_EQ(candidates.size(), 1U);
-  EXPECT_EQ(candidates[0].bytes, 300U);
+  ASSERT_EQ(candidates.size(), 2U);
+  EXPECT_EQ(std::ranges::count_if(candidates, &ReclaimCandidate::held), 1);
+  EXPECT_EQ(std::ranges::find_if(candidates, &ReclaimCandidate::held)->bytes, 100U);
+  EXPECT_EQ(std::ranges::find_if_not(candidates, &ReclaimCandidate::held)->bytes, 300U);
 
   // Reclaim from the second thread refuses plan 1 while worker holds its step.
   Cache::Entry* held = cache.Find(1);
@@ -1003,13 +1013,16 @@ TEST(PlanCacheTest, SharedPlanCollectAndNonPartialReclaimAccounting) {
   EXPECT_EQ(ledger.account.bytes(), 1048U);
 
   // When one wrapper is in-use (PlanStep), Collect advertises only the idle
-  // sibling's 24-byte wrapper, so non-partial reclaim for 100 B is short.
+  // sibling's 24-byte wrapper as a victim (the held one comes `held`, for
+  // the floor alone), so non-partial reclaim for 100 B is short.
   {
     en::PlanStep step;
     ASSERT_NE(cache.Find(1), nullptr);
     std::vector<ReclaimCandidate> cands;
     cache.Collect(0, false, cands);
-    ASSERT_EQ(cands.size(), 1U);
+    ASSERT_EQ(cands.size(), 2U);
+    ASSERT_EQ(std::ranges::count_if(cands, &ReclaimCandidate::held), 1);
+    std::erase_if(cands, [](const ReclaimCandidate& c) { return c.held; });
     EXPECT_EQ(cands[0].id, primary.serial);
     EXPECT_EQ(cands[0].bytes, 24U);
     EXPECT_EQ(cands[0].shared_group, primary.serial);

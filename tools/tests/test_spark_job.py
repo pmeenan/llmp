@@ -1202,11 +1202,15 @@ class SparkJobTest(unittest.TestCase):
 
     def test_functional_jobs_overlap_each_other_and_shared_jobs_while_memory_fits(self):
         # Each finishes only once the other two have started: all three run together.
+        # Each arrives once the one before it was admitted, so none waits behind an
+        # earlier arrival its supervisor has not admitted yet (a loaded host's
+        # admission lag, F70): any wait left in a log is one for a resource.
         names = ("model-a", "model-b", "build")
         for me in names:
             others = "; ".join(self.until(self.tmp / o) for o in names if o != me)
             flags = ["--shared"] if me == "build" else ["--gpu-functional", "--mem", "40G"]
             self.start(me, *flags, "--", "bash", "-c", f"touch {self.tmp / me}; {others}")
+            self.wait_for(lambda: self.state(me).get("admitted"))
         for me in names:
             self.assertEqual(self.wait(me)[0].returncode, 0, me)
             self.assertNotIn("waiting", pathlib.Path(self.state(me)["log"]).read_text())

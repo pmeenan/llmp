@@ -4119,14 +4119,21 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
   const auto facts = providers::QueryDeviceFacts(device);
   int current = -1;
   int sms = 0;
-  if (!facts || facts->architecture < 800 || cudaGetDevice(&current) != cudaSuccess ||
+  cudaError_t error = cudaSuccess;
+  if (!facts || facts->architecture < 800 || (error = cudaGetDevice(&current)) != cudaSuccess ||
       current != device ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      (error = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device)) !=
+          cudaSuccess ||
       sms < 1) {
     // A failed query leaves the runtime's last error set, which the next
     // launch context's Begin would take for its own launch's.
     (void)cudaGetLastError();
-    return std::unexpected("GEMV occupancy requires a current CUDA device with compiled kernels");
+    return std::unexpected(std::format(
+        "GEMV occupancy requires a current CUDA device with compiled kernels ({})",
+        !facts                 ? facts.error().text()
+        : error != cudaSuccess ? std::string(cudaGetErrorName(error))
+                               : std::format("architecture {}, device {} of {}, {} SMs",
+                                             facts->architecture, current, device, sms)));
   }
   GemvCapacity result;
   result.arch = facts->architecture / 10;
@@ -4139,12 +4146,17 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
               UpstreamCodebook(kGemvVariants[rate].codebook), kGemvVariants[rate].bits, output != 0,
               static_cast<int>(rows), static_cast<int>(config), kGemvVariants[rate].half_bit);
           int per_sm = 0;
-          if (kernel == nullptr ||
-              cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &per_sm, kernel, GemvThreads(static_cast<int>(config)), 0) != cudaSuccess ||
-              per_sm < 1 || per_sm > 32) {
+          const cudaError_t queried =
+              kernel == nullptr ? cudaSuccess
+                                : cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                                      &per_sm, kernel, GemvThreads(static_cast<int>(config)), 0);
+          if (kernel == nullptr || queried != cudaSuccess || per_sm < 1 || per_sm > 32) {
             (void)cudaGetLastError();
-            return std::unexpected("the frozen GEMV kernel occupancy query failed");
+            return std::unexpected(std::format(
+                "the frozen GEMV kernel occupancy query failed ({})",
+                kernel == nullptr        ? std::string("no kernel")
+                : queried != cudaSuccess ? std::string(cudaGetErrorName(queried))
+                                         : std::format("{} blocks a multiprocessor", per_sm)));
           }
           result.blocks[rate][output][rows][config] = per_sm * sms;
         }

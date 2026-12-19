@@ -83,6 +83,13 @@ target_include_directories(audio_reference_test PRIVATE "${PROJECT_SOURCE_DIR}/t
 target_link_libraries(audio_reference_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)
 llmp_gtest(audio_reference_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
+# What a models test says when a published v1 artifact is absent
+# (tests/support/v1_frozen.h AbsentPublished: skip, or fail on an unknown name).
+add_executable(v1_frozen_test v1_frozen_test.cc)
+target_link_libraries(v1_frozen_test PRIVATE llmp_test_v1_frozen)
+llmp_gtest(v1_frozen_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT_MODIFICATION "LLMP_TEST_DATA=set:${CMAKE_CURRENT_SOURCE_DIR}/data")
+
 add_executable(video_sample_test video_sample_test.cc)
 target_link_libraries(video_sample_test PRIVATE llmp_chat llmp_base)
 llmp_gtest(video_sample_test TEST_PREFIX unit. PROPERTIES LABELS unit)

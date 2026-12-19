@@ -76,6 +76,7 @@
 #include "planner/step_shape.h"
 #include "providers/device_runtime.h"
 #include "providers/fake/fake_device_execution.h"
+#include "providers/fake/fake_device_memory.h"
 #include "providers/fake/fake_device_runtime.h"
 #include "providers/fake/fake_storage.h"
 #include "runtime/component_bindings.h"
@@ -5786,7 +5787,7 @@ TEST_F(PrivateBatchTest, OrdinaryFitKeepsItsCachedGraphAndPredictionAtOriginalAd
 
 // F63: while an owned batch holds the runner, the runner's other plans stay
 // reclaim candidates for what the batch pays (its hold, PlanHold), and none
-// it launches is offered or taken.
+// it launches is taken (offered only `held`, for the floor: F67).
 TEST_F(PrivateBatchTest, AnOwnedBatchsRunnerOffersOnlyPlansTheBatchDoesNotHold) {
   const std::array<std::int32_t, 2> warm{5, 6};
   const std::array decode_work{en::SegmentWork{.tokens = std::span(warm).first(1), .bytes = {}}};
@@ -5808,7 +5809,10 @@ TEST_F(PrivateBatchTest, AnOwnedBatchsRunnerOffersOnlyPlansTheBatchDoesNotHold) 
   const auto builds = source_->built().size();
   std::vector<llmp::memory::ReclaimCandidate> candidates;
   owned_->ReclaimCandidates(0, true, candidates);
-  EXPECT_FALSE(candidates.empty());  // the prefill's plan, which the batch does not hold
+  // The prefill's plan, which the batch does not hold; the decode plan it
+  // holds comes `held`.
+  EXPECT_TRUE(std::ranges::any_of(candidates, [](const auto& c) { return !c.held; }));
+  EXPECT_TRUE(std::ranges::any_of(candidates, &llmp::memory::ReclaimCandidate::held));
   std::uint64_t freed = 0;
   for (const auto& c : candidates) freed += owned_->Reclaim(c.kind, c.id);
   EXPECT_GT(freed, 0U);
@@ -5826,6 +5830,48 @@ TEST_F(PrivateBatchTest, AnOwnedBatchsRunnerOffersOnlyPlansTheBatchDoesNotHold) 
   candidates.clear();
   owned_->ReclaimCandidates(0, true, candidates);
   EXPECT_FALSE(candidates.empty());
+  EXPECT_TRUE(std::ranges::none_of(candidates, &llmp::memory::ReclaimCandidate::held));
+}
+
+// F67: a close refused once the batch's work has ended (here its private
+// backing's retire) still ends the batch's plan hold: closing, the batch
+// never runs again, so the node no longer spares every plan any runner has
+// used since it began. A later close finishes the rest.
+TEST_F(PrivateBatchTest, ARefusedCloseStillEndsTheBatchsPlanHold) {
+  const std::array<std::int32_t, 1> initial{4};
+  const std::array initial_work{en::SegmentWork{.tokens = initial, .bytes = {}}};
+  ASSERT_TRUE(owned_->RunStep(
+      {.shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}), .work = initial_work, .ahead = {}}));
+  auto composer = en::WaveComposer::For(Caps(), owned_->slots());
+  ASSERT_TRUE(composer);
+  std::array<std::int32_t, 18> history{};
+  history[0] = 4;
+  for (std::size_t i = 1; i < history.size(); ++i) history[i] = static_cast<std::int32_t>(i + 10);
+  auto item = Decode(0, 1, 17);
+  item.phase = pl::Phase::kScore;
+  const std::array pending{item};
+  const std::array work{
+      en::SegmentWork{.tokens = std::span(history).subspan(1), .bytes = {}, .history = history}};
+  const std::array<std::span<const std::int32_t>, 1> histories{history};
+  ASSERT_EQ(en::PlanStepStart(), en::kNoStep);
+  auto batch = en::PromptBatch::Prepare(*owned_, *composer, pending, work, histories);
+  ASSERT_TRUE(batch) << ts::Failed(batch).value_or(kn::ResourceFailure{}).what;
+  EXPECT_NE(en::PlanStepStart(), en::kNoStep);  // its hold
+  auto report = en::RunWave(*owned_, *composer, pending, work, true, {}, {}, *batch);
+  ASSERT_EQ(report.outcomes.size(), 1U);
+  ASSERT_FALSE(report.outcomes[0].refusal)
+      << report.outcomes[0].refusal.value_or(en::StepRefusal{}).what;
+  auto& memory = static_cast<llmp::providers::fake::FakeDeviceMemory&>(node_.memory());
+  memory.FailNext(llmp::providers::fake::Operation::kFree, llmp::providers::ProviderError::kFailed);
+  EXPECT_FALSE(batch->Close());
+  EXPECT_EQ(en::PlanStepStart(), en::kNoStep);  // no hold left behind
+  // Every plan the runner keeps is a candidate again, none held.
+  std::vector<llmp::memory::ReclaimCandidate> candidates;
+  owned_->ReclaimCandidates(0, true, candidates);
+  EXPECT_FALSE(candidates.empty());
+  EXPECT_TRUE(std::ranges::none_of(candidates, &llmp::memory::ReclaimCandidate::held));
+  ASSERT_TRUE(batch->Close());  // the rest, once the retire succeeds
+  EXPECT_EQ(en::PlanStepStart(), en::kNoStep);
 }
 
 // F63: a batch's own host payment (here its private view's, made once it
@@ -6002,7 +6048,11 @@ TEST_F(PrivateBatchTest, AnUnprovenBatchStepRecoversAfterItsFenceAndTheRunnerSer
   ASSERT_TRUE(report.outcomes[0].refusal);
   EXPECT_FALSE(report.outcomes[0].refusal->clean);
   EXPECT_FALSE(batch->Close());  // its step's end is unproven
+  // Its work may still read the plans its hold spares: the hold stays until
+  // the fence retires the batch (F67).
+  EXPECT_NE(en::PlanStepStart(), en::kNoStep);
   ASSERT_TRUE(node_.RecoverAfterFence(*owned_));
+  EXPECT_EQ(en::PlanStepStart(), en::kNoStep);
   EXPECT_FALSE(batch->ready());
   EXPECT_FALSE(owned_->unproven());
   *batch = {};

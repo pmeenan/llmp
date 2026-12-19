@@ -929,9 +929,9 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
   const auto pinned = ex::SelectedSource(ex::FrozenCache::k40G);
   const auto decoders = de::DecodeResidentSelectedSource();
   const auto device = ex::DeviceSelectedSource(0);
-  ASSERT_TRUE(pinned);
-  ASSERT_TRUE(decoders);
-  ASSERT_TRUE(device);
+  ASSERT_TRUE(pinned) << pinned.error();
+  ASSERT_TRUE(decoders) << decoders.error();
+  ASSERT_TRUE(device) << device.error();
   const auto complete = llmp::kernels::CompositeSelectedSource({*pinned, *decoders, *device});
   auto implementations = kg::Implementations();
   for (auto& implementation : complete->Implementations())

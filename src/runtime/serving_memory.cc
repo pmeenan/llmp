@@ -1036,6 +1036,9 @@ struct Server::Reclamation {
         if (Running(model)) memory::ProtectFloor(candidates, model->plan_floor_bytes(), i);
       }
     }
+    // What a step under way holds counted against its model's floor (F67);
+    // it is no victim.
+    std::erase_if(candidates, [](const memory::ReclaimCandidate& c) { return c.held; });
     // Every active model's idle conversations (co-resident placements keep
     // theirs resident until the order takes them), owned by its index.
     for (std::uint32_t i = 0; states && i < server.models_.size(); ++i) {

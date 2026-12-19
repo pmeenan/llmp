@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-150: Two CTest runs at once in one build tree break each other's test discovery  (2026-12-18, status: worked-around)
+
+**Environment:** `spark`, `spark-native` tree, the SDK's CTest 4.4 (M6 fix
+batch 11, jobs `m6-fb11-f69repro`, `-f69repro2`). **Observed:** a load run
+(`ctest -L gpu -j 4`) and a looping `ctest -R <one case>` in the same tree
+both stopped at `*_include.cmake:2 (discover_tests)`: "failed parsing json
+string" or "file failed to open for reading ...
+googletest_discovery_<hash>.json". `DISCOVERY_MODE PRE_TEST` lists every
+test binary again at each CTest start and writes the listing to one shared
+JSON file per directory, so concurrent CTests in one tree race on it (a
+prior `ctest -N` does not help). **Workaround:** one CTest per tree at a
+time; loop a case beside a CTest run by running its test binary directly
+(`<build>/tests/unit/<binary> --gtest_filter=...`, adding any `ENVIRONMENT`
+its `llmp_gtest` call sets), or use a second build tree.
+
 ## RE-149: `LiveState::extents()` is not indexed by region extent  (2026-12-18, status: fixed)
 
 Environment: `src/engine/live_state.h`, `SlotLifecycle::BlockGenerations`

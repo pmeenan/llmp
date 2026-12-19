@@ -241,9 +241,10 @@ class BasicPlanCache final : public PlanCacheBase {
     Settle();
     const std::uint64_t since = PlanStepStart();
     for (const auto& e : entries_) {
-      if (IsPinned(*e, since)) {
-        continue;  // the step under way or an incoming shared alias holds it
-      }
+      // What the step under way or an incoming shared alias holds is no
+      // victim: offered `held` (no graph of its own), only so the running
+      // model's floor counts it (memory::ProtectFloor, F67).
+      const bool held = IsPinned(*e, since);
       const std::uint64_t graphs = Charged(*e);
       std::uint64_t plan_bytes = e->host_bytes;
       std::uint64_t shared_group = 0;
@@ -283,11 +284,12 @@ class BasicPlanCache final : public PlanCacheBase {
                      .last_use = e->used,
                      .restore_seconds = e->seconds + e->graph_seconds(),
                      .running = running,
+                     .held = held,
                      .shared_group = shared_group,
                      .shared_bytes = shared_bytes,
                      .shared_members = shared_members});
       memory::SetUse(out.back(), e->stamp);
-      if (graphs != 0) {
+      if (graphs != 0 && !held) {
         out.push_back({.kind = memory::ReclaimKind::kGraph,
                        .owner = owner,
                        .id = e->serial,

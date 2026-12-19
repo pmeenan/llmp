@@ -84,9 +84,29 @@ bool PromptBatch::Data::Matches(std::size_t index, const pl::StepShape& shape) c
 }
 Status PromptBatch::Data::Close() {
   if (closed) return {};
+  // Work still in flight reads the runner's plans its hold spares: the hold
+  // stays until the node's fence retires the batch (RetireAfterFence).
   if (pending || unproven.active())
     return std::unexpected("private batch retains work without positive retirement");
   closing = true;
+  // Closing, the batch never runs again (ready()) and nothing reads the
+  // runner's plans through it: its hold ends on every way out of the close,
+  // a refused one included (F67). Else a close refused below would leave the
+  // node sparing every plan any runner has used since, for good.
+  if (auto dismantled = Dismantle(); !dismantled) {
+    hold.reset();
+    for (auto& entry : entries) entry.cached = nullptr;  // not the batch's to keep
+    return dismantled;
+  }
+  hold.reset();
+  retained_parent = {};
+  owner.reset();
+  closed = true;
+  auto keep = registered.keep;  // keep embedded node-registration storage live
+  node.RetireModelRoot(registered);
+  return {};
+}
+Status PromptBatch::Data::Dismantle() {
   // Keep every plan/view/backing intact if the canonical reverse exchange
   // refuses. A copied token never evicts or reopens its request to get around it.
   if (extension) {
@@ -117,12 +137,6 @@ Status PromptBatch::Data::Close() {
   pinned = nullptr;
   inventory = {};
   if (owner && owner->batch_active_ == this) owner->batch_active_ = nullptr;
-  hold.reset();
-  retained_parent = {};
-  owner.reset();
-  closed = true;
-  auto keep = registered.keep;  // keep embedded node-registration storage live
-  node.RetireModelRoot(registered);
   return {};
 }
 Status PromptBatch::Data::RetireAfterFence(const FenceProof& proof) {

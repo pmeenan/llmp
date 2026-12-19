@@ -625,10 +625,15 @@ std::vector<char32_t> CodePoints(std::string_view field) {
 // == NFC(c3) and c4 == NFC(c4) == NFC(c5); every code point not in part 1
 // is its own NFC.
 TEST(Nfc, ConformsToNormalizationTest) {
+  // A test-only file no setup step fetches (docs/tokenizer.md): absent, the
+  // test skips as the tables' tools test does without its UCD files (F68).
   const std::string path = ModelsDir() + "/ucd/15.1.0/NormalizationTest.txt";
   const auto file = ReadFile(path);
   if (!file) {
-    GTEST_FAIL() << "no " << path;
+    GTEST_SKIP() << "UCD 15.1.0 NormalizationTest.txt absent: needs " << path
+                 << " (fetch it with: curl -fo " << path
+                 << " https://www.unicode.org/Public/15.1.0/ucd/NormalizationTest.txt; "
+                    "or name another models directory with LLMP_TEST_MODELS)";
   }
   const std::string& bytes = *file;
   ASSERT_EQ(Sha256(bytes), "871238e37e3be0696ec2bd0891119a041b052da1a84485eda05a5438724b223e");

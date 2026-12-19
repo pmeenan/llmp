@@ -2107,6 +2107,8 @@ Status Server::TearDown() {
     for (std::uint32_t i = 0; i < models_.size(); ++i) {
       std::vector<memory::ReclaimCandidate> held;
       models_[i]->ReclaimCandidates(i, false, held);
+      // As the order sees them: a plan a step still holds (F67) is none.
+      std::erase_if(held, [](const memory::ReclaimCandidate& c) { return c.held; });
       std::array<std::uint64_t, memory::kReclaimKinds> count{};
       std::array<std::uint64_t, memory::kReclaimKinds> bytes{};
       std::array<double, memory::kReclaimKinds> seconds{};

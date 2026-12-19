@@ -92,13 +92,17 @@ struct PromptBatch::Data final : kernels::ResourceDependency,  // NOLINT(misc-mu
   // Every plan used from before the batch's first lookup to its close (its
   // lookups and installs among them) is spared by a reclaim; the runner's
   // plans not used since stay candidates for what the batch pays while it
-  // owns the runner (F63).
+  // owns the runner (F63). Released by every close that gets past the
+  // batch's work in flight, a refused one too (F67).
   std::optional<PlanHold> hold;
 
  protected:
   void Destroy() override;
 
  private:
+  // Close's releases, in order, up to the runner's ownership: a refusal
+  // leaves the rest for a later close.
+  Status Dismantle();
   // This callback is inaccessible as a caller-asserted drain override.
   Status RetireAfterFence(const FenceProof& proof) override;
   // A recovery's fence (PagedNode::RecoverAfterFence) retires it the same

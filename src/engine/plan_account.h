@@ -105,8 +105,8 @@ class PlanAccount {
 };
 
 // What the reclaimer sees of a plan cache, whatever its key and plan type:
-// its plans and graphs as candidates (none a step under way holds), and a
-// candidate's reclaim.
+// its plans and graphs as candidates (what a step under way holds marked
+// `held`, never a victim), and a candidate's reclaim.
 class PlanCacheBase {
  public:
   PlanCacheBase() = default;
@@ -116,7 +116,9 @@ class PlanCacheBase {
   PlanCacheBase& operator=(PlanCacheBase&&) = delete;
   virtual ~PlanCacheBase() = default;
   // Each plan (with its graphs: kPlan) and each plan's graphs (kGraph)
-  // not used since PlanStepStart(), `owner`'s, `running` if its model is.
+  // not used since PlanStepStart(), `owner`'s, `running` if its model is;
+  // and each plan used since, `held`, with its graphs in its bytes and no
+  // graph candidate, so its model's floor counts it (memory::ProtectFloor).
   virtual void Collect(std::uint32_t owner, bool running,
                        std::vector<memory::ReclaimCandidate>& out) = 0;
   // Drops the plan `serial` with its graphs (kPlan) or only its graphs
