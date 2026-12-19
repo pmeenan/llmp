@@ -147,6 +147,19 @@ std::optional<std::pair<std::size_t, std::size_t>> LiveState::Locate(ExtentId id
   return std::nullopt;
 }
 
+std::vector<std::size_t> LiveState::FreeWholeExtents(std::size_t region, std::size_t want) const {
+  std::vector<std::size_t> out;
+  if (region >= regions_.size()) return out;
+  const Region& r = regions_[region];
+  for (std::size_t i = 0; i < r.mapped.extents.size() && out.size() < want; ++i) {
+    if ((i + 1) * kExtent > r.bytes) break;
+    if (r.used[i] == 0 && r.kept[i] == 0 && r.detached[i] == 0 && !r.aliases[i].block.valid()) {
+      out.push_back(i);
+    }
+  }
+  return out;
+}
+
 LiveState::Status LiveState::CopyExtentOut(PagedNode& node, std::uint32_t stream,
                                            std::size_t region, std::size_t extent, void* host,
                                            std::uint64_t bytes, CopyRetirement* retirement) {
@@ -455,8 +468,12 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
       return Error("a fork's regions are not its source's");
     }
   }
-  if (!extents().empty() || !kept_extents().empty() || !detached_extents().empty()) {
+  if (!extents().empty() || !kept_extents().empty() ||
+      (!adoption.beside_detached && has_detached())) {
     return Error("a fork adopts into an empty branch");
+  }
+  if (!adoption.from_offsets.empty() && adoption.from_offsets.size() != adoption.copies.size()) {
+    return Error("a fork names one source offset per copy, or none");
   }
   // Each copy's source (R5b3): `from` unless named, every other laid out
   // as `from` and as usable.
@@ -519,7 +536,12 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     if (range.region >= regions_.size() || !inside(regions_[range.region], range)) {
       return Error("a fork's private range is outside its layout");
     }
-    each(range, [&](std::size_t i) { fresh.emplace_back(range.region, i); });
+    bool free = true;
+    each(range, [&](std::size_t i) {
+      free = free && regions_[range.region].detached[i] == 0;
+      fresh.emplace_back(range.region, i);
+    });
+    if (!free) return Error("a fork's private range is a block left to its holders");
   }
   std::ranges::sort(fresh);
   // From an entry, a copy may read an extent its source branch left to
@@ -534,11 +556,20 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
       return Error("a fork's copy is outside its layout");
     }
     LiveState* const source = source_of(k);
+    // Where it is read: at its own offset, or its source's packed one.
+    const Range read{
+        .region = range.region,
+        .offset = adoption.from_offsets.empty() ? range.offset : adoption.from_offsets[k],
+        .bytes = range.bytes};
+    if (!inside(source->regions_[range.region], read)) {
+      return Error("a fork's copy reads outside its source's layout");
+    }
     bool ok = true;
-    each(range, [&](std::size_t i) {
+    each(range,
+         [&](std::size_t i) { ok = ok && std::ranges::binary_search(fresh, At{range.region, i}); });
+    each(read, [&](std::size_t i) {
       const Region& f = source->regions_[range.region];
-      ok = ok && std::ranges::binary_search(fresh, At{range.region, i}) &&
-           (f.used[i] != 0 || (entry_fork && f.detached[i] != 0));
+      ok = ok && (f.used[i] != 0 || (entry_fork && f.detached[i] != 0));
       reads.emplace_back(source, At{range.region, i});
     });
     if (!ok) return Error("a fork's copy reads or writes no initialized private extent");
@@ -658,17 +689,21 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
         }
         // The owner's guard checks these in the catalog from now on (an
         // entry's block held elsewhere is no extent of `from`'s).
+        bool from_marked = false;
         for (std::size_t k = 0; k < shared.size(); ++k) {
           const auto& [ri, i] = shared[k];
           Region& f = from->regions_[ri];
           if (!f.aliases[i].block.valid() && f.mapped.extents[i] == blocks[k] && f.used[i] != 0) {
             f.shared[i] = 1;
+            from_marked = true;
           }
         }
         if (!shared.empty()) {  // nothing mapped, nothing for a guard
-          from->sharing_ = true;
+          if (from_marked) {
+            from->sharing_ = true;
+            from->share_bound_ = std::max(from->share_bound_, adoption.count);
+          }
           sharing_ = true;
-          from->share_bound_ = std::max(from->share_bound_, adoption.count);
           share_bound_ = std::max(share_bound_, adoption.count);
         }
         from->InvalidatePlaces();
@@ -787,7 +822,9 @@ LiveState::Status LiveState::Adopt(PagedNode& node, const Adoption& adoption) {
     for (std::size_t k = 0; k < adoption.copies.size(); ++k) {
       const Range& range = adoption.copies[k];
       if (range.bytes == 0) continue;
-      moves.emplace_back(source_of(k)->base(range.region) + range.offset,
+      const std::uint64_t from_offset =
+          adoption.from_offsets.empty() ? range.offset : adoption.from_offsets[k];
+      moves.emplace_back(source_of(k)->base(range.region) + from_offset,
                          base(range.region) + range.offset);
       lengths.push_back(range.bytes);
     }

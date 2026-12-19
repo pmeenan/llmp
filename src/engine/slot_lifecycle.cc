@@ -456,6 +456,21 @@ std::size_t SlotLifecycle::retired_regions(std::size_t stage) const {
       pool_[stage], [](const auto& holder) { return holder->has_detached(); }));
 }
 
+std::size_t SlotLifecycle::snapshot_packs() const {
+  if (pool_.empty()) return 0;
+  return static_cast<std::size_t>(
+      std::ranges::count_if(pool_[0], [](const auto& holder) { return holder->snapshot_pack(); }));
+}
+
+std::size_t SlotLifecycle::snapshot_pack_extents() const {
+  std::size_t out = 0;
+  if (pool_.empty()) return out;
+  for (const auto& holder : pool_[0]) {
+    if (holder->snapshot_pack()) out += holder->detached_extents().size();
+  }
+  return out;
+}
+
 std::vector<ExtentId> SlotLifecycle::unchanged_state() const {
   std::vector<ExtentId> all;
   for (const Slot& slot : slots_) {
@@ -1675,9 +1690,17 @@ void SlotLifecycle::CollectRetired(std::size_t stage) {
   std::size_t spare = static_cast<std::size_t>(std::ranges::count_if(
       slots_, [stage](const Slot& slot) { return slot.stages[stage].live->may_share(); }));
   auto& holders = pool_[stage];
+  // One empty snapshot pack kept besides (R5b4): the next entry's snapshot
+  // packs into it instead of making a region on its turn's first step.
+  bool pack_kept = false;
   for (std::size_t i = 0; i < holders.size();) {
     LiveState& holder = *holders[i];
     const bool free = !holder.has_detached() && holder.extents().empty() && !holder.quarantined();
+    if (free && holder.snapshot_pack() && !pack_kept) {
+      pack_kept = true;
+      ++i;
+      continue;
+    }
     if (!free || spare != 0) {
       if (free) --spare;
       ++i;
@@ -1727,6 +1750,8 @@ std::expected<LiveState*, std::string> SlotLifecycle::FreeHolder(
     free = holder.get();
     break;
   }
+  // An empty snapshot pack is any free region again (R5b4).
+  if (free != nullptr) free->set_snapshot_pack(false);
   if (free == nullptr) {
     // Another region: a virtual reservation (no memory until used), its
     // own spill file, its places pinned as the slots' are at registration.
@@ -2565,14 +2590,31 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
     for (Slot& s : slots_) owners.push_back(s.stages[0].live.get());
     for (auto& holder : pool_[0]) owners.push_back(holder.get());
     std::map<std::uint64_t, std::pair<ExtentId, LiveState*>> at;  // index -> (extent, owner)
+    // A snapshot entry's packed private part (R5b4): its pack's extents,
+    // by index, laid out by pack offset (never at the layout's).
+    std::vector<std::uint64_t> packed_at;
+    LiveState* pack = nullptr;
     for (const ExtentId id : claimed) {
       for (LiveState* owner : owners) {
         const auto where = owner->Locate(id);
         if (!where) continue;
         if (where->first != 0) return Refuse("an entry's extent outside its state's region");
-        at.emplace(where->second, std::pair{id, owner});
+        if (owner->snapshot_pack()) {
+          if (pack != nullptr && pack != owner) return Refuse("an entry's pack in two regions");
+          pack = owner;
+          packed_at.push_back(where->second);
+        } else {
+          at.emplace(where->second, std::pair{id, owner});
+        }
         break;
       }
+    }
+    std::ranges::sort(packed_at);
+    // Its packing is its own count's (PackSnapshot at `sealed`): a shorter
+    // fork, which a per-position layout otherwise allows, would read the
+    // pack at another count's offsets.
+    if (pack != nullptr && positions != sealed) {
+      return Refuse("a packed snapshot entry forks only at its own count");
     }
     std::vector<ExtentId> blocks;
     for (const std::uint64_t e : shared) {
@@ -2595,7 +2637,23 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
     }
     std::vector<Range> pieces;
     std::vector<LiveState*> sources;
-    for (const Range& r : copies) {
+    std::vector<std::uint64_t> from_offsets;
+    if (pack != nullptr) {
+      // Packed: every copy read from the pack, where PackSnapshot laid it
+      // at the entry's count (its pack extents exactly what it needs).
+      const std::vector<PackedCopy> packed = PackSnapshot(copies);
+      if (PackedExtents(packed) != packed_at.size()) {
+        return Refuse("an entry's packed part is not its count's");
+      }
+      for (const PackedCopy& c : packed) {
+        pieces.push_back({.region = 0, .offset = c.offset, .bytes = c.bytes});
+        sources.push_back(pack);
+        from_offsets.push_back((packed_at[c.pack / kPagedExtent] * kPagedExtent) +
+                               (c.pack % kPagedExtent));
+      }
+    }
+    for (const Range& r :
+         pack != nullptr ? std::span<const Range>() : std::span<const Range>(copies)) {
       for (std::uint64_t offset = r.offset; offset < r.offset + r.bytes;) {
         const std::uint64_t e = offset / kPagedExtent;
         const std::uint64_t end = std::min(r.offset + r.bytes, (e + 1) * kPagedExtent);
@@ -2632,6 +2690,7 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
                               .entry = entry,
                               .blocks = blocks,
                               .sources = sources,
+                              .from_offsets = from_offsets,
                               .stream = stream_,
                               .over_budget = &over_budget,
                               .count = positions});
@@ -2653,6 +2712,29 @@ Status SlotLifecycle::ForkEntry(std::uint32_t index, catalog::ClaimId entry,
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   Reopen(held, "a cohort's request after a fork from an entry");
   return forked;
+}
+
+std::vector<SlotLifecycle::PackedCopy> SlotLifecycle::PackSnapshot(std::span<const Range> copies) {
+  std::vector<PackedCopy> out;
+  std::uint64_t pack = 0;
+  for (const Range& r : copies) {
+    if (r.bytes == 0) continue;
+    pack = (pack + kPackAlign - 1) / kPackAlign * kPackAlign;
+    for (std::uint64_t done = 0; done < r.bytes;) {
+      const std::uint64_t room = kPagedExtent - (pack % kPagedExtent);
+      const std::uint64_t bytes = std::min(r.bytes - done, room);
+      out.push_back({.offset = r.offset + done, .pack = pack, .bytes = bytes});
+      done += bytes;
+      pack += bytes;
+    }
+  }
+  return out;
+}
+
+std::size_t SlotLifecycle::PackedExtents(std::span<const PackedCopy> packed) {
+  if (packed.empty()) return 0;
+  const std::uint64_t end = packed.back().pack + packed.back().bytes;
+  return static_cast<std::size_t>((end + kPagedExtent - 1) / kPagedExtent);
 }
 
 std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(std::uint32_t index,
@@ -2685,9 +2767,6 @@ std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(std::u
   std::ranges::sort(extents);
   extents.erase(std::ranges::unique(extents).begin(), extents.end());
   if (extents.empty()) return Refuse("an entry's snapshot of no state");
-  if (extents.size() > max_bytes / kPagedExtent) {
-    return Refuse("an entry's snapshot passes the retained-state cap");
-  }
   auto shareable = model::ShareableExtents(layout, positions);
   if (!shareable) return std::unexpected(shareable.error());
   std::vector<std::uint64_t> shared;
@@ -2696,30 +2775,23 @@ std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(std::u
   if (!fork) return std::unexpected(fork.error());
   std::vector<Range> copies = AsRanges(*fork);
   for (Range& r : copies) r.region = 0;
-  const auto runs = [](std::span<const std::uint64_t> at) {
-    std::vector<Range> out;
-    for (const std::uint64_t e : at) {
-      const Range whole{.region = 0, .offset = e * kPagedExtent, .bytes = kPagedExtent};
-      if (!out.empty() && out.back().offset + out.back().bytes == whole.offset) {
-        out.back().bytes += whole.bytes;
-      } else {
-        out.push_back(whole);
-      }
-    }
-    return out;
-  };
-  std::vector<std::uint64_t> own;
-  std::ranges::set_difference(extents, shared, std::back_inserter(own));
-  const std::vector<Range> blocks = runs(shared);
-  const std::vector<Range> privates = runs(own);
-  // Adopt's fresh extents are the layout's bytes (the last may be short);
-  // the claim takes them whole.
-  std::vector<Range> fresh;
-  for (const std::uint64_t e : own) {
-    fresh.push_back({.region = 0,
-                     .offset = e * kPagedExtent,
-                     .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))});
+  // The private part as its used cells, packed (R5b4): what the claim
+  // holds is the shared blocks and the pack's extents.
+  const std::vector<PackedCopy> packed = PackSnapshot(copies);
+  const std::size_t pack_extents = PackedExtents(packed);
+  if (shared.size() + pack_extents > max_bytes / kPagedExtent) {
+    return Refuse("an entry's snapshot passes the retained-state cap");
   }
+  std::vector<Range> blocks;
+  for (const std::uint64_t e : shared) {
+    const Range whole{.region = 0, .offset = e * kPagedExtent, .bytes = kPagedExtent};
+    if (!blocks.empty() && blocks.back().offset + blocks.back().bytes == whole.offset) {
+      blocks.back().bytes += whole.bytes;
+    } else {
+      blocks.push_back(whole);
+    }
+  }
+  if (blocks.empty() && pack_extents == 0) return Refuse("an entry's snapshot of no blocks");
   if (options_.before_content_change) {
     if (auto ok = options_.before_content_change(index, true); !ok)
       return std::unexpected(ok.error());
@@ -2731,42 +2803,91 @@ std::expected<catalog::ClaimId, std::string> SlotLifecycle::SnapshotEntry(std::u
   LiveState& source = *slot.stages[0].live;
   std::expected<catalog::ClaimId, std::string> claim =
       [&]() -> std::expected<catalog::ClaimId, std::string> {
-    auto made = FreeHolder(0, {});
-    if (!made) return std::unexpected(made.error());
-    LiveState& holder = **made;
-    // The private part, copied into a region of its own (no block
-    // mapped: the claim holds the shared ones where they are).
-    if (auto copied = holder.Adopt(node_, {.from = &source,
-                                           .shared = {},
-                                           .used = fresh,
-                                           .copies = copies,
-                                           .entry = {},
-                                           .stream = stream_,
-                                           .over_budget = nullptr,
-                                           .count = positions});
+    if (pack_extents == 0) return source.Publish(node_, blocks, positions);
+    // A pack with room for it (its free whole extents), else a fresh
+    // region holder made one.
+    LiveState* pack = nullptr;
+    std::vector<std::size_t> at;
+    const auto find = [&]() {
+      for (auto& holder : pool_[0]) {
+        if (!holder->snapshot_pack() || holder->quarantined()) continue;
+        at = holder->FreeWholeExtents(0, pack_extents);
+        if (at.size() == pack_extents) {
+          pack = holder.get();
+          return;
+        }
+      }
+    };
+    find();
+    if (pack == nullptr) {
+      // Ended entries' pack extents collected first: room in a pack beats
+      // another region on the turn's path.
+      CollectRetired(0);
+      find();
+    }
+    if (pack == nullptr) {
+      auto made = FreeHolder(0, {});
+      if (!made) return std::unexpected(made.error());
+      pack = *made;
+      at = pack->FreeWholeExtents(0, pack_extents);
+      if (at.size() != pack_extents) return Refuse("an entry's snapshot passes its region");
+      pack->set_snapshot_pack(true);
+    }
+    // Its fresh extents, and each packed copy's place in them.
+    std::vector<Range> fresh;
+    for (const std::size_t i : at) {
+      const Range whole{.region = 0, .offset = i * kPagedExtent, .bytes = kPagedExtent};
+      if (!fresh.empty() && fresh.back().offset + fresh.back().bytes == whole.offset) {
+        fresh.back().bytes += whole.bytes;
+      } else {
+        fresh.push_back(whole);
+      }
+    }
+    std::vector<Range> into;
+    std::vector<std::uint64_t> from;
+    into.reserve(packed.size());
+    from.reserve(packed.size());
+    for (const PackedCopy& c : packed) {
+      into.push_back(
+          {.region = 0,
+           .offset = (at[c.pack / kPagedExtent] * kPagedExtent) + (c.pack % kPagedExtent),
+           .bytes = c.bytes});
+      from.push_back(c.offset);
+    }
+    if (auto copied = pack->Adopt(node_, {.from = &source,
+                                          .shared = {},
+                                          .used = fresh,
+                                          .copies = into,
+                                          .entry = {},
+                                          .from_offsets = from,
+                                          .beside_detached = true,
+                                          .stream = stream_,
+                                          .over_budget = nullptr,
+                                          .count = positions});
         !copied) {
-      if (holder.quarantined()) {
+      if (pack->quarantined() && !pack->has_detached()) {
+        // Nothing else in it: released, never used again.
+        pack->set_snapshot_pack(false);
         auto& holders = pool_[0];
-        const auto at = std::ranges::find_if(
-            holders, [&](const std::unique_ptr<LiveState>& h) { return h.get() == &holder; });
-        if (at != holders.end()) {
-          std::unique_ptr<LiveState> retired = std::move(*at);
-          holders.erase(at);
+        const auto found = std::ranges::find_if(
+            holders, [&](const std::unique_ptr<LiveState>& h) { return h.get() == pack; });
+        if (found != holders.end()) {
+          std::unique_ptr<LiveState> retired = std::move(*found);
+          holders.erase(found);
           Retire(std::move(retired));
         }
       }
+      // Holding other entries' parts (untouched: its copies wrote only
+      // the new extents), it stays a pack in the pool, skipped while
+      // quarantined: CollectRetired discards the new extents once that is
+      // safe and collects the others' as they end (retired, they would be
+      // held until teardown, their forks missing).
       return std::unexpected(copied.error());
     }
-    auto published = privates.empty() && blocks.empty()
-                         ? std::expected<catalog::ClaimId, std::string>(
-                               std::unexpected("an entry's snapshot of no blocks"))
-                     : privates.empty()
-                         ? source.Publish(node_, blocks, positions)
-                         : holder.Publish(node_, privates, positions, source, blocks);
-    // The holder lets go of its extents: the claim keeps them, detached
-    // (a retired region, collected once the entry ends); nothing claimed,
-    // they are discarded.
-    auto discarded = holder.DiscardGrowingState(node_);
+    auto published = pack->Publish(node_, fresh, positions, source, blocks);
+    // The pack lets go of its new extents: the claim keeps them, detached
+    // beside its other entries'; nothing claimed, they are discarded.
+    auto discarded = pack->DiscardGrowingState(node_);
     if (!published) return published;
     if (!discarded) {
       (void)node_.Call(

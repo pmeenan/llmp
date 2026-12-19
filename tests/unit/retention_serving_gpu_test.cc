@@ -58,6 +58,7 @@ struct ServerTestAccess {
   static ReclaimWhatIf Plan(Server& s, std::uint64_t needed) {
     return s.PlanReclaim(needed, true, nullptr, {}, /*swap=*/false);
   }
+  static Status MakeRoomForSwap(Server& s, Served& m) { return s.MakeRoomForSwap(m, {}); }
 };
 }  // namespace llmp::runtime
 
@@ -128,6 +129,9 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   }
   // Before the server starts: a fixture's own model settings and options.
   virtual void Tune(cfg::ModelEntry& /*entry*/) {}
+  // Other models configured beside "m" (named "o0", "o1", ...): the first
+  // staged artifact of each list; skipped when one has none staged.
+  virtual std::vector<std::vector<std::string>> Others() const { return {}; }
 
   void SetUp() override {
     // Either Llama 3.2 1B artifact (one state layout); skipped when the
@@ -166,6 +170,24 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
     entry.overrides["max_slots"] = std::int64_t{1};
     Tune(entry);
     config.models.push_back(std::move(entry));
+    const auto others = Others();
+    for (std::size_t i = 0; i < others.size(); ++i) {
+      std::optional<std::string> other;
+      for (const std::string& candidate : others[i]) {
+        if (auto named = llmp::test_support::V1IdNamed(candidate);
+            named && fs::is_directory(store / *named, error)) {
+          other = std::move(named);
+          break;
+        }
+      }
+      if (!other) GTEST_SKIP() << "no staged " << others[i].front() << " v1 artifact in " << store;
+      cfg::ModelEntry more;
+      more.name = std::format("o{}", i);
+      more.artifact = *other;
+      more.overrides["context"] = std::int64_t{4096};
+      more.overrides["max_slots"] = std::int64_t{1};
+      config.models.push_back(std::move(more));
+    }
     server = std::make_unique<rt::Server>(config, roles, options, log);
     const auto started = server->Start(false);
     ASSERT_TRUE(started) << (started ? "" : started.error());
@@ -1321,6 +1343,30 @@ TEST_P(EntryForkGpu, ASnapshotGivesWayToMemoryPressure) {
     EXPECT_EQ(Stats().published, published) << "its snapshot dropped, no entry";
   }
   clear_entries();
+  // R5b4: a scoring batch's room (Server::RelieveRoom) with no idle
+  // conversation to spill drops a held snapshot too, and counts it made.
+  {
+    const std::uint64_t snapshots = llm->entry_snapshots();
+    const auto published = Stats().published;
+    bool relieved = false;
+    std::uint64_t held = 0, after = 0, made = 0;
+    Capture a;
+    auto done = RunWith(ask(13), a, [&](auto&, auto& work, std::size_t) {
+      if (relieved || llm->entry_snapshots() == snapshots || work.terminal()) return;
+      held = occupied();
+      made = server->RelieveRoom(copies / 2, "a test's head rows");
+      after = occupied();
+      relieved = true;
+    });
+    ASSERT_TRUE(relieved) << "the turn ran past its capture";
+    ASSERT_TRUE(done) << done.error().message;
+    EXPECT_FALSE(a.content.empty());
+    EXPECT_GE(held, after + (copies / 2)) << "the held snapshot's copies freed";
+    EXPECT_GE(made, copies / 2) << "what the drop freed is room made";
+    EXPECT_EQ(llm->entry_snapshots(), snapshots + 1);
+    EXPECT_EQ(Stats().published, published) << "its snapshot dropped, no entry";
+  }
+  clear_entries();
   Capture c;
   ASSERT_TRUE(Run(Unrelated(), c));
   EXPECT_EQ(Stats().retained_bytes, 0U);
@@ -1586,7 +1632,7 @@ class EntrySpillGpu : public EntryForkGpu {
 };
 
 TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   ASSERT_NE(server->entry_store(), nullptr) << "the service opens its entry store";
   ASSERT_TRUE(llm->has_entry_store());
   const std::string first = LongMessage();
@@ -1806,7 +1852,7 @@ TEST_P(EntrySpillGpu, AGracefulStopMovesAConversationThatIsItsEntryOntoTheStore)
 // an unclaimed block's writer appends in place unseen by its content
 // generation, catalog.h).
 TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1863,7 +1909,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
 // positions of each K and V tensor (Qwen2.5 0.5B's 8,192 fill no block
 // here, so every block of its entries is private and written).
 TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1902,7 +1948,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
 // stays on the store). Before R5b2d it was asked for its whole
 // footprint: the first entry was deleted for bytes it never wrote.
 TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   if (!std::string_view(GetParam()).starts_with("llama")) {
     GTEST_SKIP() << "its entries fill no whole block here: every block is new";
   }
@@ -1954,7 +2000,7 @@ TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
 // deleted at startup, not adopted to hold S_spill until its restore
 // refuses it.
 TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -1982,7 +2028,7 @@ TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
 // device copy: the entry ends (integrity failure) and the prompt is
 // prefilled from its start.
 TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -2025,7 +2071,7 @@ TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
 // nothing appends in place past them; those rows are zero in the slot, and
 // the entry still restores exactly.
 TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -2096,7 +2142,7 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
 // the entries it spills first: with room for the write-back alone, the
 // entry that outlived its branch is dropped (`spill full`), not written.
 TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -2123,7 +2169,7 @@ TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
 // charge goes back (Server::RefundDeleted) and it is not counted written
 // (D-055), only the newer conversation's write-back and the entry's slots.
 TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   ASSERT_TRUE(server->TearDown());
   config.models.front().overrides["max_slots"] = std::int64_t{2};
   server = std::make_unique<rt::Server>(config, roles, options, log);
@@ -2187,7 +2233,7 @@ TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
 // R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)
 // the take drops the entry, its reason `write budget`; nothing is written.
 TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b4)";
+  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
   ASSERT_TRUE(server->TearDown());
   config.memory.spill_write_gib_per_day = {0, true};
   server = std::make_unique<rt::Server>(config, roles, options, log);
@@ -2274,6 +2320,61 @@ TEST_P(EntryStallGpu, DISABLED_TheTakesDriverStallOnAFewGiBEntry) {
                    : stall_ms * static_cast<double>(1ULL << 30U) / static_cast<double>(written),
       restore_ms);
 }
+
+// R5b4: a swap's room (Server::MakeRoomForSwap) drops a held entry
+// snapshot once the reclaim order falls short, as RelieveRefusedState
+// does, before the swap is refused: another model's incoming closure
+// cannot be made room for while a turn holds its snapshot's copies.
+class EntrySwapRoomGpu : public EntryForkGpu {
+ protected:
+  std::vector<std::vector<std::string>> Others() const override {
+    return {{"llama32-1b-q4_k_m", "llama32-1b-q8_0"}};
+  }
+};
+
+TEST_P(EntrySwapRoomGpu, ASwapsRoomDropsAHeldSnapshotBeforeItRefuses) {
+  if (Own() || !llm->SnapshotEntries()) GTEST_SKIP() << "snapshot contracts only";
+  rt::Served* other = server->Find("o0");
+  ASSERT_NE(other, nullptr);
+  auto& node = server->node();
+  const std::uint64_t budget = node.budget().value();
+  const std::uint64_t snapshots = llm->entry_snapshots();
+  const auto published = Stats().published;
+  auto request = Ask(LongMessage(14));
+  request.max_tokens = 16;
+  bool tried = false;
+  rt::Status room;
+  Capture a;
+  auto done = RunWith(request, a, [&](auto&, auto& work, std::size_t) {
+    if (tried || llm->entry_snapshots() == snapshots || work.terminal()) return;
+    // The budget down to what is claimed (the node clamps it there): the
+    // other model's closure, resident and protected as the incoming one's,
+    // or missing, is short however much the order reclaims.
+    const auto squeezed = node.SetBudget(llmp::base::Bytes(0));
+    ASSERT_TRUE(squeezed);
+    ASSERT_GT(squeezed->value(), 0U);
+    room = rt::ServerTestAccess::MakeRoomForSwap(*server, *other);
+    ASSERT_TRUE(node.SetBudget(llmp::base::Bytes(budget)));
+    tried = true;
+  });
+  ASSERT_TRUE(tried) << "the turn ran past its capture";
+  ASSERT_TRUE(done) << done.error().message;
+  EXPECT_FALSE(a.content.empty());
+  EXPECT_FALSE(room) << "the closure still does not fit";
+  EXPECT_EQ(llm->entry_snapshots(), snapshots + 1) << "taken once, never again";
+  EXPECT_EQ(Stats().published, published) << "the swap's room dropped the snapshot: no entry";
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  EXPECT_EQ(Stats().retained_bytes, 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySwapRoomGpu, ::testing::Values("qwen38-gguf"),
+                         [](const auto& info) {
+                           std::string name = info.param;
+                           std::ranges::replace_if(
+                               name, [](char ch) { return std::isalnum(ch) == 0; }, '_');
+                           return name;
+                         });
 
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntryStallGpu, ::testing::Values("llama32-1b-q4_k_m"),
                          [](const auto& info) {

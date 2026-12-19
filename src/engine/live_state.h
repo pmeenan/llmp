@@ -331,6 +331,13 @@ class LiveState {
     // of another history laid out alike is refused); unnamed, `from`'s
     // live rows are its caller's to vouch for.
     std::span<LiveState* const> sources{};
+    // R5b4: per range of `copies`, the offset it is read from in its source
+    // (a packed snapshot's private part: its cells laid end to end in a
+    // pack, PackSnapshot), or empty: every copy reads where it writes.
+    std::span<const std::uint64_t> from_offsets{};
+    // R5b4: this state is a snapshot pack (its other entries' extents left
+    // to their claims, detached): `used` takes free extents beside them.
+    bool beside_detached = false;
     std::uint32_t stream = 0;
     // If given, whether a refusal was the private extents' growth refused
     // for capacity (Use's `over_budget`): a miss the caller may retry once
@@ -449,6 +456,15 @@ class LiveState {
   // detached, never a block mapped from another): how a retained entry's
   // claim finds its blocks after their branch moved on (R5b2b).
   std::optional<std::pair<std::size_t, std::size_t>> Locate(catalog::ExtentId id) const;
+  // R5b4: up to `want` of `region`'s extents, ascending, that are whole
+  // (a full extent inside the layout's bytes) and free (not used, kept or
+  // detached): where a snapshot pack lays the next entry's cells.
+  std::vector<std::size_t> FreeWholeExtents(std::size_t region, std::size_t want) const;
+  // R5b4: a region holder whose detached extents are snapshot entries'
+  // packed private parts (SlotLifecycle::SnapshotEntry), laid out by
+  // pack offset, not by the stage's layout. Set by its lifecycle.
+  bool snapshot_pack() const { return snapshot_pack_; }
+  void set_snapshot_pack(bool pack) { snapshot_pack_ = pack; }
   // R5b2c: the first `bytes` of own extent (`region`, `extent`) (used
   // or detached; never a block mapped from another) copied to pinned
   // `host` in a job of its own over that extent on `stream` (a retained
@@ -663,6 +679,7 @@ class LiveState {
   std::uint32_t share_bound_ = 0;  // share_bound()
   std::uint64_t guard_scans_ = 0;  // guard_scans()
   std::size_t detached_ = 0;       // has_detached()
+  bool snapshot_pack_ = false;     // snapshot_pack()
   int spill_fd_ = -1;
   // ZeroForReuse zeroed every used extent and nothing has changed since:
   // the next DiscardGrowingState keeps their resident backing.

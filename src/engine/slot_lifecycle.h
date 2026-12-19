@@ -275,6 +275,10 @@ class SlotLifecycle {
   std::vector<catalog::ExtentId> retired_extents() const;
   void CollectRetiredState();
   std::size_t retired_regions(std::size_t stage) const;
+  // R5b4: the snapshot pack regions (LiveState::snapshot_pack), and the
+  // extents their entries' packed private parts hold.
+  std::size_t snapshot_packs() const;
+  std::size_t snapshot_pack_extents() const;
   // How clears left blocks others hold: moved off them, or (the move
   // refused) had their sharers copy them.
   struct ReleaseStats {
@@ -466,8 +470,30 @@ class SlotLifecycle {
   // request ends for the copies and opens again. Refused before any copy
   // when the extents its claim would hold (shared and copied) pass
   // `max_bytes` (the retained-state cap the entry must fit).
+  //
+  // R5b4: the copied part holds the used cells only, packed (PackSnapshot)
+  // into free extents of a pack region several entries share (a region
+  // holder marked LiveState::snapshot_pack, made only when none has room),
+  // not whole extents per tensor tail; ForkEntry reads it back from there,
+  // at the entry's own count only (the packing is that count's).
   std::expected<catalog::ClaimId, std::string> SnapshotEntry(std::uint32_t index,
                                                              std::uint64_t max_bytes = UINT64_MAX);
+  // R5b4: a snapshot entry's private part packed: its copies (ForkCopies'
+  // ranges at the entry's count, ascending) laid end to end in pack space,
+  // each starting on a kPackAlign boundary, split where pack space crosses
+  // an extent (a pack's extents need not be adjacent in its region): pack
+  // byte p lies in the entry's (p / extent)-th pack extent, ascending by
+  // index. SnapshotEntry and ForkEntry both derive it from the count, so
+  // nothing records it.
+  static constexpr std::uint64_t kPackAlign = 256;
+  struct PackedCopy {
+    std::uint64_t offset = 0;  // in the stage's layout
+    std::uint64_t pack = 0;    // in pack space
+    std::uint64_t bytes = 0;
+  };
+  static std::vector<PackedCopy> PackSnapshot(std::span<const Range> copies);
+  // The pack extents `packed` needs.
+  static std::size_t PackedExtents(std::span<const PackedCopy> packed);
   // R5b2c: a retained entry's state as the entry store takes it, from
   // wherever its claim's extents live (as ForkEntry finds them): each
   // extent of its footprint at `sealed` (its own count; one stage of

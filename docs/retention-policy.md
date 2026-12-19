@@ -1241,8 +1241,18 @@ preemption or a yield, which leave the turn no snapshot entry once its
 input's end has passed) drops, and one not yet published (any model's)
 is dropped when the reclaim order falls short, before active work waits
 for capacity, is set aside, borrows the budget back or is refused
-(`Server::RelieveRefusedState`). Under memory pressure it is dropped, not spilled: the entry store
-takes per-position state only (R5b2e's format).
+(`Server::RelieveRefusedState`; since R5b4 a swap's room,
+`MakeRoomForSwap`, and a scoring batch's, `RelieveRoom`, too). Under
+memory pressure it is dropped, not spilled: the entry store takes
+per-position state only (R5b2e's format; snapshot entries on the store
+are R5b5's).
+
+Since R5b4 the copied part is the entry's used cells only, packed into
+free extents of a pack region several entries share
+(`SlotLifecycle::PackSnapshot`; state-block-sharing.md "As built
+(R5b4)"), so an entry's `M_state` charge is its shared blocks plus its
+packed cells rounded up to whole extents once, not one extent per
+tensor tail: the retained-state cap a snapshot must fit counts that.
 
 ## M6 acceptance workload
 

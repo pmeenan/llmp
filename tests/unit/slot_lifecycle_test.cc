@@ -42,6 +42,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3551,8 +3552,8 @@ TEST_F(SnapshotEntryTest, AnEntrySnapshotForksExactlyAtItsCountWhateverItsSource
   Drop();
   EXPECT_EQ(Differs(Read(0), expected), "") << "the source unchanged";
   EXPECT_EQ(slots().live(0, 0).share_bound(), kN) << "its sealed blocks guarded";
-  EXPECT_EQ(slots().retired_extents().size(), 2U)
-      << "the KV tail extent and the recurrent state's, in a region of their own";
+  EXPECT_EQ(slots().retired_extents().size(), 1U)
+      << "the KV tail's cells and the recurrent state, packed into one extent (R5b4)";
   EXPECT_EQ(Residency(), "");
   // The source's next step: rows past the count, its recurrent state
   // rewritten in place.
@@ -3606,6 +3607,295 @@ TEST_F(SnapshotEntryTest, AnEntrySnapshotForksExactlyAtItsCountWhateverItsSource
   slots().CollectRetiredState();
   EXPECT_TRUE(slots().retired_extents().empty()) << "the entry's region collected once it ended";
   EXPECT_EQ(Residency(), "");
+}
+
+// M6 R5b4: a snapshot's private part is its used cells, packed (the KV
+// tail's 808 rows and the recurrent state in one extent, where whole
+// extents took two), into one pack region that several entries share:
+// each forks back exactly, and an ended entry's pack extent takes the
+// next snapshot's, the region never grown.
+TEST_F(SnapshotEntryTest, SnapshotsPackTheirUsedCellsIntoOneSharedRegion) {
+  const auto packed = en::SlotLifecycle::PackSnapshot(
+      std::array{Range{.region = 0, .offset = 2 * kExtent, .bytes = 808 * 512}, State()});
+  ASSERT_EQ(packed.size(), 2U);
+  EXPECT_EQ(packed[1].pack, 808U * 512U) << "laid end to end";
+  EXPECT_EQ(en::SlotLifecycle::PackedExtents(packed), 1U);
+  // Across an extent's end: split there.
+  const auto split = en::SlotLifecycle::PackSnapshot(
+      std::array{Range{.region = 0, .offset = 100, .bytes = kExtent - 1000},
+                 Range{.region = 0, .offset = 3 * kExtent, .bytes = 5000}});
+  ASSERT_EQ(split.size(), 3U);
+  EXPECT_EQ(split[1].pack, (kExtent - 1000 + 255) / 256 * 256);
+  EXPECT_EQ(split[1].pack + split[1].bytes, kExtent);
+  EXPECT_EQ(split[2].offset, split[1].offset + split[1].bytes);
+  EXPECT_EQ(en::SlotLifecycle::PackedExtents(split), 2U);
+
+  // Two sources, two snapshots.
+  const std::array fixed = {State()};
+  std::array<std::vector<std::uint8_t>, 2> expected;
+  std::array<llmp::catalog::ClaimId, 2> claims;
+  for (const std::uint32_t s : {0U, 1U}) {
+    const std::uint32_t n = kN + (s * 100);
+    Select({s});
+    ASSERT_TRUE(slots().ReserveStateThrough(s, n));
+    ASSERT_TRUE(slots().SetPositions(s, n));
+    const std::array kv = {Rows(0, n)};
+    Fill(s, kv, static_cast<std::uint8_t>(0xA1 + s));
+    Fill(s, fixed, static_cast<std::uint8_t>(0xA5 + s));
+    expected[s] = Read(s);
+    Select({s});
+    Hold();
+    auto claim = slots().SnapshotEntry(s);
+    ASSERT_TRUE(claim) << claim.error();
+    claims[s] = *claim;
+    Drop();
+  }
+  EXPECT_EQ(slots().retired_extents().size(), 2U) << "one pack extent each";
+  EXPECT_EQ(slots().snapshot_pack_extents(), 2U);
+  EXPECT_EQ(slots().snapshot_packs(), 1U) << "one pack region, shared";
+  EXPECT_EQ(Residency(), "");
+  // Both sources run on (their tails and recurrent state rewritten), then
+  // clear: each entry forks back exactly.
+  for (const std::uint32_t s : {0U, 1U}) {
+    Select({s});
+    Hold();
+    const std::uint32_t at = slots().positions(s);
+    ASSERT_TRUE(slots().ReserveStateThrough(s, at + 300));
+    ASSERT_TRUE(slots().SetPositions(s, at + 300));
+    const std::array next = {Rows(at, at + 300)};
+    Fill(s, next, 0xD1);
+    Fill(s, fixed, 0xD2);
+    ASSERT_TRUE(slots().Clear(s));
+    Drop();
+  }
+  for (const std::uint32_t s : {0U, 1U}) {
+    const std::uint32_t n = kN + (s * 100);
+    Select({2});
+    Hold();
+    auto forked = slots().ForkEntry(2, claims[s], n, n);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+    Drop();
+    EXPECT_EQ(slots().positions(2), n);
+    EXPECT_EQ(Differs(Read(2), expected[s]), "") << "entry " << s;
+    EXPECT_EQ(Residency(), "");
+  }
+  // The first ends: its pack extent is the next snapshot's (slot 2, now
+  // the second entry's state run on), in the same region.
+  End(claims[0]);
+  slots().CollectRetiredState();
+  EXPECT_EQ(slots().snapshot_pack_extents(), 1U);
+  Select({2});
+  Hold();
+  const std::uint32_t at = slots().positions(2);
+  ASSERT_TRUE(slots().ReserveStateThrough(2, at + 40));
+  ASSERT_TRUE(slots().SetPositions(2, at + 40));
+  const std::array more = {Rows(at, at + 40)};
+  Fill(2, more, 0xE1);
+  Fill(2, fixed, 0xE2);
+  Drop();
+  auto third_expected = Read(2);
+  Select({2});
+  Hold();
+  auto third = slots().SnapshotEntry(2);
+  ASSERT_TRUE(third) << third.error();
+  ASSERT_TRUE(slots().Clear(2));
+  Drop();
+  EXPECT_EQ(slots().snapshot_packs(), 1U) << "the freed pack extent reused";
+  EXPECT_EQ(slots().snapshot_pack_extents(), 2U);
+  // The second entry still forks exactly beside the third.
+  for (const auto& [claim, n, want] : {std::tuple{claims[1], kN + 100, &expected[1]},
+                                       std::tuple{*third, at + 40, &third_expected}}) {
+    Select({0});
+    Hold();
+    auto forked = slots().ForkEntry(0, claim, n, n);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+    Drop();
+    EXPECT_EQ(Differs(Read(0), *want), "");
+  }
+  End(claims[1]);
+  End(*third);
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty()) << "every entry's pack extent collected";
+  EXPECT_EQ(Residency(), "");
+}
+
+// R5b4 review: an entry whose packed part spans pack extents (its KV tail
+// 4,095 rows, 512 bytes short of an extent, and its recurrent state split
+// across the pack extents' boundary), laid into pack extents that are not
+// adjacent (an ended entry's hole and the next free one), forks back
+// exactly: the layout derived from the count matches at both ends.
+TEST_F(SnapshotEntryTest, APackedPartAcrossScatteredPackExtentsForksBackExactly) {
+  constexpr std::uint32_t kLong = (3 * 4096) - 1;
+  const auto packed = en::SlotLifecycle::PackSnapshot(std::array{Rows(2 * 4096, kLong), State()});
+  ASSERT_EQ(packed.size(), 3U) << "the state split at the pack extent's end";
+  ASSERT_EQ(en::SlotLifecycle::PackedExtents(packed), 2U);
+  const std::array fixed = {State()};
+  const auto snapshot = [&](std::uint32_t s, std::uint32_t n, std::uint8_t value) {
+    Select({s});
+    EXPECT_TRUE(slots().ReserveStateThrough(s, n));
+    EXPECT_TRUE(slots().SetPositions(s, n));
+    // Each extent's rows their own value: a piece read from the wrong
+    // place shows.
+    for (std::uint32_t from = 0; from < n; from += 4096) {
+      const std::array kv = {Rows(from, std::min(n, from + 4096))};
+      Fill(s, kv, static_cast<std::uint8_t>(value + (from / 4096)));
+    }
+    Fill(s, fixed, static_cast<std::uint8_t>(value + 8));
+    auto expected = Read(s);
+    Select({s});
+    Hold();
+    auto claim = slots().SnapshotEntry(s);
+    EXPECT_TRUE(claim) << (claim ? "" : claim.error());
+    Drop();
+    return std::pair{claim.value_or(llmp::catalog::ClaimId{}), expected};
+  };
+  // A: one pack extent (index 0); B: two (1 and 2).
+  const auto [a, a_state] = snapshot(0, kN, 0x10);
+  const auto [b, b_state] = snapshot(1, kLong, 0x30);
+  ASSERT_TRUE(a.valid() && b.valid());
+  EXPECT_EQ(slots().snapshot_pack_extents(), 3U);
+  // A ends: C's two pack extents are A's hole and the next free one.
+  End(a);
+  slots().CollectRetiredState();
+  const auto [c, c_state] = snapshot(2, kLong, 0x50);
+  ASSERT_TRUE(c.valid());
+  EXPECT_EQ(slots().snapshot_packs(), 1U);
+  EXPECT_EQ(slots().snapshot_pack_extents(), 4U);
+  // The sources run on and clear: only the packs hold the private parts.
+  for (const std::uint32_t s : {1U, 2U}) {
+    Select({s});
+    Hold();
+    Fill(s, fixed, 0xEE);
+    ASSERT_TRUE(slots().Clear(s));
+    Drop();
+  }
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  for (const auto& [claim, want] : {std::pair{b, &b_state}, std::pair{c, &c_state}}) {
+    Select({0});
+    Hold();
+    auto forked = slots().ForkEntry(0, claim, kLong, kLong);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+    Drop();
+    EXPECT_EQ(Differs(Read(0), *want), "");
+    EXPECT_EQ(Residency(), "");
+  }
+  End(b);
+  End(c);
+  Select({0});
+  Hold();
+  ASSERT_TRUE(slots().Clear(0));
+  Drop();
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+// R5b4 review: a full pack whose entry ended (its extent not yet
+// collected) takes the next snapshot there, not in another region: the
+// ended entry's extent is collected before a pack is made.
+TEST_F(SnapshotEntryTest, AFullPackTakesAnEndedEntrysExtentBeforeAnotherRegion) {
+  const std::size_t whole = slots().layout(0).bytes / kExtent;
+  ASSERT_GE(whole, 2U);
+  const std::array fixed = {State()};
+  std::vector<llmp::catalog::ClaimId> claims;
+  std::vector<std::vector<std::uint8_t>> expected;
+  std::uint32_t n = 0;
+  const auto snapshot = [&](std::uint32_t to, std::uint8_t value) {
+    Select({0});
+    ASSERT_TRUE(slots().ReserveStateThrough(0, to));
+    ASSERT_TRUE(slots().SetPositions(0, to));
+    const std::array kv = {Rows(n, to)};
+    Fill(0, kv, value);
+    Fill(0, fixed, static_cast<std::uint8_t>(value + 1));
+    n = to;
+    expected.push_back(Read(0));
+    Select({0});
+    Hold();
+    auto claim = slots().SnapshotEntry(0);
+    ASSERT_TRUE(claim) << claim.error();
+    claims.push_back(*claim);
+    Drop();
+  };
+  // One pack extent each (a tail under 4,096 rows and the state), until
+  // the pack's whole extents are all taken.
+  for (std::size_t k = 0; k < whole; ++k) {
+    snapshot(kN + static_cast<std::uint32_t>(100 * k), static_cast<std::uint8_t>(0x10 + (2 * k)));
+  }
+  ASSERT_EQ(claims.size(), whole);
+  ASSERT_EQ(slots().snapshot_packs(), 1U);
+  ASSERT_EQ(slots().snapshot_pack_extents(), whole);
+  // The second ends, nothing collects it; the next snapshot takes its
+  // extent in the same pack.
+  End(claims[1]);
+  snapshot(n + 100, 0x70);
+  ASSERT_EQ(claims.size(), whole + 1);
+  EXPECT_EQ(slots().snapshot_packs(), 1U) << "no other region made while one held an ended entry";
+  EXPECT_EQ(slots().snapshot_pack_extents(), whole);
+  EXPECT_EQ(Residency(), "");
+  // The first and the newest fork back exactly beside each other.
+  for (const std::size_t k : {std::size_t{0}, whole}) {
+    const std::uint32_t at = kN + static_cast<std::uint32_t>(100 * (k == 0 ? 0 : whole));
+    Select({1});
+    Hold();
+    auto forked = slots().ForkEntry(1, claims[k], at, at);
+    ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+    Drop();
+    EXPECT_EQ(Differs(Read(1), expected[k]), "") << "entry " << k;
+  }
+  for (std::size_t k = 0; k <= whole; ++k) {
+    if (k != 1) End(claims[k]);
+  }
+  for (const std::uint32_t s : {0U, 1U}) {
+    Select({s});
+    Hold();
+    ASSERT_TRUE(slots().Clear(s));
+    Drop();
+  }
+  slots().CollectRetiredState();
+  EXPECT_TRUE(slots().retired_extents().empty());
+  EXPECT_EQ(Residency(), "");
+}
+
+// R5b4 review: a packed entry's layout is its own count's, so a shorter
+// fork (which a per-position layout otherwise allows) would read its pack
+// at the shorter count's offsets: another extent's rows. It is refused.
+TEST_F(EntryForkTest, APackedSnapshotEntryForksOnlyAtItsOwnCount) {
+  Select({0});
+  ASSERT_TRUE(slots().ReserveStateThrough(0, kN));
+  ASSERT_TRUE(slots().SetPositions(0, kN));
+  for (std::uint32_t from = 0; from < kN; from += 4096) {
+    const std::array kv = {Rows(from, std::min(kN, from + 4096))};
+    Fill(0, kv, static_cast<std::uint8_t>(0xA1 + (from / 4096)));
+  }
+  const auto whole = Read(0);
+  Select({0});
+  Hold();
+  auto claim = slots().SnapshotEntry(0);
+  ASSERT_TRUE(claim) << claim.error();
+  Drop();
+  ASSERT_EQ(slots().snapshot_pack_extents(), 1U);
+  Select({0, 1});
+  Hold();
+  auto shorter = slots().ForkEntry(1, *claim, 5000, kN);
+  EXPECT_FALSE(shorter) << "never the pack read at another count's offsets";
+  Drop();
+  EXPECT_EQ(slots().positions(1), 0U);
+  EXPECT_TRUE(slots().usable(1));
+  Select({0, 1});
+  Hold();
+  auto forked = slots().ForkEntry(1, *claim, kN, kN);
+  ASSERT_TRUE(forked) << llmp::test_support::Failed(forked).value_or("");
+  Drop();
+  EXPECT_EQ(Differs(Read(1), whole), "");
+  EXPECT_EQ(Residency(), "");
+  End(*claim);
 }
 
 // A conversation's next turn as a new conversation: a branch forked from

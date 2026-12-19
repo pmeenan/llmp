@@ -888,10 +888,66 @@ first inter-token interval takes it (47.1 against 30.1 ms, +17.1; 70.6
 against 47.6 ms, +23.0) and the whole turn grows by 26.8 and 47.3 ms; a
 short follow-up turn, itself publishing, shows the same interval cost
 (+15.6, +22.5 ms) and a first token 4.9 and 4.7 ms later. The snapshot
-call itself averages 12.1 ms (Qwen3.8) and 18.2 ms (DeepSeek). Its private part is
+call itself averages 12.1 ms (Qwen3.8) and 18.2 ms (DeepSeek). Its private part was
 whole 2 MiB extents per tensor tail (146 MiB a Qwen3.8 entry at 5,000
-tokens, 342 MiB a DeepSeek V4 one at 20,005); copying only the used
-cells, and pooling holder regions, are R5b4's.
+tokens, 342 MiB a DeepSeek V4 one at 20,005) until R5b4, below.
+
+**As built (R5b4, 2026-12-19): packed snapshot entries; swap and scoring
+room drop held snapshots.** *Packed.* A snapshot entry's private part is
+its used cells, not whole extents: `SlotLifecycle::PackSnapshot` lays
+`ForkCopies`' ranges at the entry's count end to end in pack space (each
+from a 256-byte boundary, split where pack space crosses an extent), and
+`SnapshotEntry` copies them into that many free whole extents of a *pack*,
+a region holder marked `LiveState::snapshot_pack` that several entries
+share (`LiveState::FreeWholeExtents`; `Adopt` with `beside_detached`,
+its earlier entries' extents left detached to their claims, and
+`from_offsets`: each copy read at its layout offset and written at its
+pack place). The claim holds the shared blocks and the pack extents;
+the retained-state cap counts those. `ForkEntry` tells a pack's extents
+from blocks laid out by the stage (a claimed extent `Locate`d in a
+pack), derives the same packing from the count (nothing records it; an
+entry whose pack extents are not its count's is refused, as is a fork at
+any other count, even of a per-position layout) and copies each piece
+back from its pack place (`from_offsets`) beside the mapped blocks. A pack is made only when none has room, ended entries' extents
+collected first (`FreeHolder`, then marked; `FreeHolder` handing an empty pack out for other use clears the
+mark); one emptied pack stays besides the free regions `CollectRetired`
+keeps, so the next snapshot does not reserve, register and pin a region
+on its turn's first step. An ended entry's pack extents are collected
+as any detached block (`CollectDetached`) and taken by the next. A pack
+quarantined by a failed copy into it stays in the pool while it holds
+other entries' parts (skipped until a collection discards the new
+extents), never retired with them. *Room.*
+A swap's room (`Server::MakeRoomForSwap`) and a scoring batch's
+(`Server::RelieveRoom`) drop every model's unpublished entry snapshots
+once the reclaim order (or the idle conversations' spill) falls short,
+as `RelieveRefusedState` does, before the swap is refused or the batch
+short: a swap could answer 503 while another model's turn held one. What
+the drop freed counts as made (`RelieveRoom`), and the swap sizes again.
+Tests: `SnapshotEntryTest.SnapshotsPackTheirUsedCellsIntoOneSharedRegion`
+(fake backend: the packing's offsets and splits; two entries' tails and
+recurrent states one pack extent each in one pack, each forked back
+byte-exact after both sources ran on and cleared; an ended entry's pack
+extent taken by a third snapshot, the pack never grown);
+`EntryForkGpu.ASnapshotGivesWayToMemoryPressure` (a scoring batch's
+room with no idle conversation drops the held snapshot and counts it
+made) and `EntrySwapRoomGpu.ASwapsRoomDropsAHeldSnapshotBeforeItRefuses`
+(Qwen3.8 beside Llama 3.2 1B: the swap's room drops the turn's snapshot
+before refusing); from the adversarial review:
+`APackedPartAcrossScatteredPackExtentsForksBackExactly` (a packed part
+split across non-adjacent pack extents forks back exactly), and, each
+failing without its fix, `EntryForkTest.APackedSnapshotEntryForksOnlyAtItsOwnCount`
+(a shorter fork refused, never read at the shorter count's offsets) and
+`AFullPackTakesAnEndedEntrysExtentBeforeAnotherRegion` (a full pack's
+ended entry collected before another region is made). Measured on GB10 (the same tests as R5b3's, ABBA,
+medians): the private part is 90 MiB (45 extents) for Qwen3.8 GGUF at
+5,000 tokens and 244 MiB (122) for DeepSeek V4 at 20,005, against 146 and
+342 MiB; the snapshot call averages 9.4 and 16.2 ms (12.1, 18.2); the
+first inter-token interval's cost is +13.5 ms on Qwen3.8 (43.8 against
+30.3 ms; R5b3 +17.1) and unchanged on DeepSeek V4 (+22.8 ms: 70.5
+against 47.7; R5b3 +23.0). What is left of it there is not the copy's
+bytes (244 MiB device to device is about a millisecond on GB10) nor the
+region (pooled); where it goes (the drained pipelined step, the
+request's end and reopening, the closures' refresh) is unmeasured.
 
 ### Operations
 
@@ -1085,4 +1141,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R5b2f2 | The rest of the per-slot conversations onto the store (drafter stages and snapshot contracts after R5b3, state past or without an entry, paused requests, swap and eviction write-backs at their commit points), then the per-slot files and D-105's record retired (one durable format); a block two resident holders share credited when both spill in one take; R5b2f1's review residuals (forks of file-spilled sources, cohort-room pricing, the mover's own file in its room, shared-prefix entries, a file-restored move's GPU test) | LLM, CORE | R5b2f1, R5b3 |
 | R3e3 | In-request owner rewinds traced (no product path writes below the share bound; the guard's refusal stays the answer, the requirements for a future in-request move recorded); DeepSeek V4's compressed contract verified under peer forks and moves (its models test); its entries' adoption (snapshot contracts) follows | LLM | R3e2b |
 | R5b3 | Snapshot entries: a one-stage snapshot contract's (Qwen3.8 hybrid, DeepSeek V4's compressed ring) turn snapshots its state at the input's end (`SlotLifecycle::SnapshotEntry`: shared blocks claimed in place, `ForkCopies` copied once into a region holder, one claim over both), published `own` with its count and forked at exactly that count; nested forks across regions (`Adoption::sources`) | LLM, CORE | R5b2b, R3e3 |
-| R5b4 | Drafter stages (per-stage claims), shared-prefix checkpoints as entries over blocks (`PublishPrefix`), snapshot entries on the entry store (spill and restore of the holder's private part) | LLM, CORE | R5b3, R5b2e |
+| R5b4 | Snapshot entries' private part packed as used cells into shared pack regions (`PackSnapshot`, `Adoption::from_offsets`/`beside_detached`), one empty pack kept; a swap's and a scoring batch's room drop held entry snapshots | LLM, CORE | R5b3, R5b2e |
+| R5b5 | Drafter stages (per-stage claims), shared-prefix checkpoints as entries over blocks (`PublishPrefix`), snapshot entries on the entry store (spill and restore of the packed private part) | LLM, CORE | R5b4 |

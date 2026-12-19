@@ -1695,6 +1695,17 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
   // The last sizing's numbers, for the refusal (counts and bytes only).
   catalog::Occupancy seen{};
   std::uint64_t short_by = 0;
+  // Unpublished entry snapshots (R5b3) go once the reclaim order falls
+  // short, before the swap is refused (RelieveRefusedState's rule): what
+  // dropping them frees shows in the next round's sizing.
+  bool snapshots_dropped = false;
+  const auto drop_snapshots = [&]() {
+    if (snapshots_dropped) return false;
+    snapshots_dropped = true;
+    if (DropHeldEntrySnapshots() == 0) return false;
+    progress = RoomProgress{};
+    return true;
+  };
   for (;;) {
     std::uint64_t need = 0;
     std::uint64_t credit = 0;
@@ -1759,7 +1770,10 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
       }
       release_tail_.reset();
     }
-    if (!progress.Shrank(need - credit)) break;
+    if (!progress.Shrank(need - credit)) {
+      if (drop_snapshots()) continue;
+      break;
+    }
     const auto selected_before = pending == nullptr ? 0 : pending->selected.size();
     // What the swap itself evicts (`out`, credited above) is protected: the
     // order neither offers it again (a weight selected twice would be
@@ -1767,7 +1781,10 @@ Status Server::MakeRoomForSwap(Served& m, std::span<const catalog::ExtentId> out
     // graphs untried) nor releases it ahead of the swap.
     const auto freed = Reclaim(need - credit, false, "a swap's incoming model", &m, std::nullopt,
                                false, nullptr, 0, out, pending);
-    if (freed == 0 && (pending == nullptr || pending->selected.size() == selected_before)) break;
+    if (freed == 0 && (pending == nullptr || pending->selected.size() == selected_before)) {
+      if (drop_snapshots()) continue;
+      break;
+    }
   }
   const Served* const outgoing = resident();
   const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
@@ -1925,17 +1942,33 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
       rates.restore_rate = static_cast<double>(s.restored_bytes) / s.restore_seconds;
     owners.push_back({.model = &model, .owner = i, .rates = rates});
   }
-  if (owners.empty()) return landed;
+  const auto past = [over](std::uint64_t made) { return made > over ? made - over : 0; };
+  // Unpublished entry snapshots (R5b3) go when the idle conversations
+  // cannot cover the ask (RelieveRefusedState's rule: before active work
+  // waits or is refused); what dropping them freed counts as made, and
+  // the idle conversations are asked for the rest.
+  std::uint64_t dropped = 0;
   // Each within the spill budget's room as it stands: no spilled
   // conversation deleted, no turn checkpoint trimmed for it (D3a-k).
-  const std::uint64_t spilled_now = SpilledBytes({});
-  const std::uint64_t checkpoints = TurnCheckpointBytes();
-  const auto victims = RoomVictims(owners, ask, [&](std::uint64_t bytes) {
-    return TurnCheckpointFits(spill_budget_, spilled_now, checkpoints, bytes);
-  });
+  const auto pick = [&](std::uint64_t bytes) -> std::vector<RoomVictim> {
+    if (owners.empty() || bytes == 0) return {};
+    const std::uint64_t spilled_now = SpilledBytes({});
+    const std::uint64_t checkpoints = TurnCheckpointBytes();
+    return RoomVictims(owners, bytes, [&](std::uint64_t b) {
+      return TurnCheckpointFits(spill_budget_, spilled_now, checkpoints, b);
+    });
+  };
+  auto victims = pick(ask);
+  bool dropped_snapshots = false;
+  if (victims.empty()) {
+    dropped = DropHeldEntrySnapshots();
+    dropped_snapshots = true;
+    if (dropped >= ask) return landed + past(dropped);
+    victims = pick(ask - dropped);
+  }
   if (victims.empty()) {
     ++reclaims_short_;
-    return landed;
+    return landed + past(dropped);
   }
   reclaiming_ = true;
   struct Guard {
@@ -1948,13 +1981,18 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
     ~Guard() { active = false; }
   } guard{reclaiming_};
   const std::uint64_t spilled = SpillForRoom(victims);
-  const std::uint64_t made = landed + (spilled > over ? spilled - over : 0);
+  if (!dropped_snapshots && spilled < ask) {
+    dropped = DropHeldEntrySnapshots();
+  }
+  const std::uint64_t freed = spilled > UINT64_MAX - dropped ? UINT64_MAX : spilled + dropped;
+  const std::uint64_t made = landed + past(freed);
   const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
   // Counts and bytes only (D-014).
   Log(std::format(
       "room for {}: {:.1f} MiB short ({:.1f} MiB landed from a release tail, {:.1f} MiB occupied "
-      "past the budget); {} idle conversations chosen, {:.1f} MiB freed{}",
-      why, mib(short_of), mib(landed), mib(over), victims.size(), mib(spilled),
+      "past the budget); {:.1f} MiB of entry snapshots dropped; {} idle conversations chosen, "
+      "{:.1f} MiB freed{}",
+      why, mib(short_of), mib(landed), mib(over), mib(dropped), victims.size(), mib(spilled),
       made < needed ? "; short (a spill failed, or freed less than its state counted)" : ""));
   if (spilled != 0) platform::ReleaseFreeHeap();
   return made;
