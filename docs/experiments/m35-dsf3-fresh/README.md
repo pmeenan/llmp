@@ -159,3 +159,15 @@ ran on main `999a6d8f`. The default arm reproduced 0.01003 in every cell.
 So the default does not lose accuracy on this record. Equally accurate attention lands anywhere in at least
 0.0023-0.0113, and the two comparison arms sampled 0.0027-0.0044 of that range, so their D + S (0.00714)
 under-samples it here. Re-deriving or re-gating the bound is the owner's decision; this slice changed neither.
+
+## F74b (M6 fix batch 13, owner ruling 2026-12-19): closer to the truth than llama.cpp passes
+
+Owner ruling, not a bound change: the fresh gates apply AGENTS.md rule 11's "closer to truth than the
+reference passes". A fresh cell outside its DSF-3 bound passes when its distance from the F32 truth is no
+larger than llama.cpp's own distance from that truth on that record (the `llama_dL` each `DSF3-RECORD` line
+prints), as the older Clef gates' `PassesQuality` already does. The DSF-3 bound stays the first test and
+`bounds-spread.json` is unchanged. `RunFresh` (both fresh tests) prints one `DSF3-PASS` line per cell naming
+which way it passed. Spark job `m6-fb13-gpu` (spark, the fix-batch tree on main `3760f43a`): both pass.
+Every Clef-Flash Q8_0 text cell is within its bound. Image 2 (0.01003 in all five of its cells, bound 0.00714)
+passes the second way, against llama.cpp's 0.01722 from the same truth. Every other image cell is within
+its bound.

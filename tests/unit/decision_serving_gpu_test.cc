@@ -1283,8 +1283,9 @@ class DecisionServingGpu : public ::testing::Test {
   // Each fresh record alone and in the compositions the arm's own test runs, against the
   // same-weights F32 truth: every cell within bounds-spread.json's per-case bound (written
   // from the comparison arms' implementation spread before the default's run; the DSF-3
-  // prereg), or with LLMP_DSF3_ARM set (an arm run that writes those bounds) printed only.
-  // llama.cpp's distance from the truth is printed as a diagnostic.
+  // prereg) or, outside it, no farther from the truth than llama.cpp's answers on that
+  // record (owner ruling F74b); with LLMP_DSF3_ARM set (an arm run that writes those
+  // bounds) printed only. Each cell prints which way it passed.
   void RunFresh(std::string_view key, const std::vector<std::vector<std::size_t>>& batches) {
     const bool arm_run = std::getenv("LLMP_DSF3_ARM") != nullptr;  // NOLINT(concurrency-mt-unsafe)
     std::expected<Bounds, std::string> bounds = std::unexpected("arm run");
@@ -1326,10 +1327,22 @@ class DecisionServingGpu : public ::testing::Test {
         const std::size_t c = cell[i];
         PrintCell(key, CellName(cell), c, (*out)[i]);
         if (arm_run) continue;
+        // The DSF-3 bound first; outside it, the owner's ruling (F74b, 2026-12-19; AGENTS.md
+        // rule 11, "closer to truth than the reference passes", as PassesQuality's arms): a
+        // cell no farther from the F32 truth than llama.cpp's own answers on that record
+        // (its `llama_dL`) passes. The bound is unchanged; this is a second way to pass.
         const double d = WorstOf((*out)[i], cases_[c].f32);
-        EXPECT_LE(d, bounds->ProbabilityOf(c))
-            << "case " << c << " in " << CellName(cell) << " against the F32 truth (llama.cpp's "
-            << WorstBetween(cases_[c].truth, cases_[c].f32) << ")";
+        const double bound = bounds->ProbabilityOf(c);
+        const double llama = WorstBetween(cases_[c].truth, cases_[c].f32);
+        const char* verdict = d <= bound ? "within the DSF-3 bound, passes"
+                              : d <= llama
+                                  ? "outside the DSF-3 bound, no farther than llama.cpp, passes"
+                                  : "outside the DSF-3 bound, farther than llama.cpp, fails";
+        std::printf("DSF3-PASS set=%s cell=%s case=%zu dT=%.6g bound=%.6g llama_dL=%.6g: %s\n",
+                    std::string(key).c_str(), CellName(cell).c_str(), c, d, bound, llama, verdict);
+        EXPECT_TRUE(d <= bound || d <= llama)
+            << "case " << c << " in " << CellName(cell) << " against the F32 truth: " << d
+            << " outside the DSF-3 bound " << bound << " and farther than llama.cpp's " << llama;
       }
     }
   }

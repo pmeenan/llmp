@@ -943,6 +943,13 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                 bool kept_resume = false, bool reload_weights = false,
                 std::uint32_t corpus_chunk_rows = 7) {
   const bool reference_quality = corpus && corpus_chunk_rows == 128;
+  // Corpus256 (F23, M6 fix batch 13): the passage is the first 256 IDs of the committed
+  // ExLlamaV3 reference fixture (exl3_reference/{40,45}.json, D2's passage100004), scored
+  // in eight-row chunks and judged against that reference's NLLs for the same 255 targets
+  // (causal: the reference's prefix rows score exactly these histories). The original
+  // corpus256.i32le was lost (RE-113) and its selection was never recorded.
+  const bool corpus256 = corpus && corpus_chunk_rows == 8;
+  const bool against_reference = reference_quality || corpus256;
   ASSERT_TRUE(corpus_chunk_rows == 7 || (corpus && corpus_chunk_rows == 8) || reference_quality);
   const ts::CorpusScoreLimits score_limits{
       kVocab, corpus_chunk_rows, reference_quality ? 128 * 1024 * 1024U : 64 * 1024 * 1024U};
@@ -957,20 +964,12 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   std::uint32_t token_rows = full ? 161 : 145;
   ASSERT_TRUE(corpus || lifecycle);
   const auto runtime_plans = (full || corpus) ? kFullRuntimePlans : kRuntimePlans;
-  auto ids_path =
-      Env(corpus ? (corpus_chunk_rows == 8 ? "LLMP_EXL3_CORPUS256_IDS" : "LLMP_QWEN2_CORPUS_IDS")
-                 : "LLMP_EXL3_SCREEN_IDS");
-  if (ids_path.empty()) {
-    ids_path = ts::Qwen2OraclePath(
-        corpus ? (corpus_chunk_rows == 8 ? "corpus256.i32le" : "natural-43.i32le")
-               : "exl3-screen-ids.i64le");
-  }
+  auto ids_path = Env(corpus ? "LLMP_QWEN2_CORPUS_IDS" : "LLMP_EXL3_SCREEN_IDS");
+  if (ids_path.empty())
+    ids_path = ts::Qwen2OraclePath(corpus ? "natural-43.i32le" : "exl3-screen-ids.i64le");
   ASSERT_FALSE(ids_path.empty());
-  if (corpus && corpus_chunk_rows == 8 && !reference_quality) {
-    // An absent model is reported as such before a lost reference input.
-    LLMP_SKIP_UNLESS_PUBLISHED(mixed_rate ? "qwen2-exl3-4.5" : "qwen2-exl3-4.0");
-    if (const auto lost = ts::LostReferenceInput(ids_path); !lost.empty()) GTEST_SKIP() << lost;
-  }
+  // An absent model is reported as such before the domain checks.
+  if (corpus256) LLMP_SKIP_UNLESS_PUBLISHED(mixed_rate ? "qwen2-exl3-4.5" : "qwen2-exl3-4.0");
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available.has_value()) << "unknown physical availability";
   ASSERT_TRUE(FitsDomain(*available)) << "the complete domain and driver margin do not fit";
@@ -995,7 +994,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   ASSERT_TRUE(payment.has_value());
   ASSERT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), occupied + kHostAllowance);
   std::expected<std::string, std::string> ids_read;
-  if (reference_quality) {
+  if (against_reference) {
     const auto fixture =
         fs::path(Env("LLMP_TEST_DATA")) / "exl3_reference" / (mixed_rate ? "45.json" : "40.json");
     auto text = Read(fixture.string(), 65536, false);
@@ -1021,6 +1020,10 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       ASSERT_TRUE(value && std::isfinite(*value) && *value >= 0);
       reference_nll.push_back(*value);
     }
+    if (corpus256) {
+      bytes.resize(256 * 4);
+      reference_nll.resize(255);
+    }
     ids_read = std::move(bytes);
   } else {
     ids_read = Read(ids_path, corpus ? 1024 : kTokenLimit, !corpus);
@@ -1028,12 +1031,10 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   ASSERT_TRUE(ids_read.has_value()) << ids_read.error();
   life->tokens_bytes = std::move(*ids_read);
   if (corpus) {
-    auto seal = Env(corpus_chunk_rows == 8 ? "LLMP_EXL3_CORPUS256_IDS_SHA256"
-                                           : "LLMP_QWEN2_CORPUS_IDS_SHA256");
+    auto seal = corpus256 ? std::string() : Env("LLMP_QWEN2_CORPUS_IDS_SHA256");
     if (seal.empty()) {
-      seal = corpus_chunk_rows == 8
-                 ? "095ed5e255b9d67baa66c1a2e08b37c21ccf03631a35fc4dff292575b6b14942"
-                 : "1b1c01818993d60cad3b4046c2ba22c24d81af32434fc65977a3faf12a4a9e40";
+      seal = corpus256 ? "1c69e34138fa77ed510fd4c8a87e43e1c123c0d7fd80c95776631d5d5a5c347e"
+                       : "1b1c01818993d60cad3b4046c2ba22c24d81af32434fc65977a3faf12a4a9e40";
     }
     ASSERT_EQ(seal.size(), 64U);
     if (!reference_quality) ASSERT_EQ(Hash(life->tokens_bytes), seal);
@@ -1531,7 +1532,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         report << score.document << ',' << score.slot << ',' << score.position << ','
                << score.target << ',' << score.nll << '\n';
       }
-      if (reference_quality) {
+      if (against_reference) {
         if (life->corpus_score_count != reference_nll.size())
           return std::unexpected("independent reference target coverage differs");
         double truth_sum = 0, absolute_sum = 0, maximum = 0;
@@ -1548,7 +1549,8 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         const auto targets = static_cast<double>(reference_nll.size());
         EXPECT_LE(std::abs(result.total_nll - truth_sum) / targets, 0.01);
         // Conservative floor of D2's predeclared per-rate bounds (0.00563/0.00561),
-        // fixed before reading this candidate's scores; never derived from them.
+        // fixed before reading this candidate's scores; never derived from them. Corpus256
+        // keeps the same bounds (written before its first run, F23).
         EXPECT_LE(absolute_sum / targets, 0.0056);
         EXPECT_LE(maximum, 0.5);
         testing::Test::RecordProperty("reference_mean_nll", std::to_string(truth_sum / targets));
@@ -2057,7 +2059,8 @@ TEST(ComponentRunnerExl3Gpu, Optimized40OFixedTeacherCorpusScoresEveryTarget) {
 TEST(ComponentRunnerExl3Gpu, Optimized45OFixedTeacherCorpusScoresEveryTarget) {
   RunControl(false, true, true, false, true);
 }
-// Each independently sealed passage starts with fresh state and scores 255 targets.
+// The first 256 IDs of the ExLlamaV3 fixture's passage from fresh state, eight-row chunks, 255
+// targets against ExLlamaV3's own NLLs (F23).
 TEST(ComponentRunnerExl3Gpu, Corpus256Scores40G) {
   RunControl(false, true, false, false, false, {}, false, false, 8);
 }

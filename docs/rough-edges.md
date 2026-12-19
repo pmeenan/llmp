@@ -28,6 +28,23 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-156: The frozen 40O EXL3 profile scores the first target of a fresh eight-row chunk 0.0955 nats from ExLlamaV3  (2026-12-19, status: open)
+
+Environment: `spark` (GB10), main `3760f43a` plus M6 fix batch 13, `spark-native` narrowed to sm_121;
+`qwen2-exl3-4.0`/`-4.5` imported for the run (v1 `cc8cd682…`, `37ecc9d8…`).
+With `corpus256.i32le` lost (RE-113), `ComponentRunnerExl3Gpu.Corpus256Scores*` were re-pinned to the
+first 256 IDs of the committed ExLlamaV3 fixture and judged against its NLLs for those 255 targets, with
+D2's bounds written before the run (paired mean |dNLL| <= 0.0056, max <= 0.5, |mean sum| <= 0.01; D2
+registered them for 802 targets of the production path at 128-row chunks). Jobs `m6-fb13-exl3`,
+`m6-fb13-diag`. 40G 0.00547, 45G 0.00531 and 45O 0.00518 pass; 40O fails at 0.00578. Its target 0
+(one-token context, the first row of the first chunk, truth 14.053) is 0.0955 off; its other 254
+targets average 0.00543. 40G, 45O and the production 128-row path are within 0.017 on that target.
+Production at 128 rows on the same 255 targets is 0.00527. 40O at 8 rows and at 128 rows differ by
+0.00574 per target. 40O is M3.6's frozen pinned selection (`FrozenCache::k40O`, `exl3.pinned.40o.*`),
+not what serving selects. Open: find which 40O operation moves row 0 (diff per op against 40G on
+that row) and fix it. The bound stays: no post-hoc change. Whether D2's 802-target bound is the
+right predeclared bound for a 255-target subset at another chunk size is the owner's call.
+
 ## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: open)
 
 **Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121; main `999a6d8fb` and M6 P5's tree
@@ -1138,8 +1155,17 @@ within a second of each other, shortly after the M3.5 closeout, which fits one
 cleanup run over both hosts; no job record survives to prove what removed them.
 Expected: `references/` is a standing store that no slice or milestone cleanup touches.
 
-Still lost: `qwen2-oracles/corpus256.i32le` (pinned `095ed5e2`, no recorded offset);
-`ComponentRunnerExl3Gpu.Corpus256Scores*` skip as `reference input lost` while it is absent.
+Still lost: `qwen2-oracles/corpus256.i32le` (pinned `095ed5e2`, no recorded offset). M6 fix
+batch 13 could not reconstruct it: the first 256 Qwen2.5 tokens (the fixture's own
+`tokenizer.json`, `c0382117…`) from every character offset of the M3.6 baseline corpus
+(`55381941…`, rebuilt from `1facc957`), or a 255-token prefix plus a token cut short, never hash to
+`095ed5e2`; the same search finds `natural-43` at its recorded byte 403006. So
+`Corpus256Scores*` now take the first 256 IDs of the committed ExLlamaV3 fixture
+(`exl3_reference/{40,45}.json`, D2's passage 100004; IDs `1c69e341…`) and are judged against that
+reference's NLLs for the same 255 targets under D2's bounds (see RE-156).
+Also still lost (open as M6 F76): the Gemma 4 `m35-p3a3-gemma4-{26,31}-hfq` and `-hf2qat` encoder
+goldens (`VisionEncoderGpuGemma4`'s quick-GELU and QAT/Google truths; `-hf` is read by no test),
+and `qwen-q4-head/operand-fixture-v3` with its parent artifacts and `qwen-device-masks/inputs`.
 Restored 2026-12-17 (M6 F23): `qwen-image-2.1/native/ref1`, regenerated on `spark` by the
 committed recipe (`docs/experiments/qwen-image-native/README.md`: the unmodified
 `image-reference/Dockerfile` rebuilt as `llmp-image-reference:20260922`, image ID
@@ -1160,7 +1186,7 @@ absent` before) and fails 6 of 7 cases at current main (`~/src/llmp-m6-mb`; the 
 differs`, one with `the grown workspace is not where the active model puts it`, and
 `PublishedCompositionMatchesFrozenPixels` with pixels `5b50e57c…` against the frozen
 `c516212f…` (pinned 2026-11-30, when the suite was 11/11). The noise equals its recorded
-digest, so these come from code since the pin, not from the restored input (open: M6 F42).
+digest, so these come from code since the pin, not from the restored input (fixed by M6 F42: RE-124; 6 of 7 pass on `spark-b` at main `3760f43a`, the Q4 case skipping as model absent, job `m6-fb13-img`).
 Restored the same day, `chat-templates/` on both Sparks (38 templates, 696 of 722
 renderings, as the README records; `ChatCorpus` 4/4 pass): fetched on the workstation
 (the Sparks lack the tokenizer-reference venv: transformers 5.12.1, Jinja2 3.1.6,
@@ -1661,7 +1687,7 @@ the request path's swap does.
   host) rather than queuing several that spark-job may admit side by side; models-split's
   per-group functional jobs can collide with a shared set (seen) or with each other on one host.
 
-## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: closed by an implementation-spread gate, slices DSFAIL, DSF-2, DSF-3; image 2's gate open, owner decision (F74))
+## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: closed by an implementation-spread gate, slices DSFAIL, DSF-2, DSF-3; image 2 passes by the owner's closer-to-truth ruling (F74, F74b))
 
 - **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention
   the 64 x 32 tile (`K256w`) when the grid holds more 64-row tiles than the device has
@@ -1753,8 +1779,13 @@ the request path's swap does.
   under-samples this record's implementation spread (spark `m6-f74-shadow2`, `m6-f74-noise`;
   [README](experiments/m35-dsf3-fresh/README.md#f74-m6-2026-12-19-image-2s-miss-is-rounding-amplification-not-the-tile)).
   Lesson: before calling a decision miss a kernel's accuracy loss, compare the kernel with an FP64 reference
-  on that record's own inputs, and measure how far noise below its error moves the decision. The gate stays
-  failing; whether to re-gate is the owner's call (no bound changed).
+  on that record's own inputs, and measure how far noise below its error moves the decision.
+- **F74b (owner ruling 2026-12-19): closer to the truth than llama.cpp passes.** The fresh gates (`RunFresh`,
+  text and images) now apply rule 11 as the older Clef gates' `PassesQuality` does: the DSF-3 bound first, and
+  a cell outside it passes when it is no farther from the F32 truth than llama.cpp's answers on that record.
+  No bound changed. Image 2 (0.01003 in every cell) passes that way against llama.cpp's 0.01722; every other
+  fresh cell is within its bound (spark `m6-fb13-gpu`;
+  [README](experiments/m35-dsf3-fresh/README.md#f74b-m6-fix-batch-13-owner-ruling-2026-12-19-closer-to-the-truth-than-llamacpp-passes)).
 
 ## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune, F22)
 
