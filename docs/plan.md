@@ -71,8 +71,8 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M5 Single-node front door, importer & client acceptance | Productized importer/verifier, the three client protocols (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` + `count_tokens`), `/v1/models` (OpenAI + Anthropic shapes), Gemini API (`v1beta`), FIM (`/infill`, `/v1/fim/completions`), read-only Ollama discovery (`/api/tags`, `/api/show`, `/api/version`), protocol reasoning & basic JSON-schema constrained output (`xgrammar`), D-064 management API, D-065 TLS, D-055 capacity pinning, service hardening, and unmodified Claude Code / Codex / Gemini / FIM acceptance (moved ahead of M4, D-144); `done` (2026-12-12, `26918d1f`), see the [record](m5-record.md) | M3.10 |
 | M6 Single-node concurrency, partial retention & switching | Multi-model concurrent execution (lifting single-resident/shared-workspace limits), A→B→A with partial eviction and bounded spill/restore, switching policies, `x-claude-code-context-compacted` release, `/healthz`, `/readyz`, and vLLM-compatible + `llmp_` Prometheus `/metrics` (moved ahead of M4, D-144) | M5 |
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) decision-model support & roofline optimization, plus beta-quality single-node CLI release for Debian/Ubuntu Linux (DGX Spark `arm64` primary, `amd64` discrete NVIDIA secondary) built on M5 + M6: self-documenting CLI & shell completions, `llmp init`/`config`/`model`/`service`/`chat`/`bench`, `llmp top` live console monitor, Tailscale bind/TLS CLI ergonomics, signed Debian/Ubuntu `apt` repository, and clean-machine install verification (`0.x-beta`) | M6 |
-| Pre-M4 Single-Spark DeepSeek-V4.1-Flash (TFQ-Micro) | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.00bpw` (~81 GiB active weights): shared external Engram shard resolution (`llmp import` + NVMe streaming reused by M4's EXL3), TFQ6 (`*.tffp6`) importer & GPU kernels, quality verification, and GB10 roofline optimization | M3.11 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
+| Pre-M4 Single-Spark DeepSeek-V4.1-Flash, Mistral 5 Nano & Muse Glimmer 1.5 | Single-Spark `DeepSeek-V4.1-Flash-1214` bring-up on `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (~90.6 GiB active weights; plus `1.00bpw` at ~81.2 GiB: shared external Engram shard resolution + TFQ6 `*.tffp6` importer & GPU kernels), `Mistral 5 Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`, 63.33 GB MXFP4+MXFP8 hybrid MoE/DSA/GDP/wide-residual/vision/MTP; plus exploring the best optimized quantized checkpoint to add to the matrix), and `Muse Glimmer 1.5 30B` (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`, 59.58 GB BF16 dense 1M-context multimodal + official QAD NVFP4/GGUF/INT4 & DFlash-2 companions, 1.5 vision/video `use_ij_pos_encoding`, hybrid 4-bit global / BF16 SWA KV cache), with quality verification and GB10 roofline optimization | M3.11 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
 | M8 Sharding under pressure | Sharded execution correct under asymmetric pressure, cancellation and failure, with coordinated admission | M4, M6a, M7 |
@@ -504,15 +504,51 @@ verification.
 - `apt upgrade`, `llmp service update`, `apt remove`, and `apt purge` all succeed cleanly with config preservation and no orphaned processes, broken systemd units, or leaked spill files.
 - All license/provenance checks (D-017/D-080, default and copyleft-disabled profiles) and release-gate tests pass.
 
-## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro-1.00bpw) & external Engram  `pending`
+## Pre-M4 — Single-Spark DeepSeek-V4.1-Flash-1214 (TFQ-Micro), Mistral 5 Nano & Muse Glimmer 1.5  `pending`
 
-Goal: bring up `DeepSeek-V4.1-Flash-1214` on a **single 128 GB DGX Spark** ahead
-of M4's two-Spark sharding using `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.00bpw`
-(`0332ca7c`, ~81.2 GiB active weights: 63.99 GiB TFQ6 MoE + 17.17 GiB FP8/BF16
-non-MoE & MXFP4 DSpark MTP) paired with external NVMe-streamed Engram tables,
-landing the shared DeepSeek-V4.1-Flash backbone and external-Engram machinery
-that M4's two-Spark `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (`deadcf39`)
-also reuses.
+Goal: bring up three new frontier single-Spark models ahead of M4's two-Spark
+sharding, landing shared backbones and infrastructure reused by M4:
+
+1. **`DeepSeek-V4.1-Flash-1214`** on a **single 128 GB DGX Spark** using
+   `TensorFold/DeepSeek-V4.1-Flash-1214-TFQ-Micro-1.15bpw` (`8ad7784b`, ~90.6 GiB
+   active weights: 73.46 GiB TFQ6 MoE + 17.17 GiB FP8/BF16 non-MoE & MXFP4 DSpark
+   MTP; plus `1.00bpw` `0332ca7c` at ~81.2 GiB) paired with external NVMe-streamed
+   Engram tables, landing the shared DeepSeek-V4.1-Flash backbone and
+   external-Engram machinery that M4's two-Spark
+   `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (`deadcf39`) also reuses.
+2. **`Mistral 5 Nano`** (`mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`,
+   *owner addition 2026-12-17*, archived on NAS at 63.33 GB; Mistral 5 Ecosystem
+   Open-Weight License, modified MIT — recorded per D-087): 95.2B total / 6.7B
+   active multimodal MoE (`dim: 3072`, 72 layers, 512 routed experts `top_k: 10`,
+   `expert_latent_dim: 768` + `expert_latent_rms_norm`, `squared_relu` with
+   `tanh_clamp_scale: 16.0`, `PackMxfp4RoutedExperts` MXFP4 routed experts +
+   block-32 MXFP8 `ue8m0` non-MoE/attention projections, DSA sparse attention
+   `16Q/1KV` `head_dim: 256` `nope` with 4-head FP8 indexer + `fp8_kv_cache`,
+   GDP linear layers `24H` `num_householder: 3` with Mamba-2 output gate,
+   `wide_residual` `num_residuals: 3`, 30-layer `patch_merge` vision encoder,
+   1-layer `depth: 3` MoE+DSA MTP, Tekken `n4-v6` 262k vocab, 1M context),
+   landing the shared NemoChonk components that M4's two-Spark Mistral 5 Flash
+   also reuses.
+3. **`Muse Glimmer 1.5 30B`** (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`,
+   *owner addition 2026-12-18*, archived on NAS at 59.58 GB BF16; Apache 2.0):
+   29.6B dense multimodal causal transformer (`MuseGlimmerForConditionalGeneration`
+   / `muse_glimmer_text`, 52 layers, `hidden_size: 6656`, `intermediate_size:
+   19968`, 32Q/2KV GQA `head_dim: 128`, 3:1 `sliding_attention` [window 2048,
+   RoPE θ=500,000] / `full_attention` [NoPE], gated attention,
+   `final_logit_softcapping: 20.0`, `qk_scale_factor: 3.87`, `vocab_size:
+   202048`, 1M+ context `max_position_embeddings: 1048576`, `reasoning_effort`
+   `low`/`medium`/`high`/`xhigh`), paired with the 1.5 ViT-G/14 perception
+   encoder (~1.8B, 50 layers, width 1536, `patch_size: 14`, `patch_temporal: 2`,
+   `use_ij_pos_encoding: true`, `video_compression_ratio: 4`, max 4,096 visual
+   tokens/image). Official companion releases in the same Apache-2.0 collection
+   to archive and qualify alongside BF16: QAD ModelOpt NVFP4
+   (`meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`, 17.43 GB +
+   `Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`, 1.87 GB DFlash-2), QAD GGUF
+   INT4 `Q4_K` (`meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6`, 19.23 GB with
+   bundled DFlash-2 + `mmproj`), BF16 DFlash-2
+   (`meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c12`, 5.54 GB), and
+   canonical packed INT4 (`meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef96`,
+   16.05 GB).
 
 **Entry:** M3.11 exit (`M3.11 → Pre-M4 → M4`).
 
@@ -524,8 +560,14 @@ also reuses.
 - [ ] **2. DeepSeek-V4.1-Flash backbone & TFQ6 (`*.tffp6`) support:**
   - Declarative `DeepSeek-V4.1-Flash-1214` mapping (CSA2 attention, hierarchical indexer, non-MoE FP8/BF16 shards `nonmoe-00001..00004.safetensors`, and MXFP4 DSpark MTP `mtp.0..2`).
   - Native importer support for TFQ6 (`tfq6_manifest.json`, `moe_L00..L39.tffp6`) and GPU kernels for TFQ6 v6 (zero-LUT pure-ALU IH-4 SWAR, `0.50–4.50 bpw` mixed precision, A8 Hadamard) fitting cleanly in one 128 GB Spark with KV headroom.
-- [ ] **3. Independent-reference quality & roofline verification:**
-  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` on real weights (with external Engram active, solo and batched) and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
+- [ ] **3. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) bring-up & shared NemoChonk components:**
+  - Declarative NemoChonk mapping and shared components (`src/components/`, `src/spec/mappings/`, `src/import/`): `PackMxfp4RoutedExperts` + block-32 MXFP8 (`ue8m0`) import, latent-projected MoE with `expert_latent_rms_norm` and clamped `squared_relu`, DSA sparse attention (`16Q/1KV` `nope`, FP8 indexer with cross-layer sharing), GDP linear-attention layers (`num_householder: 3`, Mamba-2 gate), `wide_residual` (`num_residuals: 3`), 30-layer `patch_merge` vision encoder, Tekken `n4-v6` tokenizer, and 1-layer `depth: 3` MoE+DSA MTP drafter.
+  - **Quantized checkpoint exploration (owner note, 2026-12-17):** explore what the best optimized quantized checkpoint(s) for Mistral 5 Nano would be to add to the support matrix alongside the official 63.33 GB MXFP4+MXFP8 checkpoint (e.g., NVFP4, EXL3, GGUF, TFQ-Micro, or other calibrated community/official releases that improve GB10 decode bandwidth or memory footprint without unacceptable quality loss).
+- [ ] **4. Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B`) bring-up, QAD quant formats, vision/video & DFlash-2:**
+  - Extend the existing `muse_glimmer` mapping (`src/spec/mappings/frontier.cc`) and shared components for Muse Glimmer 1.5's 1M+ context, 1.5 ViT-G/14 vision/video encoder (`use_ij_pos_encoding`, `patch_temporal: 2`, `video_compression_ratio: 4`, mixed-precision PTQ NVFP4+MXFP8 / `Q4_1`+`Q8_0` projector), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) chat-template handling, and 4-bit embeddings / `lm_head` in the official QAD NVFP4 checkpoint.
+  - Support hybrid per-layer KV-cache quantization (4-bit NVFP4 or `Q4_1` on the 13 global layers + BF16/FP16 on the 39 SWA-2048 layers) with DFlash-2 drafter compatibility, and archive/bring up the official QAD NVFP4, GGUF `Q4_K`, and DFlash-2 companion checkpoints alongside the archived BF16 reference (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`).
+- [ ] **5. Independent-reference quality & roofline verification:**
+  - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, and transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video, solo and batched), and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
 
 ## M4 — Two-Spark fast full swap  `pending`
 
@@ -645,6 +687,21 @@ quantized drafters matched to EXL3 targets (M3.5's EXL3 work).
    `num_experts_per_tok: 8`, `vocab_size: 201024`, text + image). Evaluate
    Spark-fitting quants (e.g., `unsloth/Inkling-2-Small-GGUF@42593c63` IQ2/Q2
    and any 2-Spark EXL3/NVFP4 releases) at M4 entry.
+5. **Mistral 5 Flash** (`mistralai/NemoChonk-Flash-422B-A24B-Preview@bc99044e`,
+   *owner addition 2026-12-17*, candidate to archive once Spark-fitting
+   checkpoints appear): a 422.1B-total / 24.1B-active multimodal hybrid MoE in
+   the same NemoChonk family as Pre-M4's Mistral 5 Nano (`dim: 5632`, 92 layers,
+   512 routed experts `top_k: 10`, `expert_hidden_dim: 7168`,
+   `expert_latent_dim: 1536`, 1 shared expert, `PackMxfp4RoutedExperts`,
+   DSA sparse attention `32Q/1KV` `head_dim: 256` `nope` with 8-head FP8
+   indexer, GDP linear layers `40H` `num_householder: 3`, `wide_residual`
+   `num_residuals: 3`, 30-layer vision encoder, 1-layer `depth: 3` MoE+DSA MTP,
+   Tekken `n4-v6` 262k vocab, 1M context). The released MXFP4 base checkpoint
+   is 258.31 GB (too large for two 128 GB Sparks with KV/activation headroom);
+   **wait to archive until Spark-fitting quantized checkpoints become
+   available** (e.g. calibrated ~2–3 bpw EXL3, GGUF IQ2/IQ3, TFQ-Micro, or
+   other ~160–210 GB quants), and record its Mistral 5 Ecosystem Open-Weight
+   License (`license: other`) at M4 entry (D-002/D-087).
 
 *Owner addition, 2026-10-16:* a second GLM-5.3 Flash quant,
 [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local)
