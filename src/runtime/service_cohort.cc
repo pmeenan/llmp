@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,12 +15,17 @@
 
 namespace llmp::runtime::service_detail {
 namespace {
-// A deferred request's rendering, kept with it in the queue (Start).
+// What a deferred request keeps with it in the queue (Start): its
+// rendering, once rendered, and the calibrated unit time it has been held
+// for other lanes' prompts (M6 P4e; AgeLanes adds to it while it is the
+// held head).
 struct ChatPrepared final : api::CooperativeBackend::Prepared {
+  ChatPrepared() = default;
   ChatPrepared(ChatPrompt prompt, std::shared_ptr<api::LiteralOutput> output)
       : rendered(std::move(prompt)), literal(std::move(output)) {}
-  ChatPrompt rendered;
+  std::optional<ChatPrompt> rendered;
   std::shared_ptr<api::LiteralOutput> literal;
+  double held_seconds = 0;
 };
 
 template <typename WorkFrame>
@@ -60,6 +66,24 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   if (FindLane(model) == nullptr && !lanes_.empty() && !Concurrent(model.name())) {
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   }
+  // Overlapped lanes (M6 P4e): another model's prompt admitted before this
+  // request runs before it (scheduler::ChooseLanes, the oldest prompt
+  // first), so this request is admitted (rendered, its lane formed) once
+  // those prompts have run: admitted now, its host work would delay that
+  // model's first tokens and bring its own no sooner. The wait is the
+  // request's own (ChatPrepared::held_seconds, in calibrated unit time):
+  // held for the starvation bound, it is admitted, its member aged by that
+  // wait (D-102). With nowhere to keep that wait, it is not held.
+  auto* kept = request.prepared != nullptr && *request.prepared != nullptr
+                   ? static_cast<ChatPrepared*>(request.prepared->get())
+                   : nullptr;
+  const double held_wait = kept != nullptr ? kept->held_seconds : 0.0;
+  if (request.prepared != nullptr && held_wait < starvation_bound_seconds_ &&
+      OtherLanePromptWaits(model)) {
+    if (kept == nullptr) *request.prepared = std::make_shared<ChatPrepared>();
+    held_ = *request.prepared;
+    return std::unique_ptr<api::CooperativeBackend::Work>{};
+  }
   lane_ = LaneFor(model);
   // A lane that gets no member here goes again.
   struct Unclaimed {
@@ -92,15 +116,13 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // (ChatResume); one deferred after it was rendered, from that rendering
   // (ChatPrepared, only this backend's); any other is rendered now.
   const auto* resume = static_cast<const ChatResume*>(request.resume);
-  const auto* cached = request.prepared != nullptr && *request.prepared != nullptr
-                           ? static_cast<const ChatPrepared*>(request.prepared->get())
-                           : nullptr;
+  const ChatPrepared* cached = kept != nullptr && kept->rendered ? kept : nullptr;
   std::shared_ptr<api::LiteralOutput> literal = resume != nullptr ? resume->literal : nullptr;
   std::expected<ChatPrompt, api::Error> rendered;
   if (resume != nullptr) {
     rendered = resume->rendered;
   } else if (cached != nullptr) {
-    rendered = cached->rendered;
+    rendered = *cached->rendered;
     literal = cached->literal;
   } else if (request.literal != nullptr) {
     auto prepared =
@@ -139,8 +161,14 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // Deferred from here on (no slot, no memory for one), it keeps its
   // rendering for its next Start.
   const auto defer = [&]() {
-    if (resume == nullptr && cached == nullptr && request.prepared != nullptr)
-      *request.prepared = std::make_shared<ChatPrepared>(*rendered, literal);
+    if (resume == nullptr && cached == nullptr && request.prepared != nullptr) {
+      if (kept != nullptr) {
+        kept->rendered = *rendered;  // its held wait stays with it
+        kept->literal = literal;
+      } else {
+        *request.prepared = std::make_shared<ChatPrepared>(*rendered, literal);
+      }
+    }
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   };
   const std::vector<std::int32_t>& plain = resume != nullptr ? resume->history : rendered->tokens();
@@ -315,6 +343,9 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     frame->Cancel();  // retired normally; no native unit has run
   }
   frame->admitted = ++admissions_;
+  // Held in the queue for other lanes' prompts, it has waited that long:
+  // it ages from there (NextCohortUnit within its lane, ChooseLanes across).
+  frame->waited_seconds = held_wait;
   lane_->model = &model;
   lane_->cohort[slot] = frame.get();
   return std::unique_ptr<api::CooperativeBackend::Work>(std::move(frame));
@@ -341,8 +372,17 @@ void NodeBackend::DropEmptyLane(Lane& lane) {
   if (last_lane_ == &lane) last_lane_ = nullptr;
   std::erase_if(split_, [&](const auto& entry) { return entry.first == &lane; });
   std::erase(overlap_, &lane);
-  if (overlap_next_ == &lane) overlap_next_ = nullptr;
+  std::erase(left_out_, &lane);
   lanes_.remove_if([&](const Lane& other) { return &other == &lane; });
+}
+
+bool NodeBackend::OtherLanePromptWaits(const Llm& model) const {
+  return std::ranges::any_of(lanes_, [&](const Lane& lane) {
+    return lane.model != &model && std::ranges::any_of(lane.cohort, [](const ChatWork* frame) {
+             return frame != nullptr && frame->stage == ChatWork::Stage::kPrompt &&
+                    frame->wait == CapacityWait::kNone && !frame->terminal();
+           });
+  });
 }
 
 NodeBackend::Lane* NodeBackend::LaneFor(Llm& model) {
@@ -414,22 +454,26 @@ void NodeBackend::PutSelection(Selection&& selection) {
   selection = {};
 }
 
-// Concurrent cohorts (M6 P4b): every lane's members come in `work`. With
-// two or more lanes whose units decode now (a decode step or output, not a
-// prefill, a swap, a media wait or a pause) and the rotation's lane among
-// them, their units overlap (M6 P4c: AdvanceOverlapped, scheduler::
-// ChooseLanes). Otherwise one lane's unit runs: the lanes take turns, each completed unit
-// handing the next to the lane after the one that ran last that has work
-// (a lane whose members all wait for their readers, or only for a media
-// fit, goes on only when no other lane has work).
+// Concurrent cohorts (M6 P4b): every lane's members come in `work`, and
+// scheduler::ChooseLanes picks the lanes whose units run (M6 P4e: a swap,
+// then a lane past the starvation bound, then one prefill alone, the lane
+// whose oldest prompt was admitted first, then every decoding lane). Two or
+// more decoding lanes (a decode step or output) overlap (M6 P4c:
+// AdvanceOverlapped). The rotation (from the lane after the one that ran
+// last) breaks ties; a lane whose members all wait for their readers, or
+// only for a media fit, goes on only when no other lane has work.
 std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     std::span<api::CooperativeBackend::Work* const> work) {
   for (Lane* held : std::exchange(overlap_, {})) held->selected = {};
-  overlap_next_ = nullptr;
+  left_out_.clear();
+  unit_aged_seconds_ = 0;
+  unit_swap_ = false;
   if (auto split = SplitLanes(work); !split) return std::unexpected(split.error());
   if (split_.size() == 1) {
     lane_ = split_.front().first;
-    return LaneUnit(split_.front().second);
+    auto unit = LaneUnit(split_.front().second);
+    if (unit) unit_swap_ = unit->phase == Phase::kSwap;
+    return unit;
   }
   std::size_t start = 0;
   for (std::size_t i = 0; i < split_.size(); ++i)
@@ -447,28 +491,44 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     lane->selected = TakeSelection();
     units.push_back(*unit);
   }
-  // The lanes whose units run (scheduler::ChooseLanes): overlapped, or one
-  // in turn.
-  // Across lanes (M6 P4d): a lane that only delivers output goes before
-  // another lane's prefill, the shortest prefill first, and a lane kept
-  // waiting past the starvation bound takes its turn (ChooseLanes).
+  // The lanes whose units run (scheduler::ChooseLanes, M6 P4e): a swap,
+  // then a lane past the starvation bound (its calibrated wait), then the
+  // prompts (output first, the lane whose oldest prompt was admitted first,
+  // alone), then every decoding lane, overlapped.
   std::vector<scheduler::LaneUnit> kinds;
-  const auto now = Clock::now();
-  const auto starvation = std::chrono::duration<double>(starvation_bound_seconds_);
   for (std::size_t i = 0; i < split_.size(); ++i) {
     const Selection& selected = split_[i].first->selected;
+    const bool prefill = units[i].phase == Phase::kPrefill;
+    // Its oldest member still waiting for a prompt unit (a prefill's), and
+    // its runnable members' longest wait (a prompt, or a generation whose
+    // client reads: the members its schedule chooses among).
+    std::uint64_t admitted = std::numeric_limits<std::uint64_t>::max();
+    double waited = 0;
+    for (const auto* base : split_[i].second) {
+      const auto& frame = static_cast<const ChatWork&>(*base);
+      if (frame.wait != CapacityWait::kNone || frame.terminal()) continue;
+      const bool prompt = frame.stage == ChatWork::Stage::kPrompt;
+      if (prompt && prefill) admitted = std::min(admitted, frame.admitted);
+      if (prompt || (frame.stage == ChatWork::Stage::kGeneration && !frame.exchange.Paused()))
+        waited = std::max(waited, frame.waited_seconds);
+    }
     kinds.push_back({.waits = selected.media_wait || units[i].phase == Phase::kPaused,
                      .media = selected.media_wait,
                      .swap = selected.swap,
-                     .prefill = units[i].phase == Phase::kPrefill,
+                     .prefill = prefill,
                      .output = !selected.swap && selected.prompt == nullptr &&
                                selected.decode.empty() && !selected.output.empty(),
                      .expected_seconds = units[i].expected_seconds,
-                     .aged = now - split_[i].first->ran_at >= starvation});
+                     .admitted = admitted,
+                     .waited_seconds = waited});
   }
-  const scheduler::LaneChoice choice = scheduler::ChooseLanes(kinds, start);
-  for (std::size_t i = 0; i < split_.size(); ++i)
-    if (std::ranges::find(choice.lanes, i) == choice.lanes.end()) split_[i].first->selected = {};
+  const scheduler::LaneChoice choice =
+      scheduler::ChooseLanes(kinds, start, starvation_bound_seconds_);
+  for (std::size_t i = 0; i < split_.size(); ++i) {
+    if (std::ranges::find(choice.lanes, i) != choice.lanes.end()) continue;
+    split_[i].first->selected = {};
+    if (!kinds[i].waits) left_out_.push_back(split_[i].first);
+  }
   if (choice.overlapped) {
     // A decode unit (only decoding lanes overlap), its expected time their
     // sum's (a bound: overlapped, they take no longer).
@@ -484,13 +544,50 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     // it is in flight.
     std::ranges::stable_sort(overlap_, std::ranges::greater{}, &Lane::expected_seconds);
     lane_ = overlap_.front();
-    overlap_next_ = choice.next ? split_[*choice.next].first : nullptr;
     return combined;
   }
   const std::size_t i = choice.lanes.front();
   lane_ = split_[i].first;
   PutSelection(std::move(lane_->selected));
+  unit_swap_ = units[i].phase == Phase::kSwap;
   return units[i];
+}
+
+void NodeBackend::AgeLanes(double seconds) {
+  // The cohort's accounting (AdvanceLane): a unit that ran device work ages
+  // the others by the longer of its measured time (here the whole unit's,
+  // every lane's part) and its calibrated time; one that ran none (output,
+  // a reuse, a media wait) ages no one. A lane's activation ages the lanes
+  // left out by its measured time; its own members wait on (it is not the
+  // work they wait for).
+  const double waited =
+      unit_aged_seconds_ > 0 || unit_swap_ ? std::max(seconds, unit_aged_seconds_) : 0.0;
+  if (waited > 0) {
+    // Each member of a lane left out waits as it would for a peer's unit in
+    // its own cohort, so the bound holds per request across lanes (D-102);
+    // its lane's next unit ages and resets them as its schedule runs them.
+    for (const Lane* lane : left_out_) {
+      for (ChatWork* member : lane->cohort) {
+        if (member == nullptr || member->terminal()) continue;
+        if (member->stage == ChatWork::Stage::kPrompt ||
+            member->stage == ChatWork::Stage::kGeneration)
+          member->waited_seconds += waited;
+      }
+    }
+    if (const auto held = held_.lock(); held != nullptr)
+      static_cast<ChatPrepared&>(*held).held_seconds += waited;
+  }
+  left_out_.clear();
+  held_.reset();
+}
+
+double NodeBackend::WaitedSeconds(const api::CooperativeBackend::Work& work) {
+  return static_cast<const ChatWork&>(work).waited_seconds;
+}
+
+double NodeBackend::HeldSeconds(
+    const std::shared_ptr<api::CooperativeBackend::Prepared>& prepared) {
+  return prepared != nullptr ? static_cast<const ChatPrepared&>(*prepared).held_seconds : 0.0;
 }
 
 std::expected<void, std::string> NodeBackend::Advance(
@@ -504,27 +601,24 @@ std::expected<void, std::string> NodeBackend::Advance(
     }
     // Each lane's host times hold the others' work while they overlap: no
     // calibration sample comes from them (Llm::HoldSamples).
+    const auto began = Clock::now();
     for (Lane* lane : overlap_) lane->model->HoldSamples(true);
     auto advanced = AdvanceOverlapped(0);
     for (Lane* lane : overlap_) lane->model->HoldSamples(false);
-    // A lane left out (a prefill's) has its turn next (LaneChoice::next):
-    // the rotation resumes at it. Otherwise it goes on after the last of
-    // them in lane order.
-    const auto next = std::ranges::find(split_, std::exchange(overlap_next_, nullptr),
-                                        &decltype(split_)::value_type::first);
-    if (next != split_.end()) {
-      last_lane_ = next == split_.begin() ? split_.back().first : std::prev(next)->first;
-    } else {
-      for (const auto& entry : split_)
-        if (std::ranges::find(overlap_, entry.first) != overlap_.end()) last_lane_ = entry.first;
-    }
+    // The rotation goes on after the last of them in lane order.
+    for (const auto& entry : split_)
+      if (std::ranges::find(overlap_, entry.first) != overlap_.end()) last_lane_ = entry.first;
+    AgeLanes(std::chrono::duration<double>(Clock::now() - began).count());
     for (Lane* held : std::exchange(overlap_, {})) held->selected = {};
     return advanced;
   }
   const auto at = std::ranges::find(split_, lane_, &decltype(split_)::value_type::first);
   if (lane_ == nullptr || at == split_.end())
     return std::unexpected("advancing chat without its declared lane");
-  return AdvanceOne(*lane_);
+  const auto began = Clock::now();
+  auto advanced = AdvanceOne(*lane_);
+  AgeLanes(std::chrono::duration<double>(Clock::now() - began).count());
+  return advanced;
 }
 
 std::expected<void, std::string> NodeBackend::AdvanceOverlapped(std::size_t i) {
@@ -636,7 +730,6 @@ std::expected<void, std::string> NodeBackend::AdvanceOne(Lane& lane) {
   // reads split_.
   auto advanced = AdvanceLane(at->second);
   const auto ended = Clock::now();
-  lane.ran_at = ended;  // its turn (scheduler::LaneUnit::aged)
   if (advanced) AccountUnit(at->second, swap, std::chrono::duration<double>(ended - began).count());
   return advanced;
 }
@@ -1156,6 +1249,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
     const double measured_unit_seconds =
         ages ? std::chrono::duration<double>(Clock::now() - unit_start).count() : 0.0;
     const double unit_seconds = std::max(measured_unit_seconds, calibrated_unit_seconds);
+    unit_aged_seconds_ = std::max(unit_aged_seconds_, unit_seconds);  // AgeLanes
     for (ChatWork* other : lane_->cohort) {
       if (other == nullptr || other == &frame) {
         continue;
@@ -1305,6 +1399,7 @@ std::expected<void, std::string> NodeBackend::AdvanceLane(
       static_cast<double>(lane_->model->drafted() ? 4 : 1) *
       (lane_->model->settings().recompute_ms_per_token.value / 1000.0);
   const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
+  unit_aged_seconds_ = std::max(unit_aged_seconds_, wave_seconds);  // AgeLanes
   for (ChatWork* frame : stepped) {
     frame->waited = 0;
     frame->waited_seconds = 0.0;
@@ -1376,9 +1471,9 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
     }
     if (auto finished = frame.generation_session->Finish(); !finished && !frame.error) {
       if (frame.options.tool_sampling && frame.options.tool_sampling->refused()) {
-        frame.error = Failure(
-            500, "the generation was refused by its tool constraint: " + finished.error(),
-            "tool_output_invalid");
+        frame.error =
+            Failure(500, "the generation was refused by its tool constraint: " + finished.error(),
+                    "tool_output_invalid");
       } else if (frame.options.grammar_constraint && frame.options.grammar_constraint->refused()) {
         frame.error = Failure(
             500, "the generation was refused by its grammar constraint: " + finished.error(),
@@ -1598,6 +1693,7 @@ Status NodeBackend::AdvancePrefillWave() {
   }
   const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
   if (ages) {
+    unit_aged_seconds_ = std::max(unit_aged_seconds_, wave_seconds);  // AgeLanes
     for (ChatWork* other : lane_->cohort) {
       if (!other || processed[other->slot]) continue;
       if (other->stage == ChatWork::Stage::kGeneration) {
@@ -2367,10 +2463,11 @@ void NodeBackend::Arrived(const std::shared_ptr<const api::Arrival>& arrival) {
   // refused) leaves its record to its owner's end.
   std::optional<Affinity> affinity;
   if (!arrival->claude_session_id.empty()) {
-    affinity = retention->HashAffinity(arrival->claude_session_id,
-                                       arrival->claude_agent_id.empty()
-                                           ? std::nullopt
-                                           : std::optional<std::string_view>(arrival->claude_agent_id));
+    affinity =
+        retention->HashAffinity(arrival->claude_session_id,
+                                arrival->claude_agent_id.empty()
+                                    ? std::nullopt
+                                    : std::optional<std::string_view>(arrival->claude_agent_id));
   }
   retention->Track(ArrivingRequest{.scope = arrival->scope,
                                    .affinity = affinity,

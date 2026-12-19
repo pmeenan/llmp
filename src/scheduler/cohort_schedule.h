@@ -103,35 +103,47 @@ struct LaneUnit {
   // Its expected time at its model's calibrated floors (a prefill's: its
   // rows over the model's measured prefill speed, M6 P4d).
   double expected_seconds = 0;
-  // It waited for its turn, while other lanes' units ran, past the
-  // starvation bound (D-102).
-  bool aged = false;
+  // A prefill's: the admission order (smaller is older; one count across
+  // lanes) of its lane's oldest member still waiting for a prompt unit
+  // (M6 P4e).
+  std::uint64_t admitted = 0;
+  // Its runnable members' longest wait (seconds): each member's
+  // ScheduledMember::waited_seconds, the cohort's calibrated accounting, to
+  // which other lanes' units add as its own peers' do (M6 P4e; not wall
+  // time since the lane last ran; D-102).
+  double waited_seconds = 0;
 };
 // The lanes whose units the next unit runs, in lane order: several
 // overlapped (each lane's step in flight beside the others'), or one.
 struct LaneChoice {
   std::vector<std::size_t> lanes;
   bool overlapped = false;
-  // After an overlapped unit, the lane whose turn comes next: the prefill
-  // left out that goes first (below). None: the rotation resumes after the
-  // overlapped lanes.
-  std::optional<std::size_t> next;
 };
-// The rotation starts at `start` (the lane after the one that ran last): its
-// first lane with work runs,
-// as lanes exist only with ServingOptions::overlapped_lanes on. A lane whose
-// unit is a swap runs alone first (an activation, once as its lane forms). A
-// lane that waited past the starvation bound takes the rotation's place (the
-// first such in rotation order). When the rotation's lane decodes (a decode step or output), every
-// lane with work that decodes runs in one overlapped unit when there are two or more. A prefill
-// runs alone: compute-bound, it gained nothing beside another lane and delayed both models' first
-// tokens (M6 P4c, GB10). Across lanes, the shortest prefill goes first (M6 P4d; aged ones before
-// it, in rotation order), the order NextCohortUnit keeps within a cohort, so a small model's first
-// tokens do not wait behind a large model's prompt; a prefill left out of an overlapped unit runs
-// next (LaneChoice::next). A lane that only delivers output (host-only) goes before another lane's
-// prefill unless that lane aged: its tokens are generated already. With no lane with work, the
-// first that waits on a media fit runs, else the rotation's first.
-LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start);
+// Lanes exist only with ServingOptions::overlapped_lanes on. The order across
+// lanes is the order within one cohort (NextCohortUnit), with lanes in place
+// of members (M6 P4e):
+// - A lane whose unit is a swap runs alone first (an activation, once as its
+//   lane forms).
+// - A lane that waited past the starvation bound (its waited_seconds, in
+//   calibrated unit time) runs next, the one that waited longest (the first
+//   in rotation order of equals): a prefill alone, a decode step overlapped
+//   with every other lane that decodes.
+// - Prompts before decode steps: while any lane's unit is a prefill, one
+//   prefill runs alone (compute-bound, it gained nothing beside another lane
+//   and delayed both models' first tokens; M6 P4c, GB10), the lane whose
+//   oldest waiting prompt was admitted first (then the shortest, then
+//   rotation order). So the first-arriving model's prompts all run before a
+//   later model's, as time-slicing would run them, and the later model's
+//   prompts run before the first's decode, not after its whole cohort. A
+//   lane that only delivers output (host-only: its tokens are generated
+//   already) goes before another lane's prefill.
+// - Otherwise every lane that decodes (a decode step or output) runs in one
+//   overlapped unit when there are two or more, else the one alone.
+// With no lane with work, the first in rotation order (from `start`, the
+// lane after the one that ran last) that waits on a media fit, else the
+// rotation's first.
+LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start,
+                       double starvation_bound_seconds = kDefaultStarvationBoundSeconds);
 
 // ------------------------------------------------ compatible group batching
 

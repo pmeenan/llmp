@@ -1585,17 +1585,42 @@ overlap (P4c) is back as an internal, off-by-default arm
 (`ServingOptions::overlapped_lanes`). Each model gets a lane over its own
 workspace. When two or more lanes decode, the slowest lane's step is queued
 first, and from its step hook the others' decode units run and repeat while
-its fence is pending. Prefills run alone, the shortest first across lanes
-(an output-only lane before another lane's prefill, a lane waiting past
-the starvation bound first; P4d). It is not the default: on four GB10
-pairs walls were 1.014-1.069x faster except the Llama 3.2 1B pair's
-C1/C2 (unresolved), and mean TTFT 1.21-2.10x faster, but the first
-model's own TTFT was later in every cell (0.48-0.99x: the second model's
-prompts now run between its own), and overlap maps the smaller model's
-workspace beside the larger one's (raw activation-plus-pool requirements
-of 296-652 MiB on the pairs measured, not a measured mapped difference). A
-measured gain policy was tried and dropped (RE-151). The measurements
-are in [concurrent-cohorts](experiments/concurrent-cohorts/README.md#cross-lane-order-for-overlapped-lanes-and-a-default-m6-p4d). Each chat completion's `llmp` object (the cooperative and
+its fence is pending. Across lanes the order is a cohort's, with lanes in
+place of members (P4e): prompts before decode steps, each prefill alone,
+the lane whose oldest waiting prompt was admitted first (then the
+shortest), so the first-arriving model's prompts all run before a later
+model's, as time-slicing runs them, and the later model's prompts run
+before the first model's decode rather than after its whole cohort; a
+lane that only delivers output goes before another lane's prefill; a lane
+whose member has waited past the starvation bound runs next. That wait
+is each request's own, the cohort's calibrated accounting
+(`waited_seconds`: each unit that runs without it adds the longer of its
+measured time and its rows at the model's `recompute_ms_per_token`; its
+own unit sets it back to none), and another lane's unit adds to it as its
+own peers' do, so the bound holds per request across lanes (a lane's
+activation adds its measured time to the lanes left out, not to its own
+members). While another model's lane still has a prompt to run, a request
+for a different model waits in the route's queue (`NodeBackend::Start`
+defers it, as time-slicing defers it for the whole cohort), so its
+rendering and lane activation never run ahead of the earlier prompt
+(RE-157). Its wait there is its own too (kept with the queued request,
+with its rendering when it has one; it leaves with the request): held for
+the starvation bound, it is admitted with that wait, so its prefill runs
+next, never held behind every earlier prompt. P4d's order (the
+shortest prefill first across lanes, lane aging by wall time) is
+replaced. It is not the default: on four GB10 pairs (P4e) walls were
+1.015-1.087x faster, mean TTFT 1.28-2.44x and the second model's TTFT
+1.31-3.22x faster, and the first model's own TTFT is level with
+time-slicing (medians within 1-2 ms; P4d's 0.48-0.99x is gone), but it
+does not resolve at the 1% bound in several cells (one Gemma-pair C1
+re-run 0.966x), and two small models at C2 gain under 3% (wall
+`parity`): they are host-bound in both arms (GPU idle 43-47%), and
+co-running kernels slow by about 17%, so overlap gains only hidden host
+gaps. Overlap also maps the smaller model's workspace beside the larger
+one's (raw activation-plus-pool requirements of 296-652 MiB on the pairs
+measured, not a measured mapped difference). A measured gain policy was
+tried and dropped (RE-151). The measurements are in
+[concurrent-cohorts](experiments/concurrent-cohorts/README.md#an-order-that-keeps-the-first-models-ttft-m6-p4e). Each chat completion's `llmp` object (the cooperative and
 serial paths, streamed finish chunks including a tool-call finish, and
 literal completions) reports `"execution":{"time_sliced":B}`: whether it,
 or an earlier turn of it, was paused for a model switch (the overlapped

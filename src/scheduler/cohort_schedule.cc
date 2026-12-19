@@ -48,71 +48,66 @@ ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members,
   return {.decode = false, .prompt = aged && !finishing ? aged : shortest};
 }
 
-LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start) {
+LaneChoice ChooseLanes(std::span<const LaneUnit> lanes, std::size_t start,
+                       double starvation_bound_seconds) {
   LaneChoice choice;
   if (lanes.empty()) return choice;
-  std::optional<std::size_t> rotation;
   std::optional<std::size_t> swap;
   std::optional<std::size_t> aged;
   std::optional<std::size_t> output;
-  std::size_t working = 0;
+  std::optional<std::size_t> prefill;
+  std::size_t decoding = 0;
   for (std::size_t k = 0; k < lanes.size(); ++k) {
     const std::size_t i = (start + k) % lanes.size();
-    if (lanes[i].waits) continue;
-    if (!rotation) rotation = i;
-    if (lanes[i].swap && !swap) swap = i;
-    if (lanes[i].aged && !aged) aged = i;
-    if (lanes[i].output && !output) output = i;
-    ++working;
+    const LaneUnit& lane = lanes[i];
+    if (lane.waits) continue;
+    if (lane.swap) {
+      if (!swap) swap = i;
+      continue;
+    }
+    if (lane.waited_seconds >= starvation_bound_seconds &&
+        (!aged || lane.waited_seconds > lanes[*aged].waited_seconds))
+      aged = i;
+    if (lane.prefill) {
+      // The oldest waiting prompt first, then the shortest (rotation order
+      // of equals: the first found).
+      if (!prefill || lane.admitted < lanes[*prefill].admitted ||
+          (lane.admitted == lanes[*prefill].admitted &&
+           lane.expected_seconds < lanes[*prefill].expected_seconds))
+        prefill = i;
+      continue;
+    }
+    ++decoding;
+    if (lane.output && !output) output = i;
   }
+  // Every lane that decodes, overlapped when two or more.
+  const auto decode = [&] {
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+      if (!lanes[i].waits && !lanes[i].swap && !lanes[i].prefill) choice.lanes.push_back(i);
+    choice.overlapped = choice.lanes.size() >= 2;
+    return choice;
+  };
   if (swap) {
     choice.lanes.push_back(*swap);  // an activation runs alone, first
     return choice;
   }
-  if (aged) rotation = aged;  // past the starvation bound: its turn now
-  // The prefill that goes first among `lanes` with work: the first aged one
-  // in rotation order (aged lanes keep their order, D-102), else the
-  // shortest, the first in rotation order of equals.
-  const auto first_prefill = [&] {
-    std::optional<std::size_t> best;
-    for (std::size_t k = 0; k < lanes.size(); ++k) {
-      const std::size_t i = (start + k) % lanes.size();
-      if (lanes[i].waits || !lanes[i].prefill) continue;
-      if (lanes[i].aged) return std::optional<std::size_t>{i};
-      if (!best || lanes[i].expected_seconds < lanes[*best].expected_seconds) best = i;
-    }
-    return best;
-  };
-  if (working >= 2 && !lanes[*rotation].prefill) {
-    for (std::size_t i = 0; i < lanes.size(); ++i)
-      if (!lanes[i].waits && !lanes[i].prefill) choice.lanes.push_back(i);
-    if (choice.lanes.size() >= 2) {
-      choice.overlapped = true;
-      // A prefill left out runs next, not after every decoding lane, which
-      // would overlap them again first.
-      choice.next = first_prefill();
-      return choice;
-    }
-    choice.lanes.clear();
+  if (aged) {
+    if (!lanes[*aged].prefill) return decode();
+    choice.lanes.push_back(*aged);
+    return choice;
   }
-  if (rotation && lanes[*rotation].prefill && !lanes[*rotation].aged) {
-    // Generated output is delivered before another lane's prompt runs (not
-    // before an aged one's: its turn is now).
-    if (output) {
-      choice.lanes.push_back(*output);
-      return choice;
-    }
-    rotation = first_prefill();  // the shortest prefill first
+  if (prefill) {
+    choice.lanes.push_back(output ? *output : *prefill);
+    return choice;
   }
-  if (!rotation) {
-    // Every lane waits: a media wait goes before a pause (it ends on its own).
-    for (std::size_t k = 0; k < lanes.size() && !rotation; ++k) {
-      const std::size_t i = (start + k) % lanes.size();
-      if (lanes[i].media) rotation = i;
-    }
-    if (!rotation) rotation = start % lanes.size();
+  if (decoding > 0) return decode();
+  // Every lane waits: a media wait goes before a pause (it ends on its own).
+  std::optional<std::size_t> media;
+  for (std::size_t k = 0; k < lanes.size() && !media; ++k) {
+    const std::size_t i = (start + k) % lanes.size();
+    if (lanes[i].media) media = i;
   }
-  choice.lanes.push_back(*rotation);
+  choice.lanes.push_back(media ? *media : start % lanes.size());
   return choice;
 }
 

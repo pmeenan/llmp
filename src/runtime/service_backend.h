@@ -316,6 +316,13 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // A nested unit that only drained output, or began after the outer step
   // had finished, does not count.
   std::uint64_t overlapped_units() const { return overlapped_units_; }
+  // Tests: the starvation bound (D-102; config client.starvation_bound_seconds),
+  // a chat work's calibrated wait (its scheduler::ScheduledMember::
+  // waited_seconds), and the calibrated unit time a deferred request has been
+  // held in the queue for other lanes' prompts (Start, M6 P4e).
+  void set_starvation_bound_seconds(double seconds) { starvation_bound_seconds_ = seconds; }
+  static double WaitedSeconds(const api::CooperativeBackend::Work& work);
+  static double HeldSeconds(const std::shared_ptr<api::CooperativeBackend::Prepared>& prepared);
 
   std::vector<api::ModelInfo> Models() const override;
   std::optional<RegistrationRefusal> CheckRegistrationReady(std::string_view model) const override;
@@ -451,6 +458,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // The members of overlap_[from, to) that took part in their lanes' last
   // units (in_unit): they ran beside another model's step in flight.
   void MarkBeside(std::size_t from, std::size_t to);
+  // After a unit of `seconds` wall time: the members of left_out_'s lanes,
+  // and a request held in the queue (held_), wait the unit's calibrated
+  // time more (unit_aged_seconds_), as a cohort's members wait for each
+  // other's units; the lanes that ran aged their own members as they ran.
+  void AgeLanes(double seconds);
 
   // Image waves' measured costs by output size (GenerateImagesBatch).
   ImageWavePolicy wave_policy_;
@@ -681,14 +693,15 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     // The queue's head found no memory for a request slot: it waits until a
     // member retires (Start, Retire).
     MemoryWait memory_wait{};
-    // When its last unit ran (or it formed): a lane kept waiting past the
-    // starvation bound takes its turn (scheduler::LaneUnit::aged, M6 P4d).
-    Clock::time_point ran_at = Clock::now();
   };
   // The lane of `model`, or null; LaneFor makes one (Server::BeginLane),
   // and DropEmptyLane drops one with no member left (Server::EndLane).
   Lane* FindLane(const Llm& model);
   Lane* LaneFor(Llm& model);
+  // Another model's lane has a member whose prompt is still to run (and
+  // runs now: not waiting for state capacity): a request for `model` waits
+  // to be admitted until it has run (Start, M6 P4e).
+  bool OtherLanePromptWaits(const Llm& model) const;
   void DropEmptyLane(Lane& lane);
   // `work` split by lane: each lane's members, in `work`'s order.
   std::expected<void, std::string> SplitLanes(std::span<api::CooperativeBackend::Work* const> work);
@@ -705,9 +718,22 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // longest expected unit first (then split_'s order), each with its
   // selection held; empty: lane_'s unit alone.
   std::vector<Lane*> overlap_;
-  // The lane left out of them whose turn comes next (a prefill's;
-  // scheduler::LaneChoice::next), or null.
-  const Lane* overlap_next_ = nullptr;
+  // The lanes with work NextUnit left out of the next unit: their members
+  // age by that unit's calibrated time (AgeLanes).
+  std::vector<const Lane*> left_out_;
+  // The next unit's calibrated time, as its lanes' members aged each other
+  // (the cohort's accounting: max of the measured wave and its rows at the
+  // model's recompute_ms_per_token; the longest of the lanes'), none if it
+  // ran no device work; and whether it is a lane's activation (a swap,
+  // which ages the lanes left out by its measured time).
+  double unit_aged_seconds_ = 0;
+  bool unit_swap_ = false;
+  // The preparation of the request Start deferred for another lane's
+  // prompt (OtherLanePromptWaits) since the last unit: it is the route
+  // queue's head, and its held wait (ChatPrepared::held_seconds) grows by
+  // each unit's calibrated time (AgeLanes). Weak: the request owns it, and
+  // a request that leaves the queue takes its wait with it.
+  std::weak_ptr<api::CooperativeBackend::Prepared> held_;
   // overlapped_units()'s count (tests and measurements).
   std::uint64_t overlapped_units_ = 0;
   ChatWork* selected_prompt_ = nullptr;

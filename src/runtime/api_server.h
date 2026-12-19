@@ -305,8 +305,11 @@ struct Arrival {
 class CooperativeBackend {
  public:
   // What Start prepared for a request before it deferred it (its rendering
-  // and tokens, already charged to the request memory): kept with the queued
-  // request, so its next Start reuses it rather than rendering it again.
+  // and tokens, already charged to the request memory, or the time it has
+  // been held so far): kept with the queued request, so its next Start
+  // reuses it rather than rendering it again. The backend may keep a weak
+  // reference to the queue head's, to add the time it waits between units
+  // (on the driver); it goes with the request when the request leaves.
   class Prepared {
    public:
     Prepared() = default;
@@ -395,10 +398,11 @@ class CooperativeBackend {
   // outside the cohort, dropping plans and graphs), completed jobs on the
   // driver between units, as a refused unit's reclaim does
   // (docs/runtime-serving.md#request-slots). A null work means capacity deferred: no Admit, output,
-  // mutation or retained reference. With no active work it falls back to Complete. An Error
-  // likewise retains no references and ends only this request. A deferral may keep what it
-  // prepared in Request::prepared (its only effect). On success, Request itself, its
-  // parsed members and Exchange have stable addresses until Retire proves their references retired.
+  // mutation or retained reference (but a weak one to Request::prepared, above). With no active
+  // work it falls back to Complete. An Error likewise retains no references and ends only this
+  // request. A deferral may keep what it prepared, or how long it has been held, in
+  // Request::prepared (its only effect). On success, Request itself, its parsed members and
+  // Exchange have stable addresses until Retire proves their references retired.
   virtual std::expected<std::unique_ptr<Work>, Error> Start(const Request& request,
                                                             Exchange& exchange) = 0;
   // A unit of Phase::kPaused means every runnable work waits for its

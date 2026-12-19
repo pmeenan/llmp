@@ -28,6 +28,52 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-158: PipelinedServingGpu compared a run with one that reused its retained conversations  (2026-12-19, status: fixed)
+
+**Environment:** `spark` GB10, `spark-native` narrowed to sm_121; main
+`f9b16a389` and M6 P4e's tree alike.
+
+**Observed:** `PipelinedServingGpu.PlainDecodePipelinesThroughTheCohortAsUnpipelined`
+failed at C4 (C1 passed): requests 1 and 3 of the pipelined run diverged
+from the unpipelined run within the first sentence (a near tie at a
+story's opening).
+
+**Why:** both runs sent the same four prompts to one server, and since R4
+a finished request's conversation stays retained, so the second run's
+prompts reused the first run's state and prefilled only their last rows:
+another composition, not bit-exact. The test compared pipelining across
+that difference.
+
+**Fix:** each run starts a new server, and every request asserts it
+reused nothing (`cached_tokens == 0`); the test passes (`m6-p4e-pipe2`).
+An exact comparison holds only at a fixed composition (rule 11).
+
+## RE-157: Overlapped lanes: a later model's lane, admitted at once, ran its activation before the first model's prompt  (2026-12-19, status: fixed)
+
+**Environment:** `spark` GB10, `spark-native` narrowed to sm_121; M6 P4e,
+base `f9b16a389`, `OverlapTiming.TimingOverlappedAgainstTimeSliced`.
+
+**Observed:** with the cross-lane order keeping the oldest prompt first
+(the first model's prompts before a later model's), the first model's
+own TTFT was still later than time-slicing's on the Llama 1B + Gemma 26B
+pair: 0.859x, 0.933x, 0.939x at C1/C2/C4 (`slower`), about 6 ms at C1.
+
+**Why:** the route admits every queued request before the next unit, so
+the later model's requests formed their lane at once, and a lane's
+activation (a swap unit) runs first, before any prefill. Admission's own
+host time (rendering) measured 0.8-2.3 ms a cell, so most of the loss was
+that unit, run ahead of the first model's prompt.
+
+**Fix:** `NodeBackend::Start` defers a request while another model's lane
+has a prompt still to run (it would run after that prompt anyway), as
+time-slicing defers it for the whole cohort; the route keeps it at the
+queue's head, for at most the starvation bound in calibrated unit time,
+a wait kept with the queued request (then it is admitted with that wait,
+D-102). The first model's TTFT medians then matched time-slicing's
+(35.1 against 35.6 ms at C1), though not every cell resolved at the 1%
+bound (the experiment README). Tests that start both models' requests at
+once now queue the later one (`ConcurrentServingGpu::Queue`).
+
 ## RE-156: The frozen 40O EXL3 profile scores the first target of a fresh eight-row chunk 0.0955 nats from ExLlamaV3  (2026-12-19, status: open)
 
 Environment: `spark` (GB10), main `3760f43a` plus M6 fix batch 13, `spark-native` narrowed to sm_121;

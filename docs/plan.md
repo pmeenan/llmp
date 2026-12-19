@@ -1131,11 +1131,25 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       bounds written before the run the default stays off. Extra memory
       when overlapping: the smaller model's workspace (raw
       activation-plus-pool requirements of 296-652 MiB, not a measured
-      mapped difference). Open (P4e): a cross-lane order that keeps the
-      first model's TTFT level, the 1B pair's C2 per kernel, lane aging by
-      wall time since a lane's last advance against the cohort's
-      calibrated unit-time starvation accounting, then the bounds again
-      ([concurrent-cohorts](experiments/concurrent-cohorts/README.md#cross-lane-order-for-overlapped-lanes-and-a-default-m6-p4d)).
+      mapped difference).
+      *P4e (2026-12-19):* the cross-lane order is a cohort's with lanes in
+      place of members (prompts before decode, the oldest-admitted lane's
+      prefill first, output-only lanes before it), a later model's request
+      waits in the route's queue while another lane's prompt is pending
+      (RE-157), and lanes age in calibrated unit time. GB10 ABBA, n = 6,
+      P4d's bounds: wall 1.015-1.087x, mean TTFT 1.28-2.44x, second
+      model's TTFT 1.31-3.22x faster; the first model's own TTFT is level
+      (medians within 1-2 ms) but unresolved at the 1% bound on Qwen2.5 and
+      Llama 1B C1 and Gemma C2/C4, and 0.966x on a Gemma C1 re-run; the
+      Qwen2.5 and Llama 1B pairs' C2 wall `parity`. Five cells pass every
+      bound; the default stays off. Per kernel (nsys, Llama 1B pair): both
+      arms host-bound (GPU idle 43-47%), co-running kernels about 17%
+      slower at C2, so overlap there gains only hidden host gaps. Open:
+      a first-model TTFT measurement that resolves 1%, the Gemma pair's
+      C1 cost, a measured crossover so overlap runs only where it wins,
+      and the host gaps common to both arms (graph exec destroys and
+      event polling per decode step)
+      ([concurrent-cohorts](experiments/concurrent-cohorts/README.md#an-order-that-keeps-the-first-models-ttft-m6-p4e)).
 - [ ] **Switching policies** (D-069): the priority-aware default,
       run-to-completion and time-slicing with their guards, their
       configuration keys and per-alias overrides.

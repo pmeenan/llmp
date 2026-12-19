@@ -131,6 +131,24 @@ class PipelinedServingGpu : public ::testing::Test {
     if (!scratch_.empty()) fs::remove_all(scratch_, error);
   }
 
+  // A new server and backend in place of the running ones: no conversation
+  // state retained from an earlier run.
+  void Restart() {
+    backend_.reset();
+    llm_ = nullptr;
+    const auto down = server_->TearDown();
+    // Gone before the next server opens the same spill and state paths, and
+    // not torn down again by TearDown if the assertion fails.
+    server_.reset();
+    ASSERT_TRUE(down) << llmp::test_support::Failed(down).value_or("");
+    server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
+    const auto started = server_->Start(false);
+    ASSERT_TRUE(started) << (started ? "" : started.error());
+    llm_ = dynamic_cast<rt::Llm*>(server_->Find("m"));
+    ASSERT_NE(llm_, nullptr);
+    backend_ = std::make_unique<rt::service_detail::NodeBackend>(*server_, config_, memory_, log_);
+  }
+
   // `c` greedy requests together through the route's loop (admission FIFO,
   // retirement, then one unit over every live member, as
   // Server::ServeCooperative runs it); `stop`, if not empty, a stop string
@@ -185,6 +203,9 @@ class PipelinedServingGpu : public ::testing::Test {
       // Each request decodes to its bound, so every step after the first is
       // one the pipeline could claim.
       if (turn->result) EXPECT_EQ(turn->result->completion_tokens, std::uint32_t{kTokens});
+      // Each prompt computed whole: a prompt reusing another run's retained
+      // state runs its last rows alone, another composition (not bit-exact).
+      if (turn->result) EXPECT_EQ(turn->result->cached_tokens, 0U);
       texts.push_back(turn->exchange.text);
     }
     return texts;
@@ -209,10 +230,14 @@ class PipelinedServingGpu : public ::testing::Test {
 TEST_F(PipelinedServingGpu, PlainDecodePipelinesThroughTheCohortAsUnpipelined) {
   for (const int c : {1, 4}) {
     SCOPED_TRACE(std::format("C{}", c));
-    // A stop string that never matches turns the pipelined step off.
+    // A stop string that never matches turns the pipelined step off. Each
+    // run on a new server: the same prompts again would reuse the first
+    // run's retained conversations (M6 R4), another composition.
+    Restart();
     const std::uint64_t before_off = Hits();
     const auto off = Serve(c, "~~never~~");
     EXPECT_EQ(Hits(), before_off);
+    Restart();
     const std::uint64_t before = Hits();
     const auto on = Serve(c);
     // One claim a wave: kTokens - 1 decode steps, less the bootstrap and the

@@ -514,6 +514,178 @@ an order that keeps the first model's TTFT level (its admitted prompts
 before another lane's) and still serves the second model's prompts
 sooner, then this run again.
 
+## An order that keeps the first model's TTFT (M6 P4e)
+
+What changed from P4d's arm (2026-12-19):
+
+- **Prompts before decode steps, oldest first, across lanes**
+  (`scheduler::ChooseLanes`). The order across lanes is now the order
+  within one cohort (`NextCohortUnit`) with lanes in place of members:
+  while any lane's unit is a prefill, one prefill runs alone, the lane
+  whose oldest waiting prompt was admitted first (then the shortest);
+  a lane that only delivers output goes before it; with no prefill, every
+  decoding lane runs in one overlapped unit. So the first-arriving
+  model's prompts all run before a later model's, as time-slicing runs
+  them, and the later model's prompts run before the first model's
+  decode, not after its whole cohort. P4d's shortest prefill first ran
+  the later model's shorter prompts, and overlapped decode units, between
+  the first model's prompts (its TTFT 0.48-0.99x).
+- **A later model's request is admitted after the earlier prompts.**
+  While another model's lane has a prompt still to run, a request for a
+  different model waits in the route's queue (`NodeBackend::Start`
+  defers it, as time-slicing defers it for the whole cohort): admitted at
+  once, its rendering and its lane's formation ran on the driver before
+  the earlier model's first prompt (the first run below), and its prompt
+  runs after those anyway. Its wait in the queue is its own (kept with
+  the queued request, in the calibrated unit time below): held for the
+  starvation bound, it is admitted with that wait (added in review, after
+  the runs: the timing cells never reach the bound).
+- **Aging in calibrated unit time, per request.** Each member keeps the
+  cohort's accounting (`ScheduledMember::waited_seconds`: each unit that
+  runs without it adds the longer of its measured time and its rows at
+  the model's `recompute_ms_per_token`; its own unit sets it back to
+  none), and another lane's unit adds to it as its own peers' do (an
+  activation adds its measured time to the lanes left out). A lane's age
+  is its runnable members' longest; past the starvation bound (60 s,
+  D-102) it runs next (a prefill alone, a decode step overlapped with the
+  other decoding lanes), so the bound holds per request across lanes.
+  P4d aged a lane by wall time since it last ran, which counted a pause
+  or a media wait as waiting (reworked in review: the timing runs below
+  used a per-lane count, which no cell came near the bound of).
+
+**Method.** P4d's (`OverlapTiming.TimingOverlappedAgainstTimeSliced`,
+the four pairs, two warm-up blocks per arm, 12 blocks ABBA, n = 6 per arm;
+`spark-b` the Llama 1B, Command R7B and Qwen2.5 pairs, `spark` the Gemma
+pair); each cell now also prints its window on the system clock, so an
+nsys trace of the same test is cut by cell.
+
+**Bounds (written before the run, 2026-12-19, D-079, D-142, rule 11):
+P4d's, unchanged.** Per pair and C, paired blocks, `tools/parity_gate.py
+--equiv-bound 0.01`, each phase on its own (no offsetting): wall, mean
+TTFT and each model's own mean TTFT as time-sliced / overlapped, decode
+rate as overlapped / time-sliced (above 1 overlap is faster).
+
+- Overlap can become the default only if no cell has a `slower` phase:
+  wall, decode rate, mean TTFT, or either model's own TTFT. A cell
+  `unresolved` on any of these is re-run once (its pair's job again);
+  still unresolved, it does not pass.
+- Every cell must show the speed-only win of rule 11: wall `faster` with
+  a geometric mean of at least 1.05x, or `faster` with separated ranges
+  (n = 6 per arm).
+- Memory: the smaller model's workspace beside the larger one's, reported.
+- Any cell that fails keeps the default off and is named with its cause.
+
+**First run (the order alone, before the admission deferral;
+`m6-p4e-time1`, `spark`, the Gemma pair).** Wall 1.042/1.031/1.037x
+faster with separated ranges at C1/C2/C4 and the second model's TTFT
+1.32-1.42x, but the first model's own TTFT still `slower`: 0.859x
+[0.809, 0.911], 0.933x, 0.939x (about 6 ms at C1). The later model's
+requests were admitted at once, so its lane formed, and a lane's
+activation (a swap unit) runs before any prefill: it ran ahead of the
+first model's prompt (RE-157). Admission's own host time measured 0.8-2.3
+ms a cell in the runs below. Hence the deferral above; the tree below is
+the final one.
+
+**Results** (GB10, `spark-native` narrowed to sm_121, base `f9b16a389`;
+per pair and C, n = 6 paired blocks, run 1 then the re-run the bounds
+call for; ratio [95% CI] class, "sep" when the arms' ranges do not
+overlap; above 1 overlap is faster). TTFT A is the first model's own,
+TTFT B the second's. Jobs: `m6-p4e-time2`/`-time3` on `spark` (Gemma
+pair) and on `spark-b` (the others).
+
+| Pair | C | Run | Wall | Mean TTFT | TTFT A | TTFT B | Decode rate |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B FP16 + EXL3 4.0 | 1 | 1 | 1.031 [1.019, 1.044] faster, sep | 1.567 sep | 0.989 [0.929, 1.053] unresolved | 1.713 sep | 1.035 sep |
+| | | 2 | 1.023 [1.014, 1.033] faster, sep | 1.559 sep | **1.001 [0.950, 1.056] unresolved** | 1.698 sep | 1.025 sep |
+| | 2 | 1 | **1.025 [0.999, 1.052] parity** | 1.655 sep | 1.051 [1.038, 1.064] faster | 1.764 sep | 1.022 parity |
+| | | 2 | **1.015 [0.989, 1.042] parity** | 1.635 sep | 1.022 unresolved | 1.747 sep | 1.014 parity |
+| | 4 | 1 | 1.050 [1.046, 1.055] faster, sep | 1.712 sep | 1.233 faster, sep | 1.813 sep | 1.034 sep |
+| Command R7B + Phi-3.5 Q8_0 | 1 | 1 | 1.060 [1.053, 1.066] faster, sep | 1.891 sep | 0.998 [0.991, 1.005] parity | 2.391 sep | 1.074 sep |
+| | | 2 | 1.058 faster, sep | 1.887 sep | 0.996 [0.981, 1.010] unresolved | 2.385 sep | 1.073 sep |
+| | 2 | 1 | 1.030 [1.025, 1.036] faster, sep | 1.988 sep | 1.011 [1.000, 1.022] faster | 2.445 sep | 1.032 sep |
+| | 4 | 1 | 1.028 [1.021, 1.035] faster, sep | 1.952 sep | 1.005 [0.983, 1.028] unresolved | 2.342 sep | 1.028 sep |
+| | | 2 | 1.032 [1.027, 1.036] faster, sep | 1.961 sep | 1.017 [1.008, 1.026] faster, sep | 2.350 sep | 1.031 sep |
+| Llama 3.2 1B Q8_0 + Q4_K_M | 1 | 1 | 1.087 [1.048, 1.128] faster | 2.397 sep | 1.000 [0.943, 1.062] unresolved | 3.167 sep | 1.101 faster |
+| | | 2 | 1.075 [1.032, 1.121] faster | 2.438 sep | **1.012 [0.975, 1.050] unresolved** | 3.217 sep | 1.086 faster |
+| | 2 | 1 | **1.014 [0.980, 1.049] unresolved** | 1.983 sep | 1.026 unresolved | 2.369 sep | 1.013 unresolved |
+| | | 2 | **1.028 [0.995, 1.063] parity** | 1.978 sep | 1.016 [0.999, 1.033] parity | 2.369 sep | 1.029 parity |
+| | 4 | 1 | 1.084 [1.062, 1.106] faster, sep | 1.823 sep | 1.169 faster, sep | 2.106 sep | 1.066 sep |
+| Llama 3.2 1B Q4_K_M + Gemma 4 26B A4B NVFP4 | 1 | 1 | 1.048 [1.037, 1.059] faster, sep | 1.376 sep | 1.025 [0.934, 1.124] unresolved | 1.427 sep | 1.049 sep |
+| | | 2 | 1.053 [1.043, 1.062] faster, sep | 1.370 sep | **0.966 [0.948, 0.985] slower** | 1.433 sep | 1.057 sep |
+| | 2 | 1 | 1.037 [1.034, 1.041] faster, sep | 1.277 sep | 0.953 [0.806, 1.127] unresolved | 1.311 sep | 1.040 sep |
+| | | 2 | 1.030 [1.019, 1.042] faster, sep | 1.276 sep | **0.982 [0.932, 1.034] unresolved** | 1.307 sep | 1.032 sep |
+| | 4 | 1 | 1.041 [1.023, 1.059] faster, sep | 1.324 sep | 0.962 [0.886, 1.045] unresolved | 1.395 sep | 1.045 sep |
+| | | 2 | 1.040 [1.034, 1.045] faster, sep | 1.308 sep | **0.977 [0.940, 1.015] unresolved** | 1.375 sep | 1.044 sep |
+
+Every request completed in every block; overlapped units 6-37 a cell,
+each with one concurrent step. Admission host time (`admit_s`) 0.8-2.3 ms
+a cell in both arms.
+
+**What changed against P4d.** The first model's own TTFT is level with
+time-slicing in every cell: medians within 1-2 ms (Gemma C1 35.1 against
+35.6 ms in run 1, 37.7 against 35.7 ms in run 2; P4d 0.48-0.99x, every
+cell `slower`), and `faster` at C4 on the Qwen2.5 and Llama 1B pairs
+(1.17-1.23x, the time-sliced arm's first-model prompts behind a
+co-resident switch). The second model's TTFT is 1.31-3.22x faster (its
+prompts run right after the first model's, not after its whole cohort),
+mean TTFT 1.28-2.44x, wall and decode as P4d's.
+
+**Outcome (by the bounds above): the default stays off.** Five cells pass
+every bound: Command R7B + Phi-3.5 at C1, C2 (run 1) and C4 (resolved on
+the re-run), and C4 on the Qwen2.5 and Llama 1B pairs. The others fail:
+
+- **The first model's TTFT does not resolve at the 1% bound** (Qwen2.5
+  C1, Llama 1B C1, Gemma C2/C4 unresolved twice; Gemma C1 `slower` on the
+  re-run, 0.966x, about 1.5 ms). The medians are level, but a 35-65 ms
+  phase varies 5-10% block to block in both arms, so six pairs cannot show
+  it within 1%; and the Gemma pair's C1 still carries a small cost (its
+  cause not found: the first model's lane activation against
+  time-slicing's co-resident switch is the next candidate).
+- **The two small pairs' C2 shows no speed-only win**: wall `parity`
+  (Qwen2.5 1.025x and 1.015x; Llama 1B 1.014x unresolved, then 1.028x
+  parity), decode level. Per kernel below.
+
+**Per kernel: the Llama 1B pair (item 1).** The same test under nsys
+(`--cuda-graph-trace=node`, `spark-b`, job `m6-p4e-time2` step 4), each
+cell cut by its printed window; medians over the six blocks per arm
+(nsys adds its own host time, so walls run above the table's).
+
+| C | Arm | Wall ms | GPU busy ms | Both lanes' kernels at once ms | Kernel time summed ms | Graph instantiations (ms) | Graph exec destroys (ms) | Event polling ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | overlapped | 318 | 172 (54%) | 24.7 | 203 | 10 (18.6) | 0 | 25.3 |
+| 1 | time-sliced | 344 | 181 (53%) | — | 188 | 10 (18.4) | 0 | 32.2 |
+| 2 | overlapped | 559 | 313 (56%) | 52.7 | 380 | 9 (21.9) | 32 (10.7) | 47.0 |
+| 2 | time-sliced | 572 | 315 (55%) | — | 326 | 8 (14.1) | 32 (11.0) | 46.7 |
+| 4 | overlapped | 997 | 565 (57%) | 124 | 721 | 19.5 (23.0) | 57 (17.4) | 64.8 |
+| 4 | time-sliced | 1093 | 583 (53%) | — | 614 | 31 (33.0) | 68.5 (21.4) | 66.7 |
+
+- **Host-bound in both arms.** The GPU is idle 43-47% of every cell's
+  wall: per decode step the driver's launch, graph instantiation and
+  exec destroy, event polling and sampling leave gaps longer than the
+  1B models' kernels. Overlap fills part of those gaps (both lanes'
+  kernels at once 25/53/124 ms at C1/C2/C4).
+- **Co-running kernels slow down,** so the GPU time overlap gains is
+  partly spent: summed kernel time +8% at C1 and +17% at C2 and C4
+  (`mul_mat_q` 68-70 against 62-64 us a launch, `stream_k_fixup` 5.5
+  against 2.9 us, activation quantize 2.6 against 1.2 us; two small grids
+  share SMs and L2). At C2 the union of busy time is level (313 against
+  315 ms): the wall gains only the host gaps one lane's work hides behind
+  the other's (13 ms, about 2%), hence `parity`. At C1 the concurrency is
+  smaller but the slowdown too (+15 ms kernel, 9 ms less busy); at C4 the
+  time-sliced arm also pays a co-resident switch's graph captures (31
+  against 19.5 instantiations, 10 ms).
+- **What it points to.** The gap is host time common to both arms:
+  32-68 graph exec destroys a cell at C2/C4 (graphs dropped as the
+  decode batch's composition changes, 11-21 ms) and 47-67 ms of event
+  polling. Cutting those speeds up both arms; overlap's own gain on two
+  small models is bounded by kernel contention, not launch overhead.
+
+What is next: a first-model TTFT measurement that can resolve 1% (more
+cells a block, or the TTFT of the first prompt alone), and a measured
+crossover for overlap on two small models at C2 (where it gains under
+3%), so overlap runs only where it wins (rule 11), not a modelled cost
+(RE-151).
+
 ## The co-resident switch skip against P4a's full switch
 
 What the skip is: a time-sliced switch to a co-resident model whose whole

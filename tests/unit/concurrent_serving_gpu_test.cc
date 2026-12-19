@@ -93,6 +93,10 @@ struct Turn {
   std::unique_ptr<Work> work;
   std::expected<api::Completion, api::Error> result = std::unexpected(api::Error{});
   bool done = false;
+  bool queued = false;  // started by Drive (ConcurrentServingGpu::Queue)
+  // What a deferred Start kept with it in the queue (the route's
+  // Pending::prepared): its rendering, its held wait (M6 P4e).
+  std::shared_ptr<api::CooperativeBackend::Prepared> prepared;
 };
 
 class ConcurrentServingGpu : public ::testing::Test {
@@ -169,16 +173,53 @@ class ConcurrentServingGpu : public ::testing::Test {
         alias, user, max_tokens));
     ASSERT_TRUE(request) << request.error().message;
     turn.request = std::move(*request);
-    auto started = backend_->Start({.options = turn.request}, turn.exchange);
+    auto started =
+        backend_->Start({.options = turn.request, .prepared = &turn.prepared}, turn.exchange);
     ASSERT_TRUE(started) << started.error().message;
     ASSERT_NE(*started, nullptr) << alias << "'s request was deferred; " << Branches(alias)
                                  << "; the server's log:\n"
                                  << Log();
     turn.work = std::move(*started);
   }
+  // Queues a greedy chat request of `alias` as the route does: started now
+  // unless deferred (M6 P4e: while another model's earlier prompt waits to
+  // run), then started by Drive, first in first out.
+  void Queue(Turn& turn, std::string_view alias, std::string_view user, int max_tokens = 24) {
+    auto request = api::ParseChatRequest(std::format(
+        R"({{"model":"{}","messages":[{{"role":"user","content":"{}"}}],"max_tokens":{},)"
+        R"("temperature":0}})",
+        alias, user, max_tokens));
+    ASSERT_TRUE(request) << request.error().message;
+    turn.request = std::move(*request);
+    turn.queued = true;
+  }
+
+  // Starts queued `turn` as the route does (its preparation kept with it):
+  // true if admitted, false if deferred.
+  bool TryStart(Turn& turn) {
+    auto started =
+        backend_->Start({.options = turn.request, .prepared = &turn.prepared}, turn.exchange);
+    EXPECT_TRUE(started) << started.error().message;
+    if (!started || *started == nullptr) return false;
+    turn.work = std::move(*started);
+    return true;
+  }
+  // One unit over `turns`' started works (NextUnit, Advance): its phase.
+  rt::Phase Step(std::span<Turn* const> turns) {
+    std::vector<Work*> live;
+    for (Turn* turn : turns)
+      if (turn->work != nullptr && !turn->done) live.push_back(turn->work.get());
+    const auto unit = backend_->NextUnit(live);
+    EXPECT_TRUE(unit) << unit.error();
+    if (!unit) return rt::Phase::kPaused;
+    const auto advanced = backend_->Advance(live);
+    EXPECT_TRUE(advanced) << advanced.error();
+    return unit->phase;
+  }
 
   // The route's loop over `turns` (Server::ServeCooperative): terminal
-  // members retire first, then one unit over every live member, until all
+  // members retire first, then queued turns start (in order, stopping at
+  // the first deferred), then one unit over every live member, until all
   // are done; `after` runs between units with the unit's count.
   void Drive(std::span<Turn* const> turns, const std::function<void(int)>& after = {}) {
     // A failed assertion leaves the loop early: its unfinished turns are
@@ -189,7 +230,7 @@ class ConcurrentServingGpu : public ::testing::Test {
       std::span<Turn* const> turns;
       ~Unfinished() {
         for (Turn* turn : turns) {
-          if (turn->done) continue;
+          if (turn->done || turn->work == nullptr) continue;
           turn->work->Cancel();
           if (!turn->work->terminal()) {
             (void)turn->work.release();
@@ -202,17 +243,29 @@ class ConcurrentServingGpu : public ::testing::Test {
     } unfinished{.test = *this, .turns = turns};
     for (int units = 0;; ++units) {
       for (Turn* turn : turns) {
-        if (turn->done || !turn->work->terminal()) continue;
+        if (turn->done || turn->work == nullptr || !turn->work->terminal()) continue;
         auto retired = backend_->Retire(*turn->work);
         if (!retired.references_retired) std::abort();
         turn->result = std::move(retired.result);
         turn->done = true;
         backend_->AfterResponse();
       }
+      for (Turn* turn : turns) {
+        if (!turn->queued || turn->work != nullptr) continue;
+        auto started = backend_->Start({.options = turn->request, .prepared = &turn->prepared},
+                                       turn->exchange);
+        ASSERT_TRUE(started) << started.error().message;
+        if (*started == nullptr) break;
+        turn->work = std::move(*started);
+      }
       std::vector<Work*> live;
       for (Turn* turn : turns)
-        if (!turn->done) live.push_back(turn->work.get());
-      if (live.empty()) return;
+        if (!turn->done && turn->work != nullptr) live.push_back(turn->work.get());
+      if (live.empty()) {
+        ASSERT_TRUE(std::ranges::all_of(turns, [](const Turn* t) { return t->done; }))
+            << "a queued request could not start";
+        return;
+      }
       const auto unit = backend_->NextUnit(live);
       ASSERT_TRUE(unit) << unit.error();
       ASSERT_NE(unit->phase, rt::Phase::kPaused);
@@ -328,7 +381,7 @@ TEST_F(ConcurrentServingGpu, TwoModelsRequestsRunConcurrentlyAsTheyWouldAlone) {
   Turn a;
   Turn b;
   Begin(a, "a", kAsk);
-  Begin(b, "b", kCount);
+  Queue(b, "b", kCount);  // started once a's prompt has run (M6 P4e)
   const std::array<Turn*, 2> both{&a, &b};
   Drive(both);
   // Real simultaneous device work: steps queued while the other model's
@@ -356,6 +409,148 @@ TEST_F(ConcurrentServingGpu, TwoModelsRequestsRunConcurrentlyAsTheyWouldAlone) {
   }
 }
 
+// The order across lanes (M6 P4e): the first-arriving model's prompts all
+// run before the later model's (each of A's first outputs before any of
+// B's, as time-slicing would order them; B's requests are admitted once
+// A's prompts have run), and the later model's prompts run before the
+// first model's decode ends (B's first output before A's requests finish,
+// where time-slicing would hold B for A's whole cohort); then the lanes
+// decode overlapped.
+TEST_F(ConcurrentServingGpu, TheFirstModelsPromptsRunFirstAndTheLatersBeforeItsDecode) {
+  (void)Alone("a", kCountLong);
+  (void)Alone("b", kAsk);
+  ASSERT_TRUE(backend_->Concurrent("a"));
+  const std::uint64_t overlapped = backend_->overlapped_units();
+  std::array<Turn, 4> turns;
+  std::array<std::optional<std::chrono::steady_clock::time_point>, 4> done;
+  // A's two requests first (its prompts admitted first), then B's.
+  Begin(turns[0], "a", kCountLong, 48);
+  Begin(turns[1], "a", kCountLong, 48);
+  Queue(turns[2], "b", kAsk);
+  Queue(turns[3], "b", kAsk);
+  // While A's prompts wait to run, B's requests are not admitted (their
+  // rendering and lane would delay A's first tokens).
+  const auto early = backend_->Start({.options = turns[2].request, .prepared = &turns[2].prepared},
+                                     turns[2].exchange);
+  ASSERT_TRUE(early) << early.error().message;
+  EXPECT_EQ(*early, nullptr);
+  const std::array<Turn*, 4> all{&turns[0], &turns[1], &turns[2], &turns[3]};
+  Drive(all, [&](int) {
+    for (std::size_t i = 0; i < turns.size(); ++i)
+      if (!done[i] && turns[i].work != nullptr && turns[i].work->terminal())
+        done[i] = std::chrono::steady_clock::now();
+  });
+  for (const Turn& turn : turns) {
+    ASSERT_TRUE(turn.result) << turn.result.error().message;
+    ASSERT_TRUE(turn.exchange.first_output.has_value());
+  }
+  for (std::size_t i = 0; i < 4; ++i) ASSERT_TRUE(done[i].has_value()) << i;
+  const auto a_first = std::max(*turns[0].exchange.first_output, *turns[1].exchange.first_output);
+  const auto b_first = std::min(*turns[2].exchange.first_output, *turns[3].exchange.first_output);
+  EXPECT_LT(a_first, b_first) << "a later model's prompt ran before the first model's";
+  EXPECT_LT(std::max(*turns[2].exchange.first_output, *turns[3].exchange.first_output),
+            std::min(*done[0], *done[1]))
+      << "the later model's prompts waited for the first model's decode";
+  EXPECT_GE(backend_->overlapped_units() - overlapped, 2U);
+  // Two members a model: another batch composition, not bit-exact.
+  for (const Turn& turn : turns) EXPECT_FALSE(turn.exchange.text.empty());
+}
+
+// The deferral above has the starvation bound (D-102): a request held in
+// the queue for another lane's prompts ages in calibrated unit time as the
+// units it waits for run, its wait its own (kept with it in the queue,
+// through another request's admission), and at the bound it is admitted
+// though the other lane still has a prompt to run; admitted, its member
+// keeps that wait through its lane's activation and its prefill runs next,
+// before the other lane's older prompt.
+TEST_F(ConcurrentServingGpu, AHeldRequestAgesAndIsAdmittedAtTheStarvationBound) {
+  EXPECT_FALSE(Alone("a", kAsk).empty());
+  EXPECT_FALSE(Alone("b", kCount).empty());
+  ASSERT_TRUE(backend_->Concurrent("a"));
+  Turn a1;
+  Turn a2;
+  Turn b;
+  // A long first prompt: b is held through its prefill, a wait longer than
+  // b's own lane's activation (about 20 ms on GB10), which a2 waits through.
+  std::string long_ask = "Repeat the last sentence:";
+  for (int i = 0; i < 150; ++i) long_ask += " The quick brown fox jumps over the lazy dog.";
+  Begin(a1, "a", long_ask, 8);
+  Queue(b, "b", kAsk, 8);
+  const std::array<Turn*, 3> all{&a1, &a2, &b};
+  // Held while a's prompt is still to run (its lane's activation, then its
+  // prefill), gaining each unit's time.
+  for (rt::Phase phase = rt::Phase::kStarting; phase != rt::Phase::kPrefill;) {
+    ASSERT_FALSE(TryStart(b)) << "admitted with a's prompt still to run";
+    phase = Step(std::span(all).first(1));
+  }
+  const double held = rt::service_detail::NodeBackend::HeldSeconds(b.prepared);
+  ASSERT_GT(held, 0.0) << "held through a's prompt without aging";
+  // Another prompt of a's, admitted after it (a's own lane): its admission
+  // leaves b's wait as it was.
+  Begin(a2, "a", kCountLong, 8);
+  EXPECT_EQ(rt::service_detail::NodeBackend::HeldSeconds(b.prepared), held);
+  // Short of the bound, still held behind a2's prompt; at it, admitted.
+  backend_->set_starvation_bound_seconds(2 * held + 1);
+  ASSERT_FALSE(TryStart(b));
+  backend_->set_starvation_bound_seconds(held);
+  ASSERT_TRUE(TryStart(b)) << "held past the starvation bound";
+  b.queued = false;
+  EXPECT_EQ(rt::service_detail::NodeBackend::WaitedSeconds(*b.work), held);
+  // Its lane's activation first (a swap, alone), which its wait survives.
+  rt::Phase phase = Step(all);
+  if (phase == rt::Phase::kSwap) {
+    EXPECT_GE(rt::service_detail::NodeBackend::WaitedSeconds(*b.work), held);
+    // The setup this test needs: b's hold outlasted its activation.
+    ASSERT_LT(rt::service_detail::NodeBackend::WaitedSeconds(*a2.work), held)
+        << "b's activation took longer than a's long prefill";
+    phase = Step(all);
+  }
+  // Then b's prefill (it waited longest, past the bound), not a2's older
+  // prompt (a2 waited through b's activation, less than b's hold): b's
+  // wait is spent, a2's goes on.
+  ASSERT_EQ(phase, rt::Phase::kPrefill);
+  const double a2_waited = rt::service_detail::NodeBackend::WaitedSeconds(*a2.work);
+  EXPECT_GT(a2_waited, 0.0);
+  EXPECT_EQ(rt::service_detail::NodeBackend::WaitedSeconds(*b.work), 0.0)
+      << "a2's wait " << a2_waited << ", b's held " << held;
+  backend_->set_starvation_bound_seconds(60);
+  Drive(all);
+  for (const Turn* turn : all) ASSERT_TRUE(turn->result) << turn->result.error().message;
+}
+
+// A held request's wait is its own: one that leaves the queue takes it
+// along, and the next request held starts from none.
+TEST_F(ConcurrentServingGpu, AHeldRequestThatLeavesTakesItsWaitAlong) {
+  EXPECT_FALSE(Alone("a", kAsk).empty());
+  EXPECT_FALSE(Alone("b", kCount).empty());
+  ASSERT_TRUE(backend_->Concurrent("a"));
+  Turn a1;
+  Turn a2;
+  Turn b;
+  Turn c;
+  Begin(a1, "a", kCountLong, 8);
+  Queue(b, "b", kAsk, 8);
+  const std::array<Turn*, 1> first{&a1};
+  for (rt::Phase phase = rt::Phase::kStarting; phase != rt::Phase::kPrefill;) {
+    ASSERT_FALSE(TryStart(b));
+    phase = Step(first);
+  }
+  const double held = rt::service_detail::NodeBackend::HeldSeconds(b.prepared);
+  ASSERT_GT(held, 0.0);
+  Begin(a2, "a", kCountLong, 8);  // a's prompt to run again
+  ASSERT_FALSE(TryStart(b));      // held again, then its client leaves:
+  b.prepared.reset();             // the queue drops it with its preparation
+  // The next head, at a bound b's wait would have met: held from none.
+  backend_->set_starvation_bound_seconds(held);
+  Queue(c, "b", kAsk, 8);
+  ASSERT_FALSE(TryStart(c)) << "the next request took the wait of one that left";
+  EXPECT_EQ(rt::service_detail::NodeBackend::HeldSeconds(c.prepared), 0.0);
+  backend_->set_starvation_bound_seconds(60);
+  const std::array<Turn*, 3> rest{&a1, &a2, &c};
+  Drive(rest);
+  for (const Turn* turn : rest) ASSERT_TRUE(turn->result) << turn->result.error().message;
+}
+
 // A member whose client is behind (paused) takes part in no device unit
 // while the other lanes overlap: it does not report that it ran
 // concurrently; its peers beside the other model's lane do.
@@ -376,16 +571,18 @@ TEST_F(ConcurrentServingGpu, APausedMemberBesideOverlappedLanesDoesNotReportConc
   // prefills, leaving a single overlapped unit, and whether that one ran
   // concurrently depends on host timing: under other jobs' CPU load its
   // nested step was queued after the outer step had already finished).
-  Begin(b, "b", kCountLong, 64);
+  Queue(b, "b", kCountLong, 64);
   const std::array<Turn*, 3> all{&held, &a, &b};
   // The held member reads again once the other lane is done.
   std::string trace;  // per unit: overlapped units, concurrent steps, output sizes (a failure's)
   Drive(all, [&](int units) {
-    trace += std::format(" [{}: o{} c{} h{} a{}{} b{}{}]", units, backend_->overlapped_units(),
-                         server_->node().concurrent_steps(), held.exchange.text.size(),
-                         a.exchange.text.size(), a.done || a.work->terminal() ? "." : "",
-                         b.exchange.text.size(), b.done || b.work->terminal() ? "." : "");
-    if (held.exchange.paused && (b.done || b.work->terminal())) held.exchange.paused = false;
+    trace +=
+        std::format(" [{}: o{} c{} h{} a{}{} b{}{}]", units, backend_->overlapped_units(),
+                    server_->node().concurrent_steps(), held.exchange.text.size(),
+                    a.exchange.text.size(), a.done || a.work->terminal() ? "." : "",
+                    b.exchange.text.size(), b.done || (b.work && b.work->terminal()) ? "." : "");
+    if (held.exchange.paused && (b.done || (b.work && b.work->terminal())))
+      held.exchange.paused = false;
   });
   for (const Turn* turn : all) ASSERT_TRUE(turn->result) << turn->result.error().message;
   EXPECT_FALSE(held.exchange.text.empty());  // another batch composition: not bit-exact
@@ -440,7 +637,7 @@ TEST_F(ConcurrentServingGpu, BothLanesHungInOneOverlappedUnitAreEachRecovered) {
   Turn a;
   Turn b;
   Begin(a, "a", kAsk);
-  Begin(b, "b", kCount);
+  Queue(b, "b", kCount);
   const std::array<Turn*, 2> both{&a, &b};
   Drive(both, [&](int units) {
     patience.unit = units + 1;
@@ -472,7 +669,7 @@ TEST_F(ConcurrentServingGpu, ALaneCancelledMidCohortLeavesTheOtherToFinish) {
   Turn a;
   Turn b;
   Begin(a, "a", kAsk, 64);
-  Begin(b, "b", kCount);
+  Queue(b, "b", kCount);
   const std::array<Turn*, 2> both{&a, &b};
   bool reclaimed = false;
   const std::uint64_t overlapped = backend_->overlapped_units();
@@ -592,11 +789,20 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
       const std::uint64_t overlapped_before = backend_->overlapped_units();
       const std::uint64_t concurrent_before = server_->node().concurrent_steps();
       const std::uint64_t hits_before = hits("a") + hits("b");
+      // The cell's window on the system clock (M6 P4e: an nsys trace's
+      // session time maps to it, so a profile is cut by cell).
+      const auto unix_ns = [] {
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+      };
+      const long long t0_unix_ns = unix_ns();
       const auto t0 = std::chrono::steady_clock::now();
       const auto since = [&](std::chrono::steady_clock::time_point at) {
         return std::chrono::duration<double>(at - t0).count();
       };
       std::uint64_t generated = 0;
+      double admit_s = 0;  // host time in Start (admission and its deferrals)
       for (int units = 0;; ++units) {
         ASSERT_LT(units, 40000);
         for (std::size_t i = 0; i < turns.size(); ++i) {
@@ -614,7 +820,11 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
         // The route's admission: FIFO, stopping at the first deferral.
         while (!waiting.empty()) {
           Turn& turn = *turns[waiting.front()];
-          auto begun = backend_->Start({.options = turn.request}, turn.exchange);
+          const auto admit = std::chrono::steady_clock::now();
+          auto begun =
+              backend_->Start({.options = turn.request, .prepared = &turn.prepared}, turn.exchange);
+          admit_s +=
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - admit).count();
           ASSERT_TRUE(begun) << begun.error().message;
           if (*begun == nullptr) break;
           turn.work = std::move(*begun);
@@ -633,6 +843,7 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
         ASSERT_TRUE(advanced) << advanced.error();
       }
       const double wall = *std::ranges::max_element(done_at);
+      const long long t1_unix_ns = unix_ns();
       // Each request decodes (nearly) to its bound: the cell measures decode
       // as well as prefill, not an early end of sequence.
       EXPECT_GE(generated, static_cast<std::uint64_t>(2 * c * kTokens * 9 / 10));
@@ -658,7 +869,7 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
           "\"decode_tok_s\":%.2f,\"a_mean_done_s\":%.4f,\"b_mean_done_s\":%.4f,"
           "\"a_ttft_s\":%.4f,\"b_ttft_s\":%.4f,"
           "\"generated\":%llu,\"overlapped_units\":%llu,\"concurrent_steps\":%llu,"
-          "\"pipelined_hits\":%llu}\n",
+          "\"pipelined_hits\":%llu,\"admit_s\":%.4f,\"t0_unix_ns\":%lld,\"t1_unix_ns\":%lld}\n",
           GetParam().a, GetParam().b, block,
           kArms[block] < 0 ? (sliced ? "warmup_sliced" : "warmup_overlapped")
                            : (sliced ? "time_sliced" : "overlapped"),
@@ -667,7 +878,8 @@ TEST_P(OverlapTiming, TimingOverlappedAgainstTimeSliced) {
           a_ttft, b_ttft, static_cast<unsigned long long>(generated),
           static_cast<unsigned long long>(backend_->overlapped_units() - overlapped_before),
           static_cast<unsigned long long>(server_->node().concurrent_steps() - concurrent_before),
-          static_cast<unsigned long long>(hits("a") + hits("b") - hits_before));
+          static_cast<unsigned long long>(hits("a") + hits("b") - hits_before), admit_s, t0_unix_ns,
+          t1_unix_ns);
       (void)std::fflush(stdout);
     }
   }
@@ -725,7 +937,7 @@ TEST_F(ConcurrentServingGpu, TheTimeSlicedControlRunsNoLanes) {
       R"({"model":"a","messages":[{"role":"user","content":"x"}],"max_tokens":4})");
   ASSERT_TRUE(request);
   a.request = std::move(*request);
-  auto deferred = backend_->Start({.options = a.request}, a.exchange);
+  auto deferred = backend_->Start({.options = a.request, .prepared = &a.prepared}, a.exchange);
   ASSERT_TRUE(deferred);
   EXPECT_EQ(*deferred, nullptr);  // waits for its model's turn
   const std::array<Turn*, 1> one{&b};
@@ -756,10 +968,10 @@ TEST_F(ConcurrentServingGpu, AResumedContinuationReportsItWasTimeSliced) {
   ASSERT_TRUE(retired.result) << retired.result.error().message;
   ASSERT_NE(retired.result->yielded, nullptr);
   Turn resumed;
-  auto request = api::ParseChatRequest(std::format(
-      R"({{"model":"a","messages":[{{"role":"user","content":"{}"}}],"max_tokens":24,)"
-      R"("temperature":0}})",
-      kAsk));
+  auto request = api::ParseChatRequest(
+      std::format(R"({{"model":"a","messages":[{{"role":"user","content":"{}"}}],"max_tokens":24,)"
+                  R"("temperature":0}})",
+                  kAsk));
   ASSERT_TRUE(request) << request.error().message;
   resumed.request = std::move(*request);
   auto started = backend_->Start(

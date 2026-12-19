@@ -2240,6 +2240,22 @@ drains the pre-launched step) did not qualify. Cross-model overlap needs
 a unit split at `Queue`/`Settle`, not this step (RE-129,
 [report](experiments/pipelined-decode-serving/README.md)).
 
+### Overlapped lanes across two co-resident models — 2026-12-19 (P4c-P4e, off by default)
+
+Two co-resident models' decode steps in flight together (one model's
+step queued, the other's from its step hook), prompts alone, in a
+cohort's order across lanes. GB10, four pairs, ABBA n = 6: wall
+1.015-1.087x, mean TTFT 1.28-2.44x faster; the first model's own TTFT
+level but not resolved at 1% in several cells, so it stays off. Limit,
+measured with nsys on the Llama 3.2 1B Q8_0 + Q4_K_M pair: both arms are
+host-bound (GPU idle 43-47% of each cell), and co-running kernels slow
+(summed kernel time +17% at C2 and C4; `mul_mat_q` 68-70 against 62-64
+us), so at C2 the union of GPU busy time is level and overlap gains only
+the host gaps it hides (about 2%, wall `parity`). Per step host time
+common to both arms (graph exec destroys as the batch's composition
+changes, event polling) is the larger lever
+([P4e](experiments/concurrent-cohorts/README.md#an-order-that-keeps-the-first-models-ttft-m6-p4e)).
+
 ### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
 
 Routed Q4_K/Q5_K products at 2-8 rows read each expert once through `llmp.vecq.experts(_glu)`
