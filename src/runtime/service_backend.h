@@ -30,6 +30,16 @@ inline std::uint32_t ServingPrefixBoundary(std::uint32_t prefix_boundary) noexce
   return prefix_boundary >= kMinServingSharedPrefixTokens ? prefix_boundary : 0U;
 }
 
+// A chat turn's record in the node's release ledger (M6 R4, B2c), from its
+// admission until its retirement publishes it, a yield parks it, or it is
+// dropped; and the lineage handle its admission returned (the
+// `llmp-continuation` header). A cohort member and a serial turn hold one
+// alike (NodeBackend::AdmitRetention, RetireRetention).
+struct TurnRetention {
+  std::optional<RequestId> id;
+  std::optional<std::string> handle;
+};
+
 class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   class ChatWork final : public api::CooperativeBackend::Work {
    public:
@@ -113,7 +123,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       base::Check(retired, "a cooperative chat owner was freed before retirement");
       // Every path that neither retired nor parked its record (refused,
       // failed before retirement) leaves the ledger here (M6 R4).
-      if (retention) owner.DropRetention(*retention);
+      if (retention.id) owner.DropRetention(*retention.id);
     }
     ChatWork(const ChatWork&) = delete;
     ChatWork& operator=(const ChatWork&) = delete;
@@ -197,10 +207,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     Stage stage = Stage::kPrompt;
     std::uint32_t reused = 0;
     // Its retention ledger record from admission (M6 R4), until its
-    // retirement publishes, parks it (a yield) or the frame drops it; and
-    // the lineage handle admission returned (the `llmp-continuation` header).
-    std::optional<RequestId> retention;
-    std::optional<std::string> retention_handle;
+    // retirement publishes, parks it (a yield) or the frame drops it.
+    TurnRetention retention;
     // Resumed only to finish its output (BeginWork): it runs no native
     // work, so its branch holds no state of its own to publish.
     bool output_only = false;
@@ -559,13 +567,28 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void DropRetention(RequestId id) {
     if (auto* retention = server_.retention_entries()) retention->Drop(id);
   }
-  // A cooperative chat's admission (lookup, of the record its arrival made
-  // when `arrival` was tracked; a resumption takes back the record its
-  // yield parked) and retirement (publication, or a yield's parked record)
-  // in the node's retention entries (M6 R4, B2b).
-  void AdmitRetention(ChatWork& frame, const api::Yielded* resume, const api::Arrival* arrival);
-  void RetireRetention(ChatWork& frame, bool publishes,
+  // A chat turn's admission (lookup, of the record its arrival made when
+  // `arrival` was tracked; a resumption takes back the record its yield
+  // parked) and retirement (publication, or a yield's parked record) in the
+  // node's retention entries (M6 R4, B2b), into `record`: one code for a
+  // cohort member (its branch) and a serial turn (the default branch, B2c).
+  // `literal`: a literal prompt (no entries); `output_only`: the turn ran
+  // no native work, so its branch holds no state of its own to publish.
+  void AdmitRetention(Llm& model, Llm::Branch& branch, const api::ChatRequest& request,
+                      const ChatPrompt& rendered, bool literal, const api::Yielded* resume,
+                      const api::Arrival* arrival, TurnRetention& record);
+  void RetireRetention(Llm& model, Llm::Branch& branch, const ChatPrompt& rendered,
+                       bool output_only, TurnRetention& record, bool publishes,
                        const std::shared_ptr<api::Yielded>& yielded);
+  void AdmitRetention(ChatWork& frame, const api::Yielded* resume, const api::Arrival* arrival) {
+    AdmitRetention(frame.model, frame.branch, frame.request, frame.rendered,
+                   frame.literal != nullptr, resume, arrival, frame.retention);
+  }
+  void RetireRetention(ChatWork& frame, bool publishes,
+                       const std::shared_ptr<api::Yielded>& yielded) {
+    RetireRetention(frame.model, frame.branch, frame.rendered, frame.output_only, frame.retention,
+                    publishes, yielded);
+  }
   Server& server_;
   const config::NodeConfig& config_;
   double starvation_bound_seconds_ = scheduler::kDefaultStarvationBoundSeconds;

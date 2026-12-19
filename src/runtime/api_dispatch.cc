@@ -1114,6 +1114,9 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
+  // A chat turn's own arrival and the closes before it reach the release
+  // ledger before its admission, as a cohort member's do (M6 B2c).
+  if (pending.arrival != nullptr) ProcessPendingCloses();
   pending.breakdown.TakenUp(pending.channel->queued_at, Clock::now());  // M6 S2
   Stream stream(*this, pending, wake_fd, on_wake, started);
   std::expected<Completion, Error> result;

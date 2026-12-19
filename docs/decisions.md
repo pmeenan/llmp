@@ -190,7 +190,8 @@ discovery lists the route; CORS allows `Llmp-Retain` and exposes
 `llmp-continuation`. Clients that send none of this behave as before. The
 handle reaches clients once serving tracks its requests in the ledger: M6
 R4 tracks cooperative chat turns from admission (handles issued, closes
-applied); B2b tracks them from arrival, so a close covers queued turns.
+applied); B2b tracks them from arrival, so a close covers queued turns;
+B2c does the same for the serial chat path, so every chat turn does.
 
 **Reopen if.** A named client needs the handle in the body (a stream
 started while queued), or M4's conductor needs handles valid across nodes

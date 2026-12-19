@@ -311,7 +311,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
                        .max_tokens = frame->rendered.max_tokens,
                        .swap_bytes = swap_bytes,
                        .floors = floors,
-                       .continuation = frame->retention_handle})) {
+                       .continuation = frame->retention.handle})) {
     frame->Cancel();  // retired normally; no native unit has run
   }
   frame->admitted = ++admissions_;
@@ -2154,11 +2154,13 @@ Status NodeBackend::EncodePendingMedia() {
   return {};
 }
 
-void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume,
-                                 const api::Arrival* arrival) {
+void NodeBackend::AdmitRetention(Llm& model, Llm::Branch& branch, const api::ChatRequest& request,
+                                 const ChatPrompt& rendered, bool literal,
+                                 const api::Yielded* resume, const api::Arrival* arrival,
+                                 TurnRetention& record) {
   // An offer is this admission's alone (R5b2b): none left on the branch
   // by another request reaches this one's prompt.
-  frame.model.OfferEntry(frame.branch, 0, {}, 0, 0);
+  model.OfferEntry(branch, 0, {}, 0, 0);
   ServingRetention* retention = server_.retention_entries();
   if (retention == nullptr) return;
   if (resume != nullptr) {
@@ -2166,21 +2168,20 @@ void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume,
     // its record covered by any close or compaction since): the record its
     // yield parked, if it was tracked at all.
     if (auto parked = retention->Unpark(resume)) {
-      frame.retention = parked->id;
-      frame.retention_handle = std::move(parked->handle);
+      record.id = parked->id;
+      record.handle = std::move(parked->handle);
     }
     return;
   }
   // Literal prompts report no reuse, and a request with non-text input
   // neither creates nor uses entries (D-055 "Identity"); its arrival's
   // record (which applied any compaction signal it carried) ends.
-  if (frame.literal != nullptr || !frame.rendered.media_first.empty()) {
+  if (literal || !rendered.media_first.empty()) {
     if (arrival != nullptr) retention->Forget(arrival);
     return;
   }
   // No snapshot restore point outlives its turn checkpoint into a lookup.
   server_.VerifyRetentionEntries();
-  const api::ChatRequest& request = frame.request;
   std::optional<Affinity> affinity;
   if (!request.claude_session_id.empty()) {
     affinity = retention->HashAffinity(
@@ -2188,43 +2189,42 @@ void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume,
                                        ? std::nullopt
                                        : std::optional<std::string_view>(request.claude_agent_id));
   }
-  auto admitted = retention->Admit(TrackedRequest{.domain = frame.model.PrefixDomainFor(),
+  auto admitted = retention->Admit(TrackedRequest{.domain = model.PrefixDomainFor(),
                                                   .scope = request.principal_scope,
-                                                  .tokens = frame.rendered.tokens(),
+                                                  .tokens = rendered.tokens(),
                                                   .affinity = affinity,
                                                   .mode = request.retain,
                                                   .context_compacted = request.context_compacted},
                                    arrival, RetentionClock::now());
   if (!admitted) {
-    Say(log_, std::format("{}: retention lookup: {}", frame.model.name(), admitted.error()));
+    Say(log_, std::format("{}: retention lookup: {}", model.name(), admitted.error()));
     return;
   }
-  frame.retention = admitted->id;
-  frame.retention_handle = std::move(admitted->handle);
+  record.id = admitted->id;
+  record.handle = std::move(admitted->handle);
   // A hit whose claim holds the entry's whole state is offered to the
   // prompt's reuse as a fork (R5b2b); anything closer it finds wins.
   const auto& hit = admitted->lookup.hit;
   if (hit && admitted->own && hit->state != 0) {
-    frame.model.OfferEntry(frame.branch, hit->state, frame.rendered.tokens(),
-                           std::min(hit->reuse, admitted->count), admitted->count);
-  } else if (hit && admitted->spilled != 0 && frame.model.has_entry_store()) {
+    model.OfferEntry(branch, hit->state, rendered.tokens(), std::min(hit->reuse, admitted->count),
+                     admitted->count);
+  } else if (hit && admitted->spilled != 0 && model.has_entry_store()) {
     // Its state on the entry store (R5b2c): restored into the branch.
-    frame.model.OfferEntry(frame.branch, 0, frame.rendered.tokens(),
-                           std::min(hit->reuse, admitted->count), admitted->count,
-                           admitted->spilled);
+    model.OfferEntry(branch, 0, rendered.tokens(), std::min(hit->reuse, admitted->count),
+                     admitted->count, admitted->spilled);
   }
 }
 
-void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,
+void NodeBackend::RetireRetention(Llm& model, Llm::Branch& branch, const ChatPrompt& rendered,
+                                  bool output_only, TurnRetention& record, bool publishes,
                                   const std::shared_ptr<api::Yielded>& yielded) {
-  if (!frame.retention) return;
-  const RequestId id = *std::exchange(frame.retention, std::nullopt);
+  if (!record.id) return;
+  const RequestId id = *std::exchange(record.id, std::nullopt);
   ServingRetention* retention = server_.retention_entries();
   if (retention == nullptr) return;
   if (yielded != nullptr) {
     // Not retired: tracked while its continuation waits to resume.
-    retention->Park({.id = id, .handle = std::exchange(frame.retention_handle, std::nullopt)},
-                    yielded);
+    retention->Park({.id = id, .handle = std::exchange(record.handle, std::nullopt)}, yielded);
     return;
   }
   // A turn that did not complete publishes nothing and releases nothing.
@@ -2234,42 +2234,43 @@ void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,
   }
   // The entry's history is the branch's: it must begin with the request's
   // whole input, so the state published is this conversation's. An
-  // output-only resumption ran no native work: its branch (any free one
-  // its history matched best) holds no state of its own, and publishes
+  // output-only turn ran no native work: its branch (a cohort's: any free
+  // one its history matched best; a serial turn's: the default branch, as
+  // the last request left it) holds no state of its own, and publishes
   // nothing.
-  const auto& history = frame.branch.history();
-  const std::vector<std::int32_t>& input = frame.rendered.tokens();
+  const auto& history = branch.history();
+  const std::vector<std::int32_t>& input = rendered.tokens();
   const std::size_t input_end = input.size();
-  const bool own = !frame.output_only && !input.empty() && history.size() >= input_end &&
+  const bool own = !output_only && !input.empty() && history.size() >= input_end &&
                    std::ranges::equal(input, std::span(history).first(input_end));
-  RestorePoints restore = frame.model.RestorePointsFor(frame.branch);
+  RestorePoints restore = model.RestorePointsFor(branch);
   // A continuation resumes where its input ended: a state that can only
   // resume at snapshots and has none there publishes nothing. A completed
   // turn that publishes nothing (a final or non-retaining one, or one
   // closed meanwhile, too) still retires: a final turn releases the tip it
   // continued (D-148), and nothing is claimed for it.
-  const EntrySource source = frame.model.SourceOf(frame.branch);
-  if (!own || frame.branch.spilled() || restore.Resume(input_end) != input_end ||
+  const EntrySource source = model.SourceOf(branch);
+  if (!own || branch.spilled() || restore.Resume(input_end) != input_end ||
       !retention->Publishes(id)) {
     if (auto retired = retention->Retire(id, std::nullopt, source, {}, RetentionClock::now());
         !retired) {
-      Say(log_, std::format("{}: a turn not retired: {}", frame.model.name(), retired.error()));
+      Say(log_, std::format("{}: a turn not retired: {}", model.name(), retired.error()));
     }
     return;
   }
   // The state's whole blocks are claimed in place (no copy); the rest of
   // the entry's state stays its branch's (R3e and R5 move it).
   PublishedBlocks blocks;
-  if (auto published = frame.model.PublishBlocks(frame.branch); published) {
+  if (auto published = model.PublishBlocks(branch); published) {
     blocks = std::move(*published);
   } else {
-    Say(log_, std::format("{}: an entry's blocks: {}", frame.model.name(), published.error()));
+    Say(log_, std::format("{}: an entry's blocks: {}", model.name(), published.error()));
   }
   // Snapshot restore points rest on the branch's turn checkpoints, the
   // endpoint on its live state unless a checkpoint is there too; each ends
   // the entry when it goes (ServingRetention::Verify).
   if (restore.rule == RestorePoints::Rule::kSnapshots) {
-    const std::vector<SnapshotBacking> backings = Llm::SnapshotBackings(frame.branch);
+    const std::vector<SnapshotBacking> backings = Llm::SnapshotBackings(branch);
     for (const std::size_t at : restore.snapshots) {
       auto backing = std::ranges::find_if(backings, [&](const SnapshotBacking& b) {
         return b.position == at && b.created != SnapshotBacking::kLive;
@@ -2288,17 +2289,17 @@ void NodeBackend::RetireRetention(ChatWork& frame, bool publishes,
                    .input_end = input_end},
       source, std::move(blocks), now);
   if (!retired) {
-    Say(log_, std::format("{}: an entry not published: {}", frame.model.name(), retired.error()));
+    Say(log_, std::format("{}: an entry not published: {}", model.name(), retired.error()));
   }
 }
 
 void NodeBackend::Arrived(const std::shared_ptr<const api::Arrival>& arrival) {
   ServingRetention* retention = server_.retention_entries();
   if (retention == nullptr) return;
-  // Its model is not known before its body is parsed: a request that no
-  // cooperative Start admits (another model kind, refused, served
-  // serially) leaves its record to its owner's end.
-  if (!Llm::supports_generation_waves()) return;
+  // Its model is not known before its body is parsed: a chat turn is
+  // admitted from this record on either path (a cohort's Start, the serial
+  // SerialChat, M6 B2c); a request neither admits (another model kind,
+  // refused) leaves its record to its owner's end.
   std::optional<Affinity> affinity;
   if (!arrival->claude_session_id.empty()) {
     affinity = retention->HashAffinity(arrival->claude_session_id,

@@ -80,17 +80,29 @@ class Capture final : public api::Exchange {
     continuation = admission.continuation;
     return true;
   }
-  bool Next(rt::Phase, std::uint64_t) override { return true; }
-  bool Reasoning(std::string_view) override { return true; }
+  // Set: the client leaves after this many content pieces (each later
+  // call returns false, as a gone client's do).
+  std::optional<std::size_t> leaves_after;
+  std::size_t pieces = 0;
+  bool gone = false;
+  bool Next(rt::Phase, std::uint64_t) override { return !gone; }
+  bool Reasoning(std::string_view) override { return !gone; }
   bool Content(std::string_view text) override {
+    if (gone || (leaves_after && pieces >= *leaves_after)) {
+      gone = true;
+      return false;
+    }
+    ++pieces;
     content.append(text);
     return true;
   }
   bool Content(std::string_view text, std::vector<api::TokenLogprob>&&) override {
-    content.append(text);
-    return true;
+    return Content(text);
   }
-  bool Continue() override { return true; }
+  bool Continue() override { return !gone; }
+  // What the server tracked the request by as it was queued (M6 B2c).
+  const api::Arrival* arrived = nullptr;
+  const api::Arrival* arrival() const override { return arrived; }
 };
 
 class DenseDecoderRetentionGpu : public ::testing::Test {
@@ -229,6 +241,16 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
     if (!retired.references_retired) std::abort();
     backend.AfterResponse();
     return std::move(retired.result);
+  }
+
+  // One request on the serial path (Backend::Complete), as the server
+  // serves a chat whose empty cohort's first Start deferred (M6 B2c).
+  std::expected<api::Completion, api::Error> RunSerial(const api::ChatRequest& request,
+                                                       Capture& exchange) {
+    rt::service_detail::NodeBackend backend(*server, config, memory, log);
+    auto done = backend.Complete(request, exchange);
+    backend.AfterResponse();
+    return done;
   }
 
   rt::ServingRetentionStats Stats() {
@@ -534,6 +556,178 @@ TEST_F(DenseDecoderRetentionGpu, ACloseCoversATurnQueuedBeforeIt) {
   EXPECT_NE(*c.continuation, *a.continuation);
   EXPECT_EQ(Stats().index.entries[kContinuation], 1U);
   EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+}
+
+// M6 B2c: the serial path (Backend::Complete) issues handles and publishes
+// as a cohort member does: a retaining turn's admission carries its
+// lineage's handle and its retirement publishes its continuation from the
+// default branch; the next turn continues it under the same handle; a
+// non-retaining one gets none; a close ends the lineage's entries.
+TEST_F(DenseDecoderRetentionGpu, TheSerialPathIssuesHandlesPublishesAndClosesApply) {
+  const std::string first = LongMessage();
+  Capture a;
+  auto request_a = Chat(first);
+  request_a.principal_scope = "scope-s";
+  auto done_a = RunSerial(request_a, a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_TRUE(a.continuation.has_value()) << "a retaining serial turn gets its handle";
+  const auto after_a = Stats();
+  Print("serial turn", after_a);
+  EXPECT_EQ(after_a.published, 1U);
+  EXPECT_EQ(after_a.index.entries[kContinuation], 1U);
+  EXPECT_GE(after_a.retained_bytes, kExtent) << "the entry's claim holds the sealed blocks";
+  EXPECT_EQ(CatalogClaimedBytes(), after_a.retained_bytes);
+
+  Capture b;
+  auto request_b =
+      Chat(first + "," + Message("assistant", a.content) + "," + Message("user", "And last?"));
+  request_b.principal_scope = "scope-s";
+  auto done_b = RunSerial(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_TRUE(b.continuation.has_value());
+  EXPECT_EQ(*b.continuation, *a.continuation) << "the lineage's handle";
+  const auto after_b = Stats();
+  Print("serial next turn", after_b);
+  EXPECT_EQ(after_b.continued, after_a.continued + 1) << "the next turn continued the first";
+  EXPECT_EQ(after_b.published, 2U);
+  EXPECT_EQ(after_b.retained_bytes, CatalogClaimedBytes());
+
+  Capture n;
+  auto request_n = Chat(Message("user", "Which planet is the largest?"));
+  request_n.principal_scope = "scope-s";
+  request_n.retain = rt::RetainMode::kNoRetain;
+  auto done_n = RunSerial(request_n, n);
+  ASSERT_TRUE(done_n) << done_n.error().message;
+  EXPECT_TRUE(n.admitted);
+  EXPECT_FALSE(n.continuation.has_value()) << "a turn that keeps nothing gets no handle";
+  EXPECT_EQ(Stats().published, 2U);
+
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  backend.CloseContinuation("scope-s", *a.continuation);
+  const auto closed = Stats();
+  Print("serial closed", closed);
+  EXPECT_EQ(closed.index.entries[kContinuation], 0U) << "the close ended the lineage's entries";
+  EXPECT_EQ(closed.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+}
+
+// M6 B2c: a serial turn tracked as it was queued is admitted from that
+// record (Exchange::arrival): a close that arrived while it waited covers
+// it (no handle, nothing published, no claim); one queued after the close
+// is a new conversation; a compaction signal releases its session's
+// continuation.
+TEST_F(DenseDecoderRetentionGpu, ACloseOrACompactionCoversASerialTurnQueuedBeforeIt) {
+  const std::string first = LongMessage();
+  Capture a;
+  auto request_a = Chat(first);
+  request_a.claude_session_id = "session-s";
+  auto done_a = RunSerial(request_a, a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_TRUE(a.continuation.has_value());
+  ASSERT_EQ(Stats().index.entries[kContinuation], 1U);
+  const auto request_b =
+      Chat(first + "," + Message("assistant", a.content) + "," + Message("user", "Thanks."));
+  const auto arrival_of = [](const api::ChatRequest& request, bool compacted = false) {
+    return std::make_shared<const api::Arrival>(api::Arrival{.scope = request.principal_scope,
+                                                             .claude_session_id = "session-s",
+                                                             .claude_agent_id = {},
+                                                             .retain = rt::RetainMode::kRetain,
+                                                             .context_compacted = compacted});
+  };
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  const auto queued = arrival_of(request_b);
+  backend.Arrived(queued);
+  backend.CloseContinuation(request_b.principal_scope, *a.continuation);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U);
+  const auto after = arrival_of(request_b);
+  backend.Arrived(after);
+  ASSERT_EQ(server->retention_entries()->tracked(), 2U);
+
+  Capture b;
+  b.arrived = queued.get();
+  auto done_b = RunSerial(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  EXPECT_TRUE(b.admitted);
+  EXPECT_FALSE(b.content.empty()) << "a covered turn still answers";
+  EXPECT_FALSE(b.continuation.has_value()) << "a covered queued serial turn gets no handle";
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U) << "nothing recreated the conversation";
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+
+  Capture c;
+  c.arrived = after.get();
+  auto done_c = RunSerial(request_b, c);
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  ASSERT_TRUE(c.continuation.has_value()) << "queued after the close: a new conversation";
+  EXPECT_NE(*c.continuation, *a.continuation);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 1U);
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+
+  // A compaction-signalled turn of the session, queued (its signal applied
+  // as it arrives): the session's continuation is released, and the
+  // signalled turn itself retains.
+  auto request_d = Chat(Message("user", "Summary: numbers were listed."));
+  request_d.claude_session_id = "session-s";
+  request_d.context_compacted = true;
+  const auto compacting = arrival_of(request_d, true);
+  backend.Arrived(compacting);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U) << "the compaction released it";
+  Capture d;
+  d.arrived = compacting.get();
+  auto done_d = RunSerial(request_d, d);
+  ASSERT_TRUE(done_d) << done_d.error().message;
+  EXPECT_TRUE(d.continuation.has_value()) << "the signalled turn itself may retain";
+  EXPECT_EQ(Stats().index.entries[kContinuation], 1U);
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+}
+
+// A serial turn cut short (its client gone mid-decode) did not complete:
+// as a cancelled cohort member's, it publishes nothing and leaves no
+// record; a final one cut short releases nothing, so the next turn still
+// continues the tip under its handle (M6 B2c).
+TEST_F(DenseDecoderRetentionGpu, ASerialTurnCutShortPublishesAndReleasesNothing) {
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = RunSerial(Chat(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_TRUE(a.continuation.has_value());
+  const auto after_a = Stats();
+  ASSERT_EQ(after_a.index.entries[kContinuation], 1U);
+
+  Capture left;
+  auto request_left = Chat(LongMessage(1));
+  request_left.max_tokens = 32;
+  left.leaves_after = 1;
+  auto done_left = RunSerial(request_left, left);
+  ASSERT_TRUE(done_left) << done_left.error().message;
+  ASSERT_TRUE(left.gone) << "the client left mid-decode";
+  const auto after_left = Stats();
+  Print("retaining turn cut short", after_left);
+  EXPECT_EQ(after_left.published, after_a.published) << "an incomplete turn published";
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+
+  const std::string next =
+      first + "," + Message("assistant", a.content) + "," + Message("user", "Thanks.");
+  Capture final_left;
+  auto request_final = Chat(next);
+  request_final.retain = rt::RetainMode::kFinal;
+  request_final.max_tokens = 32;
+  final_left.leaves_after = 1;
+  auto done_final = RunSerial(request_final, final_left);
+  ASSERT_TRUE(done_final) << done_final.error().message;
+  ASSERT_TRUE(final_left.gone);
+  const auto after_final = Stats();
+  Print("final turn cut short", after_final);
+  EXPECT_EQ(after_final.index.entries[kContinuation], after_left.index.entries[kContinuation])
+      << "an incomplete final turn released the tip it continued";
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
+
+  Capture c;
+  auto done_c = RunSerial(Chat(next), c);
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  ASSERT_TRUE(c.continuation.has_value());
+  EXPECT_EQ(*c.continuation, *a.continuation) << "the lineage's handle";
+  EXPECT_EQ(Stats().continued, after_final.continued + 1) << "the next turn continued the tip";
 }
 
 // A final turn (`llmp-retain: final`) that ran its prompt releases the tip

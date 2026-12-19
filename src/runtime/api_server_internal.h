@@ -1181,6 +1181,7 @@ class Server::Stream final : public Exchange {
   bool Paused() const override;
   bool timed_out() const override { return timed_out_; }
   bool Yielding() const override;
+  const Arrival* arrival() const override { return pending_.arrival.get(); }
   // A cooperative member that yields (Work::Yield).
   void SetYielding();
 

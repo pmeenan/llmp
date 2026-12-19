@@ -2509,8 +2509,9 @@ route; a client that sends none of it is served as before.
   it to the driver, in the order received with the chat-shaped requests
   (`Backend::Arrived`), which applies it between units (`Server::
   ProcessPendingCloses`: at each cooperative pass, a cohort's wait for its
-  readers included, before each cooperative Start, and between serial
-  requests; never behind queued work, never inside a backend call) through
+  readers included, before each cooperative Start, between serial
+  requests and before a serial chat turn's `Complete`; never behind queued
+  work, never inside a backend call) through
   `Backend::CloseContinuation`, then answers 200 `{"status":"ok"}` whatever
   the handle was (live, closed, expired, forged, malformed or another
   scope's); a body without a string `handle` is 400, a stop or a stalled
@@ -2524,7 +2525,8 @@ route; a client that sends none of it is served as before.
 
 Release drops retention claims only: the state stays resident and becomes
 eligible for reclaim (D-007). Since M6 R4 the node backend tracks each
-cooperative chat turn in the ledger, its response carries the turn's
+cooperative chat turn in the ledger (since B2c every chat turn, serial
+too), its response carries the turn's
 handle and a close ends that lineage's entries. Since M6 B2b it tracks a
 chat-shaped request (Chat Completions, Messages, Responses, Gemini) from
 its arrival (`Backend::Arrived`, `api::Arrival`: when the whole request
@@ -2539,8 +2541,20 @@ when the turn is admitted (against the inputs the close released or found
 held, kept with its record until then), as if it had been rendered when
 the close arrived. A queued request that leaves, or one served by another
 path, takes its record with it (dropped at the driver's next pass); a
-literal prompt (FIM, completions) carries no handle and is not tracked,
-and the serial chat path issues no handle.
+literal prompt (FIM, completions) carries no handle and is not tracked.
+Since M6 B2c the serial chat path (`NodeBackend::Complete`, `Resume`:
+the fallback when an empty cohort's first `Start` defers, e.g. every
+branch held by a waiting continuation, and direct callers) admits,
+retires, parks and drops its turn's record with the cohort's own code
+(`NodeBackend::AdmitRetention`, `RetireRetention` over a `TurnRetention`,
+on the default branch), from the record its arrival made
+(`Exchange::arrival`, the queued request's `api::Arrival`): it issues the
+same handle, publishes its continuation, and closes and compaction apply
+to it as to a cohort member's. As a cancelled member's, a serial turn cut
+short (its client gone, stalled or past its deadline, the runtime
+stopping, a hang's cancellation: its generation unfinished, short of a
+stop string, or its output undelivered) publishes nothing and applies no
+final release.
 
 ### Request control
 

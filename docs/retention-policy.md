@@ -987,9 +987,10 @@ tracked from its arrival, before it is rendered: its
 compaction signal applies then, and a close that arrives while it waits
 keeps with its record the inputs it released or found held, which its
 rendering is matched against at admission (`ReleaseLedger::Arrive`,
-`Render`), so a close covers exactly the turns that arrived before it. The
-serial (non-cohort) chat path issues no handle (its arrival's record ends
-with it). Teardown
+`Render`), so a close covers exactly the turns that arrived before it.
+Since B2c the serial (non-cohort) chat path admits and retires its turns
+with the cohort's code, from their arrival's record, so every chat turn
+carries a handle and is covered alike. Teardown
 leaves and reports a block a claim still holds instead of waiting for its
 eviction.
 

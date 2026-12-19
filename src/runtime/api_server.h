@@ -154,6 +154,8 @@ using Clock = std::chrono::steady_clock;
 // connections hold no body's or response's bytes outside the budgets.
 inline constexpr std::size_t kKeptBufferBytes = std::size_t{16} << 10U;
 
+struct Arrival;
+
 // One admitted request as the backend sees it. Each call on the serial
 // path is watchdog progress; cooperative units declare progress separately.
 // Every call returns whether to go on: false ends the
@@ -233,6 +235,11 @@ class Exchange {
   // `yielded` (what continues it); the server queues it again, and it
   // continues when it is next taken up (Backend::Complete with `resume`).
   virtual bool Yielding() const { return false; }
+  // What the backend tracked the request by from its arrival
+  // (Backend::Arrived), for Backend::Complete to admit a chat turn from that
+  // record as Start does (CooperativeBackend::Request::arrival; M6 B2c);
+  // valid during the call. Null: it was not tracked.
+  virtual const Arrival* arrival() const { return nullptr; }
 };
 
 // What a backend continues a yielded request from (its own type).

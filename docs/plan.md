@@ -1145,7 +1145,7 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       included; refuses only work that never started) and `llmp-progress`
       SSE comment events (queue place, loading, running, paused); cancellation is a
       client leaving, as before ([runtime-serving.md](runtime-serving.md#request-control)).
-- [ ] **Release** (D-041, D-045): the final-turn flag, idempotent
+- [x] **Release** (D-041, D-045): the final-turn flag, idempotent
       continuation close and the context-compacted release, with their wire
       names fixed here.
       - [x] **Release machine** (slice B1): `runtime/retention_release.h`'s
@@ -1155,7 +1155,7 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             `llmp-retain`, `POST /llmp/v1/continuations/close`, the
             compaction signal into the backend (runtime-serving.md
             "Continuation release").
-      - [ ] **Serving issues handles:** the node backend tracks its requests
+      - [x] **Serving issues handles:** the node backend tracks its requests
             in the ledger from arrival (so a close covers queued turns) and
             answers closes. *R4 (2026-12-17):* cooperative chat turns are
             tracked from admission, return their handle and closes apply.
@@ -1163,7 +1163,16 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
             arrival (as received, before parsing; a close's matches kept
             for the admission's rendering), so a close or compaction covers
             turns queued for a swap or a slot (runtime-serving.md
-            "Continuation release").
+            "Continuation release"). *B2c (2026-12-18):* the serial chat
+            path (`NodeBackend::Complete`/`Resume`, the fallback when an
+            empty cohort's first Start defers) admits, retires, parks and
+            drops its turns with the cohort's code, from their arrival's
+            record (`Exchange::arrival`), so every chat turn on either path
+            carries its handle and is covered by closes and compaction
+            (Llama 3.2 1B `DenseDecoderRetentionGpu` serial cases and the
+            API `ReleaseWireTest` serial-queue cases on spark-b). By design
+            (D-055 "Identity") literal prompts and non-text input carry no
+            handle on either path.
 - [ ] **Warm jobs** (D-041): capacity-constrained, never an implicit
       download. *Lead (2026-12-12, measure first):* in single-node over-memory
       A→B→A switching, once a turn ends (`finish_reason` `tool_calls` or

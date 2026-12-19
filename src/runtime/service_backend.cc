@@ -247,10 +247,34 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
                            .literal = {},
                            .yielded = nullptr};
   };
+  // Its record in the release ledger (M6 B2c), admitted as a cohort
+  // member's is (NodeBackend::AdmitRetention): from the record its arrival
+  // made, or a resumption's parked one; its handle goes out with its
+  // admission. Every return that neither retires nor parks it drops it.
+  Llm::Branch& branch = l.default_branch();
+  const bool output_only = max_tokens == 0 || (resume != nullptr && resume->generation.stopped);
+  struct Retained {
+    explicit Retained(NodeBackend& owner) : owner(owner) {}
+    Retained(const Retained&) = delete;
+    Retained& operator=(const Retained&) = delete;
+    Retained(Retained&&) = delete;
+    Retained& operator=(Retained&&) = delete;
+    ~Retained() {
+      if (record.id) owner.DropRetention(*record.id);
+    }
+    NodeBackend& owner;
+    TurnRetention record;
+  } retained(*this);
+  AdmitRetention(l, branch, request, rendered, /*literal=*/false, resume,
+                 resume != nullptr ? nullptr : exchange.arrival(), retained.record);
+  const auto retire = [&](bool publishes, const std::shared_ptr<api::Yielded>& yielded) {
+    RetireRetention(l, branch, rendered, output_only, retained.record, publishes, yielded);
+  };
   if (!exchange.Admit({.prompt_tokens = prompt,
                        .max_tokens = max_tokens,
                        .swap_bytes = swap_bytes,
-                       .floors = floors})) {
+                       .floors = floors,
+                       .continuation = retained.record.handle})) {
     return so_far(0);
   }
 
@@ -287,6 +311,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
       auto kept =
           KeepContinuation(rendered, generation, options, output.Save(), resume->reused, *memory_);
       if (!kept) return std::unexpected(kept.error());
+      retire(false, *kept);  // parked with its continuation
       return api::Completion{.completion_tokens = done,
                              .cached_tokens = resume->reused,
                              .stopped = generation.stopped,
@@ -455,7 +480,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     Fail(std::format("{}'s request: {}", m->name(), ran.error()));
     return std::unexpected(Failure(500, "the generation failed; the runtime is stopping"));
   }
-  if (server_.node().TakeHangCancelled()) {
+  const bool hung = server_.node().TakeHangCancelled();
+  if (hung) {
     // A step ended after its request was cancelled for a hang: the reply
     // so far stands, and the model is reset for the next.
     (void)RecoverFromHang(*m, std::format("{}'s request", m->name()));
@@ -487,6 +513,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     auto yielded = KeepContinuation(rendered, generation, options, output.Save(),
                                     resume != nullptr ? resume->reused : reused, *memory_);
     if (!yielded) return std::unexpected(yielded.error());
+    retire(false, *yielded);  // parked with its continuation
     return api::Completion{
         .completion_tokens = static_cast<std::uint32_t>(generation.tokens.size()),
         .cached_tokens = (*yielded)->reused,
@@ -498,6 +525,16 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     ladder_->Served(m->name());  // a later hang may reset it again
   }
   server_.TouchActivity();
+  // It retires as a cohort member does (published only by a turn that
+  // completed: no error, not cancelled): its continuation published from
+  // the default branch, or a final turn's release applied, only once its
+  // generation ended (a stop token, its limit, or a stop string) and its
+  // output was delivered. A turn cut short (its client gone, stalled or past
+  // its deadline, or the runtime stopping, before or during its decode; a
+  // hang's cancellation) drops its record: nothing published, nothing
+  // released. Its outcome is read, never probed (Continue would wait on a
+  // slow reader).
+  retire(!hung && output.done() && (!continues || exchange.Stopped()), nullptr);
   const std::uint32_t final_cached = resume != nullptr ? resume->reused : reused;
   const std::uint32_t cache_write = prompt > final_cached ? prompt - final_cached : 0;
   return api::Completion{.completion_tokens = static_cast<std::uint32_t>(generation.tokens.size()),

@@ -3267,8 +3267,9 @@ class FakeBackend final : public api::Backend {
   std::atomic<unsigned> closes{0};
   void Arrived(const std::shared_ptr<const api::Arrival>& arrival) override {
     ++arrivals;
-    // Tracked as the node's backend tracks them: the chats it serves cooperatively.
-    if (!retention || cooperative_backend == nullptr) return;
+    // Tracked as the node's backend tracks them: every chat, admitted from
+    // this record on either path (M6 B2c).
+    if (!retention) return;
     const std::scoped_lock lock(retention->mutex);
     retention->DropDead();
     rt::Enqueued arrived = retention->ledger.Arrive(
@@ -3293,65 +3294,22 @@ class FakeBackend final : public api::Backend {
     retention->Ended(
         retention->ledger.Close(retention->index, scope, handle, rt::RetentionClock::now()));
   }
-  // One turn: tracked (applying a compaction signal), admitted with its
-  // lineage handle, answered "ok" and retired, publishing its continuation.
+  // One turn on the serial path, as the node's backend runs it (M6 B2c):
+  // admitted from the record its arrival made (Exchange::arrival) or, when
+  // it was not tracked, tracked now (applying a compaction signal), with its
+  // lineage handle; answered "ok" and retired, publishing its continuation.
   std::expected<api::Completion, api::Error> CompleteRetained(const api::ChatRequest& request,
                                                               api::Exchange& exchange) {
     FakeRetention& r = *retention;
-    std::vector<std::int32_t> tokens = FakeRetention::Tokens(request);
-    std::optional<rt::RequestId> id;
     api::Exchange::Admission admitted = admission;
-    {
-      const std::scoped_lock lock(r.mutex);
-      const auto now = rt::RetentionClock::now();
-      std::optional<rt::Affinity> affinity;
-      if (!request.claude_session_id.empty()) {
-        affinity =
-            r.ledger.HashAffinity(request.claude_session_id,
-                                  request.claude_agent_id.empty()
-                                      ? std::nullopt
-                                      : std::optional<std::string_view>(request.claude_agent_id));
-      }
-      rt::Enqueued enqueued = r.ledger.Enqueue(r.index,
-                                               rt::TrackedRequest{
-                                                   .domain = r.prefix,
-                                                   .scope = request.principal_scope,
-                                                   .tokens = tokens,
-                                                   .affinity = affinity,
-                                                   .mode = request.retain,
-                                                   .context_compacted = request.context_compacted,
-                                               },
-                                               now);
-      r.Ended(enqueued.ended);
-      auto admission_result = r.ledger.Admit(r.index, enqueued.id, now);
-      EXPECT_TRUE(admission_result.has_value());
-      if (admission_result) admitted.continuation = admission_result->handle;
-      id = enqueued.id;
-    }
+    auto [id, handle] = r.Admit(request, exchange.arrival());
+    admitted.continuation = std::move(handle);
     if (!exchange.Admit(admitted) || !exchange.Content("ok")) {
       const std::scoped_lock lock(r.mutex);
-      r.ledger.Drop(*id);
+      r.ledger.Drop(id);
       return api::Completion{};
     }
-    const std::size_t input_end = tokens.size();
-    tokens.push_back(1001);
-    tokens.push_back('o');
-    tokens.push_back('k');
-    const std::scoped_lock lock(r.mutex);
-    const auto [block, state] = r.Claimed();
-    auto retired = r.ledger.Retire(
-        r.index, *id,
-        rt::Continuation{.publication = {.tokens = tokens, .restore = {}, .state = state},
-                         .input_end = input_end},
-        rt::RetentionClock::now());
-    EXPECT_TRUE(retired.has_value());
-    if (retired && retired->entry) {
-      r.blocks[*retired->entry] = block;
-      r.published.push_back(*retired->entry);
-    } else {
-      EXPECT_TRUE(r.catalog.DropClaim(cat::ClaimFromHandle(state)));  // withheld
-    }
-    if (retired) r.Ended(retired->ended);
+    r.Finish(id, request);
     return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = true};
   }
 
@@ -12265,6 +12223,122 @@ TEST_F(ReleaseWireTest, ATurnParsedOffThreadIsCoveredByACloseAndACompactionAfter
   EXPECT_FALSE(Continues({"a1", "ok", big}));
   EXPECT_FALSE(Continues({"c1", "ok", big}));
   EXPECT_EQ(PublishedCount(), 3U) << "a1, c1 and the compacted turn only";
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// M6 B2c: the serial path (Backend::Complete: here every chat once no
+// request slot is open, the fallback when an empty cohort's first Start
+// defers) issues the lineage's handle as the cohort does, and a close
+// covers the turns of its conversation still queued when it arrived, on
+// every chat-shaped route: each is admitted from the record its arrival
+// made, gets no handle and publishes nothing. A turn queued the same way
+// but not covered keeps its lineage's handle; one queued after the close
+// starts a new lineage.
+TEST_F(ReleaseWireTest, TheSerialPathIssuesHandlesAndACloseCoversItsQueuedTurns) {
+  StartQueued();
+  cooperative_->capacity.store(0);  // no request slot: chats are served serially
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  EXPECT_EQ(backend_.chat_calls.load(), 1U) << "served on the serial path";
+  EXPECT_EQ(HeaderOf(Exchange(Post(Turns({"a1", "ok", "a0"}))), "llmp-continuation"), handle)
+      << "a serial turn of the lineage gets its handle";
+  const std::string other = HeaderOf(Exchange(Post(Turns({"b1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(other));
+  EXPECT_NE(other, handle);
+  cooperative_->capacity.store(4);
+
+  const int running = HoldDriver();
+  cooperative_->capacity.store(0);  // what is queued now is served serially
+  const int chat = Queue(Post(Turns({"a1", "ok", "a2"}, R"(,"stream":true)")));
+  const int messages = Queue(
+      PostMessages(R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"a1"},)"
+                   R"({"role":"assistant","content":"ok"},{"role":"user","content":"a3"}]})"));
+  const int responses = Queue(PostPath(
+      "/v1/responses", R"({"model":"alpha","input":[{"role":"user","content":"a1"},)"
+                       R"({"role":"assistant","content":"ok"},{"role":"user","content":"a4"}]})"));
+  const int gemini = Queue(PostPath(
+      "/v1beta/models/alpha:generateContent",
+      R"({"contents":[{"role":"user","parts":[{"text":"a1"}]},)"
+      R"({"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"a5"}]}]})"));
+  const int kept = Queue(Post(Turns({"b1", "ok", "b2"})));
+  const int close = Queue(Close(handle));
+  const int after = Queue(Post(Turns({"a1", "ok", "a6"})));
+  cooperative_->release.store(true);
+
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_THAT(Read(running), StartsWith("HTTP/1.1 200 OK\r\n"));
+  for (const int fd : {chat, messages, responses, gemini}) {
+    const std::string response = Read(fd);
+    EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(HeaderOf(response, "llmp-continuation"), "") << "a covered queued serial turn";
+  }
+  EXPECT_EQ(HeaderOf(Read(kept), "llmp-continuation"), other) << "its lineage's handle";
+  const std::string fresh = HeaderOf(Read(after), "llmp-continuation");
+  EXPECT_TRUE(IsHandle(fresh)) << "queued after the close: a new conversation";
+  EXPECT_NE(fresh, handle);
+  EXPECT_EQ(backend_.chat_calls.load(), 9U) << "every turn but x1 was served serially";
+  EXPECT_FALSE(Continues({"a1"})) << "the close released the lineage";
+  EXPECT_FALSE(Continues({"a1", "ok", "a0"}));
+  for (const std::string_view next : {"a2", "a3", "a4", "a5"}) {
+    EXPECT_FALSE(Continues({"a1", "ok", next})) << "nothing recreated the conversation";
+  }
+  EXPECT_TRUE(Continues({"b1", "ok", "b2"}));
+  EXPECT_TRUE(Continues({"a1", "ok", "a6"}));
+  {
+    const std::scoped_lock lock(backend_.retention->mutex);
+    EXPECT_EQ(backend_.retention->from_arrival, 10U) << "every turn admitted from its arrival";
+  }
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// The serial path applies a compaction signal as its request arrives, and
+// a close or a compaction-signalled turn received after a turn (here a
+// large one, parsed off the I/O thread behind a count_tokens request)
+// covers it though it was parsed first, as on the cohort's path
+// (ATurnParsedOffThreadIsCoveredByACloseAndACompactionAfterIt).
+TEST_F(ReleaseWireTest, ASerialTurnIsCoveredByACloseAndACompactionReceivedAfterIt) {
+  StartQueued();
+  // No request slot: chats are served serially.
+  cooperative_->capacity.store(0);
+  const std::string big(std::size_t{70} << 10U, 'x');  // past the 64 KiB inline parse
+  const std::string s1 = "x-claude-code-session-id: s1\r\n";
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"c1"}), s1)), "llmp-continuation")));
+  // A compaction signal on the serial path releases its session's
+  // continuation; the signalled turn itself retains.
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"d1"}), s1)), "llmp-continuation")));
+  ASSERT_TRUE(Continues({"d1"}));
+  const std::string compacted =
+      Exchange(Post(Turns({"d2"}), s1 + "x-claude-code-context-compacted: true\r\n"));
+  EXPECT_TRUE(IsHandle(HeaderOf(compacted, "llmp-continuation")));
+  EXPECT_EQ(Look({"d1"}).reason, rt::MissReason::kReleased);
+  EXPECT_EQ(Look({"c1"}).reason, rt::MissReason::kReleased);
+  ASSERT_TRUE(Continues({"d2"}));
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"c1"}), s1)), "llmp-continuation")));
+
+  backend_.hold_count_tokens.store(true);
+  const int counting = Queue(PostCountTokens(
+      R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"n"}]})"));
+  const int closed = Queue(Post(Turns({"a1", "ok", big})));
+  const int compacted_out = Queue(Post(Turns({"c1", "ok", big}), s1));
+  const int close = Queue(Close(handle));
+  const int compacting =
+      Queue(Post(Turns({"summary"}), s1 + "x-claude-code-context-compacted: true\r\n"));
+  backend_.hold_count_tokens.store(false);
+
+  EXPECT_THAT(Read(counting), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_TRUE(IsHandle(HeaderOf(Read(compacting), "llmp-continuation")));
+  for (const int fd : {closed, compacted_out}) {
+    const std::string response = Read(fd);
+    EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(HeaderOf(response, "llmp-continuation"), "") << "received before the release";
+  }
+  EXPECT_FALSE(Continues({"a1", "ok", big}));
+  EXPECT_FALSE(Continues({"c1", "ok", big}));
+  EXPECT_TRUE(Continues({"summary"}));
+  EXPECT_EQ(backend_.chat_calls.load(), 8U) << "every turn was served serially";
   EXPECT_EQ(backend_.retention->Tracked(), 0U);
 }
 
