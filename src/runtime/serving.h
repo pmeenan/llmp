@@ -57,6 +57,7 @@
 #include <iosfwd>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -101,6 +102,7 @@
 #include "runtime/api.h"
 #include "runtime/calibration.h"
 #include "runtime/commands.h"
+#include "runtime/entry_meta.h"
 #include "runtime/grammar_constraint.h"
 #include "runtime/intake_limits.h"
 #include "runtime/kept_record.h"
@@ -909,6 +911,9 @@ class Llm : public Served {
       std::size_t reuse = 0;      // positions the fork takes (< the prompt)
       std::size_t sealed = 0;     // the entry's own count (its claim's rows)
       base::Xxh3Digest prefix{};  // of the prompt's first `reuse` tokens
+      // R5b2c: the entry's state is on the entry spill store (its entry
+      // there; `claim` 0): restored into the branch, not forked.
+      std::uint64_t spilled = 0;
     };
     std::optional<EntryOffer> entry_offer_;
     Paged paged_;
@@ -1679,6 +1684,8 @@ class Llm : public Served {
   std::size_t ReusableSharedPrefix(std::span<const std::int32_t> tokens) const;
   bool HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix) const;
   PrefixDomain PrefixDomainFor() const;
+  // The prepared artifact's identity entries name (PrefixDomain's).
+  std::string ArtifactId() const;
   // Retention entries (M6 R4; runtime/retention_serving.h). The node's
   // hook is told before a branch's state is lost (cleared, released,
   // rewound by a restore, discarded by RecoverInPlace) or spilled whole, so an entry's claim never
@@ -1718,7 +1725,39 @@ class Llm : public Served {
   // lookup's reuse, below the prompt's length), if its ReusePrompt finds
   // nothing closer (ForkEntryFor).
   void OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
-                  std::size_t reuse, std::size_t sealed);
+                  std::size_t reuse, std::size_t sealed, std::uint64_t spilled = 0);
+  // R5b2c (runtime/entry_spill.cc): the entry spill store retained entries
+  // move onto under pressure, and its write budget (the server's; null:
+  // entries are dropped, never spilled). `ended` ends the retention entries
+  // whose store entry the store ended (a failed write, a corrupt read).
+  using StoreEndedHook = std::function<void(std::uint64_t store, MissReason reason)>;
+  void set_entry_store(spill::SpillStore* store, memory::SpillWriteBudget* budget,
+                       StoreEndedHook ended) {
+    entry_store_ = store;
+    entry_writes_ = budget;
+    store_ended_ = std::move(ended);
+  }
+  bool has_entry_store() const { return entry_store_ != nullptr && static_cast<bool>(runner_); }
+  // Spills the retained entry whose claim `claim` holds its whole state
+  // (`tokens`, its count) onto the entry store, block by block: each whole
+  // block known there (written by an earlier spill, or restored from it
+  // unchanged since) written no more, the rest charged to the write budget
+  // (all or nothing) and written through pinned staging with direct I/O,
+  // each slot's XXH3-128 recorded. `meta` describes the entry
+  // (EncodeEntryMeta; its count and blocks filled here). The store's entry
+  // on success; otherwise why not (write budget, spill full, evicted for
+  // a failure), the store keeping nothing of it.
+  struct EntrySpillResult {
+    std::uint64_t store = 0;
+    MissReason refused = MissReason::kNone;
+    std::uint64_t written = 0;  // bytes newly written
+  };
+  EntrySpillResult SpillEntry(StateHandle claim, std::span<const std::int32_t> tokens,
+                              std::int64_t used_unix_ms, EntryMeta meta);
+  // Spilled entries restored into a branch (R5b2c), and of them partial
+  // prefixes (fewer positions than the entry's count).
+  std::uint64_t entry_restores() const { return entry_restores_; }
+  std::uint64_t partial_entry_restores() const { return partial_entry_restores_; }
   // Before a slot takes back blocks only retention claims keep (its move
   // off them refused, SlotLifecycleOptions::release_claims): the hook ends
   // the entries claiming them.
@@ -2410,6 +2449,17 @@ class Llm : public Served {
   // ReleaseIdleState's and DropUnwritten's release, whoever holds it.
   Status DropState(Branch& branch);
   void Forget(Branch& branch, const PromptSession* prompt = nullptr);
+  // R5b2c: the branch's state becomes a spilled entry's at `offer.reuse`
+  // positions, read from the entry store slot by slot (each checked
+  // against its digest in host memory before any device copy) into the
+  // restore's footprint. False (a miss, the branch cleared; the store's
+  // entries using a corrupt slot ended) or an error for a capacity refusal
+  // to retry, as ForkEntryFor.
+  // `prompt` and `conversation` are the caller's clear's: a restore that
+  // fails after preparing the branch clears it again as they did.
+  std::expected<bool, std::string> RestoreEntryFor(Branch& branch, const Branch::EntryOffer& offer,
+                                                   const PromptSession* prompt,
+                                                   Conversation conversation);
   // Immediately doubles max_rows_ when an un-overridden adaptive model sees a
   // long remaining prompt (>= threshold) with >= 8 GiB free VRAM, provided the
   // doubled chunk fits slot limits and has not already been probed-and-rejected.
@@ -2497,6 +2547,22 @@ class Llm : public Served {
   EntryClaimsHook entry_claims_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
+  spill::SpillStore* entry_store_ = nullptr;
+  memory::SpillWriteBudget* entry_writes_ = nullptr;
+  StoreEndedHook store_ended_;
+  std::uint64_t entry_restores_ = 0;
+  std::uint64_t partial_entry_restores_ = 0;
+  // Whole blocks restored from the store (R5b2c): each catalog extent's
+  // content generation once restored and its store slot. A later spill of
+  // an entry claiming the same extent at that generation with the same
+  // bytes (their XXH3-128 the slot's digest: the generation alone does not
+  // prove it, entry_spill.cc) binds its key to the slot, so the block is
+  // not written again.
+  struct RestoredBlock {
+    std::uint64_t generation = 0;
+    spill::SlotRef slot;
+  };
+  std::map<catalog::ExtentId, RestoredBlock> restored_blocks_;
   bool turn_checkpoints_ = true;         // set_turn_checkpoints
   bool turn_checkpoint_capture_ = true;  // set_turn_checkpoint_capture
   bool prefix_checkpoints_ = true;       // set_prefix_checkpoints
@@ -3202,6 +3268,9 @@ class Server {
   // the process ends. A lower cap trims the entries now (the sweep).
   std::uint64_t retained_state_gib() const;
   bool retained_state_overridden() const { return retained_state_gib_override_.has_value(); }
+  // Tests only: S_spill as if `[memory] spill_budget_gib` and the
+  // filesystem left `bytes` (the entry store's own capacity unchanged).
+  void SetSpillBudgetForTest(std::uint64_t bytes) { spill_budget_ = bytes; }
   void SetRetainedStateGib(std::optional<std::uint64_t> gib);
   // D-102's hang recovery. FenceModel: the model's stream fenced, any
   // request still open on it ended first: proof that nothing it queued
@@ -3259,6 +3328,15 @@ class Server {
   void ForEachDeletableSpill(SpillView view, std::optional<Clock::time_point> older_than,
                              const std::function<void(Llm& model, Llm::Branch& branch,
                                                       std::uint64_t counted, bool retained)>& each);
+  // Each entry on the entry store the budget may delete beside them (R5b2c:
+  // spilled, last used before `older_than` when given), with its last use
+  // on this clock, the bytes its end frees after those before it (least
+  // recently used first, the budget's order: SpillStore::FreedInOrder) and
+  // the seconds its tokens' recomputation costs.
+  void ForEachDeletableStoreEntry(
+      std::optional<Clock::time_point> older_than,
+      const std::function<void(spill::EntryId id, Clock::time_point used, std::uint64_t counted,
+                               double seconds)>& each);
   // What spilling `extra` more bytes costs besides its own write and
   // restore (C3, the reclaim order's price): the recomputation of the
   // spilled conversations DeleteSpilledPast would delete to make room, in
@@ -3289,6 +3367,19 @@ class Server {
   // live endpoints their branches no longer hold (ServingRetention::Verify):
   // before every lookup and at maintenance.
   void VerifyRetentionEntries();
+  // R5b2c: the entries the entry store adopted at its start (kept by an
+  // earlier process, keep_across_restart) registered in the retention
+  // index, each its own lineage; one that does not describe itself as its
+  // record does, or whose artifact no model here serves, removed.
+  void AdoptSpilledEntries();
+  // R5b2c: retained entries whose claims hold their whole state, spilled
+  // onto the entry store where the value gate and the write budget admit
+  // them (Llm::SpillEntry), their claims then dropped; the others ended
+  // for why (spill full, write budget). `view` is the caller's (a swap's
+  // or an eviction's: its write-backs to come count in S_spill, the
+  // incoming model's spills are not deleted for room). The entries spilled.
+  std::size_t SpillEntries(Llm& owner, std::span<const EntryVictim> victims, bool pressure,
+                           SpillView view = {});
   // The retention sweep (M6 R6), as of `later` past now (tests advance the
   // idle clocks with it): idle conversations past `[memory] retention_hours`
   // released (never a branch a request holds, `spare`, or one a

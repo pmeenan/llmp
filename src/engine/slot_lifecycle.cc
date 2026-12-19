@@ -1967,6 +1967,196 @@ void SlotLifecycle::Reopen(bool held, std::string_view what) {
     std::ignore = node_.BeginRequest(stream_, execution_, what);
 }
 
+std::expected<std::vector<SlotLifecycle::EntryExtent>, std::string> SlotLifecycle::EntryExtents(
+    catalog::ClaimId entry, std::uint32_t sealed) {
+  if (options_.stages.size() != 1 || !PerPositionOnly(options_.stages[0].layout) ||
+      options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("an entry's spill needs one stage of per-position state blocks");
+  }
+  const model::StateLayoutDerived& layout = options_.stages[0].layout;
+  if (!entry.valid() || sealed == 0 || sealed > layout.context) {
+    return Refuse("an entry's spill of no state, or past the context");
+  }
+  auto used = model::UsedThrough(layout, sealed);
+  if (!used) return std::unexpected(used.error());
+  std::vector<std::uint64_t> extents;
+  for (const Range& r : AsRanges(*used)) {
+    for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes; ++e) {
+      if (extents.empty() || extents.back() != e) extents.push_back(e);
+    }
+  }
+  std::ranges::sort(extents);
+  extents.erase(std::ranges::unique(extents).begin(), extents.end());
+  auto shareable = model::ShareableExtents(layout, sealed);
+  if (!shareable) return std::unexpected(shareable.error());
+  // The claim's extents, where they live (a slot's state or a retired
+  // holder's), with the generations it recorded and their lineages.
+  std::vector<LiveState*> owners;
+  for (Slot& s : slots_) owners.push_back(s.stages[0].live.get());
+  for (auto& holder : pool_[0]) owners.push_back(holder.get());
+  std::map<std::uint64_t, EntryExtent> at;
+  auto resolved = node_.Call(
+      [&]() -> Status {
+        auto closure = node_.catalog().ClaimClosure(entry);
+        if (!closure) return Refuse("the entry is gone");
+        for (const auto& [id, generation] : closure->extents) {
+          std::optional<std::pair<std::size_t, std::size_t>> where;
+          for (LiveState* owner : owners) {
+            if ((where = owner->Locate(id))) break;
+          }
+          if (!where) return Refuse("an entry's extent lies in no region of its model");
+          if (where->first != 0) return Refuse("an entry's extent outside its state's region");
+          const auto view = node_.catalog().Describe(id);
+          if (!view) return Refuse("an entry's extent is no longer cataloged");
+          if (view->state != catalog::ExtentState::kResident ||
+              view->content_generation != generation) {
+            return Refuse("an entry's extent is not resident at the generation it claims");
+          }
+          at[where->second] = EntryExtent{.index = where->second,
+                                          .id = id,
+                                          .bytes = 0,
+                                          .whole = false,
+                                          .lineage = view->lineage,
+                                          .generation = generation};
+        }
+        return {};
+      },
+      "finding a retained entry's state for its spill");
+  if (!resolved) return std::unexpected(resolved.error());
+  std::vector<EntryExtent> out;
+  out.reserve(extents.size());
+  for (const std::uint64_t e : extents) {
+    const auto it = at.find(e);
+    if (it == at.end()) return Refuse("the entry's claim does not hold its whole footprint");
+    EntryExtent x = it->second;
+    x.bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent));
+    x.whole = std::ranges::binary_search(*shareable, e) && x.lineage != 0;
+    out.push_back(x);
+  }
+  return out;
+}
+
+Status SlotLifecycle::CopyEntryExtent(const EntryExtent& extent, void* pinned,
+                                      CopyRetirement* retirement) {
+  if (retirement != nullptr) *retirement = CopyRetirement::kProven;
+  if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
+  LiveState* from = nullptr;
+  std::size_t index = 0;
+  const auto find = [&](LiveState* owner) {
+    if (from != nullptr) return;
+    if (const auto where = owner->Locate(extent.id); where && where->first == 0) {
+      from = owner;
+      index = where->second;
+    }
+  };
+  for (Slot& s : slots_) find(s.stages[0].live.get());
+  for (auto& holder : pool_[0]) find(holder.get());
+  if (from == nullptr || index != extent.index)
+    return Refuse("the entry's extent moved or is gone");
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(std::numeric_limits<std::uint32_t>::max(), true);
+        !ok) {
+      return ok;
+    }
+  }
+  if (node_.InRequest(stream_)) {
+    if (auto ended = node_.EndRequest(stream_); !ended) return ended;
+  }
+  return from->CopyExtentOut(node_, stream_, 0, index, pinned, extent.bytes, retirement);
+}
+
+std::expected<SlotLifecycle::EntryRestore, std::string> SlotLifecycle::EntryRestorePlan(
+    std::uint32_t positions) const {
+  if (options_.stages.size() != 1 || !PerPositionOnly(options_.stages[0].layout) ||
+      options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("an entry's restore needs one stage of per-position state blocks");
+  }
+  const model::StateLayoutDerived& layout = options_.stages[0].layout;
+  if (positions == 0 || positions > layout.context) {
+    return Refuse("an entry's restore of no positions, or past the context");
+  }
+  auto used = model::UsedThrough(layout, positions);
+  if (!used) return std::unexpected(used.error());
+  std::vector<std::uint64_t> extents;
+  for (const Range& r : AsRanges(*used)) {
+    for (std::uint64_t e = r.offset / kPagedExtent; e * kPagedExtent < r.offset + r.bytes; ++e) {
+      extents.push_back(e);
+    }
+  }
+  std::ranges::sort(extents);
+  extents.erase(std::ranges::unique(extents).begin(), extents.end());
+  auto shareable = model::ShareableExtents(layout, positions);
+  if (!shareable) return std::unexpected(shareable.error());
+  std::vector<std::uint64_t> shared;
+  std::ranges::set_intersection(*shareable, extents, std::back_inserter(shared));
+  auto fork = model::ForkCopies(layout, positions, extents, shared);
+  if (!fork) return std::unexpected(fork.error());
+  const std::vector<Range> copies = AsRanges(*fork);
+  EntryRestore out;
+  for (const std::uint64_t e : extents) {
+    const Range whole{.region = 0,
+                      .offset = e * kPagedExtent,
+                      .bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent))};
+    out.footprint.push_back(whole);
+    out.extents.push_back(e);
+    const bool is_whole = std::ranges::binary_search(shared, e);
+    out.whole.push_back(is_whole);
+    std::vector<Range> keeps;
+    if (is_whole) {
+      keeps.push_back(whole);
+    } else {
+      for (const Range& c : copies) {
+        const std::uint64_t lo = std::max(c.offset, whole.offset);
+        const std::uint64_t hi = std::min(c.offset + c.bytes, whole.offset + whole.bytes);
+        if (lo < hi) keeps.push_back({.region = 0, .offset = lo, .bytes = hi - lo});
+      }
+    }
+    out.keeps.push_back(std::move(keeps));
+  }
+  return out;
+}
+
+std::expected<std::vector<std::pair<catalog::ExtentId, std::uint64_t>>, std::string>
+SlotLifecycle::BlockGenerations(std::uint32_t index, std::span<const std::uint64_t> extents) {
+  auto found = Find(index);
+  if (!found) return std::unexpected(found.error());
+  // By region index: every mapped extent, the stage's region first
+  // (extents() lists only the used ones, compacted, so it is no index).
+  const LiveState& live = *(*found)->stages[0].live;
+  if (live.regions() != 1) return Refuse("restored blocks of a state of more than one region");
+  const std::vector<ExtentId> all = live.reserved_extents();
+  std::vector<std::pair<catalog::ExtentId, std::uint64_t>> out;
+  for (const std::uint64_t e : extents) {
+    if (e >= all.size()) return Refuse("a block past its state's region");
+    out.emplace_back(all[e], 0);
+  }
+  auto described = node_.Call(
+      [&]() -> Status {
+        for (auto& [id, generation] : out) {
+          const auto view = node_.catalog().Describe(id);
+          if (!view) return Refuse("a restored block is no longer cataloged");
+          generation = view->content_generation;
+        }
+        return {};
+      },
+      "reading restored blocks' generations");
+  if (!described) return std::unexpected(described.error());
+  return out;
+}
+
+std::vector<bool> SlotLifecycle::Cataloged(std::span<const catalog::ExtentId> ids) {
+  std::vector<bool> out(ids.size(), false);
+  std::ignore = node_.Call(
+      [&]() -> Status {
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          out[i] = node_.catalog().Describe(ids[i]).has_value();
+        }
+        return {};
+      },
+      "checking which blocks are still cataloged");
+  return out;
+}
+
 Status SlotLifecycle::Unshare(std::uint32_t index) {
   auto found = Find(index);
   if (!found) return std::unexpected(found.error());

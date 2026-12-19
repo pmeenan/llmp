@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "memory/reclaim.h"
+#include "runtime/entry_meta.h"
 
 namespace {
 
@@ -781,3 +782,219 @@ TEST_F(ServingRetentionTest, AQueuedRequestTrackedAtArrivalIsCoveredByACloseAndL
 }
 
 }  // namespace
+
+// R5b2c: an entry whose claim holds its state moves onto the entry store:
+// its claim drops, it stays found (its hit names the store's entry, no
+// claim), a swap's Departs leaves it, the store ending it ends it with the
+// store's reason, and its end otherwise releases its store entry once.
+TEST_F(ServingRetentionTest, AnEntryOnTheStoreIsFoundAndEndsWithItsStoreEntry) {
+  std::vector<std::uint64_t> released;
+  std::vector<std::uint64_t> touched;
+  retention->set_drop_spilled([&](std::uint64_t id) { released.push_back(id); });
+  retention->set_touch_spilled([&](std::uint64_t id) { touched.push_back(id); });
+  const auto own = [&](const std::vector<std::int32_t>& prompt,
+                       const std::vector<std::int32_t>& processed, rt::StateHandle claim,
+                       std::uint64_t extent) {
+    auto a = Admit(prompt, kT0);
+    auto retired = retention->Retire(
+        a.id,
+        rt::Continuation{.publication = {.tokens = processed, .restore = {}, .state = 0},
+                         .input_end = prompt.size()},
+        branch0,
+        rt::PublishedBlocks{.claim = claim, .extents = {extent}, .snapshots = {}, .own = true},
+        kT0);
+    EXPECT_TRUE(retired.has_value() && retired->entry.has_value());
+    return *retired->entry;
+  };
+  const rt::EntryId ea = own(Seq(1, 10), Seq(1, 12), 1, 10);
+  const rt::EntryId eb = own(Seq(100, 10), Seq(100, 12), 2, 20);
+  retention->Changed(branch0, rt::SourceChange::kLost);  // both outlive the branch
+  EXPECT_EQ(retention->Outlived(&model_tag).size(), 2U);
+  // Not an entry that is gone, nor a store entry of 0.
+  EXPECT_FALSE(retention->Spilled(9999, 5));
+  EXPECT_FALSE(retention->Spilled(ea, 0));
+  ASSERT_TRUE(retention->Spilled(ea, 5));
+  EXPECT_FALSE(retention->Spilled(ea, 6)) << "its claim is gone: spilled once";
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  EXPECT_EQ(retention->Stats().retained_bytes, kExtent);
+  EXPECT_EQ(retention->Stats().spilled, 1U);
+  EXPECT_EQ(retention->Stats().on_store, 1U);
+  // The reclaim order no longer sees it: it holds no memory.
+  const auto victims = retention->Victims(kT0);
+  ASSERT_EQ(victims.size(), 1U);
+  EXPECT_EQ(victims[0].id, eb);
+  // A hit names the store's entry, with no claim and no branch.
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  const auto hit = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                       .scope = "k1",
+                                                       .tokens = next,
+                                                       .affinity = std::nullopt,
+                                                       .mode = RetainMode::kRetain,
+                                                       .context_compacted = false},
+                                    kT0);
+  ASSERT_TRUE(hit.has_value() && hit->lookup.hit.has_value());
+  EXPECT_EQ(hit->lookup.hit->state, 0U);
+  EXPECT_FALSE(hit->own);
+  EXPECT_EQ(hit->spilled, 5U);
+  EXPECT_EQ(hit->count, 12U);
+  EXPECT_FALSE(hit->source.has_value());
+  EXPECT_EQ(touched, std::vector<std::uint64_t>{5});
+  retention->Drop(hit->id);
+  // The model leaves residence: the entry on the store stays, the other ends.
+  retention->Departs(&model_tag);
+  EXPECT_NE(retention->index().Get(ea), nullptr);
+  EXPECT_EQ(retention->index().Get(eb), nullptr);
+  EXPECT_TRUE(released.empty());
+  // The store ends another of its entries: nothing here.
+  retention->StoreEnded(77, rt::MissReason::kIntegrityFailure);
+  EXPECT_NE(retention->index().Get(ea), nullptr);
+  // It ends it (a corrupt block): ended with that reason, never released twice.
+  retention->StoreEnded(5, rt::MissReason::kIntegrityFailure);
+  EXPECT_EQ(retention->index().Get(ea), nullptr);
+  EXPECT_TRUE(released.empty());
+  EXPECT_EQ(retention->Stats().ended[static_cast<std::size_t>(rt::MissReason::kIntegrityFailure)],
+            1U);
+  EXPECT_EQ(retention->Stats().on_store, 0U);
+}
+
+// R5b2c: only a hit that refreshes a spilled entry refreshes its store
+// record (its idle age across a restart); a no-retain hit, which leaves
+// the entry's last refresh alone, touches nothing.
+TEST_F(ServingRetentionTest, OnlyAHitThatRefreshesASpilledEntryTouchesItsRecord) {
+  std::vector<std::uint64_t> touched;
+  retention->set_touch_spilled([&](std::uint64_t id) { touched.push_back(id); });
+  auto a = Admit(Seq(1, 10), kT0);
+  auto retired = retention->Retire(
+      a.id,
+      rt::Continuation{.publication = {.tokens = Seq(1, 12), .restore = {}, .state = 0},
+                       .input_end = 10},
+      branch0, rt::PublishedBlocks{.claim = 1, .extents = {10}, .snapshots = {}, .own = true}, kT0);
+  ASSERT_TRUE(retired.has_value() && retired->entry.has_value());
+  const rt::EntryId ea = *retired->entry;
+  retention->Changed(branch0, rt::SourceChange::kLost);
+  ASSERT_TRUE(retention->Spilled(ea, 5));
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  const auto ask = [&](RetainMode mode, Time at) {
+    auto hit = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                   .scope = "k1",
+                                                   .tokens = next,
+                                                   .affinity = std::nullopt,
+                                                   .mode = mode,
+                                                   .context_compacted = false},
+                                at);
+    EXPECT_TRUE(hit.has_value() && hit->lookup.hit.has_value() && hit->spilled == 5U);
+    if (hit) retention->Drop(hit->id);
+  };
+  ask(RetainMode::kNoRetain, kT0 + hours(1));
+  EXPECT_TRUE(touched.empty()) << "a no-retain hit refreshes nothing";
+  EXPECT_EQ(retention->index().Get(ea)->last_refresh, kT0);
+  ask(RetainMode::kRetain, kT0 + hours(2));
+  EXPECT_EQ(touched, std::vector<std::uint64_t>{5});
+}
+
+TEST_F(ServingRetentionTest, EndingAnEntryOnTheStoreReleasesItsStoreEntryOnce) {
+  std::vector<std::uint64_t> released;
+  retention->set_drop_spilled([&](std::uint64_t id) { released.push_back(id); });
+  auto a = Admit(Seq(1, 10), kT0);
+  auto retired = retention->Retire(
+      a.id,
+      rt::Continuation{.publication = {.tokens = Seq(1, 12), .restore = {}, .state = 0},
+                       .input_end = 10},
+      branch0, rt::PublishedBlocks{.claim = 1, .extents = {10}, .snapshots = {}, .own = true}, kT0);
+  ASSERT_TRUE(retired.has_value() && retired->entry.has_value());
+  ASSERT_TRUE(retention->Spilled(*retired->entry, 8));
+  EXPECT_TRUE(retention->End(*retired->entry, rt::MissReason::kReleased));
+  EXPECT_FALSE(retention->End(*retired->entry, rt::MissReason::kReleased));
+  EXPECT_EQ(released, std::vector<std::uint64_t>{8});
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+}
+
+// R5b2c: an entry an earlier process kept is registered again with its
+// state on the store (its own lineage), found by the same tokens under the
+// same domain and scope, never another's; one past its idle cap or that
+// does not resume where its input ended is refused.
+TEST_F(ServingRetentionTest, AnAdoptedEntryIsFoundUnderItsDomainAndScope) {
+  rt::AdoptedEntry adopted{.entry_class = rt::EntryClass::kContinuation,
+                           .domain = domain,
+                           .tokens = Seq(1, 12),
+                           .restore = {},
+                           .last_refresh = kT0 - hours(1),
+                           .input_end = 10,
+                           .scope = "k1",
+                           .affinity = std::nullopt};
+  auto id = retention->AdoptSpilled(adopted, 42, kT0);
+  ASSERT_TRUE(id.has_value()) << id.error();
+  EXPECT_EQ(retention->Stats().adopted, 1U);
+  auto next = Seq(1, 12);
+  next.push_back(9);
+  const auto hit = Admit(next, kT0);
+  ASSERT_TRUE(hit.lookup.hit.has_value());
+  EXPECT_EQ(hit.lookup.hit->entry, *id);
+  EXPECT_EQ(hit.spilled, 42U);
+  EXPECT_EQ(hit.count, 12U);
+  retention->Drop(hit.id);
+  // Another scope never sees it; another plan never matches it.
+  const auto other = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                         .scope = "k2",
+                                                         .tokens = next,
+                                                         .affinity = std::nullopt,
+                                                         .mode = RetainMode::kRetain,
+                                                         .context_compacted = false},
+                                      kT0);
+  ASSERT_TRUE(other.has_value());
+  EXPECT_FALSE(other->lookup.hit.has_value());
+  retention->Drop(other->id);
+  rt::AdoptedEntry old = adopted;
+  old.last_refresh = kT0 - hours(24 * 30);
+  EXPECT_FALSE(retention->AdoptSpilled(old, 43, kT0).has_value());
+  rt::AdoptedEntry bad = adopted;
+  bad.input_end = 13;
+  EXPECT_FALSE(retention->AdoptSpilled(bad, 44, kT0).has_value());
+  EXPECT_FALSE(retention->AdoptSpilled(adopted, 0, kT0).has_value());
+}
+
+TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
+  rt::EntryMeta meta{.entry_class = rt::EntryClass::kContinuation,
+                     .domain = {.artifact_id = "art\"x",
+                                .plan_id = "plan",
+                                .conditioning = {{.position = 3, .digest = "d1"}}},
+                     .restore = {.rule = rt::RestorePoints::Rule::kAnyPosition,
+                                 .lowest_resume = 2,
+                                 .snapshots = {4, 9}},
+                     .input_end = 7,
+                     .scope = "scope",
+                     .affinity = rt::Affinity{.session = {1, 2, 255}, .agent = std::nullopt},
+                     .count = 12,
+                     .blocks = {0, 8, 3}};
+  const std::string text = rt::EncodeEntryMeta(meta);
+  auto parsed = rt::ParseEntryMeta(text);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_EQ(parsed->entry_class, meta.entry_class);
+  EXPECT_EQ(parsed->domain, meta.domain);
+  EXPECT_EQ(parsed->restore.lowest_resume, 2U);
+  EXPECT_EQ(parsed->restore.snapshots, meta.restore.snapshots);
+  EXPECT_EQ(parsed->input_end, 7U);
+  EXPECT_EQ(parsed->scope, "scope");
+  ASSERT_TRUE(parsed->affinity.has_value());
+  EXPECT_EQ(*parsed->affinity, *meta.affinity);
+  EXPECT_EQ(parsed->count, 12U);
+  EXPECT_EQ(parsed->blocks, meta.blocks);
+  meta.affinity->agent = rt::AffinityHash{7};
+  meta.entry_class = rt::EntryClass::kPrefix;
+  parsed = rt::ParseEntryMeta(rt::EncodeEntryMeta(meta));
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(*parsed->affinity, *meta.affinity);
+  EXPECT_EQ(parsed->entry_class, rt::EntryClass::kPrefix);
+  for (const std::string_view bad :
+       {std::string_view("not json"), std::string_view("{}"), std::string_view("[]")}) {
+    EXPECT_FALSE(rt::ParseEntryMeta(bad).has_value()) << bad;
+  }
+  std::string extra = text;
+  extra.insert(1, R"("x":1,)");
+  EXPECT_FALSE(rt::ParseEntryMeta(extra).has_value());
+  std::string negative = text;
+  negative.replace(negative.find(R"("count":12)"), 11, R"("count":-1)");
+  EXPECT_FALSE(rt::ParseEntryMeta(negative).has_value());
+}

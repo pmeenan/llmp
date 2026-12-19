@@ -466,6 +466,45 @@ std::expected<PublishResult, std::string> RetentionIndex::PublishPrefix(
   return result;
 }
 
+std::expected<PublishResult, std::string> RetentionIndex::Adopt(const AdoptedEntry& adopted,
+                                                                RetentionClock::time_point now) {
+  const Publication publication{.tokens = adopted.tokens, .restore = adopted.restore, .state = 0};
+  if (auto valid = Validate(publication); !valid) return std::unexpected(valid.error());
+  const std::size_t length = adopted.tokens.size();
+  const RetentionTicket ticket{.domain = adopted.domain,
+                               .scope = adopted.scope,
+                               .lineage = ++sequence_,
+                               .continued = std::nullopt};
+  RetainedEntry probe;
+  probe.entry_class = adopted.entry_class;
+  probe.last_refresh = adopted.last_refresh;
+  if (Expired(probe, now)) {
+    return std::unexpected("an adopted entry is past its idle cap");
+  }
+  PublishResult result;
+  RetainedEntry entry = NewEntry(adopted.entry_class, ticket, publication, now);
+  entry.last_refresh = std::min(adopted.last_refresh, now);
+  if (adopted.entry_class == EntryClass::kContinuation) {
+    if (adopted.input_end == 0 || adopted.input_end > length ||
+        adopted.restore.Resume(adopted.input_end) != adopted.input_end) {
+      return std::unexpected("an adopted continuation does not resume where its input ended");
+    }
+    entry.input_end = adopted.input_end;
+    entry.scope = adopted.scope;
+    entry.lineage = ticket.lineage;
+    entry.branch = ++sequence_;
+    entry.affinity = adopted.affinity;
+    result.ended = MakeRoom(EntryClass::kContinuation, adopted.scope, now);
+  } else {
+    if (length < bounds_.min_prefix_tokens || adopted.restore.Resume(length) != length) {
+      return std::unexpected("an adopted shared prefix does not end where its state resumes");
+    }
+    result.ended = MakeRoom(EntryClass::kPrefix, {}, now);
+  }
+  result.entry = Insert(std::move(entry)).id;
+  return result;
+}
+
 std::optional<EndedEntry> RetentionIndex::RetireFinal(const RetentionTicket& ticket,
                                                       RetentionClock::time_point now) {
   const RetainedEntry* tip = ContinuedTip(ticket, now);

@@ -86,6 +86,9 @@ std::uint64_t Server::SpilledBytes(SpillView view) {
       }
     }
   }
+  // The entry store's slots in use (R5b2c: S_spill counts them beside the
+  // slots' files; the store refuses past its own capacity, S_spill).
+  if (entry_store_ != nullptr) bytes += entry_store_->used_bytes();
   return bytes;
 }
 
@@ -120,6 +123,49 @@ void Server::ForEachDeletableSpill(
   }
 }
 
+void Server::ForEachDeletableStoreEntry(
+    std::optional<Clock::time_point> older_than,
+    const std::function<void(spill::EntryId id, Clock::time_point used, std::uint64_t counted,
+                             double seconds)>& each) {
+  if (entry_store_ == nullptr) return;
+  const auto now = Clock::now();
+  const std::int64_t now_ms = serving_support::NowUnixMs();
+  struct Deletable {
+    spill::EntryId id;
+    Clock::time_point used;
+    double seconds;
+  };
+  std::vector<Deletable> found;
+  for (const spill::EntryId id : entry_store_->entries()) {
+    const spill::SpilledEntry* e = entry_store_->Find(id);
+    if (e == nullptr || e->state != spill::EntryState::kSpilled) continue;
+    const Clock::time_point used =
+        now - std::chrono::milliseconds(std::max<std::int64_t>(0, now_ms - e->used_unix_ms));
+    if (older_than && used >= *older_than) continue;
+    double ms_per_token = 0.0;
+    for (const auto& m : models_) {
+      if (m->llm() && static_cast<const Llm&>(*m).ArtifactId() == e->artifact) {
+        ms_per_token = static_cast<const Llm&>(*m).settings().recompute_ms_per_token.value;
+        break;
+      }
+    }
+    found.push_back({.id = id,
+                     .used = used,
+                     .seconds = static_cast<double>(e->tokens.size()) * ms_per_token / 1000.0});
+  }
+  // In the order the budget deletes them (least recently used first), each
+  // counted for the slots its end frees after those before it: a slot
+  // shared with an entry not deletable here frees nothing.
+  std::ranges::stable_sort(found, {}, &Deletable::used);
+  std::vector<spill::EntryId> order;
+  order.reserve(found.size());
+  for (const Deletable& d : found) order.push_back(d.id);
+  const std::vector<std::uint64_t> freed = entry_store_->FreedInOrder(order);
+  for (std::size_t i = 0; i < found.size(); ++i) {
+    each(found[i].id, found[i].used, freed[i], found[i].seconds);
+  }
+}
+
 bool Server::SpillBudgetFits(std::uint64_t extra, SpillView view,
                              std::optional<Clock::time_point> older_than) {
   const std::uint64_t held = SpilledBytes(view);
@@ -127,6 +173,12 @@ bool Server::SpillBudgetFits(std::uint64_t extra, SpillView view,
   ForEachDeletableSpill(view, older_than, [&](Llm&, Llm::Branch&, std::uint64_t counted, bool) {
     deletable += counted;
   });
+  // The entry store's: the distinct slots their ends free (a slot a newer
+  // entry also uses frees nothing).
+  ForEachDeletableStoreEntry(older_than,
+                             [&](spill::EntryId, Clock::time_point, std::uint64_t counted, double) {
+                               deletable += counted;
+                             });
   const std::uint64_t left = held - std::min(held, deletable);
   // Eligible checkpoints may go before spilled conversations, but those
   // a request holds cannot: they consume disk at either admission point.
@@ -170,6 +222,86 @@ bool Server::WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint
                            model.settings().recompute_ms_per_token.value / 1000.0;
   return spill_writes_.WorthSpilling(recompute, static_cast<double>(bytes) / spill_rate,
                                      static_cast<double>(restore) / restore_rate, now);
+}
+
+std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victims, bool pressure,
+                                 SpillView view) {
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr) return 0;
+  const RuntimeTuningRecord& tuning = pager_tuning_.record();
+  const double spill_rate = tuning.spill_samples > 0 && tuning.spill_bytes_per_sec > 0.0
+                                ? tuning.spill_bytes_per_sec
+                                : kSpillBytesPerSecond;
+  const double restore_rate = tuning.restore_samples > 0 && tuning.restore_bytes_per_sec > 0.0
+                                  ? tuning.restore_bytes_per_sec
+                                  : kRestoreBytesPerSecond;
+  std::size_t spilled = 0;
+  for (const EntryVictim& v : victims) {
+    const RetainedEntry* e = retention->index().Get(v.id);
+    if (e == nullptr || v.claim == 0) continue;
+    // Spilled only under pressure (never at publication or idle), only
+    // where its recompute outweighs writing and reading it back (the
+    // value gate, D-055) and the write budget covers its new blocks;
+    // otherwise dropped for why.
+    // No spill budget (disk spill off) holds nothing: `spill full`; the
+    // write budget's own refusals below are `write budget`. Only an entry
+    // whose claim holds its whole state is written (the others' state is
+    // their branch's).
+    MissReason reason = spill_budget_ == 0 ? MissReason::kSpillFull : MissReason::kEvicted;
+    if (pressure && v.own && owner.has_entry_store()) {
+      const PrefixDomain domain{.artifact_id = e->artifact_id,
+                                .plan_id = owner.KeptLayout(),
+                                .conditioning = e->conditioning};
+      const auto footprint = owner.StateBytesThrough(static_cast<std::uint32_t>(e->length()));
+      const auto now = Clock::now();
+      const double recompute =
+          static_cast<double>(e->length()) * owner.settings().recompute_ms_per_token.value / 1000.0;
+      if (ComputePrefixDomainDigest(domain) != e->domain_digest || !footprint) {
+        reason = MissReason::kIncompatibleIdentity;
+      } else if (!spill_writes_.WorthSpilling(
+                     recompute, static_cast<double>(*footprint) / spill_rate,
+                     static_cast<double>(*footprint) / restore_rate, now)) {
+        reason = MissReason::kWriteBudget;
+      } else if (!spill_writes_.Covers(*footprint, now)) {
+        // Asked before making room: nothing is deleted for a write the
+        // budget refuses (its whole footprint, as a slot's spill asks).
+        reason = MissReason::kWriteBudget;
+      } else if (!KeepWithinSpillBudget(*footprint, view,
+                                        now - std::chrono::duration_cast<Clock::duration>(
+                                                  RetentionClock::now() - e->last_refresh))) {
+        // S_spill (the slots' files and the store together) cannot hold
+        // it without deleting a more recently used spill.
+        reason = MissReason::kSpillFull;
+      } else {
+        const auto age = RetentionClock::now() - e->last_refresh;
+        const std::int64_t used_ms =
+            serving_support::NowUnixMs() -
+            std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+        EntryMeta meta{.entry_class = e->entry_class,
+                       .domain = domain,
+                       .restore = e->restore,
+                       .input_end = e->input_end,
+                       .scope = e->scope,
+                       .affinity = e->affinity,
+                       .count = 0,
+                       .blocks = {}};
+        const std::vector<std::int32_t> tokens = e->tokens;
+        const auto result = owner.SpillEntry(v.claim, tokens, used_ms, std::move(meta));
+        if (result.store != 0 && retention->Spilled(v.id, result.store)) {
+          ++spilled;
+          continue;
+        }
+        if (result.store != 0 && entry_store_ != nullptr) {
+          std::ignore = entry_store_->Drop(result.store);
+        }
+        // Stored but no longer its to hand over (`Spilled` refused): evicted.
+        reason = result.store != 0 || result.refused == MissReason::kNone ? MissReason::kEvicted
+                                                                          : result.refused;
+      }
+    }
+    std::ignore = retention->End(v.id, reason);
+  }
+  return spilled;
 }
 
 bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
@@ -270,6 +402,8 @@ bool Server::DeleteSpilledPast(std::uint64_t extra, SpillView view,
   std::uint64_t deleted_bytes = 0;
   bool fits = false;
   std::vector<const Llm::Branch*> tried;  // retained files released, or refused
+  std::vector<spill::EntryId> dropped_entries;  // the entry store's, each tried once
+  std::size_t deleted_entries = 0;
   for (;;) {
     const std::uint64_t held = SpilledBytes(view);
     if (TurnCheckpointFits(spill_budget_, held, TurnCheckpointBytes(), extra)) {
@@ -294,6 +428,26 @@ bool Server::DeleteSpilledPast(std::uint64_t extra, SpillView view,
             file_only = retained;
           }
         });
+    // An entry on the entry store goes in the same order (R5b2c): after
+    // the retained files, before a conversation used more recently.
+    if (!file_only) {
+      std::optional<spill::EntryId> entry;
+      Clock::time_point entry_used{};
+      ForEachDeletableStoreEntry(
+          older_than, [&](spill::EntryId id, Clock::time_point used, std::uint64_t, double) {
+            if (std::ranges::find(dropped_entries, id) != dropped_entries.end()) return;
+            if (!entry || used < entry_used) {
+              entry = id;
+              entry_used = used;
+            }
+          });
+      if (entry && (branch == nullptr || entry_used < oldest->LastUsed(*branch))) {
+        dropped_entries.push_back(*entry);  // once: a refused drop is not retried
+        if (retention_entries_) retention_entries_->StoreEnded(*entry, MissReason::kSpillFull);
+        if (entry_store_->Drop(*entry)) ++deleted_entries;
+        continue;
+      }
+    }
     if (branch == nullptr) {
       break;  // nothing more to delete: still short
     }
@@ -321,6 +475,12 @@ bool Server::DeleteSpilledPast(std::uint64_t extra, SpillView view,
         "past the spill budget of {} GiB",
         deleted, static_cast<double>(deleted_bytes) / (1U << 20U), spill_budget_ >> 30U));
   }
+  if (deleted_entries != 0) {
+    Log(
+        std::format("deleted {} spilled retained entries, the least recently used, past the spill "
+                    "budget of {} GiB",
+                    deleted_entries, spill_budget_ >> 30U));
+  }
   return fits;
 }
 
@@ -338,6 +498,10 @@ std::optional<double> Server::SpillRoomSeconds(std::uint64_t extra, SpillView vi
                                                      l.settings().recompute_ms_per_token.value /
                                                      1000.0});
       });
+  ForEachDeletableStoreEntry(std::nullopt, [&](spill::EntryId, Clock::time_point used,
+                                               std::uint64_t counted, double seconds) {
+    victims.push_back({.conversation = true, .used = used, .counted = counted, .seconds = seconds});
+  });
   return SpillRoomCost(std::move(victims), SpilledBytes(view), TurnCheckpointBytes(true),
                        spill_budget_, extra);
 }
@@ -980,15 +1144,27 @@ struct Server::Reclamation {
       Served& owner = *server.models_[c.owner];
       if (retention == nullptr || !owner.residency().active || !owner.llm()) return 0;
       got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
-        // The candidate's whole group: its blocks free only with all.
+        // The candidate's whole group: its blocks free only with all. The
+        // containing entry (the candidate's own) is spilled onto the entry
+        // store where the value gate and the write budget admit it (R5b2c),
+        // its claim then dropped; its members (earlier turns whose blocks
+        // all lie in its claim) end: a hit on them is a prefix of it.
+        std::vector<EntryId> ids{c.id};
+        if (const auto group = entry_groups.find(c.id); group != entry_groups.end()) {
+          ids = group->second;
+        }
+        const std::vector<EntryVictim> victims = retention->Victims(RetentionClock::now());
+        std::vector<EntryVictim> lead;
+        for (const EntryVictim& v : victims) {
+          if (v.id == c.id) lead.push_back(v);
+        }
         bool ended = false;
-        const auto group = entry_groups.find(c.id);
-        if (group == entry_groups.end()) {
-          ended = retention->End(c.id, MissReason::kEvicted);
-        } else {
-          for (const EntryId id : group->second) {
-            ended = retention->End(id, MissReason::kEvicted) || ended;
-          }
+        if (!lead.empty()) {
+          server.SpillEntries(static_cast<Llm&>(owner), lead, /*pressure=*/true);
+          ended = true;
+        }
+        for (const EntryId id : ids) {
+          if (id != c.id) ended = retention->End(id, MissReason::kEvicted) || ended;
         }
         if (!ended) return std::nullopt;
         if (const Status collected = static_cast<Llm&>(owner).CollectDetached(); !collected) {

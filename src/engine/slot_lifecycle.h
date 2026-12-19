@@ -448,6 +448,49 @@ class SlotLifecycle {
   // a later turn's rows there. Outcomes as Fork's (a gone entry is a miss).
   Status ForkEntry(std::uint32_t index, catalog::ClaimId entry, std::uint32_t positions,
                    std::uint32_t sealed);
+  // R5b2c: a retained entry's state as the entry store takes it, from
+  // wherever its claim's extents live (as ForkEntry finds them): each
+  // extent of its footprint at `sealed` (its own count; one stage of
+  // per-position state blocks, as ForkEntry's), in offset order, with the
+  // claim's catalog extent, the layout's bytes in it, and whether it is a
+  // whole block there (shareable at `sealed`: never written again, its
+  // identity its lineage and the content generation the claim recorded).
+  struct EntryExtent {
+    std::uint64_t index = 0;  // in the stage's region
+    catalog::ExtentId id{};
+    std::uint64_t bytes = 0;
+    bool whole = false;
+    std::uint64_t lineage = 0;
+    std::uint64_t generation = 0;
+  };
+  std::expected<std::vector<EntryExtent>, std::string> EntryExtents(catalog::ClaimId entry,
+                                                                    std::uint32_t sealed);
+  // One of them copied to pinned host memory (its `bytes`), from the region
+  // holding it, after every slot's pipelined step drained; the held request
+  // ends first. Retirement as CopyState's.
+  Status CopyEntryExtent(const EntryExtent& extent, void* pinned,
+                         CopyRetirement* retirement = nullptr);
+  // What a restore of an entry's state at `positions` (at most its count)
+  // writes (one stage of per-position state blocks): its footprint there
+  // (whole extents, offset order, PrepareRestore's), each footprint
+  // range's extent index, and of each the bytes it keeps (`keeps`, packed
+  // in footprint order: an extent shareable at `positions` whole, any other
+  // only its ForkCopies rows, the rest zero, as ForkEntry leaves them).
+  struct EntryRestore {
+    std::vector<Range> footprint;
+    std::vector<std::uint64_t> extents;
+    std::vector<bool> whole;
+    std::vector<std::vector<Range>> keeps;  // per footprint range, offsets in the stage
+  };
+  std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t positions) const;
+  // Slot `index`'s stage-0 extents at `extents` (region indices): each
+  // one's catalog extent and content generation now (a restored block's
+  // provenance, R5b2c).
+  std::expected<std::vector<std::pair<catalog::ExtentId, std::uint64_t>>, std::string>
+  BlockGenerations(std::uint32_t index, std::span<const std::uint64_t> extents);
+  // Which of `ids` are still cataloged (a freed extent's identity is never
+  // issued again: base::Id's generation).
+  std::vector<bool> Cataloged(std::span<const catalog::ExtentId> ids);
   // A layout whose every item holds non-replayable cells per position:
   // its state at m is its first m cells, so any prefix of an entry is one
   // (full-attention KV, retention-policy.md "Restore boundaries").

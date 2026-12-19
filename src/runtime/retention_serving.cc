@@ -78,13 +78,18 @@ std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
       // handle it was published with).
       if (it->second.claim == 0) out.lookup.hit->state = 0;
       out.own = it->second.own && it->second.claim != 0;
+      if (it->second.claim == 0) out.spilled = it->second.spilled;
       if (const RetainedEntry* hit = index_.Get(out.lookup.hit->entry)) out.count = hit->length();
     }
     if (out.lookup.hit->continues) ++continued_;
-    // A hit its class's rules refreshed is a use for the reclaim order too.
+    // A hit its class's rules refreshed is a use for the reclaim order too,
+    // and for the store's record of a spilled one (its idle age across a
+    // restart): a partial or no-retain hit, which refreshes nothing,
+    // touches neither.
     const RetainedEntry* entry = index_.Get(out.lookup.hit->entry);
     if (it != sources_.end() && entry != nullptr && entry->last_refresh == now) {
       it->second.stamp = memory::StampUse();
+      if (it->second.spilled != 0 && touch_spilled_) touch_spilled_(it->second.spilled);
     }
   }
   return out;
@@ -242,6 +247,7 @@ void ServingRetention::Ended(std::span<const EndedEntry> ended) {
     const auto it = sources_.find(entry.id);
     if (it == sources_.end()) continue;
     Unclaim(it->second);
+    if (it->second.spilled != 0 && drop_spilled_) drop_spilled_(it->second.spilled);
     sources_.erase(it);
   }
 }
@@ -267,10 +273,72 @@ void ServingRetention::Changed(EntrySource source, SourceChange change) {
 void ServingRetention::Departs(const void* model) {
   std::vector<EndedEntry> gone;
   for (auto& [id, entry] : sources_) {
-    if (entry.branch.model != model || entry.attached) continue;
+    if (entry.branch.model != model || entry.attached || entry.claim == 0) continue;
     if (auto ended = index_.End(id, MissReason::kEvicted)) gone.push_back(*ended);
   }
   Ended(gone);
+}
+
+std::vector<EntryVictim> ServingRetention::Outlived(const void* model) const {
+  std::vector<EntryVictim> out;
+  for (const auto& [id, entry] : sources_) {
+    const RetainedEntry* e = index_.Get(id);
+    if (entry.branch.model != model || entry.attached || !entry.own || entry.claim == 0 ||
+        e == nullptr) {
+      continue;
+    }
+    out.push_back({.id = id,
+                   .source = entry.branch,
+                   .claim = entry.claim,
+                   .tokens = e->length(),
+                   .stamp = entry.stamp,
+                   .stale = false,
+                   .own = true});
+  }
+  return out;
+}
+
+bool ServingRetention::Spilled(EntryId id, std::uint64_t store) {
+  const auto it = sources_.find(id);
+  if (it == sources_.end() || !it->second.own || it->second.claim == 0 || store == 0 ||
+      index_.Get(id) == nullptr) {
+    return false;
+  }
+  Unclaim(it->second);
+  it->second.attached = false;
+  it->second.spilled = store;
+  ++spilled_;
+  return true;
+}
+
+void ServingRetention::StoreEnded(std::uint64_t store, MissReason reason) {
+  if (store == 0) return;
+  std::vector<EndedEntry> gone;
+  for (auto& [id, entry] : sources_) {
+    if (entry.spilled != store) continue;
+    entry.spilled = 0;  // the store ended it already: never dropped twice
+    if (auto ended = index_.End(id, reason)) gone.push_back(*ended);
+  }
+  Ended(gone);
+}
+
+std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const AdoptedEntry& adopted,
+                                                                   std::uint64_t store,
+                                                                   RetentionClock::time_point now) {
+  if (store == 0) return std::unexpected("an adopted entry with no state on the store");
+  auto made = index_.Adopt(adopted, now);
+  if (!made) return std::unexpected(made.error());
+  Ended(made->ended);
+  sources_.emplace(made->entry, Source{.branch = {},
+                                       .claim = 0,
+                                       .own = true,
+                                       .spilled = store,
+                                       .attached = false,
+                                       .extents = {},
+                                       .snapshots = {},
+                                       .stamp = memory::StampUse()});
+  ++adopted_;
+  return made->entry;
 }
 
 void ServingRetention::EndClaiming(std::span<const std::uint64_t> extents) {
@@ -334,7 +402,8 @@ std::vector<EntryVictim> ServingRetention::Victims(RetentionClock::time_point no
                    .claim = it->second.claim,
                    .tokens = entry->length(),
                    .stamp = it->second.stamp,
-                   .stale = PastGrace(*entry) || index_.Expired(*entry, now)});
+                   .stale = PastGrace(*entry) || index_.Expired(*entry, now),
+                   .own = it->second.own});
   }
   return out;
 }
@@ -399,6 +468,10 @@ ServingRetentionStats ServingRetention::Stats() const {
           .continued = continued_,
           .retained_bytes = claimed_.size() * extent_bytes_,
           .capped = capped_,
+          .spilled = spilled_,
+          .adopted = adopted_,
+          .on_store = static_cast<std::uint64_t>(
+              std::ranges::count_if(sources_, [](const auto& s) { return s.second.spilled != 0; })),
           .ended = ended_};
 }
 

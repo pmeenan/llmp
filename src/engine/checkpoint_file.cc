@@ -27,60 +27,7 @@ auto Failure(std::string detail, bool invalid = false, bool cancelled = false) {
       .detail = std::move(detail), .invalid_state = invalid, .cancelled = cancelled});
 }
 
-// Allocate enough for an aligned view even if a future provider's pinned
-// allocation has less alignment than direct I/O. Keep/free the original base.
-class Staging {
- public:
-  explicit Staging(PagedNode& node) : node_(node) {}
-  Staging(const Staging&) = delete;
-  Staging& operator=(const Staging&) = delete;
-  Staging(Staging&&) = delete;
-  Staging& operator=(Staging&&) = delete;
-  ~Staging() {
-    if (base_ != nullptr) {
-      // Unknown: the copier quarantined it on its stream already, and then
-      // these do nothing more; otherwise the node keeps it to its teardown.
-      if (reserved_) {
-        node_.ReturnStaging(base_, !unknown_);
-      } else if (unknown_) {
-        node_.KeepPinned(base_);
-      } else {
-        if (auto freed = node_.FreePinned(base_); !freed) {
-          node_.KeepPinned(base_);
-        }
-      }
-    }
-  }
-  // The node's reserved staging when it is free (PagedNode::ReserveStaging:
-  // a full budget never starves a checkpoint), else an allocation of its
-  // own, for which the node reclaims room first.
-  Status Open() {
-    const std::uint64_t kBytes = CheckpointStagingBytes();
-    if (void* reserved = node_.TakeStaging(kBytes); reserved != nullptr) {
-      base_ = reserved;
-      reserved_ = true;
-    } else {
-      std::vector<catalog::ExtentId> extents;
-      auto pinned = node_.Pinned(kBytes, kShared, extents);
-      if (!pinned) {
-        return std::unexpected(pinned.error());
-      }
-      base_ = *pinned;
-    }
-    memory_ = static_cast<std::byte*>(
-        support::Pointer(support::Round(reinterpret_cast<std::uintptr_t>(base_), kAlignment)));
-    return {};
-  }
-  std::byte* memory() const { return memory_; }
-  void Unknown() { unknown_ = true; }
-
- private:
-  PagedNode& node_;
-  void* base_ = nullptr;
-  std::byte* memory_ = nullptr;
-  bool unknown_ = false;
-  bool reserved_ = false;
-};
+using Staging = CheckpointStaging;
 
 Status Validate(std::span<const Range> ranges) {
   std::uint64_t file_bytes = 0;
@@ -101,6 +48,41 @@ Status Validate(std::span<const Range> ranges) {
 }  // namespace
 
 std::uint64_t CheckpointStagingBytes() { return kPagedExtent + kAlignment; }
+
+CheckpointStaging::~CheckpointStaging() {
+  if (base_ != nullptr) {
+    // Unknown: the copier quarantined it on its stream already, and then
+    // these do nothing more; otherwise the node keeps it to its teardown.
+    if (reserved_) {
+      node_.ReturnStaging(base_, !unknown_);
+    } else if (unknown_) {
+      node_.KeepPinned(base_);
+    } else {
+      if (auto freed = node_.FreePinned(base_); !freed) {
+        node_.KeepPinned(base_);
+      }
+    }
+  }
+}
+
+Status CheckpointStaging::Open() {
+  const std::uint64_t kBytes = CheckpointStagingBytes();
+  if (void* reserved = node_.TakeStaging(kBytes); reserved != nullptr) {
+    base_ = reserved;
+    reserved_ = true;
+  } else {
+    std::vector<catalog::ExtentId> extents;
+    auto pinned = node_.Pinned(kBytes, kShared, extents);
+    if (!pinned) {
+      return std::unexpected(pinned.error());
+    }
+    base_ = *pinned;
+  }
+  memory_ = static_cast<std::byte*>(support::Pointer(
+      support::Round(reinterpret_cast<std::uintptr_t>(base_), platform::kDirectIoAlignment)));
+  bytes_ = kBytes - static_cast<std::uint64_t>(memory_ - static_cast<std::byte*>(base_));
+  return {};
+}
 
 std::expected<std::vector<Range>, std::string> CheckpointPages(std::span<const Range> used,
                                                                std::span<const Range> writes) {

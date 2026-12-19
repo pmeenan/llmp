@@ -146,6 +146,51 @@ std::optional<std::pair<std::size_t, std::size_t>> LiveState::Locate(ExtentId id
   return std::nullopt;
 }
 
+LiveState::Status LiveState::CopyExtentOut(PagedNode& node, std::uint32_t stream,
+                                           std::size_t region, std::size_t extent, void* host,
+                                           std::uint64_t bytes, CopyRetirement* retirement) {
+  if (retirement != nullptr) *retirement = CopyRetirement::kProven;
+  if (auto finished = FinishPreparation(); !finished) return finished;
+  if (region >= regions_.size() || extent >= regions_[region].mapped.extents.size() || bytes == 0 ||
+      bytes > kExtent || extent * kExtent + bytes > regions_[region].bytes) {
+    return Error("an extent copied out is outside its layout");
+  }
+  const Region& r = regions_[region];
+  if (r.aliases[extent].block.valid()) {
+    return Error("an extent copied out is a block mapped from another region");
+  }
+  if (r.used[extent] == 0 && r.detached[extent] == 0) {
+    return Error("an extent copied out holds no state");
+  }
+  if (host == nullptr) return Error("an extent copied out has no host buffer");
+  const ExtentId id = r.mapped.extents[extent];
+  catalog::Closure fence;
+  auto closed = node.Call(
+      [&]() -> Status {
+        auto closure = node.catalog().ClosureOfExtents(std::span<const ExtentId>(&id, 1));
+        if (!closure) return Error("an extent copied out is no longer cataloged");
+        fence = std::move(*closure);
+        return {};
+      },
+      "closing over an extent copied out");
+  if (!closed) return closed;
+  void* device = Pointer(base(region) + (extent * kExtent));
+  JobReport report;
+  auto posted = node.Job(
+      fence,
+      [&, host, device, bytes](providers::NativeStream native) {
+        const auto copied =
+            providers::CopyAsync(native, host, device, bytes, providers::CopyKind::kDeviceToHost);
+        return copied.ok() ? sc::JobResult::kQueued : sc::JobResult::kUnknown;
+      },
+      "saving a retained entry's block", stream, {}, &report);
+  if (!posted && report.retirement == JobReport::Retirement::kUnproven) {
+    node.KeepPinned(host, stream);
+    if (retirement != nullptr) *retirement = CopyRetirement::kUnproven;
+  }
+  return posted;
+}
+
 std::vector<ExtentId> LiveState::detached_extents() const {
   std::vector<ExtentId> all;
   for (const Region& r : regions_) {

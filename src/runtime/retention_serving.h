@@ -122,6 +122,9 @@ struct ServingRetentionStats {
   std::uint64_t continued = 0;       // admissions whose hit continued through an entry's input end
   std::uint64_t retained_bytes = 0;  // distinct bytes the entries' claims hold
   std::uint64_t capped = 0;          // entries the M_state cap's victim order ended
+  std::uint64_t spilled = 0;         // entries moved onto the entry spill store (R5b2c)
+  std::uint64_t adopted = 0;         // spilled entries an earlier process kept, adopted
+  std::uint64_t on_store = 0;        // entries whose state is the store's now
   // Every entry that ended, by why (the fallback report: expired,
   // released, evicted, write budget, ...).
   std::array<std::uint64_t, kMissReasons> ended{};
@@ -130,7 +133,8 @@ struct ServingRetentionStats {
 // An entry the node's reclaim order may take (ServingRetention::Victims):
 // its source branch, its claim, its length, its last use's stamp
 // (memory/reclaim.h), and whether nothing will reuse it (past its idle cap,
-// or a superseded continuation past its grace: the victim order's first).
+// or a superseded continuation past its grace: the victim order's first),
+// and whether it owns its state.
 struct EntryVictim {
   EntryId id = 0;
   EntrySource source;
@@ -138,6 +142,7 @@ struct EntryVictim {
   std::size_t tokens = 0;
   memory::ReclaimStamp stamp;
   bool stale = false;
+  bool own = false;  // its claim holds its whole state (R5b2b): spillable
 };
 
 // M_state (retention-policy.md "Bounds and defaults"): the dynamic ceiling
@@ -190,6 +195,10 @@ class ServingRetention {
     std::optional<EntrySource> source;
     bool own = false;
     std::size_t count = 0;
+    // R5b2c: the hit's state is on the entry spill store (its entry
+    // there, spill::EntryId; 0: not), restorable from it into the
+    // request's branch at most `count` positions.
+    std::uint64_t spilled = 0;
   };
   // A request arrives (queued): tracked from here while `owner` lives
   // (ReleaseLedger::Arrive, applying its compaction signal), so a close or
@@ -261,10 +270,37 @@ class ServingRetention {
   void Changed(EntrySource source, SourceChange change);
 
   // `model`'s state leaves residence whole (a swap's or eviction's
-  // write-back): the entries that outlived their branches end (kEvicted),
-  // their claims dropped, since their blocks go with it (until R5b2c
-  // spills them); the others follow their branches (Changed).
+  // write-back): the entries that outlived their branches and were not
+  // spilled first (Outlived, Spilled) end (kEvicted), their claims
+  // dropped, since their blocks go with it; the others follow their
+  // branches (Changed); entries on the store stay.
   void Departs(const void* model);
+  // R5b2c: the entries of `model` whose claims hold their whole state
+  // apart from any branch (outlived it): what a swap or eviction spills
+  // before Departs ends the rest.
+  std::vector<EntryVictim> Outlived(const void* model) const;
+  // R5b2c: entry `id`'s state is on the entry spill store as its entry
+  // `store` (spill::EntryId) now: its claim drops (its blocks then
+  // evicted by the caller) and the entry stays, restorable from the store
+  // (Admitted::spilled). False if it is gone or holds no own claim.
+  bool Spilled(EntryId id, std::uint64_t store);
+  // The entries whose state was the store's entry `store` end for
+  // `reason` (the store ended it: a write or read failed, corruption,
+  // its retention): never ends anything else.
+  void StoreEnded(std::uint64_t store, MissReason reason);
+  // Ends a store's entry when the retention entry holding it ends (its
+  // record withdrawn, its slots freed: spill::SpillStore::Drop).
+  void set_drop_spilled(std::function<void(std::uint64_t)> drop) {
+    drop_spilled_ = std::move(drop);
+  }
+  // A hit on a store's entry refreshes its record's last use there.
+  void set_touch_spilled(std::function<void(std::uint64_t)> touch) {
+    touch_spilled_ = std::move(touch);
+  }
+  // R5b2c: an entry an earlier process spilled and kept (startup
+  // adoption), registered with its state on the store as `store`.
+  std::expected<EntryId, std::string> AdoptSpilled(const AdoptedEntry& adopted, std::uint64_t store,
+                                                   RetentionClock::time_point now);
 
   // The entries claiming any of `extents` (PublishedBlocks' identities)
   // end (kEvicted): their blocks must go back to the region that holds
@@ -308,8 +344,9 @@ class ServingRetention {
  private:
   struct Source {
     EntrySource branch;
-    StateHandle claim = 0;  // 0 once dropped
-    bool own = false;       // PublishedBlocks::own
+    StateHandle claim = 0;      // 0 once dropped
+    bool own = false;           // PublishedBlocks::own
+    std::uint64_t spilled = 0;  // its entry on the entry spill store (R5b2c); 0: none
     bool attached = true;   // still resting on `branch` (Changed)
     std::vector<std::uint64_t> extents;
     std::vector<SnapshotBacking> snapshots;
@@ -348,6 +385,8 @@ class ServingRetention {
   std::uint64_t retained_cap_ = 0;
   std::uint64_t extent_bytes_ = 0;
   DropClaim drop_;
+  std::function<void(std::uint64_t)> drop_spilled_;
+  std::function<void(std::uint64_t)> touch_spilled_;
   std::map<EntryId, Source> sources_;
   std::map<std::uint64_t, std::uint32_t> claimed_;  // extent -> entries claiming it
   std::vector<Waiting> waiting_;
@@ -355,6 +394,8 @@ class ServingRetention {
   std::uint64_t refused_ = 0;
   std::uint64_t continued_ = 0;
   std::uint64_t capped_ = 0;
+  std::uint64_t spilled_ = 0;
+  std::uint64_t adopted_ = 0;
   std::array<std::uint64_t, kMissReasons> ended_{};
 };
 

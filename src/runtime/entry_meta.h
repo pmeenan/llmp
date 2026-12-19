@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// What a retained entry spilled onto the entry store (runtime/spill_store.h)
+// carries of its own beside its blocks (M6 R5b2c, spill::EntrySpec::meta):
+// its retention identity (class, prefix domain, restore points, scope,
+// input end, release affinity hashes) and where each of its store blocks
+// lies in its state (its state's region extent, in the store's block
+// order: its shared lineage, then its private blocks), and the count its
+// blocks hold. Kept verbatim in the entry's record, so the next process can
+// register it again (startup adoption) and restore it into a branch. No
+// prompt text: the tokens are the record's own, as before; affinity is the
+// keyed hash the ledger already holds (D-045).
+//
+// The encoding is strict JSON in a string the record quotes: an object of
+// exactly its fields, parsed with bounds, anything else refused (the entry
+// is then not adopted).
+
+#ifndef LLMP_RUNTIME_ENTRY_META_H_
+#define LLMP_RUNTIME_ENTRY_META_H_
+
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "runtime/retention_index.h"
+
+namespace llmp::runtime {
+
+struct EntryMeta {
+  EntryClass entry_class = EntryClass::kContinuation;
+  PrefixDomain domain;
+  RestorePoints restore;
+  std::size_t input_end = 0;
+  std::string scope;
+  std::optional<Affinity> affinity;
+  std::uint32_t count = 0;            // the positions its blocks hold
+  std::vector<std::uint64_t> blocks;  // each store block's region extent, in store order
+};
+
+std::string EncodeEntryMeta(const EntryMeta& meta);
+std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text);
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_ENTRY_META_H_

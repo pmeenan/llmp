@@ -352,8 +352,16 @@ TEST(SpillStore, ARestoredCleanBlockKeepsItsSlotSoEvictingItAgainWritesNothing) 
   auto reads = s.BeginRestore(plan->entry);
   ASSERT_TRUE(reads.has_value());
   ASSERT_EQ(reads->size(), 1U);
-  // Claimed again under a new lineage once restored: bound to the same slot.
-  EXPECT_TRUE(s.Bind((*reads)[0].slot, {.lineage = 77, .generation = 3}));
+  // Claimed again under a new lineage once restored: bound to the same slot
+  // only while its bytes are the slot's (a writer may change an unclaimed
+  // block unseen by its generation).
+  Buffer now(kSlot);
+  Fill(now.span(), 8);  // WriteAll's block 0 is seed 7 + 0: changed
+  EXPECT_FALSE(
+      s.Bind((*reads)[0].slot, {.lineage = 77, .generation = 3}, llmp::base::Xxh3_128(now.span())));
+  Fill(now.span(), 7);
+  EXPECT_TRUE(
+      s.Bind((*reads)[0].slot, {.lineage = 77, .generation = 3}, llmp::base::Xxh3_128(now.span())));
   s.EndRead((*reads)[0].slot);
   const std::uint64_t written = budget.written_bytes();
   auto again =
@@ -1160,3 +1168,102 @@ TEST(SpillStore, ACapacityPastItsSlotNumbersIsRefused) {
 }
 
 }  // namespace
+
+// R5b2c: a restore at a partial prefix whose blocks are not a prefix of
+// the lineage (a per-position state's footprint is a prefix of each
+// tensor's extents) names exactly the blocks it reads, shared and private
+// alike; anything else is refused with nothing held.
+TEST(SpillStore, ARestoreNamingItsBlocksReadsExactlyThose) {
+  const fs::path root = Scratch("named");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  const std::vector<BlockKey> lineage = {{.incarnation = 1, .lineage = 1, .generation = 1},
+                                         {.incarnation = 1, .lineage = 2, .generation = 1},
+                                         {.incarnation = 1, .lineage = 3, .generation = 1}};
+  auto plan = s.BeginSpill(Spec(lineage, 2), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(plan.has_value());
+  WriteAll(s, budget, *plan);
+  auto reads =
+      s.BeginRestore(plan->entry, {.shared_blocks = 0, .with_private = false, .blocks = {0, 2, 4}});
+  ASSERT_TRUE(reads.has_value());
+  ASSERT_EQ(reads->size(), 3U);
+  EXPECT_TRUE((*reads)[0].shared && (*reads)[0].index == 0);
+  EXPECT_TRUE((*reads)[1].shared && (*reads)[1].index == 2);
+  EXPECT_TRUE(!(*reads)[2].shared && (*reads)[2].index == 1);  // the second private block
+  EXPECT_EQ(s.outstanding(), 3U);
+  Buffer buffer(kSlot);
+  for (const Transfer& t : *reads) {
+    ASSERT_TRUE(pf::TransferDirectFile(t.fd, t.offset, buffer.span(), false).has_value());
+    EXPECT_TRUE(s.Verify(t, buffer.span()));
+    s.EndRead(t.slot);
+  }
+  for (const std::vector<std::uint32_t>& bad :
+       {std::vector<std::uint32_t>{2, 1}, std::vector<std::uint32_t>{1, 1},
+        std::vector<std::uint32_t>{5}}) {
+    EXPECT_EQ(
+        s.BeginRestore(plan->entry, {.shared_blocks = 0, .with_private = false, .blocks = bad})
+            .error(),
+        Refusal::kUnknownEntry);
+  }
+  EXPECT_EQ(s.outstanding(), 0U);
+}
+
+// R5b2c: an entry's own description (its retention identity and where its
+// blocks lie) is kept verbatim in its record and handed back at adoption.
+TEST(SpillStore, AnEntrysDescriptionSurvivesARestart) {
+  const fs::path root = Scratch("meta");
+  Dir spill(root);
+  const std::string meta = R"({"class":"continuation","quote":"\"","blocks":[3,1]})";
+  {
+    auto store = SpillStore::Open(spill.fd, Settings(16, true));
+    ASSERT_TRUE(store.has_value());
+    SpillStore& s = **store;
+    auto budget = Budget();
+    EntrySpec spec = Spec({}, 2);
+    spec.meta = meta;
+    auto plan = s.BeginSpill(std::move(spec), budget, Clock::time_point{}, kNow);
+    ASSERT_TRUE(plan.has_value());
+    WriteAll(s, budget, *plan);
+    EXPECT_EQ(s.Find(plan->entry)->meta, meta);
+    ASSERT_TRUE(s.Persist(budget, Clock::time_point{}, kNow).has_value());
+  }
+  auto store = SpillStore::Open(spill.fd, Settings(16, true));
+  ASSERT_TRUE(store.has_value()) << store.error();
+  ASSERT_EQ((*store)->entries().size(), 1U);
+  const spill::SpilledEntry* adopted = (*store)->Find((*store)->entries()[0]);
+  ASSERT_NE(adopted, nullptr);
+  EXPECT_TRUE(adopted->adopted);
+  EXPECT_EQ(adopted->meta, meta);
+}
+
+// R5b2c: what ending entries frees, in the order the spill budget ends
+// them: a slot shared with an entry left out (one used after the budget's
+// age cutoff) frees nothing; ended with it, the last sharer frees it.
+TEST(SpillStore, EndingEntriesFreesOnlySlotsNoRemainingEntryUses) {
+  const fs::path root = Scratch("freed");
+  Dir spill(root);
+  auto store = SpillStore::Open(spill.fd, Settings(16));
+  ASSERT_TRUE(store.has_value());
+  SpillStore& s = **store;
+  auto budget = Budget();
+  const std::vector<BlockKey> lineage = {{.incarnation = 1, .lineage = 1, .generation = 1}};
+  auto older = s.BeginSpill(Spec(lineage, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(older.has_value());
+  WriteAll(s, budget, *older);
+  auto newer = s.BeginSpill(Spec(lineage, 1), budget, Clock::time_point{}, kNow);
+  ASSERT_TRUE(newer.has_value());
+  WriteAll(s, budget, *newer);
+  EXPECT_EQ(s.used_bytes(), 3 * kSlot) << "the shared block written once";
+  // Only the older is past the cutoff: its private slot alone.
+  EXPECT_EQ(s.FreedInOrder(std::vector<spill::EntryId>{older->entry}),
+            std::vector<std::uint64_t>{kSlot});
+  // Both: the shared slot frees with the last of them.
+  EXPECT_EQ(s.FreedInOrder(std::vector<spill::EntryId>{older->entry, newer->entry}),
+            (std::vector<std::uint64_t>{kSlot, 2 * kSlot}));
+  EXPECT_EQ(s.FreedInOrder(std::vector<spill::EntryId>{9999}), std::vector<std::uint64_t>{0});
+  ASSERT_TRUE(s.Drop(older->entry));
+  EXPECT_EQ(s.used_bytes(), 2 * kSlot) << "as FreedInOrder said";
+}

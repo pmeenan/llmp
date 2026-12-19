@@ -193,14 +193,17 @@ void Llm::EndClaimsOn(std::span<const catalog::ExtentId> blocks) {
 }
 
 void Llm::OfferEntry(Branch& branch, StateHandle claim, std::span<const std::int32_t> prompt,
-                     std::size_t reuse, std::size_t sealed) {
+                     std::size_t reuse, std::size_t sealed, std::uint64_t spilled) {
   branch.entry_offer_.reset();
-  if (claim == 0 || reuse == 0 || reuse >= prompt.size() || reuse > sealed) return;
+  if ((claim == 0) == (spilled == 0) || reuse == 0 || reuse >= prompt.size() || reuse > sealed) {
+    return;
+  }
   branch.entry_offer_ =
       Branch::EntryOffer{.claim = claim,
                          .reuse = reuse,
                          .sealed = sealed,
-                         .prefix = base::Xxh3_128(std::as_bytes(prompt.first(reuse)))};
+                         .prefix = base::Xxh3_128(std::as_bytes(prompt.first(reuse))),
+                         .spilled = spilled};
 }
 
 std::expected<bool, std::string> Llm::ForkEntryFor(Branch& branch,

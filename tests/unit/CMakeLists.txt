@@ -663,6 +663,8 @@ if(LLMP_CUDA)
                                                            llmp_test_v1_frozen)
   llmp_gpu_gtest(retention_serving_gpu_test MODELS
                    GROUPS "DenseDecoderEntryForkGpu=*/EntryForkGpu.*/llama*:*/EntryForkGpu.*/qwen2*"
+                          "DenseDecoderEntrySpillGpu=*/EntrySpillGpu.*/llama*:*/EntrySpillGpu.*/qwen2*"
+                          "EntrySpillGpu.Glm47=*/EntrySpillGpu.*/glm_4_7_flash_q8_0"
                           "EntryForkGpu.Glm47=*/EntryForkGpu.*/glm_4_7_flash_q8_0"
                           "EntryForkGpu.Qwen38=*/EntryForkGpu.*/qwen38_gguf"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"

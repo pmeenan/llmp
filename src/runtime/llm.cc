@@ -2344,7 +2344,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       }
       if (ReserveTokens(branch, branch.history_, branch.history_charge_, position) &&
           SettleFor(branch)) {
-        auto forked = ForkEntryFor(branch, *offer);
+        auto forked = offer->spilled != 0 ? RestoreEntryFor(branch, *offer, prompt, conversation)
+                                          : ForkEntryFor(branch, *offer);
         if (!forked) {
           // Refused for room: the retry forks from the entry again.
           prompt->entry_offer_ = offer;
@@ -2361,8 +2362,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           // the turn prefills and taps).
           branch.turn_checkpoints_.clear();
           reused = position;
-          branch.last_reuse_ = "retained entry";
-          ++entry_forks_;
+          branch.last_reuse_ = offer->spilled != 0 ? "spilled entry" : "retained entry";
+          if (offer->spilled == 0) ++entry_forks_;
           branch.needs_clear_ = false;
           branch.history_used_ = now;
           return {};
@@ -2909,6 +2910,8 @@ bool Llm::HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix) const 
   }
   return false;
 }
+
+std::string Llm::ArtifactId() const { return entry_.artifact.value_or(name_); }
 
 PrefixDomain Llm::PrefixDomainFor() const {
   return PrefixDomain{

@@ -693,7 +693,7 @@ clear whose move is refused first ends every entry claiming the blocks it
 must take back (`SlotLifecycleOptions::release_claims`,
 `ServingRetention::EndClaiming`), so its next growth is never refused; a
 swap or eviction of the model ends the entries that outlived their
-branches (`ServingRetention::Departs`; R5b2c spills them instead) and
+branches (`ServingRetention::Departs`; since R5b2c those that own their state are first spilled onto the entry store when the value gate and budgets admit them, `ServingRetention::Outlived`) and
 evicts the blocks only they held (`Llm::CollectDetached`: a retired
 region's blocks are in no state list the write-back takes).
 *Forks from entries.* `SlotLifecycle::ForkEntry(slot, claim, m)` takes
@@ -720,10 +720,23 @@ a peer's pages; a tie goes to them), before trying them; a miss after
 the fork's clear falls through to the shared-prefix and peer paths. *Lineage across a
 restore.* An entry is named by its claim, so its blocks keep their
 lineage and generation across its branch's moves and restores (a
-restore's self-fork maps the same extents); nothing re-binds yet: R5b2c is
-to restore a spilled entry's blocks into a region and claim them again
-(`Bind` re-binding the lineage), the fork reading them through the same
-`ForkEntry`.
+restore's self-fork maps the same extents). *Entries on the store
+(R5b2c).* A spilled entry's blocks are keyed (incarnation, lineage,
+content generation), its shareable blocks as its shared part (written
+once for every entry claiming them unchanged), the rest private
+(`SlotLifecycle::EntryExtents`, `CopyEntryExtent`). A hit restores into
+the request's own region, not a fork: the footprint at the reused
+prefix (`SlotLifecycle::EntryRestorePlan`) is read from the store, each
+slot digest-checked in host memory, the rows a fork would not keep
+zeroed, and completed as a checkpoint restore
+(`Llm::RestoreEntryFor`). The restored extents get the branch's new
+lineage when a later turn publishes them; each remembers the store slot
+it came from at its content generation (`Llm::restored_blocks_`), and a
+spill of an entry claiming it unchanged (its bytes, copied to host memory,
+hashing to the slot's digest: a generation does not see an unclaimed
+block's in-place writes) binds its new key to that slot
+(`SpillStore::Bind`), so the store copy is the re-bound lineage's and
+re-eviction writes only new blocks.
 Tests: `EntryForkTest` (fake backend: an entry outliving its cleared
 source and forked exactly at its count and at a shorter prefix, its
 retired region collected once it ends; a fork from a live source's entry
@@ -930,4 +943,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3e2a | Branch regions decoupled from slots (a pool of region holders per stage, the owner moving off blocks others hold on clear, idle clear, a fork's destination and a restore below the share bound, instead of its sharers copying; a moved slot's plans rebound, the copy only where a move is refused, free regions released) | LLM | R3e1 |
 | R3e2b | A MoE (Qwen3.8, every staged format) fork's clear and next prompt timed under the move against R3e1's copy (the move 0.82 to 0.87x; plans rebound, nothing planned again); a restore's moves pending until its growth is granted, any refusal moving the slot back (its state kept, a refusal for room one to retry), a whole restore committing its move to fit | LLM | R3e2a |
 | R5b2b | Entries outliving their source with an entry-owned private part (per-position state: the tail claimed in place), forks from entries at any restore point through `Adopt` with the entry's claim, lineage kept across restore (claims name the state; R5b2c's interface); snapshot contracts (rings, recurrent, compressed) are not adopted from entries; per-stage claims for drafter models and shared-prefix checkpoints as entries over blocks follow; in-request owner rewinds moving off and DeepSeek's compressed contract are R3e3's | LLM, CORE | R3e2b, R5b2 |
+| R5b2c | Entries on the entry store: the reclaim take and a departing model's outlived entries spill their own state block by block (shared blocks once, by key; write budget, value gate and `S_spill` with LRU room-making across store entries and slot files), a hit restores the reused prefix's blocks digest-checked into the request's region (partial prefixes read only theirs), restored blocks bound to their slots so re-eviction writes only new ones, adopted entries registered at startup; per-slot conversations onto the store, the R5b2a residuals and the storage lane follow (R5b2d) | LLM, CORE | R5b2b |
 | R3e3 | In-request owner rewinds into shared blocks moving off (the guard's refusal lifted); DeepSeek's compressed contract (its models test) | LLM | R3e2b |

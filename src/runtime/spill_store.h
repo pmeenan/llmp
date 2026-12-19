@@ -19,7 +19,9 @@
 //   entry that names a block already on disk (or being written) writes
 //   nothing and takes a reference; a slot is freed when no entry refers to
 //   it. A restored block keeps its slot: Bind adds the lineage it is
-//   claimed under again, so evicting it once more writes nothing. An
+//   claimed under again (given the digest of its bytes as they are now:
+//   only a slot holding those bytes is bound), so evicting it once more
+//   writes nothing. An
 //   entry's private blocks (its partial tail block and mutable snapshot,
 //   in order) are its alone. Only newly written bytes are charged to the
 //   spill write budget (memory/spill_budget.h), before any space is
@@ -94,7 +96,7 @@
 namespace llmp::runtime::spill {
 
 inline constexpr std::string_view kFormat = "llmp-spill-entry";
-inline constexpr std::uint32_t kVersion = 2;
+inline constexpr std::uint32_t kVersion = 3;
 inline constexpr std::string_view kDirectory = config::kSpillEntriesDirectory;
 // The write budget's kept level, beside kDirectory in the spill role.
 inline constexpr std::string_view kBudgetRecord = "write-budget";
@@ -149,6 +151,10 @@ struct EntrySpec {
   std::int64_t used_unix_ms = 0;
   std::vector<BlockKey> shared;      // the exact shared-block lineage, in order
   std::uint32_t private_blocks = 0;  // its private tail and snapshot, in slots
+  // The owner's own description of the entry (R5b2c: its retention
+  // identity and where each block lies in its state), kept verbatim in its
+  // record and handed back at adoption; never a prompt's text.
+  std::string meta{};  // NOLINT(readability-redundant-member-init)
 };
 
 enum class EntryState : std::uint8_t {
@@ -165,6 +171,7 @@ struct SpilledEntry {
   std::uint32_t private_blocks = 0;
   EntryState state = EntryState::kWriting;
   bool adopted = false;  // from an earlier process's record
+  std::string meta{};    // EntrySpec::meta  NOLINT(readability-redundant-member-init)
 };
 
 // Why a spill is refused (the miss reasons it becomes: retention-policy.md
@@ -193,9 +200,14 @@ struct SpillPlan {
 };
 
 // What a restore reads of an entry (SpillStore::BeginRestore).
+// `blocks`, when not empty, names exactly the blocks read instead, each by
+// its place in the entry (its shared lineage's, then its private blob's:
+// index < shared_blocks names a shared block), ascending and unique: a
+// partial prefix whose blocks are not a prefix of the lineage (R5b2c).
 struct RestoreScope {
   std::uint32_t shared_blocks = std::numeric_limits<std::uint32_t>::max();
   bool with_private = true;
+  std::vector<std::uint32_t> blocks{};  // NOLINT(readability-redundant-member-init)
 };
 
 struct StoreSettings {
@@ -289,8 +301,12 @@ class SpillStore {
   std::vector<EntryId> SweepExpired(std::int64_t now_unix_ms, std::int64_t retention_ms);
   void Touch(EntryId entry, std::int64_t used_unix_ms);
   // A published shared block (a restore transfer's slot) is also known by
-  // `key` from now on (its lineage once claimed again).
-  bool Bind(SlotRef ref, BlockKey key);
+  // `key` from now on (its lineage once claimed again), if `content` (the
+  // XXH3-128 of the block's bytes now, padded as a slot is) is the slot's
+  // digest: a block's writer may change it unseen by its content
+  // generation while no claim holds it (catalog.h), so only its bytes
+  // prove it unchanged.
+  bool Bind(SlotRef ref, BlockKey key, const Digest& content);
 
   // At idle and at a graceful stop: keeps the budget's level (refunds
   // since the last charge included), then, with keep_across_restart, syncs
@@ -304,6 +320,12 @@ class SpillStore {
   const SpilledEntry* Find(EntryId entry) const;
   std::vector<EntryId> entries() const;  // in ID order
   std::uint64_t capacity_bytes() const { return capacity_slots_ * settings_.slot_bytes; }
+  std::uint64_t slot_bytes() const { return settings_.slot_bytes; }
+  // Ending the entries `order` names, in that order, frees what for each:
+  // the bytes of the slots whose every user is among them and ended no
+  // later than it (a slot another entry still uses frees nothing). Unknown
+  // entries free nothing.
+  std::vector<std::uint64_t> FreedInOrder(std::span<const EntryId> order) const;
   // Slots in use: published, being written, quarantined, or freed with a
   // read still outstanding.
   std::uint64_t used_bytes() const { return used_ * settings_.slot_bytes; }

@@ -211,6 +211,20 @@ struct PublishResult {
   std::vector<EndedEntry> ended;  // displaced by the entry-count caps
 };
 
+// R5b2c: an entry an earlier process spilled and kept, as its record
+// describes it (spill::EntrySpec::meta): adopted at startup with its state
+// on the entry store. Its idle clock runs from `last_refresh`.
+struct AdoptedEntry {
+  EntryClass entry_class = EntryClass::kContinuation;
+  PrefixDomain domain;
+  std::vector<std::int32_t> tokens;
+  RestorePoints restore;
+  RetentionClock::time_point last_refresh;
+  std::size_t input_end = 0;  // continuations only
+  std::string scope;
+  std::optional<Affinity> affinity;
+};
+
 struct RetentionStats {
   std::array<std::uint64_t, 2> hits{};  // by EntryClass
   std::array<std::uint64_t, kMissReasons> misses{};
@@ -256,6 +270,13 @@ class RetentionIndex {
   std::expected<PublishResult, std::string> PublishPrefix(const RetentionTicket& ticket,
                                                           const Publication& publication,
                                                           RetentionClock::time_point now);
+
+  // An entry adopted from an earlier process (startup, R5b2c): validated as
+  // a publication of its class is, a new lineage and branch of its own (an
+  // earlier process's handles name nothing here), the count caps making
+  // room. Its state is 0: the caller's (the entry store's).
+  std::expected<PublishResult, std::string> Adopt(const AdoptedEntry& adopted,
+                                                  RetentionClock::time_point now);
 
   // A final request's retirement: releases the entry it continued if that is
   // still the same active tip.

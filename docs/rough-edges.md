@@ -28,6 +28,39 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-149: `LiveState::extents()` is not indexed by region extent  (2026-12-18, status: fixed)
+
+Environment: `src/engine/live_state.h`, `SlotLifecycle::BlockGenerations`
+(M6 R5b2c review).
+
+Observed: indexing `extents()` by a block's region extent index failed
+("a block past its state's region") or named another block: it lists only
+the *used* extents (and an alias's block for a mapped place), compacted.
+`Llm::restored_blocks_` stayed empty, so re-evicting a restored entry
+rewrote every block; the GB10 tests passed because none checked the
+bytes written.
+
+Expected / works: `reserved_extents()` is every mapped extent in region
+order (region 0 first); `Locate` is the inverse. A "writes nothing" claim
+needs a test that counts the bytes written
+(`EntrySpillGpu.ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain`).
+
+## RE-148: Assigning a plain value to a `config::Setting` leaves it unset  (2026-12-18, status: worked-around)
+
+Environment: `src/config/node_config.h` (`Setting<T>`), a GPU test that
+overrides `[memory] spill_write_gib_per_day` on a parsed config, M6 R5b2c.
+
+Observed: `config.memory.spill_write_gib_per_day = 0;` compiles (the
+implicit `Setting(T)` constructor) but leaves `.set` false, so a reader
+that honours only set values (`SpillWritesFor`: `per_day.set ?
+per_day.value : default`) keeps the default refill and spill writes stay
+on; the test meant to disable them would silently test nothing.
+
+Expected / works: assign the value and the flag, `= {0, true}` (the
+two-argument constructor), whenever the reader distinguishes "configured"
+from "default". Grep a setting's readers for `.set` before overriding it
+in a test.
+
 ## RE-147: Selected decode products compared the strides of one-element axes, so Mistral Small 4 EXL3 3.03 with EAGLE refused to start about one start in four  (2026-12-18, status: fixed)
 
 **Environment:** `main` `e2b89918b`, spark-b GB10 (`spark-native`, narrowed

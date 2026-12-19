@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -40,6 +42,7 @@
 #include "engine/slot_lifecycle.h"
 #include "expected_error.h"
 #include "memory/reclaim.h"
+#include "runtime/entry_meta.h"
 #include "runtime/node_diagnostics.h"
 #include "runtime/retention_serving.h"
 #include "runtime/service_backend.h"
@@ -105,6 +108,8 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   virtual std::vector<std::string> Names() const {
     return {"llama32-1b-q4_k_m", "llama32-1b-q8_0"};
   }
+  // Before the server starts: a fixture's own model settings and options.
+  virtual void Tune(cfg::ModelEntry& /*entry*/) {}
 
   void SetUp() override {
     // Either Llama 3.2 1B artifact (one state layout); skipped when the
@@ -141,6 +146,7 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
     entry.artifact = *id;
     entry.overrides["context"] = std::int64_t{8192};
     entry.overrides["max_slots"] = std::int64_t{1};
+    Tune(entry);
     config.models.push_back(std::move(entry));
     server = std::make_unique<rt::Server>(config, roles, options, log);
     const auto started = server->Start(false);
@@ -172,10 +178,13 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
   // into groups of up to three digits): past the first 2,048 positions of
   // every K and V tensor, so its turn claims sealed blocks.
   // `set` picks another sequence of as many 4-digit numbers.
-  static std::string LongMessage(std::uint32_t set = 0) {
+  // `diverge`: from that number on, set 1's (a prompt sharing only a
+  // prefix of set 0's).
+  static std::string LongMessage(std::uint32_t set = 0, std::uint32_t diverge = 1100) {
     std::string numbers = "Remember these numbers:";
     for (std::uint32_t i = 0; i < 1100; ++i) {
-      numbers += std::format(" {}", 1000 + (((i * 7919U) + (set * 104729U)) % 9000U));
+      const std::uint32_t from = i < diverge ? set : set + 1;
+      numbers += std::format(" {}", 1000 + (((i * 7919U) + (from * 104729U)) % 9000U));
     }
     return Message("user", numbers + "\nWhich number came first?");
   }
@@ -1046,6 +1055,408 @@ TEST_P(EntryForkGpu, TimesTheFirstTokenOfAForkFromAnEntryAgainstRecompute) {
       ms[1].front(), ms[1].back());
   EXPECT_GT(reused, 0U);
 }
+
+// R5b2c: entries on the entry spill store. The value gate admits every
+// spill here (recompute priced at 1 s a token), so the reclaim order's take
+// of an entry that outlived its branch writes it to the store instead of
+// dropping it; the store is the service's (keep_conversations), kept across
+// a restart.
+class EntrySpillGpu : public EntryForkGpu {
+ protected:
+  void SetUp() override {
+    options.keep_conversations = true;
+    EntryForkGpu::SetUp();
+  }
+  void Tune(cfg::ModelEntry& entry) override { entry.overrides["recompute_ms_per_token"] = 1000.0; }
+  // Takes every retained entry under pressure (nothing else reclaimed).
+  void Pressure() {
+    (void)server->Reclaim(std::numeric_limits<std::uint64_t>::max(), true, "a retention test",
+                          nullptr, std::nullopt, /*partial=*/true, nullptr, 0, {}, nullptr,
+                          /*allow_weights=*/false);
+  }
+  // A new conversation over a prompt sharing only part of the first's.
+  api::ChatRequest Partial() {
+    auto request = Ask(LongMessage(0, 600));
+    request.retain = rt::RetainMode::kNoRetain;
+    return request;
+  }
+  // Restarts the service on the same roles (a graceful stop: the store's
+  // records kept), the first turn's entry adopted by the next process.
+  void Restart() {
+    server->Persist(rt::Clock::now() + std::chrono::seconds(30), {});
+    const auto down = server->TearDown();
+    ASSERT_TRUE(down) << llmp::test_support::Failed(down).value_or("");
+    server = std::make_unique<rt::Server>(config, roles, options, log);
+    const auto started = server->Start(false);
+    ASSERT_TRUE(started) << (started ? "" : started.error());
+    llm = dynamic_cast<rt::Llm*>(server->Find("m"));
+    ASSERT_NE(llm, nullptr);
+  }
+};
+
+TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_NE(server->entry_store(), nullptr) << "the service opens its entry store";
+  ASSERT_TRUE(llm->has_entry_store());
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_EQ(Stats().published, 1U);
+  // The references, all while the entry is resident: the next turn on its
+  // own branch, an unrelated conversation (which clears the branch; the
+  // entry outlives it), and a new conversation sharing only part of the
+  // first's prompt (forked from the entry at that prefix).
+  const auto request_b = Next(first, a.content);
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U);
+  Capture c;
+  auto done_c = Run(Unrelated(), c);
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  const std::uint64_t forks = llm->entry_forks();
+  Capture p;
+  auto done_p = Run(Partial(), p);
+  ASSERT_TRUE(done_p) << done_p.error().message;
+  ASSERT_EQ(llm->entry_forks(), forks + 1) << "the partial prompt forks from the entry";
+  ASSERT_GT(done_p->cached_tokens, 0U);
+  ASSERT_LT(done_p->cached_tokens, done_b->cached_tokens);
+  Capture c_again;
+  ASSERT_TRUE(Run(Unrelated(), c_again));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 1U);
+  ASSERT_GT(resident.retained_bytes, 0U);
+
+  // Pressure: the reclaim order's take spills the entry onto the store,
+  // its claim dropped and its blocks evicted; it is still found.
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  Pressure();
+  const auto spilled = Stats();
+  Print("spilled", spilled);
+  EXPECT_EQ(spilled.spilled, 1U);
+  EXPECT_EQ(spilled.on_store, 1U);
+  EXPECT_EQ(spilled.index.entries[kContinuation], 1U) << "the entry stays, its state the store's";
+  EXPECT_EQ(spilled.retained_bytes, 0U);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+  EXPECT_TRUE(llm->runner().slots().retired_extents().empty()) << "its blocks were evicted";
+  const std::uint64_t written = store.used_bytes() - used_before;
+  EXPECT_GE(written, resident.retained_bytes) << "every block it claimed is on the store";
+  std::printf("%s: %llu MiB on the store for %llu MiB claimed\n", GetParam(),
+              static_cast<unsigned long long>(written >> 20U),
+              static_cast<unsigned long long>(resident.retained_bytes >> 20U));
+
+  // A partial prefix restores only that prefix's blocks, exactly as the
+  // fork from the resident entry read them (first: it retains nothing, so
+  // the full restore below still reads the store).
+  const std::uint64_t partial = llm->partial_entry_restores();
+  Capture c2;
+  Capture p2;
+  auto done_p2 = Run(Partial(), p2);
+  ASSERT_TRUE(done_p2) << done_p2.error().message;
+  EXPECT_EQ(llm->partial_entry_restores(), partial + 1);
+  EXPECT_EQ(done_p2->cached_tokens, done_p->cached_tokens);
+  EXPECT_EQ(p2.content, p.content) << "a partial-prefix restore is exact";
+  // The next turn as a new conversation restores it, digest-checked, and
+  // continues exactly as the live branch did (a fixed composition).
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b2;
+  auto done_b2 = Run(request_b, b2);
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content) << "the restore continues exactly as its source did";
+  // No leak into an unrelated conversation.
+  auto done_c2 = Run(Unrelated(), c2);
+  ASSERT_TRUE(done_c2) << done_c2.error().message;
+  EXPECT_EQ(c2.content, c.content);
+  EXPECT_EQ(store.used_bytes() - used_before, written) << "a restore writes nothing";
+
+  // A restart keeps it (keep_across_restart): the next process adopts it
+  // from its record and restores it as exactly.
+  Restart();
+  const auto adopted = Stats();
+  EXPECT_EQ(adopted.adopted, 1U);
+  EXPECT_EQ(adopted.index.entries[kContinuation], 1U);
+  Capture b3;
+  auto done_b3 = Run(request_b, b3);
+  ASSERT_TRUE(done_b3) << done_b3.error().message;
+  EXPECT_EQ(llm->entry_restores(), 1U) << "restored from the adopted entry";
+  EXPECT_EQ(done_b3->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b3.content, b.content) << "an adopted entry restores exactly";
+}
+
+// R5b2c review: a block restored from the store whose rows then change
+// (here a shorter prefix of the entry restored into the same branch, the
+// rest prefilled from another prompt) is written to the store again when
+// an entry claiming it spills, never bound to the slot it was first
+// restored from, which holds the old rows (Bind binds only equal bytes:
+// an unclaimed block's writer appends in place unseen by its content
+// generation, catalog.h).
+TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  const std::string first = LongMessage();
+  Capture a;
+  ASSERT_TRUE(Run(Ask(first), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  // Restored into the branch by a turn that publishes nothing: its whole
+  // blocks rest in the branch unclaimed.
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b;
+  ASSERT_TRUE(Run(Next(first, a.content), b));
+  ASSERT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+  // Another prompt sharing a part of the first's on the same branch,
+  // published: from where they differ its rows replace the restored ones,
+  // inside a block that was whole.
+  const std::string second = LongMessage(0, 600);
+  Capture p;
+  auto done_p = Run(Ask(second), p);
+  ASSERT_TRUE(done_p) << done_p.error().message;
+  ASSERT_GT(done_p->cached_tokens, 0U);
+  // The reference, while its entry is resident.
+  const auto request_q = Next(second, p.content, 16);
+  Capture q;
+  auto done_q = Run(request_q, q);
+  ASSERT_TRUE(done_q) << done_q.error().message;
+  Capture c2;
+  ASSERT_TRUE(Run(Unrelated(), c2));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 2U);
+  ASSERT_GT(resident.retained_bytes, 0U);
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 2U);
+  std::printf("%s: reused %llu of the first's; %llu MiB written for %llu MiB claimed\n", GetParam(),
+              static_cast<unsigned long long>(done_p->cached_tokens),
+              static_cast<unsigned long long>((store.used_bytes() - used_before) >> 20U),
+              static_cast<unsigned long long>(resident.retained_bytes >> 20U));
+  EXPECT_GE(store.used_bytes() - used_before, resident.retained_bytes)
+      << "every block it holds differs from the first entry's: each is written";
+  const std::uint64_t restored = llm->entry_restores();
+  Capture q2;
+  auto done_q2 = Run(request_q, q2);
+  ASSERT_TRUE(done_q2) << done_q2.error().message;
+  EXPECT_EQ(llm->entry_restores(), restored + 1) << "restored from the store";
+  EXPECT_EQ(done_q2->cached_tokens, done_q->cached_tokens);
+  EXPECT_EQ(q2.content, q.content) << "the second entry restores its own rows";
+}
+
+// R5b2c review: a block restored from the store and claimed again
+// unchanged is not written again when the new entry spills (Bind): only
+// its other blocks are. Llama 3.2 1B's whole blocks are its first 2,048
+// positions of each K and V tensor (Qwen2.5 0.5B's 8,192 fill no block
+// here, so every block of its entries is private and written).
+TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  const std::string first = LongMessage();
+  Capture a;
+  ASSERT_TRUE(Run(Ask(first), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  const std::uint64_t restores = llm->entry_restores();
+  auto request_b = Next(first, a.content);
+  request_b.retain = rt::RetainMode::kRetain;  // its turn's entry claims the restored blocks
+  Capture b;
+  ASSERT_TRUE(Run(request_b, b));
+  ASSERT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+  Capture c2;
+  ASSERT_TRUE(Run(Unrelated(), c2));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 2U);
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 2U);
+  const std::uint64_t written = store.used_bytes() - used_before;
+  std::printf("%s: %llu MiB written for %llu MiB claimed\n", GetParam(),
+              static_cast<unsigned long long>(written >> 20U),
+              static_cast<unsigned long long>(resident.retained_bytes >> 20U));
+  if (std::string_view(GetParam()).starts_with("llama")) {
+    EXPECT_LT(written, resident.retained_bytes)
+        << "the restored whole blocks are bound, not written";
+  }
+}
+
+// R5b2c: a block whose bytes on the store changed is refused before any
+// device copy: the entry ends (integrity failure) and the prompt is
+// prefilled from its start.
+TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  const std::string first = LongMessage();
+  Capture a;
+  ASSERT_TRUE(Run(Ask(first), a));
+  const auto request_b = Next(first, a.content);
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  // Flip a byte in every slab file the store holds.
+  std::size_t touched = 0;
+  for (const auto& file : fs::directory_iterator(roles.spill / "entries")) {
+    if (file.path().extension() != ".spill") continue;
+    std::fstream slab(file.path(), std::ios::in | std::ios::out | std::ios::binary);
+    for (std::uint64_t at = 0; at < fs::file_size(file.path()); at += kExtent) {
+      slab.seekg(static_cast<std::streamoff>(at + 4096));
+      char byte = 0;
+      slab.read(&byte, 1);
+      slab.seekp(static_cast<std::streamoff>(at + 4096));
+      byte = static_cast<char>(byte ^ 0x5a);
+      slab.write(&byte, 1);
+    }
+    ++touched;
+  }
+  ASSERT_GT(touched, 0U);
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores) << "nothing corrupt is restored";
+  const auto after = Stats();
+  EXPECT_EQ(after.on_store, 0U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kIntegrityFailure)], 1U);
+  // The turn is prefilled whole instead (as an expired entry's is).
+  EXPECT_EQ(done_b->cached_tokens, 0U) << "nothing corrupt is reused";
+  EXPECT_FALSE(b.content.empty());
+}
+
+// R5b2c review: a private block goes onto the store with only the rows
+// below its entry's length. A later turn of its branch that retains
+// nothing appends in place past them; those rows are zero in the slot, and
+// the entry still restores exactly.
+TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  const std::string first = LongMessage();
+  Capture a;
+  ASSERT_TRUE(Run(Ask(first), a));
+  ASSERT_EQ(Stats().published, 1U);
+  auto later = Next(first, a.content);
+  later.retain = rt::RetainMode::kNoRetain;
+  Capture b;
+  auto done_b = Run(later, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U);
+  ASSERT_EQ(Stats().published, 1U) << "the later turn publishes nothing";
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  Pressure();
+  ASSERT_EQ(Stats().on_store, 1U);
+  rt::spill::SpillStore& store = *server->entry_store();
+  ASSERT_EQ(store.entries().size(), 1U);
+  const rt::spill::EntryId id = store.entries()[0];
+  const rt::spill::SpilledEntry* entry = store.Find(id);
+  ASSERT_NE(entry, nullptr);
+  const auto meta = rt::ParseEntryMeta(entry->meta);
+  ASSERT_TRUE(meta) << meta.error();
+  const auto plan = llm->runner().slots().EntryRestorePlan(meta->count);
+  ASSERT_TRUE(plan) << plan.error();
+  auto reads = store.BeginRestore(id);
+  ASSERT_TRUE(reads.has_value());
+  std::size_t partial = 0;
+  std::uint64_t past = 0;
+  std::uint64_t kept = 0;
+  for (const rt::spill::Transfer& t : *reads) {
+    if (!t.shared) {
+      const std::uint64_t extent = meta->blocks.at(entry->shared_blocks + t.index);
+      const auto f = static_cast<std::size_t>(std::ranges::find(plan->extents, extent) -
+                                              plan->extents.begin());
+      ASSERT_LT(f, plan->extents.size());
+      std::unique_ptr<std::byte, decltype(&std::free)> buffer(
+          static_cast<std::byte*>(std::aligned_alloc(4096, t.bytes)), &std::free);
+      ASSERT_NE(buffer, nullptr);
+      ASSERT_EQ(::pread(t.fd, buffer.get(), t.bytes, static_cast<off_t>(t.offset)),
+                static_cast<ssize_t>(t.bytes));
+      if (!plan->whole[f]) {
+        ++partial;
+        const std::uint64_t base = plan->footprint[f].offset;
+        for (std::uint64_t i = 0; i < t.bytes; ++i) {
+          const bool in_keep = std::ranges::any_of(plan->keeps[f], [&](const auto& k) {
+            return base + i >= k.offset && base + i < k.offset + k.bytes;
+          });
+          if (buffer.get()[i] == std::byte{0}) continue;
+          (in_keep ? kept : past) += 1;
+        }
+      }
+    }
+    store.EndRead(t.slot);
+  }
+  ASSERT_GT(partial, 0U) << "the entry has a partial tail block";
+  EXPECT_GT(kept, 0U) << "its rows below the length are there";
+  EXPECT_EQ(past, 0U) << "no row at or past the entry's length is on the store";
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b2;
+  auto done_b2 = Run(later, b2);
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content) << "the restore continues exactly as its source did";
+}
+
+// R5b2c review: an eviction's write-backs to come count in S_spill beside
+// the entries it spills first: with room for the write-back alone, the
+// entry that outlived its branch is dropped (`spill full`), not written.
+TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  Capture a;
+  ASSERT_TRUE(Run(Ask(LongMessage()), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 1U) << "the unrelated turn retains nothing";
+  ASSERT_GT(resident.retained_bytes, 0U);
+  const std::uint64_t write_back = llm->StateBytes(llm->default_branch());
+  ASSERT_GT(write_back, 0U);
+  server->SetSpillBudgetForTest(write_back + (resident.retained_bytes / 2));
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used = store.used_bytes();
+  auto evicted = server->EvictPaged(*llm, /*weights=*/false);
+  ASSERT_TRUE(evicted) << evicted.error();
+  const auto after = Stats();
+  EXPECT_EQ(after.spilled, 0U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kSpillFull)], 1U);
+  EXPECT_EQ(store.used_bytes(), used) << "nothing written past S_spill";
+}
+
+// R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)
+// the take drops the entry, its reason `write budget`; nothing is written.
+TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_TRUE(server->TearDown());
+  config.memory.spill_write_gib_per_day = {0, true};
+  server = std::make_unique<rt::Server>(config, roles, options, log);
+  ASSERT_TRUE(server->Start(false));
+  llm = dynamic_cast<rt::Llm*>(server->Find("m"));
+  ASSERT_NE(llm, nullptr);
+  Capture a;
+  ASSERT_TRUE(Run(Ask(LongMessage()), a));
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  const std::uint64_t used =
+      server->entry_store() != nullptr ? server->entry_store()->used_bytes() : 0;
+  Pressure();
+  const auto after = Stats();
+  EXPECT_EQ(after.spilled, 0U);
+  EXPECT_EQ(after.index.entries[kContinuation], 0U);
+  EXPECT_EQ(after.ended[static_cast<std::size_t>(rt::MissReason::kWriteBudget)], 1U);
+  if (server->entry_store() != nullptr) EXPECT_EQ(server->entry_store()->used_bytes(), used);
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySpillGpu,
+                         ::testing::Values("llama32-1b-q4_k_m", "qwen2-fp16", "qwen2-exl3-4.0",
+                                           "glm-4.7-flash-q8_0"),
+                         [](const auto& info) {
+                           std::string name = info.param;
+                           std::ranges::replace_if(
+                               name, [](char ch) { return std::isalnum(ch) == 0; }, '_');
+                           return name;
+                         });
 
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntryForkGpu,
                          ::testing::Values("llama32-1b-q4_k_m", "qwen2-fp16", "qwen2-exl3-4.0",

@@ -1402,6 +1402,16 @@ Status Server::Start(bool snapshot) {
         });
     if (!made) return Error("retention entries: " + made.error());
     retention_entries_.emplace(std::move(*made));
+    // R5b2c: an entry whose state is on the entry store releases its
+    // store entry when it ends, and a hit refreshes its record's last use.
+    if (entry_store_ != nullptr) {
+      retention_entries_->set_drop_spilled([this](std::uint64_t id) {
+        if (entry_store_ != nullptr) std::ignore = entry_store_->Drop(id);
+      });
+      retention_entries_->set_touch_spilled([this](std::uint64_t id) {
+        if (entry_store_ != nullptr) entry_store_->Touch(id, NowUnixMs());
+      });
+    }
   }
   for (const auto& m : models_) {
     if (m->llm()) {
@@ -1419,6 +1429,14 @@ Status Server::Start(bool snapshot) {
       llm.set_claims_end([this](std::span<const std::uint64_t> extents) {
         retention_entries_->EndClaiming(extents);
       });
+      // R5b2c: entries move onto the entry store under pressure (none
+      // with spill disabled: dropped instead, as the slots' state is).
+      if (entry_store_ != nullptr && spill_budget_ != 0) {
+        llm.set_entry_store(entry_store_.get(), &spill_writes_,
+                            [this](std::uint64_t store, MissReason reason) {
+                              retention_entries_->StoreEnded(store, reason);
+                            });
+      }
       llm.set_entry_claims([this](const Llm::Branch& branch) {
         return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));
       });
@@ -1466,7 +1484,58 @@ Status Server::Start(bool snapshot) {
     }
   }
   AdoptKept();
+  AdoptSpilledEntries();
   return {};
+}
+
+void Server::AdoptSpilledEntries() {
+  if (entry_store_ == nullptr || !retention_entries_) return;
+  const std::int64_t now_ms = NowUnixMs();
+  const auto now = RetentionClock::now();
+  std::size_t adopted = 0;
+  std::size_t refused = 0;
+  for (const spill::EntryId id : entry_store_->entries()) {
+    const spill::SpilledEntry* e = entry_store_->Find(id);
+    if (e == nullptr || !e->adopted) continue;
+    // Only an entry of a model served here, described as its record's
+    // blocks and tokens: anything else is removed, never served.
+    std::string why;
+    auto meta = ParseEntryMeta(e->meta);
+    if (!meta) {
+      why = meta.error();
+    } else if (meta->domain.artifact_id != e->artifact || meta->count != e->tokens.size() ||
+               meta->blocks.size() != std::size_t{e->shared_blocks} + e->private_blocks) {
+      why = "its description does not match its record";
+    } else if (std::ranges::none_of(models_, [&](const auto& m) {
+                 return m->llm() && static_cast<const Llm&>(*m).ArtifactId() == e->artifact;
+               })) {
+      why = "its artifact is not served here";
+    } else {
+      const auto age =
+          std::chrono::milliseconds(std::max<std::int64_t>(0, now_ms - e->used_unix_ms));
+      AdoptedEntry entry{
+          .entry_class = meta->entry_class,
+          .domain = meta->domain,
+          .tokens = e->tokens,
+          .restore = meta->restore,
+          .last_refresh = now - std::chrono::duration_cast<RetentionClock::duration>(age),
+          .input_end = meta->input_end,
+          .scope = meta->scope,
+          .affinity = meta->affinity};
+      if (auto made = retention_entries_->AdoptSpilled(entry, id, now); !made) why = made.error();
+    }
+    if (why.empty()) {
+      ++adopted;
+      continue;
+    }
+    ++refused;
+    std::ignore = entry_store_->Drop(id);
+    Log(std::format("a spilled entry an earlier process kept is not adopted: {}", why));
+  }
+  if (adopted + refused != 0) {
+    Log(std::format("adopted {} spilled retained entries from the process before ({} removed)",
+                    adopted, refused));
+  }
 }
 
 Status Server::PrepareKept() {
@@ -2498,6 +2567,11 @@ void Server::Maintain() {
     const auto kept_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retention_);
     if (const auto ended = entry_store_->SweepExpired(NowUnixMs(), kept_ms.count());
         !ended.empty()) {
+      if (retention_entries_) {
+        for (const spill::EntryId id : ended) {
+          retention_entries_->StoreEnded(id, MissReason::kExpired);
+        }
+      }
       Log(std::format("deleted {} spilled entries past their retention of {} h", ended.size(),
                       config_.memory.retention_hours));
     }

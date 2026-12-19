@@ -179,11 +179,17 @@ Status Server::EvictPaged(Served& m, bool weights, std::uint64_t* evicted) {
     for (std::size_t i = 0; i < l.branches(); ++i) {
       if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
     }
-    // Entries that outlived their branches go with the model's state
-    // (until R5b2c spills them), and the blocks only they held (retired
-    // regions', never in its state's list) are evicted now, not left
-    // resident while the model is out.
-    if (ServingRetention* retention = retention_entries()) retention->Departs(&l);
+    // Entries that outlived their branches are spilled onto the entry
+    // store where it admits them (R5b2c), else end with the model's state,
+    // and the blocks only they held (retired regions', never in its
+    // state's list) are evicted now, not left resident while the model is
+    // out.
+    if (ServingRetention* retention = retention_entries()) {
+      // Its write-backs to come count in S_spill (EvictPaged charged them
+      // above; those the write budget refused were dropped).
+      SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, {.out = &m});
+      retention->Departs(&l);
+    }
     if (const Status collected = l.CollectDetached(); !collected) {
       Log(std::format("evicting {}: {}", m.name(), collected.error()));
     }
@@ -1302,9 +1308,13 @@ struct Server::Activation {
       for (std::size_t i = 0; i < l.branches(); ++i) {
         if (auto b = l.branch(i); b) l.SourceChanged(**b, SourceChange::kSpilled);
       }
-      // Entries that outlived their branches go with it (until R5b2c
-      // spills them), the blocks only they held evicted now (EvictPaged's).
-      if (ServingRetention* retention = server.retention_entries()) retention->Departs(&l);
+      // Entries that outlived their branches are spilled onto the entry
+      // store where it admits them (R5b2c), else go with it, the blocks
+      // only they held evicted now (EvictPaged's).
+      if (ServingRetention* retention = server.retention_entries()) {
+        server.SpillEntries(l, retention->Outlived(&l), /*pressure=*/true, view);
+        retention->Departs(&l);
+      }
       if (const Status collected = l.CollectDetached(); !collected) {
         server.Log(std::format("swapping out {}: {}", l.name(), collected.error()));
       }

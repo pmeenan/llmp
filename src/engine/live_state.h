@@ -428,6 +428,14 @@ class LiveState {
   // detached, never a block mapped from another): how a retained entry's
   // claim finds its blocks after their branch moved on (R5b2b).
   std::optional<std::pair<std::size_t, std::size_t>> Locate(catalog::ExtentId id) const;
+  // R5b2c: the first `bytes` of own extent (`region`, `extent`) (used
+  // or detached; never a block mapped from another) copied to pinned
+  // `host` in a job of its own over that extent on `stream` (a retained
+  // entry's block, as a spill to the entry store takes it). No request may
+  // be open on `stream`. Retirement as Copy's.
+  Status CopyExtentOut(PagedNode& node, std::uint32_t stream, std::size_t region,
+                       std::size_t extent, void* host, std::uint64_t bytes,
+                       CopyRetirement* retirement = nullptr);
   // The catalog's thread, over every branch of one model: each alias
   // place the catalog counts on their extents is one of theirs, and each
   // they record is live (a leaked place is invisible to

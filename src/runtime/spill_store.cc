@@ -550,7 +550,8 @@ std::expected<SpillPlan, Refusal> SpillStore::BeginSpill(
                 .shared_blocks = static_cast<std::uint32_t>(spec.shared.size()),
                 .private_blocks = spec.private_blocks,
                 .state = EntryState::kWriting,
-                .adopted = false};
+                .adopted = false,
+                .meta = std::move(spec.meta)};
   SpillPlan plan{.entry = id,
                  .writes = {},
                  .written_bytes = needed * settings_.slot_bytes,
@@ -661,15 +662,33 @@ std::expected<std::vector<Transfer>, Refusal> SpillStore::BeginRestore(EntryId i
   if (e.info.state != EntryState::kSpilled) {
     return std::unexpected(Refusal::kNotSpilled);
   }
-  const auto shared =
-      static_cast<std::uint32_t>(std::min<std::size_t>(scope.shared_blocks, e.shared.size()));
   std::vector<Transfer> reads;
-  reads.reserve(shared + (scope.with_private ? e.privates.size() : 0));
-  for (std::uint32_t i = 0; i < shared; ++i) {
-    reads.push_back(TransferOf(e.shared[i], true, i));
-  }
-  for (std::uint32_t i = 0; scope.with_private && i < e.privates.size(); ++i) {
-    reads.push_back(TransferOf(e.privates[i], false, i));
+  if (!scope.blocks.empty()) {
+    const std::size_t total = e.shared.size() + e.privates.size();
+    for (std::size_t i = 0; i < scope.blocks.size(); ++i) {
+      if (scope.blocks[i] >= total || (i != 0 && scope.blocks[i] <= scope.blocks[i - 1])) {
+        return std::unexpected(Refusal::kUnknownEntry);  // names no block of the entry
+      }
+    }
+    reads.reserve(scope.blocks.size());
+    for (const std::uint32_t b : scope.blocks) {
+      if (b < e.shared.size()) {
+        reads.push_back(TransferOf(e.shared[b], true, b));
+      } else {
+        const auto p = static_cast<std::uint32_t>(b - e.shared.size());
+        reads.push_back(TransferOf(e.privates[p], false, p));
+      }
+    }
+  } else {
+    const auto shared =
+        static_cast<std::uint32_t>(std::min<std::size_t>(scope.shared_blocks, e.shared.size()));
+    reads.reserve(shared + (scope.with_private ? e.privates.size() : 0));
+    for (std::uint32_t i = 0; i < shared; ++i) {
+      reads.push_back(TransferOf(e.shared[i], true, i));
+    }
+    for (std::uint32_t i = 0; scope.with_private && i < e.privates.size(); ++i) {
+      reads.push_back(TransferOf(e.privates[i], false, i));
+    }
   }
   for (const Transfer& t : reads) {
     ++slots_[t.slot.slot].reads;
@@ -741,9 +760,10 @@ void SpillStore::Touch(EntryId entry, std::int64_t used_unix_ms) {
   }
 }
 
-bool SpillStore::Bind(SlotRef ref, BlockKey key) {
+bool SpillStore::Bind(SlotRef ref, BlockKey key, const Digest& content) {
   const Slot* s = Current(ref);
-  if (s == nullptr || s->state != SlotState::kPublished || !s->shared || keys_.contains(key)) {
+  if (s == nullptr || s->state != SlotState::kPublished || !s->shared || s->digest != content ||
+      keys_.contains(key)) {
     return false;
   }
   keys_.emplace(key, ref.slot);
@@ -767,10 +787,10 @@ std::vector<EntryId> SpillStore::entries() const {
 
 // ------------------------------------------------------------------ records
 //
-//   {"format":"llmp-spill-entry","version":2,"build":B,"slot_bytes":N,
+//   {"format":"llmp-spill-entry","version":3,"build":B,"slot_bytes":N,
 //    "slab_slots":N,
 //    "slabs":[{"slab":N,"device":N,"inode":N,"generation":N|null},...],
-//    "artifact":A,"layout":L,"used_unix_ms":N,"tokens":[N,...],
+//    "artifact":A,"layout":L,"meta":M,"used_unix_ms":N,"tokens":[N,...],
 //    "shared":[[slot,"xxh3"],...],"private":[[slot,"xxh3"],...],
 //    "digest":"xxh3"}
 //
@@ -829,6 +849,9 @@ std::string SpillStore::RecordOf(const Entry& e) const {
   durable::AppendKey("layout", out);
   json::AppendQuoted(e.info.layout, out);
   out += ',';
+  durable::AppendKey("meta", out);
+  json::AppendQuoted(e.info.meta, out);
+  out += ',';
   durable::AppendKey("used_unix_ms", out);
   durable::AppendSigned(e.info.used_unix_ms, out);
   out += ',';
@@ -859,6 +882,36 @@ std::string SpillStore::RecordOf(const Entry& e) const {
   out += '}';
   durable::Seal(out);
   return out;
+}
+
+std::vector<std::uint64_t> SpillStore::FreedInOrder(std::span<const EntryId> order) const {
+  std::vector<std::uint64_t> freed(order.size(), 0);
+  std::map<EntryId, std::size_t> at;
+  for (std::size_t i = 0; i < order.size(); ++i) at.try_emplace(order[i], i);
+  std::set<std::uint32_t> seen;
+  for (const EntryId id : order) {
+    const auto it = entries_.find(id);
+    if (it == entries_.end()) continue;
+    for (const auto* list : {&it->second.shared, &it->second.privates}) {
+      for (const std::uint32_t slot : *list) {
+        if (slot >= slots_.size() || !seen.insert(slot).second) continue;
+        // Freed with the last of its users to end; never while another
+        // entry, outside `order`, still uses it.
+        std::size_t last = 0;
+        bool all = !slots_[slot].users.empty();
+        for (const EntryId user : slots_[slot].users) {
+          const auto found = at.find(user);
+          if (found == at.end()) {
+            all = false;
+            break;
+          }
+          last = std::max(last, found->second);
+        }
+        if (all) freed[last] += settings_.slot_bytes;
+      }
+    }
+  }
+  return freed;
 }
 
 std::size_t SpillStore::recorded() const {
@@ -953,7 +1006,7 @@ std::expected<ReadRecord, std::string> ParseRecord(std::string_view text,
   const json::Value root = parsed->root();
   if (!durable::HasExactly(
           root, {"format", "version", "build", "slot_bytes", "slab_slots", "slabs", "artifact",
-                 "layout", "used_unix_ms", "tokens", "shared", "private", "digest"})) {
+                 "layout", "meta", "used_unix_ms", "tokens", "shared", "private", "digest"})) {
     return Bad("it is not an object of its fields");
   }
   const auto number = [](json::Value v) { return durable::Unsigned(v); };
@@ -998,13 +1051,14 @@ std::expected<ReadRecord, std::string> ParseRecord(std::string_view text,
     out.slabs.emplace(*index, id);
   }
   if (!At(root, "artifact").is_string() || !At(root, "layout").is_string() ||
-      !At(root, "used_unix_ms").is_integer() || !At(root, "used_unix_ms").int64() ||
-      !At(root, "tokens").is_array() || !At(root, "shared").is_array() ||
-      !At(root, "private").is_array()) {
+      !At(root, "meta").is_string() || !At(root, "used_unix_ms").is_integer() ||
+      !At(root, "used_unix_ms").int64() || !At(root, "tokens").is_array() ||
+      !At(root, "shared").is_array() || !At(root, "private").is_array()) {
     return Bad("its entry is not of its fields' types");
   }
   out.info.artifact = std::string(At(root, "artifact").string());
   out.info.layout = std::string(At(root, "layout").string());
+  out.info.meta = std::string(At(root, "meta").string());
   // A last use past this start's clock (it was stepped back) counts as
   // now, so retention still ends it.
   out.info.used_unix_ms = std::min(*At(root, "used_unix_ms").int64(), settings.now_unix_ms);

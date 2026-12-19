@@ -1175,11 +1175,14 @@ lease, registration or alias place; an entry whose such blocks all lie
 in another's claim, an earlier turn's, goes with it as one candidate,
 while entries that only share a prefix stay apart, R5b2b): ended, those
 blocks are evicted, and
-it is priced at its tokens' recompute until R5b2 spills entries (an
-entry whose blocks its branch still maps goes with that branch's idle
-state: its spill drops the claim and keeps the entry; one that outlived
-its branch, R5b2b, is credited with the blocks its retired region keeps
-for its claim alone). A reclaim that may
+it is priced at its tokens' recompute; taken, an entry that owns its state
+moves onto the entry store when the value gate, the write budget and
+`S_spill` admit it, else it is dropped with its reason (M6 R5b2c; the
+group's other members end `evicted`, served by a partial restore of its
+lead; an entry whose blocks its branch still maps goes with that
+branch's idle state: its spill drops the claim and keeps the entry; one
+that outlived its branch, R5b2b, is credited with the blocks its retired
+region keeps for its claim alone). A reclaim that may
 take state first runs the retention sweep: what is past its retention
 goes before anything the order prices. The order ranks a GiB, so a reclaim takes the
 same order over each smaller set of the kinds too and keeps whichever covers the need at
@@ -2013,8 +2016,13 @@ at idle or a graceful stop, each adopted on its own at the next start with
 `keep_across_restart` and removed with the rest of `entries/` otherwise
 ([retention-policy.md](retention-policy.md#victims-spill-and-exhaustion),
 "As built: the spill store"). Its records share this one's sealed-JSON
-form (`runtime/durable_record.h`); R5b's second part moves the slots'
-conversations onto it, retiring the per-slot record. The service opens
+form (`runtime/durable_record.h`). Since M6 R5b2c a retained entry
+that owns its state moves onto it under pressure, a hit restores it
+block by block (a partial prefix reads only its blocks), and entries
+kept across a restart are registered again at the start for a served
+artifact (retention-policy.md, "As built: entries on the entry store");
+the slots' conversations move onto it later (R5b2d), retiring the
+per-slot record. The service opens
 it once at its start; the serving commands never do. Every slot
 write-back and checkpoint is charged to the spill write budget
 (retention-policy.md, "The spill write budget in serving"): an idle

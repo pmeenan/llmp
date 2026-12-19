@@ -442,8 +442,8 @@ device copy (`Verify`); a mismatch, a short read or a stale slot is an
 integrity failure that ends every entry using the block (`Corrupt`), and
 those recompute. A slot is freed when no entry uses it, and punched only
 once every transfer touching it has retired. A restored block keeps its
-slot: `Bind` adds the lineage it is claimed under again, so evicting it
-again writes nothing. With `keep_across_restart`, each spilled entry
+slot: `Bind` adds the lineage it is claimed under again when the digest
+of its bytes now is the slot's, so evicting it again writes nothing. With `keep_across_restart`, each spilled entry
 is kept by a record of its own (`entries/entry-<N>.rec`): strict JSON
 sealed with its own XXH3-128 (`runtime/durable_record.h`, the form D-105's
 record has), written atomically, naming the build, the slab files its
@@ -602,7 +602,7 @@ in it within their class. Three things take entries in it:
   a candidate on its own: its blocks rest in the regions its branch moved
   off (`SlotLifecycle::retired_extents`), and taking it evicts those its
   claim alone held. Other entries reach pressure through their branches;
-  R5b2 makes the take spill (below).
+  R5b2c makes the take spill (below).
 - *The sweep* (`Server::SweepRetention`): entries past their idle caps
   end (`expired`, before the branches they rest on, which would end them
   `evicted`), idle conversations past `retention_hours` are released, an
@@ -629,29 +629,99 @@ in it within their class. Three things take entries in it:
   (`ServingRetentionStats::ended`: expired, released, evicted, write
   budget, …), beside the index's misses by reason; D1 reports them.
 
-**What R5b's second part must do.** Move retained entries' state onto
-the store block by block with the storage lane's I/O (`background` for
-writes not relieving pressure), calling `WorthSpilling` before a spill,
-an entry that cannot be spilled dropped with its miss reason (write
-budget, spill full, evicted); key published blocks by (incarnation,
-lineage, content generation) and make an entry's private tail and
-snapshot one spillable unit, so `SourceChange::kSpilled` moves its blocks
-from resident to spilled; restore them into a branch (the digest checked
-in the host landing zone before any GPU copy, a mismatch, short read or
-I/O error ending the entry for recompute), a partial prefix's pinning only
-its blocks, keeping or re-binding lineage and generation for R3e; keep a
-restored entry alive until its re-evicted successor has spilled, so
-re-eviction writes nothing; move D-105's per-slot conversations onto the
-same records; count the store's used slots in the spill budget
-(`S_spill`'s accounting, `Server::SpilledBytes`) beside the slots' files;
-register the entries the store adopts at startup in the `RetentionIndex`
-(today they are kept on disk but no lookup finds them); make R6's
-reclaim-order take of an entry (`ServingRetention::Victims`, `End`, the
-`kRetainedEntry` take in `serving_memory.cc`) spill it when
-`WorthSpilling` and the bucket admit it, priced as a spill and restore,
-else drop it with its reason (write budget, spill full), and the cap's
-victims the same; and run GB10 `models` tests of spill, restore and partial-prefix
-restore against recompute within its measured variance.
+**As built: entries on the entry store (M6 R5b2c).** A retained entry
+that owns its whole state (R5b2b's: per-position state, one stage) moves
+onto the entry store (`spill::SpillStore`) when memory pressure takes it:
+the reclaim order's `kRetainedEntry` take spills the group's lead and ends
+its other members (`evicted`: each is a prefix of the lead, served from it
+by a partial restore), and a model leaving residence spills the entries
+that outlived their branches before it ends the rest (`Server::SpillEntries`,
+`ServingRetention::Outlived`). Each is priced first: `WorthSpilling` with
+its tokens' recompute against writing and reading its footprint at the
+measured rates, else dropped `write budget` (with disk spill off,
+`spill_budget_gib = 0`, `spill full`); a domain that no longer matches is
+dropped `incompatible identity`; only an entry whose claim holds its
+whole state is written. The spill
+(`Llm::SpillEntry`, `runtime/entry_spill.cc`) lists the claim's extents
+(`SlotLifecycle::EntryExtents`): blocks shareable at the entry's length
+with a lineage are its shared part, keyed (incarnation, lineage, content
+generation) so another entry claiming the same block unchanged writes it
+no more, the rest (its partial tail) its private part; `BeginSpill`
+charges the new slots to the write budget all or nothing (`write budget`,
+`spill full`), and each is copied device to host through the node's
+pinned checkpoint staging and written with direct I/O, its XXH3-128
+recorded (a private block's rows at or past the entry's length, which a
+later turn of its branch may have written in place, zeroed first: only
+what `ForkCopies` keeps at that length is written, as the restore keeps); the first failure ends the spill (`spill full`). The entry's
+description (`EntryMeta`, `runtime/entry_meta.h`: class, domain, restore
+points, input end, scope, affinity, its blocks' region indices) rides in
+the store's record (`meta`, record version 3). The retention entry then
+drops its claim (its blocks evicted with nothing holding them) and stays,
+found by the index as before (`ServingRetention::Spilled`).
+
+A hit on a spilled entry restores instead of forking
+(`Llm::RestoreEntryFor`): the footprint of the reused prefix
+(`SlotLifecycle::EntryRestorePlan`) maps to the entry's store blocks, only
+those are read (`RestoreScope::blocks`: a partial prefix reads its
+blocks, never the rest), each slot's digest is checked in host memory
+before its device copy, rows past what a fork would keep are zeroed (a
+partial tail), and the branch completes the restore as a checkpoint
+restore does. A digest mismatch, short read or I/O error ends every
+entry using the slot (`integrity failure`, `SpillStore::Corrupt`), a
+layout that is not the model's `incompatible identity`; the turn then
+prefills from its start. The spilled entry stays on the store (its copy
+there is clean): the restored blocks remember their slots
+(`Llm::restored_blocks_`, by catalog extent and content generation), so
+the next entry claiming them unchanged binds its keys to those slots
+(`SpillStore::Bind`) and re-eviction writes only its new blocks. The
+generation alone does not prove a block unchanged (an unclaimed block's
+writer appends in place unseen by it, `catalog.h`, e.g. the branch
+reused for another prompt before anything claimed the restored rows), so
+the spill copies each such block to host memory and binds it only if its
+XXH3-128 is the slot's; otherwise it is written again. Ending
+the retention entry drops its store entry; the store's expiry
+(`retention_hours`) ends it `expired`; a hit that refreshes the entry
+(not a partial or no-retain one) refreshes its record too (`Touch`), so
+its idle age survives a restart unchanged.
+`S_spill` holds the slots' files and the store's slots together
+(`Server::SpilledBytes`): an entry's spill asks the write budget for its
+whole footprint, then makes room as a conversation's spill does
+(`KeepWithinSpillBudget` with the caller's view, so a swap's or an
+eviction's write-backs to come count and the incoming model's spills are
+kept: retained files first, then the least recently used of spilled
+conversations and store entries, never one used after it; a store entry
+counts only the slots no remaining entry also uses,
+`SpillStore::FreeableBytes`), else it is dropped `spill full`; the budget's deletions end store
+entries in that order (`spill full`, `Server::ForEachDeletableStoreEntry`),
+priced at their tokens' recompute (`SpillRoomSeconds`).
+
+At startup the store keeps what `keep_across_restart` asks (else deletes
+it), and the server registers each kept entry whose description parses
+and matches its record and whose artifact the node serves
+(`Server::AdoptSpilledEntries`, `RetentionIndex::Adopt`, its idle age
+kept); one that does not is deleted, and a slot whose digest differs is
+refused at its restore as above. Spill files are 0600 in a 0700
+directory; no token or state content is logged.
+
+Tests: `EntrySpillGpu` (GB10 `models`, Llama 3.2 1B Q4_K_M and Qwen2.5
+0.5B FP16 and EXL3: the take spills the entry; a partial prefix and the
+next turn restore it with the output the resident entry's fork gave at
+the same composition, an unrelated conversation unchanged, nothing
+written; a restart adopts it and restores it the same; a corrupted slot
+ends it `integrity failure` and the turn prefills; with no write budget
+it is dropped `write budget`), `SpillStore` (a restore of named blocks,
+an entry's description across a restart), `ServingRetention` (an entry
+on the store found, ended once, adopted under its domain and scope),
+`EntryMeta` (round trip and refusals).
+
+Not yet (R5b2d): D-105's per-slot conversations onto the same store (a
+shared block written once across a slot and an entry), the R5b2a
+residuals (shared blocks credited to no holder in spill sizing; blocks left
+resident after a source's last fork spilling), the entry I/O on the
+storage lane (it runs on the driver thread between jobs, as a turn
+checkpoint's does), and `SourceChange::kSpilled`. The `M_state` cap's
+victims are still dropped (`evicted`): the cap trims resident state at
+publication, outside pressure, where the write budget writes nothing.
 
 ## Bounds and defaults
 

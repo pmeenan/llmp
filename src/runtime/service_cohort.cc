@@ -2207,6 +2207,11 @@ void NodeBackend::AdmitRetention(ChatWork& frame, const api::Yielded* resume,
   if (hit && admitted->own && hit->state != 0) {
     frame.model.OfferEntry(frame.branch, hit->state, frame.rendered.tokens(),
                            std::min(hit->reuse, admitted->count), admitted->count);
+  } else if (hit && admitted->spilled != 0 && frame.model.has_entry_store()) {
+    // Its state on the entry store (R5b2c): restored into the branch.
+    frame.model.OfferEntry(frame.branch, 0, frame.rendered.tokens(),
+                           std::min(hit->reuse, admitted->count), admitted->count,
+                           admitted->spilled);
   }
 }
 

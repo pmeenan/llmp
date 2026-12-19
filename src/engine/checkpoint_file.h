@@ -50,6 +50,36 @@ std::expected<CheckpointByteComparison, std::string> MeasureMutableVsWholePageBy
 // (PagedNode::ReserveStaging) so a full budget never starves a checkpoint.
 std::uint64_t CheckpointStagingBytes();
 
+// The pinned staging one capture or restore uses at a time
+// (CheckpointStagingBytes, aligned for direct I/O): the node's reserved
+// staging when it is free (PagedNode::ReserveStaging: a full budget never
+// starves a checkpoint), else an allocation of its own, for which the node
+// reclaims room first. Given back when it goes, or kept by the node until
+// its stream proves the copy ended (Unknown: a copy's end is unproven).
+class CheckpointStaging {
+ public:
+  explicit CheckpointStaging(PagedNode& node) : node_(node) {}
+  CheckpointStaging(const CheckpointStaging&) = delete;
+  CheckpointStaging& operator=(const CheckpointStaging&) = delete;
+  CheckpointStaging(CheckpointStaging&&) = delete;
+  CheckpointStaging& operator=(CheckpointStaging&&) = delete;
+  ~CheckpointStaging();
+  Status Open();
+  std::byte* memory() const { return memory_; }
+  // What `memory()` holds once opened: the allocation past its alignment
+  // (at least one paged extent).
+  std::uint64_t bytes() const { return bytes_; }
+  void Unknown() { unknown_ = true; }
+
+ private:
+  PagedNode& node_;
+  void* base_ = nullptr;
+  std::byte* memory_ = nullptr;
+  std::uint64_t bytes_ = 0;
+  bool unknown_ = false;
+  bool reserved_ = false;
+};
+
 struct CheckpointFailure {
   std::string detail;
   // Capture: a device copy has uncertain effects. Restore: the old branch
