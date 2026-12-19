@@ -1300,6 +1300,8 @@ std::optional<DeviceCommand> DeviceService::PopCommand() {
 
 void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
   if (work.stream >= streams_.size() || work.count == 0 || work.count > kMaxDeviceCopies) {
+    if (work.group_event) work.group_event->failed.store(true);
+    if (work.group_fail_event) work.group_fail_event->failed.store(true);
     (void)board_.Accept(operation, Acceptance::kNotStarted);
     return;
   }
@@ -1313,7 +1315,7 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
   std::size_t batch_count = 1;
   batch[0] = BatchItem{.operation = operation, .work = work};
 
-  if (work.coalesce) {
+  if (work.coalesce && !work.group_event) {
     std::size_t total_copies = work.count;
     while (batch_count < kMaxDeviceCopies) {
       auto next = PopCommand();
@@ -1322,8 +1324,8 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
       }
       if (std::holds_alternative<DeviceWork>(next->work)) {
         auto& next_work = std::get<DeviceWork>(next->work);
-        if (next_work.coalesce && next_work.stream == work.stream && next_work.count > 0 &&
-            total_copies + next_work.count <= kMaxDeviceCopies) {
+        if (next_work.coalesce && !next_work.group_event && next_work.stream == work.stream &&
+            next_work.count > 0 && total_copies + next_work.count <= kMaxDeviceCopies) {
           total_copies += next_work.count;
           batch[batch_count++] = BatchItem{.operation = next->operation, .work = next_work};
           continue;
@@ -1343,6 +1345,8 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
   for (std::size_t b = 0; b < batch_count; ++b) {
     BatchOp& op = ops[b];
     op.operation = batch[b].operation;
+    const DeviceWork& w = batch[b].work;
+    op.fail_event = w.group_fail_event;
     if (stop_batch) {
       op.queued = false;
       op.refused = true;
@@ -1350,7 +1354,6 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
       op.bytes = 0;
       continue;
     }
-    const DeviceWork& w = batch[b].work;
     for (std::size_t i = 0; i < w.count; ++i) {
       const DeviceCopy& c = w.copies.at(i);
       const auto copied = c.zero ? execution_.Zero(stream_id, c.destination, c.size)
@@ -1367,7 +1370,7 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
     }
   }
 
-  FenceBatch(work.stream, std::span(ops.data(), batch_count));
+  FenceBatch(work.stream, std::span(ops.data(), batch_count), work.group_event);
 }
 
 void DeviceService::Run(OperationId operation, LaunchWork& work) {
@@ -1376,6 +1379,47 @@ void DeviceService::Run(OperationId operation, LaunchWork& work) {
     return;
   }
   const providers::StreamId stream = streams_[work.stream];
+  // Wait on any device-waitable group events before queueing the job (M6 P5c).
+  for (const auto& event : work.wait_events) {
+    if (!event) continue;
+    // Counted before `complete` is read (both sequentially consistent): the
+    // copy lane sets `complete` before it reads `waiters`, so either it sees
+    // this waiter and keeps the fence, or this sees `complete` and never
+    // touches the fence.
+    event->waiters.fetch_add(1);
+    struct WaiterGuard {
+      GroupEvent* ev;
+      ~WaiterGuard() { ev->waiters.fetch_sub(1); }
+    } guard{event.get()};
+    if (event->complete.load()) {
+      // Recheck `failed` AFTER observing `complete` (both seq_cst) so a
+      // failure stored before `complete` is never missed (M6 P5c).
+      if (event->failed.load()) {
+        (void)board_.Accept(operation, Acceptance::kNotStarted);
+        return;
+      }
+      continue;  // proven loaded and not failed: nothing to wait for
+    }
+    if (event->retired.load() || !event->recorded.load(std::memory_order_acquire)) {
+      (void)board_.Accept(operation, Acceptance::kNotStarted);
+      return;
+    }
+    // Recheck `failed` AFTER acquiring `recorded` (seq_cst for Dekker proof
+    // with CompletionTurn's fence release).
+    if (event->failed.load()) {
+      (void)board_.Accept(operation, Acceptance::kNotStarted);
+      return;
+    }
+    const auto waited = execution_.Wait(stream, event->fence);
+    if (!waited) {
+      if (waited.error().error == providers::ProviderError::kUnknown) {
+        Fence(operation, work.stream, true, true, true, 0);
+      } else {
+        (void)board_.Accept(operation, Acceptance::kNotStarted);
+      }
+      return;
+    }
+  }
   const auto native = execution_.Submission(stream);
   JobResult result = JobResult::kNotStarted;
   if (native) {
@@ -1388,9 +1432,30 @@ void DeviceService::Run(OperationId operation, LaunchWork& work) {
         result == JobResult::kUnknown, 0);
 }
 
-void DeviceService::FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops) {
+void DeviceService::FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops,
+                               std::shared_ptr<GroupEvent> group_event) {
   const auto fence = execution_.Record(streams_[stream]);
   const Clock::time_point recorded = Clock::now();
+  // An earlier copy in a multi-extent group refused or not queued immediately
+  // poisons its group event before any later copy can record/publish a fence.
+  for (const auto& op : ops) {
+    if (op.fail_event && (op.refused || !op.queued || !fence)) {
+      op.fail_event->failed.store(true);
+    }
+  }
+  if (group_event) {
+    // A copy refused (or never queued) is not behind the fence: the group
+    // did not land, and nothing may wait on it as though it had.
+    const bool refused =
+        std::ranges::any_of(ops, [](const BatchOp& op) { return op.refused || !op.queued; });
+    if (refused || !fence) {
+      group_event->failed.store(true);
+    }
+    if (fence) {
+      group_event->fence = *fence;
+      group_event->recorded.store(true, std::memory_order_release);
+    }
+  }
 
   bool any_queued_or_unknown = false;
   for (const auto& op : ops) {
@@ -1410,12 +1475,16 @@ void DeviceService::FenceBatch(std::uint32_t stream, std::span<const BatchOp> op
                  .refusals = 0,
                  .stream = stream,
                  .recorded = recorded,
-                 .relayed = {}});
+                 .relayed = {},
+                 .group_event = std::move(group_event)});
     }
     return;
   }
 
   if (!fence) {
+    if (group_event) {
+      group_event->failed.store(true, std::memory_order_release);
+    }
     for (const auto& op : ops) {
       if (op.queued || op.unknown) {
         (void)board_.Complete(
@@ -1432,13 +1501,15 @@ void DeviceService::FenceBatch(std::uint32_t stream, std::span<const BatchOp> op
               .refusals = 0,
               .stream = stream,
               .recorded = recorded,
-              .relayed = {}};
+              .relayed = {},
+              .group_event = std::move(group_event)};
   for (const auto& op : ops) {
     if (op.queued || op.unknown) {
       watch.operations[watch.operation_count++] = Watch::WatchedOperation{
           .operation = op.operation,
           .outcome = op.refused ? Outcome::kFailed : Outcome::kSucceeded,
           .bytes = op.bytes,
+          .fail_event = op.fail_event,
       };
     }
   }
@@ -1453,6 +1524,7 @@ void DeviceService::Fence(OperationId operation, std::uint32_t stream, bool queu
       .refused = refused,
       .unknown = unknown,
       .bytes = bytes,
+      .fail_event = nullptr,
   };
   FenceBatch(stream, std::span(&op, 1));
 }
@@ -1565,6 +1637,24 @@ bool DeviceService::CompletionTurn() {
       continue;
     }
     if (state) {
+      bool has_failed_op = false;
+      for (std::size_t i = 0; i < it->operation_count; ++i) {
+        const auto& op = it->operations[i];
+        if (op.outcome != Outcome::kSucceeded) {
+          has_failed_op = true;
+          if (op.fail_event) op.fail_event->failed.store(true);
+        }
+      }
+      if (it->group_event) {
+        if (has_failed_op) it->group_event->failed.store(true);
+        // Never mark a group event complete if any copy of the group already
+        // failed; store `complete` only when all observed copies succeeded.
+        if (!it->group_event->failed.load()) {
+          // Before `waiters` is read below (both sequentially consistent):
+          // Run's counterpart (GroupEvent).
+          it->group_event->complete.store(true);
+        }
+      }
       for (std::size_t i = 0; i < it->operation_count; ++i) {
         const auto& op = it->operations[i];
         if (op.operation.valid()) {
@@ -1576,10 +1666,24 @@ bool DeviceService::CompletionTurn() {
       if (it->operation_count > 0) {
         expected_[it->stream].Add(Clock::now() - it->recorded);
       }
-      releases_.push_back(Release{.fence = it->fence, .refusals = 0});
+      if (it->group_event && it->group_event->waiters.load() != 0) {
+        // A launch is waiting on it right now: released once it has.
+        retained_releases_.push_back(
+            RetainedRelease{.fence = it->fence, .event = std::move(it->group_event)});
+      } else {
+        releases_.push_back(Release{.fence = it->fence, .refusals = 0});
+      }
     } else if (state.error().error == providers::ProviderError::kUnknown ||
                (state.error().error == providers::ProviderError::kFailed &&
                 ++it->refusals >= settings_.refusals)) {
+      if (it->group_event) {
+        it->group_event->failed.store(true, std::memory_order_release);
+      }
+      for (std::size_t i = 0; i < it->operation_count; ++i) {
+        if (it->operations[i].fail_event) {
+          it->operations[i].fail_event->failed.store(true, std::memory_order_release);
+        }
+      }
       // A device fault, or a refusal that persists: the work is unproven,
       // and its fence is never touched again.
       for (std::size_t i = 0; i < it->operation_count; ++i) {
@@ -1598,6 +1702,17 @@ bool DeviceService::CompletionTurn() {
     }
     it = watches_.erase(it);
     progress = true;
+  }
+  for (auto it = retained_releases_.begin(); it != retained_releases_.end();) {
+    // Complete: a waiter that counts itself from now on sees `complete` and
+    // never touches the fence.
+    if (it->event->waiters.load() == 0) {
+      releases_.push_back(Release{.fence = it->fence, .refusals = 0});
+      it = retained_releases_.erase(it);
+      progress = true;
+    } else {
+      ++it;
+    }
   }
   if (!releases_.empty()) {
     // Never wait for a submission call: try again next turn.
@@ -1628,7 +1743,7 @@ void DeviceService::RunCompletion() {
     // after the look signals again, so a sleep below returns at once.
     (void)completion_wake_.Consume();
     const bool progress = CompletionTurn();
-    if (watches_.empty() && releases_.empty() && handoff_.drained()) {
+    if (watches_.empty() && releases_.empty() && retained_releases_.empty() && handoff_.drained()) {
       return;  // the submission lane finished and every fence is settled
     }
     if (progress) {

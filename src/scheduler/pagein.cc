@@ -27,6 +27,7 @@
 #include "providers/direct_reader.h"
 #include "scheduler/commands.h"
 #include "scheduler/completions.h"
+#include "scheduler/group_load.h"
 #include "scheduler/scheduler.h"
 #include "scheduler/tasks.h"
 
@@ -365,6 +366,256 @@ std::expected<Readiness, WorkError> Scheduler::Materialize(TaskId task,
   return waiting ? Readiness::kWaiting : Readiness::kReady;
 }
 
+std::expected<Readiness, WorkError> Scheduler::MaterializeGroup(
+    TaskId task, const catalog::Closure& closure, const std::shared_ptr<GroupEvent>& group_event) {
+  const auto ready = Materialize(task, closure);
+  if (!ready || !group_event || *ready == Readiness::kReady) {
+    return ready;
+  }
+  if (std::ranges::any_of(pending_group_events_,
+                          [&](const PendingGroupEvent& p) { return p.event == group_event; })) {
+    return ready;
+  }
+  // Collect landed extents in this group whose Stage::kCopying has not yet
+  // been published to the copy stream. The last one to enter OpenStage(kCopying)
+  // will carry `group_event` so its fence orders after every earlier copy in
+  // the group on the single FIFO copy stream (M6 P5c). A fence covers the
+  // group only if every extent of it is resident or loading toward such a
+  // copy: a fresh (scratch: mapped, never copied) or direct (read into its
+  // backing, no copy) load is not behind it, nor one not yet begun. Then, or
+  // with no copy left to carry it, the event completes when the group is
+  // resident (GroupLoadProgress::MarkReady).
+  std::vector<catalog::ExtentId> pending_copy;
+  std::vector<catalog::ExtentId> members;
+  for (const auto& [extent, generation] : closure.extents) {
+    (void)generation;
+    const auto load = loads_.find(extent);
+    if (load == loads_.end()) {
+      // Resident now, or loaded later (waiting out its eviction): only the
+      // former is behind the fence.
+      const auto view = catalog_.Describe(extent);
+      if (!view || view->state != catalog::ExtentState::kResident) return ready;
+      continue;
+    }
+    if (!load->second.source.landed || load->second.source.fresh) {
+      return ready;  // no fence covers it
+    }
+    members.push_back(extent);
+    const bool copy_published =
+        load->second.stage == Stage::kCopying && load->second.operation.valid();
+    if (!copy_published) {
+      pending_copy.push_back(extent);
+    }
+  }
+  if (!pending_copy.empty()) {
+    pending_group_events_.push_back(PendingGroupEvent{
+        .event = group_event,
+        .pending_copy = std::move(pending_copy),
+        .members = std::move(members),
+    });
+  }
+  return ready;
+}
+
+void Scheduler::AttachGroupEvent(catalog::ExtentId extent, DeviceWork& work) {
+  for (auto it = pending_group_events_.begin(); it != pending_group_events_.end();) {
+    if (!std::ranges::contains(it->pending_copy, extent)) {
+      ++it;
+      continue;
+    }
+    if (it->event->failed.load()) {
+      // An earlier extent of this group already failed: refuse to attach its
+      // event as a waitable fence.
+      it = pending_group_events_.erase(it);
+      continue;
+    }
+    std::erase(it->pending_copy, extent);
+    if (it->pending_copy.empty()) {
+      if (!work.group_event) {
+        work.group_event = std::move(it->event);
+        it = pending_group_events_.erase(it);
+        continue;
+      }
+      // Another group's event is already attached to this exact copy (only
+      // possible when two callers overlap on one extent): keep it pending so
+      // it never overwrites the first event.
+      it->pending_copy.push_back(extent);
+      ++it;
+      continue;
+    }
+    // Non-last copy in a multi-extent group: poison the event if this copy is
+    // refused or fails on the copy lane before the last copy finishes.
+    if (!work.group_fail_event) {
+      work.group_fail_event = it->event;
+    }
+    ++it;
+  }
+}
+
+void Scheduler::FailGroupEvent(catalog::ExtentId extent) {
+  for (auto it = pending_group_events_.begin(); it != pending_group_events_.end();) {
+    if (std::ranges::contains(it->members, extent)) {
+      it->event->failed.store(true);
+      it = pending_group_events_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void Scheduler::SettlePendingGroupEvents(catalog::ExtentId extent, bool loaded) {
+  for (auto it = pending_group_events_.begin(); it != pending_group_events_.end();) {
+    if (!std::ranges::contains(it->members, extent)) {
+      ++it;
+      continue;
+    }
+    if (!loaded) {
+      it->event->failed.store(true);
+      it = pending_group_events_.erase(it);
+      continue;
+    }
+    if (!std::ranges::contains(it->pending_copy, extent)) {
+      ++it;
+      continue;
+    }
+    // Loaded without carrying the event (another group's event took its
+    // copy): no fence of this event's covers it, so the event is left to
+    // complete when its group is resident.
+    it = pending_group_events_.erase(it);
+  }
+}
+
+void Scheduler::WatchGroups(std::span<const LoadGroup> groups,
+                            std::shared_ptr<GroupLoadProgress> progress) {
+  if (!progress || groups.empty()) return;
+  for (const GroupWatch& existing : group_watches_) {
+    if (existing.progress.lock() == progress) return;
+  }
+  GroupWatch watch;
+  watch.progress = progress;
+  watch.remaining.assign(groups.size(), 0);
+  watch.resident.assign(groups.size(), 0);
+  watch.settled.assign(groups.size(), 0);
+  for (std::size_t g = 0; g < groups.size(); ++g) {
+    const auto& closure = groups[g].closure;
+    for (const auto& [extent, expected_gen] : closure.extents) {
+      const auto view = catalog_.Describe(extent);
+      const bool already_resident = view && view->state == catalog::ExtentState::kResident &&
+                                    view->content_generation == expected_gen && !view->discarded;
+      if (already_resident) {
+        ++watch.resident[g];
+      } else {
+        ++watch.remaining[g];
+      }
+      watch.index[extent].push_back(GroupWatch::Entry{
+          .group = g,
+          .expected_gen = expected_gen,
+          .counted = already_resident,
+      });
+    }
+    progress->UpdateResident(g, watch.resident[g]);
+    if (watch.remaining[g] == 0) {
+      watch.settled[g] = 1;
+      progress->MarkReady(g, watch.resident[g]);
+    }
+  }
+  while (watch.ready_prefix < groups.size() && watch.settled[watch.ready_prefix] == 1) {
+    ++watch.ready_prefix;
+  }
+  if (!watch.failed && watch.ready_prefix >= progress->commit_after()) {
+    watch.committed = true;
+    progress->MarkCommitted(watch.ready_prefix);
+  }
+  group_watches_.push_back(std::move(watch));
+}
+
+void Scheduler::UnwatchGroups(const std::shared_ptr<GroupLoadProgress>& progress) {
+  if (!progress) return;
+  std::erase_if(group_watches_, [&](const GroupWatch& watch) {
+    const auto live = watch.progress.lock();
+    return !live || live == progress;
+  });
+}
+
+void Scheduler::SettleGroupWatches(catalog::ExtentId extent, bool loaded, WorkError error) {
+  for (auto it = group_watches_.begin(); it != group_watches_.end();) {
+    const auto progress = it->progress.lock();
+    if (!progress || progress->done()) {
+      it = group_watches_.erase(it);  // its swap ended (SwapProgram::Finished)
+      continue;
+    }
+    const auto found = it->index.find(extent);
+    if (found == it->index.end()) {
+      ++it;
+      continue;
+    }
+    for (GroupWatch::Entry& entry : found->second) {
+      const std::size_t g = entry.group;
+      if (!loaded) {
+        if (it->settled[g] != 2) {
+          it->settled[g] = 2;
+          it->failed = true;
+          progress->MarkFailed(g, error, extent);
+        }
+        continue;
+      }
+      if (it->settled[g] != 0 || entry.counted) continue;
+      const auto view = catalog_.Describe(extent);
+      if (!view || view->state != catalog::ExtentState::kResident ||
+          view->content_generation != entry.expected_gen || view->discarded) {
+        it->settled[g] = 2;
+        it->failed = true;
+        progress->MarkFailed(g, WorkError::kStale, extent);
+        continue;
+      }
+      entry.counted = true;
+      ++it->resident[g];
+      if (it->remaining[g] > 0) --it->remaining[g];
+      progress->UpdateResident(g, it->resident[g]);
+      if (it->remaining[g] == 0) {
+        it->settled[g] = 1;
+        progress->MarkReady(g, it->resident[g]);
+      }
+    }
+    while (it->ready_prefix < it->settled.size() && it->settled[it->ready_prefix] == 1) {
+      ++it->ready_prefix;
+    }
+    if (!it->committed && !it->failed && it->ready_prefix >= progress->commit_after()) {
+      it->committed = true;
+      progress->MarkCommitted(it->ready_prefix);
+    }
+    ++it;
+  }
+}
+
+void Scheduler::SettleLeaseWaiters(catalog::ExtentId extent, Load& load, bool loaded) {
+  for (const catalog::LeaseId lease : load.lease_waiters) {
+    const auto found = held_.find(lease);
+    if (found == held_.end()) continue;
+    Held& held = found->second;
+    const auto at = std::ranges::lower_bound(held.loading, extent, {},
+                                             &std::pair<catalog::ExtentId, std::uint64_t>::first);
+    if (at == held.loading.end() || at->first != extent) continue;
+    const std::uint64_t expected_gen = at->second;
+    held.loading.erase(at);
+    if (held.ending) continue;
+    if (loaded) {
+      if (auto extended = catalog_.ExtendLease(lease, extent, expected_gen); extended) {
+        const auto ins = std::ranges::lower_bound(held.extents, extent);
+        if (ins == held.extents.end() || *ins != extent) {
+          held.extents.insert(ins, extent);
+        }
+      } else {
+        held.failed = true;
+        if (!held.failed_extent.valid()) held.failed_extent = extent;
+      }
+    } else {
+      held.failed = true;
+      if (!held.failed_extent.valid()) held.failed_extent = extent;
+    }
+  }
+}
+
 std::expected<void, WorkError> Scheduler::BeginPageIn(TaskRecord& record, catalog::ExtentId extent,
                                                       const PageSource& source, Bytes limit,
                                                       bool own,
@@ -556,6 +807,7 @@ bool Scheduler::OpenStage(catalog::ExtentId extent, Load& load) {
                                        .zero = true};
         work.count = 1;
         operation.route = CopyRoute();
+        AttachGroupEvent(extent, work);
         operation.device = DeviceCommand{.operation = operation.id, .work = work};
         break;
       }
@@ -575,6 +827,7 @@ bool Scheduler::OpenStage(catalog::ExtentId extent, Load& load) {
         work.count = source.piece_count;
       }
       operation.route = CopyRoute();
+      AttachGroupEvent(extent, work);
       operation.device = DeviceCommand{.operation = operation.id, .work = work};
       break;
     }
@@ -679,6 +932,7 @@ void Scheduler::OnStage(catalog::ExtentId extent, Outcome outcome, std::uint64_t
       }
       Load& again = loads_.at(extent);
       again.failed = true;
+      FailGroupEvent(extent);
       Unwind(extent, again);
       return;
     }
@@ -712,6 +966,7 @@ void Scheduler::OnStage(catalog::ExtentId extent, Outcome outcome, std::uint64_t
 
 void Scheduler::Unwind(catalog::ExtentId extent, Load& load) {
   load.failed = true;
+  FailGroupEvent(extent);
   if (!load.mapped && !load.reuse) {
     EndLoad(extent, false);
     return;
@@ -735,6 +990,9 @@ void Scheduler::EndLoad(catalog::ExtentId extent, bool loaded) {
   base::Check(loaded ? catalog_.CompleteLoad(load.ticket).has_value()
                      : catalog_.FailLoad(load.ticket, true).has_value(),
               "settling a page-in's load");
+  SettlePendingGroupEvents(extent, loaded);
+  SettleLeaseWaiters(extent, load, loaded);
+  SettleGroupWatches(extent, loaded, WorkError::kUnavailable);
   if (load.receipt)
     load.receipt->End(
         false, catalog_.OccupancyOf(catalog_.Describe(extent)->descriptor.domain).Total().value());
@@ -789,6 +1047,9 @@ void Scheduler::QuarantineLoad(catalog::ExtentId extent, Fault fault) {
     slots_.at(*load.slot) = SlotState::kQuarantined;
   }
   base::Check(catalog_.FailLoad(load.ticket, false).has_value(), "quarantining a page-in's load");
+  SettlePendingGroupEvents(extent, false);
+  SettleLeaseWaiters(extent, load, false);
+  SettleGroupWatches(extent, false, WorkError::kUnavailable);
   if (load.receipt)
     load.receipt->End(
         true, catalog_.OccupancyOf(catalog_.Describe(extent)->descriptor.domain).Total().value());

@@ -68,6 +68,35 @@ struct StorageResult {
   std::uint64_t bytes = 0;  // moved, which may be fewer than asked
 };
 
+// Device-waitable completion event for a load group (M6 P5c).
+// `complete` once the group is proven loaded: by the copy lane when the
+// fence recorded after the group's last landed copy completes, or by the
+// scheduler (GroupLoadProgress::MarkReady) once every extent of the group is
+// resident, which covers groups no single copy fence can (fresh scratch,
+// direct reads, copies published before the group was materialized).
+// `failed` once any of its copies or extents failed. A launch waiting on it
+// (LaunchWork::wait_events) is refused if `failed`, needs no wait if
+// `complete`, waits on `fence` if only `recorded`, and is refused otherwise.
+// DeviceService releases the fence once it completes and `waiters == 0`; a
+// waiter counts itself before reading `complete` (both sequentially
+// consistent), so the fence it waits on is never released under it (D-048).
+// `retired`: its owner takes no new waits on an incomplete event.
+struct GroupEvent {
+  providers::FenceId fence{};
+  std::atomic<bool> recorded{false};
+  std::atomic<bool> complete{false};
+  std::atomic<bool> failed{false};
+  std::atomic<std::uint32_t> waiters{0};
+  std::atomic<bool> retired{false};
+
+  void Retire() noexcept { retired.store(true, std::memory_order_release); }
+  // Waitable now: no wait needed (complete) or a recorded fence to wait on.
+  bool ReadyToWait() const noexcept {
+    return (complete.load() || recorded.load(std::memory_order_acquire)) &&
+           !failed.load(std::memory_order_acquire);
+  }
+};
+
 // Device submission lane: copies queued in order on one of the lane's
 // streams, then a fence after them, which the device completion lane
 // watches. A `zero` copy zeroes `size` bytes at `destination` and reads
@@ -84,6 +113,13 @@ struct DeviceWork {
   std::array<DeviceCopy, kMaxDeviceCopies> copies{};
   std::size_t count = 0;
   bool coalesce = false;
+  // When set, DeviceService records a fence after this work (without
+  // coalescing it into another batch) and retains it in `group_event`.
+  std::shared_ptr<GroupEvent> group_event = nullptr;  // NOLINT
+  // Optional: for non-last copies in a multi-extent group (M6 P5c). If this
+  // copy is refused or fails, DeviceService marks this event failed so a later
+  // copy carrying `group_event` can never publish a waitable fence.
+  std::shared_ptr<GroupEvent> group_fail_event = nullptr;  // NOLINT
 };
 
 // Device submission lane, VMM work (D-006, D-033): kMap creates backing
@@ -234,6 +270,9 @@ constexpr JobResult AfterRefusal(providers::ProviderError error, bool queued) {
 struct LaunchWork {
   std::uint32_t stream = 0;  // an index into the lane's streams
   DeviceJob job;
+  // Optional device-waitable group events (M6 P5c): DeviceService waits on
+  // each via execution_.Wait(stream, event->fence) before invoking `job`.
+  std::vector<std::shared_ptr<GroupEvent>> wait_events = {};  // NOLINT
 };
 
 struct DeviceCommand {

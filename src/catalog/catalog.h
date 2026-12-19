@@ -392,6 +392,11 @@ class Catalog {
   // removed content generation is checked before the first lease mutation.
   std::expected<void, CatalogError> RemoveLeaseExtents(
       LeaseId lease, std::span<const std::pair<ExtentId, std::uint64_t>> removed);
+  // Adds one RESIDENT extent at its recorded content generation to a live
+  // lease (M6 P5c: progressive loading leases). Idempotent if the lease
+  // already holds `extent`. Keeps lease extents sorted and unique.
+  std::expected<void, CatalogError> ExtendLease(LeaseId lease, ExtentId extent,
+                                                std::uint64_t content_generation);
 
   // Ends a lease; its extents stay resident (release is not eviction).
   std::expected<void, CatalogError> ReleaseLease(LeaseId lease);

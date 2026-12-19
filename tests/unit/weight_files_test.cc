@@ -436,4 +436,96 @@ TEST_F(WeightFilesTest, ASwapCycleLeavesOneModelsFilesOpen) {
   }
 }
 
+TEST_F(WeightFilesTest, LayerGroupsOrderPreludeLayersWithExpertsAndHead) {
+  namespace fm = llmp::format;
+  const fs::path root = scratch_ / "layer-groups";
+  llmp::test::V1Plan plan;
+  plan.architecture = "toy";
+  plan.container = "safetensors";
+  plan.expert_count = 2;
+  // Intentionally placed out of first-use order in the file to prove
+  // LayerGroups() orders kPrelude -> kLayer 0 -> kLayer 1 -> kHead, with
+  // routed experts grouped with their layer (D-008).
+  plan.groups = {
+      llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kHead,
+                          .resources = {{.name = "output.weight",
+                                         .format = {.encoding = fm::Encoding::kQ8_0,
+                                                    .layout = fm::Layout::kGgmlBlocks,
+                                                    .shape = {.ne = {64, 512, 1, 1}, .rank = 2}}}}},
+      llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kLayer,
+                          .layer = 1,
+                          .resources = {{.name = "blk.1.attn_q.weight",
+                                         .format = {.encoding = fm::Encoding::kQ8_0,
+                                                    .layout = fm::Layout::kGgmlBlocks,
+                                                    .shape = {.ne = {64, 512, 1, 1}, .rank = 2}}}}},
+      llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kLayer,
+                          .layer = 0,
+                          .resources = {{.name = "blk.0.attn_q.weight",
+                                         .format = {.encoding = fm::Encoding::kQ8_0,
+                                                    .layout = fm::Layout::kGgmlBlocks,
+                                                    .shape = {.ne = {64, 512, 1, 1}, .rank = 2}}}}},
+      llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kExpert,
+                          .layer = 0,
+                          .arrays = {{.name = "blk.0.ffn_gate_exps.weight",
+                                      .format = {.encoding = fm::Encoding::kQ8_0,
+                                                 .layout = fm::Layout::kGgmlBlocks,
+                                                 .shape = {.ne = {64, 512, 1, 1}, .rank = 2}}}}},
+      llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kTable,
+                          .resources = {{.name = "token_embd.weight",
+                                         .format = {.encoding = fm::Encoding::kQ8_0,
+                                                    .layout = fm::Layout::kGgmlBlocks,
+                                                    .shape = {.ne = {64, 512, 1, 1}, .rank = 2}},
+                                         .rows = true}}},
+  };
+  fs::create_directories(root);
+  const fs::path artifact_dir = llmp::test::Publish(root, llmp::test::Render(plan));
+
+  en::PagedNode node(
+      en::NodeSettings{.compute_streams = 1, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node.Open());
+  en::PagedWeights weights;
+  ASSERT_TRUE(weights.Open(artifact_dir));
+  std::vector<en::GroupPlace> places(weights.artifact().groups().size(), en::GroupPlace::kDevice);
+  std::vector<en::SlabSpec> slabs;
+  // Place expert groups (indices 3 and 4) as one slab for layer 0.
+  places[3] = en::GroupPlace::kNone;
+  places[4] = en::GroupPlace::kNone;
+  const std::uint64_t stored = weights.artifact().groups()[3].stored.value();
+  slabs.push_back({.first_group = 3, .count = 2, .stride = stored});
+  ASSERT_TRUE(weights.Reserve(node, places, slabs));
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(256 * kExtent)));
+  ASSERT_TRUE(weights.Register(node, 0));
+  node.Run();
+
+  const auto layer_groups = weights.LayerGroups();
+  ASSERT_EQ(layer_groups.size(), 4U);
+  EXPECT_EQ(layer_groups[0].key.phase, en::WeightGroupKey::Phase::kPrelude);
+  EXPECT_EQ(layer_groups[0].extents.size(), 1U);
+  EXPECT_EQ(layer_groups[1].key.phase, en::WeightGroupKey::Phase::kLayer);
+  EXPECT_EQ(layer_groups[1].key.layer, 0U);
+  // Layer 0 dense + layer 0 expert slab share the same layer group (D-008).
+  EXPECT_EQ(layer_groups[1].extents.size(), 2U);
+  EXPECT_EQ(layer_groups[2].key.phase, en::WeightGroupKey::Phase::kLayer);
+  EXPECT_EQ(layer_groups[2].key.layer, 1U);
+  EXPECT_EQ(layer_groups[2].extents.size(), 1U);
+  EXPECT_EQ(layer_groups[3].key.phase, en::WeightGroupKey::Phase::kHead);
+  EXPECT_EQ(layer_groups[3].extents.size(), 1U);
+  for (const auto& group : layer_groups) {
+    for (const auto extent : group.extents) {
+      EXPECT_EQ(weights.GroupOf(extent), group.key);
+    }
+  }
+  EXPECT_FALSE(weights.GroupOf(llmp::catalog::ExtentId{}).has_value());
+  // CheckGroupPlaces checks only the requested subset.
+  ASSERT_TRUE(node.Call(
+      [&]() -> Status {
+        en::PlaceCheck check;
+        weights.CheckGroupPlaces(node.scheduler(), layer_groups[1].extents, check);
+        EXPECT_EQ(check.moved, layer_groups[1].extents.size());
+        return {};
+      },
+      "checking group places"));
+  ASSERT_TRUE(node.TearDown({}));
+}
+
 }  // namespace

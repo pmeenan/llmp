@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <expected>
 #include <format>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -32,6 +33,20 @@ using support::Round;
 
 constexpr std::uint64_t kExtent = kPagedExtent;
 constexpr std::uint64_t kFileAlignment = 4096;
+
+WeightGroupKey GroupKeyFor(const artifact::Group& group) {
+  switch (group.kind) {
+    case artifact::GroupKind::kTable:
+    case artifact::GroupKind::kGlobal:
+      return {.phase = WeightGroupKey::Phase::kPrelude, .layer = 0};
+    case artifact::GroupKind::kLayer:
+    case artifact::GroupKind::kExpert:
+      return {.phase = WeightGroupKey::Phase::kLayer, .layer = group.layer.value_or(0)};
+    case artifact::GroupKind::kHead:
+      return {.phase = WeightGroupKey::Phase::kHead, .layer = 0};
+  }
+  return {.phase = WeightGroupKey::Phase::kPrelude, .layer = 0};
+}
 
 }  // namespace
 
@@ -185,12 +200,13 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
       return Error(std::format("slab {} names groups the artifact does not have", s));
     }
     const std::uint64_t stored = groups[spec.first_group].stored.value();
+    const auto slab_layer = groups[spec.first_group].layer;
     std::vector<std::uint32_t> shard(spec.count);
     std::vector<std::uint64_t> file(spec.count);
     for (std::uint32_t e = 0; e < spec.count; ++e) {
       const std::uint32_t g = spec.first_group + e;
       if (groups[g].kind != artifact::GroupKind::kExpert || groups[g].stored.value() != stored ||
-          place[g] != GroupPlace::kNone || slab_of[g] >= 0) {
+          groups[g].layer != slab_layer || place[g] != GroupPlace::kNone || slab_of[g] >= 0) {
         return Error(std::format("slab {}'s expert groups are not uniform", s));
       }
       const auto range = artifact::ChunkRangeOf(artifact.layout(), {.group = g, .chunk = 0});
@@ -320,6 +336,7 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
                             .group = slabs[s].first_group,
                             .shard = page.shard,
                             .host = false,
+                            .group_key = GroupKeyFor(groups[slabs[s].first_group]),
                             .source = source});
       }
       continue;
@@ -356,8 +373,12 @@ PagedWeights::Status PagedWeights::Reserve(PagedNode& node, std::span<const Grou
                                .allocation_class = host ? node.host_class() : node.device_class()}};
       read_bytes_ += range->length.value();
       extents_.push_back(*extent);
-      sources_.push_back(
-          {.address = address, .group = g, .shard = range->shard, .host = host, .source = source});
+      sources_.push_back({.address = address,
+                          .group = g,
+                          .shard = range->shard,
+                          .host = host,
+                          .group_key = GroupKeyFor(groups[g]),
+                          .source = source});
     }
   }
   return {};
@@ -423,6 +444,20 @@ void PagedWeights::CheckPlaces(const sc::Scheduler& scheduler, PlaceCheck& check
   (void)CheckPlacesImpl(scheduler, check);
 }
 
+void PagedWeights::CheckGroupPlaces(const sc::Scheduler& scheduler,
+                                    std::span<const ExtentId> subset, PlaceCheck& check) const {
+  if (subset.empty()) return;
+  // Sorted once: a group per layer as each lands would otherwise cost
+  // extents x subset per group.
+  std::vector<ExtentId> sorted(subset.begin(), subset.end());
+  std::ranges::sort(sorted);
+  for (std::size_t i = 0; i < extents_.size() && i < sources_.size(); ++i) {
+    if (std::ranges::binary_search(sorted, extents_[i])) {
+      check.Check(scheduler, extents_[i], sources_[i].source);
+    }
+  }
+}
+
 bool PagedWeights::CheckPlacesImpl(const sc::Scheduler& scheduler, PlaceCheck& check) const {
   const auto stamp = scheduler.placement_stamp();
   if (stamp.cacheable() && checked_places_ == stamp) return true;
@@ -454,6 +489,28 @@ std::vector<ExtentId> PagedWeights::ExtentsWhere(
     if (which(sources_[i].group, sources_[i].host)) {
       out.push_back(extents_[i]);
     }
+  }
+  return out;
+}
+
+std::optional<WeightGroupKey> PagedWeights::GroupOf(ExtentId extent) const {
+  for (std::size_t i = 0; i < extents_.size() && i < sources_.size(); ++i) {
+    if (extents_[i] == extent) {
+      return sources_[i].group_key;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<WeightExtentGroup> PagedWeights::LayerGroups() const {
+  std::map<WeightGroupKey, std::vector<ExtentId>> grouped;
+  for (std::size_t i = 0; i < extents_.size() && i < sources_.size(); ++i) {
+    grouped[sources_[i].group_key].push_back(extents_[i]);
+  }
+  std::vector<WeightExtentGroup> out;
+  out.reserve(grouped.size());
+  for (auto& [key, extents] : grouped) {
+    out.push_back(WeightExtentGroup{.key = key, .extents = std::move(extents)});
   }
   return out;
 }

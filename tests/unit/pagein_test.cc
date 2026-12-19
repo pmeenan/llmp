@@ -4146,6 +4146,816 @@ TEST_P(PageInTest, ALandedReadLandsInPieces) {
   EXPECT_EQ(Failed(scheduler_->SetSource(extents_[1], written)), WorkError::kInvalid);
 }
 
+// -------------------------------------------- M6 P5c: grouped swap & loading leases
+
+TEST_P(PageInTest, BuildSwapGroupsOrdersWorkspaceStateLayersAndOther) {
+  Build();
+  const Closure closure = Of({0, 1, 2, 3, 4, 5});
+  const std::vector<ExtentId> workspace{extents_[5]};
+  const std::vector<ExtentId> state{extents_[2], extents_[5]};  // duplicate ignored
+  const std::vector<std::pair<std::string, std::vector<ExtentId>>> layers = {
+      {"layer 0", {extents_[4], extents_[0]}},
+      {"empty", {}},
+      {"layer 1", {extents_[3]}},
+  };
+  const auto groups = llmp::scheduler::BuildSwapGroups(closure, workspace, state, layers);
+  ASSERT_EQ(groups.size(), 5U);
+  EXPECT_EQ(groups[0].name, "workspace");
+  EXPECT_EQ(groups[0].closure.extents.size(), 1U);
+  EXPECT_EQ(groups[0].closure.extents[0].first, extents_[5]);
+  EXPECT_EQ(groups[1].name, "state");
+  EXPECT_EQ(groups[1].closure.extents.size(), 1U);
+  EXPECT_EQ(groups[1].closure.extents[0].first, extents_[2]);
+  EXPECT_EQ(groups[2].name, "layer 0");
+  ASSERT_EQ(groups[2].closure.extents.size(), 2U);
+  EXPECT_EQ(groups[2].closure.extents[0].first, extents_[0]);
+  EXPECT_EQ(groups[2].closure.extents[1].first, extents_[4]);
+  EXPECT_EQ(groups[3].name, "layer 1");
+  EXPECT_EQ(groups[3].closure.extents[0].first, extents_[3]);
+  EXPECT_EQ(groups[4].name, "other");
+  EXPECT_EQ(groups[4].closure.extents[0].first, extents_[1]);
+  // Every extent keeps the exact content generation recorded in `closure`.
+  for (const auto& group : groups) {
+    for (const auto& [extent, gen] : group.closure.extents) {
+      EXPECT_EQ(gen, View(extent).content_generation);
+    }
+  }
+}
+
+TEST_P(PageInTest, SwapProgramMaterializesGroupsInFirstUseOrderAndCommitsEarly) {
+  Build(4, 32, kSize * 16);
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  const Closure in = Of({0, 1, 2, 3});
+  auto groups = llmp::scheduler::BuildSwapGroups(
+      in, std::vector<ExtentId>{extents_[3]}, std::vector<ExtentId>{extents_[2]},
+      std::vector<std::pair<std::string, std::vector<ExtentId>>>{
+          {"layer 0", {extents_[1]}},
+          {"layer 1", {extents_[0]}},
+      });
+  std::vector<std::size_t> ready_order;
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(
+      groups, /*commit_after_groups=*/2, [&](std::size_t index) { ready_order.push_back(index); });
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  // Hold all reads across the 4 extents (4 pieces each) so workspace + state
+  // finish and commit while layers 0 and 1 remain in flight.
+  HoldNext(static_cast<int>(4 * pieces));
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  // Pump until the first two groups' reads (depth-bounded at 8) are queued in
+  // first-use order: workspace (3) then state (2).
+  for (int i = 0; i < 128 && storage_.submitted().size() < 2 * pieces; ++i) {
+    (void)Round();
+  }
+  EXPECT_GE(storage_.submitted().size(), 2 * pieces);
+  if (storage_.submitted().size() >= 2 * pieces) {
+    EXPECT_EQ(storage_.submitted()[0 * pieces].offset, 3U * kSize);
+    EXPECT_EQ(storage_.submitted()[1 * pieces].offset, 2U * kSize);
+    // Release workspace (3) and state (2) first; layers 0 (1) and 1 (0) follow.
+    for (std::size_t r = 0; r < 2 * pieces; ++r) {
+      EXPECT_TRUE(storage_.Release(storage_.submitted()[r].token));
+    }
+    for (int i = 0; i < 128 && !progress->committed(); ++i) {
+      (void)Round();
+    }
+    EXPECT_TRUE(progress->committed());
+    EXPECT_FALSE(done.gone.load());
+    EXPECT_EQ(progress->StatusOf(0).state, llmp::scheduler::GroupState::kReady);
+    EXPECT_EQ(progress->StatusOf(1).state, llmp::scheduler::GroupState::kReady);
+    EXPECT_NE(progress->StatusOf(2).state, llmp::scheduler::GroupState::kReady);
+    EXPECT_NE(progress->StatusOf(3).state, llmp::scheduler::GroupState::kReady);
+    if (progress->StatusOf(0).event != nullptr) {
+      EXPECT_TRUE(progress->StatusOf(0).event->complete.load());
+      EXPECT_TRUE(progress->StatusOf(0).event->ReadyToWait());
+    } else {
+      ADD_FAILURE() << "group 0 event is null";
+    }
+    // Pump until layer 0 (1) and layer 1 (0) submit; verify order too.
+    for (int i = 0; i < 128 && storage_.submitted().size() < 4 * pieces; ++i) {
+      (void)Round();
+    }
+    if (storage_.submitted().size() == 4 * pieces) {
+      EXPECT_EQ(storage_.submitted()[2 * pieces].offset, 1U * kSize);
+      EXPECT_EQ(storage_.submitted()[3 * pieces].offset, 0U * kSize);
+    }
+  }
+  // Always drain before stack-allocated `done`/`report` go out of scope.
+  ReleaseReads();
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_TRUE(progress->done());
+  EXPECT_FALSE(progress->failed());
+  ASSERT_EQ(ready_order.size(), 4U);
+  EXPECT_EQ(ready_order[0], 0U);
+  EXPECT_EQ(ready_order[1], 1U);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(progress->StatusOf(i).state, llmp::scheduler::GroupState::kReady);
+    EXPECT_TRUE(Loaded(i, weights_));
+  }
+  progress->RetireEvents();
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+TEST_P(PageInTest, HoldLoadingLeaseAttachesAtomicallyAndAdmitsOnlyResidentSteps) {
+  Build(kSlots, 32, kSize * 16);
+  // Preload extent 0 so it is resident; extents 1 and 2 remain loading.
+  LoadProgram::Report first;
+  ASSERT_TRUE(scheduler_->Start(1, Load(first, Of({0}))).has_value());
+  Settle();
+  ASSERT_EQ(View(extents_[0]).state, ExtentState::kResident);
+
+  struct LeaseTestReport {
+    llmp::catalog::LeaseId lease;
+    std::optional<WorkError> whole_error;
+    std::optional<WorkError> loading_subset_error;
+    std::optional<llmp::scheduler::OperationId> ready_op;
+    std::optional<llmp::scheduler::OperationId> whole_op;
+    bool failed = false;
+    bool finished = false;
+    int phase = 0;
+    int job_runs = 0;
+  };
+  struct LeaseTestProgram final : llmp::scheduler::TaskProgram {
+    LeaseTestReport& r;
+    Closure full;
+    std::vector<ExtentId> ready_subset;
+    std::vector<ExtentId> loading_subset;
+    LeaseTestProgram(LeaseTestReport& report, Closure f, std::vector<ExtentId> ready,
+                     std::vector<ExtentId> loading)
+        : r(report),
+          full(std::move(f)),
+          ready_subset(std::move(ready)),
+          loading_subset(std::move(loading)) {}
+    llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+      if (ctx.TakeFailure()) r.failed = true;
+      if (r.phase == 0) {
+        auto m = ctx.Materialize(full);
+        if (!m) {
+          r.finished = true;
+          return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+        }
+        auto held = ctx.HoldLoadingLease(full);
+        if (!held) {
+          r.finished = true;
+          return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+        }
+        r.lease = *held;
+        // Whole-lease launch must refuse while extents 1 and 2 are still loading.
+        llmp::scheduler::LaunchWork whole{.stream = 0, .job = [&r = r](auto) {
+                                            ++r.job_runs;
+                                            return JobResult::kQueued;
+                                          }};
+        if (auto res = ctx.SubmitLaunch(r.lease, std::move(whole)); !res) {
+          r.whole_error = res.error();
+        }
+        // Subset touching a loading extent must refuse.
+        llmp::scheduler::LaunchWork not_ready{.stream = 0, .job = [&r = r](auto) {
+                                                ++r.job_runs;
+                                                return JobResult::kQueued;
+                                              }};
+        if (auto res = ctx.SubmitLaunch(r.lease, loading_subset, std::move(not_ready)); !res) {
+          r.loading_subset_error = res.error();
+        }
+        // Subset over ONLY the resident extent must succeed immediately!
+        llmp::scheduler::LaunchWork ok{.stream = 0, .job = [&r = r](auto) {
+                                         ++r.job_runs;
+                                         return JobResult::kQueued;
+                                       }};
+        if (auto res = ctx.SubmitLaunch(r.lease, ready_subset, std::move(ok)); res) {
+          r.ready_op = *res;
+        }
+        r.phase = 1;
+        return llmp::scheduler::Step::Wait();
+      }
+      if (r.phase == 1) {
+        if (ctx.LeaseLoadingCount(r.lease) > 0) return llmp::scheduler::Step::Wait();
+        // Once all loading extents landed and attached, whole-lease launch succeeds.
+        llmp::scheduler::LaunchWork whole{.stream = 0, .job = [&r = r](auto) {
+                                            ++r.job_runs;
+                                            return JobResult::kQueued;
+                                          }};
+        if (auto res = ctx.SubmitLaunch(r.lease, std::move(whole)); res) r.whole_op = *res;
+        r.phase = 2;
+        return llmp::scheduler::Step::Wait();
+      }
+      const auto ended = ctx.EndLease(r.lease);
+      if (ended && *ended == llmp::scheduler::Readiness::kWaiting) {
+        return llmp::scheduler::Step::Wait();
+      }
+      r.finished = true;
+      return llmp::scheduler::Step::Finish(TaskOutcome::kSucceeded);
+    }
+    void Finished(TaskOutcome) override {}
+    void Retired() override {}
+  };
+
+  LeaseTestReport report;
+  auto prog =
+      std::make_unique<LeaseTestProgram>(report, Of({0, 1, 2}), std::vector<ExtentId>{extents_[0]},
+                                         std::vector<ExtentId>{extents_[0], extents_[1]});
+  const std::size_t submitted_before = storage_.submitted().size();
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  HoldNext(static_cast<int>(2 * pieces));
+  ASSERT_TRUE(scheduler_->Start(2, std::move(prog)).has_value());
+  for (int i = 0; i < 128 && storage_.submitted().size() < submitted_before + (2 * pieces); ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(report.phase, 1);
+  EXPECT_EQ(report.whole_error, WorkError::kNotResident);
+  EXPECT_EQ(report.loading_subset_error, WorkError::kNotResident);
+  EXPECT_TRUE(report.ready_op.has_value());
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+  // Release remaining reads: extents 1 and 2 must attach atomically to the lease.
+  ReleaseReads();
+  Settle();
+  EXPECT_TRUE(report.finished);
+  EXPECT_FALSE(report.failed);
+  EXPECT_TRUE(report.whole_op.has_value());
+  EXPECT_EQ(report.job_runs, 2);
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+TEST_P(PageInTest, SwapProgramFailureAfterCommitFaultsGroupAndLoadingLease) {
+  Build(4, 32, kSize * 16);
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  const Closure in = Of({0, 1});
+  auto groups = llmp::scheduler::BuildSwapGroups(
+      in, std::vector<ExtentId>{extents_[0]}, std::vector<ExtentId>{},
+      std::vector<std::pair<std::string, std::vector<ExtentId>>>{
+          {"layer 0", {extents_[1]}},
+      });
+  auto progress =
+      std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, /*commit_after_groups=*/1);
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  // Hold group 0's pieces (succeed) and group 1's pieces (last fails with -EIO).
+  HoldNext(static_cast<int>(pieces));
+  HoldNext(static_cast<int>(pieces - 1));
+  storage_.ScriptNext({.submission = Submission::kAccepted, .result = -EIO, .hold = true});
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  for (int i = 0; i < 128 && storage_.submitted().size() < 2 * pieces; ++i) {
+    (void)Round();
+  }
+  EXPECT_EQ(storage_.submitted().size(), 2 * pieces);
+  // Release group 0 (extent 0) so the swap commits while group 1 is still in flight.
+  for (std::size_t r = 0; r < pieces && r < storage_.submitted().size(); ++r) {
+    EXPECT_TRUE(storage_.Release(storage_.submitted()[r].token));
+  }
+  for (int i = 0; i < 128 && !progress->committed(); ++i) {
+    (void)Round();
+  }
+  EXPECT_TRUE(progress->committed());
+  EXPECT_EQ(View(extents_[0]).state, ExtentState::kResident);
+  EXPECT_EQ(View(extents_[1]).state, ExtentState::kLoading);
+  // Attach a progressive loading lease over [0 (resident), 1 (loading)].
+  struct WatchReport {
+    llmp::catalog::LeaseId lease;
+    bool lease_failed = false;
+    std::optional<WorkError> submit_after_fail;
+    bool done = false;
+    int phase = 0;
+  };
+  struct WatchLease final : llmp::scheduler::TaskProgram {
+    WatchReport& r;
+    Closure full;
+    WatchLease(WatchReport& report, Closure f) : r(report), full(std::move(f)) {}
+    llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+      if (r.phase == 0) {
+        auto held = ctx.HoldLoadingLease(full);
+        if (!held) {
+          r.done = true;
+          return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+        }
+        r.lease = *held;
+        r.phase = 1;
+        return llmp::scheduler::Step::Yield();
+      }
+      if (r.phase == 1) {
+        if (!ctx.LeaseFailed(r.lease)) return llmp::scheduler::Step::Yield();
+        r.lease_failed = true;
+        llmp::scheduler::LaunchWork work{.stream = 0,
+                                         .job = [](auto) { return JobResult::kQueued; }};
+        if (auto res = ctx.SubmitLaunch(r.lease, std::move(work)); !res) {
+          r.submit_after_fail = res.error();
+        }
+        (void)ctx.EndLease(r.lease);
+        r.done = true;
+        return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+      }
+      return llmp::scheduler::Step::Finish(TaskOutcome::kSucceeded);
+    }
+    void Finished(TaskOutcome) override {}
+    void Retired() override {}
+  };
+  WatchReport watch_report;
+  ASSERT_TRUE(scheduler_->Start(2, std::make_unique<WatchLease>(watch_report, in)).has_value());
+  for (int i = 0; i < 32 && watch_report.phase == 0; ++i) {
+    (void)Round();
+  }
+  EXPECT_EQ(watch_report.phase, 1);
+  // Deterministically fail group 1's held read AFTER commit!
+  ReleaseReads();
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kFailed));
+  EXPECT_TRUE(progress->done());
+  EXPECT_TRUE(progress->failed());
+  EXPECT_EQ(progress->StatusOf(0).state, llmp::scheduler::GroupState::kReady);
+  EXPECT_EQ(progress->StatusOf(1).state, llmp::scheduler::GroupState::kFailed);
+  EXPECT_EQ(progress->StatusOf(1).failed_extent, extents_[1]);
+  EXPECT_TRUE(watch_report.done);
+  EXPECT_TRUE(watch_report.lease_failed);
+  EXPECT_EQ(watch_report.submit_after_fail, WorkError::kUnavailable);
+  // Unwinding the resident group 0 leaves the catalog completely clean.
+  EXPECT_EQ(View(extents_[1]).state, ExtentState::kNonresident);
+  llmp::scheduler::ProgramDone evict_done;
+  ASSERT_TRUE(scheduler_
+                  ->Start(3, std::make_unique<llmp::scheduler::EvictProgram>(
+                                 evict_done, std::vector<ExtentId>{extents_[0]}))
+                  .has_value());
+  Settle();
+  EXPECT_EQ(View(extents_[0]).state, ExtentState::kNonresident);
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+TEST_P(PageInTest, LaunchWorkWaitsOnGroupEventAndRetiresFenceCleanly) {
+  Build(kSlots, 32, kSize * 16);
+  const Closure in = Of({0});
+  auto groups = llmp::scheduler::BuildSwapGroups(in, std::vector<ExtentId>{extents_[0]}, {}, {});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  llmp::scheduler::ProgramDone swap_done;
+  llmp::scheduler::SwapReport report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         swap_done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  Settle();
+  ASSERT_TRUE(progress->StatusOf(0).event != nullptr);
+  ASSERT_TRUE(progress->StatusOf(0).event->ReadyToWait());
+  auto event = progress->StatusOf(0).event;
+  struct WaitReport {
+    int ran = 0;
+    TaskOutcome outcome = TaskOutcome::kFailed;
+  };
+  struct WaitProgram final : llmp::scheduler::TaskProgram {
+    WaitReport& report;
+    Closure c;
+    std::shared_ptr<llmp::scheduler::GroupEvent> ev;
+    bool submitted = false;
+    WaitProgram(WaitReport& r, Closure closure, std::shared_ptr<llmp::scheduler::GroupEvent> event)
+        : report(r), c(std::move(closure)), ev(std::move(event)) {}
+    llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+      if (submitted) {
+        report.outcome = ctx.TakeFailure() ? TaskOutcome::kFailed : TaskOutcome::kSucceeded;
+        return llmp::scheduler::Step::Finish(report.outcome);
+      }
+      llmp::scheduler::LaunchWork work{.stream = 0,
+                                       .job =
+                                           [&r = report](auto) {
+                                             ++r.ran;
+                                             return JobResult::kQueued;
+                                           },
+                                       .wait_events = {ev}};
+      if (!ctx.SubmitLaunch(c, std::move(work))) {
+        return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+      }
+      submitted = true;
+      return llmp::scheduler::Step::Wait();
+    }
+    void Finished(TaskOutcome o) override { report.outcome = o; }
+    void Retired() override {}
+  };
+  WaitReport wait_report;
+  ASSERT_TRUE(
+      scheduler_->Start(2, std::make_unique<WaitProgram>(wait_report, in, event)).has_value());
+  Settle();
+  EXPECT_EQ(wait_report.outcome, TaskOutcome::kSucceeded);
+  EXPECT_EQ(wait_report.ran, 1);
+  EXPECT_EQ(event->waiters.load(), 0U);
+  progress->RetireEvents();
+  Settle();
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// A launch that waits on one group event, under `closure`'s own lease.
+struct GroupWaitReport {
+  int ran = 0;
+  std::optional<TaskOutcome> outcome;
+};
+struct GroupWaitProgram final : llmp::scheduler::TaskProgram {
+  GroupWaitReport& report;
+  Closure c;
+  std::shared_ptr<llmp::scheduler::GroupEvent> ev;
+  bool submitted = false;
+  GroupWaitProgram(GroupWaitReport& r, Closure closure,
+                   std::shared_ptr<llmp::scheduler::GroupEvent> event)
+      : report(r), c(std::move(closure)), ev(std::move(event)) {}
+  llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+    if (submitted) {
+      return llmp::scheduler::Step::Finish(ctx.TakeFailure() ? TaskOutcome::kFailed
+                                                             : TaskOutcome::kSucceeded);
+    }
+    llmp::scheduler::LaunchWork work{.stream = 0,
+                                     .job =
+                                         [&r = report](auto) {
+                                           ++r.ran;
+                                           return JobResult::kQueued;
+                                         },
+                                     .wait_events = {ev}};
+    if (!ctx.SubmitLaunch(c, std::move(work))) {
+      return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+    }
+    submitted = true;
+    return llmp::scheduler::Step::Wait();
+  }
+  void Finished(TaskOutcome o) override { report.outcome = o; }
+};
+
+// A workspace group of fresh scratch (mapped, never copied) and a layer
+// group still completes its event, and a consumer waiting on either runs.
+// Each group's fence is released once it completes with no waiter, not
+// held until the progress is destroyed (M6 P5c review).
+TEST_P(PageInTest, GroupEventsCompleteForFreshScratchAndReleaseTheirFences) {
+  Build();
+  const ExtentId scratch =
+      Checked(catalog_.AddExtent({.domain = domain_,
+                                  .memory_class = llmp::catalog::MemoryClass::kScratch,
+                                  .recovery = llmp::catalog::Recovery::kDiscardable,
+                                  .size = Bytes(kSize),
+                                  .content = {}}));
+  PageSource fresh = Source(0, moved_);
+  fresh.fresh = true;
+  ASSERT_TRUE(scheduler_->SetSource(scratch, fresh).has_value());
+  const std::array<ExtentId, 2> both = {scratch, extents_[0]};
+  const Closure in = Checked(catalog_.ClosureOfExtents(both));
+  const auto groups = llmp::scheduler::BuildSwapGroups(
+      in, std::vector<ExtentId>{scratch}, {},
+      std::vector<std::pair<std::string, std::vector<ExtentId>>>{{"layer 0", {extents_[0]}}});
+  ASSERT_EQ(groups.size(), 2U);
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  const std::size_t fences_before = execution_.fences();
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  ASSERT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  for (std::size_t g = 0; g < 2; ++g) {
+    const auto event = progress->StatusOf(g).event;
+    ASSERT_NE(event, nullptr) << g;
+    EXPECT_TRUE(event->complete.load()) << g;
+    EXPECT_FALSE(event->failed.load()) << g;
+  }
+  // No fence is retained for a completed group nobody waits on.
+  EXPECT_EQ(execution_.fences(), fences_before);
+  for (std::size_t g = 0; g < 2; ++g) {
+    const std::array<ExtentId, 1> one = {groups[g].closure.extents.front().first};
+    GroupWaitReport wait_report;
+    ASSERT_TRUE(scheduler_
+                    ->Start(10 + g, std::make_unique<GroupWaitProgram>(
+                                        wait_report, Checked(catalog_.ClosureOfExtents(one)),
+                                        progress->StatusOf(g).event))
+                    .has_value());
+    Settle();
+    EXPECT_EQ(wait_report.ran, 1) << g;
+    EXPECT_EQ(wait_report.outcome, TaskOutcome::kSucceeded) << g;
+  }
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// A group whose copy the device refuses fails its event: no consumer may
+// wait on a fence recorded after a copy that never ran.
+TEST_P(PageInTest, ARefusedGroupCopyFailsItsEvent) {
+  Build();
+  const Closure in = Of({0});
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(in, std::vector<ExtentId>{extents_[0]}, {}, {});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  execution_.FailNextCopy(ProviderError::kFailed);
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kFailed));
+  const auto event = progress->StatusOf(0).event;
+  ASSERT_NE(event, nullptr);
+  EXPECT_TRUE(event->failed.load());
+  EXPECT_FALSE(event->ReadyToWait());
+  EXPECT_TRUE(progress->done());
+  EXPECT_FALSE(progress->committed());
+  EXPECT_EQ(View(extents_[0]).state, ExtentState::kNonresident);
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// A swap cancelled while its groups load still finishes its progress: the
+// groups it never made ready are failed and `done` is signalled, so a
+// driver waiting on the commit wake is never left waiting.
+TEST_P(PageInTest, ACancelledGroupedSwapFinishesItsProgress) {
+  Build(4, 32, kSize * 16);
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  const Closure in = Of({0, 1});
+  const auto groups = llmp::scheduler::BuildSwapGroups(
+      in, std::vector<ExtentId>{extents_[0]}, {},
+      std::vector<std::pair<std::string, std::vector<ExtentId>>>{{"layer 0", {extents_[1]}}});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 2);
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  HoldNext(static_cast<int>(2 * pieces));
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  for (int i = 0; i < 128 && storage_.submitted().size() < 2 * pieces; ++i) {
+    (void)Round();
+  }
+  ASSERT_TRUE(scheduler_->Cancel(1));
+  ReleaseReads();
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_TRUE(progress->done());
+  EXPECT_FALSE(progress->committed());
+  EXPECT_TRUE(progress->failed());
+  for (std::size_t g = 0; g < 2; ++g) {
+    EXPECT_NE(progress->StatusOf(g).state, llmp::scheduler::GroupState::kPending) << g;
+    EXPECT_NE(progress->StatusOf(g).state, llmp::scheduler::GroupState::kLoading) << g;
+  }
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// A loading lease's still-loading extents count as held: an eviction's
+// AwaitRelease waits for it, and the request's lease is not replaced or
+// shrunk while any extent is still to attach (it would attach past what
+// the replacement named).
+TEST_P(PageInTest, ALoadingLeaseHoldsItsLoadingExtents) {
+  Build(kSlots, 32, kSize * 16);
+  LoadProgram::Report first;
+  ASSERT_TRUE(scheduler_->Start(1, Load(first, Of({0}))).has_value());
+  Settle();
+  ASSERT_EQ(View(extents_[0]).state, ExtentState::kResident);
+  struct HolderState {
+    Closure full;
+    llmp::catalog::LeaseId lease;
+    bool end = false;
+    int phase = 0;
+  };
+  struct Holder final : llmp::scheduler::TaskProgram {
+    HolderState& s;
+    explicit Holder(HolderState& state) : s(state) {}
+    llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+      if (s.phase == 0) {
+        if (!ctx.Materialize(s.full)) return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+        auto held = ctx.HoldLoadingLease(s.full);
+        if (!held) return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+        s.lease = *held;
+        s.phase = 1;
+      }
+      if (!s.end) return llmp::scheduler::Step::Yield();
+      const auto ended = ctx.EndLease(s.lease);
+      if (ended && *ended == llmp::scheduler::Readiness::kWaiting) {
+        return llmp::scheduler::Step::Wait();
+      }
+      return llmp::scheduler::Step::Finish(TaskOutcome::kSucceeded);
+    }
+  };
+  struct AwaiterReport {
+    ExtentId extent;
+    std::optional<llmp::scheduler::Readiness> first;
+    bool finished = false;
+  };
+  struct Awaiter final : llmp::scheduler::TaskProgram {
+    AwaiterReport& r;
+    explicit Awaiter(AwaiterReport& report) : r(report) {}
+    llmp::scheduler::Step Advance(llmp::scheduler::TaskContext& ctx) override {
+      const auto ready = ctx.AwaitRelease(std::span(&r.extent, 1));
+      if (!ready) return llmp::scheduler::Step::Finish(TaskOutcome::kFailed);
+      if (!r.first) r.first = *ready;
+      if (*ready == llmp::scheduler::Readiness::kWaiting) return llmp::scheduler::Step::Wait();
+      r.finished = true;
+      return llmp::scheduler::Step::Finish(TaskOutcome::kSucceeded);
+    }
+  };
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  HolderState held{.full = Of({0, 1}), .lease = {}, .end = false, .phase = 0};
+  HoldNext(static_cast<int>(pieces));
+  ASSERT_TRUE(scheduler_->Start(2, std::make_unique<Holder>(held)).has_value());
+  for (int i = 0; i < 64 && held.phase == 0; ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(held.phase, 1);
+  ASSERT_EQ(View(extents_[1]).state, ExtentState::kLoading);
+  EXPECT_EQ(Failed(scheduler_->ReplaceRequestLease(2, held.lease, Of({0}))), WorkError::kBusy);
+  const std::array<std::pair<ExtentId, std::uint64_t>, 1> removed = {
+      std::pair{extents_[0], View(extents_[0]).content_generation}};
+  EXPECT_EQ(Failed(scheduler_->RemoveRequestExtents(2, held.lease, removed)), WorkError::kBusy);
+  AwaiterReport waiting{.extent = extents_[1], .first = std::nullopt, .finished = false};
+  ASSERT_TRUE(scheduler_->Start(3, std::make_unique<Awaiter>(waiting)).has_value());
+  for (int i = 0; i < 8; ++i) {
+    (void)Round();
+  }
+  EXPECT_EQ(waiting.first, llmp::scheduler::Readiness::kWaiting);
+  EXPECT_FALSE(waiting.finished);
+  ReleaseReads();
+  for (int i = 0; i < 64 && View(extents_[1]).state != ExtentState::kResident; ++i) {
+    (void)Round();
+  }
+  EXPECT_FALSE(waiting.finished);
+  held.end = true;
+  Settle();
+  EXPECT_TRUE(waiting.finished);
+  EXPECT_EQ(View(extents_[1]).leases, 0U);
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// Regression (M6 P5c review): a grouped swap whose group returns kWaiting
+// because an incoming extent is kEvicting must retry that group once the
+// eviction completes instead of advancing past it permanently.
+TEST_P(PageInTest, SwapProgramRetriesGroupWaitingOnIncomingEviction) {
+  Build(4, 32, kSize * 16);
+  LoadProgram::Report loaded;
+  ASSERT_TRUE(scheduler_->Start(1, Load(loaded, Of({0, 1}))).has_value());
+  Settle();
+  ASSERT_EQ(View(extents_[0]).state, ExtentState::kResident);
+  ASSERT_EQ(View(extents_[1]).state, ExtentState::kResident);
+  // Start evicting extent 0 and step only the scheduler so its unmap is in
+  // flight (kEvicting) when the grouped swap begins.
+  EvictProgram::Report evicted;
+  ASSERT_TRUE(scheduler_->Start(2, Evicting(evicted, {extents_[0]})).has_value());
+  (void)scheduler_->Turn();
+  ASSERT_EQ(View(extents_[0]).state, ExtentState::kEvicting);
+  const Closure in = Of({0, 1});
+  const auto groups = llmp::scheduler::BuildSwapGroups(
+      in, std::vector<ExtentId>{extents_[0]}, {},
+      std::vector<std::pair<std::string, std::vector<ExtentId>>>{{"layer 0", {extents_[1]}}});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 2);
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(3, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  (void)scheduler_->Turn();
+  // Drain eviction + retried group 0 load + swap completion.
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_TRUE(progress->done());
+  EXPECT_FALSE(progress->failed());
+  EXPECT_TRUE(progress->committed());
+  EXPECT_EQ(report.groups_committed, 2U);
+  EXPECT_EQ(progress->StatusOf(0).state, llmp::scheduler::GroupState::kReady);
+  EXPECT_EQ(progress->StatusOf(1).state, llmp::scheduler::GroupState::kReady);
+  EXPECT_TRUE(Loaded(0, weights_));
+  EXPECT_TRUE(Loaded(1, weights_));
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// Regression (M6 P5c review): in a multi-extent group, if the first copy is
+// refused and the last copy is accepted, the group's event must fail and never
+// publish a waitable or complete fence.
+TEST_P(PageInTest, MultiExtentGroupFirstCopyRefusedFailsEvent) {
+  Build(4, 32, kSize * 16);
+  const std::size_t pieces = kSize / (16ULL * 1024);
+  const Closure in = Of({0, 1});
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(in, std::vector<ExtentId>{extents_[0], extents_[1]}, {}, {});
+  ASSERT_EQ(groups.size(), 1U);
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  HoldNext(static_cast<int>(2 * pieces));
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(1, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  for (int i = 0; i < 128 && storage_.submitted().size() < 2 * pieces; ++i) {
+    (void)Round();
+  }
+  ASSERT_EQ(storage_.submitted().size(), 2 * pieces);
+  // Refuse only the FIRST copy; the second copy will be accepted.
+  execution_.FailNextCopy(ProviderError::kFailed);
+  ReleaseReads();
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kFailed));
+  const auto event = progress->StatusOf(0).event;
+  ASSERT_NE(event, nullptr);
+  EXPECT_TRUE(event->failed.load());
+  EXPECT_FALSE(event->ReadyToWait());
+  EXPECT_FALSE(event->complete.load());
+  EXPECT_TRUE(progress->done());
+  EXPECT_TRUE(progress->failed());
+  EXPECT_FALSE(progress->committed());
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
+// Regression (M6 P5c review): submit LaunchWork with wait_events while the
+// GroupEvent fence is recorded and still pending (before copy completion),
+// exercising DeviceService::Run's execution_.Wait path and clean retirement.
+TEST_P(CopyLaneTest, LaunchWorkWaitsOnPendingGroupEventBeforeCopyCompletes) {
+  Build(4, 32, kSize * 16, llmp::providers::kNoCoalescing, /*copy=*/true);
+  // Preload anchor extent 1 so LaunchWork can lease resident backing while
+  // extent 0's copy fence is still pending on copy_lane_.
+  LoadProgram::Report anchor;
+  ASSERT_TRUE(scheduler_->Start(1, Load(anchor, Of({1}))).has_value());
+  Settle();
+  const Closure anchor_closure = Of({1});
+  const Closure in = Of({0});
+  const auto groups =
+      llmp::scheduler::BuildSwapGroups(in, std::vector<ExtentId>{extents_[0]}, {}, {});
+  auto progress = std::make_shared<llmp::scheduler::GroupLoadProgress>(groups, 1);
+  const std::size_t fences_before = execution_.fences();
+  llmp::scheduler::ProgramDone done;
+  llmp::scheduler::SwapReport report;
+  ASSERT_TRUE(
+      scheduler_
+          ->Start(2, std::make_unique<llmp::scheduler::SwapProgram>(
+                         done, std::vector<ExtentId>{}, in, /*handoff=*/false, report,
+                         std::vector<ExtentId>{}, Closure{},
+                         std::shared_ptr<llmp::scheduler::EvictionReceipt>{}, groups, progress))
+          .has_value());
+  // Advance scheduler, storage, and copy submission, but do NOT run
+  // copy_lane_->CompletionTurn() yet so the copy fence remains pending.
+  std::shared_ptr<llmp::scheduler::GroupEvent> event;
+  for (int i = 0; i < 128; ++i) {
+    (void)scheduler_->Turn();
+    if (backing_lane_ != nullptr) (void)backing_lane_->Turn();
+    (void)storage_lane_->Turn(false);
+    (void)copy_lane_->SubmissionTurn();
+    event = progress->StatusOf(0).event;
+    if (event && event->recorded.load(std::memory_order_acquire)) break;
+  }
+  ASSERT_NE(event, nullptr);
+  ASSERT_TRUE(event->recorded.load(std::memory_order_acquire));
+  ASSERT_FALSE(event->complete.load(std::memory_order_acquire));
+  ASSERT_FALSE(event->failed.load(std::memory_order_acquire));
+  EXPECT_GT(execution_.fences(), fences_before);
+  // Submit LaunchWork waiting on the still-pending fence.
+  GroupWaitReport wait_report;
+  ASSERT_TRUE(
+      scheduler_->Start(3, std::make_unique<GroupWaitProgram>(wait_report, anchor_closure, event))
+          .has_value());
+  // Run device_lane_ submission + completion without completing copy_lane_:
+  // DeviceService::Run must call execution_.Wait(stream, event->fence) while
+  // the copy fence is still pending, so device_lane_'s own fence cannot finish
+  // until copy_lane_'s fence completes.
+  for (int i = 0; i < 32; ++i) {
+    (void)scheduler_->Turn();
+    (void)device_lane_->SubmissionTurn();
+    (void)device_lane_->CompletionTurn();
+    (void)scheduler_->Turn();
+    if (wait_report.ran == 1) break;
+  }
+  EXPECT_EQ(wait_report.ran, 1);
+  EXPECT_FALSE(wait_report.outcome.has_value());
+  EXPECT_EQ(event->waiters.load(), 0U);
+  // Copy fence is still alive until copy_lane_->CompletionTurn() observes it.
+  EXPECT_GT(execution_.fences(), fences_before);
+  Settle();
+  ASSERT_TRUE(done.gone.load());
+  EXPECT_EQ(done.outcome.load(), static_cast<int>(TaskOutcome::kSucceeded));
+  EXPECT_EQ(wait_report.outcome, TaskOutcome::kSucceeded);
+  EXPECT_TRUE(event->complete.load());
+  EXPECT_EQ(execution_.fences(), fences_before);
+  EXPECT_TRUE(scheduler_->CheckInvariants().has_value());
+}
+
 INSTANTIATE_TEST_SUITE_P(VmmWork, PageInTest, ::testing::Bool(), [](const auto& info) {
   return info.param ? std::string("OnAVmmLane") : std::string("OnTheDeviceLane");
 });

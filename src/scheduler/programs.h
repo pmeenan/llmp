@@ -46,6 +46,7 @@
 #include "catalog/catalog.h"
 #include "memory/materialize.h"
 #include "scheduler/commands.h"
+#include "scheduler/group_load.h"
 #include "scheduler/scheduler.h"
 
 namespace llmp::scheduler {
@@ -247,10 +248,12 @@ class EvictProgram final : public EvictingProgram {
 // by the poster once the Done is gone.
 struct SwapReport {
   std::chrono::steady_clock::time_point started;
-  std::chrono::steady_clock::time_point evicted;  // every eviction ended (or parked)
-  std::chrono::steady_clock::time_point loaded;   // the incoming closure resident
-  std::uint64_t evictions = 0;                    // extents resident when it began
-  std::uint64_t loads = 0;                        // closure extents nonresident then
+  std::chrono::steady_clock::time_point evicted;    // every eviction ended (or parked)
+  std::chrono::steady_clock::time_point committed;  // commit_after groups resident (M6 P5c)
+  std::chrono::steady_clock::time_point loaded;     // the incoming closure resident
+  std::uint64_t evictions = 0;                      // extents resident when it began
+  std::uint64_t loads = 0;                          // closure extents nonresident then
+  std::uint64_t groups_committed = 0;               // groups ready when commit fired
   // Requests the node ended before the swap because they held outgoing
   // extents (a swap asked for between a request's steps, paged_node.h).
   std::uint64_t requests_ended = 0;
@@ -265,16 +268,20 @@ class SwapProgram final : public EvictingProgram {
  public:
   SwapProgram(ProgramDone& done, std::vector<catalog::ExtentId> out, catalog::Closure in,
               bool handoff, SwapReport& report, std::vector<catalog::ExtentId> release = {},
-              catalog::Closure weights = {}, std::shared_ptr<EvictionReceipt> receipt = {})
+              catalog::Closure weights = {}, std::shared_ptr<EvictionReceipt> receipt = {},
+              std::vector<LoadGroup> groups = {}, std::shared_ptr<GroupLoadProgress> progress = {})
       : EvictingProgram(done, std::move(out),
                         scheduler::EvictOptions{.handoff = handoff, .receipt = std::move(receipt)},
                         std::move(release)),
         in_(std::move(in)),
         weights_(std::move(weights)),
-        report_(report) {}
+        report_(report),
+        groups_(std::move(groups)),
+        progress_(std::move(progress)) {}
 
   scheduler::Step Advance(scheduler::TaskContext& context) override {
     if (context.TakeFailure()) {
+      FailGroups(context, scheduler::WorkError::kUnavailable);
       return scheduler::Step::Finish(scheduler::TaskOutcome::kFailed);
     }
     if (!started_) {
@@ -284,14 +291,30 @@ class SwapProgram final : public EvictingProgram {
         if (!view || view->content_generation != generation ||
             !catalog::Catalog::Evictable(*view) ||
             view->descriptor.memory_class != catalog::MemoryClass::kWeights ||
-            view->descriptor.recovery != catalog::Recovery::kFromArtifact)
+            view->descriptor.recovery != catalog::Recovery::kFromArtifact) {
+          FailGroups(context, scheduler::WorkError::kBusy);
           return Fail(scheduler::WorkError::kBusy);
+        }
       }
-      for (const auto& [extent, generation] : in_.extents) {
-        const auto view = context.catalog().Describe(extent);
-        if (!view || view->content_generation != generation || view->discarded ||
-            view->state == catalog::ExtentState::kQuarantined)
+      const auto validate_closure = [&](const catalog::Closure& closure) -> bool {
+        for (const auto& [extent, generation] : closure.extents) {
+          const auto view = context.catalog().Describe(extent);
+          if (!view || view->content_generation != generation || view->discarded ||
+              view->state == catalog::ExtentState::kQuarantined) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!validate_closure(in_)) {
+        FailGroups(context, scheduler::WorkError::kBusy);
+        return Fail(scheduler::WorkError::kBusy);
+      }
+      for (const LoadGroup& group : groups_) {
+        if (!validate_closure(group.closure)) {
+          FailGroups(context, scheduler::WorkError::kBusy);
           return Fail(scheduler::WorkError::kBusy);
+        }
       }
       started_ = true;
       report_.started = std::chrono::steady_clock::now();
@@ -303,32 +326,219 @@ class SwapProgram final : public EvictingProgram {
       evicted_all_ = true;
       report_.evicted = std::chrono::steady_clock::now();
       report_.evictions = evicted();
-      for (const auto& [extent, generation] : in_.extents) {
-        report_.loads +=
-            context.catalog().Describe(extent).value().state == catalog::ExtentState::kResident ? 0
-                                                                                                : 1;
+      if (groups_.empty()) {
+        for (const auto& [extent, generation] : in_.extents) {
+          (void)generation;
+          report_.loads +=
+              context.catalog().Describe(extent).value().state == catalog::ExtentState::kResident
+                  ? 0
+                  : 1;
+        }
+      } else {
+        for (const LoadGroup& group : groups_) {
+          for (const auto& [extent, generation] : group.closure.extents) {
+            (void)generation;
+            report_.loads +=
+                context.catalog().Describe(extent).value().state == catalog::ExtentState::kResident
+                    ? 0
+                    : 1;
+          }
+        }
       }
     }
-    const auto ready = context.Materialize(in_);
-    if (!ready) {
-      if (ready.error() == scheduler::WorkError::kBusy) {
-        return scheduler::Step::Yield();
+    if (groups_.empty()) {
+      const auto ready = context.Materialize(in_);
+      if (!ready) {
+        if (ready.error() == scheduler::WorkError::kBusy) {
+          return scheduler::Step::Yield();
+        }
+        return Fail(ready.error());
       }
-      return Fail(ready.error());
+      if (*ready == scheduler::Readiness::kWaiting) {
+        return scheduler::Step::Wait();
+      }
+      report_.committed = std::chrono::steady_clock::now();
+      report_.loaded = report_.committed;
+      return scheduler::Step::Finish(scheduler::TaskOutcome::kSucceeded);
     }
-    if (*ready == scheduler::Readiness::kWaiting) {
-      return scheduler::Step::Wait();
+    return AdvanceGrouped(context);
+  }
+
+  // However it ends (a failed eviction, cancellation, a refused start), its
+  // progress ends too: the groups it did not make ready fail and `done` is
+  // signalled, so no driver waits on the commit wake for a swap that is gone.
+  void Finished(scheduler::TaskOutcome outcome) override {
+    if (progress_ && !progress_->done()) {
+      for (std::size_t i = 0; i < groups_.size(); ++i) {
+        if (progress_->StatusOf(i).state != GroupState::kReady) {
+          progress_->MarkFailed(i, outcome == scheduler::TaskOutcome::kCancelled
+                                       ? scheduler::WorkError::kClosed
+                                       : scheduler::WorkError::kUnavailable);
+        }
+      }
+      progress_->MarkAllDone();
     }
-    report_.loaded = std::chrono::steady_clock::now();
-    return scheduler::Step::Finish(scheduler::TaskOutcome::kSucceeded);
+    EvictingProgram::Finished(outcome);
   }
 
  private:
+  void FailGroups(scheduler::TaskContext& context, scheduler::WorkError fallback,
+                  std::optional<std::size_t> group_hint = std::nullopt) {
+    if (!progress_) return;
+    context.UnwatchGroups(progress_);
+    bool marked_hint = false;
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+      const GroupState state = progress_->StatusOf(i).state;
+      if (state == GroupState::kReady || state == GroupState::kFailed) continue;
+      for (const auto& [extent, generation] : groups_[i].closure.extents) {
+        const auto view = context.catalog().Describe(extent);
+        if (!view || view->state == catalog::ExtentState::kQuarantined ||
+            view->state == catalog::ExtentState::kNonresident ||
+            view->content_generation != generation || view->discarded) {
+          progress_->MarkFailed(i, fallback, extent);
+          if (group_hint && *group_hint == i) marked_hint = true;
+          break;
+        }
+      }
+    }
+    if (!marked_hint && group_hint && *group_hint < groups_.size()) {
+      const GroupState state = progress_->StatusOf(*group_hint).state;
+      if (state != GroupState::kReady && state != GroupState::kFailed) {
+        progress_->MarkFailed(*group_hint, fallback);
+      }
+    }
+    // Never leave any non-ready group stuck kPending/kLoading after `done`.
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+      const GroupState state = progress_->StatusOf(i).state;
+      if (state != GroupState::kReady && state != GroupState::kFailed) {
+        progress_->MarkFailed(i, fallback);
+      }
+    }
+    progress_->MarkAllDone();
+  }
+
+  void PollGroups(scheduler::TaskContext& context) {
+    if (!progress_) return;
+    std::size_t ready_prefix = 0;
+    bool prefix_open = true;
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+      const GroupStatus status = progress_->StatusOf(i);
+      if (status.state == GroupState::kReady) {
+        if (prefix_open) ++ready_prefix;
+        continue;
+      }
+      if (status.state == GroupState::kFailed) {
+        prefix_open = false;
+        continue;
+      }
+      std::size_t resident = 0;
+      for (const auto& [extent, generation] : groups_[i].closure.extents) {
+        const auto view = context.catalog().Describe(extent);
+        if (view && view->state == catalog::ExtentState::kResident &&
+            view->content_generation == generation && !view->discarded) {
+          ++resident;
+        }
+      }
+      progress_->UpdateResident(i, resident);
+      if (resident == groups_[i].closure.extents.size()) {
+        progress_->MarkReady(i, resident);
+        if (prefix_open) ++ready_prefix;
+      } else {
+        prefix_open = false;
+      }
+    }
+    if (!committed_ && !progress_->failed() && ready_prefix >= progress_->commit_after()) {
+      committed_ = true;
+      progress_->MarkCommitted(ready_prefix);
+    }
+  }
+
+  scheduler::Step AdvanceGrouped(scheduler::TaskContext& context) {
+    if (group_done_.empty()) {
+      group_done_.assign(groups_.size(), false);
+    }
+    if (progress_ && !watching_) {
+      watching_ = true;
+      context.WatchGroups(groups_, progress_);
+    }
+    bool waiting = false;
+    // Retry every unresolved group on each wake: a group that returned
+    // kWaiting for an incoming extent's eviction must be materialized again
+    // once that eviction finishes (pagein.cc:311).
+    for (std::size_t g = 0; g < groups_.size(); ++g) {
+      if (group_done_[g]) continue;
+      std::shared_ptr<GroupEvent> event;
+      if (progress_) {
+        event = progress_->StatusOf(g).event;
+        if (!event) {
+          event = std::make_shared<GroupEvent>();
+          progress_->SetEvent(g, event);
+        }
+        progress_->MarkLoading(g);
+      }
+      const auto ready = context.MaterializeGroup(groups_[g].closure, event);
+      if (!ready) {
+        if (ready.error() == scheduler::WorkError::kBusy) {
+          PollGroups(context);
+          return waiting ? scheduler::Step::Wait() : scheduler::Step::Yield();
+        }
+        FailGroups(context, ready.error(), g);
+        return Fail(ready.error());
+      }
+      if (*ready == scheduler::Readiness::kReady) {
+        group_done_[g] = true;
+      } else {
+        waiting = true;
+      }
+    }
+    PollGroups(context);
+    bool all_ready = true;
+    bool needs_rematerialize = false;
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+      if (!group_done_[i]) {
+        all_ready = false;
+        continue;
+      }
+      for (const auto& [extent, generation] : groups_[i].closure.extents) {
+        const auto view = context.catalog().Describe(extent);
+        if (!view || view->state != catalog::ExtentState::kResident ||
+            view->content_generation != generation || view->discarded) {
+          group_done_[i] = false;
+          all_ready = false;
+          needs_rematerialize = true;
+          break;
+        }
+      }
+    }
+    if (!all_ready) {
+      return (needs_rematerialize && !waiting) ? scheduler::Step::Yield()
+                                               : scheduler::Step::Wait();
+    }
+    report_.loaded = std::chrono::steady_clock::now();
+    if (progress_) {
+      context.UnwatchGroups(progress_);
+      if (!progress_->committed()) {
+        progress_->MarkCommitted(groups_.size());
+      }
+      const auto [committed_at, groups_committed] = progress_->CommitRecord();
+      report_.committed = committed_at;
+      report_.groups_committed = groups_committed;
+      committed_ = true;
+      progress_->MarkAllDone();
+    }
+    return scheduler::Step::Finish(scheduler::TaskOutcome::kSucceeded);
+  }
+
   catalog::Closure in_;
   catalog::Closure weights_;
   SwapReport& report_;
+  std::vector<LoadGroup> groups_;
+  std::shared_ptr<GroupLoadProgress> progress_;
+  std::vector<bool> group_done_;
+  bool watching_ = false;
   bool started_ = false;
   bool evicted_all_ = false;
+  bool committed_ = false;
 };
 
 // Between a request's driver (the thread that drives the node) and its task

@@ -115,6 +115,26 @@ enum class GroupPlace : std::uint8_t {
   kHost,    // a region of the host reservation, read there directly
 };
 
+// First-use layer group for a weight extent (M6 P5c; D-008).
+// Dense kLayer and all kExpert (including slab pages) of layer `l` share
+// (kLayer, l) so prefill has every routed expert for layer `l` before that
+// layer runs. Tables and globals precede layer 0; head follows the last layer.
+struct WeightGroupKey {
+  enum class Phase : std::uint8_t {
+    kPrelude,  // kTable, kGlobal
+    kLayer,    // kLayer and kExpert of `layer`
+    kHead,     // kHead
+  };
+  Phase phase = Phase::kPrelude;
+  std::uint32_t layer = 0;  // meaningful iff phase == kLayer
+  auto operator<=>(const WeightGroupKey&) const = default;
+};
+
+struct WeightExtentGroup {
+  WeightGroupKey key{};
+  std::vector<catalog::ExtentId> extents;
+};
+
 class PagedWeights {
  public:
   using Status = engine::Status;
@@ -156,6 +176,10 @@ class PagedWeights {
   // there (D-090), to `check`. On the scheduler's thread. A successful
   // weight-only scan is reused while that scheduler's placement stamp matches.
   void CheckPlaces(const scheduler::Scheduler& scheduler, PlaceCheck& check) const;
+  // Checks only the extents in `subset` that belong to these weights (M6 P5c:
+  // per-group validation as each layer group lands). On the scheduler's thread.
+  void CheckGroupPlaces(const scheduler::Scheduler& scheduler,
+                        std::span<const catalog::ExtentId> subset, PlaceCheck& check) const;
   // Frees the reservations (their extents must have been evicted).
   Status Release(providers::VmmProvider& memory);
 
@@ -181,6 +205,13 @@ class PagedWeights {
   // host; a slab page's group is its layer's first).
   std::vector<catalog::ExtentId> ExtentsWhere(
       const std::function<bool(std::uint32_t group, bool host)>& which) const;
+  // The first-use layer group key recorded for `extent` at Reserve (M6 P5c),
+  // or nullopt if `extent` does not belong to these weights.
+  std::optional<WeightGroupKey> GroupOf(catalog::ExtentId extent) const;
+  // All weight extents grouped by WeightGroupKey in first-use order
+  // (kPrelude, then kLayer 0..L-1, then kHead), preserving file order within
+  // each group (RE-026, D-008).
+  std::vector<WeightExtentGroup> LayerGroups() const;
   // Exact reserved device pages touched by a consumed byte interval. The
   // caller supplies paid storage; failure leaves it untouched. This is source
   // geometry only, not residency or current-generation permission.
@@ -203,6 +234,7 @@ class PagedWeights {
     std::uint32_t group = 0;
     std::uint32_t shard = 0;
     bool host = false;
+    WeightGroupKey group_key{};
     scheduler::PageSource source;
   };
   // Shared with the shards' openers, which the node keeps.

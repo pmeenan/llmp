@@ -1700,4 +1700,43 @@ TEST_F(CatalogInvariantTest, SharedBlockBooksThatDriftAreNamed) {
   EXPECT_THAT(Violation(), ::testing::HasSubstr("mapped at 1 alias places but its state is"));
 }
 
+// M6 P5c: progressive loading leases add resident extents incrementally.
+TEST_F(CatalogTest, ExtendLeaseAddsResidentSortedUniqueAndRejectsInvalid) {
+  const ExtentId a = Weights(0);
+  const ExtentId b = Weights(1);
+  const ExtentId c = Weights(2);
+  Load(a);
+  Load(c);
+  // Empty initial lease is valid and grows as extents land.
+  const LeaseId lease = catalog_.AcquireLease(Closure{}).value();
+  EXPECT_TRUE(catalog_.LeaseExtents(lease).empty());
+  const std::uint64_t gen_a = catalog_.Describe(a).value().content_generation;
+  const std::uint64_t gen_b = catalog_.Describe(b).value().content_generation;
+  const std::uint64_t gen_c = catalog_.Describe(c).value().content_generation;
+  // Insert out of order: stays sorted and unique.
+  ASSERT_TRUE(catalog_.ExtendLease(lease, c, gen_c).has_value());
+  ASSERT_TRUE(catalog_.ExtendLease(lease, a, gen_a).has_value());
+  ASSERT_TRUE(catalog_.ExtendLease(lease, a, gen_a).has_value());  // idempotent
+  const auto held = catalog_.LeaseExtents(lease);
+  ASSERT_EQ(held.size(), 2U);
+  EXPECT_EQ(held[0], a);
+  EXPECT_EQ(held[1], c);
+  EXPECT_EQ(catalog_.Describe(a).value().leases, 1U);
+  EXPECT_EQ(catalog_.Describe(c).value().leases, 1U);
+  EXPECT_TRUE(catalog_.CheckInvariants().has_value());
+  // Nonresident, stale, unknown lease, unknown extent are rejected without mutation.
+  EXPECT_EQ(Failed(catalog_.ExtendLease(lease, b, gen_b)), CatalogError::kNotResident);
+  const auto loading = catalog_.BeginLoad(b, kBudget).value();
+  EXPECT_EQ(Failed(catalog_.ExtendLease(lease, b, gen_b)), CatalogError::kNotResident);
+  ASSERT_TRUE(catalog_.CompleteLoad(loading).has_value());
+  EXPECT_EQ(Failed(catalog_.ExtendLease(lease, b, gen_b + 1)), CatalogError::kStaleContent);
+  EXPECT_EQ(Failed(catalog_.ExtendLease(LeaseId{}, b, gen_b)), CatalogError::kUnknownId);
+  EXPECT_EQ(Failed(catalog_.ExtendLease(lease, ExtentId{}, 1)), CatalogError::kUnknownId);
+  EXPECT_EQ(catalog_.LeaseExtents(lease).size(), 2U);
+  ASSERT_TRUE(catalog_.ExtendLease(lease, b, gen_b).has_value());
+  EXPECT_EQ(catalog_.LeaseExtents(lease).size(), 3U);
+  ASSERT_TRUE(catalog_.ReleaseLease(lease).has_value());
+  EXPECT_TRUE(catalog_.CheckInvariants().has_value());
+}
+
 }  // namespace

@@ -3,10 +3,15 @@
 
 # Swap pipelining and load order (M6 P5)
 
-Status (M6 P5b2, 2026-12-19): measured. The deferred prewarm qualified under P5's
-pre-registered rule at n = 4 on all three shapes and is on by default (below). Per-layer
-overlap is split to P5c (m6-schedule.md, with what the code lacks); drafter-last loading
-stays P5b's.
+Status (M6 P5c, 2026-12-19): deferred prewarm is on by default (P5b2). P5c landed the
+foundational per-layer swap machinery — (a) `PagedWeights` per-layer extent map, (b) first-use
+group page-in ordering, (c) scheduler-published per-group completion with device-waitable
+`GroupEvent`s (a fence where one covers the group, else completed once the group is
+resident), (d) `Catalog::ExtendLease` + `Scheduler::HoldLoadingLease` + resident-only
+step admission + early commit signal in `SwapProgram`, and (f) deterministic fake-backend
+failure-after-commit testing. P5c2 carries (e) the layer-sliced `StepProgram` + `serving_swap.cc`
+wiring + serving-level undo after commit, and (g) the ABBA measurement against P5's 1.13-1.57x
+overlap bounds. Drafter-last loading stays P5b's.
 
 ## The question
 

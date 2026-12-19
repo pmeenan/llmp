@@ -603,6 +603,34 @@ std::expected<void, CatalogError> Catalog::RemoveLeaseExtents(
   return {};
 }
 
+std::expected<void, CatalogError> Catalog::ExtendLease(LeaseId lease, ExtentId extent,
+                                                       std::uint64_t content_generation) {
+  Lease* held = leases_.Find(lease);
+  if (held == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  ExtentRecord* record = Extent(extent);
+  if (record == nullptr) {
+    return std::unexpected(CatalogError::kUnknownId);
+  }
+  if (record->view.state != ExtentState::kResident) {
+    return std::unexpected(CatalogError::kNotResident);
+  }
+  if (record->view.content_generation != content_generation || record->view.discarded) {
+    return std::unexpected(CatalogError::kStaleContent);
+  }
+  const auto at = std::ranges::lower_bound(held->extents, extent);
+  if (at != held->extents.end() && *at == extent) {
+    return {};  // already held
+  }
+  held->extents.insert(at, extent);
+  const Charge before = ChargeOf(record->view);
+  base::Check(record->view.leases < UINT32_MAX, "lease count overflow");
+  ++record->view.leases;
+  Recount(*record, before);
+  return {};
+}
+
 std::expected<void, CatalogError> Catalog::ReleaseLease(LeaseId lease) {
   const Lease* found = leases_.Find(lease);
   if (found == nullptr) {

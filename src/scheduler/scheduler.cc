@@ -412,10 +412,9 @@ void Scheduler::BeginStop() {
 
 // Work -------------------------------------------------------------------------------
 
-std::expected<OperationId, WorkError> Scheduler::Submit(TaskId task,
-                                                        const catalog::Closure* closure,
-                                                        catalog::LeaseId held, Kind kind,
-                                                        DeviceCommand& device, CpuJob& job) {
+std::expected<OperationId, WorkError> Scheduler::Submit(
+    TaskId task, const catalog::Closure* closure, catalog::LeaseId held, Kind kind,
+    DeviceCommand& device, CpuJob& job, std::span<const catalog::ExtentId> required_extents) {
   bool valid = false;
   if (kind == Kind::kDevice && lanes_.device != nullptr) {
     if (const auto* copies = std::get_if<DeviceWork>(&device.work)) {
@@ -449,6 +448,28 @@ std::expected<OperationId, WorkError> Scheduler::Submit(TaskId task,
     }
     if (found->second.ending) {
       return std::unexpected(WorkError::kClosed);
+    }
+    if (found->second.failed) {
+      return std::unexpected(WorkError::kUnavailable);
+    }
+    if (required_extents.empty()) {
+      // A whole-lease step may only run once every loading extent is resident.
+      if (!found->second.loading.empty()) {
+        return std::unexpected(WorkError::kNotResident);
+      }
+    } else {
+      // A group-scoped step may run only over resident, catalog-leased extents
+      // (pager invariant 1: never touch absent or loading backing).
+      for (const catalog::ExtentId extent : required_extents) {
+        const bool is_loading = std::ranges::binary_search(
+            found->second.loading, extent, {}, &std::pair<catalog::ExtentId, std::uint64_t>::first);
+        if (is_loading) {
+          return std::unexpected(WorkError::kNotResident);
+        }
+        if (!std::ranges::binary_search(found->second.extents, extent)) {
+          return std::unexpected(WorkError::kInvalid);
+        }
+      }
     }
     under = &found->second;
   }
@@ -560,6 +581,9 @@ std::expected<catalog::LeaseId, WorkError> Scheduler::HoldLease(
   base::Check(catalog_.RecordUse(*lease, turn_).has_value(), "recording a fresh lease's use");
   Held held{.task = task,
             .extents = {},
+            .loading = {},
+            .failed = false,
+            .failed_extent = {},
             .operations = 0,
             .external = std::move(external),
             .ending = false,
@@ -578,6 +602,86 @@ std::expected<catalog::LeaseId, WorkError> Scheduler::HoldLease(
   return *lease;
 }
 
+std::expected<catalog::LeaseId, WorkError> Scheduler::HoldLoadingLease(
+    TaskId task, const catalog::Closure& closure,
+    std::shared_ptr<const std::atomic<std::uint32_t>> external) {
+  const TaskRecord* record = Record(task);
+  const std::optional<TaskView> view = tasks_.Describe(task);
+  if (record == nullptr || record->finished || !view || view->cancelled) {
+    return std::unexpected(WorkError::kClosed);
+  }
+  if (held_.size() >= settings_.tasks) {
+    return std::unexpected(WorkError::kBusy);
+  }
+  // Validate every extent before mutating the catalog or any load's waiters.
+  catalog::Closure resident_closure;
+  std::vector<std::pair<catalog::ExtentId, std::uint64_t>> loading;
+  for (const auto& [extent, generation] : closure.extents) {
+    const auto found = catalog_.Describe(extent);
+    if (!found) {
+      return std::unexpected(WorkError::kUnavailable);
+    }
+    switch (found->state) {
+      case catalog::ExtentState::kResident:
+        if (found->content_generation != generation || found->discarded) {
+          return std::unexpected(WorkError::kStale);
+        }
+        resident_closure.extents.emplace_back(extent, generation);
+        break;
+      case catalog::ExtentState::kLoading: {
+        if (found->content_generation != generation || found->discarded) {
+          return std::unexpected(WorkError::kStale);
+        }
+        if (!loads_.contains(extent)) {
+          return std::unexpected(WorkError::kUnavailable);
+        }
+        loading.emplace_back(extent, generation);
+        break;
+      }
+      case catalog::ExtentState::kNonresident:
+        return std::unexpected(WorkError::kNotResident);
+      case catalog::ExtentState::kEvicting:
+        return std::unexpected(WorkError::kBusy);
+      case catalog::ExtentState::kQuarantined:
+        return std::unexpected(WorkError::kUnavailable);
+    }
+  }
+  std::ranges::sort(loading);
+  loading.erase(
+      std::ranges::unique(loading, [](const auto& a, const auto& b) { return a.first == b.first; })
+          .begin(),
+      loading.end());
+  const auto lease = catalog_.AcquireLease(resident_closure);
+  if (!lease) {
+    return std::unexpected(ErrorOf(lease.error()));
+  }
+  base::Check(catalog_.RecordUse(*lease, turn_).has_value(), "recording a fresh lease's use");
+  Held held{.task = task,
+            .extents = {},
+            .loading = std::move(loading),
+            .failed = false,
+            .failed_extent = {},
+            .operations = 0,
+            .external = std::move(external),
+            .ending = false,
+            .waiters = {}};
+  held.extents.reserve(resident_closure.extents.size() + held.loading.size());
+  for (const auto& [extent, generation] : resident_closure.extents) {
+    (void)generation;
+    held.extents.push_back(extent);
+  }
+  std::ranges::sort(held.extents);
+  held.extents.erase(std::ranges::unique(held.extents).begin(), held.extents.end());
+  held.waiters.reserve(settings_.waiters + 1);
+  for (const auto& [extent, generation] : held.loading) {
+    (void)generation;
+    loads_.at(extent).lease_waiters.push_back(*lease);
+  }
+  held_.emplace(*lease, std::move(held));
+  ++stats_.leases_held;
+  return *lease;
+}
+
 std::expected<void, WorkError> Scheduler::CheckRequestLease(std::uint64_t request,
                                                             catalog::LeaseId lease) {
   const auto found = held_.find(lease);
@@ -588,6 +692,11 @@ std::expected<void, WorkError> Scheduler::CheckRequestLease(std::uint64_t reques
   if (fault_ || record->finished || !task || task->cancelled || found->second.ending)
     return std::unexpected(WorkError::kClosed);
   if (!found->second.Drained()) return std::unexpected(WorkError::kBusy);
+  // A loading lease (HoldLoadingLease) is not replaced or shrunk while an
+  // extent is still to attach: it would attach past what the new closure
+  // names. One whose loading extent failed is no request's to change.
+  if (found->second.failed) return std::unexpected(WorkError::kUnavailable);
+  if (!found->second.loading.empty()) return std::unexpected(WorkError::kBusy);
   return {};
 }
 
@@ -698,8 +807,12 @@ std::expected<Readiness, WorkError> Scheduler::AwaitRelease(
     if (held.task == task) {
       continue;  // its own, ending: its operations' fences release it
     }
+    // A loading lease's still-loading extents are its too: each attaches
+    // to it as it lands (HoldLoadingLease).
     const bool overlaps = std::ranges::any_of(extents, [&held](catalog::ExtentId extent) {
-      return std::ranges::binary_search(held.extents, extent);
+      return std::ranges::binary_search(held.extents, extent) ||
+             std::ranges::binary_search(held.loading, extent, {},
+                                        &std::pair<catalog::ExtentId, std::uint64_t>::first);
     });
     if (!overlaps) {
       continue;
@@ -786,6 +899,14 @@ void Scheduler::ReleaseHeld(std::map<catalog::LeaseId, Held>::iterator held) {
   // for eviction (D-007), with the tick victim selection orders them by.
   base::Check(catalog_.RecordUse(held->first, turn_).has_value(), "recording a held lease's use");
   base::Check(catalog_.ReleaseLease(held->first).has_value(), "releasing a request's lease");
+  const catalog::LeaseId lease = held->first;
+  for (const auto& [extent, generation] : held->second.loading) {
+    (void)generation;
+    const auto load = loads_.find(extent);
+    if (load != loads_.end()) {
+      std::erase(load->second.lease_waiters, lease);
+    }
+  }
   const std::vector<TaskId> waiters = std::move(held->second.waiters);
   held_.erase(held);
   ++stats_.leases_released;
@@ -1150,6 +1271,32 @@ std::expected<void, std::string> Scheduler::CheckInvariants() const {
       return std::unexpected(std::format(
           "scheduler invariant: {} holds {} over {} extents but the catalog's lease covers {}",
           held.task.ToString(), lease.ToString(), held.extents.size(), extents.size()));
+    }
+    for (const auto& [extent, generation] : held.loading) {
+      (void)generation;
+      if (std::ranges::binary_search(held.extents, extent)) {
+        return std::unexpected(
+            std::format("scheduler invariant: {} holds {} with {} both resident and loading",
+                        held.task.ToString(), lease.ToString(), extent.ToString()));
+      }
+      const auto load = loads_.find(extent);
+      if (load == loads_.end() || !std::ranges::contains(load->second.lease_waiters, lease)) {
+        return std::unexpected(std::format(
+            "scheduler invariant: {} holds {} waiting on {} without a matching load waiter",
+            held.task.ToString(), lease.ToString(), extent.ToString()));
+      }
+    }
+  }
+  for (const auto& [extent, load] : loads_) {
+    for (const catalog::LeaseId lease : load.lease_waiters) {
+      const auto held = held_.find(lease);
+      if (held == held_.end() ||
+          !std::ranges::binary_search(held->second.loading, extent, {},
+                                      &std::pair<catalog::ExtentId, std::uint64_t>::first)) {
+        return std::unexpected(
+            std::format("scheduler invariant: the load of {} waits for {}, which is not loading it",
+                        extent.ToString(), lease.ToString()));
+      }
     }
   }
   for (const auto& [extent, pins] : pinned_) {

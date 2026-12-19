@@ -220,6 +220,9 @@
 
 namespace llmp::scheduler {
 
+struct LoadGroup;
+class GroupLoadProgress;
+
 // How a step ends.
 struct Step {
   enum class Kind : std::uint8_t {
@@ -791,10 +794,11 @@ class Scheduler {
     OperationId operation;  // the stage's, while one is open
     std::optional<std::size_t> slot;
     std::vector<TaskId> waiters;
-    bool cancelling = false;  // every waiter left
-    bool started = false;     // counted among the landed loads in flight
-    bool mapped = false;      // its managed backing is mapped
-    bool failed = false;      // it will not publish
+    std::vector<catalog::LeaseId> lease_waiters;  // HoldLoadingLease (M6 P5c)
+    bool cancelling = false;                      // every waiter left
+    bool started = false;                         // counted among the landed loads in flight
+    bool mapped = false;                          // its managed backing is mapped
+    bool failed = false;                          // it will not publish
     // It took backing a parked eviction kept, which the VMM lane holds
     // until this load maps it (or releases it, unwinding).
     bool reuse = false;
@@ -847,8 +851,14 @@ class Scheduler {
   // A request's lease (HoldLease), by the catalog lease that is it.
   struct Held {
     TaskId task;                             // the holder
-    std::vector<catalog::ExtentId> extents;  // sorted, unique: what it holds
-    std::uint32_t operations = 0;            // submitted under it, not yet concluded
+    std::vector<catalog::ExtentId> extents;  // sorted, unique: what it holds (kResident)
+    // Extents still kLoading when HoldLoadingLease ran (M6 P5c): attached
+    // to the catalog lease in EndLoad before any eviction can observe them
+    // resident and unleased. Sorted, unique by ExtentId.
+    std::vector<std::pair<catalog::ExtentId, std::uint64_t>> loading;
+    bool failed = false;              // a loading extent failed or became stale
+    catalog::ExtentId failed_extent;  // first extent that failed, if any
+    std::uint32_t operations = 0;     // submitted under it, not yet concluded
     // Work its holder's client runs under it itself (a driver's direct
     // steps, HoldLease), not yet seen to end: shared with the client, so it
     // outlives either.
@@ -908,14 +918,18 @@ class Scheduler {
 
   // TaskContext's work.
   std::expected<Readiness, WorkError> Materialize(TaskId task, const catalog::Closure& closure);
+  std::expected<Readiness, WorkError> MaterializeGroup(
+      TaskId task, const catalog::Closure& closure, const std::shared_ptr<GroupEvent>& group_event);
   std::expected<Readiness, WorkError> AwaitPageIns(TaskId task,
                                                    std::span<const catalog::ExtentId> extents);
   // Moves from `device` or `job`, whichever `kind` names, only if the
   // operation is created. Under `closure`'s own lease, or with a valid
-  // `held`, under that request's lease.
-  std::expected<OperationId, WorkError> Submit(TaskId task, const catalog::Closure* closure,
-                                               catalog::LeaseId held, Kind kind,
-                                               DeviceCommand& device, CpuJob& job);
+  // `held`, under that request's lease. When `required_extents` is non-empty
+  // under a held lease, every listed extent must be resident and leased
+  // (M6 P5c progressive leases); otherwise the whole lease must be resident.
+  std::expected<OperationId, WorkError> Submit(
+      TaskId task, const catalog::Closure* closure, catalog::LeaseId held, Kind kind,
+      DeviceCommand& device, CpuJob& job, std::span<const catalog::ExtentId> required_extents = {});
   std::expected<OperationId, WorkError> SubmitStorage(TaskId task, const catalog::Closure& closure,
                                                       const providers::ReadSpec& spec,
                                                       std::shared_ptr<StorageResult> result);
@@ -923,6 +937,13 @@ class Scheduler {
                                             const EvictOptions& options);
   // Requests' leases.
   std::expected<catalog::LeaseId, WorkError> HoldLease(
+      TaskId task, const catalog::Closure& closure,
+      std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr);
+  // Progressive request lease (M6 P5c): leases every kResident extent in
+  // `closure` immediately in the catalog, and tracks every kLoading extent so
+  // EndLoad attaches it atomically upon completion before any eviction can run.
+  // Refuses kNonresident, kEvicting, kQuarantined, or stale content.
+  std::expected<catalog::LeaseId, WorkError> HoldLoadingLease(
       TaskId task, const catalog::Closure& closure,
       std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr);
   std::expected<Readiness, WorkError> EndLease(TaskId task, catalog::LeaseId lease);
@@ -1032,7 +1053,39 @@ class Scheduler {
   TaskTable tasks_;
   std::vector<std::optional<TaskRecord>> records_;    // by task index
   std::vector<std::optional<Operation>> operations_;  // by mailbox index
-  std::map<catalog::ExtentId, Load> loads_;           // page-ins in flight
+  // Tracks `progress` across `groups` so EndLoad publishes per-group readiness,
+  // commit, and failure immediately on the scheduler thread even while later
+  // groups remain in flight (M6 P5c).
+  void WatchGroups(std::span<const LoadGroup> groups, std::shared_ptr<GroupLoadProgress> progress);
+  void UnwatchGroups(const std::shared_ptr<GroupLoadProgress>& progress);
+  void SettleGroupWatches(catalog::ExtentId extent, bool loaded, WorkError error);
+  void FailGroupEvent(catalog::ExtentId extent);
+  void SettlePendingGroupEvents(catalog::ExtentId extent, bool loaded);
+  void AttachGroupEvent(catalog::ExtentId extent, DeviceWork& work);
+  void SettleLeaseWaiters(catalog::ExtentId extent, Load& load, bool loaded);
+  struct PendingGroupEvent {
+    std::shared_ptr<GroupEvent> event;
+    std::vector<catalog::ExtentId> pending_copy;
+    std::vector<catalog::ExtentId> members;  // all extents tracked while loading
+  };
+  struct GroupWatch {
+    struct Entry {
+      std::size_t group = 0;
+      std::uint64_t expected_gen = 0;
+      bool counted = false;
+    };
+    std::weak_ptr<GroupLoadProgress> progress;
+    std::vector<std::size_t> remaining;  // extents not yet resident per group
+    std::vector<std::size_t> resident;   // resident extents per group
+    std::vector<std::uint8_t> settled;   // 0 = loading, 1 = ready, 2 = failed
+    std::map<catalog::ExtentId, std::vector<Entry>> index;
+    std::size_t ready_prefix = 0;
+    bool failed = false;
+    bool committed = false;
+  };
+  std::vector<PendingGroupEvent> pending_group_events_;
+  std::vector<GroupWatch> group_watches_;
+  std::map<catalog::ExtentId, Load> loads_;  // page-ins in flight
   std::map<catalog::ExtentId, Eviction> evictions_;
   std::map<BackingKey, std::deque<catalog::ExtentId>> parked_;
   std::size_t parked_count_ = 0;                 // evictions in kParked
@@ -1106,6 +1159,18 @@ class TaskContext {
   std::expected<Readiness, WorkError> Materialize(const catalog::Closure& closure) {
     return scheduler_.Materialize(task_, closure);
   }
+  // Materializes a load group's closure and optionally attaches `group_event`
+  // to the group's last landed copy submitted on the copy stream (M6 P5c).
+  std::expected<Readiness, WorkError> MaterializeGroup(
+      const catalog::Closure& closure, const std::shared_ptr<GroupEvent>& group_event) {
+    return scheduler_.MaterializeGroup(task_, closure, group_event);
+  }
+  void WatchGroups(std::span<const LoadGroup> groups, std::shared_ptr<GroupLoadProgress> progress) {
+    scheduler_.WatchGroups(groups, std::move(progress));
+  }
+  void UnwatchGroups(const std::shared_ptr<GroupLoadProgress>& progress) {
+    scheduler_.UnwatchGroups(progress);
+  }
   // Join existing scoped page-ins through their no-access retirement proof,
   // including queued/slot/mailbox waits. Never starts a missing page-in.
   std::expected<Readiness, WorkError> AwaitPageIns(std::span<const catalog::ExtentId> extents) {
@@ -1168,13 +1233,36 @@ class TaskContext {
       std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr) {
     return scheduler_.HoldLease(task_, closure, std::move(external));
   }
+  // Progressive request lease (M6 P5c): leases kResident extents immediately
+  // and attaches kLoading extents atomically when EndLoad completes them.
+  std::expected<catalog::LeaseId, WorkError> HoldLoadingLease(
+      const catalog::Closure& closure,
+      std::shared_ptr<const std::atomic<std::uint32_t>> external = nullptr) {
+    return scheduler_.HoldLoadingLease(task_, closure, std::move(external));
+  }
+  bool LeaseFailed(catalog::LeaseId held) const {
+    const auto found = scheduler_.held_.find(held);
+    return found != scheduler_.held_.end() && found->second.task == task_ && found->second.failed;
+  }
+  std::size_t LeaseLoadingCount(catalog::LeaseId held) const {
+    const auto found = scheduler_.held_.find(held);
+    return (found != scheduler_.held_.end() && found->second.task == task_)
+               ? found->second.loading.size()
+               : 0;
+  }
   // Device work under this task's lease `held`: nothing is leased or
   // walked per operation, and the lease cannot be released before the
   // operation's fence. kInvalid for a lease this task does not hold,
-  // kClosed for one it has ended. Refused, the work is left with the
-  // caller.
+  // kClosed for one it has ended, kNotResident if any loading extent remains
+  // (or, with `required_extents`, if any listed extent is still loading).
+  // Refused, the work is left with the caller.
   std::expected<OperationId, WorkError> SubmitLaunch(catalog::LeaseId held, LaunchWork&& work) {
     return Launch(nullptr, held, std::move(work));
+  }
+  std::expected<OperationId, WorkError> SubmitLaunch(
+      catalog::LeaseId held, std::span<const catalog::ExtentId> required_extents,
+      LaunchWork&& work) {
+    return Launch(nullptr, held, std::move(work), required_extents);
   }
   // Canonical no-further-access proof for this task's still-held lease.
   // A missing/foreign lease proves nothing. Quarantined operations and
@@ -1236,12 +1324,13 @@ class TaskContext {
   friend class Scheduler;
   TaskContext(Scheduler& scheduler, TaskId task) : scheduler_(scheduler), task_(task) {}
 
-  std::expected<OperationId, WorkError> Launch(const catalog::Closure* closure,
-                                               catalog::LeaseId held, LaunchWork&& work) {
+  std::expected<OperationId, WorkError> Launch(
+      const catalog::Closure* closure, catalog::LeaseId held, LaunchWork&& work,
+      std::span<const catalog::ExtentId> required_extents = {}) {
     DeviceCommand device{.operation = {}, .work = std::move(work)};
     CpuJob none;
-    auto submitted =
-        scheduler_.Submit(task_, closure, held, Scheduler::Kind::kDevice, device, none);
+    auto submitted = scheduler_.Submit(task_, closure, held, Scheduler::Kind::kDevice, device, none,
+                                       required_extents);
     if (!submitted) {
       work = std::move(std::get<LaunchWork>(device.work));  // Submit took nothing
     }

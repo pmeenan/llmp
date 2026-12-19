@@ -645,6 +645,7 @@ class DeviceService {
       OperationId operation;
       Outcome outcome = Outcome::kSucceeded;
       std::uint64_t bytes = 0;
+      std::shared_ptr<GroupEvent> fail_event;
     };
     std::array<WatchedOperation, kMaxDeviceCopies> operations{};
     std::size_t operation_count = 0;
@@ -655,10 +656,20 @@ class DeviceService {
     // Until when the owner and the submission lane were last told to poll
     // for it (an end it nears).
     Clock::time_point relayed;
+    // When set, the fence is the event's: marked complete (or failed) when
+    // it completes, and released then unless a launch is waiting on it at
+    // that moment (RetainedRelease, M6 P5c).
+    std::shared_ptr<GroupEvent> group_event;
   };
   struct Release {
     providers::FenceId fence;
     std::uint32_t refusals = 0;  // known release failures in a row
+  };
+  // A completed group event's fence a launch was waiting on: released once
+  // its waiters are gone.
+  struct RetainedRelease {
+    providers::FenceId fence;
+    std::shared_ptr<GroupEvent> event;
   };
 
   void Launch(DeviceCommand& command);
@@ -675,8 +686,10 @@ class DeviceService {
     bool refused = false;
     bool unknown = false;
     std::uint64_t bytes = 0;
+    std::shared_ptr<GroupEvent> fail_event;
   };
-  void FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops);
+  void FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops,
+                  std::shared_ptr<GroupEvent> group_event = nullptr);
   void Fence(OperationId operation, std::uint32_t stream, bool queued, bool refused, bool unknown,
              std::uint64_t bytes);
   std::optional<DeviceCommand> PopCommand();
@@ -710,6 +723,7 @@ class DeviceService {
   // Completion lane only, together at most `handoff` (allocated once).
   std::vector<Watch> watches_;
   std::vector<Release> releases_;
+  std::vector<RetainedRelease> retained_releases_;
   // Completion lane only: each stream's fences' recent lengths, and the
   // current back-off.
   std::vector<base::Expectation> expected_;
