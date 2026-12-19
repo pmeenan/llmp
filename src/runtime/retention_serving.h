@@ -46,6 +46,7 @@
 #ifndef LLMP_RUNTIME_RETENTION_SERVING_H_
 #define LLMP_RUNTIME_RETENTION_SERVING_H_
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -146,9 +147,13 @@ struct EntryVictim {
   EntrySource source;
   StateHandle claim = 0;
   std::size_t tokens = 0;
+  std::size_t count = 0;  // sealed state positions (0: tokens; R5b5 snapshot entries)
   memory::ReclaimStamp stamp;
   bool stale = false;
   bool own = false;  // its claim holds its whole state (R5b2b): spillable
+  // The positions its state restores (its count, else its length): what
+  // recomputing it costs (D-055's value gate, the reclaim order).
+  std::size_t restores() const { return count != 0 ? std::min(count, tokens) : tokens; }
 };
 
 // M_state (retention-policy.md "Bounds and defaults"): the dynamic ceiling
@@ -164,10 +169,11 @@ std::uint64_t RetainedReserve(std::uint64_t footprint, std::optional<std::uint64
 
 // The node's reclaim-order candidate for `victim` (memory/reclaim.h, kind
 // kRetainedEntry), `rank` its place in the victim order (Victims), `bytes`
-// what ending it frees: restored by recomputing its tokens at
-// `recompute_ms_per_token`. It keeps the victim order through the reclaim
-// order: a stale victim goes first (memory::ReclaimCandidate::stale), the
-// rest by their stamps, and the rank breaks ties.
+// what ending it frees: restored by recomputing the positions its state
+// holds (EntryVictim::restores) at `recompute_ms_per_token`. It keeps
+// the victim order through the reclaim order: a stale victim goes first
+// (memory::ReclaimCandidate::stale), the rest by their stamps, and the
+// rank breaks ties.
 memory::ReclaimCandidate EntryReclaimCandidate(const EntryVictim& victim, std::size_t rank,
                                                std::uint32_t owner, std::uint64_t bytes,
                                                double recompute_ms_per_token, bool running);
@@ -305,8 +311,11 @@ class ServingRetention {
   }
   // R5b2c: an entry an earlier process spilled and kept (startup
   // adoption), registered with its state on the store as `store`.
+  // `count`: sealed state positions when not the entry's length (R5b5
+  // snapshot entries; 0: its length).
   std::expected<EntryId, std::string> AdoptSpilled(const AdoptedEntry& adopted, std::uint64_t store,
-                                                   RetentionClock::time_point now);
+                                                   RetentionClock::time_point now,
+                                                   std::size_t count = 0);
 
   // The entries claiming any of `extents` (PublishedBlocks' identities)
   // end (kEvicted): their blocks must go back to the region that holds

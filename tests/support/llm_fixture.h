@@ -80,7 +80,7 @@ inline std::string Why(const rt::Status& s) { return Failed(s).value_or(""); }
 inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t context = kContext,
                                                std::uint32_t chunk = kChunk,
                                                std::uint64_t cell_bytes = 256,
-                                               bool by_extent = false) {
+                                               bool by_extent = false, bool snapshot = false) {
   // By extent (D-146): what a fork may share; otherwise uniform.
   const auto lay = [&](const auto& layers) {
     return by_extent ? md::ExtentLayout(layers, context, chunk, kExtent).value()
@@ -91,6 +91,17 @@ inline std::vector<en::StageState> StageStates(bool drafters, std::uint32_t cont
                                          .kind = md::StateKind::kKv,
                                          .cell_bytes = cell_bytes,
                                          .rollback = md::Rollback::kTruncate}}}}};
+  if (snapshot) {
+    Layers snap = target;
+    snap[0].second.tensors.push_back(C{.name = "rec",
+                                       .kind = md::StateKind::kRecurrent,
+                                       .encoding = md::Encoding::kF32,
+                                       .cell_bytes = 4096,
+                                       .cells = md::CellRule::kFixed,
+                                       .fixed_cells = 1,
+                                       .rollback = md::Rollback::kSnapshot});
+    return {{.name = "target", .layout = lay(snap), .read_align = 0}};
+  }
   const Layers mtp = {{0,
                        {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 256},
                                     C{.name = "streams",
@@ -240,7 +251,7 @@ class LlmFixture : public ::testing::Test {
       rt::LlmBuildParts parts;
       std::vector<en::StageState> stages = StageStates(
           drafters, context_rows_, drafters ? std::max(chunk_rows_, kVerifyRows) : chunk_rows_,
-          cell_bytes_, extent_layouts_);
+          cell_bytes_, extent_layouts_, snapshot_contract_);
       ts::FakeSourceOptions o;
       for (const auto& s : stages) o.layouts.push_back(s.layout);
       o.logits = score_width_;
@@ -665,6 +676,7 @@ class LlmFixture : public ::testing::Test {
   // Each plan's host bytes (FakeSourceOptions::host_bytes).
   std::uint64_t plan_host_bytes_ = 4096;
   bool extent_layouts_ = false;  // StageStates' by_extent
+  bool snapshot_contract_ = false;  // StageStates' snapshot (KV + fixed recurrent)
   std::uint32_t context_rows_ = kContext, chunk_rows_ = kChunk, slot_count_ = kSlots;
   fs::path root_;
   llmp::config::RuntimeRoles roles_;

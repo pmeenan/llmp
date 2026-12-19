@@ -949,6 +949,34 @@ bytes (244 MiB device to device is about a millisecond on GB10) nor the
 region (pooled); where it goes (the drained pipelined step, the
 request's end and reopening, the closures' refresh) is unmeasured.
 
+**As built (R5b5, 2026-12-19): snapshot entries on the entry store.**
+A snapshot entry's packed private part and shared whole blocks now spill
+onto the entry store (`spill::SpillStore`) under memory pressure under
+the same D-055 gates as per-position entries (value gate on new bytes,
+write budget, `S_spill`, shared blocks written once and re-bound on
+unchanged re-eviction) instead of being dropped.
+`SlotLifecycle::EntryExtents` accepts one-stage snapshot contracts:
+shared whole blocks in layout order (`whole = true`, `packed = false`),
+followed by the pack extents in ascending pack order (`packed = true`,
+`bytes` the used bytes in that extent, unused tail zeroed when written).
+`EntryMeta::packed` records the format (allowing `count <= tokens.size()`,
+the input's end rather than the full turn length), and
+`EntryVictim::count` carries the sealed count from `ServingRetention`
+(`Victims`, `Outlived`, `Resting`, `AdoptSpilled`) to
+`Server::SpillEntry`. `SlotLifecycle::EntryRestorePlan` computes
+`is_packed`, `packed` (`PackSnapshot(copies)`), and `pack_extents`.
+`Llm::RestoreEntryFor` restores a snapshot entry digest-checked at its
+exact count only (refusing shorter prefixes), passing the shared whole
+blocks and packed copy slices as `PrepareRestore`'s `needed_override`
+(clearing any leftover state first so gaps remain freshly zeroed),
+copying shared blocks whole (recording `restored_blocks_` provenance for
+re-eviction dedup) and unpacking each `PackedCopy` slice directly from
+its verified staging slot. `Server::AdoptSpilledEntries` validates
+`Rule::kSnapshots` and `count <= tokens.size()` for packed entries and
+adopts them with their sealed count. Drafter stages and shared-prefix
+checkpoints as entries (`PublishPrefix`, with R5b2f1's review note)
+split to R5b6.
+
 ### Operations
 
 - **Fork,** in this order:
@@ -1142,4 +1170,5 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3e3 | In-request owner rewinds traced (no product path writes below the share bound; the guard's refusal stays the answer, the requirements for a future in-request move recorded); DeepSeek V4's compressed contract verified under peer forks and moves (its models test); its entries' adoption (snapshot contracts) follows | LLM | R3e2b |
 | R5b3 | Snapshot entries: a one-stage snapshot contract's (Qwen3.8 hybrid, DeepSeek V4's compressed ring) turn snapshots its state at the input's end (`SlotLifecycle::SnapshotEntry`: shared blocks claimed in place, `ForkCopies` copied once into a region holder, one claim over both), published `own` with its count and forked at exactly that count; nested forks across regions (`Adoption::sources`) | LLM, CORE | R5b2b, R3e3 |
 | R5b4 | Snapshot entries' private part packed as used cells into shared pack regions (`PackSnapshot`, `Adoption::from_offsets`/`beside_detached`), one empty pack kept; a swap's and a scoring batch's room drop held entry snapshots | LLM, CORE | R5b3, R5b2e |
-| R5b5 | Drafter stages (per-stage claims), shared-prefix checkpoints as entries over blocks (`PublishPrefix`), snapshot entries on the entry store (spill and restore of the packed private part) | LLM, CORE | R5b4 |
+| R5b5 | Snapshot entries on the entry store (spill and digest-checked restore of the packed private part, shared blocks written once, `EntryMeta::packed`, `EntryVictim::count`) | LLM, CORE | R5b4 |
+| R5b6 | Drafter stages (per-stage claims), shared-prefix checkpoints as entries over blocks (`PublishPrefix`, with R5b2f1's review note) | LLM, CORE | R5b5 |

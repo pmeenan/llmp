@@ -1526,7 +1526,12 @@ void Server::AdoptSpilledEntries() {
     auto meta = ParseEntryMeta(e->meta);
     if (!meta) {
       why = meta.error();
-    } else if (meta->domain.artifact_id != e->artifact || meta->count != e->tokens.size() ||
+    } else if (meta->domain.artifact_id != e->artifact ||
+               !(meta->packed ? (meta->count != 0 && meta->count <= e->tokens.size())
+                              : (meta->count == e->tokens.size())) ||
+               (meta->packed && (meta->restore.rule != RestorePoints::Rule::kSnapshots ||
+                                 std::ranges::find(meta->restore.snapshots, meta->count) ==
+                                     meta->restore.snapshots.end())) ||
                meta->blocks.size() != std::size_t{e->shared_blocks} + e->private_blocks) {
       why = "its description does not match its record";
     } else if (std::ranges::none_of(models_, [&](const auto& m) {
@@ -1555,7 +1560,9 @@ void Server::AdoptSpilledEntries() {
           .input_end = meta->input_end,
           .scope = meta->scope,
           .affinity = meta->affinity};
-      if (auto made = retention_entries_->AdoptSpilled(entry, id, now); !made) why = made.error();
+      const std::size_t sealed = meta->packed ? meta->count : 0;
+      if (auto made = retention_entries_->AdoptSpilled(entry, id, now, sealed); !made)
+        why = made.error();
     }
     if (why.empty()) {
       ++adopted;

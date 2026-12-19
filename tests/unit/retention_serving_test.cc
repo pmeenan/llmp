@@ -381,6 +381,24 @@ TEST_F(ServingRetentionTest, TheReclaimOrderKeepsTheVictimOrderOfEntries) {
   EXPECT_EQ(taken, (std::vector<rt::EntryId>{*eo, *e1}));
 }
 
+// R5b5: a snapshot entry's state holds its count (the input's end), not
+// its length (with the generated tail a restore still prefills): the
+// reclaim order and D-055's value gate price recomputing the count alone.
+TEST(EntryReclaimCandidate, ASnapshotEntryCostsItsCountNotItsLength) {
+  rt::EntryVictim victim;
+  victim.id = 1;
+  victim.tokens = 1000;
+  victim.count = 600;
+  victim.own = true;
+  EXPECT_EQ(victim.restores(), 600U);
+  EXPECT_DOUBLE_EQ(rt::EntryReclaimCandidate(victim, 0, 0, 1, 2.0, false).restore_seconds, 1.2);
+  victim.count = 0;  // a per-position entry: its length
+  EXPECT_EQ(victim.restores(), 1000U);
+  EXPECT_DOUBLE_EQ(rt::EntryReclaimCandidate(victim, 0, 0, 1, 2.0, false).restore_seconds, 2.0);
+  victim.count = 5000;  // never past its length
+  EXPECT_EQ(victim.restores(), 1000U);
+}
+
 // `retained_state_gib = 0` (or a ceiling of nothing): no entry holds
 // resident state, so every publication with blocks is refused (its claim
 // dropped), while one whose state is shorter than an extent (metadata
@@ -1048,7 +1066,8 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
                      .scope = "scope",
                      .affinity = rt::Affinity{.session = {1, 2, 255}, .agent = std::nullopt},
                      .count = 12,
-                     .blocks = {0, 8, 3}};
+                     .blocks = {0, 8, 3},
+                     .packed = true};
   const std::string text = rt::EncodeEntryMeta(meta);
   auto parsed = rt::ParseEntryMeta(text);
   ASSERT_TRUE(parsed.has_value()) << parsed.error();
@@ -1062,12 +1081,15 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   EXPECT_EQ(*parsed->affinity, *meta.affinity);
   EXPECT_EQ(parsed->count, 12U);
   EXPECT_EQ(parsed->blocks, meta.blocks);
+  EXPECT_TRUE(parsed->packed);
   meta.affinity->agent = rt::AffinityHash{7};
   meta.entry_class = rt::EntryClass::kPrefix;
+  meta.packed = false;
   parsed = rt::ParseEntryMeta(rt::EncodeEntryMeta(meta));
   ASSERT_TRUE(parsed.has_value());
   EXPECT_EQ(*parsed->affinity, *meta.affinity);
   EXPECT_EQ(parsed->entry_class, rt::EntryClass::kPrefix);
+  EXPECT_FALSE(parsed->packed);
   for (const std::string_view bad :
        {std::string_view("not json"), std::string_view("{}"), std::string_view("[]")}) {
     EXPECT_FALSE(rt::ParseEntryMeta(bad).has_value()) << bad;
@@ -1078,4 +1100,7 @@ TEST(EntryMeta, RoundTripsAndRefusesWhatItIsNot) {
   std::string negative = text;
   negative.replace(negative.find(R"("count":12)"), 11, R"("count":-1)");
   EXPECT_FALSE(rt::ParseEntryMeta(negative).has_value());
+  std::string bad_packed = text;
+  bad_packed.replace(bad_packed.find(R"("packed":true)"), 13, R"("packed":1)");
+  EXPECT_FALSE(rt::ParseEntryMeta(bad_packed).has_value());
 }

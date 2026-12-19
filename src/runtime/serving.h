@@ -2446,7 +2446,8 @@ class Llm : public Served {
   Status PreparePositionRestoreFor(Branch& branch, std::uint32_t position, std::uint32_t cursor,
                                    std::span<const engine::LiveState::Range> footprint,
                                    std::string_view layout, bool full_footprint = false,
-                                   bool mutable_ranges = false);
+                                   bool mutable_ranges = false,
+                                   std::span<const engine::LiveState::Range> needed = {});
   Status CheckCheckpointMetadataFor(const Branch& branch, std::uint32_t position,
                                     std::uint32_t cursor,
                                     std::span<const engine::LiveState::Range> footprint) const;

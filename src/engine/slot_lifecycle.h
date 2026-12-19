@@ -415,9 +415,13 @@ class SlotLifecycle {
   // beside its old state releases that and grows once more), Copy each page in
   // (CopyState to the device), then Complete (refused until every page the
   // checkpoint holds was copied in, in order).
+  // `needed_override`: when non-empty (and `full_footprint` is false), the
+  // exact ranges CompleteRestore requires CopyState to write (R5b5: a packed
+  // snapshot entry's shared whole blocks and packed copy slices).
   Status PrepareRestore(std::uint32_t index, std::uint32_t positions,
                         std::span<const Range> footprint, std::string_view source_layout,
-                        bool full_footprint = false, bool mutable_ranges = false);
+                        bool full_footprint = false, bool mutable_ranges = false,
+                        std::span<const Range> needed_override = {});
   Status CompleteRestore(std::uint32_t index, std::uint32_t positions);
   // Packed copies between the slot's state and pinned host memory: to the
   // host outside a restore, to the device only within one; refused while a
@@ -495,17 +499,18 @@ class SlotLifecycle {
   // The pack extents `packed` needs.
   static std::size_t PackedExtents(std::span<const PackedCopy> packed);
   // R5b2c: a retained entry's state as the entry store takes it, from
-  // wherever its claim's extents live (as ForkEntry finds them): each
-  // extent of its footprint at `sealed` (its own count; one stage of
-  // per-position state blocks, as ForkEntry's), in offset order, with the
-  // claim's catalog extent, the layout's bytes in it, and whether it is a
-  // whole block there (shareable at `sealed`: never written again, its
-  // identity its lineage and the content generation the claim recorded).
+  // wherever its claim's extents live (as ForkEntry finds them): for a
+  // per-position contract, each extent of its footprint at `sealed` in
+  // offset order; for a snapshot contract (R5b5), its shared whole blocks
+  // at `sealed` in offset order followed by its packed private extents in
+  // pack-extent order (packed = true, bytes = used bytes in that pack
+  // extent, index = region index in the pack).
   struct EntryExtent {
-    std::uint64_t index = 0;  // in the stage's region
+    std::uint64_t index = 0;  // in the stage's (or pack's) region
     catalog::ExtentId id{};
     std::uint64_t bytes = 0;
     bool whole = false;
+    bool packed = false;
     std::uint64_t lineage = 0;
     std::uint64_t generation = 0;
   };
@@ -517,16 +522,20 @@ class SlotLifecycle {
   Status CopyEntryExtent(const EntryExtent& extent, void* pinned,
                          CopyRetirement* retirement = nullptr);
   // What a restore of an entry's state at `positions` (at most its count)
-  // writes (one stage of per-position state blocks): its footprint there
-  // (whole extents, offset order, PrepareRestore's), each footprint
-  // range's extent index, and of each the bytes it keeps (`keeps`, packed
-  // in footprint order: an extent shareable at `positions` whole, any other
-  // only its ForkCopies rows, the rest zero, as ForkEntry leaves them).
+  // writes: its footprint there (whole extents, offset order,
+  // PrepareRestore's), each footprint range's extent index, and of each
+  // shareable extent whether it is stored whole (`whole`, kept whole in
+  // `keeps`); for a per-position contract, each non-whole extent's kept
+  // ForkCopies rows (`keeps`); for a snapshot contract (R5b5), the packed
+  // copy slices (`is_packed`, `packed`, `pack_extents`).
   struct EntryRestore {
     std::vector<Range> footprint;
     std::vector<std::uint64_t> extents;
     std::vector<bool> whole;
     std::vector<std::vector<Range>> keeps;  // per footprint range, offsets in the stage
+    bool is_packed = false;
+    std::vector<PackedCopy> packed;
+    std::size_t pack_extents = 0;
   };
   std::expected<EntryRestore, std::string> EntryRestorePlan(std::uint32_t positions) const;
   // Slot `index`'s stage-0 extents at `extents` (region indices): each

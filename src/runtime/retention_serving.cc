@@ -298,6 +298,7 @@ std::vector<EntryVictim> ServingRetention::Outlived(const void* model) const {
                    .source = entry.branch,
                    .claim = entry.claim,
                    .tokens = e->length(),
+                   .count = entry.count,
                    .stamp = entry.stamp,
                    .stale = false,
                    .own = true});
@@ -331,7 +332,8 @@ void ServingRetention::StoreEnded(std::uint64_t store, MissReason reason) {
 
 std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const AdoptedEntry& adopted,
                                                                    std::uint64_t store,
-                                                                   RetentionClock::time_point now) {
+                                                                   RetentionClock::time_point now,
+                                                                   std::size_t count) {
   if (store == 0) return std::unexpected("an adopted entry with no state on the store");
   auto made = index_.Adopt(adopted, now);
   if (!made) return std::unexpected(made.error());
@@ -339,6 +341,7 @@ std::expected<EntryId, std::string> ServingRetention::AdoptSpilled(const Adopted
   sources_.emplace(made->entry, Source{.branch = {},
                                        .claim = 0,
                                        .own = true,
+                                       .count = count,
                                        .spilled = store,
                                        .attached = false,
                                        .extents = {},
@@ -408,6 +411,7 @@ std::vector<EntryVictim> ServingRetention::Victims(RetentionClock::time_point no
                    .source = it->second.branch,
                    .claim = it->second.claim,
                    .tokens = entry->length(),
+                   .count = it->second.count,
                    .stamp = it->second.stamp,
                    .stale = PastGrace(*entry) || index_.Expired(*entry, now),
                    .own = it->second.own});
@@ -428,6 +432,7 @@ std::optional<EntryVictim> ServingRetention::Resting(EntrySource source,
                        .source = s.branch,
                        .claim = s.claim,
                        .tokens = entry->length(),
+                       .count = s.count,
                        .stamp = s.stamp,
                        .stale = false,
                        .own = true};
@@ -458,7 +463,7 @@ memory::ReclaimCandidate EntryReclaimCandidate(const EntryVictim& victim, std::s
       .id = victim.id,
       .bytes = bytes,
       .last_use = rank,
-      .restore_seconds = static_cast<double>(victim.tokens) * recompute_ms_per_token / 1000.0,
+      .restore_seconds = static_cast<double>(victim.restores()) * recompute_ms_per_token / 1000.0,
       .running = running,
       .stale = victim.stale};
   memory::SetUse(out, victim.stamp);

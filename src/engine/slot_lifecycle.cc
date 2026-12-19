@@ -1423,7 +1423,7 @@ Status SlotLifecycle::ValidateFootprint(std::uint32_t positions,
 Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t positions,
                                      std::span<const Range> footprint,
                                      std::string_view source_layout, bool full_footprint,
-                                     bool mutable_ranges) {
+                                     bool mutable_ranges, std::span<const Range> needed_override) {
   if (source_layout.empty() || source_layout != kept_layout_id_) {
     return Refuse("checkpoint source layout differs");
   }
@@ -1547,6 +1547,8 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   std::vector<Range> needed;
   if (full_footprint) {
     needed.assign(footprint.begin(), footprint.end());
+  } else if (!needed_override.empty()) {
+    needed.assign(needed_override.begin(), needed_override.end());
   } else {
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
       const std::uint32_t stage_positions = std::min(positions, options_.stages[s].layout.context);
@@ -2132,11 +2134,11 @@ void SlotLifecycle::Reopen(bool held, std::string_view what) {
 
 std::expected<std::vector<SlotLifecycle::EntryExtent>, std::string> SlotLifecycle::EntryExtents(
     catalog::ClaimId entry, std::uint32_t sealed) {
-  if (options_.stages.size() != 1 || !PerPositionOnly(options_.stages[0].layout) ||
-      options_.stages[0].layout.extent != kPagedExtent) {
-    return Refuse("an entry's spill needs one stage of per-position state blocks");
+  if (options_.stages.size() != 1 || options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("an entry's spill needs one stage of state blocks");
   }
   const model::StateLayoutDerived& layout = options_.stages[0].layout;
+  const bool per_position = PerPositionOnly(layout);
   if (!entry.valid() || sealed == 0 || sealed > layout.context) {
     return Refuse("an entry's spill of no state, or past the context");
   }
@@ -2153,21 +2155,30 @@ std::expected<std::vector<SlotLifecycle::EntryExtent>, std::string> SlotLifecycl
   auto shareable = model::ShareableExtents(layout, sealed);
   if (!shareable) return std::unexpected(shareable.error());
   // The claim's extents, where they live (a slot's state or a retired
-  // holder's), with the generations it recorded and their lineages.
+  // holder's, including snapshot pack regions for R5b5), with the
+  // generations it recorded and their lineages.
   std::vector<LiveState*> owners;
   for (Slot& s : slots_) owners.push_back(s.stages[0].live.get());
   for (auto& holder : pool_[0]) owners.push_back(holder.get());
   std::map<std::uint64_t, EntryExtent> at;
+  std::map<std::uint64_t, EntryExtent> packed_at;
+  LiveState* pack = nullptr;
   auto resolved = node_.Call(
       [&]() -> Status {
         auto closure = node_.catalog().ClaimClosure(entry);
         if (!closure) return Refuse("the entry is gone");
         for (const auto& [id, generation] : closure->extents) {
           std::optional<std::pair<std::size_t, std::size_t>> where;
+          LiveState* found = nullptr;
           for (LiveState* owner : owners) {
-            if ((where = owner->Locate(id))) break;
+            if ((where = owner->Locate(id))) {
+              found = owner;
+              break;
+            }
           }
-          if (!where) return Refuse("an entry's extent lies in no region of its model");
+          if (!where || found == nullptr) {
+            return Refuse("an entry's extent lies in no region of its model");
+          }
           if (where->first != 0) return Refuse("an entry's extent outside its state's region");
           const auto view = node_.catalog().Describe(id);
           if (!view) return Refuse("an entry's extent is no longer cataloged");
@@ -2175,26 +2186,72 @@ std::expected<std::vector<SlotLifecycle::EntryExtent>, std::string> SlotLifecycl
               view->content_generation != generation) {
             return Refuse("an entry's extent is not resident at the generation it claims");
           }
-          at[where->second] = EntryExtent{.index = where->second,
-                                          .id = id,
-                                          .bytes = 0,
-                                          .whole = false,
-                                          .lineage = view->lineage,
-                                          .generation = generation};
+          if (found->snapshot_pack()) {
+            if (per_position) return Refuse("a per-position entry holds a pack extent");
+            if (pack != nullptr && pack != found) return Refuse("an entry's pack in two regions");
+            pack = found;
+            packed_at[where->second] = EntryExtent{.index = where->second,
+                                                   .id = id,
+                                                   .bytes = 0,
+                                                   .whole = false,
+                                                   .packed = true,
+                                                   .lineage = 0,
+                                                   .generation = generation};
+          } else {
+            at[where->second] = EntryExtent{.index = where->second,
+                                            .id = id,
+                                            .bytes = 0,
+                                            .whole = false,
+                                            .packed = false,
+                                            .lineage = view->lineage,
+                                            .generation = generation};
+          }
         }
         return {};
       },
       "finding a retained entry's state for its spill");
   if (!resolved) return std::unexpected(resolved.error());
   std::vector<EntryExtent> out;
-  out.reserve(extents.size());
-  for (const std::uint64_t e : extents) {
+  if (per_position) {
+    out.reserve(extents.size());
+    for (const std::uint64_t e : extents) {
+      const auto it = at.find(e);
+      if (it == at.end()) return Refuse("the entry's claim does not hold its whole footprint");
+      EntryExtent x = it->second;
+      x.bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent));
+      x.whole = std::ranges::binary_search(*shareable, e) && x.lineage != 0;
+      out.push_back(x);
+    }
+    return out;
+  }
+  // Snapshot contract (R5b5): shared whole blocks in layout order, then the
+  // packed private extents in pack-extent order (matching ForkEntry).
+  std::vector<std::uint64_t> shared;
+  std::ranges::set_intersection(*shareable, extents, std::back_inserter(shared));
+  out.reserve(shared.size() + packed_at.size());
+  for (const std::uint64_t e : shared) {
     const auto it = at.find(e);
-    if (it == at.end()) return Refuse("the entry's claim does not hold its whole footprint");
+    if (it == at.end() || it->second.lineage == 0) {
+      return Refuse("the snapshot entry's claim does not hold its shared blocks");
+    }
     EntryExtent x = it->second;
     x.bytes = std::min(kPagedExtent, layout.bytes - (e * kPagedExtent));
-    x.whole = std::ranges::binary_search(*shareable, e) && x.lineage != 0;
+    x.whole = true;
     out.push_back(x);
+  }
+  auto fork = model::ForkCopies(layout, sealed, extents, shared);
+  if (!fork) return std::unexpected(fork.error());
+  const std::vector<PackedCopy> packed = PackSnapshot(AsRanges(*fork));
+  const std::size_t pack_extents = PackedExtents(packed);
+  if (packed_at.size() != pack_extents) {
+    return Refuse("an entry's packed part is not its count's");
+  }
+  const std::uint64_t pack_end = packed.empty() ? 0 : packed.back().pack + packed.back().bytes;
+  std::size_t p = 0;
+  for (auto& [region_index, x] : packed_at) {
+    x.bytes = std::min(kPagedExtent, pack_end - (p * kPagedExtent));
+    out.push_back(x);
+    ++p;
   }
   return out;
 }
@@ -2230,11 +2287,11 @@ Status SlotLifecycle::CopyEntryExtent(const EntryExtent& extent, void* pinned,
 
 std::expected<SlotLifecycle::EntryRestore, std::string> SlotLifecycle::EntryRestorePlan(
     std::uint32_t positions) const {
-  if (options_.stages.size() != 1 || !PerPositionOnly(options_.stages[0].layout) ||
-      options_.stages[0].layout.extent != kPagedExtent) {
-    return Refuse("an entry's restore needs one stage of per-position state blocks");
+  if (options_.stages.size() != 1 || options_.stages[0].layout.extent != kPagedExtent) {
+    return Refuse("an entry's restore needs one stage of state blocks");
   }
   const model::StateLayoutDerived& layout = options_.stages[0].layout;
+  const bool per_position = PerPositionOnly(layout);
   if (positions == 0 || positions > layout.context) {
     return Refuse("an entry's restore of no positions, or past the context");
   }
@@ -2256,6 +2313,11 @@ std::expected<SlotLifecycle::EntryRestore, std::string> SlotLifecycle::EntryRest
   if (!fork) return std::unexpected(fork.error());
   const std::vector<Range> copies = AsRanges(*fork);
   EntryRestore out;
+  out.is_packed = !per_position;
+  if (out.is_packed) {
+    out.packed = PackSnapshot(copies);
+    out.pack_extents = PackedExtents(out.packed);
+  }
   for (const std::uint64_t e : extents) {
     const Range whole{.region = 0,
                       .offset = e * kPagedExtent,
@@ -2267,7 +2329,7 @@ std::expected<SlotLifecycle::EntryRestore, std::string> SlotLifecycle::EntryRest
     std::vector<Range> keeps;
     if (is_whole) {
       keeps.push_back(whole);
-    } else {
+    } else if (per_position) {
       for (const Range& c : copies) {
         const std::uint64_t lo = std::max(c.offset, whole.offset);
         const std::uint64_t hi = std::min(c.offset + c.bytes, whole.offset + whole.bytes);

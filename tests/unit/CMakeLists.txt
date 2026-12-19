@@ -673,6 +673,7 @@ if(LLMP_CUDA)
                           "EntrySpillGpu.Glm47=*/EntrySpillGpu.*/glm_4_7_flash_q8_0"
                           "EntryForkGpu.Glm47=*/EntryForkGpu.*/glm_4_7_flash_q8_0"
                           "EntryForkGpu.Qwen38=*/EntryForkGpu.*/qwen38_gguf:*/EntrySwapRoomGpu.*/qwen38_gguf"
+                          "EntrySpillGpu.Qwen38=*/EntrySpillGpu.*/qwen38_gguf"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # A composite pipeline on the server (runtime/engine_pipeline.h): the

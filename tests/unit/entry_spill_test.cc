@@ -625,4 +625,242 @@ TEST_F(EntrySpillTest, ARestoreThroughOneSlotIsTheSame) {
   EXPECT_TRUE(ended_.empty());
 }
 
+// M6 R5b5: packed snapshot entries on the entry store: a snapshot contract
+// (KV + fixed recurrent state) spills its shared whole blocks and its packed
+// private part (one extent instead of two), gates on new bytes so shared
+// blocks are never written twice, restores digest-checked at its exact count
+// only (refusing a shorter prefix), and corrupt packed slots end the entry
+// with MissReason::kIntegrityFailure.
+class SnapshotEntrySpillTest : public EntrySpillTest {
+ protected:
+  void SetUp() override {
+    snapshot_contract_ = true;
+    EntrySpillTest::SetUp();
+  }
+  rt::StateHandle TakeSnapshot(const std::vector<std::int32_t>& tokens,
+                               std::vector<std::uint8_t>* expected = nullptr,
+                               std::uint64_t room = std::numeric_limits<std::uint64_t>::max()) {
+    Open({&BranchAt(0)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    EXPECT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+    Close();
+    if (expected != nullptr) *expected = ReadSlot(0);
+    llm_->SnapshotEntryFor(BranchAt(0), room);
+    auto taken = llm_->TakeEntrySnapshot(BranchAt(0), tokens);
+    EXPECT_TRUE(taken.has_value());
+    if (!taken) return 0;
+    EXPECT_TRUE(taken->own);
+    EXPECT_EQ(taken->count, tokens.size());
+    claims_.push_back(taken->claim);
+    return taken->claim;
+  }
+  std::vector<std::uint8_t> ReadSlot(std::uint32_t slot) {
+    const auto& live = llm_->runner().slots().live(slot, 0);
+    const std::uint64_t bytes = llm_->runner().slots().layout(0).bytes;
+    std::vector<std::uint8_t> out(bytes, 0);
+    for (const auto& r : live.used_ranges()) {
+      std::vector<std::uint8_t> part(r.bytes, 0);
+      Open({&BranchAt(slot)});
+      EXPECT_TRUE(llm_->runner().slots().CopyState(slot, part.data(), {&r, 1}, /*to_host=*/true));
+      Close();
+      std::copy(part.begin(), part.end(), out.begin() + static_cast<std::ptrdiff_t>(r.offset));
+    }
+    return out;
+  }
+  rt::EntryMeta SnapshotMeta(std::uint32_t count) const {
+    rt::EntryMeta meta = Meta();
+    meta.restore.rule = rt::RestorePoints::Rule::kSnapshots;
+    meta.restore.snapshots = {count};
+    meta.count = count;
+    return meta;
+  }
+};
+
+TEST_F(SnapshotEntrySpillTest, ASnapshotEntrySpillsPacksRestoresAndDedupesSharedBlocks) {
+  const auto input = Prompt(kTokens, 21);
+  // Full turn tokens are longer than the snapshot count (input + generated tail).
+  auto full = input;
+  const auto tail = Prompt(16, 99);
+  full.insert(full.end(), tail.begin(), tail.end());
+  const rt::StateHandle claim = TakeSnapshot(input);
+  ASSERT_NE(claim, 0U);
+  // Reference: branch 0 continues from the exact same `input + more` prompt.
+  const auto more = Prompt(32, 77);
+  auto continued = input;
+  continued.insert(continued.end(), more.begin(), more.end());
+  std::vector<float> expected_head;
+  {
+    Open({&BranchAt(0)});
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(continued, 0, expected_head, reused));
+    Close();
+    EXPECT_EQ(reused, kTokens);
+  }
+  const auto expected_after = ReadSlot(0);
+  // Clear branch 0 so the snapshot claim alone holds its state.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+  EXPECT_FALSE(llm_->runner().slots().retired_extents().empty());
+
+  auto plan =
+      llm_->PrepareEntrySpill(claim, full, rt::serving_support::NowUnixMs(), SnapshotMeta(kTokens));
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_EQ(plan->shared.size(), 2U) << "two whole KV blocks at 600 tokens (256/extent)";
+  EXPECT_EQ(plan->privates.size(), 1U)
+      << "the KV tail (88 rows) and fixed recurrent state pack into one extent";
+  const std::uint64_t expected_bytes = (plan->shared.size() + plan->privates.size()) * kExtent;
+  EXPECT_EQ(plan->held.new_bytes, expected_bytes);
+  EXPECT_EQ(plan->read_bytes, expected_bytes);
+  const auto parsed = rt::ParseEntryMeta(plan->spec.meta);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_TRUE(parsed->packed);
+  EXPECT_EQ(parsed->count, kTokens);
+
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  EXPECT_EQ(spilled.written, expected_bytes);
+  EXPECT_EQ(store_->used_bytes(), expected_bytes);
+
+  // A second prepare of the same claim sees the 2 shared blocks already on the
+  // store and newly writes only the packed private extent.
+  auto again =
+      llm_->PrepareEntrySpill(claim, full, rt::serving_support::NowUnixMs(), SnapshotMeta(kTokens));
+  ASSERT_TRUE(again.has_value()) << again.error();
+  EXPECT_EQ(again->held.new_bytes, again->privates.size() * kExtent);
+  again = std::unexpected("abandoned");
+
+  // Drop the resident claim and collect retired extents so only the store holds it.
+  DropClaims();
+  llm_->runner().slots().CollectRetiredState();
+  EXPECT_TRUE(llm_->runner().slots().retired_extents().empty());
+
+  // A shorter prefix is refused for a snapshot entry (no state of it).
+  {
+    auto prompt = input;
+    llm_->OfferEntry(BranchAt(1), 0, prompt, 500, kTokens, spilled.store);
+    Open({&BranchAt(1)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    EXPECT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+    Close();
+    EXPECT_NE(reused, 500U);
+    EXPECT_EQ(llm_->entry_restores(), 0U);
+    Open({&BranchAt(1)});
+    ASSERT_TRUE(BranchAt(1).Clear().has_value());
+    Close();
+  }
+
+  // Exact restore at `kTokens` continues identically to the live source:
+  // same head logits and byte-exact KV + recurrent state after `more`.
+  const std::uint64_t restores = llm_->entry_restores();
+  llm_->OfferEntry(BranchAt(0), 0, continued, input.size(), kTokens, spilled.store);
+  Open({&BranchAt(0)});
+  std::vector<float> restored_head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(continued, 0, restored_head, reused));
+  Close();
+  EXPECT_EQ(reused, kTokens);
+  EXPECT_EQ(llm_->entry_restores(), restores + 1);
+  EXPECT_TRUE(ended_.empty());
+  EXPECT_EQ(restored_head, expected_head);
+  const auto restored = ReadSlot(0);
+  ASSERT_EQ(restored.size(), expected_after.size());
+  for (std::size_t i = 0; i < restored.size(); ++i) {
+    if (restored[i] != expected_after[i]) {
+      FAIL() << "first byte mismatch at offset " << i << " (extent " << (i / kExtent) << " +"
+             << (i % kExtent) << "): got " << static_cast<unsigned>(restored[i]) << " expected "
+             << static_cast<unsigned>(expected_after[i]);
+    }
+  }
+}
+
+// A snapshot entry restored from the store whose next turn is snapshotted
+// in turn: the restored shared blocks, unchanged, are bound to the slots
+// they were read from (restored_blocks_), so its spill newly writes only
+// its packed part, never a shared block twice (D-055).
+TEST_F(SnapshotEntrySpillTest, ARestoredSnapshotsSharedBlocksAreNotWrittenAgain) {
+  const auto input = Prompt(kTokens, 41);
+  const rt::StateHandle claim = TakeSnapshot(input);
+  ASSERT_NE(claim, 0U);
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+  auto plan = llm_->PrepareEntrySpill(claim, input, rt::serving_support::NowUnixMs(),
+                                      SnapshotMeta(kTokens));
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  ASSERT_EQ(plan->shared.size(), 2U);
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  const std::uint64_t used = store_->used_bytes();
+  DropClaims();
+  llm_->runner().slots().CollectRetiredState();
+
+  // The next turn restores it and goes on, then is snapshotted at its end.
+  auto next = input;
+  const auto more = Prompt(32, 77);
+  next.insert(next.end(), more.begin(), more.end());
+  const std::uint64_t restores = llm_->entry_restores();
+  llm_->OfferEntry(BranchAt(0), 0, next, kTokens, kTokens, spilled.store);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(next, 0, head, reused));
+  Close();
+  ASSERT_EQ(reused, kTokens);
+  ASSERT_EQ(llm_->entry_restores(), restores + 1);
+  llm_->SnapshotEntryFor(BranchAt(0), std::numeric_limits<std::uint64_t>::max());
+  auto taken = llm_->TakeEntrySnapshot(BranchAt(0), next);
+  ASSERT_TRUE(taken.has_value());
+  claims_.push_back(taken->claim);
+  ASSERT_EQ(taken->count, next.size());
+
+  auto again = llm_->PrepareEntrySpill(taken->claim, next, rt::serving_support::NowUnixMs(),
+                                       SnapshotMeta(static_cast<std::uint32_t>(next.size())));
+  ASSERT_TRUE(again.has_value()) << again.error();
+  ASSERT_FALSE(again->stopped) << again->why;
+  EXPECT_EQ(again->shared.size(), 2U);
+  EXPECT_EQ(again->held.new_bytes, again->privates.size() * kExtent)
+      << "its restored shared blocks are bound to the slots they were read from";
+  const auto second = llm_->WriteEntrySpill(std::move(*again));
+  ASSERT_NE(second.store, 0U);
+  EXPECT_EQ(store_->used_bytes(), used + (second.written));
+  EXPECT_TRUE(ended_.empty());
+}
+
+TEST_F(SnapshotEntrySpillTest, ACorruptPackedSlotIsRefusedAndEndsTheEntry) {
+  const auto input = Prompt(kTokens, 33);
+  const rt::StateHandle claim = TakeSnapshot(input);
+  ASSERT_NE(claim, 0U);
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  Close();
+  auto plan = llm_->PrepareEntrySpill(claim, input, rt::serving_support::NowUnixMs(),
+                                      SnapshotMeta(kTokens));
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  DropClaims();
+  llm_->runner().slots().CollectRetiredState();
+
+  // Corrupt the packed private slot (the last slot written: index 2).
+  {
+    std::fstream slab(Slab(), std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(slab.good());
+    slab.seekg(static_cast<std::streamoff>(2 * kExtent + 64));
+    char b = 0;
+    slab.read(&b, 1);
+    b = static_cast<char>(b ^ 0x5A);
+    slab.seekp(static_cast<std::streamoff>(2 * kExtent + 64));
+    slab.write(&b, 1);
+  }
+  const std::uint64_t restores = llm_->entry_restores();
+  EXPECT_NE(Resume(input, spilled.store), kTokens);
+  EXPECT_EQ(llm_->entry_restores(), restores);
+  ASSERT_EQ(ended_.size(), 1U);
+  EXPECT_EQ(ended_[0].first, spilled.store);
+  EXPECT_EQ(ended_[0].second, MissReason::kIntegrityFailure);
+}
+
 }  // namespace

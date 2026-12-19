@@ -37,7 +37,8 @@ struct EntryMeta {
   std::string scope;
   std::optional<Affinity> affinity;
   std::uint32_t count = 0;            // the positions its blocks hold
-  std::vector<std::uint64_t> blocks;  // each store block's region extent, in store order
+  std::vector<std::uint64_t> blocks;  // each store block's region (or pack order) index
+  bool packed = false;                // R5b5: private blocks hold packed snapshot copies
 };
 
 std::string EncodeEntryMeta(const EntryMeta& meta);

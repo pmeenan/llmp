@@ -1242,10 +1242,8 @@ input's end has passed) drops, and one not yet published (any model's)
 is dropped when the reclaim order falls short, before active work waits
 for capacity, is set aside, borrows the budget back or is refused
 (`Server::RelieveRefusedState`; since R5b4 a swap's room,
-`MakeRoomForSwap`, and a scoring batch's, `RelieveRoom`, too). Under
-memory pressure it is dropped, not spilled: the entry store takes
-per-position state only (R5b2e's format; snapshot entries on the store
-are R5b5's).
+`MakeRoomForSwap`, and a scoring batch's, `RelieveRoom`, too). Under memory pressure they were dropped until R5b5 (below), which
+spills them onto the entry store.
 
 Since R5b4 the copied part is the entry's used cells only, packed into
 free extents of a pack region several entries share
@@ -1253,6 +1251,24 @@ free extents of a pack region several entries share
 (R5b4)"), so an entry's `M_state` charge is its shared blocks plus its
 packed cells rounded up to whole extents once, not one extent per
 tensor tail: the retained-state cap a snapshot must fit counts that.
+Since R5b5 snapshot entries spill onto the entry store under pressure
+under the same D-055 gates (value gate on new bytes, write budget,
+`S_spill`, shared whole blocks written once and re-bound on unchanged
+re-eviction) instead of being dropped: `SlotLifecycle::EntryExtents`
+returns the shared whole blocks followed by the packed private extents
+(`EntryExtent::packed`, unused tail of the last pack extent zeroed),
+`EntryMeta::packed` records the format (allowing `count <= tokens.size()`,
+the input's end rather than the full turn length),
+`EntryVictim::count` carries the sealed count from `ServingRetention` to
+`Server::SpillEntry`, and `RestoreEntryFor` restores digest-checked at
+that exact count only (passing the shared whole blocks and packed copy
+slices as `PrepareRestore`'s `needed_override`, leaving gaps freshly
+zeroed; `AdoptSpilledEntries` adopts snapshot entries with their sealed
+count and checks `Rule::kSnapshots`). The value gate and the reclaim
+order price a snapshot entry's recompute at its count
+(`EntryVictim::restores`), not its length: its generated tail is
+prefilled after a restore either way. Drafter stages and shared-prefix
+checkpoints as entries (`PublishPrefix`) move to R5b6.
 
 ## M6 acceptance workload
 

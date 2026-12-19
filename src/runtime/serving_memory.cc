@@ -248,15 +248,16 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
                                std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
   if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
     reason = MissReason::kIncompatibleIdentity;
-  } else if (auto plan = owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
-                                                 EntryMeta{.entry_class = e->entry_class,
-                                                           .domain = domain,
-                                                           .restore = e->restore,
-                                                           .input_end = e->input_end,
-                                                           .scope = e->scope,
-                                                           .affinity = e->affinity,
-                                                           .count = 0,
-                                                           .blocks = {}});
+  } else if (auto plan =
+                 owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
+                                         EntryMeta{.entry_class = e->entry_class,
+                                                   .domain = domain,
+                                                   .restore = e->restore,
+                                                   .input_end = e->input_end,
+                                                   .scope = e->scope,
+                                                   .affinity = e->affinity,
+                                                   .count = static_cast<std::uint32_t>(v.count),
+                                                   .blocks = {}});
              !plan) {
     Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({})", owner.name(),
                     e->length(), plan.error()));
@@ -275,8 +276,10 @@ std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
     // never frees (or credits) one it claims.
     const std::uint64_t writes = plan->held.new_bytes;
     const auto now = Clock::now();
+    // What a restore saves: the positions its state holds (a snapshot
+    // entry's count, R5b5, not its generated tail, which is prefilled).
     const double recompute =
-        static_cast<double>(e->length()) * owner.settings().recompute_ms_per_token.value / 1000.0;
+        static_cast<double>(v.restores()) * owner.settings().recompute_ms_per_token.value / 1000.0;
     std::optional<MissReason> refused;
     // A spill that writes nothing (every block already on the store)
     // spends no write budget, as SpillWriteAdmits: kept even with

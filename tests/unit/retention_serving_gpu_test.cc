@@ -1632,7 +1632,9 @@ class EntrySpillGpu : public EntryForkGpu {
 };
 
 TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own() && !llm->SnapshotEntries()) {
+    GTEST_SKIP() << "entries of this layout are not spilled";
+  }
   ASSERT_NE(server->entry_store(), nullptr) << "the service opens its entry store";
   ASSERT_TRUE(llm->has_entry_store());
   const std::string first = LongMessage();
@@ -1642,8 +1644,9 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   ASSERT_EQ(Stats().published, 1U);
   // The references, all while the entry is resident: the next turn on its
   // own branch, an unrelated conversation (which clears the branch; the
-  // entry outlives it), and a new conversation sharing only part of the
-  // first's prompt (forked from the entry at that prefix).
+  // entry outlives it), and (for per-position state) a new conversation
+  // sharing only part of the first's prompt (forked from the entry at that
+  // prefix).
   const auto request_b = Next(first, a.content);
   Capture b;
   auto done_b = Run(request_b, b);
@@ -1652,15 +1655,19 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   Capture c;
   auto done_c = Run(Unrelated(), c);
   ASSERT_TRUE(done_c) << done_c.error().message;
-  const std::uint64_t forks = llm->entry_forks();
   Capture p;
-  auto done_p = Run(Partial(), p);
-  ASSERT_TRUE(done_p) << done_p.error().message;
-  ASSERT_EQ(llm->entry_forks(), forks + 1) << "the partial prompt forks from the entry";
-  ASSERT_GT(done_p->cached_tokens, 0U);
-  ASSERT_LT(done_p->cached_tokens, done_b->cached_tokens);
-  Capture c_again;
-  ASSERT_TRUE(Run(Unrelated(), c_again));
+  std::uint32_t partial_cached = 0;
+  if (Own()) {
+    const std::uint64_t forks = llm->entry_forks();
+    auto done_p = Run(Partial(), p);
+    ASSERT_TRUE(done_p) << done_p.error().message;
+    ASSERT_EQ(llm->entry_forks(), forks + 1) << "the partial prompt forks from the entry";
+    ASSERT_GT(done_p->cached_tokens, 0U);
+    ASSERT_LT(done_p->cached_tokens, done_b->cached_tokens);
+    partial_cached = done_p->cached_tokens;
+    Capture c_again;
+    ASSERT_TRUE(Run(Unrelated(), c_again));
+  }
   const auto resident = Stats();
   ASSERT_EQ(resident.index.entries[kContinuation], 1U);
   ASSERT_GT(resident.retained_bytes, 0U);
@@ -1693,17 +1700,18 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
       written == 0 ? 0.0
                    : stall_ms * static_cast<double>(1ULL << 30U) / static_cast<double>(written));
 
-  // A partial prefix restores only that prefix's blocks, exactly as the
-  // fork from the resident entry read them (first: it retains nothing, so
-  // the full restore below still reads the store).
-  const std::uint64_t partial = llm->partial_entry_restores();
-  Capture c2;
-  Capture p2;
-  auto done_p2 = Run(Partial(), p2);
-  ASSERT_TRUE(done_p2) << done_p2.error().message;
-  EXPECT_EQ(llm->partial_entry_restores(), partial + 1);
-  EXPECT_EQ(done_p2->cached_tokens, done_p->cached_tokens);
-  EXPECT_EQ(p2.content, p.content) << "a partial-prefix restore is exact";
+  if (Own()) {
+    // A partial prefix restores only that prefix's blocks, exactly as the
+    // fork from the resident entry read them (first: it retains nothing, so
+    // the full restore below still reads the store).
+    const std::uint64_t partial = llm->partial_entry_restores();
+    Capture p2;
+    auto done_p2 = Run(Partial(), p2);
+    ASSERT_TRUE(done_p2) << done_p2.error().message;
+    EXPECT_EQ(llm->partial_entry_restores(), partial + 1);
+    EXPECT_EQ(done_p2->cached_tokens, partial_cached);
+    EXPECT_EQ(p2.content, p.content) << "a partial-prefix restore is exact";
+  }
   // The next turn as a new conversation restores it, digest-checked, and
   // continues exactly as the live branch did (a fixed composition).
   const std::uint64_t restores = llm->entry_restores();
@@ -1711,9 +1719,17 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   auto done_b2 = Run(request_b, b2);
   ASSERT_TRUE(done_b2) << done_b2.error().message;
   EXPECT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
-  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  if (Own()) {
+    EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  } else {
+    // A snapshot entry is sealed at the input's end, not including the
+    // live branch's generated tail.
+    EXPECT_GT(done_b2->cached_tokens, 0U);
+    EXPECT_LE(done_b2->cached_tokens, done_b->cached_tokens);
+  }
   EXPECT_EQ(b2.content, b.content) << "the restore continues exactly as its source did";
   // No leak into an unrelated conversation.
+  Capture c2;
   auto done_c2 = Run(Unrelated(), c2);
   ASSERT_TRUE(done_c2) << done_c2.error().message;
   EXPECT_EQ(c2.content, c.content);
@@ -1729,7 +1745,7 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   auto done_b3 = Run(request_b, b3);
   ASSERT_TRUE(done_b3) << done_b3.error().message;
   EXPECT_EQ(llm->entry_restores(), 1U) << "restored from the adopted entry";
-  EXPECT_EQ(done_b3->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(done_b3->cached_tokens, done_b2->cached_tokens);
   EXPECT_EQ(b3.content, b.content) << "an adopted entry restores exactly";
 }
 
@@ -1852,7 +1868,7 @@ TEST_P(EntrySpillGpu, AGracefulStopMovesAConversationThatIsItsEntryOntoTheStore)
 // an unclaimed block's writer appends in place unseen by its content
 // generation, catalog.h).
 TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1909,7 +1925,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockWrittenAgainIsSpilledAgain) {
 // positions of each K and V tensor (Qwen2.5 0.5B's 8,192 fill no block
 // here, so every block of its entries is private and written).
 TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -1948,7 +1964,7 @@ TEST_P(EntrySpillGpu, ARestoredBlockClaimedAgainUnchangedIsNotWrittenAgain) {
 // stays on the store). Before R5b2d it was asked for its whole
 // footprint: the first entry was deleted for bytes it never wrote.
 TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   if (!std::string_view(GetParam()).starts_with("llama")) {
     GTEST_SKIP() << "its entries fill no whole block here: every block is new";
   }
@@ -2000,7 +2016,9 @@ TEST_P(EntrySpillGpu, AReEvictionIsGatedOnItsNewBlocksAlone) {
 // deleted at startup, not adopted to hold S_spill until its restore
 // refuses it.
 TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own() && !llm->SnapshotEntries()) {
+    GTEST_SKIP() << "entries of this layout are not spilled";
+  }
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -2028,7 +2046,9 @@ TEST_P(EntrySpillGpu, AnEntryOfAnotherLayoutIsDeletedAtStartup) {
 // device copy: the entry ends (integrity failure) and the prompt is
 // prefilled from its start.
 TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own() && !llm->SnapshotEntries()) {
+    GTEST_SKIP() << "entries of this layout are not spilled";
+  }
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -2071,7 +2091,7 @@ TEST_P(EntrySpillGpu, ACorruptSlotIsRefusedAndTheTurnRecomputes) {
 // nothing appends in place past them; those rows are zero in the slot, and
 // the entry still restores exactly.
 TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   const std::string first = LongMessage();
   Capture a;
   ASSERT_TRUE(Run(Ask(first), a));
@@ -2142,7 +2162,7 @@ TEST_P(EntrySpillGpu, APrivateBlockIsSpilledWithoutALaterTurnsRows) {
 // the entries it spills first: with room for the write-back alone, the
 // entry that outlived its branch is dropped (`spill full`), not written.
 TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   Capture a;
   ASSERT_TRUE(Run(Ask(LongMessage()), a));
   Capture c;
@@ -2169,7 +2189,7 @@ TEST_P(EntrySpillGpu, AnEvictionsWriteBacksCountBesideItsEntrysSpill) {
 // charge goes back (Server::RefundDeleted) and it is not counted written
 // (D-055), only the newer conversation's write-back and the entry's slots.
 TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own()) GTEST_SKIP() << "per-position entries only";
   ASSERT_TRUE(server->TearDown());
   config.models.front().overrides["max_slots"] = std::int64_t{2};
   server = std::make_unique<rt::Server>(config, roles, options, log);
@@ -2233,7 +2253,9 @@ TEST_P(EntrySpillGpu, AnEntrysRoomMakingGivesBackTheWriteBackItDeleted) {
 // R5b2c: with spill writes disabled ([memory] spill_write_gib_per_day = 0)
 // the take drops the entry, its reason `write budget`; nothing is written.
 TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
-  if (!Own()) GTEST_SKIP() << "entries of this layout are not spilled (R5b5)";
+  if (!Own() && !llm->SnapshotEntries()) {
+    GTEST_SKIP() << "entries of this layout are not spilled";
+  }
   ASSERT_TRUE(server->TearDown());
   config.memory.spill_write_gib_per_day = {0, true};
   server = std::make_unique<rt::Server>(config, roles, options, log);
@@ -2386,7 +2408,7 @@ INSTANTIATE_TEST_SUITE_P(Artifacts, EntryStallGpu, ::testing::Values("llama32-1b
 
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySpillGpu,
                          ::testing::Values("llama32-1b-q4_k_m", "qwen2-fp16", "qwen2-exl3-4.0",
-                                           "glm-4.7-flash-q8_0"),
+                                           "glm-4.7-flash-q8_0", "qwen38-gguf"),
                          [](const auto& info) {
                            std::string name = info.param;
                            std::ranges::replace_if(

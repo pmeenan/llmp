@@ -139,7 +139,10 @@ std::string EncodeEntryMeta(const EntryMeta& meta) {
     if (i != 0) out += ',';
     durable::AppendNumber(meta.blocks[i], out);
   }
-  out += "]}";
+  out += "],";
+  durable::AppendKey("packed", out);
+  out += meta.packed ? "true" : "false";
+  out += '}';
   return out;
 }
 
@@ -153,7 +156,7 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   const json::Value root = parsed->root();
   if (!durable::HasExactly(
           root, {"class", "artifact", "plan", "conditioning", "rule", "lowest", "snapshots",
-                 "input_end", "scope", "session", "agent", "count", "blocks"})) {
+                 "input_end", "scope", "session", "agent", "count", "blocks", "packed"})) {
     return Bad("is not an object of its fields");
   }
   EntryMeta out;
@@ -199,6 +202,9 @@ std::expected<EntryMeta, std::string> ParseEntryMeta(std::string_view text) {
   out.input_end = *input_end;
   out.count = static_cast<std::uint32_t>(*count);
   out.blocks = *blocks;
+  const json::Value packed = At(root, "packed");
+  if (!packed.is_bool()) return Bad("has a bad packed flag");
+  out.packed = packed.boolean();
   const json::Value session = At(root, "session");
   const json::Value agent = At(root, "agent");
   if (!session.is_null()) {

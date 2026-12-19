@@ -5027,13 +5027,14 @@ Status Llm::CheckCheckpointMetadataFor(const Branch& /*branch*/, std::uint32_t p
 Status Llm::PreparePositionRestoreFor(Branch& branch, std::uint32_t position, std::uint32_t cursor,
                                       std::span<const en::LiveState::Range> footprint,
                                       std::string_view layout, bool full_footprint,
-                                      bool mutable_ranges) {
+                                      bool mutable_ranges,
+                                      std::span<const en::LiveState::Range> needed) {
   SourceChanged(branch, SourceChange::kLost);
   if (auto checked = CheckCheckpointMetadataFor(branch, position, cursor, footprint); !checked) {
     return checked;
   }
   return runner_->slots().PrepareRestore(Slot(branch), position, footprint, layout, full_footprint,
-                                         mutable_ranges);
+                                         mutable_ranges, needed);
 }
 
 Status Llm::CompletePositionRestoreFor(Branch& branch, std::uint32_t position) {
