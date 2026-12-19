@@ -41,9 +41,53 @@ registered them for 802 targets of the production path at 128-row chunks). Jobs 
 targets average 0.00543. 40G, 45O and the production 128-row path are within 0.017 on that target.
 Production at 128 rows on the same 255 targets is 0.00527. 40O at 8 rows and at 128 rows differ by
 0.00574 per target. 40O is M3.6's frozen pinned selection (`FrozenCache::k40O`, `exl3.pinned.40o.*`),
-not what serving selects. Open: find which 40O operation moves row 0 (diff per op against 40G on
-that row) and fix it. The bound stays: no post-hoc change. Whether D2's 802-target bound is the
+not what serving selects. The bound stays: no post-hoc change. Whether D2's 802-target bound is the
 right predeclared bound for a 255-target subset at another chunk size is the owner's call.
+
+**M6 fix batch 14 (F76a): 40O's GEMV on `o_proj` and `down_proj` moves target 0; ExLlamaV3 runs the
+same kernel there but moves it far less** (spark, main `f9b16a38`; jobs `m6-fb14-c256`, `-exl3c`,
+`-exl3a`, `-exl3n`, `-diag`, `-diag2`, `-diag3`, `-diag4`). Per op at eight rows, by diagnostic hooks
+not kept (one declining 40O's pinned GEMV by K, one letting chosen 40O tuning lookups read 40G's
+record): 40O differs from 40G in 48 linears run as `exl3.pinned.40o.linear.gemv` (`o_proj` and
+`down_proj`, 24 each: upstream's `exl3_gemv_kernel`, chosen by `UpstreamGemvConfig`, line for line
+upstream's `exl3_gemv_cfg`, unchanged in 1.6.6 and 1.7.1) and in two GEMM tuning records at rows <= 8:
+gate/up `mgemm` (`0x96c3d290271d3165`, shape 2 vs 40G's 3) and `lm_head` (`0x64e1ba5f4b668f41`, shape
+1/256 threads vs 2/512). 40O also lacks 40G's rows <= 8 GEMM records for `o_proj`/q, k/v and
+`down_proj`; declined, its pinned GEMV falls back to `exl3.device.linear.gemv` (the same kernel) on
+`o_proj` and to `exl3.pinned.40g.linear.gemm` on `down_proj`. Target 0 (40G 14.0476, 40O 14.1488,
++0.101): `down_proj`'s GEMV +0.058 (40O against `o_proj` GEMV with 40G's `down_proj` GEMM, 14.0906);
+`o_proj`'s GEMV +0.040 (14.0906 against 40G's GEMM records on both, 14.0502); the gate/up tile
++0.003 (14.0502 against 14.0476, which equals 40G on all 255 targets bit for bit); `lm_head`'s tile
+nothing (bit-identical either way); q/k/v run as `exl3.device.sibling3_linear.mgemm` in both. An
+earlier reading of this entry, "only the 48 GEMVs, `down_proj`'s +0.058, `o_proj` nothing", missed
+that declining `o_proj`'s pinned GEMV kept the same kernel through the device fallback. The GEMV
+accumulates its m16n8k16 MMAs in FP16, folded to FP32 every 2-4 k-tiles; target 0 is the first
+token, Qwen2's massive-activation row, where FP16 partial sums lose the most. ExLlamaV3 runs that
+kernel for the same linears: its `exl3_gemm` tries `exl3_gemv_try_launch` first for m <= 8, and on
+GB10 `exl3_gemv_cfg` picks the narrow config for `o_proj` and `down_proj` (n / 32 = 28 blocks fit in
+one co-resident wave); the fused <= 8-token MLP (`BC_GatedMLP::run_bszN`, 1.6.6) runs gate/up as
+`exl3_mgemm` and `down_proj` through that same `exl3_gemm`. Its own per-target NLLs of the same 255
+targets (`tools/reference/logits_exl3.py --chunk N` over the fixture's first 256 IDs, its paged
+cache; `EXL3_GEMV=0` keeps its GEMM), target 0 against the fixture's 14.0532 and the paired mean
+|dNLL| against the fixture:
+
+| ExLlamaV3 | one pass | 1-row chunks | 1-row, no GEMV | 8-row chunks | 8-row, no GEMV | 128-row chunks |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1.6.6 (`20261103`, the fixture's) | 14.0442, 0.00480 | **14.1421**, 0.00493 | 14.0581, 0.00437 | 14.0760, 0.00446 | 14.0544, 0.00424 | 14.0571, 0.00459 |
+| 1.7.1 (`20261207`) | 14.0442, 0.00400 | 14.0726, 0.00467 | 14.0909, 0.00473 | 14.0720, 0.00464 | 14.0482, 0.00438 | 14.0525, 0.00443 |
+
+Ours at eight rows: 40G 14.0476 (0.00547), 40O **14.1488** (0.00578; the other 254 targets 0.00543),
+0.0066 from ExLlamaV3 1.6.6's own one-row GEMV value; without `o_proj`'s GEMV (40G's records for it)
+40O would be 14.0502 (0.00558). The reference's own target 0 spans 14.044 to 14.142 (0.098 nats) over
+its geometries, and its GEMV alone moves it +0.084 (1.6.6, one row). 4.5 bpw (14 GEMVs) moves little
+in both. Not explained: at eight rows ExLlamaV3's GEMV moves target 0 only +0.022 (1.6.6: 14.0760
+against 14.0544) and +0.024 (1.7.1: 14.0720 against 14.0482), though by its source it runs the same
+kernel on the same `o_proj` and `down_proj` (its q, k, v path not traced), where ours moves
++0.098. Next step (F76a): dump one layer's `o_proj` and `down_proj` input and output rows
+for the first eight-row chunk from both engines and diff them, with the GEMV's launch (mmode, config,
+FP32 output, the Hadamard-rotated FP16 input) logged on each side; until then no change in 40O (it
+runs upstream's kernel by upstream's rule), and the re-gate (for example 40O against ExLlamaV3 at its
+own chunking) is the owner's. Status stays open.
 
 ## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: open)
 
@@ -80,7 +124,7 @@ when the swap's own sizing grows between rounds (a kept-state charge, a workspac
 log each round's need, credit, freed bytes and pending selections at the refusal. Follow-up: P5b in
 docs/m6-schedule.md.
 
-## RE-154: GPU tests that time a race fail beside other processes' GPU work; GB10 device memory is outside the job's memory cgroup  (2026-12-19, status: fixed (two tests), open (two not reproduced))
+## RE-154: GPU tests that time a race fail beside other processes' GPU work; GB10 device memory is outside the job's memory cgroup  (2026-12-19, status: fixed (two tests; spark-job admission, F77), open (two not reproduced))
 
 **Environment:** `spark`/`spark-b` GB10, driver 580.196.07, `spark-native` narrowed to sm_121; M6 fix batch 12
 (F72) on `c8093ebe1`. Load: another process's `ctest -LE 'models|timing' -j 8` (or `-L gpu -j 12`) in a
@@ -102,6 +146,15 @@ docs/m6-schedule.md.
 - GB10 device allocations are not charged to the allocating process's memory cgroup: 6 GiB of `cuMemAlloc`
   succeeded in a 2 GiB `--mem` scope (`m6-fb12-memcg`); a context charges ~61 MiB. So spark-job's `--mem`
   bounds a GPU job's host memory only, and many GPU tests at once can still exhaust the one memory.
+  F77 (fix batch 14): R5b2e's merge check on `spark-b` (`m6-r5em-test`, shared, 20G) lost `KdaGpuTest` x2,
+  `Qwen38FastTest` and `Qwen38MoeTest` to `cuDevicePrimaryCtxRetain: CUDA_ERROR_OUT_OF_MEMORY` beside
+  another project's functional job that reserved the 48G default and peaked at 85G (`p2-final-func`'s
+  recorded `job_peak`, GPU memory included); three builds (16-33G) were admitted after it against its
+  48G. Fixed in spark-job: on a unified-memory host (nvidia-smi gives no `memory.total`) each running
+  job's supervisor writes its measured own use (resident memory, at most the declaration where a
+  memory scope holds the step, plus GPU memory, read afresh each step) to `usage.json`, and
+  admission counts it at the larger of its declaration and that peak (workflow-reference.md, "Long
+  runs on the Sparks"). A job still grows unchecked between admissions; nothing kills it.
 
 **Not reproduced:** `GemmaNormGpu.UnpinnedWidthsAndCommonQkHeadsMatchReference` (P4d's shared set) and
 `OpenDeviceExecution(0)` failing in `GgmlLowerDsv4Gpu` (two cases) and
@@ -1163,9 +1216,17 @@ batch 13 could not reconstruct it: the first 256 Qwen2.5 tokens (the fixture's o
 `Corpus256Scores*` now take the first 256 IDs of the committed ExLlamaV3 fixture
 (`exl3_reference/{40,45}.json`, D2's passage 100004; IDs `1c69e341…`) and are judged against that
 reference's NLLs for the same 255 targets under D2's bounds (see RE-156).
-Also still lost (open as M6 F76): the Gemma 4 `m35-p3a3-gemma4-{26,31}-hfq` and `-hf2qat` encoder
-goldens (`VisionEncoderGpuGemma4`'s quick-GELU and QAT/Google truths; `-hf` is read by no test),
-and `qwen-q4-head/operand-fixture-v3` with its parent artifacts and `qwen-device-masks/inputs`.
+Also still lost (open as M6 F76): the Gemma 4 `m35-p3a3-gemma4-{26,31}-hfq` encoder goldens
+(`VisionEncoderGpuGemma4`'s quick-GELU truths; `-hf` is read by no test), and
+`qwen-q4-head/operand-fixture-v3` with its parent artifacts and `qwen-device-masks/inputs`.
+Restored 2026-12-19 (M6 fix batch 14, `m6-fb14-g4` on `spark`, then copied to `spark-b`): the
+`-hf2qat` goldens, rerun by the committed recipe (`vision_mtmd_golden.sh hf-encode`/`pack-hf`,
+`VARIANT=qat`, `llmp-hf-reference:20261103`, the archive read-only), equal the pinned
+`9a7965eb…` and `2920211b…` byte for byte, beside their committed `provenance.json`. The `-hfq`
+reruns do not: their generator (`cb6e791b`, never committed) predates `--write-pixels`, and repacked
+without the pixel tensors and with the committed settings they have the pinned sizes but other
+bytes (`b1420139…`, `13e8f46a…` for `a5dc5154…`, `643d2f48…`), so their rows most likely differ: a quality
+re-gate against the committed provenance, not a re-pin (the reruns stay in `spark:~/src/m6-fb14-g4/out`).
 Restored 2026-12-17 (M6 F23): `qwen-image-2.1/native/ref1`, regenerated on `spark` by the
 committed recipe (`docs/experiments/qwen-image-native/README.md`: the unmodified
 `image-reference/Dockerfile` rebuilt as `llmp-image-reference:20260922`, image ID

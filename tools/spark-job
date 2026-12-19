@@ -84,7 +84,22 @@ from /proc/meminfo ($LLMP_JOBS_MEMINFO names another file, for tests).
 A functional job, and a shared job given --mem, runs each step in a systemd
 user scope with MemoryMax= its declaration (`systemd-run --user --scope`),
 so a step past it is killed instead of starving its neighbours; the GPU
-driver's own allocations may escape that charge. Where no user scope can be
+driver's own allocations may escape that charge. On a unified-memory host
+(GB10: nvidia-smi gives no memory.total; $LLMP_JOBS_UNIFIED_MEMORY=1 or 0
+says so instead) they do escape it (RE-154): GPU memory is the host's RAM,
+but no memory scope sees it, so a job can outgrow its declaration unchecked
+and starve its neighbours (F77: a functional job declared 48G and grew to
+85G beside a shared job whose GPU tests then could not create a CUDA
+context). There each running shared or functional job's supervisor writes
+its own measured use (the session's resident memory plus its processes'
+GPU memory, as job_peak; a resident-memory sum counts shared pages once
+per process, so a step held by a memory scope counts at most its
+declaration and only GPU memory takes it past) to usage.json, and
+admission counts the job at the larger of its reservation and that
+measured peak, in `reserved` above and in the backfill models; its log
+notes the first time the peak passes the declaration. Nothing is killed
+for it, and a host whose GPU has its own memory counts declarations
+only, as before. Where no user scope can be
 made, the job logs a warning and its --mem is declared only. Steps of
 shared and functional jobs see their reservation as $LLMP_JOB_MEM (bytes;
 a shared job without --mem sees the 16G default, which is not enforced);
@@ -345,6 +360,16 @@ def shared_slots() -> int:
     if not value.isdigit() or int(value) < 1:
         sys.exit(f"spark-job: LLMP_JOBS_SHARED={value!r} is not a positive whole number")
     return int(value)
+
+
+def sample_every() -> float:
+    """How often a supervisor samples ($LLMP_JOBS_SAMPLE_SECONDS for tests, else SAMPLE_EVERY); its
+    own GPU memory is read GPU_SAMPLE_EVERY / SAMPLE_EVERY times as rarely."""
+    try:
+        value = float(os.environ.get("LLMP_JOBS_SAMPLE_SECONDS") or SAMPLE_EVERY)
+    except ValueError:
+        return SAMPLE_EVERY
+    return value if math.isfinite(value) and value > 0 else SAMPLE_EVERY
 
 
 def cpu_count() -> int:
@@ -627,14 +652,47 @@ def drop_files(roots, limit: float | None = None) -> int:
     return n
 
 
-def job_mem(info: dict) -> int:
-    """What a job reserves while admitted: a functional or shared job its --mem (shared: the default)."""
+def declared_mem(info: dict) -> int:
+    """What a job declared: a functional or shared job its --mem (shared: the default)."""
     cls = job_class(info)
     if cls == "functional":
         return int(info.get("mem") or 0)
     if cls == "shared":
         return int(info.get("mem") or env_size("LLMP_JOBS_SHARED_MEM", SHARED_MEM_DEFAULT))
     return 0
+
+
+def measured_mem(info: dict) -> int:
+    """The highest own use (resident memory plus GPU memory) its supervisor has measured so far, from
+    usage.json; 0 where none was measured or this host's GPU memory is not its RAM (unified_memory)."""
+    usage = info.get("usage")
+    if not isinstance(usage, dict) or not unified_memory():
+        return 0
+    peak = usage.get("peak")
+    return int(peak) if isinstance(peak, (int, float)) and math.isfinite(peak) and peak > 0 else 0
+
+
+def job_mem(info: dict) -> int:
+    """What a job reserves while admitted: its declaration (declared_mem), or on a unified-memory host
+    the peak its supervisor measured while it runs, if larger (F77, RE-154: GPU memory there is
+    host memory outside the step's memory scope, so a job outgrows a declaration unchecked)."""
+    return max(declared_mem(info), measured_mem(info))
+
+
+@functools.lru_cache(maxsize=1)
+def unified_memory() -> bool:
+    """Whether this host's GPU memory is its RAM (GB10: nvidia-smi gives no memory.total), so a job's
+    GPU memory counts against the one budget. $LLMP_JOBS_UNIFIED_MEMORY (1 or 0) says so instead."""
+    value = os.environ.get("LLMP_JOBS_UNIFIED_MEMORY")
+    if value in ("0", "1"):
+        return value == "1"
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    totals = [line.strip() for line in out.stdout.splitlines() if line.strip()] if out.returncode == 0 else []
+    return any(not re.fullmatch(r"\d+(\.\d+)?", t) for t in totals)
 
 
 def holds_memory(info: dict) -> bool:
@@ -653,14 +711,16 @@ def memory_room(root: pathlib.Path, need: int, me: str | None = None) -> tuple[b
     """
     holders = [i for i in scan_jobs(root, unfinished=True) if i["name"] != me and holds_memory(i)]
     reserved = sum(job_mem(i) for i in holders)
+    past = sum(job_mem(i) - declared_mem(i) for i in holders)
     total, available = meminfo()
     headroom = env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT)
     committed = max(reserved, total - available)
     # With no job beside it, waiting cannot free memory: an idle host admits
     # any need, as it would an exclusive job, so the queue's head never wedges.
     fits = committed + need + headroom <= total or not holders
+    past = f", {size_text(past)} of it measured past their declarations" if past else ""
     return fits, (f"needs {size_text(need)} with {size_text(committed)} of {size_text(total)} committed "
-                  f"({size_text(reserved)} reserved by {len(holders)} job(s), "
+                  f"({size_text(reserved)} reserved by {len(holders)} job(s){past}, "
                   f"{size_text(total - available)} in use) and {size_text(headroom)} headroom")
 
 
@@ -1224,7 +1284,7 @@ class Admission:
                  name: str | None = None, start: float | None = None, mem: int | None = None,
                  timeout: float | None = None, grace: float | None = None, estimate: dict | None = None):
         self.root, self.cls, self.slots = root, cls, slots
-        self.mem = job_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
+        self.mem = declared_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
         self.memory = None  # why memory or cores refused it at the last try, if they did
         self.me = {"name": name or "", "ticket": ticket, "start": start or time.time(), "class": cls,
                    "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace, "mem": mem,
@@ -1954,6 +2014,10 @@ def job_state(job_dir: pathlib.Path) -> dict:
             info["slot"] = gpu["slot"]
         if isinstance(gpu.get("backfill"), dict):
             info["backfill"] = gpu["backfill"]
+        if info["class"] in ("shared", "functional"):
+            usage = read_json(job_dir / "usage.json")
+            if usage is not None:
+                info["usage"] = usage
     final = read_json(job_dir / "final.json")
     if final is None:
         if job.get("host") != socket.gethostname():
@@ -2220,6 +2284,7 @@ class Supervisor:
         self.gpu_sampled = 0.0  # when the job's GPU memory was last read (monotonic)
         self.gpu_bytes = 0  # its processes' GPU memory at that read
         self.partial = None  # why job_peak may miss some of the job's memory, if it may
+        self.past_declared = False  # whether the log said its measured peak passed its declaration
         self.bazel_retired = False
 
     def start_clock(self) -> None:
@@ -2362,21 +2427,26 @@ class Supervisor:
         and, for a shared or functional job, its own: the resident memory of the step's session plus
         those processes' GPU memory (nvidia-smi, every GPU_SAMPLE_EVERY; never in an exclusive job,
         whose timing a query could disturb). Resident memory counts shared pages once per process,
-        so it errs high."""
-        if time.monotonic() - self.sampled < SAMPLE_EVERY:
+        so it errs high; a step held to its declaration by a memory scope counts at most that, so
+        only GPU memory, which the scope does not charge, takes its use past it."""
+        every = sample_every()
+        if time.monotonic() - self.sampled < every:
             return
         self.sampled = time.monotonic()
         if session and job_class(self.job) in ("shared", "functional"):
             try:
                 pids, rss = session_memory(session)
-                if pids and time.monotonic() - self.gpu_sampled >= GPU_SAMPLE_EVERY:
+                if pids and time.monotonic() - self.gpu_sampled >= every * GPU_SAMPLE_EVERY / SAMPLE_EVERY:
                     self.gpu_sampled = time.monotonic()
                     gpu = gpu_memory(pids)
                     if gpu is None:  # nvidia-smi failed or gave no number for one of them (unified memory)
                         self.partial = self.partial or "nvidia-smi gave no GPU memory for the job's processes"
                     self.gpu_bytes = gpu or 0
                 if pids:
+                    if self.scope:  # held to its declaration: more resident memory is double counting
+                        rss = min(rss, int(self.job["mem"]))
                     self.peaks["job_peak"] = max(self.peaks.get("job_peak", 0), rss + self.gpu_bytes)
+                    self.record_usage(rss + self.gpu_bytes)
             except (OSError, ValueError):
                 pass
         try:
@@ -2390,6 +2460,22 @@ class Supervisor:
             self.cpu_last = (busy, all_)
         except (OSError, ValueError, KeyError, IndexError):
             pass
+
+    def record_usage(self, current: int) -> None:
+        """usage.json: the job's own use now and its peak so far (resident plus GPU memory), which
+        admission counts on a unified-memory host where it passes the declaration (job_mem). Says so
+        in the log the first time it does."""
+        peak = self.peaks.get("job_peak", 0)
+        write_json(self.dir / "usage.json", {"now": current, "peak": peak, "gpu": self.gpu_bytes, "at": now()})
+        declared = declared_mem(self.job)
+        if not self.past_declared and declared and peak > declared and unified_memory():
+            self.past_declared = True
+            why = ("GPU memory is this host's RAM and outside the step's memory scope" if self.gpu_bytes else
+                   "its resident memory, counting shared pages once per process, is not held to it")
+            self.note(f"measured {size_text(peak)}"
+                      + (f" (GPU {size_text(self.gpu_bytes)})" if self.gpu_bytes else "")
+                      + f" past its {size_text(declared)} declaration: {why}, so admission counts the "
+                      "measured peak from now on")
 
     def measurements(self) -> dict:
         """The job's CPU seconds (its reaped descendants') and the host's peaks while it ran."""
@@ -2437,6 +2523,8 @@ class Supervisor:
     def run_one(self, argv: list[str], step_timeout: float | None) -> dict:
         """Runs argv in a new process group; returns its outcome as state, rc, signal and reason."""
         started = time.monotonic()
+        # A step's own use starts from nothing: a previous step's GPU sample must not count in this one's.
+        self.gpu_bytes, self.gpu_sampled = 0, 0.0
         name = self.job["name"]
         env = dict(os.environ, LLMP_JOB_NAME=name, LLMP_JOB_LABEL=job_label(name))
         if self.job.get("mem") and job_class(self.job) in ("shared", "functional"):
@@ -2982,7 +3070,9 @@ def cmd_busy(args: argparse.Namespace) -> int:
     others = [i for i in infos if i["state"] == "running" and not job_class(i)]
     for info in sorted(exclusive + shared + functional, key=lambda i: i["admitted"]):
         slot = f", slot {info['slot']}" if info.get("slot") is not None else ""
-        mem = f", {size_text(job_mem(info))} reserved" if job_class(info) != "exclusive" else ""
+        mem = f", {size_text(declared_mem(info))} reserved" if job_class(info) != "exclusive" else ""
+        if job_mem(info) > declared_mem(info):
+            mem += f", {size_text(job_mem(info))} measured (counted)"
         end = end_bound(info)
         end = f", ends by {stamp(end)}" if end else ", no --timeout"
         fill = f"; backfilled ahead of {info['backfill'].get('ahead_of')}: {info['backfill'].get('reason')}" \

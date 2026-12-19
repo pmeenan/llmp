@@ -618,9 +618,23 @@ not a second time from the internet.
     host with no other shared or functional job admits any SIZE (waiting
     there frees nothing). Each step runs in a systemd user scope with
     `MemoryMax=SIZE` and `MemorySwapMax=0`, so a step past its declaration
-    is killed rather than swapping or starving its neighbours (the GPU
-    driver's own allocations may escape that charge; without a user scope
-    the job warns and the declaration is not enforced). Steps see their
+    is killed rather than swapping or starving its neighbours (without a
+    user scope the job warns and the declaration is not enforced). On GB10
+    the GPU driver's allocations escape that charge (RE-154): GPU memory is
+    the host's RAM but outside every scope, so a job could outgrow its
+    declaration unchecked (F77: a functional job declared 48G, grew to
+    85G, and GPU tests in a shared job beside it failed creating CUDA
+    contexts). On such a unified-memory host (nvidia-smi gives no
+    `memory.total`; `$LLMP_JOBS_UNIFIED_MEMORY=1|0` overrides) each
+    running shared or functional job's supervisor records its measured own
+    use (session resident memory, at most the declaration where a scope
+    holds the step, plus its processes' GPU memory) in `usage.json`, and admission counts the job at the larger of its
+    declaration and that measured peak (in `reserved` and the backfill
+    models; `busy` shows `… reserved, … measured (counted)`, and the job's
+    log notes the first time it passes its declaration). Nothing is killed
+    for it. Declare `--mem` from the recorded peak, GPU memory included
+    (`spark-job report`), so the job is admitted against what it will
+    use rather than counted only once it has grown. Steps see their
     reservation as `$LLMP_JOB_MEM` (a shared job without `--mem` sees the
     unenforced 16G); nothing reads it yet. `--mem` takes a unit and at
     least 1G.

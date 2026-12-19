@@ -74,14 +74,18 @@ class SparkJobTest(unittest.TestCase):
             self.env.pop(name, None)
         self.env.pop("LLMP_JOB_OWNER", None)
         self.env.pop("FAKE_SCOPE_FAIL", None)
-        for name in ("LLMP_JOBS_SHARED_MEM", "LLMP_JOBS_MEM_HEADROOM"):
+        # Unified memory is read from the (fake) nvidia-smi, and the supervisor samples at its usual pace.
+        for name in ("LLMP_JOBS_SHARED_MEM", "LLMP_JOBS_MEM_HEADROOM", "LLMP_JOBS_UNIFIED_MEMORY",
+                     "LLMP_JOBS_SAMPLE_SECONDS"):
             self.env.pop(name, None)
         # A host of 128 GiB with 8 GiB in use, so admission never depends on this host's memory.
         self.meminfo = self.tmp / "meminfo"
         self.set_memory(total_gib=128, available_gib=120)
         self.env["LLMP_JOBS_MEMINFO"] = str(self.meminfo)
         # The in-process Admission tests read it too.
-        patcher = unittest.mock.patch.dict(os.environ, {"LLMP_JOBS_MEMINFO": str(self.meminfo)})
+        # In-process tests run on a host whose GPU has its own memory unless they say otherwise.
+        patcher = unittest.mock.patch.dict(os.environ, {"LLMP_JOBS_MEMINFO": str(self.meminfo),
+                                                        "LLMP_JOBS_UNIFIED_MEMORY": "0"})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.started = []
@@ -2205,6 +2209,150 @@ class SparkJobTest(unittest.TestCase):
             self.assertEqual(tool["gpu_memory"]({os.getpid()}), 512 << 20)
             (fake / "nvidia-smi").write_text("#!/bin/sh\nexit 9\n")
             self.assertIsNone(tool["gpu_memory"]({os.getpid()}))
+
+    # ------------------------------------------------------------ F77: unified memory
+
+    def test_unified_memory_is_read_from_nvidia_smi_or_the_environment(self):
+        tool = runpy.run_path(str(TOOL))
+        fake = self.tmp / "smi"
+        fake.mkdir()
+        smi = fake / "nvidia-smi"
+        cases = [("echo '[N/A]'", True),  # GB10: no memory.total
+                 ("echo 12288", False),  # a discrete GPU's own memory
+                 ("echo 12288; echo '[N/A]'", True),
+                 ("exit 0", False),  # no GPU
+                 ("exit 9", False)]
+        for script, unified in cases:
+            smi.write_text(f"#!/bin/sh\n{script}\n")
+            smi.chmod(0o755)
+            with unittest.mock.patch.dict(os.environ, {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}):
+                os.environ.pop("LLMP_JOBS_UNIFIED_MEMORY", None)
+                tool["unified_memory"].cache_clear()
+                self.assertEqual(tool["unified_memory"](), unified, script)
+                for value, expected in (("1", True), ("0", False)):
+                    os.environ["LLMP_JOBS_UNIFIED_MEMORY"] = value
+                    tool["unified_memory"].cache_clear()
+                    self.assertEqual(tool["unified_memory"](), expected)
+                os.environ.pop("LLMP_JOBS_UNIFIED_MEMORY", None)
+        tool["unified_memory"].cache_clear()
+
+    def test_a_unified_memory_host_counts_a_jobs_measured_peak_past_its_declaration(self):
+        # F77 (RE-154): on GB10 a job's GPU memory is the host's RAM but outside its memory scope. A
+        # functional job declared 48G and grew to 85G beside a shared job whose GPU tests then could not
+        # create a CUDA context, and later builds were admitted against the 48G. Here a 40G job's
+        # process holds 100G of GPU memory, as nvidia-smi reports it.
+        pidfile = self.tmp / "gpu-pid"
+        self.fake_gpu(pidfile)
+        self.env["LLMP_JOBS_SAMPLE_SECONDS"] = "0.1"
+        release = self.tmp / "release"
+        self.start("model", "--gpu-functional", "--mem", "40G", "--timeout", "60", "--", "bash", "-c",
+                   f"echo $$ > {pidfile}; {self.until(release)}")
+        self.wait_for(lambda: (self.state("model").get("usage") or {}).get("peak", 0) >= 100 << 30)
+        log = pathlib.Path(self.state("model")["log"]).read_text()
+        self.assertIn("measured 100.0G (GPU 100.0G) past its 40.0G declaration", log)
+        # 40 declared + 30 + 8 headroom fits 128, but 100 measured does not: refused, and says why.
+        refused = self.run_tool("start", "--name", "small", "--gpu-functional", "--mem", "30G", "--no-wait",
+                                "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("memory: needs 30.0G with 100.0G of 128.0G committed (100.0G reserved by 1 job(s), "
+                      "60.0G of it measured past their declarations", refused.stderr)
+        busy = self.run_tool("busy")
+        self.assertIn("40.0G reserved, 100.0G measured (counted)", busy.stdout)
+        # A host whose GPU has its own memory counts the declaration only, as before.
+        self.env["LLMP_JOBS_UNIFIED_MEMORY"] = "0"
+        admitted = self.run_tool("start", "--name", "beside", "--gpu-functional", "--mem", "30G", "--no-wait",
+                                 "--", "true")
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.started.append("beside")
+        self.assertEqual(self.wait("beside")[0].returncode, 0)
+        release.touch()
+        self.assertEqual(self.wait("model")[0].returncode, 0)
+        # The run's own peak, GPU memory included, is what the next run's default reservation reads.
+        self.assertGreaterEqual(json.loads((self.tmp / "jobs" / "model" / "final.json").read_text())["job_peak"],
+                                100 << 30)
+
+    def fake_gpu(self, pidfile: pathlib.Path, mib: int = 102400) -> None:
+        """A unified-memory nvidia-smi whose one compute process, the pid in pidfile, holds `mib`."""
+        smi = self.tmp / "bin" / "nvidia-smi"
+        smi.write_text("#!/bin/sh\n"
+                       'case "$*" in\n'
+                       "  *memory.total*) echo '[N/A]' ;;\n"
+                       f"  *query-compute-apps*) [ -e {pidfile} ] && echo \"$(cat {pidfile}), {mib}\" ;;\n"
+                       "esac\nexit 0\n")
+        smi.chmod(0o755)
+
+    def test_a_steps_gpu_sample_does_not_count_in_the_next_step(self):
+        # Sampling each second reads GPU memory every 3 s: without a fresh read at each step's start, the
+        # first step's 100G would count with the second's resident memory until the next read.
+        pidfile = self.tmp / "gpu-pid"
+        self.fake_gpu(pidfile)
+        self.env["LLMP_JOBS_SAMPLE_SECONDS"] = "1"
+        steps = self.tmp / "steps"
+        steps.write_text(f"echo $$ > {pidfile}; sleep 0.2\n"
+                         f"rm {pidfile}; {sys.executable} -c 'import time; b = bytearray(400 << 20); time.sleep(1.5)'\n")
+        self.start("two", "--gpu-functional", "--mem", "120G", "--timeout", "60", "--steps", str(steps))
+        self.assertEqual(self.wait("two")[0].returncode, 0)
+        peak = json.loads((self.tmp / "jobs" / "two" / "final.json").read_text())["job_peak"]
+        self.assertGreaterEqual(peak, 100 << 30)
+        self.assertLess(peak, (100 << 30) + (200 << 20))  # step 1's GPU and resident memory, never step 2's
+        self.assertEqual(json.loads((self.tmp / "jobs" / "two" / "usage.json").read_text())["gpu"], 0)
+
+    def test_a_scoped_steps_resident_memory_counts_at_most_its_declaration(self):
+        # Resident memory counts shared pages once per process; a step its scope holds to 1G is counted at
+        # most 1G of it, so only GPU memory takes it past its declaration (and the log says so).
+        pidfile = self.tmp / "gpu-pid"
+        self.fake_gpu(pidfile, mib=2048)
+        self.env["LLMP_JOBS_SAMPLE_SECONDS"] = "0.1"
+        alloc = f"{sys.executable} -c 'import time; b = bytearray(1200 << 20); time.sleep(1.5)'"
+        self.start("scoped", "--gpu-functional", "--mem", "1G", "--timeout", "60", "--", "bash", "-c", alloc)
+        self.assertEqual(self.wait("scoped")[0].returncode, 0)
+        self.assertEqual(json.loads((self.tmp / "jobs" / "scoped" / "final.json").read_text())["job_peak"],
+                         1 << 30)
+        self.assertNotIn("past its", pathlib.Path(self.state("scoped")["log"]).read_text())
+        self.start("gpu", "--gpu-functional", "--mem", "1G", "--timeout", "60", "--", "bash", "-c",
+                   f"echo $$ > {pidfile}; {alloc}")
+        self.assertEqual(self.wait("gpu")[0].returncode, 0)
+        self.assertEqual(json.loads((self.tmp / "jobs" / "gpu" / "final.json").read_text())["job_peak"], 3 << 30)
+        self.assertRegex(pathlib.Path(self.state("gpu")["log"]).read_text(),
+                         r"measured [23]\.\dG \(GPU 2\.0G\) past its 1\.0G declaration: GPU memory is this host's RAM")
+        # Held by no scope (the default --mem is declared, not enforced), resident memory counts in full.
+        self.start("unscoped", "--shared", "--timeout", "60", "--", "bash", "-c", alloc)
+        self.assertEqual(self.wait("unscoped")[0].returncode, 0)
+        self.assertGreater(json.loads((self.tmp / "jobs" / "unscoped" / "final.json").read_text())["job_peak"],
+                           1 << 30)
+
+    def test_measured_memory_counts_only_for_jobs_that_hold_memory_and_in_the_backfill_models(self):
+        tool = runpy.run_path(str(TOOL))
+        root = self.tmp / "jobs"
+        peak = {"now": 90 << 30, "peak": 100 << 30, "gpu": 96 << 30, "at": time.time()}
+        model = self.record("model", "functional", 1, admitted=True, mem=40 << 30, timeout=600)
+        (model / "usage.json").write_text(json.dumps(peak))
+        # A finished job's last usage.json, and a dead one's (lost supervisor, no process left): neither holds.
+        done = self.record("done", "functional", 2, admitted=True, mem=40 << 30, timeout=600)
+        (done / "usage.json").write_text(json.dumps(peak))
+        (done / "final.json").write_text(json.dumps({"state": "done", "rc": 0, "end": time.time()}))
+        gone = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        dead = self.record("dead", "functional", 3, pid=gone.pid, admitted=True, mem=40 << 30, timeout=600)
+        (dead / "child.json").write_text(json.dumps({"pid": gone.pid, "pgid": gone.pid}))
+        (dead / "usage.json").write_text(json.dumps(peak))
+        gone.kill()
+        gone.wait()
+        waiting = {"name": "next", "class": "functional", "mem": 30 << 30, "state": "waiting"}
+        capacity = (128 << 30, 8 << 30, 8 << 30)
+        for unified, counted, text in (("1", 100 << 30, "100.0G"), ("0", 40 << 30, "40.0G")):
+            with unittest.mock.patch.dict(os.environ, {"LLMP_JOBS_UNIFIED_MEMORY": unified}):
+                tool["unified_memory"].cache_clear()
+                infos = tool["scan_jobs"](root, unfinished=True)
+                self.assertEqual({i["name"]: i["state"] for i in infos if i["name"] != "model"},
+                                 {"dead": "lost"})
+                self.assertFalse(self.state("dead").get("orphans"))
+                ok, detail = tool["memory_room"](root, 30 << 30)
+                self.assertIn(f"{text} reserved by 1 job(s)", detail)
+                self.assertEqual(ok, unified == "0")  # 100 + 30 + 8 > 128; 40 + 30 + 8 fits
+                holders, why = tool["running_holders"](infos)
+                self.assertEqual([h[2] for h in holders], [counted], why)
+                self.assertEqual(tool["room_now"](waiting, infos, 2, capacity, cpu=1000.0), unified == "0")
+        tool["unified_memory"].cache_clear()
 
     def test_a_job_running_containers_records_a_partial_peak(self):
         fake = self.tmp / "bin" / "docker"
