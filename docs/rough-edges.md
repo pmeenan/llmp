@@ -1626,7 +1626,7 @@ the request path's swap does.
   host) rather than queuing several that spark-job may admit side by side; models-split's
   per-group functional jobs can collide with a shared set (seen) or with each other on one host.
 
-## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: closed by an implementation-spread gate, slices DSFAIL, DSF-2, DSF-3)
+## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: closed by an implementation-spread gate, slices DSFAIL, DSF-2, DSF-3; image 2's gate open, owner decision (F74))
 
 - **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention
   the 64 x 32 tile (`K256w`) when the grid holds more 64-row tiles than the device has
@@ -1708,6 +1708,18 @@ the request path's swap does.
   and was 0.01197 within 0.02787 against the q8_1 truth, which hid the gap
   ([README](experiments/m35-dsf3-fresh/README.md#amendment-3-m6-fix-batch-12-slice-f38-2026-12-19-the-image-truth-corrected)).
   Open in the M6 schedule; no bound widened.
+- **F74 (2026-12-19): image 2 is not a tile defect.** A temporary per-node diagnostic (FP64 reference of each
+  masked D256 FA2 node on its real inputs, both tiles run beside it) found the default 64 x 32 tile *more*
+  accurate than 64 x 64 on all 160 node evaluations of image 2: NMSE 0.92-0.97x against the F16-Q reference,
+  0.979-0.9996x against F32 Q, equal max error. Replacing every node with its exact FP64 result puts image 2 at
+  0.01090 (F32 Q) or 0.00432 (F16 Q) from the truth. Unbiased relative noise of 1.4e-5 to 4.5e-5 on that
+  result (NMSE 2e-10 to 2e-9, at or below either tile's own error; six seeds each) moves it over 0.0023-0.0113.
+  The two comparison arms (0.00273, 0.00440) sample a narrow part of that range, so the gate's 0.00714 bound
+  under-samples this record's implementation spread (spark `m6-f74-shadow2`, `m6-f74-noise`;
+  [README](experiments/m35-dsf3-fresh/README.md#f74-m6-2026-12-19-image-2s-miss-is-rounding-amplification-not-the-tile)).
+  Lesson: before calling a decision miss a kernel's accuracy loss, compare the kernel with an FP64 reference
+  on that record's own inputs, and measure how far noise below its error moves the decision. The gate stays
+  failing; whether to re-gate is the owner's call (no bound changed).
 
 ## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune, F22)
 

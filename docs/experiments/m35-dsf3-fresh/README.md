@@ -129,3 +129,33 @@ on every case of all three:
 | Clef-Flash Q8_0 text (0, 1, 2, 3, 5) | 0.00235/0.00429, 0.00577/0.00855, 0.00091/0.00187, 0.01825/0.02973, 0.00006/0.00016 |
 | Clef Q4_K_M text (0, 1, 2, 3, 5) | 0.00119/0.00180, 0.00339/0.01199, 0.00529/0.00785, 0.00344/0.00519, 0.00013/0.00033 |
 | Clef Q4_K_M images (0-4) | 0.00009/0.00100, 0.00019/0.00052, 0.00058/0.00181, 0.01703/0.01896, 0.01490/0.02167 |
+
+## F74 (M6, 2026-12-19): image 2's miss is rounding amplification, not the tile
+
+Not an amendment: the rule, truths and bounds are unchanged, and the gate still fails. M6 slice F74 diffed
+the default D256 tile (64 x 32, `K256w`) per operation on image 2 (885 tokens, three images) with a temporary
+diagnostic that stayed out of the tree. For each masked FA2 prefill node it ran both D256 tiles on the node's
+real inputs into private outputs and computed an FP64 reference of the same operation (same F16 K/V and mask;
+Q in F32, and Q rounded to F16 as both tiles round it). It could also replace the node's output with that
+reference, optionally with seeded relative Gaussian noise. Spark jobs `m6-f74-shadow2` and `m6-f74-noise`
+ran on main `999a6d8f`. The default arm reproduced 0.01003 in every cell.
+
+- **Per op, the default tile is the more accurate one.** Clef's 16 full-attention layers (24 heads, 4 KV
+  heads, D256, 885 rows over 1,024 cells, causal ring mask, F32 output) ran in 10 forwards, 160 node
+  evaluations. Against the F16-Q reference, the 64 x 32 tile's NMSE is 0.92-0.97x the 64 x 64 tile's in all
+  160 (both tiles 1.2e-9 to 3.5e-9). Against the F32-Q reference it is 0.979-0.9996x (2.6e-9 to 1.4e-7: the Q rounding
+  both tiles share dominates). Max absolute errors are equal. Per (row, head) vector, the 64 x 32 tile's
+  error is over 4x the 64 x 64 tile's on 22-471 vectors a node, the reverse on 254-757.
+- **Exact attention lands no closer.** With every one of those nodes replaced by its FP64 result, image 2
+  (each cell) is 0.01090 from the truth with F32 Q and 0.00432 with F16 Q. The most exact attention our
+  F16 K/V allows is farther than the default (0.01003).
+- **The record's spread at rounding level exceeds the bound.** The F16-Q exact result was perturbed by
+  unbiased relative noise below the tiles' own error: relative 1.4e-5 (NMSE about 2e-10, a tenth of either
+  tile's) and 4.5e-5 (about 2e-9, the tiles' level), six seeds each. Image 2 lands 0.0038-0.0113
+  (0.00573, 0.00378, 0.01135, 0.00860, 0.00680, 0.00441) and 0.0023-0.0090 (0.00517, 0.00433, 0.00898,
+  0.00463, 0.00574, 0.00233) from the truth. The moving option is the count question's "one" (truth
+  0.80375; default 0.79372, F32-Q exact 0.79285, F16-Q exact 0.80564).
+
+So the default does not lose accuracy on this record. Equally accurate attention lands anywhere in at least
+0.0023-0.0113, and the two comparison arms sampled 0.0027-0.0044 of that range, so their D + S (0.00714)
+under-samples it here. Re-deriving or re-gating the bound is the owner's decision; this slice changed neither.

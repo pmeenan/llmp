@@ -2036,6 +2036,9 @@ two-block tile: without the minimum-blocks bound its masked instance spilled 6 K
 `-Xptxas -v` after any edit. Mask prefetch to registers is off for Q-in-registers tiles.
 End to end at 8K (n=9): Gemma 4 26B-A4B 1.002x, Qwen3.8-27B 1.003x, Gemma 4 31B 1.001x, a paper
 cut: attention is a small share of these prefills. [m35-xm2d](experiments/m35-xm2d/README.md).
+Accuracy on real inputs (M6 F74, 2026-12-19): on Clef Q4_K_M's 16 D256 attention layers (885 rows), the
+64 x 32 tile's NMSE against an FP64 reference of the same node was 0.92-0.97x the 64 x 64 tile's in all 160
+evaluations ([DSF-3 README](experiments/m35-dsf3-fresh/README.md#f74-m6-2026-12-19-image-2s-miss-is-rounding-amplification-not-the-tile)).
 
 ### Pipelined grouped prefill tiles (landed) and GGML NVFP4's dequant GEMM (landed by Q35-DQ) — 2026-11-21 (Q35PF, Q35-DQ)
 ### Fused grouped gate+up SwiGLU at prefill (landed) — 2026-11-21 (Q35FUSE)
