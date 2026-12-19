@@ -321,6 +321,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   // Closes a lineage handle in the node's retention entries (D-148).
   void CloseContinuation(std::string_view scope, std::string_view handle) override;
+  // A chat-shaped request is tracked in the retention ledger from its
+  // arrival (ServingRetention::Track, M6 B2b).
+  void Arrived(const std::shared_ptr<const api::Arrival>& arrival) override;
 
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override;
@@ -556,10 +559,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void DropRetention(RequestId id) {
     if (auto* retention = server_.retention_entries()) retention->Drop(id);
   }
-  // A cooperative chat's admission (lookup; a resumption takes back the
-  // record its yield parked) and retirement (publication, or a yield's
-  // parked record) in the node's retention entries (M6 R4).
-  void AdmitRetention(ChatWork& frame, const api::Yielded* resume);
+  // A cooperative chat's admission (lookup, of the record its arrival made
+  // when `arrival` was tracked; a resumption takes back the record its
+  // yield parked) and retirement (publication, or a yield's parked record)
+  // in the node's retention entries (M6 R4, B2b).
+  void AdmitRetention(ChatWork& frame, const api::Yielded* resume, const api::Arrival* arrival);
   void RetireRetention(ChatWork& frame, bool publishes,
                        const std::shared_ptr<api::Yielded>& yielded);
   Server& server_;

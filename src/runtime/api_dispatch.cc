@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/json.h"
@@ -216,17 +217,26 @@ void Server::AnswerReleasesLocked(std::span<const PendingRelease> releases,
 }
 
 void Server::ProcessPendingCloses() {
-  std::vector<PendingClose> closes;
+  std::vector<std::variant<std::weak_ptr<const Arrival>, PendingClose>> events;
   {
     const std::scoped_lock lock(mutex_);
     if (pending_closes_.empty()) return;
-    closes.swap(pending_closes_);
+    events.swap(pending_closes_);
   }
-  // Applied whether or not its client is still there; neither lock is held
-  // across the backend's bookkeeping (D-007).
-  for (const PendingClose& close : closes) {
-    backend_.CloseContinuation(close.scope, close.handle);
+  // In arrival order, so a close covers the requests queued before it and
+  // none queued after. A close is applied whether or not its client is
+  // still there; an arrival only while its request waits. Neither lock is
+  // held across the backend's bookkeeping (D-007).
+  std::vector<PendingClose> closes;
+  for (auto& event : events) {
+    if (auto* close = std::get_if<PendingClose>(&event)) {
+      backend_.CloseContinuation(close->scope, close->handle);
+      closes.push_back(std::move(*close));
+    } else if (auto arrival = std::get<std::weak_ptr<const Arrival>>(event).lock()) {
+      backend_.Arrived(arrival);
+    }
   }
+  if (closes.empty()) return;
   // Every close is answered alike: it reveals nothing about the handle.
   static constexpr std::string_view kClosed = R"({"status":"ok"})";
   {
@@ -365,8 +375,11 @@ std::expected<std::string, Error> Server::SetPriority(std::string_view body) {
 
 void Server::RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
                                        std::vector<std::uint64_t>* ended) {
-  for (const PendingClose& close : pending_closes_) {
-    Channel& ch = *close.channel;
+  for (const auto& event : pending_closes_) {
+    // An arrival's request is refused with the queue it waits in.
+    const auto* close = std::get_if<PendingClose>(&event);
+    if (close == nullptr) continue;
+    Channel& ch = *close->channel;
     ch.keep_alive = false;
     lines.push_back(std::format("request {}: {}, {}", ch.id, error.status, error.message));
     ch.PutError(error);
@@ -1460,6 +1473,9 @@ std::expected<void, std::string> Server::ServeCooperative(
                       frame->pending.channel->id));
       return true;
     }
+    // Its own arrival and the closes before its admission reach the
+    // release ledger first (Backend::Arrived).
+    ProcessPendingCloses();
     Progress(Phase::kStarting, 0);
     // Taken up here unless Start defers it (M6 S2: its queue wait or pause ends).
     const Clock::time_point taken = Clock::now();

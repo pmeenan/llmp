@@ -902,6 +902,9 @@ struct Server::Parse {
   bool context_compacted = false;
   std::string claude_session_id;
   std::string claude_agent_id;
+  // A chat-shaped request's arrival (Backend::Arrived), made as it was
+  // received; the queued request takes it.
+  std::shared_ptr<const Arrival> arrival;
   std::vector<std::string> anthropic_betas;
   RetainMode retain = RetainMode::kRetain;
   std::string body;
@@ -1262,7 +1265,8 @@ struct Server::Active {
         request{.options = pending.request,
                 .literal = pending.literal ? &*pending.literal : nullptr,
                 .resume = pending.resume.get(),
-                .prepared = &pending.prepared},
+                .prepared = &pending.prepared,
+                .arrival = pending.arrival.get()},
         started(pending.started.value_or(Clock::now())),
         exchange(server, pending, wake_fd, on_wake, started, true) {}
 };

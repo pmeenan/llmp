@@ -20,6 +20,13 @@
 // retirement, so its continuation is withheld. Admitted work still completes
 // or cancels normally: release never touches admitted state (D-050).
 //
+// A request is tracked from its arrival (Arrive), before its input is
+// rendered (M6 B2b): a compaction signal applies then, and a close that
+// arrives while it waits keeps what it would have matched the input against
+// (the released entries' and holders' inputs) with the record, which its
+// rendering (Render) matches before admission. So a close covers exactly the
+// requests that arrived before it, whenever their inputs are known.
+//
 // Not thread-safe: it lives beside the RetentionIndex inside D-048's single
 // writer, and every call that changes entries takes that index. Records are
 // bounded by the caller's queue and admission bounds; each keeps a copy of
@@ -33,6 +40,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -48,6 +56,15 @@ namespace llmp::runtime {
 
 using RequestId = std::uint64_t;
 
+// A request as it arrives, before its input is rendered.
+struct ArrivingRequest {
+  std::string scope;                 // the caller's authorized inference scope (D-042)
+  std::optional<Affinity> affinity;  // ReleaseLedger::HashAffinity of the client's IDs
+  RetainMode mode = RetainMode::kRetain;
+  bool context_compacted = false;  // the client signalled a compaction (D-045)
+};
+
+// A request whose input is rendered as it arrives (Enqueue).
 struct TrackedRequest {
   PrefixDomain domain;
   std::string scope;                 // the caller's authorized inference scope (D-042)
@@ -98,15 +115,24 @@ class ReleaseLedger {
   Affinity HashAffinity(std::string_view session_id,
                         std::optional<std::string_view> agent_id) const;
 
-  // A request arrives (queued or about to be admitted). With a compaction
-  // signal, it first releases every continuation entry of its scope and
-  // affinity and suppresses every request already tracked with that exact
-  // affinity (an absent agent ID matches only absent); the signalled request
-  // itself may publish.
+  // A request arrives (queued), its input not yet rendered. With a
+  // compaction signal, it first releases every continuation entry of its
+  // scope and affinity and suppresses every request already tracked with
+  // that exact affinity (an absent agent ID matches only absent); the
+  // signalled request itself may publish.
+  Enqueued Arrive(RetentionIndex& index, ArrivingRequest request, RetentionClock::time_point now);
+
+  // The arrived request's rendered input, once, before its admission: the
+  // closes that arrived while it waited suppress it if it reaches what they
+  // released (Close). Fails for an unknown or already rendered request.
+  std::expected<void, std::string> Render(RequestId id, PrefixDomain domain,
+                                          std::vector<std::int32_t> tokens);
+
+  // Arrive and Render in one step (a request rendered as it arrives).
   Enqueued Enqueue(RetentionIndex& index, TrackedRequest request, RetentionClock::time_point now);
 
   // The request is admitted: admission's lookup (it pinned nothing while
-  // queued) and its lineage handle. Once per request.
+  // queued) and its lineage handle. Once per request, after Render.
   std::expected<Admission, std::string> Admit(RetentionIndex& index, RequestId id,
                                               RetentionClock::time_point now);
 
@@ -133,7 +159,8 @@ class ReleaseLedger {
   // Closes a lineage handle (idempotent): releases the lineage's continuation
   // entries and suppresses every tracked request that received the handle or
   // whose input reaches an unexpired released entry's recorded end or the
-  // whole input of a request that received it and no earlier close covered.
+  // whole input of a request that received it and no earlier close covered
+  // (a request not yet rendered keeps those inputs for its Render).
   // A malformed, unknown,
   // expired, released or foreign handle changes nothing; the caller answers
   // every close alike. Returns the entries ended, whose claims the caller drops.
@@ -143,6 +170,15 @@ class ReleaseLedger {
   std::size_t size() const noexcept { return records_.size(); }
 
  private:
+  // An input a close released or found held, as a later rendering is
+  // matched against it (ReachesInput).
+  struct ReachedInput {
+    base::Xxh3Digest domain_digest{};
+    std::vector<ConditioningInput> conditioning;
+    std::vector<std::int32_t> tokens;
+  };
+  using Reached = std::shared_ptr<const std::vector<ReachedInput>>;
+
   struct Record {
     PrefixDomain domain;
     base::Xxh3Digest domain_digest{};
@@ -151,9 +187,12 @@ class ReleaseLedger {
     std::optional<Affinity> affinity;
     RetainMode mode = RetainMode::kRetain;
     std::optional<RetentionTicket> ticket;  // once admitted
+    bool rendered = false;                  // its input is known (Render)
     bool withheld = false;
     bool handle_issued = false;  // admission returned its lineage's handle
     bool handle_closed = false;  // a close of that handle already covered it
+    // Until rendered: what each close that arrived since matches it against.
+    std::vector<Reached> closes_since;
   };
 
   using Key = std::array<std::uint8_t, 32>;

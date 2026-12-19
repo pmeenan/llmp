@@ -2483,10 +2483,11 @@ route; a client that sends none of it is served as before.
 - **`POST /llmp/v1/continuations/close`** `{"handle":"…"}`: JSON only (415
   otherwise), at most 4 KiB (413), behind `[client] api_keys` like the
   inference routes; the scope is the presented key's. The I/O thread hands
-  it to the driver, which applies it between units (`Server::
+  it to the driver, in the order received with the chat-shaped requests
+  (`Backend::Arrived`), which applies it between units (`Server::
   ProcessPendingCloses`: at each cooperative pass, a cohort's wait for its
-  readers included, and between serial requests; never behind queued work,
-  never inside a backend call) through
+  readers included, before each cooperative Start, and between serial
+  requests; never behind queued work, never inside a backend call) through
   `Backend::CloseContinuation`, then answers 200 `{"status":"ok"}` whatever
   the handle was (live, closed, expired, forged, malformed or another
   scope's); a body without a string `handle` is 400, a stop or a stalled
@@ -2494,14 +2495,29 @@ route; a client that sends none of it is served as before.
 - **`x-claude-code-context-compacted`** (with `x-claude-code-session-id`
   and `x-claude-code-agent-id`, `ChatRequest::context_compacted`,
   `claude_session_id`, `claude_agent_id`): the backend's ledger releases the
-  matching continuations in the caller's scope as the request is tracked.
+  matching continuations in the caller's scope as the request arrives (it
+  is tracked then), and withholds the publications of that session's
+  requests queued or running before it.
 
 Release drops retention claims only: the state stays resident and becomes
 eligible for reclaim (D-007). Since M6 R4 the node backend tracks each
-cooperative chat turn in the ledger from its admission: its response
-carries the turn's handle and a close ends that lineage's entries. A turn
-still queued is not yet tracked, so a close does not cover it (tracking
-from arrival is open, plan.md); the serial chat path issues no handle.
+cooperative chat turn in the ledger, its response carries the turn's
+handle and a close ends that lineage's entries. Since M6 B2b it tracks a
+chat-shaped request (Chat Completions, Messages, Responses, Gemini) from
+its arrival (`Backend::Arrived`, `api::Arrival`: when the whole request
+has been received, from its headers, before its body is parsed, inline or
+off the I/O thread, or rendered), so a close or compaction received after
+it covers it while it is parsed or still queued for a
+swap, a request slot, its class or the starvation bound: a covered turn
+runs as it would (a close never refuses or cancels it) but is issued no
+handle and publishes no continuation, and one received after the close is
+a new conversation. A close matches a queued turn by its rendered input
+when the turn is admitted (against the inputs the close released or found
+held, kept with its record until then), as if it had been rendered when
+the close arrived. A queued request that leaves, or one served by another
+path, takes its record with it (dropped at the driver's next pass); a
+literal prompt (FIM, completions) carries no handle and is not tracked,
+and the serial chat path issues no handle.
 
 ### Request control
 

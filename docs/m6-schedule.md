@@ -80,6 +80,8 @@ Status: `queued` · `building` · `review` · `xreview` (cross-family) · `lande
 | A3 | `/metrics` route + counter hooks; sparkDash card | A1, A2 | API, CORE(small) | landed ce575ac46 (sparkDash observation open) |
 | B1 | Release state machine (lineage handles, close, suppression; host-only) | — | — | landed |
 | B2 | Release on the wire (handle header, close route, compaction release; decision entry) | B1 | API | done (3d717a84f) |
+| B2b | Serving issues handles from arrival (queued turns tracked in the ledger, a close covers them) | B2, R4 | API, CORE | done (arrival records made in OnRequest before the inline/off-thread split for chat, Messages, Responses and Gemini; arrivals and closes reach the driver in one ordered list; a close or compaction covers turns still queued; compaction applies at arrival; Gemini + own review; spark shared 6774/6774, GPU 30 + 13 by-design skips) |
+| B2c | Serial chat path (`NodeBackend::Complete`, models without a cohort) issues continuation handles the way the cohort path does, so the plan item "Serving issues handles" closes | B2b | API, CORE | queued |
 | B3 | Request classes, streaming max queue wait, progress events (D-042) | — | API, CFG | done (Gemini: ship; hang hunt found and fixed progress starvation by keepalives; D-149 accepted by the owner 2026-12-17) |
 | R0 | State-block sharing design + spike → chose per-tensor extent aliasing ([design](state-block-sharing.md)) | — | — | landed |
 | R1 | Retention index (entries, identity, lookup, generations, grace, caps, expiry, miss reasons) | — | — | landed cd85caf8 |

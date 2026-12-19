@@ -712,4 +712,72 @@ TEST_F(ServingRetentionTest, AYieldedRequestIsAdmittedOnceAndStaysCoveredByAClos
       << "its record was dropped";
 }
 
+// M6 B2b: a request tracked from its arrival (Track) is admitted from that
+// record, its rendered input matched against the closes that arrived while
+// it waited; a request that left the queue (its owner gone) and one that
+// will make no entry (Forget) leave nothing in the ledger.
+TEST_F(ServingRetentionTest, AQueuedRequestTrackedAtArrivalIsCoveredByACloseAndLeaksNothing) {
+  const auto prompt = Seq(1, 10);
+  auto a = Admit(prompt, kT0);
+  ASSERT_TRUE(a.handle.has_value());
+  ASSERT_TRUE(Retire(a.id, prompt, Seq(1, 12), branch0, 1, {10}, kT0).entry);
+  auto next = Seq(1, 12);
+  next.push_back(77);
+  const auto arriving = [&] {
+    return rt::ArrivingRequest{
+        .scope = "k1",
+        .affinity = std::nullopt,
+        .mode = RetainMode::kRetain,
+        .context_compacted = false};
+  };
+  const auto admit = [&](const std::vector<std::int32_t>& tokens, const void* arrived) {
+    auto admitted = retention->Admit(rt::TrackedRequest{.domain = domain,
+                                                        .scope = "k1",
+                                                        .tokens = tokens,
+                                                        .affinity = std::nullopt,
+                                                        .mode = RetainMode::kRetain,
+                                                        .context_compacted = false},
+                                     arrived, kT0);
+    EXPECT_TRUE(admitted.has_value()) << (admitted ? "" : admitted.error());
+    return admitted ? std::move(*admitted) : rt::ServingRetention::Admitted{};
+  };
+  // Queued behind a swap or a slot: its next turn, and one that will leave.
+  auto queued = std::make_shared<int>(0);
+  auto leaves = std::make_shared<int>(0);
+  auto media = std::make_shared<int>(0);
+  retention->Track(arriving(), queued, kT0);
+  retention->Track(arriving(), leaves, kT0);
+  retention->Track(arriving(), media, kT0);
+  EXPECT_EQ(retention->tracked(), 3U);
+
+  retention->Close("k1", *a.handle, kT0);
+  EXPECT_EQ(dropped, std::vector<rt::StateHandle>{1});
+  const auto hits = retention->Stats().index.hits;
+  // Taken up: admitted from its arrival's record (no second record), covered.
+  auto b = admit(next, queued.get());
+  EXPECT_FALSE(b.handle.has_value()) << "a closed queued turn gets no handle";
+  EXPECT_FALSE(b.lookup.hit.has_value());
+  EXPECT_EQ(b.lookup.reason, rt::MissReason::kReleased);
+  EXPECT_EQ(retention->Stats().index.hits, hits);
+  EXPECT_FALSE(retention->Publishes(b.id));
+  const auto withheld = Retire(b.id, next, Seq(1, 20), branch0, 2, {10, 11}, kT0);
+  EXPECT_TRUE(withheld.withheld);
+  EXPECT_FALSE(withheld.entry.has_value());
+
+  retention->Forget(media.get());  // non-text input: no entry made or used
+  leaves.reset();                  // its client left the queue
+  retention->Sweep(kT0);
+  EXPECT_EQ(retention->tracked(), 0U) << "no record outlives its request";
+  EXPECT_EQ(retention->Stats().index.entries[1], 0U);
+
+  // An arrival nobody tracked (or whose record went) is tracked at admission.
+  auto fresh = std::make_shared<int>(0);
+  auto c = admit(next, fresh.get());
+  EXPECT_TRUE(c.handle.has_value()) << "arrived after the close: a new conversation";
+  auto processed = next;
+  processed.push_back(78);
+  EXPECT_TRUE(Retire(c.id, next, processed, branch0, 3, {12}, kT0).entry.has_value());
+  EXPECT_EQ(retention->tracked(), 0U);
+}
+
 }  // namespace

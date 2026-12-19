@@ -3120,6 +3120,93 @@ struct FakeRetention {
     }
     return tokens;
   }
+  // Requests tracked from their arrival (Backend::Arrived) while their
+  // queued requests live, by their Arrival; what the driver applied, in
+  // order ("arrive", "close"). Under `mutex`.
+  struct Arrived {
+    rt::RequestId id = 0;
+    std::weak_ptr<const api::Arrival> owner;
+  };
+  std::map<const void*, Arrived> arrivals;
+  std::vector<std::string> events;
+  unsigned from_arrival = 0;  // admissions that took their arrival's record
+  void DropDead() {
+    std::erase_if(arrivals, [&](const auto& item) {
+      if (!item.second.owner.expired()) return false;
+      ledger.Drop(item.second.id);
+      return true;
+    });
+  }
+  std::optional<rt::Affinity> AffinityOf(std::string_view session, std::string_view agent) {
+    if (session.empty()) return std::nullopt;
+    return ledger.HashAffinity(
+        session, agent.empty() ? std::nullopt : std::optional<std::string_view>(agent));
+  }
+  // A turn of `request` admitted from its arrival's record (`arrival`) or,
+  // without one, tracked now: its id and handle.
+  std::pair<rt::RequestId, std::optional<std::string>> Admit(const api::ChatRequest& request,
+                                                             const api::Arrival* arrival) {
+    const std::scoped_lock lock(mutex);
+    DropDead();
+    const auto now = rt::RetentionClock::now();
+    rt::RequestId id = 0;
+    if (const auto it = arrival != nullptr ? arrivals.find(arrival) : arrivals.end();
+        it != arrivals.end()) {
+      id = it->second.id;
+      arrivals.erase(it);
+      ++from_arrival;
+      EXPECT_TRUE(ledger.Render(id, prefix, Tokens(request)).has_value());
+    } else {
+      rt::Enqueued enqueued = ledger.Enqueue(
+          index,
+          rt::TrackedRequest{
+              .domain = prefix,
+              .scope = request.principal_scope,
+              .tokens = Tokens(request),
+              .affinity = AffinityOf(request.claude_session_id, request.claude_agent_id),
+              .mode = request.retain,
+              .context_compacted = request.context_compacted,
+          },
+          now);
+      Ended(enqueued.ended);
+      id = enqueued.id;
+    }
+    auto admitted = ledger.Admit(index, id, now);
+    EXPECT_TRUE(admitted.has_value());
+    return {id, admitted ? admitted->handle : std::nullopt};
+  }
+  // A turn of `request` that answered "ok" retires, publishing its
+  // continuation unless withheld.
+  void Finish(rt::RequestId id, const api::ChatRequest& request) {
+    std::vector<std::int32_t> tokens = Tokens(request);
+    const std::size_t input_end = tokens.size();
+    tokens.insert(tokens.end(), {1001, std::int32_t{'o'}, std::int32_t{'k'}});
+    const std::scoped_lock lock(mutex);
+    const auto [block, state] = Claimed();
+    auto retired = ledger.Retire(
+        index, id,
+        rt::Continuation{.publication = {.tokens = tokens, .restore = {}, .state = state},
+                         .input_end = input_end},
+        rt::RetentionClock::now());
+    EXPECT_TRUE(retired.has_value());
+    if (retired && retired->entry) {
+      blocks[*retired->entry] = block;
+      published.push_back(*retired->entry);
+    } else {
+      EXPECT_TRUE(catalog.DropClaim(cat::ClaimFromHandle(state)));  // withheld
+    }
+    if (retired) Ended(retired->ended);
+  }
+  std::size_t Tracked() {
+    const std::scoped_lock lock(mutex);
+    DropDead();
+    return ledger.size();
+  }
+  std::vector<std::string> Events() {
+    const std::scoped_lock lock(mutex);
+    return events;
+  }
+
   // Ended entries drop their claims; their blocks stay as they are.
   void Ended(std::span<const rt::EndedEntry> ended) {
     for (const rt::EndedEntry& entry : ended) {
@@ -3178,10 +3265,31 @@ class FakeBackend final : public api::Backend {
   // Set before the server starts: chats run through the release machine.
   std::unique_ptr<FakeRetention> retention;
   std::atomic<unsigned> closes{0};
+  void Arrived(const std::shared_ptr<const api::Arrival>& arrival) override {
+    ++arrivals;
+    // Tracked as the node's backend tracks them: the chats it serves cooperatively.
+    if (!retention || cooperative_backend == nullptr) return;
+    const std::scoped_lock lock(retention->mutex);
+    retention->DropDead();
+    rt::Enqueued arrived = retention->ledger.Arrive(
+        retention->index,
+        rt::ArrivingRequest{
+            .scope = arrival->scope,
+            .affinity = retention->AffinityOf(arrival->claude_session_id, arrival->claude_agent_id),
+            .mode = arrival->retain,
+            .context_compacted = arrival->context_compacted},
+        rt::RetentionClock::now());
+    retention->Ended(arrived.ended);
+    retention->arrivals[arrival.get()] = {.id = arrived.id, .owner = arrival};
+    retention->events.emplace_back("arrive");
+  }
+  std::atomic<unsigned> arrivals{0};
+  std::atomic<bool> hold_count_tokens{false};
   void CloseContinuation(std::string_view scope, std::string_view handle) override {
     ++closes;
     if (!retention) return;
     const std::scoped_lock lock(retention->mutex);
+    retention->events.emplace_back("close");
     retention->Ended(
         retention->ledger.Close(retention->index, scope, handle, rt::RetentionClock::now()));
   }
@@ -3307,6 +3415,8 @@ class FakeBackend final : public api::Backend {
   std::size_t PendingRegistrations() const override { return pending_registrations.load(); }
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
+    // Holds the parse thread (the bodies parsed off it wait behind) while set.
+    while (hold_count_tokens.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     count_tokens_thread.store(std::this_thread::get_id());
     count_tokens_had_pulse.store(llmp::base::ThreadPulse() != nullptr);
     if (request.model == "fail") {
@@ -3972,6 +4082,7 @@ class FakeCooperative final : public api::CooperativeBackend {
     bool cancelled = false;
     bool yielding = false;
     bool retired = false;
+    std::optional<rt::RequestId> retained;  // its release ledger record (M6 B2b)
   };
   // What a job that yielded its place continues from.
   struct Ticked final : api::Yielded {
@@ -4011,6 +4122,14 @@ class FakeCooperative final : public api::CooperativeBackend {
       later_after_serial.store(serial_calls != nullptr && serial_calls->load() != 0);
     }
     auto work = std::make_unique<Job>(*this, request, exchange);
+    // With the release machine, a fresh chat is admitted as the node's
+    // backend admits it: from its arrival's record when it was tracked.
+    std::optional<std::string> handle;
+    if (retention != nullptr && request.literal == nullptr && request.resume == nullptr) {
+      auto [id, issued] = retention->Admit(request.options, request.arrival);
+      work->retained = id;
+      handle = std::move(issued);
+    }
     if (request.resume != nullptr) {
       work->ticks = static_cast<const Ticked&>(*request.resume).ticks;
       ++resumed;
@@ -4024,7 +4143,8 @@ class FakeCooperative final : public api::CooperativeBackend {
     if (!exchange.Admit({.prompt_tokens = request.literal != nullptr ? 4U : 10U,
                          .max_tokens = work->limit,
                          .swap_bytes = 0,
-                         .floors = {.prefill = 1000, .decode = 1000}})) {
+                         .floors = {.prefill = 1000, .decode = 1000},
+                         .continuation = std::move(handle)})) {
       work->Cancel();
     }
     ++started;
@@ -4159,6 +4279,14 @@ class FakeCooperative final : public api::CooperativeBackend {
       }
     }
     if (job.request.options.model == "tiny") tiny_retired_ticks.store(job.ticks);
+    if (job.retained) {
+      if (job.cancelled || job.yielding) {
+        const std::scoped_lock lock(retention->mutex);
+        retention->ledger.Drop(*job.retained);
+      } else {
+        retention->Finish(*job.retained, job.request.options);
+      }
+    }
     job.retired = true;
     ++retired;
     return {.result = std::move(result), .references_retired = true};
@@ -4195,6 +4323,7 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<bool> later_after_serial{false};
   const std::atomic<unsigned>* serial_calls = nullptr;
   std::atomic<bool> account_units{false};  // reports a breakdown's parts (M6 S2)
+  FakeRetention* retention = nullptr;      // set before the server: chats run the ledger
 
  private:
   unsigned previous_rejections_ = 0;  // driver-owned
@@ -11567,6 +11696,48 @@ class ReleaseWireTest : public ServerTest {
     backend_.retention = std::make_unique<FakeRetention>();
     Start(options);
   }
+  // On the cooperative path, chats admitted as the node's backend admits
+  // them: from the record their arrival made (M6 B2b).
+  void StartQueued(const api::ServerOptions& options = {}) {
+    Stop();
+    backend_.retention = std::make_unique<FakeRetention>();
+    cooperative_ = std::make_unique<FakeCooperative>();
+    cooperative_->serial_calls = &backend_.chat_calls;
+    cooperative_->retention = backend_.retention.get();
+    backend_.cooperative_backend = cooperative_.get();
+    Start(options);
+  }
+  // Holds the driver inside a unit of a running request "x1" until
+  // Release; requests sent meanwhile wait queued.
+  int HoldDriver() {
+    cooperative_->pause_units.store(true);
+    cooperative_->release.store(false);
+    const int fd = Connect(Post(Turns({"x1"})));
+    EXPECT_TRUE(WaitFor([&] { return cooperative_->advances.load() > 0; }));
+    return fd;
+  }
+  // Sends `bytes` and gives the I/O thread time to queue it.
+  int Queue(std::string_view bytes) const {
+    const int fd = Connect(bytes);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    return fd;
+  }
+  // Whether a lookup of the conversation's next turn continues a published
+  // entry of it (another conversation's shared first token is no match).
+  bool Continues(std::initializer_list<std::string_view> texts) {
+    const rt::RetentionLookup lookup = Look(texts);
+    return lookup.hit.has_value() && lookup.hit->continues;
+  }
+  std::size_t PublishedCount() {
+    const std::scoped_lock lock(backend_.retention->mutex);
+    return backend_.retention->published.size();
+  }
+  std::string Read(int fd) const {
+    std::string pending;
+    std::string response = ReadResponse(fd, pending);
+    (void)::close(fd);
+    return response;
+  }
 
   // The value of a response head's header `name` (lowercase as sent), or "".
   static std::string HeaderOf(const std::string& response, std::string_view name) {
@@ -11942,4 +12113,176 @@ TEST_F(ReleaseWireTest, RetainHeaderAndAuxiliaryRequests) {
   // request keeps its continuation (D-042).
   EXPECT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"g1"}), "llmp-request-class: background\r\n")),
                                 "llmp-continuation")));
+}
+
+// M6 B2b: a close covers the turns of its conversation still queued when
+// it arrived, here waiting for a request slot behind a running request, on
+// every chat-shaped route: each is admitted from the record its arrival
+// made, gets no handle and publishes nothing; the close is answered between
+// units. A turn queued the same way but not covered keeps its lineage's
+// handle.
+TEST_F(ReleaseWireTest, ACloseCoversTurnsQueuedForASlot) {
+  StartQueued();
+  cooperative_->capacity.store(1);  // one request slot: the rest wait for it
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  const std::string other = HeaderOf(Exchange(Post(Turns({"b1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(other));
+
+  const int running = HoldDriver();
+  const int chat = Queue(Post(Turns({"a1", "ok", "a2"}, R"(,"stream":true)")));
+  const int messages = Queue(PostMessages(
+      R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"a1"},)"
+      R"({"role":"assistant","content":"ok"},{"role":"user","content":"a3"}]})"));
+  const int responses = Queue(PostPath(
+      "/v1/responses",
+      R"({"model":"alpha","input":[{"role":"user","content":"a1"},)"
+      R"({"role":"assistant","content":"ok"},{"role":"user","content":"a4"}]})"));
+  const int gemini = Queue(PostPath(
+      "/v1beta/models/alpha:generateContent",
+      R"({"contents":[{"role":"user","parts":[{"text":"a1"}]},)"
+      R"({"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"a5"}]}]})"));
+  const int kept = Queue(Post(Turns({"b1", "ok", "b2"})));
+  const int close = Queue(Close(handle));
+  cooperative_->release.store(true);
+
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_THAT(Read(running), StartsWith("HTTP/1.1 200 OK\r\n"));
+  for (const int fd : {chat, messages, responses, gemini}) {
+    const std::string response = Read(fd);
+    EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(HeaderOf(response, "llmp-continuation"), "") << "a covered queued turn";
+  }
+  EXPECT_EQ(HeaderOf(Read(kept), "llmp-continuation"), other) << "its lineage's handle";
+  // Applied in arrival order: the six queued requests, then the close.
+  const std::vector<std::string> events = backend_.retention->Events();
+  ASSERT_GE(events.size(), 7U);
+  EXPECT_EQ(std::vector<std::string>(events.end() - 7, events.end()),
+            (std::vector<std::string>{"arrive", "arrive", "arrive", "arrive", "arrive", "arrive",
+                                      "close"}));
+  EXPECT_EQ(Look({"a1"}).reason, rt::MissReason::kReleased);
+  EXPECT_FALSE(Continues({"a1", "ok", "a2"})) << "nothing recreated the conversation";
+  EXPECT_FALSE(Continues({"a1", "ok", "a3"}));
+  EXPECT_FALSE(Continues({"a1", "ok", "a4"}));
+  EXPECT_FALSE(Continues({"a1", "ok", "a5"}));
+  EXPECT_TRUE(Continues({"b1", "ok", "b2"}));
+  EXPECT_EQ(PublishedCount(), 4U) << "a1, b1, x1 and b2 only";
+  ExpectReleasedButResident(Published(0));
+  {
+    const std::scoped_lock lock(backend_.retention->mutex);
+    EXPECT_EQ(backend_.retention->from_arrival, 8U) << "every turn admitted from its arrival";
+  }
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// A close covers a turn queued for another model's turn to end (a swap)
+// the same way; a request that arrives after the close is a new
+// conversation.
+TEST_F(ReleaseWireTest, ACloseCoversATurnQueuedForASwap) {
+  StartQueued();
+  cooperative_->second_model.store(true);
+  const auto tiny = [](std::initializer_list<std::string_view> texts) {
+    std::string body = Turns(texts);
+    body.replace(body.find("alpha"), 5, "tiny");
+    return Post(body);
+  };
+  const std::string handle = HeaderOf(Exchange(tiny({"t1"})), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+
+  const int running = HoldDriver();  // alpha's turn: tiny's requests wait for it
+  const int queued = Queue(tiny({"t1", "ok", "t2"}));
+  const int close = Queue(Close(handle));
+  const int after = Queue(tiny({"t1", "ok", "t3"}));
+  cooperative_->release.store(true);
+
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_THAT(Read(running), StartsWith("HTTP/1.1 200 OK\r\n"));
+  const std::string covered = Read(queued);
+  EXPECT_THAT(covered, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(HeaderOf(covered, "llmp-continuation"), "");
+  const std::string fresh = HeaderOf(Read(after), "llmp-continuation");
+  EXPECT_TRUE(IsHandle(fresh)) << "arrived after the close: a new conversation";
+  EXPECT_NE(fresh, handle);
+  EXPECT_FALSE(Continues({"t1", "ok", "t2"}));
+  EXPECT_TRUE(Continues({"t1", "ok", "t3"}));
+  EXPECT_EQ(PublishedCount(), 3U) << "t1, x1 and t3 only";
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// A compaction signal applies as its request arrives: a turn of its session
+// queued before it is covered even though the compacted request itself
+// waits behind it.
+TEST_F(ReleaseWireTest, ACompactionCoversTurnsOfItsSessionQueuedBeforeIt) {
+  StartQueued();
+  cooperative_->capacity.store(1);
+  const std::string s1 = "x-claude-code-session-id: s1\r\n";
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"a1"}), s1)), "llmp-continuation")));
+  const int running = HoldDriver();
+  const int earlier = Queue(Post(Turns({"a1", "ok", "a2"}), s1));
+  const int compacted =
+      Queue(Post(Turns({"summary"}), s1 + "x-claude-code-context-compacted: true\r\n"));
+  cooperative_->release.store(true);
+  EXPECT_THAT(Read(running), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(HeaderOf(Read(earlier), "llmp-continuation"), "");
+  EXPECT_TRUE(IsHandle(HeaderOf(Read(compacted), "llmp-continuation")));
+  EXPECT_EQ(Look({"a1"}).reason, rt::MissReason::kReleased);
+  EXPECT_FALSE(Continues({"a1", "ok", "a2"}));
+  EXPECT_TRUE(Continues({"summary"}));
+  EXPECT_EQ(PublishedCount(), 3U) << "a1, x1 and the compacted turn only";
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// A turn arrives when its whole request has been received, not when its
+// body is parsed: a large turn (parsed off the I/O thread, here held behind
+// a count_tokens request) is covered by a close, and by a compaction-
+// signalled turn, received after it but parsed first.
+TEST_F(ReleaseWireTest, ATurnParsedOffThreadIsCoveredByACloseAndACompactionAfterIt) {
+  StartQueued();
+  const std::string big(std::size_t{70} << 10U, 'x');  // past the 64 KiB inline parse
+  const std::string s1 = "x-claude-code-session-id: s1\r\n";
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  ASSERT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"c1"}), s1)), "llmp-continuation")));
+
+  backend_.hold_count_tokens.store(true);
+  const int counting = Queue(PostCountTokens(
+      R"({"model":"alpha","max_tokens":4,"messages":[{"role":"user","content":"n"}]})"));
+  const int closed = Queue(Post(Turns({"a1", "ok", big})));
+  const int compacted_out = Queue(Post(Turns({"c1", "ok", big}), s1));
+  const int close = Queue(Close(handle));
+  const int compacting =
+      Queue(Post(Turns({"summary"}), s1 + "x-claude-code-context-compacted: true\r\n"));
+  backend_.hold_count_tokens.store(false);
+
+  EXPECT_THAT(Read(counting), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_TRUE(IsHandle(HeaderOf(Read(compacting), "llmp-continuation")));
+  for (const int fd : {closed, compacted_out}) {
+    const std::string response = Read(fd);
+    EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(HeaderOf(response, "llmp-continuation"), "") << "received before the release";
+  }
+  EXPECT_FALSE(Continues({"a1", "ok", big}));
+  EXPECT_FALSE(Continues({"c1", "ok", big}));
+  EXPECT_EQ(PublishedCount(), 3U) << "a1, c1 and the compacted turn only";
+  EXPECT_EQ(backend_.retention->Tracked(), 0U);
+}
+
+// A queued turn whose client leaves (cancelled while it waits) leaves no
+// record in the ledger, and a close after it changes nothing else.
+TEST_F(ReleaseWireTest, AQueuedTurnCancelledLeavesNoRecord) {
+  StartQueued();
+  cooperative_->capacity.store(1);
+  const std::string handle = HeaderOf(Exchange(Post(Turns({"a1"}))), "llmp-continuation");
+  ASSERT_TRUE(IsHandle(handle));
+  const int running = HoldDriver();
+  (void)::close(Queue(Post(Turns({"a1", "ok", "a2"}))));  // leaves while queued
+  const int close = Queue(Close(handle));
+  cooperative_->release.store(true);
+  EXPECT_EQ(BodyOf(Read(close)), R"({"status":"ok"})");
+  EXPECT_THAT(Read(running), StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_TRUE(IsHandle(HeaderOf(Exchange(Post(Turns({"c1"}))), "llmp-continuation")));
+  EXPECT_EQ(backend_.retention->Tracked(), 0U) << "no record outlives its request";
+  EXPECT_FALSE(Continues({"a1", "ok", "a2"}));
+  EXPECT_EQ(PublishedCount(), 3U) << "a1, x1 and c1 only";
 }

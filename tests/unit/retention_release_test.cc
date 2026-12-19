@@ -101,6 +101,23 @@ class ReleaseLedgerTest : public ::testing::Test {
     return Enqueue(tokens, now, options).id;
   }
 
+  // A request that arrives before its input is rendered (M6 B2b).
+  rt::RequestId Arrive(Time now, const Options& options = {}) {
+    return ledger
+        .Arrive(index,
+                rt::ArrivingRequest{.scope = options.scope,
+                                    .affinity = options.affinity,
+                                    .mode = options.mode,
+                                    .context_compacted = options.compacted},
+                now)
+        .id;
+  }
+  void Render(rt::RequestId id, const std::vector<std::int32_t>& tokens,
+              const rt::PrefixDomain* domain = nullptr) {
+    const auto rendered = ledger.Render(id, domain != nullptr ? *domain : fp16, tokens);
+    EXPECT_TRUE(rendered.has_value()) << (rendered ? "" : rendered.error());
+  }
+
   rt::Admission Admit(rt::RequestId id, Time now) {
     auto admitted = ledger.Admit(index, id, now);
     EXPECT_TRUE(admitted.has_value()) << (admitted ? "" : admitted.error());
@@ -552,6 +569,117 @@ TEST_F(ReleaseLedgerTest, RecordsEndAtRetirementOrDrop) {
   EXPECT_FALSE(cancelled->entry);
   EXPECT_EQ(ledger.size(), 0U);
   EXPECT_EQ(Continuations(), 0U);
+}
+
+// M6 B2b: requests tracked from their arrival, before their inputs are
+// rendered. A close that arrives while they wait covers exactly those whose
+// rendered inputs reach what it released or found held (as if they had been
+// rendered at the close), and no request that arrived after it.
+TEST_F(ReleaseLedgerTest, ACloseCoversQueuedTurnsRenderedOnlyAtAdmission) {
+  const std::string handle = Turn(a, reply, kT0);
+  const rt::RequestId running = Track(a2, kT0 + minutes(1));
+  ASSERT_EQ(Admit(running, kT0 + minutes(1)).handle, handle);
+  // Queued, not yet rendered: the next turn, a retry of the running turn,
+  // another conversation, the next turn on another model and in another scope.
+  const rt::RequestId next = Arrive(kT0 + minutes(1));
+  const rt::RequestId retry = Arrive(kT0 + minutes(1));
+  const rt::RequestId unrelated = Arrive(kT0 + minutes(1));
+  const rt::RequestId other_model = Arrive(kT0 + minutes(1));
+  const rt::RequestId foreign = Arrive(kT0 + minutes(1), Options().In("k2"));
+  EXPECT_FALSE(ledger.Admit(index, next, kT0 + minutes(1)).has_value());  // not rendered
+
+  ASSERT_EQ(ledger.Close(index, "k1", handle, kT0 + minutes(2)).size(), 1U);
+  EXPECT_EQ(Continuations(), 0U);
+  const rt::RequestId after = Arrive(kT0 + minutes(3));  // a new conversation
+
+  EXPECT_TRUE(Retire(running, a2, reply, kT0 + minutes(3)).withheld);
+  const std::vector<std::int32_t> a3 = Cat(Cat(a2, reply), Seq(50'000, 10));
+  Render(next, a3);  // reaches the released entry's input end
+  Render(retry, a2);  // reaches the running holder's whole input
+  for (const rt::RequestId id : {next, retry}) {
+    const rt::Admission admitted = Admit(id, kT0 + minutes(4));
+    EXPECT_FALSE(admitted.handle) << "a covered queued turn gets no handle";
+    EXPECT_EQ(admitted.lookup.reason, MissReason::kReleased);
+  }
+  EXPECT_TRUE(Retire(next, a3, reply, kT0 + minutes(5)).withheld);
+  EXPECT_TRUE(Retire(retry, a2, reply, kT0 + minutes(5)).withheld);
+  EXPECT_EQ(Continuations(), 0U) << "nothing recreated the closed conversation";
+
+  Render(unrelated, b);
+  Render(other_model, a2, &exl3);
+  Render(foreign, a2);
+  Render(after, a2);
+  for (const rt::RequestId id : {unrelated, other_model, foreign, after}) {
+    EXPECT_TRUE(Admit(id, kT0 + minutes(4)).handle.has_value());
+  }
+  EXPECT_TRUE(Retire(unrelated, b, reply, kT0 + minutes(5)).entry);
+  EXPECT_TRUE(Retire(other_model, a2, reply, kT0 + minutes(5)).entry);
+  EXPECT_TRUE(Retire(foreign, a2, reply, kT0 + minutes(5)).entry);
+  EXPECT_TRUE(Retire(after, a2, reply, kT0 + minutes(5)).entry);
+  EXPECT_EQ(ledger.size(), 0U);
+}
+
+// A close while a lineage's first turn runs (nothing published): a retry
+// queued before it, rendered only later, matches the holder's whole input.
+TEST_F(ReleaseLedgerTest, ACloseOfAnUnpublishedTurnCoversItsUnrenderedRetry) {
+  const rt::RequestId running = Track(a, kT0);
+  const std::string handle = Admit(running, kT0).handle.value_or("");
+  ASSERT_FALSE(handle.empty());
+  const rt::RequestId retry = Arrive(kT0);
+  const rt::RequestId sibling = Arrive(kT0);
+  EXPECT_TRUE(ledger.Close(index, "k1", handle, kT0 + minutes(1)).empty());
+  EXPECT_TRUE(Retire(running, a, reply, kT0 + minutes(2)).withheld);
+  Render(retry, a);
+  Render(sibling, b);  // shares only S
+  EXPECT_FALSE(Admit(retry, kT0 + minutes(2)).handle);
+  EXPECT_TRUE(Admit(sibling, kT0 + minutes(2)).handle.has_value());
+  EXPECT_TRUE(Retire(retry, a, reply, kT0 + minutes(3)).withheld);
+  EXPECT_TRUE(Retire(sibling, b, reply, kT0 + minutes(3)).entry);
+}
+
+// A compaction signal applies as its request arrives, before it is
+// rendered: requests of its affinity already queued (rendered or not) are
+// withheld, the signalled one and later arrivals are not.
+TEST_F(ReleaseLedgerTest, ACompactionAppliesAtArrival) {
+  const rt::Affinity session = ledger.HashAffinity("s1", std::nullopt);
+  ASSERT_FALSE(Turn(a, reply, kT0, Options().With(session)).empty());
+  const rt::RequestId earlier = Arrive(kT0 + minutes(1), Options().With(session));
+  const rt::RequestId compacted =
+      ledger
+          .Arrive(index,
+                  rt::ArrivingRequest{.scope = "k1",
+                                      .affinity = session,
+                                      .mode = RetainMode::kRetain,
+                                      .context_compacted = true},
+                  kT0 + minutes(1))
+          .id;
+  EXPECT_EQ(Continuations(), 0U) << "released as it arrived";
+  const rt::RequestId later = Arrive(kT0 + minutes(1), Options().With(session));
+  Render(earlier, a2);
+  Render(compacted, c);
+  Render(later, Cat(Cat(c, reply), Seq(60'000, 5)));
+  EXPECT_FALSE(Admit(earlier, kT0 + minutes(2)).handle);
+  EXPECT_TRUE(Admit(compacted, kT0 + minutes(2)).handle.has_value());
+  EXPECT_TRUE(Retire(earlier, a2, reply, kT0 + minutes(3)).withheld);
+  EXPECT_TRUE(Retire(compacted, c, reply, kT0 + minutes(3)).entry);
+  EXPECT_TRUE(Admit(later, kT0 + minutes(4)).handle.has_value());
+}
+
+// A queued request that leaves before it is rendered ends its record; a
+// rendering is once per request.
+TEST_F(ReleaseLedgerTest, AnArrivalEndsWithItsDropAndRendersOnce) {
+  const std::string handle = Turn(a, reply, kT0);
+  const rt::RequestId left = Arrive(kT0);
+  ASSERT_EQ(ledger.Close(index, "k1", handle, kT0 + minutes(1)).size(), 1U);
+  EXPECT_EQ(ledger.size(), 1U);
+  ledger.Drop(left);
+  EXPECT_EQ(ledger.size(), 0U);
+  EXPECT_FALSE(ledger.Render(left, fp16, a2).has_value());
+  const rt::RequestId twice = Arrive(kT0 + minutes(2));
+  Render(twice, b);
+  EXPECT_FALSE(ledger.Render(twice, fp16, b).has_value());
+  ledger.Drop(twice);
+  EXPECT_EQ(ledger.size(), 0U);
 }
 
 }  // namespace

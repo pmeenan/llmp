@@ -912,9 +912,14 @@ to another region, so a fork's entry keeps its mapping; a clear's forks
 copy the blocks only where that move is refused); a new conversation
 forks from an entry that owns its state since R5b2b (below); shared-prefix
 entries (`PublishPrefix`) over blocks follow. The wire contract
-(header, close route, compaction signal) is B2's; a queued request is
-tracked only from admission (a close does not yet cover a turn still in
-the queue); the serial (non-cohort) chat path is not tracked. Teardown
+(header, close route, compaction signal) is B2's; since B2b a chat is
+tracked from its arrival, before it is rendered: its
+compaction signal applies then, and a close that arrives while it waits
+keeps with its record the inputs it released or found held, which its
+rendering is matched against at admission (`ReleaseLedger::Arrive`,
+`Render`), so a close covers exactly the turns that arrived before it. The
+serial (non-cohort) chat path issues no handle (its arrival's record ends
+with it). Teardown
 leaves and reports a block a claim still holds instead of waiting for its
 eviction.
 

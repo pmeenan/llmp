@@ -1336,9 +1336,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
       // once, at the transition): refused now, not left waiting.
       unhealthy = options_.stall_fails && !watchdog_.health().healthy;
       if (!stopping && !unhealthy) {
-        pending_closes_.push_back({.channel = channel,
-                                   .scope = PrincipalScope(request),
-                                   .handle = std::string(handle->string())});
+        pending_closes_.emplace_back(PendingClose{.channel = channel,
+                                                  .scope = PrincipalScope(request),
+                                                  .handle = std::string(handle->string())});
         drained_.notify_all();  // a cohort waiting for its readers applies it now
       }
     }
@@ -1560,6 +1560,21 @@ void Server::OnRequest(Connection& c, http::Request request) {
   channel->session_id = parse->claude_session_id;
   if (const std::string* aid = request.Find("x-claude-code-agent-id")) {
     parse->claude_agent_id = std::string(TrimOws(*aid).substr(0, 128));
+  }
+  // A chat-shaped request reaches the release ledger (Backend::Arrived) in
+  // the order the requests were received, with the closes, whether its body
+  // is parsed here or off this thread (M6 B2b). One that is refused or left
+  // takes its record with it.
+  if (route == Route::kChat || route == Route::kMessages || route == Route::kResponses ||
+      route == Route::kGeminiGenerate || route == Route::kGeminiStreamGenerate) {
+    parse->arrival = std::make_shared<const Arrival>(
+        Arrival{.scope = parse->principal_scope,
+                .claude_session_id = parse->claude_session_id,
+                .claude_agent_id = parse->claude_agent_id,
+                .retain = parse->retain,
+                .context_compacted = parse->context_compacted});
+    const std::scoped_lock lock(mutex_);
+    pending_closes_.emplace_back(std::weak_ptr<const Arrival>(parse->arrival));
   }
   if (request.Find("anthropic-beta") != nullptr) {
     if (auto betas = ParseAnthropicBetaHeaders(request)) {
@@ -2216,6 +2231,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.audio_speech = std::move(audio_speech);
         pending.audio_transcription = std::move(audio_transcription);
         pending.charge = std::move(parse.request_charge);
+        pending.arrival = std::move(parse.arrival);  // tracked since it was received
         queue_.push_back(std::move(pending));
         ++enqueued_;
         // Release the in-flight speech/coop count under the same lock that made

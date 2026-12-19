@@ -33,16 +33,39 @@ std::expected<ServingRetention, std::string> ServingRetention::Create(const Rete
                           std::move(drop));
 }
 
+void ServingRetention::Track(ArrivingRequest request, std::weak_ptr<const void> owner,
+                             RetentionClock::time_point now) {
+  DropDead();
+  Enqueued arrived = ledger_.Arrive(index_, std::move(request), now);
+  Ended(arrived.ended);
+  waiting_.push_back(
+      {.parked = {.id = arrived.id, .handle = std::nullopt}, .admitted = false, .owner = owner});
+}
+
 std::expected<ServingRetention::Admitted, std::string> ServingRetention::Admit(
-    TrackedRequest request, RetentionClock::time_point now) {
-  Enqueued enqueued = ledger_.Enqueue(index_, std::move(request), now);
-  Ended(enqueued.ended);
-  auto admission = ledger_.Admit(index_, enqueued.id, now);
+    TrackedRequest request, const void* arrived, RetentionClock::time_point now) {
+  DropDead();
+  RequestId id = 0;
+  if (const auto it = arrived != nullptr ? Find(arrived, false) : waiting_.end();
+      it != waiting_.end()) {
+    id = it->parked.id;
+    waiting_.erase(it);
+    if (auto rendered = ledger_.Render(id, std::move(request.domain), std::move(request.tokens));
+        !rendered) {
+      ledger_.Drop(id);
+      return std::unexpected(rendered.error());
+    }
+  } else {
+    Enqueued enqueued = ledger_.Enqueue(index_, std::move(request), now);
+    Ended(enqueued.ended);
+    id = enqueued.id;
+  }
+  auto admission = ledger_.Admit(index_, id, now);
   if (!admission) {
-    ledger_.Drop(enqueued.id);
+    ledger_.Drop(id);
     return std::unexpected(admission.error());
   }
-  Admitted out{.id = enqueued.id,
+  Admitted out{.id = id,
                .lookup = std::move(admission->lookup),
                .handle = std::move(admission->handle),
                .source = std::nullopt};
@@ -166,24 +189,38 @@ std::expected<Retirement, std::string> ServingRetention::Retire(
   return retired;
 }
 
+void ServingRetention::Forget(const void* arrived) {
+  const auto it = Find(arrived, false);
+  if (it == waiting_.end()) return;
+  ledger_.Drop(it->parked.id);
+  waiting_.erase(it);
+}
+
 void ServingRetention::Park(Parked parked, std::weak_ptr<const void> owner) {
-  DropDeadParked();
-  parked_.push_back({.parked = std::move(parked), .owner = std::move(owner)});
+  DropDead();
+  waiting_.push_back({.parked = std::move(parked), .admitted = true, .owner = std::move(owner)});
 }
 
 std::optional<ServingRetention::Parked> ServingRetention::Unpark(const void* owner) {
-  DropDeadParked();
-  // A live owner's address is unique (a dead one's record went above).
-  const auto it = std::ranges::find_if(
-      parked_, [&](const ParkedRecord& record) { return record.owner.lock().get() == owner; });
-  if (it == parked_.end()) return std::nullopt;
+  DropDead();
+  const auto it = Find(owner, true);
+  if (it == waiting_.end()) return std::nullopt;
   Parked out = std::move(it->parked);
-  parked_.erase(it);
+  waiting_.erase(it);
   return out;
 }
 
-void ServingRetention::DropDeadParked() {
-  std::erase_if(parked_, [&](const ParkedRecord& record) {
+std::vector<ServingRetention::Waiting>::iterator ServingRetention::Find(const void* owner,
+                                                                        bool admitted) {
+  // A live owner's address is unique (a dead one's record may linger until
+  // DropDead, so it is never matched).
+  return std::ranges::find_if(waiting_, [&](const Waiting& record) {
+    return record.admitted == admitted && record.owner.lock().get() == owner;
+  });
+}
+
+void ServingRetention::DropDead() {
+  std::erase_if(waiting_, [&](const Waiting& record) {
     if (!record.owner.expired()) return false;
     ledger_.Drop(record.parked.id);
     return true;
@@ -273,6 +310,7 @@ void ServingRetention::Verify(const Backings& held) {
 
 void ServingRetention::Close(std::string_view scope, std::string_view handle,
                              RetentionClock::time_point now) {
+  DropDead();  // a request that left keeps nothing of the close
   Ended(ledger_.Close(index_, scope, handle, now));
 }
 
@@ -281,7 +319,7 @@ void ServingRetention::ReleaseClaims() {
 }
 
 void ServingRetention::Sweep(RetentionClock::time_point now) {
-  DropDeadParked();
+  DropDead();
   Ended(index_.Sweep(now));
 }
 

@@ -1139,8 +1139,12 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       - [ ] **Serving issues handles:** the node backend tracks its requests
             in the ledger from arrival (so a close covers queued turns) and
             answers closes. *R4 (2026-12-17):* cooperative chat turns are
-            tracked from admission, return their handle and closes apply;
-            arrival-time tracking of queued turns remains.
+            tracked from admission, return their handle and closes apply.
+            *B2b (2026-12-18):* chat-shaped requests are tracked from their
+            arrival (as received, before parsing; a close's matches kept
+            for the admission's rendering), so a close or compaction covers
+            turns queued for a swap or a slot (runtime-serving.md
+            "Continuation release").
 - [ ] **Warm jobs** (D-041): capacity-constrained, never an implicit
       download. *Lead (2026-12-12, measure first):* in single-node over-memory
       A→B→A switching, once a turn ends (`finish_reason` `tool_calls` or

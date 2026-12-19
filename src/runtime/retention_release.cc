@@ -4,6 +4,8 @@
 #include "runtime/retention_release.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <memory>
 #include <utility>
 
 #include "base/sha256.h"
@@ -151,8 +153,8 @@ void ReleaseLedger::Withhold(std::string_view scope, Match match) {
   }
 }
 
-Enqueued ReleaseLedger::Enqueue(RetentionIndex& index, TrackedRequest request,
-                                RetentionClock::time_point now) {
+Enqueued ReleaseLedger::Arrive(RetentionIndex& index, ArrivingRequest request,
+                               RetentionClock::time_point now) {
   Enqueued out;
   if (request.context_compacted && request.affinity) {
     // By affinity alone: a subagent's fork of the compacted conversation
@@ -161,19 +163,47 @@ Enqueued ReleaseLedger::Enqueue(RetentionIndex& index, TrackedRequest request,
     Withhold(request.scope, [&](const Record& record) { return record.affinity == affinity; });
     out.ended = EndReleased(index, index.AffinityEntries(request.scope, affinity), now);
   }
-  Record record{
-      .domain = std::move(request.domain),
-      .domain_digest = {},
-      .scope = std::move(request.scope),
-      .tokens = std::move(request.tokens),
-      .affinity = request.affinity,
-      .mode = request.mode,
-      .ticket = std::nullopt,
-      .withheld = false,
-  };
-  record.domain_digest = ComputePrefixDomainDigest(record.domain);
   out.id = ++next_id_;
+  Record record;
+  record.scope = std::move(request.scope);
+  record.affinity = request.affinity;
+  record.mode = request.mode;
   records_.emplace(out.id, std::move(record));
+  return out;
+}
+
+std::expected<void, std::string> ReleaseLedger::Render(RequestId id, PrefixDomain domain,
+                                                       std::vector<std::int32_t> tokens) {
+  const auto it = records_.find(id);
+  if (it == records_.end()) return std::unexpected("unknown request");
+  Record& record = it->second;
+  if (record.rendered) return std::unexpected("the request's input was already rendered");
+  record.domain = std::move(domain);
+  record.domain_digest = ComputePrefixDomainDigest(record.domain);
+  record.tokens = std::move(tokens);
+  record.rendered = true;
+  // The closes that arrived while it waited, as they would have matched it.
+  const auto reaches = [&](const ReachedInput& reached) {
+    return ReachesInput(record.domain_digest, record.domain.conditioning, record.tokens,
+                        reached.domain_digest, reached.conditioning, reached.tokens);
+  };
+  for (const Reached& close : record.closes_since) {
+    if (record.withheld) break;
+    record.withheld = std::ranges::any_of(*close, reaches);
+  }
+  record.closes_since.clear();
+  return {};
+}
+
+Enqueued ReleaseLedger::Enqueue(RetentionIndex& index, TrackedRequest request,
+                                RetentionClock::time_point now) {
+  Enqueued out = Arrive(index,
+                        ArrivingRequest{.scope = std::move(request.scope),
+                                        .affinity = request.affinity,
+                                        .mode = request.mode,
+                                        .context_compacted = request.context_compacted},
+                        now);
+  (void)Render(out.id, std::move(request.domain), std::move(request.tokens));  // a fresh record
   return out;
 }
 
@@ -183,6 +213,7 @@ std::expected<Admission, std::string> ReleaseLedger::Admit(RetentionIndex& index
   if (it == records_.end()) return std::unexpected("unknown request");
   Record& record = it->second;
   if (record.ticket) return std::unexpected("the request was already admitted");
+  if (!record.rendered) return std::unexpected("the request's input is not rendered");
   // A withheld request is treated as no-retain: its lookup refreshes no
   // continuation and it gets no handle.
   const bool retains = record.mode == RetainMode::kRetain && !record.withheld;
@@ -264,7 +295,36 @@ std::vector<EndedEntry> ReleaseLedger::Close(RetentionIndex& index, std::string_
       holders.push_back(&record);
     }
   }
+  // A request not yet rendered keeps those inputs, matched when it is
+  // (Render); one list, shared by every such request of the scope.
+  Reached reached;
+  for (auto& [id, record] : records_) {
+    if (record.rendered || record.withheld || record.scope != scope) continue;
+    if (!reached) {
+      auto inputs = std::make_shared<std::vector<ReachedInput>>();
+      for (const RetainedEntry* entry : live) {
+        if (entry->entry_class != EntryClass::kContinuation ||
+            entry->input_end > entry->tokens.size()) {
+          continue;  // matches nothing (ReachesInputEnd)
+        }
+        inputs->push_back({.domain_digest = entry->domain_digest,
+                           .conditioning = entry->conditioning,
+                           .tokens = {entry->tokens.begin(),
+                                      entry->tokens.begin() +
+                                          static_cast<std::ptrdiff_t>(entry->input_end)}});
+      }
+      for (const Record* holder : holders) {
+        inputs->push_back({.domain_digest = holder->domain_digest,
+                           .conditioning = holder->domain.conditioning,
+                           .tokens = holder->tokens});
+      }
+      if (inputs->empty()) break;  // nothing a rendering could reach
+      reached = std::move(inputs);
+    }
+    record.closes_since.push_back(reached);
+  }
   Withhold(scope, [&](const Record& record) {
+    if (!record.rendered) return false;  // matched at its Render
     return holds(record) ||
            std::ranges::any_of(live,
                                [&](const RetainedEntry* entry) {

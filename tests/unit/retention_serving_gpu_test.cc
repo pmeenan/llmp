@@ -188,11 +188,17 @@ class DenseDecoderRetentionGpu : public ::testing::Test {
 
   // One request to its end on the cooperative path, as the server drives it
   // (`resume`: continuing where it yielded its place).
+  // (`arrival`: what the server tracked it by as it was queued).
   std::expected<api::Completion, api::Error> Run(const api::ChatRequest& request, Capture& exchange,
-                                                 const api::Yielded* resume = nullptr) {
+                                                 const api::Yielded* resume = nullptr,
+                                                 const api::Arrival* arrival = nullptr) {
     rt::service_detail::NodeBackend backend(*server, config, memory, log);
-    auto started = backend.Start(
-        api::CooperativeBackend::Request{.options = request, .resume = resume}, exchange);
+    auto started = backend.Start(api::CooperativeBackend::Request{.options = request,
+                                                                  .literal = nullptr,
+                                                                  .resume = resume,
+                                                                  .prepared = nullptr,
+                                                                  .arrival = arrival},
+                                 exchange);
     if (!started) return std::unexpected(started.error());
     if (!*started) {
       return std::unexpected(api::Error{
@@ -469,6 +475,56 @@ TEST_F(DenseDecoderRetentionGpu, AHandleIsIssuedOnlyToRetainingTurnsAndItsCloseE
     EXPECT_FALSE(n.continuation.has_value()) << "a turn that keeps nothing gets no handle";
   }
   EXPECT_EQ(Stats().published, after_a.published) << "neither published an entry";
+}
+
+// M6 B2b through the node backend: a turn tracked as it was queued
+// (Backend::Arrived) and admitted from that record; a close that arrived
+// while it waited covers it (no handle, nothing published, no claim), and a
+// turn queued after the close is a new conversation. No record outlives
+// its request.
+TEST_F(DenseDecoderRetentionGpu, ACloseCoversATurnQueuedBeforeIt) {
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Chat(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  ASSERT_TRUE(a.continuation.has_value());
+  ASSERT_EQ(Stats().index.entries[kContinuation], 1U);
+  const auto request_b =
+      Chat(first + "," + Message("assistant", a.content) + "," + Message("user", "Thanks."));
+  const auto arrival_of = [](const api::ChatRequest& request) {
+    return std::make_shared<const api::Arrival>(
+        api::Arrival{.scope = request.principal_scope,
+                     .claude_session_id = {},
+                     .claude_agent_id = {},
+                     .retain = rt::RetainMode::kRetain,
+                     .context_compacted = false});
+  };
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  const auto queued = arrival_of(request_b);
+  backend.Arrived(queued);
+  backend.CloseContinuation(request_b.principal_scope, *a.continuation);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 0U);
+  const auto after = arrival_of(request_b);
+  backend.Arrived(after);
+  ASSERT_EQ(server->retention_entries()->tracked(), 2U);
+
+  Capture b;
+  auto done_b = Run(request_b, b, nullptr, queued.get());
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  EXPECT_TRUE(b.admitted);
+  EXPECT_FALSE(b.content.empty()) << "a covered turn still answers";
+  EXPECT_FALSE(b.continuation.has_value()) << "a covered queued turn gets no handle";
+  const auto covered = Stats();
+  EXPECT_EQ(covered.index.entries[kContinuation], 0U) << "nothing recreated the conversation";
+  EXPECT_EQ(CatalogClaimedBytes(), 0U);
+
+  Capture c;
+  auto done_c = Run(request_b, c, nullptr, after.get());
+  ASSERT_TRUE(done_c) << done_c.error().message;
+  ASSERT_TRUE(c.continuation.has_value()) << "queued after the close: a new conversation";
+  EXPECT_NE(*c.continuation, *a.continuation);
+  EXPECT_EQ(Stats().index.entries[kContinuation], 1U);
+  EXPECT_EQ(server->retention_entries()->tracked(), 0U);
 }
 
 // A final turn (`llmp-retain: final`) that ran its prompt releases the tip

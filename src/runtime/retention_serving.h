@@ -3,7 +3,8 @@
 
 // Retention entries in serving (M6 slice R4; docs/retention-policy.md,
 // D-055): the node's RetentionIndex and ReleaseLedger, and what ties an
-// entry to the state it names. A request is tracked from admission (its
+// entry to the state it names. A request is tracked from its arrival
+// (Track, while it waits in the queue; M6 B2b) or its admission (its
 // lookup) to retirement (its continuation's publication) or leaves without
 // publishing (Drop); an entry's state is a retention claim (catalog/catalog.h,
 // R2) on the whole, sealed state blocks its source branch published
@@ -27,7 +28,11 @@
 //   restore point outlives its backing where anything could use it.
 // A request that yields its place stays tracked while it waits (Park), so
 // its one admission's lookup is counted once, a close or compaction signal
-// still covers it, and its resumption retires the same record.
+// still covers it, and its resumption retires the same record. A queued or
+// parked record lives as long as its owner (the queued request, the
+// yielded continuation): a dead owner's record drops at the next Track,
+// Admit, Park, Unpark or Sweep, so a request that left the queue leaves
+// nothing in the ledger.
 // The distinct bytes the claims hold are bounded by `retained_cap`
 // (M_state, M6 R6): past it the victim order (RetentionIndex::Victims)
 // chooses which entries end (`evicted`), each only if it frees room; only
@@ -186,16 +191,30 @@ class ServingRetention {
     bool own = false;
     std::size_t count = 0;
   };
-  // A request is admitted: tracked (Enqueue, applying a compaction signal)
-  // and looked up in one step. A queued request is not yet tracked (it
-  // pinned nothing either way).
-  std::expected<Admitted, std::string> Admit(TrackedRequest request,
+  // A request arrives (queued): tracked from here while `owner` lives
+  // (ReleaseLedger::Arrive, applying its compaction signal), so a close or
+  // compaction that arrives while it waits covers it; it pins nothing.
+  void Track(ArrivingRequest request, std::weak_ptr<const void> owner,
+             RetentionClock::time_point now);
+  // A request is admitted and looked up: the record Track made for
+  // `arrived` (its owner), given its rendered input (ReleaseLedger::Render,
+  // matching the closes since), or, for a request not tracked at arrival
+  // (`arrived` null or unknown), one tracked now (Enqueue, applying a
+  // compaction signal). `request`'s scope, affinity and mode are the
+  // arrival's when it was tracked.
+  std::expected<Admitted, std::string> Admit(TrackedRequest request, const void* arrived,
                                              RetentionClock::time_point now);
+  std::expected<Admitted, std::string> Admit(TrackedRequest request,
+                                             RetentionClock::time_point now) {
+    return Admit(std::move(request), nullptr, now);
+  }
+  // The request tracked at arrival for `arrived` will make and use no entry
+  // (a literal prompt, non-text input): its record ends now. Unknown: no-op.
+  void Forget(const void* arrived);
 
   // A request that yielded its place keeps its record while `owner` (its
-  // continuation) lives; a dead owner's record is dropped at the next Park,
-  // Unpark or Sweep. Its resumption takes it back (Unpark) instead of being
-  // admitted again.
+  // continuation) lives. Its resumption takes it back (Unpark) instead of
+  // being admitted again.
   struct Parked {
     RequestId id = 0;
     std::optional<std::string> handle;
@@ -266,9 +285,11 @@ class ServingRetention {
   // and claimed blocks refuse eviction); the entries stay unclaimed.
   void ReleaseClaims();
 
-  // Maintenance: entries past their idle caps end; dead owners' parked
-  // records drop.
+  // Maintenance: entries past their idle caps end; dead owners' queued and
+  // parked records drop.
   void Sweep(RetentionClock::time_point now);
+  // The requests the ledger tracks (queued, admitted and parked).
+  std::size_t tracked() const { return ledger_.size(); }
 
   // The claimed entries in victim order (RetentionIndex::Victims), for the
   // node's reclaim order, which takes one with End.
@@ -294,8 +315,11 @@ class ServingRetention {
     std::vector<SnapshotBacking> snapshots;
     memory::ReclaimStamp stamp;  // its publication or last refresh
   };
-  struct ParkedRecord {
+  // A record its owner keeps: a queued request's (not yet admitted) or a
+  // yielded one's (admitted, `parked.handle` its admission's).
+  struct Waiting {
     Parked parked;
+    bool admitted = false;
     std::weak_ptr<const void> owner;
   };
 
@@ -309,7 +333,9 @@ class ServingRetention {
 
   void Unclaim(Source& source);
   void Ended(std::span<const EndedEntry> ended);
-  void DropDeadParked();
+  void DropDead();
+  // The live record `owner` keeps, admitted or not as `admitted` says.
+  std::vector<Waiting>::iterator Find(const void* owner, bool admitted);
   // Ends the shortest run of the victim order after which the claims and
   // `distinct` (sorted, unique) fit the cap, but for each entry of it that
   // frees nothing (every block it claims is kept by an entry outside the
@@ -324,7 +350,7 @@ class ServingRetention {
   DropClaim drop_;
   std::map<EntryId, Source> sources_;
   std::map<std::uint64_t, std::uint32_t> claimed_;  // extent -> entries claiming it
-  std::vector<ParkedRecord> parked_;
+  std::vector<Waiting> waiting_;
   std::uint64_t published_ = 0;
   std::uint64_t refused_ = 0;
   std::uint64_t continued_ = 0;

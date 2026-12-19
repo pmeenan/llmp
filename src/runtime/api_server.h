@@ -126,6 +126,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "chat/media_intake.h"
@@ -277,6 +278,19 @@ struct Completion {
 };
 // NOLINTEND(readability-redundant-member-init)
 
+// A chat request's arrival (D-148, M6 B2b): what the backend's release
+// ledger tracks a request by from when it was received, before its body is
+// parsed or rendered (Backend::Arrived), taken from its headers. Its parse,
+// then its queued request, holds it; its address names the request to the
+// backend (CooperativeBackend::Request::arrival) for as long as that lives.
+struct Arrival {
+  std::string scope;  // ChatRequest::principal_scope
+  std::string claude_session_id;
+  std::string claude_agent_id;
+  RetainMode retain = RetainMode::kRetain;
+  bool context_compacted = false;
+};
+
 // Optional native cooperative execution on the node's one driver. Start
 // creates host-owned request state; Advance performs one declared unit and
 // returns only at its completed boundary. No API object may be borrowed by
@@ -303,6 +317,9 @@ class CooperativeBackend {
     // The queued request's preparation (Start's to set and take); null
     // where there is nowhere to keep one.
     std::shared_ptr<Prepared>* prepared = nullptr;
+    // What the backend tracked the request by from its arrival
+    // (Backend::Arrived); null: it was not.
+    const Arrival* arrival = nullptr;
   };
   class Work {
    public:
@@ -467,6 +484,15 @@ class Backend {
     (void)scope;
     (void)handle;
   }
+  // A chat-shaped request was received (M6 B2b): the backend may track it
+  // in its release ledger from here (applying its compaction signal), so a
+  // close or compaction received after it covers it while it is parsed or
+  // queued. On Run's thread, between units and before the request's Start,
+  // in the order received with the closes; the backend keeps `arrival` only
+  // weakly (the request owns it: one refused, or whose client left, ends
+  // its record), and finds its record at Start by CooperativeBackend::
+  // Request::arrival.
+  virtual void Arrived(const std::shared_ptr<const Arrival>& arrival) { (void)arrival; }
   virtual std::expected<std::uint32_t, Error> CountTokens(const ChatRequest& request) {
     (void)request;
     return std::unexpected(Error{.status = 501,
@@ -881,6 +907,8 @@ class Server {
     std::shared_ptr<Yielded> resume;
     // What a cooperative Start prepared before it deferred this request.
     std::shared_ptr<CooperativeBackend::Prepared> prepared;
+    // What the backend tracks a chat request by from its arrival (Arrived).
+    std::shared_ptr<const Arrival> arrival;
     std::optional<OutputText> text;
     Usage usage{};
     std::string reasoning;             // a non-streaming response's text so far
@@ -990,9 +1018,12 @@ class Server {
   // a 500 for any other failure), those whose clients left skipped.
   void AnswerReleasesLocked(std::span<const PendingRelease> releases,
                             const std::expected<ReleaseReport, std::string>& report);
-  // Driver thread, between units (never inside a backend call): applies the
-  // waiting continuation closes (Backend::CloseContinuation) and answers
-  // each 200; a close whose client left is applied all the same.
+  // Driver thread, between units (never inside a backend call) and before
+  // each cooperative Start: in the order received, tells the backend of the
+  // chat requests received since (Backend::Arrived; those already gone skipped)
+  // and applies the waiting continuation closes
+  // (Backend::CloseContinuation), answering each 200; a close whose client
+  // left is applied all the same.
   void ProcessPendingCloses();
   // Driver thread, between units: answers the waiting node queries
   // (AskNode); with mutex_ held, refuses them (the runtime stops).
@@ -1136,9 +1167,11 @@ class Server {
   // cohort admits, turns and rotates as it would without them (D-124 as
   // amended 2026-10-26).
   std::vector<PendingRelease> pending_releases_;
-  // POST /llmp/v1/continuations/close requests waiting for the driver
-  // (ProcessPendingCloses); one at most per connection.
-  std::vector<PendingClose> pending_closes_;
+  // What waits for the driver's release ledger (ProcessPendingCloses), in
+  // the order received: chat requests (their parses or queued requests own
+  // their Arrivals) and POST /llmp/v1/continuations/close requests (one at
+  // most per connection).
+  std::vector<std::variant<std::weak_ptr<const Arrival>, PendingClose>> pending_closes_;
   // Node queries waiting for the driver (AskNode), under mutex_; each
   // answered once, through its own slot: the first answer stands.
   struct NodeAnswer {
