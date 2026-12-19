@@ -5,6 +5,9 @@
 #ifndef LLMP_RUNTIME_SERVICE_BACKEND_H_
 #define LLMP_RUNTIME_SERVICE_BACKEND_H_
 #include <array>
+#include <chrono>
+#include <cstdint>
+#include <expected>
 #include <list>
 #include <memory>
 #include <optional>
@@ -22,6 +25,7 @@
 #include "runtime/metrics.h"
 #include "runtime/prefill.h"
 #include "runtime/service_request.h"
+#include "runtime/warm_jobs.h"
 #include "scheduler/cohort_schedule.h"
 namespace llmp::runtime::service_detail {
 inline constexpr std::uint32_t kMinServingSharedPrefixTokens = 64;
@@ -390,6 +394,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<std::string, api::Error> Diagnose(
       std::string_view query, std::string_view body,
       std::span<const ModelPriority> priorities) override;
+  // Explicit warm jobs (D-041, M6 W2; warm_jobs.h): their routes are
+  // Diagnose's; the idle driver steps them (Server::Warm).
+  std::optional<std::chrono::milliseconds> WarmDue() override;
+  void WarmStep() override;
+  void WarmYielded() override;
   bool healthy() const override;
   std::string failure() const override;
   // Whether `work`'s video is still on the media worker (its job not yet
@@ -594,6 +603,19 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   }
   Server& server_;
   const config::NodeConfig& config_;
+  // The warm jobs' node: a model's refusal and its steps, over server_.
+  class WarmOnNode final : public WarmNode {
+   public:
+    explicit WarmOnNode(NodeBackend& backend) : backend_(backend) {}
+    std::optional<api::Error> Refusal(std::string_view model) override;
+    std::expected<WarmStepReport, std::string> Step(std::string_view model,
+                                                    std::uint64_t chunk_bytes) override;
+
+   private:
+    NodeBackend& backend_;
+  };
+  WarmJobs warm_;
+  WarmOnNode warm_node_{*this};
   double starvation_bound_seconds_ = scheduler::kDefaultStarvationBoundSeconds;
   std::shared_ptr<RequestMemory> memory_;  // the request memory (intake_limits.h)
   std::FILE* log_;

@@ -121,6 +121,7 @@
 #include "runtime/spill_store.h"
 #include "runtime/state_keeper.h"
 #include "runtime/turn_reuse.h"
+#include "runtime/warm_jobs.h"
 #include "runtime/watchdog.h"
 #include "scheduler/scheduler.h"
 #include "tokenizer/tokenizer.h"
@@ -3317,6 +3318,19 @@ class Server {
   // nothing: the retention sweep admission's reclaim runs first is not run;
   // the entries it would end are the order's first (stale) candidates.
   std::expected<RequestWhatIf, std::string> WhatIfRequest(Llm& m, std::size_t tokens);
+  // One step of an explicit warm job (D-041, M6 W2; warm_jobs.h): reads
+  // `m`'s absent weight extents, in their order, through the ordinary
+  // page-in path (PagedNode::Load, its weight files open for the step), up
+  // to `chunk_bytes` (the first one alone when it is larger) and only into
+  // the budget's free room now: it never evicts or reclaims anything for
+  // room (D-007), and what it read stays as unheld cache, the reclaim order's
+  // inactive weights while `m` is not active. `chunk_bytes` 0 sizes only.
+  // On the driver's thread while idle (no request open); an absent extent
+  // that does not fit ends it (kNoRoom), or waits for releases in flight that
+  // would make the room (kWaiting). Memory pressure from outside leaves no
+  // room (PressureTrim would take it back). Warming is not use: `m`'s
+  // weight-use stamp (the reclaim order's LRU) is left as it was.
+  std::expected<WarmStepReport, std::string> Warm(Served& m, std::uint64_t chunk_bytes);
   // `[memory] retained_state_gib` in force: the configuration's, or the
   // management API's override (nullopt: the configuration's again) until
   // the process ends. A lower cap trims the entries now (the sweep).

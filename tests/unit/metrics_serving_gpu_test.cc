@@ -12,7 +12,9 @@
 // each activation is one swap observed. The rendered text names aliases
 // only, never the prompts or the answers (D-014). Under the time-slicing
 // control, each turn's breakdown (M6 S2) reports its swap as paging and
-// its units as compute, within its wall time.
+// its units as compute, within its wall time. An explicit warm job (M6 W2)
+// brings a cold model's weights into free room, and its next turn reads
+// none of them (its time to first token measured against a cold turn's).
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -31,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "base/json.h"
@@ -70,9 +73,13 @@ class CountingExchange final : public api::Exchange {
     return true;
   }
   bool Continue() override { return true; }
-  // Units that committed its tokens (the route's TTFT and ITL).
+  // Units that committed its tokens (the route's TTFT and ITL), the first's
+  // end.
   std::uint32_t generated_units = 0;
-  void Generated() override { ++generated_units; }
+  std::chrono::steady_clock::time_point first_token{};
+  void Generated() override {
+    if (generated_units++ == 0) first_token = std::chrono::steady_clock::now();
+  }
   // Its breakdown's parts (M6 S2): paging it waited for, its compute.
   api::Paging paged;
   std::uint32_t swaps = 0;
@@ -533,6 +540,184 @@ TEST_F(NodeDiagnosticsGpu, TheWhatIfIsTheDecisionTheNodeThenMakes) {
   for (const std::string& said : {status.text, a_if.text, b_if.text, log.text}) {
     for (const std::string_view text : {"colors", "five"}) EXPECT_FALSE(said.contains(text));
     if (!a_turn.text.empty()) EXPECT_FALSE(said.contains(a_turn.text));
+  }
+}
+
+// An explicit warm job (M6 W2, D-041) on real weights, under the
+// time-slicing control (every activation a swap): A cold (its weights sent
+// out after B's swap), a warm job reads them into the free room in steps as
+// the idle driver runs them, and A's next turn (a new conversation) reads
+// none of its weights; its time to first token is measured against a cold
+// turn's, interleaved cold, warm, warm, cold (a measured number, not a
+// timing gate). Between the warm job's first step and the rest, B (running)
+// takes a turn, against B's turns with no job pending: a job between steps
+// holds nothing that slows a turn. Only free room is used: nothing of B's is
+// evicted by the job.
+class WarmServingGpu : public NodeDiagnosticsGpu {  // the time-slicing control
+ protected:
+  struct Job {
+    std::string status;
+    std::uint64_t weight_bytes = 0;
+    std::uint64_t resident_bytes = 0;
+    std::uint64_t warmed_bytes = 0;
+    std::uint64_t steps = 0;
+    double step_seconds = 0;
+  };
+  Job Read(std::string_view query, std::string_view body = "") {
+    auto answered = backend_->Diagnose(query, body, {});
+    EXPECT_TRUE(answered) << query << ": " << (answered ? "" : answered.error().message);
+    Job job;
+    if (!answered) return job;
+    auto doc = json::Parse(*answered);
+    EXPECT_TRUE(doc) << *answered;
+    if (!doc) return job;
+    const json::Value root = doc->root();
+    job.status = std::string(root.find("status")->string());
+    job.weight_bytes = root.find("weight_bytes")->uint64().value_or(0);
+    job.resident_bytes = root.find("resident_bytes")->uint64().value_or(0);
+    job.warmed_bytes = root.find("warmed_bytes")->uint64().value_or(0);
+    job.steps = root.find("steps")->uint64().value_or(0);
+    job.step_seconds = root.find("step_seconds")->float64().value_or(0);
+    return job;
+  }
+  // A's weights out: B's turn swaps A out, then what is left of A's goes.
+  void SendAOut(int cycle) {
+    CountingExchange b;
+    ASSERT_TRUE(Turn("b",
+                     std::format(R"({{"role":"user","content":{}}})",
+                                 Quoted(std::format("Count to {}.", 3 + cycle))),
+                     b));
+    ASSERT_TRUE(server_->EvictPaged(*server_->Find("a")));
+  }
+  // A turn's time to first token, in seconds (arrival to its first token,
+  // its swap inside), and what its swap read.
+  struct Timed {
+    double ttft = 0;
+    std::uint64_t read = 0;
+  };
+  Timed TimedTurn(std::string_view alias, std::string_view prompt) {
+    CountingExchange x;
+    const auto began = std::chrono::steady_clock::now();
+    const auto done =
+        Turn(alias, std::format(R"({{"role":"user","content":{}}})", Quoted(prompt)), x);
+    EXPECT_TRUE(done) << (done ? "" : done.error().message);
+    EXPECT_GE(x.generated_units, 1U);
+    return {.ttft = std::chrono::duration<double>(x.first_token - began).count(),
+            .read = x.paged.read_bytes};
+  }
+};
+
+TEST_F(WarmServingGpu, AWarmJobBringsTheWeightsInAndTheNextTurnReadsNone) {
+  // A and B each loaded once (their plans built), A's weights then sent out.
+  CountingExchange first;
+  ASSERT_TRUE(Turn("a", std::format(R"({{"role":"user","content":{}}})", Quoted("Hi.")), first));
+  const std::array<bool, 4> warmed_arm = {false, true, true, false};
+  std::array<Timed, 4> a_turns{};
+  std::array<Timed, 4> b_turns{};
+  Job warm{};
+  for (std::size_t cycle = 0; cycle < warmed_arm.size(); ++cycle) {
+    SendAOut(static_cast<int>(cycle));
+    const Answer cold = Ask("status", "");
+    const json::Value a_status = cold.doc.root().find("models")->at(0);
+    ASSERT_EQ(S(a_status, "model"), "a");
+    EXPECT_EQ(U(a_status, "weight_resident_bytes"), 0U) << cold.text;
+    const std::uint64_t b_resident =
+        U(cold.doc.root().find("models")->at(1), "weight_resident_bytes");
+    const std::string b_prompt = std::format("Name {} fruits.", 2 + cycle);
+    if (warmed_arm[cycle]) {
+      Job submitted = Read("warm", R"({"model":"a"})");
+      EXPECT_EQ(submitted.status, "queued");
+      EXPECT_EQ(submitted.resident_bytes, 0U);
+      // The first step as the idle driver runs it, then B's turn with the
+      // job pending, then the rest of the job.
+      ASSERT_EQ(backend_->WarmDue(), std::chrono::milliseconds(0));
+      backend_->WarmStep();
+      b_turns[cycle] = TimedTurn("b", b_prompt);
+      for (int i = 0; i < 100000; ++i) {
+        if (backend_->WarmDue() == std::chrono::milliseconds(0)) {
+          backend_->WarmStep();
+        } else if (Read("warm-jobs/warm-1").status == "running") {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));  // room in flight
+        } else {
+          break;
+        }
+      }
+      warm = Read("warm-jobs/warm-1");
+      ASSERT_EQ(warm.status, "done");
+      EXPECT_EQ(warm.resident_bytes, warm.weight_bytes);
+      EXPECT_EQ(warm.warmed_bytes, warm.weight_bytes);
+      const Answer after = Ask("status", "");
+      EXPECT_EQ(U(after.doc.root().find("models")->at(0), "weight_resident_bytes"),
+                warm.weight_bytes)
+          << after.text;
+      // Only free room: B's weights are all still in.
+      EXPECT_EQ(U(after.doc.root().find("models")->at(1), "weight_resident_bytes"), b_resident)
+          << after.text;
+    } else {
+      b_turns[cycle] = TimedTurn("b", b_prompt);
+    }
+    a_turns[cycle] = TimedTurn("a", std::format("Spell the word {}.", 10 + cycle));
+  }
+  double cold_ttft = 0;
+  double warm_ttft = 0;
+  double cold_b = 0;
+  double warm_b = 0;
+  for (std::size_t cycle = 0; cycle < warmed_arm.size(); ++cycle) {
+    std::printf("cycle %zu (%s): A ttft %.4f s, read %llu B; B ttft %.4f s\n", cycle,
+                warmed_arm[cycle] ? "warm" : "cold", a_turns[cycle].ttft,
+                static_cast<unsigned long long>(a_turns[cycle].read), b_turns[cycle].ttft);
+    (warmed_arm[cycle] ? warm_ttft : cold_ttft) += a_turns[cycle].ttft / 2;
+    (warmed_arm[cycle] ? warm_b : cold_b) += b_turns[cycle].ttft / 2;
+  }
+  // The warm turns' swaps read none of A's weights (what they read is the
+  // state a swap restores): a small part of what the cold turns read.
+  const std::uint64_t cold_read = std::min(a_turns[0].read, a_turns[3].read);
+  EXPECT_GT(cold_read, warm.weight_bytes / 2);
+  for (const std::size_t cycle : {1U, 2U}) EXPECT_LT(a_turns[cycle].read * 4, cold_read) << cycle;
+  std::printf(
+      "warm job: %llu B in %llu steps, %.4f s (%.2f GB/s, %.4f s a step); A ttft cold %.4f s, "
+      "warm %.4f s (%.2fx); B ttft with no job %.4f s, with one pending %.4f s\n",
+      static_cast<unsigned long long>(warm.warmed_bytes),
+      static_cast<unsigned long long>(warm.steps), warm.step_seconds,
+      warm.step_seconds > 0 ? static_cast<double>(warm.warmed_bytes) / warm.step_seconds / 1e9 : 0,
+      warm.steps > 0 ? warm.step_seconds / static_cast<double>(warm.steps) : 0, cold_ttft,
+      warm_ttft, warm_ttft > 0 ? cold_ttft / warm_ttft : 0, cold_b, warm_b);
+}
+
+// The warm step's chunk (WarmJobs::kChunkBytes) against its read rate on
+// this machine: A's weights sent out, then read back whole by
+// Server::Warm's steps of each chunk size, in an interleaved order, twice
+// each. Printed, not gated: the chunk bounds how long a request arriving
+// mid-step waits, the rate how soon an idle gap's warm is done.
+TEST_F(WarmServingGpu, TheWarmChunkAgainstItsReadRate) {
+  CountingExchange first;
+  ASSERT_TRUE(Turn("a", std::format(R"({{"role":"user","content":{}}})", Quoted("Hi.")), first));
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  const std::array<std::uint64_t, 8> order = {32 * kMiB,   128 * kMiB, 512 * kMiB, 2048 * kMiB,
+                                              2048 * kMiB, 512 * kMiB, 128 * kMiB, 32 * kMiB};
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    SendAOut(static_cast<int>(i));
+    rt::Served& a = *server_->Find("a");
+    double seconds = 0;
+    double longest = 0;
+    std::uint64_t bytes = 0;
+    int steps = 0;
+    for (int n = 0; n < 100000; ++n) {
+      auto step = server_->Warm(a, order[i]);
+      ASSERT_TRUE(step) << step.error();
+      seconds += step->seconds;
+      longest = std::max(longest, step->seconds);
+      bytes += step->loaded_bytes;
+      if (step->loaded_bytes != 0) ++steps;
+      if (step->outcome == rt::WarmStepReport::Outcome::kResident) break;
+      ASSERT_NE(step->outcome, rt::WarmStepReport::Outcome::kNoRoom);
+      if (step->outcome == rt::WarmStepReport::Outcome::kWaiting)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::printf("chunk %4llu MiB: %llu B in %d steps, %.4f s (%.2f GB/s), longest step %.4f s\n",
+                static_cast<unsigned long long>(order[i] / kMiB),
+                static_cast<unsigned long long>(bytes), steps, seconds,
+                seconds > 0 ? static_cast<double>(bytes) / seconds / 1e9 : 0, longest);
   }
 }
 

@@ -875,15 +875,55 @@ bool ManagementServer::HandleConnection(int client_fd) {
         {"priority", "POST"},
         {"memory", "POST"},
     }};
-    const auto* const found =
-        std::ranges::find(kRoutes, route, &std::pair<std::string_view, std::string_view>::first);
-    if (found == kRoutes.end()) {
-      SendError(client_fd, 404, "management route not found");
-      return true;
-    }
-    if (req.method != found->second) {
-      SendError(client_fd, 405, "method not allowed");
-      return true;
+    // The driver's query: the route's name, or for explicit warm jobs
+    // (D-041, M6 W2) by method: POST warm submits, GET warm lists, GET
+    // warm/{id} reads one, POST warm/{id}/cancel and warm/{id}/retry.
+    std::string query;
+    constexpr std::string_view kWarm = "warm";
+    if (route == kWarm) {
+      if (req.method != "GET" && req.method != "POST") {
+        SendError(client_fd, 405, "method not allowed");
+        return true;
+      }
+      query = req.method == "POST" ? "warm" : "warm-jobs";
+    } else if (route.starts_with("warm/")) {
+      const std::string_view rest = route.substr(kWarm.size() + 1);
+      const std::size_t slash = rest.find('/');
+      const std::string_view id = rest.substr(0, slash);
+      const std::string_view action =
+          slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1);
+      if (!IsValidJobId(id)) {
+        SendError(client_fd, 400, "invalid job ID");
+        return true;
+      }
+      if (slash == std::string_view::npos) {
+        if (req.method != "GET") {
+          SendError(client_fd, 405, "method not allowed");
+          return true;
+        }
+        query = std::format("warm-jobs/{}", id);
+      } else if (action == "cancel" || action == "retry") {
+        if (req.method != "POST") {
+          SendError(client_fd, 405, "method not allowed");
+          return true;
+        }
+        query = std::format("warm-jobs/{}/{}", id, action);
+      } else {
+        SendError(client_fd, 404, "management route not found");
+        return true;
+      }
+    } else {
+      const auto* const found =
+          std::ranges::find(kRoutes, route, &std::pair<std::string_view, std::string_view>::first);
+      if (found == kRoutes.end()) {
+        SendError(client_fd, 404, "management route not found");
+        return true;
+      }
+      if (req.method != found->second) {
+        SendError(client_fd, 405, "method not allowed");
+        return true;
+      }
+      query = std::string(route);
     }
     // The driver answers at its next unit boundary, however long the unit
     // runs (D-102): on a worker of its own, so the other routes stay
@@ -893,18 +933,18 @@ bool ManagementServer::HandleConnection(int client_fd) {
       return true;
     }
     auto done = std::make_shared<std::atomic<bool>>(false);
-    node_workers_.push_back({.thread = std::thread([this, client_fd, done,
-                                                    name = std::string(route), body = req.body]() {
-                               const NodeReply reply = config_.node(name, body);
-                               if (reply) {
-                                 SendResponse(client_fd, 200, *reply);
-                               } else {
-                                 SendError(client_fd, reply.error().status, reply.error().message);
-                               }
-                               ::close(client_fd);
-                               done->store(true);
-                             }),
-                             .done = done});
+    node_workers_.push_back(
+        {.thread = std::thread([this, client_fd, done, name = std::move(query), body = req.body]() {
+           const NodeReply reply = config_.node(name, body);
+           if (reply) {
+             SendResponse(client_fd, 200, *reply);
+           } else {
+             SendError(client_fd, reply.error().status, reply.error().message);
+           }
+           ::close(client_fd);
+           done->store(true);
+         }),
+         .done = done});
     return false;
   }
 

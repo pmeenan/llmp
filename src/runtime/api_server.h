@@ -655,6 +655,18 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  // Explicit warm jobs (D-041, M6 W2; runtime/warm_jobs.h; their routes
+  // are Diagnose's: "warm" and "warm-jobs..."), on Run's thread and only
+  // while it is idle (no request queued or running): when a job's next step
+  // is due (none: no job pending; zero: now; else how long its room in
+  // flight is waited for, which bounds Run's idle poll), one bounded step
+  // of it (a step not yet due does nothing; one may leave the backend
+  // unhealthy, and Run returns as a request's failure makes it), and that a
+  // request was taken while one was pending (the job yields to serving).
+  // Without them, none.
+  virtual std::optional<std::chrono::milliseconds> WarmDue() { return std::nullopt; }
+  virtual void WarmStep() {}
+  virtual void WarmYielded() {}
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -871,9 +883,9 @@ class Server {
   // the driver's side refuses, with a 503: when kMaxNodeQueries already
   // wait, while a stalled backend fails its requests (FailStalledLocked),
   // and once the runtime stops (or CloseNodeQueries). A mutation
-  // ("priority", "memory") the driver has taken up is always answered by
-  // it, so none runs after its asker was told it failed. Never on the
-  // driver's thread.
+  // ("priority", "memory", a warm job's submission, cancellation or retry)
+  // the driver has taken up is always answered by it, so none runs after its
+  // asker was told it failed. Never on the driver's thread.
   static constexpr std::size_t kMaxNodeQueries = 16;
   std::expected<std::string, Error> AskNode(std::string_view query, std::string_view body);
   // Refuses every node query waiting and every later one (503), so no
@@ -1191,7 +1203,7 @@ class Server {
     std::mutex mutex;
     std::condition_variable answered;
     std::optional<std::expected<std::string, Error>> reply;
-    bool mutation = false;  // "priority" or "memory": changes the node
+    bool mutation = false;  // "priority", "memory" or a warm job's: changes the node
     bool claimed = false;   // the driver took it up
     void Put(std::expected<std::string, Error> value) {
       {

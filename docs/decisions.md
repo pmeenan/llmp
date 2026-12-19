@@ -39,7 +39,7 @@ one Spark and on two.
 
 ---
 
-## D-150: Node diagnostics and controls through the management API: status, the admission what-if, eviction explanations, priority and `M_state`  (2026-12-18, status: proposed — orchestrator for M6 slice D1 under D-064's public-surface rules; implements plan.md's M6 diagnostics item)
+## D-150: Node diagnostics and controls through the management API: status, the admission what-if, eviction explanations, priority and `M_state`  (2026-12-18, status: proposed — orchestrator for M6 slice D1 under D-064's public-surface rules; implements plan.md's M6 diagnostics item; amended 2026-12-19 by M6 W2 with D-041's warm jobs)
 
 **Decision.** The local management listener (D-064: its Host and browser
 guards, optional bearer token, JSON content type on mutations) gains five
@@ -86,6 +86,20 @@ round and the budget as it stands (runtime-serving.md lists the gaps).
 configuration with `llmp config`), units grow long enough that node
 answers need a path that does not wait for the driver, or M4's cluster
 needs node queries through the conductor.
+
+**Amended (M6 W2, 2026-12-19): D-041's warm jobs on the same surface.**
+`POST /llmp/v1/node/warm` `{"model": NAME}` submits a warm job, `GET
+/llmp/v1/node/warm` lists them, `GET /llmp/v1/node/warm/{id}` reads one,
+`POST .../{id}/cancel` and `.../{id}/retry` (runtime-serving.md "Warm
+jobs"). They are node routes, not `/llmp/v1/jobs` (M5's durable import jobs):
+a warm job is the driver's residency work, answered and stepped on its
+thread, and means nothing after a restart, so it is held in memory, one per
+model (re-requests are idempotent: an active job comes back as it is, an
+ended one starts again under its id). The driver steps a job only while idle,
+a bounded chunk at a time, so a request waits at most for the step under
+way; a step reads absent weight extents through the ordinary page-in path
+only into the budget's free room, never evicting (D-007), and an alias that
+is not registered is refused, never downloaded.
 
 ---
 

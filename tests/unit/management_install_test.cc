@@ -1464,6 +1464,30 @@ TEST(ManagementServerTest, NodeRoutesForwardToTheDriverByName) {
                                   port))),
             403);
   EXPECT_EQ(asked.size(), 5U);
+  // Explicit warm jobs (M6 W2): the driver's queries by method and path.
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/warm", R"({"model":"a"})")), 200);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/warm")), 200);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/warm/warm-1")), 200);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/warm/warm-1/cancel", "{}")), 200);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/warm/warm-1/retry", "{}")), 200);
+  ASSERT_EQ(asked.size(), 10U);
+  EXPECT_EQ(asked[5], (std::pair<std::string, std::string>("warm", R"({"model":"a"})")));
+  EXPECT_EQ(asked[6].first, "warm-jobs");
+  EXPECT_EQ(asked[7].first, "warm-jobs/warm-1");
+  EXPECT_EQ(asked[8].first, "warm-jobs/warm-1/cancel");
+  EXPECT_EQ(asked[9].first, "warm-jobs/warm-1/retry");
+  // Wrong methods, actions and ids ask nothing.
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/warm/warm-1", "{}")), 405);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/warm/warm-1/cancel")), 405);
+  EXPECT_EQ(ParseStatusCode(post("/llmp/v1/node/warm/warm-1/pause", "{}")), 404);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/warm/")), 400);
+  EXPECT_EQ(ParseStatusCode(get("/llmp/v1/node/warm/a%2Fb")), 400);
+  EXPECT_EQ(ParseStatusCode(RawHttpExchange(
+                port, std::format("DELETE /llmp/v1/node/warm HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                                  "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                                  port))),
+            405);
+  EXPECT_EQ(asked.size(), 10U);
   // A query waiting for the driver holds up no other route: it runs on a
   // worker of its own, answered when the driver is.
   {

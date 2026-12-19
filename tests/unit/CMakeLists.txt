@@ -258,6 +258,10 @@ add_executable(swap_room_test swap_room_test.cc)
 target_link_libraries(swap_room_test PRIVATE llmp_runtime)
 llmp_gtest(swap_room_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(warm_jobs_test warm_jobs_test.cc)
+target_link_libraries(warm_jobs_test PRIVATE llmp_runtime llmp_base)
+llmp_gtest(warm_jobs_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # A swap's displacement record: its log text and trace events (no GPU;
 # the serving library is built only with CUDA).
 if(LLMP_CUDA)

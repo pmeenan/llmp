@@ -3393,6 +3393,7 @@ class FakeBackend final : public api::Backend {
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
     ++chat_calls;
+    const OpenRequest open(*this);
     if (retention) return CompleteRetained(request, exchange);
     const std::string text = request.messages.back().content.parts() != nullptr
                                  ? std::string("parts")
@@ -3902,6 +3903,45 @@ class FakeBackend final : public api::Backend {
   std::atomic<bool> release{false};
   std::atomic<bool> cancelled{false};
   std::atomic<std::size_t> pending_registrations{0};  // PendingRegistrations' answer
+  // Explicit warm jobs (M6 W2): `warm_steps` steps wait, each 10 ms long;
+  // whether one ever ran while a request was open, and the yields told.
+  std::atomic<int> warm_steps{0};
+  std::atomic<int> warm_ran{0};
+  std::atomic<int> warm_yields{0};
+  std::atomic<int> open_requests{0};
+  std::atomic<bool> warm_beside_request{false};
+  // A step that fails the backend (a warm read hung past its drain): it
+  // turns unhealthy with `warm_failure`.
+  std::atomic<bool> warm_fails{false};
+  std::atomic<bool> failed{false};
+  static constexpr std::string_view warm_failure = "m's hung warm read did not drain";
+  std::optional<std::chrono::milliseconds> WarmDue() override {
+    if (warm_steps.load() <= 0) return std::nullopt;
+    return std::chrono::milliseconds{0};
+  }
+  void WarmStep() override {
+    if (open_requests.load() != 0) warm_beside_request.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    --warm_steps;
+    ++warm_ran;
+    if (warm_fails.load()) failed.store(true);
+  }
+  bool healthy() const override { return !failed.load(); }
+  std::string failure() const override {
+    return failed.load() ? std::string(warm_failure) : std::string();
+  }
+  void WarmYielded() override {
+    if (warm_steps.load() > 0) ++warm_yields;
+  }
+  struct OpenRequest {
+    explicit OpenRequest(FakeBackend& b) : backend(b) { ++backend.open_requests; }
+    OpenRequest(const OpenRequest&) = delete;
+    OpenRequest& operator=(const OpenRequest&) = delete;
+    OpenRequest(OpenRequest&&) = delete;
+    OpenRequest& operator=(OpenRequest&&) = delete;
+    ~OpenRequest() { --backend.open_requests; }
+    FakeBackend& backend;
+  };
   // `/metrics` (D-044): as the node backend does, the backend registers its
   // LLM aliases and writes its own values before each publication.
   void SampleMetrics(llmp::runtime::metrics::Metrics& metrics) override {
@@ -4436,12 +4476,14 @@ class ServerTest : public ::testing::Test {
     ASSERT_TRUE(ports.has_value()) << ports.error();
     port_ = ports->front();
     wake_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    returned_.store(false);
     thread_ = std::jthread([this] {
       result_ = server_->Run(wake_, [this] {
         std::uint64_t n = 0;
         (void)!::read(wake_, &n, sizeof n);
         return true;
       });
+      returned_.store(true);
     });
   }
 
@@ -4604,6 +4646,7 @@ class ServerTest : public ::testing::Test {
   std::uint16_t port_ = 0;
   int wake_ = -1;
   std::expected<void, std::string> result_;
+  std::atomic<bool> returned_{false};  // Run returned (on its own or stopped)
   std::jthread thread_;
 };
 
@@ -11929,6 +11972,46 @@ TEST_F(ServerTest, AStallRefusesWaitingNodeQueriesAndNeverRunsThem) {
   (void)ReadResponse(hung, response);
   (void)::close(hung);
   Stop();
+}
+
+// Explicit warm jobs (M6 W2, D-041): the idle driver steps a ready job
+// back to back; a request is taken before the next step (it waits at most
+// for the one under way, and the job is told it yielded); no step runs while
+// a request is open, however long it runs; the steps resume once it is
+// answered.
+TEST_F(ServerTest, WarmStepsRunOnlyWhileIdleAndYieldToRequests) {
+  backend_.warm_steps.store(1000000);
+  ASSERT_TRUE(WaitFor([&] { return backend_.warm_ran.load() >= 3; }));
+  EXPECT_THAT(Exchange(Post(Chat("Hello world"))), StartsWith("HTTP/1.1 200 OK"));
+  EXPECT_GE(backend_.warm_yields.load(), 1);
+  const int hung = Connect(Post(Chat("hang")));
+  WaitStarted();
+  const int before = backend_.warm_ran.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(backend_.warm_ran.load(), before) << "a step ran while a request was open";
+  backend_.release.store(true);
+  std::string response;
+  EXPECT_THAT(ReadResponse(hung, response), StartsWith("HTTP/1.1 200 OK"));
+  (void)::close(hung);
+  ASSERT_TRUE(WaitFor([&] { return backend_.warm_ran.load() >= before + 3; }));
+  EXPECT_FALSE(backend_.warm_beside_request.load());
+  backend_.warm_steps.store(0);
+  // Its routes are the backend's (Diagnose).
+  auto listed = server_->AskNode("warm-jobs", "");
+  ASSERT_TRUE(listed) << listed.error().message;
+  EXPECT_THAT(*listed, HasSubstr(R"("query":"warm-jobs")"));
+}
+
+// A warm step that leaves the backend unhealthy (its read hung past the
+// drain, a fatal device error) ends Run with the backend's failure, as a
+// request's does, though the driver is idle and no request ever comes.
+TEST_F(ServerTest, AWarmStepThatFailsTheBackendEndsRun) {
+  backend_.warm_fails.store(true);
+  backend_.warm_steps.store(1000000);
+  ASSERT_TRUE(WaitFor([&] { return returned_.load(); })) << "Run kept going on a failed backend";
+  EXPECT_EQ(backend_.warm_ran.load(), 1);
+  ASSERT_FALSE(result_.has_value());
+  EXPECT_EQ(result_.error(), FakeBackend::warm_failure);
 }
 
 // Unmodified clients: a backend that issues no handle sends no header.

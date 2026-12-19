@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <expected>
@@ -258,7 +259,9 @@ void Server::ProcessPendingCloses() {
 
 std::expected<std::string, Error> Server::AskNode(std::string_view query, std::string_view body) {
   auto answer = std::make_shared<NodeAnswer>();
-  answer->mutation = query == "priority" || query == "memory";
+  answer->mutation = query == "priority" || query == "memory" || query == "warm" ||
+                     (query.starts_with("warm-jobs/") &&
+                      (query.ends_with("/cancel") || query.ends_with("/retry")));
   {
     const std::scoped_lock lock(mutex_);
     if (stopping_ || node_closed_) {
@@ -1926,9 +1929,18 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
              ReleaseWaitingLocked();
     });
     PublishMetrics();
+    // An explicit warm job (D-041, M6 W2) steps only here, idle: the poll
+    // waits no longer than its next step is due (not at all while one is
+    // ready), and anything that arrived (a request, a node query, a close,
+    // a release) is taken before its next step, so a request waits at most
+    // for the step under way.
+    const std::optional<std::chrono::milliseconds> warm = backend_.WarmDue();
+    const int timeout = warm ? static_cast<int>(std::min<std::int64_t>(
+                                   warm->count(), static_cast<std::int64_t>(kMaintenanceMs)))
+                             : static_cast<int>(kMaintenanceMs);
     std::array<pollfd, 2> fds{{{.fd = wake_fd, .events = POLLIN, .revents = 0},
                                {.fd = ready_.descriptor(), .events = POLLIN, .revents = 0}}};
-    const int n = ::poll(fds.data(), fds.size(), static_cast<int>(kMaintenanceMs));
+    const int n = ::poll(fds.data(), fds.size(), timeout);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -1940,6 +1952,24 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       break;
     }
     if ((fds[1].revents & POLLIN) == 0) {
+      if (warm && n == 0) {
+        bool queued = false;
+        {
+          const std::scoped_lock lock(mutex_);
+          queued = stopping_ || !queue_.empty() || !node_queries_.empty() ||
+                   !pending_closes_.empty() || !pending_releases_.empty();
+        }
+        if (!queued) {
+          backend_.WarmStep();
+          // A step's failure (a read hung past its drain, a fatal device
+          // error) leaves the backend unable to serve: Run returns, as it
+          // does after a request's.
+          if (!backend_.healthy()) {
+            result = std::unexpected(backend_.failure());
+            break;
+          }
+        }
+      }
       continue;
     }
     ready_.Drain();
@@ -1959,6 +1989,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         queue_.pop_front();
         ++dispatching_;
       }
+      backend_.WarmYielded();  // a warm job pending waits for it
       if (cooperative != nullptr && server_detail::DescribeRoute(next->route).cooperative &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,

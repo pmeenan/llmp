@@ -2605,6 +2605,7 @@ std::expected<std::string, api::Error> NodeBackend::Diagnose(
   for (const auto& served : server_.models()) names.push_back(served->name());
   if (query == "status") return RenderStatus(server_.DescribeNode(), priorities);
   if (query == "evictions") return RenderReclaimLog(server_.reclaim_log(), names);
+  if (WarmJobs::Handles(query)) return warm_.Answer(query, body, warm_node_);
   if (query != "what-if" && query != "memory")
     return std::unexpected(Failure(404, "no such route"));
   auto doc = base::json::Parse(body);
@@ -2666,6 +2667,49 @@ std::expected<std::string, api::Error> NodeBackend::Diagnose(
   auto what_if = server_.WhatIfActivation(*m);
   if (!what_if) return std::unexpected(Failure(500, what_if.error()));
   return RenderActivationWhatIf(m->name(), *what_if, names);
+}
+
+std::optional<std::chrono::milliseconds> NodeBackend::WarmDue() {
+  if (!failure_.empty()) return std::nullopt;
+  return warm_.Due(WarmJobs::Clock::now());
+}
+
+void NodeBackend::WarmStep() {
+  if (!failure_.empty()) return;
+  warm_.Step(warm_node_, WarmJobs::Clock::now());
+}
+
+void NodeBackend::WarmYielded() { warm_.Yielded(); }
+
+std::optional<api::Error> NodeBackend::WarmOnNode::Refusal(std::string_view model) {
+  // Never an implicit download (D-041): an alias the node does not serve,
+  // still registering or whose artifact failed is refused as a request is.
+  if (auto refusal = backend_.server_.CheckRegistrationReady(model)) return refusal->error;
+  Served* const m = backend_.server_.Find(model);
+  if (m == nullptr) return Failure(404, "no such model");
+  if (m->weights().empty()) return Failure(400, "the model has no paged weights to warm");
+  return std::nullopt;
+}
+
+std::expected<WarmStepReport, std::string> NodeBackend::WarmOnNode::Step(
+    std::string_view model, std::uint64_t chunk_bytes) {
+  NodeBackend& b = backend_;
+  if (!b.healthy()) return std::unexpected("the runtime is stopping");
+  Served* const m = b.server_.Find(model);
+  if (m == nullptr) return std::unexpected("the model is no longer served");
+  (void)b.server_.node().TakeHangCancelled();  // asked after the work (D-102)
+  auto stepped = b.server_.Warm(*m, chunk_bytes);
+  if (stepped) return stepped;
+  if (b.server_.node().TakeHangCancelled()) {
+    Say(b.log_, std::format("hang recovery: {}'s warm read hung and was cancelled; the warm job "
+                            "fails and the service goes on",
+                            model));
+    if (!b.AwaitDrained()) {  // a read still in the drive: rung 3
+      b.Fail(std::format("{}'s hung warm read did not drain after its cancellation", model));
+    }
+  }
+  if (!b.server_.NodeHealthy()) b.Fail(std::format("warming {}: {}", model, stepped.error()));
+  return stepped;
 }
 
 std::expected<api::ReleaseReport, std::string> NodeBackend::ReleaseWorkingSet(

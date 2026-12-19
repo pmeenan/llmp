@@ -15,7 +15,9 @@
 //   with a node, its diagnostics and controls (M6 D1, D-150):
 //   GET /llmp/v1/node/status, GET /llmp/v1/node/evictions,
 //   POST /llmp/v1/node/what-if, POST /llmp/v1/node/priority,
-//   POST /llmp/v1/node/memory
+//   POST /llmp/v1/node/memory; and explicit warm jobs (M6 W2, D-041):
+//   POST and GET /llmp/v1/node/warm, GET /llmp/v1/node/warm/{id},
+//   POST /llmp/v1/node/warm/{id}/cancel and /llmp/v1/node/warm/{id}/retry
 
 #ifndef LLMP_MANAGEMENT_SERVER_H_
 #define LLMP_MANAGEMENT_SERVER_H_
@@ -55,9 +57,10 @@ struct NodeRefusal {
 };
 using NodeReply = std::expected<std::string, NodeRefusal>;
 // Asks the runtime's driver (api::Server::AskNode) with the route's name
-// ("status", "evictions", "what-if", "priority", "memory") and the
-// request's body; the JSON body of a 200, or the refusal. It may wait for
-// the driver's next unit boundary (no time cap, D-102), so it runs on a
+// ("status", "evictions", "what-if", "priority", "memory"; a warm job's
+// "warm" to submit, "warm-jobs" to list, "warm-jobs/{id}" to read one and
+// "warm-jobs/{id}/cancel" or "/retry") and the request's body; the JSON body of a 200, or the
+// refusal. It may wait for the driver's next unit boundary (no time cap, D-102), so it runs on a
 // worker of its own, off the accept loop, and is called from several at
 // once; it must answer (a refusal) once the runtime stops, or Stop() waits.
 using NodeProvider = std::function<NodeReply(std::string_view route, std::string_view body)>;

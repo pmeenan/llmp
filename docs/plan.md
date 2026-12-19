@@ -1217,8 +1217,15 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       ([experiment](experiments/m6-w1-warm/README.md)). Warming all of A's
       bytes would win 1.26–2.12x only by evicting B's cache on a guess of
       the next model (D-007 forbids it; a policy question for the owner).
-      Open: the D-041 job surface, an explicit warm request with progress,
-      status and cancel, capacity-constrained.
+      *W2 (2026-12-19), the D-041 job surface:* explicit warm jobs on the
+      management API (`/llmp/v1/node/warm`, D-150 as amended;
+      [runtime-serving.md](runtime-serving.md#warm-jobs)): a model's weights
+      read into the budget's free room only (never evicting, D-007), never
+      a download; an id, progress, status with the reason it stopped,
+      cancellation and idempotent retry; stepped by the idle driver a
+      bounded chunk at a time, yielding to any request. Open: warming a
+      retained conversation's state (its spilled blocks) ahead of its
+      continuation; the `llmp` CLI's `warm` command (M3.11's CLI).
 - [ ] **Diagnostics:** status, the admission what-if query, Perfetto trace
       export and eviction explanations; management controls for priorities,
       residency policies and trace capture; Prometheus `/metrics` with

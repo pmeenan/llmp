@@ -19,7 +19,8 @@
 # breakdown of where its time went (request_breakdown.h, M6 S2) and the
 # retained-state index, its release ledger and their serving side (retention_index.h,
 # retention_release.h, retention_serving.h, D-055), the entry spill store and its
-# durable manifest (spill_store.h, durable_record.h, D-055), all vendor-free.
+# durable manifest (spill_store.h, durable_record.h, D-055) and the explicit warm
+# jobs' state machine (warm_jobs.h, D-041), all vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                 api_chat.cc api_fim.cc api_gemini.cc api_messages.cc api_responses.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc reasoning_sig.cc grammar_constraint.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
@@ -27,7 +28,7 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   durable_record.cc entry_meta.cc kept_record.cc spill_store.cc memory_guard.cc model_index_cache.cc model_settings.cc stored_binding_bound.cc image_stage.cc
                                   memory_policy.cc metrics.cc node_diagnostics.cc prefix_key.cc prefill.cc pressure_trim.cc request_breakdown.cc retention_index.cc retention_release.cc retention_serving.cc runtime_tuning_store.cc state_keeper.cc swap_room.cc
-                                  vision_input.cc audio_input.cc voice.cc watchdog.cc pdf_extract.cc)
+                                  vision_input.cc audio_input.cc voice.cc warm_jobs.cc watchdog.cc pdf_extract.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_grammar llmp_memory llmp_platform
                                             llmp_tls llmp_tokenizer
@@ -49,7 +50,7 @@ target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp
 # on the engine's paged node, in CUDA builds; elsewhere a refusal.
 if(LLMP_CUDA)
   add_library(llmp_runtime_serving STATIC serving.cc serving_diagnostics.cc serving_memory.cc serving_swap.cc
-                                          serving_trace.cc service_backend.cc service_cohort.cc
+                                          serving_trace.cc serving_warm.cc service_backend.cc service_cohort.cc
                                           component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc engine_video.cc serve_commands.cc
                                           serve_api.cc)
   target_link_libraries(llmp_runtime_serving PUBLIC llmp_runtime llmp_runtime_llm llmp_engine

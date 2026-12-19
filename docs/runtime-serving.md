@@ -4108,6 +4108,104 @@ curl -s localhost:8115/llmp/v1/node/evictions
   reason texts only; never prompt or output text, token IDs or state
   contents.
 
+## Warm jobs
+
+An explicit warm job (D-041; M6 W2, D-150 as amended) brings a model's
+weights into the node's free room ahead of its use, so its next activation
+reads less. It is a request, never a guess: the node does not warm on its
+own (W1 measured an implicit warm-back in a tool gap and it does not pay,
+[experiment](experiments/m6-w1-warm/README.md)). The routes are node routes
+of the management API (D-064's guards; queries the driver answers, as
+above):
+
+    POST /llmp/v1/node/warm              {"model": NAME}: submit (idempotent)
+    GET  /llmp/v1/node/warm              every job
+    GET  /llmp/v1/node/warm/{id}         one job
+    POST /llmp/v1/node/warm/{id}/cancel  stop a queued or running job
+    POST /llmp/v1/node/warm/{id}/retry   start an ended job again
+
+```sh
+curl -s -X POST -H 'Content-Type: application/json' -d '{"model":"qwen"}' \
+  localhost:8115/llmp/v1/node/warm
+curl -s localhost:8115/llmp/v1/node/warm/warm-1
+```
+
+- **Capacity-constrained (D-007).** A step reads the model's absent weight
+  extents, in their order, through the ordinary page-in path
+  (`PagedNode::Load`, the model's weight files open for the step alone), and
+  only into the budget's free room as it stands (none while memory pressure
+  from outside holds the node trimming): it never evicts, reclaims or spills
+  anything for room, and the pager's own budget check refuses a load past
+  it. What it read is unheld cache like any other; while the model
+  is not active its weights are the reclaim order's inactive weights, the
+  cheapest kind, so serving takes them back first when it needs the room.
+  Warming is not use: the model's weight-use stamp (the order's LRU) is left
+  as it was. When the next absent extent does not fit, the job stops,
+  `failed` with `no free room: ...` (what it read stays); when it would fit
+  once releases already in flight land, or is itself loading already
+  (another reader's page-in) or still evicting, it waits for them, stepping
+  again 50 ms on (the driver's idle poll waits no longer than that, not its
+  250 ms maintenance tick). A step that waited counts in no field. A step
+  that leaves the node unhealthy (its read hung past the drain, a fatal
+  device error) ends the runtime as a request's would. Conversation
+  state is not warmed (a retained conversation's state comes back with its
+  model's activation as before).
+- **Never an implicit download.** The model is a configured alias whose
+  registration succeeded: an unknown alias is a 404, one still registering
+  a 503 (retry), one whose artifact is absent or failed is refused as a
+  request for it is; a model with no paged weights is a 400.
+- **It yields to serving.** The driver steps a job only while idle (nothing
+  queued or running), one bounded step at a time (128 MiB, or one larger
+  extent), and takes any request, node query, close or release before the
+  next step,
+  so a request for any model waits at most for the step under way; the job
+  counts the requests it yielded to (`yields`) and goes on once the driver
+  is idle again. A request for the model being warmed activates it as
+  usual (reading only what is still absent), and the job then finds its
+  weights resident and ends `done`.
+- **One job per model, one at a time.** Jobs run in submission order. A
+  re-request for a model whose job is queued or running returns that job as
+  it is; once it has ended (done, failed or cancelled) a re-request or a
+  retry starts it again under the same id (`attempts` counts them). A
+  cancellation is immediate (no step is under way while the driver answers
+  it) and evicts nothing: release is not eviction. Jobs are held in memory
+  and end with the process.
+- **A job's fields:** `id` (`warm-N`), `model`, `status` (`queued`,
+  `running`, `done`, `failed`, `cancelled`), `reason` (why it stopped, null
+  while it runs), `attempts`, the model's `weight_bytes` and
+  `weight_extents`, of them `resident_bytes` and `resident_extents`,
+  `needed_bytes` (absent), the budget's `free_bytes` (each as of the last
+  step or the submission's sizing), and this attempt's `warmed_bytes`,
+  `steps` (those that read), `step_seconds` and `yields`. Aliases and numbers only (D-014).
+
+### Warm jobs measured
+
+GB10 (`spark`, 2026-12-19, functional jobs `m6-w2-gpu`, `m6-w2-gpu-2` beside
+other shared work; `metrics_serving_gpu_test`'s `WarmServingGpu`, Qwen2.5
+0.5B FP16 as A against its EXL3 4.0 bpw as B, the time-slicing control so
+every activation is a swap; measured numbers, not gates):
+
+- **The next turn.** A's weights sent out (B's swap, then the rest of A's
+  evicted), a new conversation on A: interleaved cold, warm, warm, cold,
+  two runs. A's time to first token, the swap inside: cold 0.171, 0.277 s
+  and 0.286, 0.135 s; after a warm job 0.036, 0.082 s and 0.043, 0.031 s
+  (means 0.224 against 0.059 s, 3.8x; 0.211 against 0.037 s, 5.7x). The
+  warm turns' swaps read 96 MiB (the two request slots' state a swap
+  restores) against the cold turns' 1.31–1.36 GB; the job read the 1.30 GB
+  of weights in 10 steps.
+- **A turn beside a job.** B (running) took a turn between the job's first
+  step and the rest: its time to first token was 0.031–0.033 s, against
+  0.028–0.106 s for B's turns with no job pending: no slower. The driver
+  never steps while a request is open, so the cost to a request is at most
+  the step under way when it arrives.
+- **The chunk.** `Server::Warm` reading A's 1.30 GB whole at each chunk
+  size, interleaved, two runs each: 32 MiB 8.6, 6.6 GB/s; 128 MiB 12.2,
+  12.7 GB/s (longest step 11–12 ms); 512 MiB 13.3, 6.1 GB/s (41–88 ms);
+  2 GiB 13.2, 13.0 GB/s (one step, 98–100 ms). 128 MiB keeps 92–97% of the
+  best rate while a request arriving mid-step waits about 12 ms instead of
+  up to 100 ms: the default (`WarmJobs::kChunkBytes`), a judgement between
+  an idle gap's warm finishing sooner and a request's wait.
+
 ## Limits
 
 - One process, one model active at a time; inactive models keep what
