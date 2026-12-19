@@ -344,22 +344,44 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
   return best;
 }
 
+namespace {
+
+using Tried = std::set<std::tuple<ReclaimKind, std::uint32_t, std::uint64_t>>;
+
+bool HostKind(ReclaimKind kind) {
+  return kind == ReclaimKind::kPlan || kind == ReclaimKind::kGraph;
+}
+
+// A round's candidates: what a step holds was offered for its model's floor
+// (ProtectFloor) only, and what was tried is gone or failed: neither is a
+// victim. Then, with `plan_charge`, the plans and graphs no further than
+// what their charge can give back (LimitPlansToCharge, after the tried are
+// out, so a tried plan that is still there uses none of it); with
+// `no_host`, none (an earlier round's took nothing).
+void RoundCandidates(std::vector<ReclaimCandidate>& candidates, const Tried& tried,
+                     const PlanCharge& plan_charge, bool no_host) {
+  std::erase_if(candidates, [&](const ReclaimCandidate& c) {
+    return c.held || tried.contains(std::tuple(c.kind, c.owner, c.id)) ||
+           (no_host && HostKind(c.kind));
+  });
+  if (plan_charge && !no_host) LimitPlansToCharge(candidates, plan_charge());
+}
+
+}  // namespace
+
 ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& gather,
                       const TakeReclaim& take, const TakeWeightBatch& weights,
-                      const ReclaimSelected& selected) {
+                      const ReclaimSelected& selected, const PlanCharge& plan_charge) {
   ReclaimRun run;
   // Every victim tried so far, by kind, owner and handle: taken (gone) or
   // failed, never offered again within this reclaim.
-  std::set<std::tuple<ReclaimKind, std::uint32_t, std::uint64_t>> tried;
+  Tried tried;
+  bool no_host = false;
   for (int round = 0; round < kReclaimRounds && run.freed < needed; ++round) {
     std::vector<ReclaimCandidate> candidates;
     double below = std::numeric_limits<double>::infinity();
     gather(candidates, below);
-    // What a step holds was offered for its model's floor (ProtectFloor)
-    // only: it is no victim.
-    std::erase_if(candidates, [&](const ReclaimCandidate& c) {
-      return c.held || tried.contains(std::tuple(c.kind, c.owner, c.id));
-    });
+    RoundCandidates(candidates, tried, plan_charge, no_host);
     const ReclaimPlan plan = SelectReclaim(candidates, needed - run.freed, below);
     if (selected) selected(candidates, plan);
     if (!plan.sufficient) {
@@ -369,6 +391,8 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
       }
     }
     std::uint64_t got_round = 0;
+    bool host_taken = false;
+    std::uint64_t host_got = 0;
     for (std::size_t v = 0; v < plan.victims.size() && run.freed < needed; ++v) {
       const ReclaimCandidate& c = candidates[plan.victims[v]];
       if (weights && c.kind == ReclaimKind::kIdleWeights) {
@@ -404,18 +428,161 @@ ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& g
       }
       tried.emplace(c.kind, c.owner, c.id);
       const std::uint64_t got = take(c);
+      if (HostKind(c.kind)) {
+        host_taken = true;
+        host_got += got;
+      }
       if (got != 0) {
         RaiseReclaimInflation(plan.priorities[v]);
         run.freed += got;
         got_round += got;
       }
     }
+    // Plans and graphs that gave nothing back (their charge moves in whole
+    // extents: none crossed) are not offered again: the next round takes
+    // the rest from the other kinds.
+    no_host = no_host || (plan_charge && host_taken && host_got == 0);
     // With `partial`, a selection short of the need was all there was.
     if (!plan.sufficient && got_round != 0) {
       break;
     }
   }
   return run;
+}
+
+ReclaimRun RunDeferredReclaim(std::uint64_t needed, const GatherReclaim& gather,
+                              const TakeReclaim& take, const DeferReclaim& defer,
+                              const ReclaimSelected& selected, const PlanCharge& plan_charge) {
+  ReclaimRun run;
+  Tried tried;
+  bool no_host = false;
+  const auto covered = [&run]() {
+    return run.freed > UINT64_MAX - run.deferred ? UINT64_MAX : run.freed + run.deferred;
+  };
+  for (int round = 0; round < kReclaimRounds && covered() < needed; ++round) {
+    std::vector<ReclaimCandidate> candidates;
+    double below = std::numeric_limits<double>::infinity();
+    gather(candidates, below);
+    RoundCandidates(candidates, tried, plan_charge, no_host);
+    const ReclaimPlan plan = SelectReclaim(candidates, needed - covered(), below);
+    if (selected) selected(candidates, plan);
+    if (!plan.sufficient) {
+      run.short_of_need = true;
+      break;
+    }
+    bool host_taken = false;
+    std::uint64_t host_got = 0;
+    for (std::size_t v = 0; v < plan.victims.size() && covered() < needed; ++v) {
+      const ReclaimCandidate& c = candidates[plan.victims[v]];
+      tried.emplace(c.kind, c.owner, c.id);
+      if (c.kind == ReclaimKind::kIdleWeights) {
+        const std::uint64_t counted = defer(c, plan.priorities[v]);
+        run.deferred = counted > UINT64_MAX - run.deferred ? UINT64_MAX : run.deferred + counted;
+        continue;
+      }
+      const std::uint64_t got = take(c);
+      if (HostKind(c.kind)) {
+        host_taken = true;
+        host_got += got;
+      }
+      if (got != 0) {
+        RaiseReclaimInflation(plan.priorities[v]);
+        run.freed = got > UINT64_MAX - run.freed ? UINT64_MAX : run.freed + got;
+      }
+    }
+    no_host = no_host || (plan_charge && host_taken && host_got == 0);
+  }
+  return run;
+}
+
+void LimitPlansToCharge(std::vector<ReclaimCandidate>& candidates, std::uint64_t charged) {
+  // The plans and graphs alone: their order among themselves is the full
+  // order's (a kind's cost and the shared groups count only its own).
+  std::vector<std::size_t> index;
+  std::vector<ReclaimCandidate> cached;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const ReclaimCandidate& c = candidates[i];
+    if (c.kind != ReclaimKind::kPlan && c.kind != ReclaimKind::kGraph) continue;
+    index.push_back(i);
+    cached.push_back(c);
+  }
+  const auto groups = CountSharedPlanGroups(cached);
+  const auto add = [](std::uint64_t a, std::uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  std::uint64_t offered = 0;
+  std::set<SharedGroupKey> counted_groups;
+  for (const ReclaimCandidate& c : cached) {
+    offered = add(offered, c.bytes);
+    if (SharedGroupEligible(c, groups) && counted_groups.emplace(c.owner, c.shared_group).second)
+      offered = add(offered, c.shared_bytes);
+  }
+  if (offered <= charged) return;  // all of it within the charge
+  std::vector<std::size_t> order = ReclaimOrder(cached);
+  for (std::size_t& i : order) i = index[i];
+  // In that order each counts what is left of the charge, all of it or
+  // the rest; those after it is used up count nothing.
+  std::uint64_t left = charged;
+  const auto count = [&left](std::uint64_t worth) {
+    const std::uint64_t n = std::min(worth, left);
+    left -= n;
+    return n;
+  };
+  // A plan's candidate includes its graphs' bytes: whichever of the two
+  // comes first counts them, the other only the rest; a graph after its
+  // plan counts no more than the plan did (taken alone it frees no more).
+  // A shared program's bytes (freed with a group's last member) count with
+  // the group's last member in the order.
+  struct Graph {
+    std::uint64_t bytes = 0;    // its own, all within its plan's
+    std::uint64_t counted = 0;  // what of them the charge held
+  };
+  std::map<std::pair<std::uint32_t, std::uint64_t>, Graph> graphs;
+  std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> plans;
+  std::map<SharedGroupKey, std::uint32_t> members;
+  std::map<SharedGroupKey, std::uint64_t> shared;
+  for (const std::size_t i : order) {
+    ReclaimCandidate& c = candidates[i];
+    const std::pair key(c.owner, c.id);
+    if (c.kind == ReclaimKind::kGraph) {
+      if (const auto p = plans.find(key); p != plans.end()) {
+        c.bytes = std::min(c.bytes, p->second);
+      } else {
+        const std::uint64_t bytes = c.bytes;
+        c.bytes = count(bytes);
+        graphs[key] = {.bytes = bytes, .counted = c.bytes};
+      }
+      continue;
+    }
+    std::uint64_t within = 0;  // what of it a graph before it counted
+    std::uint64_t own = c.bytes;
+    if (const auto g = graphs.find(key); g != graphs.end()) {
+      own -= std::min(own, g->second.bytes);
+      within = g->second.counted;
+    }
+    c.bytes = add(within, count(own));
+    plans[key] = c.bytes;
+    if (SharedGroupEligible(c, groups)) {
+      const SharedGroupKey group(c.owner, c.shared_group);
+      if (++members[group] == c.shared_members) shared[group] = count(c.shared_bytes);
+    }
+  }
+  // A group's members carry what the charge held of its shared bytes;
+  // what counts nothing is no candidate.
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    ReclaimCandidate& c = candidates[i];
+    if ((c.kind == ReclaimKind::kPlan || c.kind == ReclaimKind::kGraph) && !c.held) {
+      if (c.kind == ReclaimKind::kPlan && c.shared_group != 0) {
+        const auto it = shared.find({c.owner, c.shared_group});
+        c.shared_bytes = it != shared.end() ? it->second : 0;
+      }
+      const bool group = c.kind == ReclaimKind::kPlan && c.shared_group != 0 && c.shared_bytes != 0;
+      if (c.bytes == 0 && !group) continue;
+    }
+    candidates[kept++] = c;
+  }
+  candidates.resize(kept);
 }
 
 void ProtectFloor(std::vector<ReclaimCandidate>& candidates, std::uint64_t floor_bytes,

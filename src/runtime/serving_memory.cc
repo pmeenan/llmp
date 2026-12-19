@@ -1067,7 +1067,10 @@ struct Server::Reclamation {
       }
     }
     // What a step under way holds counted against its model's floor (F67);
-    // it is no victim.
+    // it is no victim. Plans and graphs free only what their charge holds
+    // past the node's host floor (inside a host charge's ask, the charge it
+    // would need): the reclaim's rounds offer no more of them than that
+    // (PlanCharge, after the victims tried before are out; RE-155).
     std::erase_if(candidates, [](const memory::ReclaimCandidate& c) { return c.held; });
     // Every active model's idle conversations (co-resident placements keep
     // theirs resident until the order takes them), owned by its index.
@@ -1262,10 +1265,25 @@ struct Server::Reclamation {
       });
     } else {
       const std::optional<std::uint64_t> before_charge = Occupancy();
+      // Inside a host charge's ask (a plan or graph past the free budget),
+      // its shortfall counts the occupancy without the current charge and
+      // the charge being asked for: a dropped plan or graph gives back what
+      // it took off the rest of the occupancy and off that charge
+      // (PagedNode::host_reclaimable, below the floor too; RE-155), the
+      // same measure Gather offered it by.
+      const bool host = server.node_.host_asking() && (c.kind == memory::ReclaimKind::kPlan ||
+                                                       c.kind == memory::ReclaimKind::kGraph);
+      const std::uint64_t charged = host ? server.node_.host_charged() : 0;
+      const std::uint64_t asked = host ? server.node_.host_reclaimable() : 0;
       got = server.models_[c.owner]->Reclaim(c.kind, c.id);
       if (before_charge) {
         const auto after = Occupancy();
         got = after ? *before_charge - std::min(*before_charge, *after) : 0;
+      }
+      if (host) {
+        const std::uint64_t charge_fell = charged - std::min(charged, server.node_.host_charged());
+        const std::uint64_t ask_fell = asked - std::min(asked, server.node_.host_reclaimable());
+        got = got - std::min(got, charge_fell) + ask_fell;
       }
     }
     if (got != 0) {
@@ -1335,59 +1353,42 @@ struct Server::Reclamation {
     // another round, without it, only when a victim gave back less than its
     // count (held, or gone meanwhile), and what the rounds before took then
     // stays taken even when the rest cannot be covered.
-    if (pending == nullptr) {
-      const auto begin = diagnostic ? Clock::now() : Clock::time_point{};
-      const auto gather_before = server.swap_host_phases_.gather_seconds;
-      const auto take_before = server.swap_host_phases_.take_seconds;
-      run = memory::RunReclaim(
-          needed - kept, partial,
-          [this](auto& candidates, double& below) { Gather(candidates, below); },
-          [this](const auto& candidate) { return Take(candidate); },
-          [this](auto victims, auto freed) { TakeWeights(victims, freed); },
-          [this](auto candidates, const memory::ReclaimPlan& plan) { Explain(candidates, plan); });
-      if (diagnostic) {
-        server.swap_host_phases_.selection_bookkeeping_seconds +=
-            std::max(0.0, Seconds(Clock::now() - begin) -
-                              (server.swap_host_phases_.gather_seconds - gather_before) -
-                              (server.swap_host_phases_.take_seconds - take_before));
-      }
-    } else {
-      std::vector<memory::ReclaimCandidate> candidates;
-      double below = std::numeric_limits<double>::infinity();
-      Gather(candidates, below);
-      memory::ReclaimPlan plan;
-      {
-        const SwapPhaseTimer timer(
-            diagnostic ? &server.swap_host_phases_.selection_bookkeeping_seconds : nullptr);
-        plan = memory::SelectReclaim(candidates, needed - kept, below);
-      }
+    const auto begin = diagnostic ? Clock::now() : Clock::time_point{};
+    const auto gather_before = server.swap_host_phases_.gather_seconds;
+    const auto take_before = server.swap_host_phases_.take_seconds;
+    const auto gather = [this](auto& candidates, double& below) { Gather(candidates, below); };
+    const auto take = [this](const auto& candidate) { return Take(candidate); };
+    const auto explain = [this](auto candidates, const memory::ReclaimPlan& plan) {
       Explain(candidates, plan);
-      if (!plan.sufficient) {
-        run.short_of_need = true;
-      } else {
-        std::uint64_t pending_credit = 0;
-        for (std::size_t i = 0;
-             i < plan.victims.size() && run.freed + pending_credit < needed - kept; ++i) {
-          const auto& c = candidates[plan.victims[i]];
-          if (c.kind == memory::ReclaimKind::kIdleWeights) {
+    };
+    const auto plan_charge = [this] { return server.node_.host_reclaimable(); };
+    if (pending == nullptr) {
+      run = memory::RunReclaim(
+          needed - kept, partial, gather, take,
+          [this](auto victims, auto freed) { TakeWeights(victims, freed); }, explain, plan_charge);
+    } else {
+      // A swap's: its weight victims are left to the swap (`pending`),
+      // which evicts them with its own outgoing extents; the rest are taken
+      // here, round after round until what is needed is covered (RE-155).
+      run = memory::RunDeferredReclaim(
+          needed - kept, gather, take,
+          [this](const memory::ReclaimCandidate& c, double priority) -> std::uint64_t {
             const auto extent = WeightExtent(c.id);
             const auto known = weight_views.find(extent);
-            if (known != weight_views.end()) {
-              pending->selected.push_back({.extent = extent,
-                                           .generation = known->second.generation,
-                                           .candidate = c,
-                                           .priority = plan.priorities[i]});
-              pending_credit += c.bytes;
-            }
-          } else {
-            const auto got = Take(c);
-            if (got != 0) {
-              memory::RaiseReclaimInflation(plan.priorities[i]);
-              run.freed += got;
-            }
-          }
-        }
-      }
+            if (known == weight_views.end()) return 0;
+            pending->selected.push_back({.extent = extent,
+                                         .generation = known->second.generation,
+                                         .candidate = c,
+                                         .priority = priority});
+            return c.bytes;
+          },
+          explain, plan_charge);
+    }
+    if (diagnostic) {
+      server.swap_host_phases_.selection_bookkeeping_seconds +=
+          std::max(0.0, Seconds(Clock::now() - begin) -
+                            (server.swap_host_phases_.gather_seconds - gather_before) -
+                            (server.swap_host_phases_.take_seconds - take_before));
     }
     return run;
   }
@@ -1414,7 +1415,7 @@ struct Server::Reclamation {
           .explanation = std::move(explanation)};
       std::ignore = server.reclaim_log_.Push(std::move(record));  // kept only with victims
     }
-    if (freed == 0 && run.short_of_need) {
+    if (freed == 0 && run.deferred == 0 && run.short_of_need) {
       ++server.reclaims_short_;
     } else if (pending == nullptr && !partial && freed != 0 && freed < needed) {
       ++server.reclaims_cut_short_;
@@ -1551,6 +1552,7 @@ ReclaimWhatIf Server::PlanReclaim(std::uint64_t needed, bool states, const Serve
   std::vector<memory::ReclaimCandidate> candidates;
   double below = std::numeric_limits<double>::infinity();
   reclaim.Gather(candidates, below);
+  memory::LimitPlansToCharge(candidates, node_.host_reclaimable());
   const memory::ReclaimPlan selected =
       memory::SelectReclaim(candidates, needed - plan.empty_backing, below);
   memory::ExplainSelection(candidates, selected, needed - plan.empty_backing, below,

@@ -127,6 +127,15 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
   return fits;
 }
 
+std::uint64_t PagedNode::host_reclaimable() const {
+  if (host_asking_ == 0) return host_charged_;
+  // The charge Recharge would book for the asking charge (ChargeHostFor
+  // checked it cannot overflow): what its shortfall counts.
+  const std::uint64_t total = host_counted() + host_asking_;
+  const std::uint64_t past = total > host_floor_ ? total - host_floor_ : 0;
+  return (past + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+}
+
 bool PagedNode::ChargeHost(std::uint64_t bytes, bool required) {
   return ChargeHostFor(bytes, required ? ReclaimFor::kPlan : ReclaimFor::kGraph, required);
 }
@@ -146,11 +155,16 @@ bool PagedNode::ChargeHostFor(std::uint64_t bytes, ReclaimFor what, bool require
   // What the charge lacks (all of it or nothing), from other plans and
   // graphs only (a graph's only from what costs less to restore than a
   // graph). The charge moves in whole extents past the floor, so the ask is
-  // rounded up by one and the room checked again after each reclaim.
+  // the shortfall in whole extents, and the room is checked again after
+  // each reclaim. The reclaimer offers and credits plans and graphs by what
+  // they take off this charge (host_reclaimable), not only off the current
+  // one (RE-155).
   for (int attempt = 0; attempt < 3 && shortfall != 0; ++attempt) {
-    const std::uint64_t ask =
-        ((shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent) + kPagedExtent;
-    if (AskReclaim(ask, what) == 0) {
+    const std::uint64_t ask = (shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+    host_asking_ = bytes;
+    const std::uint64_t freed = AskReclaim(ask, what);
+    host_asking_ = 0;
+    if (freed == 0) {
       break;
     }
     shortfall = 0;

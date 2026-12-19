@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <set>
 #include <span>
 #include <string>
@@ -1103,6 +1104,420 @@ TEST(ReclaimOrder, AReclaimSelectsAgainWithoutAVictimThatGaveNothing) {
   EXPECT_THAT(taken, ElementsAre(1U, 2U));
   EXPECT_EQ(rounds, 2);
   EXPECT_LE(rounds, llmp::memory::kReclaimRounds);
+}
+
+// RE-155: a swap refused tens of MiB short with over 100 GiB of idle
+// weights beside it. Plans and graphs give the budget back only what their
+// host charge holds past the node's floor; with the plans below the floor
+// (the charge 0) the order still offered them, a small need picked six
+// graphs (cheap to capture again), each took nothing, and the swap's one
+// selection ended with the weights untried. Offered no further than the
+// charge, the need takes weights.
+TEST(ReclaimOrder, PlansAndGraphsAreOfferedOnlyUpToTheirChargePastTheFloor) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  using llmp::memory::LimitPlansToCharge;
+  std::vector<ReclaimCandidate> c;
+  for (std::uint64_t g = 0; g < 6; ++g) {
+    c.push_back({.kind = ReclaimKind::kGraph,
+                 .owner = 0,
+                 .id = 10 + g,
+                 .bytes = 12 * kMiB,
+                 .last_use = 50 - g,  // the last pushed is the oldest
+                 .restore_seconds = 0.00001});
+  }
+  for (std::uint64_t w = 0; w < 40; ++w) {
+    c.push_back({.kind = ReclaimKind::kIdleWeights,
+                 .owner = 1,
+                 .id = 100 + w,
+                 .bytes = 2 * kMiB,
+                 .last_use = 60,
+                 .restore_seconds = (2.0 / 1024) / 13.3});
+  }
+  const auto kinds = [&](const std::vector<ReclaimCandidate>& cs, std::uint64_t needed) {
+    std::set<ReclaimKind> out;
+    for (const std::size_t v : SelectReclaim(cs, needed).victims) out.insert(cs[v].kind);
+    return out;
+  };
+  // Uncapped (the bug's selection): the graphs cover 66 MiB.
+  ASSERT_THAT(kinds(c, 66 * kMiB), ElementsAre(ReclaimKind::kGraph));
+  // No charge past the floor: no plan or graph is offered; weights cover it.
+  auto none = c;
+  LimitPlansToCharge(none, 0);
+  EXPECT_EQ(none.size(), 40U);
+  EXPECT_THAT(kinds(none, 66 * kMiB), ElementsAre(ReclaimKind::kIdleWeights));
+  // 30 MiB charged: the oldest graphs up to it, the one that crosses it
+  // counting only what is left; the rest of the need from weights.
+  auto some = c;
+  LimitPlansToCharge(some, 30 * kMiB);
+  ASSERT_EQ(some.size(), 43U);
+  std::uint64_t offered = 0;
+  std::set<std::uint64_t> graphs;
+  for (const auto& candidate : some) {
+    if (candidate.kind != ReclaimKind::kGraph) continue;
+    offered += candidate.bytes;
+    graphs.insert(candidate.id);
+  }
+  EXPECT_EQ(offered, 30 * kMiB);
+  EXPECT_THAT(graphs, ElementsAre(13U, 14U, 15U));
+  const auto plan = SelectReclaim(some, 66 * kMiB);
+  EXPECT_TRUE(plan.sufficient);
+  EXPECT_THAT(kinds(some, 66 * kMiB), ElementsAre(ReclaimKind::kIdleWeights, ReclaimKind::kGraph));
+  // A charge that holds every one of them changes nothing.
+  auto all = c;
+  LimitPlansToCharge(all, 72 * kMiB);
+  EXPECT_EQ(all.size(), c.size());
+  EXPECT_EQ(kinds(all, 66 * kMiB), kinds(c, 66 * kMiB));
+}
+
+// A plan's candidate includes its graphs' bytes: the charge counts them
+// once, whichever of the two the order reaches first. Held plans (a step
+// under way's) and the other kinds are left as they are.
+TEST(ReclaimOrder, TheChargeCountsAPlanWithItsGraphOnce) {
+  using llmp::memory::LimitPlansToCharge;
+  std::vector<ReclaimCandidate> c = {
+      // Graph 1 first in the order (cheapest), then its plan (graph + 40).
+      {.kind = ReclaimKind::kGraph,
+       .owner = 0,
+       .id = 1,
+       .bytes = 60,
+       .last_use = 1,
+       .restore_seconds = 0.00001},
+      {.kind = ReclaimKind::kPlan,
+       .owner = 0,
+       .id = 1,
+       .bytes = 100,
+       .last_use = 1,
+       .restore_seconds = 0.5},
+      {.kind = ReclaimKind::kPlan,
+       .owner = 0,
+       .id = 2,
+       .bytes = 100,
+       .last_use = 2,
+       .restore_seconds = 0.5},
+      {.kind = ReclaimKind::kPlan,
+       .owner = 0,
+       .id = 3,
+       .bytes = 100,
+       .last_use = 3,
+       .restore_seconds = 0.5,
+       .held = true},
+      {.kind = ReclaimKind::kIdleState,
+       .owner = 0,
+       .id = 4,
+       .bytes = 500,
+       .last_use = 1,
+       .restore_seconds = 0.1},
+  };
+  // 120: graph 1 (60) and plan 1's own 40, then 20 of plan 2.
+  LimitPlansToCharge(c, 120);
+  ASSERT_EQ(c.size(), 5U);
+  EXPECT_EQ(c[0].bytes, 60U);
+  EXPECT_EQ(c[1].bytes, 100U);
+  EXPECT_EQ(c[2].bytes, 20U);
+  EXPECT_TRUE(c[3].held);
+  EXPECT_EQ(c[3].bytes, 100U);
+  EXPECT_EQ(c[4].bytes, 500U);
+  // 100: plan 2 goes; the held plan and the conversation stay.
+  auto d = c;
+  d[2].bytes = 100;
+  LimitPlansToCharge(d, 100);
+  ASSERT_EQ(d.size(), 4U);
+  EXPECT_EQ(d[2].id, 3U);
+  EXPECT_EQ(d[3].kind, ReclaimKind::kIdleState);
+}
+
+// The other way round: a plan before its own graph in the order. The graph
+// of a plan past the charge goes with it, and the graph of the plan that
+// crosses it counts no more than that plan does: taken alone it frees at
+// most what the plan was counted for, so no selection of the graphs (the
+// graphs-only one included) covers more than the charge.
+TEST(ReclaimOrder, AGraphCountsNoMoreThanItsPlanWithinTheCharge) {
+  using llmp::memory::LimitPlansToCharge;
+  std::vector<ReclaimCandidate> c = {
+      // Plans cheap to plan again, graphs costly to capture: plans first.
+      {.kind = ReclaimKind::kPlan,
+       .owner = 0,
+       .id = 1,
+       .bytes = 100,
+       .last_use = 1,
+       .restore_seconds = 0.00001},
+      {.kind = ReclaimKind::kPlan,
+       .owner = 0,
+       .id = 2,
+       .bytes = 100,
+       .last_use = 2,
+       .restore_seconds = 0.00001},
+      {.kind = ReclaimKind::kGraph,
+       .owner = 0,
+       .id = 1,
+       .bytes = 60,
+       .last_use = 1,
+       .restore_seconds = 0.5},
+      {.kind = ReclaimKind::kGraph,
+       .owner = 0,
+       .id = 2,
+       .bytes = 60,
+       .last_use = 2,
+       .restore_seconds = 0.5},
+  };
+  ASSERT_EQ(llmp::memory::ReclaimOrder(c)[0], 0U);  // plan 1 leads
+  LimitPlansToCharge(c, 50);
+  std::uint64_t graphs = 0;
+  for (const auto& candidate : c) {
+    EXPECT_NE(candidate.id, 2U);  // plan 2 and its graph past the charge
+    if (candidate.kind == ReclaimKind::kGraph) graphs += candidate.bytes;
+  }
+  EXPECT_EQ(c.size(), 2U);
+  EXPECT_EQ(graphs, 50U);
+  EXPECT_FALSE(SelectReclaim(c, 51).sufficient);
+  EXPECT_TRUE(SelectReclaim(c, 50).sufficient);
+}
+
+// A shared program's bytes (freed with its group's last member) are host
+// bytes like the rest: within the charge they count with the group's last
+// member in the order, past it they count nothing.
+TEST(ReclaimOrder, ASharedProgramCountsOnlyWithinTheCharge) {
+  using llmp::memory::LimitPlansToCharge;
+  const auto member = [](std::uint64_t id) {
+    return ReclaimCandidate{.kind = ReclaimKind::kPlan,
+                            .owner = 0,
+                            .id = id,
+                            .bytes = 10,
+                            .last_use = id,
+                            .restore_seconds = 0.001,
+                            .shared_group = 7,
+                            .shared_bytes = 100,
+                            .shared_members = 2};
+  };
+  std::vector<ReclaimCandidate> c = {member(1), member(2)};
+  ASSERT_TRUE(SelectReclaim(c, 120).sufficient);
+  auto some = c;
+  LimitPlansToCharge(some, 30);  // 10 + 10 own, 10 of the program
+  ASSERT_EQ(some.size(), 2U);
+  EXPECT_EQ(some[0].shared_bytes, 10U);
+  EXPECT_EQ(some[1].shared_bytes, 10U);
+  EXPECT_TRUE(SelectReclaim(some, 30).sufficient);
+  EXPECT_FALSE(SelectReclaim(some, 31).sufficient);
+  auto own = c;
+  LimitPlansToCharge(own, 15);  // the first member and half the second
+  ASSERT_EQ(own.size(), 2U);
+  EXPECT_EQ(own[0].bytes + own[1].bytes, 15U);
+  EXPECT_EQ(own[0].shared_bytes + own[1].shared_bytes, 0U);
+  EXPECT_FALSE(SelectReclaim(own, 16).sufficient);
+}
+
+// A swap's reclaim (RunDeferredReclaim): weight victims are deferred to
+// the swap, never taken; a taken victim that gives back less than it
+// counted (a graph whose charge did not move) leaves the round short, and
+// the next one, without it, selects for the rest: the swap's room comes
+// from the weights instead of ending short (RE-155).
+TEST(ReclaimOrder, ASwapsReclaimSelectsAgainWhenATakenVictimGaveLess) {
+  using llmp::memory::RunDeferredReclaim;
+  std::vector<std::uint64_t> taken;
+  std::vector<std::uint64_t> deferred;
+  std::map<std::uint64_t, std::uint64_t> gives;  // a graph's actual release
+  int rounds = 0;
+  const auto gather = [&](std::vector<ReclaimCandidate>& out, double&) {
+    ++rounds;
+    for (const std::uint64_t id : {1U, 2U}) {
+      if (std::ranges::find(taken, id) == taken.end())
+        out.push_back({.kind = ReclaimKind::kGraph,
+                       .owner = 0,
+                       .id = id,
+                       .bytes = 100,
+                       .last_use = id,
+                       .restore_seconds = 0.00001});
+    }
+    for (const std::uint64_t id : {10U, 11U, 12U, 13U}) {
+      if (std::ranges::find(deferred, id) == deferred.end())
+        out.push_back({.kind = ReclaimKind::kIdleWeights,
+                       .owner = 1,
+                       .id = id,
+                       .bytes = 100,
+                       .last_use = 5,
+                       .restore_seconds = 0.1});
+    }
+  };
+  const auto take = [&](const ReclaimCandidate& c) -> std::uint64_t {
+    EXPECT_NE(c.kind, ReclaimKind::kIdleWeights);
+    taken.push_back(c.id);
+    return gives.contains(c.id) ? gives[c.id] : c.bytes;
+  };
+  const auto defer = [&](const ReclaimCandidate& c, double) -> std::uint64_t {
+    deferred.push_back(c.id);
+    return c.bytes;
+  };
+  const auto reset = [&](std::map<std::uint64_t, std::uint64_t> g) {
+    gives = std::move(g);
+    taken.clear();
+    deferred.clear();
+    rounds = 0;
+  };
+  // Every graph gives its count: one round, the graphs cover it.
+  reset({});
+  auto run = RunDeferredReclaim(150, gather, take, defer);
+  EXPECT_EQ(run.freed, 200U);
+  EXPECT_EQ(run.deferred, 0U);
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_EQ(rounds, 1);
+  // The graphs give nothing (below the floor): the next round defers
+  // weights for the whole need.
+  reset({{1, 0}, {2, 0}});
+  run = RunDeferredReclaim(150, gather, take, defer);
+  EXPECT_EQ(run.freed, 0U);
+  EXPECT_EQ(run.deferred, 200U);
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_THAT(taken, ElementsAre(1U, 2U));
+  EXPECT_THAT(deferred, ElementsAre(10U, 11U));
+  EXPECT_EQ(rounds, 2);
+  // One gives part: the rest from one weight.
+  reset({{2, 30}});
+  run = RunDeferredReclaim(150, gather, take, defer);
+  EXPECT_EQ(run.freed, 130U);
+  EXPECT_EQ(run.deferred, 100U);
+  EXPECT_THAT(deferred, ElementsAre(10U));
+  // More than there is: nothing taken or deferred.
+  reset({});
+  run = RunDeferredReclaim(1000, gather, take, defer);
+  EXPECT_EQ(run.freed + run.deferred, 0U);
+  EXPECT_TRUE(run.short_of_need);
+  EXPECT_TRUE(taken.empty());
+  EXPECT_TRUE(deferred.empty());
+}
+
+// A swap's reclaim loops on what is still needed, not on a victim giving
+// less than its own bytes: a shared plan selected for its group's program
+// too, whose program stays (another wrapper, say), leaves the need short
+// though the plan gave all its own bytes, and the next round defers a
+// weight for the rest.
+TEST(ReclaimOrder, ASwapsReclaimSelectsAgainWhileTheNeedIsNotCovered) {
+  using llmp::memory::RunDeferredReclaim;
+  bool plan_taken = false;
+  std::vector<std::uint64_t> deferred;
+  int rounds = 0;
+  const auto gather = [&](std::vector<ReclaimCandidate>& out, double&) {
+    ++rounds;
+    if (!plan_taken)
+      out.push_back({.kind = ReclaimKind::kPlan,
+                     .owner = 0,
+                     .id = 1,
+                     .bytes = 100,
+                     .last_use = 1,
+                     .restore_seconds = 0.00001,
+                     .shared_group = 7,
+                     .shared_bytes = 100,
+                     .shared_members = 1});
+    for (const std::uint64_t id : {10U, 11U}) {
+      if (std::ranges::find(deferred, id) == deferred.end())
+        out.push_back({.kind = ReclaimKind::kIdleWeights,
+                       .owner = 1,
+                       .id = id,
+                       .bytes = 100,
+                       .last_use = 5,
+                       .restore_seconds = 0.1});
+    }
+  };
+  const auto take = [&](const ReclaimCandidate& c) -> std::uint64_t {
+    plan_taken = true;
+    return c.bytes;  // its own bytes; the shared program stays
+  };
+  const auto defer = [&](const ReclaimCandidate& c, double) -> std::uint64_t {
+    deferred.push_back(c.id);
+    return c.bytes;
+  };
+  const auto run = RunDeferredReclaim(150, gather, take, defer);
+  EXPECT_TRUE(plan_taken);
+  EXPECT_EQ(run.freed, 100U);
+  EXPECT_EQ(run.deferred, 100U);
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_EQ(rounds, 2);
+}
+
+// A charge moves in whole extents: plans and graphs that together cross no
+// extent boundary give back nothing. With the charge 1.75 MiB past the
+// floor (2 MiB booked), four cheap 260 KiB graphs are each offered for a
+// 200 KiB need, but no number of them frees an extent; once a round's
+// graph gave nothing, later rounds offer no plan or graph, so the rounds
+// do not run out on them and the need is taken from the weights (RE-155).
+TEST(ReclaimOrder, PlansAndGraphsThatGaveNothingAreNotOfferedAgain) {
+  using llmp::memory::LimitPlansToCharge;
+  using llmp::memory::RunDeferredReclaim;
+  using llmp::memory::RunReclaim;
+  constexpr std::uint64_t kKiB = 1024;
+  constexpr std::uint64_t kMiB = 1024 * kKiB;
+  const auto charge = [](std::uint64_t past) {
+    return (past + 2 * kMiB - 1) / (2 * kMiB) * 2 * kMiB;
+  };
+  std::uint64_t past = 0;  // what the plans and graphs hold past the floor
+  std::vector<std::uint64_t> taken;
+  std::vector<std::uint64_t> weights;
+  int rounds = 0;
+  const auto gather = [&](std::vector<ReclaimCandidate>& out, double&) {
+    ++rounds;
+    for (const std::uint64_t id : {1U, 2U, 3U, 4U}) {
+      if (std::ranges::find(taken, id) == taken.end())
+        out.push_back({.kind = ReclaimKind::kGraph,
+                       .owner = 0,
+                       .id = id,
+                       .bytes = 260 * kKiB,
+                       .last_use = id,
+                       .restore_seconds = 0.00001});
+    }
+    for (const std::uint64_t id : {10U, 11U}) {
+      if (std::ranges::find(weights, id) == weights.end())
+        out.push_back({.kind = ReclaimKind::kIdleWeights,
+                       .owner = 1,
+                       .id = id,
+                       .bytes = 2 * kMiB,
+                       .last_use = 5,
+                       .restore_seconds = 0.1});
+    }
+  };
+  // A graph frees what the charge (whole extents) fell.
+  const auto take = [&](const ReclaimCandidate& c) -> std::uint64_t {
+    if (c.kind == ReclaimKind::kIdleWeights) {
+      weights.push_back(c.id);
+      return c.bytes;
+    }
+    taken.push_back(c.id);
+    const std::uint64_t before = charge(past);
+    past -= std::min(past, c.bytes);
+    return before - charge(past);
+  };
+  const auto plan_charge = [&] { return charge(past); };
+  // The graphs alone are offered for the need: the charge covers them.
+  past = 1792 * kKiB;
+  {
+    std::vector<ReclaimCandidate> candidates;
+    double below = 0;
+    gather(candidates, below);
+    LimitPlansToCharge(candidates, plan_charge());
+    EXPECT_EQ(std::ranges::count(candidates, ReclaimKind::kGraph, &ReclaimCandidate::kind), 4);
+  }
+  // A swap's: one graph tried, then a weight deferred.
+  rounds = 0;
+  const auto defer = [&](const ReclaimCandidate& c, double) -> std::uint64_t {
+    weights.push_back(c.id);
+    return c.bytes;
+  };
+  auto run = RunDeferredReclaim(200 * kKiB, gather, take, defer, {}, plan_charge);
+  EXPECT_EQ(run.freed, 0U);
+  EXPECT_EQ(run.deferred, 2 * kMiB);
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_EQ(taken.size(), 1U);
+  EXPECT_THAT(weights, ElementsAre(10U));
+  EXPECT_EQ(rounds, 2);
+  // Pressure's (RunReclaim): the same, the weight taken.
+  past = 1792 * kKiB;
+  taken.clear();
+  weights.clear();
+  rounds = 0;
+  run = RunReclaim(200 * kKiB, false, gather, take, {}, {}, plan_charge);
+  EXPECT_EQ(run.freed, 2 * kMiB);
+  EXPECT_FALSE(run.short_of_need);
+  EXPECT_EQ(taken.size(), 1U);
+  EXPECT_THAT(weights, ElementsAre(10U));
+  EXPECT_EQ(rounds, 2);
 }
 
 // Eviction explanations (M6 D1): built from a selection itself, so a

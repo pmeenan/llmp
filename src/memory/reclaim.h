@@ -176,10 +176,17 @@ ReclaimPlan SelectReclaim(std::span<const ReclaimCandidate> candidates, std::uin
 // asked for or nothing, but for what earlier rounds took before a victim
 // failed, which stays taken (nothing reclaimed comes back): it then ends
 // short of `needed`, and its caller, which compares what it freed with
-// what it asked for, waits or refuses as for nothing.
+// what it asked for, waits or refuses as for nothing. With `plan_charge`,
+// each round offers the plans and graphs not tried before only up to what
+// it returns (LimitPlansToCharge), and once a round's plan and graph
+// victims gave back nothing together (their charge moves in whole extents,
+// and none was crossed) later rounds offer none of them, so the rest comes
+// from the other kinds (RE-155).
 inline constexpr int kReclaimRounds = 4;
 struct ReclaimRun {
   std::uint64_t freed = 0;
+  // RunDeferredReclaim's: what the victims deferred to the caller count for.
+  std::uint64_t deferred = 0;
   bool short_of_need = false;  // a selection could not cover what was still needed
 };
 using GatherReclaim = std::function<void(std::vector<ReclaimCandidate>& out, double& below)>;
@@ -189,6 +196,9 @@ using TakeReclaim = std::function<std::uint64_t(const ReclaimCandidate& victim)>
 // completed release (at most its bytes), including releases before a failure.
 using TakeWeightBatch =
     std::function<void(std::span<const ReclaimCandidate> victims, std::span<std::uint64_t> freed)>;
+// What plans and graphs can give back now (LimitPlansToCharge's `charged`),
+// asked before each round's selection.
+using PlanCharge = std::function<std::uint64_t()>;
 // Told each round's selection (its candidates and SelectReclaim's plan for
 // them) before any of it is taken: the eviction explanations (M6 D1,
 // reclaim_explain.h) record why each victim was chosen. Never changes the
@@ -197,7 +207,37 @@ using ReclaimSelected =
     std::function<void(std::span<const ReclaimCandidate> candidates, const ReclaimPlan& plan)>;
 ReclaimRun RunReclaim(std::uint64_t needed, bool partial, const GatherReclaim& gather,
                       const TakeReclaim& take, const TakeWeightBatch& weights = {},
-                      const ReclaimSelected& selected = {});
+                      const ReclaimSelected& selected = {}, const PlanCharge& plan_charge = {});
+
+// A swap's reclaim (Server::MakeRoomForSwap): RunReclaim's rounds, all of
+// it or nothing, but each idle-weight victim is deferred to the swap, which
+// evicts it with its own outgoing extents: `defer` records it with its
+// priority and returns what it counts for (run.deferred), never taking it
+// here. While the taken and deferred victims do not cover `needed` (a plan
+// or graph whose charge moved less than it counted, held, or gone
+// meanwhile), the next round, without any victim tried before, selects for
+// the rest (RE-155: one round alone ended with the room short and the
+// weights untried, so the swap was refused).
+using DeferReclaim = std::function<std::uint64_t(const ReclaimCandidate& victim, double priority)>;
+ReclaimRun RunDeferredReclaim(std::uint64_t needed, const GatherReclaim& gather,
+                              const TakeReclaim& take, const DeferReclaim& defer,
+                              const ReclaimSelected& selected = {},
+                              const PlanCharge& plan_charge = {});
+
+// Takes out of `candidates` the plans and graphs whose taking would free no
+// room (RE-155). Plans and graphs give the budget back only what their
+// host charge holds past the node's floor (`charged`,
+// engine::PagedNode::host_reclaimable: inside a host charge's ask, the
+// charge it would need): below the floor they are paid outside the budget
+// (the start sets the floor apart), so once the charge is gone, taking
+// more of them only destroys them. In reclaim order the plans and graphs
+// are counted against `charged`: a plan and its own graphs' candidate once
+// (a graph after its plan counts no more than the plan did), a shared
+// program's bytes (freed with its group's last member) with the group's
+// last member; those after it is used up are dropped, and the one that
+// crosses it counts only what is left. Other kinds and held candidates
+// are left as they are.
+void LimitPlansToCharge(std::vector<ReclaimCandidate>& candidates, std::uint64_t charged);
 
 // Takes the running model's in-use floor out of `candidates`: its most
 // recently used plans with their graphs, newest first, while their bytes

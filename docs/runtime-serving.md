@@ -1430,7 +1430,19 @@ bytes past the budget's free room (`MakeRoomForSwap`), selected by the same
 GreedyDual order across every inactive model (cheapest restore per byte,
 LRU within a kind); pending selections count as credit, never as freed
 memory, and are checked again (generation, lease, registration, protection)
-when the swap runs. The incoming model's own plans and graphs count as
+when the swap runs. Plans and graphs give the budget back only what their
+host charge holds past the node's floor (below it the start pays them
+outside the budget), so every reclaim offers them only up to that charge
+(`memory::LimitPlansToCharge`; inside a plan's or a graph's own charge,
+up to the charge it would need, since dropping plans then shrinks that
+charge below the floor too: `PagedNode::host_reclaimable`, which also
+measures what each dropped one gave back); once a round's plans and graphs
+gave nothing (no extent boundary crossed) later rounds offer none, and a
+swap's selection selects again for the rest, without the victims tried,
+while its taken and deferred victims do not cover the room
+(`memory::RunDeferredReclaim`): a swap is
+refused only when held or pinned bytes, or what the order may not take,
+leave no room (RE-155). The incoming model's own plans and graphs count as
 used at that moment (its prewarm and first output run them), so the room
 ranks them as just used, behind every older candidate of their kind,
 however long the model sat idle (taking them would only have its setup

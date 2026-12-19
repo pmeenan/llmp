@@ -904,6 +904,14 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return released > host_total_ ? 0 : host_total_ - released;
   }
   std::uint64_t host_charged() const { return host_charged_; }
+  // What dropping plans and graphs can give back (RE-155): the charge past
+  // the floor; while a host charge asks the reclaimer for room (ChargeHost,
+  // PrepayHost: host_asking), the charge the counted bytes and the asking
+  // ones would need, since dropping plans then shrinks that charge, from
+  // below the floor too. What a dropped plan or graph gave back is how much
+  // this fell (the runtime's reclaim credits it so).
+  std::uint64_t host_reclaimable() const;
+  bool host_asking() const { return host_asking_ != 0; }
   // How often a required charge went past the budget (the floor too small
   // for a step's plans), for the runtime's log.
   std::uint64_t host_overcharges() const { return host_overcharges_; }
@@ -1560,6 +1568,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // its shared transfer ledger (also in shared mode). Retained with the node.
   std::shared_ptr<ExecutionMetadataAllowance> pool_metadata_;
   std::uint64_t host_charged_ = 0;  // the extent's size: whole extents past the floor
+  std::uint64_t host_asking_ = 0;   // a host charge's bytes while it asks the reclaimer
   std::uint64_t host_overcharges_ = 0;
   std::uint64_t refused_shortfall_ = 0;
   catalog::ExtentId host_extent_;

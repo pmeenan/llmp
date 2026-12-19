@@ -89,40 +89,55 @@ FP32 output, the Hadamard-rotated FP16 input) logged on each side; until then no
 runs upstream's kernel by upstream's rule), and the re-gate (for example 40O against ExLlamaV3 at its
 own chunking) is the owner's. Status stays open.
 
-## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: open)
+## RE-155: A swap refused tens of MiB short with over 100 GiB of idle weights beside it  (2026-12-19, status: fixed)
 
-**Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121; main `999a6d8fb` and M6 P5's tree
-(the room-making unchanged); defaults (partial eviction, retention on), context 16,384, 2 slots per model,
-D-105 kept state in one work directory across a run's servers. M6 P5's `tools/swap_ttft_bench.py`.
+**Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121; main `999a6d8fb` to
+`3760f43a8`; defaults (partial eviction, retention on), context 16,384, 2 slots per model. M6 P5's
+`tools/swap_ttft_bench.py`.
 
 **Observed:** a swap answered `503` in about 0.04 s: "x to y: the incoming closure cannot fit without held
-extents (N MiB short of a ~114,000 MiB budget; occupancy held 0.0, retained 0.0, idle 104,000-111,000, pinned
-3014.1 or 9639.7, loading 0.0, evicting 0.0 MiB)", N between 6.4 and 66.0. Nothing was held, and the
-incoming model's own and the swap's own outgoing extents excluded, the outgoing model's other weights, plans
-and graphs were still on offer. Occurrences (from the runs' JSON): `m6-p5-time-1` (`spark`, main) 1 of 6 servers (Qwen3.8 NVFP4
-`3d39c092…` back in after Gemma 4 31B NVFP4 `d3d1b825…`, 10.0 MiB); `m6-p5-time-2` (`spark-b`; DeepSeek V4
-Flash `a7d4b845…` and Nemotron 3.5 Bolt `34b5d1ed…`, both directions, 6.4-36.4 MiB) the one-server
-deferred-arm probe, 2 of 4 deferred-arm servers and 0 of 4 synchronous-arm servers; `m6-p5-ab-1` (`spark`)
-4 of 4 synchronous-arm servers with the Gemma model as A (the first warm-up swap of Qwen3.8 in, 66.0 MiB,
-deterministic there; the same sequence passed in all 3 of `m6-p5-time-1`'s servers on main and in 4 of 4
-deferred-arm servers) and 1 of 4 deferred-arm servers with Qwen3.8 as A (46.0 MiB; 0 of 4 synchronous). Each
-followed a turn on the outgoing model that built plans and graphs (a synchronous or a deferred prewarm, or the
-turn's own units).
+extents (N MiB short of a ~114,000 MiB budget; occupancy held 0.0, retained 0.0, idle 104,000-111,000,
+pinned 3014.1 or 9639.7, loading 0.0, evicting 0.0 MiB)", N 6.4-66.0. Deterministic on `spark` with Gemma
+4 31B NVFP4 (`d3d1b825…`) as A and Qwen3.8 NVFP4 (`3d39c092…`) as B, the second warm-up swap to B
+(M6 P5's `m6-p5-ab-1`, every synchronous-arm server; again on main `3760f43a8`, `m6-re170-repro1`);
+intermittent with the pair the other way round and with DeepSeek V4 Flash and Nemotron 3.5 Bolt on
+`spark-b`. Each followed a turn on the outgoing model that built plans and graphs.
 
-**Expected:** the swap displaces idle weights (or plans, graphs) until the closure fits; a refusal only
-when held or pinned bytes leave no room.
+**Cause (logged round by round):** plans and graphs give the budget back only what their host charge
+holds past the node's floor (`PagedNode::host_charged`; below the floor the start pays them outside the
+budget), but the reclaim order offered every one at its full bytes. In the failing swap the first round
+selected 1515 weight extents for the swap and took 5 plans and 3 graphs, of which two plans moved 18 MiB;
+the plans' host total then sat 68 MiB below the floor (719 of 791 MB, charge 0), so the second round's
+66 MiB went to 6 graphs (the cheapest to capture again), each took 0, and `MakeRoomForSwap`, with nothing
+freed and no new weights selected, ended the room-making with 27 GiB (14,062 extents) of the outgoing
+model's weights untried. The same mispricing destroyed plans and graphs for no room in swaps that
+succeeded (about 60 of the outgoing model's in one swap of the repro, planned and captured again at its
+return).
 
-**Impact:** requests fail after a swap on a node with plenty of reclaimable memory; it cut P5's deferred
-prewarm A/B to 2-3 pairs per cell on one shape and none on another, so the arm could not qualify. Not
-investigated in P5; a separate slice (P5b1) is fixing it. Suspects: `Server::MakeRoomForSwap`
-(`serving_memory.cc`) stops when a round's `Reclaim` returns 0 with no new pending selection. It reclaims with
-`states = false`, so idle conversations and retained entries are not offered there; the more plausible victims
-that free nothing are plans and graphs (charges held back by `host_floor_`, or a take that rounds to no whole
-`kPagedExtent`), ending the loop with the outgoing model's weights untried. Or `RoomProgress` sees no shrink
-when the swap's own sizing grows between rounds (a kept-state charge, a workspace prefix). Repro: `swap_ttft_bench.py run --shape q38-g4=… --shape g4-q38=…
---arms sync,defer --blocks 2 --lengths 2000,8000` on `spark` (the sync g4-q38 server's first warm-up);
-log each round's need, credit, freed bytes and pending selections at the refusal. Follow-up: P5b in
-docs/m6-schedule.md.
+**Fix:** `memory::LimitPlansToCharge` (each reclaim round, after the victims tried before are out): in
+reclaim order, plans and graphs are offered only up to the charge past the floor (a plan and its graphs
+once, a graph after its plan no more than the plan, a shared program's bytes with its group's last
+member); the rest are no candidates, and the one that crosses it counts what is left. Inside a plan's or
+graph's own charge (`ChargeHost`, `PrepayHost`) the cap is the charge the counted and asking bytes would
+need (`PagedNode::host_reclaimable`), the ask is the shortfall in whole extents, and a dropped plan or
+graph is credited with what it takes off that charge, below the floor too (the same measure it was
+offered by): capped at the current charge (0 near the floor), such a charge found nothing to displace and
+was forced past the budget, or a graph's capture refused, beside plans it could have displaced
+(`live_state_test` `AHostChargesReclaimMayTakePlansBelowTheFloor`, through `memory::RunReclaim`). A swap's
+selection runs as `memory::RunDeferredReclaim`: weight victims deferred to the swap as before, and while
+the taken and deferred victims do not cover the need (a 2 MiB charge granule) the next round, without the
+victims tried, selects for the rest. Since the charge moves in whole extents, plans and graphs that
+together cross no boundary give nothing however many are taken: once a round's plan and graph victims
+gave nothing, later rounds (of every reclaim) offer none of them, so the rounds do not run out on them.
+`memory_test` (`PlansAndGraphsAreOfferedOnlyUpToTheirChargePastTheFloor`,
+`TheChargeCountsAPlanWithItsGraphOnce`, `AGraphCountsNoMoreThanItsPlanWithinTheCharge`,
+`ASharedProgramCountsOnlyWithinTheCharge`, `ASwapsReclaimSelectsAgainWhenATakenVictimGaveLess`,
+`ASwapsReclaimSelectsAgainWhileTheNeedIsNotCovered`,
+`PlansAndGraphsThatGaveNothingAreNotOfferedAgain`); the repro shape on `spark` (`m6-re170-fixrepro`).
+A refusal now comes only when held or pinned bytes, or what the
+order may not take, leave no room. F51 (a warm-up Bolt to DeepSeek switch refused once, same message,
+`evicting` not recorded then) is taken as the same cause: P5 reproduced that pair's refusals with
+`evicting 0`; that pair (`spark-b`) was not run again with the fix.
 
 ## RE-154: GPU tests that time a race fail beside other processes' GPU work; GB10 device memory is outside the job's memory cgroup  (2026-12-19, status: fixed (two tests; spark-job admission, F77), open (two not reproduced))
 

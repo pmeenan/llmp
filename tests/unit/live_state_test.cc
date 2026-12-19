@@ -33,6 +33,7 @@
 #include "engine/runner_memory.h"
 #include "engine/support.h"
 #include "expected_error.h"
+#include "memory/reclaim.h"
 #include "platform/direct_io.h"
 #include "providers/device_runtime.h"
 #if defined(LLMP_TEST_FAKE_DEVICE)
@@ -1481,6 +1482,80 @@ TEST_F(CheckpointCapacityStateTest, ABudgetFullOfPlansAndGraphsStillCheckpoints)
   ASSERT_TRUE(checkpoint);
   EXPECT_GT(asked, 0U);
   node_.SetReclaimer({});
+}
+
+// RE-155: the reclaim order offers plans and graphs only up to what the
+// node says they can give back (PagedNode::host_reclaimable). Outside a
+// host charge that is the charge past the floor; inside one (a plan or a
+// graph past the free budget, ChargeHost) it is the charge the counted and
+// new bytes would need: freeing plans below the floor then shrinks it, and
+// a dropped plan gives back what it fell. The ask is the shortfall in
+// whole extents, so the real order (memory::RunReclaim with the runtime's
+// limit, Server::Reclamation) finds the old plan enough. Capped at the
+// current charge (0 here) the order had nothing to take, and the plan was
+// forced past the budget (or a graph refused) beside plans it could
+// displace.
+TEST_F(CheckpointCapacityStateTest, AHostChargesReclaimMayTakePlansBelowTheFloor) {
+  using llmp::memory::ReclaimCandidate;
+  using llmp::memory::ReclaimKind;
+  node_.SetHostFloor(3 * (kExtent / 2));           // 3 MiB
+  ASSERT_TRUE(node_.SetTokenCharge(2 * kExtent));  // the budget full of other memory
+  ASSERT_TRUE(node_.ChargeHost(kExtent, true));    // an old plan, below the floor
+  EXPECT_EQ(node_.host_charged(), 0U);
+  EXPECT_EQ(node_.host_reclaimable(), 0U);
+  bool old_plan = true;
+  std::uint64_t asked = 0;
+  std::uint64_t reclaimable = 0;
+  // The old plan, and idle weights the order would take were it not offered.
+  const auto gather = [&](std::vector<ReclaimCandidate>& out, double&) {
+    if (old_plan)
+      out.push_back({.kind = ReclaimKind::kPlan,
+                     .owner = 0,
+                     .id = 1,
+                     .bytes = kExtent,
+                     .last_use = 1,
+                     .restore_seconds = 0.001});
+    out.push_back({.kind = ReclaimKind::kIdleWeights,
+                   .owner = 1,
+                   .id = 2,
+                   .bytes = 4 * kExtent,
+                   .last_use = 1,
+                   .restore_seconds = 1});
+  };
+  // As Server::Reclamation::Take: the plan's bytes leave the count, and it
+  // gives back what that took off the asking charge (the rest of the
+  // occupancy did not move).
+  const auto take = [&](const ReclaimCandidate& c) -> std::uint64_t {
+    EXPECT_EQ(c.kind, ReclaimKind::kPlan);
+    if (c.kind != ReclaimKind::kPlan) return 0;
+    const std::uint64_t before = node_.host_reclaimable();
+    old_plan = false;
+    node_.UnchargeHost(kExtent);
+    return before - std::min(before, node_.host_reclaimable());
+  };
+  node_.SetReclaimer([&](std::uint64_t needed, en::PagedNode::ReclaimFor what,
+                         std::span<const llmp::catalog::ExtentId>) -> std::uint64_t {
+    EXPECT_EQ(what, en::PagedNode::ReclaimFor::kPlan);
+    EXPECT_TRUE(node_.host_asking());
+    asked = needed;
+    reclaimable = node_.host_reclaimable();
+    return llmp::memory::RunReclaim(needed, false, gather, take, {}, {},
+                                    [&] { return node_.host_reclaimable(); })
+        .freed;
+  });
+  // 1 MiB past the floor with the new plan: one extent charged, none free.
+  EXPECT_TRUE(node_.ChargeHost(kExtent, true));
+  EXPECT_EQ(asked, kExtent);
+  EXPECT_EQ(reclaimable, kExtent);
+  EXPECT_FALSE(old_plan);                   // the order took it
+  EXPECT_EQ(node_.host_overcharges(), 0U);  // displaced, not forced
+  EXPECT_EQ(node_.host_counted(), kExtent);
+  EXPECT_EQ(node_.host_charged(), 0U);
+  EXPECT_FALSE(node_.host_asking());
+  EXPECT_EQ(node_.host_reclaimable(), 0U);
+  node_.SetReclaimer({});
+  node_.UnchargeHost(kExtent);
+  ASSERT_TRUE(node_.SetTokenCharge(0));
 }
 
 // The runtime sets the checkpoints' staging apart at start
