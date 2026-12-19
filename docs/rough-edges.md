@@ -28,6 +28,42 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-153: A budget padded to its occupancy no longer refuses state growth: plans and graphs give the room back  (2026-12-19, status: worked-around)
+
+Environment: `DenseForkGpu.AForkedPeerContinuesExactlyAsItsSource`
+(Qwen2.5 0.5B EXL3), `spark-b`, since F63 (`5a91fd682`; found by M6
+R3e3, failing on `4f6f0e982` too).
+
+Observed: R3e2b's "a restore refused for room moves back" case pins
+`budget - occupancy` of staging and expects the forked source's
+`PrepareRestore` refused for room; it succeeded. Since F63 the plans and
+graphs charged inside the budget are candidates of the reclaim order a
+state materialization runs (`ReclaimFor::kMaterialize`), so the self-fork's
+growth took them back.
+
+Expected / works: correct product behaviour; the test's pad was too
+small. A test that needs a growth refused for room also pins what the
+reclaim order would give back: pin 2 MiB pieces until `Pinned` refuses
+one with `over_budget` (the branches it needs kept are in the request,
+so their state is never a victim).
+
+## RE-152: A slot's state reads refuse once another owner was selected alone; ctest runs whole gtest suites  (2026-12-19, status: worked-around)
+
+Environment: GB10 models tests (`DenseForkGpu`, `Dsv4Engine*`), M6 R3e3.
+
+Observed: `SlotLifecycle::CopyState` (the tests' `StateImage`,
+`StateHash`) failed with "the <model> request slot N is not active" for a
+branch read after `SelectRequestBranches` selected another owner alone,
+though the same read had worked right after that branch's own request.
+And `ctest -R 'Suite\.Case'` found no tests: `llmp_gpu_gtest` registers
+one ctest test per gtest suite (`unit.<Suite>`, `--gtest_filter=Suite.*`).
+
+Expected / works: read a branch's state with it selected (select it
+alone, read, `EndRequestBranches`). To run single cases, run the test
+binary with `--gtest_filter` and the ctest test's environment
+(`ctest -N -V -R unit.<Suite>` prints it: `LLMP_TEST_SCRATCH`,
+`LLMP_TEST_DATA`, `LLMP_TEST_SUITE_RUN=1`).
+
 ## RE-151: A modelled "cost alone" for overlapped lanes read the gain at 0.5x to 3.4x of the walls'; the policy built on it was dropped  (2026-12-18, status: wontfix)
 
 **Environment:** `spark`/`spark-b` GB10, `spark-native` narrowed to sm_121;

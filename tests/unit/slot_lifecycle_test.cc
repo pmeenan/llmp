@@ -2092,8 +2092,21 @@ TEST_F(ForkSlotTest, TheGuardRefusesARewindIntoSharedBlocksOnEitherSide) {
   EXPECT_TRUE(slots().RecordWrite(0, kN));
   EXPECT_TRUE(slots().RecordWrite(1, kN));
   // A rewind into the blocks: refused in place for the owner (slot 1 maps
-  // them); the sharer's guard copies them on write (no request is open).
+  // them), cleanly: both states as they were, the owner usable and not
+  // lost (no move inside a request: R3e3 found no product path that
+  // writes below the share bound, so the refusal is the answer); the
+  // sharer's guard copies them on write (no request is open).
+  const auto owner_before = Read(0);
+  const auto sharer_before = Read(1);
   EXPECT_FALSE(slots().RecordWrite(0, 100));
+  EXPECT_FALSE(slots().RecordWrite(0, 100)) << "refused again, nothing changed";
+  EXPECT_TRUE(slots().usable(0));
+  EXPECT_FALSE(slots().state_refused(0)) << "not a capacity refusal";
+  EXPECT_EQ(slots().positions(0), kN);
+  EXPECT_EQ(Mapped(1, 0), 2U) << "the sharer still maps the blocks";
+  EXPECT_EQ(Read(0), owner_before);
+  EXPECT_EQ(Read(1), sharer_before);
+  EXPECT_TRUE(slots().RecordWrite(0, kN)) << "an append still runs";
   auto sharer = slots().RecordWrite(1, 100);
   EXPECT_TRUE(sharer) << llmp::test_support::Failed(sharer).value_or("");
   EXPECT_EQ(Mapped(1, 0), 0U) << "copied on write";

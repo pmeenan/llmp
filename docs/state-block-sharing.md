@@ -364,7 +364,8 @@ stream it names (R3e wires it into requests).
   or a lease but the writer's request's, counted only where that
   request's closure holds the extent: `PagedNode::RequestLeases`, the
   driver's books) and refuses the owner's write in place, since shareable blocks lie below the cut and only a rewind
-  meets one; a mapped extent is copied on write (lease the block, unmap
+  meets one (R3e3: no product path does; the refusal is the answer); a
+  mapped extent is copied on write (lease the block, unmap
   the place, remove it, grow the own extent, copy from home). A restore
   `Copy` into a mapped extent is refused, and into a hinted one while the
   catalog shows another holder (the guard's check; a hint outlives an
@@ -556,9 +557,10 @@ published fork whose source clears and moves keeps its entry and its
 mapping (`ForkSlotTest`). Catalog accounting is unchanged: a moved block keeps its
 identity in the retired region and counts once; holders' extents join
 `CheckResidency`'s owner set and `managed_extents`. Entries outliving
-their source and forks from entries are R5b2b's (below); not yet: an
-in-request owner rewind into shared blocks (still refused by the guard)
-and DeepSeek's compressed contract (R3e3, queued); a swap still copies
+their source and forks from entries are R5b2b's (below); an in-request
+owner rewind into shared blocks stays refused by the guard (no product
+path makes one, R3e3 below), and DeepSeek's compressed contract is
+verified under forks (R3e3); a swap still copies
 mapped blocks (`Unshare`) until R5b2's block-granular spill lets claimed
 blocks leave residence.
 Measured on GB10 (`DenseForkGpu`, one exclusive job on `spark-b`, ABBA
@@ -651,6 +653,48 @@ files kept under their names and still current, the retry naming the
 new ones); on GB10, `DenseForkGpu` rewinds a forked
 source with the budget filled and finds its region, state and fork as
 they were.
+
+**As built (R3e3, 2026-12-19): the in-request rewind traced; DeepSeek's
+compressed contract under forks.** *No product path rewinds into shared
+blocks inside a request.* The target's steps never write below the
+positions: `ModelRunner::CheckAdmission` requires a target segment's
+`past` to equal the slot's positions, and a verify writes from the
+positions on; a target rewind is always a restore between steps
+(`PrepareRestore`: turn, shared-prefix and peer restores, which move
+since R3e2a/b) or a clear (which moves), and `ReusePrompt` reuses live
+history only whole. A catch-up (MTP) drafter rewrites its own rows from
+its cursor, but at or above its own share bound by construction (its
+stage is shared at `min(n, cursor)`, a fork's destination resets its
+drafters to the positions, a chunk restart begins at or above the fork
+point, and a drafter model publishes no entries). So `RecordWrite`'s
+guard refusal stays the answer: clean, retryable and state-preserving
+(`ForkSlotTest.TheGuardRefusesARewindIntoSharedBlocksOnEitherSide`: both
+states as they were, the owner usable, an append still running). An
+in-request move was built and dropped in review: run before admission,
+it moved state for steps later refused, and it ended the held request
+before pipelined work drained. **Requirement for any future feature that
+rewinds inside a request** (a re-rendered prompt rewinding live history,
+a draft rollback below a share): move off first, with the step validated
+(shape, admission) before any move, the pipeline drained and completed
+pipelined results dropped before the request ends, and the plans rebound
+before the step plans.
+*DeepSeek V4.* The generic rule is its compressed contract (Hybrid and
+compressed contracts above): its CSA, indexer and HCA caches share the
+extents wholly within completed blocks; the raw window (a ring, or the
+full window's uncommitted cells), the compressor rings with their overlap
+carry, the block under construction and the dummy row stay private and
+are copied (`ForkCopies`). No contract, layout or artifact change.
+`StateContractTest.DeepSeekSharesOnlyCompletedCompressedBlocks` checks,
+at the models test's shape, that every shared byte is a completed
+compressed block (or a committed full-window cell); on GB10,
+`Dsv4EngineTarget.AForkedPeerSharesItsCompressedBlocksAndContinuesExactly`
+and its DSpark twin (32,768 cells, a 20,005-token peer; one exclusive job
+on `spark-b`, 2026-12-19) pass: the fork maps blocks, its head, four
+tokens' logits and every stage's settled state are bit-identical to the
+source's own continuation, and the source's clear moves off with the
+fork's mapping kept and the moved slot's head an unmoved slot's. DeepSeek's entries are still not adopted
+(snapshot contracts, R5b2b): a fork from an entry needs the rings'
+snapshot kept with it.
 
 **As built (R5b2b, 2026-12-18): entries outlive their source and are
 forked from.** *The private part, claimed in place.* For a stage whose
@@ -944,4 +988,4 @@ R3 (state blocks in `LiveState`) in builder-sized slices, in order:
 | R3e2b | A MoE (Qwen3.8, every staged format) fork's clear and next prompt timed under the move against R3e1's copy (the move 0.82 to 0.87x; plans rebound, nothing planned again); a restore's moves pending until its growth is granted, any refusal moving the slot back (its state kept, a refusal for room one to retry), a whole restore committing its move to fit | LLM | R3e2a |
 | R5b2b | Entries outliving their source with an entry-owned private part (per-position state: the tail claimed in place), forks from entries at any restore point through `Adopt` with the entry's claim, lineage kept across restore (claims name the state; R5b2c's interface); snapshot contracts (rings, recurrent, compressed) are not adopted from entries; per-stage claims for drafter models and shared-prefix checkpoints as entries over blocks follow; in-request owner rewinds moving off and DeepSeek's compressed contract are R3e3's | LLM, CORE | R3e2b, R5b2 |
 | R5b2c | Entries on the entry store: the reclaim take and a departing model's outlived entries spill their own state block by block (shared blocks once, by key; write budget, value gate and `S_spill` with LRU room-making across store entries and slot files), a hit restores the reused prefix's blocks digest-checked into the request's region (partial prefixes read only theirs), restored blocks bound to their slots so re-eviction writes only new ones, adopted entries registered at startup; per-slot conversations onto the store, the R5b2a residuals and the storage lane follow (R5b2d) | LLM, CORE | R5b2b |
-| R3e3 | In-request owner rewinds into shared blocks moving off (the guard's refusal lifted); DeepSeek's compressed contract (its models test) | LLM | R3e2b |
+| R3e3 | In-request owner rewinds traced (no product path writes below the share bound; the guard's refusal stays the answer, the requirements for a future in-request move recorded); DeepSeek V4's compressed contract verified under peer forks and moves (its models test); its entries' adoption (snapshot contracts) follows | LLM | R3e2b |

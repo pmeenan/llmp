@@ -947,6 +947,45 @@ TEST(StateContractTest, DeepSeekContractsReproduceBothWindowsUsedStateAndCheckpo
   }
 }
 
+// DeepSeek V4's compressed contract under extent sharing (D-146, R3e3): at
+// the serving shape the models test forks at (32,768 cells, 4,096-row
+// chunks, 20,005 positions), extents are shared, and every byte a shared
+// extent holds is a completed block of a compressed cache (CSA, the
+// indexer's keys, HCA) or, in the full window, a committed raw cell: never
+// the raw ring, a compressor ring, the block under construction or the
+// dummy row.
+TEST(StateContractTest, DeepSeekSharesOnlyCompletedCompressedBlocks) {
+  const auto& p = fam::Dsv4Flash();
+  for (const auto window : {fam::Dsv4Window::kRing, fam::Dsv4Window::kFull}) {
+    const auto layout = md::ExtentLayout(Dsv4Contracts(p, window), 32768, 4096, kExtent);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    for (const std::uint32_t n : {20005U, 20004U, 32768U, 15871U}) {
+      const auto shared = md::ShareableExtents(*layout, n);
+      ASSERT_TRUE(shared.has_value()) << shared.error();
+      if (n == 20005) EXPECT_FALSE(shared->empty()) << "nothing shared at " << n;
+      for (const std::uint64_t e : *shared) {
+        const std::uint64_t begin = e * kExtent;
+        const std::uint64_t end = begin + kExtent;
+        for (const auto& item : layout->items) {
+          if (item.offset + item.bytes <= begin || item.offset >= end) continue;
+          const auto& c = item.contract;
+          std::uint64_t done = 0;  // cells wholly written by `n` positions
+          if (c.cells == CellRule::kPerBlock) {
+            // The dummy row is the cache's last cell, among the done ones
+            // only at the full context, where no step writes it again.
+            done = n / c.block_ratio;
+          } else if (c.kind == StateKind::kKv) {
+            done = n;
+          }
+          // The part of the item the extent holds lies in its done cells.
+          EXPECT_LE(std::min(end, item.offset + item.bytes), item.offset + (done * c.cell_bytes))
+              << c.name << " of layer " << item.layer << " at " << n << ": extent " << e;
+        }
+      }
+    }
+  }
+}
+
 TEST(StateContractTest, AdjacentBanksAreDerivedFromActualOffsetsWithoutChangingLayouts) {
   const auto& profile = fam::Dsv4Flash();
   const auto contracts = Dsv4Contracts(profile, fam::Dsv4Window::kRing);

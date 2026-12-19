@@ -1058,11 +1058,29 @@ TEST_P(DenseForkGpu, AForkedPeerContinuesExactlyAsItsSource) {
     const std::uint64_t budget = node.budget().value();
     ASSERT_GT(budget, occupied);
     std::vector<llmp::catalog::ExtentId> staging;
-    auto pad = node.Pinned(budget - occupied, 0, staging);
-    ASSERT_TRUE(pad) << (pad ? "" : pad.error());
+    std::vector<void*> pads;
+    {
+      auto pad = node.Pinned(budget - occupied, 0, staging);
+      ASSERT_TRUE(pad) << (pad ? "" : pad.error());
+      pads.push_back(*pad);
+    }
+    // And what the reclaim order would give the self-fork's growth back
+    // (plans and graphs charged inside the budget, F63): pinned until a pin
+    // is refused for room. Both branches are in the request: their state
+    // is never a victim.
+    for (std::uint64_t taken = 0; taken < budget; taken += kExtent) {
+      bool over_budget = false;
+      auto more = node.Pinned(kExtent, 0, staging, &over_budget);
+      if (!more) {
+        ASSERT_TRUE(over_budget) << more.error();
+        break;
+      }
+      pads.push_back(*more);
+    }
     auto prepared = lifecycle.PrepareRestore(0, rewind, footprint, lifecycle.kept_layout_id());
-    ASSERT_TRUE(node.FreePinned(*pad));
-    ASSERT_FALSE(prepared) << "no room for the self-fork's copies beside the old state";
+    for (void* pad : pads) ASSERT_TRUE(node.FreePinned(pad));
+    ASSERT_FALSE(prepared) << "no room for the self-fork's copies beside the old state\n"
+                           << LogTail();
     EXPECT_TRUE(lifecycle.state_refused(0)) << "a refusal to retry";
     EXPECT_TRUE(lifecycle.usable(0)) << "not lost";
     EXPECT_EQ(lifecycle.live(0, 0).base(0), base) << "back in its old region";

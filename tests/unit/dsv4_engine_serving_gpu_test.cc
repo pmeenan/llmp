@@ -30,6 +30,9 @@
 //   mixed verify rows, inside the startup graph and metadata allowance;
 // - prefill lookahead on and off: the same heads and states at prompts
 //   crossing CSA and HCA blocks and the raw ring;
+// - block sharing (D-146, R3e3): a peer fork at a long prompt maps the
+//   compressed caches' completed blocks and continues exactly as its
+//   source (target alone and with DSpark); the source then moves off them;
 // - the fixed prompt's head and greedy tokens against what the engine
 //   gave on the M3.6 reference run;
 // - every program the automatic serving build lowers, target and DSpark,
@@ -167,7 +170,11 @@ struct SessionSet {
   }
 };
 
+class Dsv4ForkCheck;
+
 class Dsv4EngineBase : public testing::Test {
+  friend class Dsv4ForkCheck;
+
  protected:
   // One server's shape: the models-tests' ordinary DeepSeek settings.
   struct Shape {
@@ -388,6 +395,10 @@ class Dsv4EngineBase : public testing::Test {
     }
     return {};
   }
+
+  // A peer fork at a long prompt shares the compressed caches' completed
+  // blocks and continues exactly; the source moves off them (R3e3).
+  void ForkedPeerSharesItsCompressedBlocksExactly(Shape shape);
 
   // The conversations kept across a restart continue exactly
   // (kept_restart_serving_checks.h): `shape`'s server, two owners.
@@ -1038,6 +1049,183 @@ TEST_F(Dsv4EngineTarget, ASmallPrefillChunkServesItsFirstChunk) {
   const auto r = Branch(0).Prefill(Tokens(0, 1285), last);
   ASSERT_TRUE(r) << (r ? "" : r.error());
   EXPECT_TRUE(Finite(last));
+}
+
+// ---------------------------------------------------------------- 5b
+
+// DeepSeek V4's compressed contract under block sharing (D-146, R3e3): a
+// peer fork maps the source's state blocks its compressed caches (CSA, the
+// indexer's keys, HCA) completed wholly below the fork point and copies the
+// rest (the raw ring, the compressor rings with their overlap carry, the
+// block under construction and the dummy row); the fork's turn then
+// continues bit for bit as the source's own continuation does (one owner a
+// step, a fixed composition), every stage's settled state included. The
+// source then clears while the fork still maps its blocks: it moves off
+// (its plans rebound), runs another conversation in its new region, and
+// the fork's later generation is still the source's; the moved source's
+// head is what an unmoved slot computes for the same prompt.
+class Dsv4ForkCheck {
+ public:
+  explicit Dsv4ForkCheck(Dsv4EngineBase& test) : test_(test) {}
+
+  // `owner`'s prompt alone in its request (a peer in the request is
+  // leased, not idle, so it is not forked from): its head and reuse.
+  rt::Status Prompt(std::uint32_t owner, std::span<const std::int32_t> tokens,
+                    std::vector<float>& head, std::uint32_t& reused) {
+    if (auto r = Alone(owner); !r) return r;
+    auto begun = test_.Branch(owner).BeginPrompt(tokens);
+    if (!begun) return std::unexpected(begun.error());
+    SessionSet<rt::Llm::PromptSession, 1> session;
+    session.owned[0] = std::move(*begun);
+    while (!session.owned[0]->done())
+      if (auto r = session.owned[0]->Advance(); !r) return r;
+    head = session.owned[0]->last();
+    reused = session.owned[0]->reused();
+    if (auto r = session.owned[0]->Finish(); !r) return r;
+    session.owned[0].reset();
+    return End();
+  }
+  rt::Status Generate(std::uint32_t owner, const std::vector<float>& head, rt::Generation& out) {
+    if (auto r = Alone(owner); !r) return r;
+    rt::GenerateOptions options;
+    options.max_tokens = 4;
+    options.stop = false;
+    options.keep_logits = true;
+    if (auto r = test_.Branch(owner).Generate(head, options, out); !r) return r;
+    return End();
+  }
+  rt::Status Clear(std::uint32_t owner) {
+    if (auto r = Alone(owner); !r) return r;
+    if (auto r = test_.Branch(owner).Clear(); !r) return r;
+    return End();
+  }
+  // `owner`'s complete state, hashed while its branch is in the request.
+  std::expected<llmp::base::Sha256Digest, std::string> Hash(std::uint32_t owner) {
+    if (auto r = Alone(owner); !r) return std::unexpected(r.error());
+    auto hash = test_.StateHash(owner);
+    if (auto r = End(); !r) return std::unexpected(r.error());
+    return hash;
+  }
+
+ private:
+  rt::Status Alone(std::uint32_t owner) {
+    std::array<rt::Llm::Branch*, 1> alone{&test_.Branch(owner)};
+    return test_.life->server->SelectRequestBranches(*test_.model, alone);
+  }
+  rt::Status End() { return test_.life->server->EndRequestBranches(*test_.model); }
+  Dsv4EngineBase& test_;
+};
+
+void Dsv4EngineBase::ForkedPeerSharesItsCompressedBlocksExactly(Shape shape) {
+  // 32,768 cells: a CSA cache's 8,192 rows of 1 KiB span four 2 MiB extents
+  // past the one its ring shares, so 20,005 positions (5,001 CSA blocks,
+  // the last partial; 156 HCA blocks) complete its second extent and more.
+  shape.context = 32768;
+  const auto started = Start(shape, 2);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  HostFunding funding(life->server->node());
+  ASSERT_TRUE(funding.funded());
+  Dsv4ForkCheck check(*this);
+  constexpr std::size_t kPeer = 20005;
+  const auto peer = Tokens(0, kPeer);
+  auto forked = peer;
+  const auto suffix = Tokens(3, 37);
+  forked.insert(forked.end(), suffix.begin(), suffix.end());
+  for (const std::uint32_t owner : {0U, 1U}) ASSERT_TRUE(check.Clear(owner));
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  {
+    const auto ran = check.Prompt(0, peer, head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto source = check.Hash(0);
+  ASSERT_TRUE(source) << source.error();
+
+  std::vector<float> head_fork;
+  {
+    const auto ran = check.Prompt(1, forked, head_fork, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, kPeer) << "the peer's pages\n" << Log();
+  const auto& slots = Engine().runner().slots();
+  std::size_t mapped = 0;
+  for (const auto id : slots.live(1, 0).extents()) mapped += slots.live(1, 0).Maps(id) ? 1 : 0;
+  EXPECT_GT(mapped, 0U) << "the compressed caches' completed extents are shared";
+  {
+    const auto again = check.Hash(0);
+    ASSERT_TRUE(again) << again.error();
+    EXPECT_EQ(*again, *source) << "the source's state as it was";
+  }
+
+  // The source's own continuation of the same prompt (its live history).
+  std::vector<float> head_own;
+  {
+    const auto ran = check.Prompt(0, forked, head_own, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, kPeer) << "its live history";
+  rt::Generation own_out;
+  {
+    const auto ran = check.Generate(0, head_own, own_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto own_state = check.Hash(0);
+  ASSERT_TRUE(own_state) << own_state.error();
+  EXPECT_TRUE(slots.live(1, 0).aliased()) << "an append moves nothing off";
+
+  // The source clears while the fork maps its blocks: it moves off and runs
+  // another conversation in its new region.
+  const std::uint64_t source_base = slots.live(0, 0).base(0);
+  const auto released = slots.release_stats();
+  ASSERT_TRUE(check.Clear(0));
+  const auto other = Tokens(5, kPeer);
+  std::vector<float> moved_head;
+  {
+    const auto ran = check.Prompt(0, other, moved_head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(slots.release_stats().moved, released.moved + 1) << "the source moved off";
+  EXPECT_EQ(slots.release_stats().copied, released.copied);
+  EXPECT_NE(slots.live(0, 0).base(0), source_base) << "another region";
+  EXPECT_TRUE(slots.live(1, 0).aliased()) << "the fork maps the blocks, uncopied";
+
+  rt::Generation fork_out;
+  {
+    const auto ran = check.Generate(1, head_fork, fork_out);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  const auto fork_state = check.Hash(1);
+  ASSERT_TRUE(fork_state) << fork_state.error();
+  EXPECT_TRUE(Same(head_fork, head_own)) << "the forked head";
+  EXPECT_EQ(fork_out.tokens, own_out.tokens);
+  ASSERT_EQ(fork_out.logits.size(), own_out.logits.size());
+  for (std::size_t row = 0; row < fork_out.logits.size(); ++row)
+    EXPECT_TRUE(Same(fork_out.logits[row], own_out.logits[row])) << "row " << row;
+  EXPECT_EQ(*fork_state, *own_state) << "every stage's settled state";
+
+  // The moved source's head is an unmoved slot's for the same prompt.
+  for (const std::uint32_t owner : {0U, 1U}) ASSERT_TRUE(check.Clear(owner));
+  std::vector<float> fresh_head;
+  {
+    const auto ran = check.Prompt(1, other, fresh_head, reused);
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  }
+  EXPECT_EQ(reused, 0U) << "computed, not forked";
+  EXPECT_TRUE(Same(fresh_head, moved_head)) << "the moved source's head";
+  EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+}
+
+TEST_F(Dsv4EngineTarget, AForkedPeerSharesItsCompressedBlocksAndContinuesExactly) {
+  ForkedPeerSharesItsCompressedBlocksExactly({});
+}
+
+// DSpark's stage forks at its own settled count beside the target's shared
+// blocks (plain waves: one token a wave, the drafter's ring injected).
+TEST_F(Dsv4EngineDspark, AForkedPeerSharesItsCompressedBlocksAndContinuesExactlyWithDspark) {
+  Shape shape;
+  shape.drafter = true;
+  shape.wave_form = "plain";
+  ForkedPeerSharesItsCompressedBlocksExactly(shape);
 }
 
 // ---------------------------------------------------------------- 6

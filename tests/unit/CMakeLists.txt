@@ -570,7 +570,8 @@ if(LLMP_CUDA)
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # DeepSeek V4 Flash through the server on the shared engine: the plain-token
   # oracle, DSpark's joined waves and features, four slots' speculative waves,
-  # prefill lookahead on and off, the fixed prompt's head, and every program
+  # prefill lookahead on and off, peer forks sharing compressed blocks (R3e3),
+  # the fixed prompt's head, and every program
   # its automatic serving build lowers binding the complete expert domain.
   add_executable(dsv4_engine_serving_gpu_test dsv4_engine_serving_gpu_test.cc)
   target_include_directories(dsv4_engine_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
