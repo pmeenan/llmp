@@ -1463,19 +1463,25 @@ evicts every resident weight of every other model through the same swap
 transaction (the same room, handoff, undo and accounting), as M3's
 whole-model swap did, so partial eviction's deltas are measured against it.
 
-The **deferred prewarm** (M6 P5; `ServingOptions::deferred_prewarm`,
-`LLMP_DIAGNOSTIC_DEFERRED_PREWARM=1`) is a measurement arm, off by default
-and not qualified. With it a swap with an outgoing model ends after its checks.
-A first load with nothing resident still prewarms in its swap. The canonical
-prewarm then runs while the node is idle: the dispatcher's idle loop calls
-`Backend::WhileIdle` (`Server::RunDeferredPrewarm`), and the prewarm stops
-between items (`ModelRunner::PrewarmHotPlans`' `stop`) as soon as a request, a
-node query or a close arrives. A stopped prewarm resumes at the next idle
-time, while the model stays resident. A model that goes out drops what it had
-pending. Its gain is a return whose plans the reclaim order took: the request's
-units lower only what they use. Its costs are the item in flight when work
-arrives (up to 0.22 s on DeepSeek V4) and the canonical shapes no longer warm
-for later requests. The measurements and the open re-gate are in
+The **deferred prewarm** (M6 P5; `ServingOptions::deferred_prewarm`) is on by
+default since M6 P5b2. `LLMP_DIAGNOSTIC_DEFERRED_PREWARM=0` is the matched arm that
+prewarms inside the swap. A swap with an outgoing model ends after its checks. A
+first load with nothing resident still prewarms in its swap. The canonical prewarm
+then runs while the node is idle: the dispatcher's idle loop calls
+`Backend::WhileIdle` (`Server::RunDeferredPrewarm`). The prewarm stops as soon as a
+request, a node query or a close arrives. `ModelRunner::PrewarmHotPlans`' `stop` is
+asked before each item and between an item's lowering and its capture (P5b2's finer
+stop), so work that arrives waits at most for the one lowering or capture under way.
+A stopped prewarm resumes at the next idle time while the model stays resident. A
+model that goes out drops what it had pending. Only a driver with idle time (the
+chat route's) runs it; elsewhere a request's units lower what they use. Its gain is
+a swap whose canonical plans must be rebuilt: the request's units lower only what
+they use (q38-g4's new conversation after a swap 4.1x to its first token, DeepSeek
+V4's first load 1.04x, other first loads within spread). Its costs are the lowering
+or capture in flight when work arrives (at most 0.15 s measured, Qwen3.8) and
+canonical shapes that are not warm for a request arriving before the idle time. A
+trace capture shows each idle call (`plans` track, `prewarm`). The measurements and
+the rule are in
 [m6-p5-swap-pipelining](experiments/m6-p5-swap-pipelining/README.md).
 
 Each switch keeps a **displacement record** (`SwapParts::displaced`,
@@ -1486,7 +1492,10 @@ and, once the swap commits, what of the incoming closure was nonresident
 and paged in from storage (an extent still parked from an eviction
 returns without a read and is not counted; a failed switch reports no
 reload). What stays of the outgoing model's weights is measured at commit,
-after the prewarm, so retained and displaced add up to what was resident. The service's swap log line
+after a synchronous prewarm (a first load's, or the `=0` arm's), so retained
+and displaced add up to what was resident. An idle-time prewarm is not in
+the record: it builds only within its headroom (its floor and the free budget), and a
+charge that still falls short reclaims as a request's own plan's would. The service's swap log line
 ends with it, a trace capture (D-147) adds one `displaced` event per model
 beside the swap, and `swap-table --report` writes it in each row's parts.
 [The measurements](experiments/partial-weight-eviction/README.md) compare
@@ -1626,7 +1635,7 @@ literal completions) reports `"execution":{"time_sliced":B}`: whether it,
 or an earlier turn of it, was paused for a model switch (the overlapped
 lanes arm adds `"concurrent":true` to a completion that ran beside another
 model's lane; the default never does). A co-resident
-switch runs P4a's full after-load checks and prewarm: skipping them for a
+switch runs P4a's full after-load checks (with its prewarm deferred to idle time by default, as above): skipping them for a
 model whose whole closure stayed resident (`ServingOptions::coresident_switch_skip`,
 its places still checked) is an off-by-default measurement arm that has not
 qualified (its warm end-to-end cell unresolved; its cold cell, a switch
@@ -4065,7 +4074,10 @@ curl -s -X DELETE -H 'Content-Type: application/json' \
   and its [breakdown](#request-breakdown) (`breakdown` and `paged`).
   `plans`: each step plan lowered (built, not found in the cache), on a
   request's path or a prewarm's, with its phase, stage, segments and rows
-  (M6 P5: what a swap's setup or a first unit spends planning).
+  (M6 P5: what a swap's setup or a first unit spends planning), and each
+  idle-time call of a deferred prewarm (`prewarm`, its model, whether it
+  stopped for work: M6 P5b's stop latency, the span's end past a request's
+  arrival).
   Where a track's events overlap (page-ins in flight, concurrent requests)
   they take extra rows, `(2)` on.
 - **Privacy (D-014):** names, aliases, the code's reasons and integers only;

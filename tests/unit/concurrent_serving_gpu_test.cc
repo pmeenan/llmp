@@ -376,6 +376,11 @@ TEST_F(ConcurrentServingGpu, TwoModelsRequestsRunConcurrentlyAsTheyWouldAlone) {
   ASSERT_TRUE(server_->Find("a")->residency().active);
   ASSERT_TRUE(server_->Find("b")->residency().active);
   ASSERT_TRUE(backend_->Concurrent("a"));
+  // The idle time after those requests (the driver's): b's prewarm, deferred
+  // by its activation (the default since M6 P5b2), runs, so the lanes'
+  // units below step warm plans, as P4's overlap was measured.
+  backend_->WhileIdle([] { return false; });
+  ASSERT_FALSE(server_->prewarm_deferred());
   const std::uint64_t overlapped = backend_->overlapped_units();
   const std::uint64_t concurrent = server_->node().concurrent_steps();
   Turn a;
@@ -420,6 +425,10 @@ TEST_F(ConcurrentServingGpu, TheFirstModelsPromptsRunFirstAndTheLatersBeforeItsD
   (void)Alone("a", kCountLong);
   (void)Alone("b", kAsk);
   ASSERT_TRUE(backend_->Concurrent("a"));
+  // Run b's deferred prewarm (the driver's idle time, M6 P5b2) before timing
+  // overlap so both lanes step warm plans.
+  backend_->WhileIdle([] { return false; });
+  ASSERT_FALSE(server_->prewarm_deferred());
   const std::uint64_t overlapped = backend_->overlapped_units();
   std::array<Turn, 4> turns;
   std::array<std::optional<std::chrono::steady_clock::time_point>, 4> done;
@@ -1014,7 +1023,8 @@ TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllo
   EXPECT_EQ(back.exchange.text, a_alone);
 }
 
-// The deferred prewarm (M6 P5, ServingOptions::deferred_prewarm): a switch
+// The deferred prewarm (M6 P5, ServingOptions::deferred_prewarm, the default
+// since P5b2): a switch
 // back to a model whose plans and graphs the reclaim order took does not
 // prewarm inside its activation (the request lowers what it uses, its
 // output its own); the prewarm runs while the node is idle (the backend's
@@ -1023,7 +1033,7 @@ TEST_F(ConcurrentServingGpu, ASwitchBackAfterItsWeightsWereReclaimedHasASwapAllo
 // to run, and another model's activation drops one left pending.
 TEST_F(ConcurrentServingGpu, DeferredPrewarmRunsWhileIdleAndStopsForWork) {
   options_.overlapped_lanes = false;
-  options_.deferred_prewarm = true;
+  EXPECT_TRUE(rt::ServingOptions{}.deferred_prewarm);  // the default
   Restart();
   const std::string a_alone = Alone("a", kAsk);
   const std::string b_alone = Alone("b", kCount);

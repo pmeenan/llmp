@@ -180,7 +180,10 @@ struct ServingOptions {
   // arrival (resumed at the next idle time while the model stays
   // resident). A first load with no model resident still prewarms inside
   // its activation. Off: every activation prewarms before its first unit.
-  bool deferred_prewarm = false;
+  // On by default since M6 P5b2 (P5's pre-registered rule at n = 4 on three
+  // GB10 shapes, docs/experiments/m6-p5-swap-pipelining/); off only as the
+  // matched arm (LLMP_DIAGNOSTIC_DEFERRED_PREWARM=0).
+  bool deferred_prewarm = true;
   // Internal budget ceiling only; no production config/CLI option. Admission
   // selects at most the ordinary dynamic budget, with required footprint intact.
   // Matched controls must record the actual selected capacity of each arm.

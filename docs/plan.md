@@ -1049,7 +1049,11 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       return; the swap's synchronous prewarm is most of a return's setup
       (up to 2.5 s); the deferred prewarm is an off-by-default arm, not yet
       qualified (RE-155); overlap, drafter-last loading and the re-gate are
-      P5b in [m6-schedule.md](m6-schedule.md).)*
+      P5b in [m6-schedule.md](m6-schedule.md). P5b1 fixed RE-155; P5b2
+      re-gated the deferred prewarm at n = 4 on three shapes, and it is on by
+      default (4.1x to the first token where a swap's canonical plans are
+      rebuilt, no cell slower). Per-layer overlap is P5c, and drafter-last
+      loading is still P5b's.)*
 - [ ] **Concurrency when it fits (lifting single-resident & shared-workspace
       limits, D-144):** replace the single-resident-model fields
       (`Server::resident_`, the cohort model, one swapped model and its parts,

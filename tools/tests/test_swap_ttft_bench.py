@@ -53,8 +53,17 @@ class LoweringTest(unittest.TestCase):
     def test_lowerings_inside_the_window_are_summed(self):
         trace = {"traceEvents": [span("plan", "lower", 11.3e6, 0.2e6, rows=4096),
                                  span("plan", "lower", 12.1e6, 0.1e6, rows=100),
-                                 span("plan", "lower", 30e6, 0.5e6, rows=1)]}
+                                 span("plan", "lower", 30e6, 0.5e6, rows=1),
+                                 span("plan", "prewarm", 9.5e6, 1e6, model="a", stopped=1)]}
         self.assertEqual(st.lowerings(trace, 9e6, 20e6), {"count": 2, "seconds": 0.3})
+
+    def test_prewarm_stall_is_the_call_in_flight_past_the_arrival(self):
+        trace = {"traceEvents": [span("plan", "prewarm", 9e6, 1.25e6, model="a", stopped=1),
+                                 span("plan", "lower", 9.5e6, 1e6),
+                                 span("plan", "prewarm", 20e6, 1e6, model="a", stopped=0)]}
+        self.assertAlmostEqual(st.prewarm_stall(trace, 10e6), 0.25)
+        self.assertEqual(st.prewarm_stall(trace, 15e6), 0.0)
+        self.assertEqual(st.prewarm_stall(trace, 21e6), 0.0)  # ended as the request arrived
 
     def test_first_unit_skips_reuse(self):
         units = [{"name": "prefill reuse", "rows": 0, "seconds": 0.01},

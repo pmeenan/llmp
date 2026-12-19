@@ -3655,12 +3655,19 @@ TEST_P(GemmaEngineServingGpu, WholeModelControlTakesPlansWhenItsWeightsFallShort
   // of the first cannot cover the second; each has run once (plans built).
   rt::Llm* small = weight_bytes(*model) < weight_bytes(*peer) ? model : peer;
   rt::Llm* large = small == model ? peer : model;
+  // Each switch's prewarm, deferred to idle time (the default since M6
+  // P5b2), runs as the driver's idle time between requests would: both
+  // models' plans are built, so what they hold together passes the node's
+  // host floor and the small model's plans and graphs give room back (below
+  // the floor they give none, RE-155, and the room is rightly refused).
   rt::SwapParts swap;
   for (rt::Llm* next : {static_cast<rt::Llm*>(peer), model, small}) {
     if (life->server->resident() != next) {
       ASSERT_TRUE(life->server->Activate(*next, swap));
       ASSERT_TRUE(life->server->FinishSwap(swap));
     }
+    life->server->RunDeferredPrewarm([] { return false; });
+    ASSERT_FALSE(life->server->prewarm_deferred());
   }
   const auto reclaimed = [](const rt::Llm& l) {
     const std::string extra = l.extra();

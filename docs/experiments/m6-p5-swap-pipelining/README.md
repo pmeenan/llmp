@@ -3,9 +3,10 @@
 
 # Swap pipelining and load order (M6 P5)
 
-Status (M6 P5, 2026-12-19): measured. Per-layer overlap and drafter-last loading are
-leads, split to P5b. The deferred prewarm is built as an off-by-default arm: it did not
-qualify (RE-155 cut its pairs).
+Status (M6 P5b2, 2026-12-19): measured. The deferred prewarm qualified under P5's
+pre-registered rule at n = 4 on all three shapes and is on by default (below). Per-layer
+overlap is split to P5c (m6-schedule.md, with what the code lacks); drafter-last loading
+stays P5b's.
 
 ## The question
 
@@ -120,6 +121,26 @@ stopping between items at the first arrival; `sync` is today's.
 - **Otherwise** it stays an off-by-default measurement arm, these numbers
   recorded.
 
+## The deferred prewarm's re-gate (P5b): bounds (written before its run, D-079, rule 11)
+
+After RE-155's fix (P5b1), with a finer stop: an item's lowering and its capture are
+two steps, and the stop is asked between them, so a request that arrives during a
+lowering does not also wait for its capture (`ModelRunner::PrewarmHotPlans`). Each
+idle-time prewarm call is traced (`plans` track, `prewarm`), and the bench records each
+request's `stall_s`: that call's end past the request's arrival (the stop latency).
+
+- **Method.** As P5's A/B: `swap_ttft_bench.py run --arms sync,defer --blocks 4`
+  (ABBA, n = 4 paired blocks), one `--gpu` job per Spark on a narrowed build of this
+  slice: `spark` q38-g4 and g4-q38 (lengths 2,000 and 8,000), `spark-b` ds-bolt (2,000,
+  8,000 and 32,000). `swap_ttft_bench.py gate`, then `parity_gate.py --equiv-bound
+  0.01`, ratios sync / defer (above 1: defer faster).
+- **Default on** only under P5's rule: no cell (TTFT or wall) `slower`, and at least one
+  TTFT cell `faster` with a geometric mean of at least 1.05x; every shape measured, each
+  cell with at least 3 paired blocks (a cell short of that, after discarded requests, is
+  rerun, never read as a pass).
+- **Otherwise** it stays an off-by-default measurement arm, these numbers recorded, with
+  the stall distribution as the likely reason where a wall cell lost.
+
 ## Results
 
 ### Where the time goes (characterization)
@@ -192,4 +213,46 @@ Two costs showed up:
   On `spark` it refused 4 of 4 synchronous Gemma-as-A servers and 1 of 4 deferred Qwen3.8-as-A
   servers. It is not specific to the arm.
 
-A re-gate after RE-155's fix with a finer stop is P5b's.
+A re-gate after RE-155's fix with a finer stop is P5b's (next section).
+
+### The deferred prewarm's re-gate (P5b2)
+
+`m6-p5b2-ab` on `spark` (q38-g4, g4-q38) and `spark-b` (ds-bolt), a narrowed build of main
+`e172a98d7` plus this slice's finer stop and `prewarm` span, n = 4 paired ABBA blocks per
+shape, no request discarded, no server refused (RE-155 fixed). Ratios sync / defer from
+`parity_gate.py --equiv-bound 0.01` (above 1: defer faster):
+
+| Shape | Cell | TTFT ratio [95% CI] | Status | Wall ratio | Status |
+| --- | --- | --- | --- | --- | --- |
+| q38-g4 | new-2000 | 4.115x [3.756, 4.509] | faster | 3.175x | faster |
+| q38-g4 | cont-2000 | 1.069x [1.013, 1.128] | faster | 1.033x | parity |
+| q38-g4 | cont-8000 | 1.033x [0.996, 1.072] | parity | 0.994x [0.890, 1.110] | unresolved |
+| q38-g4 | new-8000 | 1.077x [0.846, 1.369] | unresolved | 0.942x [0.775, 1.144] | unresolved |
+| q38-g4 | first / b | 1.024x / 1.029x | unresolved | 1.021x / 1.035x | unresolved |
+| g4-q38 | new-2000 | 1.054x [1.049, 1.060] | faster | 1.024x | faster |
+| g4-q38 | b | 1.008x [1.002, 1.014] | faster | 1.009x | faster |
+| g4-q38 | first, new-8000, cont-2000, cont-8000 | 0.961-0.996x | unresolved | 0.977-0.998x | unresolved |
+| ds-bolt | first | 1.037x [1.009, 1.066] | faster | 1.049x | parity |
+| ds-bolt | cont-32000 / cont-2000 / new-8000 / new-32000 / b | 0.997-1.058x | parity | 0.999-1.025x | parity / unresolved |
+| ds-bolt | new-2000 / cont-8000 | 1.018x / 0.950x [0.891, 1.013] | unresolved | 1.029x / 0.948x | parity / unresolved |
+
+**Verdict: default on** under the rule written before the run: every shape measured with
+4 paired blocks per cell, no cell `slower`, and three TTFT cells `faster` at 1.05x or more
+(4.12x, 1.07x, 1.05x). (`parity_gate.py`'s own label is NOT_QUALIFIED, since it counts
+unresolved cells as blocking. The pre-registered rule asks only that no cell be `slower`.)
+
+What moved since P5:
+- **The setup it moves is now mostly a first use's.** After RE-155's fix (P5b1: plans
+  and graphs offered only up to their host charge), a return's synchronous prewarm found
+  little to rebuild. A DeepSeek continuation's setup is 0.007 s in both arms (1.9-2.5 s
+  in P5), and the deferred prewarm skips its items for plan headroom. What it still takes
+  off: q38-g4's new-2000 (sync setup 3.83 s, its canonical shapes rebuilt after B's turn)
+  and the first loads' 0.3-0.45 s. Where sync's setup is about 0.005 s, both arms run the
+  same path before the first token, and their unresolved cells are run-to-run spread
+  (g4-q38 cont-8000's 0.961x has equal setup and reads within 1%).
+- **Stop latency** (`stall_s`, the idle prewarm call's end past a request's arrival):
+  at most 0.151 s (q38-g4, the B turn after A's return; 0.07 s typical), 0 on g4-q38 and
+  ds-bolt. With the finer stop, a stopped call ends after its lowering and leaves its
+  capture to the next idle time (`prewarmed 1 hot plans and 0 graphs ... (stopped for
+  work)`). One lowering is now the floor: a Qwen3.8 plan's lowering is 0.07-0.15 s and is
+  not interruptible.

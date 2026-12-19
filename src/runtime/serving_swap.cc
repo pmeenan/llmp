@@ -386,7 +386,15 @@ void Server::RunDeferredPrewarm(const std::function<bool()>& stop) {
   }
   if (stop()) return;
   bool stopped = false;
-  if (auto r = m->Prewarm(stop, &stopped); !r) {
+  const std::uint64_t started = base::trace::Enabled() ? base::trace::Now() : 0;
+  auto r = m->Prewarm(stop, &stopped);
+  if (base::trace::Enabled() && started != 0) {
+    // One idle-time prewarm call (M6 P5b): a request that arrived during
+    // it waited for its end past the arrival (the item in flight).
+    base::trace::RecordSpan(base::trace::Track::kPlan, "prewarm", m->name(), started,
+                            base::trace::Now(), {{"stopped", stopped ? 1U : 0U}});
+  }
+  if (!r) {
     deferred_prewarm_ = nullptr;
     // As a failed swap's prewarm would have refused it: a hard capture
     // fault leaves the model unusable, so it recovers and loads whole at

@@ -48,7 +48,7 @@ enum class Track : std::uint8_t {
   kReclaim,  // a reclaim decision: what it needed and what it freed, by kind
   kState,    // a conversation's state spilled or restored
   kRequest,  // a chat request: queued, then served
-  kPlan,     // a step plan lowered (built, not found cached)
+  kPlan,     // a step plan lowered (built, not found cached); an idle-time prewarm call
 };
 
 inline constexpr std::size_t kMaxArgs = 8;

@@ -4124,8 +4124,10 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansLowersAndCapturesBeforeFirstRun) {
   EXPECT_EQ(runner_->graph_stats().captured, 0U);
 }
 
-// A stop asked before each item (M6 P5's deferred prewarm): true ends the
-// prewarm there, what it built kept; the next call resumes, finding those.
+// A stop asked before each item (M6 P5's deferred prewarm) and between an
+// item's lowering and its capture (P5b's finer stop): true ends the prewarm
+// there, what it built kept (a lowered plan without its graph too); the next
+// call resumes, finding those.
 TEST_F(ComponentCommitTest, PrewarmHotPlansStopsBetweenItemsAndResumes) {
   const pl::StepShape verify_shape = Shape(pl::Phase::kVerify, {Seg(0, 0, 3, 3), Seg(1, 0, 3, 3)});
   const pl::StepShape decode_shape = Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)});
@@ -4139,18 +4141,31 @@ TEST_F(ComponentCommitTest, PrewarmHotPlansStopsBetweenItemsAndResumes) {
   EXPECT_EQ(none->planned, 0U);
   EXPECT_EQ(runner_->plans().graphs(), 0U);
 
+  // Work arriving during the first lowering: its capture waits.
   int asked = 0;
+  const auto lowered = runner_->PrewarmHotPlans(items, [&] { return ++asked > 1; });
+  ASSERT_TRUE(lowered) << lowered.error();
+  EXPECT_TRUE(lowered->stopped);
+  EXPECT_EQ(asked, 2);
+  EXPECT_EQ(lowered->planned, 1U);
+  EXPECT_EQ(lowered->captured, 0U);
+  EXPECT_EQ(runner_->plans().graphs(), 0U);
+
+  // Resumed, its plan found built (no second ask before its capture), the
+  // capture made; work arriving before the next item stops there.
+  asked = 0;
   const auto first = runner_->PrewarmHotPlans(items, [&] { return ++asked > 1; });
   ASSERT_TRUE(first) << first.error();
   EXPECT_TRUE(first->stopped);
   EXPECT_EQ(asked, 2);
-  EXPECT_EQ(first->planned, 1U);
+  EXPECT_EQ(first->planned, 0U);
   EXPECT_EQ(first->captured, 1U);
+  EXPECT_EQ(runner_->plans().graphs(), 1U);
 
   const auto rest = runner_->PrewarmHotPlans(items, [] { return false; });
   ASSERT_TRUE(rest) << rest.error();
   EXPECT_FALSE(rest->stopped);
-  EXPECT_EQ(rest->planned, 1U);  // the verify plan found as built
+  EXPECT_EQ(rest->planned, 1U);  // the decode plan; the verify one found as built
   EXPECT_EQ(rest->captured, 1U);
   EXPECT_EQ(runner_->plans().graphs(), 2U);
 }

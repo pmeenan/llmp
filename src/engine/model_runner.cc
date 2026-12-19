@@ -2681,6 +2681,7 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
       continue;
     }
     Plans::Entry* entry = plans_.Find(lookup_key_);
+    const bool lowered_now = entry == nullptr;
     if (entry == nullptr) {
       const std::uint64_t plan_need =
           shape.stage < single_stage_plan_floor_bytes_.size() &&
@@ -2713,6 +2714,13 @@ std::expected<ModelRunner::PrewarmReport, std::string> ModelRunner::PrewarmHotPl
     if (graph_need > headroom()) {
       note_skip(std::format("graph headroom ({} > {})", graph_need, headroom()));
       continue;
+    }
+    // The finer stop (M6 P5b): an item's lowering and its capture are two
+    // steps, so work that arrived during the lowering does not also wait
+    // for the capture; the plan stays, and the next call captures it.
+    if (lowered_now && stop && stop()) {
+      report.stopped = true;
+      break;
     }
     if (!native_queried) {
       native_queried = true;

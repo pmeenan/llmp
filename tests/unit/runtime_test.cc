@@ -1562,6 +1562,43 @@ TEST(ServiceDiagnostics, JoinedPromptRowsArmIsARowCount) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// M6 P5b2: the deferred prewarm is the default; LLMP_DIAGNOSTIC_DEFERRED_PREWARM
+// is 0 (the matched arm, a swap prewarms inside it) or 1 and nothing else, so a
+// mistyped arm cannot run the default and pass a gate as the other.
+TEST(ServiceDiagnostics, DeferredPrewarmIsTheDefaultAndItsArmIsZeroOrOne) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    if (::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_DEFERRED_PREWARM") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(unset) || !unset.deferred_prewarm)
+      std::_Exit(3);
+    for (const auto& [text, deferred] : {std::pair{"0", false}, std::pair{"1", true}}) {
+      if (::setenv("LLMP_DIAGNOSTIC_DEFERRED_PREWARM", text, 1) != 0) std::_Exit(4);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.deferred_prewarm != deferred)
+        std::_Exit(5);
+    }
+    for (const char* bad : {"", "2", "on", "off", " 0", "0 "}) {
+      if (::setenv("LLMP_DIAGNOSTIC_DEFERRED_PREWARM", bad, 1) != 0) std::_Exit(6);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options)) std::_Exit(7);
+    }
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 // Slice K1's MMQ tile-order arm: LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP is 0 or a
 // group of 1-65535 tiles; anything else refuses the service, so a mistyped
 // old arm cannot run the default order and pass a gate as grouped against

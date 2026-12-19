@@ -93,10 +93,21 @@ def prefill_units(trace: dict, alias: str, lo_us: float, hi_us: float) -> list[d
 
 
 def lowerings(trace: dict, lo_us: float, hi_us: float) -> dict:
-    """Plan lowerings (`plan` spans) that started inside [lo, hi): count and seconds."""
+    """Plan lowerings (`plan` track `lower` spans) that started inside [lo, hi): count and
+    seconds."""
     spans = [e for e in trace.get("traceEvents", [])
-             if e.get("ph") == "X" and e.get("cat") == "plan" and lo_us <= e["ts"] < hi_us]
+             if e.get("ph") == "X" and e.get("cat") == "plan" and e.get("name") == "lower"
+             and lo_us <= e["ts"] < hi_us]
     return {"count": len(spans), "seconds": sum(e["dur"] for e in spans) * 1e-6}
+
+
+def prewarm_stall(trace: dict, at_us: float) -> float:
+    """Seconds a request arriving at `at` waited for an idle-time prewarm call in flight
+    (`plan` track `prewarm` spans, M6 P5b): the call's end past the arrival, 0 if none."""
+    ends = [e["ts"] + e["dur"] for e in trace.get("traceEvents", [])
+            if e.get("ph") == "X" and e.get("cat") == "plan" and e.get("name") == "prewarm"
+            and e["ts"] < at_us < e["ts"] + e["dur"]]
+    return (max(ends) - at_us) * 1e-6 if ends else 0.0
 
 
 def first_unit(units: list[dict]) -> float:
@@ -166,6 +177,7 @@ def request_parts(trace: dict, r: dict) -> dict:
     r["swap"] = swap_in(trace, r["model"], lo, hi)
     r["units"] = prefill_units(trace, r["model"], lo, hi)
     r["lowered"] = lowerings(trace, lo, lo + r["ttft_s"] * 1e6)
+    r["stall_s"] = prewarm_stall(trace, lo)
     if trace.get("otherData", {}).get("dropped", 0):
         r["problems"].append("the trace dropped events")
     if r["swap"] is None:
@@ -243,7 +255,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     for r in entry["requests"]:
                         print(json.dumps({"block": block, "arm": arm, "shape": shape, **{
                             k: r.get(k) for k in ("case", "model", "problems", "ttft_s",
-                                                  "reads_s", "setup_s", "first_unit_s",
+                                                  "reads_s", "setup_s", "first_unit_s", "stall_s",
                                                   "overlap", "setup_par", "setup_gone")}}),
                               flush=True)
                 except Exception as e:  # recorded; the next server starts clean
@@ -264,7 +276,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 METRICS = (("ttft_s", 3), ("paging_s", 3), ("reads_s", 3), ("setup_s", 3), ("lower_s", 3),
            ("first_token_s", 3), ("first_unit_s", 3), ("read_gib", 2), ("overlap", 3),
-           ("setup_par", 3), ("setup_gone", 3))
+           ("setup_par", 3), ("setup_gone", 3), ("stall_s", 3))
 
 
 def summary_lines(record: dict) -> list[str]:
