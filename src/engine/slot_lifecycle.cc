@@ -35,6 +35,12 @@ using catalog::ExtentId;
 using support::Error;
 using Range = LiveState::Range;
 
+// Its write-back place holds its current contents (an eviction declared
+// unchanged writes nothing: scheduler::EvictOptions::unchanged).
+bool SavedCurrent(const catalog::ExtentView& view) {
+  return view.saved_generation != 0 && view.saved_generation == view.content_generation;
+}
+
 // A stage's ranges at the slot's interface (`region` the stage) as its own
 // live state's (region 0), in their order.
 std::vector<Range> OfStage(std::span<const Range> ranges, std::size_t stage) {
@@ -603,6 +609,56 @@ std::expected<LiveState::SpillSizes, std::string> SlotLifecycle::SizeSpill(
     total.restores += sized->restores;
     total.file += sized->file;
   }
+  // M6 R5b2e (an R5b2a residual): a block it maps from a spilled branch
+  // whose only holders are its place here and its own entries' claims
+  // (dropped before the spill, as LiveState::SizeSpill counts them) is
+  // released by its spill (ReleaseOrphanedHomes), so it is credited to
+  // this slot: no longer to no one. That release writes it back to its
+  // home's file only when the file does not hold it (its home's spill
+  // changed it since and so left it unsaved, LeaveShared): that write is
+  // charged (D-055: every spill write on the budget); a block the file
+  // holds is written by no one, never twice.
+  std::vector<std::vector<ExtentId>> mapped(s.stages.size());
+  bool any = false;
+  for (std::size_t i = 0; i < s.stages.size(); ++i) {
+    if (!s.stages[i].live->aliased()) continue;
+    mapped[i] = s.stages[i].live->mapped_blocks();
+    any = true;
+  }
+  if (!any) return total;
+  const std::vector<ExtentId> homes = SpilledHomes(slot, mapped);
+  if (homes.empty()) return total;
+  std::uint64_t freed = 0;
+  std::uint64_t writes = 0;
+  auto counted = node_.Call(
+      [&]() -> Status {
+        const auto& catalog = node_.catalog();
+        std::map<ExtentId, std::uint32_t> mine;
+        for (const catalog::ClaimId claim : own) {
+          const auto closure = catalog.ClaimClosure(claim);
+          if (!closure) continue;  // ended meanwhile: it holds nothing
+          for (const auto& [extent, generation] : closure->extents) {
+            (void)generation;
+            ++mine[extent];
+          }
+        }
+        for (const ExtentId id : homes) {
+          const auto view = catalog.Describe(id);
+          if (!view || view->state != catalog::ExtentState::kResident || view->places != 1 ||
+              view->registrations != 0) {
+            continue;
+          }
+          const auto at = mine.find(id);
+          if (view->claims > (at == mine.end() ? 0U : at->second)) continue;
+          freed += view->descriptor.size.value();
+          if (!SavedCurrent(*view)) writes += view->descriptor.size.value();
+        }
+        return {};
+      },
+      "sizing a spilled branch's blocks a fork alone keeps");
+  if (!counted) return std::unexpected(counted.error());
+  total.frees += freed;
+  total.writes += writes;
   return total;
 }
 std::uint64_t SlotLifecycle::spill_file_bytes(std::uint32_t slot) const {
@@ -908,8 +964,11 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   // blocks other holders keep stay resident, left to them.
   // The copies run as jobs of their own, so the cohort's held request ends
   // first (as a growing state's Clear ends it); the next step opens one.
-  for (Stage& stage : slot.stages) {
+  std::vector<std::vector<ExtentId>> unmapped(slot.stages.size());
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    Stage& stage = slot.stages[s];
     if (!stage.live->aliased()) continue;
+    unmapped[s] = stage.live->mapped_blocks();
     if (options_.before_unshare) options_.before_unshare(index);
     if (node_.InRequest(stream_)) {
       if (auto ended = node_.EndRequest(stream_); !ended) return ended;
@@ -918,6 +977,12 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
       return unshared;
     }
   }
+  // M6 R5b2e (an R5b2a residual): a block this slot mapped from a spilled
+  // branch was left resident by that branch's spill to this slot's place
+  // (LeaveShared); unmapped now, one no other holder keeps is written back
+  // to its home's spill file and released, never left resident with no
+  // holder.
+  if (auto released = ReleaseOrphanedHomes(index, unmapped); !released) return released;
   std::vector<std::vector<ExtentId>> written(slot.stages.size());
   std::vector<std::vector<ExtentId>> unchanged(slot.stages.size());
   std::vector<std::vector<Range>> left(slot.stages.size());  // changed, not written back
@@ -960,6 +1025,61 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
     if (slot.stages[s].track.on_disk) slot.stages[s].track.Wrote(left[s]);
   }
   LLMP_INVARIANT_PASS(ResidencyPass(index));
+  return {};
+}
+
+std::vector<ExtentId> SlotLifecycle::SpilledHomes(
+    std::uint32_t index, std::span<const std::vector<ExtentId>> mapped) const {
+  std::vector<ExtentId> homes;
+  for (std::size_t s = 0; s < mapped.size(); ++s) {
+    for (const ExtentId id : mapped[s]) {
+      // Its home: an own extent (any region) of the same stage in another
+      // slot that is spilled (a live branch's blocks are its own to keep).
+      for (const Slot& other : slots_) {
+        if (other.index == index || !other.spilled || s >= other.stages.size()) continue;
+        if (other.stages[s].live->Locate(id)) {
+          homes.push_back(id);
+          break;
+        }
+      }
+    }
+  }
+  return homes;
+}
+
+Status SlotLifecycle::ReleaseOrphanedHomes(std::uint32_t index,
+                                           std::span<const std::vector<ExtentId>> unmapped) {
+  const std::vector<ExtentId> homes = SpilledHomes(index, unmapped);
+  if (homes.empty()) return {};
+  // Only one nothing holds any more (no claim, place, lease or
+  // registration) and still resident, released to the place its home's
+  // spill file keeps for it: a block the file holds (its home unchanged
+  // since the file saved it: a spilled branch writes nothing, and a fork
+  // copies a shared block before it writes it, never in place) is released
+  // unchanged, written by no one; one its home's spill left unsaved
+  // (changed since, LeaveShared) is written back first. Sized alike
+  // (SizeSpill).
+  std::vector<ExtentId> clean;
+  std::vector<ExtentId> dirty;
+  auto checked = node_.Call(
+      [&]() -> Status {
+        const auto& catalog = node_.catalog();
+        for (const ExtentId id : homes) {
+          const auto view = catalog.Describe(id);
+          if (!view || view->state != catalog::ExtentState::kResident || view->places != 0 ||
+              view->claims != 0 || view->leases != 0 || view->registrations != 0) {
+            continue;
+          }
+          (SavedCurrent(*view) ? clean : dirty).push_back(id);
+        }
+        return {};
+      },
+      "finding a spilled branch's blocks no holder keeps");
+  if (!checked) return checked;
+  for (const auto& [extents, same] : {std::pair{&clean, true}, std::pair{&dirty, false}}) {
+    if (extents->empty()) continue;
+    if (auto evicted = node_.Evict(*extents, {.unchanged = same}); !evicted) return evicted;
+  }
   return {};
 }
 

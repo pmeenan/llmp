@@ -36,6 +36,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1681,6 +1682,198 @@ TEST_F(SchedulerTest, ThreadedLanesKeepEveryHandoffOrdered) {
   for (const ExtentId source : sources_) {
     EXPECT_EQ(View(source).leases, 0U);
   }
+}
+
+// A task's host-file transfers on the storage lane (M6 R5b2e,
+// TaskContext::SubmitStorage): a write of leased memory to the file and a
+// read back, each reporting how it ended (StorageResult) before the task
+// steps again, the lease held until then; a failed write says so; one
+// the lane never took says it never started.
+class StorageProgram final : public TaskProgram {
+ public:
+  StorageProgram(Report& report, Closure closure, ReadSpec spec,
+                 std::shared_ptr<llmp::scheduler::StorageResult> result,
+                 const llmp::catalog::Catalog* catalog = nullptr, ExtentId leased = {},
+                 std::uint32_t* leases = nullptr)
+      : report_(report),
+        closure_(std::move(closure)),
+        spec_(spec),
+        result_(std::move(result)),
+        catalog_(catalog),
+        leased_(leased),
+        leases_(leases) {}
+  Step Advance(TaskContext& context) override {
+    if (submitted_) {
+      std::ignore = context.TakeFailure();
+      return Step::Finish(result_->outcome == Outcome::kSucceeded ? TaskOutcome::kSucceeded
+                                                                  : TaskOutcome::kFailed);
+    }
+    const auto operation = context.SubmitStorage(closure_, spec_, result_);
+    if (!operation) {
+      report_.error = operation.error();
+      return Step::Finish(TaskOutcome::kFailed);
+    }
+    if (catalog_ != nullptr && leases_ != nullptr) {
+      *leases_ = Checked(catalog_->Describe(leased_)).leases;  // held while it runs
+    }
+    submitted_ = true;
+    return Step::Wait();
+  }
+  void Finished(TaskOutcome outcome) override { report_.outcome = outcome; }
+  void Retired() override { report_.retired = true; }
+
+ private:
+  Report& report_;
+  Closure closure_;
+  ReadSpec spec_;
+  std::shared_ptr<llmp::scheduler::StorageResult> result_;
+  const llmp::catalog::Catalog* catalog_;
+  ExtentId leased_;
+  std::uint32_t* leases_;
+  bool submitted_ = false;
+};
+
+TEST_F(SchedulerTest, ATasksFileTransfersReportHowTheyEnded) {
+  Build();
+  const ExtentId from = scratch_.at(0);
+  const ExtentId into = scratch_.at(1);
+  for (std::uint64_t i = 0; i < kSize; ++i) {
+    *At(Scratch(0) + i) = static_cast<std::byte>((i * 7) + 3);
+  }
+  // A write of scratch 0 over the file's second extent, its lease held.
+  Report wrote;
+  std::uint32_t leases = 0;
+  auto write_result = std::make_shared<llmp::scheduler::StorageResult>();
+  ASSERT_TRUE(scheduler_
+                  ->Start(1, std::make_unique<StorageProgram>(
+                                 wrote, Of({from}),
+                                 ReadSpec{.fd = fd_,
+                                          .offset = kSize,
+                                          .memory = At(Scratch(0)),
+                                          .length = kSize,
+                                          .kind = llmp::providers::IoKind::kWrite},
+                                 write_result, &catalog_, from, &leases))
+                  .has_value());
+  Settle();
+  EXPECT_EQ(leases, 1U) << "the memory is leased while the lane may touch it";
+  ASSERT_EQ(wrote.outcome, TaskOutcome::kSucceeded);
+  EXPECT_TRUE(wrote.retired);
+  EXPECT_TRUE(write_result->concluded);
+  EXPECT_TRUE(write_result->started);
+  EXPECT_FALSE(write_result->unproven);
+  EXPECT_EQ(write_result->bytes, kSize);
+  EXPECT_EQ(View(from).leases, 0U) << "released once it concluded";
+  EXPECT_EQ(std::memcmp(storage_.Contents(fd_).data() + kSize, At(Scratch(0)), kSize), 0);
+
+  // Read back into scratch 1.
+  Report read;
+  auto read_result = std::make_shared<llmp::scheduler::StorageResult>();
+  ASSERT_TRUE(scheduler_
+                  ->Start(2, std::make_unique<StorageProgram>(
+                                 read, Of({into}),
+                                 ReadSpec{.fd = fd_,
+                                          .offset = kSize,
+                                          .memory = At(Scratch(1)),
+                                          .length = kSize,
+                                          .kind = llmp::providers::IoKind::kRead},
+                                 read_result))
+                  .has_value());
+  Settle();
+  ASSERT_EQ(read.outcome, TaskOutcome::kSucceeded);
+  EXPECT_EQ(read_result->bytes, kSize);
+  EXPECT_EQ(std::memcmp(At(Scratch(1)), At(Scratch(0)), kSize), 0);
+
+  // A write the provider fails: concluded, started, failed.
+  storage_.ScriptNext({.result = -EIO});
+  Report failed;
+  auto failed_result = std::make_shared<llmp::scheduler::StorageResult>();
+  ASSERT_TRUE(scheduler_
+                  ->Start(3, std::make_unique<StorageProgram>(
+                                 failed, Of({from}),
+                                 ReadSpec{.fd = fd_,
+                                          .offset = 0,
+                                          .memory = At(Scratch(0)),
+                                          .length = 16 * 1024,
+                                          .kind = llmp::providers::IoKind::kWrite},
+                                 failed_result))
+                  .has_value());
+  Settle();
+  EXPECT_EQ(failed.outcome, TaskOutcome::kFailed);
+  EXPECT_TRUE(failed_result->concluded);
+  EXPECT_TRUE(failed_result->started);
+  EXPECT_EQ(failed_result->outcome, Outcome::kFailed);
+  EXPECT_TRUE(failed.retired);
+  EXPECT_EQ(View(from).leases, 0U);
+
+  // Bad arguments are refused before anything is leased.
+  Report invalid;
+  ASSERT_TRUE(scheduler_
+                  ->Start(4, std::make_unique<StorageProgram>(
+                                 invalid, Of({from}),
+                                 ReadSpec{.fd = -1, .memory = At(Scratch(0)), .length = kSize},
+                                 std::make_shared<llmp::scheduler::StorageResult>()))
+                  .has_value());
+  Settle();
+  EXPECT_EQ(invalid.error, WorkError::kInvalid);
+  EXPECT_EQ(View(from).leases, 0U);
+
+  // The lane closed: rolled back, never started.
+  storage_lane_->Close();
+  Report closed;
+  auto closed_result = std::make_shared<llmp::scheduler::StorageResult>();
+  ASSERT_TRUE(scheduler_
+                  ->Start(5, std::make_unique<StorageProgram>(
+                                 closed, Of({from}),
+                                 ReadSpec{.fd = fd_,
+                                          .offset = 0,
+                                          .memory = At(Scratch(0)),
+                                          .length = kSize,
+                                          .kind = llmp::providers::IoKind::kWrite},
+                                 closed_result))
+                  .has_value());
+  Settle();
+  EXPECT_EQ(closed.outcome, TaskOutcome::kFailed);
+  EXPECT_TRUE(closed_result->concluded);
+  EXPECT_FALSE(closed_result->started) << "it never touched the file or the memory";
+  EXPECT_TRUE(closed.retired);
+  EXPECT_EQ(View(from).leases, 0U);
+}
+
+
+// A task cancelled while the lane holds its file transfer: the task ends,
+// but neither retires nor lets its memory's lease go until the lane proves
+// the transfer's end (a staging slot is reused only then, D-048).
+TEST_F(SchedulerTest, ACancelledTasksFileTransferHoldsItsLeaseUntilItsEnd) {
+  Build();
+  const ExtentId from = scratch_.at(0);
+  HoldNext(1);
+  Report wrote;
+  auto result = std::make_shared<llmp::scheduler::StorageResult>();
+  ASSERT_TRUE(scheduler_
+                  ->Start(1, std::make_unique<StorageProgram>(
+                                 wrote, Of({from}),
+                                 ReadSpec{.fd = fd_,
+                                          .offset = 0,
+                                          .memory = At(Scratch(0)),
+                                          .length = kSize,
+                                          .kind = llmp::providers::IoKind::kWrite},
+                                 result))
+                  .has_value());
+  Settle();
+  ASSERT_EQ(storage_.in_flight(), 1U) << "the lane holds the write";
+  ASSERT_TRUE(scheduler_->Cancel(1));
+  Settle();
+  EXPECT_EQ(wrote.outcome, TaskOutcome::kCancelled);
+  EXPECT_FALSE(wrote.retired) << "its transfer may still touch the memory";
+  EXPECT_FALSE(result->concluded);
+  EXPECT_EQ(View(from).leases, 1U) << "the memory stays leased while the lane may touch it";
+  ReleaseReads();
+  Settle();
+  EXPECT_TRUE(wrote.retired);
+  EXPECT_TRUE(result->concluded);
+  EXPECT_TRUE(result->started) << "the lane took it: it may have touched the file";
+  EXPECT_EQ(View(from).leases, 0U);
+  EXPECT_EQ(scheduler_->operations(), 0U);
 }
 
 }  // namespace

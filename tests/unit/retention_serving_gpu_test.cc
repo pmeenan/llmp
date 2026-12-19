@@ -1802,6 +1802,80 @@ TEST_P(EntrySpillGpu, NoWriteBudgetDropsTheEntryWithThatReason) {
   EXPECT_EQ(CatalogClaimedBytes(), 0U);
 }
 
+// M6 R5b2e's measurement (not a gate; run by hand with
+// --gtest_also_run_disabled_tests): the driver's stall while the take
+// spills a few-GiB entry onto the store, and its restore, at a long
+// context. The same test on the tree before the storage lane gives the
+// "before" number.
+class EntryStallGpu : public EntrySpillGpu {
+ protected:
+  void Tune(cfg::ModelEntry& entry) override {
+    EntrySpillGpu::Tune(entry);
+    entry.overrides["context"] = std::int64_t{kContext};
+  }
+  static constexpr std::int64_t kContext = 81920;
+  // About 64K tokens of numbers (Llama's tokenizer: about three a number).
+  static std::string Longest() {
+    std::string numbers = "Remember these numbers:";
+    for (std::uint32_t i = 0; i < 21000; ++i) {
+      numbers += std::format(" {}", 1000 + ((i * 7919U) % 9000U));
+    }
+    return Message("user", numbers + "\nWhich number came first?");
+  }
+};
+
+TEST_P(EntryStallGpu, DISABLED_TheTakesDriverStallOnAFewGiBEntry) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_NE(server->entry_store(), nullptr);
+  const std::string first = Longest();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  const auto request_b = Next(first, a.content);
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  Capture c;
+  ASSERT_TRUE(Run(Unrelated(), c));
+  const auto resident = Stats();
+  ASSERT_EQ(resident.index.entries[kContinuation], 1U);
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  const auto took = std::chrono::steady_clock::now();
+  Pressure();
+  const double stall_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - took).count();
+  const auto spilled = Stats();
+  ASSERT_EQ(spilled.on_store, 1U);
+  const std::uint64_t written = store.used_bytes() - used_before;
+  Capture b2;
+  const auto restoring = std::chrono::steady_clock::now();
+  auto done_b2 = Run(request_b, b2);
+  const double restore_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - restoring)
+          .count();
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content) << "the restore continues exactly as its source did";
+  std::printf(
+      "%s: %llu tokens cached, %llu MiB claimed, %llu MiB written; the take stalled the driver "
+      "%.1f ms (%.0f ms a GiB written); the next turn with its restore took %.1f ms\n",
+      GetParam(), static_cast<unsigned long long>(done_b->cached_tokens),
+      static_cast<unsigned long long>(resident.retained_bytes >> 20U),
+      static_cast<unsigned long long>(written >> 20U), stall_ms,
+      written == 0 ? 0.0
+                   : stall_ms * static_cast<double>(1ULL << 30U) / static_cast<double>(written),
+      restore_ms);
+}
+
+INSTANTIATE_TEST_SUITE_P(Artifacts, EntryStallGpu, ::testing::Values("llama32-1b-q4_k_m"),
+                         [](const auto& info) {
+                           std::string name = info.param;
+                           std::ranges::replace_if(
+                               name, [](char ch) { return std::isalnum(ch) == 0; }, '_');
+                           return name;
+                         });
+
 INSTANTIATE_TEST_SUITE_P(Artifacts, EntrySpillGpu,
                          ::testing::Values("llama32-1b-q4_k_m", "qwen2-fp16", "qwen2-exl3-4.0",
                                            "glm-4.7-flash-q8_0"),

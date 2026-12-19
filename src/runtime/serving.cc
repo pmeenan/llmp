@@ -107,6 +107,11 @@ constexpr auto kMaintenanceInterval = std::chrono::milliseconds(250);
 // and new records) and ends its expired entries: retention-policy.md's
 // maintenance interval.
 constexpr auto kEntryPersistInterval = std::chrono::seconds(60);
+// The entry store's staging slots on the storage lane (R5b2e): writes (or
+// reads) in flight while the driver copies and hashes the next blocks, 2
+// MiB each (16 MiB in all, set apart at start). A judgement default within
+// the storage ring's depth, not a tuned value.
+constexpr std::uint32_t kEntryTransferSlots = 8;
 
 // ------------------------------------------- conversations kept (D-105)
 
@@ -1148,6 +1153,15 @@ Status Server::Start(bool snapshot) {
     if (auto r = node_.ReserveStaging(engine::CheckpointStagingBytes()); !r) {
       return Error("setting apart the turn checkpoints' staging: " + r.error());
     }
+    // The entry store's transfers on the storage lane (R5b2e): a few slots,
+    // so a spill's writes (and a restore's reads) stay in flight while the
+    // driver copies the next blocks.
+    if (entry_store_ != nullptr && spill_budget_ != 0) {
+      entry_io_ = std::make_unique<engine::FileTransfers>(node_);
+      if (auto r = entry_io_->Open(kEntryTransferSlots, entry_store_->slot_bytes()); !r) {
+        return Error("setting apart the entry store's staging: " + r.error());
+      }
+    }
   }
   // The budget (D-050's B): everything mapped for the node's life (the zone,
   // each model's own memory, the staging) and the largest active footprint
@@ -1432,10 +1446,12 @@ Status Server::Start(bool snapshot) {
       // R5b2c: entries move onto the entry store under pressure (none
       // with spill disabled: dropped instead, as the slots' state is).
       if (entry_store_ != nullptr && spill_budget_ != 0) {
-        llm.set_entry_store(entry_store_.get(), &spill_writes_,
-                            [this](std::uint64_t store, MissReason reason) {
-                              retention_entries_->StoreEnded(store, reason);
-                            });
+        llm.set_entry_store(
+            entry_store_.get(), &spill_writes_,
+            [this](std::uint64_t store, MissReason reason) {
+              retention_entries_->StoreEnded(store, reason);
+            },
+            entry_io_.get());
       }
       llm.set_entry_claims([this](const Llm::Branch& branch) {
         return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));

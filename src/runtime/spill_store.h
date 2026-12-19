@@ -86,6 +86,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/xxh3.h"
@@ -432,6 +433,49 @@ class SpillStore {
   std::uint64_t punch_failures_ = 0;
   int budget_fd_ = -1;  // the kept write-budget level, in the spill role
   std::optional<memory::SpillBudgetLevel> kept_budget_;
+};
+
+// A spill's holds (SpillStore::Hold) as a move-only owner (M6 R5b2e):
+// released when it goes, or at Release, on every exit of the spill that
+// took them (refused, abandoned, written or failed), so none is left held.
+// It must not outlive its store (a plan does not outlive the driver turn
+// it was made in).
+class Holding {
+ public:
+  Holding() = default;
+  Holding(SpillStore& store, SpillStore::Held held)
+      : new_bytes(held.new_bytes), store_(&store), slots_(std::move(held.slots)) {}
+  Holding(const Holding&) = delete;
+  Holding& operator=(const Holding&) = delete;
+  Holding(Holding&& other) noexcept
+      : new_bytes(other.new_bytes),
+        store_(std::exchange(other.store_, nullptr)),
+        slots_(std::move(other.slots_)) {
+    other.slots_.clear();
+  }
+  Holding& operator=(Holding&& other) noexcept {
+    if (this != &other) {
+      Release();
+      new_bytes = other.new_bytes;
+      store_ = std::exchange(other.store_, nullptr);
+      slots_ = std::move(other.slots_);
+      other.slots_.clear();
+    }
+    return *this;
+  }
+  ~Holding() { Release(); }
+  void Release() {
+    if (store_ != nullptr) store_->Unhold(slots_);
+    store_ = nullptr;
+    slots_.clear();
+  }
+  std::span<const SlotRef> slots() const { return slots_; }
+  // What the spill would newly write (SpillStore::Held::new_bytes).
+  std::uint64_t new_bytes = 0;
+
+ private:
+  SpillStore* store_ = nullptr;
+  std::vector<SlotRef> slots_;
 };
 
 }  // namespace llmp::runtime::spill

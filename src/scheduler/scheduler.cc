@@ -321,9 +321,7 @@ void Scheduler::FinishTask(TaskId task, TaskOutcome outcome) {
     for (std::deque<OperationId>& pending : pending_) {
       for (const OperationId id : std::vector<OperationId>(pending.begin(), pending.end())) {
         Operation* operation = Find(id);
-        if (operation != nullptr && !operation->published &&
-            (operation->kind == Kind::kDevice || operation->kind == Kind::kCpu ||
-             operation->kind == Kind::kBacking) &&
+        if (operation != nullptr && !operation->published && TaskWork(operation->kind) &&
             operation->task == task) {
           RollBack(*operation);
         }
@@ -497,6 +495,44 @@ std::expected<OperationId, WorkError> Scheduler::Submit(TaskId task,
   if (kind == Kind::kDevice) {
     NoteFollow();  // the client's pace, from the last step's end to this one's publication
   }
+  Publish(operation);
+  return id;
+}
+
+std::expected<OperationId, WorkError> Scheduler::SubmitStorage(
+    TaskId task, const catalog::Closure& closure, const providers::ReadSpec& spec,
+    std::shared_ptr<StorageResult> result) {
+  if (lanes_.storage == nullptr || result == nullptr || spec.fd < 0 || spec.memory == nullptr ||
+      spec.length == 0) {
+    return std::unexpected(WorkError::kInvalid);
+  }
+  TaskRecord* record = Record(task);
+  const std::optional<TaskView> view = tasks_.Describe(task);
+  if (record == nullptr || record->finished || !view || view->cancelled) {
+    return std::unexpected(WorkError::kClosed);
+  }
+  if (board_.available() == 0) {
+    return std::unexpected(NoMailboxEver() ? WorkError::kUnavailable : WorkError::kBusy);
+  }
+  // The memory's lease before any lane can touch it, as a task's other
+  // work takes its own (Submit).
+  const auto acquired = catalog_.AcquireLease(closure);
+  if (!acquired) {
+    return std::unexpected(ErrorOf(acquired.error()));
+  }
+  base::Check(catalog_.RecordUse(*acquired, turn_).has_value(), "recording a fresh lease's use");
+  base::Check(tasks_.PrepareOperation(task).has_value(), "an open task takes an operation");
+  *result = StorageResult{};
+  Operation& operation = Open(Kind::kStorage);
+  operation.route = Route::kStorage;
+  operation.task = task;
+  operation.lease = *acquired;
+  operation.read = ReadCommand{.operation = operation.id, .spec = spec};
+  operation.read.spec.background = false;
+  operation.storage = std::move(result);
+  ++record->waiting;
+  SetCritical(operation, true);
+  const OperationId id = operation.id;
   Publish(operation);
   return id;
 }
@@ -954,7 +990,7 @@ void Scheduler::RollBack(Operation& operation) {
   // started, through the same mailbox a lane would have used.
   base::Check(board_.Accept(operation.id, Acceptance::kNotStarted) == Published::kRecorded,
               "rolling back an operation a lane may have seen");
-  Conclude(operation, Outcome::kFailed, 0);
+  Conclude(operation, Outcome::kFailed, 0, /*started=*/false);
 }
 
 void Scheduler::Observe(const Observation& seen) {
@@ -967,7 +1003,7 @@ void Scheduler::Observe(const Observation& seen) {
     return;
   }
   if (seen.acceptance == Acceptance::kNotStarted) {
-    Conclude(*operation, Outcome::kFailed, 0);  // it never touched memory
+    Conclude(*operation, Outcome::kFailed, 0, /*started=*/false);  // it never touched memory
     return;
   }
   // Both halves first: a completion that came before its acceptance waits.
@@ -981,7 +1017,7 @@ void Scheduler::Observe(const Observation& seen) {
   Conclude(*operation, seen.terminal->outcome, seen.terminal->bytes);
 }
 
-void Scheduler::Conclude(Operation& operation, Outcome outcome, std::uint64_t bytes) {
+void Scheduler::Conclude(Operation& operation, Outcome outcome, std::uint64_t bytes, bool started) {
   // The board must agree the operation is reconciled before anything it
   // holds is released: a contradiction that landed since the harvest keeps
   // the mailbox open, and the operation is quarantined instead.
@@ -993,7 +1029,12 @@ void Scheduler::Conclude(Operation& operation, Outcome outcome, std::uint64_t by
   SetCritical(operation, false);
   const Kind kind = operation.kind;
   const catalog::ExtentId extent = operation.extent;
-  if (kind == Kind::kDevice || kind == Kind::kCpu || kind == Kind::kBacking) {
+  if (TaskWork(kind)) {
+    if (operation.storage != nullptr) {
+      // Told before the task is woken: it reads this when it next steps.
+      *operation.storage =
+          StorageResult{.concluded = true, .started = started, .outcome = outcome, .bytes = bytes};
+    }
     const catalog::LeaseId held = operation.held;
     if (!held.valid()) {
       base::Check(catalog_.ReleaseLease(operation.lease).has_value(),
@@ -1042,7 +1083,9 @@ void Scheduler::Quarantine(Operation& operation, Fault fault) {
     case Kind::kDevice:
     case Kind::kCpu:
     case Kind::kBacking:
+    case Kind::kStorage:
       // The lease and the task's hold stay: nothing it touched is reused.
+      if (operation.storage != nullptr) operation.storage->unproven = true;
       Wake(operation.task, true);
       return;
   }

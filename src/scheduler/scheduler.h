@@ -542,6 +542,10 @@ struct SchedulerStats {
   // Write-backs that wrote nothing (EvictOptions::unchanged), and their bytes.
   std::uint64_t unchanged_writebacks = 0;
   std::uint64_t unchanged_writeback_bytes = 0;
+  // Write-backs that write their place, and their bytes, as begun (one
+  // that fails later still counts).
+  std::uint64_t writebacks = 0;
+  std::uint64_t writeback_bytes = 0;
   // Reads that started while their source's file (PageSource::file) was
   // closed: each read nothing and failed its load.
   std::uint64_t closed_file_reads = 0;
@@ -743,8 +747,12 @@ class Scheduler {
   friend class TaskContext;
 
   // What an operation is: a stage of a page-in, the unmap of an eviction,
-  // or a task's device or CPU work.
-  enum class Kind : std::uint8_t { kLoad, kEvict, kDevice, kCpu, kBacking };
+  // or a task's device, CPU, VMM or host-file (storage) work.
+  enum class Kind : std::uint8_t { kLoad, kEvict, kDevice, kCpu, kBacking, kStorage };
+  static bool TaskWork(Kind kind) {
+    return kind == Kind::kDevice || kind == Kind::kCpu || kind == Kind::kBacking ||
+           kind == Kind::kStorage;
+  }
   // The lane an operation's command goes to.
   enum class Route : std::uint8_t { kStorage, kDevice, kCpu, kBacking, kCopy };
   static constexpr std::size_t kRoutes = 5;
@@ -875,6 +883,8 @@ class Scheduler {
     ReadCommand read;
     DeviceCommand device;
     CpuCommand job;
+    // A task's host-file transfer: where its result goes (kStorage).
+    std::shared_ptr<StorageResult> storage;
   };
 
   static WorkError ErrorOf(catalog::CatalogError error);
@@ -906,6 +916,9 @@ class Scheduler {
   std::expected<OperationId, WorkError> Submit(TaskId task, const catalog::Closure* closure,
                                                catalog::LeaseId held, Kind kind,
                                                DeviceCommand& device, CpuJob& job);
+  std::expected<OperationId, WorkError> SubmitStorage(TaskId task, const catalog::Closure& closure,
+                                                      const providers::ReadSpec& spec,
+                                                      std::shared_ptr<StorageResult> result);
   std::expected<Readiness, WorkError> Evict(TaskId task, catalog::ExtentId extent,
                                             const EvictOptions& options);
   // Requests' leases.
@@ -995,7 +1008,8 @@ class Scheduler {
   void Withdraw(TaskId task);
   void RollBack(Operation& operation);
   void Observe(const Observation& seen);
-  void Conclude(Operation& operation, Outcome outcome, std::uint64_t bytes);
+  // `started` false: it never touched memory (refused, or rolled back).
+  void Conclude(Operation& operation, Outcome outcome, std::uint64_t bytes, bool started = true);
   void Quarantine(Operation& operation, Fault fault);
   void SetCritical(Operation& operation, bool critical);
 
@@ -1125,6 +1139,17 @@ class TaskContext {
   std::expected<OperationId, WorkError> SubmitCpu(const catalog::Closure& closure, CpuJob job) {
     DeviceCommand none;
     return scheduler_.Submit(task_, &closure, {}, Scheduler::Kind::kCpu, none, job);
+  }
+  // A host-file transfer on the storage lane (M6 R5b2e): `spec` (a read
+  // or, `kind` kWrite, a write) between the file and memory `closure`'s
+  // lease protects (pinned staging) until the operation concludes. Its
+  // result goes to `result` before the task is woken (StorageResult); a
+  // failure shows in TakeFailure too. An unproven end keeps the lease and
+  // the task's hold, as any quarantined operation's.
+  std::expected<OperationId, WorkError> SubmitStorage(const catalog::Closure& closure,
+                                                      const providers::ReadSpec& spec,
+                                                      std::shared_ptr<StorageResult> result) {
+    return scheduler_.SubmitStorage(task_, closure, spec, std::move(result));
   }
 
   // A request's lease (the header's list). Leases a materialized closure,

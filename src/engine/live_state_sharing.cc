@@ -919,6 +919,16 @@ std::expected<bool, std::string> LiveState::Guard(PagedNode& node, std::span<con
   return true;
 }
 
+std::vector<ExtentId> LiveState::mapped_blocks() const {
+  std::vector<ExtentId> out;
+  for (const Region& r : regions_) {
+    for (const auto& alias : r.aliases) {
+      if (alias.block.valid()) out.push_back(alias.block);
+    }
+  }
+  return out;
+}
+
 LiveState::Status LiveState::Unshare(PagedNode& node, std::uint32_t stream, SpillTrack* track) {
   if (auto usable = Usable(); !usable) return usable;
   std::vector<At> all;

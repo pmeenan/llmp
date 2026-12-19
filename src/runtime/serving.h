@@ -79,6 +79,7 @@
 #include "engine/component_source.h"
 #include "engine/decoding.h"
 #include "engine/execution_contract.h"
+#include "engine/file_transfers.h"
 #include "engine/host_buffer.h"
 #include "engine/injected_rows.h"
 #include "engine/live_state.h"
@@ -1731,11 +1732,15 @@ class Llm : public Served {
   // entries are dropped, never spilled). `ended` ends the retention entries
   // whose store entry the store ended (a failed write, a corrupt read).
   using StoreEndedHook = std::function<void(std::uint64_t store, MissReason reason)>;
+  // `io`: the pinned staging slots the spill's writes and the restore's
+  // reads go through on the node's storage lane (R5b2e; null: none, and
+  // every entry is dropped instead).
   void set_entry_store(spill::SpillStore* store, memory::SpillWriteBudget* budget,
-                       StoreEndedHook ended) {
+                       StoreEndedHook ended, engine::FileTransfers* io) {
     entry_store_ = store;
     entry_writes_ = budget;
     store_ended_ = std::move(ended);
+    entry_io_ = io;
   }
   bool has_entry_store() const { return entry_store_ != nullptr && static_cast<bool>(runner_); }
   // Spilling the retained entry whose claim `claim` holds its whole state
@@ -1743,7 +1748,9 @@ class Llm : public Served {
   // block known there (written by an earlier spill, or restored from it
   // unchanged since) written no more, the rest charged to the write budget
   // (all or nothing) and written through pinned staging with direct I/O,
-  // each slot's XXH3-128 recorded. `meta` describes the entry
+  // each slot's XXH3-128 recorded (R5b2e: on the storage lane, several
+  // slots in flight, the claim held until every write retired). `meta`
+  // describes the entry
   // (EncodeEntryMeta; its count and blocks filled here). The store's entry
   // on success; otherwise why not (write budget, spill full, evicted for
   // a failure), the store keeping nothing of it.
@@ -1758,14 +1765,16 @@ class Llm : public Served {
   // on the store (SpillStore::Hold: making room never frees one it
   // claims), sizing what it would write (`held.new_bytes`: blocks not
   // already bound to a valid slot) and read back (`read_bytes`, every
-  // block); Write then spills it (its holds released), Abandon releases
-  // them unwritten. A plan does not outlive the driver turn it was made in.
+  // block); Write then spills it (its holds released once the store took
+  // its references). A plan is move-only and its holds are released when
+  // it goes (spill::Holding, R5b2e), written or not. A plan does not
+  // outlive the driver turn it was made in.
   struct EntrySpillPlan {
     spill::EntrySpec spec;
     std::vector<engine::SlotLifecycle::EntryExtent> shared;
     std::vector<engine::SlotLifecycle::EntryExtent> privates;
     engine::SlotLifecycle::EntryRestore keep;
-    spill::SpillStore::Held held;
+    spill::Holding held;
     std::uint64_t read_bytes = 0;
     bool stopped = false;  // a staging copy's end unproven: nothing more written
     std::string why;
@@ -1775,11 +1784,10 @@ class Llm : public Served {
                                                                std::int64_t used_unix_ms,
                                                                EntryMeta meta);
   EntrySpillResult WriteEntrySpill(EntrySpillPlan plan);
-  void AbandonEntrySpill(EntrySpillPlan& plan);
-  // The entry spill's file transfers (a test seam: a short read or a
-  // failed write injected; platform::TransferDirectFile when unset).
-  using EntryTransferHook = std::function<std::expected<void, int>(
-      int fd, std::uint64_t offset, std::span<std::byte> bytes, bool write)>;
+  // A test seam on the entry I/O (R5b2e): the descriptor each transfer of
+  // `fd` uses (a write made to fail on a read-only descriptor, say); the
+  // store's own when unset.
+  using EntryTransferHook = std::function<int(int fd, bool write)>;
   void set_entry_transfer(EntryTransferHook hook) { entry_transfer_ = std::move(hook); }
   // Spilled entries restored into a branch (R5b2c), and of them partial
   // prefixes (fewer positions than the entry's count).
@@ -2578,8 +2586,10 @@ class Llm : public Served {
   memory::SpillWriteBudget* entry_writes_ = nullptr;
   StoreEndedHook store_ended_;
   EntryTransferHook entry_transfer_;
-  std::expected<void, int> EntryTransfer(int fd, std::uint64_t offset, std::span<std::byte> bytes,
-                                         bool write);
+  engine::FileTransfers* entry_io_ = nullptr;
+  int EntryFd(int fd, bool write) const {
+    return entry_transfer_ ? entry_transfer_(fd, write) : fd;
+  }
   std::uint64_t entry_restores_ = 0;
   std::uint64_t partial_entry_restores_ = 0;
   // Whole blocks restored from the store (R5b2c): each catalog extent's
@@ -3741,6 +3751,10 @@ class Server {
   std::uint64_t spill_budget_ = 0;
   memory::SpillWriteBudget spill_writes_;
   std::unique_ptr<spill::SpillStore> entry_store_;
+  // The entry store's I/O staging on the storage lane (R5b2e): a few
+  // pinned slots set apart at start, shared by the models' spills and
+  // restores (one at a time: the driver's).
+  std::unique_ptr<engine::FileTransfers> entry_io_;
   Clock::time_point next_entry_persist_;
   Clock::time_point next_maintenance_;
   // When the shared budget was last lent back to a refused state growth

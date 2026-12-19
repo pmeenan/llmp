@@ -279,8 +279,7 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
         // deleted) for it (`spill full`, as a write that cannot complete).
         Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
                         owner.name(), e->length(), plan->why));
-        owner.AbandonEntrySpill(*plan);
-        reason = MissReason::kSpillFull;
+        reason = MissReason::kSpillFull;  // its holds go with the plan
       } else {
         // Gated on what it newly writes (R5b2d): the blocks not already
         // bound to a valid slot (a re-eviction mostly bound to its slots
@@ -309,13 +308,12 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
           // (one that writes nothing asks no room).
           refused = MissReason::kSpillFull;
         } else if (retention->index().Get(v.id) == nullptr) {
-          // Ended while room was made (a deletion's hooks): nothing to spill.
-          owner.AbandonEntrySpill(*plan);
+          // Ended while room was made (a deletion's hooks): nothing to
+          // spill (its holds go with the plan).
           continue;
         }
         if (refused) {
-          owner.AbandonEntrySpill(*plan);
-          reason = *refused;
+          reason = *refused;  // its holds go with the plan
         } else {
           const auto result = owner.WriteEntrySpill(std::move(*plan));
           if (result.store != 0 && retention->Spilled(v.id, result.store)) {

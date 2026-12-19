@@ -54,6 +54,20 @@ struct CancelRead {
 };
 using StorageCommand = std::variant<ReadCommand, CancelRead>;
 
+// A task's host-file transfer on the storage lane (M6 R5b2e,
+// TaskContext::SubmitStorage): what became of it, written on the
+// scheduler's thread when the operation concludes, before its task is
+// woken. `started` false: no lane took it, or the lane refused it (it
+// never touched the file or the memory). An operation quarantined (no
+// completion proved its end) sets `unproven` instead and keeps its lease.
+struct StorageResult {
+  bool concluded = false;
+  bool started = false;
+  bool unproven = false;
+  Outcome outcome = Outcome::kFailed;
+  std::uint64_t bytes = 0;  // moved, which may be fewer than asked
+};
+
 // Device submission lane: copies queued in order on one of the lane's
 // streams, then a fence after them, which the device completion lane
 // watches. A `zero` copy zeroes `size` bytes at `destination` and reads

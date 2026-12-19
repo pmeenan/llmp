@@ -964,6 +964,10 @@ std::expected<Readiness, WorkError> Scheduler::Evict(TaskId task, catalog::Exten
     ++stats_.unchanged_writebacks;
     stats_.unchanged_writeback_bytes += place.read.length;
   }
+  if (writes) {
+    ++stats_.writebacks;
+    stats_.writeback_bytes += place.read.length;
+  }
   if (writes && place.landed) {
     eviction.stage = EvictStage::kSlot;
     ProceedEviction(extent);  // last: it may settle the eviction at once

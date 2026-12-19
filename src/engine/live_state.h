@@ -388,6 +388,8 @@ class LiveState {
                                                    std::span<const catalog::ExtentId> unchanged,
                                                    std::span<const catalog::ClaimId> own) const;
   bool aliased() const;
+  // The blocks mapped here from other branches (their home extents).
+  std::vector<catalog::ExtentId> mapped_blocks() const;
   bool Maps(catalog::ExtentId block) const;
   // Whether any of `blocks` (sorted) is mapped here.
   bool MapsAny(std::span<const catalog::ExtentId> blocks) const;

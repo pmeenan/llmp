@@ -652,6 +652,15 @@ class SlotLifecycle {
 
   std::expected<Slot*, std::string> Find(std::uint32_t slot);
   std::expected<const Slot*, std::string> Find(std::uint32_t slot) const;
+  // Spill's (M6 R5b2e): the blocks slot `index` unmapped (by stage) whose
+  // home is a spilled slot's own extent that no holder keeps any more,
+  // written back to that slot's spill file and released.
+  Status ReleaseOrphanedHomes(std::uint32_t index,
+                              std::span<const std::vector<catalog::ExtentId>> unmapped);
+  // Of the blocks slot `index` maps (by stage), those whose home is a
+  // spilled slot's own extent.
+  std::vector<catalog::ExtentId> SpilledHomes(
+      std::uint32_t index, std::span<const std::vector<catalog::ExtentId>> mapped) const;
   std::vector<LiveState*> AllStates();
   static std::vector<LiveState*> StatesOf(Slot& slot);
   // The execution closure and every extent of `slot`'s stages, protected

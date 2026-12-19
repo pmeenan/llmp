@@ -27,9 +27,9 @@
 #include <utility>
 #include <vector>
 
+#include "engine/file_transfers.h"
 #include "llm_fixture.h"
 #include "memory/spill_budget.h"
-#include "platform/direct_io.h"
 #include "runtime/entry_meta.h"
 #include "runtime/retention_index.h"
 #include "runtime/serving_support.h"
@@ -68,13 +68,20 @@ class EntrySpillTest : public LlmFixture {
     budget_.emplace(
         SpillBudgetSettings{.burst_bytes = std::uint64_t{1} << 40U, .refill_bytes_per_second = 1.0},
         SpillWriteBudget::Clock::now());
-    llm_->set_entry_store(store_.get(), &*budget_, [this](std::uint64_t id, MissReason why) {
-      ended_.emplace_back(id, why);
-    });
+    io_ = std::make_unique<en::FileTransfers>(*node_);
+    ASSERT_TRUE(io_->Open(kSlots, kExtent));
+    UseTransfers(*io_);
+  }
+  void UseTransfers(en::FileTransfers& io) {
+    llm_->set_entry_store(
+        store_.get(), &*budget_,
+        [this](std::uint64_t id, MissReason why) { ended_.emplace_back(id, why); }, &io);
   }
   void TearDown() override {
     if (node_ != nullptr) DropClaims();
-    if (llm_ != nullptr) llm_->set_entry_store(nullptr, nullptr, {});
+    if (llm_ != nullptr) llm_->set_entry_store(nullptr, nullptr, {}, nullptr);
+    one_.reset();
+    io_.reset();
     store_.reset();
     if (dir_ >= 0) ::close(dir_);
     LlmFixture::TearDown();
@@ -137,8 +144,11 @@ class EntrySpillTest : public LlmFixture {
   std::uint64_t Available() { return budget_->Available(SpillWriteBudget::Clock::now()); }
   fs::path Slab() const { return store_root_ / "entries" / "slab-0.spill"; }
 
+  static constexpr std::uint32_t kSlots = 8;
   fs::path store_root_;
   int dir_ = -1;
+  std::unique_ptr<en::FileTransfers> io_;
+  std::unique_ptr<en::FileTransfers> one_;  // a single staging slot
   std::unique_ptr<spill::SpillStore> store_;
   std::optional<SpillWriteBudget> budget_;
   std::vector<std::pair<std::uint64_t, MissReason>> ended_;
@@ -168,8 +178,12 @@ TEST_F(EntrySpillTest, AnEntrySpillsRestoresAndIsSizedByItsNewBlocks) {
   ASSERT_TRUE(again.has_value()) << again.error();
   EXPECT_EQ(again->held.new_bytes, again->privates.size() * kExtent)
       << "its shared blocks are on the store";
-  llm_->AbandonEntrySpill(*again);
+  const std::uint64_t again_new_bytes = again->held.new_bytes;
+  again = std::unexpected("abandoned");  // its holds released as it goes (spill::Holding)
   EXPECT_EQ(store_->used_bytes(), blocks * kExtent) << "an abandoned plan changes nothing";
+  auto third = Prepare(claim, tokens);
+  ASSERT_TRUE(third.has_value()) << third.error();
+  EXPECT_EQ(third->held.new_bytes, again_new_bytes) << "the abandoned plan held nothing more";
 
   const std::uint64_t restores = llm_->entry_restores();
   EXPECT_EQ(Resume(tokens, first.store), kTokens);
@@ -287,41 +301,79 @@ TEST_F(EntrySpillTest, AShortReadOrAChangedSlotIsRefusedBeforeUse) {
   }
 }
 
-// A write that fails: nothing published, the entry dropped (`spill full`);
-// one that fails after others succeeded keeps their charge and the failed
-// one's (it may have written some), refunds the writes never started, and
-// counts only the writes retired whole.
+// A write that fails (here on a read-only descriptor, through the storage
+// lane): nothing published, the entry dropped (`spill full`); the charge
+// of every write that started is kept (a failed one may have written some),
+// the writes never started are refunded, and only writes retired whole
+// count. With one staging slot the first failure stops the rest; with
+// several, the writes already in flight retire first (their charge kept,
+// whole ones counted written), nothing of them published.
 TEST_F(EntrySpillTest, AWriteThatFailsPublishesNothingAndRefundsWhatNeverStarted) {
   const auto tokens = Prompt(kTokens, 10);
   const rt::StateHandle claim = Publish(tokens);
-  for (const std::uint64_t fail_at : {std::uint64_t{0}, std::uint64_t{1}}) {
-    SCOPED_TRACE(fail_at == 0 ? "the first write fails" : "a later write fails");
-    auto plan = Prepare(claim, tokens);
-    ASSERT_TRUE(plan.has_value()) << plan.error();
-    const std::uint64_t blocks = plan->shared.size() + plan->privates.size();
-    ASSERT_GE(blocks, 3U);
-    std::uint64_t writes = 0;
-    llm_->set_entry_transfer([&](int fd, std::uint64_t offset, std::span<std::byte> bytes,
-                                 bool write) -> std::expected<void, int> {
-      if (write && writes++ == fail_at) return std::unexpected(EIO);
-      return llmp::platform::TransferDirectFile(fd, offset, bytes, write);
-    });
-    const std::uint64_t before = Available();
-    const std::uint64_t written_before = budget_->written_bytes();
-    const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
-    llm_->set_entry_transfer({});
-    EXPECT_EQ(spilled.store, 0U);
-    EXPECT_EQ(spilled.refused, MissReason::kSpillFull);
-    EXPECT_EQ(spilled.written, fail_at * kExtent);
-    EXPECT_TRUE(store_->entries().empty()) << "nothing published";
-    EXPECT_EQ(store_->used_bytes(), 0U);
-    EXPECT_EQ(budget_->written_bytes() - written_before, fail_at * kExtent)
-        << "only writes retired whole count";
-    // Charged: the writes that ran (done or failed); refunded: the rest.
-    const std::uint64_t charged = (fail_at + 1) * kExtent;
-    EXPECT_NEAR(static_cast<double>(before - Available()), static_cast<double>(charged), 4096.0);
+  one_ = std::make_unique<en::FileTransfers>(*node_);
+  ASSERT_TRUE(one_->Open(1, kExtent));
+  for (const bool single : {true, false}) {
+    UseTransfers(single ? *one_ : *io_);
+    for (const std::uint64_t fail_at : {std::uint64_t{0}, std::uint64_t{1}}) {
+      SCOPED_TRACE(std::string(single ? "one slot, " : "several slots, ") +
+                   (fail_at == 0 ? "the first write fails" : "a later write fails"));
+      auto plan = Prepare(claim, tokens);
+      ASSERT_TRUE(plan.has_value()) << plan.error();
+      const std::uint64_t blocks = plan->shared.size() + plan->privates.size();
+      ASSERT_GE(blocks, 3U);
+      std::uint64_t started = 0;
+      int read_only = -1;
+      llm_->set_entry_transfer([&](int fd, bool write) {
+        if (!write || started++ != fail_at) return fd;
+        read_only = ::open(Slab().c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        return read_only;  // the write fails at the lane (EBADF)
+      });
+      const std::uint64_t before = Available();
+      const std::uint64_t written_before = budget_->written_bytes();
+      const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+      llm_->set_entry_transfer({});
+      if (read_only >= 0) ::close(read_only);
+      ASSERT_GE(read_only, 0);
+      EXPECT_EQ(spilled.store, 0U);
+      EXPECT_EQ(spilled.refused, MissReason::kSpillFull);
+      if (single) {
+        EXPECT_EQ(started, fail_at + 1) << "the failure stops the rest";
+      } else {
+        EXPECT_EQ(started, blocks) << "every write in flight together";
+      }
+      const std::uint64_t whole = (started - 1) * kExtent;
+      EXPECT_EQ(spilled.written, whole);
+      EXPECT_TRUE(store_->entries().empty()) << "nothing published";
+      EXPECT_EQ(store_->used_bytes(), 0U);
+      EXPECT_EQ(store_->outstanding(), 0U) << "every write retired";
+      EXPECT_EQ(budget_->written_bytes() - written_before, whole)
+          << "only writes retired whole count";
+      // Charged: the writes that ran (done or failed); refunded: the rest.
+      EXPECT_NEAR(static_cast<double>(before - Available()), static_cast<double>(started * kExtent),
+                  4096.0);
+    }
   }
   EXPECT_TRUE(ended_.empty()) << "no other entry used its slots";
+}
+
+// The entry's restore through one staging slot (each read waited before
+// the next starts) gives what the pipelined restore gives.
+TEST_F(EntrySpillTest, ARestoreThroughOneSlotIsTheSame) {
+  const auto tokens = Prompt(kTokens, 12);
+  auto plan = Prepare(Publish(tokens), tokens);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  one_ = std::make_unique<en::FileTransfers>(*node_);
+  ASSERT_TRUE(one_->Open(1, kExtent));
+  UseTransfers(*one_);
+  const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+  ASSERT_NE(spilled.store, 0U);
+  EXPECT_EQ(one_->started(), spilled.written / kExtent) << "one transfer a block";
+  const std::uint64_t restores = llm_->entry_restores();
+  EXPECT_EQ(Resume(tokens, spilled.store), kTokens);
+  EXPECT_EQ(llm_->entry_restores(), restores + 1);
+  EXPECT_EQ(store_->outstanding(), 0U) << "every read ended";
+  EXPECT_TRUE(ended_.empty());
 }
 
 }  // namespace

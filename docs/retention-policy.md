@@ -649,11 +649,11 @@ with a lineage are its shared part, keyed (incarnation, lineage, content
 generation) so another entry claiming the same block unchanged writes it
 no more, the rest (its partial tail) its private part; `BeginSpill`
 charges the new slots to the write budget all or nothing (`write budget`,
-`spill full`), and each is copied device to host through the node's
-pinned checkpoint staging and written with direct I/O, its XXH3-128
-recorded (a private block's rows at or past the entry's length, which a
+`spill full`), and each is copied device to host into a slot of the
+entry transfers' pinned staging and written by the storage lane (M6
+R5b2e, below), its XXH3-128 recorded (a private block's rows at or past the entry's length, which a
 later turn of its branch may have written in place, zeroed first: only
-what `ForkCopies` keeps at that length is written, as the restore keeps); the first failure ends the spill (`spill full`). The entry's
+what `ForkCopies` keeps at that length is written, as the restore keeps); the first failure ends the spill (`spill full`): no write starts after it, the slots never started refund their charge, and those that ran keep theirs. The entry's
 description (`EntryMeta`, `runtime/entry_meta.h`: class, domain, restore
 points, input end, scope, affinity, its blocks' region indices) rides in
 the store's record (`meta`, record version 3). The retention entry then
@@ -694,8 +694,9 @@ room asked of `S_spill` count only those, and a re-eviction mostly bound
 to its slots is neither refused for nor deletes other spills for bytes it
 never writes; a held slot frees for no one while room is made (the
 entry that shares it ending credits nothing, `FreedInOrder`), and the
-holds end once `BeginSpill` took its references (or the spill was
-refused: `AbandonEntrySpill`). It asks the write budget first, then makes
+holds end once `BeginSpill` took its references or the plan is dropped
+(M6 R5b2e: `spill::Holding`, a move-only guard in the plan, so no exit
+path can leave a hold behind). It asks the write budget first, then makes
 room as a conversation's spill does
 (`KeepWithinSpillBudget` with the caller's view, so a swap's or an
 eviction's write-backs to come count and the incoming model's spills are
@@ -745,16 +746,67 @@ block-aligned re-spill that writes nothing kept with writes disabled),
 `SpillStore` (`Hold`), `EntrySpillGpu` (a re-eviction gated on its new
 blocks alone; an entry of another layout deleted at startup; an entry's
 room-making during an eviction deleting an older charged conversation,
-its charge given back and not counted written).
+its charge given back and not counted written). M6 R5b2e:
+`SchedulerTest` (a task's file transfer: its lease held while it runs,
+an I/O error, a bad descriptor and a closed lane reported as such),
+`EntrySpillTest` through one staging slot and several (a write failing
+on a real descriptor, first or after others), `ForkSlotTest` (the last
+fork's spill releases the spilled source's blocks).
 
-Not yet (R5b2e): D-105's per-slot conversations onto the same store (a
-shared block written once across a slot and an entry; with it
-`SourceChange::kSpilled` moving the entries resting on a spilled branch
-onto the store's blocks), the R5b2a residuals (shared blocks credited to
-no holder in spill sizing; blocks left resident after a source's last
-fork spilling), and the entry I/O on the storage lane (it runs on the
-driver thread between jobs, as a turn checkpoint's does: the lane takes
-only the scheduler's operations' reads today). The `M_state` cap's
+**As built: entry I/O on the storage lane (M6 R5b2e).** An entry's
+spill and restore move their bytes on the node's storage lane (D-034
+direct I/O, D-048 completion) through `engine::FileTransfers`: eight
+slots of pinned staging, each one store slot big (a judgement default,
+set apart at the runtime's start beside the checkpoint staging and
+cataloged `kStaging`, so a budget full of reclaimable state never
+starves a spill made to relieve it). Each transfer is a task program
+whose storage operation (`TaskContext::SubmitStorage`, operation kind
+`kStorage`, a `StorageResult` the scheduler fills at its conclusion)
+leases its slot until the lane proves its end. The driver copies a
+block into a free slot, hashes it and starts its write, then the next,
+waiting only for a slot it needs again (that write then retires: done
+publishes on `FinishWrite`, failed or short punches, never started
+refunds) and finally for every write still in flight; the entry's claim
+(its source blocks) is held until the last one retired, and only then
+does the entry publish. A restore issues its reads ahead, one a slot in
+the reused prefix's footprint order, and checks each slot's digest
+before its device copy. A transfer whose end is never proven keeps its
+program, lease and slot to the process's end (the operation is
+quarantined; the driver's wait is the hang ladder's, D-102), so its
+range is never reused; a device copy into or out of a slot that did not
+finish loses the slot (`Lose`, the node's quarantine). No wait runs
+under the catalog's or scheduler's lock (D-007). The driver still waits
+for the transfers inside the take (reclaim and a swap need the memory
+at once, so nothing asks for the take to return earlier); the
+pipelining overlaps each block's device copy and hash with the previous
+writes. Measured on GB10 (`spark`, one exclusive job, Llama 3.2 1B
+Q4_K_M at 63,048 tokens, 1,984 MiB written, two runs an arm
+interleaved): the take stalls the driver 477–506 ms against 558–566 ms
+before (about 4 GiB/s, the write bandwidth: only the copy and hash
+overlap), and the next turn with its restore takes 326–342 ms against
+544 ms (`EntryStallGpu`, disabled, run by hand).
+
+Spill sizing (R5b2a residuals, R5b2e): a spilling slot's blocks whose
+home is another, already spilled slot's own extent (any region), and
+which nothing else holds but the slot's own entries' claims (dropped
+before its spill, counted per block as its own blocks' are), are
+credited to it (`SlotLifecycle::SizeSpill`), and its `Spill` releases
+them (`ReleaseOrphanedHomes`), so the last fork of a spilled source no
+longer leaves the source's blocks resident with no holder. One its
+home's spill file holds (the catalog's saved generation is current: a
+spilled branch writes nothing, and a fork copies a shared block before
+writing it) is released unchanged, neither written nor charged; one its
+home's spill left unsaved (changed since the file held it, `LeaveShared`)
+is written back first and charged to the write budget (D-055: every
+spill write on the budget, none twice).
+
+Not yet (R5b2f): D-105's per-slot conversations onto the same store (a
+shared block written once across a slot and an entry; one durable
+format; with it `SourceChange::kSpilled` moving the entries resting on a
+spilled branch onto the store's blocks, and the per-slot spill files
+retired), and the plan-time half of the first R5b2a residual (a block
+shared by two resident holders is credited to neither when both spill
+in one take: a group credit, as entry groups have). The `M_state` cap's
 victims are still dropped (`evicted`): the cap trims resident state at
 publication, outside pressure, where the write budget writes nothing.
 
