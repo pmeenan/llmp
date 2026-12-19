@@ -800,15 +800,102 @@ home's spill left unsaved (changed since the file held it, `LeaveShared`)
 is written back first and charged to the write budget (D-055: every
 spill write on the budget, none twice).
 
-Not yet (R5b2f): D-105's per-slot conversations onto the same store (a
-shared block written once across a slot and an entry; one durable
-format; with it `SourceChange::kSpilled` moving the entries resting on a
-spilled branch onto the store's blocks, and the per-slot spill files
-retired), and the plan-time half of the first R5b2a residual (a block
-shared by two resident holders is credited to neither when both spill
-in one take: a group credit, as entry groups have). The `M_state` cap's
-victims are still dropped (`evicted`): the cap trims resident state at
-publication, outside pressure, where the write budget writes nothing.
+**As built: conversations that are their entry, on the store (M6
+R5b2f1).** An idle conversation whose whole state is the retained entry
+resting on it at its full length (`Llm::MovesOntoStore`: idle, settled
+and usable, one stage of per-position state only, its positions its
+history, no turn checkpoint, no continuation holding it; the entry the
+longest resting on its branch that owns its state and is within its idle
+cap, its tokens the branch's history, `ServingRetention::Resting`) moves
+onto the entry store instead of its slot's spill file
+(`Llm::SpillOntoStore`, `Server::ConversationOntoStore`): the entry is
+spilled as a taken entry is (`Server::SpillEntry`: the value gate on the
+blocks it newly writes, the write budget, room in `S_spill`; its whole
+blocks keyed, so a block another entry or fork already put on the store,
+or one restored from it unchanged, is written no more; a conversation
+that keeps its slot's file, restored from it after a swap's write-back
+or an earlier spill, goes only if the store writes no more than its
+file's spill would, its changed blocks: a block its file holds is never
+written again), then the branch's state is dropped with nothing written to its file (its other
+entries, prefixes of the one spilled, end `evicted`: a partial restore
+serves them) and its conversation is the store's entry: its next turn's
+admission finds the entry and restores it into whichever branch the
+turn runs on (`RestoreEntryFor`), and a restart keeps it through the
+store's record (`keep_across_restart`), not D-105's. A refusal changes
+nothing, and the slot's own spill follows under its own gates. It runs
+where a conversation is spilled for room or kept: the reclaim order's
+take of idle state, `SpillIdle` (the room a cohort asks of idle
+branches), the working set's release (`Server::ReleaseWorkingSet`), and a graceful stop's
+kept conversations; each asks it before its file's gates. Counted in
+`Llm::SpillStats::onto_store` and the store's entry stats.
+
+What stays on the per-slot files and D-105's record (R5b2f2, named, not
+retired): a conversation whose state no entry holds whole (drafter
+stages, whose counts are their own; snapshot or recurrent state, which
+resumes only at turn checkpoints, R5b3's entry forms), one with state
+past its last entry or none at all (a turn that retains nothing: a
+literal or media prompt, `retain` off, a cut-short turn), one a
+continuation holds (a paused request) or with turn checkpoints, a set
+aside cohort member (recomputed within its request), one whose kept
+slot file makes its file's spill the smaller write (above), a fork
+mapping blocks of a source spilled to its file (left resident to it,
+`LeaveShared`: its file spill releases them, `ReleaseOrphanedHomes`, and
+charges their write-back; a drop would leave them resident with no
+holder), and every
+conversation a swap's or eviction's write-back moves (`EvictPaged`, the
+swap's write-back: charged per model before anything moves, so a refused
+swap keeps every state resident; moving its conversations onto the store
+must happen at the swap's commit point with their write-back charges
+given back). Until these move, the two durable formats stay side by
+side: a conversation that goes to the store writes nothing to its file,
+and one that goes to its file leaves its entries resting on the branch
+(`kSpilled` drops their claims), writing nothing to the store. One block
+can still be written to both: a conversation forked from an entry that
+outlived its branch (R5b2b) and spilled to its file (one of those
+above; one that is its own entry goes to the store, its shared blocks
+keyed with the source's) writes the blocks it
+maps from that entry, which the entry's own spill writes to the store
+(or wrote already); that conversation moves onto the store with
+R5b2f2's forms. The plan-time half of the first R5b2a
+residual (a block shared by two resident holders is credited to neither
+when both spill in one take: a group credit, as entry groups have) is
+R5b2f2's too, as are these R5b2f1 review residuals: a cohort's room
+(`SpillForRoom`) prices a victim's spill as deleting nothing, but its
+move onto the store asks `KeepWithinSpillBudget`, which may delete older
+spills or store entries (least recently used first, only ones used
+before it); the move asks room with an empty `SpillView`, so the
+mover's own kept file counts in `S_spill` and other branches' kept
+files may be released before it (the drop frees it anyway); once
+`RetentionIndex::PublishPrefix` is wired into serving, a shared-prefix
+entry resting on the moved branch must be spilled too (its whole blocks
+already on the store), not ended, as the scope-bound continuation does
+not serve another scope; dropping a fork whose source spilled to its
+file (`ClearIdle`) leaves the source's blocks it alone kept resident with
+no holder (read from the code, not yet shown by a test); and no GPU test yet covers a conversation restored from its
+file (a swap's write-back) and then moved, the store-write bound proven
+on the fake backend only (`EntrySpillTest`).
+
+A caller whose store move was refused falls back to the slot's file
+alone (`Llm::SpillIdle(branch, /*try_store=*/false)`: the reclaim take,
+the working set's release, the graceful stop), never asking the store
+again: a write that failed part way keeps its started writes' charge,
+and a second attempt would spend it again (and its copies and hashing).
+
+The take does not return before its writes retire (R5b2f, the fourth
+item): every caller of an entry's or conversation's spill needs the
+memory, or the durability, at once. The reclaim order's take and a
+cohort's room are credited by the measured occupancy drop, which only a
+retired write's release makes; a swap and an eviction free the model's
+state before the incoming one loads; a graceful stop persists the
+store's records after its spills. The source blocks stay held until the
+last write retired (R5b2e), so a take returning early would free
+nothing, and none of these has work to overlap with it. A non-blocking
+take returns only if a caller appears that needs the memory later than
+the take (prefetching room ahead of a known switch, M9's).
+
+The `M_state` cap's victims are still dropped (`evicted`): the cap trims
+resident state at publication, outside pressure, where the write budget
+writes nothing.
 
 ## Bounds and defaults
 

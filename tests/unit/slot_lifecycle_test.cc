@@ -3144,8 +3144,13 @@ TEST_F(ForkSlotTest, TheLastForksSpillReleasesTheSpilledSourcesBlocks) {
   const std::uint64_t mapped = (Mapped(1, 0) + Mapped(1, 1)) * kExtent;
   ASSERT_GT(mapped, 0U);
   const std::uint64_t before_source = occupancy();
+  EXPECT_FALSE(slots().maps_spilled_home(1)) << "its source is resident";
   ASSERT_TRUE(slots().Spill(0));
   EXPECT_EQ(before_source - occupancy(), source_blocks - mapped) << "the fork's places keep them";
+  // R5b2f: so it is not moved onto the entry store (a drop would leave
+  // them resident with no holder); its file spill below releases them.
+  EXPECT_TRUE(slots().maps_spilled_home(1));
+  EXPECT_FALSE(slots().maps_spilled_home(0));
   const std::uint64_t fork_blocks = blocks_of(1);
   // Sized so (the residual's other half): the source's blocks it alone
   // keeps are credited to it, no longer to no one.
@@ -3188,6 +3193,7 @@ TEST_F(ForkSlotTest, TheLastForksSpillReleasesTheSpilledSourcesBlocks) {
       << "its own blocks, and the source's it unmapped, all released";
   EXPECT_EQ(stats_after->writeback_bytes - stats_before->writeback_bytes, sized->writes)
       << "written as sized";
+  EXPECT_FALSE(slots().maps_spilled_home(1)) << "spilled: it maps nothing";
   ASSERT_TRUE(slots().Restore(0));
   ASSERT_TRUE(slots().Restore(1));
   EXPECT_EQ(Read(0), expected) << "the source's blocks came back from its file";

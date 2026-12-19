@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -355,6 +356,254 @@ TEST_F(EntrySpillTest, AWriteThatFailsPublishesNothingAndRefundsWhatNeverStarted
     }
   }
   EXPECT_TRUE(ended_.empty()) << "no other entry used its slots";
+}
+
+// R5b2f: an idle conversation whose whole state is its entry's moves onto
+// the store in its branch's place (Llm::SpillOntoStore through the
+// server's hook, here the test's): the entry is spilled, the branch's
+// state dropped with nothing written to its slot's file, and its next
+// turn restores it from the store. A refusal changes nothing, and the
+// slot's own spill follows.
+TEST_F(EntrySpillTest, AConversationThatIsItsEntryMovesOntoTheStore) {
+  const auto tokens = Prompt(kTokens, 21);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  auto blocks = llm_->PublishBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  ASSERT_TRUE(blocks->own);
+  claims_.push_back(blocks->claim);
+  EXPECT_FALSE(llm_->MovesOntoStore(BranchAt(0))) << "no hook: the slot's file";
+  bool accept = false;
+  int asked = 0;
+  std::uint64_t stored = 0;
+  llm_->set_onto_store([&](rt::Llm::Branch& branch, std::uint64_t most) {
+    ++asked;
+    EXPECT_EQ(&branch, &BranchAt(0));
+    EXPECT_EQ(most, std::numeric_limits<std::uint64_t>::max()) << "it keeps no slot's file";
+    if (!accept) return false;
+    auto plan = Prepare(blocks->claim, tokens);
+    if (!plan) return false;
+    const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+    if (spilled.store == 0) return false;
+    stored = spilled.store;
+    DropClaims();  // the entry's claim, as ServingRetention::Spilled drops it
+    return true;
+  });
+  ASSERT_TRUE(llm_->MovesOntoStore(BranchAt(0)));
+  const auto before = llm_->spill_stats();
+  const std::uint64_t held = llm_->ResidentStateBytes(BranchAt(0));
+  ASSERT_NE(held, 0U);
+
+  // Refused: nothing changed, and the slot's file spill decides.
+  EXPECT_FALSE(llm_->SpillOntoStore(BranchAt(0)));
+  EXPECT_EQ(asked, 1);
+  EXPECT_EQ(llm_->ResidentStateBytes(BranchAt(0)), held);
+  EXPECT_EQ(store_->used_bytes(), 0U);
+
+  accept = true;
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());
+  EXPECT_EQ(asked, 2);
+  ASSERT_NE(stored, 0U);
+  const auto after = llm_->spill_stats();
+  EXPECT_EQ(after.onto_store, before.onto_store + 1);
+  EXPECT_EQ(after.spills, before.spills) << "its slot's file is not written";
+  EXPECT_EQ(after.spilled_bytes, before.spilled_bytes);
+  EXPECT_FALSE(BranchAt(0).spilled());
+  EXPECT_EQ(llm_->ResidentStateBytes(BranchAt(0)), 0U);
+  EXPECT_TRUE(BranchAt(0).history().empty()) << "its conversation is the store's entry";
+  EXPECT_NE(store_->used_bytes(), 0U);
+
+  // Its next turn restores it from the store (the entry's offer).
+  const std::uint64_t restores = llm_->entry_restores();
+  EXPECT_EQ(Resume(tokens, stored), kTokens);
+  EXPECT_EQ(llm_->entry_restores(), restores + 1);
+  EXPECT_TRUE(ended_.empty());
+  llm_->set_onto_store({});
+}
+
+// A conversation whose store spill is refused spills to its slot's file.
+TEST_F(EntrySpillTest, AConversationTheStoreRefusesSpillsToItsSlotsFile) {
+  const auto tokens = Prompt(kTokens, 22);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  int asked = 0;
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
+    ++asked;
+    return false;
+  });
+  const auto before = llm_->spill_stats();
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());
+  EXPECT_EQ(asked, 1);
+  EXPECT_EQ(llm_->spill_stats().spills, before.spills + 1);
+  EXPECT_EQ(llm_->spill_stats().onto_store, before.onto_store);
+  EXPECT_TRUE(BranchAt(0).spilled());
+  EXPECT_EQ(store_->used_bytes(), 0U);
+  llm_->set_onto_store({});
+}
+
+// Review (R5b2f1): a conversation restored from its slot's file (a swap's
+// write-back, an earlier spill) keeps that file; its next spill there
+// writes only its changed blocks, so the store is asked to write no more
+// than that (D-055: a block the file holds is never written again).
+TEST_F(EntrySpillTest, AConversationKeepingItsSlotsFileBoundsItsStoreWrites) {
+  const auto tokens = Prompt(kTokens, 23);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());
+  ASSERT_TRUE(BranchAt(0).spilled());
+  // The next turn restores it from its file, which it keeps, and appends.
+  auto longer = tokens;
+  const auto more = Prompt(40, 24);
+  longer.insert(longer.end(), more.begin(), more.end());
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(longer, 0, head, reused));
+  Close();
+  ASSERT_FALSE(BranchAt(0).spilled());
+  auto blocks = llm_->PublishBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  claims_.push_back(blocks->claim);
+  // Its entry's claim is its own (the server's ClaimsOf): not another
+  // holder its spill leaves out.
+  const rt::StateHandle claim = blocks->claim;
+  llm_->set_entry_claims(
+      [claim](const rt::Llm::Branch&) { return std::vector<rt::StateHandle>{claim}; });
+  const auto sizes = llm_->SpillSizesOf(BranchAt(0));
+  ASSERT_LT(sizes.writes, sizes.frees) << "its file holds its unchanged blocks";
+  std::uint64_t bound = 0;
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t most) {
+    bound = most;
+    return false;  // as the server refuses a store spill past it
+  });
+  ASSERT_TRUE(llm_->MovesOntoStore(BranchAt(0)));
+  EXPECT_FALSE(llm_->SpillOntoStore(BranchAt(0)));
+  EXPECT_EQ(bound, sizes.writes) << "no more than its file's spill writes";
+  // The whole state on the store would write more: the file decides.
+  auto plan = Prepare(blocks->claim, longer);
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+  EXPECT_GT(plan->held.new_bytes, bound);
+  EXPECT_GT(bound, 0U) << "its appended rows are written";
+  llm_->set_onto_store({});
+  llm_->set_entry_claims({});
+}
+
+// R5b2f review: a fork mapping blocks of a source spilled to its file
+// (left resident to the fork's places, LeaveShared) is not moved onto the
+// store: its drop would leave those blocks resident with no holder. Its
+// file spill releases them (ReleaseOrphanedHomes), every block it is
+// credited for freed.
+TEST_F(EntrySpillTest, AForkOfASpilledSourceSpillsToItsFileNotTheStore) {
+  const auto tokens = Prompt(kTokens, 25);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  auto longer = tokens;
+  const auto more = Prompt(40, 26);
+  longer.insert(longer.end(), more.begin(), more.end());
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(longer, 0, head, reused));
+  Close();
+  ASSERT_EQ(reused, kTokens) << "forked from its idle peer";
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0)).has_value());  // no hook: its file
+  ASSERT_TRUE(BranchAt(0).spilled());
+  int asked = 0;
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
+    ++asked;
+    return true;  // a store that takes anything (the branch's state then dropped)
+  });
+  EXPECT_FALSE(llm_->MovesOntoStore(BranchAt(1))) << "it maps the spilled source's blocks";
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node_->Call(
+        [&]() -> en::Status {
+          total = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+          return {};
+        },
+        "the test's occupancy"));
+    return total;
+  };
+  const auto sizes = llm_->SpillSizesOf(BranchAt(1));
+  const std::uint64_t before = occupancy();
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(1)).has_value());
+  EXPECT_EQ(asked, 0);
+  EXPECT_TRUE(BranchAt(1).spilled()) << "its slot's file";
+  EXPECT_EQ(before - occupancy(), sizes.frees)
+      << "its own blocks and the source's it alone kept, all released";
+  llm_->set_onto_store({});
+}
+
+// R5b2f review: a caller whose store move was refused (here a write that
+// failed part way, its started writes' charge kept) falls back to the
+// slot's file alone (SpillIdle's try_store false): the store is not asked
+// again, so the budget left for exactly the file's spill covers it.
+TEST_F(EntrySpillTest, AFailedStoreMoveFallsBackToTheFileAlone) {
+  const auto tokens = Prompt(kTokens, 27);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+  Close();
+  auto blocks = llm_->PublishBlocks(BranchAt(0));
+  ASSERT_TRUE(blocks.has_value()) << blocks.error();
+  claims_.push_back(blocks->claim);
+  const rt::StateHandle claim = blocks->claim;
+  llm_->set_entry_claims(
+      [claim](const rt::Llm::Branch&) { return std::vector<rt::StateHandle>{claim}; });
+  // The file's spill charged on the same budget as the store's writes.
+  llm_->set_spill_writes({.charge =
+                              [&](const rt::Llm::Branch&, std::uint64_t bytes, std::uint64_t) {
+                                return budget_->TryCharge(bytes, SpillWriteBudget::Clock::now());
+                              },
+                          .admits = {},
+                          .wrote = {},
+                          .pressure = {}});
+  int asked = 0;
+  std::uint64_t started = 0;
+  int read_only = -1;
+  llm_->set_onto_store([&](rt::Llm::Branch&, std::uint64_t) {
+    ++asked;
+    auto plan = Prepare(claim, tokens);
+    if (!plan) return false;
+    llm_->set_entry_transfer([&](int fd, bool write) {
+      if (!write || started++ != 1) return fd;
+      read_only = ::open(Slab().c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+      return read_only;  // the second write fails at the lane
+    });
+    const auto spilled = llm_->WriteEntrySpill(std::move(*plan));
+    llm_->set_entry_transfer({});
+    return spilled.store != 0;
+  });
+  // The caller's own store attempt (the reclaim take's, a release's, a
+  // graceful stop's): refused, its started writes charged.
+  const std::uint64_t level = Available();
+  EXPECT_FALSE(llm_->SpillOntoStore(BranchAt(0)));
+  if (read_only >= 0) ::close(read_only);
+  ASSERT_EQ(asked, 1);
+  ASSERT_GE(started, 2U);
+  EXPECT_LT(Available(), level) << "the failed write's charge is kept";
+  // Exactly the file's spill left in the budget.
+  const std::uint64_t file = llm_->SpillSizesOf(BranchAt(0)).writes;
+  ASSERT_GT(file, 0U);
+  ASSERT_TRUE(budget_->TryCharge(Available() - file, SpillWriteBudget::Clock::now()));
+  const auto before = llm_->spill_stats();
+  ASSERT_TRUE(llm_->SpillIdle(BranchAt(0), /*try_store=*/false).has_value());
+  EXPECT_EQ(asked, 1) << "the store is not asked again";
+  EXPECT_TRUE(BranchAt(0).spilled()) << "its file holds it, not dropped";
+  EXPECT_EQ(llm_->spill_stats().spills, before.spills + 1);
+  EXPECT_LT(Available(), kExtent) << "the file's spill spent what was left";
+  llm_->set_onto_store({});
+  llm_->set_spill_writes({});
+  llm_->set_entry_claims({});
 }
 
 // The entry's restore through one staging slot (each read waited before

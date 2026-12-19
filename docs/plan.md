@@ -1353,7 +1353,10 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       are gated on the bytes they newly write. R5b2e, 2026-12-19: their
       writes and reads run on the storage lane, pipelined through pinned
       staging slots, the entry published only once every write retired;
-      the per-slot conversations join the entry store in R5b2f.)*
+      R5b2f1, 2026-12-19: an idle conversation whose whole state is its
+      entry moves onto the entry store instead of its slot's file; the
+      rest of the per-slot conversations, and the per-slot files'
+      retirement, are R5b2f2.)*
 - [ ] Add the A→B→A workload and its regression thresholds to `check:spark`.
 - [ ] **Discrete GPU, secondary** (D-082; runs here on the single-node track
       ahead of M4 per D-144):

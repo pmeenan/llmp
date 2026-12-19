@@ -1687,6 +1687,117 @@ TEST_P(EntrySpillGpu, AnEntryTakenUnderPressureIsSpilledAndRestoredExactly) {
   EXPECT_EQ(b3.content, b.content) << "an adopted entry restores exactly";
 }
 
+// R5b2f: an idle conversation whose whole state is the entry resting on it
+// moves onto the entry store in its branch's place: its slot's spill file
+// is not written, the branch's state goes, and its next turn restores it
+// from the store and continues exactly as the resident state did; a
+// restart keeps it through the store's record (not D-105's).
+TEST_P(EntrySpillGpu, AnIdleConversationThatIsItsEntryMovesOntoTheStore) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_NE(server->entry_store(), nullptr);
+  const std::string first = LongMessage();
+  // The reference: the next turn on the first's resident state.
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  const auto request_b = Next(first, a.content);
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U);
+  // The same first turn again after an unrelated one (a fixed composition
+  // reproduces it): its entry rests on the branch at its whole length.
+  Capture hello;
+  ASSERT_TRUE(Run(Unrelated(), hello));
+  Capture a_again;
+  auto done_a_again = Run(Ask(first), a_again);
+  ASSERT_TRUE(done_a_again) << done_a_again.error().message;
+  ASSERT_EQ(a_again.content, a.content);
+  rt::Llm::Branch& branch = llm->default_branch();
+  ASSERT_TRUE(llm->MovesOntoStore(branch)) << "an idle conversation that is its entry";
+
+  rt::spill::SpillStore& store = *server->entry_store();
+  const std::uint64_t used_before = store.used_bytes();
+  const auto stats_before = llm->spill_stats();
+  const auto entries_before = Stats();
+  const auto spilled = llm->SpillIdle(branch);
+  ASSERT_TRUE(spilled) << spilled.error();
+  const auto moved = Stats();
+  Print("moved onto the store", moved);
+  EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store + 1);
+  EXPECT_EQ(llm->spill_stats().spills, stats_before.spills) << "its slot's file is not written";
+  EXPECT_FALSE(branch.spilled());
+  EXPECT_TRUE(branch.history().empty());
+  EXPECT_EQ(llm->ResidentStateBytes(branch), 0U);
+  EXPECT_EQ(moved.spilled, entries_before.spilled + 1);
+  EXPECT_EQ(moved.on_store, entries_before.on_store + 1);
+  EXPECT_GT(store.used_bytes(), used_before);
+
+  // Its next turn restores it from the store, exactly.
+  const std::uint64_t restores = llm->entry_restores();
+  Capture b2;
+  auto done_b2 = Run(request_b, b2);
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(llm->entry_restores(), restores + 1) << "restored from the store";
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content) << "the store's copy continues as the resident state did";
+
+  // A restart keeps it: the next process adopts the store's record (an
+  // unrelated turn first, so the branch's own conversation, kept by its
+  // slot's file since it retains nothing, is not the next turn's match).
+  Capture hello2;
+  ASSERT_TRUE(Run(Unrelated(), hello2));
+  Restart();
+  EXPECT_GE(Stats().adopted, 1U);
+  Capture b3;
+  auto done_b3 = Run(request_b, b3);
+  ASSERT_TRUE(done_b3) << done_b3.error().message;
+  EXPECT_EQ(llm->entry_restores(), 1U) << "restored from the adopted entry";
+  EXPECT_EQ(done_b3->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b3.content, b.content);
+}
+
+// R5b2f review: a graceful stop (Server::Persist) moves an idle
+// conversation that is its entry onto the store itself, its slot's file
+// not written, and the next process restores it from the store's record
+// exactly.
+TEST_P(EntrySpillGpu, AGracefulStopMovesAConversationThatIsItsEntryOntoTheStore) {
+  if (!Own()) GTEST_SKIP() << "entries of this layout rest on their branch (R5b3)";
+  ASSERT_NE(server->entry_store(), nullptr);
+  const std::string first = LongMessage();
+  Capture a;
+  auto done_a = Run(Ask(first), a);
+  ASSERT_TRUE(done_a) << done_a.error().message;
+  const auto request_b = Next(first, a.content);
+  Capture b;
+  auto done_b = Run(request_b, b);
+  ASSERT_TRUE(done_b) << done_b.error().message;
+  ASSERT_GT(done_b->cached_tokens, 0U);
+  Capture hello;
+  ASSERT_TRUE(Run(Unrelated(), hello));
+  Capture a_again;
+  ASSERT_TRUE(Run(Ask(first), a_again));
+  ASSERT_EQ(a_again.content, a.content);
+  rt::Llm::Branch& branch = llm->default_branch();
+  ASSERT_TRUE(llm->MovesOntoStore(branch));
+  const auto stats_before = llm->spill_stats();
+  const auto entries_before = Stats();
+  server->Persist(rt::Clock::now() + std::chrono::seconds(30), [] {});
+  EXPECT_EQ(llm->spill_stats().onto_store, stats_before.onto_store + 1) << "moved by the stop";
+  EXPECT_EQ(llm->spill_stats().spills, stats_before.spills) << "its slot's file is not written";
+  EXPECT_TRUE(branch.history().empty());
+  EXPECT_EQ(llm->ResidentStateBytes(branch), 0U);
+  EXPECT_EQ(Stats().on_store, entries_before.on_store + 1);
+  Restart();
+  EXPECT_GE(Stats().adopted, 1U);
+  Capture b2;
+  auto done_b2 = Run(request_b, b2);
+  ASSERT_TRUE(done_b2) << done_b2.error().message;
+  EXPECT_EQ(llm->entry_restores(), 1U) << "restored from the adopted entry";
+  EXPECT_EQ(done_b2->cached_tokens, done_b->cached_tokens);
+  EXPECT_EQ(b2.content, b.content);
+}
+
 // R5b2c review: a block restored from the store whose rows then change
 // (here a shorter prefix of the entry restored into the same branch, the
 // rest prefilled from another prompt) is written to the store again when

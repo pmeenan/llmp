@@ -2058,8 +2058,12 @@ that owns its state moves onto it under pressure, a hit restores it
 block by block (a partial prefix reads only its blocks), and entries
 kept across a restart are registered again at the start for a served
 artifact (retention-policy.md, "As built: entries on the entry store");
-the slots' conversations move onto it later (R5b2f), retiring the
-per-slot record. An entry's spill is gated on the blocks it newly
+since R5b2f1 an idle conversation whose whole state is the entry
+resting on it moves onto the store in its slot file's place when it
+spills (its next turn restores it from there, a restart keeps it by the
+store's record), and the other conversations keep D-105's per-slot
+files and record until R5b2f2 moves them too (retention-policy.md, "As
+built: conversations that are their entry, on the store"). An entry's spill is gated on the blocks it newly
 writes, and an entry whose layout is not the serving model's is deleted
 at startup (R5b2d). Its writes and reads run on the node's storage lane
 through a few pinned staging slots set apart at the start, several in

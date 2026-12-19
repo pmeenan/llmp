@@ -562,6 +562,47 @@ TEST_F(ServingRetentionTest, ASnapshotEntryRestsOnNoBranchAndOffersItsCount) {
   EXPECT_EQ(retention->Stats().retained_bytes, 0U);
 }
 
+// R5b2f: the entry an idle conversation may move onto the store in its
+// branch's place is the longest resting on it that owns its state, while
+// within its idle cap; once spilled it rests there no more.
+TEST_F(ServingRetentionTest, RestingNamesTheLongestOwnEntryOnABranch) {
+  const auto own = [&](const std::vector<std::int32_t>& prompt,
+                       const std::vector<std::int32_t>& processed, rt::EntrySource source,
+                       rt::StateHandle claim, std::vector<std::uint64_t> extents) {
+    auto admitted = Admit(prompt, kT0);
+    auto retired = retention->Retire(
+        admitted.id,
+        rt::Continuation{.publication = {.tokens = processed, .restore = {}, .state = 0},
+                         .input_end = prompt.size()},
+        source,
+        rt::PublishedBlocks{
+            .claim = claim, .extents = std::move(extents), .snapshots = {}, .own = true},
+        kT0);
+    EXPECT_TRUE(retired.has_value());
+    return retired ? retired->entry : std::nullopt;
+  };
+  const auto first = own(Seq(1, 10), Seq(1, 12), branch0, 1, {10});
+  const auto second = own(Seq(500, 14), Seq(500, 16), branch0, 2, {20, 21});
+  auto c = Admit(Seq(200, 10), kT0);
+  ASSERT_TRUE(Retire(c.id, Seq(200, 10), Seq(200, 12), branch1, 3, {30}, kT0).entry);
+  ASSERT_TRUE(first && second);
+  auto lead = retention->Resting(branch0, kT0);
+  ASSERT_TRUE(lead.has_value());
+  EXPECT_EQ(lead->id, *second);
+  EXPECT_EQ(lead->claim, 2U);
+  EXPECT_EQ(lead->tokens, 16U);
+  EXPECT_TRUE(lead->own);
+  EXPECT_FALSE(retention->Resting(branch1, kT0).has_value()) << "its claim is not its whole state";
+  EXPECT_FALSE(retention->Resting(branch0, kT0 + hours(24 * 8)).has_value()) << "past its idle cap";
+  // Spilled onto the store: it rests on the branch no more.
+  ASSERT_TRUE(retention->Spilled(*second, 7));
+  lead = retention->Resting(branch0, kT0);
+  ASSERT_TRUE(lead.has_value());
+  EXPECT_EQ(lead->id, *first);
+  retention->Changed(branch0, rt::SourceChange::kEnded);
+  EXPECT_FALSE(retention->Resting(branch0, kT0).has_value());
+}
+
 TEST_F(ServingRetentionTest, AnEndedSourceEndsEvenAnEntryOwningItsState) {
   auto a = Admit(Seq(1, 10), kT0);
   auto retired = retention->Retire(

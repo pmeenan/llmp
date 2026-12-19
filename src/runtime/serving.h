@@ -1088,7 +1088,11 @@ class Llm : public Served {
   // completed units; its history kept, so its next turn restores the state
   // exactly and continues it (the prompt's first unit). A branch whose
   // state cannot be spilled (unknown contents) is cleared instead.
-  Status SpillIdle(Branch& branch);
+  // `try_store` (R5b2f): it first tries the entry store (SpillOntoStore);
+  // a caller that already asked it and was refused passes false, so the
+  // fallback is its slot's file alone (never a second store write, nor
+  // its charge, nor its copies again).
+  Status SpillIdle(Branch& branch, bool try_store = true);
   // Whether SpillIdle would spill the branch's state exactly (idle, known
   // contents, resident and not spilled yet), never clear it.
   bool SpillsIdle(const Branch& branch) const;
@@ -1096,6 +1100,33 @@ class Llm : public Served {
   // ended at a completed unit, its state still leased): it leaves the
   // request's lease, and begins again from its restored state.
   Status SpillSetAside(Branch& branch);
+  // M6 R5b2f: an idle conversation whose whole state is the retained
+  // entry resting on it at its full length (MovesOntoStore) goes onto the
+  // entry store instead of its slot's spill file: the entry is spilled
+  // there (its blocks keyed, so one another entry or fork already put on
+  // the store is written no more), then the branch's state is dropped
+  // (its other entries, prefixes of it, end: a partial restore serves
+  // them) and its next turn restores from the store through the entry
+  // (Branch::EntryOffer). True if it went; false (nothing changed: the
+  // store refused it, or it is not such a conversation) leaves the
+  // caller's spill to its slot's file. SpillIdle tries it first; the
+  // callers that gate a spill on its file's size try it before that. A
+  // conversation that keeps its slot's file (restored from it, a swap's
+  // write-back's included) goes onto the store only if that writes no
+  // more than its file's spill would (only its changed blocks): a block
+  // its file holds is never written again (D-055).
+  bool SpillOntoStore(Branch& branch);
+  // Whether the branch is such a conversation as far as the model sees:
+  // idle, settled and usable, one stage of per-position state only (what a
+  // retained entry holds whole, R5b2b), its positions its history, no turn
+  // checkpoint and no continuation holding it, nothing borrowing it, no
+  // block it maps a spilled source's (its file spill releases those). The
+  // entry itself is the server's to find (set_onto_store).
+  bool MovesOntoStore(const Branch& branch) const;
+  // The hook: the branch, and the most it may newly write onto the store
+  // (SpillOntoStore's bound; the largest value: none).
+  using OntoStoreHook = std::function<bool(Branch&, std::uint64_t most_writes)>;
+  void set_onto_store(OntoStoreHook hook) { onto_store_ = std::move(hook); }
   // Whether a branch is idle: no session open, its state not leased by a
   // request open on the model's stream.
   bool BranchIdle(const Branch& branch) const;
@@ -1294,6 +1325,9 @@ class Llm : public Served {
     std::uint64_t restores = 0;
     std::uint64_t restored_bytes = 0;
     double restore_seconds = 0;
+    // Idle conversations moved onto the entry store instead (R5b2f): their
+    // writes are the store's (llmp_spill_write_bytes_total counts them).
+    std::uint64_t onto_store = 0;
   };
   const SpillStats& spill_stats() const { return spill_stats_; }
   bool llm() const override { return true; }
@@ -2635,7 +2669,7 @@ class Llm : public Served {
   // Restores the branch's spilled state (a prompt's first unit): a clean
   // capacity refusal sets `refused`, the branch still spilled.
   Status RestoreSpilled(Branch& branch, bool& refused);
-  Status Spill(Branch& branch, bool set_aside);
+  Status Spill(Branch& branch, bool set_aside, bool try_store = false);
 
   std::filesystem::path checkpoint_directory_;
   Kept kept_;
@@ -2644,6 +2678,7 @@ class Llm : public Served {
   Clock::duration retention_ = kTurnCheckpointRetention;
   SourceChangeHook source_change_;
   EntryClaimsHook entry_claims_;
+  OntoStoreHook onto_store_;
   ClaimsEndHook claims_end_;
   std::uint64_t entry_forks_ = 0;
   std::uint64_t entry_snapshots_ = 0;  // R5b3: snapshots taken at an input's end
@@ -3507,6 +3542,22 @@ class Server {
   // incoming model's spills are not deleted for room). The entries spilled.
   std::size_t SpillEntries(Llm& owner, std::span<const EntryVictim> victims, bool pressure,
                            SpillView view = {});
+  // One of them (`entry` its index record): nullopt once it is on the
+  // store (its claim dropped, ServingRetention::Spilled); kNone when it
+  // ended while room was made; otherwise why it was not spilled, the
+  // entry left as it was (SpillEntries then ends it for that).
+  // At most `most_writes` newly written (more: kWriteBudget, nothing
+  // changed).
+  std::optional<MissReason> SpillEntry(
+      Llm& owner, const EntryVictim& v, const RetainedEntry& entry, SpillView view,
+      std::uint64_t most_writes = std::numeric_limits<std::uint64_t>::max());
+  // R5b2f (Llm::SpillOntoStore's hook): an idle conversation's entry at
+  // its whole length spilled onto the entry store in its branch's place
+  // (SpillEntry, under its gates); true if it went, the caller then
+  // dropping the branch's state; false with nothing changed. At most
+  // `most_writes` newly written (Llm::SpillOntoStore's bound).
+  bool ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_t most_writes,
+                             SpillView view = {});
   // The retention sweep (M6 R6), as of `later` past now (tests advance the
   // idle clocks with it): idle conversations past `[memory] retention_hours`
   // released (never a branch a request holds, `spare`, or one a

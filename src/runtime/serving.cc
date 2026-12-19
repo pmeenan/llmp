@@ -1453,6 +1453,13 @@ Status Server::Start(bool snapshot) {
             },
             entry_io_.get());
       }
+      // R5b2f: an idle conversation that is its entry moves onto the
+      // entry store in its branch's place.
+      if (entry_store_ != nullptr && spill_budget_ != 0) {
+        llm.set_onto_store([this, &llm](Llm::Branch& branch, std::uint64_t most) {
+          return ConversationOntoStore(llm, branch, most);
+        });
+      }
       llm.set_entry_claims([this](const Llm::Branch& branch) {
         return retention_entries_->ClaimsOf(branch.model().SourceOf(branch));
       });
@@ -1959,21 +1966,26 @@ void Server::Persist(Clock::time_point deadline, const std::function<void()>& pr
     }
     Llm& l = *model;
     const std::uint64_t held = l.ResidentStateBytes(*branch);
-    // Within the spill budget, as every spill, but deleting only spilled
-    // state used before it (the least recently used first): one that
-    // fits only by displacing a more recent conversation is not kept.
-    // Its whole state counts once spilled, not only what the spill
-    // writes.
-    // Nor is one the spill write budget refuses (asked before anything
-    // is deleted for it): it stays as it is.
-    if (held == 0 || held > spill_budget_ || !SpillWriteAdmits(l, *branch) ||
-        !KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
-      continue;
-    }
-    if (auto r = l.SpillIdle(*branch); r) {
+    // R5b2f: a conversation that is its entry goes onto the entry store
+    // (kept across the restart by the store's records, not D-105's).
+    if (held != 0 && l.SpillOntoStore(*branch)) {
       ++spilled;
       bytes += held;
+    } else if (held != 0 && held <= spill_budget_ && SpillWriteAdmits(l, *branch) &&
+               KeepWithinSpillBudget(held, {.spilling = branch}, l.LastUsed(*branch))) {
+      // Within the spill budget, as every spill, but deleting only spilled
+      // state used before it (the least recently used first): one that
+      // fits only by displacing a more recent conversation is not kept.
+      // Its whole state counts once spilled, not only what the spill
+      // writes. Nor is one the spill write budget refuses (asked before
+      // anything is deleted for it): it stays as it is. Its file alone
+      // (the store refused it above).
+      if (auto r = l.SpillIdle(*branch, /*try_store=*/false); r) {
+        ++spilled;
+        bytes += held;
+      }
     }
+    // The stop's heartbeat after either way (or none).
     if (progress && Clock::now() - told >= std::chrono::seconds(1)) {
       progress();
       told = Clock::now();

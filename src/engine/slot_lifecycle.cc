@@ -483,6 +483,17 @@ bool SlotLifecycle::Borrowed(const Slot& slot) {
   return std::ranges::any_of(slot.stages, [](const Stage& s) { return s.borrows != 0; });
 }
 bool SlotLifecycle::borrowed(std::uint32_t slot) const { return Borrowed(slots_.at(slot)); }
+bool SlotLifecycle::maps_spilled_home(std::uint32_t slot) const {
+  const Slot& s = slots_.at(slot);
+  std::vector<std::vector<ExtentId>> mapped(s.stages.size());
+  bool any = false;
+  for (std::size_t i = 0; i < s.stages.size(); ++i) {
+    if (!s.stages[i].live->aliased()) continue;
+    mapped[i] = s.stages[i].live->mapped_blocks();
+    any = true;
+  }
+  return any && !SpilledHomes(slot, mapped).empty();
+}
 bool SlotLifecycle::borrowed(std::uint32_t index, std::size_t stage) const {
   const auto& slot = slots_.at(index);
   auto readers = slot.stages.at(stage).borrows;

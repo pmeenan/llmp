@@ -415,6 +415,26 @@ std::vector<EntryVictim> ServingRetention::Victims(RetentionClock::time_point no
   return out;
 }
 
+std::optional<EntryVictim> ServingRetention::Resting(EntrySource source,
+                                                     RetentionClock::time_point now) const {
+  std::optional<EntryVictim> lead;
+  for (const auto& [id, s] : sources_) {
+    if (s.branch != source || !s.attached || !s.own || s.claim == 0) continue;
+    const RetainedEntry* entry = index_.Get(id);
+    if (entry == nullptr || index_.Expired(*entry, now)) continue;
+    // The longest; ids (publication order) break ties, the newest kept.
+    if (lead && entry->length() < lead->tokens) continue;
+    lead = EntryVictim{.id = id,
+                       .source = s.branch,
+                       .claim = s.claim,
+                       .tokens = entry->length(),
+                       .stamp = s.stamp,
+                       .stale = false,
+                       .own = true};
+  }
+  return lead;
+}
+
 std::uint64_t RetainedStateCap(std::uint64_t budget, std::uint64_t fixed, std::uint64_t reserve,
                                std::uint64_t soft_gib) {
   constexpr std::uint64_t kMost = std::numeric_limits<std::uint64_t>::max();

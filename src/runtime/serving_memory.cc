@@ -224,10 +224,11 @@ bool Server::WorthWriting(const Llm& model, const Llm::Branch& branch, std::uint
                                      static_cast<double>(restore) / restore_rate, now);
 }
 
-std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victims, bool pressure,
-                                 SpillView view) {
+std::optional<MissReason> Server::SpillEntry(Llm& owner, const EntryVictim& v,
+                                             const RetainedEntry& entry, SpillView view,
+                                             std::uint64_t most_writes) {
   ServingRetention* retention = retention_entries();
-  if (retention == nullptr) return 0;
+  const RetainedEntry* e = &entry;
   const RuntimeTuningRecord& tuning = pager_tuning_.record();
   const double spill_rate = tuning.spill_samples > 0 && tuning.spill_bytes_per_sec > 0.0
                                 ? tuning.spill_bytes_per_sec
@@ -235,6 +236,95 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
   const double restore_rate = tuning.restore_samples > 0 && tuning.restore_bytes_per_sec > 0.0
                                   ? tuning.restore_bytes_per_sec
                                   : kRestoreBytesPerSecond;
+  MissReason reason = spill_budget_ == 0 ? MissReason::kSpillFull : MissReason::kEvicted;
+  const PrefixDomain domain{.artifact_id = e->artifact_id,
+                            .plan_id = owner.KeptLayout(),
+                            .conditioning = e->conditioning};
+  const auto age = RetentionClock::now() - e->last_refresh;
+  // Its last use on the server's clock, read with `age`: making room
+  // deletes only spills used before it (not shifted by Prepare's time).
+  const auto used_at = Clock::now() - std::chrono::duration_cast<Clock::duration>(age);
+  const std::int64_t used_ms = serving_support::NowUnixMs() -
+                               std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+  if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
+    reason = MissReason::kIncompatibleIdentity;
+  } else if (auto plan = owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
+                                                 EntryMeta{.entry_class = e->entry_class,
+                                                           .domain = domain,
+                                                           .restore = e->restore,
+                                                           .input_end = e->input_end,
+                                                           .scope = e->scope,
+                                                           .affinity = e->affinity,
+                                                           .count = 0,
+                                                           .blocks = {}});
+             !plan) {
+    Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({})", owner.name(),
+                    e->length(), plan.error()));
+  } else if (plan->stopped) {
+    // Its staging failed while its restored blocks were checked:
+    // nothing of it can be written, so no room is made (nothing else
+    // deleted) for it (`spill full`, as a write that cannot complete).
+    Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({})", owner.name(),
+                    e->length(), plan->why));
+    reason = MissReason::kSpillFull;  // its holds go with the plan
+  } else {
+    // Gated on what it newly writes (R5b2d): the blocks not already
+    // bound to a valid slot (a re-eviction mostly bound to its slots
+    // writes, and asks room for, only its new ones); its restore reads
+    // every block. Its known blocks are held meanwhile, so making room
+    // never frees (or credits) one it claims.
+    const std::uint64_t writes = plan->held.new_bytes;
+    const auto now = Clock::now();
+    const double recompute =
+        static_cast<double>(e->length()) * owner.settings().recompute_ms_per_token.value / 1000.0;
+    std::optional<MissReason> refused;
+    // A spill that writes nothing (every block already on the store)
+    // spends no write budget, as SpillWriteAdmits: kept even with
+    // writes disabled.
+    if (writes > most_writes) {
+      // More than its caller's bound (a conversation whose slot's file
+      // would write less): nothing changed, no room made.
+      refused = MissReason::kWriteBudget;
+    } else if (writes != 0 && !spill_writes_.WorthSpilling(
+                                  recompute, static_cast<double>(writes) / spill_rate,
+                                  static_cast<double>(plan->read_bytes) / restore_rate, now)) {
+      refused = MissReason::kWriteBudget;
+    } else if (!spill_writes_.Covers(writes, now)) {
+      // Asked before making room: nothing is deleted for a write the
+      // budget refuses.
+      refused = MissReason::kWriteBudget;
+    } else if (writes != 0 && !KeepWithinSpillBudget(writes, view, used_at)) {
+      // S_spill (the slots' files and the store together) cannot hold
+      // its new blocks without deleting a more recently used spill
+      // (one that writes nothing asks no room).
+      refused = MissReason::kSpillFull;
+    } else if (retention->index().Get(v.id) == nullptr) {
+      // Ended while room was made (a deletion's hooks): nothing to
+      // spill (its holds go with the plan).
+      return MissReason::kNone;
+    }
+    if (refused) {
+      reason = *refused;  // its holds go with the plan
+    } else {
+      const auto result = owner.WriteEntrySpill(std::move(*plan));
+      if (result.store != 0 && retention->Spilled(v.id, result.store)) {
+        return std::nullopt;
+      }
+      if (result.store != 0 && entry_store_ != nullptr) {
+        std::ignore = entry_store_->Drop(result.store);
+      }
+      // Stored but no longer its to hand over (`Spilled` refused): evicted.
+      reason = result.store != 0 || result.refused == MissReason::kNone ? MissReason::kEvicted
+                                                                        : result.refused;
+    }
+  }
+  return reason;
+}
+
+std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victims, bool pressure,
+                                 SpillView view) {
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr) return 0;
   std::size_t spilled = 0;
   for (const EntryVictim& v : victims) {
     const RetainedEntry* e = retention->index().Get(v.id);
@@ -242,96 +332,47 @@ std::size_t Server::SpillEntries(Llm& owner, std::span<const EntryVictim> victim
     // Spilled only under pressure (never at publication or idle), only
     // where its recompute outweighs writing and reading it back (the
     // value gate, D-055) and the write budget covers its new blocks;
-    // otherwise dropped for why.
+    // otherwise dropped for why (SpillEntry).
     // No spill budget (disk spill off) holds nothing: `spill full`; the
-    // write budget's own refusals below are `write budget`. Only an entry
-    // whose claim holds its whole state is written (the others' state is
-    // their branch's).
+    // write budget's own refusals are `write budget`. Only an entry whose
+    // claim holds its whole state is written (the others' state is their
+    // branch's).
     MissReason reason = spill_budget_ == 0 ? MissReason::kSpillFull : MissReason::kEvicted;
     if (pressure && v.own && owner.has_entry_store()) {
-      const PrefixDomain domain{.artifact_id = e->artifact_id,
-                                .plan_id = owner.KeptLayout(),
-                                .conditioning = e->conditioning};
-      const auto age = RetentionClock::now() - e->last_refresh;
-      // Its last use on the server's clock, read with `age`: making room
-      // deletes only spills used before it (not shifted by Prepare's time).
-      const auto used_at = Clock::now() - std::chrono::duration_cast<Clock::duration>(age);
-      const std::int64_t used_ms =
-          serving_support::NowUnixMs() -
-          std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
-      if (ComputePrefixDomainDigest(domain) != e->domain_digest) {
-        reason = MissReason::kIncompatibleIdentity;
-      } else if (auto plan = owner.PrepareEntrySpill(v.claim, e->tokens, used_ms,
-                                                     EntryMeta{.entry_class = e->entry_class,
-                                                               .domain = domain,
-                                                               .restore = e->restore,
-                                                               .input_end = e->input_end,
-                                                               .scope = e->scope,
-                                                               .affinity = e->affinity,
-                                                               .count = 0,
-                                                               .blocks = {}});
-                 !plan) {
-        Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
-                        owner.name(), e->length(), plan.error()));
-      } else if (plan->stopped) {
-        // Its staging failed while its restored blocks were checked:
-        // nothing of it can be written, so no room is made (nothing else
-        // deleted) for it (`spill full`, as a write that cannot complete).
-        Log(std::format("{}: a retained entry of {} tokens cannot be spilled ({}): it is dropped",
-                        owner.name(), e->length(), plan->why));
-        reason = MissReason::kSpillFull;  // its holds go with the plan
-      } else {
-        // Gated on what it newly writes (R5b2d): the blocks not already
-        // bound to a valid slot (a re-eviction mostly bound to its slots
-        // writes, and asks room for, only its new ones); its restore reads
-        // every block. Its known blocks are held meanwhile, so making room
-        // never frees (or credits) one it claims.
-        const std::uint64_t writes = plan->held.new_bytes;
-        const auto now = Clock::now();
-        const double recompute = static_cast<double>(e->length()) *
-                                 owner.settings().recompute_ms_per_token.value / 1000.0;
-        std::optional<MissReason> refused;
-        // A spill that writes nothing (every block already on the store)
-        // spends no write budget, as SpillWriteAdmits: kept even with
-        // writes disabled.
-        if (writes != 0 && !spill_writes_.WorthSpilling(
-                               recompute, static_cast<double>(writes) / spill_rate,
-                               static_cast<double>(plan->read_bytes) / restore_rate, now)) {
-          refused = MissReason::kWriteBudget;
-        } else if (!spill_writes_.Covers(writes, now)) {
-          // Asked before making room: nothing is deleted for a write the
-          // budget refuses.
-          refused = MissReason::kWriteBudget;
-        } else if (writes != 0 && !KeepWithinSpillBudget(writes, view, used_at)) {
-          // S_spill (the slots' files and the store together) cannot hold
-          // its new blocks without deleting a more recently used spill
-          // (one that writes nothing asks no room).
-          refused = MissReason::kSpillFull;
-        } else if (retention->index().Get(v.id) == nullptr) {
-          // Ended while room was made (a deletion's hooks): nothing to
-          // spill (its holds go with the plan).
-          continue;
-        }
-        if (refused) {
-          reason = *refused;  // its holds go with the plan
-        } else {
-          const auto result = owner.WriteEntrySpill(std::move(*plan));
-          if (result.store != 0 && retention->Spilled(v.id, result.store)) {
-            ++spilled;
-            continue;
-          }
-          if (result.store != 0 && entry_store_ != nullptr) {
-            std::ignore = entry_store_->Drop(result.store);
-          }
-          // Stored but no longer its to hand over (`Spilled` refused): evicted.
-          reason = result.store != 0 || result.refused == MissReason::kNone ? MissReason::kEvicted
-                                                                            : result.refused;
-        }
+      const std::optional<MissReason> why = SpillEntry(owner, v, *e, view);
+      if (!why) {
+        ++spilled;
+        continue;
       }
+      if (*why == MissReason::kNone) continue;  // ended meanwhile
+      reason = *why;
     }
     std::ignore = retention->End(v.id, reason);
   }
   return spilled;
+}
+
+bool Server::ConversationOntoStore(Llm& owner, Llm::Branch& branch, std::uint64_t most_writes,
+                                   SpillView view) {
+  ServingRetention* retention = retention_entries();
+  if (retention == nullptr || entry_store_ == nullptr || spill_budget_ == 0 ||
+      !owner.has_entry_store()) {
+    return false;
+  }
+  // The entry resting on it at its whole length, holding its whole state
+  // (the conversation's own: its tokens are the branch's history).
+  const auto lead = retention->Resting(owner.SourceOf(branch), RetentionClock::now());
+  if (!lead) return false;
+  const RetainedEntry* e = retention->index().Get(lead->id);
+  if (e == nullptr || e->tokens != branch.history()) return false;
+  // Spilled as a taken entry is (the value gate on its new blocks, the
+  // write budget, room in S_spill, never deleting this branch's own spill
+  // for it), or refused with the entry left resting on the branch, whose
+  // own spill then decides.
+  // Never more than its slot's file would write (Llm::SpillOntoStore).
+  if (SpillEntry(owner, *lead, *e, view, most_writes)) return false;
+  NotePersistableReclaim();  // moved for room or at a stop: as a spill
+  return true;
 }
 
 bool Server::SpillWriteAdmits(const Llm& model, const Llm::Branch& branch, std::uint64_t bytes,
@@ -1230,39 +1271,54 @@ struct Server::Reclamation {
       if (idle_owner->ResidentStateBytes(**b) == 0) {
         return 0;  // gone meanwhile: nothing to give back
       }
-      // Sized once (M6 R5b2a): its file is what the spill budget counts.
-      const engine::LiveState::SpillSizes sizes = idle_owner->SpillSizesOf(**b);
-      const std::uint64_t held = sizes.file;
-      // Within the spill write budget, asked first: nothing is deleted for
-      // a write it refuses (dropped instead, with the reason `write budget`).
-      const bool writable = server.SpillWriteAdmits(*idle_owner, **b, sizes.writes, sizes.restores);
-      // Each way it goes is credited with what it actually freed (its
-      // eviction or discard has landed): none of a state already out of
-      // residence (a lease that could not page it in asked for this room),
-      // none of blocks other holders keep. A victim that gives back less
-      // than its count leaves the rest to the next round, or the room is
-      // refused.
-      got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
-        if (held <= server.spill_budget_ && writable &&
-            server.KeepWithinSpillBudget(held, {.spilling = *b})) {
-          const Status spilled = idle_owner->SpillIdle(**b);
-          if (spilled) return c.bytes;
-          server.Log(std::format("{}'s idle conversation in slot {}: {}", idle_owner->name(), c.id,
-                                 spilled.error()));
-          // A spill that failed part way counts as spilled (its slot is out
-          // of every closure) though some of it stays resident: never its
-          // whole state.
-          return 0;
-        }
-        if (auto released = !writable && !(*b)->HeldByContinuation() ? (*b)->DropUnwritten()
-                                                                     : (*b)->ReleaseIdleState();
-            !released) {
-          return std::nullopt;
-        }
-        ++dropped;
-        server.NotePersistableReclaim();  // dropped for room: pressure
-        return c.bytes;
-      });
+      // R5b2f: a conversation that is its entry goes onto the entry store
+      // (its own gates, on the blocks it newly writes there) before its
+      // file's are asked: credited with what its drop freed.
+      bool onto_store = false;
+      if (idle_owner->MovesOntoStore(**b)) {
+        got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
+          onto_store = idle_owner->SpillOntoStore(**b);
+          if (!onto_store) return std::nullopt;
+          return c.bytes;
+        });
+      }
+      if (!onto_store) {
+        // Sized once (M6 R5b2a): its file is what the spill budget counts.
+        const engine::LiveState::SpillSizes sizes = idle_owner->SpillSizesOf(**b);
+        const std::uint64_t held = sizes.file;
+        // Within the spill write budget, asked first: nothing is deleted for
+        // a write it refuses (dropped instead, with the reason `write budget`).
+        const bool writable =
+            server.SpillWriteAdmits(*idle_owner, **b, sizes.writes, sizes.restores);
+        // Each way it goes is credited with what it actually freed (its
+        // eviction or discard has landed): none of a state already out of
+        // residence (a lease that could not page it in asked for this room),
+        // none of blocks other holders keep. A victim that gives back less
+        // than its count leaves the rest to the next round, or the room is
+        // refused.
+        got = MeasuredFree(&server.node_, [&]() -> std::optional<std::uint64_t> {
+          if (held <= server.spill_budget_ && writable &&
+              server.KeepWithinSpillBudget(held, {.spilling = *b})) {
+            // Its file alone: the store was asked above.
+            const Status spilled = idle_owner->SpillIdle(**b, /*try_store=*/false);
+            if (spilled) return c.bytes;
+            server.Log(std::format("{}'s idle conversation in slot {}: {}", idle_owner->name(),
+                                   c.id, spilled.error()));
+            // A spill that failed part way counts as spilled (its slot is out
+            // of every closure) though some of it stays resident: never its
+            // whole state.
+            return 0;
+          }
+          if (auto released = !writable && !(*b)->HeldByContinuation() ? (*b)->DropUnwritten()
+                                                                       : (*b)->ReleaseIdleState();
+              !released) {
+            return std::nullopt;
+          }
+          ++dropped;
+          server.NotePersistableReclaim();  // dropped for room: pressure
+          return c.bytes;
+        });
+      }
     } else {
       const std::optional<std::uint64_t> before_charge = Occupancy();
       // Inside a host charge's ask (a plan or graph past the free budget),
@@ -2007,6 +2063,11 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     const std::uint64_t held = l->ResidentStateBytes(*branch);
     if (held == 0) continue;
     went.insert(l);
+    // R5b2f: a conversation that is its entry goes onto the entry store.
+    if (l->SpillOntoStore(*branch)) {
+      report.spilled_bytes += held;
+      continue;
+    }
     // Sized once (M6 R5b2a): its file is what the spill budget counts.
     const engine::LiveState::SpillSizes sizes = l->SpillSizesOf(*branch);
     // Within the spill write budget, asked first: nothing is deleted for a
@@ -2014,7 +2075,7 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
     const bool writable = SpillWriteAdmits(*l, *branch, sizes.writes, sizes.restores);
     if (spill_budget_ > 0 && sizes.file <= spill_budget_ && writable &&
         KeepWithinSpillBudget(sizes.file, {.spilling = branch}, l->LastUsed(*branch))) {
-      if (auto spilled = l->SpillIdle(*branch); spilled) {
+      if (auto spilled = l->SpillIdle(*branch, /*try_store=*/false); spilled) {
         report.spilled_bytes += held;
       } else if (l->ResidentStateBytes(*branch) != 0) {
         if (auto released = branch->ReleaseIdleState(); !released) {

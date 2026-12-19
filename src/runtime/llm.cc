@@ -1822,7 +1822,7 @@ void Llm::PreserveKeptFiles() {
   }
 }
 
-Status Llm::SpillIdle(Branch& branch) { return Spill(branch, false); }
+Status Llm::SpillIdle(Branch& branch, bool try_store) { return Spill(branch, false, try_store); }
 
 bool Llm::SpillsIdle(const Branch& branch) const {
   CheckBranch(branch);
@@ -1832,7 +1832,59 @@ bool Llm::SpillsIdle(const Branch& branch) const {
 
 Status Llm::SpillSetAside(Branch& branch) { return Spill(branch, true); }
 
-Status Llm::Spill(Branch& branch, bool set_aside) {
+bool Llm::MovesOntoStore(const Branch& branch) const {
+  CheckBranch(branch);
+  if (!onto_store_ || !has_entry_store() || !BranchIdle(branch) || branch.needs_clear_ ||
+      branch.history_.empty() || branch.HeldByContinuation() || !branch.turn_checkpoints_.empty() ||
+      !StateUsableFor(branch) || SpilledFor(branch) || ResidentStateBytes(branch) == 0) {
+    return false;
+  }
+  // What a retained entry holds whole (R5b2b): one stage (no drafter's
+  // state, whose count is its own), per-position cells only (no snapshot
+  // or recurrent state), settled (no verify's rows or owed restore), every
+  // position its history's. Not a fork mapping blocks of a spilled source
+  // (left resident to it, LeaveShared): its file spill releases those
+  // (ReleaseOrphanedHomes, charged), its drop here would not (R5b2f2).
+  const engine::SlotLifecycle& slots = runner_->slots();
+  const std::uint32_t slot = Slot(branch);
+  return slots.stages() == 1 && engine::SlotLifecycle::PerPositionOnly(slots.layout(0)) &&
+         slots.usable(slot) && !slots.owed(slot) && !slots.verify_pending(slot) &&
+         !slots.borrowed(slot) && !slots.maps_spilled_home(slot) &&
+         slots.positions(slot) == branch.history_.size();
+}
+
+bool Llm::SpillOntoStore(Branch& branch) {
+  if (!MovesOntoStore(branch)) return false;
+  CheckIdleGeneration(branch);
+  const std::uint64_t held = ResidentStateBytes(branch);
+  const auto started = Clock::now();
+  // The server spills the entry resting on it at its whole length (its
+  // gates: the value gate, the write budget, room in S_spill), or refuses
+  // with nothing changed. One that keeps its slot's file (restored from
+  // it) goes only if that writes no more than its file's spill would
+  // (its changed blocks): never a block its file holds written again.
+  const std::uint64_t most = RetainedSpillBytesFor(branch) != 0
+                                 ? SpillSizesOf(branch).writes
+                                 : std::numeric_limits<std::uint64_t>::max();
+  if (!onto_store_(branch, most)) return false;
+  // Its state is the store's entry's now: the branch's goes, written
+  // nowhere (its file is not its conversation's any more). Its other
+  // entries, prefixes of the one spilled, end with it (`evicted`): a
+  // partial restore of that one serves them.
+  if (auto dropped = DropState(branch); !dropped) {
+    Say(std::format("{}: a conversation moved onto the entry store left state behind ({})", name_,
+                    dropped.error()));
+  }
+  ++spill_stats_.onto_store;
+  if (base::trace::Enabled()) {
+    base::trace::RecordSpan(base::trace::Track::kState, "spill onto store", name(),
+                            base::trace::Ns(started), base::trace::Now(),
+                            {{.key = "bytes", .value = held}});
+  }
+  return true;
+}
+
+Status Llm::Spill(Branch& branch, bool set_aside, bool try_store) {
   CheckIdleGeneration(branch);
   if (!set_aside && !BranchIdle(branch)) {
     return Error("a conversation in use is not spilled");
@@ -1851,6 +1903,9 @@ Status Llm::Spill(Branch& branch, bool set_aside) {
   if (!set_aside && kept_.keeper != nullptr) {
     (void)SettleIdle(branch);
   }
+  // R5b2f: a conversation that is its entry goes onto the entry store,
+  // its blocks written once there, its slot's file not written.
+  if (!set_aside && try_store && SpillOntoStore(branch)) return {};
   // What it writes (only what changed since its last spill, block by
   // block: none of a block another holder keeps) and what its restore
   // reads back, from the catalog (M6 R5b2a): the write budget's charge and

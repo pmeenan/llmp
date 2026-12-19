@@ -296,6 +296,11 @@ class SlotLifecycle {
   bool restoring(std::uint32_t slot) const;
   // Some stage is borrowed; the stage is.
   bool borrowed(std::uint32_t slot) const;
+  // M6 R5b2f: whether the slot maps a block whose home is a spilled
+  // slot's own extent (its spill releases those, ReleaseOrphanedHomes;
+  // a move onto the entry store does not, so it leaves such a slot to
+  // its file).
+  bool maps_spilled_home(std::uint32_t slot) const;
   bool borrowed(std::uint32_t index, std::size_t stage) const;
   // A verify awaits its Accept in some stage; its rows (0: none).
   bool verify_pending(std::uint32_t slot) const;

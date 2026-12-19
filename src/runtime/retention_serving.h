@@ -344,6 +344,10 @@ class ServingRetention {
   // spill drops first (Changed), so a spill's sizing does not count them as
   // other holders (Llm::SpillSizesOf).
   std::vector<StateHandle> ClaimsOf(EntrySource source) const;
+  // R5b2f: the longest entry resting on `source` whose claim holds its
+  // whole state (an idle conversation's own, which may move onto the entry
+  // store in its branch's place), not past its idle cap; none otherwise.
+  std::optional<EntryVictim> Resting(EntrySource source, RetentionClock::time_point now) const;
   const RetentionIndex& index() const { return index_; }
   ServingRetentionStats Stats() const;
 
