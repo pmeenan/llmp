@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -63,8 +64,12 @@ struct TempDir {
     path = base;
   }
   ~TempDir() {
+    // The host-local writer mutex of the test's archive (`archive` here, unused
+    // once the test ends) lives outside it: remove it too (F71).
+    const fs::path mutex = llmp::install::ArchiveWriterMutexPath(path / "archive");
     std::error_code ec;
     fs::remove_all(path, ec);
+    fs::remove(mutex, ec);
   }
 };
 
@@ -681,6 +686,91 @@ TEST(ManagementServerTest, BrowserGuardsRoutesAndCliWrappers) {
   EXPECT_FALSE(fs::exists(installed_dir / art_id));
 
   server.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// The archive writer's host-local mutex is one file per archive root (F71):
+// writers of different archives never contend, the same archive excludes
+// through any symlinked path, and recovery needs the same mutex.
+// -----------------------------------------------------------------------------
+
+TEST(ArchiveWriterLockTest, MutexIsOneFilePerCanonicalArchiveRoot) {
+  // tools/llmp_archive.py's writer_mutex() names the same file (test_archive.py).
+  EXPECT_EQ(llmp::install::ArchiveWriterMutexPath("/nonexistent-llmp-f71/archive"),
+            fs::path(std::format("/tmp/llmp-archive-writer-{}-b61009f4a67d2ba3.lock",
+                                 static_cast<unsigned>(::getuid()))));
+  TempDir tmp("writer-mutex");
+  const fs::path a = tmp.path / "nas-a";
+  const fs::path b = tmp.path / "nas-b";
+  fs::create_directories(a);
+  fs::create_directories(b);
+  fs::create_directory_symlink(a, tmp.path / "link-a");
+  EXPECT_EQ(llmp::install::ArchiveWriterMutexPath(tmp.path / "link-a"),
+            llmp::install::ArchiveWriterMutexPath(a));
+  EXPECT_EQ(llmp::install::ArchiveWriterMutexPath(tmp.path / "nas-a" / ".." / "nas-a"),
+            llmp::install::ArchiveWriterMutexPath(a));
+  EXPECT_NE(llmp::install::ArchiveWriterMutexPath(a), llmp::install::ArchiveWriterMutexPath(b));
+
+  auto held = llmp::install::ArchiveWriterLock::Acquire(a);
+  ASSERT_TRUE(held) << held.error();
+  {
+    // Another archive's writer is independent of the held one.
+    auto other = llmp::install::ArchiveWriterLock::Acquire(b);
+    ASSERT_TRUE(other) << other.error();
+  }
+  // The same archive, directly or through a symlink, is refused by the local mutex.
+  for (const fs::path& same : {a, tmp.path / "link-a"}) {
+    auto again = llmp::install::ArchiveWriterLock::Acquire(same);
+    ASSERT_FALSE(again) << same;
+    EXPECT_NE(again.error().find("another local archive writer"), std::string::npos)
+        << again.error();
+  }
+  held->Release();
+  auto after = llmp::install::ArchiveWriterLock::Acquire(tmp.path / "link-a");
+  EXPECT_TRUE(after) << after.error();
+  after->Release();
+  std::error_code ec;
+  fs::remove(llmp::install::ArchiveWriterMutexPath(a), ec);
+  fs::remove(llmp::install::ArchiveWriterMutexPath(b), ec);
+}
+
+TEST(ArchiveWriterLockTest, DeadOwnerIsRecoveredOnlyUnderTheSameMutex) {
+  TempDir tmp("writer-recovery");
+  const fs::path root = tmp.path / "nas";
+  fs::create_directories(root / ".llmp-writer");
+  // A PID that is certainly gone: a reaped child's.
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) ::_exit(0);
+  ASSERT_EQ(::waitpid(child, nullptr, 0), child);
+  std::array<char, 256> host{};
+  ASSERT_EQ(::gethostname(host.data(), host.size() - 1), 0);
+  const fs::path mutex_path = llmp::install::ArchiveWriterMutexPath(root);
+  {
+    const int fd = ::open(mutex_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+  }
+  struct stat info{};
+  ASSERT_EQ(::stat(mutex_path.c_str(), &info), 0);
+  const auto owner = [&](std::uint64_t dev, std::uint64_t ino) {
+    WriteFile(root / ".llmp-writer" / "owner.json",
+              std::format("{{\"format\":\"llmp-archive-writer\",\"format_version\":2,"
+                          "\"host\":\"{}\",\"local_mutex\":[{},{}],\"pid\":{}}}\n",
+                          host.data(), dev, ino, static_cast<long>(child)));
+  };
+  // A dead owner that held another mutex (another path's or a rebooted host's) stays.
+  owner(0, 0);
+  EXPECT_FALSE(llmp::install::ArchiveWriterLock::Acquire(root));
+  EXPECT_TRUE(fs::exists(root / ".llmp-writer" / "owner.json"));
+  // Under the same mutex it is recovered.
+  owner(static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino));
+  auto lock = llmp::install::ArchiveWriterLock::Acquire(root);
+  ASSERT_TRUE(lock) << lock.error();
+  lock->Release();
+  EXPECT_FALSE(fs::exists(root / ".llmp-writer"));
+  std::error_code ec;
+  fs::remove(mutex_path, ec);
 }
 
 // -----------------------------------------------------------------------------

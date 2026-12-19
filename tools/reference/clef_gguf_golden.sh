@@ -38,6 +38,18 @@
 #   FRESH=1 clef_gguf_golden.sh ...         slice DSF-3: the fresh records (clef_gguf_golden.py's
 #                                           FRESH_REQUESTS, or with MMPROJ= its FRESH_IMAGE_REQUESTS),
 #                                           every request compared, the same compositions
+#   MODEL_DIR=DIR SOURCE_FILE=Q clef_gguf_golden.sh REPO@REV FILE OUT f32 f32np4
+#                                           slices F35/F38: FILE (and MMPROJ) from the local DIR
+#                                           instead of the archive's REPO@REV: the archived GGUF Q
+#                                           dequantized exactly to F32 (llama-quantize
+#                                           --allow-requantize Q FILE F32, same image), so no
+#                                           product quantizes its activations (q8_1); provenance
+#                                           names the archived Q; SERVER_FLAGS (e.g.
+#                                           '--load-mode dio': a 108 GB F32 file read past the
+#                                           page cache, not held twice in a Spark's one memory),
+#                                           CTX and NP4_CTX (the -np 1 and -np 4 runs' -c,
+#                                           default 16384 and 65536) change only memory, not
+#                                           the arithmetic
 #   MMPROJ=FILE clef_gguf_golden.sh REPO@REV FILE OUT [VARIANT...]
 #                                           slice P1c: the IMAGE_REQUESTS (files of
 #                                           docs/experiments/m35-p3b1-tower/inputs,
@@ -76,11 +88,11 @@ run() {  # NAME LABEL [--no-cache-prompt] [--batched] FLAGS...  (-np 1 -c 16384 
   if [ "${1:-}" = --batched ]; then client="--batches $BATCHES --batch-repeats 3"; shift; fi
   sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
     --tmpfs /tmp:rw,exec,size=4g -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --gpus all \
-    -v "/mnt/llm/checkpoints/hf/$repo:/model:ro" -v "$here:/gen:ro" -v "$out:/out" $media_mount \
+    -v "${MODEL_DIR:-/mnt/llm/checkpoints/hf/$repo}:/model:ro" -v "$here:/gen:ro" -v "$out:/out" $media_mount \
     --entrypoint /bin/sh "$ll_id" -c "
       cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file $media --host 127.0.0.1 \
-        --port 8099 -np ${NP:-1} -c ${CTX:-16384} $* > /out/server-$name.log 2>&1 &
-      python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json \
+        --port 8099 -np ${NP:-1} -c ${CTX:-16384} ${SERVER_FLAGS:-} $* > /out/server-$name.log 2>&1 &
+      python3 -I -B /gen/clef_gguf_golden.py --port 8099 --server-pid \$! --label '$label' --out /out/$name.json \
         $client $media_client $fresh
       status=\$?; kill %1; exit \$status"
 }
@@ -102,7 +114,7 @@ if [ $# -gt 0 ]; then
         -ngl 999 -fa on -b 16384 -ub 16384 ;;
       f32) run f32 "fa off, F32 K/V cache (-ctk/-ctv f32), -np 1 (G4 truth)" -ngl 999 -fa off \
         -ctk f32 -ctv f32 -b 16384 -ub 16384 ;;
-      f32np4) NP=4 CTX=65536 run f32np4 "fa off, F32 K/V cache, -np 4, concurrent compositions" \
+      f32np4) NP=4 CTX=${NP4_CTX:-65536} run f32np4 "fa off, F32 K/V cache, -np 4, concurrent compositions" \
         --batched -ngl 999 -fa off -ctk f32 -ctv f32 -b 16384 -ub 16384 ;;
       *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac || echo "variant $variant failed: see $out/server-$variant.log"
@@ -115,9 +127,9 @@ if [ $# -gt 0 ]; then
   fi
   if [ "${ran[*]}" = "f32 f32np4" ]; then
     python3 -I -B "$here/clef_gguf_golden.py" f32truth --hf-root /mnt/llm/checkpoints/hf \
-      --repo "$repo" --file "$file" --out-dir "$out" \
+      --repo "$repo" --file "${SOURCE_FILE:-$file}" --out-dir "$out" \
       --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared $pack_images $fresh \
-      --command "${MMPROJ:+MMPROJ=$MMPROJ }GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
+      --command "${MODEL_DIR:+MODEL_DIR=... SOURCE_FILE=$SOURCE_FILE }${SERVER_FLAGS:+SERVER_FLAGS='$SERVER_FLAGS' }${CTX:+CTX=$CTX }${NP4_CTX:+NP4_CTX=$NP4_CTX }${FRESH:+FRESH=1 }${MMPROJ:+MMPROJ=$MMPROJ }GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
     exit 0
   fi
   [ ${#ran[@]} -gt 0 ] || exit 1

@@ -220,10 +220,17 @@ and successive writers may add different subsets of the same revision.
    ownership in place. It must not release the guard while a worker can
    still write.
 
-   A per-user host-local `flock` on the fixed
-   `/tmp/llmp-archive-writer-<uid>.lock` file serializes local writers and
-   recovery attempts,
-   including runs using different paths to the same archive. That local
+   A per-user host-local `flock` on the archive's own
+   `/tmp/llmp-archive-writer-<uid>-<key>.lock` file (`key` the first 16 hex
+   digits of the SHA-256 of the archive root's canonical path; the native
+   installer and `tools/llmp_archive.py` name the same file, F71) serializes
+   local writers and recovery attempts, including runs through symlinked
+   paths to the same archive, while writers of different archives (a test's
+   temporary archive beside a live download) never contend. Its directory is
+   fixed, never `TMPDIR`. Two separate mounts of one share have different
+   canonical roots and so different local files: the NAS guard still
+   excludes their writers, and recovery between them fails closed (it needs
+   the recorded mutex identity). That local
    file stays in place and must never be replaced or removed while in use.
    NAS file locks are never used for exclusion. Recovery requires the
    recorded machine, boot, user, PID and mount namespaces and local mutex

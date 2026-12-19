@@ -37,18 +37,12 @@ add_executable(management_install_test management_install_test.cc)
 target_link_libraries(management_install_test PRIVATE llmp_cli llmp_import llmp_install
                                                       llmp_management llmp_config llmp_base
                                                       llmp_json llmp_openssl)
-llmp_gtest(management_install_test TEST_PREFIX unit.
-             TEST_FILTER "-HfInstallTest.*:ManagementInstallTest.CliInstall*" PROPERTIES LABELS unit
+# Each test archives into its own temporary root, and the archive writer's
+# host-local mutex is one file per archive root (F71, docs/model-archive.md):
+# these tests run in parallel with each other, another CTest run and a live
+# archive write.
+llmp_gtest(management_install_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
-# InstallToArchive takes the per-user host-local writer flock at the fixed
-# /tmp/llmp-archive-writer-<uid>.lock, host-global by design (D-115,
-# docs/model-archive.md) so writers through different paths to one archive
-# still serialize; it fails fast when held, so parallel ctest serializes the
-# tests that archive (InstallToArchive directly or through `llmp install`).
-gtest_discover_tests(management_install_test DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120
-                     TEST_PREFIX unit. TEST_FILTER "HfInstallTest.*:ManagementInstallTest.CliInstall*"
-                     PROPERTIES LABELS unit RESOURCE_LOCK llmp_archive_writer
-                     ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 add_executable(mcp_media_test mcp_media_test.cc)
 target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)

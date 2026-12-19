@@ -286,6 +286,7 @@ class ConcurrentServingGpu : public ::testing::Test {
 
 constexpr std::string_view kAsk = "Name three colors.";
 constexpr std::string_view kCount = "Count to five.";
+constexpr std::string_view kCountLong = "Count to thirty.";
 
 // Each LLM beside another has a workspace of its own (M6 P4b): disjoint
 // virtual reservations and extents, cataloged apart.
@@ -370,16 +371,27 @@ TEST_F(ConcurrentServingGpu, APausedMemberBesideOverlappedLanesDoesNotReportConc
   held.exchange.paused = true;
   Begin(held, "a", kCount);
   Begin(a, "a", kAsk);
-  Begin(b, "b", kCount);
+  // b decodes long enough to overlap a's lane over many units (M6 F72: with
+  // "Count to five." b ended right after the held member's and a's
+  // prefills, leaving a single overlapped unit, and whether that one ran
+  // concurrently depends on host timing: under other jobs' CPU load its
+  // nested step was queued after the outer step had already finished).
+  Begin(b, "b", kCountLong, 64);
   const std::array<Turn*, 3> all{&held, &a, &b};
   // The held member reads again once the other lane is done.
-  Drive(all, [&](int) {
+  std::string trace;  // per unit: overlapped units, concurrent steps, output sizes (a failure's)
+  Drive(all, [&](int units) {
+    trace += std::format(" [{}: o{} c{} h{} a{}{} b{}{}]", units, backend_->overlapped_units(),
+                         server_->node().concurrent_steps(), held.exchange.text.size(),
+                         a.exchange.text.size(), a.done || a.work->terminal() ? "." : "",
+                         b.exchange.text.size(), b.done || b.work->terminal() ? "." : "");
     if (held.exchange.paused && (b.done || b.work->terminal())) held.exchange.paused = false;
   });
   for (const Turn* turn : all) ASSERT_TRUE(turn->result) << turn->result.error().message;
   EXPECT_FALSE(held.exchange.text.empty());  // another batch composition: not bit-exact
   EXPECT_FALSE(held.result->media_fit.contains(R"("concurrent")")) << held.result->media_fit;
-  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":true)")) << b.result->media_fit;
+  EXPECT_TRUE(b.result->media_fit.contains(R"("concurrent":true)"))
+      << b.result->media_fit << "\nunits:" << trace;
 }
 
 // Both lanes' waits cancelled for a hang inside one overlapped unit (rung

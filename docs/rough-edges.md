@@ -28,6 +28,37 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-154: GPU tests that time a race fail beside other processes' GPU work; GB10 device memory is outside the job's memory cgroup  (2026-12-19, status: fixed (two tests), open (two not reproduced))
+
+**Environment:** `spark`/`spark-b` GB10, driver 580.196.07, `spark-native` narrowed to sm_121; M6 fix batch 12
+(F72) on `c8093ebe1`. Load: another process's `ctest -LE 'models|timing' -j 8` (or `-L gpu -j 12`) in a
+`--gpu-functional` job, with the case looped beside it.
+
+**Observed and cause:**
+- `GgmlPdlOrderTest.I16EarlyPrepareWaitsForProducedInputsAndWeights`'s positive control read no old bytes in
+  85 of 1,018 runs (`m6-fb12-ctx`; never alone). The producer (`tests/support/pdl_slow_copy.cu`) spun a
+  fixed 4M `clock64()` cycles (~2 ms) before writing, so the early reader had to run inside that window. GPU
+  time-slicing between processes' contexts (no MPS) switches the producer out mid-spin, and `clock64()` counts
+  on meanwhile: the window can close before the reader has launched. Fix: the positive controls' producer
+  waits for the reader's arrival on a device word (bounded by ~1 s), so the control shows whether PDL let the
+  reader start early, not whether it won a race: 0 failures in 1,018 runs (`m6-fb12-ctx2`).
+- `ConcurrentServingGpu.APausedMemberBesideOverlappedLanesDoesNotReportConcurrent`: b reported no concurrency
+  in 3 of 25 runs (`m6-fb12-f72b`). Its trace held one overlapped unit (b's 24 tokens ended right after the
+  held member's and a's prefills), and a unit counts as concurrent only when the nested lane queued its step
+  while the outer step's fence was still pending: under CPU load the host queues it late. The product report is
+  truthful; b now decodes over many units ("Count to thirty.", 64 tokens): 40 of 40 under load (`m6-fb12-cs3`).
+- GB10 device allocations are not charged to the allocating process's memory cgroup: 6 GiB of `cuMemAlloc`
+  succeeded in a 2 GiB `--mem` scope (`m6-fb12-memcg`); a context charges ~61 MiB. So spark-job's `--mem`
+  bounds a GPU job's host memory only, and many GPU tests at once can still exhaust the one memory.
+
+**Not reproduced:** `GemmaNormGpu.UnpinnedWidthsAndCommonQkHeadsMatchReference` (P4d's shared set) and
+`OpenDeviceExecution(0)` failing in `GgmlLowerDsv4Gpu` (two cases) and
+`GgmlRoundedConsumerGpu.DeclaredCountsSelectOneFullMaskAcrossChangedCapture` (R3e3's shared set on spark-b,
+within seconds of each other): no failure in 2,627 GemmaNorm and 1,521 of the others' runs beside the shared
+set, the GPU set, and `DenseForkGpu` (including three memcg kills, the jobs that overlapped R3e3's failures).
+Their assertions did not print the error; every `OpenDeviceExecution` assertion in the tests now names the
+failing CUDA call and its error, so the next occurrence says which.
+
 ## RE-153: A budget padded to its occupancy no longer refuses state growth: plans and graphs give the room back  (2026-12-19, status: worked-around)
 
 Environment: `DenseForkGpu.AForkedPeerContinuesExactlyAsItsSource`
@@ -1665,8 +1696,18 @@ the request path's swap does.
   `920fa85e`; 0.00239, 0.00064, 0.00010 after Track 2CW). That truth replaced `flash-q8_0-f32/` (DSF-3 prereg
   amendment 2, disclosed as after the failure; same rule and arms): bounds 0.00049-0.01880, the default within
   every one (text 5: 0.00073 of 0.00136; [README](experiments/m35-dsf3-fresh/README.md#amendment-2-slice-f35-2026-12-17-the-text-truth-corrected)).
-  Still owed: the same correction for the image truth `clef-q4_k_m-f32/` and the old records' `bounds-f32.json`
-  truths (`m35-p1-clef-decision-gguf-q8-0/f32/`, `m35-p1c-clef-images/clef-q4_k_m-f32/`), built the same way.
+- **F38 (2026-12-19): the other four F32 truths corrected the same way.** `clef-q4_k_m-f32/` (fresh images),
+  `m35-p1-clef-decision-gguf-q8-0/f32/`, `m35-p1c-clef-images/clef-q4_k_m-f32/` and
+  `m35-p1-clef-decision-clef-gguf-q4-k-m/f32/` now hold llama.cpp on the weights dequantized to F32 (Clef 27B:
+  `Clef-F32.gguf`, 108 GB; own spread 0 on each; spark jobs `m6-fb12-dq`, `m6-fb12-truth2`, `m6-fb12-truth5`).
+  A 108 GB F32 GGUF fits one Spark only read past the page cache: `--load-mode dio` (this image has no
+  `--no-mmap`; with `--load-mode none` the server died silently after loading), with `-c 4096`. Bounds re-derived
+  by the DSF-3 rule from fresh arm runs before the default ran (the Q4_K_M text set's G4 bound replaced by it). All
+  old-record gates pass; the fresh image 2 does not: the default is 0.01003 from the corrected truth in every
+  cell, farther than both arms (0.00273, 0.00440; bound 0.00714) though nearer than llama.cpp fa on (0.01722),
+  and was 0.01197 within 0.02787 against the q8_1 truth, which hid the gap
+  ([README](experiments/m35-dsf3-fresh/README.md#amendment-3-m6-fix-batch-12-slice-f38-2026-12-19-the-image-truth-corrected)).
+  Open in the M6 schedule; no bound widened.
 
 ## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune, F22)
 

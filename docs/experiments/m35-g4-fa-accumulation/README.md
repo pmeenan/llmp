@@ -785,7 +785,9 @@ falls.
 jobs `g4r-f32t`, `g4r-clefm` (main 13d714f6 plus the test) and `g4r-clef3`
 (this tree);
 [the truth](../m35-p1-clef-decision-clef-gguf-q4-k-m/f32/golden/f32-truth.json),
-[bounds-f32.json](../m35-p1-clef-decision-clef-gguf-q4-k-m/bounds-f32.json)).
+[bounds-f32.json](../m35-p1-clef-decision-clef-gguf-q4-k-m/bounds-f32.json); both replaced on
+2026-12-19 by M6 slice F38: T by the same weights dequantized to F32, the bound by DSF-3's arm-spread
+rule, [m35-dsf3-fresh amendment 3](../m35-dsf3-fresh/README.md#amendment-3-m6-fix-batch-12-slice-f38-2026-12-19-the-image-truth-corrected)).
 - **Truth T:** llama.cpp v0.6.0 on the same Clef-Q4_K_M.gguf, flash
   attention off, `-ctk/-ctv f32`, `-np 1`. Its answers are bit-identical to
   the golden's fa-off run, so the K/V cache type had no effect on the

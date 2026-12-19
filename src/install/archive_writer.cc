@@ -259,15 +259,26 @@ std::string FormatBytesHuman(std::uint64_t bytes) {
   return std::format("{} bytes", bytes);
 }
 
-bool IsSameHostDeadOwner(const std::filesystem::path& owner_json_path,
-                         std::string_view my_host) {
+// Recovery only by a writer holding the same host-local mutex (its device and
+// inode recorded in owner.json), so two recoveries of one dead owner are
+// serialized by that mutex and never remove each other's new guard.
+bool IsSameHostDeadOwner(const std::filesystem::path& owner_json_path, std::string_view my_host,
+                         const struct stat& my_mutex) {
   auto text = platform::ReadSmallFile(owner_json_path);
   if (!text) return false;
   auto doc = base::json::Parse(*text);
   if (!doc || !doc->root().is_object()) return false;
   const auto host = doc->root().find("host");
   const auto pid = doc->root().find("pid");
+  const auto mutex = doc->root().find("local_mutex");
   if (!host || !host->is_string() || host->string() != my_host) return false;
+  if (!mutex || mutex->size() != 2) return false;
+  const auto dev = mutex->at(0).uint64();
+  const auto ino = mutex->at(1).uint64();
+  if (!dev || !ino || *dev != static_cast<std::uint64_t>(my_mutex.st_dev) ||
+      *ino != static_cast<std::uint64_t>(my_mutex.st_ino)) {
+    return false;
+  }
   if (!pid) return false;
   const auto pid_val = pid->int64();
   if (!pid_val || *pid_val <= 0) return false;
@@ -303,6 +314,19 @@ bool GlobMatch(std::string_view pattern, std::string_view text) {
     ++p;
   }
   return p == pattern.size();
+}
+
+std::filesystem::path ArchiveWriterMutexPath(const std::filesystem::path& archive_root,
+                                             const std::filesystem::path& directory) {
+  std::error_code ec;
+  std::filesystem::path canonical = std::filesystem::weakly_canonical(archive_root, ec);
+  if (ec) canonical = std::filesystem::absolute(archive_root, ec).lexically_normal();
+  // As Python's Path.resolve(): no trailing separator (a root not yet made keeps one here).
+  std::string native = canonical.native();
+  while (native.size() > 1 && native.back() == '/') native.pop_back();
+  const std::string key = base::ToHex(base::Sha256().Update(native).Finish());
+  return directory / std::format("llmp-archive-writer-{}-{}.lock",
+                                 static_cast<unsigned>(::getuid()), key.substr(0, 16));
 }
 
 ArchiveWriterLock::ArchiveWriterLock(int local_lock_fd, std::filesystem::path writer_dir,
@@ -347,20 +371,26 @@ void ArchiveWriterLock::Release() {
 
 std::expected<ArchiveWriterLock, std::string> ArchiveWriterLock::Acquire(
     const std::filesystem::path& archive_root) {
-  // 1. Per-user host-local flock serializing local writers and recovery (D-115).
-  const std::string local_lock_path =
-      std::format("/tmp/llmp-archive-writer-{}.lock", static_cast<unsigned>(::getuid()));
-  const int lfd = ::open(local_lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  // 1. Per-user host-local flock serializing this archive's local writers and
+  // recovery (D-115), named by the archive's canonical root (F71).
+  const std::filesystem::path local_lock_path = ArchiveWriterMutexPath(archive_root);
+  const int lfd = ::open(local_lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (lfd < 0) {
-    return std::unexpected(std::format("cannot open local archive mutex '{}': {}", local_lock_path,
-                                       std::strerror(errno)));
+    return std::unexpected(std::format("cannot open local archive mutex '{}': {}",
+                                       local_lock_path.string(), std::strerror(errno)));
+  }
+  struct stat mutex_info{};
+  if (::fstat(lfd, &mutex_info) != 0 || mutex_info.st_uid != ::getuid() ||
+      !S_ISREG(mutex_info.st_mode)) {
+    ::close(lfd);
+    return std::unexpected(std::format("local archive mutex '{}' is not this user's regular file",
+                                       local_lock_path.string()));
   }
   if (::flock(lfd, LOCK_EX | LOCK_NB) != 0) {
     const int err = errno;
     ::close(lfd);
-    return std::unexpected(
-        std::format("another local archive writer holds '{}' ({})", local_lock_path,
-                    std::strerror(err)));
+    return std::unexpected(std::format("another local archive writer holds '{}' ({})",
+                                       local_lock_path.string(), std::strerror(err)));
   }
 
   // 2. Atomic archive-wide ownership directory `<root>/.llmp-writer/`.
@@ -372,7 +402,7 @@ std::expected<ArchiveWriterLock, std::string> ArchiveWriterLock::Acquire(
   if (::mkdir(writer_dir.c_str(), 0755) != 0) {
     if (errno == EEXIST) {
       // Dead-owner recovery only when same host and PID is confirmed gone.
-      if (IsSameHostDeadOwner(writer_dir / "owner.json", host)) {
+      if (IsSameHostDeadOwner(writer_dir / "owner.json", host, mutex_info)) {
         std::error_code ec;
         std::filesystem::remove(writer_dir / "owner.json", ec);
         std::filesystem::remove(writer_dir, ec);
@@ -399,9 +429,11 @@ std::expected<ArchiveWriterLock, std::string> ArchiveWriterLock::Acquire(
   }
 
   const std::string owner_json = std::format(
-      "{{\"format\":\"llmp-archive-writer\",\"format_version\":2,\"host\":{},\"pid\":{},"
-      "\"started\":{},\"writer_id\":{}}}\n",
-      JsonEscape(host), pid, JsonEscape(UtcTimestampIso()), JsonEscape(writer_id));
+      "{{\"format\":\"llmp-archive-writer\",\"format_version\":2,\"host\":{},"
+      "\"local_mutex\":[{},{}],\"pid\":{},\"started\":{},\"writer_id\":{}}}\n",
+      JsonEscape(host), static_cast<std::uint64_t>(mutex_info.st_dev),
+      static_cast<std::uint64_t>(mutex_info.st_ino), pid, JsonEscape(UtcTimestampIso()),
+      JsonEscape(writer_id));
   if (auto written = AtomicWriteFile(writer_dir / "owner.json", owner_json, writer_id); !written) {
     std::error_code ec;
     std::filesystem::remove(writer_dir, ec);

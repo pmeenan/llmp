@@ -135,7 +135,7 @@ class Qwen38QuantHeadTest : public ::testing::Test {
           << operand.name << " is not the authenticated operand";
     }
     auto opened = dv::cuda::OpenDeviceExecution(0);
-    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().detail);
     execution = std::move(*opened);
     auto created = execution->CreateStream();
     ASSERT_TRUE(created);

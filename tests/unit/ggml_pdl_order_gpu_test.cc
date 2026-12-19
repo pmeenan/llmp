@@ -79,6 +79,12 @@ constexpr std::uint64_t kWorkspace = 64ULL << 20;
 // take longer than that, so every kernel runs once before its timed case (X3:
 // unwarmed, the first two-row case and the first control read late).
 constexpr std::uint64_t kSpinCycles = 4'000'000;
+// A positive control's producer waits for its early reader's arrival
+// (test_support::EarlyPdlCopy's gate) up to about a second, so whether the
+// reader started early no longer depends on GPU time-slicing with other
+// processes (F72: under another process's GPU work the fixed spin above ran
+// out, its cycles counting on while switched out, before the reader ran).
+constexpr std::uint64_t kGateCycles = 2'000'000'000;
 
 class GgmlPdlOrderTest : public ::testing::Test {
  protected:
@@ -122,6 +128,9 @@ class GgmlPdlOrderTest : public ::testing::Test {
   }
 
   ggml_context* c() const { return arena_->context(); }
+
+  // A zeroed device word for a positive control's gate.
+  std::uint32_t* Gate() { return reinterpret_cast<std::uint32_t*>(Allocate(4)); }
 
   template <typename T>
   ggml_tensor* Place(ggml_tensor* tensor, const std::vector<T>& data = {}) {
@@ -248,8 +257,10 @@ TEST_F(GgmlPdlOrderTest, AnEarlyReaderSeesTheOldBytesSoPdlIsActive) {
   ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, read, read, 0).has_value());
   ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, read, read).has_value());
   Finish();
-  ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source, middle, kSpinCycles).has_value());
-  ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, middle, read).has_value());
+  auto* gate = Gate();
+  ASSERT_TRUE(
+      llmp::test_support::SlowPdlCopy(*launch_, source, middle, kGateCycles, gate).has_value());
+  ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, middle, read, gate).has_value());
   const std::vector<float> got = Download(read);
   EXPECT_EQ(Download(middle), values);
   const auto old = std::ranges::count(got, 0.0f);
@@ -406,6 +417,7 @@ TEST_F(GgmlPdlOrderTest, Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStre
       ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source_x, target_x, 0).has_value());
       ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, source_x, target_x).has_value());
       Finish();
+      auto* gate = Gate();
       for (const bool graph : {false, true}) {
         for (const bool produce_weights : {false, true}) {
           auto* source = produce_weights ? source_w : source_x;
@@ -423,10 +435,13 @@ TEST_F(GgmlPdlOrderTest, Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStre
             if (graph)
               ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
                         cudaSuccess);
-            ASSERT_TRUE(
-                llmp::test_support::SlowPdlCopy(*launch_, source, target, kSpinCycles).has_value());
+            ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source, target,
+                                                        positive ? kGateCycles : kSpinCycles,
+                                                        positive ? gate : nullptr)
+                            .has_value());
             if (positive) {
-              ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, target, early).has_value());
+              ASSERT_TRUE(
+                  llmp::test_support::EarlyPdlCopy(*launch_, target, early, gate).has_value());
             } else {
               ASSERT_TRUE(de::RunVector(product, stream).has_value());
             }
@@ -441,6 +456,7 @@ TEST_F(GgmlPdlOrderTest, Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStre
             }
           };
           ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+          ASSERT_EQ(cudaMemsetAsync(gate, 0, sizeof(*gate), stream), cudaSuccess);
           Finish();
           ASSERT_NO_FATAL_FAILURE(submit(true));
           const auto observed = Download(early);
@@ -584,6 +600,7 @@ TEST_F(GgmlPdlOrderTest, I16EarlyPrepareWaitsForProducedInputsAndWeights) {
       ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source_x, target_x, 0).has_value());
       ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, source_x, target_x).has_value());
       Finish();
+      auto* gate = Gate();
       for (const bool shared : {false, true}) {
         for (const bool graph : {false, true}) {
           for (const bool produce_weights : {false, true}) {
@@ -611,13 +628,16 @@ TEST_F(GgmlPdlOrderTest, I16EarlyPrepareWaitsForProducedInputsAndWeights) {
               if (graph)
                 ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
                           cudaSuccess);
-              ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source, target, kSpinCycles)
+              ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source, target,
+                                                          positive ? kGateCycles : kSpinCycles,
+                                                          positive ? gate : nullptr)
                               .has_value());
               if (positive) {
                 // This intentionally bad reader starts through Prepare's early
                 // signal, while Prepare itself is blocked on the slow producer.
                 ASSERT_TRUE(de::i16::RunPrepare(input, prepared, payload_bytes, stream));
-                ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, target, early).has_value());
+                ASSERT_TRUE(
+                    llmp::test_support::EarlyPdlCopy(*launch_, target, early, gate).has_value());
               } else {
                 ASSERT_NO_FATAL_FAILURE(run(shared));
               }
@@ -633,6 +653,7 @@ TEST_F(GgmlPdlOrderTest, I16EarlyPrepareWaitsForProducedInputsAndWeights) {
               }
             };
             ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(gate, 0, sizeof(*gate), stream), cudaSuccess);
             Finish();
             ASSERT_NO_FATAL_FAILURE(submit(true));
             const auto observed = Download(early);

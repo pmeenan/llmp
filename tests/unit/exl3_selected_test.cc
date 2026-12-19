@@ -939,7 +939,7 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
   const auto registry = execution::Registry::Create(std::move(implementations));
   ASSERT_TRUE(registry);
   auto device_execution = llmp::providers::cuda::OpenDeviceExecution(0);
-  ASSERT_TRUE(device_execution);
+  ASSERT_TRUE(device_execution) << (device_execution ? "" : device_execution.error().detail);
   const auto stream = (*device_execution)->CreateStream();
   ASSERT_TRUE(stream);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());

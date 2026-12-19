@@ -4874,7 +4874,7 @@ struct Environment {
   void Open(bool declared = false, kn::LaneConfiguration lanes = {},
             std::uint64_t lane_scratch = 0) {
     auto opened = pr::cuda::OpenDeviceExecution(0);
-    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().detail);
     execution = std::move(*opened);
     auto made_stream = execution->CreateStream();
     ASSERT_TRUE(made_stream);

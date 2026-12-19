@@ -90,3 +90,42 @@ arms' range on every record (largest share of a bound 0.81, text 2). Text 3's wo
 0.0022-0.0091, so 0.0077 is inside the spread of our own equally accurate arms; llama.cpp's two arms are a
 sample of two (0.0032, 0.0054). The image set's truth (`clef-q4_k_m-f32/`) is built the same way and is not
 corrected here.
+
+## Amendment 3 (M6 fix batch 12, slice F38, 2026-12-19): the image truth corrected
+
+Scheduled by amendment 2's scope, before any run against the new truth: `clef-q4_k_m-f32/` now holds the same
+Q4_K_M weights dequantized exactly to F32 (`llama-quantize --allow-requantize Clef-Q4_K_M.gguf Clef-F32.gguf
+F32`, same image, F32 GGUF sha256 `1e8f1ed2…`; the repository's `mmproj-Clef-BF16.gguf`; `-fa off`, F32 K/V;
+raw `f32.json`, `f32np4.json`; own spread 0; spark `m6-fb12-dq`, `m6-fb12-truth5`). The server read the 108 GB
+file with `--load-mode dio` and `-c 4096` (`-np 4`: 8192) to fit one Spark, which changes no arithmetic. Rule,
+arms, cells and gate are unchanged; the bounds were re-derived from fresh arm runs against it (spark
+`m6-fb12-arms`) and written before the default ran against it (`m6-fb12-gate`). The image rows above are
+superseded by:
+
+| image case | tile64 | ggml | bound = D + S | default | llama.cpp Q4_K_M fa off / fa on |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0.00169 | 0.00244 | 0.00493 | 0.00133 | 0.00449 / 0.00759 |
+| 1 | 0.03004 | 0.00951 | 0.05079 | 0.01599 | 0.02962 / 0.00845 |
+| 2 | 0.00273 | 0.00440 | 0.00714 | **0.01003** | 0.00407 / 0.01722 |
+| 3 | 0.01945 | 0.01878 | 0.02463 | 0.01979 | 0.02436 / 0.03355 |
+| 4 | 0.00956 | 0.00956 | 0.01946 | 0.00956 | 0.00571 / 0.00970 |
+
+Four bounds tighten (image 1's grows from 0.05049 to 0.05079). **Image 2 fails:** the default arm is 0.01003
+from the truth in every cell (solo and all four batches), farther than both comparison arms (0.00273,
+0.00440) though nearer than llama.cpp's flash-attention answer (0.01722). Against the former truth the same
+answers were 0.01197, within its 0.02787: the old truth's q8_1 rounding hid the gap. The gate stays failing
+and the case open (M6 schedule); no bound was widened.
+
+The old records' F32 truths were built the same way and are corrected alike (same jobs; the Clef-Flash
+Q8_0 text truth from `Clef-Flash-F32.gguf`, `m6-fb12-truth2`): `m35-p1-clef-decision-gguf-q8-0/f32/`,
+`m35-p1c-clef-images/clef-q4_k_m-f32/` and `m35-p1-clef-decision-clef-gguf-q4-k-m/f32/`, each `bounds-f32.json`
+re-derived by this rule from the same arm runs before the default ran. The last replaces slice G4's
+max(D_main, |L - T|) + s_T, whose D_main came from the judged code path itself. Their gate (the F32 branch,
+taken only where an answer leaves its llama.cpp bound) passes, and the default is within the new F32 bound
+on every case of all three:
+
+| set | default / bound per case |
+| --- | --- |
+| Clef-Flash Q8_0 text (0, 1, 2, 3, 5) | 0.00235/0.00429, 0.00577/0.00855, 0.00091/0.00187, 0.01825/0.02973, 0.00006/0.00016 |
+| Clef Q4_K_M text (0, 1, 2, 3, 5) | 0.00119/0.00180, 0.00339/0.01199, 0.00529/0.00785, 0.00344/0.00519, 0.00013/0.00033 |
+| Clef Q4_K_M images (0-4) | 0.00009/0.00100, 0.00019/0.00052, 0.00058/0.00181, 0.01703/0.01896, 0.01490/0.02167 |

@@ -37,9 +37,10 @@ FORMAT_CATALOG = "llmp-archive-catalog"
 ROOT_MARKER = "llmp-archive-root.json"
 WRITER_GUARD = ".llmp-writer"  # atomic directory creation is the cross-host exclusion
 WRITER_OWNER = "owner.json"
-# The per-user, host-local flock that serializes recovery: fixed across launches,
-# independent of TMPDIR and /run/user availability (tests point it at their own file).
-WRITER_MUTEX = pathlib.Path(f"/tmp/llmp-archive-writer-{os.getuid()}.lock")
+# The directory of the per-user, host-local flock that serializes one archive's local
+# writers and recovery: fixed across launches, independent of TMPDIR and /run/user
+# availability (tests point it at their own directory). One file per archive (F71).
+WRITER_MUTEX_DIR = pathlib.Path("/tmp")
 MANIFEST = "llmp-archive.json"
 PARTIAL = ".llmp-partial."
 TMP = ".llmp-tmp."
@@ -281,18 +282,27 @@ def _owner_dead(owner, mine) -> bool:
     return _process_start(pid) != start
 
 
+def writer_mutex(root: pathlib.Path) -> pathlib.Path:
+    """The archive's host-local mutex file: `llmp-archive-writer-<uid>-<key>.lock`, `key` the first
+    16 hex digits of the SHA-256 of the root's canonical path, so every local writer of one archive
+    (through any symlinked path) meets at one file and writers of different archives never contend.
+    src/install/archive_writer.cc's ArchiveWriterMutexPath computes the same name."""
+    key = hashlib.sha256(os.fsencode(str(pathlib.Path(root).resolve()))).hexdigest()[:16]
+    return WRITER_MUTEX_DIR / f"llmp-archive-writer-{os.getuid()}-{key}.lock"
+
+
 @contextlib.contextmanager
 def writer_lock(root: pathlib.Path, *, no_wait: bool = False, log=None):
     """Server-atomic directory ownership across hosts; a local flock serializes recovery.
 
     SMB flock may fail open or stall in open, so it is never our NAS mutex.
-    A per-user, host-local flock ensures two local recovery attempts cannot
+    A per-user, host-local flock per archive (writer_mutex) ensures two local recovery attempts cannot
     remove a newly acquired guard. Only demonstrably dead local owners are
     recovered; unknown/foreign ownership is never stolen by age.
     """
     ensure_root(root)
     # Matching the held inode is also required before recovering any dead owner.
-    lock_path = WRITER_MUTEX
+    lock_path = writer_mutex(root)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     guard, owned = root / WRITER_GUARD, False
     try:

@@ -10,7 +10,7 @@
  },
  "truth_files_sha256": {
   "flash-q8_0-f32/golden/f32-truth.json": "b2105215e0e18c1baea9e219f7fb5462f4ae2e90b02a6d11ff50982c92be6967 (amendment 2; was 897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701)",
-  "clef-q4_k_m-f32/golden/f32-truth.json": "cf97943bf89f560cedbcc92cdbea4e7aa220b58c61220d39d86f35d277510ec3",
+  "clef-q4_k_m-f32/golden/f32-truth.json": "99027dd162ef6695f8934b0d67c811d691352d2453a3e29479b429a1a98ac0c8 (amendment 3; was cf97943bf89f560cedbcc92cdbea4e7aa220b58c61220d39d86f35d277510ec3)",
   "flash-q8_0/golden/clef_gguf_golden.json": "83732da2c86eff70dd7f2b15d7840e59afd6c6c80d1c1576686ed969bce5e22b",
   "clef-q4_k_m/golden/clef_gguf_golden.json": "715c17e63de671dbf03074e80ddddab5037558255018f7c915cb5ebc45c30844",
   "fresh-text-requests.json": "b65be4d25e931fcff469153fd02193cd4622c8906a070388ccbd4d139a66d472",
@@ -46,5 +46,11 @@
   "unchanged": "the bound rule (D + S over every cell of the comparison arms tile64 and ggml), the arms, the cells, the records, the judged arm and the gate. The bounds were re-derived by tools/reference/clef_spread_bounds.py from fresh arm runs against the new T (spark job m6-f35-arms2) and written before the default arm ran against it.",
   "evidence": "bisect of the miss (narrowed sm_121 builds, jobs m6-f35-t*): passes at 920fa85e, fails from M3.5 Track 2CW (0a1a504c, a single-pass RmsNorm reduction-order change); an order-only switch (LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0) moves the same cells by 0.0014 either way. Against the new T, llama.cpp's Q8_0 answers are 0.00016/0.00196/0.00910/0.00536/0.00695/0.00184 (fa off, the former T) and 0.00006/0.00200/0.02728/0.00320/0.00409/0.00131 (fa on) on records 0-5.",
   "scope": "text records only; the Clef Q4_K_M image truth (clef-q4_k_m-f32) has the same construction and is unchanged here (it passes; correcting it needs a dequantized Q4_K_M with its mmproj)."
+ },
+ "amendment_3": {
+  "written": "2026-12-19 (M6 fix batch 12, slice F38, RE-090), before the default arm ran against the corrected truth; scheduled by F35's amendment 2 ('scope'), not prompted by a failure.",
+  "change": "the Clef Q4_K_M image truth T (clef-q4_k_m-f32/golden/f32-truth.json) is replaced as amendment 2 replaced the text truth: the former T was llama.cpp v0.6.0's own Q4_K_M pipeline with -fa off and F32 K/V, whose products quantize activations to q8_1. The new T runs the same Q4_K_M weights dequantized exactly to F32 (llama-quantize --allow-requantize Clef-Q4_K_M.gguf Clef-F32.gguf F32, same image; F32 GGUF sha256 1e8f1ed261aaf93d923ae8bc7fa756a3212a6b437167b1fc0d274a6bfca26788) with the repository's mmproj-Clef-BF16.gguf, -fa off, F32 K/V (spark jobs m6-fb12-dq, m6-fb12-truth5; own spread 0; raw f32.json, f32np4.json beside it). The server read the 108 GB file with --load-mode dio and -c 4096 / 8192 (-np 4) to fit one Spark's memory; neither changes the arithmetic.",
+  "unchanged": "the bound rule (D + S over every cell of the comparison arms tile64 and ggml), the arms, the cells, the records, the judged arm and the gate. The bounds were re-derived by tools/reference/clef_spread_bounds.py from fresh arm runs against the new T (spark job m6-fb12-arms) and written before the default arm ran against it (m6-fb12-gate).",
+  "outcome": "the default arm's worst cell against the new T: 0.00133, 0.01599, 0.01003, 0.01979, 0.00956 against bounds 0.00493, 0.05079, 0.00714, 0.02463, 0.01946: image 2 fails (every cell 0.01003; tile64 0.00273, ggml 0.00440; llama.cpp's Q4_K_M 0.00407 fa off, 0.01722 fa on). Against the former T the default's 0.01197 was within its 0.02787. Not resolved here: the gate is left failing and the case open for the orchestrator (README, amendment 3)."
  }
 }

@@ -2164,6 +2164,12 @@ process start time differs. Foreign, rebooted or incomplete ownership
 fails closed until independently recovered; never steal a paused or
 partitioned writer's guard merely because time passed. Linux CIFS file
 locks are not used for cross-host exclusion.
+*Amended 2026-12-19 (M6 F71):* the local `flock` is one file per archive,
+named by the archive root's canonical path, so writers of different
+archives on one host never contend; symlinked aliases still meet at one
+file, and separate mounts of one share are excluded by the NAS guard alone,
+recovery between them failing closed (the native installer now also records
+and requires the mutex identity).
 
 A holder can immediately adopt checkpoint partials left by a previous
 writer. Remove periodic pathname identity queries while retaining inline

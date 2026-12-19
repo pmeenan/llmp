@@ -264,7 +264,7 @@ class ImageFusionGpu : public ::testing::Test {
 
   void SetUp() override {
     auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
-    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().detail);
     execution = std::move(*opened);
     auto created = execution->CreateStream();
     ASSERT_TRUE(created);

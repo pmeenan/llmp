@@ -1,0 +1,579 @@
+{
+ "label": "fa off, F32 K/V cache (-ctk/-ctv f32), -np 1 (G4 truth)",
+ "cases": [
+  {
+   "request": {
+    "model": "clef",
+    "state": "Customer: my order #4411 arrived broken and I need a replacement before Friday's event or I will cancel.",
+    "questions": {
+     "urgent": {
+      "type": "noul",
+      "instructions": "Does the customer need a response today?"
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "urgent": {
+      "type": "noul",
+      "noul": 0.966284082710691
+     }
+    },
+    "usage": {
+     "input_tokens": 169,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 0.5625633299350739,
+   "probabilities": [
+    [
+     0.966284082710691,
+     0.033715917289309005
+    ]
+   ]
+  },
+  {
+   "request": {
+    "model": "clef",
+    "state": "The battery lasts two days and the screen is gorgeous, but at this price I expected a charger in the box.",
+    "questions": {
+     "sentiment": {
+      "type": "choice",
+      "instructions": "Overall sentiment of the review.",
+      "criteria": {
+       "positive": "Mostly favourable.",
+       "negative": "Mostly unfavourable.",
+       "mixed": "Clearly both favourable and unfavourable."
+      }
+     },
+     "mentions_price": {
+      "type": "noul",
+      "instructions": "Does the review mention price?"
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "sentiment": {
+      "type": "choice",
+      "choice": "positive",
+      "probabilities": {
+       "mixed": 0.3698710424945267,
+       "negative": 0.013810577771571972,
+       "positive": 0.6163183797339014
+      },
+      "confidence": 0.42447756960085203
+     },
+     "mentions_price": {
+      "type": "noul",
+      "noul": 0.9354048367272279
+     }
+    },
+    "usage": {
+     "input_tokens": 258,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 0.6604505290742964,
+   "probabilities": [
+    [
+     0.3698710424945267,
+     0.013810577771571972,
+     0.6163183797339014
+    ],
+    [
+     0.9354048367272279,
+     0.06459516327277215
+    ]
+   ]
+  },
+  {
+   "request": {
+    "model": "clef",
+    "state": {
+     "answer": "It boils at 100 degrees Celsius, which is 212 Fahrenheit.",
+     "grader": {
+      "strict": true,
+      "version": 2.5
+     },
+     "question": "What is the boiling point of water at sea level?"
+    },
+    "questions": {
+     "quality": {
+      "type": "score",
+      "instructions": "How correct is the answer?",
+      "criteria": [
+       "wrong",
+       "mostly wrong",
+       "partly right",
+       "mostly right",
+       "fully correct"
+      ]
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "quality": {
+      "type": "score",
+      "score": 3.816565215587602,
+      "legend": {
+       "0": "wrong",
+       "1": "mostly wrong",
+       "2": "partly right",
+       "3": "mostly right",
+       "4": "fully correct"
+      },
+      "probabilities": {
+       "0": 0.00767246625547345,
+       "1": 0.007238399221212611,
+       "2": 0.024075292837660286,
+       "3": 0.08287913605154554,
+       "4": 0.8781347056341081
+      },
+      "confidence": 0.8471376796563352
+     }
+    },
+    "usage": {
+     "input_tokens": 226,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 0.6059849041048437,
+   "probabilities": [
+    [
+     0.00767246625547345,
+     0.007238399221212611,
+     0.024075292837660286,
+     0.08287913605154554,
+     0.8781347056341081
+    ]
+   ]
+  },
+  {
+   "request": {
+    "model": "clef",
+    "state": {
+     "ticket": {
+      "body": "Since the update the VPN disconnects hourly; reconnecting works.",
+      "id": 9021,
+      "subject": "VPN drops every hour",
+      "tier": "enterprise"
+     }
+    },
+    "questions": {
+     "category": {
+      "type": "choice",
+      "criteria": {
+       "network": "Connectivity, VPN, Wi-Fi or DNS.",
+       "billing": "Invoices, payments or refunds.",
+       "account": "Logins, passwords or permissions.",
+       "hardware": "Physical devices and peripherals."
+      },
+      "instructions": "category"
+     },
+     "priority": {
+      "type": "score",
+      "instructions": "Operational priority.",
+      "criteria": [
+       "low",
+       "normal",
+       "high"
+      ]
+     },
+     "regression": {
+      "type": "noul",
+      "instructions": "Did the problem start after a change?",
+      "criteria": {
+       "true": "It began after an update or change.",
+       "false": "No change preceded it."
+      }
+     },
+     "escalate": {
+      "type": "noul",
+      "instructions": "escalate"
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "category": {
+      "type": "choice",
+      "choice": "network",
+      "probabilities": {
+       "account": 0.0030668262700378657,
+       "billing": 0.00408909772818753,
+       "hardware": 0.003317687366835191,
+       "network": 0.9895263886349395
+      },
+      "confidence": 0.9860351848465859
+     },
+     "priority": {
+      "type": "score",
+      "score": 1.858133201477489,
+      "legend": {
+       "0": "low",
+       "1": "normal",
+       "2": "high"
+      },
+      "probabilities": {
+       "0": 0.03249733933602001,
+       "1": 0.07687211985047117,
+       "2": 0.8906305408135089
+      },
+      "confidence": 0.7871998022162332
+     },
+     "regression": {
+      "type": "noul",
+      "noul": 0.9893175263009576
+     },
+     "escalate": {
+      "type": "noul",
+      "noul": 0.9293700106716225
+     }
+    },
+    "usage": {
+     "input_tokens": 440,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 0.8063428499735892,
+   "probabilities": [
+    [
+     0.0030668262700378657,
+     0.00408909772818753,
+     0.003317687366835191,
+     0.9895263886349395
+    ],
+    [
+     0.03249733933602001,
+     0.07687211985047117,
+     0.8906305408135089
+    ],
+    [
+     0.9893175263009576,
+     0.010682473699042405
+    ],
+    [
+     0.9293700106716225,
+     0.0706299893283775
+    ]
+   ]
+  },
+  {
+   "request": {
+    "model": "clef",
+    "state": {
+     "ledger": [
+      {
+       "amount": 15.75,
+       "date": "2026-10-01",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 31.5,
+       "date": "2026-10-02",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 47.25,
+       "date": "2026-10-03",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 63.0,
+       "date": "2026-10-04",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 78.75,
+       "date": "2026-10-05",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 94.5,
+       "date": "2026-10-06",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 94.5,
+       "date": "2026-10-07",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 110.25,
+       "date": "2026-10-08",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 126.0,
+       "date": "2026-10-09",
+       "flag": true,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 141.75,
+       "date": "2026-10-10",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 157.5,
+       "date": "2026-10-11",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 173.25,
+       "date": "2026-10-12",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 189.0,
+       "date": "2026-10-13",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 189.0,
+       "date": "2026-10-14",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 204.75,
+       "date": "2026-10-15",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 220.5,
+       "date": "2026-10-16",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 236.25,
+       "date": "2026-10-17",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 252.0,
+       "date": "2026-10-18",
+       "flag": true,
+       "merchant": "airline"
+      },
+      {
+       "amount": 267.75,
+       "date": "2026-10-19",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 283.5,
+       "date": "2026-10-20",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 283.5,
+       "date": "2026-10-21",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 299.25,
+       "date": "2026-10-22",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 315.0,
+       "date": "2026-10-23",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 330.75,
+       "date": "2026-10-24",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 346.5,
+       "date": "2026-10-25",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 362.25,
+       "date": "2026-10-26",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 378.0,
+       "date": "2026-10-27",
+       "flag": true,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 378.0,
+       "date": "2026-10-28",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 393.75,
+       "date": "2026-10-29",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 409.5,
+       "date": "2026-10-30",
+       "flag": false,
+       "merchant": "grocer"
+      }
+     ],
+     "owner": "household"
+    },
+    "questions": {
+     "anomaly": {
+      "type": "noul",
+      "instructions": "Is any single transaction far above the others?"
+     },
+     "top_category": {
+      "type": "choice",
+      "instructions": "Where is most money spent?",
+      "criteria": {
+       "grocer": "Groceries.",
+       "fuel": "Fuel.",
+       "pharmacy": "Pharmacy.",
+       "airline": "Air travel.",
+       "cafe": "Cafes."
+      }
+     },
+     "budget": {
+      "type": "score",
+      "instructions": "How disciplined is the spending?",
+      "criteria": [
+       "poor",
+       "fair",
+       "good",
+       "excellent"
+      ]
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "anomaly": {
+      "type": "noul",
+      "noul": 0.04341318081834127
+     },
+     "top_category": {
+      "type": "choice",
+      "choice": "grocer",
+      "probabilities": {
+       "airline": 0.11936608781965288,
+       "cafe": 0.07302309957786401,
+       "fuel": 0.0499243648558642,
+       "grocer": 0.6358630959087845,
+       "pharmacy": 0.12182335183783448
+      },
+      "confidence": 0.5448288698859807
+     },
+     "budget": {
+      "type": "score",
+      "score": 0.7124851345222983,
+      "legend": {
+       "0": "poor",
+       "1": "fair",
+       "2": "good",
+       "3": "excellent"
+      },
+      "probabilities": {
+       "0": 0.5012750982653041,
+       "1": 0.33210956608171116,
+       "2": 0.11947043851836696,
+       "3": 0.047144897134617746
+      },
+      "confidence": 0.28751486547770166
+     }
+    },
+    "usage": {
+     "input_tokens": 1258,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 2.0447887419722974,
+   "probabilities": [
+    [
+     0.04341318081834127,
+     0.9565868191816588
+    ],
+    [
+     0.11936608781965288,
+     0.07302309957786401,
+     0.0499243648558642,
+     0.6358630959087845,
+     0.12182335183783448
+    ],
+    [
+     0.5012750982653041,
+     0.33210956608171116,
+     0.11947043851836696,
+     0.047144897134617746
+    ]
+   ]
+  },
+  {
+   "request": {
+    "model": "clef",
+    "state": "ok",
+    "questions": {
+     "is_greeting": {
+      "type": "noul",
+      "instructions": "is_greeting"
+     }
+    }
+   },
+   "response": {
+    "model": "/model/Clef-F32.gguf",
+    "answers": {
+     "is_greeting": {
+      "type": "noul",
+      "noul": 0.009452813199219638
+     }
+    },
+    "usage": {
+     "input_tokens": 142,
+     "output_tokens": 0
+    }
+   },
+   "seconds": 0.5419905211310834,
+   "probabilities": [
+    [
+     0.009452813199219638,
+     0.9905471868007804
+    ]
+   ]
+  }
+ ]
+}

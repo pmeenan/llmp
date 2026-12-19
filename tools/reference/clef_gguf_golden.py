@@ -175,6 +175,16 @@ def gguf_requests(images=None, fresh=False):
     return out
 
 
+def alive(pid):
+    """The process exists and is not a zombie (a crashed background server
+    stays one while its shell waits on this script)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 def post(port, body):
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone",
                                      data=json.dumps(body).encode(),
@@ -414,6 +424,8 @@ def main():
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--server-pid", type=int, default=0,
+                        help="the server's PID: stop waiting for it once it has exited")
     parser.add_argument("--label", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--no-cache-prompt", action="store_true",
@@ -432,6 +444,8 @@ def main():
             urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=2)
             break
         except Exception:  # noqa: BLE001 - waiting for the server
+            if args.server_pid and not alive(args.server_pid):
+                sys.exit("the server exited before it was up (see its log)")
             time.sleep(1)
     cases, requests = [], []
     for request in gguf_requests(args.images or None, args.fresh):

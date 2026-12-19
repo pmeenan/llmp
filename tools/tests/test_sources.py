@@ -351,12 +351,14 @@ class ExllamaV3Component(unittest.TestCase):
         # copyright beside llmpalooza's (rule 12; docs/licensing.md).
         self.assertEqual(sorted(p.relative_to(tree).as_posix() for p in (tree / "llmp").glob("*.cu")),
                          sorted(u for u in self.UNITS if u.startswith("llmp/")))
+        # REUSE-IgnoreStart (the tags below are patterns, not this file's license)
         for rel in sorted(seen & self.created):
             head = (tree / rel).read_text()[:400]
             self.assertRegex(head, r"SPDX-License-Identifier: (?:MIT AND )?Apache-2\.0\b", rel)
             if not rel.startswith("llmp/"):
                 self.assertIn("SPDX-FileCopyrightText: 2025 Turboderp", head, rel)
                 self.assertIn("SPDX-License-Identifier: MIT AND Apache-2.0", head, rel)
+        # REUSE-IgnoreEnd
         # The three kept sources are included, never compiled as units of their own.
         for source in self.INCLUDED_SOURCES:
             self.assertNotIn(source.removeprefix(self.EXT), build)

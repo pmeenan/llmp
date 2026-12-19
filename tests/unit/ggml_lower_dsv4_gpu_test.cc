@@ -84,7 +84,7 @@ class GgmlLowerDsv4Gpu : public ::testing::Test {
  protected:
   void SetUp() override {
     auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
-    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().detail);
     execution = std::move(*opened);
     auto created = execution->CreateStream();
     ASSERT_TRUE(created);
@@ -3629,7 +3629,7 @@ TEST(GgmlRoundedConsumerGpu, DeclaredCountsSelectOneFullMaskAcrossChangedCapture
   // construction. The wrapper separately confines process/cache/runtime.
   std::unique_ptr<rc::Owner, rc::Retire> life(new rc::Owner);
   auto execution = pr::cuda::OpenDeviceExecution(0);
-  ASSERT_TRUE(execution);
+  ASSERT_TRUE(execution) << (execution ? "" : execution.error().detail);
   life->execution = std::move(*execution);
   auto stream = life->execution->CreateStream();
   ASSERT_TRUE(stream);
@@ -3869,7 +3869,7 @@ TEST(GgmlGdnHistoryGpu, SelectedTwoOwnerCommitsAndPoisonedChangedInputReplay) {
   // construction. The wrapper separately confines process/cache/runtime.
   std::unique_ptr<rc::Owner, rc::Retire> life(new rc::Owner);
   auto execution = pr::cuda::OpenDeviceExecution(0);
-  ASSERT_TRUE(execution);
+  ASSERT_TRUE(execution) << (execution ? "" : execution.error().detail);
   life->execution = std::move(*execution);
   auto stream = life->execution->CreateStream();
   ASSERT_TRUE(stream);
@@ -4164,7 +4164,7 @@ TEST(GgmlGdnHistoryGpu, RealWideTailUsesU64AddressingAndPoisonedReplay) {
   ASSERT_GE(*available, hw::kDevice + (64ULL << 20) + (6ULL << 30));
   std::unique_ptr<hw::Owner, hw::Retire> life(new hw::Owner);
   auto execution = pr::cuda::OpenDeviceExecution(0);
-  ASSERT_TRUE(execution);
+  ASSERT_TRUE(execution) << (execution ? "" : execution.error().detail);
   life->execution = std::move(*execution);
   std::size_t free = 0, total = 0;
   ASSERT_EQ(cudaMemGetInfo(&free, &total), cudaSuccess);
@@ -4386,7 +4386,7 @@ TEST(GgmlRoundedConsumerGpu, RealMappedSourceBuildsAndExecutesItsAttentionPipeli
   mc::Describe(*life, shape);
   ASSERT_FALSE(HasFatalFailure());
   auto execution = pr::cuda::OpenDeviceExecution(0);
-  ASSERT_TRUE(execution);
+  ASSERT_TRUE(execution) << (execution ? "" : execution.error().detail);
   life->execution = std::move(*execution);
   auto stream = life->execution->CreateStream();
   ASSERT_TRUE(stream);

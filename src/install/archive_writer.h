@@ -26,6 +26,16 @@ namespace llmp::install {
 
 inline constexpr std::uint64_t kDefaultArchiveReserveBytes = std::uint64_t{64} << 20U;
 
+// The per-user host-local mutex file of the archive at `archive_root` (D-115,
+// F71): `<directory>/llmp-archive-writer-<uid>-<key>.lock`, `key` the first 16
+// hex digits of the SHA-256 of the root's canonical path, so every local writer
+// of one archive (through any symlinked path) meets at one file and writers of
+// different archives never contend. `directory` is fixed, never TMPDIR, so
+// every launch environment agrees; tools/llmp_archive.py's writer_mutex()
+// computes the same name.
+std::filesystem::path ArchiveWriterMutexPath(const std::filesystem::path& archive_root,
+                                             const std::filesystem::path& directory = "/tmp");
+
 // Exclusive archive writer lock (protocol 2, D-115).
 class ArchiveWriterLock {
  public:

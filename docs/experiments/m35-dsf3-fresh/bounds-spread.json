@@ -1,66 +1,66 @@
 {
  "clef-q4_k_m": {
-  "basis": "slice DSF-3 (RE-090; owner ruling 2026-11-21), the prereg m35-dsf3-fresh/prereg.json (same rule; T = clef-q4_k_m-f32/golden/f32-truth.json; the mmproj-Clef-BF16.gguf tower). Written before the default arm ran on any fresh record; arm logs: spark-b job dsf3-arms (tile64, ggml).",
+  "basis": "slice F38 (RE-090; prereg amendment 3, 2026-12-19): the same rule and arms as DSF-3 (m35-dsf3-fresh/prereg.json) against the corrected truth T = clef-q4_k_m-f32/golden/f32-truth.json (the mmproj-Clef-BF16.gguf tower), T now llama.cpp v0.6.0 on the same weights dequantized exactly to F32 (llama-quantize --allow-requantize ... F32; F32 activations, -fa off, F32 K/V), replacing llama.cpp's own quantized pipeline, whose products quantize activations to q8_1 (RE-090, F35). Written from fresh arm runs against the corrected truth (spark job m6-fb12-arms, tile64 and ggml, on c8093ebe1 + fix batch 12) before the default arm ran against it.",
   "components": {
    "0": {
-    "D": 0.00835748822,
+    "D": 0.00244242733,
     "D_by_arm": {
-     "ggml": 0.00786492946,
-     "tile64": 0.00835748822
+     "ggml": 0.00244242733,
+     "tile64": 0.00168827961
     },
-    "S": 0.006693656085083946,
-    "bound": 0.015051144305083947,
+    "S": 0.002491527044763256,
+    "bound": 0.004933954374763256,
     "cells": 10
    },
    "1": {
-    "D": 0.0271279832,
+    "D": 0.0300449729,
     "D_by_arm": {
-     "ggml": 0.0171550665,
-     "tile64": 0.0271279832
+     "ggml": 0.00950987608,
+     "tile64": 0.0300449729
     },
-    "S": 0.023364322263448922,
-    "bound": 0.05049230546344892,
+    "S": 0.02074860654715155,
+    "bound": 0.05079357944715155,
     "cells": 10
    },
    "2": {
-    "D": 0.0125946266,
+    "D": 0.00440011511,
     "D_by_arm": {
-     "ggml": 0.0125946266,
-     "tile64": 0.00352891959
+     "ggml": 0.00440011511,
+     "tile64": 0.00272957242
     },
-    "S": 0.01527301909970824,
-    "bound": 0.02786764569970824,
+    "S": 0.0027364690393535396,
+    "bound": 0.00713658414935354,
     "cells": 10
    },
    "3": {
-    "D": 0.012949947,
+    "D": 0.0194532275,
     "D_by_arm": {
-     "ggml": 0.0129151646,
-     "tile64": 0.012949947
+     "ggml": 0.018781263,
+     "tile64": 0.0194532275
     },
-    "S": 0.015824002005847826,
-    "bound": 0.028773949005847826,
+    "S": 0.005175550189999378,
+    "bound": 0.024628777689999378,
     "cells": 6
    },
    "4": {
-    "D": 0.0192096262,
+    "D": 0.00955991935,
     "D_by_arm": {
-     "ggml": 0.0192096262,
-     "tile64": 0.0192096262
+     "ggml": 0.00955991935,
+     "tile64": 0.00955991935
     },
-    "S": 0.019815247130181568,
-    "bound": 0.039024873330181564,
+    "S": 0.009897367783614275,
+    "bound": 0.019457287133614276,
     "cells": 6
    }
   },
   "per_case_abs": {
-   "0": 0.015051144305083947,
-   "1": 0.05049230546344892,
-   "2": 0.02786764569970824,
-   "3": 0.028773949005847826,
-   "4": 0.039024873330181564
+   "0": 0.004933954374763256,
+   "1": 0.05079357944715155,
+   "2": 0.00713658414935354,
+   "3": 0.024628777689999378,
+   "4": 0.019457287133614276
   },
-  "probability_abs": 0.05049230546344892
+  "probability_abs": 0.05079357944715155
  },
  "flash-q8_0": {
   "basis": "slice F35 (RE-090; prereg amendment 2, 2026-12-17): the same rule and arms as DSF-3 against the corrected truth T = flash-q8_0-f32/golden/f32-truth.json, now llama.cpp v0.6.0 on the Q8_0 weights dequantized exactly to F32 (llama-quantize --allow-requantize ... F32; F32 activations, -fa off, F32 K/V). Written after the default arm's failure against the former truth (llama.cpp's own Q8_0 q8_1-activation pipeline) was seen; arm logs: spark jobs m6-f35-arms2 (tile64, ggml) on 073277c2 + this slice.",

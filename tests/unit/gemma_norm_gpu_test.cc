@@ -34,7 +34,7 @@ class GemmaNormGpu : public ::testing::Test {
  protected:
   void SetUp() override {
     auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
-    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().detail);
     execution = std::move(*opened);
     auto created_stream = execution->CreateStream();
     ASSERT_TRUE(created_stream);
