@@ -540,15 +540,15 @@ sharding, landing shared backbones and infrastructure reused by M4:
    `low`/`medium`/`high`/`xhigh`), paired with the 1.5 ViT-G/14 perception
    encoder (~1.8B, 50 layers, width 1536, `patch_size: 14`, `patch_temporal: 2`,
    `use_ij_pos_encoding: true`, `video_compression_ratio: 4`, max 4,096 visual
-   tokens/image). Official companion releases in the same Apache-2.0 collection
-   to archive and qualify alongside BF16: QAD ModelOpt NVFP4
+   tokens/image). Official companion releases in the same Apache-2.0 collection,
+   also archived on NAS: QAD ModelOpt NVFP4
    (`meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`, 17.43 GB +
    `Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`, 1.87 GB DFlash-2), QAD GGUF
    INT4 `Q4_K` (`meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6`, 19.23 GB with
    bundled DFlash-2 + `mmproj`), BF16 DFlash-2
    (`meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c12`, 5.54 GB), and
    canonical packed INT4 (`meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef96`,
-   16.05 GB).
+   16.05 GB + `Muse-Glimmer-1.5-30B-INT4-assistant@1966a87a`, 1.75 GB DFlash-2).
 
 **Entry:** M3.11 exit (`M3.11 → Pre-M4 → M4`).
 
@@ -565,7 +565,7 @@ sharding, landing shared backbones and infrastructure reused by M4:
   - **Quantized checkpoint exploration (owner note, 2026-12-17):** explore what the best optimized quantized checkpoint(s) for Mistral 5 Nano would be to add to the support matrix alongside the official 63.33 GB MXFP4+MXFP8 checkpoint (e.g., NVFP4, EXL3, GGUF, TFQ-Micro, or other calibrated community/official releases that improve GB10 decode bandwidth or memory footprint without unacceptable quality loss).
 - [ ] **4. Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B`) bring-up, QAD quant formats, vision/video & DFlash-2:**
   - Extend the existing `muse_glimmer` mapping (`src/spec/mappings/frontier.cc`) and shared components for Muse Glimmer 1.5's 1M+ context, 1.5 ViT-G/14 vision/video encoder (`use_ij_pos_encoding`, `patch_temporal: 2`, `video_compression_ratio: 4`, mixed-precision PTQ NVFP4+MXFP8 / `Q4_1`+`Q8_0` projector), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) chat-template handling, and 4-bit embeddings / `lm_head` in the official QAD NVFP4 checkpoint.
-  - Support hybrid per-layer KV-cache quantization (4-bit NVFP4 or `Q4_1` on the 13 global layers + BF16/FP16 on the 39 SWA-2048 layers) with DFlash-2 drafter compatibility, and archive/bring up the official QAD NVFP4, GGUF `Q4_K`, and DFlash-2 companion checkpoints alongside the archived BF16 reference (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`).
+  - Support hybrid per-layer KV-cache quantization (4-bit NVFP4 or `Q4_1` on the 13 global layers + BF16/FP16 on the 39 SWA-2048 layers) with DFlash-2 drafter compatibility, and bring up the archived official QAD NVFP4, GGUF `Q4_K`, packed INT4, and DFlash-2 companion checkpoints alongside the BF16 reference (`meta-models/Muse-Glimmer-1.5-30B@4bc2b405`).
 - [ ] **5. Independent-reference quality & roofline verification:**
   - Verify numerics/quality against TensorFold / `deepseek-ai/DeepSeek-V4.1-Flash-1214` (with external Engram active), vLLM / `mistralai/NemoChonk-Nano-95B-A7B-Preview`, and transformers/SGLang/vLLM/llama.cpp on `meta-models/Muse-Glimmer-1.5-30B` (BF16, QAD NVFP4 + DFlash-2, GGUF `Q4_K` + DFlash-2, text + image/video, solo and batched), and run D-142 qualification + GB10/`sm_86`/`sm_89` hardware-roofline optimization.
 
